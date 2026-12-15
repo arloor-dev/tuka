@@ -416,34 +416,33 @@ func TestLoadConfigIdleCompactionFromFileAndEnv(t *testing.T) {
 	})
 }
 
-func TestLoadConfigMemoryIdleSeconds(t *testing.T) {
+func TestLoadConfigMemoryEnabled(t *testing.T) {
 	dir := t.TempDir()
 	options := launchOptions{DataDir: dir, WorkspaceDir: filepath.Join(dir, "ws"), Token: "fixture"}
 	for _, tc := range []struct {
-		file   int
+		file   bool
 		env    string
-		expect time.Duration
+		expect bool
 	}{
-		{0, "", time.Minute},
-		{91, "", 91 * time.Second},
-		{91, " 24 ", 24 * time.Second},
-		{91, "1", 15 * time.Second},
-		{91, "9999", time.Hour},
-		{91, "invalid", 91 * time.Second},
+		{false, "", false},
+		{true, "", true},
+		{false, "true", true},
+		{true, "false", false},
+		{true, "invalid", true},
 	} {
 		if err := localsettings.SaveFile(filepath.Join(dir, "config.json"), localsettings.FileConfig{
-			Memory: localsettings.MemoryConfig{Enabled: true, IdleSeconds: tc.file},
+			Memory: localsettings.MemoryConfig{Enabled: tc.file},
 		}); err != nil {
 			t.Fatal(err)
 		}
 		cfg, _, err := loadConfig(options, func(key string) string {
-			if key == "TUKA_MEMORY_IDLE_SECONDS" {
+			if key == "TUKA_MEMORY_ENABLED" {
 				return tc.env
 			}
 			return ""
 		}, slog.Default())
-		if err != nil || !cfg.Memory.Enabled || cfg.Memory.IdleAfter != tc.expect {
-			t.Fatalf("file=%d env=%q memory=%+v err=%v", tc.file, tc.env, cfg.Memory, err)
+		if err != nil || cfg.Memory.Enabled != tc.expect {
+			t.Fatalf("file=%t env=%q memory=%+v err=%v", tc.file, tc.env, cfg.Memory, err)
 		}
 	}
 }

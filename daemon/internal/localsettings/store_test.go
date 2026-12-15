@@ -283,40 +283,45 @@ func TestIdleCompactionSettingsPatchPreservesContextFieldsWithoutRestart(t *test
 	}
 }
 
-func TestMemoryIdleSettingsPatchAndLegacyClients(t *testing.T) {
-	dir := t.TempDir()
-	store, err := New(t.Context(), dir, filepath.Join(dir, "config.json"), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, tc := range []struct {
-		input   string
-		want    MemoryConfig
-		restart bool
-	}{
-		{`{"memory":{"enabled":true,"model":"fixture"}}`, MemoryConfig{Enabled: true, Model: "fixture", IdleSeconds: 60}, true},
-		{`{"memory":{"idleSeconds":1}}`, MemoryConfig{Enabled: true, Model: "fixture", IdleSeconds: 15}, false},
-		{`{"memory":{"idleSeconds":9000}}`, MemoryConfig{Enabled: true, Model: "fixture", IdleSeconds: 3600}, false},
-		{`{"memory":{"enabled":true,"model":""}}`, MemoryConfig{Enabled: true, IdleSeconds: 3600}, true},
-		{`{"memory":{"idleSeconds":0}}`, MemoryConfig{Enabled: true, IdleSeconds: 60}, false},
-		{`{"memory":{"enabled":false}}`, MemoryConfig{IdleSeconds: 60}, true},
-	} {
-		var req UpdateRequest
-		if err := json.Unmarshal([]byte(tc.input), &req); err != nil {
-			t.Fatal(err)
-		}
-		restart, err := store.Update(t.Context(), req)
-		if err != nil || restart != tc.restart {
-			t.Fatalf("%s restart=%v err=%v", tc.input, restart, err)
-		}
-		mem, err := store.Memory(t.Context())
-		if err != nil || mem != tc.want {
-			t.Fatalf("%s memory=%+v want=%+v err=%v", tc.input, mem, tc.want, err)
-		}
-		view, err := store.Public(t.Context(), dir, "fixture")
-		if err != nil || view.Memory != mem {
-			t.Fatalf("%s public memory=%+v err=%v", tc.input, view.Memory, err)
-		}
+func TestMemorySettingsLegacyFilesAndUpdates(t *testing.T) {
+	for _, name := range []string{"config.json", "settings.json"} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, name)
+			if err := os.WriteFile(path, []byte(`{"memory":{"enabled":true,"idleSeconds":90,"model":"legacy"}}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			store, err := New(t.Context(), dir, path, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := store.Load(t.Context())
+			if err != nil || !cfg.Memory.Enabled {
+				t.Fatalf("load: %+v %v", cfg.Memory, err)
+			}
+			for _, tc := range []struct {
+				input            string
+				enabled, restart bool
+			}{
+				{`{"memory":{"idleSeconds":10,"model":"old"}}`, true, false},
+				{`{"memory":{"enabled":false,"model":"legacy"}}`, false, true},
+				{`{"memory":{"enabled":false}}`, false, false},
+				{`{"memory":{"enabled":true}}`, true, true},
+			} {
+				var req UpdateRequest
+				if err := json.Unmarshal([]byte(tc.input), &req); err != nil {
+					t.Fatal(err)
+				}
+				restart, err := store.Update(t.Context(), req)
+				if err != nil || restart != tc.restart {
+					t.Fatalf("%s restart=%v err=%v", tc.input, restart, err)
+				}
+				view, err := store.Public(t.Context(), dir, "fixture")
+				if err != nil || view.Memory.Enabled != tc.enabled {
+					t.Fatalf("%s memory=%+v err=%v", tc.input, view.Memory, err)
+				}
+			}
+		})
 	}
 }
 

@@ -33,7 +33,6 @@ type configuredModelStack struct {
 	LLM                  *adkbridge.Bridge
 	CompactionLLM        adkmodel.LLM
 	AuxiliaryLLM         adkmodel.LLM
-	MemoryLLM            adkmodel.LLM
 	SearchLLM            adkmodel.LLM
 	SubagentLLM          *adkbridge.Bridge
 	WebSearchModel       string
@@ -194,7 +193,6 @@ func buildModelStack(
 	if err != nil {
 		return configuredModelStack{}, fmt.Errorf("configure %s repetition guard: %w", modelCfg.Provider, err)
 	}
-	rawBackend := guardedBackend
 	retryingBackend, err := resilience.NewRetryBackend(guardedBackend, resilience.RetryConfig{
 		MaxAttempts:             3,
 		InitialBackoff:          time.Second,
@@ -240,10 +238,6 @@ func buildModelStack(
 		Backend: backend, DefaultModel: modelName, Observer: observer, Enricher: enricher,
 		Thinking: tukemodel.ThinkingRequest{Level: tukemodel.ThinkingOff, AllowEnable: true},
 	}
-	memoryLLM := &adkbridge.Bridge{
-		Backend: rawBackend, DefaultModel: modelName, Observer: observer, Enricher: enricher,
-		Thinking: tukemodel.ThinkingRequest{Level: tukemodel.ThinkingMedium},
-	}
 	searchLLM := &adkbridge.Bridge{
 		Backend: backend, DefaultModel: modelName, Observer: observer, Enricher: enricher,
 		Thinking:    tukemodel.ThinkingRequest{Level: tukemodel.ThinkingLow},
@@ -281,7 +275,7 @@ func buildModelStack(
 	return configuredModelStack{
 		EnableApplyPatch: modelCfg.Provider == ProviderOpenAI && modelCfg.OpenAIOAuth,
 		ModelName:        modelName, BaseURL: serverAddress, APIKey: modelCfg.APIKey,
-		LLM: mainLLM, AuxiliaryLLM: auxiliaryLLM, MemoryLLM: memoryLLM,
+		LLM: mainLLM, AuxiliaryLLM: auxiliaryLLM,
 		SearchLLM: searchLLM, SubagentLLM: subagentLLM,
 		WebSearchModel: modelCfg.WebSearchModel, DeepSeekNativeSearch: modelCfg.DeepSeekNativeSearch,
 		MaxOutputTokens: maxOutputTokens, Compaction: compactionCfg, CompactionLLM: compactionLLM,

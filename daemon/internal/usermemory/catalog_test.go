@@ -18,7 +18,7 @@ import (
 
 func TestCatalogDiscoveryAndPaginationThroughRunner(t *testing.T) {
 	ctx := context.Background()
-	s, _ := newFixture(t, &extractionModel{})
+	s, _ := newFixture(t)
 	for i, name := range []string{"notes/a-testing.md", "notes/b-storage.md"} {
 		content := fmt.Sprintf("---\nname: 项目约定%d\nsummary: Tuke 的测试与存储约定\ncategory: project\nscope: tuke\n---\nDETAIL_CANARY_%d", i, i)
 		if _, err := s.Write(ctx, "alice", name, content, "", nil); err != nil {
@@ -88,7 +88,7 @@ func TestCatalogDiscoveryAndPaginationThroughRunner(t *testing.T) {
 
 func TestCatalogBudgetCompletenessAndVersionChanges(t *testing.T) {
 	ctx := context.Background()
-	s, _ := newFixture(t, &extractionModel{})
+	s, _ := newFixture(t)
 	u, err := s.user("alice")
 	if err != nil {
 		t.Fatal(err)
@@ -180,7 +180,7 @@ func TestCatalogBudgetCompletenessAndVersionChanges(t *testing.T) {
 
 func TestCatalogValidationAndIdentity(t *testing.T) {
 	ctx := context.Background()
-	s, _ := newFixture(t, &extractionModel{})
+	s, _ := newFixture(t)
 	for _, name := range []string{"notes/a.md", "notes/b.md"} {
 		if _, err := s.Write(ctx, "alice", name, coffeeNote, "", nil); err != nil {
 			t.Fatal(err)

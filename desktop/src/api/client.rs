@@ -1223,7 +1223,8 @@ mod tests {
         }
         assert!(ApiClient::parse_memory_entries(&json!({"notes": null})).is_empty());
         let settings: MemorySettings = serde_json::from_value(json!({"enabled": true})).unwrap();
-        assert_eq!(settings.idle_seconds, 60);
+        assert!(settings.enabled);
+        assert!(!MemorySettings::default().enabled);
 
         let file: MemoryFileView = serde_json::from_value(json!({
             "path": "notes/coffee.md", "content": "不加糖", "revision": "r1",

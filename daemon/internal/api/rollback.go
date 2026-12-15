@@ -87,12 +87,6 @@ func (s *Server) rollbackSession(w http.ResponseWriter, r *http.Request) {
 	defer release()
 	// The writer revalidates the target and resolves any legacy provider on
 	// the same post-cleanup snapshot used for state replay.
-	if s.cfg.Memories != nil {
-		if err := s.cfg.Memories.CancelSessionLearning(ctx, user, id); err != nil {
-			s.internalError(w, "cancel rollback learning", err)
-			return
-		}
-	}
 	if err := service.Rollback(ctx, s.cfg.AppName, user, id, input.EventID, s.defaultModel()); err != nil {
 		if isSessionNotFound(err) {
 			s.writeSessionLookupError(w, "reload stopped session", err)

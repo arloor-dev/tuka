@@ -688,26 +688,6 @@ impl TukaApp {
             },
         ));
         subs.push(cx.subscribe_in(
-            &settings_inputs.memory_idle_seconds,
-            window,
-            |this, _, event: &InputEvent, window, cx| match event {
-                InputEvent::Change => {
-                    if this.active_page == ActivePage::Settings
-                        && this.settings_tab == SettingsTab::Memory
-                    {
-                        cx.notify();
-                    }
-                }
-                InputEvent::PressEnter { .. }
-                    if this.active_page == ActivePage::Settings
-                        && this.settings_tab == SettingsTab::Memory =>
-                {
-                    this.save_memory_idle_seconds(window, cx);
-                }
-                _ => {}
-            },
-        ));
-        subs.push(cx.subscribe_in(
             &settings_inputs.memory_editor,
             window,
             |this, _, event: &InputEvent, _, cx| {
@@ -2412,16 +2392,6 @@ impl TukaApp {
                         this.settings_inputs.hydrate_remote(&settings, window, cx);
                         this.remote_enabled_draft = settings.remote_access.enabled;
                     }
-                    if this
-                        .settings_inputs
-                        .memory_idle_seconds
-                        .read(cx)
-                        .value()
-                        .trim()
-                        == this.settings.memory.idle_seconds.to_string()
-                    {
-                        this.settings_inputs.hydrate_memory(&settings, window, cx);
-                    }
                     let synced_default = settings.default_model.clone();
                     this.settings = settings;
                     this.apply_synced_default_model(&synced_default);
@@ -3178,9 +3148,7 @@ impl TukaApp {
                 self.settings_inputs.feishu_dirty(&self.settings, cx)
                     || self.allow_unbound_dm_draft != self.settings.feishu.allow_unbound_dm
             }
-            SettingsTab::Memory => {
-                self.memory_workspace.is_dirty() || self.is_memory_idle_dirty(cx)
-            }
+            SettingsTab::Memory => self.memory_workspace.is_dirty(),
             SettingsTab::Schedules => {
                 !self.settings_inputs.sched_name.read(cx).value().is_empty()
                     || !self
@@ -3263,8 +3231,6 @@ impl TukaApp {
                     .hydrate_feishu(&self.settings, window, cx);
             }
             SettingsTab::Memory => {
-                self.settings_inputs
-                    .hydrate_memory(&self.settings, window, cx);
                 self.discard_memory_edit(window, cx);
             }
             SettingsTab::Schedules => self.reset_schedule_form(window, cx),
@@ -7590,13 +7556,9 @@ impl TukaApp {
             .get("memory")
             .and_then(|memory| memory.get("enabled"))
             .is_some();
-        let saved_memory_idle = payload
-            .get("memory")
-            .and_then(|memory| memory.get("idleSeconds"))
-            .is_some();
         let saved_feishu = payload.get("feishu").is_some();
         let saved_remote = payload.get("remoteAccess").is_some();
-        let memory_only = (saved_memory_enabled || saved_memory_idle)
+        let memory_only = saved_memory_enabled
             && !saved_models
             && !saved_context
             && !saved_feishu
@@ -7664,9 +7626,6 @@ impl TukaApp {
                         if saved_context {
                             this.settings_inputs.hydrate_context(&updated, window, cx);
                         }
-                        if saved_memory_idle {
-                            this.settings_inputs.hydrate_memory(&updated, window, cx);
-                        }
                         if saved_feishu {
                             this.settings_inputs.hydrate_feishu(&updated, window, cx);
                             this.allow_unbound_dm_draft = updated.feishu.allow_unbound_dm;
@@ -7692,7 +7651,7 @@ impl TukaApp {
                                 .reset(&this.settings_inputs, window, cx);
                         }
                         if memory_only && !restarted {
-                            if saved_memory_enabled && this.settings.memory.enabled {
+                            if this.settings.memory.enabled {
                                 this.refresh_memories(cx);
                             }
                         } else if !default_only || restarted {
@@ -7709,8 +7668,6 @@ impl TukaApp {
                                 "默认模型已切换"
                             } else if restarted {
                                 "配置已保存，本地引擎已重启并生效"
-                            } else if saved_memory_idle && !saved_models && !saved_context {
-                                "静默提炼等待已保存并实时生效"
                             } else if saved_memory_enabled && !saved_models && !saved_context {
                                 if this.settings.memory.enabled {
                                     "长期记忆已启用"
@@ -14119,42 +14076,46 @@ impl TukaApp {
                                 .upgrade()
                                 .is_some_and(|owner| owner.read(cx).can_quote_selection(cx));
                         let quote_shortcut = quote::quote_shortcut_label();
-                        menu.item(
-                            PopupMenuItem::new("复制选中内容")
-                                .icon(IconName::Copy)
-                                .disabled(!has_selection)
-                                .on_click(move |_, _, cx| {
-                                    if !copy_text.is_empty() {
+                        if has_selection {
+                            menu = menu.item(
+                                PopupMenuItem::new("复制选中内容")
+                                    .icon(IconName::Copy)
+                                    .on_click(move |_, _, cx| {
                                         cx.write_to_clipboard(ClipboardItem::new_string(
                                             copy_text.clone(),
                                         ));
-                                    }
-                                }),
-                        )
-                        .item(
-                            PopupMenuItem::new(format!("引用选中内容 ({quote_shortcut})"))
-                                .icon(quote::quote_menu_icon())
-                                .disabled(!can_quote)
-                                .on_click(move |_, window, cx| {
-                                    TukaApp::quote_selection(&quote_owner, window, cx);
-                                }),
-                        )
-                        .item(PopupMenuItem::new("全选").on_click(move |_, window, cx| {
-                            if virtual_enabled() {
-                                let _ = select_owner
-                                    .update(cx, |app, cx| app.select_timeline(window, cx));
-                            } else {
-                                TextSelection::select_all(window, cx)
-                            }
-                        }))
-                        .item(
-                            PopupMenuItem::new("清除选区")
-                                .icon(IconName::X)
-                                .disabled(!has_selection)
-                                .on_click(|_, window, cx| {
-                                    TextSelection::clear(window, cx);
-                                }),
-                        )
+                                    }),
+                            );
+                        }
+                        if can_quote {
+                            menu = menu.item(
+                                PopupMenuItem::new(format!("引用选中内容 ({quote_shortcut})"))
+                                    .icon(quote::quote_menu_icon())
+                                    .on_click(move |_, window, cx| {
+                                        TukaApp::quote_selection(&quote_owner, window, cx);
+                                    }),
+                            );
+                        }
+                        menu = menu.item(PopupMenuItem::new("全选").on_click(
+                            move |_, window, cx| {
+                                if virtual_enabled() {
+                                    let _ = select_owner
+                                        .update(cx, |app, cx| app.select_timeline(window, cx));
+                                } else {
+                                    TextSelection::select_all(window, cx)
+                                }
+                            },
+                        ));
+                        if has_selection {
+                            menu = menu.item(
+                                PopupMenuItem::new("清除选区")
+                                    .icon(IconName::X)
+                                    .on_click(|_, window, cx| {
+                                        TextSelection::clear(window, cx);
+                                    }),
+                            );
+                        }
+                        menu
                     }))
                     .child(scrollbar)
                     .child(
@@ -16641,11 +16602,6 @@ impl TukaApp {
         )
     }
 
-    fn is_memory_idle_dirty(&self, cx: &App) -> bool {
-        let raw = self.settings_inputs.memory_idle_seconds.read(cx).value();
-        raw.trim() != self.settings.memory.idle_seconds.to_string()
-    }
-
     fn resolve_memory_source_titles(&self) -> HashMap<String, String> {
         let mut titles = HashMap::new();
         let MemoryDocState::Viewing { entry, .. } = &self.memory_workspace.doc else {
@@ -16842,22 +16798,6 @@ impl TukaApp {
             cx.write_to_clipboard(ClipboardItem::new_string(path));
             self.set_banner("已复制文件路径", false, cx);
         }
-    }
-
-    fn save_memory_idle_seconds(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings_saving {
-            return;
-        }
-        let value = self.settings_inputs.memory_idle_seconds.read(cx).value();
-        let Ok(seconds @ 15..=3600) = value.trim().parse::<i32>() else {
-            self.set_banner("静默提炼等待请输入 15–3600 秒的整数", true, cx);
-            return;
-        };
-        self.apply_settings_update(
-            json!({ "memory": { "idleSeconds": seconds } }),
-            window,
-            cx,
-        );
     }
 
     fn auto_select_first_memory(&mut self, cx: &mut Context<Self>) {
@@ -17263,7 +17203,7 @@ impl TukaApp {
                         if msg.contains("revision") || msg.contains("409") || msg.contains("conflict")
                         {
                             this.memory_workspace.conflict_notice = Some(
-                                "这条记忆已被其他端或后台提炼更新，点击右侧可加载最新版本。"
+                                "这条记忆已被其他端更新，点击右侧可加载最新版本。"
                                     .into(),
                             );
                         }
@@ -17804,7 +17744,6 @@ impl TukaApp {
             ),
             SettingsTab::Memory => {
                 let memory_dir = self.memory_storage_dir();
-                let idle_dirty = self.is_memory_idle_dirty(cx);
                 let search_query = self
                     .settings_inputs
                     .memory_search
@@ -17846,7 +17785,6 @@ impl TukaApp {
                 render_memory_panel(
                     MemoryPanelProps {
                         enabled: self.settings.memory.enabled,
-                        idle_dirty,
                         settings_saving: self.settings_saving,
                         entries: &self.memories,
                         visible_entries: &visible_entries,
@@ -17869,9 +17807,6 @@ impl TukaApp {
                                 window,
                                 cx,
                             );
-                        }),
-                        on_save_idle: Rc::new(|this: &mut Self, window, cx| {
-                            this.save_memory_idle_seconds(window, cx);
                         }),
                         on_refresh: Rc::new(|this: &mut Self, _, cx| {
                             this.refresh_memories(cx);

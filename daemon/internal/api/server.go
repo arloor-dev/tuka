@@ -173,7 +173,6 @@ type ModelRuntime struct {
 }
 
 type Server struct {
-	memorySettingsMu     sync.Mutex
 	cfg                  Config
 	defaultModelMu       sync.RWMutex
 	internalAPIKeyHash   [sha256.Size]byte

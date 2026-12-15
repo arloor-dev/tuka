@@ -295,12 +295,6 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 			memoryEnabled = parsed
 		}
 	}
-	memoryIdleSeconds := localsettings.NormalizeMemoryIdleSeconds(fileCfg.Memory.IdleSeconds)
-	if raw := strings.TrimSpace(getenv("TUKA_MEMORY_IDLE_SECONDS")); raw != "" {
-		if parsed, parseErr := strconv.Atoi(raw); parseErr == nil {
-			memoryIdleSeconds = localsettings.NormalizeMemoryIdleSeconds(parsed)
-		}
-	}
 
 	idleCompactionEnabled := fileCfg.Context.IdleCompactionEnabled
 	if raw := strings.TrimSpace(getenv("TUKA_IDLE_COMPACTION_ENABLED")); raw != "" {
@@ -373,8 +367,6 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 		Memory: harness.MemoryConfig{
 			Enabled:   memoryEnabled,
 			Directory: filepath.Join(absDataDir, "sessions", "memory"),
-			Model:     firstNonEmpty(getenv("TUKA_MEMORY_MODEL"), fileCfg.Memory.Model),
-			IdleAfter: time.Duration(memoryIdleSeconds) * time.Second,
 		},
 		IdleCompaction: harness.IdleCompactionConfig{
 			Enabled:   idleCompactionEnabled,

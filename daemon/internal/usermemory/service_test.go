@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -19,6 +20,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
+	"google.golang.org/adk/v2/memory"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/plugin"
 	"google.golang.org/adk/v2/runner"
@@ -28,66 +30,20 @@ import (
 
 const coffeeNote = "---\nname: 咖啡偏好\nsummary: 喜欢不加糖的咖啡\ncategory: preference\nscope: global\n---\n\n用户喝咖啡不加糖。\n"
 
-// This model returns proposals derived from actual supplied event IDs, and can
-// block the network step to exercise concurrent corrections and cancellation.
-type extractionModel struct {
-	mu       sync.Mutex
-	requests []*model.LLMRequest
-	fail     bool
-	entered  chan struct{}
-	release  chan struct{}
-}
-
-func (*extractionModel) Name() string { return "memory-fixture" }
-func (m *extractionModel) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
-	return func(yield func(*model.LLMResponse, error) bool) {
-		m.mu.Lock()
-		m.requests = append(m.requests, req)
-		fail := m.fail
-		m.mu.Unlock()
-		if stream {
-			yield(nil, errors.New("extraction must be non-streaming"))
-			return
-		}
-		if m.entered != nil {
-			m.entered <- struct{}{}
-			select {
-			case <-m.release:
-			case <-ctx.Done():
-				yield(nil, ctx.Err())
-				return
-			}
-		}
-		if fail {
-			yield(nil, errors.New("fixture failure"))
-			return
-		}
-		var input struct {
-			Events   []extractionEvent `json:"events"`
-			Existing []File            `json:"existing"`
-		}
-		if err := json.Unmarshal([]byte(plainText(req.Contents[0])), &input); err != nil {
-			yield(nil, err)
-			return
-		}
-		var sources []Source
-		for _, e := range input.Events {
-			if e.Role == "user" {
-				sources = append(sources, e.Source)
-			}
-		}
-		revision := ""
-		for _, f := range input.Existing {
-			if f.Path == "notes/coffee.md" {
-				revision = f.Revision
-			}
-		}
-		out, _ := json.Marshal(map[string]any{"changes": []proposal{{Path: "notes/coffee.md", Content: coffeeNote, Expected: revision, Sources: sources}}})
-		yield(&model.LLMResponse{Content: genai.NewContentFromText(string(out), genai.RoleModel)}, nil)
+func plainText(content *genai.Content) string {
+	if content == nil {
+		return ""
 	}
+	var text strings.Builder
+	for _, p := range content.Parts {
+		if p != nil && !p.Thought && len(p.ThoughtSignature) == 0 && p.FunctionCall == nil && p.FunctionResponse == nil {
+			text.WriteString(p.Text)
+		}
+	}
+	return text.String()
 }
 
-func newFixture(t *testing.T, m model.LLM) (*Service, *tukeruntime.Services) {
+func newFixture(t *testing.T) (*Service, *tukeruntime.Services) {
 	t.Helper()
 	dir := t.TempDir()
 	services, err := tukeruntime.NewPersistentServices(context.Background(), filepath.Join(dir, "sessions.db"))
@@ -95,7 +51,7 @@ func newFixture(t *testing.T, m model.LLM) (*Service, *tukeruntime.Services) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = services.Close() })
-	s, err := New(Config{Directory: filepath.Join(dir, "memory"), AppName: "tuke", AgentName: "assistant", Sessions: services.Sessions, Model: m})
+	s, err := New(Config{Directory: filepath.Join(dir, "memory"), AppName: "tuke", AgentName: "assistant", Sessions: services.Sessions})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,7 +61,7 @@ func newFixture(t *testing.T, m model.LLM) (*Service, *tukeruntime.Services) {
 
 func TestFilesPersistenceIsolationAndRecovery(t *testing.T) {
 	ctx := context.Background()
-	s, _ := newFixture(t, &extractionModel{})
+	s, _ := newFixture(t)
 	n, err := s.Write(ctx, "alice", "notes/coffee.md", coffeeNote, "", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -143,6 +99,10 @@ func TestFilesPersistenceIsolationAndRecovery(t *testing.T) {
 	if err != nil || len(matches) != 1 || matches[0].Revision != n.Revision {
 		t.Fatalf("Chinese recall: %+v %v", matches, err)
 	}
+	result, err := s.SearchMemory(ctx, &memory.SearchRequest{AppName: "tuke", UserID: "alice", Query: "咖啡"})
+	if err != nil || len(result.Memories) != 1 || result.Memories[0].ID != n.Path || result.Memories[0].CustomMetadata["revision"] != n.Revision {
+		t.Fatalf("ADK recall: %+v %v", result, err)
+	}
 	snapshot, err := s.Snapshot(ctx, "alice")
 	if err != nil || !strings.Contains(snapshot, "不加糖") || len(snapshot) > SnapshotBytes {
 		t.Fatalf("snapshot: %s %v", snapshot, err)
@@ -153,13 +113,17 @@ func TestFilesPersistenceIsolationAndRecovery(t *testing.T) {
 	updated.Body = "改喝茶。"
 	updated.Revision = "recovered-revision"
 	content := updated.markdown()
-	state := u.cloneState()
-	state.Generation++
-	data, _ := json.Marshal(transaction{State: state, Files: map[string]*string{n.Path: &content}})
+	const legacy = ".state/state.json"
+	if err := u.root.WriteFile(legacy, []byte("ignored"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(map[string]any{"state": map[string]any{"userId": "alice"}, "files": map[string]*string{n.Path: &content}})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := atomicWrite(u.root, ".state/transaction.json", data); err != nil {
 		t.Fatal(err)
 	}
-	enabled := s.enabledAt
 	cfg := s.cfg
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
@@ -169,12 +133,16 @@ func TestFilesPersistenceIsolationAndRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = s.Close() }()
-	if !s.enabledAt.Equal(enabled) {
-		t.Fatal("activation time changed after restart")
-	}
 	file, err := s.Read(ctx, "alice", n.Path, 0, 0)
 	if err != nil || file.Revision != updated.Revision || !strings.Contains(file.Content, "改喝茶") {
 		t.Fatalf("recover: %+v %v", file, err)
+	}
+	index, err := s.Read(ctx, "alice", "MEMORY.md", 0, 0)
+	if err != nil || !strings.Contains(index.Content, updated.Revision) {
+		t.Fatalf("recovered index: %+v %v", index, err)
+	}
+	if err := s.Delete(ctx, "alice", n.Path, n.Revision); !errors.Is(err, ErrConflict) {
+		t.Fatalf("stale delete: %v", err)
 	}
 	if err := s.Delete(ctx, "alice", n.Path, file.Revision); err != nil {
 		t.Fatal(err)
@@ -182,14 +150,69 @@ func TestFilesPersistenceIsolationAndRecovery(t *testing.T) {
 	if _, err := s.Read(ctx, "alice", n.Path, 0, 0); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal(err)
 	}
-	u, _ = s.user("alice")
-	if u.state.Deleted[n.Path].IsZero() {
-		t.Fatal("no durable tombstone")
+	u, err = s.user("alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := u.root.ReadFile(legacy); err != nil || string(got) != "ignored" {
+		t.Fatalf("legacy state changed: %s %v", got, err)
+	}
+	if _, err := u.root.Stat(".state/transaction.json"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("journal still present: %v", err)
+	}
+}
+
+func TestRecoverFileOnlyJournalAfterPartialDelete(t *testing.T) {
+	s, _ := newFixture(t)
+	n, err := s.Write(t.Context(), "alice", "notes/coffee.md", coffeeNote, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := s.user("alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := atomicWrite(u.root, ".state/transaction.json", []byte(`{"files":{"notes/coffee.md":null}}`)); err != nil {
+		t.Fatal(err)
+	}
+	// The note was removed before the crash, but the index is still stale.
+	if err := u.root.Remove(n.Path); err != nil {
+		t.Fatal(err)
+	}
+	index, err := s.Read(t.Context(), "alice", "MEMORY.md", 0, 0)
+	if err != nil || strings.Contains(index.Content, n.Path) {
+		t.Fatalf("stale index after redo: %+v %v", index, err)
+	}
+	if _, err := u.root.Stat(".state/state.json"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected state file: %v", err)
+	}
+}
+
+func TestAddSessionToMemoryOnlyChecksIdentity(t *testing.T) {
+	s, services := newFixture(t)
+	for _, tc := range []struct {
+		app, user string
+		want      error
+	}{
+		{"tuke", "alice", nil},
+		{"other", "alice", ErrIdentity},
+		{"tuke", "feishu:private:someone", ErrIdentity},
+	} {
+		created, err := services.Sessions.Create(t.Context(), &session.CreateRequest{AppName: tc.app, UserID: tc.user, SessionID: "chat"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.AddSessionToMemory(t.Context(), created.Session); !errors.Is(err, tc.want) {
+			t.Fatalf("%s/%s: %v", tc.app, tc.user, err)
+		}
+	}
+	if len(s.users) != 0 {
+		t.Fatal("adding a session opened a memory store")
 	}
 }
 
 func TestSymlinksAndConcurrentRevisions(t *testing.T) {
-	s, _ := newFixture(t, &extractionModel{})
+	s, _ := newFixture(t)
 	ctx := context.Background()
 	n, err := s.Write(ctx, "alice", "notes/coffee.md", coffeeNote, "", nil)
 	if err != nil {
@@ -291,7 +314,7 @@ func TestMemoryMutationToolsThroughRunner(t *testing.T) {
 	for _, streaming := range []agent.StreamingMode{agent.StreamingModeNone, agent.StreamingModeSSE} {
 		t.Run(string(streaming), func(t *testing.T) {
 			ctx := context.Background()
-			s, _ := newFixture(t, &extractionModel{})
+			s, _ := newFixture(t)
 			chat := &chatModel{call: "memory_write", args: map[string]any{"path": "notes/coffee.md", "content": coffeeNote, "expected_revision": ""}}
 			r := memoryRunner(t, s, chat)
 			for event, err := range r.Run(ctx, "alice", "write", genai.NewContentFromText("记住我的咖啡偏好", genai.RoleUser), agent.RunConfig{StreamingMode: streaming}) {
@@ -312,6 +335,15 @@ func TestMemoryMutationToolsThroughRunner(t *testing.T) {
 			}
 			if len(notes[0].Sources) != 1 || notes[0].Sources[0].SessionID != "write" || notes[0].Sources[0].EventID == "" {
 				t.Fatalf("missing persisted source: %+v", notes[0].Sources)
+			}
+			if err := s.DeleteSession(ctx, "alice", "write"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.cfg.Sessions.Get(ctx, &session.GetRequest{AppName: "tuke", UserID: "alice", SessionID: "write"}); err == nil {
+				t.Fatal("source session still exists")
+			}
+			if _, err := s.Read(ctx, "alice", notes[0].Path, 0, 0); err != nil {
+				t.Fatalf("deleting source session affected note: %v", err)
 			}
 			chat.call = "memory_delete"
 			chat.args = map[string]any{"path": "notes/coffee.md", "expected_revision": notes[0].Revision}
@@ -335,9 +367,9 @@ func TestMemoryMutationToolsThroughRunner(t *testing.T) {
 	}
 }
 
-func TestRunnerSnapshotCachingAndReadOnlyIdentities(t *testing.T) {
+func TestRunnerSnapshotCaching(t *testing.T) {
 	ctx := context.Background()
-	s, services := newFixture(t, &extractionModel{})
+	s, services := newFixture(t)
 	if _, err := s.Write(ctx, "alice", "notes/coffee.md", coffeeNote, "", nil); err != nil {
 		t.Fatal(err)
 	}
@@ -406,57 +438,73 @@ func TestRunnerSnapshotCachingAndReadOnlyIdentities(t *testing.T) {
 			t.Fatalf("snapshot changed in tool loop: %v %v", a, b)
 		}
 	}
-	// Unbound Feishu must not get a snapshot or a learning queue.
-	for _, err := range r.Run(ctx, "feishu:private:someone", "unbound", genai.NewContentFromText("hello", genai.RoleUser), agent.RunConfig{}) {
-		if err == nil {
-			continue
-		} /* memory_list legitimately refuses this identity */
-	}
-	if _, ok := s.users["feishu:private:someone"]; ok {
-		t.Fatal("unbound identity created memory")
-	}
-	// Scheduled sessions can read the shared notes but tools cannot write them.
-	_, err := services.Sessions.Create(ctx, &session.CreateRequest{AppName: "tuke", UserID: "alice", SessionID: "scheduled", State: map[string]any{"source": "schedule"}})
+}
+
+func TestMemoryToolPermissions(t *testing.T) {
+	ctx := t.Context()
+	s, services := newFixture(t)
+	note, err := s.Write(ctx, "alice", "notes/coffee.md", coffeeNote, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	writer := &chatModel{call: "memory_write", args: map[string]any{"path": "notes/scheduled.md", "content": coffeeNote, "expected_revision": ""}}
-	r = memoryRunner(t, s, writer)
-	readOnlyError := false
-	for event, err := range r.Run(ctx, "alice", "scheduled", genai.NewContentFromText("remember", genai.RoleUser), agent.RunConfig{}) {
-		if err != nil {
-			t.Fatal(err)
-		}
-		if event.Content != nil {
-			for _, p := range event.Content.Parts {
-				if p.FunctionResponse != nil {
-					if message, ok := p.FunctionResponse.Response["error"].(string); ok {
-						if !strings.Contains(message, ErrReadOnly.Error()) {
-							t.Fatalf("unexpected schedule tool error: %s", message)
-						}
-						readOnlyError = true
+	const unbound = "feishu:private:someone"
+	for _, tc := range []struct {
+		user, tool string
+		args       map[string]any
+		want       error
+	}{
+		{unbound, "memory_list", nil, ErrIdentity},
+		{"alice", "memory_write", map[string]any{"path": "notes/scheduled.md", "content": coffeeNote, "expected_revision": ""}, ErrReadOnly},
+		{"alice", "memory_delete", map[string]any{"path": note.Path, "expected_revision": note.Revision}, ErrReadOnly},
+	} {
+		t.Run(tc.tool, func(t *testing.T) {
+			req := &session.CreateRequest{AppName: "tuke", UserID: tc.user, SessionID: tc.tool}
+			if tc.want == ErrReadOnly {
+				req.State = map[string]any{"source": "schedule"}
+			}
+			created, err := services.Sessions.Create(ctx, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			chat := &chatModel{call: tc.tool, args: tc.args}
+			r := memoryRunner(t, s, chat)
+			var toolError string
+			for event, err := range r.Run(ctx, tc.user, tc.tool, genai.NewContentFromText("hello", genai.RoleUser), agent.RunConfig{}) {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if event.Content == nil {
+					continue
+				}
+				for _, part := range event.Content.Parts {
+					if resp := part.FunctionResponse; resp != nil && resp.Name == tc.tool {
+						toolError, _ = resp.Response["error"].(string)
 					}
 				}
 			}
-		}
+			if !strings.Contains(toolError, tc.want.Error()) {
+				t.Fatalf("tool error = %q, want %v", toolError, tc.want)
+			}
+			hasSnapshot := slices.ContainsFunc(chat.requests[0].Contents, func(c *genai.Content) bool {
+				return strings.Contains(plainText(c), "Tuke memory snapshot")
+			})
+			if hasSnapshot != scheduled(created.Session) {
+				t.Fatalf("user=%s snapshot=%t", tc.user, hasSnapshot)
+			}
+		})
 	}
-	if !readOnlyError {
-		t.Fatal("scheduled tool did not report read-only policy")
+	if _, ok := s.users[unbound]; ok {
+		t.Fatal("unbound identity created memory")
 	}
-	if _, err := s.Read(ctx, "alice", "notes/scheduled.md", 0, 0); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("scheduled write: %v", err)
-	}
-	u, _ := s.user("alice")
-	for _, j := range u.state.Jobs {
-		if j.SessionID == "scheduled" {
-			t.Fatal("scheduled learning job")
-		}
+	notes, err := s.List(ctx, "alice")
+	if err != nil || len(notes) != 1 || notes[0].Revision != note.Revision {
+		t.Fatalf("scheduled tools changed notes: %+v %v", notes, err)
 	}
 }
 
 func TestSnapshotOncePerSessionAndAfterCompaction(t *testing.T) {
 	ctx := context.Background()
-	s, services := newFixture(t, &extractionModel{})
+	s, services := newFixture(t)
 	if _, err := s.Write(ctx, "alice", "notes/coffee.md", coffeeNote, "", nil); err != nil {
 		t.Fatal(err)
 	}
@@ -491,6 +539,7 @@ func TestSnapshotOncePerSessionAndAfterCompaction(t *testing.T) {
 	if got := turn("第二轮"); len(got) != 1 || strings.Contains(got[0], "notes/tea.md") {
 		t.Fatalf("memory change re-injected a snapshot: %q", got)
 	}
+	first := chat.requests[0].Config
 	last := chat.requests[len(chat.requests)-1]
 	injected := 0
 	for _, c := range last.Contents {
@@ -522,178 +571,18 @@ func TestSnapshotOncePerSessionAndAfterCompaction(t *testing.T) {
 	if got := turn("第三轮"); len(got) != 2 || !strings.Contains(got[1], "notes/tea.md") {
 		t.Fatalf("compaction did not reload memory: %q", got)
 	}
-}
-
-func TestAutomaticLearningRetryAndNoBackfill(t *testing.T) {
-	ctx := context.Background()
-	model := &extractionModel{fail: true}
-	s, services := newFixture(t, model)
-	created, err := services.Sessions.Create(ctx, &session.CreateRequest{AppName: "tuke", UserID: "alice", SessionID: "chat"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	old := session.NewEvent(ctx, "historical")
-	old.Author = "user"
-	old.Timestamp = s.enabledAt.Add(-time.Hour)
-	old.Content = genai.NewContentFromText("OLD PRIVATE DATA", genai.RoleUser)
-	if err := services.Sessions.AppendEvent(ctx, created.Session, old); err != nil {
-		t.Fatal(err)
-	}
-	r := memoryRunner(t, s, &chatModel{})
-	for _, err := range r.Run(ctx, "alice", "chat", genai.NewContentFromText("我喝咖啡不加糖", genai.RoleUser), agent.RunConfig{}) {
-		if err != nil {
-			t.Fatal(err)
+	for i, req := range chat.requests {
+		if !reflect.DeepEqual(first.SystemInstruction, req.Config.SystemInstruction) || !reflect.DeepEqual(first.Tools, req.Config.Tools) {
+			t.Fatalf("system or tools changed across turns at request %d", i)
 		}
-	}
-	u, _ := s.user("alice")
-	if len(u.state.Jobs) != 1 {
-		t.Fatalf("jobs=%d", len(u.state.Jobs))
-	}
-	s.process(ctx, u)
-	for _, j := range u.state.Jobs {
-		if j.Attempts != 1 || j.NextAttempt.IsZero() {
-			t.Fatalf("retry=%+v", j)
-		}
-	}
-	model.mu.Lock()
-	model.fail = false
-	model.mu.Unlock()
-	for id, j := range u.state.Jobs {
-		j.NextAttempt = time.Time{}
-		u.state.Jobs[id] = j
-	}
-	if err := u.save(); err != nil {
-		t.Fatal(err)
-	}
-	cfg := s.cfg
-	enabled := s.enabledAt
-	_ = s.Close()
-	s, err = New(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = s.Close() }()
-	u, _ = s.user("alice")
-	s.process(ctx, u)
-	if len(u.state.Jobs) != 0 {
-		t.Fatalf("jobs were not acknowledged: %+v", u.state.Jobs)
-	}
-	notes, err := s.List(ctx, "alice")
-	if err != nil || len(notes) != 1 || len(notes[0].Sources) != 1 {
-		t.Fatalf("learned=%+v %v", notes, err)
-	}
-	revision := notes[0].Revision
-	s.process(ctx, u)
-	notes, _ = s.List(ctx, "alice")
-	if notes[0].Revision != revision {
-		t.Fatal("retry repeated completed write")
-	}
-	if !enabled.Equal(s.enabledAt) {
-		t.Fatal("activation reset")
-	}
-	for _, req := range model.requests {
-		if strings.Contains(plainText(req.Contents[0]), "OLD PRIVATE DATA") {
-			t.Fatal("backfilled history")
-		}
-	}
-	if err := s.DeleteSession(ctx, "alice", "chat"); err != nil {
-		t.Fatal(err)
-	}
-	if _, exists := u.state.SessionLastActivity["chat"]; exists {
-		t.Fatal("deleted chat activity remains")
-	}
-	notes, _ = s.List(ctx, "alice")
-	if len(notes) != 1 {
-		t.Fatal("deleting chat removed learned note")
-	}
-}
-
-func TestExtractionCannotOverwriteCorrectionOrDeletedChat(t *testing.T) {
-	for _, action := range []string{"correct", "forget", "delete-chat", "rollback"} {
-		t.Run(action, func(t *testing.T) {
-			ctx := context.Background()
-			m := &extractionModel{entered: make(chan struct{}, 1), release: make(chan struct{})}
-			s, _ := newFixture(t, m)
-			n, err := s.Write(ctx, "alice", "notes/coffee.md", coffeeNote, "", nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			r := memoryRunner(t, s, &chatModel{})
-			for _, err := range r.Run(ctx, "alice", "chat", genai.NewContentFromText("我喝咖啡不加糖", genai.RoleUser), agent.RunConfig{}) {
-				if err != nil {
-					t.Fatal(err)
-				}
-			}
-			u, _ := s.user("alice")
-			done := make(chan struct{})
-			go func() { defer close(done); s.process(ctx, u) }()
-			select {
-			case <-m.entered:
-			case <-time.After(5 * time.Second):
-				t.Fatal("model not called")
-			}
-			switch action {
-			case "correct":
-				_, err = s.Write(ctx, "alice", n.Path, strings.ReplaceAll(coffeeNote, "不加糖", "加糖"), n.Revision, nil)
-			case "forget":
-				err = s.Delete(ctx, "alice", n.Path, n.Revision)
-			case "rollback":
-				err = s.CancelSessionLearning(ctx, "alice", "chat")
-			case "delete-chat":
-				err = s.DeleteSession(ctx, "alice", "chat")
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			close(m.release)
-			<-done
-			file, err := s.Read(ctx, "alice", n.Path, 0, 0)
-			if action == "forget" {
-				if !errors.Is(err, os.ErrNotExist) {
-					t.Fatalf("forgotten note restored: %v", err)
-				}
-			} else if err != nil || (action == "correct" && strings.Contains(file.Content, "不加糖")) || ((action == "delete-chat" || action == "rollback") && file.Revision != n.Revision) {
-				t.Fatalf("stale proposal applied: %+v %v", file, err)
-			}
-			if action == "delete-chat" && len(u.state.Jobs) != 0 {
-				t.Fatal("deleted chat jobs remain")
-			}
-			if action != "delete-chat" {
-				for id, j := range u.state.Jobs {
-					j.NextAttempt = time.Time{}
-					u.state.Jobs[id] = j
-				}
-				s.process(ctx, u)
-				if len(u.state.Jobs) != 0 {
-					t.Fatal("old user evidence should be skipped after explicit correction")
-				}
-			}
-		})
-	}
-}
-
-func TestProposalSourcesAndLimits(t *testing.T) {
-	now := time.Now()
-	source := Source{SessionID: "s", EventID: "e"}
-	state := userState{Deleted: map[string]time.Time{}, DeletedSessions: map[string]bool{}}
-	change := proposal{Path: "notes/coffee.md", Content: coffeeNote, Sources: []Source{source}}
-	if _, err := validateProposals(nil, []proposal{change}, map[Source]time.Time{}, state); !errors.Is(err, ErrConflict) {
-		t.Fatalf("invented citation accepted: %v", err)
-	}
-	state.Deleted[change.Path] = now
-	if _, err := validateProposals(nil, []proposal{change}, map[Source]time.Time{source: now.Add(-time.Second)}, state); !errors.Is(err, ErrConflict) {
-		t.Fatal(err)
-	}
-	if _, err := validateProposals(nil, []proposal{change}, map[Source]time.Time{source: now.Add(time.Second)}, state); err != nil {
-		t.Fatalf("new statement after forgetting rejected: %v", err)
 	}
 }
 
 func TestFileQuotaSnapshotBudgetAndScopedTopics(t *testing.T) {
-	s, _ := newFixture(t, &extractionModel{})
+	s, _ := newFixture(t)
 	ctx := context.Background()
 	u, _ := s.user("alice")
-	// Populate a full library without making 200 model calls. Note writes are
+	// Populate a full library without reindexing after each write. Note writes are
 	// fixture setup; quota enforcement is exercised through the public service.
 	for i := range MaxFiles {
 		n, err := parseNote(fmt.Sprintf("notes/topic-%03d.md", i), coffeeNote)
@@ -743,141 +632,50 @@ func TestFileQuotaSnapshotBudgetAndScopedTopics(t *testing.T) {
 	}
 }
 
-func TestWorkerDebounceAndGlobalConcurrency(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	m := &extractionModel{entered: make(chan struct{}, 8), release: make(chan struct{})}
-	s, _ := newFixture(t, m)
-	r := memoryRunner(t, s, &chatModel{})
-	for _, id := range []string{"busy", "recent", "idle-a", "idle-b", "waiting"} {
-		for _, err := range r.Run(ctx, id, "chat", genai.NewContentFromText("咖啡不加糖", genai.RoleUser), agent.RunConfig{}) {
-			if err != nil {
-				t.Fatal(err)
-			}
-		}
-		u, _ := s.user(id)
-		if id != "recent" {
-			u.state.SessionLastActivity["chat"] = time.Now().Add(-2 * time.Minute)
-		}
-		if id == "busy" {
-			u.active["running"] = "chat"
-		}
-	}
-	s.Start(ctx)
-	for range 2 {
-		select {
-		case <-m.entered:
-		case <-time.After(8 * time.Second):
-			t.Fatal("idle users not processed")
-		}
-	}
-	// Another poll happens while both calls are blocked. A third model call
-	// must not begin, even with another eligible user queued.
-	select {
-	case <-m.entered:
-		t.Fatal("more than two extraction calls running")
-	case <-time.After(5500 * time.Millisecond):
-	}
-	for _, id := range []string{"busy", "recent"} {
-		u, _ := s.user(id)
-		u.mu.Lock()
-		working := u.working
-		pending := len(u.state.Jobs)
-		u.mu.Unlock()
-		if working || pending != 1 {
-			t.Fatalf("debounce ignored for %s", id)
-		}
-	}
-	close(m.release)
-	select {
-	case <-m.entered:
-	case <-time.After(8 * time.Second):
-		t.Fatal("queued user never scheduled")
-	}
-	cancel()
-	if err := s.Close(); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestRetryDoesNotReorderNewerEvidence(t *testing.T) {
-	for _, blocker := range []string{"backoff", "unready"} {
-		t.Run(blocker, func(t *testing.T) {
-			m := &extractionModel{}
-			s, _ := newFixture(t, m)
-			u, source := queueEvidence(t, s, "other", "other", "我喝咖啡不加糖")
-			now := time.Now().UTC()
-			u.state.SessionLastActivity["other"] = now.Add(-2 * time.Minute)
-			u.state.SessionLastActivity["blocked"] = now.Add(-2 * time.Minute)
-			old := job{InvocationID: "old", SessionID: "blocked", CreatedAt: now.Add(-time.Minute)}
-			if blocker == "backoff" {
-				old.Ready, old.Attempts, old.NextAttempt = true, 1, now.Add(time.Hour)
-			}
-			newer := job{InvocationID: "new", SessionID: "blocked", CreatedAt: now, Ready: true}
-			u.state.Jobs["old"], u.state.Jobs["new"] = old, newer
-			if !s.processDue(t.Context(), u, s.IdleAfter()) || !u.state.Completed["other"] || len(m.requests) != 1 {
-				t.Fatal("blocked job prevented extracting the unrelated session")
-			}
-			if events := promptFromRequest(t, m.requests[0]).Events; len(events) != 1 || events[0].Source != source {
-				t.Fatalf("unexpected evidence: %+v", events)
-			}
-			if len(u.state.Jobs) != 2 || u.state.Jobs["old"] != old || u.state.Jobs["new"] != newer {
-				t.Fatalf("jobs in blocked session changed: %+v", u.state.Jobs)
-			}
-		})
-	}
-}
-
-func TestExtractionFiltersUntrustedEventKinds(t *testing.T) {
+func TestStartupAndNotesIgnoreOSMetadataFiles(t *testing.T) {
+	s, _ := newFixture(t)
 	ctx := context.Background()
-	m := &extractionModel{}
-	s, services := newFixture(t, m)
-	created, err := services.Sessions.Create(ctx, &session.CreateRequest{AppName: "tuke", UserID: "alice", SessionID: "chat"})
-	if err != nil {
+	if _, err := s.Write(ctx, "alice", "notes/coffee.md", coffeeNote, "", nil); err != nil {
 		t.Fatal(err)
 	}
-	for _, kind := range []string{"user", "assistant", "thinking", "signature", "tool", "metadata", "snapshot", "compaction"} {
-		e := session.NewEvent(ctx, "batch")
-		e.Author = "assistant"
-		e.Content = genai.NewContentFromText("CANARY_"+kind, genai.RoleModel)
-		switch kind {
-		case "user":
-			e.Author = "user"
-			e.Content.Role = genai.RoleUser
-		case "thinking":
-			e.Content.Parts[0].Thought = true
-		case "signature":
-			e.Content.Parts[0].ThoughtSignature = []byte("opaque")
-		case "tool":
-			e.Content.Role = genai.RoleUser
-			e.Content.Parts[0] = &genai.Part{FunctionResponse: &genai.FunctionResponse{Name: "tool", Response: map[string]any{"text": "CANARY_tool"}}}
-		case "metadata":
-			e.InvocationID = "metadata-any"
-		case "snapshot":
-			e.CustomMetadata = map[string]any{snapshotKey: "batch"}
-		case "compaction":
-			e.Actions.Compaction = &session.EventCompaction{}
-		}
-		if err := services.Sessions.AppendEvent(ctx, created.Session, e); err != nil {
+	appDir := hash(s.cfg.AppName)
+	for _, rel := range []string{
+		appDir + "/.DS_Store",
+		appDir + "/._metadata",
+		appDir + "/Thumbs.db",
+	} {
+		if err := s.root.WriteFile(rel, []byte("meta"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	state := userState{UserID: "alice", Deleted: map[string]time.Time{}, DeletedSessions: map[string]bool{}}
-	_, evidence, err := s.extract(ctx, state, nil, []job{{SessionID: "chat", InvocationID: "batch"}})
-	sources := evidence.sourceTimes
+	u, err := s.user("alice")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(sources) != 1 {
-		t.Fatalf("evidence should only include the user event: %+v", sources)
-	}
-	data := plainText(m.requests[0].Contents[0])
-	if !strings.Contains(data, "CANARY_user") || !strings.Contains(data, "CANARY_assistant") {
-		t.Fatalf("missing valid context: %s", data)
-	}
-	for _, kind := range []string{"thinking", "signature", "tool", "metadata", "snapshot", "compaction"} {
-		if strings.Contains(data, "CANARY_"+kind) {
-			t.Fatalf("included %s", kind)
+	for _, rel := range []string{
+		"notes/.DS_Store",
+		"notes/._coffee.md",
+		"notes/desktop.ini",
+	} {
+		if err := u.root.WriteFile(rel, []byte("meta"), 0o600); err != nil {
+			t.Fatal(err)
 		}
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := New(s.cfg)
+	if err != nil {
+		t.Fatalf("startup failed with OS metadata files present: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+
+	notes, err := reopened.List(ctx, "alice")
+	if err != nil {
+		t.Fatalf("List failed with OS metadata files present: %v", err)
+	}
+	if len(notes) != 1 || notes[0].Path != "notes/coffee.md" {
+		t.Fatalf("expected 1 note (notes/coffee.md), got %+v", notes)
 	}
 }

@@ -4,6 +4,7 @@
 package localsettings
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/rand"
@@ -166,29 +167,28 @@ type FeishuConfig struct {
 
 // MemoryConfig configures local Markdown long-term memory.
 type MemoryConfig struct {
-	Enabled     bool   `json:"enabled"`
-	Model       string `json:"model,omitempty"`
-	IdleSeconds int    `json:"idleSeconds,omitempty"`
+	Enabled bool `json:"enabled"`
 }
 
 type MemoryUpdateRequest struct {
-	Enabled     *bool   `json:"enabled,omitempty"`
-	Model       *string `json:"model,omitempty"`
-	IdleSeconds *int    `json:"idleSeconds,omitempty"`
+	Enabled *bool `json:"enabled,omitempty"`
 }
 
-const (
-	DefaultMemoryIdleSeconds = 60
-	MinMemoryIdleSeconds     = 15
-	MaxMemoryIdleSeconds     = 3600
-)
-
-// NormalizeMemoryIdleSeconds applies the default and supported delay range.
-func NormalizeMemoryIdleSeconds(seconds int) int {
-	if seconds <= 0 {
-		return DefaultMemoryIdleSeconds
+// UnmarshalJSON accepts two retired fields from older clients while keeping
+// the settings endpoint strict about all other unknown fields.
+func (m *MemoryUpdateRequest) UnmarshalJSON(data []byte) error {
+	var patch struct {
+		Enabled     *bool           `json:"enabled"`
+		LegacyModel json.RawMessage `json:"model"`
+		LegacyDelay json.RawMessage `json:"idleSeconds"`
 	}
-	return min(MaxMemoryIdleSeconds, max(MinMemoryIdleSeconds, seconds))
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&patch); err != nil {
+		return err
+	}
+	m.Enabled = patch.Enabled
+	return nil
 }
 
 // TelemetryConfig configures optional APMPlus OTLP export.
@@ -768,8 +768,6 @@ func (s *Store) Public(ctx context.Context, effectiveWorkspace, effectiveDefault
 	contextView.CacheSafeForkEnabled = &cacheSafeFork
 	contextView.IdleCompactionMinutes = NormalizeIdleCompactionMinutes(contextView.IdleCompactionMinutes)
 	contextView.IdleCompactionMinTokens = NormalizeIdleCompactionMinTokens(contextView.IdleCompactionMinTokens)
-	memoryView := cfg.Memory
-	memoryView.IdleSeconds = NormalizeMemoryIdleSeconds(memoryView.IdleSeconds)
 	return PublicView{
 		DefaultModel: defaultModel,
 		WorkspaceDir: workspace,
@@ -785,7 +783,7 @@ func (s *Store) Public(ctx context.Context, effectiveWorkspace, effectiveDefault
 			AllowUnboundDM:      cfg.Feishu.AllowUnboundDM,
 			AllowedGroupChatIDs: groups,
 		},
-		Memory:    memoryView,
+		Memory:    cfg.Memory,
 		Context:   contextView,
 		Telemetry: telemetryView,
 		RemoteAccess: RemoteAccessView{
@@ -911,18 +909,9 @@ func (s *Store) UpdateWithDefaultCheck(ctx context.Context, req UpdateRequest, a
 			restartRequired = true
 		}
 	}
-	if patch := req.Memory; patch != nil {
-		if patch.Enabled != nil && cfg.Memory.Enabled != *patch.Enabled {
-			cfg.Memory.Enabled = *patch.Enabled
-			restartRequired = true
-		}
-		if patch.Model != nil && cfg.Memory.Model != *patch.Model {
-			cfg.Memory.Model = *patch.Model
-			restartRequired = true
-		}
-		if patch.IdleSeconds != nil {
-			cfg.Memory.IdleSeconds = NormalizeMemoryIdleSeconds(*patch.IdleSeconds)
-		}
+	if patch := req.Memory; patch != nil && patch.Enabled != nil && cfg.Memory.Enabled != *patch.Enabled {
+		cfg.Memory.Enabled = *patch.Enabled
+		restartRequired = true
 	}
 	if req.Context != nil {
 		if applyContextUpdate(&cfg.Context, *req.Context) {
@@ -995,16 +984,6 @@ func providerConnectionChanged(provider string, before, after FileConfig) bool {
 	default:
 		return false
 	}
-}
-
-// Memory returns the current MemoryConfig with the idle delay normalized.
-func (s *Store) Memory(ctx context.Context) (MemoryConfig, error) {
-	cfg, err := s.Load(ctx)
-	if err != nil {
-		return MemoryConfig{}, err
-	}
-	cfg.Memory.IdleSeconds = NormalizeMemoryIdleSeconds(cfg.Memory.IdleSeconds)
-	return cfg.Memory, nil
 }
 
 // Context returns the current ContextConfig with idle compaction defaults applied.

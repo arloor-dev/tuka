@@ -1641,36 +1641,36 @@ pub(crate) fn prepend_link_context_menu_items(
 }
 
 /// Populates a standard Markdown context menu containing link actions (when a link
-/// was right-clicked) followed by text selection copy/clear items.
+/// was right-clicked) followed by text selection copy/clear items when text is selected.
 pub(crate) fn populate_markdown_context_menu(
     mut menu: PopupMenu,
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
     on_copied: Option<OnLinkCopied>,
 ) -> PopupMenu {
-    if let Some(target) = crate::ui::selectable_text::take_pending_context_link() {
-        menu = prepend_link_context_menu_items(menu, target, on_copied, true);
-    }
     let selected = gpui_base::TextSelection::selected_text(window, cx);
     let has_selection = !selected.is_empty();
-    menu.item(
-        PopupMenuItem::new("复制选中内容")
-            .icon(IconName::Copy)
-            .disabled(!has_selection)
-            .on_click(move |_, _, cx| {
-                if !selected.is_empty() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(selected.clone()));
-                }
-            }),
-    )
-    .item(
-        PopupMenuItem::new("清除选区")
-            .icon(IconName::X)
-            .disabled(!has_selection)
-            .on_click(|_, window, cx| {
-                gpui_base::TextSelection::clear(window, cx);
-            }),
-    )
+    if let Some(target) = crate::ui::selectable_text::take_pending_context_link() {
+        menu = prepend_link_context_menu_items(menu, target, on_copied, has_selection);
+    }
+    if has_selection {
+        menu = menu
+            .item(
+                PopupMenuItem::new("复制选中内容")
+                    .icon(IconName::Copy)
+                    .on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(selected.clone()));
+                    }),
+            )
+            .item(
+                PopupMenuItem::new("清除选区")
+                    .icon(IconName::X)
+                    .on_click(|_, window, cx| {
+                        gpui_base::TextSelection::clear(window, cx);
+                    }),
+            );
+    }
+    menu
 }
 
 #[cfg(test)]

@@ -98,21 +98,6 @@ impl TukaApp {
         cx.stop_propagation();
     }
 
-    fn copy_selection(owner: &WeakEntity<Self>, window: &mut Window, cx: &mut App) {
-        let selected = TextSelection::selected_text(window, cx);
-        if selected.trim().is_empty() {
-            return;
-        }
-        cx.write_to_clipboard(ClipboardItem::new_string(selected));
-        TextSelection::clear(window, cx);
-        if let Some(owner) = owner.upgrade() {
-            owner.update(cx, |this, cx| {
-                this.set_banner("已复制选中内容", false, cx);
-            });
-        }
-        cx.stop_propagation();
-    }
-
     pub(super) fn quote_overlay(&self, cx: &Context<Self>) -> gpui::AnyElement {
         if !self.quote_enabled() {
             return div().into_any_element();
@@ -136,11 +121,9 @@ impl TukaApp {
                 let is_dark = theme.mode.is_dark();
                 let border = crate::ui::theme::subtle_card_border(is_dark);
                 let quote_owner = owner.clone();
-                let copy_owner = owner.clone();
                 let mut bar = h_flex()
                     .occlude()
                     .items_center()
-                    .gap_0p5()
                     .p_0p5()
                     .rounded_full()
                     .bg(theme.popover)
@@ -168,20 +151,6 @@ impl TukaApp {
                             )
                             .on_click(move |_, window, cx| {
                                 Self::quote_selection(&quote_owner, window, cx)
-                            }),
-                    )
-                    .child(div().w(px(1.)).h(px(14.)).bg(border))
-                    .child(
-                        Button::new("copy-selection")
-                            .accessibility_id("tuka.chat.copy-selection")
-                            .accessibility_label("复制选中内容")
-                            .ghost()
-                            .small()
-                            .rounded_full()
-                            .icon(Icon::new(IconName::Copy).xsmall())
-                            .label("复制")
-                            .on_click(move |_, window, cx| {
-                                Self::copy_selection(&copy_owner, window, cx)
                             }),
                     )
                     .into_any_element();

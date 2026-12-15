@@ -554,29 +554,11 @@ pub struct FeishuSettingsView {
     pub allowed_group_chat_ids: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MemorySettings {
     #[serde(default)]
     pub enabled: bool,
-    #[serde(default)]
-    pub model: String,
-    #[serde(default = "default_memory_idle_seconds")]
-    pub idle_seconds: i32,
-}
-
-pub(crate) const fn default_memory_idle_seconds() -> i32 {
-    60
-}
-
-impl Default for MemorySettings {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            model: String::new(),
-            idle_seconds: default_memory_idle_seconds(),
-        }
-    }
 }
 
 pub(crate) const fn default_cache_safe_fork_enabled() -> bool {

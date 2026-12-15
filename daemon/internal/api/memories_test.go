@@ -18,7 +18,7 @@ func TestMemoryAPIManagementAndIdentity(t *testing.T) {
 	var memories *usermemory.Service
 	server, _ := testServer(t, func(cfg *Config) {
 		var err error
-		memories, err = usermemory.New(usermemory.Config{Directory: t.TempDir(), AppName: cfg.AppName, AgentName: "test_agent", Sessions: cfg.Sessions, Model: &titleFixtureModel{}})
+		memories, err = usermemory.New(usermemory.Config{Directory: t.TempDir(), AppName: cfg.AppName, AgentName: "test_agent", Sessions: cfg.Sessions})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -130,7 +130,7 @@ func TestMemoryCatalogPaginationAPI(t *testing.T) {
 	var memories *usermemory.Service
 	server, _ := testServer(t, func(cfg *Config) {
 		var err error
-		memories, err = usermemory.New(usermemory.Config{Directory: t.TempDir(), AppName: cfg.AppName, AgentName: "test_agent", Sessions: cfg.Sessions, Model: &titleFixtureModel{}})
+		memories, err = usermemory.New(usermemory.Config{Directory: t.TempDir(), AppName: cfg.AppName, AgentName: "test_agent", Sessions: cfg.Sessions})
 		if err != nil {
 			t.Fatal(err)
 		}

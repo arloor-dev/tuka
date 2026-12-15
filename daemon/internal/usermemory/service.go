@@ -1,6 +1,6 @@
 // Package usermemory adapts user-owned Markdown notes to ADK memory.Service.
 // Notes are authoritative; the index is derived. Every mutation has a durable
-// redo journal so note changes and queue progress recover together after a crash.
+// redo journal so the notes and index recover together after a crash.
 package usermemory
 
 import (
@@ -13,18 +13,15 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
-	"maps"
 	"os"
 	"path"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
 	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
 	"github.com/google/uuid"
-	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
 	"gopkg.in/yaml.v3"
 )
@@ -49,10 +46,7 @@ type Config struct {
 	Directory, AppName, AgentName string
 	Sessions                      session.Service
 	SessionLookup                 *sessioncatalog.Store
-	ProjectName                   func(ctx context.Context, userID, projectID string) (string, error)
-	Model                         model.LLM // The dedicated memory bridge, with ThinkingMedium.
 	Logger                        *slog.Logger
-	IdleAfter                     time.Duration
 }
 
 type Source struct {
@@ -81,118 +75,23 @@ type File struct {
 	TotalBytes int    `json:"totalBytes"`
 }
 
-type job struct {
-	InvocationID string    `json:"invocationId"`
-	SessionID    string    `json:"sessionId"`
-	CreatedAt    time.Time `json:"createdAt"`
-	Ready        bool      `json:"ready"`
-	Attempts     int       `json:"attempts"`
-	NextAttempt  time.Time `json:"nextAttempt"`
-}
-
-type userState struct {
-	UserID              string               `json:"userId"`
-	Jobs                map[string]job       `json:"jobs"`
-	Completed           map[string]bool      `json:"completed"`
-	LastActivity        time.Time            `json:"lastActivity"`
-	SessionLastActivity map[string]time.Time `json:"sessionLastActivity,omitempty"`
-	ManualBarrier       time.Time            `json:"manualBarrier"` // Legacy global cutoff.
-	Generation          uint64               `json:"generation"`
-	Deleted             map[string]time.Time `json:"deleted"`
-	DeletedSessions     map[string]bool      `json:"deletedSessions"`
-	DeletedSessionAt    map[string]time.Time `json:"deletedSessionAt,omitempty"`
-	ManualWrites        map[string]time.Time `json:"manualWrites,omitempty"`
-	CompletedAt         map[string]time.Time `json:"completedAt,omitempty"`
-	RecentDeleted       []deletedNote        `json:"recentDeleted,omitempty"`
-	FailedJobs          []failedJob          `json:"failedJobs,omitempty"`
-}
-
-type deletedNote struct {
-	Path      string    `json:"path"`
-	Name      string    `json:"name"`
-	Summary   string    `json:"summary"`
-	DeletedAt time.Time `json:"deletedAt"`
-}
-
-type failedJob struct {
-	InvocationID string    `json:"invocationId"`
-	SessionID    string    `json:"sessionId"`
-	FailedAt     time.Time `json:"failedAt"`
-	Attempts     int       `json:"attempts"`
-	Reason       string    `json:"reason"`
-}
-
 type transaction struct {
-	State userState          `json:"state"`
 	Files map[string]*string `json:"files"` // nil means delete
 }
 
 type userStore struct {
-	mu                     sync.Mutex
-	root                   *os.Root
-	state                  userState
-	active                 map[string]string
-	working                bool
-	dirty                  bool
-	trivialDeferredUntil   time.Time
-	trivialBatchIDs        []string
-	trivialSessionActivity map[string]time.Time
-	trivialIdleAfter       time.Duration
-}
-
-func (u *userStore) sessionActive(sessionID string) bool {
-	for _, activeSession := range u.active {
-		if activeSession == sessionID {
-			return true
-		}
-	}
-	return false
-}
-
-func (u *userStore) isTrivialDeferred(eligible []job, now time.Time, idleAfter time.Duration) bool {
-	if len(eligible) == 0 || len(eligible) != len(u.trivialBatchIDs) || u.trivialIdleAfter != idleAfter || !now.Before(u.trivialDeferredUntil) {
-		return false
-	}
-	for i, j := range eligible {
-		if j.InvocationID != u.trivialBatchIDs[i] || !u.trivialSessionActivity[j.SessionID].Equal(sessionLastActivity(u.state, j.SessionID)) {
-			return false
-		}
-	}
-	return true
+	mu   sync.Mutex
+	root *os.Root
 }
 
 type Service struct {
-	cfg       Config
-	root      *os.Root
-	lock      *os.File
-	enabledAt time.Time
-	mu        sync.Mutex
-	users     map[string]*userStore
-	cancel    context.CancelFunc
-	wg        sync.WaitGroup
-	closed    bool
-	metrics   metrics
-	idleAfter atomic.Int64
-	wake      chan struct{}
-}
-
-const defaultIdleAfter = 60 * time.Second
-
-func (s *Service) IdleAfter() time.Duration { return time.Duration(s.idleAfter.Load()) }
-
-func (s *Service) ApplyIdleAfter(d time.Duration) {
-	if d <= 0 {
-		d = defaultIdleAfter
-	}
-	s.idleAfter.Store(int64(d))
-	s.notify()
-}
-
-func (s *Service) notify() {
-	select {
-	case s.wake <- struct{}{}:
-	default:
-	}
+	cfg     Config
+	root    *os.Root
+	lock    *os.File
+	mu      sync.Mutex
+	users   map[string]*userStore
+	closed  bool
+	metrics metrics
 }
 
 func hash(value string) string { h := sha256.Sum256([]byte(value)); return hex.EncodeToString(h[:]) }
@@ -200,8 +99,8 @@ func hash(value string) string { h := sha256.Sum256([]byte(value)); return hex.E
 func Eligible(userID string) bool { return userID != "" && !strings.HasPrefix(userID, "feishu:") }
 
 func New(cfg Config) (*Service, error) {
-	if cfg.Directory == "" || cfg.AppName == "" || cfg.Sessions == nil || cfg.Model == nil {
-		return nil, fmt.Errorf("memory directory, app, sessions and auxiliary model are required")
+	if cfg.Directory == "" || cfg.AppName == "" || cfg.Sessions == nil {
+		return nil, fmt.Errorf("memory directory, app and sessions are required")
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
@@ -216,8 +115,7 @@ func New(cfg Config) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Service{cfg: cfg, root: r, users: make(map[string]*userStore), wake: make(chan struct{}, 1)}
-	s.ApplyIdleAfter(cfg.IdleAfter)
+	s := &Service{cfg: cfg, root: r, users: make(map[string]*userStore)}
 	ok := false
 	defer func() {
 		if !ok {
@@ -238,82 +136,7 @@ func New(cfg Config) (*Service, error) {
 	if err := lockDirectory(s.lock); err != nil {
 		return nil, fmt.Errorf("memory directory already owned: %w", err)
 	}
-	var activation struct {
-		EnabledAt time.Time `json:"enabledAt"`
-	}
-	if err := safePath(r, "enabled.json"); err != nil {
-		return nil, err
-	}
-	data, err := r.ReadFile("enabled.json")
-	if errors.Is(err, os.ErrNotExist) {
-		activation.EnabledAt = time.Now().UTC()
-		data, _ = json.Marshal(activation)
-		err = atomicWrite(r, "enabled.json", data)
-	} else if err == nil {
-		err = json.Unmarshal(data, &activation)
-	}
-	if err != nil || activation.EnabledAt.IsZero() {
-		return nil, fmt.Errorf("read memory activation: %v", err)
-	}
-	s.enabledAt = activation.EnabledAt
-	appDir := hash(cfg.AppName)
-	if err := safePath(r, appDir); err != nil {
-		return nil, err
-	}
-	if err := r.MkdirAll(appDir, 0o700); err != nil {
-		return nil, err
-	}
-	entries, err := fs.ReadDir(r.FS(), appDir)
-	if err != nil {
-		return nil, err
-	}
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			if isOSMetadataFile(entry.Name()) {
-				continue
-			}
-			return nil, fmt.Errorf("unexpected memory user entry")
-		}
-		name := appDir + "/" + entry.Name()
-		if err := safePath(r, name+"/.state/state.json"); err != nil {
-			return nil, err
-		}
-		data, err := r.ReadFile(name + "/.state/state.json")
-		// A crash during initial directory creation precedes the first job/write.
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		var state userState
-		if err := json.Unmarshal(data, &state); err != nil {
-			return nil, err
-		}
-		if hash(state.UserID) != entry.Name() {
-			return nil, ErrIdentity
-		}
-		u, err := s.user(state.UserID)
-		if err != nil {
-			return nil, err
-		}
-		// Previous process invocations can no longer be running. The worker
-		// still verifies their source events through the session service.
-		changed := false
-		for id, j := range u.state.Jobs {
-			if !j.Ready {
-				j.Ready = true
-				u.state.Jobs[id] = j
-				changed = true
-			}
-		}
-		if changed {
-			if err := u.save(); err != nil {
-				return nil, err
-			}
-		}
-	}
-	cfg.Logger.Info("memory enabled", "enabled_at", s.enabledAt, "users", len(s.users))
+	cfg.Logger.Info("memory enabled")
 	ok = true
 	return s, nil
 }
@@ -325,17 +148,10 @@ func (s *Service) Close() error {
 		return nil
 	}
 	s.closed = true
-	if s.cancel != nil {
-		s.cancel()
-	}
 	s.mu.Unlock()
-	s.wg.Wait()
 	var err error
 	for _, u := range s.users {
 		u.mu.Lock()
-		if u.dirty {
-			err = errors.Join(err, u.save())
-		}
 		err = errors.Join(err, u.root.Close())
 		u.mu.Unlock()
 	}
@@ -368,7 +184,7 @@ func (s *Service) user(id string) (*userStore, error) {
 	if err != nil {
 		return nil, err
 	}
-	u := &userStore{root: r, active: make(map[string]string), state: userState{UserID: id}}
+	u := &userStore{root: r}
 	ok := false
 	defer func() {
 		if !ok {
@@ -383,32 +199,12 @@ func (s *Service) user(id string) (*userStore, error) {
 			return nil, err
 		}
 	}
-	if err := safePath(r, ".state/state.json"); err != nil {
-		return nil, err
-	}
-	data, err := r.ReadFile(".state/state.json")
-	stateMissing := errors.Is(err, os.ErrNotExist)
-	if err == nil {
-		err = json.Unmarshal(data, &u.state)
-	}
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, err
-	}
+	// Replay any unfinished transaction on first access to this user.
 	if err := u.recover(); err != nil {
 		return nil, err
 	}
-	if u.state.UserID != id {
-		return nil, ErrIdentity
-	}
-	u.state.initMaps()
-	pruned := pruneState(&u.state, time.Now().UTC())
 	if err := u.reindex(); err != nil {
 		return nil, err
-	}
-	if stateMissing || pruned {
-		if err := u.save(); err != nil {
-			return nil, err
-		}
 	}
 	s.users[id] = u
 	ok = true
@@ -441,10 +237,6 @@ func notePath(name string) bool {
 }
 
 func atomicWrite(r *os.Root, name string, data []byte) error {
-	return atomicWriteFile(r, name, data, true)
-}
-
-func atomicWriteFile(r *os.Root, name string, data []byte, durable bool) error {
 	if err := safePath(r, name); err != nil {
 		return err
 	}
@@ -455,7 +247,7 @@ func atomicWriteFile(r *os.Root, name string, data []byte, durable bool) error {
 	}
 	defer func() { _ = r.Remove(tmp) }()
 	_, err = f.Write(data)
-	if err == nil && durable {
+	if err == nil {
 		err = f.Sync()
 	}
 	closeErr := f.Close()
@@ -468,31 +260,7 @@ func atomicWriteFile(r *os.Root, name string, data []byte, durable bool) error {
 	if err := r.Rename(tmp, name); err != nil {
 		return err
 	}
-	if durable {
-		return syncDirectory(r, path.Dir(name))
-	}
-	return nil
-}
-
-func (u *userStore) save() error {
-	return u.saveState(true)
-}
-
-func (u *userStore) saveFast() error {
-	return u.saveState(false)
-}
-
-func (u *userStore) saveState(durable bool) error {
-	u.dirty = true
-	data, err := json.Marshal(u.state)
-	if err != nil {
-		return err
-	}
-	if err := atomicWriteFile(u.root, ".state/state.json", data, durable); err != nil {
-		return err
-	}
-	u.dirty = !durable
-	return nil
+	return syncDirectory(r, path.Dir(name))
 }
 
 func (u *userStore) recover() error {
@@ -506,14 +274,9 @@ func (u *userStore) recover() error {
 	if err != nil {
 		return err
 	}
+	// Older journals also contain a "state" field. Only file changes need replay.
 	var tx transaction
 	if err := json.Unmarshal(data, &tx); err != nil {
-		return err
-	}
-	// Persist tombstones/cancellation before unlinking files.
-	u.state = tx.State
-	u.state.initMaps()
-	if err := u.save(); err != nil {
 		return err
 	}
 	for name, content := range tx.Files {
@@ -549,9 +312,8 @@ func (u *userStore) recover() error {
 	return syncDirectory(u.root, ".state")
 }
 
-func (u *userStore) commit(state userState, files map[string]*string) error {
-	pruneState(&state, time.Now().UTC())
-	data, err := json.Marshal(transaction{State: state, Files: files})
+func (u *userStore) commit(files map[string]*string) error {
+	data, err := json.Marshal(transaction{Files: files})
 	if err != nil {
 		return err
 	}
@@ -559,21 +321,6 @@ func (u *userStore) commit(state userState, files map[string]*string) error {
 		return err
 	}
 	return u.recover()
-}
-
-func (u *userStore) cloneState() userState {
-	state := u.state
-	state.Jobs = maps.Clone(state.Jobs)
-	state.SessionLastActivity = maps.Clone(state.SessionLastActivity)
-	state.Completed = maps.Clone(state.Completed)
-	state.CompletedAt = maps.Clone(state.CompletedAt)
-	state.Deleted = maps.Clone(state.Deleted)
-	state.DeletedSessions = maps.Clone(state.DeletedSessions)
-	state.DeletedSessionAt = maps.Clone(state.DeletedSessionAt)
-	state.ManualWrites = maps.Clone(state.ManualWrites)
-	state.RecentDeleted = append([]deletedNote(nil), state.RecentDeleted...)
-	state.FailedJobs = append([]failedJob(nil), state.FailedJobs...)
-	return state
 }
 
 func parseNote(name, content string) (Note, error) {
@@ -793,11 +540,7 @@ func (s *Service) Write(ctx context.Context, userID, name, content, expected str
 	if len(text) > MaxFileBytes {
 		return Note{}, ErrLimit
 	}
-	state := u.cloneState()
-	state.ManualWrites[name] = n.UpdatedAt
-	state.Generation++
-	err = u.commit(state, map[string]*string{name: &text})
-	return n, err
+	return n, u.commit(map[string]*string{name: &text})
 }
 
 func checkRevision(notes []Note, name, expected string) error {
@@ -842,17 +585,7 @@ func (s *Service) Delete(ctx context.Context, userID, name, expected string) err
 		s.metrics.conflicts.Add(ctx, 1)
 		return err
 	}
-	state := u.cloneState()
-	now := time.Now().UTC()
-	state.Generation++
-	state.Deleted[name] = now
-	for _, n := range notes {
-		if n.Path == name {
-			state.RecentDeleted = append(state.RecentDeleted, deletedNote{Path: name, Name: n.Name, Summary: n.Summary, DeletedAt: now})
-			break
-		}
-	}
-	return u.commit(state, map[string]*string{name: nil})
+	return u.commit(map[string]*string{name: nil})
 }
 
 func clip(text string, maximum int) string {
@@ -867,4 +600,9 @@ func clip(text string, maximum int) string {
 		text = text[:len(text)-1]
 	}
 	return text
+}
+
+// DeleteSession leaves saved notes independent of their source conversation.
+func (s *Service) DeleteSession(ctx context.Context, userID, sessionID string) error {
+	return s.cfg.Sessions.Delete(ctx, &session.DeleteRequest{AppName: s.cfg.AppName, UserID: userID, SessionID: sessionID})
 }

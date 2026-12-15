@@ -112,7 +112,7 @@ func TestInlineCompactionDuringMetadataWrites(t *testing.T) {
 			}
 			memory, err := usermemory.New(usermemory.Config{
 				Directory: filepath.Join(dir, "memory"), AppName: "app", AgentName: "main",
-				Sessions: svc.Sessions, Model: &titleFixtureModel{},
+				Sessions: svc.Sessions,
 			})
 			if err != nil {
 				t.Fatal(err)

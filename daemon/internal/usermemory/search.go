@@ -15,34 +15,12 @@ import (
 
 var _ memory.Service = (*Service)(nil)
 
-// AddSessionToMemory only releases previously registered invocations. It never
-// backfills historical sessions; registration happens in BeforeRun.
+// AddSessionToMemory satisfies memory.Service without importing conversation history.
 func (s *Service) AddSessionToMemory(ctx context.Context, sess session.Session) error {
 	if sess.AppName() != s.cfg.AppName || !Eligible(sess.UserID()) {
 		return ErrIdentity
 	}
-	u, err := s.user(sess.UserID())
-	if err != nil {
-		return err
-	}
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	if err := u.recover(); err != nil {
-		return err
-	}
-	changed := false
-	for id, j := range u.state.Jobs {
-		if _, active := u.active[id]; j.SessionID == sess.ID() && !j.Ready && !active {
-			j.Ready = true
-			u.state.Jobs[id] = j
-			changed = true
-		}
-	}
-	if !changed {
-		return nil
-	}
-	s.notify()
-	return u.saveFast()
+	return nil
 }
 
 type Match struct {

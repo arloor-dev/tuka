@@ -86,7 +86,7 @@ func (s *Service) Tools() ([]tool.Tool, error) {
 	if err != nil {
 		return nil, err
 	}
-	del, err := functiontool.New(functiontool.Config{Name: "memory_delete", Description: "Forget a saved note by its relative path and current expected_revision. Old learning tasks cannot restore deleted information."}, func(ctx agent.Context, in deleteInput) (map[string]bool, error) {
+	del, err := functiontool.New(functiontool.Config{Name: "memory_delete", Description: "Delete a saved memory note by its relative path and current expected_revision."}, func(ctx agent.Context, in deleteInput) (map[string]bool, error) {
 		if ctx.AppName() != s.cfg.AppName {
 			return nil, ErrIdentity
 		}

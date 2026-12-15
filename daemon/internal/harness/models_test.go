@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -14,7 +15,6 @@ import (
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/contextcompact"
-	"github.com/arloor/tuka/daemon/internal/contracts"
 	tukemodel "github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
 	"github.com/arloor/tuka/daemon/internal/model/provider/gemini"
@@ -237,21 +237,48 @@ func TestNativeCompactionConfigRejectsNegativeRetention(t *testing.T) {
 	}
 }
 
-func TestMemoryModelDoesNotRetryHTTPFailures(t *testing.T) {
+func TestMemoryAPIWithoutModelProviders(t *testing.T) {
 	for _, tc := range []struct {
-		status int
-		code   contracts.ErrorCode
+		enabled bool
+		status  int
 	}{
-		{http.StatusServiceUnavailable, contracts.ErrUnavailable},
-		{http.StatusTooManyRequests, contracts.ErrRateLimited},
+		{false, http.StatusServiceUnavailable},
+		{true, http.StatusOK},
 	} {
-		t.Run(strconv.Itoa(tc.status), func(t *testing.T) {
+		dir := t.TempDir()
+		cfg := Config{
+			AppName: "tuka",
+			DataDir: dir,
+			Isolation: IsolationConfig{
+				DatabasePath: filepath.Join(dir, "sessions", "tuka.db"),
+				WorkspaceDir: filepath.Join(dir, "workspace"),
+			},
+			HTTP:   HTTPConfig{InternalAPIKey: strings.Repeat("x", 32)},
+			Memory: MemoryConfig{Enabled: tc.enabled},
+		}
+		app, err := Bootstrap(t.Context(), cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodGet, "/api/chat/memories", nil)
+		req.Header.Set("Authorization", "Bearer "+cfg.HTTP.InternalAPIKey)
+		rec := httptest.NewRecorder()
+		app.Handler.ServeHTTP(rec, req)
+		app.Close(t.Context())
+		if rec.Code != tc.status {
+			t.Fatalf("enabled=%t: status=%d body=%s", tc.enabled, rec.Code, rec.Body)
+		}
+	}
+}
+
+func TestMainModelRetriesHTTPFailures(t *testing.T) {
+	for _, status := range []int{http.StatusServiceUnavailable, http.StatusTooManyRequests} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
 			t.Parallel()
 			var calls atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				// Fail the memory call and the first main-model call.
-				if calls.Add(1) <= 2 {
-					http.Error(w, http.StatusText(tc.status), tc.status)
+				if calls.Add(1) == 1 {
+					http.Error(w, http.StatusText(status), status)
 					return
 				}
 				w.Header().Set("Content-Type", "text/event-stream")
@@ -267,19 +294,12 @@ func TestMemoryModelDoesNotRetryHTTPFailures(t *testing.T) {
 			request := &adkmodel.LLMRequest{
 				Contents: []*genai.Content{genai.NewContentFromText("Hello", genai.RoleUser)},
 			}
-			var memoryErr error
-			for _, err := range stack.MemoryLLM.GenerateContent(t.Context(), request, false) {
-				memoryErr = err
-			}
-			if got := calls.Load(); got != 1 || contracts.CodeOf(memoryErr) != tc.code {
-				t.Fatalf("memory model made %d HTTP requests and returned %v, want 1 request and %s", got, memoryErr, tc.code)
-			}
 			for _, err := range stack.LLM.GenerateContent(t.Context(), request, false) {
 				if err != nil {
 					t.Fatal(err)
 				}
 			}
-			if got := calls.Load() - 1; got != 2 {
+			if got := calls.Load(); got != 2 {
 				t.Fatalf("main model made %d HTTP requests, want 2", got)
 			}
 		})

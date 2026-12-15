@@ -56,7 +56,7 @@ import (
 )
 
 // App is a running local Tuka daemon: loopback HTTP/SSE handler, Feishu
-// long-connection worker, scheduled task worker, and memory worker.
+// long-connection worker, and scheduled task worker.
 type App struct {
 	controlRuns  *controlrun.Registry
 	Handler      http.Handler
@@ -372,7 +372,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		return app, fmt.Errorf("configure work restore plugin: %w", err)
 	}
 	runnerPlugins = append(runnerPlugins, workPlugin, workspacePlugin)
-	if cfg.Memory.Enabled && len(providers) > 0 {
+	if cfg.Memory.Enabled {
 		directory := cfg.Memory.Directory
 		if directory == "" {
 			directory = filepath.Join(filepath.Dir(databasePath), "memory")
@@ -380,24 +380,9 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		if err := ValidateMemoryIsolation(databasePath, directory); err != nil {
 			return app, err
 		}
-		modelID := cfg.Memory.Model
-		if modelID == "" {
-			modelID = app.DefaultModel
-		}
-		stack, ok := modelStacks[modelID]
-		if !ok {
-			stack = modelStacks[providers[0]]
-		}
 		memories, memErr := usermemory.New(usermemory.Config{
 			Directory: directory, AppName: cfg.AppName, AgentName: cfg.AgentName,
-			Sessions: services.Sessions, SessionLookup: services.Catalog, Model: stack.MemoryLLM, Logger: logger, IdleAfter: cfg.Memory.IdleAfter,
-			ProjectName: func(lookupCtx context.Context, userID, projectID string) (string, error) {
-				p, lookupErr := projectStore.Get(lookupCtx, userID, projectID)
-				if lookupErr != nil {
-					return "", lookupErr
-				}
-				return p.Name, nil
-			},
+			Sessions: services.Sessions, SessionLookup: services.Catalog, Logger: logger,
 		})
 		if memErr != nil {
 			return app, fmt.Errorf("configure memory: %w", memErr)
@@ -1354,7 +1339,7 @@ func (a *App) stopAPI() {
 	}
 }
 
-// Run serves the loopback HTTP API and background Feishu/scheduler/memory workers.
+// Run serves the loopback HTTP API and background Feishu and scheduler workers.
 func (a *App) Run(ctx context.Context) error {
 	if a == nil || a.Handler == nil {
 		return fmt.Errorf("app handler is not initialized")
@@ -1374,9 +1359,6 @@ func (a *App) Run(ctx context.Context) error {
 		ErrorLog: slog.NewLogLogger(a.logger.Handler(), slog.LevelError),
 	}
 	a.httpServer = httpServer
-	if a.memories != nil {
-		a.memories.Start(ctx)
-	}
 	if a.idleCompactor != nil {
 		a.idleCompactor.Start(ctx)
 	}

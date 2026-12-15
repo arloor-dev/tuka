@@ -788,7 +788,6 @@ pub fn clear_memory_inputs(inputs: &SettingsInputs, window: &mut Window, cx: &mu
 
 pub struct MemoryPanelProps<'a> {
     pub enabled: bool,
-    pub idle_dirty: bool,
     pub settings_saving: bool,
     pub entries: &'a [MemoryEntryView],
     pub visible_entries: &'a [&'a MemoryEntryView],
@@ -810,7 +809,6 @@ type MemoryCallback<T, V> = Rc<dyn Fn(&mut T, V, &mut Window, &mut Context<T>)>;
 
 pub struct MemoryPanelCallbacks<T: 'static> {
     pub on_toggle_enabled: MemoryCallback<T, bool>,
-    pub on_save_idle: MemoryAction<T>,
     pub on_refresh: MemoryAction<T>,
     pub on_open_memory_dir: MemoryCallback<T, String>,
     pub on_select_entry: MemoryCallback<T, String>,
@@ -886,11 +884,9 @@ fn render_memory_config_bar<T: 'static>(
     let theme = cx.theme();
     let bg = theme.background;
     let border = theme.border.opacity(0.7);
-    let muted = theme.muted_foreground;
     let quiet = crate::ui::theme::quiet_text(is_dark);
 
     let on_toggle = callbacks.on_toggle_enabled.clone();
-    let on_save_idle = callbacks.on_save_idle.clone();
     let on_refresh = callbacks.on_refresh.clone();
 
     let mut right_actions = h_flex().flex_shrink_0().items_center().gap_2().child(
@@ -956,59 +952,20 @@ fn render_memory_config_bar<T: 'static>(
         .child(
             h_flex()
                 .items_center()
-                .gap_3()
-                .flex_wrap()
+                .gap_2()
                 .child(
-                    h_flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            Switch::new("memory-enabled-switch")
-                                .accessibility_label("启用长期记忆与后台提炼")
-                                .checked(props.enabled)
-                                .disabled(props.settings_saving)
-                                .on_click(cx.listener(move |this, checked: &bool, window, cx| {
-                                    on_toggle(this, *checked, window, cx);
-                                })),
-                        )
-                        .child(
-                            a11y_label("memory-enabled-label", "启用长期记忆与后台提炼")
-                                .text_xs()
-                                .font_medium(),
-                        ),
+                    Switch::new("memory-enabled-switch")
+                        .accessibility_label("启用长期记忆")
+                        .checked(props.enabled)
+                        .disabled(props.settings_saving)
+                        .on_click(cx.listener(move |this, checked: &bool, window, cx| {
+                            on_toggle(this, *checked, window, cx);
+                        })),
                 )
-                .child(div().w(px(1.)).h(px(14.)).bg(border))
                 .child(
-                    h_flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            a11y_label("memory-idle-label", "静默提炼等待")
-                                .text_xs()
-                                .text_color(muted),
-                        )
-                        .child(
-                            div().w(px(64.)).child(
-                                Input::new(&props.inputs.memory_idle_seconds)
-                                    .accessibility_id("tuka.settings.memory.idle-seconds")
-                                    .aria_label("静默提炼等待秒数，范围 15 到 3600 秒")
-                                    .xsmall(),
-                            ),
-                        )
-                        .child(div().text_xs().text_color(muted).child("秒"))
-                        .child(
-                            Button::new("memory-idle-save")
-                                .accessibility_id("tuka.settings.memory.idle-seconds.save")
-                                .accessibility_label("保存静默提炼等待秒数")
-                                .xsmall()
-                                .when(props.idle_dirty, |b| b.primary())
-                                .when(!props.idle_dirty, |b| b.secondary())
-                                .label("应用")
-                                .disabled(props.settings_saving || !props.idle_dirty)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    on_save_idle(this, window, cx);
-                                })),
-                        ),
+                    a11y_label("memory-enabled-label", "启用长期记忆")
+                        .text_xs()
+                        .font_medium(),
                 ),
         )
         .child(right_actions)
@@ -1084,7 +1041,7 @@ fn render_memory_disabled_state<T: 'static>(
                 .child(
                     Button::new("memory-enable-cta")
                         .accessibility_id("tuka.settings.memory.enable")
-                        .accessibility_label("启用长期记忆与后台提炼")
+                        .accessibility_label("启用长期记忆")
                         .primary()
                         .icon(Icon::new(IconName::Sparkles).small())
                         .label(if props.settings_saving {

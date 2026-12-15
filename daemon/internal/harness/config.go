@@ -127,8 +127,6 @@ type ComputerToolsConfig struct {
 type MemoryConfig struct {
 	Enabled   bool
 	Directory string
-	Model     string
-	IdleAfter time.Duration
 }
 
 type IdleCompactionConfig struct {

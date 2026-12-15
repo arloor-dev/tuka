@@ -74,7 +74,8 @@ Tuka 原生适配四类主流模型 Provider，并在 `daemon/internal/harness/m
 | **Google Gemini** | Vertex AI（API Key / GCP ADC / 服务账号 JSON）或 Google AI Studio | 支持 Thought Signatures 保留、原生 Web Search、超大上下文窗口 |
 
 - **DeepSeek 配置**：仍可设置 API Key 和 Base URL；旧的 `DEEPSEEK_MODEL`、`DEEPSEEK_VISION_MODEL`、`deepseek.model`、`deepseek.visionModel` 不再生效。
-- **专用桥接通道**包括主对话（`ThinkingHigh`）、上下文压缩、辅助任务、长期记忆提炼（`ThinkingMedium`）、联网搜索（`ThinkingLow` + `HostedToolWebSearch`）与自动化子代理（`ThinkingLow`）。上下文压缩使用独立派生通道，继承主模型及其思考强度，仅实验性 Cache-Safe Fork 在前台触发时继承发起方的 `HostedTools` 以保住缓存前缀，超时为 8 分钟。`AuxiliaryLLM`（`ThinkingOff`）用于标题生成；`inspect_image` 将图片排入下一次模型请求，不调用独立视觉模型。
+- **专用桥接通道**包括主对话（`ThinkingHigh`）、上下文压缩、辅助任务、联网搜索（`ThinkingLow` + `HostedToolWebSearch`）与自动化子代理（`ThinkingLow`）。上下文压缩使用独立派生通道，继承主模型及其思考强度，仅实验性 Cache-Safe Fork 在前台触发时继承发起方的 `HostedTools` 以保住缓存前缀，超时为 8 分钟。`AuxiliaryLLM`（`ThinkingOff`）用于标题生成；`inspect_image` 将图片排入下一次模型请求，不调用独立视觉模型。
+- **长期记忆**由 `memory.enabled` 控制，默认关闭。启用后，[记忆服务](../daemon/internal/usermemory/service.go)独立于模型提供商运行。助手可在会话内主动调用 `memory_write` 和 `memory_delete`，用户可通过各端界面手动管理笔记。会话结束后不再触发模型调用来生成记忆。[记忆插件](../daemon/internal/usermemory/plugin.go)只在符合条件的会话首轮和压缩后的下一轮追加快照。编辑笔记不会改写历史快照、系统指令或工具声明。
 - **弹性重试与退避**：普通瞬态故障最多重试 3 次（1s–4s 退避）；遇到限流（429）自动扩展至最多 6 次指数退避（2s–30s）。
 - **本地上下文压缩（Compaction）**默认启用**实验性 Cache-Safe Fork（`cache_safe_fork`）**，也可切换回传统压缩（`legacy`）。默认触发阈值为输入预算的 90%（`0 < context.triggerRatio <= 0.95`）。
   - **实验性 Cache-Safe Fork（默认启用）**：可在「设置 → 模型与密钥 → 上下文策略」关闭，或在 `config.json` 中显式设置 `context.cacheSafeForkEnabled=false`（缺省为 `true`）回退到传统压缩。环境变量 `TUKA_COMPACTION_CACHE_SAFE_FORK` 优先。切换需要重启引擎。前台同分支、同隔离域且零尾留时复用 `SystemInstruction`、`Tools`、`HostedTools`、`PromptCacheKey` 和完整 `original.Contents`，末尾追加压缩指令并禁用函数调用。默认全量重写，ADK 保护 `liveHead`。仅实验模式经 Worker IPC 传输压缩前缀。传统压缩（`legacy`）主 Agent 和自动化子代理默认保留最近 10 条事件，将早期历史转录成单轮纯文本独立摘要，不继承主请求的工具声明和缓存键覆盖。正数 `context.eventRetentionSize` 可覆盖两种模式的前台和子代理尾留。详见[上下文压缩机制与配置](context-compaction.md)。

@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/localsettings"
-	"github.com/arloor/tuka/daemon/internal/usermemory"
 	"google.golang.org/adk/v2/session"
 )
 
@@ -80,57 +79,43 @@ func TestUpdateSettingsAppliesIdleCompactionLiveWithoutRestart(t *testing.T) {
 	}
 }
 
-func TestUpdateSettingsAppliesMemoryIdleDelayLive(t *testing.T) {
-	dir := t.TempDir()
-	store, err := localsettings.New(t.Context(), dir, filepath.Join(dir, "config.json"), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sessions := session.InMemoryService()
-	memory, err := usermemory.New(usermemory.Config{
-		Directory: filepath.Join(dir, "memory"), AppName: "tuka", AgentName: "fixture",
-		Sessions: sessions, Model: &titleFixtureModel{}, IdleAfter: 120 * time.Second,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = memory.Close() }()
-	apiKey := strings.Repeat("x", 32)
-	srv, err := NewServer(Config{
-		AppName: "tuka", Sessions: sessions, Memories: memory, InternalAPIKey: apiKey,
-		DefaultUserID: "local", WorkspaceDir: dir, Settings: store,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+func TestUpdateSettingsAcceptsLegacyMemoryFields(t *testing.T) {
+	srv, local, _, _ := newTestPhase1Server(t, false)
 	for _, tc := range []struct {
-		payload string
-		seconds int
-		restart bool
+		payload          string
+		enabled, restart bool
 	}{
-		{`{"memory":{"enabled":true,"model":""}}`, 120, true},
-		{`{"memory":{"idleSeconds":42}}`, 42, false},
-		{`{"memory":{"idleSeconds":2}}`, 15, false},
+		{`{"memory":{"model":"legacy","idleSeconds":15}}`, false, false},
+		{`{"memory":{"enabled":true,"model":"legacy","idleSeconds":30}}`, true, true},
+		{`{"memory":{"idleSeconds":120}}`, true, false},
+		{`{"memory":{"enabled":false,"model":""}}`, false, true},
 	} {
-		req := httptest.NewRequest(http.MethodPut, "/api/chat/settings", bytes.NewBufferString(tc.payload))
-		req.Header.Set("Authorization", "Bearer "+apiKey)
-		req.Header.Set("Content-Type", "application/json")
+		req := httptest.NewRequest(http.MethodPut, "/api/chat/settings", strings.NewReader(tc.payload))
+		req.Header.Set("Authorization", "Bearer "+local)
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
-			t.Fatalf("response status=%d body=%s", rec.Code, rec.Body.String())
+			t.Fatalf("%s: status=%d body=%s", tc.payload, rec.Code, rec.Body)
 		}
 		var resp struct {
-			RestartRequired bool                     `json:"restartRequired"`
-			Settings        localsettings.PublicView `json:"settings"`
+			RestartRequired bool `json:"restartRequired"`
+			Settings        struct {
+				Memory map[string]any `json:"memory"`
+			} `json:"settings"`
 		}
 		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 			t.Fatal(err)
 		}
-		if resp.RestartRequired != tc.restart || resp.Settings.Memory.IdleSeconds != tc.seconds ||
-			memory.IdleAfter() != time.Duration(tc.seconds)*time.Second {
-			t.Fatalf("%s: update=%+v running delay=%v", tc.payload, resp.Settings.Memory, memory.IdleAfter())
+		if resp.RestartRequired != tc.restart || len(resp.Settings.Memory) != 1 || resp.Settings.Memory["enabled"] != tc.enabled {
+			t.Fatalf("%s: memory=%v restart=%t", tc.payload, resp.Settings.Memory, resp.RestartRequired)
 		}
+	}
+	req := httptest.NewRequest(http.MethodPut, "/api/chat/settings", strings.NewReader(`{"memory":{"enabld":true}}`))
+	req.Header.Set("Authorization", "Bearer "+local)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("unexpected field accepted: %d", rec.Code)
 	}
 }
 

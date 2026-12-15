@@ -140,7 +140,6 @@ pub struct SettingsInputs {
     pub memory_summary: Entity<InputState>,
     pub memory_scope: Entity<InputState>,
     pub memory_search: Entity<InputState>,
-    pub memory_idle_seconds: Entity<InputState>,
 
     pub remote_addr: Entity<InputState>,
     pub remote_public_url: Entity<InputState>,
@@ -248,11 +247,6 @@ impl SettingsInputs {
             memory_scope: cx.new(|cx| InputState::new(window, cx).placeholder("global 或项目名")),
             memory_search: cx.new(|cx| {
                 InputState::new(window, cx).placeholder("搜索名称、摘要、范围或正文…")
-            }),
-            memory_idle_seconds: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .default_value(default_memory_idle_seconds().to_string())
-                    .placeholder("60")
             }),
 
             remote_addr: cx.new(|cx| {
@@ -437,15 +431,6 @@ impl SettingsInputs {
                 window,
                 cx,
             )
-        });
-    }
-
-    pub fn hydrate_memory(&self, settings: &PublicSettings, window: &mut Window, cx: &mut App) {
-        let desired = settings.memory.idle_seconds.to_string();
-        self.memory_idle_seconds.update(cx, |input, cx| {
-            if input.value().as_ref() != desired {
-                input.set_value(desired, window, cx);
-            }
         });
     }
 
