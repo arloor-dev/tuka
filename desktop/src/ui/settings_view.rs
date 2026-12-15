@@ -2111,11 +2111,6 @@ pub fn render_models_panel<T: 'static>(
                 let codex_matched_id = codex_usage.matched_account_id(&accounts);
                 let codex_meters = codex_usage.meters();
                 let codex_error = codex_usage.error.clone();
-                let tile_bg = if is_dark {
-                    theme.popover.opacity(0.90)
-                } else {
-                    theme.popover
-                };
                 let track_bg = theme.border.opacity(if is_dark { 0.90 } else { 0.85 });
 
                 let mut email_counts: std::collections::HashMap<String, usize> =
@@ -2189,7 +2184,7 @@ pub fn render_models_panel<T: 'static>(
                                         .when(!is_pending && is_connected && !accounts.is_empty(), |row| {
                                             row.child(
                                                 Button::new("openai-oauth-usage-refresh")
-                                                    .ghost()
+                                                    .secondary()
                                                     .xsmall()
                                                     .icon(Icon::new(IconName::RefreshCw).xsmall())
                                                     .label(if codex_usage_pending {
@@ -2347,7 +2342,7 @@ pub fn render_models_panel<T: 'static>(
                                         .items_center()
                                         .justify_between()
                                         .gap_3()
-                                        .px_2p5()
+                                        .px_3()
                                         .py_2()
                                         .rounded(px(8.))
                                         .bg(row_bg)
@@ -2357,19 +2352,19 @@ pub fn render_models_panel<T: 'static>(
                                             v_flex()
                                                 .when(!show_codex_inline, |col| col.flex_1())
                                                 .when(show_codex_inline, |col| {
-                                                    col.flex_shrink(1.0).max_w(px(260.))
+                                                    col.flex_shrink(1.0).max_w(px(280.))
                                                 })
                                                 .min_w_0()
-                                                .gap_0p5()
+                                                .gap_1()
                                                 .child(
                                                     h_flex()
                                                         .items_center()
                                                         .gap_1p5()
                                                         .min_w_0()
-                                                        .flex_wrap()
                                                         .child(
                                                             div()
                                                                 .size(px(7.))
+                                                                .flex_shrink_0()
                                                                 .rounded_full()
                                                                 .bg(dot_color),
                                                         )
@@ -2384,6 +2379,7 @@ pub fn render_models_panel<T: 'static>(
                                                         .when(is_active, |r| {
                                                             r.child(
                                                                 div()
+                                                                    .flex_shrink_0()
                                                                     .px_1p5()
                                                                     .py_0p5()
                                                                     .rounded_full()
@@ -2394,23 +2390,10 @@ pub fn render_models_panel<T: 'static>(
                                                                     .child("当前使用"),
                                                             )
                                                         })
-                                                        .when(!plan_label.is_empty(), |r| {
-                                                            r.child(
-                                                                div()
-                                                                    .px_1p5()
-                                                                    .py_0p5()
-                                                                    .rounded_full()
-                                                                    .bg(theme.muted)
-                                                                    .text_xs()
-                                                                    .text_color(
-                                                                        theme.muted_foreground,
-                                                                    )
-                                                                    .child(plan_label),
-                                                            )
-                                                        })
                                                         .when(acct.needs_reauth, |r| {
                                                             r.child(
                                                                 div()
+                                                                    .flex_shrink_0()
                                                                     .px_1p5()
                                                                     .py_0p5()
                                                                     .rounded_full()
@@ -2426,6 +2409,7 @@ pub fn render_models_panel<T: 'static>(
                                                             |r| {
                                                                 r.child(
                                                                     div()
+                                                                        .flex_shrink_0()
                                                                         .px_1p5()
                                                                         .py_0p5()
                                                                         .rounded_full()
@@ -2439,15 +2423,44 @@ pub fn render_models_panel<T: 'static>(
                                                             },
                                                         ),
                                                 )
-                                                .when(!sub_meta.is_empty(), |col| {
-                                                    col.child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(theme.muted_foreground)
-                                                            .truncate()
-                                                            .child(sub_meta),
-                                                    )
-                                                })
+                                                .when(
+                                                    !plan_label.is_empty() || !sub_meta.is_empty(),
+                                                    |col| {
+                                                        col.child(
+                                                            h_flex()
+                                                                .items_center()
+                                                                .gap_1p5()
+                                                                .min_w_0()
+                                                                .when(!plan_label.is_empty(), |r| {
+                                                                    r.child(
+                                                                        div()
+                                                                            .flex_shrink_0()
+                                                                            .px_1p5()
+                                                                            .rounded(px(4.))
+                                                                            .bg(theme.muted)
+                                                                            .text_size(px(11.))
+                                                                            .line_height(px(16.))
+                                                                            .font_medium()
+                                                                            .text_color(
+                                                                                theme.muted_foreground,
+                                                                            )
+                                                                            .child(plan_label),
+                                                                    )
+                                                                })
+                                                                .when(!sub_meta.is_empty(), |r| {
+                                                                    r.child(
+                                                                        div()
+                                                                            .text_xs()
+                                                                            .text_color(
+                                                                                theme.muted_foreground,
+                                                                            )
+                                                                            .truncate()
+                                                                            .child(sub_meta),
+                                                                    )
+                                                                }),
+                                                        )
+                                                    },
+                                                )
                                                 .when(!acct_err.is_empty(), |col| {
                                                     col.child(
                                                         div()
@@ -2463,8 +2476,10 @@ pub fn render_models_panel<T: 'static>(
                                                 .min_w_0()
                                                 .items_center()
                                                 .justify_start()
-                                                .gap_2()
-                                                .flex_wrap();
+                                                .gap_3()
+                                                .pl_3()
+                                                .border_l_1()
+                                                .border_color(card_border);
                                             if show_codex_meters {
                                                 let snapshot = codex_snapshot.unwrap();
                                                 if codex_meters.is_empty() {
@@ -2479,19 +2494,120 @@ pub fn render_models_panel<T: 'static>(
                                                     };
                                                     slot = slot.child(
                                                         div()
-                                                            .px_2()
-                                                            .py_1()
-                                                            .rounded(px(6.))
-                                                            .bg(tile_bg)
-                                                            .border_1()
-                                                            .border_color(card_border)
                                                             .text_xs()
                                                             .text_color(theme.muted_foreground)
                                                             .child(summary),
                                                     );
+                                                } else if codex_meters.len() == 1 {
+                                                    let meter = &codex_meters[0];
+                                                    let level = usage_level(meter.percent);
+                                                    let bar_color = match level {
+                                                        UsageLevel::Normal => theme.primary,
+                                                        UsageLevel::Warning => theme.warning,
+                                                        UsageLevel::Danger => theme.danger,
+                                                    };
+                                                    let percent_color = match level {
+                                                        UsageLevel::Normal => theme.foreground,
+                                                        UsageLevel::Warning => theme.warning,
+                                                        UsageLevel::Danger => theme.danger,
+                                                    };
+                                                    let ratio = (meter.percent as f32 / 100.0)
+                                                        .clamp(0.0, 1.0);
+                                                    let aria_label = match &meter.reset_text {
+                                                        Some(reset) => format!(
+                                                            "{}已用 {}%，{}",
+                                                            meter.title, meter.percent, reset
+                                                        ),
+                                                        None => format!(
+                                                            "{}已用 {}%",
+                                                            meter.title, meter.percent
+                                                        ),
+                                                    };
+                                                    let tile = v_flex()
+                                                        .id(named_id(format!(
+                                                            "openai-oauth-usage:{idx}:{}",
+                                                            meter.id
+                                                        )))
+                                                        .role(Role::Group)
+                                                        .aria_label(aria_label)
+                                                        .flex_1()
+                                                        .min_w(px(160.))
+                                                        .max_w(px(320.))
+                                                        .gap_1p5()
+                                                        .child(
+                                                            h_flex()
+                                                                .w_full()
+                                                                .items_baseline()
+                                                                .justify_between()
+                                                                .gap_2()
+                                                                .child(
+                                                                    h_flex()
+                                                                        .items_baseline()
+                                                                        .gap_1p5()
+                                                                        .min_w_0()
+                                                                        .child(
+                                                                            div()
+                                                                                .flex_shrink_0()
+                                                                                .text_xs()
+                                                                                .font_medium()
+                                                                                .text_color(
+                                                                                    theme.foreground,
+                                                                                )
+                                                                                .child(
+                                                                                    meter.title
+                                                                                        .clone(),
+                                                                                ),
+                                                                        )
+                                                                        .when_some(
+                                                                            meter.reset_text
+                                                                                .clone(),
+                                                                            |r, reset| {
+                                                                                r.child(
+                                                                                    div()
+                                                                                        .text_xs()
+                                                                                        .text_color(
+                                                                                            quiet,
+                                                                                        )
+                                                                                        .truncate()
+                                                                                        .child(format!(
+                                                                                            "· {reset}"
+                                                                                        )),
+                                                                                )
+                                                                            },
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .flex_shrink_0()
+                                                                        .text_xs()
+                                                                        .font_semibold()
+                                                                        .text_color(percent_color)
+                                                                        .child(format!(
+                                                                            "{}%",
+                                                                            meter.percent
+                                                                        )),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .w_full()
+                                                                .h(px(4.))
+                                                                .rounded_full()
+                                                                .overflow_hidden()
+                                                                .bg(track_bg)
+                                                                .child(
+                                                                    div()
+                                                                        .h_full()
+                                                                        .w(gpui::relative(ratio))
+                                                                        .rounded_full()
+                                                                        .bg(bar_color),
+                                                                ),
+                                                        );
+                                                    slot = slot.child(tile);
                                                 } else {
-                                                    let single_window = codex_meters.len() == 1;
-                                                    for meter in &codex_meters {
+                                                    for (m_idx, meter) in
+                                                        codex_meters.iter().enumerate()
+                                                    {
                                                         let level = usage_level(meter.percent);
                                                         let bar_color = match level {
                                                             UsageLevel::Normal => theme.primary,
@@ -2523,23 +2639,14 @@ pub fn render_models_panel<T: 'static>(
                                                             .role(Role::Group)
                                                             .aria_label(aria_label)
                                                             .flex_1()
-                                                            .min_w(px(if single_window {
-                                                                148.
-                                                            } else {
-                                                                124.
-                                                            }))
-                                                            .max_w(px(if single_window {
-                                                                220.
-                                                            } else {
-                                                                188.
-                                                            }))
+                                                            .min_w(px(120.))
+                                                            .max_w(px(200.))
                                                             .gap_1()
-                                                            .px_2p5()
-                                                            .py_1p5()
-                                                            .rounded(px(6.))
-                                                            .bg(tile_bg)
-                                                            .border_1()
-                                                            .border_color(card_border)
+                                                            .when(m_idx > 0, |el| {
+                                                                el.pl_3()
+                                                                    .border_l_1()
+                                                                    .border_color(card_border)
+                                                            })
                                                             .child(
                                                                 h_flex()
                                                                     .w_full()
@@ -2549,9 +2656,9 @@ pub fn render_models_panel<T: 'static>(
                                                                     .child(
                                                                         div()
                                                                             .text_xs()
+                                                                            .font_medium()
                                                                             .text_color(
-                                                                                theme
-                                                                                    .muted_foreground,
+                                                                                theme.foreground,
                                                                             )
                                                                             .child(
                                                                                 meter.title.clone(),
