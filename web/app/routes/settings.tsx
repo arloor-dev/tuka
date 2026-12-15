@@ -6,7 +6,6 @@ import {
   BookmarkSquareIcon,
   CheckIcon,
   ClockIcon,
-  CodeBracketIcon,
   CpuChipIcon,
   LinkIcon,
   ServerStackIcon,
@@ -17,6 +16,7 @@ import {
   GeminiLogo,
   GrokLogo,
   OpenAILogo,
+  OpenCodeLogo,
 } from "~/components/AgentModelIcons";
 import { SiteHeader } from "~/components/SiteHeader";
 import { MemoriesManager } from "~/components/MemoriesManager";
@@ -94,7 +94,7 @@ function ModelLogo({ model }: { model: AgentModel }) {
   if (model === "openai") return <OpenAILogo className="h-6 w-6" />;
   if (model === "grok") return <GrokLogo className="h-6 w-6" />;
   if (model === "gemini") return <GeminiLogo className="h-6 w-6" />;
-  if (model === "opencode-go") return <CodeBracketIcon className="h-6 w-6" />;
+  if (model === "opencode-go") return <OpenCodeLogo className="h-6 w-6" />;
   return <DeepSeekLogo className="h-6 w-6" />;
 }
 

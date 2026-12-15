@@ -7028,7 +7028,7 @@ impl TukaApp {
         }
         let sources = self.model_sources();
         let inputs = &self.settings_inputs;
-        let providers = ["deepseek", "openai", "grok", "gemini", "opencode-go"];
+        let providers = ["opencode-go", "openai", "deepseek", "gemini", "grok"];
         let available = std::array::from_fn::<_, 5, _>(|index| {
             let source = sources[index];
             let running = self

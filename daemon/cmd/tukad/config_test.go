@@ -675,3 +675,29 @@ func TestOpenCodeGoIndependentSearchAndDefaults(t *testing.T) {
 		}
 	}
 }
+
+func TestPresentationModelsOrder(t *testing.T) {
+	models := []harness.ModelConfig{
+		{ID: harness.ProviderDeepSeek},
+		{ID: harness.ProviderGrok},
+		{ID: harness.ProviderOpenAI},
+		{ID: harness.ProviderGemini},
+		{ID: harness.ProviderOpenCodeGo},
+	}
+	ordered := presentationModels(models)
+	want := []string{
+		harness.ProviderOpenCodeGo,
+		harness.ProviderOpenAI,
+		harness.ProviderDeepSeek,
+		harness.ProviderGemini,
+		harness.ProviderGrok,
+	}
+	if len(ordered) != len(want) {
+		t.Fatalf("len=%d want=%d", len(ordered), len(want))
+	}
+	for i, id := range want {
+		if ordered[i].ID != id {
+			t.Fatalf("ordered[%d]=%q want=%q", i, ordered[i].ID, id)
+		}
+	}
+}

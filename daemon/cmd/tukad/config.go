@@ -287,6 +287,8 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 		models = append(models, cfg)
 	}
 
+	models = presentationModels(models)
+
 	// Persisted config.json defaultModel takes precedence over TUKA_DEFAULT_MODEL,
 	// which serves as the initial/fallback default (e.g. on first cloud startup).
 	defaultModel := ""
@@ -452,6 +454,32 @@ func detectBuiltinSkillsDir() string {
 		}
 	}
 	return ""
+}
+
+func presentationModels(models []harness.ModelConfig) []harness.ModelConfig {
+	order := []string{
+		harness.ProviderOpenCodeGo,
+		harness.ProviderOpenAI,
+		harness.ProviderDeepSeek,
+		harness.ProviderGemini,
+		harness.ProviderGrok,
+	}
+	ordered := make([]harness.ModelConfig, 0, len(models))
+	seen := make(map[string]bool, len(models))
+	for _, id := range order {
+		for _, m := range models {
+			if m.ID == id {
+				ordered = append(ordered, m)
+				seen[id] = true
+			}
+		}
+	}
+	for _, m := range models {
+		if !seen[m.ID] {
+			ordered = append(ordered, m)
+		}
+	}
+	return ordered
 }
 
 func firstNonEmpty(values ...string) string {

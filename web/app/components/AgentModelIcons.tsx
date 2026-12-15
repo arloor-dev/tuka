@@ -1,4 +1,23 @@
-/** DeepSeek / OpenAI / Grok / Gemini 品牌 Logo。 */
+/** DeepSeek / OpenAI / Grok / Gemini / OpenCode 品牌 Logo。 */
+
+export function OpenCodeLogo({ className }: { className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 300 300"
+      role="img"
+      aria-label="OpenCode"
+      className={className}
+    >
+      <g transform="translate(30 0)">
+        <path fill="currentColor" fillOpacity="0.2" d="M180 240H60V120H180V240Z" />
+        <path
+          fill="currentColor"
+          d="M180 60H60V240H180V60ZM240 300H0V0H240V300Z"
+        />
+      </g>
+    </svg>
+  );
+}
 
 export function GeminiLogo({ className }: { className?: string }) {
   return (

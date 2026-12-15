@@ -650,19 +650,19 @@ pub(super) fn active_model_sources(
     use_google_ai_studio: bool,
 ) -> [&'static str; 5] {
     [
-        "deepseek",
+        "opencode-go",
         if use_openai_oauth {
             "openaiOAuth"
         } else {
             "openai"
         },
-        "grok",
+        "deepseek",
         if use_google_ai_studio {
             "googleAiStudio"
         } else {
             "gemini"
         },
-        "opencode-go",
+        "grok",
     ]
 }
 
@@ -1019,11 +1019,11 @@ pub fn render_models_panel<T: 'static>(
 
     let sources = active_model_sources(use_openai_oauth, use_google_ai_studio);
     let providers = [
-        ("deepseek", "DeepSeek"),
-        ("openai", "OpenAI"),
-        ("grok", "Grok"),
-        ("gemini", "Gemini"),
         ("opencode-go", "OpenCode Go"),
+        ("openai", "OpenAI"),
+        ("deepseek", "DeepSeek"),
+        ("gemini", "Gemini"),
+        ("grok", "Grok"),
     ];
     let configured_flags = std::array::from_fn::<_, 5, _>(|index| {
         let (prov, _) = providers[index];
@@ -1271,8 +1271,8 @@ pub fn render_models_panel<T: 'static>(
         );
         let provider_configured = |prov: &str| match prov {
             "openai" => configured_flags[1],
-            "grok" => configured_flags[2],
             "gemini" => configured_flags[3],
+            "grok" => configured_flags[4],
             _ => false,
         };
         let effective_search_provider = normalized_priority
@@ -1319,7 +1319,7 @@ pub fn render_models_panel<T: 'static>(
                         .border_color(card_border)
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child(if source == "opencode-go" && !configured_flags[0] {
+                        .child(if source == "opencode-go" && !configured_flags[2] {
                             "请先在 DeepSeek 设置中填写 API Key，或选择其他模型内置搜索。未配置不影响普通对话。"
                         } else {
                             "使用 DeepSeek 设置中的 API Key 和 Base URL 调用独立搜索接口，费用由 DeepSeek 账户承担。"
@@ -1534,55 +1534,13 @@ pub fn render_models_panel<T: 'static>(
         )
         .child(
             render_section_card_with_header(
-                "models.deepseek",
-                "DeepSeek (deepseek-flash)",
-                &ds_hint,
-                Some(model_logo_badge("deepseek", cx)),
-                Some(render_config_badge(
-                    settings.deepseek.has_api_key,
-                    if settings.deepseek.has_api_key {
-                        "已配置"
-                    } else {
-                        "未配置"
-                    },
-                    cx,
-                )),
-                cx,
-            )
-            .child(
-                h_flex()
-                    .gap_3()
-                    .items_end()
-                    .child(render_labeled_input(
-                        "models.deepseek.key",
-                        "API Key",
-                        "DeepSeek API Key",
-                        &inputs.deepseek_key,
-                        Some(InputContentType::Password),
-                        cx,
-                    ))
-                    .child(clear_key("deepseek", settings.deepseek.has_api_key)),
-            )
-            .child(render_labeled_input(
-                "models.deepseek.base",
-                "Base URL",
-                "DeepSeek Base URL",
-                &inputs.deepseek_base,
-                Some(InputContentType::Url),
-                cx,
-            ))
-            .child(render_picker("deepseek", settings, inputs, cx, refresh, choose))
-            .child(search_settings("deepseek")),
-        )
-        .child(
-            render_section_card_with_header(
                 "models.opencode-go",
                 "OpenCode Go",
                 "填写订阅工作区的 API Key。使用 DeepSeek 时，请在 OpenCode 隐私设置中允许 Global 区域。",
                 Some(model_logo_badge("opencode-go", cx)),
                 Some(render_config_badge(
-                    configured_flags[4],
-                    if configured_flags[4] { "已配置" } else { "未配置" },
+                    configured_flags[0],
+                    if configured_flags[0] { "已配置" } else { "未配置" },
                     cx,
                 )),
                 cx,
@@ -1609,7 +1567,7 @@ pub fn render_models_panel<T: 'static>(
             )
             .child(render_picker("opencode-go", settings, inputs, cx, refresh, choose))
             .when(
-                configured_flags[4] && !inputs.provider_connection_dirty("opencode-go", settings, cx),
+                configured_flags[0] && !inputs.provider_connection_dirty("opencode-go", settings, cx),
                 |card| {
                     let pending = inputs.opencode_usage.pending.is_some();
                     card.child(
@@ -2177,13 +2135,13 @@ pub fn render_models_panel<T: 'static>(
         )
         .child(
             render_section_card_with_header(
-                "models.grok",
-                "Grok (Responses API)",
-                &gr_hint,
-                Some(model_logo_badge("grok", cx)),
+                "models.deepseek",
+                "DeepSeek (deepseek-flash)",
+                &ds_hint,
+                Some(model_logo_badge("deepseek", cx)),
                 Some(render_config_badge(
-                    settings.grok.has_api_key,
-                    if settings.grok.has_api_key {
+                    settings.deepseek.has_api_key,
+                    if settings.deepseek.has_api_key {
                         "已配置"
                     } else {
                         "未配置"
@@ -2197,32 +2155,25 @@ pub fn render_models_panel<T: 'static>(
                     .gap_3()
                     .items_end()
                     .child(render_labeled_input(
-                        "models.grok.key",
+                        "models.deepseek.key",
                         "API Key",
-                        "Grok API Key",
-                        &inputs.grok_key,
+                        "DeepSeek API Key",
+                        &inputs.deepseek_key,
                         Some(InputContentType::Password),
                         cx,
                     ))
-                    .child(clear_key("grok", settings.grok.has_api_key))
-                    .child(render_labeled_input(
-                        "models.grok.model",
-                        &format!("模型名（留空默认 {}）", settings.grok.default_model("grok")),
-                        "Grok 模型名",
-                        &inputs.grok_model,
-                        None,
-                        cx,
-                    )),
+                    .child(clear_key("deepseek", settings.deepseek.has_api_key)),
             )
             .child(render_labeled_input(
-                "models.grok.base",
+                "models.deepseek.base",
                 "Base URL",
-                "Grok Base URL",
-                &inputs.grok_base,
+                "DeepSeek Base URL",
+                &inputs.deepseek_base,
                 Some(InputContentType::Url),
                 cx,
             ))
-            .child(render_picker("grok", settings, inputs, cx, refresh, choose)),
+            .child(render_picker("deepseek", settings, inputs, cx, refresh, choose))
+            .child(search_settings("deepseek")),
         )
         .child(
             render_section_card_with_header(
@@ -2348,6 +2299,55 @@ pub fn render_models_panel<T: 'static>(
                 )
             })
             .child(render_picker(if use_google_ai_studio { "googleAiStudio" } else { "gemini" }, settings, inputs, cx, refresh, choose)),
+        )
+        .child(
+            render_section_card_with_header(
+                "models.grok",
+                "Grok (Responses API)",
+                &gr_hint,
+                Some(model_logo_badge("grok", cx)),
+                Some(render_config_badge(
+                    settings.grok.has_api_key,
+                    if settings.grok.has_api_key {
+                        "已配置"
+                    } else {
+                        "未配置"
+                    },
+                    cx,
+                )),
+                cx,
+            )
+            .child(
+                h_flex()
+                    .gap_3()
+                    .items_end()
+                    .child(render_labeled_input(
+                        "models.grok.key",
+                        "API Key",
+                        "Grok API Key",
+                        &inputs.grok_key,
+                        Some(InputContentType::Password),
+                        cx,
+                    ))
+                    .child(clear_key("grok", settings.grok.has_api_key))
+                    .child(render_labeled_input(
+                        "models.grok.model",
+                        &format!("模型名（留空默认 {}）", settings.grok.default_model("grok")),
+                        "Grok 模型名",
+                        &inputs.grok_model,
+                        None,
+                        cx,
+                    )),
+            )
+            .child(render_labeled_input(
+                "models.grok.base",
+                "Base URL",
+                "Grok Base URL",
+                &inputs.grok_base,
+                Some(InputContentType::Url),
+                cx,
+            ))
+            .child(render_picker("grok", settings, inputs, cx, refresh, choose)),
         )
         .child(
             div()

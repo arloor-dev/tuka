@@ -45,6 +45,7 @@ import {
   GeminiLogo,
   GrokLogo,
   OpenAILogo,
+  OpenCodeLogo,
 } from "~/components/AgentModelIcons";
 import {
   TukaAssetImage,
@@ -126,7 +127,7 @@ export function AgentModelLogo({ model }: { model: AgentModel }) {
   if (model === "openai") return <OpenAILogo />;
   if (model === "grok") return <GrokLogo />;
   if (model === "gemini") return <GeminiLogo />;
-  if (model === "opencode-go") return <CodeBracketIcon />;
+  if (model === "opencode-go") return <OpenCodeLogo />;
   return <DeepSeekLogo />;
 }
 

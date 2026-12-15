@@ -10,6 +10,7 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import com.anonymous.stocknative.nativeapp.core.agent.AGENT_MODEL_OPENCODE_GO
 import com.anonymous.stocknative.nativeapp.core.agent.AGENT_MODEL_OPENAI
 import com.anonymous.stocknative.nativeapp.core.util.parseSignedNumber
 
@@ -192,7 +193,7 @@ fun signedNumberColor(input: Double?): Color {
 @Composable
 @ReadOnlyComposable
 fun agentModelIconTint(model: String): Color =
-    if (model == AGENT_MODEL_OPENAI) TextPrimary else Color.Unspecified
+    if (model == AGENT_MODEL_OPENAI || model == AGENT_MODEL_OPENCODE_GO) TextPrimary else Color.Unspecified
 
 private val LightColors = lightColorScheme(
     primary = LightStockColors.primary,
