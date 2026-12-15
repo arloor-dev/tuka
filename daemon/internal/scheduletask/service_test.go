@@ -13,16 +13,18 @@ import (
 )
 
 type stubRunner struct {
-	mu      sync.Mutex
-	calls   int
-	lastOID string
-	done    chan struct{}
+	mu        sync.Mutex
+	calls     int
+	lastOID   string
+	lastTitle string
+	done      chan struct{}
 }
 
-func (r *stubRunner) RunScheduled(_ context.Context, _, openID, _, _ string) (string, error) {
+func (r *stubRunner) RunScheduled(_ context.Context, _, openID, _, title, _ string) (string, error) {
 	r.mu.Lock()
 	r.calls++
 	r.lastOID = openID
+	r.lastTitle = title
 	r.mu.Unlock()
 	if r.done != nil {
 		select {
@@ -83,6 +85,9 @@ func TestSQLiteScheduleLifecycleAndLocalRun(t *testing.T) {
 	}
 	if got.LastStatus != StatusSuccess || got.LastSession != "sess-1" {
 		t.Fatalf("unexpected status after tick: %+v", got)
+	}
+	if runner.lastTitle != "早报 05-01 09" {
+		t.Fatalf("session title = %q", runner.lastTitle)
 	}
 
 	// Manual run works and sets StatusRunning while claiming.

@@ -2317,7 +2317,7 @@ func TestRunScheduledStreamsToOpenIDAndIsolatesSession(t *testing.T) {
 		targets = append(targets, target)
 		return stream, nil
 	}
-	sessionID, err := plugin.RunScheduled(context.Background(), "demo@arloor.com", "ou_user", "早报", "总结行情")
+	sessionID, err := plugin.RunScheduled(context.Background(), "demo@arloor.com", "ou_user", "早报", "早报 12-15 09", "总结行情")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2356,7 +2356,7 @@ func TestRunScheduledStreamsToOpenIDAndIsolatesSession(t *testing.T) {
 		t.Fatalf("schedule sessions = %#v err=%v", listed, err)
 	}
 	stored := listed.Sessions[0]
-	if title, _ := stored.State().Get("title"); title != "早报" {
+	if title, _ := stored.State().Get("title"); title != "早报 12-15 09" {
 		t.Fatalf("title = %#v", title)
 	}
 	if source, _ := stored.State().Get("source"); source != "schedule" {

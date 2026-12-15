@@ -194,6 +194,24 @@ func ScheduleLabel(kind, timeOfDay string, weekday *int) string {
 	}
 }
 
+// sessionTitle appends a month-day hour stamp to the task name so each run's
+// session stays distinguishable in session lists.
+func sessionTitle(taskName string, at time.Time, timezone string) string {
+	name := strings.TrimSpace(taskName)
+	location, err := time.LoadLocation(strings.TrimSpace(timezone))
+	if err != nil || strings.TrimSpace(timezone) == "" {
+		location, err = time.LoadLocation(DefaultTimezone)
+		if err != nil {
+			location = time.UTC
+		}
+	}
+	stamp := at.In(location).Format("01-02 15")
+	if name == "" {
+		return stamp
+	}
+	return name + " " + stamp
+}
+
 func weeklyLabel(weekday *int) string {
 	if weekday == nil {
 		return "每周"

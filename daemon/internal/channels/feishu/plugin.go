@@ -1050,16 +1050,20 @@ func (p *Plugin) resolveScope(ctx context.Context, message *channeltypes.Normali
 // RunScheduled creates a product-user session (the web/App X-Tuke-User-ID)
 // and streams the agent result to the bound Feishu private chat. Feishu
 // open_id is only the delivery target; it never becomes the session owner.
-func (p *Plugin) RunScheduled(ctx context.Context, ownerUserID, openID, taskName, prompt string) (string, error) {
+func (p *Plugin) RunScheduled(ctx context.Context, ownerUserID, openID, taskName, sessionTitle, prompt string) (string, error) {
 	if p == nil {
 		return "", fmt.Errorf("feishu channel is not configured")
 	}
 	ownerUserID = strings.TrimSpace(ownerUserID)
 	openID = strings.TrimSpace(openID)
 	taskName = strings.TrimSpace(taskName)
+	sessionTitle = strings.TrimSpace(sessionTitle)
 	prompt = strings.TrimSpace(prompt)
 	if ownerUserID == "" || taskName == "" || prompt == "" {
 		return "", fmt.Errorf("scheduled task owner, name, and prompt are required")
+	}
+	if sessionTitle == "" {
+		sessionTitle = taskName
 	}
 	userID := ownerUserID
 	modelName := p.defaultModelForUser(ctx, userID)
@@ -1073,7 +1077,7 @@ func (p *Plugin) RunScheduled(ctx context.Context, ownerUserID, openID, taskName
 		UserID:    userID,
 		SessionID: sessionID,
 		State: map[string]any{
-			"title":         taskName,
+			"title":         sessionTitle,
 			"source":        sessioncatalog.SourceSchedule,
 			"scheduleName":  taskName,
 			"modelProvider": modelName,
@@ -1095,7 +1099,7 @@ func (p *Plugin) RunScheduled(ctx context.Context, ownerUserID, openID, taskName
 	}
 	var responses *responseCardSet
 	if openID != "" {
-		firstTarget := cardMessageTarget{openID: openID, title: "定时任务 · " + taskName}
+		firstTarget := cardMessageTarget{openID: openID, title: "定时任务 · " + sessionTitle}
 		followupTarget := cardMessageTarget{openID: openID}
 		stream, startErr := p.startResponseCard(ctx, firstTarget)
 		if startErr != nil {

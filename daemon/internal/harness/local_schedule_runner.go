@@ -54,11 +54,14 @@ func (r *hybridScheduleRunner) runObserver() feishu.RunObserver {
 	return r.observeRun
 }
 
-func (r *hybridScheduleRunner) RunScheduled(ctx context.Context, ownerUserID, openID, taskName, prompt string) (string, error) {
+func (r *hybridScheduleRunner) RunScheduled(ctx context.Context, ownerUserID, openID, taskName, sessionTitle, prompt string) (string, error) {
+	if strings.TrimSpace(sessionTitle) == "" {
+		sessionTitle = taskName
+	}
 	if r.feishu != nil && strings.TrimSpace(openID) != "" {
-		sessionID, err := r.feishu.RunScheduled(ctx, ownerUserID, openID, taskName, prompt)
+		sessionID, err := r.feishu.RunScheduled(ctx, ownerUserID, openID, taskName, sessionTitle, prompt)
 		if err == nil && r.weixin != nil {
-			r.pushWeixinFromSession(ctx, ownerUserID, taskName, sessionID)
+			r.pushWeixinFromSession(ctx, ownerUserID, sessionTitle, sessionID)
 		}
 		return sessionID, err
 	}
@@ -87,7 +90,7 @@ func (r *hybridScheduleRunner) RunScheduled(ctx context.Context, ownerUserID, op
 		UserID:    ownerUserID,
 		SessionID: sessionID,
 		State: map[string]any{
-			"title":         taskName,
+			"title":         sessionTitle,
 			"source":        "schedule",
 			"scheduleName":  taskName,
 			"modelProvider": modelName,
@@ -156,13 +159,13 @@ func (r *hybridScheduleRunner) RunScheduled(ctx context.Context, ownerUserID, op
 	}
 	if r.weixin != nil && finalAnswer != "" {
 		pushCtx, cancelPush := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-		_ = r.weixin.PushScheduled(pushCtx, ownerUserID, taskName, finalAnswer)
+		_ = r.weixin.PushScheduled(pushCtx, ownerUserID, sessionTitle, finalAnswer)
 		cancelPush()
 	}
 	return sessionID, nil
 }
 
-func (r *hybridScheduleRunner) pushWeixinFromSession(ctx context.Context, ownerUserID, taskName, sessionID string) {
+func (r *hybridScheduleRunner) pushWeixinFromSession(ctx context.Context, ownerUserID, sessionTitle, sessionID string) {
 	if r.weixin == nil || r.sessions == nil || strings.TrimSpace(sessionID) == "" {
 		return
 	}
@@ -183,7 +186,7 @@ func (r *hybridScheduleRunner) pushWeixinFromSession(ctx context.Context, ownerU
 	}
 	if finalAnswer != "" {
 		pushCtx, cancelPush := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-		_ = r.weixin.PushScheduled(pushCtx, ownerUserID, taskName, finalAnswer)
+		_ = r.weixin.PushScheduled(pushCtx, ownerUserID, sessionTitle, finalAnswer)
 		cancelPush()
 	}
 }

@@ -19,7 +19,7 @@ const (
 // also push the streamed output to Feishu; when openID is empty, the run
 // persists a local session with source=schedule for Desktop viewing.
 type Runner interface {
-	RunScheduled(ctx context.Context, ownerUserID, openID, taskName, prompt string) (sessionID string, err error)
+	RunScheduled(ctx context.Context, ownerUserID, openID, taskName, sessionTitle, prompt string) (sessionID string, err error)
 }
 
 // Scheduler claims due tasks and executes them in the background.
@@ -120,7 +120,8 @@ func (s *Scheduler) execute(ctx context.Context, task Task) (status, lastError, 
 		return StatusError, "定时任务执行器未就绪", ""
 	}
 	openID := s.service.lookupOpenID(ctx, task.UserID)
-	sessionID, err := s.runner.RunScheduled(ctx, task.UserID, openID, task.Name, task.Prompt)
+	title := sessionTitle(task.Name, s.service.now(), task.Timezone)
+	sessionID, err := s.runner.RunScheduled(ctx, task.UserID, openID, task.Name, title, task.Prompt)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			return StatusError, "任务已取消", sessionID

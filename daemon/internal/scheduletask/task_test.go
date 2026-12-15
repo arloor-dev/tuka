@@ -97,3 +97,16 @@ func TestScheduleLabel(t *testing.T) {
 		t.Fatalf("daily = %q", got)
 	}
 }
+
+func TestSessionTitle(t *testing.T) {
+	at := time.Date(2026, 12, 15, 1, 30, 0, 0, time.UTC)
+	if got := sessionTitle("早报", at, DefaultTimezone); got != "早报 12-15 09" {
+		t.Fatalf("title = %q", got)
+	}
+	if got := sessionTitle("早报", at, "UTC"); got != "早报 12-15 01" {
+		t.Fatalf("utc title = %q", got)
+	}
+	if got := sessionTitle("早报", at, ""); got != "早报 12-15 09" {
+		t.Fatalf("default timezone title = %q", got)
+	}
+}

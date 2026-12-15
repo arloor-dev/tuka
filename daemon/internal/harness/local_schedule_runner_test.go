@@ -84,7 +84,7 @@ func TestHybridScheduleRunnerLocalMirrorsEventsToRunEventsEndpoint(t *testing.T)
 	}
 	done := make(chan runResult, 1)
 	go func() {
-		sid, runErr := schedRunner.RunScheduled(context.Background(), "local", "", "早报", "总结今天行情")
+		sid, runErr := schedRunner.RunScheduled(context.Background(), "local", "", "早报", "早报 12-15 09", "总结今天行情")
 		done <- runResult{sessionID: sid, err: runErr}
 	}()
 
