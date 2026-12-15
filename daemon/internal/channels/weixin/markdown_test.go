@@ -47,6 +47,46 @@ func TestFilterMarkdown(t *testing.T) {
 	}
 }
 
+func TestSplitMarkdownByImages(t *testing.T) {
+	md := strings.Join([]string{
+		"前文",
+		"",
+		"`![inline](https://example.com/inline.png)`",
+		"```md",
+		"![fenced](https://example.com/fenced.png)",
+		"```",
+		"![一](https://example.com/a.png)",
+		"中段 ![一](https://example.com/a.png) 重复图",
+		"![二](<https://example.com/b.png>)",
+		"后文",
+	}, "\n")
+	segments := splitMarkdownByImages(md)
+	var order []string
+	for _, seg := range segments {
+		if seg.image != "" {
+			order = append(order, "IMG:"+seg.image)
+		} else if strings.TrimSpace(seg.text) != "" {
+			order = append(order, "TXT")
+		}
+	}
+	got := strings.Join(order, ",")
+	want := "TXT,IMG:https://example.com/a.png,TXT,IMG:https://example.com/b.png,TXT"
+	if got != want {
+		t.Fatalf("segments order = %q, want %q", got, want)
+	}
+	joined := ""
+	for _, seg := range segments {
+		joined += seg.text
+	}
+	if !strings.Contains(joined, "`![inline](https://example.com/inline.png)`") ||
+		!strings.Contains(joined, "![fenced](https://example.com/fenced.png)") {
+		t.Fatalf("code samples must be preserved in text segments: %q", joined)
+	}
+	if !strings.Contains(joined, "中段") || !strings.Contains(joined, "重复图") {
+		t.Fatalf("text around duplicate image must be preserved: %q", joined)
+	}
+}
+
 func TestSplitMessageText(t *testing.T) {
 	long := strings.Repeat("第一段内容。\n\n", 10) + strings.Repeat("第二段内容。\n", 10)
 	chunks := SplitMessageText(long, 60)

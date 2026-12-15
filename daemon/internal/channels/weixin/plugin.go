@@ -1120,62 +1120,179 @@ func (p *Plugin) PushScheduled(ctx context.Context, ownerUserID, taskName, answe
 	return p.deliverMarkdownAndImages(ctx, acct, acct.ILinkUserID, contextToken, body, footer)
 }
 
-func (p *Plugin) deliverMarkdownAndImages(ctx context.Context, acct weixinstate.Account, peerUserID, contextToken, rawMarkdown, footer string) error {
-	imageRefs := extractMarkdownImageSources(rawMarkdown)
-	filtered := strings.TrimSpace(FilterMarkdown(rawMarkdown))
-	if filtered != "" {
-		// Reserve room for the delivery notice even when the answer is truncated.
-		limit := maxChunkRunes - utf8.RuneCountInString(footer)
-		chunks := SplitMessageText(filtered, limit)
-		if len(chunks) > maxOutboundTextChunks {
-			const truncationNotice = "\n\n…（回复过长已截断，完整内容请在 Tuka 桌面端查看）"
-			chunks = chunks[:maxOutboundTextChunks]
-			noticeRunes := utf8.RuneCountInString(truncationNotice)
-			lastRunes := []rune(chunks[maxOutboundTextChunks-1])
-			keep := limit - noticeRunes
-			if keep < 0 {
-				keep = 0
-			}
-			if len(lastRunes) > keep {
-				lastRunes = lastRunes[:keep]
-			}
-			chunks[maxOutboundTextChunks-1] = strings.TrimSpace(string(lastRunes)) + truncationNotice
+type weixinOutboundItem struct {
+	text  string
+	image string
+}
+
+type weixinMarkdownSegment struct {
+	text  string
+	image string
+}
+
+// splitMarkdownByImages splits markdown into ordered text/image segments while
+// preserving image positions. Image tags inside code spans/fences are ignored,
+// and duplicate image sources are kept only at their first occurrence.
+func splitMarkdownByImages(markdown string) []weixinMarkdownSegment {
+	var segments []weixinMarkdownSegment
+	appendText := func(text string) {
+		if text == "" {
+			return
 		}
-		chunks[len(chunks)-1] += footer
-		for _, chunk := range chunks {
-			if err := p.sendText(ctx, acct, peerUserID, contextToken, chunk); err != nil {
-				return err
+		if n := len(segments); n > 0 && segments[n-1].image == "" {
+			segments[n-1].text += text
+			return
+		}
+		segments = append(segments, weixinMarkdownSegment{text: text})
+	}
+	seen := make(map[string]struct{})
+	cursor := 0
+	for _, match := range markdownCodeOrImageRe.FindAllStringSubmatchIndex(markdown, -1) {
+		if len(match) < 6 || match[0] < 0 || match[1] > len(markdown) {
+			continue
+		}
+		if !strings.HasPrefix(markdown[match[0]:match[1]], "![") {
+			continue
+		}
+		src := strings.TrimSpace(markdown[match[4]:match[5]])
+		if strings.HasPrefix(src, "<") && strings.HasSuffix(src, ">") && len(src) >= 2 {
+			src = strings.TrimSpace(src[1 : len(src)-1])
+		}
+		src = strings.ReplaceAll(src, `\(`, "(")
+		src = strings.ReplaceAll(src, `\)`, ")")
+		if src == "" {
+			continue
+		}
+		if match[0] > cursor {
+			appendText(markdown[cursor:match[0]])
+		}
+		if _, ok := seen[src]; !ok {
+			seen[src] = struct{}{}
+			segments = append(segments, weixinMarkdownSegment{image: src})
+		}
+		cursor = match[1]
+	}
+	if cursor < len(markdown) {
+		appendText(markdown[cursor:])
+	}
+	return segments
+}
+
+func (p *Plugin) deliverMarkdownAndImages(ctx context.Context, acct weixinstate.Account, peerUserID, contextToken, rawMarkdown, footer string) error {
+	segments := splitMarkdownByImages(rawMarkdown)
+	limit := maxChunkRunes - utf8.RuneCountInString(footer)
+	if limit < 1 {
+		limit = 1
+	}
+	// Drop unsendable images first, then coalesce adjacent text segments so
+	// skipped images don't split text into extra chunks.
+	filteredSegments := make([]weixinMarkdownSegment, 0, len(segments))
+	imagesPlanned := 0
+	for _, seg := range segments {
+		if seg.image != "" {
+			if p.cfg.Images == nil || imagesPlanned >= maxImagesPerMessage {
+				continue
 			}
+			imagesPlanned++
+		}
+		if n := len(filteredSegments); n > 0 && seg.image == "" && filteredSegments[n-1].image == "" {
+			filteredSegments[n-1].text += seg.text
+			continue
+		}
+		filteredSegments = append(filteredSegments, seg)
+	}
+
+	var items []weixinOutboundItem
+	textChunksUsed := 0
+	truncated := false
+	for _, seg := range filteredSegments {
+		if truncated {
+			break
+		}
+		if seg.image != "" {
+			items = append(items, weixinOutboundItem{image: seg.image})
+			continue
+		}
+		filtered := strings.TrimSpace(FilterMarkdown(seg.text))
+		if filtered == "" {
+			continue
+		}
+		chunks := SplitMessageText(filtered, limit)
+		if len(chunks) == 0 {
+			continue
+		}
+		remaining := maxOutboundTextChunks - textChunksUsed
+		if remaining <= 0 {
+			truncated = true
+			break
+		}
+		if len(chunks) > remaining {
+			chunks = chunks[:remaining]
+			truncated = true
+		}
+		textChunksUsed += len(chunks)
+		for _, chunk := range chunks {
+			items = append(items, weixinOutboundItem{text: chunk})
 		}
 	}
-	sentImages := 0
-	failedImages := 0
-	if p.cfg.Images != nil && len(imageRefs) > 0 {
-		for _, src := range imageRefs {
-			if sentImages >= maxImagesPerMessage {
+	if truncated {
+		const truncationNotice = "\n\n…（回复过长已截断，完整内容请在 Tuka 桌面端查看）"
+		keep := limit - utf8.RuneCountInString(truncationNotice)
+		if keep < 0 {
+			keep = 0
+		}
+		for i := len(items) - 1; i >= 0; i-- {
+			if items[i].text == "" {
+				continue
+			}
+			runes := []rune(items[i].text)
+			if len(runes) > keep {
+				runes = runes[:keep]
+			}
+			items[i].text = strings.TrimSpace(string(runes)) + truncationNotice
+			break
+		}
+	}
+	if footer != "" {
+		for i := len(items) - 1; i >= 0; i-- {
+			if items[i].text != "" {
+				items[i].text += footer
 				break
 			}
-			data, _, err := p.cfg.Images.FetchImage(ctx, src)
-			if err != nil || len(data) == 0 {
-				p.cfg.Logger.Warn("fetch outbound weixin image failed", "source", src, "error", err)
-				failedImages++
-				continue
-			}
-			uploaded, upErr := p.client.UploadMedia(ctx, acct.BaseURL, acct.CDNBaseURL, acct.BotToken, peerUserID, UploadMediaTypeImage, data)
-			if upErr != nil {
-				p.cfg.Logger.Warn("upload outbound weixin image failed", "source", src, "error", upErr)
-				failedImages++
-				continue
-			}
-			if sendErr := p.sendImageItem(ctx, acct, peerUserID, contextToken, uploaded); sendErr != nil {
-				p.cfg.Logger.Warn("send outbound weixin image failed", "source", src, "error", sendErr)
-				failedImages++
-				continue
-			}
-			sentImages++
 		}
 	}
-	if filtered == "" && sentImages == 0 && failedImages > 0 {
+
+	sentText := 0
+	sentImages := 0
+	failedImages := 0
+	for _, item := range items {
+		if item.text != "" {
+			if err := p.sendText(ctx, acct, peerUserID, contextToken, item.text); err != nil {
+				return err
+			}
+			sentText++
+			continue
+		}
+		data, _, err := p.cfg.Images.FetchImage(ctx, item.image)
+		if err != nil || len(data) == 0 {
+			p.cfg.Logger.Warn("fetch outbound weixin image failed", "source", item.image, "error", err)
+			failedImages++
+			continue
+		}
+		uploaded, upErr := p.client.UploadMedia(ctx, acct.BaseURL, acct.CDNBaseURL, acct.BotToken, peerUserID, UploadMediaTypeImage, data)
+		if upErr != nil {
+			p.cfg.Logger.Warn("upload outbound weixin image failed", "source", item.image, "error", upErr)
+			failedImages++
+			continue
+		}
+		if sendErr := p.sendImageItem(ctx, acct, peerUserID, contextToken, uploaded); sendErr != nil {
+			p.cfg.Logger.Warn("send outbound weixin image failed", "source", item.image, "error", sendErr)
+			failedImages++
+			continue
+		}
+		sentImages++
+	}
+	if sentText == 0 && sentImages == 0 && failedImages > 0 {
 		return p.sendText(ctx, acct, peerUserID, contextToken, "图片发送失败，请在 Tuka 桌面端查看完整回复。")
 	}
 	return nil
@@ -1794,34 +1911,6 @@ func hasDownloadableMedia(item *MessageItem) bool {
 		}
 	}
 	return m != nil && (strings.TrimSpace(m.EncryptQueryParam) != "" || strings.TrimSpace(m.FullURL) != "")
-}
-
-func extractMarkdownImageSources(markdown string) []string {
-	var sources []string
-	seen := make(map[string]struct{})
-	for _, match := range markdownCodeOrImageRe.FindAllStringSubmatch(markdown, -1) {
-		if len(match) < 3 || match[0] == "" {
-			continue
-		}
-		if !strings.HasPrefix(match[0], "![") {
-			continue
-		}
-		src := strings.TrimSpace(match[2])
-		if strings.HasPrefix(src, "<") && strings.HasSuffix(src, ">") && len(src) >= 2 {
-			src = strings.TrimSpace(src[1 : len(src)-1])
-		}
-		src = strings.ReplaceAll(src, `\(`, "(")
-		src = strings.ReplaceAll(src, `\)`, ")")
-		if src == "" {
-			continue
-		}
-		if _, ok := seen[src]; ok {
-			continue
-		}
-		seen[src] = struct{}{}
-		sources = append(sources, src)
-	}
-	return sources
 }
 
 func sessionModel(value session.Session) string {

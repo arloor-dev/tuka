@@ -716,6 +716,131 @@ func TestPluginGroupRejectionLogoutCancelStatusRecoveryAndBounds(t *testing.T) {
 	}
 }
 
+func TestDeliverMarkdownAndImagesPreservesImageOrder(t *testing.T) {
+	ctx := context.Background()
+	services, err := tukeruntime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "tuka.db"))
+	if err != nil {
+		t.Fatalf("NewPersistentServices: %v", err)
+	}
+	t.Cleanup(func() { _ = services.Close() })
+
+	srv, sent, mu := startFakeILinkServer(t)
+	acct := weixinstate.Account{
+		AccountID:   "bot-order@im.bot",
+		OwnerUserID: "local",
+		ILinkUserID: "wx-owner",
+		BotToken:    "tok-1",
+		BaseURL:     srv.URL,
+		CDNBaseURL:  srv.URL,
+	}
+	plugin, err := New(Config{
+		AppName:  "tuka",
+		Sessions: services.Sessions,
+		State:    services.WeixinState,
+		Images:   fakeImageFetcher{data: []byte("pngbytes"), mime: "image/png"},
+		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	md := "开头段落\n\n![图一](https://example.com/a.png)\n\n中间段落\n\n![图二](https://example.com/b.png)\n\n结尾段落"
+	if err := plugin.deliverMarkdownAndImages(ctx, acct, "wx-owner", "ctx-1", md, ""); err != nil {
+		t.Fatalf("deliverMarkdownAndImages: %v", err)
+	}
+	mu.Lock()
+	got := append([]recordedSentMsg(nil), (*sent)...)
+	mu.Unlock()
+	if len(got) != 5 {
+		t.Fatalf("expected 5 ordered messages, got %d: %+v", len(got), got)
+	}
+	if !strings.Contains(got[0].Text, "开头段落") || got[0].HasImage {
+		t.Fatalf("msg 0 should be leading text: %+v", got[0])
+	}
+	if !got[1].HasImage || got[1].Text != "" {
+		t.Fatalf("msg 1 should be first image: %+v", got[1])
+	}
+	if !strings.Contains(got[2].Text, "中间段落") || got[2].HasImage {
+		t.Fatalf("msg 2 should be middle text: %+v", got[2])
+	}
+	if !got[3].HasImage || got[3].Text != "" {
+		t.Fatalf("msg 3 should be second image: %+v", got[3])
+	}
+	if !strings.Contains(got[4].Text, "结尾段落") || got[4].HasImage {
+		t.Fatalf("msg 4 should be trailing text: %+v", got[4])
+	}
+
+	// Exhausting the text chunk budget must still append a truncation notice
+	// when later text is dropped.
+	mu.Lock()
+	*sent = nil
+	mu.Unlock()
+	huge := strings.Repeat("长", maxChunkRunes*maxOutboundTextChunks) + "\n\n![图三](https://example.com/c.png)\n\n后续结论"
+	if err := plugin.deliverMarkdownAndImages(ctx, acct, "wx-owner", "ctx-2", huge, ""); err != nil {
+		t.Fatalf("deliverMarkdownAndImages huge: %v", err)
+	}
+	mu.Lock()
+	got = append([]recordedSentMsg(nil), (*sent)...)
+	mu.Unlock()
+	var textMsgs []recordedSentMsg
+	var imageMsgs int
+	for _, m := range got {
+		if m.HasImage {
+			imageMsgs++
+		} else {
+			textMsgs = append(textMsgs, m)
+		}
+	}
+	if len(textMsgs) != maxOutboundTextChunks || imageMsgs != 1 {
+		t.Fatalf("expected %d text + 1 image, got %d text + %d image", maxOutboundTextChunks, len(textMsgs), imageMsgs)
+	}
+	if !strings.Contains(textMsgs[len(textMsgs)-1].Text, "回复过长已截断") {
+		t.Fatalf("last text chunk should contain truncation notice: %+v", textMsgs[len(textMsgs)-1])
+	}
+
+	// Images beyond the per-message limit are dropped before chunking, so the
+	// surrounding short text stays merged and the trailing conclusion survives.
+	mu.Lock()
+	*sent = nil
+	mu.Unlock()
+	var md5 strings.Builder
+	for i := 1; i <= 5; i++ {
+		md5.WriteString("正文")
+		md5.WriteString(string(rune('0' + i)))
+		md5.WriteString("\n\n![图")
+		md5.WriteString(string(rune('0' + i)))
+		md5.WriteString("](https://example.com/")
+		md5.WriteString(string(rune('0' + i)))
+		md5.WriteString(".png)\n\n")
+	}
+	md5.WriteString("最终结论")
+	if err := plugin.deliverMarkdownAndImages(ctx, acct, "wx-owner", "ctx-3", md5.String(), ""); err != nil {
+		t.Fatalf("deliverMarkdownAndImages five images: %v", err)
+	}
+	mu.Lock()
+	got = append([]recordedSentMsg(nil), (*sent)...)
+	mu.Unlock()
+	textMsgs = nil
+	imageMsgs = 0
+	var lastText string
+	for _, m := range got {
+		if m.HasImage {
+			imageMsgs++
+		} else {
+			textMsgs = append(textMsgs, m)
+			lastText = m.Text
+		}
+	}
+	if imageMsgs != maxImagesPerMessage {
+		t.Fatalf("expected %d images, got %d", maxImagesPerMessage, imageMsgs)
+	}
+	if len(textMsgs) != maxOutboundTextChunks {
+		t.Fatalf("expected %d merged text messages, got %d", maxOutboundTextChunks, len(textMsgs))
+	}
+	if !strings.Contains(lastText, "正文5") || !strings.Contains(lastText, "最终结论") || strings.Contains(lastText, "回复过长已截断") {
+		t.Fatalf("trailing text should be merged and not truncated: %q", lastText)
+	}
+}
+
 func TestPluginEmptyRuntimesImageFallbackAndQuotedHITL(t *testing.T) {
 	ctx := context.Background()
 	services, err := tukeruntime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "tuka.db"))
