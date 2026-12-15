@@ -13,6 +13,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) struct TableCellSample {
+    pub surface: Bounds<gpui::Pixels>,
+    pub layout: gpui::TextLayout,
+    pub align: gpui::TextAlign,
+    pub text: SharedString,
+}
+
 thread_local! {
     // Only the synthetic copy verifier installs a sink. Never overwrite the user's pasteboard.
     pub(crate) static COPY_SINK: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
@@ -21,6 +28,10 @@ thread_local! {
     pub static ROWS:Cell<usize>=const{Cell::new(0)};
     pub static BLOCKS:Cell<usize>=const{Cell::new(0)};
     pub static INVALIDATED:Cell<usize>=const{Cell::new(0)};
+    pub(crate) static TABLE_CELLS: std::cell::RefCell<Option<Vec<TableCellSample>>> = const { std::cell::RefCell::new(None) };
+    pub(crate) static LINE_MAPS: Cell<usize> = const { Cell::new(0) };
+    pub(crate) static CLICK_LISTENERS: Cell<usize> = const { Cell::new(0) };
+    pub(crate) static FAST_FINISHES: Cell<usize> = const { Cell::new(0) };
 }
 
 fn fixture(s: &str) -> SessionViewModel {
@@ -44,7 +55,7 @@ fn fixture(s: &str) -> SessionViewModel {
         "S3" => 173,
         "S4" | "S9" => 500,
         "S5" => 2000,
-        "S6" | "S7" => 1,
+        "S6" | "S7" | "S11" => 1,
         "S8" => 100,
         _ => panic!("Unknown scene"),
     };
@@ -55,6 +66,12 @@ fn fixture(s: &str) -> SessionViewModel {
         );
         match s {
             "S6" => body = (0..300).map(|j| format!("### 标题 {j}\n\n")).collect(),
+            "S11" => {
+                let long = "alpha ".repeat(20);
+                body = format!(
+                    "|first|right|center|\n|---|---:|:---:|\n|other|{long}rightword|{long}centerword|\n|other|middle|[short](https://example.org/test)|\n"
+                );
+            }
             "S7" => {
                 let code = (0..2000)
                     .map(|j| format!("let v{j} = {j};\n"))
@@ -347,7 +364,10 @@ fn verify_selection(stage: u32, view: &gpui::Entity<Replay>, window: &mut Window
             });
             window.refresh();
         }
-        2 => move_to(top, window, cx),
+        2 => {
+            assert_eq!(list.logical_scroll_top().item_ix, 20);
+            move_to(top, window, cx);
+        }
         3 => {
             window.dispatch_event(
                 PlatformInput::MouseUp(MouseUpEvent {
@@ -368,7 +388,10 @@ fn verify_selection(stage: u32, view: &gpui::Entity<Replay>, window: &mut Window
                         .filter(|line| *line == format!("标题 {i}"))
                         .count(),
                     1,
-                    "missing or repeated row {i}"
+                    "missing or repeated row {i}, got {} lines from {:?} to {:?}",
+                    selected.lines().count(),
+                    selected.lines().next(),
+                    selected.lines().last()
                 );
             }
             let replay = view.read(cx);
@@ -391,6 +414,162 @@ fn verify_selection(stage: u32, view: &gpui::Entity<Replay>, window: &mut Window
             cx.quit();
         }
     }
+}
+
+// Drive actual hitboxes and the window's copy/quote paths without touching the clipboard.
+async fn verify_table(cx: &mut gpui::AsyncWindowContext, view: &gpui::Entity<Replay>) {
+    use gpui::{MouseDownEvent, MouseMoveEvent, MouseUpEvent};
+    use gpui_base::TextSelection;
+    cx.background_executor()
+        .timer(Duration::from_millis(250))
+        .await;
+    let cells = cx
+        .update(|window, cx| {
+            // Keep the pointer off the link while forcing a fresh unselected frame.
+            window.dispatch_event(
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position: point(px(1.), px(1.)),
+                    ..Default::default()
+                }),
+                cx,
+            );
+            for frame in 0..3 {
+                TABLE_CELLS.set(Some(Vec::new()));
+                LINE_MAPS.set(0);
+                CLICK_LISTENERS.set(0);
+                FAST_FINISHES.set(0);
+                window.refresh();
+                window.draw(cx).clear(cx);
+                assert_eq!(FAST_FINISHES.get(), 1, "no-selection fast path: {frame}");
+                assert_eq!(LINE_MAPS.get(), 0, "unexpected eager hit-test geometry");
+                assert_eq!(
+                    CLICK_LISTENERS.get(),
+                    1,
+                    "one multi-click listener per slice"
+                );
+            }
+            TABLE_CELLS.take().unwrap()
+        })
+        .unwrap();
+    for word in ["rightword", "centerword", "short"] {
+        let sample = cells
+            .iter()
+            .rev()
+            .find(|cell| cell.text.ends_with(word))
+            .unwrap();
+        let cell = sample.surface;
+        // Calculate the expected last row independently from the hit-test code.
+        let layout = sample.layout.line_layout_for_index(0).unwrap();
+        let (last_start, x) = layout.wrap_boundaries.last().map_or((0, px(0.)), |b| {
+            let glyph = &layout.unwrapped_layout.runs[b.run_ix].glyphs[b.glyph_ix];
+            (glyph.index, glyph.position.x)
+        });
+        let bounds = sample.layout.bounds();
+        let width = layout.unwrapped_layout.width - x;
+        let height = sample.layout.line_height();
+        let left = match sample.align {
+            gpui::TextAlign::Right => bounds.right() - width,
+            gpui::TextAlign::Center => bounds.center().x - width * 0.5,
+            gpui::TextAlign::Left => panic!("expected an aligned column"),
+        };
+        let line = Bounds::new(point(left, bounds.bottom() - height), size(width, height));
+        assert_eq!(last_start > 0, word != "short", "wrap: {word}");
+        assert!(last_start <= sample.text.len() - word.len());
+        assert!(line.size.width < cell.size.width);
+        let start = point(line.left() + px(1.), line.center().y);
+        let end = point(cell.right() - px(2.), line.center().y);
+        if word == "short" {
+            cx.update(|window, cx| {
+                LINE_MAPS.set(0);
+                for _ in 0..2 {
+                    window.dispatch_event(
+                        PlatformInput::MouseMove(MouseMoveEvent {
+                            position: start,
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                }
+                assert_eq!(
+                    LINE_MAPS.get(),
+                    1,
+                    "reuse the link map across pointer events"
+                );
+                window.dispatch_event(
+                    PlatformInput::MouseDown(MouseDownEvent {
+                        position: start,
+                        button: MouseButton::Right,
+                        click_count: 1,
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                let link = ui::selectable_text::take_pending_context_link().unwrap();
+                assert_eq!(link.copy_text, "https://example.org/test");
+                window.dispatch_event(
+                    PlatformInput::MouseUp(MouseUpEvent {
+                        position: start,
+                        button: MouseButton::Right,
+                        click_count: 1,
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+            })
+            .unwrap();
+        }
+        for click_count in 1..=3 {
+            let position = if click_count == 1 {
+                start
+            } else {
+                point(line.right() - px(3.), line.center().y)
+            };
+            cx.update(|window, cx| {
+                window.dispatch_event(
+                    PlatformInput::MouseDown(MouseDownEvent {
+                        position,
+                        button: MouseButton::Left,
+                        click_count,
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                if click_count == 1 {
+                    window.dispatch_event(
+                        PlatformInput::MouseMove(MouseMoveEvent {
+                            position: end,
+                            pressed_button: Some(MouseButton::Left),
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                }
+                window.dispatch_event(
+                    PlatformInput::MouseUp(MouseUpEvent {
+                        position: if click_count == 1 { end } else { position },
+                        button: MouseButton::Left,
+                        click_count,
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                window.refresh();
+                window.draw(cx).clear(cx);
+                let copied = TextSelection::selected_text(window, cx);
+                match click_count {
+                    1 => assert_eq!(copied, &sample.text[last_start..], "drag: {word}"),
+                    2 => assert_eq!(copied, word, "double click"),
+                    _ => assert_eq!(copied, sample.text.as_ref(), "triple click"),
+                }
+                assert!(view.read(cx).plan.rows.selection.quote_anchor(cx).is_some());
+            })
+            .unwrap();
+        }
+    }
+    println!(
+        "PASS: 3 fast frames, 0 eager line maps, 1 shared listener, link hit, wrapped right/center and padded cells, drag, double/triple click, copy and quote"
+    );
+    cx.update(|_, cx| cx.quit()).unwrap();
 }
 
 pub fn run(scene: String) {
@@ -1046,6 +1225,10 @@ async fn drive(
         );
     }
     if std::env::var_os("TUKA_BENCH_VERIFY").is_some() {
+        if scene == "S11" {
+            verify_table(cx, &view).await;
+            return;
+        }
         if std::env::var_os("TUKA_BENCH_WORKSPACE").is_some() {
             if std::env::var("TUKA_BENCH_VERIFY").as_deref() == Ok("quote") {
                 assert_eq!(scene, "S6");
@@ -1059,6 +1242,14 @@ async fn drive(
         assert_eq!(scene, "S6");
         for stage in 0..=6 {
             executor.timer(Duration::from_millis(150)).await;
+            // A timer is not a display tick. In particular the jump redraw
+            // precedes the drag event: the gap copy handles are only registered
+            // on a subsequent prepaint. Project before sampling, as in verify_quote.
+            cx.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
             cx.update(|window, cx| verify_selection(stage, &view, window, cx))
                 .unwrap();
         }

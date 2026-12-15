@@ -98,7 +98,13 @@ impl Render for ChatTimelineView {
             .child(
                 gpui::canvas(
                     move |_, window, cx| {
-                        selection.finish(window, cx, &copy);
+                        selection.finish(
+                            state.viewport_bounds(),
+                            state.logical_scroll_top(),
+                            window,
+                            cx,
+                            &copy,
+                        );
                         if state.viewport_bounds().size.width != width {
                             state.with_uniform_item_height(px(96.));
                         }

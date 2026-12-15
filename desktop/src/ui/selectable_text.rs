@@ -1,10 +1,10 @@
 use crate::ui::markdown_view::MarkdownLinkTarget;
 use gpui::{
-    AnyTooltip, App, AppContext as _, BorderStyle, Bounds, Corners, CursorStyle, DispatchPhase,
-    Edges, Element, ElementId, GlobalElementId, HighlightStyle, Hitbox, HitboxBehavior, Hsla,
-    InspectorElementId, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PaintQuad, Pixels, Point, SharedString, StyledText, Subscription, TextLayout, Window, px,
-    transparent_black,
+    AnyTooltip, App, AppContext as _, BorderStyle, Bounds, ContentMask, Corners, CursorStyle,
+    DispatchPhase, Edges, Element, ElementId, GlobalElementId, HighlightStyle, Hitbox,
+    HitboxBehavior, HitboxId, Hsla, InspectorElementId, LayoutId, ListOffset, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, SharedString, Size,
+    StyledText, Subscription, TextAlign, TextLayout, Window, px, transparent_black,
 };
 use gpui_base::{
     TextSelection, TextSelectionCoverage, TextSelectionHandle, TextSelectionRegistration,
@@ -14,9 +14,15 @@ use gpui_component::ActiveTheme as _;
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+use unicode_segmentation::UnicodeSegmentation;
 
-type PressedLink = Rc<RefCell<Option<(Point<Pixels>, String)>>>;
+#[derive(Default)]
+struct LinkState {
+    pressed: RefCell<Option<(Point<Pixels>, String)>>,
+    last_hitbox: Cell<Option<HitboxId>>,
+}
 
 const PENDING_CONTEXT_LINK_TTL: Duration = Duration::from_millis(250);
 
@@ -76,11 +82,103 @@ thread_local! {
     static CURRENT:RefCell<Option<TimelineSelection>>=const{RefCell::new(None)};
 }
 
-fn register_hidden(handle: &TextSelectionHandle, order: u64, window: &mut Window, cx: &mut App) {
-    let bounds = Bounds::default();
-    let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+const HIDDEN_ENDPOINT_DISTANCE: f32 = 65_536.0;
+const HIDDEN_GAP_Y: f32 = 1_000_000.0;
+const HIDDEN_RUN_STEP: f32 = 4.0;
+const HIDDEN_SCROLL_WRAP: f32 = 4_096.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HiddenPlacement {
+    Above,
+    Below,
+}
+
+fn hidden_scroll_tag(scroll_top: ListOffset) -> Pixels {
+    // Quantized to 0.25 px so `far_y ± tag` and `∓ tag` cancel bit-exactly in f32:
+    // SelectionEndpoint::resolve stays constant (avoiding spurious SelectionChanged
+    // refreshes), while (bounds, scroll_offset) still advances on every scroll frame
+    // so gpui-base's 3-tick auto_scroll_stall only fires at real list ends.
+    let raw = scroll_top.item_ix as f32 * 32.0 + f32::from(scroll_top.offset_in_item);
+    let wrapped = raw.rem_euclid(HIDDEN_SCROLL_WRAP);
+    px((wrapped * 4.0).round() * 0.25)
+}
+
+fn hidden_endpoint_geometry(
+    viewport: Bounds<Pixels>,
+    placement: HiddenPlacement,
+    slot_offset: usize,
+    scroll_tag: Pixels,
+) -> (Bounds<Pixels>, Point<Pixels>) {
+    let step = px(slot_offset as f32 * HIDDEN_RUN_STEP);
+    let (far_y, signed_tag) = match placement {
+        HiddenPlacement::Above => (
+            px(f32::from(viewport.top()).round() - HIDDEN_ENDPOINT_DISTANCE) - step,
+            -scroll_tag,
+        ),
+        HiddenPlacement::Below => (
+            px(f32::from(viewport.bottom()).round() + HIDDEN_ENDPOINT_DISTANCE) + step,
+            scroll_tag,
+        ),
+    };
+    let bounds = Bounds::new(
+        Point::new(viewport.left(), far_y + signed_tag),
+        Size::default(),
+    );
+    let scroll_offset = Point::new(px(0.), -signed_tag);
+    (bounds, scroll_offset)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn register_hidden_endpoint(
+    handle: &TextSelectionHandle,
+    order: u64,
+    viewport: Bounds<Pixels>,
+    placement: HiddenPlacement,
+    slot_offset: usize,
+    scroll_tag: Pixels,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let (bounds, scroll_offset) =
+        hidden_endpoint_geometry(viewport, placement, slot_offset, scroll_tag);
+    let mask = (viewport.size.width > px(0.) && viewport.size.height > px(0.))
+        .then_some(ContentMask { bounds: viewport });
+    let hitbox = if mask.is_some() {
+        window.with_content_mask(mask, |window| {
+            window.insert_hitbox(bounds, HitboxBehavior::Normal)
+        })
+    } else {
+        window.insert_hitbox(bounds, HitboxBehavior::Normal)
+    };
     // A cached list can replay without running finish(). Keep off-screen
-    // endpoints and gap text registered for the lifetime of that frame.
+    // endpoints registered on the correct side of the viewport so upward and
+    // downward cross-screen selections preserve highlights, copy order, and auto-scroll.
+    handle.register(
+        TextSelectionRegistration::new(hitbox, bounds)
+            .with_scroll_offset(scroll_offset)
+            .with_document_order(order)
+            .with_rendered_element(handle, window, cx),
+        window,
+        cx,
+    );
+}
+
+fn register_hidden_gap(
+    handle: &TextSelectionHandle,
+    order: u64,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    // Keep synthetic gap / select-all placeholders far below the viewport inside an
+    // empty content mask so gpui-base's endpoint() predecessor/first fallback and
+    // auto_scroll_viewport() ignore them while copy_items() still includes them by order.
+    let bounds = Bounds::new(Point::new(px(0.), px(HIDDEN_GAP_Y)), Size::default());
+    let hitbox = window.with_content_mask(
+        Some(ContentMask {
+            bounds: Bounds::default(),
+        }),
+        |window| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+    );
     handle.register(
         TextSelectionRegistration::new(hitbox, bounds)
             .with_document_order(order)
@@ -103,6 +201,7 @@ struct SelectionMetrics {
     has_non_whitespace: bool,
     first_line_top: Option<Pixels>,
     last_line_bottom: Option<Pixels>,
+    last_line_right: Pixels,
     line_height: Pixels,
 }
 
@@ -119,20 +218,30 @@ impl TimelineSelection {
         let mut cursor_metrics = None;
         let mut has_non_whitespace = !state.gaps.is_empty();
         for (&order, run) in &state.runs {
-            let Some(snapshot) = run.handle.snapshot(cx) else {
+            if run.state.handle.has_local_selection(cx) {
+                let metrics = run.state.metrics.get();
+                let bottom = metrics.last_line_bottom?;
+                return metrics.has_non_whitespace.then_some(QuoteAnchor {
+                    x: metrics.last_line_right,
+                    line_top: bottom - metrics.line_height,
+                    line_bottom: bottom,
+                    prefer_above: false,
+                });
+            }
+            let Some(snapshot) = run.state.handle.snapshot(cx) else {
                 continue;
             };
             if snapshot.is_selecting() {
                 return None;
             }
-            let metrics = run.metrics.get();
+            let metrics = run.state.metrics.get();
             if metrics.has_non_whitespace
                 || (snapshot.coverage() == TextSelectionCoverage::Full
-                    && !run.full_clean_text.borrow().trim().is_empty())
+                    && !run.state.full_clean_text.borrow().trim().is_empty())
             {
                 has_non_whitespace = true;
             }
-            let id = Some(run.handle.entity_id());
+            let id = Some(run.state.handle.entity_id());
             if snapshot.anchor().entity_id() == id {
                 anchor_order = Some(order);
                 anchor_pt = snapshot.window_points().map(|p| p.anchor());
@@ -159,12 +268,18 @@ impl TimelineSelection {
         let (line_top, line_bottom) = if prefer_above {
             match metrics.first_line_top {
                 Some(top) => (top, top + line_height),
-                None => (cursor_pt.y - line_height * 0.5, cursor_pt.y + line_height * 0.5),
+                None => (
+                    cursor_pt.y - line_height * 0.5,
+                    cursor_pt.y + line_height * 0.5,
+                ),
             }
         } else {
             match metrics.last_line_bottom {
                 Some(bottom) => (bottom - line_height, bottom),
-                None => (cursor_pt.y - line_height * 0.5, cursor_pt.y + line_height * 0.5),
+                None => (
+                    cursor_pt.y - line_height * 0.5,
+                    cursor_pt.y + line_height * 0.5,
+                ),
             }
         };
         Some(QuoteAnchor {
@@ -176,11 +291,15 @@ impl TimelineSelection {
     }
 
     pub fn can_quote(&self, cx: &App) -> bool {
-        self.0
-            .borrow()
+        let state = self.0.borrow();
+        state
             .all
             .as_ref()
             .is_some_and(|h| h.has_local_selection(cx))
+            || state.runs.values().any(|run| {
+                run.state.handle.has_local_selection(cx)
+                    && run.state.metrics.get().has_non_whitespace
+            })
             || self.quote_anchor(cx).is_some()
     }
 
@@ -210,6 +329,8 @@ impl TimelineSelection {
     // without constructing elements, accessibility nodes or text layouts.
     pub fn finish(
         &self,
+        viewport: Bounds<Pixels>,
+        scroll_top: ListOffset,
         window: &mut Window,
         cx: &mut App,
         text: &Rc<dyn Fn(Range<usize>, &App) -> String>,
@@ -223,33 +344,120 @@ impl TimelineSelection {
         } = &mut *state;
         if let Some(handle) = all.as_ref() {
             if handle.has_local_selection(cx) {
-                register_hidden(handle, 0, window, cx);
+                register_hidden_gap(handle, 0, window, cx);
             } else {
                 *all = None;
             }
         }
+        // Prune old rows in the same pass that discovers selections. A local
+        // multi-click has no window snapshot, but still needs a hidden handle.
+        let mut endpoint_rows = smallvec::SmallVec::<[u64; 2]>::new();
+        let mut selected = false;
+        let mut has_hidden = false;
+        runs.retain(|&order, run| {
+            let visible = painted.contains(&order);
+            if let Some(snapshot) = run.state.handle.snapshot(cx) {
+                selected = true;
+                if snapshot.coverage() != TextSelectionCoverage::Full {
+                    endpoint_rows.push(order >> 32);
+                }
+            } else if !visible && !run.state.handle.has_local_selection(cx) {
+                return false;
+            }
+            has_hidden |= !visible;
+            true
+        });
+        if !selected && !has_hidden {
+            #[cfg(feature = "timeline-bench")]
+            crate::ui::chat_view::bench::FAST_FINISHES.update(|n| n + 1);
+            painted.clear();
+            gaps.clear();
+            return;
+        }
+        let painted_range = if has_hidden {
+            painted
+                .iter()
+                .map(|&order| (order, order))
+                .reduce(|(min, max), (order, _)| (min.min(order), max.max(order)))
+        } else {
+            None
+        };
+        let classify_hidden = |order: u64| -> HiddenPlacement {
+            if let Some((min, max)) = painted_range {
+                if order < min {
+                    return HiddenPlacement::Above;
+                }
+                if order > max {
+                    return HiddenPlacement::Below;
+                }
+            }
+            let row_ix = ((order >> 32) as usize).saturating_sub(1);
+            if row_ix < scroll_top.item_ix {
+                HiddenPlacement::Above
+            } else {
+                HiddenPlacement::Below
+            }
+        };
+        let keep_hidden = |order: u64, run: &OwnedRichSelection, cx: &App| {
+            run.state.handle.has_local_selection(cx)
+                || run.state.handle.snapshot(cx).is_some_and(|s| {
+                    s.coverage() != TextSelectionCoverage::Full
+                        || endpoint_rows.contains(&(order >> 32))
+                })
+        };
+        let above_total = if has_hidden {
+            runs.iter()
+                .filter(|&(&order, run)| {
+                    !painted.contains(&order)
+                        && keep_hidden(order, run, cx)
+                        && classify_hidden(order) == HiddenPlacement::Above
+                })
+                .count()
+        } else {
+            0
+        };
         let mut previous = None;
         let mut count = 0;
-        let endpoint_rows = runs
-            .iter()
-            .filter_map(|(order, run)| {
-                run.handle
-                    .snapshot(cx)
-                    .filter(|s| s.coverage() != TextSelectionCoverage::Full)
-                    .map(|_| order >> 32)
-            })
-            .collect::<Vec<_>>();
+        let scroll_tag = hidden_scroll_tag(scroll_top);
+        let mut above_seen = 0usize;
+        let mut below_seen = 0usize;
         runs.retain(|&order, run| {
             if !painted.contains(&order) {
-                if run.handle.snapshot(cx).is_none_or(|s| {
-                    s.coverage() == TextSelectionCoverage::Full
-                        && !endpoint_rows.contains(&(order >> 32))
-                }) {
+                if !keep_hidden(order, run, cx) {
                     return false;
                 }
-                register_hidden(&run.handle, order, window, cx);
+                // Clear stale on-screen line bounds while off-screen so quote_anchor
+                // falls back to the off-screen endpoint Y and hides the floating bar.
+                let mut metrics = run.state.metrics.get();
+                metrics.first_line_top = None;
+                metrics.last_line_bottom = None;
+                run.state.metrics.set(metrics);
+
+                let placement = classify_hidden(order);
+                let slot_offset = match placement {
+                    HiddenPlacement::Above => {
+                        let offset = above_total.saturating_sub(above_seen);
+                        above_seen += 1;
+                        offset
+                    }
+                    HiddenPlacement::Below => {
+                        let offset = below_seen;
+                        below_seen += 1;
+                        offset
+                    }
+                };
+                register_hidden_endpoint(
+                    &run.state.handle,
+                    order,
+                    viewport,
+                    placement,
+                    slot_offset,
+                    scroll_tag,
+                    window,
+                    cx,
+                );
             }
-            if run.handle.snapshot(cx).is_some() {
+            if run.state.handle.snapshot(cx).is_some() {
                 let index = (order >> 32) as usize - 1;
                 if let Some(prev) = previous
                     && prev + 1 < index
@@ -263,7 +471,7 @@ impl TimelineSelection {
                         gap.copy_with(move |cx| model(rows.clone(), cx), cx);
                         gaps.push((range, gap));
                     }
-                    register_hidden(&gaps[count].1, ((prev + 2) as u64) << 32, window, cx);
+                    register_hidden_gap(&gaps[count].1, ((prev + 2) as u64) << 32, window, cx);
                     count += 1;
                 }
                 previous = Some(index);
@@ -344,6 +552,13 @@ pub struct SelectableRichText {
     document_order: u64,
     timeline: Option<TimelineSelection>,
     selection_color: Option<Hsla>,
+    cell: Option<(CellSurface, TableClicks)>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum CellSurface {
+    Whole,
+    TextSegment,
 }
 
 impl SelectableRichText {
@@ -358,7 +573,13 @@ impl SelectableRichText {
             document_order: next_document_order(),
             timeline: CURRENT.with_borrow(Clone::clone),
             selection_color: None,
+            cell: None,
         }
+    }
+
+    pub(super) fn in_table_cell(mut self, surface: CellSurface, clicks: &TableClicks) -> Self {
+        self.cell = Some((surface, clicks.clone()));
+        self
     }
 
     pub fn with_highlights(
@@ -391,17 +612,8 @@ impl SelectableRichText {
         self
     }
 
-    fn paint_selection(layout: &TextLayout, range: Range<usize>, color: Hsla, window: &mut Window) {
-        if range.is_empty() {
-            return;
-        }
-        let (Some(start), Some(end)) = (
-            layout.position_for_index(range.start),
-            layout.position_for_index(range.end),
-        ) else {
-            return;
-        };
-        for bounds in selection_quad_bounds(start, end, layout.bounds(), layout.line_height()) {
+    fn paint_selection(quads: &[Bounds<Pixels>], color: Hsla, window: &mut Window) {
+        for &bounds in quads {
             window.paint_quad(PaintQuad {
                 bounds,
                 background: color.into(),
@@ -415,103 +627,286 @@ impl SelectableRichText {
 }
 
 struct OwnedRichSelection {
-    handle: Rc<TextSelectionHandle>,
     last_text: SharedString,
-    projected_copy: Rc<RefCell<String>>,
-    full_clean_text: Rc<RefCell<String>>,
-    metrics: Rc<Cell<SelectionMetrics>>,
-    pressed_link: PressedLink,
+    state: Rc<SelectableRichLayoutState>,
     _refresh: Subscription,
 }
 
+// Layout, copy and pointer callbacks share one allocation per retained run.
+// The handle's own copy callback holds only a Weak reference back to it.
 pub struct SelectableRichLayoutState {
     handle: TextSelectionHandle,
-    projected_copy: Rc<RefCell<String>>,
-    metrics: Rc<Cell<SelectionMetrics>>,
-    pressed_link: PressedLink,
+    projected_copy: RefCell<String>,
+    full_clean_text: RefCell<String>,
+    metrics: Cell<SelectionMetrics>,
+    local: Cell<Option<LocalSelection>>,
+    link_state: LinkState,
 }
 
-fn compute_selection_metrics(
-    text: &str,
-    layout: &TextLayout,
-    ranges: &[Option<Range<usize>>],
-) -> SelectionMetrics {
-    let line_height = layout.line_height();
-    let mut metrics = SelectionMetrics {
-        line_height,
-        ..Default::default()
-    };
-    for range in ranges.iter().flatten() {
-        if range.is_empty() {
-            continue;
+#[derive(Clone, Copy)]
+struct LocalSelection {
+    start: usize,
+    end: usize,
+}
+
+// Scoped to a single rendered table slice. Cached frames replay the listener
+// with the same hitbox IDs; a new render builds a fresh list, not a global map.
+#[derive(Clone, Default)]
+pub(super) struct TableClicks(Rc<RefCell<Vec<AlignedTarget>>>);
+
+struct AlignedTarget {
+    hitbox: HitboxId,
+    layout: TextLayout,
+    align: TextAlign,
+    text: SharedString,
+    state: Rc<SelectableRichLayoutState>,
+}
+
+impl TableClicks {
+    fn register(&self, target: AlignedTarget, window: &mut Window) {
+        let mut targets = self.0.borrow_mut();
+        targets.push(target);
+        if targets.len() != 1 {
+            return;
         }
-        if let Some(slice) = text.get(range.clone())
-            && !clean_copy_text(slice).trim().is_empty()
-        {
-            metrics.has_non_whitespace = true;
-        }
-        let (Some(start), Some(end)) = (
-            layout.position_for_index(range.start),
-            layout.position_for_index(range.end),
-        ) else {
-            continue;
-        };
-        for quad in selection_quad_bounds(start, end, layout.bounds(), line_height) {
-            if quad.size.width <= px(0.) || quad.size.height <= px(0.) {
-                continue;
+        #[cfg(feature = "timeline-bench")]
+        crate::ui::chat_view::bench::CLICK_LISTENERS.update(|n| n + 1);
+        let targets = self.0.clone();
+        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+            if !phase.bubble()
+                || event.button != MouseButton::Left
+                || event.click_count < 2
+                || gpui_base::GlobalState::is_text_selection_suppressed(cx)
+            {
+                return;
             }
-            metrics.first_line_top = Some(match metrics.first_line_top {
-                Some(prev) => prev.min(quad.top()),
-                None => quad.top(),
-            });
-            metrics.last_line_bottom = Some(match metrics.last_line_bottom {
-                Some(prev) => prev.max(quad.bottom()),
-                None => quad.bottom(),
-            });
-        }
+            let targets = targets.borrow();
+            let Some(target) = targets.iter().rev().find(|t| t.hitbox.is_hovered(window)) else {
+                return;
+            };
+            if !TextSelection::is_selectable_at(event.position, window, cx) {
+                return;
+            }
+            gpui_base::GlobalState::suppress_text_selection(cx);
+            let lines = layout_lines(&target.layout, target.align);
+            if let Some(range) =
+                click_range(&target.text, &lines, event.position, event.click_count)
+                && let Some(slice) = target.text.get(range.clone())
+                && !slice.is_empty()
+            {
+                target.state.local.set(Some(LocalSelection {
+                    start: range.start,
+                    end: range.end,
+                }));
+                *target.state.projected_copy.borrow_mut() = clean_copy_text(slice);
+                target.state.handle.set_local_selection(true, cx);
+                window.refresh();
+            }
+        });
     }
-    metrics
 }
 
-fn selection_quad_bounds(
-    start: Point<Pixels>,
-    end: Point<Pixels>,
+// A wrap boundary is both the previous row's end and the next row's start.
+// Keep its byte index and both visual positions instead of asking TextLayout
+// for a single, ambiguous position_for_index at that boundary.
+struct VisualLine {
+    layout: Arc<gpui::LineLayout>,
+    base: usize,
+    bytes: Range<usize>,
+    start_x: Pixels,
     bounds: Bounds<Pixels>,
-    line_height: Pixels,
-) -> Vec<Bounds<Pixels>> {
-    if start.y == end.y {
-        return vec![Bounds::from_corners(
-            start,
-            Point::new(end.x, end.y + line_height),
-        )];
+}
+
+type VisualLines = smallvec::SmallVec<[VisualLine; 1]>;
+
+fn layout_lines(layout: &TextLayout, align: TextAlign) -> VisualLines {
+    #[cfg(feature = "timeline-bench")]
+    crate::ui::chat_view::bench::LINE_MAPS.update(|n| n + 1);
+    visual_lines(
+        &layout.line_layouts(),
+        layout.bounds(),
+        layout.line_height(),
+        align,
+    )
+}
+
+fn visual_lines(
+    layouts: &[Arc<gpui::WrappedLineLayout>],
+    bounds: Bounds<Pixels>,
+    height: Pixels,
+    align: TextAlign,
+) -> VisualLines {
+    let mut lines = VisualLines::new();
+    let mut base = 0;
+    let mut top = bounds.top();
+    for wrapped in layouts {
+        let layout = &wrapped.unwrapped_layout;
+        let mut start = 0;
+        let mut start_x = px(0.);
+        let ends = wrapped
+            .wrap_boundaries
+            .iter()
+            .map(|boundary| {
+                let glyph = &layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix];
+                (glyph.index, glyph.position.x)
+            })
+            .chain([(layout.len, layout.width)]);
+        for (end, end_x) in ends {
+            let width = (end_x - start_x).max(px(0.));
+            let left = match align {
+                TextAlign::Left => bounds.left(),
+                TextAlign::Center => bounds.center().x - width * 0.5,
+                TextAlign::Right => bounds.right() - width,
+            };
+            lines.push(VisualLine {
+                layout: layout.clone(),
+                base,
+                bytes: base + start..base + end,
+                start_x,
+                bounds: Bounds::new(Point::new(left, top), Size::new(width, height)),
+            });
+            top += height;
+            start = end;
+            start_x = end_x;
+        }
+        base += layout.len + 1; // Only hard breaks consume a newline byte.
+    }
+    lines
+}
+
+impl VisualLine {
+    fn x(&self, index: usize) -> Pixels {
+        if index <= self.bytes.start {
+            return self.bounds.left();
+        }
+        if index >= self.bytes.end {
+            return self.bounds.right();
+        }
+        self.bounds.left() + (self.layout.x_for_index(index - self.base) - self.start_x)
     }
 
-    let mut quads = vec![Bounds::from_corners(
-        start,
-        Point::new(bounds.right(), start.y + line_height),
-    )];
-    if end.y > start.y + line_height {
-        quads.push(Bounds::from_corners(
-            Point::new(bounds.left(), start.y + line_height),
-            Point::new(bounds.right(), end.y),
-        ));
+    fn glyph(&self, x: Pixels) -> Option<usize> {
+        if x < self.bounds.left() || x >= self.bounds.right() {
+            return None;
+        }
+        let index = self.base
+            + self
+                .layout
+                .index_for_x(self.start_x + (x - self.bounds.left()))?;
+        self.bytes.contains(&index).then_some(index)
     }
-    quads.push(Bounds::from_corners(
-        Point::new(bounds.left(), end.y),
-        Point::new(end.x, end.y + line_height),
-    ));
-    quads
+
+    fn caret(&self, x: Pixels) -> usize {
+        if x <= self.bounds.left() {
+            return self.bytes.start;
+        }
+        let Some(index) = self.glyph(x) else {
+            return self.bytes.end;
+        };
+        // Snap at the midpoint of the shaped glyph, not the UTF-8 byte or
+        // scalar. Several scalars (e.g. an emoji sequence) can share a glyph.
+        let next = self
+            .layout
+            .runs
+            .iter()
+            .flat_map(|run| run.glyphs.iter())
+            .find(|g| g.index > index - self.base)
+            .map_or(self.bytes.end, |g| {
+                (self.base + g.index).min(self.bytes.end)
+            });
+        if x < (self.x(index) + self.x(next)) * 0.5 {
+            index
+        } else {
+            next
+        }
+    }
+}
+
+fn line_at(lines: &[VisualLine], y: Pixels) -> Option<&VisualLine> {
+    let line = lines.get(lines.partition_point(|line| line.bounds.bottom() <= y))?;
+    (y >= line.bounds.top()).then_some(line)
+}
+
+fn caret_at(lines: &[VisualLine], p: Point<Pixels>) -> usize {
+    if let Some(line) = line_at(lines, p.y) {
+        return line.caret(p.x);
+    }
+    lines
+        .last()
+        .filter(|line| p.y >= line.bounds.bottom())
+        .map_or(0, |line| line.bytes.end)
+}
+
+fn selection_range(
+    lines: &[VisualLine],
+    text_len: usize,
+    coverage: TextSelectionCoverage,
+    anchor: Point<Pixels>,
+    cursor: Point<Pixels>,
+    owns_anchor: bool,
+) -> Option<Range<usize>> {
+    let endpoint = || caret_at(lines, if owns_anchor { anchor } else { cursor });
+    let range = match coverage {
+        TextSelectionCoverage::Full => 0..text_len,
+        TextSelectionCoverage::FromStart => 0..endpoint(),
+        TextSelectionCoverage::ToEnd => endpoint()..text_len,
+        TextSelectionCoverage::Bounded => {
+            let a = caret_at(lines, anchor);
+            let b = caret_at(lines, cursor);
+            a.min(b)..a.max(b)
+        }
+    };
+    (!range.is_empty()).then_some(range)
+}
+
+fn click_range(
+    text: &str,
+    lines: &[VisualLine],
+    pos: Point<Pixels>,
+    clicks: usize,
+) -> Option<Range<usize>> {
+    let line = line_at(lines, pos.y)?;
+    if clicks >= 3 {
+        return Some(line.base..line.base + line.layout.len);
+    }
+    let index = line.glyph(pos.x)?;
+    let logical = text.get(line.base..line.base + line.layout.len)?;
+    logical
+        .split_word_bound_indices()
+        .find_map(|(start, word)| {
+            let start = start + line.base;
+            let range = start..start + word.len();
+            range.contains(&index).then_some(range)
+        })
+}
+
+fn selection_quads(lines: &[VisualLine], range: Range<usize>) -> Vec<Bounds<Pixels>> {
+    lines
+        .iter()
+        .filter_map(|line| {
+            let start = line.bytes.start.max(range.start);
+            let end = line.bytes.end.min(range.end);
+            if start >= end {
+                return None;
+            }
+            let left = line.x(start);
+            let right = line.x(end);
+            (right > left).then(|| {
+                Bounds::from_corners(
+                    Point::new(left, line.bounds.top()),
+                    Point::new(right, line.bounds.bottom()),
+                )
+            })
+        })
+        .collect()
 }
 
 fn link_at_position(
-    layout: &TextLayout,
+    lines: &[VisualLine],
     links: &[(Range<usize>, String)],
     position: Point<Pixels>,
 ) -> Option<String> {
-    if links.is_empty() {
-        return None;
-    }
-    let idx = layout.index_for_position(position).ok()?;
+    let idx = line_at(lines, position.y)?.glyph(position.x)?;
     links
         .iter()
         .find(|(range, _)| range.contains(&idx))
@@ -524,9 +919,16 @@ fn is_small_click_delta(a: Point<Pixels>, b: Point<Pixels>) -> bool {
     dx <= px(4.) && dy <= px(4.)
 }
 
+pub struct RichPrepaint {
+    hitbox: Hitbox,
+    lines: VisualLines,
+    hovered_link: Option<(String, bool)>,
+    quads: Vec<Bounds<Pixels>>,
+}
+
 impl Element for SelectableRichText {
-    type RequestLayoutState = SelectableRichLayoutState;
-    type PrepaintState = Hitbox;
+    type RequestLayoutState = Rc<SelectableRichLayoutState>;
+    type PrepaintState = RichPrepaint;
 
     fn id(&self) -> Option<ElementId> {
         Some(self.id.clone())
@@ -546,53 +948,50 @@ impl Element for SelectableRichText {
         let mut build = |retained: Option<OwnedRichSelection>, window: &mut Window| {
             let mut retained = retained.unwrap_or_else(|| {
                 let clean = clean_copy_text(&self.text);
-                let handle = Rc::new(TextSelectionHandle::new(clean.clone(), cx));
+                let handle = TextSelectionHandle::new(clean.clone(), cx);
                 let refresh = handle.refresh_window_on_change(window, cx);
-                let projected_copy = Rc::new(RefCell::new(String::new()));
-                let full_clean_text = Rc::new(RefCell::new(clean));
-                let handle_for_copy = Rc::downgrade(&handle);
-                let projected_for_copy = projected_copy.clone();
-                let full_for_copy = full_clean_text.clone();
-                handle.copy_with(
+                let state = Rc::new(SelectableRichLayoutState {
+                    handle,
+                    projected_copy: RefCell::default(),
+                    full_clean_text: RefCell::new(clean),
+                    metrics: Cell::default(),
+                    local: Cell::default(),
+                    link_state: LinkState::default(),
+                });
+                let weak = Rc::downgrade(&state);
+                state.handle.copy_with(
                     move |cx| {
-                        let Some(handle_for_copy) = handle_for_copy.upgrade() else {
+                        let Some(state) = weak.upgrade() else {
                             return String::new();
                         };
-                        if handle_for_copy.has_local_selection(cx) {
-                            return full_for_copy.borrow().clone();
-                        }
-                        if let Some(snapshot) = handle_for_copy.snapshot(cx)
+                        if let Some(snapshot) = state.handle.snapshot(cx)
                             && snapshot.coverage() == TextSelectionCoverage::Full
                         {
-                            return full_for_copy.borrow().clone();
+                            return state.full_clean_text.borrow().clone();
                         }
-                        projected_for_copy.borrow().clone()
+                        state.projected_copy.borrow().clone()
                     },
                     cx,
                 );
                 OwnedRichSelection {
-                    handle,
                     last_text: self.text.clone(),
-                    projected_copy,
-                    full_clean_text,
-                    metrics: Rc::new(Cell::new(SelectionMetrics::default())),
-                    pressed_link: Rc::new(RefCell::new(None)),
+                    state,
                     _refresh: refresh,
                 }
             });
             if retained.last_text != self.text {
+                if retained.state.handle.has_local_selection(cx)
+                    && !self.text.starts_with(retained.last_text.as_ref())
+                {
+                    retained.state.handle.set_local_selection(false, cx);
+                    retained.state.local.set(None);
+                }
                 retained.last_text = self.text.clone();
                 let clean = clean_copy_text(&self.text);
-                *retained.full_clean_text.borrow_mut() = clean.clone();
-                retained.handle.set_fallback_copy_text(clean, cx);
+                *retained.state.full_clean_text.borrow_mut() = clean.clone();
+                retained.state.handle.set_fallback_copy_text(clean, cx);
             }
-            let layout_state = SelectableRichLayoutState {
-                handle: (*retained.handle).clone(),
-                projected_copy: retained.projected_copy.clone(),
-                metrics: retained.metrics.clone(),
-                pressed_link: retained.pressed_link.clone(),
-            };
-            (layout_state, retained)
+            (retained.state.clone(), retained)
         };
         let state = if let Some(selection) = &self.timeline {
             let mut runs = selection.0.borrow_mut();
@@ -619,116 +1018,218 @@ impl Element for SelectableRichText {
     ) -> Self::PrepaintState {
         self.styled_text
             .prepaint(global_id, inspector_id, bounds, &mut (), window, cx);
-        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+        let layout = self.styled_text.layout();
+        let align = window.text_style().text_align;
+        // The table cell's overflow mask includes its padding and is clipped by
+        // the horizontal viewport. Do not cover images between text segments.
+        let mut surface = bounds;
+        if let Some((cell, _)) = &self.cell {
+            let mask = window.content_mask().bounds;
+            surface = match cell {
+                CellSurface::Whole => mask,
+                CellSurface::TextSegment => Bounds::new(
+                    Point::new(mask.left(), bounds.top()),
+                    Size::new(mask.size.width, bounds.size.height),
+                ),
+            };
+        }
+        let hitbox = window.insert_hitbox(surface, HitboxBehavior::Normal);
+        // Keep the origin relative to the text, not the clipped part of the cell.
         let registration = TextSelectionRegistration::new(hitbox.clone(), bounds)
             .with_document_order(self.document_order)
             .with_text_bounds(vec![bounds])
             .with_rendered_element(&state.handle, window, cx);
         state.handle.register(registration, window, cx);
-        if let Some(selection) = &self.timeline {
-            selection.0.borrow_mut().painted.insert(self.document_order);
+        let select_all = self.timeline.as_ref().is_some_and(|selection| {
+            let mut state = selection.0.borrow_mut();
+            state.painted.insert(self.document_order);
+            state
+                .all
+                .as_ref()
+                .is_some_and(|h| h.has_local_selection(cx))
+        });
+        let snapshot = state.handle.snapshot(cx);
+        let local = state
+            .handle
+            .has_local_selection(cx)
+            .then(|| state.local.get())
+            .flatten();
+        let height = layout.line_height();
+        // Selection needs geometry immediately. Pointer-only interactions use
+        // the same shaped layout lazily, not a visual row array on every draw.
+        let mut lines = if snapshot.is_some() || select_all || local.is_some() {
+            layout_lines(layout, align)
+        } else {
+            VisualLines::new()
+        };
+        // GPUI collects tooltips during prepaint, before it updates the hit
+        // test for this frame. Check the last painted ID and the new bounds.
+        let mut hovered_link = None;
+        if !self.links.is_empty()
+            && let Some(previous) = state.link_state.last_hitbox.get()
+            && previous.is_hovered(window)
+            && bounds.contains(&window.mouse_position())
+            && hitbox
+                .content_mask
+                .bounds
+                .contains(&window.mouse_position())
+        {
+            if lines.is_empty() {
+                lines = layout_lines(layout, align);
+            }
+            let mouse_position = window.mouse_position();
+            if let Some(url) = link_at_position(&lines, &self.links, mouse_position)
+                && let Some(target) =
+                    crate::ui::markdown_view::resolve_markdown_link(&self.workspace_root, &url)
+            {
+                hovered_link = Some((url, target.open_url.is_some()));
+                let view = cx.new(|_| gpui_component::tooltip::Tooltip::new(target.copy_text));
+                let current = hitbox.id;
+                window.set_tooltip(AnyTooltip {
+                    view: view.into(),
+                    mouse_position,
+                    check_visible_and_update: Rc::new(move |_, window, _| {
+                        previous.is_hovered(window) || current.is_hovered(window)
+                    }),
+                });
+            }
         }
-        let layout = self.styled_text.layout().clone();
-        if state.handle.snapshot(cx).is_some() {
-            let projection = state.handle.update_runs(
+        #[cfg(feature = "timeline-bench")]
+        if self.cell.is_some() {
+            crate::ui::chat_view::bench::TABLE_CELLS.with_borrow_mut(|cells| {
+                if let Some(cells) = cells {
+                    cells.push(crate::ui::chat_view::bench::TableCellSample {
+                        surface,
+                        layout: layout.clone(),
+                        align,
+                        text: self.text.clone(),
+                    });
+                }
+            });
+        }
+        // GPUI Base uses these runs for native multi-click gestures. Its hit
+        // testing assumes left alignment; other alignments are handled below.
+        if align == TextAlign::Left {
+            state.handle.update_runs(
                 &[
                     TextSelectionRun::new(self.text.clone(), layout.clone(), bounds)
                         .with_document_order(self.document_order),
                 ],
                 cx,
             );
-            state.metrics.set(compute_selection_metrics(
-                &self.text,
-                &layout,
-                projection.ranges(),
-            ));
-        } else {
-            state.metrics.set(SelectionMetrics {
-                line_height: layout.line_height(),
-                ..Default::default()
-            });
         }
-        hitbox
+        let range = if select_all {
+            Some(0..self.text.len())
+        } else if let Some(local) = local {
+            Some(local.start..local.end)
+        } else if let Some(snapshot) = snapshot
+            && let Some(points) = snapshot.window_points()
+            && layout.len() == self.text.len()
+        {
+            selection_range(
+                &lines,
+                self.text.len(),
+                snapshot.coverage(),
+                points.anchor(),
+                points.cursor(),
+                snapshot.anchor().entity_id() == Some(state.handle.entity_id()),
+            )
+        } else {
+            None
+        };
+        let selected = range
+            .as_ref()
+            .and_then(|r| self.text.get(r.clone()))
+            .unwrap_or_default();
+        let quads = range.map_or_else(Vec::new, |r| selection_quads(&lines, r));
+        state.metrics.set(SelectionMetrics {
+            has_non_whitespace: !selected.trim().is_empty(),
+            first_line_top: quads.first().map(|q| q.top()),
+            last_line_bottom: quads.last().map(|q| q.bottom()),
+            last_line_right: quads.last().map_or(px(0.), |q| q.right()),
+            line_height: height,
+        });
+        if !select_all && !snapshot.is_some_and(|s| s.coverage() == TextSelectionCoverage::Full) {
+            *state.projected_copy.borrow_mut() = clean_copy_text(selected);
+        }
+        RichPrepaint {
+            hitbox,
+            lines,
+            hovered_link,
+            quads,
+        }
     }
 
     fn paint(
         &mut self,
         _global_id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
+        _bounds: Bounds<Pixels>,
         state: &mut Self::RequestLayoutState,
-        hitbox: &mut Self::PrepaintState,
+        prepaint: &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
-        let layout = self.styled_text.layout().clone();
-        let projection = state.handle.update_runs(
-            &[
-                TextSelectionRun::new(self.text.clone(), layout.clone(), bounds)
-                    .with_document_order(self.document_order),
-            ],
-            cx,
-        );
-
-        let mut selected = String::new();
-        for range in projection.ranges().iter().flatten() {
-            if let Some(slice) = self.text.get(range.clone()) {
-                selected.push_str(&clean_copy_text(slice));
-            }
-        }
-        *state.projected_copy.borrow_mut() = selected;
-        state.metrics.set(compute_selection_metrics(
-            &self.text,
-            &layout,
-            projection.ranges(),
-        ));
-
+        let layout = self.styled_text.layout();
         let color = self.selection_color.unwrap_or_else(|| cx.theme().selection);
         // Keep inline code backgrounds beneath the selection and glyphs above it.
         layout
             .paint_background(window, cx)
             .expect("text layout has been prepainted");
-        if self.timeline.as_ref().is_some_and(|sel| {
-            sel.0
-                .borrow()
-                .all
-                .as_ref()
-                .is_some_and(|h| h.has_local_selection(cx))
-        }) {
-            Self::paint_selection(&layout, 0..self.text.len(), color, window);
-        }
-        for range in projection.ranges().iter().flatten().cloned() {
-            Self::paint_selection(&layout, range, color, window);
-        }
+        Self::paint_selection(&prepaint.quads, color, window);
         layout
             .paint_foreground(window, cx)
             .expect("text layout has been prepainted");
 
-        let hovered_url = hitbox
-            .is_hovered(window)
-            .then(|| link_at_position(&layout, &self.links, window.mouse_position()))
-            .flatten();
-        let hovered_target = hovered_url
-            .as_deref()
-            .and_then(|url| crate::ui::markdown_view::resolve_markdown_link(&self.workspace_root, url));
-        if let (Some(url), Some(target)) = (&hovered_url, &hovered_target) {
-            let view = cx.new(|_| gpui_component::tooltip::Tooltip::new(target.copy_text.clone()));
-            let hitbox = hitbox.clone();
-            let layout = layout.clone();
-            let links = self.links.clone();
-            let url = url.clone();
-            window.set_tooltip(AnyTooltip {
-                view: view.into(),
-                mouse_position: window.mouse_position(),
-                check_visible_and_update: Rc::new(move |_, window, _| {
-                    hitbox.is_hovered(window)
-                        && link_at_position(&layout, &links, window.mouse_position()).as_ref()
-                            == Some(&url)
-                }),
-            });
+        let hitbox = &prepaint.hitbox;
+        let align = window.text_style().text_align;
+        if align != TextAlign::Left && self.text.len() == layout.len() {
+            let target = AlignedTarget {
+                hitbox: hitbox.id,
+                layout: layout.clone(),
+                align,
+                text: self.text.clone(),
+                state: state.clone(),
+            };
+            if let Some((_, clicks)) = &self.cell {
+                clicks.register(target, window);
+            } else {
+                TableClicks::default().register(target, window);
+            }
         }
+        if self.links.is_empty() {
+            state.link_state.last_hitbox.set(None);
+            window.set_cursor_style(CursorStyle::IBeam, hitbox);
+            return;
+        }
+        state.link_state.last_hitbox.set(Some(hitbox.id));
+        // Share the link metadata and build the row map at most once, on
+        // the first hover/click. A selected run already has the map.
+        let layout = layout.clone();
+        let lines = std::mem::take(&mut prepaint.lines);
+        let lines = std::cell::LazyCell::new(move || {
+            if lines.is_empty() {
+                layout_lines(&layout, align)
+            } else {
+                lines
+            }
+        });
+        let links = std::mem::take(&mut self.links);
+        let link_at = Rc::new(move |position| link_at_position(&lines, &links, position));
+        let (hovered_url, can_open) = if !hitbox.is_hovered(window) {
+            (None, false)
+        } else if let Some((url, can_open)) = prepaint.hovered_link.take() {
+            (Some(url), can_open)
+        } else {
+            let url = link_at(window.mouse_position());
+            let can_open = url.as_deref().is_some_and(|url| {
+                crate::ui::markdown_view::resolve_markdown_link(&self.workspace_root, url)
+                    .is_some_and(|target| target.open_url.is_some())
+            });
+            (url, can_open)
+        };
         window.set_cursor_style(
-            if hovered_target.as_ref().is_some_and(|t| t.open_url.is_some()) {
+            if can_open {
                 CursorStyle::PointingHand
             } else {
                 CursorStyle::IBeam
@@ -736,85 +1237,79 @@ impl Element for SelectableRichText {
             hitbox,
         );
 
-        if !self.links.is_empty() {
-            let hover_hitbox = hitbox.clone();
-            let hover_layout = layout.clone();
-            let hover_links = self.links.clone();
-            let last_hover = Rc::new(RefCell::new(hovered_url));
-            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, _| {
-                if phase.bubble() {
-                    let next = hover_hitbox
-                        .is_hovered(window)
-                        .then(|| link_at_position(&hover_layout, &hover_links, event.position))
-                        .flatten();
-                    if *last_hover.borrow() != next {
-                        *last_hover.borrow_mut() = next;
-                        window.refresh();
-                    }
+        let hover_hitbox = hitbox.clone();
+        let hover_link = link_at.clone();
+        let mut last_hover = hovered_url;
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, _| {
+            if phase.bubble() {
+                let next = hover_hitbox
+                    .is_hovered(window)
+                    .then(|| hover_link(event.position))
+                    .flatten();
+                if last_hover != next {
+                    last_hover = next;
+                    window.refresh();
                 }
-            });
-            let down_hitbox = hitbox.clone();
-            let down_layout = layout.clone();
-            let down_links = self.links.clone();
-            let down_pressed = state.pressed_link.clone();
-            let down_workspace_root = self.workspace_root.clone();
-            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, _| {
-                if event.button == MouseButton::Right {
-                    if phase == DispatchPhase::Capture {
-                        clear_pending_context_link();
-                    } else if phase == DispatchPhase::Bubble
-                        && down_hitbox.is_hovered(window)
-                        && let Some(raw) =
-                            link_at_position(&down_layout, &down_links, event.position)
-                        && let Some(target) =
-                            crate::ui::markdown_view::resolve_markdown_link_for_menu(
-                                &down_workspace_root,
-                                &raw,
-                            )
-                    {
-                        set_pending_context_link(target);
-                    }
-                    return;
+            }
+        });
+        let down_hitbox = hitbox.clone();
+        let down_link = link_at.clone();
+        let down_state = state.clone();
+        let down_workspace_root = self.workspace_root.clone();
+        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, _| {
+            if event.button == MouseButton::Right {
+                if phase == DispatchPhase::Capture {
+                    clear_pending_context_link();
+                } else if phase == DispatchPhase::Bubble
+                    && down_hitbox.is_hovered(window)
+                    && let Some(raw) = down_link(event.position)
+                    && let Some(target) = crate::ui::markdown_view::resolve_markdown_link_for_menu(
+                        &down_workspace_root,
+                        &raw,
+                    )
+                {
+                    set_pending_context_link(target);
                 }
-                if !phase.bubble() || event.button != MouseButton::Left || event.click_count != 1 {
-                    return;
-                }
-                if down_hitbox.is_hovered(window) {
-                    let target = link_at_position(&down_layout, &down_links, event.position);
-                    *down_pressed.borrow_mut() = target.map(|url| (event.position, url));
-                } else {
-                    *down_pressed.borrow_mut() = None;
-                }
-            });
+                return;
+            }
+            if !phase.bubble() || event.button != MouseButton::Left || event.click_count != 1 {
+                return;
+            }
+            if down_hitbox.is_hovered(window) {
+                let target = down_link(event.position);
+                *down_state.link_state.pressed.borrow_mut() =
+                    target.map(|url| (event.position, url));
+            } else {
+                *down_state.link_state.pressed.borrow_mut() = None;
+            }
+        });
 
-            let up_hitbox = hitbox.clone();
-            let up_layout = layout;
-            let up_links = self.links.clone();
-            let up_pressed = state.pressed_link.clone();
-            let workspace_root = self.workspace_root.clone();
-            window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
-                if !phase.bubble() || event.button != MouseButton::Left {
-                    return;
-                }
-                let Some((press_pos, press_url)) = up_pressed.borrow_mut().take() else {
-                    return;
-                };
-                if !is_small_click_delta(press_pos, event.position)
-                    || !up_hitbox.is_hovered(window)
-                    || !TextSelection::selected_text(window, cx).is_empty()
-                {
-                    return;
-                }
-                if link_at_position(&up_layout, &up_links, event.position).as_deref()
-                    == Some(press_url.as_str())
-                    && let Some(target) =
-                        crate::ui::markdown_view::resolve_markdown_link(&workspace_root, &press_url)
-                    && let Some(open_url) = target.open_url
-                {
-                    cx.open_url(&open_url);
-                }
-            });
-        }
+        let up_hitbox = hitbox.clone();
+        let up_link = link_at;
+        let up_state = state.clone();
+        let workspace_root = self.workspace_root.clone();
+        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+            if !phase.bubble() || event.button != MouseButton::Left {
+                return;
+            }
+            let Some((press_pos, press_url)) = up_state.link_state.pressed.borrow_mut().take()
+            else {
+                return;
+            };
+            if !is_small_click_delta(press_pos, event.position)
+                || !up_hitbox.is_hovered(window)
+                || !TextSelection::selected_text(window, cx).is_empty()
+            {
+                return;
+            }
+            if up_link(event.position).as_deref() == Some(press_url.as_str())
+                && let Some(target) =
+                    crate::ui::markdown_view::resolve_markdown_link(&workspace_root, &press_url)
+                && let Some(open_url) = target.open_url
+            {
+                cx.open_url(&open_url);
+            }
+        });
     }
 }
 
@@ -842,36 +1337,154 @@ mod tests {
         assert_eq!(next_document_order(), 1);
     }
 
-    #[test]
-    fn selection_quads_cover_single_and_multiline_ranges() {
-        let bounds = Bounds::new(point(px(10.), px(20.)), size(px(200.), px(60.)));
-        let single = selection_quad_bounds(point(px(20.), px(20.)), point(px(80.), px(20.)), bounds, px(20.));
-        assert_eq!(single.len(), 1);
-        assert_eq!(
-            single[0],
-            Bounds::from_corners(point(px(20.), px(20.)), point(px(80.), px(40.)))
-        );
+    fn wrapped(text: &str, wrap: usize) -> Arc<gpui::WrappedLineLayout> {
+        let glyphs = text
+            .char_indices()
+            .enumerate()
+            .map(|(i, (index, _))| gpui::ShapedGlyph {
+                id: gpui::GlyphId(0),
+                position: point(px(i as f32 * 10.), px(0.)),
+                index,
+                is_emoji: false,
+            })
+            .collect();
+        let mut line = gpui::WrappedLineLayout {
+            unwrapped_layout: Arc::new(gpui::LineLayout {
+                len: text.len(),
+                width: px(text.chars().count() as f32 * 10.),
+                runs: vec![gpui::ShapedRun {
+                    font_id: gpui::FontId(0),
+                    glyphs,
+                }],
+                ..Default::default()
+            }),
+            wrap_width: Some(px(wrap as f32 * 10.)),
+            ..Default::default()
+        };
+        for glyph_ix in (wrap..text.chars().count()).step_by(wrap) {
+            line.wrap_boundaries.push(gpui::WrapBoundary {
+                run_ix: 0,
+                glyph_ix,
+            });
+        }
+        Arc::new(line)
+    }
 
-        let multi = selection_quad_bounds(point(px(50.), px(20.)), point(px(40.), px(60.)), bounds, px(20.));
-        assert_eq!(multi.len(), 3);
+    #[test]
+    fn wrap_boundary_has_two_carets_and_drag_includes_first_glyph() {
+        let bounds = Bounds::new(point(px(100.), px(20.)), size(px(50.), px(40.)));
+        for (align, x) in [
+            (TextAlign::Left, 100.),
+            (TextAlign::Center, 115.),
+            (TextAlign::Right, 130.),
+        ] {
+            let lines = visual_lines(&[wrapped("ABCDEfg", 5)], bounds, px(20.), align);
+            let start = point(px(x), px(40.));
+            let end = point(px(x + 20.), px(50.));
+            for (a, b) in [(start, end), (end, start)] {
+                assert_eq!(
+                    selection_range(&lines, 7, TextSelectionCoverage::Bounded, a, b, true),
+                    Some(5..7)
+                );
+            }
+            assert_eq!(
+                selection_quads(&lines, 5..7),
+                vec![Bounds::new(start, size(px(20.), px(20.)))]
+            );
+            assert_eq!(selection_quads(&lines, 0..5), vec![lines[0].bounds]);
+            assert_eq!(
+                selection_quads(&lines, 3..6),
+                vec![
+                    Bounds::new(point(px(130.), px(20.)), size(px(20.), px(20.))),
+                    Bounds::new(start, size(px(10.), px(20.)))
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn multi_click_and_links_share_aligned_glyphs_and_ignore_padding() {
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(50.), px(60.)));
+        let text = "前\nABCD 你文";
+        let lines = visual_lines(
+            &[wrapped("前", 5), wrapped("ABCD 你文", 5)],
+            bounds,
+            px(20.),
+            TextAlign::Right,
+        );
+        let glyph = point(px(32.), px(50.));
+        let blank = point(px(25.), px(50.));
+        let links = [(9..12, "link".to_string())];
         assert_eq!(
-            multi[0],
-            Bounds::from_corners(point(px(50.), px(20.)), point(px(210.), px(40.)))
+            link_at_position(&lines, &links, glyph).as_deref(),
+            Some("link")
+        );
+        assert_eq!(link_at_position(&lines, &links, blank), None);
+        assert_eq!(click_range(text, &lines, blank, 2), None);
+        assert_eq!(&text[click_range(text, &lines, glyph, 2).unwrap()], "你");
+        assert_eq!(
+            &text[click_range(text, &lines, glyph, 3).unwrap()],
+            "ABCD 你文"
+        );
+        assert_eq!(selection_quads(&lines, 0..text.len()).len(), 3);
+        let lines = visual_lines(&[wrapped("ABCDEfg", 5)], bounds, px(20.), TextAlign::Center);
+        assert_eq!(
+            click_range("ABCDEfg", &lines, point(px(30.), px(30.)), 2),
+            Some(0..7)
+        );
+    }
+
+    #[test]
+    fn cross_screen_endpoints_use_document_order_not_the_other_endpoints_y() {
+        let bounds = Bounds::new(point(px(100.), px(200.)), size(px(100.), px(20.)));
+        let lines = visual_lines(&[wrapped("abcde", 5)], bounds, px(20.), TextAlign::Right);
+        let hidden = point(px(100.), px(66000.));
+        let cursor = point(px(170.), px(204.));
+        assert_eq!(
+            selection_range(
+                &lines,
+                5,
+                TextSelectionCoverage::ToEnd,
+                hidden,
+                cursor,
+                false
+            ),
+            Some(2..5)
         );
         assert_eq!(
-            multi[1],
-            Bounds::from_corners(point(px(10.), px(40.)), point(px(210.), px(60.)))
+            selection_range(
+                &lines,
+                5,
+                TextSelectionCoverage::FromStart,
+                cursor,
+                hidden,
+                true
+            ),
+            Some(0..2)
         );
         assert_eq!(
-            multi[2],
-            Bounds::from_corners(point(px(10.), px(60.)), point(px(40.), px(80.)))
+            selection_range(
+                &lines,
+                5,
+                TextSelectionCoverage::Full,
+                hidden,
+                cursor,
+                false
+            ),
+            Some(0..5)
         );
     }
 
     #[test]
     fn small_click_delta_distinguishes_click_from_drag() {
-        assert!(is_small_click_delta(point(px(10.), px(10.)), point(px(12.), px(13.))));
-        assert!(!is_small_click_delta(point(px(10.), px(10.)), point(px(20.), px(10.))));
+        assert!(is_small_click_delta(
+            point(px(10.), px(10.)),
+            point(px(12.), px(13.))
+        ));
+        assert!(!is_small_click_delta(
+            point(px(10.), px(10.)),
+            point(px(20.), px(10.))
+        ));
     }
 
     #[test]
@@ -894,5 +1507,53 @@ mod tests {
         set_pending_context_link(target);
         clear_pending_context_link();
         assert!(take_pending_context_link().is_none());
+    }
+
+    #[test]
+    fn hidden_endpoint_geometry_preserves_side_order_and_resolve_invariance() {
+        let viewport = Bounds::new(point(px(260.), px(52.)), size(px(900.), px(768.)));
+        let scroll_a = ListOffset {
+            item_ix: 120,
+            offset_in_item: px(12.5),
+        };
+        let scroll_b = ListOffset {
+            item_ix: 118,
+            offset_in_item: px(3.25),
+        };
+        let tag_a = hidden_scroll_tag(scroll_a);
+        let tag_b = hidden_scroll_tag(scroll_b);
+        assert_ne!(tag_a, tag_b);
+        assert_eq!(tag_a, hidden_scroll_tag(scroll_a));
+
+        // Off-screen bottom anchor resolves far below the viewport, and resolve() stays
+        // bit-exact constant across scroll ticks while (bounds, scroll_offset) advances.
+        let (below_a_bounds, below_a_off) =
+            hidden_endpoint_geometry(viewport, HiddenPlacement::Below, 0, tag_a);
+        let (below_b_bounds, below_b_off) =
+            hidden_endpoint_geometry(viewport, HiddenPlacement::Below, 0, tag_b);
+        assert!(below_a_bounds.top() > viewport.bottom() + px(10_000.));
+        assert_ne!((below_a_bounds, below_a_off), (below_b_bounds, below_b_off));
+        assert_eq!(
+            below_a_bounds.origin + below_a_off,
+            below_b_bounds.origin + below_b_off
+        );
+
+        // Multiple off-screen runs preserve strictly monotonic Y order on both sides.
+        let (below_next_bounds, below_next_off) =
+            hidden_endpoint_geometry(viewport, HiddenPlacement::Below, 1, tag_a);
+        assert!(
+            (below_a_bounds.origin + below_a_off).y < (below_next_bounds.origin + below_next_off).y
+        );
+
+        let (above_first_bounds, above_first_off) =
+            hidden_endpoint_geometry(viewport, HiddenPlacement::Above, 2, tag_a);
+        let (above_second_bounds, above_second_off) =
+            hidden_endpoint_geometry(viewport, HiddenPlacement::Above, 1, tag_a);
+        assert!(above_first_bounds.bottom() < viewport.top() - px(10_000.));
+        assert!(above_second_bounds.bottom() < viewport.top() - px(10_000.));
+        assert!(
+            (above_first_bounds.origin + above_first_off).y
+                < (above_second_bounds.origin + above_second_off).y
+        );
     }
 }

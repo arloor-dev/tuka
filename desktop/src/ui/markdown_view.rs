@@ -7,7 +7,7 @@ use crate::ui::app_shell::{copy_button, copy_button_lazy};
 use crate::ui::image_cache::{fit_inline_box, lookup_image_dimensions};
 use crate::ui::image_viewer::{ImagePreviewItem, OnPreviewImage, resolve_markdown_image_source};
 use crate::ui::mermaid;
-use crate::ui::selectable_text::{SelectableRichText, selectable_text};
+use crate::ui::selectable_text::{CellSurface, SelectableRichText, TableClicks, selectable_text};
 use crate::ui::theme::typography;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -505,6 +505,7 @@ fn render_piece(
                     &id,
                     spans,
                     has_interactive_or_media,
+                    None,
                     workspace_root,
                     api,
                     on_preview_image,
@@ -524,6 +525,7 @@ fn render_piece(
                 &id,
                 spans,
                 true,
+                None,
                 workspace_root,
                 api,
                 on_preview_image,
@@ -879,9 +881,11 @@ fn render_native_table(
         .w_full()
         .min_w(min_table_width);
 
+    let clicks = TableClicks::default();
     let start = slice.as_ref().map_or(0, |s| s.index * 20);
     if has_header && start == 0 {
         let mut header_row = h_flex()
+            .items_stretch()
             .id(named_id(format!("{id}:thead")))
             .role(Role::Row)
             .aria_row_index(1)
@@ -900,7 +904,8 @@ fn render_native_table(
             } else {
                 px(if compact { 44. } else { 64. })
             };
-            let cell = aligned_cell(alignments.get(col).copied().unwrap_or(CellAlign::Left))
+            let col_align = alignments.get(col).copied().unwrap_or(CellAlign::Left);
+            let cell = aligned_cell(col_align)
                 .id(named_id(format!("{id}:th:{col}")))
                 .role(Role::ColumnHeader)
                 .aria_row_index(1)
@@ -925,6 +930,7 @@ fn render_native_table(
                     &cell_id,
                     spans,
                     true,
+                    Some((col_align, &clicks)),
                     workspace_root,
                     api,
                     on_preview_image,
@@ -945,6 +951,7 @@ fn render_native_table(
         let aria_row = row_idx + 1 + usize::from(has_header);
         let is_last = row_idx + 1 == row_count;
         let mut r = h_flex()
+            .items_stretch()
             .id(named_id(format!("{id}:tr:{row_idx}")))
             .role(Role::Row)
             .aria_row_index(aria_row)
@@ -968,7 +975,8 @@ fn render_native_table(
             } else {
                 px(if compact { 44. } else { 64. })
             };
-            let cell = aligned_cell(alignments.get(col).copied().unwrap_or(CellAlign::Left))
+            let col_align = alignments.get(col).copied().unwrap_or(CellAlign::Left);
+            let cell = aligned_cell(col_align)
                 .id(named_id(format!("{id}:td:{row_idx}:{col}")))
                 .role(Role::Cell)
                 .aria_row_index(aria_row)
@@ -992,6 +1000,7 @@ fn render_native_table(
                     &cell_id,
                     spans,
                     true,
+                    Some((col_align, &clicks)),
                     workspace_root,
                     api,
                     on_preview_image,
@@ -1380,9 +1389,9 @@ impl RenderOnce for HorizontalViewport {
 
 fn aligned_cell(align: CellAlign) -> gpui::Div {
     match align {
-        CellAlign::Center => div().text_center(),
-        CellAlign::Right => div().text_right(),
-        CellAlign::Left => div().text_left(),
+        CellAlign::Center => v_flex().justify_center().text_center(),
+        CellAlign::Right => v_flex().justify_center().text_right(),
+        CellAlign::Left => v_flex().justify_center().text_left(),
     }
 }
 
@@ -1815,12 +1824,16 @@ fn render_inline_text_segment(
     seg_id: &str,
     spans: &[InlineSpan],
     expose_text_nodes: bool,
+    cell: Option<(CellSurface, &TableClicks)>,
     workspace_root: &str,
     cx: &App,
 ) -> AnyElement {
     let run = build_rich_inline_run(spans, cx);
     let spoken = run.text.replace('\u{2009}', "");
     let mut selectable = SelectableRichText::new(named_id(format!("{seg_id}:sel")), run.text);
+    if let Some((surface, clicks)) = cell {
+        selectable = selectable.in_table_cell(surface, clicks);
+    }
     if !run.highlights.is_empty() {
         selectable = selectable.with_highlights(run.highlights);
     }
@@ -1828,18 +1841,17 @@ fn render_inline_text_segment(
         selectable = selectable.with_links(run.links, workspace_root.to_owned());
     }
     let content = selectable.into_any_element();
-
+    // Keep the selection surface full width even when the glyphs are centered or right-aligned.
+    let container = div().w_full().min_w_0();
     if expose_text_nodes {
-        div()
+        container
             .id(named_id(format!("{seg_id}:text")))
             .role(Role::Label)
             .aria_label(spoken)
-            .w_full()
-            .min_w_0()
             .child(content)
             .into_any_element()
     } else {
-        div().w_full().min_w_0().child(content).into_any_element()
+        container.child(content).into_any_element()
     }
 }
 
@@ -1989,6 +2001,7 @@ fn render_inline_spans(
     block_id: &str,
     spans: &[InlineSpan],
     expose_text_nodes: bool,
+    cell: Option<(CellAlign, &TableClicks)>,
     workspace_root: &str,
     api: &ApiClient,
     on_preview_image: Option<&OnPreviewImage>,
@@ -1997,10 +2010,21 @@ fn render_inline_spans(
     // Render contiguous non-image spans as a single selectable GPUI rich text element
     // so bold, italic, code, and links wrap continuously without breaking Chinese punctuation.
     if !spans.iter().any(|s| matches!(s, InlineSpan::Image { .. })) {
-        return render_inline_text_segment(block_id, spans, expose_text_nodes, workspace_root, cx);
+        return render_inline_text_segment(
+            block_id,
+            spans,
+            expose_text_nodes,
+            cell.map(|(_, clicks)| (CellSurface::Whole, clicks)),
+            workspace_root,
+            cx,
+        );
     }
 
-    let mut stack = v_flex().w_full().min_w_0().gap_2();
+    let mut stack = match cell.map_or(CellAlign::Left, |(align, _)| align) {
+        CellAlign::Left => v_flex().w_full().min_w_0().gap_2(),
+        CellAlign::Center => v_flex().w_full().min_w_0().items_center().gap_2(),
+        CellAlign::Right => v_flex().w_full().min_w_0().items_end().gap_2(),
+    };
     let mut seg_start = 0usize;
     let mut seg_idx = 0usize;
     for (idx, span) in spans.iter().enumerate() {
@@ -2012,6 +2036,7 @@ fn render_inline_spans(
                     &seg_id,
                     &spans[seg_start..idx],
                     expose_text_nodes,
+                    cell.map(|(_, clicks)| (CellSurface::TextSegment, clicks)),
                     workspace_root,
                     cx,
                 ));
@@ -2034,6 +2059,7 @@ fn render_inline_spans(
             &seg_id,
             &spans[seg_start..],
             expose_text_nodes,
+            cell.map(|(_, clicks)| (CellSurface::TextSegment, clicks)),
             workspace_root,
             cx,
         ));
