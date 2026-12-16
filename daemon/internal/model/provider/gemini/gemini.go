@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -152,7 +153,11 @@ func (b *Backend) DiscoverModels(ctx context.Context) ([]tukemodel.ModelDescript
 	}
 	var out []tukemodel.ModelDescriptor
 	seen := map[string]bool{}
-	for m, err := range client.Models.All(ctx) {
+	models := client.Models.All(ctx)
+	if !b.cfg.UseDeveloperAPI {
+		models = vertexPublisherModels(ctx, client.ClientConfig())
+	}
+	for m, err := range models {
 		if err != nil {
 			return nil, err
 		}
@@ -188,6 +193,47 @@ func (b *Backend) DiscoverModels(ctx context.Context) ([]tukemodel.ModelDescript
 		return nil, tukemodel.ErrNoCatalogModels
 	}
 	return out, nil
+}
+
+// The SDK's Vertex model converter discards inputTokenLimit and outputTokenLimit.
+// Read publisher pages before conversion, using the same authenticated client.
+func vertexPublisherModels(ctx context.Context, cfg genai.ClientConfig) iter.Seq2[*genai.Model, error] {
+	return func(yield func(*genai.Model, error) bool) {
+		client, err := genai.NewInternalAPIClient(ctx, &cfg)
+		if err != nil {
+			yield(nil, err)
+			return
+		}
+		const endpoint = "publishers/google/models"
+		for path := endpoint; ; {
+			raw, err := genai.SendRequest(ctx, client, path, http.MethodGet, nil, &genai.HTTPOptions{})
+			if err != nil {
+				yield(nil, err)
+				return
+			}
+			// Vertex supportedActions is an object; genai.Model expects an
+			// array on the Developer API. Read just the shared catalog fields.
+			rows, ok := raw["publisherModels"].([]any)
+			if !ok {
+				rows, _ = raw["models"].([]any)
+			}
+			for _, row := range rows {
+				fields, _ := row.(map[string]any)
+				name, _ := fields["name"].(string)
+				display, _ := fields["displayName"].(string)
+				input, _ := fields["inputTokenLimit"].(float64)
+				output, _ := fields["outputTokenLimit"].(float64)
+				if !yield(&genai.Model{Name: name, DisplayName: display, InputTokenLimit: int32(input), OutputTokenLimit: int32(output)}, nil) {
+					return
+				}
+			}
+			token, _ := raw["nextPageToken"].(string)
+			if token == "" {
+				return
+			}
+			path = endpoint + "?pageToken=" + url.QueryEscape(token)
+		}
+	}
 }
 
 func (b *Backend) Capabilities(_ context.Context, modelID string) (tukemodel.Capabilities, error) {
@@ -952,7 +998,7 @@ func sanitizeReplayPart(part *genai.Part) *genai.Part {
 	cp := *part
 	// Vertex AI rejects PartMetadata on input parts.
 	cp.PartMetadata = nil
-	if cp.FunctionCall == nil && cp.Text == "" && cp.InlineData == nil && cp.FileData == nil &&
+	if len(cp.ThoughtSignature) == 0 && cp.FunctionCall == nil && cp.Text == "" && cp.InlineData == nil && cp.FileData == nil &&
 		cp.ExecutableCode == nil && cp.CodeExecutionResult == nil && cp.ToolCall == nil && cp.ToolResponse == nil {
 		return nil
 	}
@@ -1222,7 +1268,7 @@ func (b *Backend) runStream(
 				}
 
 			case len(part.ThoughtSignature) > 0:
-				rawParts.attachOrphanSignature(part.ThoughtSignature)
+				rawParts.addPart(part)
 			}
 		}
 	}
@@ -1285,51 +1331,24 @@ type partAccumulator struct {
 }
 
 func (a *partAccumulator) addPart(part *genai.Part) {
-	if part == nil {
-		return
-	}
-	cp := *part
-	cp.PartMetadata = nil
-	if len(part.ThoughtSignature) > 0 {
-		cp.ThoughtSignature = append([]byte(nil), part.ThoughtSignature...)
-	}
-
-	if cp.FunctionCall != nil {
-		a.parts = append(a.parts, &cp)
-		return
-	}
-
-	// Merge contiguous text or thought deltas into a single Part while preserving
-	// every distinct ThoughtSignature boundary.
-	if cp.Text != "" || len(cp.ThoughtSignature) > 0 {
+	// Signatures are positional, including an empty trailing part. Only
+	// coalesce unsigned text deltas belonging to the same kind of content.
+	if len(part.ThoughtSignature) == 0 && part.FunctionCall == nil {
+		if part.Text == "" {
+			return
+		}
 		if len(a.parts) > 0 {
 			last := a.parts[len(a.parts)-1]
-			if last.FunctionCall == nil && last.Thought == cp.Thought && len(last.ThoughtSignature) == 0 {
-				last.Text += cp.Text
-				if len(cp.ThoughtSignature) > 0 {
-					last.ThoughtSignature = cp.ThoughtSignature
-				}
+			if last.FunctionCall == nil && last.Thought == part.Thought && len(last.ThoughtSignature) == 0 {
+				last.Text += part.Text
 				return
 			}
 		}
-		if cp.Text == "" && len(cp.ThoughtSignature) > 0 {
-			a.attachOrphanSignature(cp.ThoughtSignature)
-			return
-		}
-		a.parts = append(a.parts, &cp)
 	}
-}
-
-func (a *partAccumulator) attachOrphanSignature(sig []byte) {
-	if len(sig) == 0 || len(a.parts) == 0 {
-		return
-	}
-	for i := len(a.parts) - 1; i >= 0; i-- {
-		if len(a.parts[i].ThoughtSignature) == 0 {
-			a.parts[i].ThoughtSignature = append([]byte(nil), sig...)
-			return
-		}
-	}
+	cp := *part
+	cp.PartMetadata = nil
+	cp.ThoughtSignature = slices.Clone(part.ThoughtSignature)
+	a.parts = append(a.parts, &cp)
 }
 
 func (a *partAccumulator) hasAnySignature() bool {

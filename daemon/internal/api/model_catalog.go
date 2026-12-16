@@ -57,7 +57,7 @@ type cachedCatalog struct {
 
 const (
 	catalogTTL     = 6 * time.Hour
-	catalogVersion = 3 // v2 omitted OpenCode Go input limits and advertised reasoning defaults.
+	catalogVersion = 4 // v3 discarded Vertex publisher token limits.
 )
 
 type CatalogProfile struct {
@@ -71,6 +71,7 @@ type CatalogProfile struct {
 // NewCatalogProfile identifies the effective connection. Only the hash is
 // retained; draft credentials never enter the shared cache.
 func NewCatalogProfile(source, credential, baseURL, project, location, credentialsFile string) CatalogProfile {
+	var vertexOfficial bool
 	switch source {
 	case "openai", "openaiOAuth":
 		baseURL = cmp.Or(baseURL, openairesponses.DefaultBaseURL)
@@ -81,10 +82,12 @@ func NewCatalogProfile(source, credential, baseURL, project, location, credentia
 	case "googleAiStudio":
 		baseURL = cmp.Or(baseURL, gemini.DeveloperBaseURL)
 	case "gemini":
+		// Keep the actual endpoint in the cache identity, including for regional hosts.
+		vertexOfficial = baseURL == "" || strings.TrimRight(baseURL, "/") == strings.TrimRight(gemini.DefaultBaseURLForLocation(location), "/")
 		if credential == "" && project != "" && credentialsFile == "" {
 			// The implicit ADC identity may change across launches. Let each
 			// runtime discover privately rather than share a disk snapshot.
-			return CatalogProfile{official: baseURL == "", source: "gemini", private: true}
+			return CatalogProfile{official: vertexOfficial, source: "gemini", private: true}
 		}
 		location = cmp.Or(location, gemini.DefaultLocation)
 	case "deepseek":
@@ -107,9 +110,9 @@ func NewCatalogProfile(source, credential, baseURL, project, location, credentia
 		}
 	}
 	key, _ := json.Marshal([]string{source, strings.TrimSpace(credential), strings.TrimRight(strings.TrimSpace(baseURL), "/"), project, location, credentialsFile, credentialVersion})
-	official := map[string]string{"openai": openairesponses.DefaultBaseURL, "deepseek": deepseek.DefaultBaseURL, "googleAiStudio": gemini.DeveloperBaseURL, "gemini": ""}
+	official := map[string]string{"openai": openairesponses.DefaultBaseURL, "deepseek": deepseek.DefaultBaseURL, "googleAiStudio": gemini.DeveloperBaseURL}
 	endpoint, known := official[source]
-	return CatalogProfile{official: known && strings.TrimRight(baseURL, "/") == endpoint, source: source, identity: fmt.Sprintf("%x", sha256.Sum256(key))}
+	return CatalogProfile{official: vertexOfficial || known && strings.TrimRight(baseURL, "/") == endpoint, source: source, identity: fmt.Sprintf("%x", sha256.Sum256(key))}
 }
 
 // OAuthCatalogProfile scopes discovery to the selected ChatGPT account.
@@ -278,6 +281,15 @@ func (p CatalogProfile) fallback(id string, l model.TokenLimits) model.TokenLimi
 		}
 	case "gemini", "googleAiStudio":
 		switch id {
+		case "gemini-4-hydrogen", "gemini-4-neon", "gemini-4-neon-cyber-permissive", "gemini-4-carbon", "gemini-4-argon":
+			// Gemini 4 shares one window between input, thinking and output.
+			l.Context = 1048576
+		case "gemini-3.1-pro-preview", "gemini-3-flash-preview", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite",
+			"gemini-3.5-flash", "gemini-3.6-flash", "gemini-3.7-flash", "gemini-3.8-flash":
+			l.Input = 1048576
+			if l.Output <= 0 {
+				l.Output = 65536
+			}
 		case "gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-flash-lite":
 			l.Input = 1048576
 			if l.Output <= 0 {

@@ -324,7 +324,10 @@ func TestResponsesRequestUsesRoleSpecificTextTypesAndDecodesStream(t *testing.T)
 		t.Fatalf("usage = %#v", usage)
 	}
 	if done == nil || done.ResponseID != "resp_1" || done.Model != "gpt-5.6-test-2026" ||
-		done.Finish.Reason != "tool_call" || len(done.OpaqueItems) != 1 {
+		done.Finish.Reason != "tool_call" || len(done.OpaqueItems) != 3 ||
+		!bytes.Contains(done.OpaqueItems[0], []byte("next-ciphertext")) ||
+		!bytes.Contains(done.OpaqueItems[1], []byte("Calling tool.")) ||
+		!bytes.Contains(done.OpaqueItems[2], []byte("call_1")) {
 		t.Fatalf("done = %#v", done)
 	}
 }
@@ -421,7 +424,7 @@ func TestResponsesAcceptsAndReplaysHostedWebSearchCall(t *testing.T) {
 			hostedStatuses = append(hostedStatuses, *event.HostedTool)
 		}
 	}
-	if text != "Search-backed answer." || done == nil || len(done.OpaqueItems) != 1 ||
+	if text != "Search-backed answer." || done == nil || len(done.OpaqueItems) != 2 ||
 		string(done.OpaqueItems[0]) != string(webSearchItem) {
 		t.Fatalf("text = %q, done = %#v", text, done)
 	}
@@ -664,8 +667,8 @@ func TestResponsesToleratesMissingItemIDsInCompletedResponse(t *testing.T) {
 			done = &copy
 		}
 	}
-	if text != "compatible" || done == nil || len(done.OpaqueItems) != 1 ||
-		string(done.OpaqueItems[0]) != string(reasoningWithID) {
+	if text != "compatible" || done == nil || len(done.OpaqueItems) != 2 ||
+		string(done.OpaqueItems[0]) != string(reasoningWithID) || !bytes.Contains(done.OpaqueItems[1], []byte("msg_compat")) {
 		t.Fatalf("text = %q, done = %#v", text, done)
 	}
 }
@@ -798,7 +801,7 @@ func TestResponsesIgnoresUnexpectedCompactionOutput(t *testing.T) {
 		Model: "gpt-test", Messages: []tukemodel.Message{{Role: "user", Content: "hello"}},
 		Thinking: tukemodel.ThinkingRequest{PreserveItems: true},
 	})
-	if turn.text != "valid answer" || len(turn.opaque) != 0 {
+	if turn.text != "valid answer" || len(turn.opaque) != 1 || !bytes.Contains(turn.opaque[0], []byte("valid answer")) {
 		t.Fatalf("unexpected decoded response: %+v", turn)
 	}
 }
@@ -1797,6 +1800,92 @@ func TestToolChoiceNonePreservesToolsAndHostedTools(t *testing.T) {
 			tools, _ := nonePayload["tools"].([]any)
 			if len(tools) != 2 {
 				t.Fatalf("expected hosted web_search + Read function preserved, got %#v", nonePayload["tools"])
+			}
+		})
+	}
+}
+
+func TestResponsesOrderedReplay(t *testing.T) {
+	for _, profile := range []ProviderProfile{openAIProfile(), OpenAIOAuthProfile()} {
+		t.Run(fmt.Sprintf("oauth=%v", profile.ForceStoreFalse), func(t *testing.T) {
+			b := mustBackend(t, Config{Profile: &profile, APIKey: func(context.Context) (string, error) { return "fixture", nil }})
+			// The reasoning is only available at completion, after the calls.
+			// The first phase is only available in item.added, and the final
+			// message has no text deltas.
+			w := httptest.NewRecorder()
+			emitSSE(t, w, "response.output_item.added", map[string]any{"output_index": 0, "item": json.RawMessage(`{"type":"message","id":"m0","role":"assistant","phase":"commentary","content":[]}`)})
+			emitSSE(t, w, "response.output_text.delta", map[string]any{"output_index": 0, "item_id": "m0", "delta": "检查中"})
+			output := []json.RawMessage{
+				json.RawMessage(`{"type":"message","id":"m0","role":"assistant","content":[{"type":"output_text","text":"检查中"}]}`),
+				json.RawMessage(`{"type":"reasoning","id":"r","encrypted_content":"cipher","summary":[]}`),
+				json.RawMessage(`{"type":"function_call","id":"f1","call_id":"c1","name":"lookup","arguments":"{}"}`),
+				json.RawMessage(`{"type":"message","id":"m1","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"完成"}]}`),
+				json.RawMessage(`{"type":"function_call","id":"f2","call_id":"c2","name":"lookup","arguments":"{}"}`),
+			}
+			for _, index := range []int{2, 4} {
+				emitSSE(t, w, "response.output_item.done", map[string]any{"output_index": index, "item": output[index]})
+			}
+			emitSSE(t, w, "response.completed", map[string]any{"response": map[string]any{"id": "resp", "status": "completed", "output": output}})
+			msg := tukemodel.Message{Role: "assistant"}
+			for e, err := range b.decode(t.Context(), func() {}, w.Result(), "", "", "", true, false) {
+				if err != nil {
+					t.Fatal(err)
+				}
+				switch e.Type {
+				case tukemodel.EventTextDelta:
+					msg.Content += e.Delta
+				case tukemodel.EventToolCallEnd:
+					msg.ToolCalls = append(msg.ToolCalls, *e.ToolCall)
+				case tukemodel.EventResponseDone:
+					msg.RawItems, err = json.Marshal(e.OpaqueItems)
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if msg.Content != "检查中完成" || len(msg.ToolCalls) != 2 {
+				t.Fatalf("decoded content = %+v", msg)
+			}
+			msg.SourceNote = "sources"
+			msg.Content += msg.SourceNote
+			projected, err := b.PromptInput(tukemodel.Request{Messages: []tukemodel.Message{msg}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := projected.Messages[0]; got.OpaqueReplay != 1 || got.Content != msg.Content || len(got.ToolCalls) != 2 || len(got.ReplayText) != 0 {
+				t.Fatalf("double-counted replay: %+v", got)
+			}
+			items, err := b.responseInputItems(t.Context(), msg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := json.Marshal(items)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var input []struct {
+				Type, Phase      string
+				EncryptedContent string `json:"encrypted_content"`
+				CallID           string `json:"call_id"`
+				Content          []struct{ Text string }
+			}
+			if err := json.Unmarshal(raw, &input); err != nil {
+				t.Fatal(err)
+			}
+			if len(input) != 6 || input[0].Phase != "commentary" || input[0].Content[0].Text != "检查中" ||
+				input[1].Type != "reasoning" || input[1].EncryptedContent != "cipher" ||
+				input[2].Type != "function_call" || input[2].CallID != "c1" || input[3].Phase != "final_answer" || input[3].Content[0].Text != "完成" ||
+				input[4].Type != "function_call" || input[4].CallID != "c2" || input[5].Content[0].Text != "sources" {
+				t.Fatalf("unexpected replay: %s", raw)
+			}
+			// Dropping a call during history normalization must not revive it.
+			msg.ToolCalls = msg.ToolCalls[1:]
+			items, err = b.responseInputItems(t.Context(), msg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(items) != 5 || items[3].OfFunctionCall == nil || items[3].OfFunctionCall.CallID != "c2" {
+				t.Fatalf("unexpected filtered replay: %v", items)
 			}
 		})
 	}

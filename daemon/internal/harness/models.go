@@ -255,14 +255,14 @@ func buildModelStack(
 	subagentLLM := &adkbridge.Bridge{
 		Backend: backend, DefaultModel: modelName, Observer: observer, Enricher: enricher,
 		ContextEstimator: &contextusage.Estimator{},
-		// Gemini validates thought signatures on function calls during tool replay.
-		Thinking: tukemodel.ThinkingRequest{Level: tukemodel.ThinkingLow, PreserveItems: providerID == ProviderGemini},
+		// Multi-step workers need the same provider continuation state as the main agent.
+		Thinking: tukemodel.ThinkingRequest{Level: tukemodel.ThinkingLow, PreserveItems: true},
 	}
 	if providerID == ProviderOpenCodeGo {
 		// Effort support varies across gateway models. Auxiliary calls should
 		// not force low/none on models which only accept high or max.
 		auxiliaryLLM.Thinking.Level = tukemodel.ThinkingAuto
-		subagentLLM.Thinking = tukemodel.ThinkingRequest{Level: tukemodel.ThinkingAuto, PreserveItems: true}
+		subagentLLM.Thinking.Level = tukemodel.ThinkingAuto
 	}
 	mainLLM.CacheSafeForkCompaction = contextcompact.NormalizeMode(modelCfg.CompactionMode) == contextcompact.ModeCacheSafeFork
 	subagentLLM.CacheSafeForkCompaction = mainLLM.CacheSafeForkCompaction

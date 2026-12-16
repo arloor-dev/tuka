@@ -312,6 +312,39 @@ func TestBuiltinLimitsMatchOnlyKnownEndpoints(t *testing.T) {
 	}
 }
 
+func TestGeminiPublishedLimits(t *testing.T) {
+	profile := NewCatalogProfile("gemini", "fixture", "", "", "", "")
+	runtime := ModelRuntime{CatalogProfile: func() CatalogProfile { return profile }}
+	for _, tc := range []struct {
+		id           string
+		remote, want model.TokenLimits
+	}{
+		{"gemini-4-hydrogen", model.TokenLimits{}, model.TokenLimits{Context: 1048576, Source: "builtin"}},
+		{"gemini-4-neon", model.TokenLimits{Output: 9000}, model.TokenLimits{Context: 1048576, Output: 9000, Source: "builtin"}},
+		{"gemini-3.8-flash", model.TokenLimits{}, model.TokenLimits{Input: 1048576, Output: 65536, Source: "builtin"}},
+		{"gemini-3.1-pro-preview", model.TokenLimits{Input: 8192, Output: 4096}, model.TokenLimits{Input: 8192, Output: 4096, Source: "remote"}},
+		{"gemini-4-hydrogen-custom", model.TokenLimits{}, model.TokenLimits{}},
+	} {
+		catalog := modelCatalog{Models: []catalogOption{{ID: tc.id, Limits: tc.remote}}}
+		if got := catalog.limitsFor(runtime, tc.id); got != tc.want {
+			t.Errorf("%s runtime limits = %+v, want %+v", tc.id, got, tc.want)
+		}
+		want := tc.want
+		want.Source = ""
+		if got := catalog.forPicker(profile).tokenLimits(tc.id); got != want {
+			t.Errorf("%s picker limits = %+v, want %+v", tc.id, got, want)
+		}
+	}
+	regional := NewCatalogProfile("gemini", "", "https://us-central1-aiplatform.googleapis.com", "project", "us-central1", "")
+	if got := regional.fallback("gemini-4-hydrogen", model.TokenLimits{}); got.Context != 1048576 {
+		t.Fatalf("missing regional Vertex fallback: %+v", got)
+	}
+	gateway := NewCatalogProfile("gemini", "fixture", "https://proxy.example", "", "", "")
+	if got := gateway.fallback("gemini-4-hydrogen", model.TokenLimits{}); got.HasInputBudget() {
+		t.Fatalf("applied official limits to proxy: %+v", got)
+	}
+}
+
 func TestCatalogPickerSortPreservesRawModelsAndLimits(t *testing.T) {
 	raw := modelCatalog{Default: "recommended", Models: []catalogOption{
 		{ID: "gpt-3.5"}, {ID: "gpt-5-2026-01-01"}, {ID: "gpt-4o"}, {ID: "gpt-5"},

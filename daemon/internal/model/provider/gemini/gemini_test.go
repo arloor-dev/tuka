@@ -195,6 +195,66 @@ func TestStreamGoogleAIStudio(t *testing.T) {
 	}
 }
 
+func TestSignedPartBoundariesSurviveStreamReplay(t *testing.T) {
+	for _, studio := range []bool{true, false} {
+		t.Run(fmt.Sprintf("studio=%v", studio), func(t *testing.T) {
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if requests.Add(1) == 1 {
+					writeSSEChunks(w,
+						`{"candidates":[{"content":{"role":"model","parts":[{"text":"hello"},{"text":"world","thoughtSignature":"YQ=="}]}}]}`,
+						`{"candidates":[{"content":{"role":"model","parts":[{"text":"","thoughtSignature":"Yg=="},{"text":"last"},{"thought":true,"thoughtSignature":"Yw=="},{"text":"","thoughtSignature":"ZA=="}]},"finishReason":"STOP"}]}`)
+					return
+				}
+				var req struct {
+					Contents []*genai.Content `json:"contents"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Contents) != 3 {
+					t.Errorf("decode continuation: %v, contents=%v", err, req.Contents)
+				} else {
+					parts := req.Contents[1].Parts
+					if len(parts) != 6 {
+						t.Errorf("got %d parts, want 6", len(parts))
+					} else {
+						for i, want := range []struct {
+							text, sig string
+							thought   bool
+						}{
+							{"hello", "", false}, {"world", "a", false}, {"", "b", false}, {"last", "", false}, {"", "c", true}, {"", "d", false},
+						} {
+							if p := parts[i]; p.Text != want.text || string(p.ThoughtSignature) != want.sig || p.Thought != want.thought {
+								t.Errorf("part %d = %+v, want %+v", i, p, want)
+							}
+						}
+					}
+				}
+				writeSSEChunks(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"done"}]},"finishReason":"STOP"}]}`)
+			}))
+			defer server.Close()
+			b, err := New(Config{UseDeveloperAPI: studio, BaseURL: server.URL, HTTPClient: server.Client(), APIKey: func(context.Context) (string, error) { return "fixture", nil }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			bridge := &adkbridge.Bridge{Backend: b, DefaultModel: DefaultModel, Thinking: tukemodel.ThinkingRequest{PreserveItems: true}}
+			req := &adkmodel.LLMRequest{}
+			for _, text := range []string{"start", "continue"} {
+				req.Contents = append(req.Contents, genai.NewContentFromText(text, genai.RoleUser))
+				for resp, err := range bridge.GenerateContent(t.Context(), req, false) {
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !resp.Partial {
+						req.Contents = append(req.Contents, resp.Content)
+					}
+				}
+			}
+			if requests.Load() != 2 {
+				t.Fatalf("requests = %d", requests.Load())
+			}
+		})
+	}
+}
+
 func TestStreamProjectLocationOAuthAndToolReplayWithThoughtSignature(t *testing.T) {
 	sigBytes := []byte("opaque-gemini4-thought-signature")
 	sigB64 := base64.StdEncoding.EncodeToString(sigBytes)
@@ -758,6 +818,29 @@ func TestGenerateConfigPassesResponseMIMEType(t *testing.T) {
 	}
 }
 
+func TestVertexDiscoveryWithProjectCredentials(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1beta1/publishers/google/models" || r.Header.Get("Authorization") != "Bearer fixture" || r.Header.Get("X-Goog-User-Project") != "quota-project" {
+			t.Errorf("invalid Vertex publisher request path or authorization: %s", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"publisherModels":[{"name":"publishers/google/models/gemini-4-hydrogen","supportedActions":{"viewRestApi":{}}}]}`)
+	}))
+	defer server.Close()
+	creds := auth.NewCredentials(&auth.CredentialsOptions{
+		TokenProvider:          staticTokenProvider{token: "fixture"},
+		QuotaProjectIDProvider: auth.CredentialsPropertyFunc(func(context.Context) (string, error) { return "quota-project", nil }),
+	})
+	b, err := New(Config{Project: "project", BaseURL: server.URL, Credentials: creds, HTTPClient: server.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	models, err := b.DiscoverModels(t.Context())
+	if err != nil || len(models) != 1 || models[0].ID != "gemini-4-hydrogen" || models[0].TokenLimits.HasInputBudget() {
+		t.Fatalf("discovery should leave missing limits to the official endpoint fallback: %+v, %v", models, err)
+	}
+}
+
 func TestDiscoveryUsesSelectedGeminiAPI(t *testing.T) {
 	for _, studio := range []bool{false, true} {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -775,7 +858,17 @@ func TestDiscoveryUsesSelectedGeminiAPI(t *testing.T) {
 				if !strings.HasSuffix(r.URL.Path, "/publishers/google/models") {
 					t.Errorf("vertex path %q", r.URL.Path)
 				}
-				_, _ = fmt.Fprint(w, `{"publisherModels":[{"name":"publishers/google/models/gemini-4-hydrogen"}]}`)
+				if r.Header.Get("X-Goog-Api-Key") != "fixture" {
+					t.Error("missing Vertex API key")
+				}
+				switch token := r.URL.Query().Get("pageToken"); token {
+				case "":
+					_, _ = fmt.Fprint(w, `{"publisherModels":[{"name":"publishers/google/models/gemini-embedding-001"}],"nextPageToken":"a+b&c"}`)
+				case "a+b&c":
+					_, _ = fmt.Fprint(w, `{"publisherModels":[{"name":"publishers/google/models/gemini-4-hydrogen","supportedActions":{"viewRestApi":{}},"inputTokenLimit":32000,"outputTokenLimit":4096}]}`)
+				default:
+					t.Errorf("unexpected page token %q", token)
+				}
 			}
 		}))
 		b, err := New(Config{UseDeveloperAPI: studio, BaseURL: server.URL, HTTPClient: server.Client(), APIKey: func(context.Context) (string, error) { return "fixture", nil }})
@@ -787,7 +880,7 @@ func TestDiscoveryUsesSelectedGeminiAPI(t *testing.T) {
 		if err != nil || len(models) != 1 || models[0].ID != "gemini-4-hydrogen" || len(models[0].Capabilities.ThinkingLevels) != 4 {
 			t.Fatalf("studio=%v models=%+v err=%v", studio, models, err)
 		}
-		want := tukemodel.TokenLimits{}
+		want := tukemodel.TokenLimits{Input: 32000, Output: 4096}
 		if studio {
 			want = tukemodel.TokenLimits{Input: 1048576, Output: 65536}
 		}

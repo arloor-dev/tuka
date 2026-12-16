@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"math"
 	"mime"
 	"net/http"
@@ -102,6 +103,7 @@ type ProviderProfile struct {
 	SupportsXSearch                bool
 	SupportsCodeInterpreter        bool
 	SupportsCodexApplyPatch        bool
+	OrderedReplay                  bool
 }
 
 func openAIProfile() ProviderProfile {
@@ -115,7 +117,7 @@ func openAIProfile() ProviderProfile {
 		CacheWriteUsage:        true,
 		SupportsPromptCacheKey: true, SupportsPromptCacheDiagnostics: true,
 		SupportsJSONObjectFormat: true,
-		SupportsEncryptedItems:   true, SupportsReasoningSummary: true, SupportsStore: true,
+		SupportsEncryptedItems:   true, SupportsReasoningSummary: true, SupportsStore: true, OrderedReplay: true,
 	}
 }
 
@@ -781,6 +783,15 @@ func (b *Backend) normalizedReplay(rawItems json.RawMessage) ([]responses.Respon
 		}
 		var payloadKey string
 		switch item.Type {
+		case "message", "function_call":
+			if !b.profile.OrderedReplay || (item.Type == "message" && item.Role != "assistant") ||
+				(item.Type == "function_call" && item.CallID == "") {
+				return nil, contracts.E(contracts.ErrInvalidArgument, "invalid assistant replay item", nil)
+			}
+			// These are ordered positions, not revisions of opaque reasoning.
+			normalized = append(normalized, item)
+			normalizedPayloadKeys = append(normalizedPayloadKeys, "")
+			continue
 		case "reasoning":
 			if b.profile.SupportsEncryptedItems && item.EncryptedContent != "" {
 				payloadKey = item.Type + "\x00" + item.EncryptedContent
@@ -844,14 +855,50 @@ func (b *Backend) normalizedReplay(rawItems json.RawMessage) ([]responses.Respon
 	return normalized, nil
 }
 
+func assistantMessage(text, id string, phase responses.ResponseOutputMessagePhase) responses.ResponseInputItemUnionParam {
+	content := []responses.ResponseOutputMessageContentUnionParam{{OfOutputText: &responses.ResponseOutputTextParam{
+		Text: text, Annotations: []responses.ResponseOutputTextAnnotationUnionParam{},
+	}}}
+	item := responses.ResponseInputItemParamOfOutputMessage(content, id, responses.ResponseOutputMessageStatusCompleted)
+	item.OfOutputMessage.Phase = phase
+	return item
+}
+
 func (b *Backend) responseInputItems(ctx context.Context, message tukemodel.Message) (responses.ResponseInputParam, error) {
 	var items responses.ResponseInputParam
 	replay, err := b.normalizedReplay(message.RawItems)
 	if err != nil {
 		return nil, err
 	}
+	// ADK owns the tool calls. Only replay positions still present in history
+	// after tool filtering, and never duplicate their arguments in the signature.
+	calls := make(map[string]responses.ResponseInputItemUnionParam, len(message.ToolCalls))
+	for _, call := range message.ToolCalls {
+		if call.ID == "" || call.Name == "" || !json.Valid(call.Arguments) {
+			return nil, contracts.E(contracts.ErrInvalidArgument, "invalid "+b.profile.DisplayName+" function call replay", nil)
+		}
+		if b.profile.SupportsCodexApplyPatch && call.Name == codexApplyPatchName {
+			var args codexApplyPatchArgs
+			if err := json.Unmarshal(call.Arguments, &args); err == nil && args.Patch != nil {
+				calls[call.ID] = responses.ResponseInputItemParamOfCustomToolCall(call.ID, *args.Patch, call.Name)
+				continue
+			}
+		}
+		calls[call.ID] = responses.ResponseInputItemParamOfFunctionCall(string(call.Arguments), call.ID, call.Name)
+	}
 	for _, item := range replay {
-		items = append(items, item.ToParam())
+		switch item.Type {
+		case "function_call":
+			if call, ok := calls[item.CallID]; ok {
+				items = append(items, call)
+				delete(calls, item.CallID)
+			}
+		case "message":
+			items = append(items, item.ToParam())
+			message.Content = message.SourceNote
+		default:
+			items = append(items, item.ToParam())
+		}
 	}
 	switch message.Role {
 	case "system", "user":
@@ -926,27 +973,12 @@ func (b *Backend) responseInputItems(ctx context.Context, message tukemodel.Mess
 		items = append(items, item)
 	case "assistant":
 		if message.Content != "" {
-			outputText := responses.ResponseOutputTextParam{
-				Text:        message.Content,
-				Annotations: make([]responses.ResponseOutputTextAnnotationUnionParam, 0),
-			}
-			content := []responses.ResponseOutputMessageContentUnionParam{{OfOutputText: &outputText}}
-			items = append(items, responses.ResponseInputItemParamOfOutputMessage(
-				content, "", responses.ResponseOutputMessageStatusCompleted,
-			))
+			items = append(items, assistantMessage(message.Content, "", ""))
 		}
 		for _, call := range message.ToolCalls {
-			if call.ID == "" || call.Name == "" || !json.Valid(call.Arguments) {
-				return nil, contracts.E(contracts.ErrInvalidArgument, "invalid "+b.profile.DisplayName+" function call replay", nil)
+			if pending, ok := calls[call.ID]; ok {
+				items = append(items, pending)
 			}
-			if b.profile.SupportsCodexApplyPatch && call.Name == codexApplyPatchName {
-				var args codexApplyPatchArgs
-				if err := json.Unmarshal(call.Arguments, &args); err == nil && args.Patch != nil {
-					items = append(items, responses.ResponseInputItemParamOfCustomToolCall(call.ID, *args.Patch, call.Name))
-					continue
-				}
-			}
-			items = append(items, responses.ResponseInputItemParamOfFunctionCall(string(call.Arguments), call.ID, call.Name))
 		}
 	case "tool":
 		if message.ToolCallID == "" {
@@ -1030,6 +1062,9 @@ func (b *Backend) PromptInput(req tukemodel.Request) (tukemodel.Request, error) 
 		}
 		msg.RawItems = nil
 		for _, item := range replay {
+			if item.Type == "message" || item.Type == "function_call" {
+				continue // Already counted in the ADK message text and tool calls.
+			}
 			if item.EncryptedContent != "" || item.Type != "reasoning" {
 				// Hosted replay may also contain provider-side state we cannot count.
 				msg.OpaqueReplay++
@@ -1182,9 +1217,9 @@ type toolAccumulator struct {
 	ended       bool
 }
 
-type completedToolCall struct {
-	name      string
-	arguments string
+type streamedMessage struct {
+	phase responses.ResponseOutputMessagePhase
+	text  strings.Builder
 }
 
 type responseContentLocation struct {
@@ -1357,10 +1392,16 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 		outputIndexes := make(map[string]int)
 		tools := make(map[int]*toolAccumulator)
 		hostedCustomItems := make(map[int]hostedCustomTool)
-		completedTools := make(map[string]completedToolCall)
+		completedTools := make(map[string]bool)
+		messages := make(map[int]*streamedMessage)
 		opaqueItems := make(map[int]json.RawMessage)
 		citations := newResponseCitationCollector()
-		var opaqueIndexes []int
+		messageAt := func(index int) *streamedMessage {
+			if messages[index] == nil {
+				messages[index] = &streamedMessage{}
+			}
+			return messages[index]
+		}
 
 		fail := func(code contracts.ErrorCode, message string, cause error) {
 			yield(tukemodel.StreamEvent{}, contracts.E(code, message, cause))
@@ -1437,7 +1478,11 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 				}
 			}
 			switch item.Type {
-			case "message", "reasoning", "function_call", "compaction":
+			case "message":
+				if b.profile.OrderedReplay && item.Phase != "" {
+					messageAt(index).phase = item.Phase
+				}
+			case "reasoning", "function_call", "compaction":
 			default:
 				// Unknown output is not evidence of a clean initial prompt.
 				ranHostedTool = ranHostedTool || !isPatchCall(item)
@@ -1473,8 +1518,6 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 						currentIdentity.EncryptedContent == previousIdentity.EncryptedContent {
 						return item, nil
 					}
-				} else {
-					opaqueIndexes = append(opaqueIndexes, index)
 				}
 				opaqueItems[index] = append(json.RawMessage(nil), raw...)
 			}
@@ -1501,6 +1544,32 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 				rawType = textEndRawType
 			}
 			return yield(tukemodel.StreamEvent{Type: tukemodel.EventTextEnd, RawType: rawType}, nil)
+		}
+		// Some Responses endpoints send the text only in the completed item.
+		// Fill it in once, even when both item.done and response.completed arrive.
+		finishMessage := func(index int, item responses.ResponseOutputItemUnion, rawType string) bool {
+			if !b.profile.OrderedReplay || item.Type != "message" {
+				return true
+			}
+			msg := messageAt(index)
+			if msg.text.Len() > 0 {
+				return true
+			}
+			for _, part := range item.Content {
+				switch part.Type {
+				case "output_text":
+					msg.text.WriteString(part.Text)
+				case "refusal":
+					msg.text.WriteString(part.Refusal)
+				}
+			}
+			if msg.text.Len() == 0 {
+				return true
+			}
+			return closeThinking("") && closeText("") &&
+				yield(tukemodel.StreamEvent{Type: tukemodel.EventTextStart, ItemID: item.ID, Index: index, RawType: rawType}, nil) &&
+				yield(tukemodel.StreamEvent{Type: tukemodel.EventTextDelta, ItemID: item.ID, Index: index, Delta: msg.text.String(), RawType: rawType}, nil) &&
+				yield(tukemodel.StreamEvent{Type: tukemodel.EventTextEnd, ItemID: item.ID, Index: index, RawType: rawType}, nil)
 		}
 		emitHostedStatus := func(index int, name, callID, status, rawType string) bool {
 			ranHostedTool = true
@@ -1581,8 +1650,7 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 				return false
 			}
 			acc.ended = true
-			completed := completedToolCall{name: acc.name, arguments: string(arguments)}
-			if _, exists := completedTools[acc.id]; exists {
+			if completedTools[acc.id] {
 				// Some compatible endpoints report the same completed call under a
 				// different output index, occasionally with inconsistent duplicate
 				// content. Keep the first usable call and never execute an ID twice.
@@ -1594,7 +1662,10 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 					RawType: rawType,
 				}, nil)
 			}
-			completedTools[acc.id] = completed
+			completedTools[acc.id] = true
+			if b.profile.OrderedReplay {
+				opaqueItems[index], _ = json.Marshal(map[string]string{"type": "function_call", "call_id": acc.id})
+			}
 			return yield(tukemodel.StreamEvent{
 				Type: tukemodel.EventToolCallEnd, Index: index, ItemID: item.ID,
 				ToolCall: &tukemodel.ToolCall{ID: acc.id, Name: acc.name, Arguments: arguments},
@@ -1606,6 +1677,11 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 				return false
 			}
 			for index, output := range resp.Output {
+				// A terminal snapshot can omit hosted items, shifting array
+				// positions relative to the streamed output_index values.
+				if original, ok := outputIndexes[output.ID]; ok {
+					index = original
+				}
 				resolvedIndex, resolvedID := resolveOutputItem(index, output.ID)
 				if resolvedID != "" {
 					output.ID = resolvedID
@@ -1613,6 +1689,9 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 				item, err := captureItem(resolvedIndex, output)
 				if err != nil {
 					fail(contracts.ErrProviderProtocol, "decode "+provider+" response output item", err)
+					return false
+				}
+				if !finishMessage(resolvedIndex, item, eventType) {
 					return false
 				}
 				completePatch := isPatchCall(item) && eventType == "response.completed" && item.Status != "incomplete"
@@ -1688,11 +1767,15 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 				reason = "other"
 			}
 			terminal = true
-			opaque := make([]json.RawMessage, 0, len(opaqueIndexes))
-			for _, index := range opaqueIndexes {
-				if raw, exists := opaqueItems[index]; exists {
-					opaque = append(opaque, raw)
+			for index, msg := range messages {
+				if msg.text.Len() == 0 {
+					continue
 				}
+				opaqueItems[index], _ = json.Marshal(assistantMessage(msg.text.String(), outputItems[index], msg.phase))
+			}
+			opaque := make([]json.RawMessage, 0, len(opaqueItems))
+			for _, index := range slices.Sorted(maps.Keys(opaqueItems)) {
+				opaque = append(opaque, opaqueItems[index])
 			}
 			if b.cfg.EnablePromptCacheDiagnostics && b.profile.SupportsPromptCacheDiagnostics && promptCacheKey != "" && resp.ID != "" {
 				b.recordResponseID(promptCacheKey, resp.ID)
@@ -1898,6 +1981,9 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 					fail(contracts.ErrProviderProtocol, provider+" content index is out of range", nil)
 					return
 				}
+				if b.profile.OrderedReplay {
+					messageAt(index).text.WriteString(payload.Delta)
+				}
 				citations.observeText(responseContentLocation{outputIndex: index, contentIndex: contentIndex}, payload.Delta)
 				if !closeThinking("") {
 					return
@@ -2035,6 +2121,9 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 				}
 				switch item.Type {
 				case "message":
+					if !finishMessage(index, item, payload.Type) {
+						return
+					}
 					if textStarted && textOutputIndex == index {
 						if !closeText("") {
 							return

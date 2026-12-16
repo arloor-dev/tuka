@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -439,5 +440,78 @@ func TestCompactionModeStack(t *testing.T) {
 			stack.SubagentCompaction.Summarizer.(*contextcompact.Summarizer).UsesCacheSafeFork() != fork {
 			t.Errorf("mode %q: main=%+v subagent=%+v", tt.mode, stack.Compaction, stack.SubagentCompaction)
 		}
+	}
+}
+
+func TestResponsesSubagentToolContinuation(t *testing.T) {
+	for _, tc := range []struct {
+		provider, model string
+		oauth           bool
+	}{
+		{ProviderOpenAI, "gpt-5.4", false},
+		{ProviderOpenAI, "gpt-5.4", true},
+		{ProviderDeepSeek, "deepseek-flash", false},
+		{ProviderGrok, "grok-4", false},
+		{ProviderOpenCodeGo, "", false},
+	} {
+		t.Run(fmt.Sprintf("%s/oauth=%t", tc.provider, tc.oauth), func(t *testing.T) {
+			reasoning := `{"type":"reasoning","id":"rs","summary":[],"encrypted_content":"opaque"}`
+			if tc.provider == ProviderDeepSeek {
+				reasoning = `{"type":"reasoning","id":"rs","content":[{"type":"reasoning_text","text":"plan"}]}`
+			}
+			var requests int
+			client := &http.Client{Transport: idleModelTransport(func(w http.ResponseWriter, r *http.Request) {
+				requests++
+				var req struct {
+					Input   []map[string]any `json:"input"`
+					Include []string         `json:"include"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Fatal(err)
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				if requests == 1 {
+					if tc.provider != ProviderDeepSeek && !slices.Contains(req.Include, "reasoning.encrypted_content") {
+						t.Errorf("include=%v", req.Include)
+					}
+					fmt.Fprintf(w, "data: "+`{"type":"response.completed","response":{"status":"completed","output":[%s,{"type":"function_call","id":"fc","call_id":"c1","name":"lookup","arguments":"{}"}]}}`+"\n\n", reasoning)
+					return
+				}
+				if len(req.Input) != 4 || req.Input[1]["type"] != "reasoning" || req.Input[2]["type"] != "function_call" ||
+					req.Input[2]["call_id"] != "c1" || req.Input[3]["type"] != "function_call_output" || req.Input[3]["call_id"] != "c1" {
+					t.Errorf("incomplete continuation: %v", req.Input)
+				} else if tc.provider == ProviderDeepSeek {
+					if !strings.Contains(fmt.Sprint(req.Input[1]["content"]), "plan") {
+						t.Errorf("missing plaintext reasoning: %v", req.Input[1])
+					}
+				} else if req.Input[1]["encrypted_content"] != "opaque" {
+					t.Errorf("missing encrypted reasoning: %v", req.Input[1])
+				}
+				fmt.Fprint(w, "data: "+`{"type":"response.output_text.delta","output_index":0,"delta":"Done"}`+"\n\ndata: "+`{"type":"response.completed","response":{"status":"completed","output":[]}}`+"\n\n")
+			})}
+			stack, err := buildModelStack(t.Context(), ModelConfig{Provider: tc.provider, Model: tc.model, APIKey: "fixture", OpenAIOAuth: tc.oauth}, client, nil, slog.Default())
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := &adkmodel.LLMRequest{Contents: []*genai.Content{genai.NewContentFromText("start", genai.RoleUser)}}
+			for step := range 2 {
+				var result *genai.Content
+				for resp, err := range stack.SubagentLLM.GenerateContent(t.Context(), req, false) {
+					if err != nil {
+						t.Fatal(err)
+					}
+					result = resp.Content
+				}
+				if result == nil || len(result.Parts) == 0 {
+					t.Fatalf("missing step %d", step)
+				}
+				if step == 0 {
+					req.Contents = append(req.Contents, result, &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{ID: "c1", Name: "lookup", Response: map[string]any{"output": "ok"}}}}})
+				}
+			}
+			if requests != 2 {
+				t.Fatalf("requests=%d", requests)
+			}
+		})
 	}
 }
