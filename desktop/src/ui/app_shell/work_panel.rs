@@ -988,6 +988,7 @@ mod tests {
             result: Some(json!({"artifact_id":"a","revision":1})),
             completed: true,
             patch_files: vec![],
+            edit_preview: Default::default(),
         };
         assert_eq!(
             summary(&WorkDocument::from_call(&call).unwrap()).as_deref(),

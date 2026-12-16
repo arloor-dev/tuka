@@ -116,6 +116,8 @@ impl Render for ChatTimelineView {
 enum Part {
     Item,
     Activity(ActivityPart),
+    // A changing hidden count must not splice away adjacent interactive cards.
+    FoldedPrefix,
     Header,
     Block(usize, usize),
     Footer,
@@ -230,12 +232,13 @@ fn build_rows(
                 running,
             );
             let version = if tail { vm.revision() } else { 0 };
-            let expanded = if overrides.is_empty() {
-                tail && steps_mode.auto_expand_running()
+            let expansion = if overrides.is_empty() {
+                default_activity_expansion(tail, steps_mode)
             } else {
                 let key = activity_group_key(&vm.session_id, segments[0], turn);
-                is_activity_group_expanded(overrides, &key, tail, steps_mode)
+                resolve_activity_expansion(overrides, &key, tail, steps_mode)
             };
+            let expanded = expansion != ActivityExpansion::Collapsed;
             let header = if expanded {
                 ActivityPart::Header
             } else {
@@ -260,30 +263,75 @@ fn build_rows(
                 add(Part::Activity(ActivityPart::Todos), None, todo_version);
                 continue;
             }
-            add(Part::Activity(header), None, version);
-            for (turn_idx, tool_idx, tc) in activity_tools(&vm.turns, segments) {
-                if !expanded && activity_tool_visible_when_collapsed(tc) {
-                    // Keep even parallel calls independently virtualized. Completed cards
-                    // don't change height when new thinking deltas arrive at the tail.
-                    add(
-                        Part::Activity(ActivityPart::Interactive { turn_idx, tool_idx }),
-                        None,
-                        if tc.completed { 0 } else { version },
-                    );
+            // The expanded header is a single truncated line. Its text is
+            // redrawn on notification without invalidating its measured height.
+            let header_version = if expanded { u64::from(tail) } else { version };
+            add(Part::Activity(header), None, header_version);
+            // A request slice belongs to exactly one response. A new thinking
+            // delta must not discard measurements for unrelated tool cards.
+            let request_version = |start: usize| {
+                if tail {
+                    vm.turns[segments[start].turn_idx].activity_revision
+                } else {
+                    0
                 }
-            }
-            if expanded {
-                let mut start = 0;
-                for request in activity_request_slices(segments) {
-                    let end = start + request.len();
-                    if slice_has_visible_activity(&vm.turns, request) {
+            };
+            match expansion {
+                ActivityExpansion::Collapsed => {
+                    for (turn_idx, tool_idx, tc) in activity_tools(&vm.turns, segments) {
+                        if activity_tool_visible_when_collapsed(tc) {
+                            // Keep even parallel calls independently virtualized. Completed cards
+                            // don't change height when new thinking deltas arrive at the tail.
+                            add(
+                                Part::Activity(ActivityPart::Interactive { turn_idx, tool_idx }),
+                                None,
+                                if tc.completed { 0 } else { version },
+                            );
+                        }
+                    }
+                }
+                ActivityExpansion::Recent => {
+                    let keep = steps_mode
+                        .running_recent_request_limit()
+                        .unwrap_or(usize::MAX);
+                    let RecentActivity {
+                        hidden_count,
+                        ranges,
+                    } = activity_recent_window(&vm.turns, segments, keep);
+                    if hidden_count > 0 {
+                        let hidden_segment_end = ranges.first().map_or(segments.len(), |r| r.0);
+                        add(Part::FoldedPrefix, None, hidden_count as u64);
+                        for (turn_idx, tool_idx, tc) in
+                            activity_tools(&vm.turns, &segments[..hidden_segment_end])
+                        {
+                            if activity_tool_visible_when_collapsed(tc) {
+                                add(
+                                    Part::Activity(ActivityPart::Interactive {
+                                        turn_idx,
+                                        tool_idx,
+                                    }),
+                                    None,
+                                    if tc.completed { 0 } else { version },
+                                );
+                            }
+                        }
+                    }
+                    for (start, end) in ranges {
                         add(
                             Part::Activity(ActivityPart::Request(start, end)),
                             None,
-                            version,
+                            request_version(start),
                         );
                     }
-                    start = end;
+                }
+                ActivityExpansion::Expanded => {
+                    for (start, end) in visible_activity_request_ranges(&vm.turns, segments) {
+                        add(
+                            Part::Activity(ActivityPart::Request(start, end)),
+                            None,
+                            request_version(start),
+                        );
+                    }
                 }
             }
             if has_todos {
@@ -662,6 +710,7 @@ impl TimelinePlanCache {
                     row.key.part == Part::Footer,
                     match row.key.part {
                         Part::Activity(part) => part,
+                        Part::FoldedPrefix => ActivityPart::FoldedPrefix(row.version as usize),
                         _ => ActivityPart::Whole,
                     },
                     cx,
@@ -1131,10 +1180,23 @@ mod tests {
             ]}
         ]));
         let mut plan = TimelinePlanCache::default();
-        let update = |plan: &mut TimelinePlanCache, vm: &SessionViewModel, mode| {
-            plan.update_rows(vm, true, false, &Default::default(), mode, px(800.))
+        let key = activity_group_key(
+            &vm.session_id,
+            ActivitySegmentRef {
+                turn_idx: 0,
+                seg_idx: 0,
+            },
+            &vm.turns[0],
+        );
+        let collapsed_override = HashMap::from([(key, false)]);
+        let update = |plan: &mut TimelinePlanCache,
+                      vm: &SessionViewModel,
+                      overrides: &HashMap<String, bool>,
+                      mode| {
+            plan.invalidate_activity_rows();
+            plan.update_rows(vm, true, false, overrides, mode, px(800.))
         };
-        let state = update(&mut plan, &vm, ConversationStepsMode::Default);
+        let state = update(&mut plan, &vm, &collapsed_override, ConversationStepsMode::Default);
         let parts = |plan: &TimelinePlanCache| {
             plan.rows
                 .rows
@@ -1168,11 +1230,18 @@ mod tests {
             }))
             .unwrap(),
         );
-        update(&mut plan, &vm, ConversationStepsMode::Default);
+        plan.update_rows(
+            &vm,
+            true,
+            false,
+            &collapsed_override,
+            ConversationStepsMode::Default,
+            px(800.),
+        );
         assert_eq!(plan.rows.rows[1].key, completed);
         assert_eq!(plan.rows.rows[1].version, old_version);
         assert_ne!(plan.rows.rows[3].version, pending_version);
-        update(&mut plan, &vm, ConversationStepsMode::Verbose);
+        update(&mut plan, &vm, &Default::default(), ConversationStepsMode::Verbose);
         assert_eq!(
             parts(&plan),
             vec![
@@ -1182,7 +1251,12 @@ mod tests {
                 Part::Activity(ActivityPart::Request(2, 3)),
             ]
         );
-        update(&mut plan, &vm, ConversationStepsMode::Default);
+        update(
+            &mut plan,
+            &vm,
+            &collapsed_override,
+            ConversationStepsMode::Default,
+        );
         assert_eq!(state.item_count(), compact.len());
         assert_eq!(parts(&plan), compact);
     }
@@ -1269,7 +1343,182 @@ mod tests {
     }
 
     #[test]
+    fn request_measurements_follow_only_their_own_deltas_and_tool_results() {
+        let mut vm = model(json!([
+            {"id":"a","author":"assistant","invocationId":"i","responseId":"one",
+             "parts":[{"type":"tool_call","name":"Read","callId":"c1"}]},
+            {"id":"r","invocationId":"i","parts":[{"type":"tool_result","callId":"c1","result":{}}]},
+            {"id":"b","author":"assistant","invocationId":"i","responseId":"two",
+             "parts":[{"type":"tool_call","name":"Edit","callId":"c2"}]},
+            {"id":"c","author":"assistant","invocationId":"i","responseId":"three","partial":true,
+             "parts":[{"type":"thinking","text":"检查"}]}
+        ]));
+        let mut plan = TimelinePlanCache::default();
+        let mut versions = |vm: &SessionViewModel| {
+            plan.update_rows(
+                vm,
+                true,
+                false,
+                &Default::default(),
+                ConversationStepsMode::Default,
+                px(800.),
+            );
+            let requests: Vec<_> = plan
+                .rows
+                .rows
+                .iter()
+                .filter(|row| matches!(row.key.part, Part::Activity(ActivityPart::Request(..))))
+                .map(|row| row.version)
+                .collect();
+            assert_eq!(requests.len(), 3);
+            requests
+        };
+        let before = versions(&vm);
+        vm.apply_event(&serde_json::from_value(json!({
+            "id":"c","author":"assistant","invocationId":"i","responseId":"three","partial":true,
+            "parts":[{"type":"thinking","text":"结果"}]
+        })).unwrap());
+        let delta = versions(&vm);
+        assert_eq!(delta[..2], before[..2]);
+        assert_ne!(delta[2], before[2]);
+
+        assert!(vm.apply_early_tool_result("i", "c2", Some(json!({"ok":true}))));
+        let early = versions(&vm);
+        assert_eq!((early[0], early[2]), (delta[0], delta[2]));
+        assert_ne!(early[1], delta[1]);
+        vm.apply_event(
+            &serde_json::from_value(json!({
+                "id":"late","invocationId":"i",
+                "parts":[{"type":"tool_result","callId":"c2","result":{"error":"failed"}}]
+            }))
+            .unwrap(),
+        );
+        let late = versions(&vm);
+        assert_eq!((late[0], late[2]), (early[0], early[2]));
+        assert_ne!(late[1], early[1]);
+
+        vm.apply_event(
+            &serde_json::from_value(json!({
+                "id":"c","author":"assistant","invocationId":"i","responseId":"three",
+                "parts":[{"type":"thinking","text":"检查完成"}]
+            }))
+            .unwrap(),
+        );
+        let final_versions = versions(&vm);
+        assert_eq!(final_versions[..2], late[..2]);
+        assert_ne!(final_versions[2], late[2]);
+    }
+
+    #[test]
     fn running_tail_activity_switches_row_count_with_steps_mode() {
+        let vm = model(json!([
+            {"id":"u","author":"user","parts":[{"type":"text","text":"查一下"}]},
+            {"id":"a1","invocationId":"i","responseId":"r1","author":"assistant","parts":[
+                {"type":"tool_call","callId":"c1","name":"browser_agent","args":{"task":"打开页面"}}
+            ]},
+            {"id":"r1","invocationId":"i","parts":[{"type":"tool_result","callId":"c1","result":{"ok":true}}]},
+            {"id":"a2","invocationId":"i","responseId":"r2","author":"assistant","parts":[
+                {"type":"tool_call","callId":"c2","name":"Read","args":{"path":"a.rs"}}
+            ]},
+            {"id":"r2","invocationId":"i","parts":[{"type":"tool_result","callId":"c2","result":{"ok":true}}]},
+            {"id":"a3","invocationId":"i","responseId":"r3","author":"assistant","parts":[
+                {"type":"tool_call","callId":"c3","name":"Read","args":{"path":"b.rs"}}
+            ]},
+            {"id":"r3","invocationId":"i","parts":[{"type":"tool_result","callId":"c3","result":{"ok":true}}]},
+            {"id":"a4","invocationId":"i","responseId":"r4","author":"assistant","parts":[
+                {"type":"tool_call","callId":"c4","name":"Edit","args":{"path":"b.rs"}}
+            ]},
+            {"id":"r4","invocationId":"i","parts":[{"type":"tool_result","callId":"c4","result":{"ok":true}}]},
+            {"id":"a5","invocationId":"i","responseId":"r5","author":"assistant","parts":[
+                {"type":"thinking","text":"运行测试验证改动"},
+                {"type":"tool_call","callId":"c5","name":"shell","args":{"command":"cargo test"}}
+            ]}
+        ]));
+        let mut plan = TimelinePlanCache::default();
+        let parts = |plan: &TimelinePlanCache| {
+            plan.rows
+                .rows
+                .iter()
+                .map(|r| r.key.part.clone())
+                .collect::<Vec<_>>()
+        };
+
+        let state = plan.update_rows(
+            &vm,
+            true,
+            false,
+            &Default::default(),
+            ConversationStepsMode::Default,
+            px(800.),
+        );
+        // Default mode while running: UserTurn + Header + FoldedPrefix(2 earlier calls) +
+        // hidden interactive browser_agent + latest 3 Request slices.
+        assert_eq!(
+            parts(&plan),
+            vec![
+                Part::Item,
+                Part::Activity(ActivityPart::Header),
+                Part::FoldedPrefix,
+                Part::Activity(ActivityPart::Interactive {
+                    turn_idx: 1,
+                    tool_idx: 0,
+                }),
+                Part::Activity(ActivityPart::Request(2, 3)),
+                Part::Activity(ActivityPart::Request(3, 4)),
+                Part::Activity(ActivityPart::Request(4, 6)),
+            ]
+        );
+        assert_eq!(plan.rows.rows[2].version, 2);
+        assert_eq!(state.item_count(), 7);
+
+        let state = plan.update_rows(
+            &vm,
+            true,
+            false,
+            &Default::default(),
+            ConversationStepsMode::Verbose,
+            px(800.),
+        );
+        // Verbose mode while running: UserTurn + Activity Header + all 5 Request slices.
+        assert_eq!(
+            parts(&plan),
+            vec![
+                Part::Item,
+                Part::Activity(ActivityPart::Header),
+                Part::Activity(ActivityPart::Request(0, 1)),
+                Part::Activity(ActivityPart::Request(1, 2)),
+                Part::Activity(ActivityPart::Request(2, 3)),
+                Part::Activity(ActivityPart::Request(3, 4)),
+                Part::Activity(ActivityPart::Request(4, 6)),
+            ]
+        );
+        assert_eq!(state.item_count(), 7);
+
+        // Once the run finishes, Default mode auto-collapses to Header(Collapsed) + interactive card.
+        let state = plan.update_rows(
+            &vm,
+            false,
+            false,
+            &Default::default(),
+            ConversationStepsMode::Default,
+            px(800.),
+        );
+        assert_eq!(
+            parts(&plan),
+            vec![
+                Part::Item,
+                Part::Activity(ActivityPart::Collapsed),
+                Part::Activity(ActivityPart::Interactive {
+                    turn_idx: 1,
+                    tool_idx: 0,
+                }),
+            ]
+        );
+        assert_eq!(state.item_count(), 3);
+    }
+
+    #[test]
+    fn running_tail_default_mode_omits_folded_prefix_within_recent_limit() {
         let vm = model(json!([
             {"id":"u","author":"user","parts":[{"type":"text","text":"查一下"}]},
             {"id":"a1","invocationId":"i","responseId":"r1","author":"assistant","parts":[
@@ -1281,7 +1530,7 @@ mod tests {
             ]}
         ]));
         let mut plan = TimelinePlanCache::default();
-        let state = plan.update_rows(
+        plan.update_rows(
             &vm,
             true,
             false,
@@ -1289,28 +1538,15 @@ mod tests {
             ConversationStepsMode::Default,
             px(800.),
         );
-        // UserTurn + single compact live Activity row.
-        assert_eq!(state.item_count(), 2);
-
-        let state = plan.update_rows(
-            &vm,
-            true,
-            false,
-            &Default::default(),
-            ConversationStepsMode::Verbose,
-            px(800.),
+        let parts: Vec<_> = plan.rows.rows.iter().map(|r| r.key.part.clone()).collect();
+        assert_eq!(
+            parts,
+            vec![
+                Part::Item,
+                Part::Activity(ActivityPart::Header),
+                Part::Activity(ActivityPart::Request(0, 1)),
+                Part::Activity(ActivityPart::Request(1, 2)),
+            ]
         );
-        // UserTurn + Activity Header + 2 Request slices.
-        assert_eq!(state.item_count(), 4);
-
-        let state = plan.update_rows(
-            &vm,
-            true,
-            false,
-            &Default::default(),
-            ConversationStepsMode::Default,
-            px(800.),
-        );
-        assert_eq!(state.item_count(), 2);
     }
 }

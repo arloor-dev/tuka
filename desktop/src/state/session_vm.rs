@@ -166,13 +166,16 @@ pub struct FileAttachmentView {
     pub url: String,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct ToolCallItem {
     pub invocation_id: String,
     pub call_id: String,
     pub name: String,
     pub args: Option<Value>,
     pub patch_files: Vec<PatchFile>,
+    /// Arguments are immutable for the lifetime of this call. A canonical
+    /// replacement constructs a fresh call, while result updates reuse the preview.
+    pub edit_preview: std::sync::OnceLock<Box<crate::markdown::diff::InlineDiff>>,
     pub result: Option<Value>,
     pub completed: bool,
 }
@@ -195,6 +198,7 @@ impl ToolCallItem {
             name: part.name.clone(),
             args: part.args.clone(),
             patch_files,
+            edit_preview: Default::default(),
             result: None,
             completed: false,
         }
@@ -306,6 +310,8 @@ pub enum TurnSegment {
 
 #[derive(Debug, Clone)]
 pub struct DisplayTurn {
+    /// Session revision of the last change to this response, including late tool results.
+    pub activity_revision: u64,
     pub key: String,
     pub event_id: String,
     pub response_id: String,
@@ -329,8 +335,9 @@ pub struct DisplayTurn {
 }
 
 impl DisplayTurn {
-    fn new(event: &EventView, key: String) -> Self {
+    fn new(event: &EventView, key: String, activity_revision: u64) -> Self {
         Self {
+            activity_revision,
             key,
             event_id: event.id.clone(),
             response_id: event.response_id.clone(),
@@ -732,13 +739,18 @@ impl SessionViewModel {
     }
 
     pub fn apply_event(&mut self, event: &EventView) {
+        if event.reset && event.partial && event.response_id.is_empty() {
+            return;
+        }
+        // Stamp every affected response with the same revision, even for
+        // a batch of parallel results or a partial replaced in place.
+        self.bump_revision();
         // ADK reuses the final event ID for every delta in a streamed response.
         // Only canonical snapshots enter the dedup set; otherwise the first
         // thinking token suppresses all remaining deltas and the final answer.
         if !event.id.is_empty() {
             if self.seen_event_ids.contains(&event.id) {
                 self.reconcile_stored_compaction(event);
-                self.bump_revision();
                 return;
             }
             if !event.partial {
@@ -752,10 +764,7 @@ impl SessionViewModel {
 
         // Stream retry reset: remove ONLY the partial preview with the same responseId.
         if event.reset && event.partial {
-            if !event.response_id.is_empty() {
-                self.drop_partial_response(&event.response_id);
-                self.bump_revision();
-            }
+            self.drop_partial_response(&event.response_id);
             return;
         }
 
@@ -767,7 +776,6 @@ impl SessionViewModel {
 
         if is_pure_tool_response {
             self.apply_tool_results(&event.invocation_id, &event.parts);
-            self.bump_revision();
             return;
         }
 
@@ -776,7 +784,6 @@ impl SessionViewModel {
         } else {
             self.apply_canonical(event);
         }
-        self.bump_revision();
     }
 
     fn reconcile_stored_compaction(&mut self, event: &EventView) {
@@ -845,6 +852,7 @@ impl SessionViewModel {
             && self.turns[idx].partial
         {
             let turn = &mut self.turns[idx];
+            turn.activity_revision = self.revision;
             apply_parts_incremental(turn, &event.parts);
             if event.usage.is_some() {
                 turn.usage = event.usage.clone();
@@ -854,7 +862,7 @@ impl SessionViewModel {
             }
             return;
         }
-        let mut turn = DisplayTurn::new(event, format!("partial:{resp_key}"));
+        let mut turn = DisplayTurn::new(event, format!("partial:{resp_key}"), self.revision);
         apply_parts_incremental(&mut turn, &event.parts);
         let idx = self.turns.len();
         self.turns.push(turn);
@@ -870,6 +878,7 @@ impl SessionViewModel {
             } else {
                 format!("canonical:{resp_key}:{}", self.turns.len())
             },
+            self.revision,
         );
         canonical.partial = false;
 
@@ -1027,6 +1036,7 @@ impl SessionViewModel {
                         tool.result = result;
                     }
                     tool.completed = true;
+                    turn.activity_revision = self.revision.wrapping_add(1);
                     self.bump_revision();
                     return true;
                 }
@@ -1041,6 +1051,7 @@ impl SessionViewModel {
                             tool.result = result;
                         }
                         tool.completed = true;
+                        turn.activity_revision = self.revision.wrapping_add(1);
                         self.bump_revision();
                         return true;
                     }
@@ -1063,6 +1074,7 @@ impl SessionViewModel {
                 {
                     tool.result = part.result.clone();
                     tool.completed = true;
+                    turn.activity_revision = self.revision;
                 }
             } else {
                 // Fallback scan by call_id if invocation_id was omitted in a fixture.
@@ -1071,6 +1083,7 @@ impl SessionViewModel {
                         if !part.call_id.is_empty() && tool.call_id == part.call_id {
                             tool.result = part.result.clone();
                             tool.completed = true;
+                            turn.activity_revision = self.revision;
                             break 'outer;
                         }
                     }
@@ -1828,6 +1841,7 @@ mod tests {
             name: "browser_agent".into(),
             args: None,
             patch_files: Vec::new(),
+            edit_preview: Default::default(),
             result: Some(result),
             completed: true,
         };

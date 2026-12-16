@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use gpui::SharedString;
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
@@ -257,6 +257,61 @@ pub fn estimate_table_column_weights(
     Arc::from(weights)
 }
 
+fn clean_preview_line(line: &str) -> String {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+        return String::new();
+    }
+    let mut s = trimmed;
+    loop {
+        let prev = s;
+        s = s
+            .trim_start_matches(['#', '>', ' ', '\t'])
+            .trim_start_matches("- ")
+            .trim_start_matches("* ")
+            .trim_start_matches("+ ");
+        if let Some(rest) = s
+            .strip_prefix(|c: char| c.is_ascii_digit())
+            .map(|r| r.trim_start_matches(|c: char| c.is_ascii_digit()))
+            .and_then(|r| r.strip_prefix(". ").or_else(|| r.strip_prefix(") ")))
+        {
+            s = rest;
+        }
+        if s == prev {
+            break;
+        }
+    }
+    // Strip paired emphasis and inline-code markers as we go. Avoid allocating
+    // a copy of a potentially very long input line for each replacement.
+    let mut out = String::with_capacity(s.len().min(140));
+    let mut chars = s.chars().peekable();
+    let mut count = 0;
+    let mut has_word_char = false;
+    while let Some(ch) = chars.next() {
+        if ch == '`' || (matches!(ch, '*' | '_') && chars.next_if_eq(&ch).is_some()) {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if out.is_empty() || out.ends_with(' ') {
+                continue;
+            }
+            out.push(' ');
+        } else {
+            has_word_char |= ch.is_alphanumeric();
+            out.push(ch);
+        }
+        count += 1;
+        if count == 120 {
+            break;
+        }
+    }
+    if !has_word_char {
+        return String::new();
+    }
+    out.truncate(out.trim_end().len());
+    out
+}
+
 /// Incremental block-level Markdown document.
 ///
 /// While streaming tokens arrive, already-closed top-level blocks are frozen
@@ -265,6 +320,9 @@ pub fn estimate_table_column_weights(
 #[derive(Debug, Clone, Default)]
 pub struct IncrementalMarkdownDoc {
     raw_full: String,
+    char_count: OnceLock<usize>,
+    first_preview: OnceLock<SharedString>,
+    last_preview: OnceLock<SharedString>,
     committed_offset: usize,
     committed: Vec<MdBlock>,
     tail: Vec<MdBlock>,
@@ -288,6 +346,9 @@ impl IncrementalMarkdownDoc {
             self.finalize();
             return;
         }
+        self.char_count.take();
+        self.first_preview.take();
+        self.last_preview.take();
         self.raw_full = markdown.to_string();
         self.committed_offset = self.raw_full.len();
         self.committed = parse_blocks(markdown);
@@ -299,6 +360,11 @@ impl IncrementalMarkdownDoc {
         if delta.is_empty() {
             return;
         }
+        if let Some(count) = self.char_count.get_mut() {
+            *count += delta.chars().count();
+        }
+        self.first_preview.take();
+        self.last_preview.take();
         self.raw_full.push_str(delta);
         if delta.contains('\n') {
             self.advance_committed_boundary();
@@ -349,6 +415,31 @@ impl IncrementalMarkdownDoc {
     #[cfg(test)]
     pub fn all_blocks(&self) -> impl Iterator<Item = &MdBlock> {
         self.committed.iter().chain(self.tail.iter())
+    }
+
+    pub fn char_count(&self) -> usize {
+        *self
+            .char_count
+            .get_or_init(|| self.raw_full.chars().count())
+    }
+
+    /// Streaming thinking follows the latest meaningful line. Finished panels
+    /// show the first one, including when the same document changes mode.
+    pub fn preview_line(&self, latest: bool) -> &SharedString {
+        let cache = if latest {
+            &self.last_preview
+        } else {
+            &self.first_preview
+        };
+        cache.get_or_init(|| {
+            let mut lines = self.raw_full.lines().map(clean_preview_line);
+            let preview = if latest {
+                lines.rfind(|s| !s.is_empty())
+            } else {
+                lines.find(|s| !s.is_empty())
+            };
+            preview.unwrap_or_default().into()
+        })
     }
 
     pub fn raw_text(&self) -> &str {
@@ -1033,6 +1124,46 @@ fn heading_level_u8(level: HeadingLevel) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thinking_preview_extracts_meaningful_line_and_tracks_latest_while_streaming() {
+        let text = IncrementalMarkdownDoc::from_complete(
+            "\n**分析改动范围**\n\n- 检查 `chat_view.rs` 状态机\n```\ncargo test\n```\n",
+        );
+        assert_eq!(text.preview_line(false).as_str(), "分析改动范围");
+        assert_eq!(text.preview_line(true).as_str(), "cargo test");
+
+        let streaming = IncrementalMarkdownDoc::from_complete(
+            "先看 preferences.rs\n再看 timeline.rs 的虚拟行\n```",
+        );
+        assert_eq!(
+            streaming.preview_line(true).as_str(),
+            "再看 timeline.rs 的虚拟行"
+        );
+        assert_eq!(
+            IncrementalMarkdownDoc::from_complete("---\n```\n")
+                .preview_line(true)
+                .as_str(),
+            ""
+        );
+    }
+
+    #[test]
+    fn previews_and_unicode_counts_follow_append_and_replacement() {
+        let mut doc = IncrementalMarkdownDoc::new();
+        doc.push_delta("**甲**");
+        assert_eq!(doc.char_count(), 5);
+        assert_eq!(doc.preview_line(false).as_str(), "甲");
+        assert_eq!(doc.preview_line(true).as_str(), "甲");
+        doc.push_delta("乙\n1. __新__   `行`");
+        assert_eq!(doc.preview_line(false).as_str(), "甲乙");
+        assert_eq!(doc.preview_line(true).as_str(), "新 行");
+        assert_eq!(doc.char_count(), doc.raw_text().chars().count());
+        doc.replace_all(&"🦀文".repeat(120));
+        assert_eq!(doc.char_count(), 240);
+        assert_eq!(doc.preview_line(false).chars().count(), 120);
+        assert_eq!(doc.preview_line(true), doc.preview_line(false));
+    }
 
     #[test]
     fn tracks_open_fence_until_matching_close_or_finalize() {

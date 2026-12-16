@@ -1,4 +1,5 @@
 use crate::api::client::ApiClient;
+pub use crate::markdown::diff::{DiffLine, DiffLineKind};
 use crate::markdown::incremental::{
     CellAlign, CodeTokenKind, IncrementalMarkdownDoc, InlineSpan, InlineStyle, MdBlock,
 };
@@ -30,79 +31,6 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DiffLineKind {
-    Context,
-    Added,
-    Removed,
-    Hunk,
-    Meta,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DiffLine {
-    pub kind: DiffLineKind,
-    pub text: String,
-}
-
-/// Computes a clean inline diff between `old_str` and `new_str` by trimming
-/// shared prefix and suffix lines while keeping up to 2 context lines around edits.
-/// Returns `(lines, added_count, removed_count)`.
-pub fn build_inline_diff_lines(old_str: &str, new_str: &str) -> (Vec<DiffLine>, usize, usize) {
-    let old_lines: Vec<&str> = old_str.lines().collect();
-    let new_lines: Vec<&str> = new_str.lines().collect();
-
-    let mut prefix = 0usize;
-    while prefix < old_lines.len()
-        && prefix < new_lines.len()
-        && old_lines[prefix] == new_lines[prefix]
-    {
-        prefix += 1;
-    }
-
-    let mut suffix = 0usize;
-    while suffix + prefix < old_lines.len()
-        && suffix + prefix < new_lines.len()
-        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
-    {
-        suffix += 1;
-    }
-
-    let old_mid = &old_lines[prefix..old_lines.len() - suffix];
-    let new_mid = &new_lines[prefix..new_lines.len() - suffix];
-    let removed = old_mid.len();
-    let added = new_mid.len();
-
-    let mut out = Vec::new();
-    let ctx_before_start = prefix.saturating_sub(2);
-    for line in &old_lines[ctx_before_start..prefix] {
-        out.push(DiffLine {
-            kind: DiffLineKind::Context,
-            text: format!("  {}", expand_tabs(line)),
-        });
-    }
-    for line in old_mid {
-        out.push(DiffLine {
-            kind: DiffLineKind::Removed,
-            text: format!("- {}", expand_tabs(line)),
-        });
-    }
-    for line in new_mid {
-        out.push(DiffLine {
-            kind: DiffLineKind::Added,
-            text: format!("+ {}", expand_tabs(line)),
-        });
-    }
-    let ctx_after_end = (old_lines.len() - suffix + 2).min(old_lines.len());
-    for line in &old_lines[old_lines.len() - suffix..ctx_after_end] {
-        out.push(DiffLine {
-            kind: DiffLineKind::Context,
-            text: format!("  {}", expand_tabs(line)),
-        });
-    }
-    (out, added, removed)
-}
 
 fn expand_tabs(s: &str) -> String {
     if s.contains('\t') {
@@ -2136,7 +2064,8 @@ mod tests {
     fn builds_inline_diff_with_context_and_counts() {
         let old = "line1\nline2\nold_a\nold_b\nline5\nline6";
         let new = "line1\nline2\nnew_a\nline5\nline6";
-        let (lines, added, removed) = build_inline_diff_lines(old, new);
+        let diff = crate::markdown::diff::InlineDiff::build(old, new, usize::MAX);
+        let (lines, added, removed) = (diff.lines, diff.added, diff.removed);
         assert_eq!(added, 1);
         assert_eq!(removed, 2);
         assert!(

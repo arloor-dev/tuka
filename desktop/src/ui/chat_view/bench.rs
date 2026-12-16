@@ -38,12 +38,13 @@ fn fixture(s: &str) -> SessionViewModel {
     if s == "S10" {
         let events: Vec<EventView> = serde_json::from_reader(std::io::stdin().lock())
             .expect("expected a local JSON array of EventView");
+        let running = std::env::var_os("TUKA_BENCH_RUNNING").is_some();
         return SessionViewModel::from_replay(
             "local".into(),
             String::new(),
             String::new(),
             String::new(),
-            false,
+            running,
             &events,
         );
     }
@@ -156,7 +157,7 @@ fn callbacks() -> ChatTimelineCallbacks {
         on_open_agent: Rc::new(|_, _, _| {}),
         on_toggle_thinking: Rc::new(|_, _| {}),
         on_toggle_tool: Rc::new(|_, _| {}),
-        on_toggle_activity: Rc::new(|_, _, _, _| {}),
+        on_toggle_activity: Rc::new(|_, _, _, _, _| {}),
         on_rollback: Rc::new(|_, _, _| {}),
         expanded_tools: Default::default(),
         on_retry: Rc::new(|_, _| {}),
@@ -788,11 +789,13 @@ fn open_replay(scene: String, scale: f64, cx: &mut App) {
         });
 
         let root = view.clone();
-        window
-            .spawn(cx, async move |cx| {
-                drive(cx, view, scene, scale, start, turns, scroll).await;
-            })
-            .detach();
+        if std::env::var_os("TUKA_BENCH_STAY_OPEN").is_none() {
+            window
+                .spawn(cx, async move |cx| {
+                    drive(cx, view, scene, scale, start, turns, scroll).await;
+                })
+                .detach();
+        }
         cx.new(|cx| Root::new(root, window, cx))
     });
     cx.spawn(async move |cx| {
@@ -1048,6 +1051,7 @@ async fn verify_workspace(cx: &mut gpui::AsyncWindowContext, view: &gpui::Entity
     let executor = cx.background_executor().clone();
     let mut anchor = gpui::ListOffset::default();
     let mut height = px(0.);
+    let mut initial_viewport = None;
     let ax = cfg!(target_os = "macos") && std::env::var_os("TUKA_BENCH_AX").is_some();
     for stage in 0..=if ax { 19 } else { 14 } {
         executor.timer(Duration::from_millis(250)).await;
@@ -1163,12 +1167,15 @@ async fn verify_workspace(cx: &mut gpui::AsyncWindowContext, view: &gpui::Entity
                 }
                 8 => {
                     assert_eq!(bounds.size.height, height);
+                    // AppKit can round the centered window's initial size by one
+                    // logical pixel. Restore the actual viewport for the height check.
+                    initial_viewport = Some(window.viewport_size());
                     window.resize(size(px(720.), px(760.)));
                 }
                 9 => {
                     assert!(bounds.size.width < px(760.));
                     assert_eq!(list.is_scrolled_to_end(), Some(true));
-                    window.resize(size(px(980.), px(951.)));
+                    window.resize(initial_viewport.unwrap());
                 }
                 10 => {
                     assert_eq!(bounds.size.height, height);

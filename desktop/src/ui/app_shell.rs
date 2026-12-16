@@ -12533,14 +12533,15 @@ impl TukaApp {
             }),
             on_toggle_activity: {
                 let view = entity.clone();
-                Rc::new(move |key, current_expanded, is_tail_range, cx| {
+                Rc::new(move |key, current_expansion, is_tail_range, action, cx| {
                     view.update(cx, |this, cx| {
                         toggle_activity_override(
                             &mut this.activity_overrides,
                             key,
-                            current_expanded,
+                            current_expansion,
                             is_tail_range,
                             this.conversation_steps_mode,
+                            action,
                         );
                         this.timeline_plan_cache.invalidate_activity_rows();
                         cx.notify();
@@ -18109,7 +18110,7 @@ impl TukaApp {
                                                 div()
                                                     .text_xs()
                                                     .text_color(theme.muted_foreground)
-                                                    .child("控制运行中执行步骤的详略；简约模式显示固定 2 行活跃条，点击可随时展开。"),
+                                                    .child("控制运行中执行步骤的详略；简约模式默认展开最近 3 次模型调用并折叠更早步骤，详细模式展开全部。"),
                                             ),
                                     )
                                     .child(

@@ -81,8 +81,13 @@ impl ConversationStepsMode {
         }
     }
 
-    pub fn auto_expand_running(self) -> bool {
-        matches!(self, Self::Verbose)
+    /// Maximum number of recent LLM request slices expanded while running.
+    /// `None` expands every request slice in the active activity group.
+    pub fn running_recent_request_limit(self) -> Option<usize> {
+        match self {
+            Self::Default => Some(3),
+            Self::Verbose => None,
+        }
     }
 }
 

@@ -1,5 +1,7 @@
 use crate::api::client::ApiClient;
 use crate::api::types::{CacheAnomalyView, UsageView};
+use crate::markdown::diff::InlineDiff;
+use crate::markdown::incremental::IncrementalMarkdownDoc;
 use crate::state::patch::{FileOp, PatchFile};
 use crate::state::session_vm::{
     DisplayTurn, HostedToolStatusItem, SessionViewModel, TodoSnapshot, ToolCallItem, TurnSegment,
@@ -10,8 +12,7 @@ use crate::ui::app_shell::{copy_button, work_panel::OnWorkAction};
 use crate::ui::image_cache::{fit_inline_box, lookup_image_dimensions};
 use crate::ui::image_viewer::{ImagePreviewItem, OnPreviewImage};
 use crate::ui::markdown_view::{
-    build_inline_diff_lines, patch_diff_lines, render_compact_markdown_doc, render_diff_lines,
-    render_markdown_doc,
+    patch_diff_lines, render_compact_markdown_doc, render_diff_lines, render_markdown_doc,
 };
 use crate::ui::preferences::ConversationStepsMode;
 use crate::ui::selectable_text::selectable_text;
@@ -31,7 +32,21 @@ use reqwest::Url;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-type OnToggleActivity = Rc<dyn Fn(String, bool, bool, &mut App)>;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActivityExpansion {
+    Collapsed,
+    Recent,
+    Expanded,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActivityToggleAction {
+    Toggle,
+    ExpandAll,
+}
+
+type OnToggleActivity =
+    Rc<dyn Fn(String, ActivityExpansion, bool, ActivityToggleAction, &mut App)>;
 
 /// Shared horizontal bounds for timeline content and the controls below it.
 pub(super) fn chat_content_column() -> gpui::Div {
@@ -310,6 +325,44 @@ fn slice_has_visible_activity(turns: &[DisplayTurn], slice: &[ActivitySegmentRef
         .any(|&seg_ref| segment_has_visible_activity(&turns[seg_ref.turn_idx], seg_ref))
 }
 
+fn visible_activity_request_ranges<'a>(
+    turns: &'a [DisplayTurn],
+    segments: &'a [ActivitySegmentRef],
+) -> impl Iterator<Item = (usize, usize)> + 'a {
+    let mut end = 0;
+    activity_request_slices(segments).filter_map(move |slice| {
+        let start = end;
+        end += slice.len();
+        slice_has_visible_activity(turns, slice).then_some((start, end))
+    })
+}
+
+struct RecentActivity {
+    hidden_count: usize,
+    ranges: smallvec::SmallVec<[(usize, usize); 3]>,
+}
+
+fn activity_recent_window(
+    turns: &[DisplayTurn],
+    segments: &[ActivitySegmentRef],
+    keep: usize,
+) -> RecentActivity {
+    // Walk backwards so even a long tool loop only stores the visible suffix.
+    let mut start = segments.len();
+    let mut visible = activity_request_slices(segments).rev().filter_map(|slice| {
+        let end = start;
+        start -= slice.len();
+        slice_has_visible_activity(turns, slice).then_some((start, end))
+    });
+    let mut ranges = smallvec::SmallVec::new();
+    ranges.extend(visible.by_ref().take(keep));
+    ranges.reverse();
+    RecentActivity {
+        hidden_count: visible.count(),
+        ranges,
+    }
+}
+
 fn activity_continuation_starts(items: &[TimelineItem]) -> HashSet<ActivitySegmentRef> {
     let mut seen_turns = HashSet::new();
     let mut continuations = HashSet::new();
@@ -567,32 +620,62 @@ fn activity_segments_running(
     (in_tail_assistant_turn, is_tail_range)
 }
 
-fn is_activity_group_expanded(
+pub fn default_activity_expansion(
+    is_tail_range: bool,
+    steps_mode: ConversationStepsMode,
+) -> ActivityExpansion {
+    if !is_tail_range {
+        ActivityExpansion::Collapsed
+    } else if steps_mode.running_recent_request_limit().is_some() {
+        ActivityExpansion::Recent
+    } else {
+        ActivityExpansion::Expanded
+    }
+}
+
+pub fn resolve_activity_expansion(
     activity_overrides: &HashMap<String, bool>,
     key: &str,
     is_tail_range: bool,
     steps_mode: ConversationStepsMode,
-) -> bool {
-    let default_expanded = is_tail_range && steps_mode.auto_expand_running();
-    activity_overrides
-        .get(key)
-        .copied()
-        .unwrap_or(default_expanded)
+) -> ActivityExpansion {
+    match activity_overrides.get(key).copied() {
+        Some(true) => ActivityExpansion::Expanded,
+        Some(false) => ActivityExpansion::Collapsed,
+        None => default_activity_expansion(is_tail_range, steps_mode),
+    }
 }
 
 pub fn toggle_activity_override(
     activity_overrides: &mut HashMap<String, bool>,
     key: String,
-    current_expanded: bool,
+    current_expansion: ActivityExpansion,
     is_tail_range: bool,
     steps_mode: ConversationStepsMode,
+    action: ActivityToggleAction,
 ) {
-    let default_expanded = is_tail_range && steps_mode.auto_expand_running();
-    let next_expanded = !current_expanded;
-    if next_expanded == default_expanded {
-        activity_overrides.remove(&key);
-    } else {
-        activity_overrides.insert(key, next_expanded);
+    let default_expansion = default_activity_expansion(is_tail_range, steps_mode);
+    match action {
+        ActivityToggleAction::ExpandAll => {
+            if default_expansion == ActivityExpansion::Expanded {
+                activity_overrides.remove(&key);
+            } else {
+                activity_overrides.insert(key, true);
+            }
+        }
+        ActivityToggleAction::Toggle => {
+            if current_expansion != ActivityExpansion::Collapsed {
+                if default_expansion == ActivityExpansion::Collapsed {
+                    activity_overrides.remove(&key);
+                } else {
+                    activity_overrides.insert(key, false);
+                }
+            } else if default_expansion != ActivityExpansion::Collapsed {
+                activity_overrides.remove(&key);
+            } else {
+                activity_overrides.insert(key, true);
+            }
+        }
     }
 }
 
@@ -785,7 +868,7 @@ fn activity_live_tool_line(tc: &ToolCallItem, active: bool) -> ActivityLiveLine 
 // Resolve priority using borrowed candidates. Only the winning step needs a preview.
 #[derive(Clone, Copy, Debug)]
 enum ActivityStep<'a> {
-    Thinking(&'a str),
+    Thinking(&'a IncrementalMarkdownDoc),
     Tool(&'a ToolCallItem),
     Hosted(&'a HostedToolStatusItem),
 }
@@ -824,19 +907,28 @@ impl ActivityStep<'_> {
     fn live_line(self, active: bool) -> ActivityLiveLine {
         match self {
             Self::Tool(tc) => activity_live_tool_line(tc, active),
-            Self::Thinking(text) => ActivityLiveLine {
-                icon: IconName::Sparkles,
-                verb: if active {
-                    "正在思考"
+            Self::Thinking(doc) => {
+                let preview = doc.preview_line(active);
+                let chars = doc.char_count();
+                let detail = if preview.is_empty() {
+                    format!("{chars} 字")
                 } else {
-                    "思考完成"
+                    format!("{preview} · {chars} 字")
+                };
+                ActivityLiveLine {
+                    icon: IconName::Sparkles,
+                    verb: if active {
+                        "正在思考"
+                    } else {
+                        "思考完成"
+                    }
+                    .into(),
+                    detail,
+                    is_mono: false,
+                    is_active: active,
+                    is_error: false,
                 }
-                .into(),
-                detail: format!("{} 字", text.chars().count()),
-                is_mono: false,
-                is_active: active,
-                is_error: false,
-            },
+            }
             Self::Hosted(ht) => {
                 let label = activity_tool_label(&ht.name);
                 let is_error = matches!(ht.status.as_str(), "failed" | "error");
@@ -920,7 +1012,7 @@ impl<'a> ActivitySummary<'a> {
                     // timeline_items already filtered empty thinking segments.
                     if running {
                         summary.record_step(
-                            ActivityStep::Thinking(doc.raw_text()),
+                            ActivityStep::Thinking(doc),
                             turn.partial && seg_ref.seg_idx + 1 == turn.segments.len(),
                         );
                     }
@@ -2783,6 +2875,7 @@ enum ActivityPart {
     Whole,
     Header,
     Collapsed,
+    FoldedPrefix(usize),
     Interactive { turn_idx: usize, tool_idx: usize },
     Request(usize, usize),
     Todos,
@@ -2817,6 +2910,15 @@ fn render_activity_group(
     let first_idx = first_ref.turn_idx;
     let key = activity_group_key(session_id, first_ref, &turns[first_idx]);
     let is_dark = theme.mode.is_dark();
+    let ring = theme.ring;
+    let card_border = crate::ui::theme::subtle_card_border(is_dark);
+    let hover_border = crate::ui::theme::focused_card_border(is_dark);
+    let quiet = crate::ui::theme::quiet_text(is_dark);
+    let a11y_prefix = if first_ref.seg_idx == 0 {
+        format!("tuka.chat.activity.{first_idx}")
+    } else {
+        format!("tuka.chat.activity.{first_idx}.seg{}", first_ref.seg_idx)
+    };
     let details = || {
         v_flex()
             .id(named_id(format!("{key}:details")))
@@ -2845,77 +2947,150 @@ fn render_activity_group(
             .child(interactive_card(turn_idx, tool_idx))
             .into_any_element();
     }
-    let render_requests = |segments: &[ActivitySegmentRef]| {
+    let render_folded_prefix = |hidden_count: usize| {
+        let toggle = callbacks.on_toggle_activity.clone();
+        let click_key = key.clone();
+        let key_toggle = toggle.clone();
+        let keyboard_key = key.clone();
+        let label = format!("已折叠更早的 {hidden_count} 次模型调用");
+        let aria = format!("{label}，点击展开全部");
+        h_flex()
+            .id(named_id(format!("{key}:folded-prefix")))
+            .accessibility_id(format!("{a11y_prefix}.expand-earlier"))
+            .role(Role::Button)
+            .aria_label(aria)
+            .focusable()
+            .tab_stop(true)
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .gap_2()
+            .px_2p5()
+            .py_1()
+            .rounded_md()
+            .bg(theme.muted.opacity(0.45))
+            .border_1()
+            .border_color(card_border.opacity(0.6))
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .hover(move |s| s.bg(theme.secondary).border_color(hover_border))
+            .focus_visible(move |s| s.border_color(ring))
+            .cursor_pointer()
+            .on_click(move |_, _, cx| {
+                toggle(
+                    click_key.clone(),
+                    ActivityExpansion::Recent,
+                    is_tail_range,
+                    ActivityToggleAction::ExpandAll,
+                    cx,
+                )
+            })
+            .on_key_down(move |event, _, cx| {
+                if is_activation_key(event) {
+                    cx.stop_propagation();
+                    key_toggle(
+                        keyboard_key.clone(),
+                        ActivityExpansion::Recent,
+                        is_tail_range,
+                        ActivityToggleAction::ExpandAll,
+                        cx,
+                    );
+                }
+            })
+            .child(Icon::new(IconName::ChevronRight).xsmall().text_color(quiet))
+            .child(Icon::new(IconName::Layers).xsmall().text_color(quiet))
+            .child(div().flex_1().min_w_0().truncate().child(label))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .font_medium()
+                    .text_color(theme.primary.opacity(0.9))
+                    .child("展开全部"),
+            )
+            .into_any_element()
+    };
+    if let ActivityPart::FoldedPrefix(hidden_count) = part {
+        return details()
+            .child(render_folded_prefix(hidden_count))
+            .into_any_element();
+    }
+    let render_request_slice = |slice: &[ActivitySegmentRef], show_top_border: bool| {
+        let first = slice[0];
+        let turn = &turns[first.turn_idx];
+        let mut request = v_flex().w_full().min_w_0().gap_0p5();
+        if show_top_border {
+            request = request
+                .pt_2()
+                .border_t_1()
+                .border_color(theme.border.opacity(0.45));
+        }
+        let id = turn.segment_element_id(first.turn_idx, first.seg_idx);
+        let number = request_numbers[first.turn_idx];
+        let (aria_label, label) =
+            activity_request_label(number, continuation_starts.contains(&first));
+        let mut step_header = h_flex()
+            .w_full()
+            .min_w_0()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_x_2()
+            .gap_y_1()
+            .px_1()
+            .pb_0p5()
+            .child(
+                a11y_label_with(named_id(format!("{id}:request")), aria_label, label)
+                    .flex_shrink_0()
+                    .px_1p5()
+                    .py_px()
+                    .rounded(px(5.))
+                    .bg(crate::ui::theme::subtle_pill_bg(is_dark))
+                    .text_size(rems(12. / typography::REM_BASE_PX))
+                    .font_medium()
+                    .text_color(theme.muted_foreground),
+            );
+        if let Some(usage) =
+            activity_slice_usage(turns, slice).and_then(ReplyUsage::for_request)
+        {
+            let last = slice.last().unwrap();
+            let usage_id = turn.segment_element_id(last.turn_idx, last.seg_idx);
+            step_header = step_header.child(div().min_w_0().ml_auto().child(
+                render_request_usage(&usage_id, &usage, (number > 0).then_some(number), cx),
+            ));
+        }
+        request = request.child(step_header);
+        for &seg_ref in slice {
+            if segment_has_visible_activity(turn, seg_ref) {
+                request = request.child(render_turn_activity(
+                    seg_ref,
+                    turn,
+                    running,
+                    workspace_root,
+                    api,
+                    expanded_thinking,
+                    expanded_tools,
+                    callbacks,
+                    cx,
+                ));
+            }
+        }
+        request
+    };
+    let render_requests = |segments: &[ActivitySegmentRef], show_first_top_border: bool| {
         let mut details = details();
         for (slice_idx, slice) in activity_request_slices(segments)
             .filter(|slice| slice_has_visible_activity(turns, slice))
             .enumerate()
         {
-            let first = slice[0];
-            let turn = &turns[first.turn_idx];
-            let mut request = v_flex().w_full().min_w_0().gap_0p5();
-            if slice_idx > 0 || matches!(part, ActivityPart::Request(start, _) if start > 0) {
-                request = request
-                    .pt_2()
-                    .border_t_1()
-                    .border_color(theme.border.opacity(0.45));
-            }
-            let id = turn.segment_element_id(first.turn_idx, first.seg_idx);
-            let number = request_numbers[first.turn_idx];
-            let (aria_label, label) =
-                activity_request_label(number, continuation_starts.contains(&first));
-            let mut step_header = h_flex()
-                .w_full()
-                .min_w_0()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap_x_2()
-                .gap_y_1()
-                .px_1()
-                .pb_0p5()
-                .child(
-                    a11y_label_with(named_id(format!("{id}:request")), aria_label, label)
-                        .flex_shrink_0()
-                        .px_1p5()
-                        .py_px()
-                        .rounded(px(5.))
-                        .bg(crate::ui::theme::subtle_pill_bg(is_dark))
-                        .text_size(rems(12. / typography::REM_BASE_PX))
-                        .font_medium()
-                        .text_color(theme.muted_foreground),
-                );
-            if let Some(usage) =
-                activity_slice_usage(turns, slice).and_then(ReplyUsage::for_request)
-            {
-                let last = slice.last().unwrap();
-                let usage_id = turn.segment_element_id(last.turn_idx, last.seg_idx);
-                step_header = step_header.child(div().min_w_0().ml_auto().child(
-                    render_request_usage(&usage_id, &usage, (number > 0).then_some(number), cx),
-                ));
-            }
-            request = request.child(step_header);
-            for &seg_ref in slice {
-                if segment_has_visible_activity(turn, seg_ref) {
-                    request = request.child(render_turn_activity(
-                        seg_ref,
-                        turn,
-                        running,
-                        workspace_root,
-                        api,
-                        expanded_thinking,
-                        expanded_tools,
-                        callbacks,
-                        cx,
-                    ));
-                }
-            }
-            details = details.child(request);
+            details = details.child(render_request_slice(
+                slice,
+                slice_idx > 0 || show_first_top_border,
+            ));
         }
         details.into_any_element()
     };
     if let ActivityPart::Request(start, end) = part {
-        return render_requests(&segments[start..end]);
+        return render_requests(&segments[start..end], start > 0);
     }
     let summary = if part == ActivityPart::Todos {
         ActivitySummary::default()
@@ -2943,15 +3118,21 @@ fn render_activity_group(
     if part == ActivityPart::Todos || (summary.request_count == 0 && last_activity) {
         return group.children(todo_cards).into_any_element();
     }
-    let expanded = match part {
-        ActivityPart::Whole => is_activity_group_expanded(
-            activity_overrides,
-            &key,
-            is_tail_range,
-            callbacks.steps_mode,
-        ),
-        _ => part == ActivityPart::Header,
+    let resolved_expansion = resolve_activity_expansion(
+        activity_overrides,
+        &key,
+        is_tail_range,
+        callbacks.steps_mode,
+    );
+    let expansion = match part {
+        ActivityPart::Whole => resolved_expansion,
+        ActivityPart::Header => match resolved_expansion {
+            ActivityExpansion::Collapsed => ActivityExpansion::Expanded,
+            other => other,
+        },
+        _ => ActivityExpansion::Collapsed,
     };
+    let expanded = expansion != ActivityExpansion::Collapsed;
     let description = if summary.request_count == 0 {
         "任务清单".to_owned()
     } else {
@@ -2967,18 +3148,7 @@ fn render_activity_group(
     let click_key = key.clone();
     let key_toggle = toggle.clone();
     let keyboard_key = key.clone();
-    let ring = theme.ring;
-    let card_border = crate::ui::theme::subtle_card_border(is_dark);
-    let hover_border = crate::ui::theme::focused_card_border(is_dark);
-    let a11y_toggle_id = if first_ref.seg_idx == 0 {
-        format!("tuka.chat.activity.{first_idx}.toggle")
-    } else {
-        format!(
-            "tuka.chat.activity.{first_idx}.seg{}.toggle",
-            first_ref.seg_idx
-        )
-    };
-    let quiet = crate::ui::theme::quiet_text(is_dark);
+    let a11y_toggle_id = format!("{a11y_prefix}.toggle");
     let compact_live_bar = is_tail_range && !expanded;
     let aria_label = if summary.stopped > 0 {
         format!("{title}，{description}，{} 项已停止", summary.stopped)
@@ -3186,11 +3356,25 @@ fn render_activity_group(
             .hover(move |s| s.bg(theme.secondary).border_color(hover_border))
             .focus_visible(move |s| s.border_color(ring))
             .cursor_pointer()
-            .on_click(move |_, _, cx| toggle(click_key.clone(), expanded, is_tail_range, cx))
+            .on_click(move |_, _, cx| {
+                toggle(
+                    click_key.clone(),
+                    expansion,
+                    is_tail_range,
+                    ActivityToggleAction::Toggle,
+                    cx,
+                )
+            })
             .on_key_down(move |event, _, cx| {
                 if is_activation_key(event) {
                     cx.stop_propagation();
-                    key_toggle(keyboard_key.clone(), expanded, is_tail_range, cx);
+                    key_toggle(
+                        keyboard_key.clone(),
+                        expansion,
+                        is_tail_range,
+                        ActivityToggleAction::Toggle,
+                        cx,
+                    );
                 }
             })
             .child(top_row)
@@ -3223,11 +3407,25 @@ fn render_activity_group(
             .hover(move |s| s.bg(theme.secondary).border_color(hover_border))
             .focus_visible(move |s| s.border_color(ring))
             .cursor_pointer()
-            .on_click(move |_, _, cx| toggle(click_key.clone(), expanded, is_tail_range, cx))
+            .on_click(move |_, _, cx| {
+                toggle(
+                    click_key.clone(),
+                    expansion,
+                    is_tail_range,
+                    ActivityToggleAction::Toggle,
+                    cx,
+                )
+            })
             .on_key_down(move |event, _, cx| {
                 if is_activation_key(event) {
                     cx.stop_propagation();
-                    key_toggle(keyboard_key.clone(), expanded, is_tail_range, cx);
+                    key_toggle(
+                        keyboard_key.clone(),
+                        expansion,
+                        is_tail_range,
+                        ActivityToggleAction::Toggle,
+                        cx,
+                    );
                 }
             })
             .child(
@@ -3239,7 +3437,7 @@ fn render_activity_group(
                 .xsmall()
                 .text_color(quiet),
             )
-            .child(if summary.active.is_some() {
+            .child(if summary.active.is_some() || is_tail_range {
                 Spinner::new().xsmall().into_any_element()
             } else {
                 Icon::new(IconName::ListChecks)
@@ -3302,15 +3500,47 @@ fn render_activity_group(
     }
     // Only the legacy renderer mounts the entire group. Do not build empty request
     // elements for ordinary tools when the group is collapsed.
-    if expanded {
-        group = group.child(render_requests(segments));
-    } else {
-        let mut cards = activity_tools(turns, segments)
-            .filter(|(_, _, tc)| activity_tool_visible_when_collapsed(tc))
-            .map(|(turn_idx, tool_idx, _)| interactive_card(turn_idx, tool_idx))
-            .peekable();
-        if cards.peek().is_some() {
-            group = group.child(details().children(cards));
+    match expansion {
+        ActivityExpansion::Expanded => {
+            group = group.child(render_requests(segments, false));
+        }
+        ActivityExpansion::Recent => {
+            let keep = callbacks
+                .steps_mode
+                .running_recent_request_limit()
+                .unwrap_or(usize::MAX);
+            let RecentActivity {
+                hidden_count,
+                ranges,
+            } = activity_recent_window(turns, segments, keep);
+            let mut recent_details = details();
+            if hidden_count > 0 {
+                let hidden_segment_end = ranges.first().map_or(segments.len(), |r| r.0);
+                recent_details = recent_details.child(render_folded_prefix(hidden_count));
+                for (turn_idx, tool_idx, tc) in
+                    activity_tools(turns, &segments[..hidden_segment_end])
+                {
+                    if activity_tool_visible_when_collapsed(tc) {
+                        recent_details = recent_details.child(interactive_card(turn_idx, tool_idx));
+                    }
+                }
+            }
+            for (idx, &(start, end)) in ranges.iter().enumerate() {
+                recent_details = recent_details.child(render_request_slice(
+                    &segments[start..end],
+                    idx > 0 || hidden_count > 0,
+                ));
+            }
+            group = group.child(recent_details);
+        }
+        ActivityExpansion::Collapsed => {
+            let mut cards = activity_tools(turns, segments)
+                .filter(|(_, _, tc)| activity_tool_visible_when_collapsed(tc))
+                .map(|(turn_idx, tool_idx, _)| interactive_card(turn_idx, tool_idx))
+                .peekable();
+            if cards.peek().is_some() {
+                group = group.child(details().children(cards));
+            }
         }
     }
     if expanded || last_activity {
@@ -3427,13 +3657,20 @@ fn render_turn_activity(
                 let is_open = expanded_thinking.contains(&think_key);
                 let toggle_key = think_key.clone();
                 let cb = callbacks.on_toggle_thinking.clone();
-                let char_count = doc.raw_text().chars().count();
+                let char_count = doc.char_count();
                 let is_streaming_thinking =
                     turn.partial && running && seg_idx + 1 == turn.segments.len();
+                let preview = (!is_open)
+                    .then(|| doc.preview_line(is_streaming_thinking))
+                    .filter(|s| !s.is_empty());
                 let label = if is_streaming_thinking {
-                    "思考分析中…".to_string()
+                    format!("思考分析中… · {char_count} 字")
                 } else {
                     format!("思考过程 · {char_count} 字")
+                };
+                let aria_label = match &preview {
+                    Some(snippet) => format!("{label}，{snippet}"),
+                    None => label.clone(),
                 };
                 let a11y_think_id = if seg_idx == 0 {
                     format!("tuka.chat.turn.{turn_idx}.thinking.toggle")
@@ -3446,6 +3683,83 @@ fn render_turn_activity(
                 let ring = theme.ring;
                 let hover_bg = theme.secondary.opacity(0.7);
                 let hover_fg = theme.foreground.opacity(0.9);
+                let quiet = crate::ui::theme::quiet_text(theme.mode.is_dark());
+                let mut toggle_btn = h_flex()
+                    .id(named_id(SharedString::from(format!("btn:{seg_id}:think"))))
+                    .accessibility_id(a11y_think_id)
+                    .role(Role::Button)
+                    .aria_label(aria_label)
+                    .aria_expanded(is_open)
+                    .focusable()
+                    .tab_stop(true)
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme.transparent)
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+                    .focus_visible(move |s| s.border_color(ring))
+                    .cursor_pointer()
+                    .on_click(move |_, _, cx| cb(toggle_key.clone(), cx))
+                    .on_key_down(move |event, _, cx| {
+                        if is_activation_key(event) {
+                            cx.stop_propagation();
+                            cb_kbd(toggle_key_kbd.clone(), cx);
+                        }
+                    })
+                    .child(if is_streaming_thinking {
+                        Spinner::new().xsmall().into_any_element()
+                    } else if is_open {
+                        Icon::new(IconName::ChevronDown)
+                            .xsmall()
+                            .text_color(theme.muted_foreground)
+                            .into_any_element()
+                    } else {
+                        Icon::new(IconName::ChevronRight)
+                            .xsmall()
+                            .text_color(theme.muted_foreground)
+                            .into_any_element()
+                    });
+                if let Some(snippet) = preview {
+                    toggle_btn = toggle_btn
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_medium()
+                                .text_color(if is_streaming_thinking {
+                                    theme.foreground.opacity(0.86)
+                                } else {
+                                    theme.muted_foreground
+                                })
+                                .child(if is_streaming_thinking {
+                                    "思考中"
+                                } else {
+                                    "思考"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(theme.muted_foreground.opacity(0.88))
+                                .child(snippet.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_color(quiet)
+                                .child(format!("{char_count} 字")),
+                        );
+                } else {
+                    toggle_btn = toggle_btn.child(label);
+                }
                 let mut panel = v_flex()
                     .id(named_id(format!("{seg_id}:thinking")))
                     .role(Role::Region)
@@ -3453,51 +3767,7 @@ fn render_turn_activity(
                     .w_full()
                     .rounded_md()
                     .overflow_hidden()
-                    .child(
-                        h_flex()
-                            .id(named_id(SharedString::from(format!("btn:{seg_id}:think"))))
-                            .accessibility_id(a11y_think_id)
-                            .role(Role::Button)
-                            .aria_label(label.clone())
-                            .aria_expanded(is_open)
-                            .focusable()
-                            .tab_stop(true)
-                            .w_full()
-                            .min_w_0()
-                            .items_center()
-                            .gap_2()
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(theme.transparent)
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
-                            .focus_visible(move |s| s.border_color(ring))
-                            .cursor_pointer()
-                            .on_click(move |_, _, cx| cb(toggle_key.clone(), cx))
-                            .on_key_down(move |event, _, cx| {
-                                if is_activation_key(event) {
-                                    cx.stop_propagation();
-                                    cb_kbd(toggle_key_kbd.clone(), cx);
-                                }
-                            })
-                            .child(if is_streaming_thinking {
-                                Spinner::new().xsmall().into_any_element()
-                            } else if is_open {
-                                Icon::new(IconName::ChevronDown)
-                                    .xsmall()
-                                    .text_color(theme.muted_foreground)
-                                    .into_any_element()
-                            } else {
-                                Icon::new(IconName::ChevronRight)
-                                    .xsmall()
-                                    .text_color(theme.muted_foreground)
-                                    .into_any_element()
-                            })
-                            .child(label),
-                    );
+                    .child(toggle_btn);
                 if is_open {
                     panel = panel.child(
                         div()
@@ -4507,20 +4777,22 @@ fn render_file_diff_card(
         }
     };
     let (action, icon, color) = file_op_style(op, cx);
+    let patch_lines;
+    let full_diff;
     let (diff_lines, total, added, removed) = if let Some(file) = patch {
         let body = &arg_str(tc, "patch")[file.body.clone()];
-        (
-            patch_diff_lines(body, limit),
-            file.rows,
-            file.added,
-            file.removed,
-        )
+        patch_lines = patch_diff_lines(body, limit);
+        (&patch_lines, file.rows, file.added, file.removed)
     } else {
-        let (mut lines, added, removed) =
-            build_inline_diff_lines(arg_str(tc, "old_string"), arg_str(tc, "new_string"));
-        let total = lines.len();
-        lines.truncate(limit);
-        (lines, total, added, removed)
+        let build =
+            || InlineDiff::build(arg_str(tc, "old_string"), arg_str(tc, "new_string"), limit);
+        let diff = if is_open {
+            full_diff = build();
+            &full_diff
+        } else {
+            tc.edit_preview.get_or_init(|| Box::new(build())).as_ref()
+        };
+        (&diff.lines, diff.total, diff.added, diff.removed)
     };
     let is_err = tool_result_has_error(tc);
     let status_word = tool_status_spoken(tc, is_err);
@@ -4656,7 +4928,7 @@ fn render_file_diff_card(
                 .py_1()
                 .child(render_diff_lines(
                     SharedString::from(format!("diff:{a11y_key}")),
-                    &diff_lines,
+                    diff_lines,
                     total,
                     added,
                     removed,
@@ -7384,116 +7656,133 @@ mod tests {
         let mut overrides = HashMap::new();
         let key = "activity:s1:run:1".to_string();
 
-        // Default compact mode: running tail stays collapsed as the fixed live bar,
-        // and manual expansion persists until the user collapses it again.
-        assert!(!is_activity_group_expanded(
-            &overrides,
-            &key,
-            true,
-            ConversationStepsMode::Default
-        ));
-        assert!(!is_activity_group_expanded(
-            &overrides,
-            &key,
-            false,
-            ConversationStepsMode::Default
-        ));
+        // Default compact mode: running tail defaults to Recent (latest few LLM calls),
+        // and auto-collapses once prose arrives or the run finishes (is_tail_range -> false).
+        assert_eq!(
+            resolve_activity_expansion(&overrides, &key, true, ConversationStepsMode::Default),
+            ActivityExpansion::Recent
+        );
+        assert_eq!(
+            resolve_activity_expansion(&overrides, &key, false, ConversationStepsMode::Default),
+            ActivityExpansion::Collapsed
+        );
+
+        // Clicking "展开全部" while in Recent mode expands all requests and persists until collapsed.
         toggle_activity_override(
             &mut overrides,
             key.clone(),
-            false,
+            ActivityExpansion::Recent,
             true,
             ConversationStepsMode::Default,
+            ActivityToggleAction::ExpandAll,
         );
-        assert!(is_activity_group_expanded(
-            &overrides,
-            &key,
-            true,
-            ConversationStepsMode::Default
-        ));
-        assert!(is_activity_group_expanded(
-            &overrides,
-            &key,
-            false,
-            ConversationStepsMode::Default
-        ));
+        assert_eq!(
+            resolve_activity_expansion(&overrides, &key, true, ConversationStepsMode::Default),
+            ActivityExpansion::Expanded
+        );
+        assert_eq!(
+            resolve_activity_expansion(&overrides, &key, false, ConversationStepsMode::Default),
+            ActivityExpansion::Expanded
+        );
         toggle_activity_override(
             &mut overrides,
             key.clone(),
-            true,
+            ActivityExpansion::Expanded,
             false,
             ConversationStepsMode::Default,
+            ActivityToggleAction::Toggle,
         );
-        assert!(!is_activity_group_expanded(
-            &overrides,
-            &key,
-            false,
-            ConversationStepsMode::Default
-        ));
+        assert_eq!(
+            resolve_activity_expansion(&overrides, &key, false, ConversationStepsMode::Default),
+            ActivityExpansion::Collapsed
+        );
+        assert!(overrides.is_empty());
+
+        // Manually collapsing while running in Default mode keeps it collapsed both during and
+        // after the run; re-toggling while still running returns to Recent auto-follow.
+        toggle_activity_override(
+            &mut overrides,
+            key.clone(),
+            ActivityExpansion::Recent,
+            true,
+            ConversationStepsMode::Default,
+            ActivityToggleAction::Toggle,
+        );
+        assert_eq!(
+            resolve_activity_expansion(&overrides, &key, true, ConversationStepsMode::Default),
+            ActivityExpansion::Collapsed
+        );
+        assert_eq!(
+            resolve_activity_expansion(&overrides, &key, false, ConversationStepsMode::Default),
+            ActivityExpansion::Collapsed
+        );
+        toggle_activity_override(
+            &mut overrides,
+            key.clone(),
+            ActivityExpansion::Collapsed,
+            true,
+            ConversationStepsMode::Default,
+            ActivityToggleAction::Toggle,
+        );
+        assert_eq!(
+            resolve_activity_expansion(&overrides, &key, true, ConversationStepsMode::Default),
+            ActivityExpansion::Recent
+        );
         assert!(overrides.is_empty());
 
         // Verbose mode: running tail defaults to expanded, and collapses automatically
         // once prose arrives or the run finishes (is_tail_range -> false).
-        assert!(is_activity_group_expanded(
-            &overrides,
-            &key,
-            true,
-            ConversationStepsMode::Verbose
-        ));
-        assert!(!is_activity_group_expanded(
-            &overrides,
-            &key,
-            false,
-            ConversationStepsMode::Verbose
-        ));
+        assert_eq!(
+            resolve_activity_expansion(&overrides, &key, true, ConversationStepsMode::Verbose),
+            ActivityExpansion::Expanded
+        );
+        assert_eq!(
+            resolve_activity_expansion(&overrides, &key, false, ConversationStepsMode::Verbose),
+            ActivityExpansion::Collapsed
+        );
 
         // Manually collapsing while running keeps it collapsed both during and after the run,
         // and clicking once after completion immediately expands it.
         toggle_activity_override(
             &mut overrides,
             key.clone(),
-            true,
+            ActivityExpansion::Expanded,
             true,
             ConversationStepsMode::Verbose,
+            ActivityToggleAction::Toggle,
         );
-        assert!(!is_activity_group_expanded(
-            &overrides,
-            &key,
-            true,
-            ConversationStepsMode::Verbose
-        ));
-        assert!(!is_activity_group_expanded(
-            &overrides,
-            &key,
-            false,
-            ConversationStepsMode::Verbose
-        ));
+        assert_eq!(
+            resolve_activity_expansion(&overrides, &key, true, ConversationStepsMode::Verbose),
+            ActivityExpansion::Collapsed
+        );
+        assert_eq!(
+            resolve_activity_expansion(&overrides, &key, false, ConversationStepsMode::Verbose),
+            ActivityExpansion::Collapsed
+        );
         toggle_activity_override(
             &mut overrides,
             key.clone(),
-            false,
+            ActivityExpansion::Collapsed,
             false,
             ConversationStepsMode::Verbose,
+            ActivityToggleAction::Toggle,
         );
-        assert!(is_activity_group_expanded(
-            &overrides,
-            &key,
-            false,
-            ConversationStepsMode::Verbose
-        ));
+        assert_eq!(
+            resolve_activity_expansion(&overrides, &key, false, ConversationStepsMode::Verbose),
+            ActivityExpansion::Expanded
+        );
         toggle_activity_override(
             &mut overrides,
             key.clone(),
-            true,
+            ActivityExpansion::Expanded,
             false,
             ConversationStepsMode::Verbose,
+            ActivityToggleAction::Toggle,
         );
-        assert!(!is_activity_group_expanded(
-            &overrides,
-            &key,
-            false,
-            ConversationStepsMode::Verbose
-        ));
+        assert_eq!(
+            resolve_activity_expansion(&overrides, &key, false, ConversationStepsMode::Verbose),
+            ActivityExpansion::Collapsed
+        );
         assert!(overrides.is_empty());
 
         // Collapsing then re-expanding while still running returns to auto-follow so it
@@ -7501,36 +7790,32 @@ mod tests {
         toggle_activity_override(
             &mut overrides,
             key.clone(),
-            true,
+            ActivityExpansion::Expanded,
             true,
             ConversationStepsMode::Verbose,
+            ActivityToggleAction::Toggle,
         );
-        assert!(!is_activity_group_expanded(
-            &overrides,
-            &key,
-            true,
-            ConversationStepsMode::Verbose
-        ));
+        assert_eq!(
+            resolve_activity_expansion(&overrides, &key, true, ConversationStepsMode::Verbose),
+            ActivityExpansion::Collapsed
+        );
         toggle_activity_override(
             &mut overrides,
             key.clone(),
-            false,
+            ActivityExpansion::Collapsed,
             true,
             ConversationStepsMode::Verbose,
+            ActivityToggleAction::Toggle,
         );
-        assert!(is_activity_group_expanded(
-            &overrides,
-            &key,
-            true,
-            ConversationStepsMode::Verbose
-        ));
+        assert_eq!(
+            resolve_activity_expansion(&overrides, &key, true, ConversationStepsMode::Verbose),
+            ActivityExpansion::Expanded
+        );
         assert!(overrides.is_empty());
-        assert!(!is_activity_group_expanded(
-            &overrides,
-            &key,
-            false,
-            ConversationStepsMode::Verbose
-        ));
+        assert_eq!(
+            resolve_activity_expansion(&overrides, &key, false, ConversationStepsMode::Verbose),
+            ActivityExpansion::Collapsed
+        );
     }
 
     #[test]
@@ -7550,7 +7835,7 @@ mod tests {
         let summary = ActivitySummary::from_segments(&vm.turns, &segments, true);
         assert_eq!(summary.request_count, 3);
         let live = summary.live_line().unwrap();
-        assert_eq!(live.detail, "3 字");
+        assert_eq!(live.detail, "推理中 · 3 字");
         assert!(live.is_active);
         assert_eq!(
             latest_activity_usage(&vm.turns, &segments)
@@ -7787,6 +8072,7 @@ mod tests {
             name: "browser_agent".into(),
             args: Some(json!({ "task": "check kafka" })),
             patch_files: Vec::new(),
+            edit_preview: Default::default(),
             result: None,
             completed: false,
         };
@@ -7809,6 +8095,7 @@ mod tests {
             name: "browser_agent".into(),
             args: Some(json!({ "task": "check kafka" })),
             patch_files: Vec::new(),
+            edit_preview: Default::default(),
             result: Some(json!({
                 "steps": 32,
                 "step_records": [
@@ -7843,6 +8130,7 @@ mod tests {
             name: "computer_agent".into(),
             args: None,
             patch_files: Vec::new(),
+            edit_preview: Default::default(),
             result: Some(json!({
                 "screenshots": [
                     "/tmp/computer-runs/s1/r2/screenshots/shot-1.png",
