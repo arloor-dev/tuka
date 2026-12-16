@@ -8,7 +8,7 @@ use url::Url;
 use crate::app::error::{ApiError, AppResult};
 
 /// Identity header expected by `tukad` to attribute sessions, memories, and schedules to a user.
-const TUKE_USER_HEADER: &str = "x-tuke-user-id";
+const USER_ID_HEADER: &str = "x-tuke-user-id";
 
 #[derive(Clone)]
 struct TukaProxyConfig {
@@ -129,7 +129,7 @@ impl TukaProxyService {
             .client
             .request(reqwest_method, upstream_url)
             .bearer_auth(&target.token)
-            .header(TUKE_USER_HEADER, user_id);
+            .header(USER_ID_HEADER, user_id);
 
         for header_name in [
             header::ACCEPT,

@@ -1,4 +1,4 @@
-// Package telemetry reports Tuke's LLM and tool telemetry to Volcengine
+// Package telemetry reports Tuka's LLM and tool telemetry to Volcengine
 // APMPlus. Span names, metric names, attribute keys, and environment
 // variables align with veadk-python's APMPlus exporter
 // (veadk/tracing/telemetry/exporters/apmplus_exporter.py) so both stacks
@@ -44,7 +44,7 @@ const (
 // Defaults mirror veadk.consts; production overrides them per region.
 const (
 	defaultEndpoint    = "http://apmplus-cn-beijing.volces.com:4317"
-	defaultServiceName = "tuke"
+	defaultServiceName = "tuka"
 )
 
 // apmplusAuthHeader carries the APMPlus app key, as required by the

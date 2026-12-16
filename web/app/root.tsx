@@ -70,7 +70,7 @@ export function ErrorBoundary({ error }: Route.ErrorBoundaryProps) {
   }
 
   return (
-    <main className="tuke-ambient-bg flex min-h-screen items-center justify-center px-4 py-12">
+    <main className="tuka-ambient-bg flex min-h-screen items-center justify-center px-4 py-12">
       <div className="w-full max-w-lg rounded-2xl border border-slate-200/80 bg-white p-8 text-center shadow-lg shadow-slate-900/5">
         <div className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-2xl bg-[#f3f1ff] text-sm font-bold text-[#5b49ce]">
           {code}

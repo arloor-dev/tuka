@@ -13,14 +13,14 @@ import (
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/contracts"
-	tukemodel "github.com/arloor/tuka/daemon/internal/model"
+	tukamodel "github.com/arloor/tuka/daemon/internal/model"
 	"google.golang.org/adk/v2/memory"
 	adkmodel "google.golang.org/adk/v2/model"
 	"google.golang.org/genai"
 )
 
-func cacheTestRequest() tukemodel.Request {
-	return tukemodel.Request{Model: "fixture-model", Messages: []tukemodel.Message{
+func cacheTestRequest() tukamodel.Request {
+	return tukamodel.Request{Model: "fixture-model", Messages: []tukamodel.Message{
 		{Role: "system", Content: strings.Repeat("s", 1024)},
 		{Role: "system", Content: "system tail"},
 		{Role: "user", Content: "question"},
@@ -39,9 +39,9 @@ func TestCacheGuardHistoryAndSystem(t *testing.T) {
 	grown := cacheTestRequest()
 	grown.Messages[4].Content = "persisted follow-up"
 	grown.Messages = append(grown.Messages,
-		tukemodel.Message{Role: "assistant", Content: "new answer"},
-		tukemodel.Message{Role: "user", Content: "next question with ephemeral context"})
-	for _, messages := range [][]tukemodel.Message{grown.Messages, grown.Messages[:4]} {
+		tukamodel.Message{Role: "assistant", Content: "new answer"},
+		tukamodel.Message{Role: "user", Content: "next question with ephemeral context"})
+	for _, messages := range [][]tukamodel.Message{grown.Messages, grown.Messages[:4]} {
 		grown.Messages = messages
 		if check := guard.checkBefore("key", grown, "", false, ""); !check.localPrefixStable || len(check.anomalies) != 0 {
 			t.Fatalf("stable history flagged: %+v", check.anomalies)
@@ -92,7 +92,7 @@ func TestCacheGuardMissingKey(t *testing.T) {
 	if got := guard.checkBefore("", req, "", false, "").anomalies; len(got) != 0 {
 		t.Fatalf("single turn flagged: %+v", got)
 	}
-	req.Messages = append(req.Messages, tukemodel.Message{Role: "user"}, tukemodel.Message{Role: "user"})
+	req.Messages = append(req.Messages, tukamodel.Message{Role: "user"}, tukamodel.Message{Role: "user"})
 	if got := guard.checkBefore("", req, "", false, "").anomalies; len(got) != 0 {
 		t.Fatalf("history without assistant flagged: %+v", got)
 	}
@@ -101,14 +101,14 @@ func TestCacheGuardMissingKey(t *testing.T) {
 func TestCacheGuardToolsAndScopes(t *testing.T) {
 	now := time.Now()
 	req := cacheTestRequest()
-	req.HostedTools = []tukemodel.HostedToolDefinition{{Type: tukemodel.HostedToolWebSearch}}
-	req.Tools = []tukemodel.ToolDefinition{
+	req.HostedTools = []tukamodel.HostedToolDefinition{{Type: tukamodel.HostedToolWebSearch}}
+	req.Tools = []tukamodel.ToolDefinition{
 		{Name: "z-remove"}, {Name: "a-remove"}, {Name: "first"},
 		{Name: "second", Parameters: []byte(`{"type":"object"}`)},
 	}
 	mutated := cacheTestRequest()
-	mutated.HostedTools = []tukemodel.HostedToolDefinition{{Type: tukemodel.HostedToolWebSearch, EnableImageSearch: true}}
-	mutated.Tools = []tukemodel.ToolDefinition{
+	mutated.HostedTools = []tukamodel.HostedToolDefinition{{Type: tukamodel.HostedToolWebSearch, EnableImageSearch: true}}
+	mutated.Tools = []tukamodel.ToolDefinition{
 		{Name: "second", Parameters: []byte(`{"type":"object","additionalProperties":false}`), Strict: true},
 		{Name: "first"}, {Name: "z-add"}, {Name: "a-add"},
 	}
@@ -262,12 +262,12 @@ func TestBridgeCacheAnomaliesReachObserverAndProtectBaseline(t *testing.T) {
 		{secret, false},
 		{"stable system", true},
 	} {
-		backend.events = []tukemodel.StreamEvent{
-			{Type: tukemodel.EventResponseStart},
-			{Type: tukemodel.EventUsage, Usage: &contracts.TokenUsage{InputTokens: 5000}},
+		backend.events = []tukamodel.StreamEvent{
+			{Type: tukamodel.EventResponseStart},
+			{Type: tukamodel.EventUsage, Usage: &contracts.TokenUsage{InputTokens: 5000}},
 		}
 		if step.complete {
-			backend.events = append(backend.events, tukemodel.StreamEvent{Type: tukemodel.EventResponseDone, Finish: &tukemodel.Finish{Reason: "stop"}})
+			backend.events = append(backend.events, tukamodel.StreamEvent{Type: tukamodel.EventResponseDone, Finish: &tukamodel.Finish{Reason: "stop"}})
 		}
 		request := &adkmodel.LLMRequest{
 			Config:   &genai.GenerateContentConfig{SystemInstruction: genai.NewContentFromText(step.system, genai.RoleUser)},
@@ -370,10 +370,10 @@ func TestCanonicalToolJSONPreservesCachePrefixAcrossReload(t *testing.T) {
 	}
 
 	var anomalies []PromptCacheAnomaly
-	backend := &recordingBackend{events: []tukemodel.StreamEvent{
-		{Type: tukemodel.EventResponseStart},
-		{Type: tukemodel.EventUsage, Usage: &contracts.TokenUsage{InputTokens: 5000, CacheReadTokens: 4000}},
-		{Type: tukemodel.EventResponseDone, Finish: &tukemodel.Finish{Reason: "stop"}},
+	backend := &recordingBackend{events: []tukamodel.StreamEvent{
+		{Type: tukamodel.EventResponseStart},
+		{Type: tukamodel.EventUsage, Usage: &contracts.TokenUsage{InputTokens: 5000, CacheReadTokens: 4000}},
+		{Type: tukamodel.EventResponseDone, Finish: &tukamodel.Finish{Reason: "stop"}},
 	}}
 	bridge := &Bridge{
 		Backend:        backend,

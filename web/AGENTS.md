@@ -13,7 +13,7 @@
 
 - `app/`: Web 应用源码（页面、服务端逻辑、API 路由）
 - `app/routes.ts`: Web 路由注册入口
-- `app/routes/api/agent/`: AI Agent BFF（`tuka-proxy.ts` 代理 `tukad`，其余为旧 `tuke` 兼容接口）
+- `app/routes/api/agent/`: AI Agent BFF（`tuka-proxy.ts` 代理 `tukad`，其余为旧版兼容接口）
 - `public/`: Web 静态资源
 - `package.json`: Web 项目脚本
 - `tsconfig.json`: Web TypeScript 配置
@@ -29,7 +29,7 @@
 - [聊天页](app/routes/agent.tsx)仅在目标声明 `features.share` 时显示分享，否则显示 Markdown 导出。当前仓库的 [tukad 能力列表](../daemon/internal/api/remote.go) 未声明 `share`。
 - `/skills` 重定向到 `/settings`。`app/components/SkillsManager.tsx` 仍在仓库，但设置页未挂载该组件，没有上传或管理自定义技能的入口。
 
-### 旧 `tuke` 兼容路由
+### 旧版兼容路由
 
 - `/api/agent/sessions` 及其子路由、`/api/agent/run_sse`、`/api/agent/media` 等为旧协议；`/api/agent/settings` 的 GET/PATCH 读写 `users.default_model`，不是当前目标的模型设置接口。
 - `/api/agent/sessions/:sessionId/share` 代理旧上游的分享创建和撤销；`/share/:token` 是无需登录的只读落地页，与聊天页共用 `app/components/agent/agent-view.tsx`。`/bind-feishu` 处理旧飞书绑定链接。
@@ -63,7 +63,7 @@
 
 - Web 页面或服务端逻辑改动：优先改 `app/*`
 - 登录或身份状态问题：优先检查 `app/routes/login.tsx`、`app/lib/sessions.server.ts`
-- AI Agent 功能问题：优先检查 `app/lib/tuka-client.ts` 与 `app/routes/api/agent/tuka-proxy.ts`；旧协议再检查 `app/lib/tuke-agent.server.ts`
+- AI Agent 功能问题：优先检查 `app/lib/tuka-client.ts` 与 `app/routes/api/agent/tuka-proxy.ts`；旧协议再检查 `app/lib/tuka-agent.server.ts`
 
 ## 快速排障提示
 

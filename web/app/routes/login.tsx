@@ -143,7 +143,7 @@ export default function Login({ loaderData }: Route.ComponentProps) {
   }, []);
 
   return (
-    <div className="tuke-ambient-bg flex min-h-screen flex-col items-center justify-center px-4 py-12">
+    <div className="tuka-ambient-bg flex min-h-screen flex-col items-center justify-center px-4 py-12">
       <div className="w-full max-w-[420px]">
         <div className="rounded-2xl border border-slate-200/80 bg-white p-7 shadow-xl shadow-slate-900/5 sm:p-8">
           <div className="flex flex-col items-center text-center">

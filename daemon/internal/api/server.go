@@ -33,7 +33,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
 	"github.com/arloor/tuka/daemon/internal/model/resilience"
-	tukeruntime "github.com/arloor/tuka/daemon/internal/runtime"
+	tukaruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"github.com/arloor/tuka/daemon/internal/scheduletask"
 	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
 	"github.com/arloor/tuka/daemon/internal/telemetry"
@@ -948,8 +948,8 @@ func (s *Server) getSession(w http.ResponseWriter, request *http.Request) {
 	var storedEvents, projectedEvents, visibleEvents int
 	outcome := "invalid_user"
 	if safeIdentity.MatchString(requestID) {
-		var timing tukeruntime.SessionGetTiming
-		ctx = context.WithValue(ctx, tukeruntime.SessionGetTimingKey{}, &timing)
+		var timing tukaruntime.SessionGetTiming
+		ctx = context.WithValue(ctx, tukaruntime.SessionGetTimingKey{}, &timing)
 		defer func() {
 			total := time.Since(startedAt)
 			level := slog.LevelInfo
@@ -1217,7 +1217,7 @@ func (s *Server) renameSession(w http.ResponseWriter, request *http.Request) {
 		s.writeSessionLookupError(w, "rename session lookup", err)
 		return
 	}
-	if err := tukeruntime.RenameSession(request.Context(), s.cfg.Sessions, stored, title); err != nil {
+	if err := tukaruntime.RenameSession(request.Context(), s.cfg.Sessions, stored, title); err != nil {
 		s.writeSessionLookupError(w, "rename session", err)
 		return
 	}
@@ -1245,7 +1245,7 @@ func (s *Server) deleteSession(w http.ResponseWriter, request *http.Request) {
 		return
 	}
 	defer release()
-	releaseMutation, acquired := tukeruntime.TryAcquireSessionMutation(s.cfg.Sessions, s.cfg.AppName, userID, sessionID)
+	releaseMutation, acquired := tukaruntime.TryAcquireSessionMutation(s.cfg.Sessions, s.cfg.AppName, userID, sessionID)
 	if !acquired {
 		writeError(w, http.StatusConflict, "session_busy", "会话正在处理另一项请求")
 		return
@@ -1472,7 +1472,7 @@ func (s *Server) cancelRun(w http.ResponseWriter, request *http.Request) {
 func (s *Server) closeInterruptedToolCalls(ctx context.Context, userID, sessionID string) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	closed, err := tukeruntime.CloseInterruptedToolCalls(ctx, s.cfg.Sessions, s.cfg.AppName, userID, sessionID)
+	closed, err := tukaruntime.CloseInterruptedToolCalls(ctx, s.cfg.Sessions, s.cfg.AppName, userID, sessionID)
 	if err != nil {
 		s.cfg.Logger.WarnContext(ctx, "close interrupted tool calls", "session_id", sessionID, "error", err)
 		return
@@ -1485,13 +1485,13 @@ func (s *Server) closeInterruptedToolCalls(ctx context.Context, userID, sessionI
 func (s *Server) closeSteerInterruptedToolCalls(ctx context.Context, userID, sessionID string, overrides map[string]map[string]any) *session.Event {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	ev, closed, err := tukeruntime.CloseInterruptedToolCallsEvent(
+	ev, closed, err := tukaruntime.CloseInterruptedToolCallsEvent(
 		ctx,
 		s.cfg.Sessions,
 		s.cfg.AppName,
 		userID,
 		sessionID,
-		tukeruntime.SteerInterruptedToolCallMessage,
+		tukaruntime.SteerInterruptedToolCallMessage,
 		map[string]any{"error_code": "cancelled", "interrupted_by": "steer"},
 		overrides,
 	)
@@ -1948,8 +1948,8 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 			delta[sessionModelKey] = selectedModel
 			delta["lastChatModel"] = target
 			if old != target && (budget.Limits.HasInputBudget() || budget.TextOnly) {
-				var pending *tukeruntime.PendingInput
-				runContext, pending = tukeruntime.StageInput(runContext, sessionID)
+				var pending *tukaruntime.PendingInput
+				runContext, pending = tukaruntime.StageInput(runContext, sessionID)
 				options = nil // Publish the user event only after its atomic write with the selection.
 				budget.AcceptSwitch = func(ic agent.InvocationContext) error {
 					ev, err := pending.Commit(ic, s.cfg.Sessions, delta)
@@ -2312,7 +2312,7 @@ func (s *Server) waitForAsyncTitle(done <-chan struct{}, wait time.Duration) {
 }
 
 func (s *Server) persistGeneratedTitle(ctx context.Context, userID, sessionID, expectedInitialTitle, title string) (bool, error) {
-	return tukeruntime.UpdateGeneratedTitle(ctx, s.cfg.Sessions, s.cfg.AppName, userID, sessionID, expectedInitialTitle, title)
+	return tukaruntime.UpdateGeneratedTitle(ctx, s.cfg.Sessions, s.cfg.AppName, userID, sessionID, expectedInitialTitle, title)
 }
 
 // finalAnswerText concatenates the non-thought text parts of a completed

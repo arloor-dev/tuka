@@ -1,4 +1,4 @@
-// Package feishu connects the Tuke ADK runner to a Feishu bot over the
+// Package feishu connects the Tuka ADK runner to a Feishu bot over the
 // official Lark SDK's WebSocket channel.
 package feishu
 
@@ -32,7 +32,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/contracts"
 	"github.com/arloor/tuka/daemon/internal/hitl"
 	"github.com/arloor/tuka/daemon/internal/localmedia"
-	tukeruntime "github.com/arloor/tuka/daemon/internal/runtime"
+	tukaruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
 	"github.com/arloor/tuka/daemon/internal/telemetry"
 	_ "golang.org/x/image/webp"
@@ -826,7 +826,7 @@ func (p *Plugin) runAgent(ctx context.Context, scope conversationScope, message 
 	if err != nil {
 		return fmt.Errorf("resolve current Feishu session: %w", err)
 	}
-	turn, err := tukeruntime.BeginChannelRun(hitl.WithMode(ctx, hitl.ModeInteractive), p.cfg.Sessions, p.cfg.AppName, scope.userID, current)
+	turn, err := tukaruntime.BeginChannelRun(hitl.WithMode(ctx, hitl.ModeInteractive), p.cfg.Sessions, p.cfg.AppName, scope.userID, current)
 	if err != nil {
 		return err
 	}
@@ -922,7 +922,7 @@ func (p *Plugin) startAsyncTitleRewrite(
 		}
 		persistCtx, cancel := context.WithTimeout(baseCtx, 10*time.Second)
 		defer cancel()
-		persisted, err := tukeruntime.UpdateGeneratedTitle(persistCtx, p.cfg.Sessions, p.cfg.AppName, userID, sessionID, initialTitle, title)
+		persisted, err := tukaruntime.UpdateGeneratedTitle(persistCtx, p.cfg.Sessions, p.cfg.AppName, userID, sessionID, initialTitle, title)
 		if err != nil {
 			p.cfg.Logger.Warn("persist generated Feishu session title", "session", sessionID, "error", err)
 			return
@@ -1027,7 +1027,7 @@ func (p *Plugin) RunScheduled(ctx context.Context, ownerUserID, openID, taskName
 	if err != nil {
 		return "", err
 	}
-	turn, err := tukeruntime.BeginChannelRun(hitl.WithMode(ctx, hitl.ModeNonInteractive), p.cfg.Sessions, p.cfg.AppName, userID, nil)
+	turn, err := tukaruntime.BeginChannelRun(hitl.WithMode(ctx, hitl.ModeNonInteractive), p.cfg.Sessions, p.cfg.AppName, userID, nil)
 	if err != nil {
 		return "", err
 	}
@@ -1102,7 +1102,7 @@ func (p *Plugin) startResponseCard(ctx context.Context, target cardMessageTarget
 func (p *Plugin) closeInterruptedToolCalls(ctx context.Context, userID, sessionID string) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	closed, err := tukeruntime.CloseInterruptedToolCalls(ctx, p.cfg.Sessions, p.cfg.AppName, userID, sessionID)
+	closed, err := tukaruntime.CloseInterruptedToolCalls(ctx, p.cfg.Sessions, p.cfg.AppName, userID, sessionID)
 	if err != nil {
 		p.cfg.Logger.Warn("close interrupted Feishu tool calls", "session", sessionID, "error", err)
 		return
@@ -1112,7 +1112,7 @@ func (p *Plugin) closeInterruptedToolCalls(ctx context.Context, userID, sessionI
 	}
 }
 
-func (p *Plugin) streamAgent(turn *tukeruntime.ChannelRun, runtime ModelRuntime, modelName, userID, prompt string, imageParts []*genai.Part, responses *responseCardSet, options ...runner.RunOption) (runErr error) {
+func (p *Plugin) streamAgent(turn *tukaruntime.ChannelRun, runtime ModelRuntime, modelName, userID, prompt string, imageParts []*genai.Part, responses *responseCardSet, options ...runner.RunOption) (runErr error) {
 	sessionID := turn.SessionID
 	publishedRunStart := false
 	defer func() {
@@ -1318,8 +1318,8 @@ func (p *Plugin) createNewSession(eventContext context.Context, message *channel
 		p.cfg.Logger.Warn("find reusable empty Feishu session", "message_id", message.MessageID, "error", err)
 	} else if current != nil && sessioncatalog.IsEmptyChannel(current) {
 		modelName := p.defaultModelForScope(ctx, scope)
-		if err := tukeruntime.SetEmptyChannelModel(ctx, p.cfg.Sessions, current, modelName); err != nil {
-			if errors.Is(err, tukeruntime.ErrSessionBusy) {
+		if err := tukaruntime.SetEmptyChannelModel(ctx, p.cfg.Sessions, current, modelName); err != nil {
+			if errors.Is(err, tukaruntime.ErrSessionBusy) {
 				return p.sendNotice(ctx, message, strings.TrimSpace(userFacingError(err)))
 			}
 			p.cfg.Logger.Error("update reused Feishu session model", "message_id", message.MessageID,
@@ -1893,7 +1893,7 @@ func answerText(content *genai.Content) string {
 
 func userFacingError(err error) string {
 	switch {
-	case errors.Is(err, tukeruntime.ErrSessionBusy):
+	case errors.Is(err, tukaruntime.ErrSessionBusy):
 		return "\n\n会话正在处理另一条消息，请稍后再试。"
 	case errors.Is(err, context.DeadlineExceeded):
 		return "\n\n响应超时，请稍后重试。"

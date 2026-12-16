@@ -10,7 +10,7 @@ import {
   agentUnauthorizedResponse,
   getAuthenticatedAgentUserId,
   readBoundedJson,
-} from "~/lib/tuke-agent.server";
+} from "~/lib/tuka-agent.server";
 
 const MAX_SETTINGS_BODY_BYTES = 1024;
 const SETTINGS_HEADERS = {

@@ -8,7 +8,7 @@ import (
 	"reflect"
 	"testing"
 
-	tukemodel "github.com/arloor/tuka/daemon/internal/model"
+	tukamodel "github.com/arloor/tuka/daemon/internal/model"
 )
 
 func TestAuxiliaryThinkingNegotiation(t *testing.T) {
@@ -50,7 +50,7 @@ func TestAuxiliaryThinkingNegotiation(t *testing.T) {
 			defer server.Close()
 			b := mustBackend(t, Config{BaseURL: server.URL, Model: "reasoner", APIKey: func(context.Context) (string, error) { return "fixture", nil }})
 			temp := float32(0.3)
-			req := tukemodel.Request{Model: "reasoner", Messages: []tukemodel.Message{{Role: "user", Content: "title"}}, Temperature: &temp, Thinking: tukemodel.ThinkingRequest{Level: tukemodel.ThinkingOff, AllowEnable: tc.allow}}
+			req := tukamodel.Request{Model: "reasoner", Messages: []tukamodel.Message{{Role: "user", Content: "title"}}, Temperature: &temp, Thinking: tukamodel.ThinkingRequest{Level: tukamodel.ThinkingOff, AllowEnable: tc.allow}}
 			calls := 1
 			if !tc.wantError {
 				calls = 2
@@ -101,7 +101,7 @@ func TestCatalogEffortOnWire(t *testing.T) {
 	for _, tc := range []struct {
 		profile ProviderProfile
 		id      string
-		level   tukemodel.ThinkingLevel
+		level   tukamodel.ThinkingLevel
 		want    string
 	}{
 		{DeepSeekProfile(), DeepSeekFlashModel, "off", "none"},
@@ -116,7 +116,7 @@ func TestCatalogEffortOnWire(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		wire, err := b.toWireRequest(tukemodel.Request{Model: tc.id, Messages: []tukemodel.Message{{Role: "user", Content: "test"}}, Thinking: tukemodel.ThinkingRequest{Level: tc.level}})
+		wire, err := b.toWireRequest(tukamodel.Request{Model: tc.id, Messages: []tukamodel.Message{{Role: "user", Content: "test"}}, Thinking: tukamodel.ThinkingRequest{Level: tc.level}})
 		if err != nil || string(wire.Reasoning.Effort) != tc.want {
 			t.Errorf("%s %q: got %q err=%v", tc.id, tc.level, wire.Reasoning.Effort, err)
 		}

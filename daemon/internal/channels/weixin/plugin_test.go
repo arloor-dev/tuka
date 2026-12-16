@@ -19,7 +19,7 @@ import (
 
 	"github.com/arloor/tuka/daemon/internal/hitl"
 	"github.com/arloor/tuka/daemon/internal/localsettings"
-	tukeruntime "github.com/arloor/tuka/daemon/internal/runtime"
+	tukaruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
 	"github.com/arloor/tuka/daemon/internal/weixinstate"
 	"google.golang.org/adk/v2/agent"
@@ -128,7 +128,7 @@ func startFakeILinkServer(t *testing.T) (*httptest.Server, *[]recordedSentMsg, *
 
 func TestModelCommandPersistsDefaultForNewAndReusedSessions(t *testing.T) {
 	ctx, dir := t.Context(), t.TempDir()
-	services, err := tukeruntime.NewPersistentServices(ctx, filepath.Join(dir, "sessions.db"))
+	services, err := tukaruntime.NewPersistentServices(ctx, filepath.Join(dir, "sessions.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -180,7 +180,7 @@ func TestModelCommandPersistsDefaultForNewAndReusedSessions(t *testing.T) {
 
 func TestChannelSelectionAndFeishuPlaceholder(t *testing.T) {
 	ctx := t.Context()
-	services, err := tukeruntime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "switch.db"))
+	services, err := tukaruntime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "switch.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -245,7 +245,7 @@ func TestChannelSelectionAndFeishuPlaceholder(t *testing.T) {
 
 func TestPluginAuthCommandsAgentAndScheduledPush(t *testing.T) {
 	ctx := context.Background()
-	services, err := tukeruntime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "tuka.db"))
+	services, err := tukaruntime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "tuka.db"))
 	if err != nil {
 		t.Fatalf("NewPersistentServices: %v", err)
 	}
@@ -428,7 +428,7 @@ func TestPluginAuthCommandsAgentAndScheduledPush(t *testing.T) {
 func TestPluginStaleTokenCooldownAndHITL(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	services, err := tukeruntime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "tuka.db"))
+	services, err := tukaruntime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "tuka.db"))
 	if err != nil {
 		t.Fatalf("NewPersistentServices: %v", err)
 	}
@@ -511,7 +511,7 @@ func TestPluginStaleTokenCooldownAndHITL(t *testing.T) {
 func TestPluginGroupRejectionLogoutCancelStatusRecoveryAndBounds(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	services, err := tukeruntime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "tuka.db"))
+	services, err := tukaruntime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "tuka.db"))
 	if err != nil {
 		t.Fatalf("NewPersistentServices: %v", err)
 	}
@@ -719,7 +719,7 @@ func TestPluginGroupRejectionLogoutCancelStatusRecoveryAndBounds(t *testing.T) {
 
 func TestDeliverMarkdownAndImagesPreservesImageOrder(t *testing.T) {
 	ctx := context.Background()
-	services, err := tukeruntime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "tuka.db"))
+	services, err := tukaruntime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "tuka.db"))
 	if err != nil {
 		t.Fatalf("NewPersistentServices: %v", err)
 	}
@@ -844,7 +844,7 @@ func TestDeliverMarkdownAndImagesPreservesImageOrder(t *testing.T) {
 
 func TestPluginEmptyRuntimesImageFallbackAndQuotedHITL(t *testing.T) {
 	ctx := context.Background()
-	services, err := tukeruntime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "tuka.db"))
+	services, err := tukaruntime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "tuka.db"))
 	if err != nil {
 		t.Fatalf("NewPersistentServices: %v", err)
 	}
@@ -1002,7 +1002,7 @@ func (g weixinTitleFixture) Generate(context.Context, string) (string, error) { 
 
 func TestWeixinGeneratedTitleSkipsHistoryAndStaleNotifications(t *testing.T) {
 	ctx := t.Context()
-	svc, err := tukeruntime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "tuka.db"))
+	svc, err := tukaruntime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "tuka.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1027,7 +1027,7 @@ func TestWeixinGeneratedTitleSkipsHistoryAndStaleNotifications(t *testing.T) {
 
 func TestWeixinBusyPlaceholderRejectsFirstMessageAndModelChanges(t *testing.T) {
 	ctx := t.Context()
-	services, err := tukeruntime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "sessions.db"))
+	services, err := tukaruntime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "sessions.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1066,12 +1066,12 @@ func TestWeixinBusyPlaceholderRejectsFirstMessageAndModelChanges(t *testing.T) {
 	if err := p.selectSession(ctx, acct, "shared"); err != nil {
 		t.Fatal(err)
 	}
-	other, err := tukeruntime.BeginChannelRun(ctx, services.Sessions, "tuka", "local", created.Session)
+	other, err := tukaruntime.BeginChannelRun(ctx, services.Sessions, "tuka", "local", created.Session)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer other.Close()
-	if _, err := p.runAgent(ctx, acct, "rejected", nil, &activeRun{}); !errors.Is(err, tukeruntime.ErrSessionBusy) {
+	if _, err := p.runAgent(ctx, acct, "rejected", nil, &activeRun{}); !errors.Is(err, tukaruntime.ErrSessionBusy) {
 		t.Fatalf("first message: %v", err)
 	}
 	for _, cmd := range []string{"/model grok", "/new"} {
@@ -1101,7 +1101,7 @@ func TestWeixinBusyPlaceholderRejectsFirstMessageAndModelChanges(t *testing.T) {
 		t.Fatal(err)
 	}
 	other.Close()
-	if err := tukeruntime.SetEmptyChannelModel(ctx, services.Sessions, current, "grok"); err == nil {
+	if err := tukaruntime.SetEmptyChannelModel(ctx, services.Sessions, current, "grok"); err == nil {
 		t.Fatal("stale selection converted a conversation back into a placeholder")
 	}
 	if _, err := p.runAgent(ctx, acct, "accepted", nil, &activeRun{}); err != nil {

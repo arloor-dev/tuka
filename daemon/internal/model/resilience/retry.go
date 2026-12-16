@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/contracts"
-	tukemodel "github.com/arloor/tuka/daemon/internal/model"
+	tukamodel "github.com/arloor/tuka/daemon/internal/model"
 )
 
 const (
@@ -53,14 +53,14 @@ type RetryConfig struct {
 // replay is observable and cannot be mistaken for more deltas from the failed
 // attempt.
 type RetryBackend struct {
-	backend tukemodel.LLMBackend
+	backend tukamodel.LLMBackend
 	cfg     RetryConfig
 	sleep   func(context.Context, time.Duration) error
 }
 
-var _ tukemodel.LLMBackend = (*RetryBackend)(nil)
+var _ tukamodel.LLMBackend = (*RetryBackend)(nil)
 
-func NewRetryBackend(backend tukemodel.LLMBackend, cfg RetryConfig) (*RetryBackend, error) {
+func NewRetryBackend(backend tukamodel.LLMBackend, cfg RetryConfig) (*RetryBackend, error) {
 	if backend == nil {
 		return nil, contracts.E(contracts.ErrInvalidArgument, "retry backend is required", nil)
 	}
@@ -101,30 +101,30 @@ func NewRetryBackend(backend tukemodel.LLMBackend, cfg RetryConfig) (*RetryBacke
 }
 
 func (b *RetryBackend) ID() string                  { return b.backend.ID() }
-func (b *RetryBackend) Kind() tukemodel.BackendKind { return b.backend.Kind() }
+func (b *RetryBackend) Kind() tukamodel.BackendKind { return b.backend.Kind() }
 
-func (b *RetryBackend) DiscoverModels(ctx context.Context) ([]tukemodel.ModelDescriptor, error) {
+func (b *RetryBackend) DiscoverModels(ctx context.Context) ([]tukamodel.ModelDescriptor, error) {
 	return b.backend.DiscoverModels(ctx)
 }
 
-func (b *RetryBackend) Capabilities(ctx context.Context, model string) (tukemodel.Capabilities, error) {
+func (b *RetryBackend) Capabilities(ctx context.Context, model string) (tukamodel.Capabilities, error) {
 	return b.backend.Capabilities(ctx, model)
 }
 
 // PromptInput forwards provider-side prompt pruning through the retry wrapper.
-func (b *RetryBackend) PromptInput(req tukemodel.Request) (tukemodel.Request, error) {
-	if p, ok := b.backend.(tukemodel.PromptInputNormalizer); ok {
+func (b *RetryBackend) PromptInput(req tukamodel.Request) (tukamodel.Request, error) {
+	if p, ok := b.backend.(tukamodel.PromptInputNormalizer); ok {
 		return p.PromptInput(req)
 	}
 	return req, nil
 }
 
-func (b *RetryBackend) Stream(ctx context.Context, request tukemodel.Request) (tukemodel.EventStream, error) {
+func (b *RetryBackend) Stream(ctx context.Context, request tukamodel.Request) (tukamodel.EventStream, error) {
 	stream, attempt, err := b.open(ctx, request, 1)
 	if err != nil {
 		return nil, err
 	}
-	return func(yield func(tukemodel.StreamEvent, error) bool) {
+	return func(yield func(tukamodel.StreamEvent, error) bool) {
 		current := stream
 		currentAttempt := attempt
 		for {
@@ -142,25 +142,25 @@ func (b *RetryBackend) Stream(ctx context.Context, request tukemodel.Request) (t
 				return
 			}
 			if contextErr := ctx.Err(); contextErr != nil {
-				yield(tukemodel.StreamEvent{}, contracts.ContextError("model request", contextErr))
+				yield(tukamodel.StreamEvent{}, contracts.ContextError("model request", contextErr))
 				return
 			}
 			if currentAttempt >= b.maxAttempts(streamErr) || !isRetryable(streamErr) {
-				yield(tukemodel.StreamEvent{}, streamErr)
+				yield(tukamodel.StreamEvent{}, streamErr)
 				return
 			}
-			if !yield(tukemodel.StreamEvent{
-				Type: tukemodel.EventResponseReset, Attempt: currentAttempt,
+			if !yield(tukamodel.StreamEvent{
+				Type: tukamodel.EventResponseReset, Attempt: currentAttempt,
 			}, nil) {
 				return
 			}
 			if waitErr := b.waitForRetry(ctx, currentAttempt, streamErr); waitErr != nil {
-				yield(tukemodel.StreamEvent{}, waitErr)
+				yield(tukamodel.StreamEvent{}, waitErr)
 				return
 			}
 			current, currentAttempt, streamErr = b.open(ctx, request, currentAttempt+1)
 			if streamErr != nil {
-				yield(tukemodel.StreamEvent{}, streamErr)
+				yield(tukamodel.StreamEvent{}, streamErr)
 				return
 			}
 		}
@@ -169,7 +169,7 @@ func (b *RetryBackend) Stream(ctx context.Context, request tukemodel.Request) (t
 
 // open establishes a provider stream, consuming the shared attempt budget for
 // failures that happen before an EventStream is returned.
-func (b *RetryBackend) open(ctx context.Context, request tukemodel.Request, firstAttempt int) (tukemodel.EventStream, int, error) {
+func (b *RetryBackend) open(ctx context.Context, request tukamodel.Request, firstAttempt int) (tukamodel.EventStream, int, error) {
 	for attempt := firstAttempt; ; attempt++ {
 		if contextErr := ctx.Err(); contextErr != nil {
 			return nil, attempt, contracts.ContextError("model request", contextErr)

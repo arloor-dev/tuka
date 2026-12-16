@@ -2,11 +2,11 @@ import type { LoaderFunctionArgs } from "react-router";
 
 import {
   agentUnauthorizedResponse,
-  fetchFromTuke,
-  forwardTukeImageResponse,
+  fetchFromTuka,
+  forwardTukaImageResponse,
   getAuthenticatedAgentUserId,
-  tukeUnavailableResponse,
-} from "~/lib/tuke-agent.server";
+  tukaUnavailableResponse,
+} from "~/lib/tuka-agent.server";
 import { MAX_PROXIED_IMAGE_URL_LENGTH } from "~/lib/agent-image-proxy";
 
 export async function loader({ request }: LoaderFunctionArgs) {
@@ -19,14 +19,14 @@ export async function loader({ request }: LoaderFunctionArgs) {
   }
 
   try {
-    const { response } = await fetchFromTuke(
+    const { response } = await fetchFromTuka(
       request,
       userId,
       `/api/chat/image_proxy?url=${encodeURIComponent(imageUrl)}`,
       { method: "GET", headers: { Accept: "image/*" } },
     );
-    return forwardTukeImageResponse(response);
+    return forwardTukaImageResponse(response);
   } catch (error) {
-    return tukeUnavailableResponse(error);
+    return tukaUnavailableResponse(error);
   }
 }

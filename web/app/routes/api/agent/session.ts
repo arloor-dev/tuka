@@ -2,12 +2,12 @@ import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 
 import {
   agentUnauthorizedResponse,
-  fetchFromTuke,
-  forwardTukeResponse,
+  fetchFromTuka,
+  forwardTukaResponse,
   getAuthenticatedAgentUserId,
   readBoundedJson,
-  tukeUnavailableResponse,
-} from "~/lib/tuke-agent.server";
+  tukaUnavailableResponse,
+} from "~/lib/tuka-agent.server";
 
 const MAX_SESSION_ID_LENGTH = 200;
 const MAX_TITLE_LENGTH = 100;
@@ -29,15 +29,15 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
   }
 
   try {
-    const { response } = await fetchFromTuke(
+    const { response } = await fetchFromTuka(
       request,
       userId,
       `/api/chat/sessions/${encodeURIComponent(sessionId)}`,
       { method: "GET" },
     );
-    return forwardTukeResponse(response);
+    return forwardTukaResponse(response);
   } catch (error) {
-    return tukeUnavailableResponse(error);
+    return tukaUnavailableResponse(error);
   }
 }
 
@@ -55,10 +55,10 @@ export async function action({ request, params }: ActionFunctionArgs) {
 
   try {
     if (method === "DELETE") {
-      const { response } = await fetchFromTuke(request, userId, path, {
+      const { response } = await fetchFromTuka(request, userId, path, {
         method: "DELETE",
       });
-      return forwardTukeResponse(response);
+      return forwardTukaResponse(response);
     }
 
     if (method === "PATCH") {
@@ -101,12 +101,12 @@ export async function action({ request, params }: ActionFunctionArgs) {
         );
       }
 
-      const { response } = await fetchFromTuke(request, userId, path, {
+      const { response } = await fetchFromTuka(request, userId, path, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      return forwardTukeResponse(response);
+      return forwardTukaResponse(response);
     }
 
     return Response.json(
@@ -114,6 +114,6 @@ export async function action({ request, params }: ActionFunctionArgs) {
       { status: 405, headers: { Allow: "PATCH, DELETE" } },
     );
   } catch (error) {
-    return tukeUnavailableResponse(error);
+    return tukaUnavailableResponse(error);
   }
 }

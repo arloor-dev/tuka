@@ -110,7 +110,7 @@ type RunSpans struct {
 // StartRunSpans opens the invocation root span and records the user input
 // on it (gen_ai.input plus gen_ai.user.message events, as in veadk).
 func StartRunSpans(ctx context.Context, info RunInfo, userInput string) (context.Context, *RunSpans) {
-	tracer := otel.Tracer("tuke")
+	tracer := otel.Tracer("tuka")
 	ctx, invocation := tracer.Start(ctx, "invocation")
 	if traceContent() && userInput != "" {
 		content := genai.NewContentFromText(userInput, genai.RoleUser)

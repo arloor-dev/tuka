@@ -67,7 +67,7 @@ fun agentMemoryBody(content: String): String {
     return if (end < 0) "" else normalized.substring(end + 5).trim()
 }
 
-/** 新建笔记以名称命名；tuke 路径不允许的字符替换为连字符，并避开已有文件。 */
+/** 新建笔记以名称命名；tuka 路径不允许的字符替换为连字符，并避开已有文件。 */
 fun agentMemoryPathForName(name: String, taken: Collection<String>): String {
     val sanitized = name.trim()
         .replace(Regex("[/\\\\:\\s\\x00-\\x1f]+"), "-")
@@ -88,7 +88,7 @@ fun agentMemoryPathForName(name: String, taken: Collection<String>): String {
     return candidate
 }
 
-/** tuke 的记忆错误文案是英文，按状态码给出中文提示。 */
+/** tuka 的记忆错误文案是英文，按状态码给出中文提示。 */
 fun agentMemoryErrorMessage(statusCode: Int?, fallback: String): String = when (statusCode) {
     400 -> "内容不合法：名称、摘要、范围和正文都需要填写，项目类记忆不能使用 global 范围。"
     404 -> "这条记忆不存在或已被删除。"

@@ -3,7 +3,6 @@
 build
 node_modules
 README.md
-tuke
 .env
 data
 *.db

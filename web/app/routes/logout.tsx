@@ -57,7 +57,7 @@ export default function LogoutRoute() {
   const submitting = navigation.state === "submitting";
 
   return (
-    <div className="tuke-ambient-bg flex min-h-screen items-center justify-center px-4 py-12">
+    <div className="tuka-ambient-bg flex min-h-screen items-center justify-center px-4 py-12">
       <div className="w-full max-w-sm rounded-2xl border border-slate-200/80 bg-white p-7 text-center shadow-lg shadow-slate-900/5 sm:p-8">
         <div className="mx-auto mb-4 grid h-12 w-12 place-items-center rounded-2xl bg-rose-50 text-rose-600 ring-1 ring-inset ring-rose-200/70">
           <ArrowRightStartOnRectangleIcon

@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/contracts"
-	tukemodel "github.com/arloor/tuka/daemon/internal/model"
+	tukamodel "github.com/arloor/tuka/daemon/internal/model"
 )
 
 type retryFixtureBackend struct {
@@ -15,25 +15,25 @@ type retryFixtureBackend struct {
 	calls        int
 	streamErr    error
 	streamErrors []error
-	streamEvents [][]tukemodel.StreamEvent
+	streamEvents [][]tukamodel.StreamEvent
 }
 
 func (*retryFixtureBackend) ID() string                  { return "fixture" }
-func (*retryFixtureBackend) Kind() tukemodel.BackendKind { return tukemodel.BackendLLM }
-func (*retryFixtureBackend) DiscoverModels(context.Context) ([]tukemodel.ModelDescriptor, error) {
+func (*retryFixtureBackend) Kind() tukamodel.BackendKind { return tukamodel.BackendLLM }
+func (*retryFixtureBackend) DiscoverModels(context.Context) ([]tukamodel.ModelDescriptor, error) {
 	return nil, nil
 }
-func (*retryFixtureBackend) Capabilities(context.Context, string) (tukemodel.Capabilities, error) {
-	return tukemodel.Capabilities{}, nil
+func (*retryFixtureBackend) Capabilities(context.Context, string) (tukamodel.Capabilities, error) {
+	return tukamodel.Capabilities{}, nil
 }
-func (b *retryFixtureBackend) Stream(context.Context, tukemodel.Request) (tukemodel.EventStream, error) {
+func (b *retryFixtureBackend) Stream(context.Context, tukamodel.Request) (tukamodel.EventStream, error) {
 	b.calls++
 	if len(b.failures) > 0 {
 		err := b.failures[0]
 		b.failures = b.failures[1:]
 		return nil, err
 	}
-	var events []tukemodel.StreamEvent
+	var events []tukamodel.StreamEvent
 	if len(b.streamEvents) > 0 {
 		events = b.streamEvents[0]
 		b.streamEvents = b.streamEvents[1:]
@@ -43,17 +43,17 @@ func (b *retryFixtureBackend) Stream(context.Context, tukemodel.Request) (tukemo
 		streamErr = b.streamErrors[0]
 		b.streamErrors = b.streamErrors[1:]
 	}
-	return func(yield func(tukemodel.StreamEvent, error) bool) {
+	return func(yield func(tukamodel.StreamEvent, error) bool) {
 		for _, event := range events {
 			if !yield(event, nil) {
 				return
 			}
 		}
 		if streamErr != nil {
-			yield(tukemodel.StreamEvent{}, streamErr)
+			yield(tukamodel.StreamEvent{}, streamErr)
 			return
 		}
-		yield(tukemodel.StreamEvent{Type: tukemodel.EventResponseDone}, nil)
+		yield(tukamodel.StreamEvent{Type: tukamodel.EventResponseDone}, nil)
 	}, nil
 }
 
@@ -61,7 +61,7 @@ func retryableUnavailable() error {
 	return &contracts.Error{Code: contracts.ErrUnavailable, Message: "temporary", Retryable: true}
 }
 
-func newTestRetryBackend(t *testing.T, backend tukemodel.LLMBackend, attempts int) (*RetryBackend, *[]time.Duration) {
+func newTestRetryBackend(t *testing.T, backend tukamodel.LLMBackend, attempts int) (*RetryBackend, *[]time.Duration) {
 	t.Helper()
 	delays := &[]time.Duration{}
 	retrying, err := NewRetryBackend(backend, RetryConfig{
@@ -81,8 +81,8 @@ func newTestRetryBackend(t *testing.T, backend tukemodel.LLMBackend, attempts in
 func TestRetryBackendRetriesInitialRetryableFailures(t *testing.T) {
 	fixture := &retryFixtureBackend{failures: []error{retryableUnavailable(), retryableUnavailable()}}
 	retrying, delays := newTestRetryBackend(t, fixture, 3)
-	var events []tukemodel.StreamEvent
-	stream, err := retrying.Stream(context.Background(), tukemodel.Request{})
+	var events []tukamodel.StreamEvent
+	stream, err := retrying.Stream(context.Background(), tukamodel.Request{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,7 +105,7 @@ func TestRetryBackendStopsAfterConfiguredAttempts(t *testing.T) {
 		retryableUnavailable(), retryableUnavailable(), retryableUnavailable(),
 	}}
 	retrying, _ := newTestRetryBackend(t, fixture, 3)
-	_, err := retrying.Stream(context.Background(), tukemodel.Request{})
+	_, err := retrying.Stream(context.Background(), tukamodel.Request{})
 	if !isRetryable(err) || fixture.calls != 3 {
 		t.Fatalf("error=%v calls=%d", err, fixture.calls)
 	}
@@ -116,7 +116,7 @@ func TestRetryBackendHonorsProviderRetryAfter(t *testing.T) {
 		Code: contracts.ErrRateLimited, Message: "slow down", Retryable: true, RetryAfter: 7 * time.Second,
 	}}}
 	retrying, delays := newTestRetryBackend(t, fixture, 2)
-	if _, err := retrying.Stream(context.Background(), tukemodel.Request{}); err != nil {
+	if _, err := retrying.Stream(context.Background(), tukamodel.Request{}); err != nil {
 		t.Fatal(err)
 	}
 	if got := *delays; len(got) != 1 || got[0] != 7*time.Second {
@@ -129,7 +129,7 @@ func TestRetryBackendDoesNotRetryNonRetryableFailure(t *testing.T) {
 		contracts.E(contracts.ErrAuthRequired, "bad credential", nil),
 	}}
 	retrying, _ := newTestRetryBackend(t, fixture, 3)
-	_, err := retrying.Stream(context.Background(), tukemodel.Request{})
+	_, err := retrying.Stream(context.Background(), tukamodel.Request{})
 	if contracts.CodeOf(err) != contracts.ErrAuthRequired || fixture.calls != 1 {
 		t.Fatalf("error=%v calls=%d", err, fixture.calls)
 	}
@@ -139,17 +139,17 @@ func TestRetryBackendResetsAndRetriesEstablishedStream(t *testing.T) {
 	streamFailure := retryableUnavailable()
 	fixture := &retryFixtureBackend{
 		streamErrors: []error{streamFailure, nil},
-		streamEvents: [][]tukemodel.StreamEvent{
-			{{Type: tukemodel.EventTextDelta, Delta: "discard me"}},
-			{{Type: tukemodel.EventTextDelta, Delta: "keep me"}},
+		streamEvents: [][]tukamodel.StreamEvent{
+			{{Type: tukamodel.EventTextDelta, Delta: "discard me"}},
+			{{Type: tukamodel.EventTextDelta, Delta: "keep me"}},
 		},
 	}
 	retrying, delays := newTestRetryBackend(t, fixture, 3)
-	stream, err := retrying.Stream(context.Background(), tukemodel.Request{})
+	stream, err := retrying.Stream(context.Background(), tukamodel.Request{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	var events []tukemodel.StreamEvent
+	var events []tukamodel.StreamEvent
 	for event, streamErr := range stream {
 		if streamErr != nil {
 			t.Fatal(streamErr)
@@ -157,8 +157,8 @@ func TestRetryBackendResetsAndRetriesEstablishedStream(t *testing.T) {
 		events = append(events, event)
 	}
 	if fixture.calls != 2 || len(events) != 4 || events[0].Delta != "discard me" ||
-		events[1].Type != tukemodel.EventResponseReset || events[1].Attempt != 1 ||
-		events[2].Delta != "keep me" || events[3].Type != tukemodel.EventResponseDone {
+		events[1].Type != tukamodel.EventResponseReset || events[1].Attempt != 1 ||
+		events[2].Delta != "keep me" || events[3].Type != tukamodel.EventResponseDone {
 		t.Fatalf("calls=%d events=%#v", fixture.calls, events)
 	}
 	if got := *delays; len(got) != 1 || got[0] != time.Second {
@@ -170,13 +170,13 @@ func TestRetryBackendDoesNotResetNonRetryableEstablishedStream(t *testing.T) {
 	streamFailure := contracts.E(contracts.ErrInvalidArgument, "bad stream", nil)
 	fixture := &retryFixtureBackend{streamErr: streamFailure}
 	retrying, _ := newTestRetryBackend(t, fixture, 3)
-	stream, err := retrying.Stream(context.Background(), tukemodel.Request{})
+	stream, err := retrying.Stream(context.Background(), tukamodel.Request{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	var got error
 	for event, streamErr := range stream {
-		if event.Type == tukemodel.EventResponseReset {
+		if event.Type == tukamodel.EventResponseReset {
 			t.Fatal("non-retryable stream emitted reset")
 		}
 		got = streamErr
@@ -197,7 +197,7 @@ func TestRetryBackendHonorsCancellationDuringBackoff(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = retrying.Stream(ctx, tukemodel.Request{})
+	_, err = retrying.Stream(ctx, tukamodel.Request{})
 	if contracts.CodeOf(err) != contracts.ErrCancelled || fixture.calls != 1 {
 		t.Fatalf("error=%v calls=%d", err, fixture.calls)
 	}
@@ -228,7 +228,7 @@ func TestRetryBackendUsesRelaxedPolicyForRateLimitedFailures(t *testing.T) {
 		return nil
 	}
 
-	stream, err := retrying.Stream(context.Background(), tukemodel.Request{})
+	stream, err := retrying.Stream(context.Background(), tukamodel.Request{})
 	if err != nil {
 		t.Fatal(err)
 	}

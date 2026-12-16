@@ -19,7 +19,7 @@ func TestMemoryDirectoryIsProtectedFromOrdinaryTools(t *testing.T) {
 	if err := os.MkdirAll(workspace, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	database := filepath.Join(parent, "tuke.db")
+	database := filepath.Join(parent, "tuka.db")
 	memory := filepath.Join(parent, "memory")
 	if err := ValidateMemoryIsolation(database, memory); err != nil {
 		t.Fatal(err)
@@ -54,7 +54,7 @@ func TestMemoryDirectoryIsProtectedFromOrdinaryTools(t *testing.T) {
 func TestValidateWorkspaceIsolationRejectsOverlappingPaths(t *testing.T) {
 	root := t.TempDir()
 	databaseDirectory := filepath.Join(root, "data", "sessions")
-	databasePath := filepath.Join(databaseDirectory, "tuke.db")
+	databasePath := filepath.Join(databaseDirectory, "tuka.db")
 	for _, directory := range []string{
 		databaseDirectory,
 		filepath.Join(databaseDirectory, "workspace"),
@@ -87,14 +87,14 @@ func TestValidateSkillsIsolationRejectsOverlap(t *testing.T) {
 	if err := os.MkdirAll(workspace, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := ValidateSkillsIsolation(filepath.Join(databaseDirectory, "tuke.db"), workspace, workspace); err == nil {
+	if err := ValidateSkillsIsolation(filepath.Join(databaseDirectory, "tuka.db"), workspace, workspace); err == nil {
 		t.Fatal("skills workspace overlapping shell workspace unexpectedly accepted")
 	}
 	skills := filepath.Join(root, "skills-workspace")
 	if err := os.MkdirAll(skills, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := ValidateSkillsIsolation(filepath.Join(databaseDirectory, "tuke.db"), workspace, skills); err != nil {
+	if err := ValidateSkillsIsolation(filepath.Join(databaseDirectory, "tuka.db"), workspace, skills); err != nil {
 		t.Fatalf("disjoint skills workspace rejected: %v", err)
 	}
 }

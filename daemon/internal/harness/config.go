@@ -13,7 +13,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/agentapp"
 	"github.com/arloor/tuka/daemon/internal/contextcompact"
 	"github.com/arloor/tuka/daemon/internal/localsettings"
-	tukemodel "github.com/arloor/tuka/daemon/internal/model"
+	tukamodel "github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/telemetry"
 	"google.golang.org/adk/v2/agent"
 )
@@ -90,8 +90,8 @@ type ModelConfig struct {
 	CompactionMode         contextcompact.Mode
 	EventRetentionSize     *int
 	EnableLocalCompaction  bool
-	Thinking               tukemodel.ThinkingRequest
-	HostedTools            []tukemodel.HostedToolDefinition
+	Thinking               tukamodel.ThinkingRequest
+	HostedTools            []tukamodel.HostedToolDefinition
 	WebSearchModel         string
 	DeepSeekNativeSearch   bool
 	MediaReader            func(ctx context.Context, uri string) ([]byte, string, error)

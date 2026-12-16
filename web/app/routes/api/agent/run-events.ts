@@ -2,11 +2,11 @@ import type { LoaderFunctionArgs } from "react-router";
 
 import {
   agentUnauthorizedResponse,
-  fetchFromTuke,
-  forwardTukeResponse,
+  fetchFromTuka,
+  forwardTukaResponse,
   getAuthenticatedAgentUserId,
-  tukeUnavailableResponse,
-} from "~/lib/tuke-agent.server";
+  tukaUnavailableResponse,
+} from "~/lib/tuka-agent.server";
 
 const MAX_SESSION_ID_LENGTH = 200;
 
@@ -26,14 +26,14 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
   const query = rawCursor === null ? "" : `?cursor=${encodeURIComponent(rawCursor)}`;
 
   try {
-    const { response } = await fetchFromTuke(
+    const { response } = await fetchFromTuka(
       request,
       userId,
       `/api/chat/sessions/${encodeURIComponent(sessionId)}/run_events${query}`,
       { method: "GET" },
     );
-    return forwardTukeResponse(response);
+    return forwardTukaResponse(response);
   } catch (error) {
-    return tukeUnavailableResponse(error);
+    return tukaUnavailableResponse(error);
   }
 }

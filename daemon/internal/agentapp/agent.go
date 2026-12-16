@@ -1,4 +1,4 @@
-// Package agentapp assembles Tuke's provider-neutral local coding agent.
+// Package agentapp assembles Tuka's provider-neutral local coding agent.
 package agentapp
 
 import (
@@ -13,7 +13,7 @@ import (
 	"google.golang.org/genai"
 )
 
-const Name = "tuke_general_agent"
+const Name = "tuka_general_agent"
 
 const DefaultDescription = "A local coding agent that works in project workspaces, edits code, and verifies changes."
 

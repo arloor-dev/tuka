@@ -9,7 +9,7 @@ import (
 	"strconv"
 	"strings"
 
-	tukeruntime "github.com/arloor/tuka/daemon/internal/runtime"
+	tukaruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
 	"github.com/arloor/tuka/daemon/internal/usermemory"
 	"github.com/arloor/tuka/daemon/internal/weixinstate"
@@ -91,8 +91,8 @@ func (p *Plugin) newSessionCommand(ctx context.Context, acct weixinstate.Account
 	current, err := p.currentSession(ctx, acct)
 	if err == nil && current != nil && sessioncatalog.IsEmptyChannel(current) {
 		modelName := p.defaultModelForUser(ctx, acct.OwnerUserID)
-		if err := tukeruntime.SetEmptyChannelModel(ctx, p.cfg.Sessions, current, modelName); err != nil {
-			if errors.Is(err, tukeruntime.ErrSessionBusy) {
+		if err := tukaruntime.SetEmptyChannelModel(ctx, p.cfg.Sessions, current, modelName); err != nil {
+			if errors.Is(err, tukaruntime.ErrSessionBusy) {
 				return p.sendText(ctx, acct, peerUserID, contextToken, userFacingError(err))
 			}
 			return p.sendText(ctx, acct, peerUserID, contextToken, "更新新会话模型失败，请稍后重试。")
@@ -252,8 +252,8 @@ func (p *Plugin) modelCommand(ctx context.Context, acct weixinstate.Account, pee
 	case sessionModel(current) == provider:
 		reply = "当前会话已使用：" + provider
 	case current != nil && sessioncatalog.IsEmptyChannel(current):
-		if err := tukeruntime.SetEmptyChannelModel(ctx, p.cfg.Sessions, current, provider); err != nil {
-			if errors.Is(err, tukeruntime.ErrSessionBusy) {
+		if err := tukaruntime.SetEmptyChannelModel(ctx, p.cfg.Sessions, current, provider); err != nil {
+			if errors.Is(err, tukaruntime.ErrSessionBusy) {
 				return p.sendText(ctx, acct, peerUserID, contextToken, userFacingError(err))
 			}
 			return p.sendText(ctx, acct, peerUserID, contextToken, "切换模型失败，请稍后重试。")

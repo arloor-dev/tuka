@@ -6,20 +6,20 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 use url::Url;
 
-/// Default address of the tuke-agent HTTP server (see backend/tuke).
-pub const DEFAULT_TUKE_AGENT_URL: &str = "http://127.0.0.1:8080";
+/// Default address of the legacy-compatible HTTP server.
+pub const DEFAULT_LEGACY_AGENT_URL: &str = "http://127.0.0.1:8080";
 
-/// Identity header the tuke-agent server authenticates on.
-const TUKE_USER_HEADER: &str = "x-tuke-user-id";
+/// Identity header the legacy upstream authenticates on (name retained for compatibility).
+const USER_ID_HEADER: &str = "x-tuke-user-id";
 
-/// The model catalog only changes when tuke is redeployed, so a short cache
+/// The model catalog only changes when the legacy upstream is redeployed, so a short cache
 /// avoids one upstream round-trip per settings/new-session request.
 const MODEL_CATALOG_TTL: Duration = Duration::from_secs(60);
 
-/// Thin forwarding client for the tuke-agent `/api/chat/*` endpoints.
+/// Thin forwarding client for the legacy `/api/chat/*` endpoints.
 ///
 /// The mobile app talks to `/api/agent/*` on this service; every request is
-/// proxied to tuke-agent with the authenticated mobile user id attached.
+/// proxied to the legacy upstream with the authenticated mobile user id attached.
 #[derive(Clone)]
 pub struct AgentService {
     client: reqwest::Client,
@@ -29,7 +29,7 @@ pub struct AgentService {
     model_catalog_cache: Arc<RwLock<Option<(Instant, ModelCatalog)>>>,
 }
 
-/// One conversation provider reported by tuke's `GET /api/chat/models`.
+/// One conversation provider reported by the legacy upstream's `GET /api/chat/models`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ModelInfo {
     pub name: String,
@@ -39,7 +39,7 @@ pub struct ModelInfo {
     pub supports_files: bool,
 }
 
-/// The model list is owned by tuke: it reports which providers its process
+/// The model list is owned by the legacy upstream: it reports which providers its process
 /// actually assembled. This service only forwards and caches it.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ModelCatalog {
@@ -62,7 +62,7 @@ impl ModelCatalog {
     }
 }
 
-/// Degraded catalog when tuke has never answered: DeepSeek is tuke's own
+/// Degraded catalog when the legacy upstream has never answered: DeepSeek is Tuka's own
 /// baseline default, so a chat attempt still targets a plausible provider.
 fn fallback_model_catalog() -> ModelCatalog {
     ModelCatalog {
@@ -108,7 +108,7 @@ impl AgentService {
         }
     }
 
-    /// Return tuke's model catalog, cached briefly. On upstream failure the
+    /// Return the legacy upstream's model catalog, cached briefly. On upstream failure the
     /// last known catalog (or a DeepSeek-only fallback) keeps chat usable.
     pub async fn model_catalog(&self) -> ModelCatalog {
         {
@@ -126,7 +126,7 @@ impl AgentService {
                 catalog
             }
             Err(error) => {
-                tracing::warn!(?error, "load tuke model catalog failed");
+                tracing::warn!(?error, "load legacy model catalog failed");
                 let cache = self.model_catalog_cache.read().await;
                 cache
                     .as_ref()
@@ -189,7 +189,7 @@ impl AgentService {
             .ok()
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| DEFAULT_TUKE_AGENT_URL.to_string());
+            .unwrap_or_else(|| DEFAULT_LEGACY_AGENT_URL.to_string());
         let internal_api_key = std::env::var("TUKE_INTERNAL_API_KEY")
             .ok()
             .map(|value| value.trim().to_string())
@@ -275,7 +275,7 @@ impl AgentService {
         Ok(url.to_string())
     }
 
-    /// Forward one request to tuke-agent and return the streaming upstream
+    /// Forward one request to the legacy upstream and return the streaming upstream
     /// response untouched; callers decide how to project status and body.
     pub async fn forward(
         &self,
@@ -290,7 +290,7 @@ impl AgentService {
             .client
             .request(method, &url)
             .bearer_auth(&self.internal_api_key)
-            .header(TUKE_USER_HEADER, user_id)
+            .header(USER_ID_HEADER, user_id)
             .header(reqwest::header::ACCEPT, accept);
         if let Some(body) = body {
             request = request

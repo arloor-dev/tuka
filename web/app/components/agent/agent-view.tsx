@@ -95,7 +95,7 @@ import { parseAgentChatModel, type AgentChatModel } from "~/lib/tuka-client";
 import type { TukaTarget } from "~/lib/tuka-targets";
 
 export type JsonRecord = Record<string, unknown>;
-// The model list comes from the loader (ultimately tuke's /api/chat/models);
+// The model list comes from the loader (ultimately tuka's /api/chat/models);
 // these helpers only decorate known providers and fall back to the raw name.
 export type AgentModel = string;
 
@@ -2126,7 +2126,7 @@ export function splitMarkdownBlocks(text: string): MarkdownRenderBlock[] {
   return blocks;
 }
 
-// Pages choose how external answer images reach tuke's proxy: the chat page
+// Pages choose how external answer images reach tuka's proxy: the chat page
 // uses TukaAssetContext (target-aware Tuka media/proxy/workspace resolution),
 // while the public share page falls back to ImageProxyContext.
 export const ImageProxyContext =

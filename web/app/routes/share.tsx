@@ -16,7 +16,7 @@ import {
 import { SubagentDetailSidebar } from "~/components/agent/SubagentDetailSidebar";
 import type { ToolExecution, ViewedImageSelection } from "~/components/agent/agent-view";
 import { sharedImageProxyUrl } from "~/lib/agent-image-proxy";
-import { fetchSharedSessionFromTuke } from "~/lib/tuke-agent.server";
+import { fetchSharedSessionFromTuka } from "~/lib/tuka-agent.server";
 import "./agent.css";
 
 function sharedSessionTitle(data: ShareLoaderData | undefined): string {
@@ -73,7 +73,7 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
     );
   }
   try {
-    const { response } = await fetchSharedSessionFromTuke(request, token);
+    const { response } = await fetchSharedSessionFromTuka(request, token);
     if (response.status === 404) {
       return Response.json(
         { status: "not_found", pageUrl: pageUrlString },
@@ -81,7 +81,7 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
       );
     }
     if (!response.ok) {
-      throw new Error(`tuke shared session responded ${response.status}`);
+      throw new Error(`tuka shared session responded ${response.status}`);
     }
     const payload: unknown = await response.json();
     return Response.json(

@@ -28,9 +28,9 @@ func TestConfigFromEnvDefaults(t *testing.T) {
 func TestConfigFromEnvOverrides(t *testing.T) {
 	t.Setenv(envEndpoint, "http://apmplus-cn-shanghai.volces.com:4317")
 	t.Setenv(envAPIKey, "appkey")
-	t.Setenv(envServiceName, "tuke-prod")
+	t.Setenv(envServiceName, "tuka-prod")
 	cfg := ConfigFromEnv()
-	if cfg.Endpoint != "http://apmplus-cn-shanghai.volces.com:4317" || cfg.ServiceName != "tuke-prod" {
+	if cfg.Endpoint != "http://apmplus-cn-shanghai.volces.com:4317" || cfg.ServiceName != "tuka-prod" {
 		t.Fatalf("unexpected config: %+v", cfg)
 	}
 	if !cfg.Enabled() {

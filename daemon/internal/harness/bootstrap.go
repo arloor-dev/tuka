@@ -33,7 +33,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/model/provider/openairesponses"
 	"github.com/arloor/tuka/daemon/internal/openaioauth"
 	"github.com/arloor/tuka/daemon/internal/processsandbox"
-	tukeruntime "github.com/arloor/tuka/daemon/internal/runtime"
+	tukaruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"github.com/arloor/tuka/daemon/internal/scheduletask"
 	"github.com/arloor/tuka/daemon/internal/subagentrun"
 	"github.com/arloor/tuka/daemon/internal/subagentvision"
@@ -161,7 +161,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		}
 	}
 
-	services, err := tukeruntime.NewPersistentServices(ctx, databasePath)
+	services, err := tukaruntime.NewPersistentServices(ctx, databasePath)
 	if err != nil {
 		return app, err
 	}

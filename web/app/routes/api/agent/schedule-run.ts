@@ -2,11 +2,11 @@ import type { ActionFunctionArgs } from "react-router";
 
 import {
   agentUnauthorizedResponse,
-  fetchFromTuke,
-  forwardTukeResponse,
+  fetchFromTuka,
+  forwardTukaResponse,
   getAuthenticatedAgentUserId,
-  tukeUnavailableResponse,
-} from "~/lib/tuke-agent.server";
+  tukaUnavailableResponse,
+} from "~/lib/tuka-agent.server";
 
 function scheduleId(raw: string | undefined): string | null {
   if (!raw || !/^[1-9]\d{0,17}$/.test(raw)) return null;
@@ -28,14 +28,14 @@ export async function action({ request, params }: ActionFunctionArgs) {
   }
 
   try {
-    const { response } = await fetchFromTuke(
+    const { response } = await fetchFromTuka(
       request,
       userId,
       `/api/chat/schedules/${id}/run`,
       { method: "POST" },
     );
-    return forwardTukeResponse(response);
+    return forwardTukaResponse(response);
   } catch (error) {
-    return tukeUnavailableResponse(error);
+    return tukaUnavailableResponse(error);
   }
 }

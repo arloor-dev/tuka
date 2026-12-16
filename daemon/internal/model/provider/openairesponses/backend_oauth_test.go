@@ -16,7 +16,7 @@ import (
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/contracts"
-	tukemodel "github.com/arloor/tuka/daemon/internal/model"
+	tukamodel "github.com/arloor/tuka/daemon/internal/model"
 )
 
 func TestOpenAIOAuthProfileWireCompatibility(t *testing.T) {
@@ -46,14 +46,14 @@ func TestOpenAIOAuthProfileWireCompatibility(t *testing.T) {
 	}
 
 	temp := float32(0.7)
-	stream, err := backend.Stream(context.Background(), tukemodel.Request{
+	stream, err := backend.Stream(context.Background(), tukamodel.Request{
 		Model:           "gpt-6.2-sol",
 		Store:           true, // Must still be forced to false on wire!
 		MaxOutputTokens: 16384,
 		Temperature:     &temp,
 		PromptCacheKey:  "tuke-session-v2:abcdef0123456789",
-		Thinking:        tukemodel.ThinkingRequest{Level: tukemodel.ThinkingOff, PreserveItems: true},
-		Messages: []tukemodel.Message{
+		Thinking:        tukamodel.ThinkingRequest{Level: tukamodel.ThinkingOff, PreserveItems: true},
+		Messages: []tukamodel.Message{
 			{Role: "system", Content: "You are Tuka."},
 			{Role: "system", Content: "Be concise."},
 			{Role: "user", Content: "Hello"},
@@ -116,9 +116,9 @@ func TestSIWCUsageLimitExceededIsNotRetryable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	_, err = backend.Stream(context.Background(), tukemodel.Request{
+	_, err = backend.Stream(context.Background(), tukamodel.Request{
 		Model:    "gpt-6.2-sol",
-		Messages: []tukemodel.Message{{Role: "user", Content: "hi"}},
+		Messages: []tukamodel.Message{{Role: "user", Content: "hi"}},
 	})
 	var ce *contracts.Error
 	if err == nil {
@@ -176,9 +176,9 @@ func TestBackendRefreshesOAuthTokenOnceOn401(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 
-	stream, err := backend.Stream(context.Background(), tukemodel.Request{
+	stream, err := backend.Stream(context.Background(), tukamodel.Request{
 		Model:    "gpt-6.2-sol",
-		Messages: []tukemodel.Message{{Role: "user", Content: "hi"}},
+		Messages: []tukamodel.Message{{Role: "user", Content: "hi"}},
 	})
 	if err != nil {
 		t.Fatalf("Stream failed after refresh retry: %v", err)
@@ -232,18 +232,18 @@ func TestOpenAIPromptCacheDiagnosticsTracksAndParsesResponses(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 
-	runTurn := func(req tukemodel.Request) *tukemodel.PromptCacheDiagnostics {
+	runTurn := func(req tukamodel.Request) *tukamodel.PromptCacheDiagnostics {
 		t.Helper()
 		stream, err := backend.Stream(context.Background(), req)
 		if err != nil {
 			t.Fatalf("Stream: %v", err)
 		}
-		var diag *tukemodel.PromptCacheDiagnostics
+		var diag *tukamodel.PromptCacheDiagnostics
 		for ev, streamErr := range stream {
 			if streamErr != nil {
 				t.Fatalf("stream err: %v", streamErr)
 			}
-			if ev.Type == tukemodel.EventResponseDone {
+			if ev.Type == tukamodel.EventResponseDone {
 				diag = ev.PromptCacheDiagnostics
 			}
 		}
@@ -251,10 +251,10 @@ func TestOpenAIPromptCacheDiagnosticsTracksAndParsesResponses(t *testing.T) {
 	}
 
 	// Turn 1: no previous response yet -> prompt_cache_options must be omitted.
-	diag1 := runTurn(tukemodel.Request{
+	diag1 := runTurn(tukamodel.Request{
 		Model:          "gpt-6.2-sol",
 		PromptCacheKey: "sess-key-1",
-		Messages:       []tukemodel.Message{{Role: "user", Content: "t1"}},
+		Messages:       []tukamodel.Message{{Role: "user", Content: "t1"}},
 	})
 	if diag1 != nil {
 		t.Fatalf("turn 1 diagnostics = %+v, want nil", diag1)
@@ -264,10 +264,10 @@ func TestOpenAIPromptCacheDiagnosticsTracksAndParsesResponses(t *testing.T) {
 	}
 
 	// Turn 2: automatically uses resp_turn_1 as comparison_response_id (and omits mode/ttl).
-	diag2 := runTurn(tukemodel.Request{
+	diag2 := runTurn(tukamodel.Request{
 		Model:          "gpt-6.2-sol",
 		PromptCacheKey: "sess-key-1",
-		Messages:       []tukemodel.Message{{Role: "user", Content: "t2"}},
+		Messages:       []tukamodel.Message{{Role: "user", Content: "t2"}},
 	})
 	opts2, ok := requests[1]["prompt_cache_options"].(map[string]any)
 	if !ok || opts2["comparison_response_id"] != "resp_turn_1" {
@@ -284,11 +284,11 @@ func TestOpenAIPromptCacheDiagnosticsTracksAndParsesResponses(t *testing.T) {
 	}
 
 	// Turn 3: explicit comparison_response_id overrides tracked response ID.
-	diag3 := runTurn(tukemodel.Request{
+	diag3 := runTurn(tukamodel.Request{
 		Model:                           "gpt-6.2-sol",
 		PromptCacheKey:                  "sess-key-1",
 		PromptCacheComparisonResponseID: "resp_explicit_override",
-		Messages:                        []tukemodel.Message{{Role: "user", Content: "t3"}},
+		Messages:                        []tukamodel.Message{{Role: "user", Content: "t3"}},
 	})
 	opts3, ok := requests[2]["prompt_cache_options"].(map[string]any)
 	if !ok || opts3["comparison_response_id"] != "resp_explicit_override" {
@@ -328,11 +328,11 @@ func TestNonOpenAIProfilesOmitPromptCacheOptionsAndSessionHeader(t *testing.T) {
 			if err != nil {
 				t.Fatalf("New: %v", err)
 			}
-			stream, err := backend.Stream(context.Background(), tukemodel.Request{
+			stream, err := backend.Stream(context.Background(), tukamodel.Request{
 				Model:                           model,
 				PromptCacheKey:                  "sess-key",
 				PromptCacheComparisonResponseID: "resp_prev",
-				Messages:                        []tukemodel.Message{{Role: "user", Content: "hi"}},
+				Messages:                        []tukamodel.Message{{Role: "user", Content: "hi"}},
 			})
 			if err != nil {
 				t.Fatalf("Stream: %v", err)
@@ -423,23 +423,23 @@ func TestLiveOpenAIOAuthPromptCache(t *testing.T) {
 	systemPrompt := sb.String()
 	cacheKey := "tuke-live-oauth-cache:" + tag
 
-	messages := []tukemodel.Message{
+	messages := []tukamodel.Message{
 		{Role: "system", Content: systemPrompt},
 		{Role: "user", Content: "Reply with exactly: OK1"},
 	}
 	var maxHitRate float64
 	for turn := 1; turn <= 4; turn++ {
-		stream, err := backend.Stream(context.Background(), tukemodel.Request{
+		stream, err := backend.Stream(context.Background(), tukamodel.Request{
 			Model:          "gpt-6.2-sol",
 			PromptCacheKey: cacheKey,
-			Thinking:       tukemodel.ThinkingRequest{Level: tukemodel.ThinkingLow, PreserveItems: true},
+			Thinking:       tukamodel.ThinkingRequest{Level: tukamodel.ThinkingLow, PreserveItems: true},
 			Messages:       messages,
 		})
 		if err != nil {
 			t.Fatalf("turn %d Stream: %v", turn, err)
 		}
 		var usage contracts.TokenUsage
-		var diag *tukemodel.PromptCacheDiagnostics
+		var diag *tukamodel.PromptCacheDiagnostics
 		var text strings.Builder
 		var opaque []json.RawMessage
 		for ev, streamErr := range stream {
@@ -447,13 +447,13 @@ func TestLiveOpenAIOAuthPromptCache(t *testing.T) {
 				t.Fatalf("turn %d stream err: %v", turn, streamErr)
 			}
 			switch ev.Type {
-			case tukemodel.EventTextDelta:
+			case tukamodel.EventTextDelta:
 				text.WriteString(ev.Delta)
-			case tukemodel.EventUsage:
+			case tukamodel.EventUsage:
 				if ev.Usage != nil {
 					usage = *ev.Usage
 				}
-			case tukemodel.EventResponseDone:
+			case tukamodel.EventResponseDone:
 				diag = ev.PromptCacheDiagnostics
 				opaque = ev.OpaqueItems
 			}
@@ -473,8 +473,8 @@ func TestLiveOpenAIOAuthPromptCache(t *testing.T) {
 			rawOpaque, _ = json.Marshal(opaque)
 		}
 		messages = append(messages,
-			tukemodel.Message{Role: "assistant", Content: text.String(), RawItems: rawOpaque},
-			tukemodel.Message{Role: "user", Content: fmt.Sprintf("Reply with exactly: OK%d", turn+1)},
+			tukamodel.Message{Role: "assistant", Content: text.String(), RawItems: rawOpaque},
+			tukamodel.Message{Role: "user", Content: fmt.Sprintf("Reply with exactly: OK%d", turn+1)},
 		)
 		time.Sleep(1500 * time.Millisecond)
 	}
@@ -517,7 +517,7 @@ func TestInitialUsageOnlyFromCompleteSingleStepResponses(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if ev.Type != tukemodel.EventUsage {
+				if ev.Type != tukamodel.EventUsage {
 					continue
 				}
 				seen = true

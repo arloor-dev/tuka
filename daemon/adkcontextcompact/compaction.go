@@ -307,7 +307,7 @@ func (s tracedSummarizer) SummarizeEvents(ctx context.Context, events []*session
 	span := trace.SpanFromContext(ctx)
 	span.SetAttributes(
 		attribute.Int("gen_ai.compaction.token_threshold", s.threshold),
-		attribute.Int("tuke.compaction.budget_before_tokens", s.budgetUsed),
+		attribute.Int("tuka.compaction.budget_before_tokens", s.budgetUsed),
 	)
 	if typ := reflect.TypeOf(s.Summarizer); typ != nil {
 		for typ.Kind() == reflect.Pointer {

@@ -19,7 +19,7 @@ import (
 
 	"cloud.google.com/go/auth"
 	"github.com/arloor/tuka/daemon/internal/contracts"
-	tukemodel "github.com/arloor/tuka/daemon/internal/model"
+	tukamodel "github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
 	"github.com/arloor/tuka/daemon/internal/model/contextusage"
 	adkmodel "google.golang.org/adk/v2/model"
@@ -93,13 +93,13 @@ func TestStreamExpressModeAPIKeyAndThinking(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 
-	stream, err := backend.Stream(context.Background(), tukemodel.Request{
+	stream, err := backend.Stream(context.Background(), tukamodel.Request{
 		Model: DefaultModel,
-		Messages: []tukemodel.Message{
+		Messages: []tukamodel.Message{
 			{Role: "system", Content: "You are Tuka."},
 			{Role: "user", Content: "Say hi"},
 		},
-		Thinking: tukemodel.ThinkingRequest{Level: tukemodel.ThinkingHigh, Summary: true, PreserveItems: true},
+		Thinking: tukamodel.ThinkingRequest{Level: tukamodel.ThinkingHigh, Summary: true, PreserveItems: true},
 	})
 	if err != nil {
 		t.Fatalf("Stream: %v", err)
@@ -107,19 +107,19 @@ func TestStreamExpressModeAPIKeyAndThinking(t *testing.T) {
 
 	var thinking, text strings.Builder
 	var usage *contracts.TokenUsage
-	var doneEvent *tukemodel.StreamEvent
+	var doneEvent *tukamodel.StreamEvent
 	for ev, err := range stream {
 		if err != nil {
 			t.Fatalf("stream error: %v", err)
 		}
 		switch ev.Type {
-		case tukemodel.EventThinkingDelta:
+		case tukamodel.EventThinkingDelta:
 			thinking.WriteString(ev.Delta)
-		case tukemodel.EventTextDelta:
+		case tukamodel.EventTextDelta:
 			text.WriteString(ev.Delta)
-		case tukemodel.EventUsage:
+		case tukamodel.EventUsage:
 			usage = ev.Usage
-		case tukemodel.EventResponseDone:
+		case tukamodel.EventResponseDone:
 			cp := ev
 			doneEvent = &cp
 		}
@@ -175,8 +175,8 @@ func TestStreamGoogleAIStudio(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	stream, err := backend.Stream(ctx, tukemodel.Request{
-		Messages: []tukemodel.Message{{Role: "user", Content: "Say hi"}},
+	stream, err := backend.Stream(ctx, tukamodel.Request{
+		Messages: []tukamodel.Message{{Role: "user", Content: "Say hi"}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -186,7 +186,7 @@ func TestStreamGoogleAIStudio(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if event.Type == tukemodel.EventTextDelta {
+		if event.Type == tukamodel.EventTextDelta {
 			reply.WriteString(event.Delta)
 		}
 	}
@@ -235,7 +235,7 @@ func TestSignedPartBoundariesSurviveStreamReplay(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			bridge := &adkbridge.Bridge{Backend: b, DefaultModel: DefaultModel, Thinking: tukemodel.ThinkingRequest{PreserveItems: true}}
+			bridge := &adkbridge.Bridge{Backend: b, DefaultModel: DefaultModel, Thinking: tukamodel.ThinkingRequest{PreserveItems: true}}
 			req := &adkmodel.LLMRequest{}
 			for _, text := range []string{"start", "continue"} {
 				req.Contents = append(req.Contents, genai.NewContentFromText(text, genai.RoleUser))
@@ -308,7 +308,7 @@ func TestStreamProjectLocationOAuthAndToolReplayWithThoughtSignature(t *testing.
 	bridge := &adkbridge.Bridge{
 		Backend:      backend,
 		DefaultModel: DefaultModel,
-		Thinking:     tukemodel.ThinkingRequest{Level: tukemodel.ThinkingHigh, PreserveItems: true, Summary: true},
+		Thinking:     tukamodel.ThinkingRequest{Level: tukamodel.ThinkingHigh, PreserveItems: true, Summary: true},
 	}
 
 	// Turn 1: model responds with parallel function calls and a ThoughtSignature.
@@ -410,8 +410,8 @@ func TestStreamProjectLocationOAuthAndToolReplayWithThoughtSignature(t *testing.
 
 func TestThinkingConfigLevelsAndGemini4Restrictions(t *testing.T) {
 	// Gemini 4 Hydrogen: ThinkingOff + AllowEnable must use LOW with IncludeThoughts=false (never MINIMAL or ThinkingBudget).
-	cfg, err := buildThinkingConfig("gemini-4-hydrogen", tukemodel.ThinkingRequest{
-		Level:       tukemodel.ThinkingOff,
+	cfg, err := buildThinkingConfig("gemini-4-hydrogen", tukamodel.ThinkingRequest{
+		Level:       tukamodel.ThinkingOff,
 		AllowEnable: true,
 	}, false)
 	if err != nil {
@@ -421,8 +421,8 @@ func TestThinkingConfigLevelsAndGemini4Restrictions(t *testing.T) {
 		t.Fatalf("unexpected gemini-4 off config: %+v", cfg)
 	}
 
-	cfg, err = buildThinkingConfig("gemini-4-hydrogen", tukemodel.ThinkingRequest{
-		Level: tukemodel.ThinkingXHigh,
+	cfg, err = buildThinkingConfig("gemini-4-hydrogen", tukamodel.ThinkingRequest{
+		Level: tukamodel.ThinkingXHigh,
 	}, false)
 	if err != nil {
 		t.Fatalf("buildThinkingConfig xhigh: %v", err)
@@ -431,8 +431,8 @@ func TestThinkingConfigLevelsAndGemini4Restrictions(t *testing.T) {
 		t.Fatalf("unexpected gemini-4 xhigh config: %+v", cfg)
 	}
 
-	cfg, err = buildThinkingConfig("gemini-4-hydrogen", tukemodel.ThinkingRequest{
-		Level: tukemodel.ThinkingMax,
+	cfg, err = buildThinkingConfig("gemini-4-hydrogen", tukamodel.ThinkingRequest{
+		Level: tukamodel.ThinkingMax,
 	}, true)
 	if err != nil {
 		t.Fatalf("buildThinkingConfig max downgrade: %v", err)
@@ -442,8 +442,8 @@ func TestThinkingConfigLevelsAndGemini4Restrictions(t *testing.T) {
 	}
 
 	// Gemini 2.5 Flash allows disabling via ThinkingBudget = 0.
-	cfg25, err := buildThinkingConfig("gemini-2.5-flash", tukemodel.ThinkingRequest{
-		Level: tukemodel.ThinkingOff,
+	cfg25, err := buildThinkingConfig("gemini-2.5-flash", tukamodel.ThinkingRequest{
+		Level: tukamodel.ThinkingOff,
 	}, false)
 	if err != nil {
 		t.Fatalf("buildThinkingConfig 2.5 flash: %v", err)
@@ -502,25 +502,25 @@ func TestHostedWebSearchGroundingCitations(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	stream, err := backend.Stream(context.Background(), tukemodel.Request{
+	stream, err := backend.Stream(context.Background(), tukamodel.Request{
 		Model:       DefaultModel,
-		Messages:    []tukemodel.Message{{Role: "user", Content: "北京天气"}},
-		HostedTools: []tukemodel.HostedToolDefinition{{Type: tukemodel.HostedToolWebSearch}},
+		Messages:    []tukamodel.Message{{Role: "user", Content: "北京天气"}},
+		HostedTools: []tukamodel.HostedToolDefinition{{Type: tukamodel.HostedToolWebSearch}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	var hostedSeen bool
-	var citations []tukemodel.Citation
+	var citations []tukamodel.Citation
 	for ev, err := range stream {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if ev.Type == tukemodel.EventHostedToolStatus && ev.HostedTool != nil && ev.HostedTool.Name == "web_search" {
+		if ev.Type == tukamodel.EventHostedToolStatus && ev.HostedTool != nil && ev.HostedTool.Name == "web_search" {
 			hostedSeen = true
 		}
-		if ev.Type == tukemodel.EventResponseDone {
+		if ev.Type == tukamodel.EventResponseDone {
 			if len(ev.SearchSources) != 2 || ev.SearchSources[1].Title != "Extra" {
 				t.Fatalf("sources=%v", ev.SearchSources)
 			}
@@ -576,15 +576,15 @@ func TestMultimodalImageAndFileInputs(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	stream, err := backend.Stream(context.Background(), tukemodel.Request{
+	stream, err := backend.Stream(context.Background(), tukamodel.Request{
 		Model: DefaultModel,
-		Messages: []tukemodel.Message{{
+		Messages: []tukamodel.Message{{
 			Role:    "user",
 			Content: "Inspect attachments",
-			Images: []tukemodel.ImageInput{
+			Images: []tukamodel.ImageInput{
 				{URL: "tuka-media://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", MIMEType: "image/png"},
 			},
-			Files: []tukemodel.FileInput{
+			Files: []tukamodel.FileInput{
 				{Name: "doc.pdf", URL: "tuka-media://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", MIMEType: "application/pdf"},
 				{Name: "bucket.pdf", URL: "gs://my-bucket/bucket.pdf", MIMEType: "application/pdf"},
 			},
@@ -654,9 +654,9 @@ func TestCredentialsFileRejectsUnsupportedType(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = backend.Stream(context.Background(), tukemodel.Request{
+	_, err = backend.Stream(context.Background(), tukamodel.Request{
 		Model:    DefaultModel,
-		Messages: []tukemodel.Message{{Role: "user", Content: "hi"}},
+		Messages: []tukamodel.Message{{Role: "user", Content: "hi"}},
 	})
 	if contracts.CodeOf(err) != contracts.ErrInvalidArgument {
 		t.Fatalf("expected ErrInvalidArgument for unsupported credential type, got %v", err)
@@ -685,7 +685,7 @@ func TestGeminiInitialUsageRequiresCleanTerminalResponse(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			stream, err := b.Stream(t.Context(), tukemodel.Request{Messages: []tukemodel.Message{{Role: "user", Content: "hello"}}})
+			stream, err := b.Stream(t.Context(), tukamodel.Request{Messages: []tukamodel.Message{{Role: "user", Content: "hello"}}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -694,7 +694,7 @@ func TestGeminiInitialUsageRequiresCleanTerminalResponse(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if ev.Type == tukemodel.EventUsage {
+				if ev.Type == tukamodel.EventUsage {
 					seen = true
 					if ev.InitialInputTokens != tc.want || ev.Usage.InputTokens != 100 {
 						t.Fatalf("initial=%d usage=%+v", ev.InitialInputTokens, ev.Usage)
@@ -774,7 +774,7 @@ func TestGeminiCalibrationSurvivesMissingModelVersion(t *testing.T) {
 
 func TestPromptInputCountsTextAndToolCallsWithoutTokenizingSignature(t *testing.T) {
 	text := strings.Repeat(" replayed plaintext", 1500)
-	msg := tukemodel.Message{Role: "assistant", Content: "display copy", ToolCalls: []tukemodel.ToolCall{
+	msg := tukamodel.Message{Role: "assistant", Content: "display copy", ToolCalls: []tukamodel.ToolCall{
 		{ID: "tool-1", Name: "lookup", Arguments: json.RawMessage(`{"query":"question"}`)},
 	}}
 	part := &genai.Part{Text: text, ThoughtSignature: []byte(strings.Repeat("signature", 5000))}
@@ -791,7 +791,7 @@ func TestPromptInputCountsTextAndToolCallsWithoutTokenizingSignature(t *testing.
 		if err != nil {
 			t.Fatal(err)
 		}
-		req := tukemodel.Request{Messages: []tukemodel.Message{msg}}
+		req := tukamodel.Request{Messages: []tukamodel.Message{msg}}
 		projected, err := (&Backend{}).PromptInput(req)
 		if err != nil {
 			t.Fatal(err)
@@ -811,7 +811,7 @@ func TestPromptInputCountsTextAndToolCallsWithoutTokenizingSignature(t *testing.
 func TestGenerateConfigPassesResponseMIMEType(t *testing.T) {
 	b := &Backend{}
 	for _, tc := range []struct{ input, want string }{{" application/json ", "application/json"}, {" ", ""}} {
-		cfg, err := b.buildGenerateConfig(tukemodel.Request{ResponseMIMEType: tc.input}, "gemini-2.5-flash", nil)
+		cfg, err := b.buildGenerateConfig(tukamodel.Request{ResponseMIMEType: tc.input}, "gemini-2.5-flash", nil)
 		if err != nil || cfg.ResponseMIMEType != tc.want {
 			t.Fatalf("input=%q config=%+v err=%v", tc.input, cfg, err)
 		}
@@ -880,16 +880,16 @@ func TestDiscoveryUsesSelectedGeminiAPI(t *testing.T) {
 		if err != nil || len(models) != 1 || models[0].ID != "gemini-4-hydrogen" || len(models[0].Capabilities.ThinkingLevels) != 4 {
 			t.Fatalf("studio=%v models=%+v err=%v", studio, models, err)
 		}
-		want := tukemodel.TokenLimits{Input: 32000, Output: 4096}
+		want := tukamodel.TokenLimits{Input: 32000, Output: 4096}
 		if studio {
-			want = tukemodel.TokenLimits{Input: 1048576, Output: 65536}
+			want = tukamodel.TokenLimits{Input: 1048576, Output: 65536}
 		}
 		if models[0].TokenLimits != want {
 			t.Fatalf("studio=%v catalog limits=%+v, want %+v", studio, models[0].TokenLimits, want)
 		}
 	}
-	for level, want := range map[tukemodel.ThinkingLevel]int32{"low": 1024, "medium": 4096, "high": 16384} {
-		cfg, err := buildThinkingConfig("gemini-2.5-flash", tukemodel.ThinkingRequest{Level: level}, false)
+	for level, want := range map[tukamodel.ThinkingLevel]int32{"low": 1024, "medium": 4096, "high": 16384} {
+		cfg, err := buildThinkingConfig("gemini-2.5-flash", tukamodel.ThinkingRequest{Level: level}, false)
 		if err != nil || cfg.ThinkingBudget == nil || *cfg.ThinkingBudget != want {
 			t.Fatalf("%s: %v %v", level, cfg, err)
 		}
@@ -945,9 +945,9 @@ func TestStreamIdleTimeout(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 				defer cancel()
 				started := time.Now()
-				stream, err := backend.Stream(ctx, tukemodel.Request{
+				stream, err := backend.Stream(ctx, tukamodel.Request{
 					Model: DefaultModel, RequestTimeout: timeout,
-					Messages: []tukemodel.Message{{Role: "user", Content: "hello"}},
+					Messages: []tukamodel.Message{{Role: "user", Content: "hello"}},
 				})
 				if err != nil {
 					t.Fatal(err)
@@ -958,7 +958,7 @@ func TestStreamIdleTimeout(t *testing.T) {
 						err = streamErr
 						break
 					}
-					done = done || event.Type == tukemodel.EventResponseDone
+					done = done || event.Type == tukamodel.EventResponseDone
 				}
 				if silent {
 					var providerErr *contracts.Error
@@ -992,12 +992,12 @@ func TestToolChoiceNonePreservesHostedTools(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stream, err := backend.Stream(context.Background(), tukemodel.Request{
+	stream, err := backend.Stream(context.Background(), tukamodel.Request{
 		Model:       DefaultModel,
-		Messages:    []tukemodel.Message{{Role: "user", Content: "first"}, {Role: "user", Content: "summarize"}},
-		Tools:       []tukemodel.ToolDefinition{{Name: "Read", Parameters: json.RawMessage(`{"type":"object"}`)}},
-		HostedTools: []tukemodel.HostedToolDefinition{{Type: tukemodel.HostedToolWebSearch}},
-		ToolChoice:  tukemodel.ToolChoiceNone,
+		Messages:    []tukamodel.Message{{Role: "user", Content: "first"}, {Role: "user", Content: "summarize"}},
+		Tools:       []tukamodel.ToolDefinition{{Name: "Read", Parameters: json.RawMessage(`{"type":"object"}`)}},
+		HostedTools: []tukamodel.HostedToolDefinition{{Type: tukamodel.HostedToolWebSearch}},
+		ToolChoice:  tukamodel.ToolChoiceNone,
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -6,7 +6,7 @@ import (
 	"net/http"
 	"time"
 
-	tukeruntime "github.com/arloor/tuka/daemon/internal/runtime"
+	tukaruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"google.golang.org/adk/v2/session"
 )
 
@@ -92,11 +92,11 @@ func (s *Server) rollbackSession(w http.ResponseWriter, r *http.Request) {
 			s.writeSessionLookupError(w, "reload stopped session", err)
 			return
 		}
-		if errors.Is(err, tukeruntime.ErrSessionBusy) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		if errors.Is(err, tukaruntime.ErrSessionBusy) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 			writeError(w, 409, "session_busy", "会话正在生成回答，请稍后回滚")
 			return
 		}
-		if errors.Is(err, tukeruntime.ErrRollbackTarget) {
+		if errors.Is(err, tukaruntime.ErrRollbackTarget) {
 			writeError(w, 400, "invalid_argument", "回滚目标不是已保存的用户消息")
 			return
 		}

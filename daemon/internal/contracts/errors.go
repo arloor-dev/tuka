@@ -54,9 +54,9 @@ func (e *Error) Error() string {
 
 func (e *Error) Unwrap() error { return e.Cause }
 
-// TukeError is kept as a descriptive alias for consumers that prefer a
+// TukaError is kept as a descriptive alias for consumers that prefer a
 // repository-specific name.
-type TukeError = Error
+type TukaError = Error
 
 func E(code ErrorCode, message string, cause error) *Error {
 	return &Error{Code: code, Message: message, Cause: cause}

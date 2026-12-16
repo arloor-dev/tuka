@@ -1,6 +1,6 @@
 # android-bff
 
-Android App 的 BFF 后端（原 `stock-mobile-api`）。登录、自选股、人气榜、应用更新和默认云端 AI 走本服务。Android 自定义目标直连 `tukad`。旧 `tuke` 接口仍保留用于兼容。
+Android App 的 BFF 后端（原 `stock-mobile-api`）。登录、自选股、人气榜、应用更新和默认云端 AI 走本服务。Android 自定义目标直连 `tukad`。旧版兼容接口仍保留用于兼容。
 
 公网地址是 `https://tuke.arloor.com/mobile-api`（`ttl.arloor.com` 上的反代把 `/mobile-api/` 剥掉后再打到同机 Docker Compose 中本服务的根路径）。
 
@@ -18,7 +18,7 @@ cargo run
 
 - 不设 `DATABASE_URL`：内存仓库（运行时**不**内置默认 `demo@example.com` 账号，本地登录需通过 `MOBILE_API_SEED_USERS` 显式配置，且禁止启用云端 `/api/agent/tuka/*` 代理）。
 - 设了 `DATABASE_URL`：读生产同构的 `users` / `user_stock` 表，密码按 bcrypt（也兼容明文哈希，仅历史数据）。
-- `TUKE_INTERNAL_API_KEY` 必填，且必须与 tuke 相同（tuke 要求至少 32 字节）。
+- `TUKE_INTERNAL_API_KEY` 必填，且必须与旧版兼容上游配置的内部密钥相同（至少 32 字节）。
 - `MEDIA_GATEWAY_URL` 必填且必须是 `https://...`。启动时只校验 URL，不会探活；不测附件时可以指向线上 origin。
 
 探活：`GET /healthz` → `{"ok":true}`，无需鉴权。
@@ -40,8 +40,8 @@ cargo clippy --all-targets --all-features -- -D warnings
 | `DATABASE_URL` | 否 | 空 → 内存库 | MySQL，sqlx 格式 |
 | `MOBILE_API_SECRET` | 建议 | `fallback-secret` | HMAC 会话 token 密钥。也认 `SESSION_SECRET` |
 | `MOBILE_API_SEED_USERS` | 否 | 无 | 仅内存模式：`email:pass,email2:pass2` |
-| `TUKE_AGENT_URL` | 否 | `http://127.0.0.1:8080` | tuke 根地址 |
-| `TUKE_INTERNAL_API_KEY` | 是 | 无 | 转发给 tuke 的 Bearer。缺了拒绝启动 |
+| `TUKE_AGENT_URL` | 否 | `http://127.0.0.1:8080` | 旧版兼容上游根地址 |
+| `TUKE_INTERNAL_API_KEY` | 是 | 无 | 转发给旧版兼容上游的 Bearer。缺了拒绝启动 |
 | `TUKA_DEFAULT_URL` | 条件 | 无 | 云端无头 `tukad` 根地址，供 `/api/agent/tuka/*` 代理转发；须与 `TUKA_DEFAULT_TOKEN`、`DATABASE_URL` 同时配置，只配其一将拒绝启动 |
 | `TUKA_DEFAULT_TOKEN` | 条件 | 无 | 转发给云端无头 `tukad` 的 Bearer；仅存服务端 env，绝不打包进 APK；须与 `TUKA_DEFAULT_URL`、`DATABASE_URL` 同时配置，只配其一将拒绝启动 |
 | `MEDIA_GATEWAY_URL` | 是 | 无 | 必须 HTTPS。上传打 `{url}/v1/media` |
@@ -72,7 +72,7 @@ cargo clippy --all-targets --all-features -- -D warnings
 {"ok":false,"message":"...","data":null}
 ```
 
-从 tuke 透传的响应保持上游 JSON，不一定带 `ok`。客户端解析错误文案时按 `message` / `error` / `detail` 依次取。
+从旧版兼容上游透传的响应保持上游 JSON，不一定带 `ok`。客户端解析错误文案时按 `message` / `error` / `detail` 依次取。
 
 所有 `/api/mobile/*` 与 `/api/agent/*` 响应会带 `x-request-id`。
 
@@ -104,16 +104,16 @@ cargo clippy --all-targets --all-features -- -D warnings
 
 除 `healthz` 外，代理也接受省略 `api/chat/` 的相对路径。消息按 `tukad` 的 64 KiB 文本上限校验，附件保存在目标端，不经过旧媒体网关。会话恢复、回滚和附件格式见 [Android Agent 客户端](../android/docs/android-agent-client.md)。
 
-## 旧 `tuke` 兼容接口：`/api/agent/*`（不含 `/api/agent/tuka/*`）
+## 旧版兼容接口：`/api/agent/*`（不含 `/api/agent/tuka/*`）
 
-除特别注明外，路径一对一转发到 tuke 的 `/api/chat/*`，并加上：
+除特别注明外，路径一对一转发到旧版兼容上游的 `/api/chat/*`，并加上：
 
 - `Authorization: Bearer $TUKE_INTERNAL_API_KEY`
 - `X-Tuke-User-ID: <登录用户的 user_id>`（即 email）
 
-| 方法 | 本服务 | 上游 tuke | 备注 |
+| 方法 | 本服务 | 上游兼容服务 | 备注 |
 | --- | --- | --- | --- |
-| GET | `/api/agent/settings` | 不转发 | 读 `users.default_model`，模型目录来自 tuke `GET /api/chat/models`（缓存 60s） |
+| GET | `/api/agent/settings` | 不转发 | 读 `users.default_model`，模型目录来自旧版兼容上游 `GET /api/chat/models`（缓存 60s） |
 | PATCH | `/api/agent/settings` | 不转发 | body `{defaultModel}`，须落在当前 catalog |
 | GET | `/api/agent/sessions` | `/api/chat/sessions` | `limit`、`q`、`cursor`、`starred=true` |
 | GET | `/api/agent/sessions/:id` | 同名 | 含 `events`、`running`、`share` |
@@ -150,7 +150,7 @@ cargo clippy --all-targets --all-features -- -D warnings
 
 仅此兼容接口：[请求体上限 64 KiB，消息上限 32,000 个字符](src/api/mobile/agent.rs)；每轮最多 4 张图、4 个文件、合计 4 个附件；图片仅 jpeg/png/webp/gif；附件 URL 必须是 media-gateway 的稳定 HTTPS 路径（`/v1/media/` + 43 位 token，无 query/fragment）。
 
-**客户端断开 SSE 后，tuke 上的 run 仍会继续。** 用 `GET /api/agent/sessions/:id/run_events?cursor=` 增量拉临时 event（含 partial），结束后再 `GET` 会话做持久对账。
+**客户端断开 SSE 后，旧版兼容上游上的 run 仍会继续。** 用 `GET /api/agent/sessions/:id/run_events?cursor=` 增量拉临时 event（含 partial），结束后再 `GET` 会话做持久对账。
 
 SSE 帧：`session`（新/旧会话 id）、`event`（Agent Event）、`error`、`done`。解析应对齐 Web 与 Android 的 `decodeSseBlock` / `readAgentSse`。
 

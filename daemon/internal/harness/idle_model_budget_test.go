@@ -17,7 +17,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/contextcompact"
 	"github.com/arloor/tuka/daemon/internal/contracts"
 	"github.com/arloor/tuka/daemon/internal/localsettings"
-	tukeruntime "github.com/arloor/tuka/daemon/internal/runtime"
+	tukaruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tuka/compactionbridge"
@@ -94,7 +94,7 @@ func testIdleCompactionWithRetention(t *testing.T, mode contextcompact.Mode, ret
 	if err := os.Mkdir(dataDir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	services, err := tukeruntime.NewPersistentServices(ctx, dbPath)
+	services, err := tukaruntime.NewPersistentServices(ctx, dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}

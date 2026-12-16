@@ -9,7 +9,7 @@ import (
 	"unicode"
 
 	"github.com/arloor/tuka/daemon/internal/contracts"
-	tukemodel "github.com/arloor/tuka/daemon/internal/model"
+	tukamodel "github.com/arloor/tuka/daemon/internal/model"
 )
 
 const (
@@ -67,16 +67,16 @@ type RepetitionGuardConfig struct {
 // upstream HTTP stream and yields a retryable contracts.Error so an outer
 // RetryBackend can emit response_reset and retry cleanly.
 type RepetitionGuardBackend struct {
-	backend tukemodel.LLMBackend
+	backend tukamodel.LLMBackend
 	cfg     RepetitionGuardConfig
 }
 
 var (
-	_ tukemodel.LLMBackend            = (*RepetitionGuardBackend)(nil)
-	_ tukemodel.PromptInputNormalizer = (*RepetitionGuardBackend)(nil)
+	_ tukamodel.LLMBackend            = (*RepetitionGuardBackend)(nil)
+	_ tukamodel.PromptInputNormalizer = (*RepetitionGuardBackend)(nil)
 )
 
-func NewRepetitionGuardBackend(backend tukemodel.LLMBackend, cfg RepetitionGuardConfig) (*RepetitionGuardBackend, error) {
+func NewRepetitionGuardBackend(backend tukamodel.LLMBackend, cfg RepetitionGuardConfig) (*RepetitionGuardBackend, error) {
 	if backend == nil {
 		return nil, contracts.E(contracts.ErrInvalidArgument, "repetition guard backend is required", nil)
 	}
@@ -140,32 +140,32 @@ func IsRepetitionLoopError(err error) bool {
 }
 
 func (b *RepetitionGuardBackend) ID() string                  { return b.backend.ID() }
-func (b *RepetitionGuardBackend) Kind() tukemodel.BackendKind { return b.backend.Kind() }
+func (b *RepetitionGuardBackend) Kind() tukamodel.BackendKind { return b.backend.Kind() }
 
-func (b *RepetitionGuardBackend) DiscoverModels(ctx context.Context) ([]tukemodel.ModelDescriptor, error) {
+func (b *RepetitionGuardBackend) DiscoverModels(ctx context.Context) ([]tukamodel.ModelDescriptor, error) {
 	return b.backend.DiscoverModels(ctx)
 }
 
-func (b *RepetitionGuardBackend) Capabilities(ctx context.Context, model string) (tukemodel.Capabilities, error) {
+func (b *RepetitionGuardBackend) Capabilities(ctx context.Context, model string) (tukamodel.Capabilities, error) {
 	return b.backend.Capabilities(ctx, model)
 }
 
 // PromptInput forwards provider-side prompt pruning through the guard wrapper.
-func (b *RepetitionGuardBackend) PromptInput(req tukemodel.Request) (tukemodel.Request, error) {
-	if p, ok := b.backend.(tukemodel.PromptInputNormalizer); ok {
+func (b *RepetitionGuardBackend) PromptInput(req tukamodel.Request) (tukamodel.Request, error) {
+	if p, ok := b.backend.(tukamodel.PromptInputNormalizer); ok {
 		return p.PromptInput(req)
 	}
 	return req, nil
 }
 
-func (b *RepetitionGuardBackend) Stream(ctx context.Context, request tukemodel.Request) (tukemodel.EventStream, error) {
+func (b *RepetitionGuardBackend) Stream(ctx context.Context, request tukamodel.Request) (tukamodel.EventStream, error) {
 	attemptCtx, cancelAttempt := context.WithCancel(ctx)
 	stream, err := b.backend.Stream(attemptCtx, request)
 	if err != nil {
 		cancelAttempt()
 		return nil, err
 	}
-	return func(yield func(tukemodel.StreamEvent, error) bool) {
+	return func(yield func(tukamodel.StreamEvent, error) bool) {
 		defer cancelAttempt()
 		textDetector := newStreamRepetitionDetector("text", b.cfg)
 		thinkingDetector := newStreamRepetitionDetector("thinking", b.cfg)
@@ -174,29 +174,29 @@ func (b *RepetitionGuardBackend) Stream(ctx context.Context, request tukemodel.R
 
 		for event, streamErr := range stream {
 			if streamErr != nil {
-				yield(tukemodel.StreamEvent{}, streamErr)
+				yield(tukamodel.StreamEvent{}, streamErr)
 				return
 			}
 			switch event.Type {
-			case tukemodel.EventResponseStart:
+			case tukamodel.EventResponseStart:
 				responseID = event.ResponseID
 				if event.Model != "" {
 					modelName = event.Model
 				}
 				textDetector.reset()
 				thinkingDetector.reset()
-			case tukemodel.EventResponseReset:
+			case tukamodel.EventResponseReset:
 				responseID = ""
 				textDetector.reset()
 				thinkingDetector.reset()
-			case tukemodel.EventTextStart, tukemodel.EventTextEnd:
+			case tukamodel.EventTextStart, tukamodel.EventTextEnd:
 				textDetector.reset()
-			case tukemodel.EventThinkingStart, tukemodel.EventThinkingEnd:
+			case tukamodel.EventThinkingStart, tukamodel.EventThinkingEnd:
 				thinkingDetector.reset()
-			case tukemodel.EventToolCallStart:
+			case tukamodel.EventToolCallStart:
 				textDetector.reset()
 				thinkingDetector.reset()
-			case tukemodel.EventTextDelta:
+			case tukamodel.EventTextDelta:
 				if match, detected := textDetector.feed(event.Delta); detected {
 					cancelAttempt()
 					if b.cfg.OnDetected != nil {
@@ -207,7 +207,7 @@ func (b *RepetitionGuardBackend) Stream(ctx context.Context, request tukemodel.R
 							Match:      match,
 						})
 					}
-					yield(tukemodel.StreamEvent{}, &contracts.Error{
+					yield(tukamodel.StreamEvent{}, &contracts.Error{
 						Code:      contracts.ErrProviderProtocol,
 						Message:   fmt.Sprintf("%s stream entered a repetition loop", b.backend.ID()),
 						Retryable: true,
@@ -220,7 +220,7 @@ func (b *RepetitionGuardBackend) Stream(ctx context.Context, request tukemodel.R
 					})
 					return
 				}
-			case tukemodel.EventThinkingDelta:
+			case tukamodel.EventThinkingDelta:
 				if match, detected := thinkingDetector.feed(event.Delta); detected {
 					cancelAttempt()
 					if b.cfg.OnDetected != nil {
@@ -231,7 +231,7 @@ func (b *RepetitionGuardBackend) Stream(ctx context.Context, request tukemodel.R
 							Match:      match,
 						})
 					}
-					yield(tukemodel.StreamEvent{}, &contracts.Error{
+					yield(tukamodel.StreamEvent{}, &contracts.Error{
 						Code:      contracts.ErrProviderProtocol,
 						Message:   fmt.Sprintf("%s stream entered a repetition loop", b.backend.ID()),
 						Retryable: true,

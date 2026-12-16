@@ -23,7 +23,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/contracts"
 	"github.com/arloor/tuka/daemon/internal/hitl"
 	"github.com/arloor/tuka/daemon/internal/localmedia"
-	tukeruntime "github.com/arloor/tuka/daemon/internal/runtime"
+	tukaruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
 	"github.com/arloor/tuka/daemon/internal/telemetry"
 	"github.com/arloor/tuka/daemon/internal/usermemory"
@@ -931,7 +931,7 @@ func (p *Plugin) runAgent(ctx context.Context, acct weixinstate.Account, prompt 
 	if err != nil {
 		return "", fmt.Errorf("resolve current weixin session: %w", err)
 	}
-	turn, err := tukeruntime.BeginChannelRun(hitl.WithMode(ctx, hitl.ModeInteractive), p.cfg.Sessions, p.cfg.AppName, acct.OwnerUserID, current)
+	turn, err := tukaruntime.BeginChannelRun(hitl.WithMode(ctx, hitl.ModeInteractive), p.cfg.Sessions, p.cfg.AppName, acct.OwnerUserID, current)
 	if err != nil {
 		return "", err
 	}
@@ -1005,7 +1005,7 @@ func (p *Plugin) runAgent(ctx context.Context, acct weixinstate.Account, prompt 
 	return answer, runErr
 }
 
-func (p *Plugin) executeRunner(turn *tukeruntime.ChannelRun, rt ModelRuntime, modelName, userID, prompt string, imageParts []*genai.Part, options ...runner.RunOption) (string, error) {
+func (p *Plugin) executeRunner(turn *tukaruntime.ChannelRun, rt ModelRuntime, modelName, userID, prompt string, imageParts []*genai.Part, options ...runner.RunOption) (string, error) {
 	sessionID := turn.SessionID
 	publishedStart := false
 	defer func() {
@@ -1579,7 +1579,7 @@ func (p *Plugin) startAsyncTitleRewrite(ctx context.Context, userID, sessionID, 
 		}
 		persistCtx, cancel := context.WithTimeout(baseCtx, 10*time.Second)
 		defer cancel()
-		persisted, err := tukeruntime.UpdateGeneratedTitle(persistCtx, p.cfg.Sessions, p.cfg.AppName, userID, sessionID, initialTitle, title)
+		persisted, err := tukaruntime.UpdateGeneratedTitle(persistCtx, p.cfg.Sessions, p.cfg.AppName, userID, sessionID, initialTitle, title)
 		if err == nil && persisted && p.cfg.OnTitleUpdated != nil {
 			p.cfg.OnTitleUpdated(sessionID, title)
 		}
@@ -1960,7 +1960,7 @@ func imageFormatMatchesMIME(format, mimeType string) bool {
 
 func userFacingError(err error) string {
 	switch {
-	case errors.Is(err, tukeruntime.ErrSessionBusy):
+	case errors.Is(err, tukaruntime.ErrSessionBusy):
 		return "会话正在处理另一条消息，请稍后再试。"
 	case errors.Is(err, context.DeadlineExceeded):
 		return "响应超时，请稍后重试。"

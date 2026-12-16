@@ -12,7 +12,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/channels/weixin"
 	"github.com/arloor/tuka/daemon/internal/hitl"
 	"github.com/arloor/tuka/daemon/internal/localsettings"
-	tukeruntime "github.com/arloor/tuka/daemon/internal/runtime"
+	tukaruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/runner"
@@ -85,7 +85,7 @@ func (r *hybridScheduleRunner) RunScheduled(ctx context.Context, ownerUserID, op
 			break
 		}
 	}
-	turn, err := tukeruntime.BeginChannelRun(hitl.WithMode(ctx, hitl.ModeNonInteractive), r.sessions, r.appName, ownerUserID, nil)
+	turn, err := tukaruntime.BeginChannelRun(hitl.WithMode(ctx, hitl.ModeNonInteractive), r.sessions, r.appName, ownerUserID, nil)
 	if err != nil {
 		return "", err
 	}

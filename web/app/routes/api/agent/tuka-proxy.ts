@@ -12,8 +12,8 @@ import {
   agentUnauthorizedResponse,
   getAuthenticatedAgentUserId,
   makeAbortSafeStream,
-  tukeUnavailableResponse,
-} from "~/lib/tuke-agent.server";
+  tukaUnavailableResponse,
+} from "~/lib/tuka-agent.server";
 
 const DNS_VALIDATION_CACHE_TTL_MS = 60_000;
 const DNS_VALIDATION_CACHE_MAX = 256;
@@ -507,7 +507,7 @@ async function handleTukaProxy(request: Request, splat: string): Promise<Respons
     if (request.signal.aborted) {
       return new Response(null, { status: 499 });
     }
-    return tukeUnavailableResponse(error);
+    return tukaUnavailableResponse(error);
   }
 }
 

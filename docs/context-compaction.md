@@ -79,7 +79,7 @@ flowchart TD
 
 ### 4.1 统一协议模型（`daemon/internal/model/provider.go`）
 
-新增最小化工具选择枚举，零侵入扩展 `tukemodel.Request`：
+新增最小化工具选择枚举，零侵入扩展 `tukamodel.Request`：
 
 ```go
 type ToolChoiceMode string
@@ -90,7 +90,7 @@ const (
 )
 ```
 
-在 `tukemodel.Request` 中增加 `ToolChoice ToolChoiceMode`，并由 `adkbridge.toRequest` 从标准 `genai.GenerateContentConfig.ToolConfig.FunctionCallingConfig.Mode == genai.FunctionCallingConfigModeNone` 映射过来。
+在 `tukamodel.Request` 中增加 `ToolChoice ToolChoiceMode`，并由 `adkbridge.toRequest` 从标准 `genai.GenerateContentConfig.ToolConfig.FunctionCallingConfig.Mode == genai.FunctionCallingConfigModeNone` 映射过来。
 
 ### 4.2 四家 Provider 编码规则
 

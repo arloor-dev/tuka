@@ -16,7 +16,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/contextcompact"
 	"github.com/arloor/tuka/daemon/internal/contracts"
 	"github.com/arloor/tuka/daemon/internal/hitl"
-	tukemodel "github.com/arloor/tuka/daemon/internal/model"
+	tukamodel "github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/model/contextusage"
 	"github.com/arloor/tuka/daemon/internal/workspace"
 	"go.opentelemetry.io/otel"
@@ -69,11 +69,11 @@ func TestCacheGuardCompactionBetweenTurns(t *testing.T) {
 		t.Fatal(err)
 	}
 	usage := &contracts.TokenUsage{InputTokens: 5000}
-	backend := &recordingBackend{events: []tukemodel.StreamEvent{
-		{Type: tukemodel.EventTextStart},
-		{Type: tukemodel.EventTextDelta, Delta: "answer"},
-		{Type: tukemodel.EventUsage, Usage: usage},
-		{Type: tukemodel.EventResponseDone, Finish: &tukemodel.Finish{Reason: "stop"}},
+	backend := &recordingBackend{events: []tukamodel.StreamEvent{
+		{Type: tukamodel.EventTextStart},
+		{Type: tukamodel.EventTextDelta, Delta: "answer"},
+		{Type: tukamodel.EventUsage, Usage: usage},
+		{Type: tukamodel.EventResponseDone, Finish: &tukamodel.Finish{Reason: "stop"}},
 	}}
 	var anomalies []PromptCacheAnomaly
 	bridge := &Bridge{
@@ -162,11 +162,11 @@ func TestRunnerCompactionUsesOutgoingPromptNotHistoricalUsage(t *testing.T) {
 			if large {
 				oldText += strings.Repeat(" historical material", 1500)
 			}
-			backend := &recordingBackend{events: []tukemodel.StreamEvent{
-				{Type: tukemodel.EventTextStart},
-				{Type: tukemodel.EventTextDelta, Delta: "answer"},
-				{Type: tukemodel.EventUsage, Usage: &contracts.TokenUsage{InputTokens: int64(bill), OutputTokens: 2, TotalTokens: int64(bill) + 2}},
-				{Type: tukemodel.EventResponseDone, Model: "fixture-v1", Finish: &tukemodel.Finish{Reason: "stop"}},
+			backend := &recordingBackend{events: []tukamodel.StreamEvent{
+				{Type: tukamodel.EventTextStart},
+				{Type: tukamodel.EventTextDelta, Delta: "answer"},
+				{Type: tukamodel.EventUsage, Usage: &contracts.TokenUsage{InputTokens: int64(bill), OutputTokens: 2, TotalTokens: int64(bill) + 2}},
+				{Type: tukamodel.EventResponseDone, Model: "fixture-v1", Finish: &tukamodel.Finish{Reason: "stop"}},
 			}}
 			estimator := &contextusage.Estimator{}
 			broker := hitl.NewSteerBroker()
@@ -263,11 +263,11 @@ func TestRunnerCompactionUsesOutgoingPromptNotHistoricalUsage(t *testing.T) {
 					}
 					if strings.HasPrefix(span.Name(), "compact_events ") {
 						summarySpan = attrs["gen_ai.compaction.token_threshold"].AsInt64() == int64(b.CompactionThreshold) &&
-							attrs["tuke.compaction.budget_before_tokens"].AsInt64() >= int64(b.CompactionThreshold)
+							attrs["tuka.compaction.budget_before_tokens"].AsInt64() >= int64(b.CompactionThreshold)
 					}
 					if strings.HasPrefix(span.Name(), "generate_content ") {
-						mainSpan = attrs["tuke.compaction.budget_after_tokens"].AsInt64() > estimate &&
-							attrs["tuke.compaction.budget_after_tokens"].AsInt64() < int64(b.CompactionThreshold)
+						mainSpan = attrs["tuka.compaction.budget_after_tokens"].AsInt64() > estimate &&
+							attrs["tuka.compaction.budget_after_tokens"].AsInt64() < int64(b.CompactionThreshold)
 					}
 				}
 				if !summarySpan || !mainSpan {
@@ -305,18 +305,18 @@ func TestRunnerCompactionStopsAfterThreeFailuresAndResetsNextTurn(t *testing.T) 
 	summarizer := &recordingSummarizer{err: errors.New("fixture summarizer unavailable")}
 	backend := &recordingBackend{}
 	b := &Bridge{Backend: backend, DefaultModel: "fixture-model", ContextEstimator: &contextusage.Estimator{}, CompactionThreshold: 160}
-	answer := []tukemodel.StreamEvent{
-		{Type: tukemodel.EventTextStart},
-		{Type: tukemodel.EventTextDelta, Delta: "answer"},
-		{Type: tukemodel.EventResponseDone, Finish: &tukemodel.Finish{Reason: "stop"}},
+	answer := []tukamodel.StreamEvent{
+		{Type: tukamodel.EventTextStart},
+		{Type: tukamodel.EventTextDelta, Delta: "answer"},
+		{Type: tukamodel.EventResponseDone, Finish: &tukamodel.Finish{Reason: "stop"}},
 	}
 	// Start above budget with no compactable history. Tool rounds build a window
 	// later in the same invocation, so early skips must not use a retry slot.
 	var attemptsByRound []int
-	toolEvents := func(round int) []tukemodel.StreamEvent {
-		return []tukemodel.StreamEvent{
-			{Type: tukemodel.EventToolCallEnd, ToolCall: &tukemodel.ToolCall{ID: fmt.Sprintf("fixture-%d", round), Name: "fixture_tool", Arguments: []byte(`{}`)}},
-			{Type: tukemodel.EventResponseDone, Finish: &tukemodel.Finish{Reason: "tool_call"}},
+	toolEvents := func(round int) []tukamodel.StreamEvent {
+		return []tukamodel.StreamEvent{
+			{Type: tukamodel.EventToolCallEnd, ToolCall: &tukamodel.ToolCall{ID: fmt.Sprintf("fixture-%d", round), Name: "fixture_tool", Arguments: []byte(`{}`)}},
+			{Type: tukamodel.EventResponseDone, Finish: &tukamodel.Finish{Reason: "tool_call"}},
 		}
 	}
 	backend.events = toolEvents(0)
@@ -373,10 +373,10 @@ func TestRunnerCompactionStreamsLifecycleStatusEvents(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
-			backend := &recordingBackend{events: []tukemodel.StreamEvent{
-				{Type: tukemodel.EventTextStart},
-				{Type: tukemodel.EventTextDelta, Delta: "answer"},
-				{Type: tukemodel.EventResponseDone, Model: "fixture-v1", Finish: &tukemodel.Finish{Reason: "stop"}},
+			backend := &recordingBackend{events: []tukamodel.StreamEvent{
+				{Type: tukamodel.EventTextStart},
+				{Type: tukamodel.EventTextDelta, Delta: "answer"},
+				{Type: tukamodel.EventResponseDone, Model: "fixture-v1", Finish: &tukamodel.Finish{Reason: "stop"}},
 			}}
 			b := &Bridge{
 				Backend:             backend,
@@ -416,10 +416,10 @@ func TestRunnerCompactionStreamsLifecycleStatusEvents(t *testing.T) {
 
 			var statuses []map[string]any
 			var sawAnswer bool
-			budget := TurnBudget{Limits: tukemodel.TokenLimits{Input: 1500}}
+			budget := TurnBudget{Limits: tukamodel.TokenLimits{Input: 1500}}
 			if tc.reject {
 				budget.PreviousModel = "larger-model"
-				budget.PreviousLimits = tukemodel.TokenLimits{Input: 8000}
+				budget.PreviousLimits = tukamodel.TokenLimits{Input: 8000}
 				budget.AcceptSwitch = func(agent.InvocationContext) error {
 					t.Fatal("must not commit an oversized switch")
 					return nil
@@ -497,33 +497,33 @@ func TestRunnerCompactionStreamsLifecycleStatusEvents(t *testing.T) {
 }
 
 func TestWorkerInheritsTurnModelAndIsolatesCompaction(t *testing.T) {
-	summary := &Bridge{DefaultModel: "startup", Thinking: tukemodel.ThinkingRequest{Level: tukemodel.ThinkingHigh}}
-	child := &Bridge{DefaultModel: "startup", Thinking: tukemodel.ThinkingRequest{Level: tukemodel.ThinkingLow}, CompactionRatio: 0.9}
+	summary := &Bridge{DefaultModel: "startup", Thinking: tukamodel.ThinkingRequest{Level: tukamodel.ThinkingHigh}}
+	child := &Bridge{DefaultModel: "startup", Thinking: tukamodel.ThinkingRequest{Level: tukamodel.ThinkingLow}, CompactionRatio: 0.9}
 	parent := &Bridge{DefaultModel: "startup", Summary: summary, Worker: child}
 	child.ResolveBudget = func(_ context.Context, id string) TurnBudget {
 		if id != "updated" {
 			t.Fatalf("worker unexpectedly queried the catalog for %q", id)
 		}
-		return TurnBudget{Limits: tukemodel.TokenLimits{Context: 128000}}
+		return TurnBudget{Limits: tukamodel.TokenLimits{Context: 128000}}
 	}
-	first := parent.WithTurnModel(t.Context(), "model-a", tukemodel.ThinkingMax)
+	first := parent.WithTurnModel(t.Context(), "model-a", tukamodel.ThinkingMax)
 	first = parent.WithTurnBudget(first, TurnBudget{
-		Limits:        tukemodel.TokenLimits{Context: 256000, Output: 4096},
+		Limits:        tukamodel.TokenLimits{Context: 256000, Output: 4096},
 		PreviousModel: "old", Rejection: &SwitchRejection{},
 		AcceptSwitch: func(agent.InvocationContext) error { t.Fatal("worker committed parent switch"); return nil },
 	})
-	second := parent.WithTurnModel(t.Context(), "model-b", tukemodel.ThinkingAuto)
-	second = parent.WithTurnBudget(second, TurnBudget{Limits: tukemodel.TokenLimits{Context: 500000}, TextOnly: true})
-	parent.SetDefaults("updated", tukemodel.ThinkingMedium)
+	second := parent.WithTurnModel(t.Context(), "model-b", tukamodel.ThinkingAuto)
+	second = parent.WithTurnBudget(second, TurnBudget{Limits: tukamodel.TokenLimits{Context: 500000}, TextOnly: true})
+	parent.SetDefaults("updated", tukamodel.ThinkingMedium)
 	for _, tc := range []struct {
 		ctx   context.Context
 		id    string
-		level tukemodel.ThinkingLevel
+		level tukamodel.ThinkingLevel
 		limit int64
 	}{
-		{first, "model-a", tukemodel.ThinkingMax, 256000},
-		{second, "model-b", tukemodel.ThinkingAuto, 500000},
-		{t.Context(), "updated", tukemodel.ThinkingMedium, 128000},
+		{first, "model-a", tukamodel.ThinkingMax, 256000},
+		{second, "model-b", tukamodel.ThinkingAuto, 500000},
+		{t.Context(), "updated", tukamodel.ThinkingMedium, 128000},
 	} {
 		ctx, threshold := child.BindWorker(tc.ctx, 8192, 450000)
 		if threshold != int(float64(tc.limit)*.9) || child.SummaryLimit(ctx, 8192) != tc.limit {
@@ -535,7 +535,7 @@ func TestWorkerInheritsTurnModelAndIsolatesCompaction(t *testing.T) {
 		if tc.id != "updated" && summary.SummaryLimit(ctx, 8192) != tc.limit {
 			t.Fatalf("%s summary lost its budget", tc.id)
 		}
-		for bridge, level := range map[*Bridge]tukemodel.ThinkingLevel{parent: tc.level, summary: tc.level, child: tukemodel.ThinkingLow} {
+		for bridge, level := range map[*Bridge]tukamodel.ThinkingLevel{parent: tc.level, summary: tc.level, child: tukamodel.ThinkingLow} {
 			_, req, err := bridge.prepare(ctx, &adkmodel.LLMRequest{Contents: []*genai.Content{genai.NewContentFromText("test", genai.RoleUser)}})
 			if err != nil || req.Model != tc.id || req.Thinking.Level != level {
 				t.Fatalf("expected %s/%s, got %s/%s: %v", tc.id, level, req.Model, req.Thinking.Level, err)
@@ -545,9 +545,9 @@ func TestWorkerInheritsTurnModelAndIsolatesCompaction(t *testing.T) {
 }
 
 func TestCatalogBudgetRestrictsWireOutputWithoutShrinkingInputWindow(t *testing.T) {
-	backend := &recordingBackend{events: []tukemodel.StreamEvent{{Type: tukemodel.EventResponseDone, Finish: &tukemodel.Finish{Reason: "stop"}}}}
+	backend := &recordingBackend{events: []tukamodel.StreamEvent{{Type: tukamodel.EventResponseDone, Finish: &tukamodel.Finish{Reason: "stop"}}}}
 	b := &Bridge{Backend: backend, DefaultModel: "test", CompactionRatio: .9, CompactionThreshold: 900000, InputLimitOverride: 150000}
-	limits := tukemodel.TokenLimits{Input: 160000, Context: 180000, Output: 32768}
+	limits := tukamodel.TokenLimits{Input: 160000, Context: 180000, Output: 32768}
 	if got := b.CompactionThresholdFor(limits); got != 135000 {
 		t.Fatalf("got threshold %d, want 135000", got)
 	}
@@ -563,7 +563,7 @@ func TestCatalogBudgetRestrictsWireOutputWithoutShrinkingInputWindow(t *testing.
 
 	// A shared context window must not subtract default max_output_tokens (e.g. Grok 256k context with 128k max output).
 	shared := &Bridge{Backend: backend, DefaultModel: "grok-4.7-build-fast", CompactionRatio: .9, CompactionThreshold: 450000}
-	grokBudget := shared.resolve(tukemodel.TokenLimits{Context: 256000}, 128000, shared.CompactionThreshold)
+	grokBudget := shared.resolve(tukamodel.TokenLimits{Context: 256000}, 128000, shared.CompactionThreshold)
 	if grokBudget.MaxInput != 256000 || grokBudget.MaxOutput != 128000 || grokBudget.Threshold != 230400 {
 		t.Fatalf("unexpected shared window budget: %+v", grokBudget)
 	}
@@ -575,25 +575,25 @@ func TestFirstTurnFullRewriteResumesAfterToolWithoutSuffix(t *testing.T) {
 		payload = "large tool result "
 		handoff = "fixture inspected"
 	)
-	backend := &recordingBackend{events: []tukemodel.StreamEvent{
-		{Type: tukemodel.EventToolCallEnd, ToolCall: &tukemodel.ToolCall{ID: "read-1", Name: "read_fixture", Arguments: []byte(`{}`)}},
-		{Type: tukemodel.EventResponseDone, Finish: &tukemodel.Finish{Reason: "tool_call"}},
+	backend := &recordingBackend{events: []tukamodel.StreamEvent{
+		{Type: tukamodel.EventToolCallEnd, ToolCall: &tukamodel.ToolCall{ID: "read-1", Name: "read_fixture", Arguments: []byte(`{}`)}},
+		{Type: tukamodel.EventResponseDone, Finish: &tukamodel.Finish{Reason: "tool_call"}},
 	}}
 	read, err := functiontool.New(functiontool.Config{Name: "read_fixture", Description: "Read the fixture"}, func(agent.Context, struct{}) (map[string]any, error) {
-		backend.events = []tukemodel.StreamEvent{
-			{Type: tukemodel.EventTextStart},
-			{Type: tukemodel.EventTextDelta, Delta: "done"},
-			{Type: tukemodel.EventResponseDone, Finish: &tukemodel.Finish{Reason: "stop"}},
+		backend.events = []tukamodel.StreamEvent{
+			{Type: tukamodel.EventTextStart},
+			{Type: tukamodel.EventTextDelta, Delta: "done"},
+			{Type: tukamodel.EventResponseDone, Finish: &tukamodel.Finish{Reason: "stop"}},
 		}
 		return map[string]any{"content": strings.Repeat(payload, 2000)}, nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	summaryBackend := &recordingBackend{events: []tukemodel.StreamEvent{
-		{Type: tukemodel.EventTextStart},
-		{Type: tukemodel.EventTextDelta, Delta: handoff},
-		{Type: tukemodel.EventResponseDone, Finish: &tukemodel.Finish{Reason: "stop"}},
+	summaryBackend := &recordingBackend{events: []tukamodel.StreamEvent{
+		{Type: tukamodel.EventTextStart},
+		{Type: tukamodel.EventTextDelta, Delta: handoff},
+		{Type: tukamodel.EventResponseDone, Finish: &tukamodel.Finish{Reason: "stop"}},
 	}}
 	summary := &Bridge{Backend: summaryBackend, DefaultModel: "fixture-model", Role: "summary"}
 	summarizer, err := contextcompact.NewSummarizer(contextcompact.Config{Mode: contextcompact.ModeCacheSafeFork, Model: summary})
@@ -625,7 +625,7 @@ func TestFirstTurnFullRewriteResumesAfterToolWithoutSuffix(t *testing.T) {
 	if len(backend.requests) != 2 || len(summaryBackend.requests) != 1 {
 		t.Fatalf("main calls=%d, summary calls=%d; want 2 and 1", len(backend.requests), len(summaryBackend.requests))
 	}
-	if !slices.ContainsFunc(summaryBackend.request.Messages, func(m tukemodel.Message) bool {
+	if !slices.ContainsFunc(summaryBackend.request.Messages, func(m tukamodel.Message) bool {
 		return m.Role == "tool" && strings.Contains(m.Content, payload)
 	}) {
 		t.Fatal("summary request did not include the tool result")
@@ -633,7 +633,7 @@ func TestFirstTurnFullRewriteResumesAfterToolWithoutSuffix(t *testing.T) {
 
 	// On turn one the live user instruction precedes the summary. With no
 	// request-only suffix, ADK alone must supply the final user turn.
-	var messages []tukemodel.Message
+	var messages []tukamodel.Message
 	var roles []string
 	var text strings.Builder
 	for _, m := range backend.requests[1].Messages {
@@ -661,18 +661,18 @@ func TestFullRewriteCacheSafeForkMatchesMainPrefixAndHostedTools(t *testing.T) {
 	for _, mode := range []contextcompact.Mode{contextcompact.ModeLegacy, contextcompact.ModeCacheSafeFork} {
 		t.Run(string(mode), func(t *testing.T) {
 			ctx := t.Context()
-			mainBackend := &recordingBackend{events: []tukemodel.StreamEvent{
-				{Type: tukemodel.EventTextStart},
-				{Type: tukemodel.EventTextDelta, Delta: "main-reply"},
-				{Type: tukemodel.EventResponseDone, Model: "fixture-model", Finish: &tukemodel.Finish{Reason: "stop"}},
+			mainBackend := &recordingBackend{events: []tukamodel.StreamEvent{
+				{Type: tukamodel.EventTextStart},
+				{Type: tukamodel.EventTextDelta, Delta: "main-reply"},
+				{Type: tukamodel.EventResponseDone, Model: "fixture-model", Finish: &tukamodel.Finish{Reason: "stop"}},
 			}}
-			summaryBackend := &recordingBackend{events: []tukemodel.StreamEvent{
-				{Type: tukemodel.EventTextStart},
-				{Type: tukemodel.EventTextDelta, Delta: "Conversation Language: Simplified Chinese\n\n## Background, Project Context & User Goal\n完整交接。"},
-				{Type: tukemodel.EventResponseDone, Model: "fixture-model", Finish: &tukemodel.Finish{Reason: "stop"}},
+			summaryBackend := &recordingBackend{events: []tukamodel.StreamEvent{
+				{Type: tukamodel.EventTextStart},
+				{Type: tukamodel.EventTextDelta, Delta: "Conversation Language: Simplified Chinese\n\n## Background, Project Context & User Goal\n完整交接。"},
+				{Type: tukamodel.EventResponseDone, Model: "fixture-model", Finish: &tukamodel.Finish{Reason: "stop"}},
 			}}
 			var summaryAnomalies []PromptCacheAnomaly
-			hosted := []tukemodel.HostedToolDefinition{{Type: tukemodel.HostedToolWebSearch}}
+			hosted := []tukamodel.HostedToolDefinition{{Type: tukamodel.HostedToolWebSearch}}
 			summaryBridge := &Bridge{
 				Backend:          summaryBackend,
 				DefaultModel:     "fixture-model",
@@ -765,10 +765,10 @@ func TestFullRewriteCacheSafeForkMatchesMainPrefixAndHostedTools(t *testing.T) {
 			if sumReq.PromptCacheKey == "" || sumReq.PromptCacheKey != mainReq.PromptCacheKey {
 				t.Fatalf("PromptCacheKey mismatch: summary=%q main=%q", sumReq.PromptCacheKey, mainReq.PromptCacheKey)
 			}
-			if sumReq.ToolChoice != tukemodel.ToolChoiceNone {
-				t.Fatalf("summary ToolChoice = %q, want %q", sumReq.ToolChoice, tukemodel.ToolChoiceNone)
+			if sumReq.ToolChoice != tukamodel.ToolChoiceNone {
+				t.Fatalf("summary ToolChoice = %q, want %q", sumReq.ToolChoice, tukamodel.ToolChoiceNone)
 			}
-			if mainReq.ToolChoice != tukemodel.ToolChoiceAuto {
+			if mainReq.ToolChoice != tukamodel.ToolChoiceAuto {
 				t.Fatalf("main ToolChoice = %q, want auto", mainReq.ToolChoice)
 			}
 			if !slices.Equal(sumReq.HostedTools, hosted) || !slices.Equal(mainReq.HostedTools, hosted) {
@@ -814,10 +814,10 @@ func TestFullRewriteSummarizesOnlyTheSelectedBranch(t *testing.T) {
 	for _, selectedBranch := range []string{"parent", "parent.child"} {
 		t.Run(selectedBranch, func(t *testing.T) {
 			ctx := t.Context()
-			summaryBackend := &recordingBackend{events: []tukemodel.StreamEvent{
-				{Type: tukemodel.EventTextStart},
-				{Type: tukemodel.EventTextDelta, Delta: "handoff"},
-				{Type: tukemodel.EventResponseDone, Finish: &tukemodel.Finish{Reason: "stop"}},
+			summaryBackend := &recordingBackend{events: []tukamodel.StreamEvent{
+				{Type: tukamodel.EventTextStart},
+				{Type: tukamodel.EventTextDelta, Delta: "handoff"},
+				{Type: tukamodel.EventResponseDone, Finish: &tukamodel.Finish{Reason: "stop"}},
 			}}
 			summaryBridge := &Bridge{Backend: summaryBackend, DefaultModel: "fixture-model", Role: "summary"}
 			summarizer, err := contextcompact.NewSummarizer(contextcompact.Config{Mode: contextcompact.ModeCacheSafeFork, Model: summaryBridge})
@@ -885,15 +885,15 @@ func TestFullRewriteSummarizesOnlyTheSelectedBranch(t *testing.T) {
 				t.Fatalf("summary requests=%d, main requests=%d, want one each", len(summaryBackend.requests), len(mainBackend.requests))
 			}
 			sumMessages := summaryBackend.requests[0].Messages
-			if !slices.ContainsFunc(sumMessages, func(m tukemodel.Message) bool { return strings.Contains(m.Content, "selected branch text") }) {
+			if !slices.ContainsFunc(sumMessages, func(m tukamodel.Message) bool { return strings.Contains(m.Content, "selected branch text") }) {
 				t.Fatal("summary missed the selected branch")
 			}
-			if slices.ContainsFunc(sumMessages, func(m tukemodel.Message) bool {
+			if slices.ContainsFunc(sumMessages, func(m tukamodel.Message) bool {
 				return strings.Contains(m.Content, "excluded branch text") || strings.Contains(m.Content, "live head")
 			}) {
 				t.Fatal("summary included content outside the selected window")
 			}
-			if !slices.ContainsFunc(mainBackend.requests[0].Messages, func(m tukemodel.Message) bool {
+			if !slices.ContainsFunc(mainBackend.requests[0].Messages, func(m tukamodel.Message) bool {
 				return strings.Contains(m.Content, "excluded branch text")
 			}) {
 				t.Fatal("the other branch was not visible to the child agent")

@@ -26,7 +26,7 @@ import (
 	"cloud.google.com/go/auth/httptransport"
 	"github.com/arloor/tuka/daemon/internal/contracts"
 	"github.com/arloor/tuka/daemon/internal/localmedia"
-	tukemodel "github.com/arloor/tuka/daemon/internal/model"
+	tukamodel "github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/model/provider/internal/providerhttp"
 	"google.golang.org/genai"
 )
@@ -76,14 +76,14 @@ type Config struct {
 	MediaReader      func(ctx context.Context, uri string) ([]byte, string, error)
 }
 
-// Backend implements tukemodel.LLMBackend for Gemini.
+// Backend implements tukamodel.LLMBackend for Gemini.
 type Backend struct {
 	cfg     Config
 	clientM sync.Mutex
 	client  *genai.Client
 }
 
-var _ tukemodel.LLMBackend = (*Backend)(nil)
+var _ tukamodel.LLMBackend = (*Backend)(nil)
 
 // DefaultBaseURLForLocation computes the standard Vertex AI endpoint for a location.
 func DefaultBaseURLForLocation(location string) string {
@@ -135,7 +135,7 @@ func New(cfg Config) (*Backend, error) {
 
 func (b *Backend) ID() string { return ProviderID }
 
-func (b *Backend) Kind() tukemodel.BackendKind { return tukemodel.BackendLLM }
+func (b *Backend) Kind() tukamodel.BackendKind { return tukamodel.BackendLLM }
 
 func (b *Backend) GetGoogleLLMVariant() genai.Backend {
 	if b.cfg.UseDeveloperAPI {
@@ -144,14 +144,14 @@ func (b *Backend) GetGoogleLLMVariant() genai.Backend {
 	return genai.BackendVertexAI
 }
 
-func (b *Backend) DiscoverModels(ctx context.Context) ([]tukemodel.ModelDescriptor, error) {
+func (b *Backend) DiscoverModels(ctx context.Context) ([]tukamodel.ModelDescriptor, error) {
 	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 	client, err := b.getClient(ctx)
 	if err != nil {
 		return nil, err
 	}
-	var out []tukemodel.ModelDescriptor
+	var out []tukamodel.ModelDescriptor
 	seen := map[string]bool{}
 	models := client.Models.All(ctx)
 	if !b.cfg.UseDeveloperAPI {
@@ -179,18 +179,18 @@ func (b *Backend) DiscoverModels(ctx context.Context) ([]tukemodel.ModelDescript
 		caps.ModelDiscovery = "remote"
 		// Vertex publisher entries often omit thinking, unlike AI Studio.
 		if b.cfg.UseDeveloperAPI && !m.Thinking && !isGemini4Model(id) && !strings.HasPrefix(id, "gemini-3") && !strings.HasPrefix(id, "gemini-2.5") {
-			caps.Thinking = tukemodel.Unsupported
+			caps.Thinking = tukamodel.Unsupported
 			caps.ThinkingLevels = nil
 		}
-		def := tukemodel.ThinkingHigh
+		def := tukamodel.ThinkingHigh
 		if len(caps.ThinkingLevels) == 0 {
-			def = tukemodel.ThinkingAuto
+			def = tukamodel.ThinkingAuto
 		}
-		out = append(out, tukemodel.ModelDescriptor{ID: id, DisplayName: m.DisplayName, Capabilities: caps, InferredLevels: true, DefaultThinking: def,
-			TokenLimits: tukemodel.TokenLimits{Input: max(0, int64(m.InputTokenLimit)), Output: max(0, int64(m.OutputTokenLimit))}})
+		out = append(out, tukamodel.ModelDescriptor{ID: id, DisplayName: m.DisplayName, Capabilities: caps, InferredLevels: true, DefaultThinking: def,
+			TokenLimits: tukamodel.TokenLimits{Input: max(0, int64(m.InputTokenLimit)), Output: max(0, int64(m.OutputTokenLimit))}})
 	}
 	if len(out) == 0 {
-		return nil, tukemodel.ErrNoCatalogModels
+		return nil, tukamodel.ErrNoCatalogModels
 	}
 	return out, nil
 }
@@ -236,7 +236,7 @@ func vertexPublisherModels(ctx context.Context, cfg genai.ClientConfig) iter.Seq
 	}
 }
 
-func (b *Backend) Capabilities(_ context.Context, modelID string) (tukemodel.Capabilities, error) {
+func (b *Backend) Capabilities(_ context.Context, modelID string) (tukamodel.Capabilities, error) {
 	if strings.TrimSpace(modelID) == "" {
 		modelID = b.cfg.Model
 	}
@@ -244,36 +244,36 @@ func (b *Backend) Capabilities(_ context.Context, modelID string) (tukemodel.Cap
 }
 
 // ThinkingLevels returns offline thinking levels for a Gemini model.
-func ThinkingLevels(modelID string) []tukemodel.ThinkingLevel {
+func ThinkingLevels(modelID string) []tukamodel.ThinkingLevel {
 	id := strings.ToLower(modelID)
-	levels := []tukemodel.ThinkingLevel{tukemodel.ThinkingLow, tukemodel.ThinkingMedium, tukemodel.ThinkingHigh}
+	levels := []tukamodel.ThinkingLevel{tukamodel.ThinkingLow, tukamodel.ThinkingMedium, tukamodel.ThinkingHigh}
 	switch {
 	case strings.Contains(id, "gemini-4-hydrogen"), strings.Contains(id, "gemini-4-neon"):
-		levels = append(levels, tukemodel.ThinkingXHigh)
+		levels = append(levels, tukamodel.ThinkingXHigh)
 	case strings.Contains(id, "gemini-3-pro"):
-		levels = []tukemodel.ThinkingLevel{tukemodel.ThinkingLow, tukemodel.ThinkingHigh}
+		levels = []tukamodel.ThinkingLevel{tukamodel.ThinkingLow, tukamodel.ThinkingHigh}
 	case strings.Contains(id, "gemini-3") && strings.Contains(id, "flash") && !strings.Contains(id, "gemini-3.8"):
-		levels = append([]tukemodel.ThinkingLevel{tukemodel.ThinkingMinimal}, levels...)
+		levels = append([]tukamodel.ThinkingLevel{tukamodel.ThinkingMinimal}, levels...)
 	case strings.Contains(id, "gemini-2.5-flash"):
-		levels = append([]tukemodel.ThinkingLevel{tukemodel.ThinkingOff}, levels...)
+		levels = append([]tukamodel.ThinkingLevel{tukamodel.ThinkingOff}, levels...)
 	case strings.Contains(id, "gemini-2.0"):
 		levels = nil
 	}
 	return levels
 }
 
-func (b *Backend) capabilitiesFor(modelID string) tukemodel.Capabilities {
-	protocol := tukemodel.ProtocolGeminiVertex
+func (b *Backend) capabilitiesFor(modelID string) tukamodel.Capabilities {
+	protocol := tukamodel.ProtocolGeminiVertex
 	if b.cfg.UseDeveloperAPI {
-		protocol = tukemodel.ProtocolGeminiDeveloper
+		protocol = tukamodel.ProtocolGeminiDeveloper
 	}
-	return tukemodel.Capabilities{
+	return tukamodel.Capabilities{
 		Protocol:             protocol,
 		Streaming:            true,
 		ToolCalls:            true,
 		ParallelToolCalls:    true,
-		StrictToolSchema:     tukemodel.Conditional,
-		Thinking:             tukemodel.Supported,
+		StrictToolSchema:     tukamodel.Conditional,
+		Thinking:             tukamodel.Supported,
 		ThinkingLevels:       ThinkingLevels(modelID),
 		ThinkingReplay:       "thought_signature",
 		CacheReadUsage:       true,
@@ -286,7 +286,7 @@ func (b *Backend) capabilitiesFor(modelID string) tukemodel.Capabilities {
 	}
 }
 
-func (b *Backend) Stream(ctx context.Context, req tukemodel.Request) (tukemodel.EventStream, error) {
+func (b *Backend) Stream(ctx context.Context, req tukamodel.Request) (tukamodel.EventStream, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, contracts.ContextError("Gemini request", err)
 	}
@@ -320,7 +320,7 @@ func (b *Backend) Stream(ctx context.Context, req tukemodel.Request) (tukemodel.
 	if timeout <= 0 {
 		timeout = 5 * time.Minute
 	}
-	return func(yield func(tukemodel.StreamEvent, error) bool) {
+	return func(yield func(tukamodel.StreamEvent, error) bool) {
 		requestCtx, touch, stop := providerhttp.NewIdleContext(ctx, timeout)
 		defer stop()
 		b.runStream(requestCtx, touch, client, modelName, contents, genCfg, req, yield)
@@ -546,7 +546,7 @@ func ensureTrailingSlash(raw string) string {
 	return raw + "/"
 }
 
-func (b *Backend) buildGenerateConfig(req tukemodel.Request, modelName string, systemInstruction *genai.Content) (*genai.GenerateContentConfig, error) {
+func (b *Backend) buildGenerateConfig(req tukamodel.Request, modelName string, systemInstruction *genai.Content) (*genai.GenerateContentConfig, error) {
 	cfg := &genai.GenerateContentConfig{
 		SystemInstruction: systemInstruction,
 		ResponseMIMEType:  strings.TrimSpace(req.ResponseMIMEType),
@@ -597,13 +597,13 @@ func (b *Backend) buildGenerateConfig(req tukemodel.Request, modelName string, s
 
 	for _, ht := range req.HostedTools {
 		switch ht.Type {
-		case tukemodel.HostedToolWebSearch:
+		case tukamodel.HostedToolWebSearch:
 			// Gemini 2.x generateContent rejects combining GoogleSearch with functionDeclarations.
 			if len(req.Tools) > 0 && isGemini25Model(modelName) {
 				continue
 			}
 			tools = append(tools, &genai.Tool{GoogleSearch: &genai.GoogleSearch{}})
-		case tukemodel.HostedToolCode:
+		case tukamodel.HostedToolCode:
 			if len(req.Tools) > 0 && isGemini25Model(modelName) {
 				continue
 			}
@@ -615,7 +615,7 @@ func (b *Backend) buildGenerateConfig(req tukemodel.Request, modelName string, s
 	if len(tools) > 0 {
 		cfg.Tools = tools
 	}
-	if req.ToolChoice == tukemodel.ToolChoiceNone && len(req.Tools) > 0 {
+	if req.ToolChoice == tukamodel.ToolChoiceNone && len(req.Tools) > 0 {
 		cfg.ToolConfig = &genai.ToolConfig{
 			FunctionCallingConfig: &genai.FunctionCallingConfig{
 				Mode: genai.FunctionCallingConfigModeNone,
@@ -626,8 +626,8 @@ func (b *Backend) buildGenerateConfig(req tukemodel.Request, modelName string, s
 	return cfg, nil
 }
 
-func buildThinkingConfig(modelName string, req tukemodel.ThinkingRequest, allowDowngrade bool) (*genai.ThinkingConfig, error) {
-	if req.Level == tukemodel.ThinkingAuto || strings.Contains(strings.ToLower(modelName), "gemini-2.0") {
+func buildThinkingConfig(modelName string, req tukamodel.ThinkingRequest, allowDowngrade bool) (*genai.ThinkingConfig, error) {
+	if req.Level == tukamodel.ThinkingAuto || strings.Contains(strings.ToLower(modelName), "gemini-2.0") {
 		return nil, nil
 	}
 	if isGemini25Model(modelName) {
@@ -637,14 +637,14 @@ func buildThinkingConfig(modelName string, req tukemodel.ThinkingRequest, allowD
 	// Gemini 4 (e.g. gemini-4-hydrogen) and Gemini 3 use ThinkingLevel.
 	// Note: Gemini 4 Hydrogen supports LOW / MEDIUM / HIGH / XHIGH only;
 	// MINIMAL or custom ThinkingBudget causes HTTP 400 validation errors.
-	if req.Level == "" || req.Level == tukemodel.ThinkingOff {
+	if req.Level == "" || req.Level == tukamodel.ThinkingOff {
 		return &genai.ThinkingConfig{
 			ThinkingLevel:   genai.ThinkingLevelLow,
 			IncludeThoughts: false,
 		}, nil
 	}
 
-	mapped, err := tukemodel.MapThinking(ProviderID, req.Level, allowDowngrade || req.AllowEnable)
+	mapped, err := tukamodel.MapThinking(ProviderID, req.Level, allowDowngrade || req.AllowEnable)
 	if err != nil {
 		return nil, err
 	}
@@ -660,8 +660,8 @@ func buildThinkingConfig(modelName string, req tukemodel.ThinkingRequest, allowD
 	}, nil
 }
 
-func buildGemini25ThinkingConfig(modelName string, req tukemodel.ThinkingRequest) *genai.ThinkingConfig {
-	if req.Level == "" || req.Level == tukemodel.ThinkingOff {
+func buildGemini25ThinkingConfig(modelName string, req tukamodel.ThinkingRequest) *genai.ThinkingConfig {
+	if req.Level == "" || req.Level == tukamodel.ThinkingOff {
 		if strings.Contains(strings.ToLower(modelName), "flash") && !req.AllowEnable {
 			zero := int32(0)
 			return &genai.ThinkingConfig{
@@ -676,9 +676,9 @@ func buildGemini25ThinkingConfig(modelName string, req tukemodel.ThinkingRequest
 	// generateContent on 2.5 accepts a token budget rather than a level.
 	budget := int32(16384)
 	switch req.Level {
-	case tukemodel.ThinkingLow:
+	case tukamodel.ThinkingLow:
 		budget = 1024
-	case tukemodel.ThinkingMedium:
+	case tukamodel.ThinkingMedium:
 		budget = 4096
 	}
 	return &genai.ThinkingConfig{IncludeThoughts: true, ThinkingBudget: &budget}
@@ -699,7 +699,7 @@ type opaquePartEnvelope struct {
 	Part *genai.Part `json:"part"`
 }
 
-func (b *Backend) buildContents(ctx context.Context, messages []tukemodel.Message) ([]*genai.Content, *genai.Content, error) {
+func (b *Backend) buildContents(ctx context.Context, messages []tukamodel.Message) ([]*genai.Content, *genai.Content, error) {
 	var systemParts []*genai.Part
 	var contents []*genai.Content
 
@@ -756,7 +756,7 @@ func (b *Backend) buildContents(ctx context.Context, messages []tukemodel.Messag
 	return contents, systemInstruction, nil
 }
 
-func (b *Backend) buildUserParts(ctx context.Context, msg tukemodel.Message) ([]*genai.Part, error) {
+func (b *Backend) buildUserParts(ctx context.Context, msg tukamodel.Message) ([]*genai.Part, error) {
 	parts := make([]*genai.Part, 0, 1+len(msg.Images)+len(msg.Files))
 	if msg.Content != "" {
 		parts = append(parts, genai.NewPartFromText(msg.Content))
@@ -780,7 +780,7 @@ func (b *Backend) buildUserParts(ctx context.Context, msg tukemodel.Message) ([]
 	return parts, nil
 }
 
-func (b *Backend) buildImagePart(ctx context.Context, img tukemodel.ImageInput) (*genai.Part, error) {
+func (b *Backend) buildImagePart(ctx context.Context, img tukamodel.ImageInput) (*genai.Part, error) {
 	mimeType := strings.TrimSpace(img.MIMEType)
 	if len(img.Data) > 0 {
 		if mimeType == "" {
@@ -827,7 +827,7 @@ func (b *Backend) buildImagePart(ctx context.Context, img tukemodel.ImageInput) 
 	return genai.NewPartFromBytes(data, mimeType), nil
 }
 
-func (b *Backend) buildFilePart(ctx context.Context, file tukemodel.FileInput) (*genai.Part, error) {
+func (b *Backend) buildFilePart(ctx context.Context, file tukamodel.FileInput) (*genai.Part, error) {
 	fileURL := strings.TrimSpace(file.URL)
 	mimeType := strings.TrimSpace(file.MIMEType)
 	if fileURL == "" || mimeType == "" {
@@ -890,7 +890,7 @@ func (b *Backend) downloadInputBytes(ctx context.Context, rawURL string) ([]byte
 
 // PromptInput projects the same assistant parts as the wire encoder. A
 // replayed part can contain both plaintext and an opaque thought signature.
-func (b *Backend) PromptInput(req tukemodel.Request) (tukemodel.Request, error) {
+func (b *Backend) PromptInput(req tukamodel.Request) (tukamodel.Request, error) {
 	req.Messages = slices.Clone(req.Messages)
 	for i := range req.Messages {
 		msg := &req.Messages[i]
@@ -899,7 +899,7 @@ func (b *Backend) PromptInput(req tukemodel.Request) (tukemodel.Request, error) 
 		}
 		parts, err := buildAssistantParts(*msg)
 		if err != nil {
-			return tukemodel.Request{}, err
+			return tukamodel.Request{}, err
 		}
 		msg.RawItems, msg.Content, msg.ToolCalls = nil, "", nil
 		for _, part := range parts {
@@ -912,16 +912,16 @@ func (b *Backend) PromptInput(req tukemodel.Request) (tukemodel.Request, error) 
 			if call := part.FunctionCall; call != nil {
 				args, err := json.Marshal(call.Args)
 				if err != nil {
-					return tukemodel.Request{}, err
+					return tukamodel.Request{}, err
 				}
-				msg.ToolCalls = append(msg.ToolCalls, tukemodel.ToolCall{ID: call.ID, Name: call.Name, Arguments: args})
+				msg.ToolCalls = append(msg.ToolCalls, tukamodel.ToolCall{ID: call.ID, Name: call.Name, Arguments: args})
 			}
 		}
 	}
 	return req, nil
 }
 
-func buildAssistantParts(msg tukemodel.Message) ([]*genai.Part, error) {
+func buildAssistantParts(msg tukamodel.Message) ([]*genai.Part, error) {
 	// Replay preserved Gemini parts verbatim when available and consistent with
 	// msg.ToolCalls so ThoughtSignatures survive multi-turn tool loops intact.
 	replayed, replaySigsByCallID := decodeOpaqueParts(msg.RawItems)
@@ -1005,7 +1005,7 @@ func sanitizeReplayPart(part *genai.Part) *genai.Part {
 	return &cp
 }
 
-func toolCallsMatchParts(calls []tukemodel.ToolCall, parts []*genai.Part) bool {
+func toolCallsMatchParts(calls []tukamodel.ToolCall, parts []*genai.Part) bool {
 	var partCalls []*genai.FunctionCall
 	for _, p := range parts {
 		if p != nil && p.FunctionCall != nil {
@@ -1026,7 +1026,7 @@ func toolCallsMatchParts(calls []tukemodel.ToolCall, parts []*genai.Part) bool {
 	return true
 }
 
-func buildToolResponsePart(msg tukemodel.Message) (*genai.Part, error) {
+func buildToolResponsePart(msg tukamodel.Message) (*genai.Part, error) {
 	if strings.TrimSpace(msg.Name) == "" {
 		return nil, contracts.E(contracts.ErrInvalidArgument, "Gemini tool response requires function name", nil)
 	}
@@ -1056,8 +1056,8 @@ func (b *Backend) runStream(
 	modelName string,
 	contents []*genai.Content,
 	genCfg *genai.GenerateContentConfig,
-	req tukemodel.Request,
-	yield func(tukemodel.StreamEvent, error) bool,
+	req tukamodel.Request,
+	yield func(tukamodel.StreamEvent, error) bool,
 ) {
 	stream := client.Models.GenerateContentStream(ctx, modelName, contents, genCfg)
 
@@ -1076,7 +1076,7 @@ func (b *Backend) runStream(
 		finishReason       string
 		hasToolCalls       bool
 		emittedSearch      bool
-		sources            tukemodel.SearchSources
+		sources            tukamodel.SearchSources
 		groundingMetadata  *genai.GroundingMetadata
 		rawParts           partAccumulator
 	)
@@ -1086,23 +1086,23 @@ func (b *Backend) runStream(
 			return true
 		}
 		inThinking = false
-		return yield(tukemodel.StreamEvent{Type: tukemodel.EventThinkingEnd}, nil)
+		return yield(tukamodel.StreamEvent{Type: tukamodel.EventThinkingEnd}, nil)
 	}
 	closeText := func() bool {
 		if !inText {
 			return true
 		}
 		inText = false
-		return yield(tukemodel.StreamEvent{Type: tukemodel.EventTextEnd}, nil)
+		return yield(tukamodel.StreamEvent{Type: tukamodel.EventTextEnd}, nil)
 	}
 
 	for resp, err := range stream {
 		if err != nil {
 			if ctx.Err() != nil {
-				yield(tukemodel.StreamEvent{}, contracts.ContextError("Gemini stream", ctx.Err()))
+				yield(tukamodel.StreamEvent{}, contracts.ContextError("Gemini stream", ctx.Err()))
 				return
 			}
-			yield(tukemodel.StreamEvent{}, classifyError(err))
+			yield(tukamodel.StreamEvent{}, classifyError(err))
 			return
 		}
 		if resp == nil {
@@ -1119,8 +1119,8 @@ func (b *Backend) runStream(
 		}
 		if !started {
 			started = true
-			if !yield(tukemodel.StreamEvent{
-				Type:       tukemodel.EventResponseStart,
+			if !yield(tukamodel.StreamEvent{
+				Type:       tukamodel.EventResponseStart,
 				ResponseID: responseID,
 				Model:      responseModel,
 			}, nil) {
@@ -1159,9 +1159,9 @@ func (b *Backend) runStream(
 				if responseID != "" {
 					searchCallID = "google_search_" + responseID
 				}
-				if !yield(tukemodel.StreamEvent{
-					Type: tukemodel.EventHostedToolStatus,
-					HostedTool: &tukemodel.HostedToolStatus{
+				if !yield(tukamodel.StreamEvent{
+					Type: tukamodel.EventHostedToolStatus,
+					HostedTool: &tukamodel.HostedToolStatus{
 						Name:   "web_search",
 						CallID: searchCallID,
 						Status: "completed",
@@ -1202,7 +1202,7 @@ func (b *Backend) runStream(
 				}
 				rawArgs, marshalErr := json.Marshal(args)
 				if marshalErr != nil {
-					yield(tukemodel.StreamEvent{}, contracts.E(contracts.ErrProviderProtocol, "marshal Gemini function call arguments", marshalErr))
+					yield(tukamodel.StreamEvent{}, contracts.E(contracts.ErrProviderProtocol, "marshal Gemini function call arguments", marshalErr))
 					return
 				}
 
@@ -1214,15 +1214,15 @@ func (b *Backend) runStream(
 				storedPart.FunctionCall = &storedCall
 				rawParts.addPart(&storedPart)
 
-				tc := &tukemodel.ToolCall{
+				tc := &tukamodel.ToolCall{
 					ID:        callID,
 					Name:      part.FunctionCall.Name,
 					Arguments: rawArgs,
 				}
-				if !yield(tukemodel.StreamEvent{Type: tukemodel.EventToolCallStart, ItemID: callID, ToolCall: tc}, nil) {
+				if !yield(tukamodel.StreamEvent{Type: tukamodel.EventToolCallStart, ItemID: callID, ToolCall: tc}, nil) {
 					return
 				}
-				if !yield(tukemodel.StreamEvent{Type: tukemodel.EventToolCallEnd, ItemID: callID, ToolCall: tc}, nil) {
+				if !yield(tukamodel.StreamEvent{Type: tukamodel.EventToolCallEnd, ItemID: callID, ToolCall: tc}, nil) {
 					return
 				}
 
@@ -1236,15 +1236,15 @@ func (b *Backend) runStream(
 				}
 				if !inThinking {
 					inThinking = true
-					if !yield(tukemodel.StreamEvent{
-						Type:    tukemodel.EventThinkingStart,
+					if !yield(tukamodel.StreamEvent{
+						Type:    tukamodel.EventThinkingStart,
 						RawType: "thought_summary",
 					}, nil) {
 						return
 					}
 				}
-				if !yield(tukemodel.StreamEvent{
-					Type:    tukemodel.EventThinkingDelta,
+				if !yield(tukamodel.StreamEvent{
+					Type:    tukamodel.EventThinkingDelta,
 					Delta:   part.Text,
 					RawType: "thought_summary",
 				}, nil) {
@@ -1258,12 +1258,12 @@ func (b *Backend) runStream(
 				}
 				if !inText {
 					inText = true
-					if !yield(tukemodel.StreamEvent{Type: tukemodel.EventTextStart}, nil) {
+					if !yield(tukamodel.StreamEvent{Type: tukamodel.EventTextStart}, nil) {
 						return
 					}
 				}
 				visibleText.WriteString(part.Text)
-				if !yield(tukemodel.StreamEvent{Type: tukemodel.EventTextDelta, Delta: part.Text}, nil) {
+				if !yield(tukamodel.StreamEvent{Type: tukamodel.EventTextDelta, Delta: part.Text}, nil) {
 					return
 				}
 
@@ -1274,8 +1274,8 @@ func (b *Backend) runStream(
 	}
 
 	if !started {
-		if !yield(tukemodel.StreamEvent{
-			Type:       tukemodel.EventResponseStart,
+		if !yield(tukamodel.StreamEvent{
+			Type:       tukamodel.EventResponseStart,
 			ResponseID: responseID,
 			Model:      responseModel,
 		}, nil) {
@@ -1289,7 +1289,7 @@ func (b *Backend) runStream(
 		if ctx.Err() != nil || finishReason != "stop" || modelVersion == "" || groundingMetadata != nil {
 			initialInputTokens = 0
 		}
-		if !yield(tukemodel.StreamEvent{Type: tukemodel.EventUsage, Usage: lastUsage, InitialInputTokens: initialInputTokens}, nil) {
+		if !yield(tukamodel.StreamEvent{Type: tukamodel.EventUsage, Usage: lastUsage, InitialInputTokens: initialInputTokens}, nil) {
 			return
 		}
 	}
@@ -1309,18 +1309,18 @@ func (b *Backend) runStream(
 		var encodeErr error
 		opaqueItems, encodeErr = rawParts.encodeOpaqueItems()
 		if encodeErr != nil {
-			yield(tukemodel.StreamEvent{}, contracts.E(contracts.ErrProviderProtocol, "encode Gemini thought continuation parts", encodeErr))
+			yield(tukamodel.StreamEvent{}, contracts.E(contracts.ErrProviderProtocol, "encode Gemini thought continuation parts", encodeErr))
 			return
 		}
 	}
 
 	citations := extractGroundingCitations(groundingMetadata, visibleText.String())
-	yield(tukemodel.StreamEvent{
-		Type:         tukemodel.EventResponseDone,
+	yield(tukamodel.StreamEvent{
+		Type:         tukamodel.EventResponseDone,
 		ResponseID:   responseID,
 		Model:        responseModel,
 		ModelVersion: modelVersion,
-		Finish:       &tukemodel.Finish{Reason: finishReason},
+		Finish:       &tukamodel.Finish{Reason: finishReason},
 		Citations:    citations, SearchSources: sources,
 		OpaqueItems: opaqueItems,
 	}, nil)
@@ -1405,7 +1405,7 @@ func mapFinishReason(reason genai.FinishReason) string {
 	}
 }
 
-func extractGroundingCitations(meta *genai.GroundingMetadata, visibleText string) []tukemodel.Citation {
+func extractGroundingCitations(meta *genai.GroundingMetadata, visibleText string) []tukamodel.Citation {
 	if meta == nil || len(meta.GroundingSupports) == 0 || len(meta.GroundingChunks) == 0 || visibleText == "" {
 		return nil
 	}
@@ -1415,7 +1415,7 @@ func extractGroundingCitations(meta *genai.GroundingMetadata, visibleText string
 		url   string
 	}
 	seen := make(map[dedupKey]struct{})
-	citations := make([]tukemodel.Citation, 0, len(meta.GroundingSupports))
+	citations := make([]tukamodel.Citation, 0, len(meta.GroundingSupports))
 	textBytes := len(visibleText)
 
 	for _, support := range meta.GroundingSupports {
@@ -1450,7 +1450,7 @@ func extractGroundingCitations(meta *genai.GroundingMetadata, visibleText string
 				continue
 			}
 			seen[key] = struct{}{}
-			citations = append(citations, tukemodel.Citation{
+			citations = append(citations, tukamodel.Citation{
 				StartIndex: startRune,
 				EndIndex:   endRune,
 				Title:      strings.TrimSpace(chunk.Web.Title),

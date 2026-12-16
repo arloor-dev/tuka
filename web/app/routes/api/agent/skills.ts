@@ -2,11 +2,11 @@ import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 
 import {
   agentUnauthorizedResponse,
-  fetchFromTuke,
-  forwardTukeResponse,
+  fetchFromTuka,
+  forwardTukaResponse,
   getAuthenticatedAgentUserId,
-  tukeUnavailableResponse,
-} from "~/lib/tuke-agent.server";
+  tukaUnavailableResponse,
+} from "~/lib/tuka-agent.server";
 import { readSkillUploadForm } from "~/lib/agent-skills.server";
 
 export async function loader({ request }: LoaderFunctionArgs) {
@@ -14,12 +14,12 @@ export async function loader({ request }: LoaderFunctionArgs) {
   if (!userId) return agentUnauthorizedResponse();
 
   try {
-    const { response } = await fetchFromTuke(request, userId, "/api/chat/skills", {
+    const { response } = await fetchFromTuka(request, userId, "/api/chat/skills", {
       method: "GET",
     });
-    return forwardTukeResponse(response);
+    return forwardTukaResponse(response);
   } catch (error) {
-    return tukeUnavailableResponse(error);
+    return tukaUnavailableResponse(error);
   }
 }
 
@@ -37,12 +37,12 @@ export async function action({ request }: ActionFunctionArgs) {
   if (!parsed.ok) return parsed.response;
 
   try {
-    const { response } = await fetchFromTuke(request, userId, "/api/chat/skills", {
+    const { response } = await fetchFromTuka(request, userId, "/api/chat/skills", {
       method: "POST",
       body: parsed.form,
     });
-    return forwardTukeResponse(response);
+    return forwardTukaResponse(response);
   } catch (error) {
-    return tukeUnavailableResponse(error);
+    return tukaUnavailableResponse(error);
   }
 }

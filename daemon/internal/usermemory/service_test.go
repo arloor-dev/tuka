@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	tukeruntime "github.com/arloor/tuka/daemon/internal/runtime"
+	tukaruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
@@ -43,10 +43,10 @@ func plainText(content *genai.Content) string {
 	return text.String()
 }
 
-func newFixture(t *testing.T) (*Service, *tukeruntime.Services) {
+func newFixture(t *testing.T) (*Service, *tukaruntime.Services) {
 	t.Helper()
 	dir := t.TempDir()
-	services, err := tukeruntime.NewPersistentServices(context.Background(), filepath.Join(dir, "sessions.db"))
+	services, err := tukaruntime.NewPersistentServices(context.Background(), filepath.Join(dir, "sessions.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -425,12 +425,12 @@ func TestRunnerSnapshotCaching(t *testing.T) {
 		}
 		var a, b []string
 		for _, c := range first.Contents {
-			if strings.Contains(plainText(c), "Tuke memory snapshot") {
+			if strings.Contains(plainText(c), "Tuka memory snapshot") {
 				a = append(a, plainText(c))
 			}
 		}
 		for _, c := range second.Contents {
-			if strings.Contains(plainText(c), "Tuke memory snapshot") {
+			if strings.Contains(plainText(c), "Tuka memory snapshot") {
 				b = append(b, plainText(c))
 			}
 		}
@@ -486,7 +486,7 @@ func TestMemoryToolPermissions(t *testing.T) {
 				t.Fatalf("tool error = %q, want %v", toolError, tc.want)
 			}
 			hasSnapshot := slices.ContainsFunc(chat.requests[0].Contents, func(c *genai.Content) bool {
-				return strings.Contains(plainText(c), "Tuke memory snapshot")
+				return strings.Contains(plainText(c), "Tuka memory snapshot")
 			})
 			if hasSnapshot != scheduled(created.Session) {
 				t.Fatalf("user=%s snapshot=%t", tc.user, hasSnapshot)
@@ -543,7 +543,7 @@ func TestSnapshotOncePerSessionAndAfterCompaction(t *testing.T) {
 	last := chat.requests[len(chat.requests)-1]
 	injected := 0
 	for _, c := range last.Contents {
-		if strings.Contains(plainText(c), "Tuke memory snapshot") {
+		if strings.Contains(plainText(c), "Tuka memory snapshot") {
 			injected++
 		}
 	}

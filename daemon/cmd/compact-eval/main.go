@@ -25,7 +25,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/harness"
 	"github.com/arloor/tuka/daemon/internal/localmedia"
 	"github.com/arloor/tuka/daemon/internal/localsettings"
-	tukemodel "github.com/arloor/tuka/daemon/internal/model"
+	tukamodel "github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/model/provider/deepseek"
 	"github.com/arloor/tuka/daemon/internal/model/provider/gemini"
 	"github.com/arloor/tuka/daemon/internal/model/provider/grok"
@@ -628,7 +628,7 @@ func buildModelConfigs(
 			InputLimitOverride:    fileCfg.OpenAI.MaxInputTokens,
 			TriggerRatio:          0.9,
 			EnableLocalCompaction: true,
-			Thinking:              tukemodel.ThinkingRequest{Level: oaThinking, PreserveItems: true, Summary: true},
+			Thinking:              tukamodel.ThinkingRequest{Level: oaThinking, PreserveItems: true, Summary: true},
 			MediaReader:           mediaReader,
 		})
 	} else if key := strings.TrimSpace(fileCfg.OpenAI.APIKey); key != "" {
@@ -643,7 +643,7 @@ func buildModelConfigs(
 			InputLimitOverride:    fileCfg.OpenAI.MaxInputTokens,
 			TriggerRatio:          0.9,
 			EnableLocalCompaction: true,
-			Thinking:              tukemodel.ThinkingRequest{Level: fileCfg.OpenAI.MainThinking(), PreserveItems: true, Summary: true},
+			Thinking:              tukamodel.ThinkingRequest{Level: fileCfg.OpenAI.MainThinking(), PreserveItems: true, Summary: true},
 			MediaReader:           mediaReader,
 		})
 	}
@@ -672,7 +672,7 @@ func buildModelConfigs(
 			InputLimitOverride:    gmCfg.MaxInputTokens,
 			TriggerRatio:          0.9,
 			EnableLocalCompaction: true,
-			Thinking:              tukemodel.ThinkingRequest{Level: gmCfg.MainThinking(), PreserveItems: true, Summary: true},
+			Thinking:              tukamodel.ThinkingRequest{Level: gmCfg.MainThinking(), PreserveItems: true, Summary: true},
 			MediaReader:           mediaReader,
 		})
 	}
@@ -689,7 +689,7 @@ func buildModelConfigs(
 			InputLimitOverride:    fileCfg.Grok.MaxInputTokens,
 			TriggerRatio:          0.9,
 			EnableLocalCompaction: true,
-			Thinking:              tukemodel.ThinkingRequest{Level: fileCfg.Grok.MainThinking(), PreserveItems: true, Summary: true},
+			Thinking:              tukamodel.ThinkingRequest{Level: fileCfg.Grok.MainThinking(), PreserveItems: true, Summary: true},
 			MediaReader:           mediaReader,
 		})
 	}
@@ -706,7 +706,7 @@ func buildModelConfigs(
 			InputLimitOverride:    fileCfg.DeepSeek.MaxInputTokens,
 			TriggerRatio:          0.9,
 			EnableLocalCompaction: true,
-			Thinking:              tukemodel.ThinkingRequest{Level: fileCfg.DeepSeek.MainThinking(), PreserveItems: true},
+			Thinking:              tukamodel.ThinkingRequest{Level: fileCfg.DeepSeek.MainThinking(), PreserveItems: true},
 			MediaReader:           mediaReader,
 		})
 	}

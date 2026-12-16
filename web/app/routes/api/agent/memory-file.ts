@@ -2,14 +2,14 @@ import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 
 import {
   agentUnauthorizedResponse,
-  fetchFromTuke,
-  forwardTukeResponse,
+  fetchFromTuka,
+  forwardTukaResponse,
   getAuthenticatedAgentUserId,
   readBoundedJson,
-  tukeUnavailableResponse,
-} from "~/lib/tuke-agent.server";
+  tukaUnavailableResponse,
+} from "~/lib/tuka-agent.server";
 
-// tuke accepts notes up to 32 KiB; JSON escaping can roughly double that.
+// tuka accepts notes up to 32 KiB; JSON escaping can roughly double that.
 const MAX_MEMORY_BODY_BYTES = 2 * 32 * 1024 + 4096;
 
 // Only `notes/<name>.md` is addressable. Rejecting dot-leading names also
@@ -40,15 +40,15 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
   const suffix = query.toString() ? `?${query}` : "";
 
   try {
-    const { response } = await fetchFromTuke(
+    const { response } = await fetchFromTuka(
       request,
       userId,
       `/api/chat/memories/files/${path}${suffix}`,
       { method: "GET" },
     );
-    return forwardTukeResponse(response);
+    return forwardTukaResponse(response);
   } catch (error) {
-    return tukeUnavailableResponse(error);
+    return tukaUnavailableResponse(error);
   }
 }
 
@@ -69,7 +69,7 @@ export async function action({ request, params }: ActionFunctionArgs) {
   if (!parsed.ok) return parsed.response;
 
   try {
-    const { response } = await fetchFromTuke(
+    const { response } = await fetchFromTuka(
       request,
       userId,
       `/api/chat/memories/files/${path}`,
@@ -79,8 +79,8 @@ export async function action({ request, params }: ActionFunctionArgs) {
         body: JSON.stringify(parsed.value),
       },
     );
-    return forwardTukeResponse(response);
+    return forwardTukaResponse(response);
   } catch (error) {
-    return tukeUnavailableResponse(error);
+    return tukaUnavailableResponse(error);
   }
 }

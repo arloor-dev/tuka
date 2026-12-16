@@ -2,12 +2,12 @@ import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 
 import {
   agentUnauthorizedResponse,
-  fetchFromTuke,
-  forwardTukeResponse,
+  fetchFromTuka,
+  forwardTukaResponse,
   getAuthenticatedAgentUserId,
   readBoundedJson,
-  tukeUnavailableResponse,
-} from "~/lib/tuke-agent.server";
+  tukaUnavailableResponse,
+} from "~/lib/tuka-agent.server";
 
 export async function loader({ request }: LoaderFunctionArgs) {
   const userId = await getAuthenticatedAgentUserId(request);
@@ -19,12 +19,12 @@ export async function loader({ request }: LoaderFunctionArgs) {
     : "/api/chat/feishu/bind";
 
   try {
-    const { response } = await fetchFromTuke(request, userId, path, {
+    const { response } = await fetchFromTuka(request, userId, path, {
       method: "GET",
     });
-    return forwardTukeResponse(response);
+    return forwardTukaResponse(response);
   } catch (error) {
-    return tukeUnavailableResponse(error);
+    return tukaUnavailableResponse(error);
   }
 }
 
@@ -35,15 +35,15 @@ export async function action({ request }: ActionFunctionArgs) {
   const method = request.method.toUpperCase();
   if (method === "DELETE") {
     try {
-      const { response } = await fetchFromTuke(
+      const { response } = await fetchFromTuka(
         request,
         userId,
         "/api/chat/feishu/bind",
         { method: "DELETE" },
       );
-      return forwardTukeResponse(response);
+      return forwardTukaResponse(response);
     } catch (error) {
-      return tukeUnavailableResponse(error);
+      return tukaUnavailableResponse(error);
     }
   }
   if (method !== "POST") {
@@ -57,14 +57,14 @@ export async function action({ request }: ActionFunctionArgs) {
   if (!parsed.ok) return parsed.response;
 
   try {
-    const { response } = await fetchFromTuke(request, userId, "/api/chat/feishu/bind", {
+    const { response } = await fetchFromTuka(request, userId, "/api/chat/feishu/bind", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(parsed.value),
     });
-    return forwardTukeResponse(response);
+    return forwardTukaResponse(response);
   } catch (error) {
-    return tukeUnavailableResponse(error);
+    return tukaUnavailableResponse(error);
   }
 }
 

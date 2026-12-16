@@ -8,8 +8,8 @@ import { uploadAgentMedia } from "~/lib/media-gateway.server";
 import {
   agentUnauthorizedResponse,
   getAuthenticatedAgentUserId,
-  tukeUnavailableResponse,
-} from "~/lib/tuke-agent.server";
+  tukaUnavailableResponse,
+} from "~/lib/tuka-agent.server";
 
 const MAX_MULTIPART_BYTES = MAX_ATTACHMENT_BYTES + 1024 * 1024;
 
@@ -51,6 +51,6 @@ export async function action({ request }: ActionFunctionArgs) {
       expiresAt: uploaded.expiresAt,
     }, { status: uploaded.deduplicated ? 200 : 201 });
   } catch (error) {
-    return tukeUnavailableResponse(error);
+    return tukaUnavailableResponse(error);
   }
 }

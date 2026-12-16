@@ -21,7 +21,7 @@ func NewImageFetchService(cfg FetchServiceConfig) (*FetchService, error) {
 	}
 	service.requestHeaders = http.Header{
 		"Accept":     {"image/webp,image/png,image/jpeg,image/gif;q=0.9,*/*;q=0.5"},
-		"User-Agent": {"Mozilla/5.0 (compatible; TukeImageProxy/1.0)"},
+		"User-Agent": {"Mozilla/5.0 (compatible; TukaImageProxy/1.0)"},
 	}
 	return service, nil
 }

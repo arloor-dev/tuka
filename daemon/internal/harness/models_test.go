@@ -17,7 +17,7 @@ import (
 
 	"github.com/arloor/tuka/daemon/internal/api"
 	"github.com/arloor/tuka/daemon/internal/contextcompact"
-	tukemodel "github.com/arloor/tuka/daemon/internal/model"
+	tukamodel "github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
 	"github.com/arloor/tuka/daemon/internal/model/provider/gemini"
 	"github.com/arloor/tuka/daemon/internal/subagentrun"
@@ -94,7 +94,7 @@ func TestGeminiSubagentReplaysToolSignatures(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			ctx = stack.LLM.WithTurnModel(ctx, selected, tukemodel.ThinkingHigh)
+			ctx = stack.LLM.WithTurnModel(ctx, selected, tukamodel.ThinkingHigh)
 			req := &adkmodel.LLMRequest{
 				Model:    gemini.DefaultModel,
 				Contents: []*genai.Content{genai.NewContentFromText("Take a screenshot.", genai.RoleUser)},
@@ -139,7 +139,7 @@ func TestGeminiSubagentReplaysToolSignatures(t *testing.T) {
 
 func TestNativeCompactionConfigUsesTailRetentionOnly(t *testing.T) {
 	retention := 10
-	thinking := tukemodel.ThinkingRequest{Level: tukemodel.ThinkingHigh, PreserveItems: true, Summary: true}
+	thinking := tukamodel.ThinkingRequest{Level: tukamodel.ThinkingHigh, PreserveItems: true, Summary: true}
 	stack, err := buildModelStack(t.Context(), ModelConfig{
 		Provider:              ProviderOpenAI,
 		Model:                 "gpt-test",
@@ -148,7 +148,7 @@ func TestNativeCompactionConfigUsesTailRetentionOnly(t *testing.T) {
 		MaxInputTokens:        500_000,
 		EventRetentionSize:    &retention,
 		Thinking:              thinking,
-		HostedTools:           []tukemodel.HostedToolDefinition{{Type: tukemodel.HostedToolWebSearch}},
+		HostedTools:           []tukamodel.HostedToolDefinition{{Type: tukamodel.HostedToolWebSearch}},
 	}, http.DefaultClient, nil, slog.Default())
 	if err != nil {
 		t.Fatal(err)
@@ -494,7 +494,7 @@ func TestOpenCodeGoWorkerEffortFromCatalog(t *testing.T) {
 			})}
 			stack, err := buildModelStack(t.Context(), ModelConfig{
 				Provider: ProviderOpenCodeGo, Model: "startup", APIKey: "fixture",
-				Thinking: tukemodel.ThinkingRequest{Level: tukemodel.ThinkingAuto, PreserveItems: true},
+				Thinking: tukamodel.ThinkingRequest{Level: tukamodel.ThinkingAuto, PreserveItems: true},
 			}, client, nil, slog.Default())
 			if err != nil {
 				t.Fatal(err)
@@ -504,7 +504,7 @@ func TestOpenCodeGoWorkerEffortFromCatalog(t *testing.T) {
 				return catalogs.RuntimeBudget(ctx, api.ModelRuntime{MainLLM: stack.LLM}, id)
 			}
 			stack.SubagentLLM.ResolveBudget = stack.LLM.ResolveBudget
-			parent := stack.LLM.WithTurnModel(t.Context(), tc.model, tukemodel.ThinkingHigh)
+			parent := stack.LLM.WithTurnModel(t.Context(), tc.model, tukamodel.ThinkingHigh)
 			parent = stack.LLM.WithTurnBudget(parent, stack.LLM.ResolveBudget(parent, tc.model))
 			ctx, _ := stack.SubagentLLM.BindWorker(parent, 8192, 450000)
 			if got := subagentrun.ModelName(ctx, stack.SubagentLLM, "startup"); got != tc.model {
@@ -580,7 +580,7 @@ func TestResponsesSubagentToolContinuation(t *testing.T) {
 				t.Fatal(err)
 			}
 			// No compaction hook: the session model must already be in the tool context.
-			ctx := stack.LLM.WithTurnModel(t.Context(), tc.model, tukemodel.ThinkingHigh)
+			ctx := stack.LLM.WithTurnModel(t.Context(), tc.model, tukamodel.ThinkingHigh)
 			req := &adkmodel.LLMRequest{Model: "startup", Contents: []*genai.Content{genai.NewContentFromText("start", genai.RoleUser)}}
 			for step := range 2 {
 				var result *genai.Content

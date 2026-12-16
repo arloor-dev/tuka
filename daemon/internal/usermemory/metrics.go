@@ -12,15 +12,15 @@ type metrics struct {
 }
 
 func newMetrics() (metrics, error) {
-	meter := otel.Meter("tuke.usermemory")
+	meter := otel.Meter("tuka.usermemory")
 	var m metrics
 	var err error
-	if m.conflicts, err = meter.Int64Counter("tuke.memory.conflicts"); err != nil {
+	if m.conflicts, err = meter.Int64Counter("tuka.memory.conflicts"); err != nil {
 		return m, err
 	}
-	if m.readFailures, err = meter.Int64Counter("tuke.memory.read_failures"); err != nil {
+	if m.readFailures, err = meter.Int64Counter("tuka.memory.read_failures"); err != nil {
 		return m, err
 	}
-	m.snapshotBytes, err = meter.Int64Histogram("tuke.memory.snapshot.bytes", metric.WithUnit("By"))
+	m.snapshotBytes, err = meter.Int64Histogram("tuka.memory.snapshot.bytes", metric.WithUnit("By"))
 	return m, err
 }

@@ -9,9 +9,9 @@ import {
 
 import { SiteHeader } from "~/components/SiteHeader";
 import {
-  fetchFromTuke,
+  fetchFromTuka,
   getAuthenticatedAgentUserId,
-} from "~/lib/tuke-agent.server";
+} from "~/lib/tuka-agent.server";
 
 export const meta: MetaFunction = () => [
   { title: "绑定飞书 | Tuka Stock" },
@@ -67,7 +67,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
   }
 
   try {
-    const { response } = await fetchFromTuke(
+    const { response } = await fetchFromTuka(
       request,
       userId,
       `/api/chat/feishu/bind?token=${encodeURIComponent(token)}`,
@@ -113,7 +113,7 @@ export async function action({ request }: ActionFunctionArgs) {
   }
 
   try {
-    const { response } = await fetchFromTuke(request, userId, "/api/chat/feishu/bind", {
+    const { response } = await fetchFromTuka(request, userId, "/api/chat/feishu/bind", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ token }),

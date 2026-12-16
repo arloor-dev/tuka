@@ -2,12 +2,12 @@ import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 
 import {
   agentUnauthorizedResponse,
-  fetchFromTuke,
-  forwardTukeResponse,
+  fetchFromTuka,
+  forwardTukaResponse,
   getAuthenticatedAgentUserId,
   readBoundedJson,
-  tukeUnavailableResponse,
-} from "~/lib/tuke-agent.server";
+  tukaUnavailableResponse,
+} from "~/lib/tuka-agent.server";
 
 function scheduleId(raw: string | undefined): string | null {
   if (!raw || !/^[1-9]\d{0,17}$/.test(raw)) return null;
@@ -23,15 +23,15 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
   }
 
   try {
-    const { response } = await fetchFromTuke(
+    const { response } = await fetchFromTuka(
       request,
       userId,
       `/api/chat/schedules/${id}`,
       { method: "GET" },
     );
-    return forwardTukeResponse(response);
+    return forwardTukaResponse(response);
   } catch (error) {
-    return tukeUnavailableResponse(error);
+    return tukaUnavailableResponse(error);
   }
 }
 
@@ -48,26 +48,26 @@ export async function action({ request, params }: ActionFunctionArgs) {
 
   try {
     if (method === "DELETE") {
-      const { response } = await fetchFromTuke(request, userId, path, {
+      const { response } = await fetchFromTuka(request, userId, path, {
         method: "DELETE",
       });
-      return forwardTukeResponse(response);
+      return forwardTukaResponse(response);
     }
     if (method === "PUT") {
       const parsed = await readBoundedJson(request, 16 * 1024);
       if (!parsed.ok) return parsed.response;
-      const { response } = await fetchFromTuke(request, userId, path, {
+      const { response } = await fetchFromTuka(request, userId, path, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(parsed.value),
       });
-      return forwardTukeResponse(response);
+      return forwardTukaResponse(response);
     }
     return Response.json(
       { ok: false, error: "Method Not Allowed" },
       { status: 405, headers: { Allow: "PUT, DELETE" } },
     );
   } catch (error) {
-    return tukeUnavailableResponse(error);
+    return tukaUnavailableResponse(error);
   }
 }

@@ -13,7 +13,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/contextcompact"
 	"github.com/arloor/tuka/daemon/internal/harness"
 	"github.com/arloor/tuka/daemon/internal/localsettings"
-	tukemodel "github.com/arloor/tuka/daemon/internal/model"
+	tukamodel "github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/model/provider/deepseek"
 	"github.com/arloor/tuka/daemon/internal/model/provider/gemini"
 	"github.com/arloor/tuka/daemon/internal/model/provider/grok"
@@ -150,7 +150,7 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 			CompactionMode:        compactionMode,
 			EventRetentionSize:    retentionOverride,
 			EnableLocalCompaction: true,
-			Thinking:              tukemodel.ThinkingRequest{Level: fileCfg.DeepSeek.MainThinking(), PreserveItems: true},
+			Thinking:              tukamodel.ThinkingRequest{Level: fileCfg.DeepSeek.MainThinking(), PreserveItems: true},
 		}
 		dsSearchMode := fileCfg.DeepSeek.WebSearchMode
 		if rawMode := strings.TrimSpace(getenv("DEEPSEEK_WEB_SEARCH_MODE")); rawMode != "" {
@@ -205,8 +205,8 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 			CompactionMode:         compactionMode,
 			EventRetentionSize:     retentionOverride,
 			EnableLocalCompaction:  true,
-			Thinking:               tukemodel.ThinkingRequest{Level: oaThinking, PreserveItems: true, Summary: true},
-			HostedTools:            []tukemodel.HostedToolDefinition{{Type: tukemodel.HostedToolWebSearch}},
+			Thinking:               tukamodel.ThinkingRequest{Level: oaThinking, PreserveItems: true, Summary: true},
+			HostedTools:            []tukamodel.HostedToolDefinition{{Type: tukamodel.HostedToolWebSearch}},
 		})
 	}
 	if grKey != "" {
@@ -227,11 +227,11 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 			CompactionMode:        compactionMode,
 			EventRetentionSize:    retentionOverride,
 			EnableLocalCompaction: true,
-			Thinking:              tukemodel.ThinkingRequest{Level: fileCfg.Grok.MainThinking(), PreserveItems: true, Summary: true},
-			HostedTools: []tukemodel.HostedToolDefinition{
-				{Type: tukemodel.HostedToolWebSearch, EnableImageUnderstanding: true, EnableImageSearch: true},
-				{Type: tukemodel.HostedToolXSearch, EnableImageUnderstanding: true, EnableVideoUnderstanding: true},
-				{Type: tukemodel.HostedToolCode},
+			Thinking:              tukamodel.ThinkingRequest{Level: fileCfg.Grok.MainThinking(), PreserveItems: true, Summary: true},
+			HostedTools: []tukamodel.HostedToolDefinition{
+				{Type: tukamodel.HostedToolWebSearch, EnableImageUnderstanding: true, EnableImageSearch: true},
+				{Type: tukamodel.HostedToolXSearch, EnableImageUnderstanding: true, EnableVideoUnderstanding: true},
+				{Type: tukamodel.HostedToolCode},
 			},
 		})
 	}
@@ -257,14 +257,14 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 			CompactionMode:        compactionMode,
 			EventRetentionSize:    retentionOverride,
 			EnableLocalCompaction: true,
-			Thinking:              tukemodel.ThinkingRequest{Level: gmConfig.MainThinking(), PreserveItems: true, Summary: true},
+			Thinking:              tukamodel.ThinkingRequest{Level: gmConfig.MainThinking(), PreserveItems: true, Summary: true},
 			WebSearchModel:        harness.ProviderGemini,
 		})
 	}
 
 	oc := fileCfg.OpenCodeGo
 	if oc.ThinkingLevel == "" {
-		oc.ThinkingLevel = tukemodel.ThinkingAuto
+		oc.ThinkingLevel = tukamodel.ThinkingAuto
 	}
 	if key := firstNonEmpty(getenv("OPENCODE_API_KEY"), oc.APIKey); key != "" {
 		maxInput := oc.MaxInputTokens
@@ -284,7 +284,7 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 			CompactionMode:        compactionMode,
 			EventRetentionSize:    retentionOverride,
 			EnableLocalCompaction: true,
-			Thinking:              tukemodel.ThinkingRequest{Level: oc.MainThinking(), PreserveItems: true},
+			Thinking:              tukamodel.ThinkingRequest{Level: oc.MainThinking(), PreserveItems: true},
 		}
 		configureSearch(&cfg, oc.WebSearchMode, oc.WebSearchPriority)
 		models = append(models, cfg)

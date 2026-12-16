@@ -19,7 +19,7 @@ import (
 
 	"github.com/arloor/tuka/daemon/internal/contracts"
 	"github.com/arloor/tuka/daemon/internal/localsettings"
-	tukeruntime "github.com/arloor/tuka/daemon/internal/runtime"
+	tukaruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
 	channeltypes "github.com/larksuite/oapi-sdk-go/v3/channel/types"
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
@@ -179,7 +179,7 @@ func TestStreamAgentMirrorsEventsToRunObserver(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	turn, err := tukeruntime.BeginChannelRun(t.Context(), service, "tuke", "owner", created.Session)
+	turn, err := tukaruntime.BeginChannelRun(t.Context(), service, "tuke", "owner", created.Session)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -711,7 +711,7 @@ func TestMenuCardActionPreservesTopicScope(t *testing.T) {
 }
 
 func TestModelMenuSwitchesProviderWithNewEmptySession(t *testing.T) {
-	services, err := tukeruntime.NewPersistentServices(
+	services, err := tukaruntime.NewPersistentServices(
 		context.Background(), filepath.Join(t.TempDir(), "sessions.db"),
 	)
 	if err != nil {
@@ -974,7 +974,7 @@ func TestModelCardRejectsActiveRunAndUnknownProvider(t *testing.T) {
 }
 
 func TestModelSwitchReusesCurrentEmptySessionAcrossProviders(t *testing.T) {
-	services, err := tukeruntime.NewPersistentServices(
+	services, err := tukaruntime.NewPersistentServices(
 		context.Background(), filepath.Join(t.TempDir(), "sessions.db"),
 	)
 	if err != nil {
@@ -1093,7 +1093,7 @@ func TestPatchInteractiveCardPrefersCallbackTokenAndFallsBack(t *testing.T) {
 }
 
 func TestSessionCommandsListAndSwitchBoundSessions(t *testing.T) {
-	services, err := tukeruntime.NewPersistentServices(
+	services, err := tukaruntime.NewPersistentServices(
 		context.Background(), filepath.Join(t.TempDir(), "sessions.db"),
 	)
 	if err != nil {
@@ -1323,7 +1323,7 @@ func TestSessionCommandsListAndSwitchBoundSessions(t *testing.T) {
 	if !acquired {
 		t.Fatal("could not acquire cross-channel run")
 	}
-	if err := plugin.runAgent(t.Context(), scope, message, "overlap", nil, newRecordingResponses()); !errors.Is(err, tukeruntime.ErrSessionBusy) || !strings.Contains(userFacingError(err), "会话正在处理另一条消息") {
+	if err := plugin.runAgent(t.Context(), scope, message, "overlap", nil, newRecordingResponses()); !errors.Is(err, tukaruntime.ErrSessionBusy) || !strings.Contains(userFacingError(err), "会话正在处理另一条消息") {
 		t.Fatalf("Feishu did not reject concurrent cross-channel run: %v", err)
 	}
 	if err := plugin.stopCurrentRun(context.Background(), message); err != nil {
@@ -1445,7 +1445,7 @@ func TestUseCommandRejectsActiveRun(t *testing.T) {
 }
 
 func TestCurrentSessionRepairsInvalidSelectionAndKeepsScopesIsolated(t *testing.T) {
-	services, err := tukeruntime.NewPersistentServices(
+	services, err := tukaruntime.NewPersistentServices(
 		context.Background(), filepath.Join(t.TempDir(), "sessions.db"),
 	)
 	if err != nil {
@@ -2704,7 +2704,7 @@ func TestEmptySessionFromNewUsesFirstMessageForGeneratedTitle(t *testing.T) {
 
 func TestFeishuRewritesTitleWhileLongRunIsStillInProgress(t *testing.T) {
 	plugin, _ := newBoundTestPlugin(t, &fakeBinder{userID: "demo@arloor.com"})
-	svc, err := tukeruntime.NewPersistentServices(t.Context(), filepath.Join(t.TempDir(), "feishu.db"))
+	svc, err := tukaruntime.NewPersistentServices(t.Context(), filepath.Join(t.TempDir(), "feishu.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2905,7 +2905,7 @@ func TestUserFacingError(t *testing.T) {
 
 func TestFeishuBusyPlaceholderRejectsFirstMessageAndModelChanges(t *testing.T) {
 	ctx := t.Context()
-	services, err := tukeruntime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "sessions.db"))
+	services, err := tukaruntime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "sessions.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2936,12 +2936,12 @@ func TestFeishuBusyPlaceholderRejectsFirstMessageAndModelChanges(t *testing.T) {
 	if err := p.selectSession(ctx, scope, "shared"); err != nil {
 		t.Fatal(err)
 	}
-	other, err := tukeruntime.BeginChannelRun(ctx, services.Sessions, "tuke", scope.userID, created.Session)
+	other, err := tukaruntime.BeginChannelRun(ctx, services.Sessions, "tuke", scope.userID, created.Session)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer other.Close()
-	if err := p.runAgent(ctx, scope, msg, "rejected", nil, newRecordingResponses()); !errors.Is(err, tukeruntime.ErrSessionBusy) {
+	if err := p.runAgent(ctx, scope, msg, "rejected", nil, newRecordingResponses()); !errors.Is(err, tukaruntime.ErrSessionBusy) {
 		t.Fatalf("first message: %v", err)
 	}
 	if err := p.createNewSession(ctx, msg); err != nil {
@@ -2985,7 +2985,7 @@ func TestFeishuBusyPlaceholderRejectsFirstMessageAndModelChanges(t *testing.T) {
 
 func TestScheduledSessionReservedDuringFeishuCardSetup(t *testing.T) {
 	ctx := t.Context()
-	services, err := tukeruntime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "sessions.db"))
+	services, err := tukaruntime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "sessions.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

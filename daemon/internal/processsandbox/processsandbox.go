@@ -11,8 +11,8 @@ import (
 )
 
 const (
-	probeArgument = "__tuke_landlock_probe"
-	execArgument  = "__tuke_landlock_exec"
+	probeArgument = "__tuka_landlock_probe"
+	execArgument  = "__tuka_landlock_exec"
 )
 
 // Probe verifies the complete Landlock setup path in a disposable copy of the
@@ -90,7 +90,7 @@ func parseDeniedArguments(arguments []string) ([]string, error) {
 	return denied, nil
 }
 
-// WrapCommand builds arguments that re-execute Tuke, apply Landlock to the
+// WrapCommand builds arguments that re-execute Tuka, apply Landlock to the
 // launcher, and finally replace it with command. Allowed directories re-grant
 // full access to specific subtrees inside denied hierarchies, e.g. the
 // invoking user's own materialized skill directory. The calling process itself

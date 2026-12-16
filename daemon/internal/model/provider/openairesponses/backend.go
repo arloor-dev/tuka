@@ -1,5 +1,5 @@
 // Package openairesponses implements OpenAI's Responses HTTP/SSE protocol
-// behind Tuke's provider-neutral LLM backend contract.
+// behind Tuka's provider-neutral LLM backend contract.
 package openairesponses
 
 import (
@@ -26,7 +26,7 @@ import (
 
 	"github.com/arloor/tuka/daemon/internal/contracts"
 	"github.com/arloor/tuka/daemon/internal/localmedia"
-	tukemodel "github.com/arloor/tuka/daemon/internal/model"
+	tukamodel "github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/model/protocol/sse"
 	"github.com/arloor/tuka/daemon/internal/model/provider/internal/providerhttp"
 	openai "github.com/openai/openai-go/v3"
@@ -81,9 +81,9 @@ type ProviderProfile struct {
 	DisplayName                    string
 	FixedModel                     string
 	ThinkingProvider               string
-	ThinkingLevels                 []tukemodel.ThinkingLevel
+	ThinkingLevels                 []tukamodel.ThinkingLevel
 	ThinkingReplay                 string
-	StrictToolSchema               tukemodel.SupportLevel
+	StrictToolSchema               tukamodel.SupportLevel
 	CacheWriteUsage                bool
 	SupportsPromptCacheKey         bool
 	PromptCacheSessionHeader       bool
@@ -109,11 +109,11 @@ type ProviderProfile struct {
 func openAIProfile() ProviderProfile {
 	return ProviderProfile{
 		ID: "openai", DisplayName: "OpenAI", ThinkingProvider: "openai",
-		ThinkingLevels: []tukemodel.ThinkingLevel{
-			tukemodel.ThinkingOff, tukemodel.ThinkingMinimal, tukemodel.ThinkingLow, tukemodel.ThinkingMedium,
-			tukemodel.ThinkingHigh, tukemodel.ThinkingXHigh, tukemodel.ThinkingMax,
+		ThinkingLevels: []tukamodel.ThinkingLevel{
+			tukamodel.ThinkingOff, tukamodel.ThinkingMinimal, tukamodel.ThinkingLow, tukamodel.ThinkingMedium,
+			tukamodel.ThinkingHigh, tukamodel.ThinkingXHigh, tukamodel.ThinkingMax,
 		},
-		ThinkingReplay: "encrypted_items", StrictToolSchema: tukemodel.Supported,
+		ThinkingReplay: "encrypted_items", StrictToolSchema: tukamodel.Supported,
 		CacheWriteUsage:        true,
 		SupportsPromptCacheKey: true, SupportsPromptCacheDiagnostics: true,
 		SupportsJSONObjectFormat: true,
@@ -144,7 +144,7 @@ func OpenAIOAuthProfile() ProviderProfile {
 func OpenCodeGoProfile() ProviderProfile {
 	return ProviderProfile{
 		ID: "opencode-go", DisplayName: "OpenCode Go", ThinkingProvider: "openai",
-		ThinkingReplay: "mixed_items", StrictToolSchema: tukemodel.Conditional,
+		ThinkingReplay: "mixed_items", StrictToolSchema: tukamodel.Conditional,
 		// Go translates both plaintext reasoning and opaque signatures, including
 		// signatures with an empty summary. Neither representation replaces the other.
 		SupportsEncryptedItems: true, ExposeReasoningText: true, OmitReasoningStatusReplay: true,
@@ -160,28 +160,28 @@ func DeepSeekProfile() ProviderProfile {
 	return ProviderProfile{
 		ID: "deepseek", DisplayName: "DeepSeek", ThinkingProvider: "deepseek_responses",
 		FixedModel: DeepSeekFlashModel,
-		ThinkingLevels: []tukemodel.ThinkingLevel{
-			tukemodel.ThinkingOff, tukemodel.ThinkingLow, tukemodel.ThinkingHigh, tukemodel.ThinkingMax,
+		ThinkingLevels: []tukamodel.ThinkingLevel{
+			tukamodel.ThinkingOff, tukamodel.ThinkingLow, tukamodel.ThinkingHigh, tukamodel.ThinkingMax,
 		},
-		ThinkingReplay: "plain_text_items", StrictToolSchema: tukemodel.Conditional,
+		ThinkingReplay: "plain_text_items", StrictToolSchema: tukamodel.Conditional,
 		CacheWriteUsage: false, ExposeReasoningText: true,
 	}
 }
 
 // GrokProfile configures the shared transport for the stateless
 // grok-gateway Responses endpoint. The gateway rejects stored responses and
-// previous_response_id, so Tuke persists and replays provider output items.
+// previous_response_id, so Tuka persists and replays provider output items.
 // Grok reasoning continuation is encrypted even though its display-safe
 // summary is plaintext; replay keeps encrypted-only items and removes the
 // output-only reasoning status field to match grok-build's input projection.
 func GrokProfile() ProviderProfile {
 	return ProviderProfile{
 		ID: "grok", DisplayName: "Grok", ThinkingProvider: "grok_responses",
-		ThinkingLevels: []tukemodel.ThinkingLevel{
-			tukemodel.ThinkingLow, tukemodel.ThinkingMedium,
-			tukemodel.ThinkingHigh, tukemodel.ThinkingXHigh,
+		ThinkingLevels: []tukamodel.ThinkingLevel{
+			tukamodel.ThinkingLow, tukamodel.ThinkingMedium,
+			tukamodel.ThinkingHigh, tukamodel.ThinkingXHigh,
 		},
-		ThinkingReplay: "encrypted_items", StrictToolSchema: tukemodel.Conditional,
+		ThinkingReplay: "encrypted_items", StrictToolSchema: tukamodel.Conditional,
 		CacheWriteUsage: false, SupportsReasoningSummary: true, ExposeReasoningText: true,
 		ReasoningSummary:          shared.ReasoningSummaryConcise,
 		SupportsPromptCacheKey:    true,
@@ -196,16 +196,16 @@ func GrokProfile() ProviderProfile {
 type Backend struct {
 	cfg     Config
 	profile ProviderProfile
-	models  []tukemodel.ModelDescriptor
+	models  []tukamodel.ModelDescriptor
 	// Learned only from explicit provider rejection; scoped to this endpoint.
-	minimumThinking sync.Map // model ID -> tukemodel.ThinkingLevel
+	minimumThinking sync.Map // model ID -> tukamodel.ThinkingLevel
 
 	cacheDiagMu         sync.Mutex
 	lastResponseByCache map[string]string
 	lastResponseOrder   []string
 }
 
-var _ tukemodel.LLMBackend = (*Backend)(nil)
+var _ tukamodel.LLMBackend = (*Backend)(nil)
 
 func New(cfg Config) (*Backend, error) {
 	profile := openAIProfile()
@@ -261,14 +261,14 @@ func New(cfg Config) (*Backend, error) {
 	if cfg.RequestTimeout <= 0 {
 		cfg.RequestTimeout = defaultRequestTimeout
 	}
-	capabilities := tukemodel.Capabilities{
-		Protocol:          tukemodel.ProtocolOpenAIResponses,
+	capabilities := tukamodel.Capabilities{
+		Protocol:          tukamodel.ProtocolOpenAIResponses,
 		Streaming:         true,
 		ToolCalls:         true,
 		ParallelToolCalls: true,
 		StrictToolSchema:  profile.StrictToolSchema,
-		Thinking:          tukemodel.Supported,
-		ThinkingLevels:    append([]tukemodel.ThinkingLevel(nil), profile.ThinkingLevels...),
+		Thinking:          tukamodel.Supported,
+		ThinkingLevels:    append([]tukamodel.ThinkingLevel(nil), profile.ThinkingLevels...),
 		ThinkingReplay:    profile.ThinkingReplay,
 		CacheReadUsage:    true,
 		CacheWriteUsage:   profile.CacheWriteUsage,
@@ -284,7 +284,7 @@ func New(cfg Config) (*Backend, error) {
 	return &Backend{
 		cfg:     cfg,
 		profile: profile,
-		models:  []tukemodel.ModelDescriptor{{ID: cfg.Model, Capabilities: capabilities}},
+		models:  []tukamodel.ModelDescriptor{{ID: cfg.Model, Capabilities: capabilities}},
 	}, nil
 }
 
@@ -302,31 +302,31 @@ func validateBaseURL(raw, provider string) (string, error) {
 }
 
 func (b *Backend) ID() string                  { return b.profile.ID }
-func (b *Backend) Kind() tukemodel.BackendKind { return tukemodel.BackendLLM }
+func (b *Backend) Kind() tukamodel.BackendKind { return tukamodel.BackendLLM }
 
-func (b *Backend) DiscoverModels(ctx context.Context) ([]tukemodel.ModelDescriptor, error) {
+func (b *Backend) DiscoverModels(ctx context.Context) ([]tukamodel.ModelDescriptor, error) {
 	if b.profile.FixedModel == "" || b.profile.ID == "deepseek" {
 		return b.listModels(ctx)
 	}
-	models := append([]tukemodel.ModelDescriptor(nil), b.models...)
+	models := append([]tukamodel.ModelDescriptor(nil), b.models...)
 	for index := range models {
 		models[index].Capabilities.ThinkingLevels = append(
-			[]tukemodel.ThinkingLevel(nil), models[index].Capabilities.ThinkingLevels...,
+			[]tukamodel.ThinkingLevel(nil), models[index].Capabilities.ThinkingLevels...,
 		)
 	}
 	return models, nil
 }
 
-func (b *Backend) Capabilities(_ context.Context, model string) (tukemodel.Capabilities, error) {
+func (b *Backend) Capabilities(_ context.Context, model string) (tukamodel.Capabilities, error) {
 	for _, descriptor := range b.models {
 		if descriptor.ID == model {
 			return descriptor.Capabilities, nil
 		}
 	}
-	return tukemodel.Capabilities{}, contracts.E(contracts.ErrInvalidArgument, "unknown "+b.profile.DisplayName+" model", nil)
+	return tukamodel.Capabilities{}, contracts.E(contracts.ErrInvalidArgument, "unknown "+b.profile.DisplayName+" model", nil)
 }
 
-func (b *Backend) Stream(ctx context.Context, req tukemodel.Request) (tukemodel.EventStream, error) {
+func (b *Backend) Stream(ctx context.Context, req tukamodel.Request) (tukamodel.EventStream, error) {
 	provider := b.profile.DisplayName
 	if ctx == nil {
 		return nil, contracts.E(contracts.ErrInvalidArgument, "nil request context", nil)
@@ -363,9 +363,9 @@ func (b *Backend) Stream(ctx context.Context, req tukemodel.Request) (tukemodel.
 	comparisonResponseID := b.comparisonResponseID(req)
 	req.PromptCacheComparisonResponseID = comparisonResponseID
 
-	if req.Thinking.Level == tukemodel.ThinkingOff && req.Thinking.AllowEnable {
+	if req.Thinking.Level == tukamodel.ThinkingOff && req.Thinking.AllowEnable {
 		if level, ok := b.minimumThinking.Load(req.Model); ok {
-			req.Thinking.Level = level.(tukemodel.ThinkingLevel)
+			req.Thinking.Level = level.(tukamodel.ThinkingLevel)
 		}
 	}
 	authRetried := false
@@ -436,7 +436,7 @@ func (b *Backend) Stream(ctx context.Context, req tukemodel.Request) (tukemodel.
 				}
 			}
 			if response.StatusCode == http.StatusBadRequest && b.profile.ThinkingProvider == "openai" &&
-				req.Thinking.Level == tukemodel.ThinkingOff && req.Thinking.AllowEnable {
+				req.Thinking.Level == tukamodel.ThinkingOff && req.Thinking.AllowEnable {
 				if level := minimumEffortFromRejection(raw); level != "" {
 					b.minimumThinking.Store(req.Model, level)
 					b.cfg.Logger.Info("model cannot disable reasoning; using minimum effort", "model", req.Model, "effort", level)
@@ -482,7 +482,7 @@ func (b *Backend) Stream(ctx context.Context, req tukemodel.Request) (tukemodel.
 		}
 		touch()
 		response.Body = &boundedReadCloser{source: providerhttp.WrapActivityReadCloser(response.Body, touch), remaining: b.cfg.MaxBody}
-		allowApplyPatch := b.profile.SupportsCodexApplyPatch && slices.ContainsFunc(req.Tools, func(tool tukemodel.ToolDefinition) bool {
+		allowApplyPatch := b.profile.SupportsCodexApplyPatch && slices.ContainsFunc(req.Tools, func(tool tukamodel.ToolDefinition) bool {
 			return tool.Name == codexApplyPatchName
 		})
 		return b.decode(requestCtx, stop, response, key, req.PromptCacheKey, comparisonResponseID,
@@ -492,7 +492,7 @@ func (b *Backend) Stream(ctx context.Context, req tukemodel.Request) (tukemodel.
 
 // Accept only the explicit OpenAI unsupported-none error. Unknown error formats
 // fail normally rather than guessing model capabilities or retrying other 400s.
-func minimumEffortFromRejection(raw []byte) tukemodel.ThinkingLevel {
+func minimumEffortFromRejection(raw []byte) tukamodel.ThinkingLevel {
 	var body struct {
 		Error struct{ Code, Param, Message string }
 	}
@@ -506,7 +506,7 @@ func minimumEffortFromRejection(raw []byte) tukemodel.ThinkingLevel {
 	if !ok || strings.Contains(supported, "'none'") {
 		return ""
 	}
-	for _, level := range []tukemodel.ThinkingLevel{tukemodel.ThinkingLow, tukemodel.ThinkingMedium, tukemodel.ThinkingHigh, tukemodel.ThinkingXHigh, tukemodel.ThinkingMax} {
+	for _, level := range []tukamodel.ThinkingLevel{tukamodel.ThinkingLow, tukamodel.ThinkingMedium, tukamodel.ThinkingHigh, tukamodel.ThinkingXHigh, tukamodel.ThinkingMax} {
 		if strings.Contains(supported, "'"+string(level)+"'") {
 			return level
 		}
@@ -550,11 +550,11 @@ func classifySIWCError(raw []byte) (contracts.ErrorCode, string, bool, bool) {
 	}
 }
 
-func (b *Backend) toWireRequest(req tukemodel.Request) (responses.ResponseNewParams, error) {
+func (b *Backend) toWireRequest(req tukamodel.Request) (responses.ResponseNewParams, error) {
 	return b.toWireRequestContext(context.Background(), req)
 }
 
-func (b *Backend) toWireRequestContext(ctx context.Context, req tukemodel.Request) (responses.ResponseNewParams, error) {
+func (b *Backend) toWireRequestContext(ctx context.Context, req tukamodel.Request) (responses.ResponseNewParams, error) {
 	wire := responses.ResponseNewParams{Model: shared.ResponsesModel(req.Model)}
 	if b.profile.SupportsJSONObjectFormat && req.ResponseMIMEType == "application/json" {
 		wire.Text.Format.OfJSONObject = &shared.ResponseFormatJSONObjectParam{}
@@ -602,7 +602,7 @@ func (b *Backend) toWireRequestContext(ctx context.Context, req tukemodel.Reques
 	}
 	for _, tool := range req.HostedTools {
 		switch tool.Type {
-		case tukemodel.HostedToolWebSearch:
+		case tukamodel.HostedToolWebSearch:
 			if tool.EnableVideoUnderstanding {
 				return responses.ResponseNewParams{}, contracts.E(
 					contracts.ErrInvalidArgument,
@@ -619,7 +619,7 @@ func (b *Backend) toWireRequestContext(ctx context.Context, req tukemodel.Reques
 			} else {
 				wire.Tools = append(wire.Tools, responses.ToolParamOfWebSearch(responses.WebSearchToolTypeWebSearch))
 			}
-		case tukemodel.HostedToolXSearch:
+		case tukamodel.HostedToolXSearch:
 			if !b.profile.SupportsXSearch {
 				return responses.ResponseNewParams{}, contracts.E(
 					contracts.ErrUnsupportedCapability,
@@ -642,7 +642,7 @@ func (b *Backend) toWireRequestContext(ctx context.Context, req tukemodel.Reques
 				return responses.ResponseNewParams{}, contracts.E(contracts.ErrInvalidArgument, "encode x_search hosted tool", err)
 			}
 			wire.Tools = append(wire.Tools, param.Override[responses.ToolUnionParam](json.RawMessage(payload)))
-		case tukemodel.HostedToolCode:
+		case tukamodel.HostedToolCode:
 			if tool.EnableImageUnderstanding || tool.EnableImageSearch || tool.EnableVideoUnderstanding {
 				return responses.ResponseNewParams{}, contracts.E(
 					contracts.ErrInvalidArgument,
@@ -694,7 +694,7 @@ func (b *Backend) toWireRequestContext(ctx context.Context, req tukemodel.Reques
 	}
 	if len(wire.Tools) > 0 {
 		wire.ParallelToolCalls = openai.Bool(true)
-		if req.ToolChoice == tukemodel.ToolChoiceNone {
+		if req.ToolChoice == tukamodel.ToolChoiceNone {
 			wire.ToolChoice = responses.ResponseNewParamsToolChoiceUnion{
 				OfToolChoiceMode: param.NewOpt(responses.ToolChoiceOptionsNone),
 			}
@@ -702,8 +702,8 @@ func (b *Backend) toWireRequestContext(ctx context.Context, req tukemodel.Reques
 	}
 	temperatureAllowed := true
 	omitOff := b.profile.OmitReasoningWhenOff && !strings.HasPrefix(req.Model, "grok-4.3")
-	if req.Thinking.Level != "" && req.Thinking.Level != tukemodel.ThinkingAuto && (req.Thinking.Level != tukemodel.ThinkingOff || !omitOff) {
-		effort, err := tukemodel.MapThinking(b.profile.ThinkingProvider, req.Thinking.Level, req.AllowDowngrade)
+	if req.Thinking.Level != "" && req.Thinking.Level != tukamodel.ThinkingAuto && (req.Thinking.Level != tukamodel.ThinkingOff || !omitOff) {
+		effort, err := tukamodel.MapThinking(b.profile.ThinkingProvider, req.Thinking.Level, req.AllowDowngrade)
 		if err != nil {
 			return responses.ResponseNewParams{}, err
 		}
@@ -728,7 +728,7 @@ func (b *Backend) toWireRequestContext(ctx context.Context, req tukemodel.Reques
 	}
 	if b.profile.ID == "openai" {
 		for _, tool := range req.HostedTools {
-			if tool.Type == tukemodel.HostedToolWebSearch {
+			if tool.Type == tukamodel.HostedToolWebSearch {
 				wire.Include = append(wire.Include, responses.ResponseIncludableWebSearchCallActionSources)
 				break
 			}
@@ -743,7 +743,7 @@ func marshalStreamingRequest(wire responses.ResponseNewParams) ([]byte, error) {
 		return nil, err
 	}
 	// The SDK's high-level NewStreaming method injects this transport flag.
-	// Tuke marshals the SDK params itself so its bounded SSE transport remains in control.
+	// Tuka marshals the SDK params itself so its bounded SSE transport remains in control.
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(payload, &fields); err != nil {
 		return nil, err
@@ -760,7 +760,7 @@ func (b *Backend) normalizedReplay(rawItems json.RawMessage) ([]responses.Respon
 	if err := json.Unmarshal(rawItems, &opaque); err != nil {
 		return nil, contracts.E(contracts.ErrInvalidArgument, "decode "+b.profile.DisplayName+" continuation items", err)
 	}
-	// Older Tuke releases could persist both a provisional and a completed
+	// Older Tuka releases could persist both a provisional and a completed
 	// encrypted snapshot for the same streamed output item. Normalize again at
 	// replay time so existing sessions self-heal without rewriting their event
 	// history. The last revision for an ID wins while retaining the item's first
@@ -864,7 +864,7 @@ func assistantMessage(text, id string, phase responses.ResponseOutputMessagePhas
 	return item
 }
 
-func (b *Backend) responseInputItems(ctx context.Context, message tukemodel.Message) (responses.ResponseInputParam, error) {
+func (b *Backend) responseInputItems(ctx context.Context, message tukamodel.Message) (responses.ResponseInputParam, error) {
 	var items responses.ResponseInputParam
 	replay, err := b.normalizedReplay(message.RawItems)
 	if err != nil {
@@ -1052,13 +1052,13 @@ func omitReasoningReplayStatus(raw json.RawMessage) (json.RawMessage, error) {
 
 // PromptInput uses the same replay deduplication as the wire encoder.
 // Ciphertext is represented by a fixed reserve, not fed to the tokenizer.
-func (b *Backend) PromptInput(req tukemodel.Request) (tukemodel.Request, error) {
+func (b *Backend) PromptInput(req tukamodel.Request) (tukamodel.Request, error) {
 	req.Messages = slices.Clone(req.Messages)
 	for i := range req.Messages {
 		msg := &req.Messages[i]
 		replay, err := b.normalizedReplay(msg.RawItems)
 		if err != nil {
-			return tukemodel.Request{}, err
+			return tukamodel.Request{}, err
 		}
 		msg.RawItems = nil
 		for _, item := range replay {
@@ -1233,7 +1233,7 @@ type responseCitationSlot struct {
 }
 
 type responseCitationCollector struct {
-	citations  map[responseCitationSlot]tukemodel.Citation
+	citations  map[responseCitationSlot]tukamodel.Citation
 	order      []responseCitationSlot
 	textLength map[responseContentLocation]int64
 	textOrder  []responseContentLocation
@@ -1241,7 +1241,7 @@ type responseCitationCollector struct {
 
 func newResponseCitationCollector() *responseCitationCollector {
 	return &responseCitationCollector{
-		citations:  make(map[responseCitationSlot]tukemodel.Citation),
+		citations:  make(map[responseCitationSlot]tukamodel.Citation),
 		textLength: make(map[responseContentLocation]int64),
 	}
 }
@@ -1273,7 +1273,7 @@ func (c *responseCitationCollector) add(
 	if _, exists := c.citations[slot]; !exists {
 		c.order = append(c.order, slot)
 	}
-	c.citations[slot] = tukemodel.Citation{
+	c.citations[slot] = tukamodel.Citation{
 		StartIndex: annotation.StartIndex,
 		EndIndex:   annotation.EndIndex,
 		Title:      strings.TrimSpace(annotation.Title),
@@ -1302,7 +1302,7 @@ func (c *responseCitationCollector) addStream(
 // and converts each content-local range into the concatenated visible-text
 // coordinate space used by the ADK response. Invalid citation metadata is
 // non-essential and is dropped without discarding the provider's answer.
-func (c *responseCitationCollector) normalized(resp responses.Response) ([]tukemodel.Citation, int) {
+func (c *responseCitationCollector) normalized(resp responses.Response) ([]tukamodel.Citation, int) {
 	baseByLocation := make(map[responseContentLocation]int64)
 	lengthByLocation := make(map[responseContentLocation]int64)
 	invalid := 0
@@ -1350,7 +1350,7 @@ func (c *responseCitationCollector) normalized(resp responses.Response) ([]tukem
 		}
 		return left.annotationIndex < right.annotationIndex
 	})
-	result := make([]tukemodel.Citation, 0, len(slots))
+	result := make([]tukamodel.Citation, 0, len(slots))
 	seen := make(map[string]struct{}, len(slots))
 	for _, slot := range slots {
 		citation := c.citations[slot]
@@ -1374,8 +1374,8 @@ func (c *responseCitationCollector) normalized(resp responses.Response) ([]tukem
 	return result, invalid
 }
 
-func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, response *http.Response, secret, promptCacheKey, comparisonResponseID string, allowInitialCount, allowApplyPatch bool) tukemodel.EventStream {
-	return func(yield func(tukemodel.StreamEvent, error) bool) {
+func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, response *http.Response, secret, promptCacheKey, comparisonResponseID string, allowInitialCount, allowApplyPatch bool) tukamodel.EventStream {
+	return func(yield func(tukamodel.StreamEvent, error) bool) {
 		defer cancel()
 		provider := b.profile.DisplayName
 		started := false
@@ -1404,10 +1404,10 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 		}
 
 		fail := func(code contracts.ErrorCode, message string, cause error) {
-			yield(tukemodel.StreamEvent{}, contracts.E(code, message, cause))
+			yield(tukamodel.StreamEvent{}, contracts.E(code, message, cause))
 		}
 		failProvider := func(code contracts.ErrorCode, message string) {
-			yield(tukemodel.StreamEvent{}, &contracts.Error{
+			yield(tukamodel.StreamEvent{}, &contracts.Error{
 				Code: code, Message: message,
 				Retryable: code == contracts.ErrUnavailable || code == contracts.ErrRateLimited || code == contracts.ErrTimeout,
 			})
@@ -1444,14 +1444,14 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 				return true
 			}
 			started = true
-			return yield(tukemodel.StreamEvent{
-				Type: tukemodel.EventResponseStart, ResponseID: resp.ID, Model: string(resp.Model), RawType: "response.created",
+			return yield(tukamodel.StreamEvent{
+				Type: tukamodel.EventResponseStart, ResponseID: resp.ID, Model: string(resp.Model), RawType: "response.created",
 			}, nil)
 		}
 		isPatchCall := func(item responses.ResponseOutputItemUnion) bool {
 			return allowApplyPatch && item.Type == "custom_tool_call" && item.Name == codexApplyPatchName
 		}
-		var sources tukemodel.SearchSources
+		var sources tukamodel.SearchSources
 		ranHostedTool := false
 		captureItem := func(index int, item responses.ResponseOutputItemUnion) (responses.ResponseOutputItemUnion, error) {
 			raw := json.RawMessage(item.RawJSON())
@@ -1464,9 +1464,9 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 				// Compatible providers can return titles and results absent from the SDK union.
 				var search struct {
 					Action struct {
-						Sources []tukemodel.SearchSource `json:"sources"`
+						Sources []tukamodel.SearchSource `json:"sources"`
 					} `json:"action"`
-					Results []tukemodel.SearchSource `json:"results"`
+					Results []tukamodel.SearchSource `json:"results"`
 				}
 				sources.Add(item.Action.URL, "")
 				_ = json.Unmarshal(raw, &search)
@@ -1532,7 +1532,7 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 			if rawType == "" {
 				rawType = thinkingEndRawType
 			}
-			return yield(tukemodel.StreamEvent{Type: tukemodel.EventThinkingEnd, RawType: rawType}, nil)
+			return yield(tukamodel.StreamEvent{Type: tukamodel.EventThinkingEnd, RawType: rawType}, nil)
 		}
 		closeText := func(rawType string) bool {
 			if !textStarted {
@@ -1543,7 +1543,7 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 			if rawType == "" {
 				rawType = textEndRawType
 			}
-			return yield(tukemodel.StreamEvent{Type: tukemodel.EventTextEnd, RawType: rawType}, nil)
+			return yield(tukamodel.StreamEvent{Type: tukamodel.EventTextEnd, RawType: rawType}, nil)
 		}
 		// Some Responses endpoints send the text only in the completed item.
 		// Fill it in once, even when both item.done and response.completed arrive.
@@ -1567,9 +1567,9 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 				return true
 			}
 			return closeThinking("") && closeText("") &&
-				yield(tukemodel.StreamEvent{Type: tukemodel.EventTextStart, ItemID: item.ID, Index: index, RawType: rawType}, nil) &&
-				yield(tukemodel.StreamEvent{Type: tukemodel.EventTextDelta, ItemID: item.ID, Index: index, Delta: msg.text.String(), RawType: rawType}, nil) &&
-				yield(tukemodel.StreamEvent{Type: tukemodel.EventTextEnd, ItemID: item.ID, Index: index, RawType: rawType}, nil)
+				yield(tukamodel.StreamEvent{Type: tukamodel.EventTextStart, ItemID: item.ID, Index: index, RawType: rawType}, nil) &&
+				yield(tukamodel.StreamEvent{Type: tukamodel.EventTextDelta, ItemID: item.ID, Index: index, Delta: msg.text.String(), RawType: rawType}, nil) &&
+				yield(tukamodel.StreamEvent{Type: tukamodel.EventTextEnd, ItemID: item.ID, Index: index, RawType: rawType}, nil)
 		}
 		emitHostedStatus := func(index int, name, callID, status, rawType string) bool {
 			ranHostedTool = true
@@ -1581,9 +1581,9 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 					return false
 				}
 			}
-			return yield(tukemodel.StreamEvent{
-				Type: tukemodel.EventHostedToolStatus, ItemID: callID, Index: index,
-				HostedTool: &tukemodel.HostedToolStatus{
+			return yield(tukamodel.StreamEvent{
+				Type: tukamodel.EventHostedToolStatus, ItemID: callID, Index: index,
+				HostedTool: &tukamodel.HostedToolStatus{
 					Name: name, CallID: callID, Status: status,
 				},
 				RawType: rawType,
@@ -1600,8 +1600,8 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 					return nil, false
 				}
 				acc.start = true
-				if !yield(tukemodel.StreamEvent{
-					Type: tukemodel.EventToolCallStart, ItemID: itemID, Index: index, RawType: rawType,
+				if !yield(tukamodel.StreamEvent{
+					Type: tukamodel.EventToolCallStart, ItemID: itemID, Index: index, RawType: rawType,
 				}, nil) {
 					return nil, false
 				}
@@ -1654,10 +1654,10 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 				// Some compatible endpoints report the same completed call under a
 				// different output index, occasionally with inconsistent duplicate
 				// content. Keep the first usable call and never execute an ID twice.
-				return yield(tukemodel.StreamEvent{
-					Type: tukemodel.EventProtocolAnomaly,
-					Anomaly: &tukemodel.ProtocolAnomaly{
-						Code: tukemodel.ProtocolAnomalyDuplicateFunctionCallID,
+				return yield(tukamodel.StreamEvent{
+					Type: tukamodel.EventProtocolAnomaly,
+					Anomaly: &tukamodel.ProtocolAnomaly{
+						Code: tukamodel.ProtocolAnomalyDuplicateFunctionCallID,
 					},
 					RawType: rawType,
 				}, nil)
@@ -1666,9 +1666,9 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 			if b.profile.OrderedReplay {
 				opaqueItems[index], _ = json.Marshal(map[string]string{"type": "function_call", "call_id": acc.id})
 			}
-			return yield(tukemodel.StreamEvent{
-				Type: tukemodel.EventToolCallEnd, Index: index, ItemID: item.ID,
-				ToolCall: &tukemodel.ToolCall{ID: acc.id, Name: acc.name, Arguments: arguments},
+			return yield(tukamodel.StreamEvent{
+				Type: tukamodel.EventToolCallEnd, Index: index, ItemID: item.ID,
+				ToolCall: &tukamodel.ToolCall{ID: acc.id, Name: acc.name, Arguments: arguments},
 				RawType:  "response.output_item.done",
 			}, nil)
 		}
@@ -1709,10 +1709,10 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 			}
 			normalizedCitations, invalidCitations := citations.normalized(resp)
 			for range invalidCitations {
-				if !yield(tukemodel.StreamEvent{
-					Type: tukemodel.EventProtocolAnomaly,
-					Anomaly: &tukemodel.ProtocolAnomaly{
-						Code: tukemodel.ProtocolAnomalyInvalidCitation,
+				if !yield(tukamodel.StreamEvent{
+					Type: tukamodel.EventProtocolAnomaly,
+					Anomaly: &tukamodel.ProtocolAnomaly{
+						Code: tukamodel.ProtocolAnomalyInvalidCitation,
 					},
 					RawType: "response.completed",
 				}, nil) {
@@ -1737,7 +1737,7 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 					CacheReadTokens:  resp.Usage.InputTokensDetails.CachedTokens,
 					CacheWriteTokens: resp.Usage.InputTokensDetails.CacheWriteTokens,
 				}.Normalized()
-				usageEvent := tukemodel.StreamEvent{Type: tukemodel.EventUsage, Usage: &usage, RawType: "response.completed"}
+				usageEvent := tukamodel.StreamEvent{Type: tukamodel.EventUsage, Usage: &usage, RawType: "response.completed"}
 				samePrompt := true
 				if b.profile.ID == "grok" {
 					input, output, ok := grokContextWindow(resp.Usage)
@@ -1780,7 +1780,7 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 			if b.cfg.EnablePromptCacheDiagnostics && b.profile.SupportsPromptCacheDiagnostics && promptCacheKey != "" && resp.ID != "" {
 				b.recordResponseID(promptCacheKey, resp.ID)
 			}
-			var cacheDiagnostics *tukemodel.PromptCacheDiagnostics
+			var cacheDiagnostics *tukamodel.PromptCacheDiagnostics
 			if resp.JSON.PromptCacheDiagnostics.Valid() {
 				cacheDiagnostics = extractPromptCacheDiagnostics(resp.PromptCacheDiagnostics)
 				if cacheDiagnostics != nil {
@@ -1804,10 +1804,10 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 					}
 				}
 			}
-			return yield(tukemodel.StreamEvent{
-				Type: tukemodel.EventResponseDone, ResponseID: resp.ID, Model: string(resp.Model),
+			return yield(tukamodel.StreamEvent{
+				Type: tukamodel.EventResponseDone, ResponseID: resp.ID, Model: string(resp.Model),
 				ModelVersion: string(resp.Model),
-				Finish:       &tukemodel.Finish{Reason: reason}, Citations: normalizedCitations, SearchSources: sources,
+				Finish:       &tukamodel.Finish{Reason: reason}, Citations: normalizedCitations, SearchSources: sources,
 				PromptCacheDiagnostics: cacheDiagnostics,
 				OpaqueItems:            opaque, RawType: "response.completed",
 			}, nil)
@@ -1816,17 +1816,17 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 		for event, decodeErr := range sse.Decode(ctx, response.Body, b.cfg.MaxEventBytes) {
 			if decodeErr != nil {
 				if ctx.Err() != nil {
-					yield(tukemodel.StreamEvent{}, contracts.ContextError(provider+" stream", ctx.Err()))
+					yield(tukamodel.StreamEvent{}, contracts.ContextError(provider+" stream", ctx.Err()))
 				} else if errors.Is(decodeErr, context.DeadlineExceeded) {
 					b.cfg.Logger.WarnContext(ctx, provider+" event stream timed out",
 						"error", decodeErr,
 						"model", b.cfg.Model,
 					)
-					yield(tukemodel.StreamEvent{}, &contracts.Error{
+					yield(tukamodel.StreamEvent{}, &contracts.Error{
 						Code: contracts.ErrTimeout, Message: provider + " event stream timed out", Cause: decodeErr, Retryable: true,
 					})
 				} else if errors.Is(decodeErr, context.Canceled) {
-					yield(tukemodel.StreamEvent{}, contracts.ContextError(provider+" stream", context.Canceled))
+					yield(tukamodel.StreamEvent{}, contracts.ContextError(provider+" stream", context.Canceled))
 				} else if errors.Is(decodeErr, sse.ErrEventTooLarge) || errors.Is(decodeErr, errResponseTooLarge) {
 					fail(contracts.ErrOutputLimit, provider+" response exceeded configured limit", decodeErr)
 				} else if errors.Is(decodeErr, sse.ErrInvalidUTF8) {
@@ -1836,7 +1836,7 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 						"error", decodeErr,
 						"model", b.cfg.Model,
 					)
-					yield(tukemodel.StreamEvent{}, &contracts.Error{
+					yield(tukamodel.StreamEvent{}, &contracts.Error{
 						Code: contracts.ErrUnavailable, Message: provider + " event stream interrupted", Cause: decodeErr, Retryable: true,
 					})
 				}
@@ -1943,11 +1943,11 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 				if !thinkingStarted {
 					thinkingStarted = true
 					thinkingOutputIndex = index
-					if !yield(tukemodel.StreamEvent{Type: tukemodel.EventThinkingStart, ItemID: payload.ItemID, Index: index, RawType: payload.Type}, nil) {
+					if !yield(tukamodel.StreamEvent{Type: tukamodel.EventThinkingStart, ItemID: payload.ItemID, Index: index, RawType: payload.Type}, nil) {
 						return
 					}
 				}
-				if payload.Delta != "" && !yield(tukemodel.StreamEvent{Type: tukemodel.EventThinkingDelta, ItemID: payload.ItemID, Index: index, Delta: payload.Delta, RawType: payload.Type}, nil) {
+				if payload.Delta != "" && !yield(tukamodel.StreamEvent{Type: tukamodel.EventThinkingDelta, ItemID: payload.ItemID, Index: index, Delta: payload.Delta, RawType: payload.Type}, nil) {
 					return
 				}
 			case "response.reasoning_text.delta":
@@ -1967,11 +1967,11 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 				if !thinkingStarted {
 					thinkingStarted = true
 					thinkingOutputIndex = index
-					if !yield(tukemodel.StreamEvent{Type: tukemodel.EventThinkingStart, ItemID: payload.ItemID, Index: index, RawType: payload.Type}, nil) {
+					if !yield(tukamodel.StreamEvent{Type: tukamodel.EventThinkingStart, ItemID: payload.ItemID, Index: index, RawType: payload.Type}, nil) {
 						return
 					}
 				}
-				if payload.Delta != "" && !yield(tukemodel.StreamEvent{Type: tukemodel.EventThinkingDelta, ItemID: payload.ItemID, Index: index, Delta: payload.Delta, RawType: payload.Type}, nil) {
+				if payload.Delta != "" && !yield(tukamodel.StreamEvent{Type: tukamodel.EventThinkingDelta, ItemID: payload.ItemID, Index: index, Delta: payload.Delta, RawType: payload.Type}, nil) {
 					return
 				}
 			case "response.output_text.delta", "response.refusal.delta":
@@ -2001,11 +2001,11 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 				if !textStarted {
 					textStarted = true
 					textOutputIndex = index
-					if !yield(tukemodel.StreamEvent{Type: tukemodel.EventTextStart, ItemID: payload.ItemID, Index: index, RawType: payload.Type}, nil) {
+					if !yield(tukamodel.StreamEvent{Type: tukamodel.EventTextStart, ItemID: payload.ItemID, Index: index, RawType: payload.Type}, nil) {
 						return
 					}
 				}
-				if payload.Delta != "" && !yield(tukemodel.StreamEvent{Type: tukemodel.EventTextDelta, ItemID: payload.ItemID, Index: index, Delta: payload.Delta, RawType: payload.Type}, nil) {
+				if payload.Delta != "" && !yield(tukamodel.StreamEvent{Type: tukamodel.EventTextDelta, ItemID: payload.ItemID, Index: index, Delta: payload.Delta, RawType: payload.Type}, nil) {
 					return
 				}
 			case "response.output_text.annotation.added":
@@ -2020,10 +2020,10 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 					payload.AnnotationIndex,
 					payload.Annotation,
 				) {
-					if !yield(tukemodel.StreamEvent{
-						Type: tukemodel.EventProtocolAnomaly,
-						Anomaly: &tukemodel.ProtocolAnomaly{
-							Code: tukemodel.ProtocolAnomalyInvalidCitation,
+					if !yield(tukamodel.StreamEvent{
+						Type: tukamodel.EventProtocolAnomaly,
+						Anomaly: &tukamodel.ProtocolAnomaly{
+							Code: tukamodel.ProtocolAnomalyInvalidCitation,
 						},
 						RawType: payload.Type,
 					}, nil) {
@@ -2099,7 +2099,7 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 					return
 				}
 				acc.args.WriteString(payload.Delta)
-				if payload.Delta != "" && !yield(tukemodel.StreamEvent{Type: tukemodel.EventToolCallDelta, ItemID: payload.ItemID, Index: index, Delta: payload.Delta, RawType: payload.Type}, nil) {
+				if payload.Delta != "" && !yield(tukamodel.StreamEvent{Type: tukamodel.EventToolCallDelta, ItemID: payload.ItemID, Index: index, Delta: payload.Delta, RawType: payload.Type}, nil) {
 					return
 				}
 			case "response.function_call_arguments.done":
@@ -2231,7 +2231,7 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 			return
 		}
 		if ctx.Err() != nil {
-			yield(tukemodel.StreamEvent{}, contracts.ContextError(provider+" stream", ctx.Err()))
+			yield(tukamodel.StreamEvent{}, contracts.ContextError(provider+" stream", ctx.Err()))
 			return
 		}
 		b.cfg.Logger.WarnContext(ctx, provider+" stream ended before a terminal response event",
@@ -2240,7 +2240,7 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 			"thinking_started", thinkingStarted,
 			"model", b.cfg.Model,
 		)
-		yield(tukemodel.StreamEvent{}, &contracts.Error{
+		yield(tukamodel.StreamEvent{}, &contracts.Error{
 			Code:      contracts.ErrProviderProtocol,
 			Message:   provider + " stream ended before a terminal response event",
 			Retryable: true,
@@ -2336,7 +2336,7 @@ func isContextOverflowMessage(code, message string) bool {
 	return false
 }
 
-func (b *Backend) comparisonResponseID(req tukemodel.Request) string {
+func (b *Backend) comparisonResponseID(req tukamodel.Request) string {
 	if !b.profile.SupportsPromptCacheDiagnostics {
 		return ""
 	}
@@ -2371,12 +2371,12 @@ func (b *Backend) recordResponseID(cacheKey, responseID string) {
 	b.lastResponseByCache[cacheKey] = responseID
 }
 
-func extractPromptCacheDiagnostics(raw responses.ResponsePromptCacheDiagnosticsUnion) *tukemodel.PromptCacheDiagnostics {
+func extractPromptCacheDiagnostics(raw responses.ResponsePromptCacheDiagnosticsUnion) *tukamodel.PromptCacheDiagnostics {
 	diagType := strings.TrimSpace(raw.Type)
 	if diagType == "" {
 		return nil
 	}
-	out := &tukemodel.PromptCacheDiagnostics{Type: diagType}
+	out := &tukamodel.PromptCacheDiagnostics{Type: diagType}
 	if miss, ok := raw.AsAny().(responses.ResponsePromptCacheDiagnosticsCacheMiss); ok {
 		out.Reason = strings.TrimSpace(miss.Reason)
 		out.CacheMissedTokens = miss.CacheMissedTokens

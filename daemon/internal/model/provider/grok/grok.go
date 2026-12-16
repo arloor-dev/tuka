@@ -1,4 +1,4 @@
-// Package grok supplies xAI Grok defaults while reusing Tuke's shared
+// Package grok supplies xAI Grok defaults while reusing Tuka's shared
 // Responses HTTP/SSE adapter with Grok-specific stateless replay rules.
 package grok
 

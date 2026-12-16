@@ -14,13 +14,13 @@ import {
 import { validateStableMediaURL } from "~/lib/media-gateway.server";
 import {
   agentUnauthorizedResponse,
-  fetchFromTuke,
-  forwardTukeResponse,
+  fetchFromTuka,
+  forwardTukaResponse,
   getAuthenticatedAgentUserId,
   makeAbortSafeStream,
   readBoundedJson,
-  tukeUnavailableResponse,
-} from "~/lib/tuke-agent.server";
+  tukaUnavailableResponse,
+} from "~/lib/tuka-agent.server";
 
 const MAX_MESSAGE_LENGTH = 32_000;
 const MAX_SESSION_ID_LENGTH = 200;
@@ -226,7 +226,7 @@ export async function action({ request }: ActionFunctionArgs) {
         { status: 413 }
       );
     }
-    const { response } = await fetchFromTuke(
+    const { response } = await fetchFromTuka(
       request,
       userId,
       "/api/chat/run_sse",
@@ -248,7 +248,7 @@ export async function action({ request }: ActionFunctionArgs) {
         })
       : response;
 
-    return forwardTukeResponse(safeResponse, {
+    return forwardTukaResponse(safeResponse, {
       "Cache-Control": "no-cache, no-store, no-transform",
       "Content-Type":
         safeResponse.headers.get("Content-Type") ||
@@ -256,6 +256,6 @@ export async function action({ request }: ActionFunctionArgs) {
       "X-Accel-Buffering": "no",
     });
   } catch (error) {
-    return tukeUnavailableResponse(error);
+    return tukaUnavailableResponse(error);
   }
 }

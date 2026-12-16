@@ -53,7 +53,7 @@ class AgentMemoriesTest {
         assertNotNull(validateAgentMemoryDraft(draft.copy(summary = " ")))
         val project = validateAgentMemoryDraft(draft.copy(category = "project"))
         assertTrue(project.orEmpty().contains("global"))
-        assertNull(validateAgentMemoryDraft(draft.copy(category = "project", scope = "stock-project")))
+        assertNull(validateAgentMemoryDraft(draft.copy(category = "project", scope = "tuka")))
         assertNotNull(validateAgentMemoryDraft(draft.copy(body = "x".repeat(33 * 1024))))
     }
 

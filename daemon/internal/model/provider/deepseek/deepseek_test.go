@@ -12,7 +12,7 @@ import (
 	"testing"
 
 	"github.com/arloor/tuka/daemon/internal/contracts"
-	tukemodel "github.com/arloor/tuka/daemon/internal/model"
+	tukamodel "github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/model/contextusage"
 )
 
@@ -27,8 +27,8 @@ func TestDefaultsAndCapabilities(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if DefaultModel != "deepseek-flash" || capabilities.Protocol != tukemodel.ProtocolOpenAIResponses ||
-		!capabilities.Streaming || !capabilities.ToolCalls || capabilities.Thinking != tukemodel.Supported ||
+	if DefaultModel != "deepseek-flash" || capabilities.Protocol != tukamodel.ProtocolOpenAIResponses ||
+		!capabilities.Streaming || !capabilities.ToolCalls || capabilities.Thinking != tukamodel.Supported ||
 		capabilities.MaxContextTokens != DefaultMaxContextTokens || capabilities.Continuation != "client_items" ||
 		capabilities.ThinkingReplay != "plain_text_items" || capabilities.CacheWriteUsage {
 		t.Fatalf("default=%q capabilities=%#v", DefaultModel, capabilities)
@@ -77,17 +77,17 @@ func TestFlashIsTheOnlyModel(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		model     string
-		images    []tukemodel.ImageInput
+		images    []tukamodel.ImageInput
 		wantImage string
 	}{
 		{name: "text defaults to Flash"},
-		{name: "inline image uses Flash", model: DefaultModel, images: []tukemodel.ImageInput{{Data: []byte("png-bytes"), MIMEType: "image/png"}}, wantImage: "data:image/png;base64,cG5nLWJ5dGVz"},
-		{name: "image URL uses Flash", model: DefaultModel, images: []tukemodel.ImageInput{{URL: "https://example.com/cat.png", MIMEType: "image/png"}}, wantImage: "https://example.com/cat.png"},
+		{name: "inline image uses Flash", model: DefaultModel, images: []tukamodel.ImageInput{{Data: []byte("png-bytes"), MIMEType: "image/png"}}, wantImage: "data:image/png;base64,cG5nLWJ5dGVz"},
+		{name: "image URL uses Flash", model: DefaultModel, images: []tukamodel.ImageInput{{URL: "https://example.com/cat.png", MIMEType: "image/png"}}, wantImage: "https://example.com/cat.png"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			stream, err := backend.Stream(t.Context(), tukemodel.Request{
+			stream, err := backend.Stream(t.Context(), tukamodel.Request{
 				Model:    tc.model,
-				Messages: []tukemodel.Message{{Role: "user", Content: tc.name, Images: tc.images}},
+				Messages: []tukamodel.Message{{Role: "user", Content: tc.name, Images: tc.images}},
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -112,7 +112,7 @@ func TestFlashIsTheOnlyModel(t *testing.T) {
 		})
 	}
 	for _, model := range []string{"deepseek-v4-pro", "deepseek-v4-flash-vision-exp"} {
-		_, err := backend.Stream(t.Context(), tukemodel.Request{Model: model})
+		_, err := backend.Stream(t.Context(), tukamodel.Request{Model: model})
 		if contracts.CodeOf(err) != contracts.ErrInvalidArgument {
 			t.Errorf("Stream(%q) error = %v, want invalid argument", model, err)
 		}
@@ -217,16 +217,16 @@ func TestResponsesRequestDecodingAndStatelessReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	request := tukemodel.Request{
+	request := tukamodel.Request{
 		Model: DefaultModel, PromptCacheKey: "must-be-omitted",
-		Messages:    []tukemodel.Message{{Role: "user", Content: "请搜索最新信息"}},
-		HostedTools: []tukemodel.HostedToolDefinition{{Type: tukemodel.HostedToolWebSearch}},
-		Thinking:    tukemodel.ThinkingRequest{Level: tukemodel.ThinkingHigh, Summary: true, PreserveItems: true},
+		Messages:    []tukamodel.Message{{Role: "user", Content: "请搜索最新信息"}},
+		HostedTools: []tukamodel.HostedToolDefinition{{Type: tukamodel.HostedToolWebSearch}},
+		Thinking:    tukamodel.ThinkingRequest{Level: tukamodel.ThinkingHigh, Summary: true, PreserveItems: true},
 	}
 	var replay json.RawMessage
 	for attempt := 1; attempt <= 2; attempt++ {
 		if len(replay) > 0 {
-			request.Messages = []tukemodel.Message{{Role: "assistant", RawItems: replay}, {Role: "user", Content: "继续"}}
+			request.Messages = []tukamodel.Message{{Role: "assistant", RawItems: replay}, {Role: "user", Content: "继续"}}
 		}
 		stream, streamErr := backend.Stream(context.Background(), request)
 		if streamErr != nil {
@@ -239,13 +239,13 @@ func TestResponsesRequestDecodingAndStatelessReplay(t *testing.T) {
 				t.Fatal(eventErr)
 			}
 			switch event.Type {
-			case tukemodel.EventThinkingDelta:
+			case tukamodel.EventThinkingDelta:
 				thinking.WriteString(event.Delta)
-			case tukemodel.EventTextDelta:
+			case tukamodel.EventTextDelta:
 				text.WriteString(event.Delta)
-			case tukemodel.EventHostedToolStatus:
+			case tukamodel.EventHostedToolStatus:
 				hostedStatus = event.HostedTool != nil && event.HostedTool.Name == "web_search"
-			case tukemodel.EventResponseDone:
+			case tukamodel.EventResponseDone:
 				replay, _ = json.Marshal(event.OpaqueItems)
 			}
 		}
@@ -285,7 +285,7 @@ func TestPromptInputCountsPlaintextReasoningReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	reasoning := strings.Repeat(" replayed reasoning", 1500)
-	request := tukemodel.Request{Model: DefaultModel, Messages: []tukemodel.Message{{
+	request := tukamodel.Request{Model: DefaultModel, Messages: []tukamodel.Message{{
 		Role: "assistant", Content: "answer",
 		RawItems: json.RawMessage(`[
 			{"type":"reasoning","id":"rs_1","content":[{"type":"reasoning_text","text":"stale"}]},

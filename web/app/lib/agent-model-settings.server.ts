@@ -1,7 +1,7 @@
 import { executeQuerySingle, pool } from "~/lib/db.server";
-import { fetchTukeModelCatalog } from "~/lib/tuke-agent.server";
+import { fetchTukaModelCatalog } from "~/lib/tuka-agent.server";
 
-// The model list is owned by tuke: it reports which providers its process
+// The model list is owned by tuka: it reports which providers its process
 // actually assembled. This module only layers the per-user default on top.
 export interface AgentModelNames {
   defaultModel: string;
@@ -9,7 +9,7 @@ export interface AgentModelNames {
 }
 
 export async function getAgentModelNames(): Promise<AgentModelNames> {
-  const catalog = await fetchTukeModelCatalog();
+  const catalog = await fetchTukaModelCatalog();
   return {
     defaultModel: catalog.defaultModel,
     models: catalog.models.map((model) => model.name),

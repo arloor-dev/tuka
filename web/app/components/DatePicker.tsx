@@ -111,7 +111,7 @@ export function RangeDatePicker({ className }: { className?: string }) {
             onSelect={handleDateChange}
             numberOfMonths={2}
             disabled={{ after: todayStart }}
-            className="tuke-day-picker"
+            className="tuka-day-picker"
           />
         </div>
       )}
@@ -258,7 +258,7 @@ export function MyDatePicker() {
               if (next) navigateToDate(next);
             }}
             disabled={{ after: today }}
-            className="tuke-day-picker"
+            className="tuka-day-picker"
           />
           <div className="mt-2 flex items-center justify-between border-t border-slate-100 pt-2.5">
             <button

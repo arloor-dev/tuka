@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/contracts"
-	tukemodel "github.com/arloor/tuka/daemon/internal/model"
+	tukamodel "github.com/arloor/tuka/daemon/internal/model"
 )
 
 const liveCodexGatewayModel = "gpt-5.6-sol"
@@ -27,12 +27,12 @@ func TestLiveCodexGatewayEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	wire, err := backend.toWireRequest(tukemodel.Request{
+	wire, err := backend.toWireRequest(tukamodel.Request{
 		Model: model,
-		Messages: []tukemodel.Message{{
+		Messages: []tukamodel.Message{{
 			Role: "user", Content: "Reply with exactly the token GATEWAY_E2E_OK and nothing else.",
 		}},
-		Thinking:       tukemodel.ThinkingRequest{Level: tukemodel.ThinkingLow, PreserveItems: true},
+		Thinking:       tukamodel.ThinkingRequest{Level: tukamodel.ThinkingLow, PreserveItems: true},
 		PromptCacheKey: "tuke-codex-gateway-e2e",
 		Store:          false,
 	})
@@ -48,12 +48,12 @@ func TestLiveCodexGatewayEndToEnd(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
-	first := streamTurn(t, ctx, backend, tukemodel.Request{
+	first := streamTurn(t, ctx, backend, tukamodel.Request{
 		Model: model,
-		Messages: []tukemodel.Message{{
+		Messages: []tukamodel.Message{{
 			Role: "user", Content: "Reply with exactly the token GATEWAY_E2E_OK and nothing else.",
 		}},
-		Thinking:       tukemodel.ThinkingRequest{Level: tukemodel.ThinkingLow, PreserveItems: true},
+		Thinking:       tukamodel.ThinkingRequest{Level: tukamodel.ThinkingLow, PreserveItems: true},
 		PromptCacheKey: "tuke-codex-gateway-e2e",
 		Store:          false,
 		RequestID:      "tuke-e2e-1",
@@ -68,14 +68,14 @@ func TestLiveCodexGatewayEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	secondReq := tukemodel.Request{
+	secondReq := tukamodel.Request{
 		Model: model,
-		Messages: []tukemodel.Message{
+		Messages: []tukamodel.Message{
 			{Role: "user", Content: "Reply with exactly the token GATEWAY_E2E_OK and nothing else."},
 			{Role: "assistant", Content: first.text, RawItems: rawItems},
 			{Role: "user", Content: "Reply with exactly the token GATEWAY_E2E_TURN2 and nothing else."},
 		},
-		Thinking:       tukemodel.ThinkingRequest{Level: tukemodel.ThinkingLow, PreserveItems: true},
+		Thinking:       tukamodel.ThinkingRequest{Level: tukamodel.ThinkingLow, PreserveItems: true},
 		PromptCacheKey: "tuke-codex-gateway-e2e",
 		Store:          false,
 		RequestID:      "tuke-e2e-2",
@@ -123,7 +123,7 @@ type liveTurn struct {
 	usage      *contracts.TokenUsage
 }
 
-func streamTurn(t *testing.T, ctx context.Context, backend *Backend, req tukemodel.Request) liveTurn {
+func streamTurn(t *testing.T, ctx context.Context, backend *Backend, req tukamodel.Request) liveTurn {
 	t.Helper()
 	stream, err := backend.Stream(ctx, req)
 	if err != nil {
@@ -142,9 +142,9 @@ func streamTurn(t *testing.T, ctx context.Context, backend *Backend, req tukemod
 			out.model = event.Model
 		}
 		switch event.Type {
-		case tukemodel.EventTextDelta:
+		case tukamodel.EventTextDelta:
 			text.WriteString(event.Delta)
-		case tukemodel.EventResponseDone:
+		case tukamodel.EventResponseDone:
 			out.opaque = append([]json.RawMessage(nil), event.OpaqueItems...)
 			if event.Usage != nil {
 				copyUsage := *event.Usage
@@ -153,7 +153,7 @@ func streamTurn(t *testing.T, ctx context.Context, backend *Backend, req tukemod
 			if event.Finish != nil && event.Finish.Reason != "" && event.Finish.Reason != "stop" && event.Finish.Reason != "completed" {
 				t.Fatalf("unexpected finish reason %q", event.Finish.Reason)
 			}
-		case tukemodel.EventError:
+		case tukamodel.EventError:
 			t.Fatalf("provider error: %+v", event.Error)
 		}
 	}

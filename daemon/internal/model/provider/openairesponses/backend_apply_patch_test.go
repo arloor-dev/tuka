@@ -17,7 +17,7 @@ import (
 
 	"github.com/arloor/tuka/daemon/internal/agentapp"
 	"github.com/arloor/tuka/daemon/internal/contracts"
-	tukemodel "github.com/arloor/tuka/daemon/internal/model"
+	tukamodel "github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
 	webtools "github.com/arloor/tuka/daemon/internal/tools"
 	"github.com/arloor/tuka/daemon/internal/workspace"
@@ -159,14 +159,14 @@ func TestAPIKeyDoesNotAdvertiseApplyPatchButReplaysOldFunctionHistory(t *testing
 		t.Fatal(err)
 	}
 	args := json.RawMessage(`{"patch":"example"}`)
-	wire, err := backend.toWireRequest(tukemodel.Request{
+	wire, err := backend.toWireRequest(tukamodel.Request{
 		Model: DefaultModel,
-		Tools: []tukemodel.ToolDefinition{
+		Tools: []tukamodel.ToolDefinition{
 			{Name: codexApplyPatchName, Parameters: json.RawMessage(`{"type":"object"}`)},
 			{Name: "Edit", Parameters: json.RawMessage(`{"type":"object"}`)},
 		},
-		Messages: []tukemodel.Message{
-			{Role: "assistant", ToolCalls: []tukemodel.ToolCall{{ID: "call_patch", Name: codexApplyPatchName, Arguments: args}}},
+		Messages: []tukamodel.Message{
+			{Role: "assistant", ToolCalls: []tukamodel.ToolCall{{ID: "call_patch", Name: codexApplyPatchName, Arguments: args}}},
 			{Role: "tool", ToolCallID: "call_patch", Name: codexApplyPatchName, Content: `{"message":"done"}`},
 		},
 	})
@@ -207,7 +207,7 @@ func TestOAuthApplyPatchRequiresDeclaredToolAndCompleteCall(t *testing.T) {
 					decodeErr = err
 					break
 				}
-				sawCall = sawCall || event.Type == tukemodel.EventToolCallEnd
+				sawCall = sawCall || event.Type == tukamodel.EventToolCallEnd
 			}
 			if tc.allowed && decodeErr != nil || !tc.allowed && contracts.CodeOf(decodeErr) != contracts.ErrProviderProtocol || sawCall != tc.wantCall {
 				t.Fatalf("call = %v (want %v), decode error = %v", sawCall, tc.wantCall, decodeErr)

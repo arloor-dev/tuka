@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/contracts"
-	tukemodel "github.com/arloor/tuka/daemon/internal/model"
+	tukamodel "github.com/arloor/tuka/daemon/internal/model"
 )
 
 type promptCacheToolScopeKey struct{}
@@ -132,7 +132,7 @@ func (c cacheGuardCheck) anomaly(code, key, prevScope string) PromptCacheAnomaly
 	}
 }
 
-func (g *promptCacheGuard) checkBefore(key string, req tukemodel.Request, toolScope string, compacted bool, compactionID string) cacheGuardCheck {
+func (g *promptCacheGuard) checkBefore(key string, req tukamodel.Request, toolScope string, compacted bool, compactionID string) cacheGuardCheck {
 	messages := req.Messages
 	systemEnd := 0
 	for systemEnd < len(messages) && messages[systemEnd].Role == "system" {
@@ -142,7 +142,7 @@ func (g *promptCacheGuard) checkBefore(key string, req tukemodel.Request, toolSc
 	check := cacheGuardCheck{compacted: compacted}
 	if key == "" {
 		check.current.model, check.current.toolScope = req.Model, toolScope
-		if len(history) >= 3 && slices.ContainsFunc(history, func(m tukemodel.Message) bool { return m.Role == "assistant" }) {
+		if len(history) >= 3 && slices.ContainsFunc(history, func(m tukamodel.Message) bool { return m.Role == "assistant" }) {
 			check.anomalies = append(check.anomalies, check.anomaly(contracts.CacheAnomalyMissingKey, key, ""))
 		}
 		return check
@@ -237,7 +237,7 @@ func (g *promptCacheGuard) recordAfter(key string, check cacheGuardCheck, usage 
 	return nil
 }
 
-func fingerprintCacheRequest(req tukemodel.Request, scope string, system, history []tukemodel.Message) cacheFingerprint {
+func fingerprintCacheRequest(req tukamodel.Request, scope string, system, history []tukamodel.Message) cacheFingerprint {
 	fp := cacheFingerprint{model: req.Model, toolScope: scope}
 	// Fingerprint each system message and hash its text in fixed-size chunks
 	// across message boundaries for byte-offset diagnostics.
@@ -338,7 +338,7 @@ func classifyCacheTools(prev, curr cacheFingerprint, anomaly *PromptCacheAnomaly
 	slices.Sort(anomaly.SchemaChangedTools)
 }
 
-func cacheMessageHash(m tukemodel.Message) [32]byte {
+func cacheMessageHash(m tukamodel.Message) [32]byte {
 	h := sha256.New()
 	cacheHashText(h, m.Role)
 	cacheHashText(h, m.Content)

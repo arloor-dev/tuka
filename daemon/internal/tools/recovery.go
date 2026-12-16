@@ -13,7 +13,7 @@ import (
 // tool is interrupted immediately by a mid-run user steering message.
 const SteerInterruptedToolMessage = "interrupted: cancelled by user steering guidance"
 
-// RecoverToolError converts Tuke's safe, provider-independent tool failures
+// RecoverToolError converts Tuka's safe, provider-independent tool failures
 // into ordinary function responses. ADK can then give the model a chance to
 // retry, use a different tool, or explain the limitation instead of treating
 // the tool failure as the terminal result of the workflow.

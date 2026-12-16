@@ -2,11 +2,11 @@ import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 
 import {
   agentUnauthorizedResponse,
-  fetchFromTuke,
-  forwardTukeResponse,
+  fetchFromTuka,
+  forwardTukaResponse,
   getAuthenticatedAgentUserId,
-  tukeUnavailableResponse,
-} from "~/lib/tuke-agent.server";
+  tukaUnavailableResponse,
+} from "~/lib/tuka-agent.server";
 import {
   readSkillUploadForm,
   validateSkillName,
@@ -22,15 +22,15 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
   }
 
   try {
-    const { response } = await fetchFromTuke(
+    const { response } = await fetchFromTuka(
       request,
       userId,
       `/api/chat/skills/${encodeURIComponent(name)}`,
       { method: "GET" },
     );
-    return forwardTukeResponse(response);
+    return forwardTukaResponse(response);
   } catch (error) {
-    return tukeUnavailableResponse(error);
+    return tukaUnavailableResponse(error);
   }
 }
 
@@ -48,20 +48,20 @@ export async function action({ request, params }: ActionFunctionArgs) {
 
   try {
     if (method === "DELETE") {
-      const { response } = await fetchFromTuke(request, userId, path, {
+      const { response } = await fetchFromTuka(request, userId, path, {
         method: "DELETE",
       });
-      return forwardTukeResponse(response);
+      return forwardTukaResponse(response);
     }
 
     if (method === "PUT") {
       const parsed = await readSkillUploadForm(request);
       if (!parsed.ok) return parsed.response;
-      const { response } = await fetchFromTuke(request, userId, path, {
+      const { response } = await fetchFromTuka(request, userId, path, {
         method: "PUT",
         body: parsed.form,
       });
-      return forwardTukeResponse(response);
+      return forwardTukaResponse(response);
     }
 
     return Response.json(
@@ -69,6 +69,6 @@ export async function action({ request, params }: ActionFunctionArgs) {
       { status: 405, headers: { Allow: "PUT, DELETE" } },
     );
   } catch (error) {
-    return tukeUnavailableResponse(error);
+    return tukaUnavailableResponse(error);
   }
 }

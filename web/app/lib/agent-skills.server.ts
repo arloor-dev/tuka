@@ -1,12 +1,12 @@
 // Server-side helpers for the user skill BFF routes. The BFF re-parses the
-// browser's multipart submission and rebuilds it for tuke so oversized or
+// browser's multipart submission and rebuilds it for tuka so oversized or
 // malformed bodies are rejected here instead of occupying the upstream.
 
 import { shouldIgnoreSkillPath } from "~/lib/skill-paths";
 
 const SKILL_NAME_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const MAX_SKILL_NAME_LENGTH = 64;
-// Matches tuke's whole-submission bound (one 50 MiB resource + SKILL.md).
+// Matches tuka's whole-submission bound (one 50 MiB resource + SKILL.md).
 const MAX_SKILL_UPLOAD_BYTES = 52 * 1024 * 1024;
 
 export function validateSkillName(name: string | undefined): string | null {

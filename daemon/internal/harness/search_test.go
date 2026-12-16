@@ -14,7 +14,7 @@ import (
 	"testing"
 
 	"github.com/arloor/tuka/daemon/internal/agentapp"
-	tukemodel "github.com/arloor/tuka/daemon/internal/model"
+	tukamodel "github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
 	"google.golang.org/adk/v2/agent"
 )
@@ -28,7 +28,7 @@ func TestBootstrapSearchToolsAreProviderIsolated(t *testing.T) {
 		HTTP:      HTTPConfig{InternalAPIKey: strings.Repeat("k", 32)},
 		Models: []ModelConfig{
 			{ID: "borrower", Provider: ProviderGrok, APIKey: "fixture", Model: "grok-4.6", WebSearchModel: "grok"},
-			{ID: "grok", Provider: ProviderGrok, APIKey: "fixture", Model: "grok-4.6", HostedTools: []tukemodel.HostedToolDefinition{{Type: tukemodel.HostedToolWebSearch}}},
+			{ID: "grok", Provider: ProviderGrok, APIKey: "fixture", Model: "grok-4.6", HostedTools: []tukamodel.HostedToolDefinition{{Type: tukamodel.HostedToolWebSearch}}},
 		},
 		Tools: ToolsConfig{CurrentTime: true},
 		NewAgent: func(cfg agentapp.Config) (agent.Agent, error) {
@@ -46,7 +46,7 @@ func TestBootstrapSearchToolsAreProviderIsolated(t *testing.T) {
 	if len(configs[0].Model.(*adkbridge.Bridge).HostedTools) != 0 {
 		t.Fatal("local search changed borrower hosted tools")
 	}
-	if got := configs[1].Model.(*adkbridge.Bridge).HostedTools; len(got) != 1 || got[0].Type != tukemodel.HostedToolWebSearch {
+	if got := configs[1].Model.(*adkbridge.Bridge).HostedTools; len(got) != 1 || got[0].Type != tukamodel.HostedToolWebSearch {
 		t.Fatalf("expected provider hosted tools preserved on main LLM, got %+v", got)
 	}
 }
@@ -60,7 +60,7 @@ func TestBootstrapDeepSeekNativeSearchUsesStandaloneToolNotHostedTool(t *testing
 		HTTP:      HTTPConfig{InternalAPIKey: strings.Repeat("k", 32)},
 		Models: []ModelConfig{
 			{ID: ProviderDeepSeek, Provider: ProviderDeepSeek, APIKey: "sk-ds-fixture", BaseURL: "https://api.deepseek.com", DeepSeekNativeSearch: true},
-			{ID: ProviderGrok, Provider: ProviderGrok, APIKey: "fixture", Model: "grok-4.6", HostedTools: []tukemodel.HostedToolDefinition{{Type: tukemodel.HostedToolWebSearch}}},
+			{ID: ProviderGrok, Provider: ProviderGrok, APIKey: "fixture", Model: "grok-4.6", HostedTools: []tukamodel.HostedToolDefinition{{Type: tukamodel.HostedToolWebSearch}}},
 		},
 		Tools: ToolsConfig{CurrentTime: true},
 		NewAgent: func(cfg agentapp.Config) (agent.Agent, error) {
@@ -93,7 +93,7 @@ func TestOpenCodeGoSearchRoundTrip(t *testing.T) {
 			t.Setenv("HOME", root)
 			t.Setenv("USERPROFILE", root)
 			token := strings.Repeat("k", 64)
-			models := []ModelConfig{{Provider: ProviderOpenCodeGo, APIKey: "go-fixture", BaseURL: "https://ignored.invalid", DeepSeekNativeSearch: true, Thinking: tukemodel.ThinkingRequest{Level: tukemodel.ThinkingHigh, PreserveItems: true}}}
+			models := []ModelConfig{{Provider: ProviderOpenCodeGo, APIKey: "go-fixture", BaseURL: "https://ignored.invalid", DeepSeekNativeSearch: true, Thinking: tukamodel.ThinkingRequest{Level: tukamodel.ThinkingHigh, PreserveItems: true}}}
 			if nativeKey {
 				models = append(models, ModelConfig{Provider: ProviderDeepSeek, APIKey: "ds-fixture", BaseURL: "https://search.test/custom", WebSearchModel: ProviderGrok})
 			}

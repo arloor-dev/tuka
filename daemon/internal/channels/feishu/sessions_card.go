@@ -60,7 +60,7 @@ func buildSessionsCard(
 			"enable_forward": false,
 			"update_multi":   true,
 			"width_mode":     "default",
-			"summary":        map[string]string{"content": "Tuke 历史会话"},
+			"summary":        map[string]string{"content": "Tuka 历史会话"},
 		},
 		"header": map[string]any{
 			"title":    map[string]string{"tag": "plain_text", "content": "历史会话"},

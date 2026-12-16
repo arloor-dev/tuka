@@ -1,5 +1,5 @@
 // External images in agent answers are never loaded from their origin
-// directly; the browser fetches them through tuke's image proxy instead.
+// directly; the browser fetches them through tuka's image proxy instead.
 export const MAX_PROXIED_IMAGE_URL_LENGTH = 4096;
 
 export type ImageProxyUrlBuilder = (source: string) => string | null;

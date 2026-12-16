@@ -79,7 +79,7 @@ impl AppState {
             stock_rank_repo,
             release_provider,
             Arc::new(AgentService::new(
-                agent_service::DEFAULT_TUKE_AGENT_URL,
+                agent_service::DEFAULT_LEGACY_AGENT_URL,
                 "0123456789abcdef0123456789abcdef",
             )),
         )

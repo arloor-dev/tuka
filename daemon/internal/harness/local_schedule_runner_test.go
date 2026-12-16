@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/api"
-	tukeruntime "github.com/arloor/tuka/daemon/internal/runtime"
+	tukaruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/runner"
@@ -21,7 +21,7 @@ import (
 )
 
 func TestHybridScheduleRunnerLocalMirrorsEventsToRunEventsEndpoint(t *testing.T) {
-	services, err := tukeruntime.NewPersistentServices(t.Context(), filepath.Join(t.TempDir(), "sessions.db"))
+	services, err := tukaruntime.NewPersistentServices(t.Context(), filepath.Join(t.TempDir(), "sessions.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -8,7 +8,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/arloor/tuka/daemon/internal/contracts"
-	tukemodel "github.com/arloor/tuka/daemon/internal/model"
+	tukamodel "github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/codes"
@@ -35,7 +35,7 @@ type ModelSearchInput struct {
 
 type ModelSearchOutput struct {
 	Summary string                  `json:"summary"`
-	Sources tukemodel.SearchSources `json:"sources"`
+	Sources tukamodel.SearchSources `json:"sources"`
 }
 
 // modelSearch uses an independently configured LLM with hosted web search.
@@ -98,7 +98,7 @@ func (s *modelSearch) Search(ctx context.Context, input ModelSearchInput) (outpu
 			MaxOutputTokens:   8192,
 		},
 	}
-	output.Sources = tukemodel.SearchSources{}
+	output.Sources = tukamodel.SearchSources{}
 
 	var summary strings.Builder
 	completed := false

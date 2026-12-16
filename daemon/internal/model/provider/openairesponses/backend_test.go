@@ -17,7 +17,7 @@ import (
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/contracts"
-	tukemodel "github.com/arloor/tuka/daemon/internal/model"
+	tukamodel "github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/model/contextusage"
 	"github.com/arloor/tuka/daemon/internal/model/resilience"
 )
@@ -49,9 +49,9 @@ func TestResponsesRequestTimeout(t *testing.T) {
 					}, nil
 				})},
 			})
-			stream, err := backend.Stream(context.Background(), tukemodel.Request{
+			stream, err := backend.Stream(context.Background(), tukamodel.Request{
 				RequestTimeout: tc.override,
-				Messages:       []tukemodel.Message{{Role: "user", Content: "hello"}},
+				Messages:       []tukamodel.Message{{Role: "user", Content: "hello"}},
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -75,8 +75,8 @@ func TestResponsesTemporaryStatusCarriesRetryPolicy(t *testing.T) {
 		BaseURL: server.URL, Model: "gpt-test",
 		APIKey: func(context.Context) (string, error) { return "fixture", nil },
 	})
-	_, err := backend.Stream(context.Background(), tukemodel.Request{
-		Model: "gpt-test", Messages: []tukemodel.Message{{Role: "user", Content: "hello"}},
+	_, err := backend.Stream(context.Background(), tukamodel.Request{
+		Model: "gpt-test", Messages: []tukamodel.Message{{Role: "user", Content: "hello"}},
 	})
 	var providerErr *contracts.Error
 	if !errors.As(err, &providerErr) || providerErr.Code != contracts.ErrUnavailable ||
@@ -96,8 +96,8 @@ func TestResponsesClientErrorIsInvalidArgumentAndNotRetryable(t *testing.T) {
 		BaseURL: server.URL, Model: "deepseek-flash",
 		APIKey: func(context.Context) (string, error) { return "fixture", nil },
 	})
-	_, err := backend.Stream(context.Background(), tukemodel.Request{
-		Model: "deepseek-flash", Messages: []tukemodel.Message{{Role: "user", Content: "hello"}},
+	_, err := backend.Stream(context.Background(), tukamodel.Request{
+		Model: "deepseek-flash", Messages: []tukamodel.Message{{Role: "user", Content: "hello"}},
 	})
 	var providerErr *contracts.Error
 	if !errors.As(err, &providerErr) || providerErr.Code != contracts.ErrInvalidArgument || providerErr.Retryable {
@@ -264,23 +264,23 @@ func TestResponsesRequestUsesRoleSpecificTextTypesAndDecodesStream(t *testing.T)
 		HTTPClient: mediaServer.Client(),
 		APIKey:     func(context.Context) (string, error) { return "fixture-key", nil },
 	})
-	stream, err := backend.Stream(context.Background(), tukemodel.Request{
+	stream, err := backend.Stream(context.Background(), tukamodel.Request{
 		Model: "gpt-5.6-test",
-		Messages: []tukemodel.Message{
+		Messages: []tukamodel.Message{
 			{Role: "system", Content: "system", CacheBreakpoint: true},
 			{Role: "user", Content: "question",
-				Images: []tukemodel.ImageInput{{Data: []byte("png-bytes"), MIMEType: "image/png"}},
-				Files:  []tukemodel.FileInput{{Name: "report.pdf", URL: mediaServer.URL + "/v1/media/file-token", MIMEType: "application/pdf"}},
+				Images: []tukamodel.ImageInput{{Data: []byte("png-bytes"), MIMEType: "image/png"}},
+				Files:  []tukamodel.FileInput{{Name: "report.pdf", URL: mediaServer.URL + "/v1/media/file-token", MIMEType: "application/pdf"}},
 			},
-			{Role: "assistant", Content: "prior answer", RawItems: rawItems, ToolCalls: []tukemodel.ToolCall{{ID: "old_call", Name: "lookup", Arguments: json.RawMessage(`{"q":"old"}`)}}},
+			{Role: "assistant", Content: "prior answer", RawItems: rawItems, ToolCalls: []tukamodel.ToolCall{{ID: "old_call", Name: "lookup", Arguments: json.RawMessage(`{"q":"old"}`)}}},
 			{Role: "tool", ToolCallID: "old_call", Content: `{"result":"old"}`},
 		},
 		PromptCacheKey: "session-cache-key",
-		HostedTools:    []tukemodel.HostedToolDefinition{{Type: tukemodel.HostedToolWebSearch}},
-		Tools:          []tukemodel.ToolDefinition{{Name: "lookup", Parameters: json.RawMessage(`{"type":"object"}`)}},
+		HostedTools:    []tukamodel.HostedToolDefinition{{Type: tukamodel.HostedToolWebSearch}},
+		Tools:          []tukamodel.ToolDefinition{{Name: "lookup", Parameters: json.RawMessage(`{"type":"object"}`)}},
 		Temperature:    &temperature,
-		Thinking: tukemodel.ThinkingRequest{
-			Level: tukemodel.ThinkingHigh, Summary: true, PreserveItems: true,
+		Thinking: tukamodel.ThinkingRequest{
+			Level: tukamodel.ThinkingHigh, Summary: true, PreserveItems: true,
 		},
 	})
 	if err != nil {
@@ -288,7 +288,7 @@ func TestResponsesRequestUsesRoleSpecificTextTypesAndDecodesStream(t *testing.T)
 	}
 
 	var usage *contracts.TokenUsage
-	var done *tukemodel.StreamEvent
+	var done *tukamodel.StreamEvent
 	var toolCalls int
 	var protocolAnomalies int
 	for event, streamErr := range stream {
@@ -296,19 +296,19 @@ func TestResponsesRequestUsesRoleSpecificTextTypesAndDecodesStream(t *testing.T)
 			t.Fatal(streamErr)
 		}
 		switch event.Type {
-		case tukemodel.EventUsage:
+		case tukamodel.EventUsage:
 			usage = event.Usage
-		case tukemodel.EventToolCallEnd:
+		case tukamodel.EventToolCallEnd:
 			toolCalls++
 			if event.ToolCall.ID != "call_1" || event.ToolCall.Name != "lookup" || string(event.ToolCall.Arguments) != `{"q":"x"}` {
 				t.Errorf("tool call = %#v", event.ToolCall)
 			}
-		case tukemodel.EventProtocolAnomaly:
+		case tukamodel.EventProtocolAnomaly:
 			protocolAnomalies++
-			if event.Anomaly == nil || event.Anomaly.Code != tukemodel.ProtocolAnomalyDuplicateFunctionCallID {
+			if event.Anomaly == nil || event.Anomaly.Code != tukamodel.ProtocolAnomalyDuplicateFunctionCallID {
 				t.Errorf("protocol anomaly = %#v", event.Anomaly)
 			}
-		case tukemodel.EventResponseDone:
+		case tukamodel.EventResponseDone:
 			copy := event
 			done = &copy
 		}
@@ -396,28 +396,28 @@ func TestResponsesAcceptsAndReplaysHostedWebSearchCall(t *testing.T) {
 		BaseURL: server.URL, Model: "gpt-5.6-test",
 		APIKey: func(context.Context) (string, error) { return "fixture", nil },
 	})
-	stream, err := backend.Stream(context.Background(), tukemodel.Request{
-		Model: "gpt-5.6-test", Messages: []tukemodel.Message{{Role: "user", Content: "search"}},
-		Thinking: tukemodel.ThinkingRequest{PreserveItems: true}, HostedTools: []tukemodel.HostedToolDefinition{{Type: tukemodel.HostedToolWebSearch}},
+	stream, err := backend.Stream(context.Background(), tukamodel.Request{
+		Model: "gpt-5.6-test", Messages: []tukamodel.Message{{Role: "user", Content: "search"}},
+		Thinking: tukamodel.ThinkingRequest{PreserveItems: true}, HostedTools: []tukamodel.HostedToolDefinition{{Type: tukamodel.HostedToolWebSearch}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	var text string
-	var done *tukemodel.StreamEvent
-	var hostedStatuses []tukemodel.HostedToolStatus
+	var done *tukamodel.StreamEvent
+	var hostedStatuses []tukamodel.HostedToolStatus
 	for event, streamErr := range stream {
 		if streamErr != nil {
 			t.Fatal(streamErr)
 		}
-		if event.Type == tukemodel.EventTextDelta {
+		if event.Type == tukamodel.EventTextDelta {
 			text += event.Delta
 		}
-		if event.Type == tukemodel.EventResponseDone {
+		if event.Type == tukamodel.EventResponseDone {
 			copy := event
 			done = &copy
 		}
-		if event.Type == tukemodel.EventHostedToolStatus {
+		if event.Type == tukamodel.EventHostedToolStatus {
 			if event.HostedTool == nil {
 				t.Fatal("hosted tool status event omitted payload")
 			}
@@ -448,9 +448,9 @@ func TestResponsesAcceptsAndReplaysHostedWebSearchCall(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wire, err := backend.toWireRequest(tukemodel.Request{
+	wire, err := backend.toWireRequest(tukamodel.Request{
 		Model: "gpt-5.6-test",
-		Messages: []tukemodel.Message{
+		Messages: []tukamodel.Message{
 			{Role: "assistant", Content: text, RawItems: rawItems},
 			{Role: "user", Content: "follow up"},
 		},
@@ -516,28 +516,28 @@ func TestResponsesDropsInvalidCitationsWithoutDiscardingAnswer(t *testing.T) {
 		BaseURL: server.URL, Model: "gpt-5.6-test",
 		APIKey: func(context.Context) (string, error) { return "fixture", nil },
 	})
-	stream, err := backend.Stream(context.Background(), tukemodel.Request{
-		Model: "gpt-5.6-test", Messages: []tukemodel.Message{{Role: "user", Content: "hello"}},
+	stream, err := backend.Stream(context.Background(), tukamodel.Request{
+		Model: "gpt-5.6-test", Messages: []tukamodel.Message{{Role: "user", Content: "hello"}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	var text string
-	var done *tukemodel.StreamEvent
+	var done *tukamodel.StreamEvent
 	var invalidCitations int
 	for event, streamErr := range stream {
 		if streamErr != nil {
 			t.Fatal(streamErr)
 		}
 		switch event.Type {
-		case tukemodel.EventTextDelta:
+		case tukamodel.EventTextDelta:
 			text += event.Delta
-		case tukemodel.EventProtocolAnomaly:
-			if event.Anomaly == nil || event.Anomaly.Code != tukemodel.ProtocolAnomalyInvalidCitation {
+		case tukamodel.EventProtocolAnomaly:
+			if event.Anomaly == nil || event.Anomaly.Code != tukamodel.ProtocolAnomalyInvalidCitation {
 				t.Fatalf("protocol anomaly = %#v", event.Anomaly)
 			}
 			invalidCitations++
-		case tukemodel.EventResponseDone:
+		case tukamodel.EventResponseDone:
 			copy := event
 			done = &copy
 		}
@@ -558,10 +558,10 @@ func TestResponsesRejectsUnknownHostedTool(t *testing.T) {
 		Model:  "gpt-5.6-test",
 		APIKey: func(context.Context) (string, error) { return "fixture", nil },
 	})
-	_, err := backend.toWireRequest(tukemodel.Request{
+	_, err := backend.toWireRequest(tukamodel.Request{
 		Model:       "gpt-5.6-test",
-		Messages:    []tukemodel.Message{{Role: "user", Content: "hello"}},
-		HostedTools: []tukemodel.HostedToolDefinition{{Type: "unknown"}},
+		Messages:    []tukamodel.Message{{Role: "user", Content: "hello"}},
+		HostedTools: []tukamodel.HostedToolDefinition{{Type: "unknown"}},
 	})
 	if contracts.CodeOf(err) != contracts.ErrUnsupportedCapability {
 		t.Fatalf("error = %v", err)
@@ -573,10 +573,10 @@ func TestNativeOpenAIRejectsGrokXSearch(t *testing.T) {
 		Model:  "gpt-5.6-test",
 		APIKey: func(context.Context) (string, error) { return "fixture", nil },
 	})
-	_, err := backend.toWireRequest(tukemodel.Request{
+	_, err := backend.toWireRequest(tukamodel.Request{
 		Model:       "gpt-5.6-test",
-		Messages:    []tukemodel.Message{{Role: "user", Content: "hello"}},
-		HostedTools: []tukemodel.HostedToolDefinition{{Type: tukemodel.HostedToolXSearch}},
+		Messages:    []tukamodel.Message{{Role: "user", Content: "hello"}},
+		HostedTools: []tukamodel.HostedToolDefinition{{Type: tukamodel.HostedToolXSearch}},
 	})
 	if contracts.CodeOf(err) != contracts.ErrUnsupportedCapability {
 		t.Fatalf("error = %v", err)
@@ -588,10 +588,10 @@ func TestNativeOpenAIRejectsGrokHostedCodeInterpreter(t *testing.T) {
 		Model:  "gpt-5.6-test",
 		APIKey: func(context.Context) (string, error) { return "fixture", nil },
 	})
-	_, err := backend.toWireRequest(tukemodel.Request{
+	_, err := backend.toWireRequest(tukamodel.Request{
 		Model:       "gpt-5.6-test",
-		Messages:    []tukemodel.Message{{Role: "user", Content: "hello"}},
-		HostedTools: []tukemodel.HostedToolDefinition{{Type: tukemodel.HostedToolCode}},
+		Messages:    []tukamodel.Message{{Role: "user", Content: "hello"}},
+		HostedTools: []tukamodel.HostedToolDefinition{{Type: tukamodel.HostedToolCode}},
 	})
 	if contracts.CodeOf(err) != contracts.ErrUnsupportedCapability {
 		t.Fatalf("error = %v", err)
@@ -647,22 +647,22 @@ func TestResponsesToleratesMissingItemIDsInCompletedResponse(t *testing.T) {
 		BaseURL: server.URL, Model: "gpt-5.6-test",
 		APIKey: func(context.Context) (string, error) { return "fixture", nil },
 	})
-	stream, err := backend.Stream(context.Background(), tukemodel.Request{
-		Model: "gpt-5.6-test", Messages: []tukemodel.Message{{Role: "user", Content: "hello"}},
+	stream, err := backend.Stream(context.Background(), tukamodel.Request{
+		Model: "gpt-5.6-test", Messages: []tukamodel.Message{{Role: "user", Content: "hello"}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	var done *tukemodel.StreamEvent
+	var done *tukamodel.StreamEvent
 	var text string
 	for event, streamErr := range stream {
 		if streamErr != nil {
 			t.Fatal(streamErr)
 		}
-		if event.Type == tukemodel.EventTextDelta {
+		if event.Type == tukamodel.EventTextDelta {
 			text += event.Delta
 		}
-		if event.Type == tukemodel.EventResponseDone {
+		if event.Type == tukamodel.EventResponseDone {
 			copy := event
 			done = &copy
 		}
@@ -694,8 +694,8 @@ func TestResponsesToleratesTerminalOnlyFunctionCallWithoutItemID(t *testing.T) {
 		BaseURL: server.URL, Model: "gpt-5.6-test",
 		APIKey: func(context.Context) (string, error) { return "fixture", nil },
 	})
-	stream, err := backend.Stream(context.Background(), tukemodel.Request{
-		Model: "gpt-5.6-test", Messages: []tukemodel.Message{{Role: "user", Content: "hello"}},
+	stream, err := backend.Stream(context.Background(), tukamodel.Request{
+		Model: "gpt-5.6-test", Messages: []tukamodel.Message{{Role: "user", Content: "hello"}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -706,15 +706,15 @@ func TestResponsesToleratesTerminalOnlyFunctionCallWithoutItemID(t *testing.T) {
 			t.Fatal(streamErr)
 		}
 		switch event.Type {
-		case tukemodel.EventToolCallStart:
+		case tukamodel.EventToolCallStart:
 			starts++
-		case tukemodel.EventToolCallEnd:
+		case tukamodel.EventToolCallEnd:
 			ends++
 			if event.ItemID != "" || event.ToolCall.ID != "call_terminal" || event.ToolCall.Name != "lookup" ||
 				string(event.ToolCall.Arguments) != `{"q":"x"}` {
 				t.Fatalf("tool event = %#v", event)
 			}
-		case tukemodel.EventResponseDone:
+		case tukamodel.EventResponseDone:
 			dones++
 		}
 	}
@@ -728,8 +728,8 @@ func TestResponsesOmitsContextManagement(t *testing.T) {
 		Model:  "gpt-test",
 		APIKey: func(context.Context) (string, error) { return "fixture", nil },
 	})
-	wire, err := backend.toWireRequest(tukemodel.Request{
-		Model: "gpt-test", Messages: []tukemodel.Message{{Role: "user", Content: "hello"}},
+	wire, err := backend.toWireRequest(tukamodel.Request{
+		Model: "gpt-test", Messages: []tukamodel.Message{{Role: "user", Content: "hello"}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -752,7 +752,7 @@ func TestResponsesIgnoresLegacyCompactionReplay(t *testing.T) {
 		backend := mustBackend(t, Config{
 			Model: "gpt-test", Profile: &profile, APIKey: func(context.Context) (string, error) { return "fixture", nil },
 		})
-		req := tukemodel.Request{Model: "gpt-test", Messages: []tukemodel.Message{
+		req := tukamodel.Request{Model: "gpt-test", Messages: []tukamodel.Message{
 			{Role: "user", Content: "earlier user message"},
 			{Role: "assistant", RawItems: json.RawMessage(`[{"type":"compaction","id":"legacy","encrypted_content":"old-ciphertext"},{"type":"reasoning","id":"rs_1","encrypted_content":"reasoning-ciphertext"}]`)},
 			{Role: "user", Content: "follow-up"},
@@ -797,9 +797,9 @@ func TestResponsesIgnoresUnexpectedCompactionOutput(t *testing.T) {
 		BaseURL: server.URL, Model: "gpt-test",
 		APIKey: func(context.Context) (string, error) { return "fixture", nil },
 	})
-	turn := streamTurn(t, t.Context(), backend, tukemodel.Request{
-		Model: "gpt-test", Messages: []tukemodel.Message{{Role: "user", Content: "hello"}},
-		Thinking: tukemodel.ThinkingRequest{PreserveItems: true},
+	turn := streamTurn(t, t.Context(), backend, tukamodel.Request{
+		Model: "gpt-test", Messages: []tukamodel.Message{{Role: "user", Content: "hello"}},
+		Thinking: tukamodel.ThinkingRequest{PreserveItems: true},
 	})
 	if turn.text != "valid answer" || len(turn.opaque) != 1 || !bytes.Contains(turn.opaque[0], []byte("valid answer")) {
 		t.Fatalf("unexpected decoded response: %+v", turn)
@@ -822,8 +822,8 @@ func TestResponsesDescribesNestedGatewayStreamError(t *testing.T) {
 		BaseURL: server.URL, Model: "gpt-test", Logger: slog.New(slog.NewTextHandler(&logs, nil)),
 		APIKey: func(context.Context) (string, error) { return "fixture", nil },
 	})
-	stream, err := backend.Stream(context.Background(), tukemodel.Request{
-		Model: "gpt-test", Messages: []tukemodel.Message{{Role: "user", Content: "hello"}},
+	stream, err := backend.Stream(context.Background(), tukamodel.Request{
+		Model: "gpt-test", Messages: []tukamodel.Message{{Role: "user", Content: "hello"}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -858,8 +858,8 @@ func TestStreamErrorDetailsNeverProducesBlankDescription(t *testing.T) {
 		BaseURL: server.URL, Model: "gpt-test",
 		APIKey: func(context.Context) (string, error) { return "fixture", nil },
 	})
-	stream, err := backend.Stream(context.Background(), tukemodel.Request{
-		Model: "gpt-test", Messages: []tukemodel.Message{{Role: "user", Content: "hello"}},
+	stream, err := backend.Stream(context.Background(), tukamodel.Request{
+		Model: "gpt-test", Messages: []tukamodel.Message{{Role: "user", Content: "hello"}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -887,8 +887,8 @@ func TestResponsesCleanEOFIsProtocolError(t *testing.T) {
 		BaseURL: server.URL, Model: "gpt-test",
 		APIKey: func(context.Context) (string, error) { return "fixture", nil },
 	})
-	stream, err := backend.Stream(context.Background(), tukemodel.Request{
-		Model: "gpt-test", Messages: []tukemodel.Message{{Role: "user", Content: "hello"}},
+	stream, err := backend.Stream(context.Background(), tukamodel.Request{
+		Model: "gpt-test", Messages: []tukamodel.Message{{Role: "user", Content: "hello"}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -951,8 +951,8 @@ func TestResponsesMidStreamTransportErrorIsUnavailableAndRetryable(t *testing.T)
 		BaseURL: "https://api.example/v1", Model: "gpt-test", HTTPClient: client,
 		APIKey: func(context.Context) (string, error) { return "fixture", nil },
 	})
-	stream, err := backend.Stream(context.Background(), tukemodel.Request{
-		Model: "gpt-test", Messages: []tukemodel.Message{{Role: "user", Content: "hello"}},
+	stream, err := backend.Stream(context.Background(), tukamodel.Request{
+		Model: "gpt-test", Messages: []tukamodel.Message{{Role: "user", Content: "hello"}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -985,8 +985,8 @@ func TestResponsesInvalidUTF8RemainsNonRetryableProtocolError(t *testing.T) {
 		BaseURL: "https://api.example/v1", Model: "gpt-test", HTTPClient: client,
 		APIKey: func(context.Context) (string, error) { return "fixture", nil },
 	})
-	stream, err := backend.Stream(context.Background(), tukemodel.Request{
-		Model: "gpt-test", Messages: []tukemodel.Message{{Role: "user", Content: "hello"}},
+	stream, err := backend.Stream(context.Background(), tukamodel.Request{
+		Model: "gpt-test", Messages: []tukamodel.Message{{Role: "user", Content: "hello"}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1055,8 +1055,8 @@ func TestResponsesRetriesMidStreamDisconnectAndTruncatedStream(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stream, err := retrying.Stream(context.Background(), tukemodel.Request{
-		Model: "gpt-test", Messages: []tukemodel.Message{{Role: "user", Content: "hello"}},
+	stream, err := retrying.Stream(context.Background(), tukamodel.Request{
+		Model: "gpt-test", Messages: []tukamodel.Message{{Role: "user", Content: "hello"}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1069,12 +1069,12 @@ func TestResponsesRetriesMidStreamDisconnectAndTruncatedStream(t *testing.T) {
 			t.Fatalf("unexpected error after retries: %v", streamErr)
 		}
 		switch event.Type {
-		case tukemodel.EventResponseReset:
+		case tukamodel.EventResponseReset:
 			resets++
 			text.Reset()
-		case tukemodel.EventTextDelta:
+		case tukamodel.EventTextDelta:
 			text.WriteString(event.Delta)
-		case tukemodel.EventResponseDone:
+		case tukamodel.EventResponseDone:
 			done = true
 		}
 	}
@@ -1111,8 +1111,8 @@ func TestResponsesIgnoresGatewayKeepaliveEvents(t *testing.T) {
 		BaseURL: server.URL, Model: "gpt-test",
 		APIKey: func(context.Context) (string, error) { return "fixture", nil },
 	})
-	stream, err := backend.Stream(context.Background(), tukemodel.Request{
-		Model: "gpt-test", Messages: []tukemodel.Message{{Role: "user", Content: "hello"}},
+	stream, err := backend.Stream(context.Background(), tukamodel.Request{
+		Model: "gpt-test", Messages: []tukamodel.Message{{Role: "user", Content: "hello"}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1123,10 +1123,10 @@ func TestResponsesIgnoresGatewayKeepaliveEvents(t *testing.T) {
 		if streamErr != nil {
 			t.Fatal(streamErr)
 		}
-		if event.Type == tukemodel.EventTextDelta {
+		if event.Type == tukamodel.EventTextDelta {
 			text += event.Delta
 		}
-		if event.Type == tukemodel.EventResponseDone {
+		if event.Type == tukamodel.EventResponseDone {
 			dones++
 		}
 	}
@@ -1155,8 +1155,8 @@ func TestResponsesLogsAndIgnoresOtherUnknownEvents(t *testing.T) {
 		BaseURL: server.URL, Model: "gpt-test", Logger: slog.New(slog.NewTextHandler(&logs, nil)),
 		APIKey: func(context.Context) (string, error) { return "fixture", nil },
 	})
-	stream, err := backend.Stream(context.Background(), tukemodel.Request{
-		Model: "gpt-test", Messages: []tukemodel.Message{{Role: "user", Content: "hello"}},
+	stream, err := backend.Stream(context.Background(), tukamodel.Request{
+		Model: "gpt-test", Messages: []tukamodel.Message{{Role: "user", Content: "hello"}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1166,7 +1166,7 @@ func TestResponsesLogsAndIgnoresOtherUnknownEvents(t *testing.T) {
 		if streamErr != nil {
 			t.Fatal(streamErr)
 		}
-		if event.Type == tukemodel.EventResponseDone {
+		if event.Type == tukamodel.EventResponseDone {
 			dones++
 		}
 	}
@@ -1202,8 +1202,8 @@ func TestResponsesKeepsFirstConflictingDuplicateFunctionCallID(t *testing.T) {
 		BaseURL: server.URL, Model: "gpt-5.6-test",
 		APIKey: func(context.Context) (string, error) { return "fixture", nil },
 	})
-	stream, err := backend.Stream(context.Background(), tukemodel.Request{
-		Model: "gpt-5.6-test", Messages: []tukemodel.Message{{Role: "user", Content: "hello"}},
+	stream, err := backend.Stream(context.Background(), tukamodel.Request{
+		Model: "gpt-5.6-test", Messages: []tukamodel.Message{{Role: "user", Content: "hello"}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1215,14 +1215,14 @@ func TestResponsesKeepsFirstConflictingDuplicateFunctionCallID(t *testing.T) {
 			gotErr = streamErr
 		}
 		switch event.Type {
-		case tukemodel.EventToolCallEnd:
+		case tukamodel.EventToolCallEnd:
 			toolCalls++
 			if string(event.ToolCall.Arguments) != `{"q":"first"}` {
 				t.Fatalf("tool call = %#v", event.ToolCall)
 			}
-		case tukemodel.EventProtocolAnomaly:
+		case tukamodel.EventProtocolAnomaly:
 			anomalies++
-		case tukemodel.EventResponseDone:
+		case tukamodel.EventResponseDone:
 			dones++
 		}
 	}
@@ -1272,8 +1272,8 @@ func TestResponsesToleratesItemIDOutputIndexMismatch(t *testing.T) {
 		BaseURL: server.URL, Model: "gpt-5.6-test",
 		APIKey: func(context.Context) (string, error) { return "fixture", nil },
 	})
-	stream, err := backend.Stream(context.Background(), tukemodel.Request{
-		Model: "gpt-5.6-test", Messages: []tukemodel.Message{{Role: "user", Content: "hello"}},
+	stream, err := backend.Stream(context.Background(), tukamodel.Request{
+		Model: "gpt-5.6-test", Messages: []tukamodel.Message{{Role: "user", Content: "hello"}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1284,10 +1284,10 @@ func TestResponsesToleratesItemIDOutputIndexMismatch(t *testing.T) {
 		if streamErr != nil {
 			gotErr = streamErr
 		}
-		if event.Type == tukemodel.EventToolCallEnd {
+		if event.Type == tukamodel.EventToolCallEnd {
 			toolCalls++
 		}
-		if event.Type == tukemodel.EventResponseDone {
+		if event.Type == tukamodel.EventResponseDone {
 			dones++
 		}
 	}
@@ -1305,8 +1305,8 @@ func TestContextOverflowStatusIsBudgetExceeded(t *testing.T) {
 		BaseURL: server.URL, Model: "gpt-test",
 		APIKey: func(context.Context) (string, error) { return "fixture", nil },
 	})
-	_, err := backend.Stream(context.Background(), tukemodel.Request{
-		Model: "gpt-test", Messages: []tukemodel.Message{{Role: "user", Content: "hello"}},
+	_, err := backend.Stream(context.Background(), tukamodel.Request{
+		Model: "gpt-test", Messages: []tukamodel.Message{{Role: "user", Content: "hello"}},
 	})
 	var providerErr *contracts.Error
 	if !errors.As(err, &providerErr) || providerErr.Code != contracts.ErrBudgetExceeded || providerErr.Retryable {
@@ -1335,9 +1335,9 @@ func TestExplicitCacheBreakpointIsDisabled(t *testing.T) {
 	if capabilities.ExplicitCacheControl {
 		t.Fatal("OpenAI backend must not advertise explicit cache breakpoints")
 	}
-	wire, err := backend.toWireRequest(tukemodel.Request{
+	wire, err := backend.toWireRequest(tukamodel.Request{
 		Model: "gpt-5.6-terra",
-		Messages: []tukemodel.Message{{
+		Messages: []tukamodel.Message{{
 			Role: "system", Content: "stable prefix", CacheBreakpoint: true,
 		}},
 	})
@@ -1390,9 +1390,9 @@ func TestResponseInputItemsEncodesLocalMediaAsDataURI(t *testing.T) {
 				return []byte("png-bytes"), "image/png", nil
 			},
 		})
-		items, err := backend.responseInputItems(context.Background(), tukemodel.Message{
+		items, err := backend.responseInputItems(context.Background(), tukamodel.Message{
 			Role: "user", Content: "see",
-			Images: []tukemodel.ImageInput{{URL: uri, MIMEType: "image/png"}},
+			Images: []tukamodel.ImageInput{{URL: uri, MIMEType: "image/png"}},
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -1500,12 +1500,12 @@ func TestResponsesClosesTextBeforeHostedSearchAndStartsNewTextAfter(t *testing.T
 				APIKey:  func(context.Context) (string, error) { return "fixture", nil },
 				Profile: &grokProfile,
 			})
-			stream, err := backend.Stream(context.Background(), tukemodel.Request{
+			stream, err := backend.Stream(context.Background(), tukamodel.Request{
 				Model:    "grok-4.7-build-fast",
-				Messages: []tukemodel.Message{{Role: "user", Content: "compare"}},
-				HostedTools: []tukemodel.HostedToolDefinition{
-					{Type: tukemodel.HostedToolWebSearch},
-					{Type: tukemodel.HostedToolXSearch},
+				Messages: []tukamodel.Message{{Role: "user", Content: "compare"}},
+				HostedTools: []tukamodel.HostedToolDefinition{
+					{Type: tukamodel.HostedToolWebSearch},
+					{Type: tukamodel.HostedToolXSearch},
 				},
 			})
 			if err != nil {
@@ -1518,12 +1518,12 @@ func TestResponsesClosesTextBeforeHostedSearchAndStartsNewTextAfter(t *testing.T
 					t.Fatal(streamErr)
 				}
 				switch event.Type {
-				case tukemodel.EventThinkingStart, tukemodel.EventThinkingEnd,
-					tukemodel.EventTextStart, tukemodel.EventTextEnd:
+				case tukamodel.EventThinkingStart, tukamodel.EventThinkingEnd,
+					tukamodel.EventTextStart, tukamodel.EventTextEnd:
 					seq = append(seq, string(event.Type))
-				case tukemodel.EventTextDelta:
+				case tukamodel.EventTextDelta:
 					seq = append(seq, "text:"+event.Delta)
-				case tukemodel.EventHostedToolStatus:
+				case tukamodel.EventHostedToolStatus:
 					seq = append(seq, fmt.Sprintf("hosted:%s:%s:%s", event.HostedTool.Name, event.HostedTool.CallID, event.HostedTool.Status))
 				}
 			}
@@ -1584,10 +1584,10 @@ func TestResponsesLateHostedToolCompletionDoesNotSplitOpenText(t *testing.T) {
 		BaseURL: server.URL, Model: "gpt-5.6-test",
 		APIKey: func(context.Context) (string, error) { return "fixture", nil },
 	})
-	stream, err := backend.Stream(context.Background(), tukemodel.Request{
+	stream, err := backend.Stream(context.Background(), tukamodel.Request{
 		Model:       "gpt-5.6-test",
-		Messages:    []tukemodel.Message{{Role: "user", Content: "search"}},
-		HostedTools: []tukemodel.HostedToolDefinition{{Type: tukemodel.HostedToolWebSearch}},
+		Messages:    []tukamodel.Message{{Role: "user", Content: "search"}},
+		HostedTools: []tukamodel.HostedToolDefinition{{Type: tukamodel.HostedToolWebSearch}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1600,11 +1600,11 @@ func TestResponsesLateHostedToolCompletionDoesNotSplitOpenText(t *testing.T) {
 			t.Fatal(streamErr)
 		}
 		switch event.Type {
-		case tukemodel.EventTextStart:
+		case tukamodel.EventTextStart:
 			textStarts++
-		case tukemodel.EventTextEnd:
+		case tukamodel.EventTextEnd:
 			textEnds++
-		case tukemodel.EventTextDelta:
+		case tukamodel.EventTextDelta:
 			text.WriteString(event.Delta)
 		}
 	}
@@ -1627,7 +1627,7 @@ func TestPromptInputDoesNotTokenizeEncryptedReplay(t *testing.T) {
 	var estimator contextusage.Estimator
 	var previous contextusage.Estimate
 	for _, encrypted := range []string{"short", strings.Repeat("encrypted", 5000)} {
-		req := tukemodel.Request{Messages: []tukemodel.Message{{Role: "assistant", Content: "answer", RawItems: json.RawMessage(`[
+		req := tukamodel.Request{Messages: []tukamodel.Message{{Role: "assistant", Content: "answer", RawItems: json.RawMessage(`[
 			{"type":"reasoning","id":"rs_1","encrypted_content":"provisional"},
 			{"type":"reasoning","id":"rs_1","encrypted_content":"` + encrypted + `"}
 		]`)}}}
@@ -1648,8 +1648,8 @@ func TestJSONResponseFormatRespectsProviderProfile(t *testing.T) {
 		t.Run(profile.DisplayName+"/"+profile.ID+fmt.Sprint(profile.ForceStoreFalse), func(t *testing.T) {
 			b := mustBackend(t, Config{APIKey: func(context.Context) (string, error) { return "fixture", nil }, Profile: &profile})
 			for _, mime := range []string{"application/json", ""} {
-				wire, err := b.toWireRequest(tukemodel.Request{
-					Model: "fixture", Messages: []tukemodel.Message{{Role: "user", Content: "Return JSON"}}, ResponseMIMEType: mime,
+				wire, err := b.toWireRequest(tukamodel.Request{
+					Model: "fixture", Messages: []tukamodel.Message{{Role: "user", Content: "Return JSON"}}, ResponseMIMEType: mime,
 				})
 				if err != nil {
 					t.Fatal(err)
@@ -1720,9 +1720,9 @@ func TestStreamIdleTimeout(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 				defer cancel()
 				started := time.Now()
-				stream, err := backend.Stream(ctx, tukemodel.Request{
+				stream, err := backend.Stream(ctx, tukamodel.Request{
 					Model: "fixture", RequestTimeout: timeout,
-					Messages: []tukemodel.Message{{Role: "user", Content: "hello"}},
+					Messages: []tukamodel.Message{{Role: "user", Content: "hello"}},
 				})
 				if err != nil {
 					t.Fatal(err)
@@ -1733,7 +1733,7 @@ func TestStreamIdleTimeout(t *testing.T) {
 						err = streamErr
 						break
 					}
-					done = done || event.Type == tukemodel.EventResponseDone
+					done = done || event.Type == tukamodel.EventResponseDone
 				}
 				if silent {
 					var providerErr *contracts.Error
@@ -1757,11 +1757,11 @@ func TestToolChoiceNonePreservesToolsAndHostedTools(t *testing.T) {
 				APIKey:  func(context.Context) (string, error) { return "fixture", nil },
 				Profile: &profile,
 			})
-			baseReq := tukemodel.Request{
+			baseReq := tukamodel.Request{
 				Model:       "gpt-5.6-test",
-				Messages:    []tukemodel.Message{{Role: "user", Content: "summarize"}},
-				HostedTools: []tukemodel.HostedToolDefinition{{Type: tukemodel.HostedToolWebSearch}},
-				Tools:       []tukemodel.ToolDefinition{{Name: "Read", Parameters: json.RawMessage(`{"type":"object"}`)}},
+				Messages:    []tukamodel.Message{{Role: "user", Content: "summarize"}},
+				HostedTools: []tukamodel.HostedToolDefinition{{Type: tukamodel.HostedToolWebSearch}},
+				Tools:       []tukamodel.ToolDefinition{{Name: "Read", Parameters: json.RawMessage(`{"type":"object"}`)}},
 			}
 
 			autoWire, err := backend.toWireRequest(baseReq)
@@ -1781,7 +1781,7 @@ func TestToolChoiceNonePreservesToolsAndHostedTools(t *testing.T) {
 			}
 
 			noneReq := baseReq
-			noneReq.ToolChoice = tukemodel.ToolChoiceNone
+			noneReq.ToolChoice = tukamodel.ToolChoiceNone
 			noneWire, err := backend.toWireRequest(noneReq)
 			if err != nil {
 				t.Fatal(err)
@@ -1826,17 +1826,17 @@ func TestResponsesOrderedReplay(t *testing.T) {
 				emitSSE(t, w, "response.output_item.done", map[string]any{"output_index": index, "item": output[index]})
 			}
 			emitSSE(t, w, "response.completed", map[string]any{"response": map[string]any{"id": "resp", "status": "completed", "output": output}})
-			msg := tukemodel.Message{Role: "assistant"}
+			msg := tukamodel.Message{Role: "assistant"}
 			for e, err := range b.decode(t.Context(), func() {}, w.Result(), "", "", "", true, false) {
 				if err != nil {
 					t.Fatal(err)
 				}
 				switch e.Type {
-				case tukemodel.EventTextDelta:
+				case tukamodel.EventTextDelta:
 					msg.Content += e.Delta
-				case tukemodel.EventToolCallEnd:
+				case tukamodel.EventToolCallEnd:
 					msg.ToolCalls = append(msg.ToolCalls, *e.ToolCall)
-				case tukemodel.EventResponseDone:
+				case tukamodel.EventResponseDone:
 					msg.RawItems, err = json.Marshal(e.OpaqueItems)
 					if err != nil {
 						t.Fatal(err)
@@ -1848,7 +1848,7 @@ func TestResponsesOrderedReplay(t *testing.T) {
 			}
 			msg.SourceNote = "sources"
 			msg.Content += msg.SourceNote
-			projected, err := b.PromptInput(tukemodel.Request{Messages: []tukemodel.Message{msg}})
+			projected, err := b.PromptInput(tukamodel.Request{Messages: []tukamodel.Message{msg}})
 			if err != nil {
 				t.Fatal(err)
 			}

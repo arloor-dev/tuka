@@ -17,7 +17,7 @@ import (
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/contracts"
-	tukemodel "github.com/arloor/tuka/daemon/internal/model"
+	tukamodel "github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/model/protocol/sse"
 	"github.com/arloor/tuka/daemon/internal/model/provider/internal/providerhttp"
 )
@@ -36,7 +36,7 @@ type Config struct {
 	BaseURL         string
 	APIKey          func(context.Context) (string, error)
 	HTTPClient      *http.Client
-	Models          []tukemodel.ModelDescriptor
+	Models          []tukamodel.ModelDescriptor
 	MaxBody         int64
 	MaxEventBytes   int
 	RequestTimeout  time.Duration
@@ -48,10 +48,10 @@ type Backend struct {
 	cfg Config
 
 	discoveryMu sync.RWMutex
-	discovered  map[string]tukemodel.Capabilities
+	discovered  map[string]tukamodel.Capabilities
 }
 
-var _ tukemodel.LLMBackend = (*Backend)(nil)
+var _ tukamodel.LLMBackend = (*Backend)(nil)
 
 func New(cfg Config) (*Backend, error) {
 	if strings.TrimSpace(cfg.ID) == "" || strings.TrimSpace(cfg.BaseURL) == "" || cfg.APIKey == nil {
@@ -83,17 +83,17 @@ func New(cfg Config) (*Backend, error) {
 }
 
 func (b *Backend) ID() string                  { return b.cfg.ID }
-func (b *Backend) Kind() tukemodel.BackendKind { return tukemodel.BackendLLM }
+func (b *Backend) Kind() tukamodel.BackendKind { return tukamodel.BackendLLM }
 
 func (b *Backend) requestContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(ctx, b.cfg.RequestTimeout)
 }
 
-func (b *Backend) DiscoverModels(ctx context.Context) ([]tukemodel.ModelDescriptor, error) {
+func (b *Backend) DiscoverModels(ctx context.Context) ([]tukamodel.ModelDescriptor, error) {
 	if !b.cfg.RemoteDiscovery {
 		return cloneModels(b.cfg.Models, "configured"), nil
 	}
-	fallback := func(err error) ([]tukemodel.ModelDescriptor, error) {
+	fallback := func(err error) ([]tukamodel.ModelDescriptor, error) {
 		return cloneModels(b.cfg.Models, "configured_fallback"), err
 	}
 	requestCtx, cancel := b.requestContext(ctx)
@@ -142,13 +142,13 @@ func (b *Backend) DiscoverModels(ctx context.Context) ([]tukemodel.ModelDescript
 		return fallback(contracts.E(contracts.ErrProviderProtocol, "model discovery returned an invalid or empty catalog", err))
 	}
 
-	catalog := make(map[string]tukemodel.ModelDescriptor, len(b.cfg.Models))
+	catalog := make(map[string]tukamodel.ModelDescriptor, len(b.cfg.Models))
 	for _, descriptor := range b.cfg.Models {
 		catalog[descriptor.ID] = descriptor
 	}
 	seen := make(map[string]struct{}, len(payload.Data))
-	models := make([]tukemodel.ModelDescriptor, 0, len(payload.Data))
-	discovered := make(map[string]tukemodel.Capabilities, len(payload.Data))
+	models := make([]tukamodel.ModelDescriptor, 0, len(payload.Data))
+	discovered := make(map[string]tukamodel.Capabilities, len(payload.Data))
 	for _, remote := range payload.Data {
 		id := strings.TrimSpace(remote.ID)
 		if id == "" || len(id) > 256 {
@@ -162,11 +162,11 @@ func (b *Backend) DiscoverModels(ctx context.Context) ([]tukemodel.ModelDescript
 		if known {
 			descriptor.Capabilities.ModelDiscovery = "remote_catalog_intersection"
 		} else {
-			descriptor = tukemodel.ModelDescriptor{
+			descriptor = tukamodel.ModelDescriptor{
 				ID: id,
-				Capabilities: tukemodel.Capabilities{
-					StrictToolSchema: tukemodel.Unknown,
-					Thinking:         tukemodel.Unknown,
+				Capabilities: tukamodel.Capabilities{
+					StrictToolSchema: tukamodel.Unknown,
+					Thinking:         tukamodel.Unknown,
 					ModelDiscovery:   "remote_unknown_lowest_capability",
 				},
 			}
@@ -183,7 +183,7 @@ func (b *Backend) DiscoverModels(ctx context.Context) ([]tukemodel.ModelDescript
 	return models, nil
 }
 
-func (b *Backend) Capabilities(_ context.Context, model string) (tukemodel.Capabilities, error) {
+func (b *Backend) Capabilities(_ context.Context, model string) (tukamodel.Capabilities, error) {
 	for _, candidate := range b.cfg.Models {
 		if candidate.ID == model {
 			return candidate.Capabilities, nil
@@ -195,14 +195,14 @@ func (b *Backend) Capabilities(_ context.Context, model string) (tukemodel.Capab
 	if ok {
 		return capabilities, nil
 	}
-	return tukemodel.Capabilities{}, contracts.E(contracts.ErrInvalidArgument, "unknown model", nil)
+	return tukamodel.Capabilities{}, contracts.E(contracts.ErrInvalidArgument, "unknown model", nil)
 }
 
-func cloneModels(models []tukemodel.ModelDescriptor, source string) []tukemodel.ModelDescriptor {
-	cloned := append([]tukemodel.ModelDescriptor(nil), models...)
+func cloneModels(models []tukamodel.ModelDescriptor, source string) []tukamodel.ModelDescriptor {
+	cloned := append([]tukamodel.ModelDescriptor(nil), models...)
 	for index := range cloned {
 		cloned[index].Capabilities.ThinkingLevels = append(
-			[]tukemodel.ThinkingLevel(nil), cloned[index].Capabilities.ThinkingLevels...,
+			[]tukamodel.ThinkingLevel(nil), cloned[index].Capabilities.ThinkingLevels...,
 		)
 		if source != "" {
 			cloned[index].Capabilities.ModelDiscovery = source
@@ -228,7 +228,7 @@ type chatRequest struct {
 
 type chatTool struct {
 	Type     string                   `json:"type"`
-	Function tukemodel.ToolDefinition `json:"function"`
+	Function tukamodel.ToolDefinition `json:"function"`
 }
 
 type chatMessage struct {
@@ -249,7 +249,7 @@ type chatToolCall struct {
 	} `json:"function"`
 }
 
-func (b *Backend) Stream(ctx context.Context, req tukemodel.Request) (tukemodel.EventStream, error) {
+func (b *Backend) Stream(ctx context.Context, req tukamodel.Request) (tukamodel.EventStream, error) {
 	if ctx == nil {
 		return nil, contracts.E(contracts.ErrInvalidArgument, "nil request context", nil)
 	}
@@ -315,12 +315,12 @@ func (b *Backend) Stream(ctx context.Context, req tukemodel.Request) (tukemodel.
 	}
 	if len(wire.Tools) > 0 {
 		wire.ParallelToolCalls = true
-		if req.ToolChoice == tukemodel.ToolChoiceNone {
+		if req.ToolChoice == tukamodel.ToolChoiceNone {
 			wire.ToolChoice = "none"
 		}
 	}
 	if req.Thinking.Level != "" {
-		level, mapErr := tukemodel.MapThinking(b.cfg.ID, req.Thinking.Level, req.AllowDowngrade)
+		level, mapErr := tukamodel.MapThinking(b.cfg.ID, req.Thinking.Level, req.AllowDowngrade)
 		if mapErr != nil {
 			stop()
 			return nil, mapErr
@@ -496,8 +496,8 @@ type toolAccumulator struct {
 	args strings.Builder
 }
 
-func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, response *http.Response) tukemodel.EventStream {
-	return func(yield func(tukemodel.StreamEvent, error) bool) {
+func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, response *http.Response) tukamodel.EventStream {
+	return func(yield func(tukamodel.StreamEvent, error) bool) {
 		defer cancel()
 		started := false
 		textStarted := false
@@ -507,13 +507,13 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 		tools := make(map[int]*toolAccumulator)
 
 		fail := func(code contracts.ErrorCode, message string, cause error) {
-			yield(tukemodel.StreamEvent{}, contracts.E(code, message, cause))
+			yield(tukamodel.StreamEvent{}, contracts.E(code, message, cause))
 		}
 		finalize := func(reason string) bool {
-			if thinkingStarted && !yield(tukemodel.StreamEvent{Type: tukemodel.EventThinkingEnd}, nil) {
+			if thinkingStarted && !yield(tukamodel.StreamEvent{Type: tukamodel.EventThinkingEnd}, nil) {
 				return false
 			}
-			if textStarted && !yield(tukemodel.StreamEvent{Type: tukemodel.EventTextEnd}, nil) {
+			if textStarted && !yield(tukamodel.StreamEvent{Type: tukamodel.EventTextEnd}, nil) {
 				return false
 			}
 			indices := make([]int, 0, len(tools))
@@ -528,16 +528,16 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 					fail(contracts.ErrProviderProtocol, "invalid streamed tool call", nil)
 					return false
 				}
-				call := &tukemodel.ToolCall{ID: accumulator.id, Name: accumulator.name, Arguments: arguments}
-				if !yield(tukemodel.StreamEvent{
-					Type: tukemodel.EventToolCallEnd, Index: index, ItemID: accumulator.id, ToolCall: call,
+				call := &tukamodel.ToolCall{ID: accumulator.id, Name: accumulator.name, Arguments: arguments}
+				if !yield(tukamodel.StreamEvent{
+					Type: tukamodel.EventToolCallEnd, Index: index, ItemID: accumulator.id, ToolCall: call,
 				}, nil) {
 					return false
 				}
 			}
-			return yield(tukemodel.StreamEvent{
-				Type:   tukemodel.EventResponseDone,
-				Finish: &tukemodel.Finish{Reason: reason},
+			return yield(tukamodel.StreamEvent{
+				Type:   tukamodel.EventResponseDone,
+				Finish: &tukamodel.Finish{Reason: reason},
 			}, nil)
 		}
 
@@ -545,19 +545,19 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 			if decodeErr != nil {
 				if ctx.Err() != nil {
 					contextErr := contracts.ContextError("provider stream", ctx.Err())
-					yield(tukemodel.StreamEvent{}, contextErr)
+					yield(tukamodel.StreamEvent{}, contextErr)
 				} else if errors.Is(decodeErr, context.DeadlineExceeded) {
-					yield(tukemodel.StreamEvent{}, &contracts.Error{
+					yield(tukamodel.StreamEvent{}, &contracts.Error{
 						Code: contracts.ErrTimeout, Message: "provider event stream timed out", Cause: decodeErr, Retryable: true,
 					})
 				} else if errors.Is(decodeErr, context.Canceled) {
-					yield(tukemodel.StreamEvent{}, contracts.ContextError("provider stream", context.Canceled))
+					yield(tukamodel.StreamEvent{}, contracts.ContextError("provider stream", context.Canceled))
 				} else if errors.Is(decodeErr, sse.ErrEventTooLarge) || errors.Is(decodeErr, errResponseTooLarge) {
 					fail(contracts.ErrOutputLimit, "provider response exceeded configured limit", decodeErr)
 				} else if errors.Is(decodeErr, sse.ErrInvalidUTF8) {
 					fail(contracts.ErrProviderProtocol, "decode provider event stream", decodeErr)
 				} else {
-					yield(tukemodel.StreamEvent{}, &contracts.Error{
+					yield(tukamodel.StreamEvent{}, &contracts.Error{
 						Code: contracts.ErrUnavailable, Message: "provider event stream interrupted", Cause: decodeErr, Retryable: true,
 					})
 				}
@@ -587,7 +587,7 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 			}
 			if !started {
 				started = true
-				if !yield(tukemodel.StreamEvent{Type: tukemodel.EventResponseStart, ResponseID: payload.ID}, nil) {
+				if !yield(tukamodel.StreamEvent{Type: tukamodel.EventResponseStart, ResponseID: payload.ID}, nil) {
 					return
 				}
 			}
@@ -600,7 +600,7 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 					ReasoningTokens:     payload.Usage.CompletionTokensDetails.ReasoningTokens,
 					CacheReadTokens:     payload.Usage.PromptCacheHitTokens,
 				}.Normalized()
-				if !yield(tukemodel.StreamEvent{Type: tukemodel.EventUsage, Usage: &usage}, nil) {
+				if !yield(tukamodel.StreamEvent{Type: tukamodel.EventUsage, Usage: &usage}, nil) {
 					return
 				}
 			}
@@ -612,12 +612,12 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 				if choice.Delta.ReasoningContent != "" {
 					if !thinkingStarted {
 						thinkingStarted = true
-						if !yield(tukemodel.StreamEvent{Type: tukemodel.EventThinkingStart, RawType: "reasoning_content"}, nil) {
+						if !yield(tukamodel.StreamEvent{Type: tukamodel.EventThinkingStart, RawType: "reasoning_content"}, nil) {
 							return
 						}
 					}
-					if !yield(tukemodel.StreamEvent{
-						Type: tukemodel.EventThinkingDelta, Delta: choice.Delta.ReasoningContent, RawType: "reasoning_content.delta",
+					if !yield(tukamodel.StreamEvent{
+						Type: tukamodel.EventThinkingDelta, Delta: choice.Delta.ReasoningContent, RawType: "reasoning_content.delta",
 					}, nil) {
 						return
 					}
@@ -625,11 +625,11 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 				if choice.Delta.Content != "" {
 					if !textStarted {
 						textStarted = true
-						if !yield(tukemodel.StreamEvent{Type: tukemodel.EventTextStart}, nil) {
+						if !yield(tukamodel.StreamEvent{Type: tukamodel.EventTextStart}, nil) {
 							return
 						}
 					}
-					if !yield(tukemodel.StreamEvent{Type: tukemodel.EventTextDelta, Delta: choice.Delta.Content}, nil) {
+					if !yield(tukamodel.StreamEvent{Type: tukamodel.EventTextDelta, Delta: choice.Delta.Content}, nil) {
 						return
 					}
 				}
@@ -638,8 +638,8 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 					if accumulator == nil {
 						accumulator = &toolAccumulator{id: toolCall.ID, name: toolCall.Function.Name}
 						tools[toolCall.Index] = accumulator
-						if !yield(tukemodel.StreamEvent{
-							Type: tukemodel.EventToolCallStart, Index: toolCall.Index, ItemID: toolCall.ID,
+						if !yield(tukamodel.StreamEvent{
+							Type: tukamodel.EventToolCallStart, Index: toolCall.Index, ItemID: toolCall.ID,
 						}, nil) {
 							return
 						}
@@ -651,8 +651,8 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 						accumulator.name = toolCall.Function.Name
 					}
 					accumulator.args.WriteString(toolCall.Function.Arguments)
-					if toolCall.Function.Arguments != "" && !yield(tukemodel.StreamEvent{
-						Type: tukemodel.EventToolCallDelta, Index: toolCall.Index,
+					if toolCall.Function.Arguments != "" && !yield(tukamodel.StreamEvent{
+						Type: tukamodel.EventToolCallDelta, Index: toolCall.Index,
 						ItemID: accumulator.id, Delta: toolCall.Function.Arguments,
 					}, nil) {
 						return
@@ -676,13 +676,13 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 
 		if ctx.Err() != nil {
 			contextErr := contracts.ContextError("provider stream", ctx.Err())
-			yield(tukemodel.StreamEvent{}, contextErr)
+			yield(tukamodel.StreamEvent{}, contextErr)
 			return
 		}
 		// A clean EOF is not a successful completion. The provider protocol is
 		// complete only after the explicit [DONE] sentinel. Mark it retryable so
 		// transient proxy/upstream stream truncations can recover cleanly.
-		yield(tukemodel.StreamEvent{}, &contracts.Error{
+		yield(tukamodel.StreamEvent{}, &contracts.Error{
 			Code:      contracts.ErrProviderProtocol,
 			Message:   "provider stream ended before [DONE]",
 			Retryable: true,

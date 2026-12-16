@@ -169,7 +169,7 @@ fn settings_json(default_model: &str, catalog: &ModelCatalog) -> Value {
 }
 
 /// Clamp a stored per-user default onto the live catalog so a provider that
-/// was removed from tuke silently falls back to tuke's default.
+/// was removed from the legacy upstream silently falls back to its default.
 fn normalize_model(stored: &str, catalog: &ModelCatalog) -> String {
     let model = stored.trim().to_ascii_lowercase();
     if catalog.contains(&model) {
@@ -552,7 +552,7 @@ pub async fn delete_session(
     project_upstream(upstream).await
 }
 
-/// Forward an explicit cancel for the session's active run. tuke-agent returns
+/// Forward an explicit cancel for the session's active run. The legacy upstream returns
 /// 204 whether or not a run is active, so this is safe to call after the local
 /// stream already ended.
 pub async fn cancel_run(
@@ -576,7 +576,7 @@ pub async fn cancel_run(
     project_upstream(upstream).await
 }
 
-/// Forward share-link creation for one session. tuke-agent verifies ownership
+/// Forward share-link creation for one session. The legacy upstream verifies ownership
 /// and returns a stable public token plus the web landing-page URL.
 pub async fn share_session(
     State(state): State<AppState>,
@@ -602,7 +602,7 @@ pub async fn share_session(
     project_upstream(upstream).await
 }
 
-/// Forward share-link revocation. tuke-agent deletes the share row and the
+/// Forward share-link revocation. The legacy upstream deletes the share row and the
 /// public token 404s immediately; the endpoint is idempotent (204).
 pub async fn unshare_session(
     State(state): State<AppState>,
@@ -759,7 +759,7 @@ pub async fn run_sse(State(state): State<AppState>, request: Request) -> AppResu
     Ok(response)
 }
 
-/// List long-term memory notes. Without `cursor`/`limit` tuke returns the full
+/// List long-term memory notes. Without `cursor`/`limit` the legacy upstream returns the full
 /// management list; with either, a bounded catalog page.
 pub async fn list_memories(State(state): State<AppState>, request: Request) -> AppResult<Response> {
     let user = state.auth_service.authenticate_headers(request.headers())?;
@@ -806,7 +806,7 @@ pub async fn get_memory_file(
     project_upstream(upstream).await
 }
 
-/// Create or replace a note. The body is `{content, expectedRevision}`; tuke
+/// Create or replace a note. The body is `{content, expectedRevision}`; the legacy upstream
 /// rejects stale revisions with 409.
 pub async fn put_memory_file(
     State(state): State<AppState>,
@@ -855,7 +855,7 @@ async fn forward_memory_mutation(
     project_upstream(upstream).await
 }
 
-/// Only `notes/<name>.md` is addressable, matching tuke. The name is
+/// Only `notes/<name>.md` is addressable, matching the legacy upstream. The name is
 /// re-encoded as one path segment so `..` or an encoded slash cannot reach
 /// another upstream route.
 fn memory_file_upstream_path(raw: &str) -> AppResult<String> {
@@ -964,7 +964,7 @@ async fn read_json_body<T: for<'de> Deserialize<'de>>(
     serde_json::from_slice(&bytes).map_err(|_| ApiError::bad_request("请求内容必须是有效的 JSON。"))
 }
 
-/// Project an upstream tuke-agent response (status, content type, streamed
+/// Project an upstream legacy response (status, content type, streamed
 /// body) without buffering, so SSE frames flow through immediately.
 async fn project_upstream(upstream: reqwest::Response) -> AppResult<Response> {
     let status = StatusCode::from_u16(upstream.status().as_u16())
@@ -989,7 +989,7 @@ async fn project_upstream(upstream: reqwest::Response) -> AppResult<Response> {
 }
 
 /// Proxy an external Markdown image referenced by an agent answer through
-/// tuke, so the app never contacts arbitrary image origins directly.
+/// the legacy upstream, so the app never contacts arbitrary image origins directly.
 pub async fn image_proxy(State(state): State<AppState>, request: Request) -> AppResult<Response> {
     let user = state.auth_service.authenticate_headers(request.headers())?;
     let target = request

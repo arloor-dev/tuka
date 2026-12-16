@@ -100,7 +100,7 @@ func TestSetupExportsToAPMPlusEndpoint(t *testing.T) {
 	tele, err := Setup(context.Background(), Config{
 		Endpoint:    "http://" + listener.Addr().String(),
 		APIKey:      "test-app-key",
-		ServiceName: "tuke-test",
+		ServiceName: "tuka-test",
 	}, testLogger())
 	if err != nil {
 		t.Fatal(err)
@@ -139,7 +139,7 @@ func TestSetupExportsToAPMPlusEndpoint(t *testing.T) {
 	}
 	var foundSpan bool
 	for _, rs := range traces.spans {
-		if got := resourceServiceName(rs.Resource); got != "tuke-test" {
+		if got := resourceServiceName(rs.Resource); got != "tuka-test" {
 			t.Fatalf("span resource service.name = %q", got)
 		}
 		for _, ss := range rs.ScopeSpans {
@@ -172,7 +172,7 @@ func TestSetupExportsToAPMPlusEndpoint(t *testing.T) {
 	tokenTypes := map[string]bool{}
 	protocolAnomalyTypes := map[string]bool{}
 	for _, rm := range metricsSink.metrics {
-		if got := resourceServiceName(rm.Resource); got != "tuke-test" {
+		if got := resourceServiceName(rm.Resource); got != "tuka-test" {
 			t.Fatalf("metric resource service.name = %q", got)
 		}
 		for _, sm := range rm.ScopeMetrics {

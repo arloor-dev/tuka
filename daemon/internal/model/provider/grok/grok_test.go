@@ -12,7 +12,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	tukemodel "github.com/arloor/tuka/daemon/internal/model"
+	tukamodel "github.com/arloor/tuka/daemon/internal/model"
 )
 
 func TestDefaultsAndCapabilities(t *testing.T) {
@@ -24,8 +24,8 @@ func TestDefaultsAndCapabilities(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if DefaultModel != "grok-4.6" || capabilities.Protocol != tukemodel.ProtocolOpenAIResponses ||
-		!capabilities.Streaming || !capabilities.ToolCalls || capabilities.Thinking != tukemodel.Supported ||
+	if DefaultModel != "grok-4.6" || capabilities.Protocol != tukamodel.ProtocolOpenAIResponses ||
+		!capabilities.Streaming || !capabilities.ToolCalls || capabilities.Thinking != tukamodel.Supported ||
 		capabilities.MaxContextTokens != DefaultMaxContextTokens || capabilities.MaxOutputTokens != DefaultMaxOutputTokens ||
 		capabilities.Continuation != "client_items" || capabilities.ThinkingReplay != "encrypted_items" ||
 		capabilities.CacheWriteUsage {
@@ -219,24 +219,24 @@ func TestResponsesManualReplayHostedSearchesAndVision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	request := tukemodel.Request{
+	request := tukamodel.Request{
 		Model: DefaultModel, PromptCacheKey: "stable-session-cache-key",
-		Messages: []tukemodel.Message{{
+		Messages: []tukamodel.Message{{
 			Role: "user", Content: "请搜索并分析图片",
-			Images: []tukemodel.ImageInput{{Data: []byte("png"), MIMEType: "image/png"}},
-			Files:  []tukemodel.FileInput{{Name: "notes.md", URL: "https://media.example/v1/media/file-token", MIMEType: "text/markdown"}},
+			Images: []tukamodel.ImageInput{{Data: []byte("png"), MIMEType: "image/png"}},
+			Files:  []tukamodel.FileInput{{Name: "notes.md", URL: "https://media.example/v1/media/file-token", MIMEType: "text/markdown"}},
 		}},
-		HostedTools: []tukemodel.HostedToolDefinition{
-			{Type: tukemodel.HostedToolWebSearch, EnableImageUnderstanding: true, EnableImageSearch: true},
-			{Type: tukemodel.HostedToolXSearch, EnableImageUnderstanding: true, EnableVideoUnderstanding: true},
-			{Type: tukemodel.HostedToolCode},
+		HostedTools: []tukamodel.HostedToolDefinition{
+			{Type: tukamodel.HostedToolWebSearch, EnableImageUnderstanding: true, EnableImageSearch: true},
+			{Type: tukamodel.HostedToolXSearch, EnableImageUnderstanding: true, EnableVideoUnderstanding: true},
+			{Type: tukamodel.HostedToolCode},
 		},
-		Thinking: tukemodel.ThinkingRequest{Level: tukemodel.ThinkingHigh, Summary: true, PreserveItems: true},
+		Thinking: tukamodel.ThinkingRequest{Level: tukamodel.ThinkingHigh, Summary: true, PreserveItems: true},
 	}
 	var replay json.RawMessage
 	for attempt := 1; attempt <= 2; attempt++ {
 		if len(replay) > 0 {
-			request.Messages = []tukemodel.Message{{Role: "assistant", RawItems: replay}, {Role: "user", Content: "继续"}}
+			request.Messages = []tukamodel.Message{{Role: "assistant", RawItems: replay}, {Role: "user", Content: "继续"}}
 		}
 		stream, streamErr := backend.Stream(context.Background(), request)
 		if streamErr != nil {
@@ -249,15 +249,15 @@ func TestResponsesManualReplayHostedSearchesAndVision(t *testing.T) {
 				t.Fatal(eventErr)
 			}
 			switch event.Type {
-			case tukemodel.EventThinkingDelta:
+			case tukamodel.EventThinkingDelta:
 				thinking.WriteString(event.Delta)
-			case tukemodel.EventTextDelta:
+			case tukamodel.EventTextDelta:
 				text.WriteString(event.Delta)
-			case tukemodel.EventHostedToolStatus:
+			case tukamodel.EventHostedToolStatus:
 				if event.HostedTool != nil {
 					hostedStatuses[event.HostedTool.Name] = true
 				}
-			case tukemodel.EventResponseDone:
+			case tukamodel.EventResponseDone:
 				if len(event.SearchSources) != 2 || event.SearchSources[0].URL != "https://x.com/i/status/42" || event.SearchSources[1].URL != "https://example.org/extra" {
 					t.Fatalf("sources=%v", event.SearchSources)
 				}
@@ -352,9 +352,9 @@ func TestEncryptedOnlyReasoningReplayOmitsOutputStatus(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	request := tukemodel.Request{
-		Model: DefaultModel, Messages: []tukemodel.Message{{Role: "user", Content: "保留隐藏推理"}},
-		Thinking: tukemodel.ThinkingRequest{Level: tukemodel.ThinkingHigh, Summary: true, PreserveItems: true},
+	request := tukamodel.Request{
+		Model: DefaultModel, Messages: []tukamodel.Message{{Role: "user", Content: "保留隐藏推理"}},
+		Thinking: tukamodel.ThinkingRequest{Level: tukamodel.ThinkingHigh, Summary: true, PreserveItems: true},
 	}
 	var firstText strings.Builder
 	var replay []json.RawMessage
@@ -367,9 +367,9 @@ func TestEncryptedOnlyReasoningReplayOmitsOutputStatus(t *testing.T) {
 			t.Fatal(eventErr)
 		}
 		switch event.Type {
-		case tukemodel.EventTextDelta:
+		case tukamodel.EventTextDelta:
 			firstText.WriteString(event.Delta)
-		case tukemodel.EventResponseDone:
+		case tukamodel.EventResponseDone:
 			replay = append([]json.RawMessage(nil), event.OpaqueItems...)
 		}
 	}
@@ -380,7 +380,7 @@ func TestEncryptedOnlyReasoningReplayOmitsOutputStatus(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	request.Messages = []tukemodel.Message{
+	request.Messages = []tukamodel.Message{
 		{Role: "assistant", Content: firstText.String(), RawItems: rawReplay},
 		{Role: "user", Content: "继续"},
 	}
@@ -426,9 +426,9 @@ func TestThinkingOffOmitsUnsupportedReasoningParameter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stream, err := backend.Stream(context.Background(), tukemodel.Request{
-		Model: DefaultModel, Messages: []tukemodel.Message{{Role: "user", Content: "生成标题"}},
-		Thinking: tukemodel.ThinkingRequest{Level: tukemodel.ThinkingOff},
+	stream, err := backend.Stream(context.Background(), tukamodel.Request{
+		Model: DefaultModel, Messages: []tukamodel.Message{{Role: "user", Content: "生成标题"}},
+		Thinking: tukamodel.ThinkingRequest{Level: tukamodel.ThinkingOff},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -452,16 +452,16 @@ func TestLiveManualContextWebSearchAndVision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	original := tukemodel.Message{
+	original := tukamodel.Message{
 		Role: "user", Content: "请记住暗号“蓝鲸17”，使用网页搜索确认今天日期，并用一句话描述图片。",
-		Images: []tukemodel.ImageInput{{
+		Images: []tukamodel.ImageInput{{
 			URL: "https://science.nasa.gov/wp-content/uploads/2023/09/web-first-images-release.png", MIMEType: "image/png",
 		}},
 	}
-	request := tukemodel.Request{
-		Model: DefaultModel, Messages: []tukemodel.Message{original},
-		HostedTools:     []tukemodel.HostedToolDefinition{{Type: tukemodel.HostedToolWebSearch}},
-		Thinking:        tukemodel.ThinkingRequest{Level: tukemodel.ThinkingHigh, Summary: true, PreserveItems: true},
+	request := tukamodel.Request{
+		Model: DefaultModel, Messages: []tukamodel.Message{original},
+		HostedTools:     []tukamodel.HostedToolDefinition{{Type: tukamodel.HostedToolWebSearch}},
+		Thinking:        tukamodel.ThinkingRequest{Level: tukamodel.ThinkingHigh, Summary: true, PreserveItems: true},
 		MaxOutputTokens: 2_000,
 	}
 	firstText, replay, webStatuses := collectLiveResponse(t, backend, request)
@@ -472,7 +472,7 @@ func TestLiveManualContextWebSearchAndVision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	request.Messages = []tukemodel.Message{
+	request.Messages = []tukamodel.Message{
 		original,
 		{Role: "assistant", Content: firstText, RawItems: rawReplay},
 		{Role: "user", Content: "刚才的暗号是什么？只回复暗号。"},
@@ -495,13 +495,13 @@ func TestLiveXSearchAndReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	original := tukemodel.Message{
+	original := tukamodel.Message{
 		Role: "user", Content: "记住暗号“星舰29”，使用 X 搜索查找 xAI 账号的一条近期公开帖子，并简短回答。",
 	}
-	request := tukemodel.Request{
-		Model: DefaultModel, Messages: []tukemodel.Message{original},
-		HostedTools:     []tukemodel.HostedToolDefinition{{Type: tukemodel.HostedToolXSearch}},
-		Thinking:        tukemodel.ThinkingRequest{Level: tukemodel.ThinkingHigh, Summary: true, PreserveItems: true},
+	request := tukamodel.Request{
+		Model: DefaultModel, Messages: []tukamodel.Message{original},
+		HostedTools:     []tukamodel.HostedToolDefinition{{Type: tukamodel.HostedToolXSearch}},
+		Thinking:        tukamodel.ThinkingRequest{Level: tukamodel.ThinkingHigh, Summary: true, PreserveItems: true},
 		MaxOutputTokens: 2_000,
 	}
 	firstText, replay, xStatuses := collectLiveHostedResponse(t, backend, request, "x_search")
@@ -527,7 +527,7 @@ func TestLiveXSearchAndReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	request.Messages = []tukemodel.Message{
+	request.Messages = []tukamodel.Message{
 		original,
 		{Role: "assistant", Content: firstText, RawItems: rawReplay},
 		{Role: "user", Content: "刚才的暗号是什么？只回复暗号。"},
@@ -550,13 +550,13 @@ func TestLiveCodeInterpreterAndReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	original := tukemodel.Message{
+	original := tukamodel.Message{
 		Role: "user", Content: "记住暗号“矩阵31”，使用代码解释器精确计算第 100 个斐波那契数，并简短回答。",
 	}
-	request := tukemodel.Request{
-		Model: DefaultModel, Messages: []tukemodel.Message{original},
-		HostedTools:     []tukemodel.HostedToolDefinition{{Type: tukemodel.HostedToolCode}},
-		Thinking:        tukemodel.ThinkingRequest{Level: tukemodel.ThinkingHigh, Summary: true, PreserveItems: true},
+	request := tukamodel.Request{
+		Model: DefaultModel, Messages: []tukamodel.Message{original},
+		HostedTools:     []tukamodel.HostedToolDefinition{{Type: tukamodel.HostedToolCode}},
+		Thinking:        tukamodel.ThinkingRequest{Level: tukamodel.ThinkingHigh, Summary: true, PreserveItems: true},
 		MaxOutputTokens: 2_000,
 	}
 	firstText, replay, codeStatuses := collectLiveHostedResponse(t, backend, request, "code_interpreter")
@@ -579,7 +579,7 @@ func TestLiveCodeInterpreterAndReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	request.Messages = []tukemodel.Message{
+	request.Messages = []tukamodel.Message{
 		original,
 		{Role: "assistant", Content: firstText, RawItems: rawReplay},
 		{Role: "user", Content: "刚才的暗号是什么？只回复暗号。"},
@@ -590,7 +590,7 @@ func TestLiveCodeInterpreterAndReplay(t *testing.T) {
 	}
 }
 
-func collectLiveHostedResponse(t *testing.T, backend tukemodel.LLMBackend, request tukemodel.Request, hostedName string) (string, []json.RawMessage, int) {
+func collectLiveHostedResponse(t *testing.T, backend tukamodel.LLMBackend, request tukamodel.Request, hostedName string) (string, []json.RawMessage, int) {
 	t.Helper()
 	stream, err := backend.Stream(t.Context(), request)
 	if err != nil {
@@ -604,20 +604,20 @@ func collectLiveHostedResponse(t *testing.T, backend tukemodel.LLMBackend, reque
 			t.Fatal(eventErr)
 		}
 		switch event.Type {
-		case tukemodel.EventTextDelta:
+		case tukamodel.EventTextDelta:
 			text.WriteString(event.Delta)
-		case tukemodel.EventHostedToolStatus:
+		case tukamodel.EventHostedToolStatus:
 			if event.HostedTool != nil && event.HostedTool.Name == hostedName {
 				hostedStatuses++
 			}
-		case tukemodel.EventResponseDone:
+		case tukamodel.EventResponseDone:
 			replay = append([]json.RawMessage(nil), event.OpaqueItems...)
 		}
 	}
 	return text.String(), replay, hostedStatuses
 }
 
-func collectLiveResponse(t *testing.T, backend tukemodel.LLMBackend, request tukemodel.Request) (string, []json.RawMessage, int) {
+func collectLiveResponse(t *testing.T, backend tukamodel.LLMBackend, request tukamodel.Request) (string, []json.RawMessage, int) {
 	t.Helper()
 	stream, err := backend.Stream(t.Context(), request)
 	if err != nil {
@@ -631,11 +631,11 @@ func collectLiveResponse(t *testing.T, backend tukemodel.LLMBackend, request tuk
 			t.Fatal(eventErr)
 		}
 		switch event.Type {
-		case tukemodel.EventTextDelta:
+		case tukamodel.EventTextDelta:
 			text.WriteString(event.Delta)
-		case tukemodel.EventHostedToolStatus:
+		case tukamodel.EventHostedToolStatus:
 			webStatuses++
-		case tukemodel.EventResponseDone:
+		case tukamodel.EventResponseDone:
 			replay = append([]json.RawMessage(nil), event.OpaqueItems...)
 		}
 	}

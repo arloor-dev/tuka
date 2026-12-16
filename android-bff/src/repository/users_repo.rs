@@ -186,7 +186,7 @@ impl UserRepository for MySqlUserRepository {
         .fetch_optional(&self.pool)
         .await?
         .ok_or_else(|| ApiError::not_found("User not found"))?;
-        // Raw stored value; callers clamp it onto tuke's live model catalog.
+        // Raw stored value; callers clamp it onto Tuka's live model catalog.
         Ok(model.trim().to_ascii_lowercase())
     }
 

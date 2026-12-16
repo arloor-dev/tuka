@@ -140,7 +140,7 @@ import {
   readStoredProjectName,
   writeStoredProjectId,
 } from "~/lib/tuka-projects";
-import { getAuthenticatedAgentUserId } from "~/lib/tuke-agent.server";
+import { getAuthenticatedAgentUserId } from "~/lib/tuka-agent.server";
 import "./agent.css";
 
 export const meta: MetaFunction = () => [
@@ -4519,7 +4519,7 @@ export default function AgentPage() {
   };
 
   // Sharing mints (or reuses) the session's public link and puts it on the
-  // clipboard. tuke keeps the token stable, so repeat clicks copy the same URL.
+  // clipboard. tuka keeps the token stable, so repeat clicks copy the same URL.
   const shareActiveSession = async () => {
     if (!activeSessionId || shareState === "sharing") return;
     setShareState("sharing");

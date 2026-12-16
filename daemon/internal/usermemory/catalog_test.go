@@ -64,7 +64,7 @@ func TestCatalogDiscoveryAndPaginationThroughRunner(t *testing.T) {
 		var pair []string
 		for _, request := range chat.requests[2*i : 2*i+2] {
 			for _, content := range request.Contents {
-				if text := plainText(content); strings.Contains(text, "Tuke memory snapshot version=") {
+				if text := plainText(content); strings.Contains(text, "Tuka memory snapshot version=") {
 					pair = append(pair, text)
 				}
 			}

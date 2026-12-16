@@ -53,7 +53,7 @@ import {
   effectiveConnectionMode,
   useTukaTargets,
 } from "~/lib/tuka-targets";
-import { getAuthenticatedAgentUserId } from "~/lib/tuke-agent.server";
+import { getAuthenticatedAgentUserId } from "~/lib/tuka-agent.server";
 import "./agent.css";
 
 export const meta: MetaFunction = () => [

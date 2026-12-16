@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	tukemodel "github.com/arloor/tuka/daemon/internal/model"
+	tukamodel "github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
 	"github.com/arloor/tuka/daemon/internal/model/provider/grok"
 )
@@ -66,7 +66,7 @@ func TestModelSearchResponsesRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bridge := &adkbridge.Bridge{Backend: backend, DefaultModel: grok.DefaultModel, Thinking: tukemodel.ThinkingRequest{Level: tukemodel.ThinkingLow}, HostedTools: []tukemodel.HostedToolDefinition{{Type: tukemodel.HostedToolWebSearch}}}
+	bridge := &adkbridge.Bridge{Backend: backend, DefaultModel: grok.DefaultModel, Thinking: tukamodel.ThinkingRequest{Level: tukamodel.ThinkingLow}, HostedTools: []tukamodel.HostedToolDefinition{{Type: tukamodel.HostedToolWebSearch}}}
 	service := &modelSearch{Model: bridge, slots: make(chan struct{}, 5)}
 	for range 2 {
 		out, err := service.Search(context.Background(), ModelSearchInput{Query: "news"})

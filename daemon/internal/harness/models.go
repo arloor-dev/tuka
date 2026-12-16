@@ -12,7 +12,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/contextcompact"
 	"github.com/arloor/tuka/daemon/internal/contracts"
 	"github.com/arloor/tuka/daemon/internal/hostenv"
-	tukemodel "github.com/arloor/tuka/daemon/internal/model"
+	tukamodel "github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
 	"github.com/arloor/tuka/daemon/internal/model/contextusage"
 	"github.com/arloor/tuka/daemon/internal/model/provider/deepseek"
@@ -62,7 +62,7 @@ func buildModelStack(
 		}
 	}
 	mainThinking := modelCfg.Thinking
-	var backend tukemodel.LLMBackend
+	var backend tukamodel.LLMBackend
 	var serverAddress string
 	hardInputTokens := modelCfg.MaxInputTokens
 
@@ -245,23 +245,23 @@ func buildModelStack(
 	compactionLLM.Role = "summary"
 	auxiliaryLLM := &adkbridge.Bridge{
 		Backend: backend, DefaultModel: modelName, Observer: observer, Enricher: enricher,
-		Thinking: tukemodel.ThinkingRequest{Level: tukemodel.ThinkingOff, AllowEnable: true},
+		Thinking: tukamodel.ThinkingRequest{Level: tukamodel.ThinkingOff, AllowEnable: true},
 	}
 	searchLLM := &adkbridge.Bridge{
 		Backend: backend, DefaultModel: modelName, Observer: observer, Enricher: enricher,
-		Thinking:    tukemodel.ThinkingRequest{Level: tukemodel.ThinkingLow},
-		HostedTools: []tukemodel.HostedToolDefinition{{Type: tukemodel.HostedToolWebSearch}},
+		Thinking:    tukamodel.ThinkingRequest{Level: tukamodel.ThinkingLow},
+		HostedTools: []tukamodel.HostedToolDefinition{{Type: tukamodel.HostedToolWebSearch}},
 	}
 	subagentLLM := &adkbridge.Bridge{
 		Backend: backend, DefaultModel: modelName, Observer: observer, Enricher: enricher,
 		ContextEstimator: &contextusage.Estimator{},
 		// Multi-step workers need the same provider continuation state as the main agent.
-		Thinking: tukemodel.ThinkingRequest{Level: tukemodel.ThinkingLow, PreserveItems: true},
+		Thinking: tukamodel.ThinkingRequest{Level: tukamodel.ThinkingLow, PreserveItems: true},
 	}
 	if providerID == ProviderOpenCodeGo {
 		// Omit effort by default. The worker's catalog snapshot can opt it into low.
-		auxiliaryLLM.Thinking.Level = tukemodel.ThinkingAuto
-		subagentLLM.Thinking.Level = tukemodel.ThinkingAuto
+		auxiliaryLLM.Thinking.Level = tukamodel.ThinkingAuto
+		subagentLLM.Thinking.Level = tukamodel.ThinkingAuto
 	}
 	mainLLM.CacheSafeForkCompaction = contextcompact.NormalizeMode(modelCfg.CompactionMode) == contextcompact.ModeCacheSafeFork
 	subagentLLM.CacheSafeForkCompaction = mainLLM.CacheSafeForkCompaction

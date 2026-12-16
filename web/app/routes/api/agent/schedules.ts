@@ -2,24 +2,24 @@ import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 
 import {
   agentUnauthorizedResponse,
-  fetchFromTuke,
-  forwardTukeResponse,
+  fetchFromTuka,
+  forwardTukaResponse,
   getAuthenticatedAgentUserId,
   readBoundedJson,
-  tukeUnavailableResponse,
-} from "~/lib/tuke-agent.server";
+  tukaUnavailableResponse,
+} from "~/lib/tuka-agent.server";
 
 export async function loader({ request }: LoaderFunctionArgs) {
   const userId = await getAuthenticatedAgentUserId(request);
   if (!userId) return agentUnauthorizedResponse();
 
   try {
-    const { response } = await fetchFromTuke(request, userId, "/api/chat/schedules", {
+    const { response } = await fetchFromTuka(request, userId, "/api/chat/schedules", {
       method: "GET",
     });
-    return forwardTukeResponse(response);
+    return forwardTukaResponse(response);
   } catch (error) {
-    return tukeUnavailableResponse(error);
+    return tukaUnavailableResponse(error);
   }
 }
 
@@ -37,13 +37,13 @@ export async function action({ request }: ActionFunctionArgs) {
   if (!parsed.ok) return parsed.response;
 
   try {
-    const { response } = await fetchFromTuke(request, userId, "/api/chat/schedules", {
+    const { response } = await fetchFromTuka(request, userId, "/api/chat/schedules", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(parsed.value),
     });
-    return forwardTukeResponse(response);
+    return forwardTukaResponse(response);
   } catch (error) {
-    return tukeUnavailableResponse(error);
+    return tukaUnavailableResponse(error);
   }
 }

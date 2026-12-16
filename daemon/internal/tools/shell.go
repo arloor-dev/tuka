@@ -704,7 +704,7 @@ func mergeEnvEntries(goos string, base, overrides []string) []string {
 
 func browserSessionName(userID, sessionID string) string {
 	digest := sha256.Sum256([]byte(userID + "\x00" + sessionID))
-	return fmt.Sprintf("tuke-%x", digest[:16])
+	return fmt.Sprintf("tuka-%x", digest[:16])
 }
 
 func (s *ShellService) validateInput(input ShellInput) (string, string, time.Duration, error) {

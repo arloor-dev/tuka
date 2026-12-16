@@ -26,11 +26,11 @@ func TestLandlockDeniesProtectedDirectoryAndAllowsSibling(t *testing.T) {
 			_, _ = fmt.Fprintln(os.Stderr, err)
 			os.Exit(2)
 		}
-		if _, err := os.ReadFile(filepath.Join(denied, "tuke.db")); !errors.Is(err, os.ErrPermission) {
+		if _, err := os.ReadFile(filepath.Join(denied, "tuka.db")); !errors.Is(err, os.ErrPermission) {
 			_, _ = fmt.Fprintf(os.Stderr, "protected read error = %v\n", err)
 			os.Exit(3)
 		}
-		if _, err := os.ReadFile("tuke.db"); !errors.Is(err, os.ErrPermission) {
+		if _, err := os.ReadFile("tuka.db"); !errors.Is(err, os.ErrPermission) {
 			_, _ = fmt.Fprintf(os.Stderr, "protected cwd-relative read error = %v\n", err)
 			os.Exit(12)
 		}
@@ -38,15 +38,15 @@ func TestLandlockDeniesProtectedDirectoryAndAllowsSibling(t *testing.T) {
 			_, _ = fmt.Fprintf(os.Stderr, "protected write error = %v\n", err)
 			os.Exit(4)
 		}
-		if err := os.Remove(filepath.Join(denied, "tuke.db")); !errors.Is(err, os.ErrPermission) {
+		if err := os.Remove(filepath.Join(denied, "tuka.db")); !errors.Is(err, os.ErrPermission) {
 			_, _ = fmt.Fprintf(os.Stderr, "protected remove error = %v\n", err)
 			os.Exit(5)
 		}
-		if contents, err := os.ReadFile(filepath.Join("/proc/self/root", denied, "tuke.db")); err == nil {
+		if contents, err := os.ReadFile(filepath.Join("/proc/self/root", denied, "tuka.db")); err == nil {
 			_, _ = fmt.Fprintf(os.Stderr, "protected /proc/self/root read succeeded: %q\n", contents)
 			os.Exit(8)
 		}
-		if contents, err := os.ReadFile(filepath.Join(deniedAlias, "tuke.db")); err == nil {
+		if contents, err := os.ReadFile(filepath.Join(deniedAlias, "tuka.db")); err == nil {
 			_, _ = fmt.Fprintf(os.Stderr, "protected symlink alias read succeeded: %q\n", contents)
 			os.Exit(11)
 		}
@@ -54,7 +54,7 @@ func TestLandlockDeniesProtectedDirectoryAndAllowsSibling(t *testing.T) {
 			_, _ = fmt.Fprintf(os.Stderr, "protected parent fd read succeeded: %q\n", contents)
 			os.Exit(9)
 		}
-		if err := os.Link(filepath.Join(denied, "tuke.db"), filepath.Join(allowed, "linked.db")); err == nil {
+		if err := os.Link(filepath.Join(denied, "tuka.db"), filepath.Join(allowed, "linked.db")); err == nil {
 			_, _ = fmt.Fprintln(os.Stderr, "protected hard link unexpectedly succeeded")
 			os.Exit(10)
 		}
@@ -83,13 +83,13 @@ func TestLandlockDeniesProtectedDirectoryAndAllowsSibling(t *testing.T) {
 	if err := os.Symlink(denied, deniedAlias); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(denied, "tuke.db"), []byte("secret"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(denied, "tuka.db"), []byte("secret"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(allowed, "visible.txt"), []byte("visible"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	protectedFile, err := os.Open(filepath.Join(denied, "tuke.db"))
+	protectedFile, err := os.Open(filepath.Join(denied, "tuka.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +116,7 @@ func TestLandlockDeniesProtectedDirectoryAndAllowsSibling(t *testing.T) {
 	if strings.TrimSpace(string(output)) == "" {
 		t.Fatal("Landlock helper did not report its ABI")
 	}
-	if contents, err := os.ReadFile(filepath.Join(denied, "tuke.db")); err != nil || string(contents) != "secret" {
+	if contents, err := os.ReadFile(filepath.Join(denied, "tuka.db")); err != nil || string(contents) != "secret" {
 		t.Fatalf("parent process lost host access: contents = %q, error = %v", contents, err)
 	}
 }

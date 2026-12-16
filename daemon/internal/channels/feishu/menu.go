@@ -109,7 +109,7 @@ func (p *Plugin) showMenu(eventContext context.Context, message *channeltypes.No
 	}
 	_, err = p.Send(ctx, &channeltypes.SendInput{
 		ChatID: message.ChatID, ReplyMessageID: message.MessageID,
-		Card: card, Markdown: fallback, Title: "Tuke 命令菜单",
+		Card: card, Markdown: fallback, Title: "Tuka 命令菜单",
 	})
 	return err
 }
@@ -158,10 +158,10 @@ func commandMenuContent(scope conversationScope) (card, fallback string, err err
 			"enable_forward": false,
 			"update_multi":   true,
 			"width_mode":     "default",
-			"summary":        map[string]string{"content": "Tuke 命令菜单"},
+			"summary":        map[string]string{"content": "Tuka 命令菜单"},
 		},
 		"header": map[string]any{
-			"title":    map[string]string{"tag": "plain_text", "content": "Tuke 命令菜单"},
+			"title":    map[string]string{"tag": "plain_text", "content": "Tuka 命令菜单"},
 			"subtitle": map[string]string{"tag": "plain_text", "content": "点击按钮直接执行，也可以发送文字命令"},
 			"template": "blue",
 			"icon":     map[string]string{"tag": "standard_icon", "token": "ai-common_colorful"},

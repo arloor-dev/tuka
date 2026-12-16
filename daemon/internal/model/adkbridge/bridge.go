@@ -1,4 +1,4 @@
-// Package adkbridge contains the one model.LLM implementation used by Tuke.
+// Package adkbridge contains the one model.LLM implementation used by Tuka.
 // It translates ADK/GenAI values to and from the provider-neutral model
 // contract; provider wire types never cross this boundary.
 package adkbridge
@@ -29,7 +29,7 @@ import (
 
 	"github.com/arloor/tuka/daemon/internal/contracts"
 	"github.com/arloor/tuka/daemon/internal/hitl"
-	tukemodel "github.com/arloor/tuka/daemon/internal/model"
+	tukamodel "github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/model/contextusage"
 )
 
@@ -43,19 +43,19 @@ type continuationSignature struct {
 	Version  int                     `json:"version"`
 	Provider string                  `json:"provider"`
 	Items    []json.RawMessage       `json:"items,omitempty"`
-	Sources  tukemodel.SearchSources `json:"sources,omitempty"`
+	Sources  tukamodel.SearchSources `json:"sources,omitempty"`
 }
 
 type Bridge struct {
 	defaultsMu   sync.RWMutex
-	Backend      tukemodel.LLMBackend
+	Backend      tukamodel.LLMBackend
 	DefaultModel string
-	Thinking     tukemodel.ThinkingRequest
+	Thinking     tukamodel.ThinkingRequest
 	// RequestTimeout overrides the backend's default when positive.
 	RequestTimeout time.Duration
 	// HostedTools are provider-executed tools made available on every request
 	// through this bridge. They are intentionally separate from ADK functions.
-	HostedTools             []tukemodel.HostedToolDefinition
+	HostedTools             []tukamodel.HostedToolDefinition
 	ContextEstimator        *contextusage.Estimator
 	CompactionThreshold     int
 	CacheSafeForkCompaction bool
@@ -99,9 +99,9 @@ var _ model.LLM = (*Bridge)(nil)
 
 // Defaults returns a concurrency-safe snapshot of the provider's current default
 // model and thinking request.
-func (b *Bridge) Defaults() (string, tukemodel.ThinkingRequest) {
+func (b *Bridge) Defaults() (string, tukamodel.ThinkingRequest) {
 	if b == nil {
-		return "", tukemodel.ThinkingRequest{}
+		return "", tukamodel.ThinkingRequest{}
 	}
 	b.defaultsMu.RLock()
 	defer b.defaultsMu.RUnlock()
@@ -110,7 +110,7 @@ func (b *Bridge) Defaults() (string, tukemodel.ThinkingRequest) {
 
 // SetDefaults hot-updates a provider's default model and thinking level for
 // subsequent requests without rebuilding the runtime.
-func (b *Bridge) SetDefaults(id string, level tukemodel.ThinkingLevel) {
+func (b *Bridge) SetDefaults(id string, level tukamodel.ThinkingLevel) {
 	if b == nil {
 		return
 	}
@@ -132,9 +132,9 @@ func (b *Bridge) SetDefaults(id string, level tukemodel.ThinkingLevel) {
 
 func (b *Bridge) Name() string {
 	if b.Backend == nil {
-		return "tuke/unconfigured"
+		return "tuka/unconfigured"
 	}
-	return "tuke/" + b.Backend.ID()
+	return "tuka/" + b.Backend.ID()
 }
 
 func (b *Bridge) GetGoogleLLMVariant() genai.Backend {
@@ -204,7 +204,7 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 			resolved := b.ResolveBudget(ctx, canonical.Model)
 			budget = &resolved
 		}
-		var effective tukemodel.ModelBudget
+		var effective tukamodel.ModelBudget
 		if budget != nil {
 			effective = b.resolve(budget.Limits, canonical.MaxOutputTokens, b.CompactionThreshold)
 			threshold = effective.Threshold
@@ -224,7 +224,7 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 			if budget != nil && budget.AcceptSwitch != nil {
 				// Check the assembled history, after ADK applies any compaction
 				// checkpoint and before the staged message and choice are committed.
-				if budget.TextOnly && slices.ContainsFunc(canonical.Messages, func(m tukemodel.Message) bool { return len(m.Images) > 0 }) {
+				if budget.TextOnly && slices.ContainsFunc(canonical.Messages, func(m tukamodel.Message) bool { return len(m.Images) > 0 }) {
 					if budget.Rejection != nil {
 						*budget.Rejection = SwitchRejection{Previous: budget.PreviousModel, Target: canonical.Model}
 					}
@@ -330,9 +330,9 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 		if compactResult.Compacted {
 			budgetAfter := estimate.BudgetUsed()
 			trace.SpanFromContext(ctx).SetAttributes(
-				attribute.Int("tuke.compaction.token_threshold", threshold),
-				attribute.Int("tuke.compaction.budget_before_tokens", budgetBefore),
-				attribute.Int("tuke.compaction.budget_after_tokens", budgetAfter),
+				attribute.Int("tuka.compaction.token_threshold", threshold),
+				attribute.Int("tuka.compaction.budget_before_tokens", budgetBefore),
+				attribute.Int("tuka.compaction.budget_after_tokens", budgetAfter),
 			)
 			if stream && compactionAttemptID != "" {
 				metadata := compactionStatusMetadata(
@@ -388,7 +388,7 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 			}
 			// Old defaults and non-interactive runs may predate the current catalog.
 			if !budget.SupportsThinking(canonical.Thinking.Level) {
-				canonical.Thinking.Level = tukemodel.ThinkingAuto
+				canonical.Thinking.Level = tukamodel.ThinkingAuto
 			}
 		}
 		canonical.RequestTimeout = b.RequestTimeout
@@ -468,7 +468,7 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 				return
 			}
 			switch event.Type {
-			case tukemodel.EventResponseStart:
+			case tukamodel.EventResponseStart:
 				if started {
 					yield(nil, contracts.E(contracts.ErrProviderProtocol, "model backend emitted duplicate response_start", nil))
 					return
@@ -481,10 +481,10 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 				if responseModel != "" {
 					observedModel = responseModel
 				}
-			case tukemodel.EventThinkingStart:
+			case tukamodel.EventThinkingStart:
 				_, thinking := b.Defaults()
 				content.start(responsePartThinking, thinkingDeltaDisplaySafe(event, thinking))
-			case tukemodel.EventThinkingDelta:
+			case tukamodel.EventThinkingDelta:
 				_, thinking := b.Defaults()
 				displaySafe := thinkingDeltaDisplaySafe(event, thinking)
 				content.append(responsePartThinking, event.Delta, displaySafe)
@@ -500,11 +500,11 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 						return
 					}
 				}
-			case tukemodel.EventThinkingEnd:
+			case tukamodel.EventThinkingEnd:
 				content.end(responsePartThinking)
-			case tukemodel.EventTextStart:
+			case tukamodel.EventTextStart:
 				content.start(responsePartText, false)
-			case tukemodel.EventTextDelta:
+			case tukamodel.EventTextDelta:
 				content.append(responsePartText, event.Delta, false)
 				if stream && event.Delta != "" {
 					partialEmitted = true
@@ -519,15 +519,15 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 						return
 					}
 				}
-			case tukemodel.EventTextEnd:
+			case tukamodel.EventTextEnd:
 				content.end(responsePartText)
-			case tukemodel.EventToolCallStart:
+			case tukamodel.EventToolCallStart:
 				content.closeOpen()
-			case tukemodel.EventToolCallDelta:
+			case tukamodel.EventToolCallDelta:
 				// The canonical provider validates and emits the complete call at
 				// tool_call_end. Partial arguments are intentionally not exposed
 				// as an executable ADK FunctionCall.
-			case tukemodel.EventToolCallEnd:
+			case tukamodel.EventToolCallEnd:
 				if event.ToolCall == nil {
 					yield(nil, contracts.E(contracts.ErrProviderProtocol, "tool_call_end omitted its tool call", nil))
 					return
@@ -536,7 +536,7 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 					yield(nil, contracts.E(contracts.ErrProviderProtocol, "decode tool arguments for ADK", err))
 					return
 				}
-			case tukemodel.EventHostedToolStatus:
+			case tukamodel.EventHostedToolStatus:
 				if event.HostedTool == nil || event.HostedTool.Name == "" || event.HostedTool.CallID == "" || event.HostedTool.Status == "" {
 					yield(nil, contracts.E(contracts.ErrProviderProtocol, "hosted_tool_status omitted required fields", nil))
 					return
@@ -559,7 +559,7 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 						return
 					}
 				}
-			case tukemodel.EventUsage:
+			case tukamodel.EventUsage:
 				if event.Usage == nil {
 					yield(nil, contracts.E(contracts.ErrProviderProtocol, "usage event omitted usage", nil))
 					return
@@ -568,13 +568,13 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 				usageSeen = true
 				initialInputTokens = event.InitialInputTokens
 				contextWindowTokens = event.ContextWindowTokens
-			case tukemodel.EventProtocolAnomaly:
+			case tukamodel.EventProtocolAnomaly:
 				if event.Anomaly == nil || event.Anomaly.Code == "" {
 					yield(nil, contracts.E(contracts.ErrProviderProtocol, "protocol_anomaly event omitted its code", nil))
 					return
 				}
 				diagnostics.AddProtocolAnomaly(event.Anomaly.Code)
-			case tukemodel.EventResponseReset:
+			case tukamodel.EventResponseReset:
 				if done {
 					yield(nil, contracts.E(contracts.ErrProviderProtocol, "model backend reset a completed response", nil))
 					return
@@ -599,7 +599,7 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 				}, nil) {
 					return
 				}
-			case tukemodel.EventResponseDone:
+			case tukamodel.EventResponseDone:
 				if event.Finish == nil {
 					yield(nil, contracts.E(contracts.ErrProviderProtocol, "response_done omitted finish reason", nil))
 					return
@@ -617,7 +617,7 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 					yield(nil, contracts.E(contracts.ErrProviderProtocol, "convert response citations for ADK", err))
 					return
 				}
-				var sources tukemodel.SearchSources
+				var sources tukamodel.SearchSources
 				for _, c := range event.Citations {
 					sources.Add(c.URL, c.Title)
 				}
@@ -718,7 +718,7 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 				if !yield(finalResponse, nil) {
 					return
 				}
-			case tukemodel.EventError:
+			case tukamodel.EventError:
 				if event.Error != nil {
 					yield(nil, event.Error)
 				} else {
@@ -815,7 +815,7 @@ func responseMetadata(responseID, responseModel string) map[string]any {
 	return metadata
 }
 
-func toCitationMetadata(citations []tukemodel.Citation) (*genai.CitationMetadata, error) {
+func toCitationMetadata(citations []tukamodel.Citation) (*genai.CitationMetadata, error) {
 	if len(citations) == 0 {
 		return nil, nil
 	}
@@ -835,7 +835,7 @@ func toCitationMetadata(citations []tukemodel.Citation) (*genai.CitationMetadata
 	return metadata, nil
 }
 
-func encodeContinuationSignature(provider string, items []json.RawMessage, sources tukemodel.SearchSources) ([]byte, error) {
+func encodeContinuationSignature(provider string, items []json.RawMessage, sources tukamodel.SearchSources) ([]byte, error) {
 	payload, err := json.Marshal(continuationSignature{Version: 1, Provider: provider, Items: items, Sources: sources})
 	if err != nil {
 		return nil, err
@@ -858,7 +858,7 @@ func parseContinuationSignature(signature []byte) (*continuationSignature, error
 }
 
 // StoredSearchSources returns only public search metadata, never opaque provider items.
-func StoredSearchSources(content *genai.Content) tukemodel.SearchSources {
+func StoredSearchSources(content *genai.Content) tukamodel.SearchSources {
 	if content != nil && content.Role == genai.RoleModel {
 		for _, part := range content.Parts {
 			if part == nil {
@@ -872,7 +872,7 @@ func StoredSearchSources(content *genai.Content) tukemodel.SearchSources {
 	return nil
 }
 
-// ContinuationProvider exposes only the provider identity from Tuke's opaque
+// ContinuationProvider exposes only the provider identity from Tuka's opaque
 // persistence envelope. Product code uses it to keep pre-model-lock sessions
 // on their original backend without inspecting or exposing provider payloads.
 func ContinuationProvider(signature []byte) (string, bool) {
@@ -905,11 +905,11 @@ func HistoryProvider(events session.Events, defaultProvider string) string {
 
 // StoredWebSearchStatuses recovers display statuses from persisted model
 // content without exposing the provider's search payload or reasoning.
-func StoredWebSearchStatuses(content *genai.Content) []tukemodel.HostedToolStatus {
+func StoredWebSearchStatuses(content *genai.Content) []tukamodel.HostedToolStatus {
 	if content == nil || content.Role != genai.RoleModel {
 		return nil
 	}
-	var statuses []tukemodel.HostedToolStatus
+	var statuses []tukamodel.HostedToolStatus
 	seen := make(map[string]bool)
 	for _, part := range content.Parts {
 		if part == nil {
@@ -930,8 +930,8 @@ func StoredWebSearchStatuses(content *genai.Content) []tukemodel.HostedToolStatu
 				continue
 			}
 			seen[item.ID] = true
-			statuses = append(statuses, tukemodel.HostedToolStatus{
-				Name: string(tukemodel.HostedToolWebSearch), CallID: item.ID, Status: item.Status,
+			statuses = append(statuses, tukamodel.HostedToolStatus{
+				Name: string(tukamodel.HostedToolWebSearch), CallID: item.ID, Status: item.Status,
 			})
 		}
 	}
@@ -961,7 +961,7 @@ type responsePart struct {
 	kind       responsePartKind
 	text       strings.Builder
 	call       *genai.FunctionCall
-	hostedTool *tukemodel.HostedToolStatus
+	hostedTool *tukamodel.HostedToolStatus
 	safe       bool
 	signature  []byte
 }
@@ -996,7 +996,7 @@ func (a *responseContentAccumulator) end(kind responsePartKind) {
 
 func (a *responseContentAccumulator) closeOpen() { a.hasOpen = false }
 
-func (a *responseContentAccumulator) addToolCall(call tukemodel.ToolCall) error {
+func (a *responseContentAccumulator) addToolCall(call tukamodel.ToolCall) error {
 	if call.ID == "" || call.Name == "" {
 		return fmt.Errorf("tool call is missing id or name")
 	}
@@ -1015,7 +1015,7 @@ func (a *responseContentAccumulator) addToolCall(call tukemodel.ToolCall) error 
 	return nil
 }
 
-func (a *responseContentAccumulator) addHostedTool(status tukemodel.HostedToolStatus) {
+func (a *responseContentAccumulator) addHostedTool(status tukamodel.HostedToolStatus) {
 	for _, segment := range a.segments {
 		if segment.kind == responsePartHostedTool && segment.hostedTool != nil &&
 			segment.hostedTool.CallID == status.CallID && segment.hostedTool.Name == status.Name {
@@ -1126,12 +1126,12 @@ func markDisplaySafeThinkingSummary(part *genai.Part, safe bool) {
 	part.PartMetadata = map[string]any{DisplaySafeThinkingSummaryMetadataKey: true}
 }
 
-func thinkingDeltaDisplaySafe(event tukemodel.StreamEvent, request tukemodel.ThinkingRequest) bool {
+func thinkingDeltaDisplaySafe(event tukamodel.StreamEvent, request tukamodel.ThinkingRequest) bool {
 	return request.Summary && strings.Contains(strings.ToLower(event.RawType), "summary")
 }
 
-func (b *Bridge) measure(ctx context.Context, req tukemodel.Request) (contextusage.Estimate, error) {
-	if p, ok := b.Backend.(tukemodel.PromptInputNormalizer); ok {
+func (b *Bridge) measure(ctx context.Context, req tukamodel.Request) (contextusage.Estimate, error) {
+	if p, ok := b.Backend.(tukamodel.PromptInputNormalizer); ok {
 		var err error
 		req, err = p.PromptInput(req)
 		if err != nil {
@@ -1144,7 +1144,7 @@ func (b *Bridge) measure(ctx context.Context, req tukemodel.Request) (contextusa
 type turnModelKey struct{ bridge *Bridge }
 type turnModel struct {
 	id    string
-	level tukemodel.ThinkingLevel
+	level tukamodel.ThinkingLevel
 }
 
 type turnBudgetKey struct{ bridge *Bridge }
@@ -1160,17 +1160,17 @@ type SwitchRejection struct {
 type TurnBudget struct {
 	logged         *atomic.Bool
 	Rejection      *SwitchRejection
-	Limits         tukemodel.TokenLimits
+	Limits         tukamodel.TokenLimits
 	TextOnly       bool
-	ThinkingLevels []tukemodel.ThinkingLevel // nil: unknown, empty: model default only
-	WorkerThinking tukemodel.ThinkingLevel   // optional override for multi-step workers
-	PreviousLimits tukemodel.TokenLimits
+	ThinkingLevels []tukamodel.ThinkingLevel // nil: unknown, empty: model default only
+	WorkerThinking tukamodel.ThinkingLevel   // optional override for multi-step workers
+	PreviousLimits tukamodel.TokenLimits
 	PreviousModel  string
 	AcceptSwitch   func(agent.InvocationContext) error
 }
 
-func (budget TurnBudget) SupportsThinking(level tukemodel.ThinkingLevel) bool {
-	return level == "" || level == tukemodel.ThinkingAuto || budget.ThinkingLevels == nil || slices.Contains(budget.ThinkingLevels, level)
+func (budget TurnBudget) SupportsThinking(level tukamodel.ThinkingLevel) bool {
+	return level == "" || level == tukamodel.ThinkingAuto || budget.ThinkingLevels == nil || slices.Contains(budget.ThinkingLevels, level)
 }
 
 func (b *Bridge) WithTurnBudget(ctx context.Context, budget TurnBudget) context.Context {
@@ -1233,19 +1233,19 @@ func (b *Bridge) SummaryLimit(ctx context.Context, _ int64) int64 {
 	return -1
 }
 
-func (b *Bridge) resolve(l tukemodel.TokenLimits, output int64, fallback int) tukemodel.ModelBudget {
+func (b *Bridge) resolve(l tukamodel.TokenLimits, output int64, fallback int) tukamodel.ModelBudget {
 	return l.Budget(output, b.InputLimitOverride, b.CompactionRatio, fallback)
 }
-func (b *Bridge) inputBudget(l tukemodel.TokenLimits) int64 {
+func (b *Bridge) inputBudget(l tukamodel.TokenLimits) int64 {
 	return b.resolve(l, 0, b.CompactionThreshold).MaxInput
 }
-func (b *Bridge) CompactionThresholdFor(l tukemodel.TokenLimits) int {
+func (b *Bridge) CompactionThresholdFor(l tukamodel.TokenLimits) int {
 	return b.resolve(l, 0, b.CompactionThreshold).Threshold
 }
 
 // WithTurnModel scopes the model to this turn's main, summary and automation
 // calls. Only the main and summary calls share the selected reasoning effort.
-func (b *Bridge) WithTurnModel(ctx context.Context, id string, level tukemodel.ThinkingLevel) context.Context {
+func (b *Bridge) WithTurnModel(ctx context.Context, id string, level tukamodel.ThinkingLevel) context.Context {
 	if b.Summary != nil {
 		ctx = b.Summary.WithTurnModel(ctx, id, level)
 	}
@@ -1275,17 +1275,17 @@ func (b *Bridge) EffectiveModel(ctx context.Context, requestModel string) string
 
 type hostedToolsContextKey struct{}
 type hostedToolsOverride struct {
-	tools []tukemodel.HostedToolDefinition
+	tools []tukamodel.HostedToolDefinition
 }
 
 // WithHostedToolsOverride overrides a bridge's HostedTools for calls under ctx
 // so foreground compaction inherits the invoking agent's exact HostedTools
 // prefix without mutating the shared summary bridge.
-func WithHostedToolsOverride(ctx context.Context, tools []tukemodel.HostedToolDefinition) context.Context {
+func WithHostedToolsOverride(ctx context.Context, tools []tukamodel.HostedToolDefinition) context.Context {
 	return context.WithValue(ctx, hostedToolsContextKey{}, hostedToolsOverride{tools: slices.Clone(tools)})
 }
 
-func (b *Bridge) prepare(ctx context.Context, request *model.LLMRequest) (*model.LLMRequest, tukemodel.Request, error) {
+func (b *Bridge) prepare(ctx context.Context, request *model.LLMRequest) (*model.LLMRequest, tukamodel.Request, error) {
 	normalized := *request
 	defaultModel, thinking := b.Defaults()
 	if choice, ok := ctx.Value(turnModelKey{b}).(turnModel); ok {
@@ -1304,18 +1304,18 @@ func (b *Bridge) prepare(ctx context.Context, request *model.LLMRequest) (*model
 	return &normalized, canonical, err
 }
 
-func toRequest(request *model.LLMRequest, defaultModel string, thinking tukemodel.ThinkingRequest) (tukemodel.Request, error) {
+func toRequest(request *model.LLMRequest, defaultModel string, thinking tukamodel.ThinkingRequest) (tukamodel.Request, error) {
 	if request == nil {
-		return tukemodel.Request{}, contracts.E(contracts.ErrInvalidArgument, "nil ADK request", nil)
+		return tukamodel.Request{}, contracts.E(contracts.ErrInvalidArgument, "nil ADK request", nil)
 	}
 	modelName := request.Model
 	if modelName == "" {
 		modelName = defaultModel
 	}
 	if modelName == "" {
-		return tukemodel.Request{}, contracts.E(contracts.ErrInvalidArgument, "model is required", nil)
+		return tukamodel.Request{}, contracts.E(contracts.ErrInvalidArgument, "model is required", nil)
 	}
-	out := tukemodel.Request{Model: modelName, Thinking: thinking, Store: false}
+	out := tukamodel.Request{Model: modelName, Thinking: thinking, Store: false}
 	if request.Config != nil {
 		out.MaxOutputTokens = int64(request.Config.MaxOutputTokens)
 		out.ResponseMIMEType = request.Config.ResponseMIMEType
@@ -1323,13 +1323,13 @@ func toRequest(request *model.LLMRequest, defaultModel string, thinking tukemode
 		if request.Config.ToolConfig != nil &&
 			request.Config.ToolConfig.FunctionCallingConfig != nil &&
 			request.Config.ToolConfig.FunctionCallingConfig.Mode == genai.FunctionCallingConfigModeNone {
-			out.ToolChoice = tukemodel.ToolChoiceNone
+			out.ToolChoice = tukamodel.ToolChoiceNone
 		}
 		if request.Config.SystemInstruction != nil {
 			systemStart := len(out.Messages)
 			messages, err := contentToMessages(request.Config.SystemInstruction, "system")
 			if err != nil {
-				return tukemodel.Request{}, fmt.Errorf("convert system instruction: %w", err)
+				return tukamodel.Request{}, fmt.Errorf("convert system instruction: %w", err)
 			}
 			out.Messages = append(out.Messages, messages...)
 			if len(out.Messages) > systemStart {
@@ -1343,14 +1343,14 @@ func toRequest(request *model.LLMRequest, defaultModel string, thinking tukemode
 				continue
 			}
 			if len(tool.FunctionDeclarations) == 0 || hasNonFunctionTool(tool) {
-				return tukemodel.Request{}, contracts.E(contracts.ErrUnsupportedCapability, "non-function ADK tools are unsupported by this model protocol", nil)
+				return tukamodel.Request{}, contracts.E(contracts.ErrUnsupportedCapability, "non-function ADK tools are unsupported by this model protocol", nil)
 			}
 			for _, function := range tool.FunctionDeclarations {
 				if function == nil {
 					continue
 				}
 				if function.Name == "" {
-					return tukemodel.Request{}, contracts.E(contracts.ErrInvalidArgument, "tool function name is required", nil)
+					return tukamodel.Request{}, contracts.E(contracts.ErrInvalidArgument, "tool function name is required", nil)
 				}
 				schema := function.ParametersJsonSchema
 				if schema == nil {
@@ -1358,9 +1358,9 @@ func toRequest(request *model.LLMRequest, defaultModel string, thinking tukemode
 				}
 				raw, err := marshalToolSchema(schema)
 				if err != nil {
-					return tukemodel.Request{}, fmt.Errorf("marshal tool schema for %q: %w", function.Name, err)
+					return tukamodel.Request{}, fmt.Errorf("marshal tool schema for %q: %w", function.Name, err)
 				}
-				out.Tools = append(out.Tools, tukemodel.ToolDefinition{
+				out.Tools = append(out.Tools, tukamodel.ToolDefinition{
 					Name: function.Name, Description: function.Description, Parameters: raw,
 				})
 			}
@@ -1372,7 +1372,7 @@ func toRequest(request *model.LLMRequest, defaultModel string, thinking tukemode
 		}
 		messages, err := contentToMessages(content, content.Role)
 		if err != nil {
-			return tukemodel.Request{}, fmt.Errorf("convert ADK content: %w", err)
+			return tukamodel.Request{}, fmt.Errorf("convert ADK content: %w", err)
 		}
 		out.Messages = append(out.Messages, messages...)
 	}
@@ -1446,7 +1446,7 @@ func normalizeSchemaType(value any) any {
 	return value
 }
 
-func contentToMessages(content *genai.Content, fallbackRole string) ([]tukemodel.Message, error) {
+func contentToMessages(content *genai.Content, fallbackRole string) ([]tukamodel.Message, error) {
 	if content == nil {
 		return nil, nil
 	}
@@ -1468,8 +1468,8 @@ func contentToMessages(content *genai.Content, fallbackRole string) ([]tukemodel
 		return nil, contracts.E(contracts.ErrInvalidArgument, fmt.Sprintf("unsupported content role %q", role), nil)
 	}
 
-	message := tukemodel.Message{Role: role}
-	var toolMessages []tukemodel.Message
+	message := tukamodel.Message{Role: role}
+	var toolMessages []tukamodel.Message
 	for _, part := range content.Parts {
 		if part == nil {
 			continue
@@ -1504,7 +1504,7 @@ func contentToMessages(content *genai.Content, fallbackRole string) ([]tukemodel
 			if err != nil {
 				return nil, fmt.Errorf("marshal function call %q arguments: %w", part.FunctionCall.ID, err)
 			}
-			message.ToolCalls = append(message.ToolCalls, tukemodel.ToolCall{
+			message.ToolCalls = append(message.ToolCalls, tukamodel.ToolCall{
 				ID: part.FunctionCall.ID, Name: part.FunctionCall.Name, Arguments: raw,
 			})
 		case part.FunctionResponse != nil:
@@ -1516,7 +1516,7 @@ func contentToMessages(content *genai.Content, fallbackRole string) ([]tukemodel
 			if err != nil {
 				return nil, fmt.Errorf("marshal function response %q: %w", part.FunctionResponse.ID, err)
 			}
-			toolMessages = append(toolMessages, tukemodel.Message{
+			toolMessages = append(toolMessages, tukamodel.Message{
 				Role:       "tool",
 				ToolCallID: part.FunctionResponse.ID,
 				Name:       part.FunctionResponse.Name,
@@ -1530,7 +1530,7 @@ func contentToMessages(content *genai.Content, fallbackRole string) ([]tukemodel
 			if len(part.InlineData.Data) == 0 || !strings.HasPrefix(mimeType, "image/") {
 				return nil, contracts.E(contracts.ErrUnsupportedCapability, "inline document data is unsupported", nil)
 			}
-			message.Images = append(message.Images, tukemodel.ImageInput{
+			message.Images = append(message.Images, tukamodel.ImageInput{
 				Data: part.InlineData.Data, MIMEType: mimeType,
 			})
 		case part.FileData != nil:
@@ -1543,11 +1543,11 @@ func contentToMessages(content *genai.Content, fallbackRole string) ([]tukemodel
 				return nil, contracts.E(contracts.ErrInvalidArgument, "invalid URL file data", nil)
 			}
 			if strings.HasPrefix(mimeType, "image/") {
-				message.Images = append(message.Images, tukemodel.ImageInput{
+				message.Images = append(message.Images, tukamodel.ImageInput{
 					URL: fileURL, MIMEType: mimeType,
 				})
 			} else {
-				message.Files = append(message.Files, tukemodel.FileInput{
+				message.Files = append(message.Files, tukamodel.FileInput{
 					Name: part.FileData.DisplayName, URL: fileURL, MIMEType: mimeType,
 				})
 			}
@@ -1569,7 +1569,7 @@ func contentToMessages(content *genai.Content, fallbackRole string) ([]tukemodel
 		if !hasRegularContent {
 			return nil, nil
 		}
-		return []tukemodel.Message{message}, nil
+		return []tukamodel.Message{message}, nil
 	}
 	// OpenAI Chat requires one tool message per tool_call_id. ADK can group
 	// parallel FunctionResponses into one user Content, so expand them.
@@ -1577,7 +1577,7 @@ func contentToMessages(content *genai.Content, fallbackRole string) ([]tukemodel
 		return toolMessages, nil
 	}
 	if len(message.ToolCalls) > 0 {
-		return append([]tukemodel.Message{message}, toolMessages...), nil
+		return append([]tukamodel.Message{message}, toolMessages...), nil
 	}
 	return append(toolMessages, message), nil
 }

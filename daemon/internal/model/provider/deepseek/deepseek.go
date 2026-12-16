@@ -1,4 +1,4 @@
-// Package deepseek supplies DeepSeek defaults while reusing Tuke's shared
+// Package deepseek supplies DeepSeek defaults while reusing Tuka's shared
 // Responses HTTP/SSE adapter with DeepSeek-specific compatibility rules.
 package deepseek
 

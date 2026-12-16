@@ -258,7 +258,7 @@ export function memoryBody(content: string): string {
   return end < 0 ? "" : normalized.slice(end + 5).trim();
 }
 
-// New notes are named after their title. Characters tuke rejects in note
+// New notes are named after their title. Characters tuka rejects in note
 // paths become hyphens, and the name stays well under its 200-byte limit.
 export function memoryPathForName(name: string, taken: Iterable<string>): string {
   const used = new Set(taken);

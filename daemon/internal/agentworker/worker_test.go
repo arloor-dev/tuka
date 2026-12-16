@@ -16,7 +16,7 @@ import (
 
 	"github.com/arloor/tuka/daemon/internal/contextcompact"
 	"github.com/arloor/tuka/daemon/internal/contracts"
-	tukemodel "github.com/arloor/tuka/daemon/internal/model"
+	tukamodel "github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
 	tukaruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"google.golang.org/adk/v2/agent"
@@ -171,7 +171,7 @@ func TestWorkerCompaction(t *testing.T) {
 			base := opts.Config
 			base.TokenThreshold = 90000
 			bridge := &adkbridge.Bridge{DefaultModel: "worker-test", CompactionRatio: 0.8, ResolveBudget: func(context.Context, string) adkbridge.TurnBudget {
-				return adkbridge.TurnBudget{Limits: tukemodel.TokenLimits{Context: 150}}
+				return adkbridge.TurnBudget{Limits: tukamodel.TokenLimits{Context: 150}}
 			}}
 			ctx = opts.BindWorker(ctx, llmagent.Config{Model: bridge, GenerateContentConfig: &genai.GenerateContentConfig{MaxOutputTokens: 25}})
 			if base.TokenThreshold != 90000 || opts.Config.TokenThreshold != 120 {
@@ -383,36 +383,36 @@ func TestWorkerCrashIsReported(t *testing.T) {
 type cacheKeyRecordingBackend struct {
 	calls    atomic.Int32
 	keys     []string
-	requests []tukemodel.Request
+	requests []tukamodel.Request
 }
 
 func (*cacheKeyRecordingBackend) ID() string { return "cache-fixture" }
-func (*cacheKeyRecordingBackend) Kind() tukemodel.BackendKind {
-	return tukemodel.BackendKind("fixture")
+func (*cacheKeyRecordingBackend) Kind() tukamodel.BackendKind {
+	return tukamodel.BackendKind("fixture")
 }
-func (*cacheKeyRecordingBackend) DiscoverModels(context.Context) ([]tukemodel.ModelDescriptor, error) {
+func (*cacheKeyRecordingBackend) DiscoverModels(context.Context) ([]tukamodel.ModelDescriptor, error) {
 	return nil, nil
 }
-func (*cacheKeyRecordingBackend) Capabilities(context.Context, string) (tukemodel.Capabilities, error) {
-	return tukemodel.Capabilities{}, nil
+func (*cacheKeyRecordingBackend) Capabilities(context.Context, string) (tukamodel.Capabilities, error) {
+	return tukamodel.Capabilities{}, nil
 }
-func (b *cacheKeyRecordingBackend) Stream(_ context.Context, req tukemodel.Request) (tukemodel.EventStream, error) {
+func (b *cacheKeyRecordingBackend) Stream(_ context.Context, req tukamodel.Request) (tukamodel.EventStream, error) {
 	b.keys = append(b.keys, req.PromptCacheKey)
 	b.requests = append(b.requests, req)
 	call := b.calls.Add(1)
-	return func(yield func(tukemodel.StreamEvent, error) bool) {
-		yield(tukemodel.StreamEvent{Type: tukemodel.EventResponseStart, ResponseID: fmt.Sprintf("resp-%d", call), Model: req.Model}, nil)
+	return func(yield func(tukamodel.StreamEvent, error) bool) {
+		yield(tukamodel.StreamEvent{Type: tukamodel.EventResponseStart, ResponseID: fmt.Sprintf("resp-%d", call), Model: req.Model}, nil)
 		if call == 1 {
-			yield(tukemodel.StreamEvent{Type: tukemodel.EventToolCallEnd, ToolCall: &tukemodel.ToolCall{
+			yield(tukamodel.StreamEvent{Type: tukamodel.EventToolCallEnd, ToolCall: &tukamodel.ToolCall{
 				ID: "call-1", Name: "probe", Arguments: []byte(`{"value":"step1"}`),
 			}}, nil)
-			yield(tukemodel.StreamEvent{Type: tukemodel.EventResponseDone, Model: req.Model, Finish: &tukemodel.Finish{Reason: "tool_call"}}, nil)
+			yield(tukamodel.StreamEvent{Type: tukamodel.EventResponseDone, Model: req.Model, Finish: &tukamodel.Finish{Reason: "tool_call"}}, nil)
 			return
 		}
-		yield(tukemodel.StreamEvent{Type: tukemodel.EventTextStart}, nil)
-		yield(tukemodel.StreamEvent{Type: tukemodel.EventTextDelta, Delta: "done"}, nil)
-		yield(tukemodel.StreamEvent{Type: tukemodel.EventTextEnd}, nil)
-		yield(tukemodel.StreamEvent{Type: tukemodel.EventResponseDone, Model: req.Model, Finish: &tukemodel.Finish{Reason: "stop"}}, nil)
+		yield(tukamodel.StreamEvent{Type: tukamodel.EventTextStart}, nil)
+		yield(tukamodel.StreamEvent{Type: tukamodel.EventTextDelta, Delta: "done"}, nil)
+		yield(tukamodel.StreamEvent{Type: tukamodel.EventTextEnd}, nil)
+		yield(tukamodel.StreamEvent{Type: tukamodel.EventResponseDone, Model: req.Model, Finish: &tukamodel.Finish{Reason: "stop"}}, nil)
 	}, nil
 }
 
@@ -438,10 +438,10 @@ func TestWorkerSummarizeRPCPreservesPrefixAndPromptCacheKey(t *testing.T) {
 				t.Fatal(err)
 			}
 			backend := &cacheKeyRecordingBackend{}
-			bridge := &adkbridge.Bridge{Backend: backend, DefaultModel: "startup", Thinking: tukemodel.ThinkingRequest{Level: tukemodel.ThinkingLow}}
+			bridge := &adkbridge.Bridge{Backend: backend, DefaultModel: "startup", Thinking: tukamodel.ThinkingRequest{Level: tukamodel.ThinkingLow}}
 			compactor := &adkbridge.Bridge{Backend: backend, DefaultModel: "startup"}
 			parent := &adkbridge.Bridge{Worker: bridge, Summary: compactor}
-			ctx = parent.WithTurnModel(ctx, "gpt-6.2-sol", tukemodel.ThinkingHigh)
+			ctx = parent.WithTurnModel(ctx, "gpt-6.2-sol", tukamodel.ThinkingHigh)
 			summarizer, err := contextcompact.NewSummarizer(contextcompact.Config{Mode: mode, Model: compactor})
 			if err != nil {
 				t.Fatal(err)
@@ -472,7 +472,7 @@ func TestWorkerSummarizeRPCPreservesPrefixAndPromptCacheKey(t *testing.T) {
 			if len(backend.requests) != 3 {
 				t.Fatalf("backend requests=%d, want initial model, summary, and resumed model requests", len(backend.requests))
 			}
-			for i, want := range []tukemodel.ThinkingLevel{tukemodel.ThinkingLow, tukemodel.ThinkingHigh, tukemodel.ThinkingLow} {
+			for i, want := range []tukamodel.ThinkingLevel{tukamodel.ThinkingLow, tukamodel.ThinkingHigh, tukamodel.ThinkingLow} {
 				req := backend.requests[i]
 				if req.Model != "gpt-6.2-sol" || req.Thinking.Level != want {
 					t.Fatalf("request %d used %s/%s, want session model with %s", i, req.Model, req.Thinking.Level, want)
@@ -489,7 +489,7 @@ func TestWorkerSummarizeRPCPreservesPrefixAndPromptCacheKey(t *testing.T) {
 				summary.PromptCacheKey != backend.requests[0].PromptCacheKey {
 				t.Fatalf("cache keys: summarize=%q, model=%q", summary.PromptCacheKey, modelReq.PromptCacheKey)
 			}
-			if summary.ToolChoice != tukemodel.ToolChoiceNone || len(summary.Tools) != 1 ||
+			if summary.ToolChoice != tukamodel.ToolChoiceNone || len(summary.Tools) != 1 ||
 				summary.Tools[0].Name != "probe" || len(modelReq.Tools) != 1 || summary.Tools[0].Description != modelReq.Tools[0].Description {
 				t.Fatalf("summary tool prefix=%+v, model tools=%+v, choice=%q", summary.Tools, modelReq.Tools, summary.ToolChoice)
 			}
@@ -499,13 +499,13 @@ func TestWorkerSummarizeRPCPreservesPrefixAndPromptCacheKey(t *testing.T) {
 				t.Fatalf("summary system prefix was lost: %+v", summary.Messages)
 			}
 			for _, want := range []string{"live delegated task", "Context Compaction Request"} {
-				if !slices.ContainsFunc(summary.Messages, func(m tukemodel.Message) bool { return strings.Contains(m.Content, want) }) {
+				if !slices.ContainsFunc(summary.Messages, func(m tukamodel.Message) bool { return strings.Contains(m.Content, want) }) {
 					t.Errorf("summary prefix missing %q", want)
 				}
 			}
-			if !slices.ContainsFunc(summary.Messages, func(m tukemodel.Message) bool {
+			if !slices.ContainsFunc(summary.Messages, func(m tukamodel.Message) bool {
 				return len(m.ToolCalls) == 1 && m.ToolCalls[0].Name == "probe" && strings.Contains(string(m.ToolCalls[0].Arguments), "step1")
-			}) || !slices.ContainsFunc(summary.Messages, func(m tukemodel.Message) bool {
+			}) || !slices.ContainsFunc(summary.Messages, func(m tukamodel.Message) bool {
 				return m.Role == "tool" && strings.Contains(m.Content, "step1")
 			}) {
 				t.Fatal("summary prefix lost the original tool exchange")
@@ -535,9 +535,9 @@ func TestWorkerPreservesPromptCacheKeyAcrossSubprocessSteps(t *testing.T) {
 			t.Fatal(err)
 		}
 		backend := &cacheKeyRecordingBackend{}
-		bridge := &adkbridge.Bridge{Backend: backend, DefaultModel: "startup", Thinking: tukemodel.ThinkingRequest{Level: tukemodel.ThinkingLow}}
+		bridge := &adkbridge.Bridge{Backend: backend, DefaultModel: "startup", Thinking: tukamodel.ThinkingRequest{Level: tukamodel.ThinkingLow}}
 		parent := &adkbridge.Bridge{Worker: bridge}
-		ctx = parent.WithTurnModel(ctx, "gpt-6.2-sol", tukemodel.ThinkingHigh)
+		ctx = parent.WithTurnModel(ctx, "gpt-6.2-sol", tukamodel.ThinkingHigh)
 		r, err := New(llmagent.Config{Name: "worker_cache", Instruction: "stable", Model: bridge, Tools: []tool.Tool{probe}}, executable, nil, sessions, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -548,7 +548,7 @@ func TestWorkerPreservesPromptCacheKeyAcrossSubprocessSteps(t *testing.T) {
 			}
 		}
 		for _, req := range backend.requests {
-			if req.Model != "gpt-6.2-sol" || req.Thinking.Level != tukemodel.ThinkingLow {
+			if req.Model != "gpt-6.2-sol" || req.Thinking.Level != tukamodel.ThinkingLow {
 				t.Fatalf("wrong execution model or effort: %q/%s", req.Model, req.Thinking.Level)
 			}
 		}

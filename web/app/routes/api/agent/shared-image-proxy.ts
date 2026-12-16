@@ -1,10 +1,10 @@
 import type { LoaderFunctionArgs } from "react-router";
 
 import {
-  fetchSharedImageFromTuke,
-  forwardTukeImageResponse,
-  tukeUnavailableResponse,
-} from "~/lib/tuke-agent.server";
+  fetchSharedImageFromTuka,
+  forwardTukaImageResponse,
+  tukaUnavailableResponse,
+} from "~/lib/tuka-agent.server";
 import { MAX_PROXIED_IMAGE_URL_LENGTH } from "~/lib/agent-image-proxy";
 
 const MAX_TOKEN_LENGTH = 64;
@@ -21,9 +21,9 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
   }
 
   try {
-    const { response } = await fetchSharedImageFromTuke(request, token, imageUrl);
-    return forwardTukeImageResponse(response);
+    const { response } = await fetchSharedImageFromTuka(request, token, imageUrl);
+    return forwardTukaImageResponse(response);
   } catch (error) {
-    return tukeUnavailableResponse(error);
+    return tukaUnavailableResponse(error);
   }
 }

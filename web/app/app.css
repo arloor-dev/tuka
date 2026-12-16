@@ -9,20 +9,20 @@
 
 :root {
   color-scheme: light;
-  --tuke-bg: #f7f8fb;
-  --tuke-surface: #ffffff;
-  --tuke-ink: #172033;
-  --tuke-muted: #64748b;
-  --tuke-line: #e5e7ef;
-  --tuke-brand: #5b49ce;
-  --tuke-brand-hover: #4c3bb8;
-  --tuke-brand-soft: #f3f1ff;
+  --tuka-bg: #f7f8fb;
+  --tuka-surface: #ffffff;
+  --tuka-ink: #172033;
+  --tuka-muted: #64748b;
+  --tuka-line: #e5e7ef;
+  --tuka-brand: #5b49ce;
+  --tuka-brand-hover: #4c3bb8;
+  --tuka-brand-soft: #f3f1ff;
 }
 
 html,
 body {
-  background-color: var(--tuke-bg);
-  color: var(--tuke-ink);
+  background-color: var(--tuka-bg);
+  color: var(--tuka-ink);
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }
@@ -33,11 +33,11 @@ html {
   scroll-behavior: smooth;
 }
 
-.tuke-ambient-bg {
+.tuka-ambient-bg {
   background:
     radial-gradient(56rem 26rem at 85% -12%, rgba(105, 87, 232, 0.08), transparent 65%),
     radial-gradient(40rem 22rem at 8% -10%, rgba(105, 87, 232, 0.045), transparent 60%),
-    var(--tuke-bg);
+    var(--tuka-bg);
 }
 
 @layer components {
@@ -84,7 +84,7 @@ html {
 }
 
 /* react-day-picker 品牌主题覆盖 */
-.tuke-day-picker {
+.tuka-day-picker {
   --rdp-accent-color: #5b49ce;
   --rdp-accent-background-color: #f0edff;
   --rdp-today-color: #5b49ce;
@@ -98,35 +98,35 @@ html {
   color: #1e293b;
 }
 
-.tuke-day-picker .rdp-month_caption {
+.tuka-day-picker .rdp-month_caption {
   font-size: 14px;
   font-weight: 600;
   color: #172033;
 }
 
-.tuke-day-picker .rdp-weekday {
+.tuka-day-picker .rdp-weekday {
   font-size: 12px;
   font-weight: 500;
   color: #94a3b8;
 }
 
-.tuke-day-picker .rdp-button_previous,
-.tuke-day-picker .rdp-button_next {
+.tuka-day-picker .rdp-button_previous,
+.tuka-day-picker .rdp-button_next {
   border-radius: 8px;
   transition: background-color 140ms ease;
 }
 
-.tuke-day-picker .rdp-button_previous:hover,
-.tuke-day-picker .rdp-button_next:hover {
+.tuka-day-picker .rdp-button_previous:hover,
+.tuka-day-picker .rdp-button_next:hover {
   background-color: #f3f1ff;
 }
 
-.tuke-day-picker .rdp-day_button:hover:not(:disabled) {
+.tuka-day-picker .rdp-day_button:hover:not(:disabled) {
   background-color: #f3f1ff;
   color: #5b49ce;
 }
 
-.tuke-day-picker .rdp-selected .rdp-day_button {
+.tuka-day-picker .rdp-selected .rdp-day_button {
   background-color: #5b49ce;
   border-color: #5b49ce;
   color: #ffffff;

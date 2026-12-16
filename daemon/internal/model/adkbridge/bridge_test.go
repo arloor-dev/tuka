@@ -14,27 +14,27 @@ import (
 	"google.golang.org/genai"
 
 	"github.com/arloor/tuka/daemon/internal/contracts"
-	tukemodel "github.com/arloor/tuka/daemon/internal/model"
+	tukamodel "github.com/arloor/tuka/daemon/internal/model"
 )
 
 type recordingBackend struct {
-	events   []tukemodel.StreamEvent
-	request  tukemodel.Request
-	requests []tukemodel.Request
+	events   []tukamodel.StreamEvent
+	request  tukamodel.Request
+	requests []tukamodel.Request
 }
 
 func (b *recordingBackend) ID() string                  { return "fixture" }
-func (b *recordingBackend) Kind() tukemodel.BackendKind { return tukemodel.BackendLLM }
-func (b *recordingBackend) DiscoverModels(context.Context) ([]tukemodel.ModelDescriptor, error) {
-	return []tukemodel.ModelDescriptor{{ID: "fixture-model"}}, nil
+func (b *recordingBackend) Kind() tukamodel.BackendKind { return tukamodel.BackendLLM }
+func (b *recordingBackend) DiscoverModels(context.Context) ([]tukamodel.ModelDescriptor, error) {
+	return []tukamodel.ModelDescriptor{{ID: "fixture-model"}}, nil
 }
-func (b *recordingBackend) Capabilities(context.Context, string) (tukemodel.Capabilities, error) {
-	return tukemodel.Capabilities{}, nil
+func (b *recordingBackend) Capabilities(context.Context, string) (tukamodel.Capabilities, error) {
+	return tukamodel.Capabilities{}, nil
 }
-func (b *recordingBackend) Stream(_ context.Context, request tukemodel.Request) (tukemodel.EventStream, error) {
+func (b *recordingBackend) Stream(_ context.Context, request tukamodel.Request) (tukamodel.EventStream, error) {
 	b.request = request
 	b.requests = append(b.requests, request)
-	return func(yield func(tukemodel.StreamEvent, error) bool) {
+	return func(yield func(tukamodel.StreamEvent, error) bool) {
 		for _, event := range b.events {
 			if !yield(event, nil) {
 				return
@@ -44,26 +44,26 @@ func (b *recordingBackend) Stream(_ context.Context, request tukemodel.Request) 
 }
 
 func TestBridgeEmitsPartialAndCanonicalFinal(t *testing.T) {
-	backend := &recordingBackend{events: []tukemodel.StreamEvent{
-		{Type: tukemodel.EventResponseStart, ResponseID: "resp-1"},
-		{Type: tukemodel.EventThinkingStart, RawType: "reasoning_content"},
-		{Type: tukemodel.EventThinkingDelta, Delta: "private reasoning", RawType: "reasoning_content.delta"},
-		{Type: tukemodel.EventThinkingEnd},
-		{Type: tukemodel.EventTextStart},
-		{Type: tukemodel.EventTextDelta, Delta: "final answer"},
-		{Type: tukemodel.EventTextEnd},
-		{Type: tukemodel.EventUsage, Usage: &contracts.TokenUsage{
+	backend := &recordingBackend{events: []tukamodel.StreamEvent{
+		{Type: tukamodel.EventResponseStart, ResponseID: "resp-1"},
+		{Type: tukamodel.EventThinkingStart, RawType: "reasoning_content"},
+		{Type: tukamodel.EventThinkingDelta, Delta: "private reasoning", RawType: "reasoning_content.delta"},
+		{Type: tukamodel.EventThinkingEnd},
+		{Type: tukamodel.EventTextStart},
+		{Type: tukamodel.EventTextDelta, Delta: "final answer"},
+		{Type: tukamodel.EventTextEnd},
+		{Type: tukamodel.EventUsage, Usage: &contracts.TokenUsage{
 			InputTokens: 9, InputUncachedTokens: 6, OutputTokens: 4, ReasoningTokens: 2,
 			CacheReadTokens: 3, CacheWriteTokens: 5, TotalTokens: 13,
 		}},
-		{Type: tukemodel.EventProtocolAnomaly, Anomaly: &tukemodel.ProtocolAnomaly{Code: tukemodel.ProtocolAnomalyDuplicateFunctionCallID}},
-		{Type: tukemodel.EventResponseDone, Finish: &tukemodel.Finish{Reason: "stop"}, Citations: []tukemodel.Citation{{
+		{Type: tukamodel.EventProtocolAnomaly, Anomaly: &tukamodel.ProtocolAnomaly{Code: tukamodel.ProtocolAnomalyDuplicateFunctionCallID}},
+		{Type: tukamodel.EventResponseDone, Finish: &tukamodel.Finish{Reason: "stop"}, Citations: []tukamodel.Citation{{
 			StartIndex: 6, EndIndex: 12, Title: "Example", URL: "https://example.com/source",
 		}}},
 	}}
 	bridge := &Bridge{
 		Backend: backend, DefaultModel: "fixture-model",
-		Thinking: tukemodel.ThinkingRequest{Level: tukemodel.ThinkingHigh},
+		Thinking: tukamodel.ThinkingRequest{Level: tukamodel.ThinkingHigh},
 	}
 
 	var partialThought, partialText string
@@ -110,25 +110,25 @@ func TestBridgeEmitsPartialAndCanonicalFinal(t *testing.T) {
 		t.Fatalf("citation metadata=%#v", final.CitationMetadata)
 	}
 	anomalies, ok := final.CustomMetadata[contracts.ProtocolAnomaliesMetadataKey].(map[string]int64)
-	if !ok || anomalies[tukemodel.ProtocolAnomalyDuplicateFunctionCallID] != 1 {
+	if !ok || anomalies[tukamodel.ProtocolAnomalyDuplicateFunctionCallID] != 1 {
 		t.Fatalf("protocol anomalies=%#v", final.CustomMetadata[contracts.ProtocolAnomaliesMetadataKey])
 	}
-	if backend.request.Model != "fixture-model" || backend.request.Thinking.Level != tukemodel.ThinkingHigh {
+	if backend.request.Model != "fixture-model" || backend.request.Thinking.Level != tukamodel.ThinkingHigh {
 		t.Fatalf("canonical request=%#v", backend.request)
 	}
 }
 
 func TestBridgeRetractsFailedAttemptBeforeRetry(t *testing.T) {
-	backend := &recordingBackend{events: []tukemodel.StreamEvent{
-		{Type: tukemodel.EventResponseStart, ResponseID: "resp-failed"},
-		{Type: tukemodel.EventTextStart},
-		{Type: tukemodel.EventTextDelta, Delta: "discarded draft"},
-		{Type: tukemodel.EventResponseReset, Attempt: 1},
-		{Type: tukemodel.EventResponseStart, ResponseID: "resp-success"},
-		{Type: tukemodel.EventTextStart},
-		{Type: tukemodel.EventTextDelta, Delta: "canonical answer"},
-		{Type: tukemodel.EventTextEnd},
-		{Type: tukemodel.EventResponseDone, ResponseID: "resp-success", Finish: &tukemodel.Finish{Reason: "stop"}},
+	backend := &recordingBackend{events: []tukamodel.StreamEvent{
+		{Type: tukamodel.EventResponseStart, ResponseID: "resp-failed"},
+		{Type: tukamodel.EventTextStart},
+		{Type: tukamodel.EventTextDelta, Delta: "discarded draft"},
+		{Type: tukamodel.EventResponseReset, Attempt: 1},
+		{Type: tukamodel.EventResponseStart, ResponseID: "resp-success"},
+		{Type: tukamodel.EventTextStart},
+		{Type: tukamodel.EventTextDelta, Delta: "canonical answer"},
+		{Type: tukamodel.EventTextEnd},
+		{Type: tukamodel.EventResponseDone, ResponseID: "resp-success", Finish: &tukamodel.Finish{Reason: "stop"}},
 	}}
 	bridge := &Bridge{Backend: backend, DefaultModel: "fixture-model"}
 
@@ -153,16 +153,16 @@ func TestBridgeRetractsFailedAttemptBeforeRetry(t *testing.T) {
 }
 
 func TestBridgeProjectsHostedToolStatusAsTransientPartial(t *testing.T) {
-	backend := &recordingBackend{events: []tukemodel.StreamEvent{
-		{Type: tukemodel.EventResponseStart, ResponseID: "resp-search", Model: "gpt-test"},
-		{Type: tukemodel.EventTextStart},
-		{Type: tukemodel.EventTextDelta, Delta: ""},
-		{Type: tukemodel.EventHostedToolStatus, HostedTool: &tukemodel.HostedToolStatus{
+	backend := &recordingBackend{events: []tukamodel.StreamEvent{
+		{Type: tukamodel.EventResponseStart, ResponseID: "resp-search", Model: "gpt-test"},
+		{Type: tukamodel.EventTextStart},
+		{Type: tukamodel.EventTextDelta, Delta: ""},
+		{Type: tukamodel.EventHostedToolStatus, HostedTool: &tukamodel.HostedToolStatus{
 			Name: "web_search", CallID: "ws-1", Status: "searching",
 		}},
-		{Type: tukemodel.EventTextDelta, Delta: "answer"},
-		{Type: tukemodel.EventTextEnd},
-		{Type: tukemodel.EventResponseDone, Finish: &tukemodel.Finish{Reason: "stop"}},
+		{Type: tukamodel.EventTextDelta, Delta: "answer"},
+		{Type: tukamodel.EventTextEnd},
+		{Type: tukamodel.EventResponseDone, Finish: &tukamodel.Finish{Reason: "stop"}},
 	}}
 	bridge := &Bridge{Backend: backend, DefaultModel: "gpt-test"}
 
@@ -195,20 +195,20 @@ func TestBridgePreservesOpenTextAcrossHostedToolStatuses(t *testing.T) {
 	const second = "source](https://example.com/source).\n\n```go\nfmt."
 	const third = "Println(42)\n```\n"
 	const citationEnd = int64(len("See [the source](https://example.com/source)"))
-	backend := &recordingBackend{events: []tukemodel.StreamEvent{
-		{Type: tukemodel.EventResponseStart, ResponseID: "resp-grounded"},
-		{Type: tukemodel.EventTextStart},
-		{Type: tukemodel.EventTextDelta, Delta: first},
-		{Type: tukemodel.EventHostedToolStatus, HostedTool: &tukemodel.HostedToolStatus{
+	backend := &recordingBackend{events: []tukamodel.StreamEvent{
+		{Type: tukamodel.EventResponseStart, ResponseID: "resp-grounded"},
+		{Type: tukamodel.EventTextStart},
+		{Type: tukamodel.EventTextDelta, Delta: first},
+		{Type: tukamodel.EventHostedToolStatus, HostedTool: &tukamodel.HostedToolStatus{
 			Name: "web_search", CallID: "ws-link", Status: "completed",
 		}},
-		{Type: tukemodel.EventTextDelta, Delta: second},
-		{Type: tukemodel.EventHostedToolStatus, HostedTool: &tukemodel.HostedToolStatus{
+		{Type: tukamodel.EventTextDelta, Delta: second},
+		{Type: tukamodel.EventHostedToolStatus, HostedTool: &tukamodel.HostedToolStatus{
 			Name: "web_search", CallID: "ws-code", Status: "completed",
 		}},
-		{Type: tukemodel.EventTextDelta, Delta: third},
-		{Type: tukemodel.EventTextEnd},
-		{Type: tukemodel.EventResponseDone, Finish: &tukemodel.Finish{Reason: "stop"}, Citations: []tukemodel.Citation{{
+		{Type: tukamodel.EventTextDelta, Delta: third},
+		{Type: tukamodel.EventTextEnd},
+		{Type: tukamodel.EventResponseDone, Finish: &tukamodel.Finish{Reason: "stop"}, Citations: []tukamodel.Citation{{
 			StartIndex: 0, EndIndex: citationEnd, URL: "https://example.com/source",
 		}}},
 	}}
@@ -238,24 +238,24 @@ func TestBridgePreservesOpenTextAcrossHostedToolStatuses(t *testing.T) {
 }
 
 func TestBridgePersistsOrderedHostedToolStatusesRelativeToProse(t *testing.T) {
-	backend := &recordingBackend{events: []tukemodel.StreamEvent{
-		{Type: tukemodel.EventResponseStart, ResponseID: "resp-interleaved", Model: "gpt-test"},
-		{Type: tukemodel.EventTextStart},
-		{Type: tukemodel.EventTextDelta, Delta: "先联网查询。"},
-		{Type: tukemodel.EventTextEnd},
-		{Type: tukemodel.EventHostedToolStatus, HostedTool: &tukemodel.HostedToolStatus{
+	backend := &recordingBackend{events: []tukamodel.StreamEvent{
+		{Type: tukamodel.EventResponseStart, ResponseID: "resp-interleaved", Model: "gpt-test"},
+		{Type: tukamodel.EventTextStart},
+		{Type: tukamodel.EventTextDelta, Delta: "先联网查询。"},
+		{Type: tukamodel.EventTextEnd},
+		{Type: tukamodel.EventHostedToolStatus, HostedTool: &tukamodel.HostedToolStatus{
 			Name: "web_search", CallID: "ws-mid", Status: "searching",
 		}},
-		{Type: tukemodel.EventHostedToolStatus, HostedTool: &tukemodel.HostedToolStatus{
+		{Type: tukamodel.EventHostedToolStatus, HostedTool: &tukamodel.HostedToolStatus{
 			Name: "web_search", CallID: "ws-mid", Status: "completed",
 		}},
-		{Type: tukemodel.EventTextStart},
-		{Type: tukemodel.EventTextDelta, Delta: "结果如下。"},
-		{Type: tukemodel.EventTextEnd},
-		{Type: tukemodel.EventHostedToolStatus, HostedTool: &tukemodel.HostedToolStatus{
+		{Type: tukamodel.EventTextStart},
+		{Type: tukamodel.EventTextDelta, Delta: "结果如下。"},
+		{Type: tukamodel.EventTextEnd},
+		{Type: tukamodel.EventHostedToolStatus, HostedTool: &tukamodel.HostedToolStatus{
 			Name: "web_search", CallID: "ws-tail", Status: "completed",
 		}},
-		{Type: tukemodel.EventResponseDone, Finish: &tukemodel.Finish{Reason: "stop"}},
+		{Type: tukamodel.EventResponseDone, Finish: &tukamodel.Finish{Reason: "stop"}},
 	}}
 	bridge := &Bridge{Backend: backend, DefaultModel: "gpt-test"}
 
@@ -282,9 +282,9 @@ func TestBridgePersistsOrderedHostedToolStatusesRelativeToProse(t *testing.T) {
 }
 
 func TestBridgeReplaysReasoningAndParallelToolResults(t *testing.T) {
-	backend := &recordingBackend{events: []tukemodel.StreamEvent{
-		{Type: tukemodel.EventResponseStart, ResponseID: "resp-2"},
-		{Type: tukemodel.EventResponseDone, Finish: &tukemodel.Finish{Reason: "stop"}},
+	backend := &recordingBackend{events: []tukamodel.StreamEvent{
+		{Type: tukamodel.EventResponseStart, ResponseID: "resp-2"},
+		{Type: tukamodel.EventResponseDone, Finish: &tukamodel.Finish{Reason: "stop"}},
 	}}
 	bridge := &Bridge{Backend: backend, DefaultModel: "deepseek-v4-flash"}
 	for _, err := range bridge.GenerateContent(context.Background(), &adkmodel.LLMRequest{
@@ -360,9 +360,9 @@ func TestNormalizeToolHistoryPreservesLateResponseWithRecoveredCall(t *testing.T
 }
 
 func TestBridgeSendsRecoveredCallBeforeLateResponse(t *testing.T) {
-	backend := &recordingBackend{events: []tukemodel.StreamEvent{
-		{Type: tukemodel.EventResponseStart, ResponseID: "response-after-recovery"},
-		{Type: tukemodel.EventResponseDone, Finish: &tukemodel.Finish{Reason: "stop"}},
+	backend := &recordingBackend{events: []tukamodel.StreamEvent{
+		{Type: tukamodel.EventResponseStart, ResponseID: "response-after-recovery"},
+		{Type: tukamodel.EventResponseDone, Finish: &tukamodel.Finish{Reason: "stop"}},
 	}}
 	bridge := &Bridge{Backend: backend, DefaultModel: "fixture-model"}
 	request := &adkmodel.LLMRequest{Contents: []*genai.Content{
@@ -445,9 +445,9 @@ func newCacheAgent(t *testing.T, name string) adkagent.Agent {
 }
 
 func TestBridgeUsesPrivacySafeStableSessionModelAgentPromptCacheKey(t *testing.T) {
-	backend := &recordingBackend{events: []tukemodel.StreamEvent{
-		{Type: tukemodel.EventResponseStart, ResponseID: "resp-cache"},
-		{Type: tukemodel.EventResponseDone, Finish: &tukemodel.Finish{Reason: "stop"}},
+	backend := &recordingBackend{events: []tukamodel.StreamEvent{
+		{Type: tukamodel.EventResponseStart, ResponseID: "resp-cache"},
+		{Type: tukamodel.EventResponseDone, Finish: &tukamodel.Finish{Reason: "stop"}},
 	}}
 	bridge := &Bridge{Backend: backend, DefaultModel: "fixture-model"}
 	cacheAgent := newCacheAgent(t, "research-agent")
@@ -484,13 +484,13 @@ func TestBridgeUsesPrivacySafeStableSessionModelAgentPromptCacheKey(t *testing.T
 }
 
 func TestBridgeKeepsCachePrefixAndToolOrderStableAcrossCalls(t *testing.T) {
-	backend := &recordingBackend{events: []tukemodel.StreamEvent{
-		{Type: tukemodel.EventResponseStart, ResponseID: "resp-stable"},
-		{Type: tukemodel.EventResponseDone, Finish: &tukemodel.Finish{Reason: "stop"}},
+	backend := &recordingBackend{events: []tukamodel.StreamEvent{
+		{Type: tukamodel.EventResponseStart, ResponseID: "resp-stable"},
+		{Type: tukamodel.EventResponseDone, Finish: &tukamodel.Finish{Reason: "stop"}},
 	}}
 	bridge := &Bridge{
 		Backend: backend, DefaultModel: "fixture-model",
-		HostedTools: []tukemodel.HostedToolDefinition{{Type: tukemodel.HostedToolWebSearch}},
+		HostedTools: []tukamodel.HostedToolDefinition{{Type: tukamodel.HostedToolWebSearch}},
 	}
 	config := &genai.GenerateContentConfig{
 		SystemInstruction: genai.NewContentFromText("stable system", genai.RoleUser),
@@ -527,24 +527,24 @@ func TestBridgeKeepsCachePrefixAndToolOrderStableAcrossCalls(t *testing.T) {
 		t.Fatalf("tool order differs: %#v / %#v", first.Tools, second.Tools)
 	}
 	if !reflect.DeepEqual(first.HostedTools, second.HostedTools) || len(first.HostedTools) != 1 ||
-		first.HostedTools[0].Type != tukemodel.HostedToolWebSearch {
+		first.HostedTools[0].Type != tukamodel.HostedToolWebSearch {
 		t.Fatalf("hosted tool order differs: %#v / %#v", first.HostedTools, second.HostedTools)
 	}
 }
 
 func TestBridgePersistsAndReplaysOpaqueProviderReasoning(t *testing.T) {
 	opaque := json.RawMessage(`{"id":"rs_1","type":"reasoning","encrypted_content":"ciphertext"}`)
-	backend := &recordingBackend{events: []tukemodel.StreamEvent{
-		{Type: tukemodel.EventResponseStart, ResponseID: "resp-openai", Model: "gpt-test-2026"},
-		{Type: tukemodel.EventToolCallEnd, ToolCall: &tukemodel.ToolCall{
+	backend := &recordingBackend{events: []tukamodel.StreamEvent{
+		{Type: tukamodel.EventResponseStart, ResponseID: "resp-openai", Model: "gpt-test-2026"},
+		{Type: tukamodel.EventToolCallEnd, ToolCall: &tukamodel.ToolCall{
 			ID: "call-1", Name: "lookup", Arguments: json.RawMessage(`{"q":"x"}`),
 		}},
-		{Type: tukemodel.EventResponseDone, ResponseID: "resp-openai", Model: "gpt-test-2026",
-			Finish: &tukemodel.Finish{Reason: "tool_call"}, OpaqueItems: []json.RawMessage{opaque}},
+		{Type: tukamodel.EventResponseDone, ResponseID: "resp-openai", Model: "gpt-test-2026",
+			Finish: &tukamodel.Finish{Reason: "tool_call"}, OpaqueItems: []json.RawMessage{opaque}},
 	}}
 	bridge := &Bridge{
 		Backend: backend, DefaultModel: "gpt-test",
-		Thinking: tukemodel.ThinkingRequest{Level: tukemodel.ThinkingHigh, PreserveItems: true},
+		Thinking: tukamodel.ThinkingRequest{Level: tukamodel.ThinkingHigh, PreserveItems: true},
 	}
 
 	var final *adkmodel.LLMResponse
@@ -561,9 +561,9 @@ func TestBridgePersistsAndReplaysOpaqueProviderReasoning(t *testing.T) {
 		t.Fatalf("final = %#v", final)
 	}
 
-	backend.events = []tukemodel.StreamEvent{
-		{Type: tukemodel.EventResponseStart, ResponseID: "resp-next"},
-		{Type: tukemodel.EventResponseDone, Finish: &tukemodel.Finish{Reason: "stop"}},
+	backend.events = []tukamodel.StreamEvent{
+		{Type: tukamodel.EventResponseStart, ResponseID: "resp-next"},
+		{Type: tukamodel.EventResponseDone, Finish: &tukamodel.Finish{Reason: "stop"}},
 	}
 	for _, err := range bridge.GenerateContent(context.Background(), &adkmodel.LLMRequest{
 		Contents: []*genai.Content{
@@ -591,14 +591,14 @@ func TestBridgePersistsAndReplaysOpaqueProviderReasoning(t *testing.T) {
 
 func TestBridgePreservesOpaqueReasoningWithoutVisibleText(t *testing.T) {
 	opaque := json.RawMessage(`{"id":"rs_only","type":"reasoning","encrypted_content":"ciphertext"}`)
-	backend := &recordingBackend{events: []tukemodel.StreamEvent{
-		{Type: tukemodel.EventResponseStart, ResponseID: "resp-opaque-only"},
-		{Type: tukemodel.EventResponseDone, ResponseID: "resp-opaque-only",
-			Finish: &tukemodel.Finish{Reason: "stop"}, OpaqueItems: []json.RawMessage{opaque}},
+	backend := &recordingBackend{events: []tukamodel.StreamEvent{
+		{Type: tukamodel.EventResponseStart, ResponseID: "resp-opaque-only"},
+		{Type: tukamodel.EventResponseDone, ResponseID: "resp-opaque-only",
+			Finish: &tukamodel.Finish{Reason: "stop"}, OpaqueItems: []json.RawMessage{opaque}},
 	}}
 	bridge := &Bridge{
 		Backend: backend, DefaultModel: "gpt-test",
-		Thinking: tukemodel.ThinkingRequest{Level: tukemodel.ThinkingHigh, PreserveItems: true},
+		Thinking: tukamodel.ThinkingRequest{Level: tukamodel.ThinkingHigh, PreserveItems: true},
 	}
 
 	var final *adkmodel.LLMResponse
@@ -615,9 +615,9 @@ func TestBridgePreservesOpaqueReasoningWithoutVisibleText(t *testing.T) {
 		t.Fatalf("opaque-only final = %#v", final)
 	}
 
-	backend.events = []tukemodel.StreamEvent{
-		{Type: tukemodel.EventResponseStart, ResponseID: "resp-next"},
-		{Type: tukemodel.EventResponseDone, Finish: &tukemodel.Finish{Reason: "stop"}},
+	backend.events = []tukamodel.StreamEvent{
+		{Type: tukamodel.EventResponseStart, ResponseID: "resp-next"},
+		{Type: tukamodel.EventResponseDone, Finish: &tukamodel.Finish{Reason: "stop"}},
 	}
 	for _, err := range bridge.GenerateContent(context.Background(), &adkmodel.LLMRequest{
 		Contents: []*genai.Content{final.Content, genai.NewContentFromText("continue", genai.RoleUser)},
@@ -640,8 +640,8 @@ func TestBridgePreservesOpaqueReasoningWithoutVisibleText(t *testing.T) {
 }
 
 func TestBridgeRejectsBackendCleanEOF(t *testing.T) {
-	backend := &recordingBackend{events: []tukemodel.StreamEvent{
-		{Type: tukemodel.EventTextDelta, Delta: "truncated"},
+	backend := &recordingBackend{events: []tukamodel.StreamEvent{
+		{Type: tukamodel.EventTextDelta, Delta: "truncated"},
 	}}
 	bridge := &Bridge{Backend: backend, DefaultModel: "fixture-model"}
 	var gotErr error
@@ -656,9 +656,9 @@ func TestBridgeRejectsBackendCleanEOF(t *testing.T) {
 }
 
 func TestBridgeRejectsNullToolArguments(t *testing.T) {
-	backend := &recordingBackend{events: []tukemodel.StreamEvent{
-		{Type: tukemodel.EventResponseStart, ResponseID: "resp-null-tool"},
-		{Type: tukemodel.EventToolCallEnd, ToolCall: &tukemodel.ToolCall{
+	backend := &recordingBackend{events: []tukamodel.StreamEvent{
+		{Type: tukamodel.EventResponseStart, ResponseID: "resp-null-tool"},
+		{Type: tukamodel.EventToolCallEnd, ToolCall: &tukamodel.ToolCall{
 			ID: "call-null", Name: "web_search", Arguments: []byte("null"),
 		}},
 	}}
@@ -690,12 +690,12 @@ func (o *recordingObserver) ObserveLLMCall(modelName string, stream bool, usage 
 }
 
 func TestBridgeNotifiesObserverOnSuccess(t *testing.T) {
-	backend := &recordingBackend{events: []tukemodel.StreamEvent{
-		{Type: tukemodel.EventResponseStart, ResponseID: "resp-obs"},
-		{Type: tukemodel.EventTextDelta, Delta: "answer"},
-		{Type: tukemodel.EventUsage, Usage: &contracts.TokenUsage{InputTokens: 9, OutputTokens: 4, TotalTokens: 13}},
-		{Type: tukemodel.EventProtocolAnomaly, Anomaly: &tukemodel.ProtocolAnomaly{Code: tukemodel.ProtocolAnomalyDuplicateFunctionCallID}},
-		{Type: tukemodel.EventResponseDone, Finish: &tukemodel.Finish{Reason: "stop"}},
+	backend := &recordingBackend{events: []tukamodel.StreamEvent{
+		{Type: tukamodel.EventResponseStart, ResponseID: "resp-obs"},
+		{Type: tukamodel.EventTextDelta, Delta: "answer"},
+		{Type: tukamodel.EventUsage, Usage: &contracts.TokenUsage{InputTokens: 9, OutputTokens: 4, TotalTokens: 13}},
+		{Type: tukamodel.EventProtocolAnomaly, Anomaly: &tukamodel.ProtocolAnomaly{Code: tukamodel.ProtocolAnomalyDuplicateFunctionCallID}},
+		{Type: tukamodel.EventResponseDone, Finish: &tukamodel.Finish{Reason: "stop"}},
 	}}
 	observer := &recordingObserver{}
 	bridge := &Bridge{Backend: backend, DefaultModel: "fixture-model", Observer: observer}
@@ -714,14 +714,14 @@ func TestBridgeNotifiesObserverOnSuccess(t *testing.T) {
 	call := observer.calls[0]
 	if call.model != "fixture-model" || !call.stream || call.err != nil ||
 		call.usage.InputTokens != 9 || call.usage.OutputTokens != 4 ||
-		call.diagnostics.ProtocolAnomalies[tukemodel.ProtocolAnomalyDuplicateFunctionCallID] != 1 || call.duration < 0 {
+		call.diagnostics.ProtocolAnomalies[tukamodel.ProtocolAnomalyDuplicateFunctionCallID] != 1 || call.duration < 0 {
 		t.Fatalf("observed call=%+v", call)
 	}
 }
 
 func TestBridgeNotifiesObserverOnError(t *testing.T) {
-	backend := &recordingBackend{events: []tukemodel.StreamEvent{
-		{Type: tukemodel.EventTextDelta, Delta: "truncated"},
+	backend := &recordingBackend{events: []tukamodel.StreamEvent{
+		{Type: tukamodel.EventTextDelta, Delta: "truncated"},
 	}}
 	observer := &recordingObserver{}
 	bridge := &Bridge{Backend: backend, DefaultModel: "fixture-model", Observer: observer}
@@ -745,17 +745,17 @@ func TestBridgeNotifiesObserverOnError(t *testing.T) {
 }
 
 func TestBridgePersistsPromptCacheDiagnosticsMetadata(t *testing.T) {
-	diag := &tukemodel.PromptCacheDiagnostics{
+	diag := &tukamodel.PromptCacheDiagnostics{
 		Type:                     "cache_miss",
 		Reason:                   "input_changed",
 		CacheMissedTokens:        1200,
 		ComparisonReusableTokens: 4000,
 	}
-	backend := &recordingBackend{events: []tukemodel.StreamEvent{
-		{Type: tukemodel.EventResponseStart, ResponseID: "resp-diag", Model: "gpt-6.2-sol"},
-		{Type: tukemodel.EventTextDelta, Delta: "ok"},
-		{Type: tukemodel.EventResponseDone, ResponseID: "resp-diag", Model: "gpt-6.2-sol",
-			Finish: &tukemodel.Finish{Reason: "stop"}, PromptCacheDiagnostics: diag},
+	backend := &recordingBackend{events: []tukamodel.StreamEvent{
+		{Type: tukamodel.EventResponseStart, ResponseID: "resp-diag", Model: "gpt-6.2-sol"},
+		{Type: tukamodel.EventTextDelta, Delta: "ok"},
+		{Type: tukamodel.EventResponseDone, ResponseID: "resp-diag", Model: "gpt-6.2-sol",
+			Finish: &tukamodel.Finish{Reason: "stop"}, PromptCacheDiagnostics: diag},
 	}}
 	bridge := &Bridge{Backend: backend, DefaultModel: "gpt-6.2-sol"}
 
@@ -771,16 +771,16 @@ func TestBridgePersistsPromptCacheDiagnosticsMetadata(t *testing.T) {
 	if final == nil {
 		t.Fatal("expected final response")
 	}
-	got, ok := final.CustomMetadata[contracts.PromptCacheDiagnosticsMetadataKey].(*tukemodel.PromptCacheDiagnostics)
+	got, ok := final.CustomMetadata[contracts.PromptCacheDiagnosticsMetadataKey].(*tukamodel.PromptCacheDiagnostics)
 	if !ok || got.Type != "cache_miss" || got.Reason != "input_changed" || got.CacheMissedTokens != 1200 {
 		t.Fatalf("prompt cache diagnostics metadata = %#v", final.CustomMetadata[contracts.PromptCacheDiagnosticsMetadataKey])
 	}
 }
 
 func TestBridgePassesResponseMIMETypeAndExplicitCacheKey(t *testing.T) {
-	backend := &recordingBackend{events: []tukemodel.StreamEvent{
-		{Type: tukemodel.EventResponseStart, ResponseID: "fixture"},
-		{Type: tukemodel.EventResponseDone, Finish: &tukemodel.Finish{Reason: "stop"}},
+	backend := &recordingBackend{events: []tukamodel.StreamEvent{
+		{Type: tukamodel.EventResponseStart, ResponseID: "fixture"},
+		{Type: tukamodel.EventResponseDone, Finish: &tukamodel.Finish{Reason: "stop"}},
 	}}
 	bridge := &Bridge{Backend: backend, DefaultModel: "fixture-model"}
 	invocation := cacheContext{Context: t.Context(), session: cacheSession{
@@ -806,12 +806,12 @@ func TestBridgePassesResponseMIMETypeAndExplicitCacheKey(t *testing.T) {
 
 func TestSearchSourcesSurviveNextRequest(t *testing.T) {
 	for _, preserve := range []bool{true, false} {
-		backend := &recordingBackend{events: []tukemodel.StreamEvent{
-			{Type: tukemodel.EventResponseStart, ResponseID: "search"},
-			{Type: tukemodel.EventTextStart}, {Type: tukemodel.EventTextDelta, Delta: "answer"}, {Type: tukemodel.EventTextEnd},
-			{Type: tukemodel.EventResponseDone, Finish: &tukemodel.Finish{Reason: "stop"}, OpaqueItems: []json.RawMessage{json.RawMessage(`{"id":"ws","type":"web_search_call"}`)}, SearchSources: tukemodel.SearchSources{{URL: "https://example.org/detail"}, {URL: "https://example.org/detail", Title: "Details"}, {URL: "https://user@example.org/invalid"}}},
+		backend := &recordingBackend{events: []tukamodel.StreamEvent{
+			{Type: tukamodel.EventResponseStart, ResponseID: "search"},
+			{Type: tukamodel.EventTextStart}, {Type: tukamodel.EventTextDelta, Delta: "answer"}, {Type: tukamodel.EventTextEnd},
+			{Type: tukamodel.EventResponseDone, Finish: &tukamodel.Finish{Reason: "stop"}, OpaqueItems: []json.RawMessage{json.RawMessage(`{"id":"ws","type":"web_search_call"}`)}, SearchSources: tukamodel.SearchSources{{URL: "https://example.org/detail"}, {URL: "https://example.org/detail", Title: "Details"}, {URL: "https://user@example.org/invalid"}}},
 		}}
-		bridge := &Bridge{Backend: backend, DefaultModel: "fixture-model", Thinking: tukemodel.ThinkingRequest{PreserveItems: preserve}}
+		bridge := &Bridge{Backend: backend, DefaultModel: "fixture-model", Thinking: tukamodel.ThinkingRequest{PreserveItems: preserve}}
 		req := &adkmodel.LLMRequest{Contents: []*genai.Content{genai.NewContentFromText("search", genai.RoleUser)}}
 		var answer *genai.Content
 		for resp, err := range bridge.GenerateContent(context.Background(), req, false) {

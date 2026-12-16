@@ -8,14 +8,14 @@ import (
 	"strings"
 	"testing"
 
-	tukeruntime "github.com/arloor/tuka/daemon/internal/runtime"
+	tukaruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/genai"
 )
 
 func BenchmarkSessionSummary(b *testing.B) {
 	ctx := b.Context()
-	svc, err := tukeruntime.NewPersistentServices(ctx, filepath.Join(b.TempDir(), "test.db"))
+	svc, err := tukaruntime.NewPersistentServices(ctx, filepath.Join(b.TempDir(), "test.db"))
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -44,7 +44,7 @@ func BenchmarkSessionSummary(b *testing.B) {
 // windowed detail still loads and projects the original history before slicing.
 func BenchmarkSessionMixedDetail(b *testing.B) {
 	ctx := b.Context()
-	svc, err := tukeruntime.NewPersistentServices(ctx, filepath.Join(b.TempDir(), "mixed.db"))
+	svc, err := tukaruntime.NewPersistentServices(ctx, filepath.Join(b.TempDir(), "mixed.db"))
 	if err != nil {
 		b.Fatal(err)
 	}

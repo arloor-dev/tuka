@@ -218,7 +218,7 @@ func buildMemoryListCard(
 			"enable_forward": false,
 			"update_multi":   true,
 			"width_mode":     "default",
-			"summary":        map[string]string{"content": "Tuke 长期记忆"},
+			"summary":        map[string]string{"content": "Tuka 长期记忆"},
 		},
 		"header": map[string]any{
 			"title":    map[string]string{"tag": "plain_text", "content": "长期记忆"},
@@ -314,7 +314,7 @@ func buildMemoryViewCard(scope conversationScope, note usermemory.Note) (string,
 			"enable_forward": false,
 			"update_multi":   true,
 			"width_mode":     "default",
-			"summary":        map[string]string{"content": "Tuke 长期记忆"},
+			"summary":        map[string]string{"content": "Tuka 长期记忆"},
 		},
 		"header": map[string]any{
 			"title":    map[string]string{"tag": "plain_text", "content": note.Name},

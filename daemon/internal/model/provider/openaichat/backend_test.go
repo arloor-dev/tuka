@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/contracts"
-	tukemodel "github.com/arloor/tuka/daemon/internal/model"
+	tukamodel "github.com/arloor/tuka/daemon/internal/model"
 )
 
 func TestFinishWaitsForTailUsageAndDone(t *testing.T) {
@@ -52,36 +52,36 @@ func TestFinishWaitsForTailUsageAndDone(t *testing.T) {
 		ID: "deepseek", BaseURL: server.URL,
 		APIKey: func(context.Context) (string, error) { return "fixture-key", nil },
 	})
-	stream, err := backend.Stream(context.Background(), tukemodel.Request{
+	stream, err := backend.Stream(context.Background(), tukamodel.Request{
 		Model: "fixture",
-		Messages: []tukemodel.Message{{
+		Messages: []tukamodel.Message{{
 			Role: "assistant", Thinking: "prior reasoning",
-			ToolCalls: []tukemodel.ToolCall{{ID: "prior-call", Name: "lookup", Arguments: json.RawMessage(`{"q":"old"}`)}},
+			ToolCalls: []tukamodel.ToolCall{{ID: "prior-call", Name: "lookup", Arguments: json.RawMessage(`{"q":"old"}`)}},
 		}},
-		Tools:       []tukemodel.ToolDefinition{{Name: "lookup", Parameters: json.RawMessage(`{"type":"object"}`)}},
+		Tools:       []tukamodel.ToolDefinition{{Name: "lookup", Parameters: json.RawMessage(`{"type":"object"}`)}},
 		Temperature: &temperature,
-		Thinking:    tukemodel.ThinkingRequest{Level: tukemodel.ThinkingHigh},
+		Thinking:    tukamodel.ThinkingRequest{Level: tukamodel.ThinkingHigh},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	var types []tukemodel.EventType
+	var types []tukamodel.EventType
 	var usage *contracts.TokenUsage
-	var call *tukemodel.ToolCall
+	var call *tukamodel.ToolCall
 	for event, streamErr := range stream {
 		if streamErr != nil {
 			t.Fatal(streamErr)
 		}
 		types = append(types, event.Type)
-		if event.Type == tukemodel.EventUsage {
+		if event.Type == tukamodel.EventUsage {
 			usage = event.Usage
 		}
-		if event.Type == tukemodel.EventToolCallEnd {
+		if event.Type == tukamodel.EventToolCallEnd {
 			call = event.ToolCall
 		}
 	}
-	usageIndex, doneIndex := indexOf(types, tukemodel.EventUsage), indexOf(types, tukemodel.EventResponseDone)
+	usageIndex, doneIndex := indexOf(types, tukamodel.EventUsage), indexOf(types, tukamodel.EventResponseDone)
 	if usageIndex < 0 || doneIndex <= usageIndex {
 		t.Fatalf("event order=%v", types)
 	}
@@ -104,14 +104,14 @@ func TestCleanEOFAfterFinishIsNotSuccess(t *testing.T) {
 		ID: "deepseek", BaseURL: server.URL,
 		APIKey: func(context.Context) (string, error) { return "fixture", nil },
 	})
-	stream, err := backend.Stream(context.Background(), tukemodel.Request{Model: "fixture"})
+	stream, err := backend.Stream(context.Background(), tukamodel.Request{Model: "fixture"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	var done bool
 	var gotErr error
 	for event, streamErr := range stream {
-		done = done || event.Type == tukemodel.EventResponseDone
+		done = done || event.Type == tukamodel.EventResponseDone
 		if streamErr != nil {
 			gotErr = streamErr
 		}
@@ -132,14 +132,14 @@ func TestDoneWithoutFinishReasonIsNotSuccess(t *testing.T) {
 		ID: "deepseek", BaseURL: server.URL,
 		APIKey: func(context.Context) (string, error) { return "fixture", nil },
 	})
-	stream, err := backend.Stream(context.Background(), tukemodel.Request{Model: "fixture"})
+	stream, err := backend.Stream(context.Background(), tukamodel.Request{Model: "fixture"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	var done bool
 	var gotErr error
 	for event, streamErr := range stream {
-		done = done || event.Type == tukemodel.EventResponseDone
+		done = done || event.Type == tukamodel.EventResponseDone
 		if streamErr != nil {
 			gotErr = streamErr
 		}
@@ -160,7 +160,7 @@ func TestRequestDeadlineHasTypedError(t *testing.T) {
 		ID: "deepseek", BaseURL: server.URL, RequestTimeout: 25 * time.Millisecond,
 		APIKey: func(context.Context) (string, error) { return "fixture", nil },
 	})
-	_, err := backend.Stream(context.Background(), tukemodel.Request{Model: "fixture"})
+	_, err := backend.Stream(context.Background(), tukamodel.Request{Model: "fixture"})
 	if contracts.CodeOf(err) != contracts.ErrTimeout {
 		t.Fatalf("error=%v code=%s", err, contracts.CodeOf(err))
 	}
@@ -176,7 +176,7 @@ func TestResponseLimitHasTypedError(t *testing.T) {
 		ID: "deepseek", BaseURL: server.URL, MaxBody: 64, MaxEventBytes: 64,
 		APIKey: func(context.Context) (string, error) { return "fixture", nil },
 	})
-	stream, err := backend.Stream(context.Background(), tukemodel.Request{Model: "fixture"})
+	stream, err := backend.Stream(context.Background(), tukamodel.Request{Model: "fixture"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,7 +197,7 @@ func TestCredentialErrorsAndProviderBodiesDoNotLeakKey(t *testing.T) {
 		ID: "deepseek", BaseURL: "https://example.invalid",
 		APIKey: func(context.Context) (string, error) { return "", errors.New(canary) },
 	})
-	_, err := backend.Stream(context.Background(), tukemodel.Request{Model: "fixture"})
+	_, err := backend.Stream(context.Background(), tukamodel.Request{Model: "fixture"})
 	if err == nil || strings.Contains(err.Error(), canary) {
 		t.Fatalf("credential resolver leaked through error: %v", err)
 	}
@@ -210,7 +210,7 @@ func TestCredentialErrorsAndProviderBodiesDoNotLeakKey(t *testing.T) {
 		ID: "deepseek", BaseURL: server.URL,
 		APIKey: func(context.Context) (string, error) { return canary, nil },
 	})
-	_, err = backend.Stream(context.Background(), tukemodel.Request{Model: "fixture"})
+	_, err = backend.Stream(context.Background(), tukamodel.Request{Model: "fixture"})
 	if err == nil || strings.Contains(err.Error(), canary) {
 		t.Fatalf("provider body leaked credential: %v", err)
 	}
@@ -233,7 +233,7 @@ func TestProviderRedirectDoesNotForwardCredential(t *testing.T) {
 		ID: "deepseek", BaseURL: source.URL,
 		APIKey: func(context.Context) (string, error) { return "redirect-canary", nil },
 	})
-	_, err := backend.Stream(context.Background(), tukemodel.Request{Model: "fixture"})
+	_, err := backend.Stream(context.Background(), tukamodel.Request{Model: "fixture"})
 	if err == nil || redirectedAuthorization != "" {
 		t.Fatalf("error=%v redirected Authorization=%q", err, redirectedAuthorization)
 	}
@@ -257,7 +257,7 @@ func TestProviderHTTPStatusClassification(t *testing.T) {
 				ID: "deepseek", BaseURL: server.URL,
 				APIKey: func(context.Context) (string, error) { return "fixture", nil },
 			})
-			_, err := backend.Stream(context.Background(), tukemodel.Request{Model: "fixture"})
+			_, err := backend.Stream(context.Background(), tukamodel.Request{Model: "fixture"})
 			if contracts.CodeOf(err) != test.code {
 				t.Fatalf("status=%d error=%v code=%s", test.status, err, contracts.CodeOf(err))
 			}
@@ -272,7 +272,7 @@ func TestModelDiscoveryReturnsFallbackAndTypedError(t *testing.T) {
 	defer server.Close()
 	backend := mustBackend(t, Config{
 		ID: "deepseek", BaseURL: server.URL, RemoteDiscovery: true,
-		Models: []tukemodel.ModelDescriptor{{ID: "configured-model"}},
+		Models: []tukamodel.ModelDescriptor{{ID: "configured-model"}},
 		APIKey: func(context.Context) (string, error) { return "fixture", nil },
 	})
 	models, err := backend.DiscoverModels(context.Background())
@@ -318,7 +318,7 @@ func TestChatMidStreamTransportErrorIsUnavailableAndRetryable(t *testing.T) {
 		ID: "deepseek", BaseURL: "https://api.example/v1", HTTPClient: client,
 		APIKey: func(context.Context) (string, error) { return "fixture", nil },
 	})
-	stream, err := backend.Stream(context.Background(), tukemodel.Request{Model: "fixture"})
+	stream, err := backend.Stream(context.Background(), tukamodel.Request{Model: "fixture"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -348,7 +348,7 @@ func TestChatInvalidUTF8RemainsNonRetryableProtocolError(t *testing.T) {
 		ID: "deepseek", BaseURL: "https://api.example/v1", HTTPClient: client,
 		APIKey: func(context.Context) (string, error) { return "fixture", nil },
 	})
-	stream, err := backend.Stream(context.Background(), tukemodel.Request{Model: "fixture"})
+	stream, err := backend.Stream(context.Background(), tukamodel.Request{Model: "fixture"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -373,7 +373,7 @@ func mustBackend(t *testing.T, config Config) *Backend {
 	return backend
 }
 
-func indexOf(events []tukemodel.EventType, target tukemodel.EventType) int {
+func indexOf(events []tukamodel.EventType, target tukamodel.EventType) int {
 	for index, event := range events {
 		if event == target {
 			return index
@@ -397,9 +397,9 @@ func TestChatJSONResponseFormatOnWire(t *testing.T) {
 	b := mustBackend(t, Config{
 		ID: "deepseek", BaseURL: server.URL, APIKey: func(context.Context) (string, error) { return "fixture", nil },
 	})
-	stream, err := b.Stream(t.Context(), tukemodel.Request{
+	stream, err := b.Stream(t.Context(), tukamodel.Request{
 		Model: "fixture", ResponseMIMEType: "application/json",
-		Messages: []tukemodel.Message{{Role: "user", Content: "Return JSON"}},
+		Messages: []tukamodel.Message{{Role: "user", Content: "Return JSON"}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -453,9 +453,9 @@ func TestStreamIdleTimeout(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 				defer cancel()
 				started := time.Now()
-				stream, err := backend.Stream(ctx, tukemodel.Request{
+				stream, err := backend.Stream(ctx, tukamodel.Request{
 					Model: "fixture", RequestTimeout: timeout,
-					Messages: []tukemodel.Message{{Role: "user", Content: "hello"}},
+					Messages: []tukamodel.Message{{Role: "user", Content: "hello"}},
 				})
 				if err != nil {
 					t.Fatal(err)
@@ -466,7 +466,7 @@ func TestStreamIdleTimeout(t *testing.T) {
 						err = streamErr
 						break
 					}
-					done = done || event.Type == tukemodel.EventResponseDone
+					done = done || event.Type == tukamodel.EventResponseDone
 				}
 				if silent {
 					var providerErr *contracts.Error
@@ -496,12 +496,12 @@ func TestToolChoiceNone(t *testing.T) {
 	b := mustBackend(t, Config{
 		ID: "deepseek", BaseURL: server.URL, APIKey: func(context.Context) (string, error) { return "fixture", nil },
 	})
-	base := tukemodel.Request{
+	base := tukamodel.Request{
 		Model:    "fixture",
-		Messages: []tukemodel.Message{{Role: "user", Content: "summarize"}},
-		Tools:    []tukemodel.ToolDefinition{{Name: "lookup", Parameters: json.RawMessage(`{"type":"object"}`)}},
+		Messages: []tukamodel.Message{{Role: "user", Content: "summarize"}},
+		Tools:    []tukamodel.ToolDefinition{{Name: "lookup", Parameters: json.RawMessage(`{"type":"object"}`)}},
 	}
-	for _, choice := range []tukemodel.ToolChoiceMode{tukemodel.ToolChoiceAuto, tukemodel.ToolChoiceNone} {
+	for _, choice := range []tukamodel.ToolChoiceMode{tukamodel.ToolChoiceAuto, tukamodel.ToolChoiceNone} {
 		req := base
 		req.ToolChoice = choice
 		stream, err := b.Stream(t.Context(), req)

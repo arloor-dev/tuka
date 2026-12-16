@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/contracts"
-	tukeruntime "github.com/arloor/tuka/daemon/internal/runtime"
+	tukaruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
@@ -80,7 +80,7 @@ func appendCompactableIdleHistory(t *testing.T, svc session.Service, sess sessio
 
 func TestIdleCompactionRestoresToolCallThoughtSignature(t *testing.T) {
 	ctx := t.Context()
-	services, err := tukeruntime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "tuka.db"))
+	services, err := tukaruntime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "tuka.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +136,7 @@ func TestIdleCompactionRestoresToolCallThoughtSignature(t *testing.T) {
 func TestIdleWorkerCompactsEligibleSessionAndIsIdempotent(t *testing.T) {
 	ctx := t.Context()
 	dbPath := filepath.Join(t.TempDir(), "tuka.db")
-	services, err := tukeruntime.NewPersistentServices(ctx, dbPath)
+	services, err := tukaruntime.NewPersistentServices(ctx, dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -248,7 +248,7 @@ func TestIdleWorkerCompactsEligibleSessionAndIsIdempotent(t *testing.T) {
 func TestIdleWorkerDiscardsSummaryOnConcurrentActivity(t *testing.T) {
 	ctx := t.Context()
 	dbPath := filepath.Join(t.TempDir(), "tuka.db")
-	services, err := tukeruntime.NewPersistentServices(ctx, dbPath)
+	services, err := tukaruntime.NewPersistentServices(ctx, dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -334,7 +334,7 @@ func TestIdleWorkerDiscardsSummaryOnConcurrentActivity(t *testing.T) {
 func TestIdleWorkerSkipsSmallOrIneffectiveCompaction(t *testing.T) {
 	ctx := t.Context()
 	dbPath := filepath.Join(t.TempDir(), "tuka.db")
-	services, err := tukeruntime.NewPersistentServices(ctx, dbPath)
+	services, err := tukaruntime.NewPersistentServices(ctx, dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -430,7 +430,7 @@ func TestIdleWorkerFindsEligibleCandidates(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
-			services, err := tukeruntime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "tuka.db"))
+			services, err := tukaruntime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "tuka.db"))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -507,7 +507,7 @@ func TestEffectiveMaxIdleAgeKeepsAWindowWithAnExplicitMaximum(t *testing.T) {
 
 func TestIdleWorkerApplyCancelsOldScanAndDiscardsItsAttempt(t *testing.T) {
 	ctx := t.Context()
-	services, err := tukeruntime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "tuka.db"))
+	services, err := tukaruntime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "tuka.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -593,7 +593,7 @@ func TestNormalizeIdleSettingsDefaults(t *testing.T) {
 
 func TestIdleWorkerBlacklistsSessionAfterCompactionError(t *testing.T) {
 	ctx := t.Context()
-	services, err := tukeruntime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "tuka.db"))
+	services, err := tukaruntime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "tuka.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -704,7 +704,7 @@ func TestIdleWorkerBlacklistsSessionAfterCompactionError(t *testing.T) {
 
 func TestIdleWorkerBlacklistsSessionAfterEstimateError(t *testing.T) {
 	ctx := t.Context()
-	services, err := tukeruntime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "tuka.db"))
+	services, err := tukaruntime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "tuka.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -760,7 +760,7 @@ func TestIdleWorkerBlacklistsSessionAfterEstimateError(t *testing.T) {
 
 func TestIdleWorkerDoesNotBlacklistOnContextCancellation(t *testing.T) {
 	ctx := t.Context()
-	services, err := tukeruntime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "tuka.db"))
+	services, err := tukaruntime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "tuka.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

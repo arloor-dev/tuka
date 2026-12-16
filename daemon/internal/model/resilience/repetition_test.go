@@ -8,30 +8,30 @@ import (
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/contracts"
-	tukemodel "github.com/arloor/tuka/daemon/internal/model"
+	tukamodel "github.com/arloor/tuka/daemon/internal/model"
 )
 
 type scriptedBackend struct {
 	id         string
-	streams    []func(context.Context, tukemodel.Request) (tukemodel.EventStream, error)
-	promptHook func(tukemodel.Request) (tukemodel.Request, error)
+	streams    []func(context.Context, tukamodel.Request) (tukamodel.EventStream, error)
+	promptHook func(tukamodel.Request) (tukamodel.Request, error)
 }
 
 func (b *scriptedBackend) ID() string                  { return b.id }
-func (b *scriptedBackend) Kind() tukemodel.BackendKind { return tukemodel.BackendLLM }
-func (b *scriptedBackend) DiscoverModels(context.Context) ([]tukemodel.ModelDescriptor, error) {
+func (b *scriptedBackend) Kind() tukamodel.BackendKind { return tukamodel.BackendLLM }
+func (b *scriptedBackend) DiscoverModels(context.Context) ([]tukamodel.ModelDescriptor, error) {
 	return nil, nil
 }
-func (b *scriptedBackend) Capabilities(context.Context, string) (tukemodel.Capabilities, error) {
-	return tukemodel.Capabilities{}, nil
+func (b *scriptedBackend) Capabilities(context.Context, string) (tukamodel.Capabilities, error) {
+	return tukamodel.Capabilities{}, nil
 }
-func (b *scriptedBackend) PromptInput(req tukemodel.Request) (tukemodel.Request, error) {
+func (b *scriptedBackend) PromptInput(req tukamodel.Request) (tukamodel.Request, error) {
 	if b.promptHook != nil {
 		return b.promptHook(req)
 	}
 	return req, nil
 }
-func (b *scriptedBackend) Stream(ctx context.Context, req tukemodel.Request) (tukemodel.EventStream, error) {
+func (b *scriptedBackend) Stream(ctx context.Context, req tukamodel.Request) (tukamodel.EventStream, error) {
 	if len(b.streams) == 0 {
 		return nil, contracts.E(contracts.ErrUnavailable, "no scripted stream", nil)
 	}
@@ -48,13 +48,13 @@ func TestRepetitionGuardAbortsSentenceLoopAndCancelsUpstream(t *testing.T) {
 
 	backend := &scriptedBackend{
 		id: "grok",
-		streams: []func(context.Context, tukemodel.Request) (tukemodel.EventStream, error){
-			func(ctx context.Context, _ tukemodel.Request) (tukemodel.EventStream, error) {
-				return func(yield func(tukemodel.StreamEvent, error) bool) {
-					if !yield(tukemodel.StreamEvent{Type: tukemodel.EventResponseStart, ResponseID: "resp_loop", Model: "grok-4.6"}, nil) {
+		streams: []func(context.Context, tukamodel.Request) (tukamodel.EventStream, error){
+			func(ctx context.Context, _ tukamodel.Request) (tukamodel.EventStream, error) {
+				return func(yield func(tukamodel.StreamEvent, error) bool) {
+					if !yield(tukamodel.StreamEvent{Type: tukamodel.EventResponseStart, ResponseID: "resp_loop", Model: "grok-4.6"}, nil) {
 						return
 					}
-					if !yield(tukemodel.StreamEvent{Type: tukemodel.EventTextStart}, nil) {
+					if !yield(tukamodel.StreamEvent{Type: tukamodel.EventTextStart}, nil) {
 						return
 					}
 					runes := []rune(sentence)
@@ -66,14 +66,14 @@ func TestRepetitionGuardAbortsSentenceLoopAndCancelsUpstream(t *testing.T) {
 							}
 							end := min(i+3, len(runes))
 							yieldedChunks.Add(1)
-							if !yield(tukemodel.StreamEvent{Type: tukemodel.EventTextDelta, Delta: string(runes[i:end])}, nil) {
+							if !yield(tukamodel.StreamEvent{Type: tukamodel.EventTextDelta, Delta: string(runes[i:end])}, nil) {
 								upstreamCanceled.Store(ctx.Err() != nil)
 								return
 							}
 						}
 					}
-					yield(tukemodel.StreamEvent{Type: tukemodel.EventTextEnd}, nil)
-					yield(tukemodel.StreamEvent{Type: tukemodel.EventResponseDone, Finish: &tukemodel.Finish{Reason: "stop"}}, nil)
+					yield(tukamodel.StreamEvent{Type: tukamodel.EventTextEnd}, nil)
+					yield(tukamodel.StreamEvent{Type: tukamodel.EventResponseDone, Finish: &tukamodel.Finish{Reason: "stop"}}, nil)
 				}, nil
 			},
 		},
@@ -85,7 +85,7 @@ func TestRepetitionGuardAbortsSentenceLoopAndCancelsUpstream(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stream, err := guarded.Stream(context.Background(), tukemodel.Request{Model: "grok-4.6"})
+	stream, err := guarded.Stream(context.Background(), tukamodel.Request{Model: "grok-4.6"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,16 +124,16 @@ func TestRepetitionGuardDetectsInlineAndThinkingLoops(t *testing.T) {
 		phrase := "我先检查本机 runner 配置目录和标签引用，再改成本机通用路径。"
 		backend := &scriptedBackend{
 			id: "grok",
-			streams: []func(context.Context, tukemodel.Request) (tukemodel.EventStream, error){
-				func(context.Context, tukemodel.Request) (tukemodel.EventStream, error) {
-					return func(yield func(tukemodel.StreamEvent, error) bool) {
-						yield(tukemodel.StreamEvent{Type: tukemodel.EventResponseStart, ResponseID: "resp_inline"}, nil)
+			streams: []func(context.Context, tukamodel.Request) (tukamodel.EventStream, error){
+				func(context.Context, tukamodel.Request) (tukamodel.EventStream, error) {
+					return func(yield func(tukamodel.StreamEvent, error) bool) {
+						yield(tukamodel.StreamEvent{Type: tukamodel.EventResponseStart, ResponseID: "resp_inline"}, nil)
 						for range 12 {
-							if !yield(tukemodel.StreamEvent{Type: tukemodel.EventTextDelta, Delta: phrase}, nil) {
+							if !yield(tukamodel.StreamEvent{Type: tukamodel.EventTextDelta, Delta: phrase}, nil) {
 								return
 							}
 						}
-						yield(tukemodel.StreamEvent{Type: tukemodel.EventResponseDone, Finish: &tukemodel.Finish{Reason: "stop"}}, nil)
+						yield(tukamodel.StreamEvent{Type: tukamodel.EventResponseDone, Finish: &tukamodel.Finish{Reason: "stop"}}, nil)
 					}, nil
 				},
 			},
@@ -142,7 +142,7 @@ func TestRepetitionGuardDetectsInlineAndThinkingLoops(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		stream, err := guarded.Stream(context.Background(), tukemodel.Request{})
+		stream, err := guarded.Stream(context.Background(), tukamodel.Request{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -163,16 +163,16 @@ func TestRepetitionGuardDetectsInlineAndThinkingLoops(t *testing.T) {
 		var detected RepetitionEvent
 		backend := &scriptedBackend{
 			id: "grok",
-			streams: []func(context.Context, tukemodel.Request) (tukemodel.EventStream, error){
-				func(context.Context, tukemodel.Request) (tukemodel.EventStream, error) {
-					return func(yield func(tukemodel.StreamEvent, error) bool) {
-						yield(tukemodel.StreamEvent{Type: tukemodel.EventResponseStart, ResponseID: "resp_think"}, nil)
+			streams: []func(context.Context, tukamodel.Request) (tukamodel.EventStream, error){
+				func(context.Context, tukamodel.Request) (tukamodel.EventStream, error) {
+					return func(yield func(tukamodel.StreamEvent, error) bool) {
+						yield(tukamodel.StreamEvent{Type: tukamodel.EventResponseStart, ResponseID: "resp_think"}, nil)
 						for range 10 {
-							if !yield(tukemodel.StreamEvent{Type: tukemodel.EventThinkingDelta, Delta: thought}, nil) {
+							if !yield(tukamodel.StreamEvent{Type: tukamodel.EventThinkingDelta, Delta: thought}, nil) {
 								return
 							}
 						}
-						yield(tukemodel.StreamEvent{Type: tukemodel.EventResponseDone, Finish: &tukemodel.Finish{Reason: "stop"}}, nil)
+						yield(tukamodel.StreamEvent{Type: tukamodel.EventResponseDone, Finish: &tukamodel.Finish{Reason: "stop"}}, nil)
 					}, nil
 				},
 			},
@@ -183,7 +183,7 @@ func TestRepetitionGuardDetectsInlineAndThinkingLoops(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		stream, err := guarded.Stream(context.Background(), tukemodel.Request{})
+		stream, err := guarded.Stream(context.Background(), tukamodel.Request{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -242,17 +242,17 @@ func TestRepetitionGuardDoesNotTripOnLegitimateOutput(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			backend := &scriptedBackend{
 				id: "grok",
-				streams: []func(context.Context, tukemodel.Request) (tukemodel.EventStream, error){
-					func(context.Context, tukemodel.Request) (tukemodel.EventStream, error) {
-						return func(yield func(tukemodel.StreamEvent, error) bool) {
-							yield(tukemodel.StreamEvent{Type: tukemodel.EventResponseStart, ResponseID: "resp_ok"}, nil)
+				streams: []func(context.Context, tukamodel.Request) (tukamodel.EventStream, error){
+					func(context.Context, tukamodel.Request) (tukamodel.EventStream, error) {
+						return func(yield func(tukamodel.StreamEvent, error) bool) {
+							yield(tukamodel.StreamEvent{Type: tukamodel.EventResponseStart, ResponseID: "resp_ok"}, nil)
 							for i := 0; i < len(tc.text); i += 17 {
 								end := min(i+17, len(tc.text))
-								if !yield(tukemodel.StreamEvent{Type: tukemodel.EventTextDelta, Delta: tc.text[i:end]}, nil) {
+								if !yield(tukamodel.StreamEvent{Type: tukamodel.EventTextDelta, Delta: tc.text[i:end]}, nil) {
 									return
 								}
 							}
-							yield(tukemodel.StreamEvent{Type: tukemodel.EventResponseDone, Finish: &tukemodel.Finish{Reason: "stop"}}, nil)
+							yield(tukamodel.StreamEvent{Type: tukamodel.EventResponseDone, Finish: &tukamodel.Finish{Reason: "stop"}}, nil)
 						}, nil
 					},
 				},
@@ -261,7 +261,7 @@ func TestRepetitionGuardDoesNotTripOnLegitimateOutput(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			stream, err := guarded.Stream(context.Background(), tukemodel.Request{})
+			stream, err := guarded.Stream(context.Background(), tukamodel.Request{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -271,10 +271,10 @@ func TestRepetitionGuardDoesNotTripOnLegitimateOutput(t *testing.T) {
 				if streamErr != nil {
 					t.Fatalf("unexpected error for %s: %v", tc.name, streamErr)
 				}
-				if ev.Type == tukemodel.EventTextDelta {
+				if ev.Type == tukamodel.EventTextDelta {
 					sb.WriteString(ev.Delta)
 				}
-				if ev.Type == tukemodel.EventResponseDone {
+				if ev.Type == tukamodel.EventResponseDone {
 					done = true
 				}
 			}
@@ -293,19 +293,19 @@ func TestRepetitionGuardResumesDetectionAfterClosedFence(t *testing.T) {
 
 	backend := &scriptedBackend{
 		id: "grok",
-		streams: []func(context.Context, tukemodel.Request) (tukemodel.EventStream, error){
-			func(context.Context, tukemodel.Request) (tukemodel.EventStream, error) {
-				return func(yield func(tukemodel.StreamEvent, error) bool) {
-					yield(tukemodel.StreamEvent{Type: tukemodel.EventResponseStart, ResponseID: "resp_after_fence"}, nil)
+		streams: []func(context.Context, tukamodel.Request) (tukamodel.EventStream, error){
+			func(context.Context, tukamodel.Request) (tukamodel.EventStream, error) {
+				return func(yield func(tukamodel.StreamEvent, error) bool) {
+					yield(tukamodel.StreamEvent{Type: tukamodel.EventResponseStart, ResponseID: "resp_after_fence"}, nil)
 					for _, line := range strings.SplitAfter(text, "\n") {
 						if line == "" {
 							continue
 						}
-						if !yield(tukemodel.StreamEvent{Type: tukemodel.EventTextDelta, Delta: line}, nil) {
+						if !yield(tukamodel.StreamEvent{Type: tukamodel.EventTextDelta, Delta: line}, nil) {
 							return
 						}
 					}
-					yield(tukemodel.StreamEvent{Type: tukemodel.EventResponseDone, Finish: &tukemodel.Finish{Reason: "stop"}}, nil)
+					yield(tukamodel.StreamEvent{Type: tukamodel.EventResponseDone, Finish: &tukamodel.Finish{Reason: "stop"}}, nil)
 				}, nil
 			},
 		},
@@ -314,7 +314,7 @@ func TestRepetitionGuardResumesDetectionAfterClosedFence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stream, err := guarded.Stream(context.Background(), tukemodel.Request{})
+	stream, err := guarded.Stream(context.Background(), tukamodel.Request{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -334,23 +334,23 @@ func TestRepetitionGuardComposesWithRetryBackend(t *testing.T) {
 	repeatedLine := "目录、LaunchAgent 和 GitHub 上的 runner 名都带 `tuka`。先停服务、改成本机通用目录。\n"
 	backend := &scriptedBackend{
 		id: "grok",
-		streams: []func(context.Context, tukemodel.Request) (tukemodel.EventStream, error){
-			func(context.Context, tukemodel.Request) (tukemodel.EventStream, error) {
-				return func(yield func(tukemodel.StreamEvent, error) bool) {
-					yield(tukemodel.StreamEvent{Type: tukemodel.EventResponseStart, ResponseID: "resp_1"}, nil)
+		streams: []func(context.Context, tukamodel.Request) (tukamodel.EventStream, error){
+			func(context.Context, tukamodel.Request) (tukamodel.EventStream, error) {
+				return func(yield func(tukamodel.StreamEvent, error) bool) {
+					yield(tukamodel.StreamEvent{Type: tukamodel.EventResponseStart, ResponseID: "resp_1"}, nil)
 					for range 10 {
-						if !yield(tukemodel.StreamEvent{Type: tukemodel.EventTextDelta, Delta: repeatedLine}, nil) {
+						if !yield(tukamodel.StreamEvent{Type: tukamodel.EventTextDelta, Delta: repeatedLine}, nil) {
 							return
 						}
 					}
-					yield(tukemodel.StreamEvent{Type: tukemodel.EventResponseDone, Finish: &tukemodel.Finish{Reason: "stop"}}, nil)
+					yield(tukamodel.StreamEvent{Type: tukamodel.EventResponseDone, Finish: &tukamodel.Finish{Reason: "stop"}}, nil)
 				}, nil
 			},
-			func(context.Context, tukemodel.Request) (tukemodel.EventStream, error) {
-				return func(yield func(tukemodel.StreamEvent, error) bool) {
-					yield(tukemodel.StreamEvent{Type: tukemodel.EventResponseStart, ResponseID: "resp_2"}, nil)
-					yield(tukemodel.StreamEvent{Type: tukemodel.EventTextDelta, Delta: "已完成迁移。"}, nil)
-					yield(tukemodel.StreamEvent{Type: tukemodel.EventResponseDone, Finish: &tukemodel.Finish{Reason: "stop"}}, nil)
+			func(context.Context, tukamodel.Request) (tukamodel.EventStream, error) {
+				return func(yield func(tukamodel.StreamEvent, error) bool) {
+					yield(tukamodel.StreamEvent{Type: tukamodel.EventResponseStart, ResponseID: "resp_2"}, nil)
+					yield(tukamodel.StreamEvent{Type: tukamodel.EventTextDelta, Delta: "已完成迁移。"}, nil)
+					yield(tukamodel.StreamEvent{Type: tukamodel.EventResponseDone, Finish: &tukamodel.Finish{Reason: "stop"}}, nil)
 				}, nil
 			},
 		},
@@ -369,7 +369,7 @@ func TestRepetitionGuardComposesWithRetryBackend(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stream, err := retrying.Stream(context.Background(), tukemodel.Request{})
+	stream, err := retrying.Stream(context.Background(), tukamodel.Request{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -382,13 +382,13 @@ func TestRepetitionGuardComposesWithRetryBackend(t *testing.T) {
 			t.Fatalf("unexpected retry error: %v", streamErr)
 		}
 		switch ev.Type {
-		case tukemodel.EventResponseReset:
+		case tukamodel.EventResponseReset:
 			sawReset = true
-		case tukemodel.EventTextDelta:
+		case tukamodel.EventTextDelta:
 			if sawReset {
 				afterReset.WriteString(ev.Delta)
 			}
-		case tukemodel.EventResponseDone:
+		case tukamodel.EventResponseDone:
 			done = true
 		}
 	}
