@@ -48,8 +48,7 @@ type Relay struct {
 	cancel    context.CancelFunc
 	globalSem chan struct{}
 
-	instances       map[string]*instanceState
-	defaultInstance *instanceState
+	instances map[string]*instanceState
 
 	hsGlobal   *rateLimiter
 	hsInstance *rateLimiter
@@ -102,14 +101,6 @@ func New(ctx context.Context, cfg Config) (*Relay, error) {
 			sem:        make(chan struct{}, cfg.MaxStreamsPerInstance),
 		}
 		r.instances[id] = inst
-	}
-	if cfg.DefaultInstance != "" {
-		inst, ok := r.instances[cfg.DefaultInstance]
-		if !ok {
-			r.cancel()
-			return nil, fmt.Errorf("default instance %q is not registered", cfg.DefaultInstance)
-		}
-		r.defaultInstance = inst
 	}
 	return r, nil
 }
@@ -241,18 +232,19 @@ func (r *Relay) serveHTTP(w http.ResponseWriter, req *http.Request) {
 	sess.proxy.ServeHTTP(dw, outReq)
 }
 
-// resolveRoute strips at most one instance prefix, then applies the same
-// business route allowlist to both entry points. A nil instance means 404.
+// resolveRoute requires an /i/<instanceId>/... prefix, strips it once, and
+// applies the business route allowlist. A nil instance means 404.
 func (r *Relay) resolveRoute(escaped string) (*instanceState, string, string) {
-	inst := r.defaultInstance
-	if rest, prefixed := strings.CutPrefix(escaped, "/i/"); prefixed {
-		idx := strings.IndexByte(rest, '/')
-		if idx <= 0 {
-			return nil, "", ""
-		}
-		inst = r.instances[rest[:idx]]
-		escaped = rest[idx:]
+	rest, prefixed := strings.CutPrefix(escaped, "/i/")
+	if !prefixed {
+		return nil, "", ""
 	}
+	idx := strings.IndexByte(rest, '/')
+	if idx <= 0 {
+		return nil, "", ""
+	}
+	inst := r.instances[rest[:idx]]
+	escaped = rest[idx:]
 	if inst == nil || (escaped != "/healthz" && escaped != "/api/chat" && !strings.HasPrefix(escaped, "/api/chat/")) {
 		return nil, "", ""
 	}

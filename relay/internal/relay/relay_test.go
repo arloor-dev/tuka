@@ -52,8 +52,7 @@ func newTestRelay(t *testing.T, mutate func(*Config)) (*Relay, *httptest.Server,
 			testInstance: testSecret,
 			otherID:      otherSecret,
 		},
-		DefaultInstance: testInstance,
-		Logger:          slog.New(slog.NewJSONHandler(logs, nil)),
+		Logger: slog.New(slog.NewJSONHandler(logs, nil)),
 	}
 	if mutate != nil {
 		mutate(&cfg)
@@ -176,16 +175,17 @@ func TestParseInstancesAndConfig(t *testing.T) {
 		t.Fatalf("unexpected instances: %v", instances)
 	}
 	getenv := func(key string) string {
-		switch key {
-		case "TUKA_RELAY_INSTANCES":
+		if key == "TUKA_RELAY_INSTANCES" {
 			return "home-pc=" + testSecret
-		case "TUKA_RELAY_DEFAULT_INSTANCE":
-			return "missing"
 		}
 		return ""
 	}
-	if _, err := ConfigFromEnv(getenv, nil); err == nil {
-		t.Fatal("expected unknown default instance to fail")
+	cfg, err := ConfigFromEnv(getenv, nil)
+	if err != nil {
+		t.Fatalf("valid env config rejected: %v", err)
+	}
+	if len(cfg.Instances) != 1 || cfg.Instances["home-pc"] != testSecret {
+		t.Fatalf("unexpected env config: %+v", cfg)
 	}
 }
 
@@ -207,8 +207,8 @@ func TestHealthzAndRelayErrors(t *testing.T) {
 	if resp2.StatusCode != http.StatusMethodNotAllowed {
 		t.Fatalf("health post status=%d", resp2.StatusCode)
 	}
-	// Unknown instance / other paths are not routed to the default instance.
-	for _, path := range []string{"/unknown", "/i/", "/i/unknown/healthz", "/i/home-pc", "/api/other"} {
+	// Unknown instance and unprefixed paths return 404.
+	for _, path := range []string{"/unknown", "/healthz", "/api/chat/capabilities", "/i/", "/i/unknown/healthz", "/i/home-pc", "/api/other"} {
 		resp, err := http.Get(ts.URL + path)
 		if err != nil {
 			t.Fatal(err)
@@ -218,7 +218,7 @@ func TestHealthzAndRelayErrors(t *testing.T) {
 			t.Fatalf("path %s status=%d want 404", path, resp.StatusCode)
 		}
 	}
-	// Registered but offline instance returns 503; root without default returns 404.
+	// Registered but offline instance returns 503.
 	resp3, err := http.Get(ts.URL + "/i/home-pc/healthz")
 	if err != nil {
 		t.Fatal(err)
@@ -229,16 +229,18 @@ func TestHealthzAndRelayErrors(t *testing.T) {
 	}
 }
 
-func TestRootWithoutDefaultInstanceReturns404(t *testing.T) {
-	_, ts, _ := newTestRelay(t, func(c *Config) { c.DefaultInstance = "" })
+func TestRootBusinessRoutesAlwaysReturn404(t *testing.T) {
+	_, ts, _ := newTestRelay(t, nil)
 	dialTestTunnel(t, ts, testInstance, testSecret, nil)
-	resp, err := http.Get(ts.URL + "/api/chat/capabilities")
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("root without default status=%d want 404", resp.StatusCode)
+	for _, path := range []string{"/healthz", "/api/chat/capabilities", "/api/chat/events"} {
+		resp, err := http.Get(ts.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("unprefixed %s status=%d want 404", path, resp.StatusCode)
+		}
 	}
 	resp2, err := http.Get(ts.URL + "/i/home-pc/healthz")
 	if err != nil {
@@ -382,8 +384,8 @@ func TestRoutingPrefixQueryHeadersAndEscapedPath(t *testing.T) {
 		t.Fatalf("headers not preserved: %+v", c)
 	}
 
-	// Root route goes to the default instance and preserves escaped paths.
-	req2, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/chat/media/file%20name.png?ticket=media-ticket", nil)
+	// Escaped paths are preserved after stripping the instance prefix.
+	req2, _ := http.NewRequest(http.MethodGet, ts.URL+"/i/"+testInstance+"/api/chat/media/file%20name.png?ticket=media-ticket", nil)
 	resp2, err := http.DefaultClient.Do(req2)
 	if err != nil {
 		t.Fatal(err)
@@ -394,8 +396,8 @@ func TestRoutingPrefixQueryHeadersAndEscapedPath(t *testing.T) {
 		t.Fatalf("escaped path not preserved: %+v", c2)
 	}
 
-	// OPTIONS preflight is forwarded to the default instance.
-	req3, _ := http.NewRequest(http.MethodOptions, ts.URL+"/api/chat/run_sse", nil)
+	// OPTIONS preflight is forwarded over the /i/<instance> route.
+	req3, _ := http.NewRequest(http.MethodOptions, ts.URL+"/i/"+testInstance+"/api/chat/run_sse", nil)
 	req3.Header.Set("Origin", "https://web.example.com")
 	resp3, err := http.DefaultClient.Do(req3)
 	if err != nil {
@@ -481,7 +483,7 @@ func TestSSEFlushAndClientCancelRelease(t *testing.T) {
 	})
 	dialTestTunnel(t, ts, testInstance, testSecret, upstream)
 	waitForStatus(t, func() bool {
-		resp, err := http.Get(ts.URL + "/healthz")
+		resp, err := http.Get(ts.URL + "/i/" + testInstance + "/healthz")
 		if err != nil {
 			return false
 		}
@@ -490,7 +492,7 @@ func TestSSEFlushAndClientCancelRelease(t *testing.T) {
 	}, "tunnel offline")
 
 	ctx, cancel := context.WithCancel(context.Background())
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/chat/events", nil)
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/i/"+testInstance+"/api/chat/events", nil)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -548,7 +550,7 @@ func TestSSEFlushAndClientCancelRelease(t *testing.T) {
 	}
 	// Concurrency slot must be released after cancellation.
 	waitForStatus(t, func() bool {
-		resp, err := http.Get(ts.URL + "/healthz")
+		resp, err := http.Get(ts.URL + "/i/" + testInstance + "/healthz")
 		if err != nil {
 			return false
 		}
@@ -579,7 +581,7 @@ func TestStreamingAndChunkedUploadsWithLimit(t *testing.T) {
 	})
 	dialTestTunnel(t, ts, testInstance, testSecret, upstream)
 	waitForStatus(t, func() bool {
-		resp, err := http.Get(ts.URL + "/healthz")
+		resp, err := http.Get(ts.URL + "/i/" + testInstance + "/healthz")
 		if err != nil {
 			return false
 		}
@@ -588,7 +590,7 @@ func TestStreamingAndChunkedUploadsWithLimit(t *testing.T) {
 	}, "tunnel offline")
 
 	pr, pw := io.Pipe()
-	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/chat/media", pr)
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/i/"+testInstance+"/api/chat/media", pr)
 	req.ContentLength = -1
 	respCh := make(chan *http.Response, 1)
 	errCh := make(chan error, 1)
@@ -626,7 +628,7 @@ func TestStreamingAndChunkedUploadsWithLimit(t *testing.T) {
 	}
 
 	// Known-length body over limit returns 413 without forwarding.
-	req2, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/chat/media", strings.NewReader(strings.Repeat("x", 17)))
+	req2, _ := http.NewRequest(http.MethodPost, ts.URL+"/i/"+testInstance+"/api/chat/media", strings.NewReader(strings.Repeat("x", 17)))
 	resp2, err := http.DefaultClient.Do(req2)
 	if err != nil {
 		t.Fatal(err)
@@ -638,7 +640,7 @@ func TestStreamingAndChunkedUploadsWithLimit(t *testing.T) {
 
 	// Chunked body over limit returns 413.
 	pr2, pw2 := io.Pipe()
-	req3, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/chat/media", pr2)
+	req3, _ := http.NewRequest(http.MethodPost, ts.URL+"/i/"+testInstance+"/api/chat/media", pr2)
 	req3.ContentLength = -1
 	go func() {
 		_, _ = pw2.Write([]byte(strings.Repeat("y", 17)))
@@ -695,7 +697,7 @@ func TestTimeoutStatusAndConcurrencyLimits(t *testing.T) {
 		return true
 	}, "tunnels offline")
 
-	resp, err := http.Get(ts.URL + "/api/chat/slow")
+	resp, err := http.Get(ts.URL + "/i/" + testInstance + "/api/chat/slow")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -765,7 +767,7 @@ func TestSessionReplacementAndCleanup(t *testing.T) {
 	_, ts, _ := newTestRelay(t, nil)
 	first := dialTestTunnel(t, ts, testInstance, testSecret, upstream)
 	waitForStatus(t, func() bool {
-		resp, err := http.Get(ts.URL + "/healthz")
+		resp, err := http.Get(ts.URL + "/i/" + testInstance + "/healthz")
 		if err != nil {
 			return false
 		}
@@ -781,7 +783,7 @@ func TestSessionReplacementAndCleanup(t *testing.T) {
 	}
 	// Wait until new session is registered and old cleanup ran.
 	waitForStatus(t, func() bool {
-		resp, err := http.Get(ts.URL + "/healthz")
+		resp, err := http.Get(ts.URL + "/i/" + testInstance + "/healthz")
 		if err != nil {
 			return false
 		}
@@ -790,7 +792,7 @@ func TestSessionReplacementAndCleanup(t *testing.T) {
 	}, "replacement session not serving")
 	_ = second
 	// After replacement, requests still succeed.
-	resp, err := http.Get(ts.URL + "/healthz")
+	resp, err := http.Get(ts.URL + "/i/" + testInstance + "/healthz")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -803,9 +805,8 @@ func TestSessionReplacementAndCleanup(t *testing.T) {
 func TestLogRedactionAndShutdownClosesSessions(t *testing.T) {
 	logs := &syncBuffer{}
 	cfg := Config{
-		Instances:       map[string]string{testInstance: testSecret},
-		DefaultInstance: testInstance,
-		Logger:          slog.New(slog.NewJSONHandler(logs, nil)),
+		Instances: map[string]string{testInstance: testSecret},
+		Logger:    slog.New(slog.NewJSONHandler(logs, nil)),
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -817,7 +818,7 @@ func TestLogRedactionAndShutdownClosesSessions(t *testing.T) {
 	defer ts.Close()
 	tun := dialTestTunnel(t, ts, testInstance, testSecret, nil)
 	waitForStatus(t, func() bool {
-		resp, err := http.Get(ts.URL + "/healthz")
+		resp, err := http.Get(ts.URL + "/i/" + testInstance + "/healthz")
 		if err != nil {
 			return false
 		}
@@ -825,7 +826,7 @@ func TestLogRedactionAndShutdownClosesSessions(t *testing.T) {
 		return resp.StatusCode == http.StatusOK
 	}, "tunnel offline")
 
-	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/chat/media/1?token=query-secret-token&ticket=query-ticket", nil)
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/i/"+testInstance+"/api/chat/media/1?token=query-secret-token&ticket=query-ticket", nil)
 	req.Header.Set("Authorization", "Bearer business-bearer-token")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -863,7 +864,7 @@ func TestLogRedactionAndShutdownClosesSessions(t *testing.T) {
 		if strings.Contains(path, "?") {
 			t.Fatalf("logged path contains query: %v", path)
 		}
-		if path == "/api/chat/media/1" {
+		if path == "/i/"+testInstance+"/api/chat/media/1" {
 			foundMediaLog = true
 		}
 	}
@@ -961,7 +962,7 @@ func TestInformationalResponseForwardedBeforeFinalStatus(t *testing.T) {
 	_, ts, _ := newTestRelay(t, nil)
 	dialTestTunnel(t, ts, testInstance, testSecret, upstream)
 	waitForStatus(t, func() bool {
-		resp, err := http.Get(ts.URL + "/healthz")
+		resp, err := http.Get(ts.URL + "/i/" + testInstance + "/healthz")
 		if err != nil {
 			return false
 		}
@@ -974,7 +975,7 @@ func TestInformationalResponseForwardedBeforeFinalStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	_, _ = io.WriteString(conn, "POST /api/chat/info HTTP/1.1\r\nHost: relay.test\r\nContent-Length: 0\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n")
+	_, _ = io.WriteString(conn, "POST /i/"+testInstance+"/api/chat/info HTTP/1.1\r\nHost: relay.test\r\nContent-Length: 0\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n")
 	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
 	data, _ := io.ReadAll(conn)
 	text := string(data)

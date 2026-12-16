@@ -27,27 +27,30 @@ func invalidRemoteAccess(format string, args ...any) error {
 
 // TunnelConfig configures the outbound WSS tunnel from desktop tukad to a relay.
 type TunnelConfig struct {
-	Enabled    bool   `json:"enabled"`
-	RelayURL   string `json:"relayUrl,omitempty"`
-	InstanceID string `json:"instanceId,omitempty"`
-	Secret     string `json:"secret,omitempty"`
+	Enabled       bool   `json:"enabled"`
+	RelayURL      string `json:"relayUrl,omitempty"`
+	InstanceID    string `json:"instanceId,omitempty"`
+	PublicBaseURL string `json:"publicBaseUrl,omitempty"`
+	Secret        string `json:"secret,omitempty"`
 }
 
 // TunnelView is the redacted view of TunnelConfig returned to local admin UI.
 type TunnelView struct {
-	Enabled      bool   `json:"enabled"`
-	RelayURL     string `json:"relayUrl"`
-	InstanceID   string `json:"instanceId"`
-	HasSecret    bool   `json:"hasSecret"`
-	SecretMasked string `json:"secretMasked,omitempty"`
+	Enabled       bool   `json:"enabled"`
+	RelayURL      string `json:"relayUrl"`
+	InstanceID    string `json:"instanceId"`
+	PublicBaseURL string `json:"publicBaseUrl,omitempty"`
+	HasSecret     bool   `json:"hasSecret"`
+	SecretMasked  string `json:"secretMasked,omitempty"`
 }
 
 // TunnelUpdateRequest updates tunnel settings via PUT /api/chat/settings.
 type TunnelUpdateRequest struct {
-	Enabled    *bool   `json:"enabled,omitempty"`
-	RelayURL   *string `json:"relayUrl,omitempty"`
-	InstanceID *string `json:"instanceId,omitempty"`
-	Secret     *string `json:"secret,omitempty"`
+	Enabled       *bool   `json:"enabled,omitempty"`
+	RelayURL      *string `json:"relayUrl,omitempty"`
+	InstanceID    *string `json:"instanceId,omitempty"`
+	PublicBaseURL *string `json:"publicBaseUrl,omitempty"`
+	Secret        *string `json:"secret,omitempty"`
 }
 
 var (
@@ -188,6 +191,65 @@ func generateTunnelSecret(avoid ...string) string {
 	}
 }
 
+// DefaultTunnelPublicBaseURL derives the standard public pairing URL
+// https://<relay-host>/i/<instance-id> from a valid relay URL and instance ID.
+func DefaultTunnelPublicBaseURL(relayURL, instanceID string) string {
+	relay, err := NormalizeTunnelRelayURL(relayURL)
+	if err != nil {
+		return ""
+	}
+	id, err := ValidateTunnelInstanceID(instanceID)
+	if err != nil {
+		return ""
+	}
+	return strings.Replace(relay, "wss://", "https://", 1) + "/i/" + id
+}
+
+func sameURLHost(a, b string) bool {
+	ua, errA := url.Parse(strings.TrimSpace(a))
+	ub, errB := url.Parse(strings.TrimSpace(b))
+	if errA != nil || errB != nil || ua.Host == "" || ub.Host == "" {
+		return false
+	}
+	return strings.EqualFold(ua.Host, ub.Host)
+}
+
+// IsLegacyRelayPublicURL reports whether top-level PublicBaseURL holds a legacy
+// relay pairing URL created before Tunnel.PublicBaseURL existed.
+func IsLegacyRelayPublicURL(cfg RemoteAccessConfig) bool {
+	if strings.TrimSpace(cfg.Tunnel.PublicBaseURL) != "" {
+		return false
+	}
+	pub := strings.TrimSpace(cfg.PublicBaseURL)
+	if pub == "" {
+		return false
+	}
+	relay, relayErr := NormalizeTunnelRelayURL(cfg.Tunnel.RelayURL)
+	id, idErr := ValidateTunnelInstanceID(cfg.Tunnel.InstanceID)
+	if relayErr != nil || idErr != nil {
+		return false
+	}
+	normalized, err := normalizeTunnelPublicBaseURL(pub, id)
+	return err == nil && sameURLHost(normalized, relay)
+}
+
+// EffectiveTunnelPublicBaseURL returns the public base URL used to pair clients
+// over the public relay tunnel (https://<relay-host>/i/<instance-id>), or ""
+// if relay URL or instance ID is incomplete.
+func EffectiveTunnelPublicBaseURL(cfg RemoteAccessConfig) string {
+	relay, relayErr := NormalizeTunnelRelayURL(cfg.Tunnel.RelayURL)
+	id, idErr := ValidateTunnelInstanceID(cfg.Tunnel.InstanceID)
+	if relayErr != nil || idErr != nil {
+		return ""
+	}
+	if pub := strings.TrimRight(strings.TrimSpace(cfg.Tunnel.PublicBaseURL), "/"); pub != "" {
+		if normalized, err := normalizeTunnelPublicBaseURL(pub, id); err == nil {
+			return normalized
+		}
+	}
+	return DefaultTunnelPublicBaseURL(relay, id)
+}
+
 // ValidateTunnelRuntime validates a merged remote access configuration for the
 // outbound tunnel entry. It is used both when saving settings and at startup.
 func ValidateTunnelRuntime(cfg RemoteAccessConfig) error {
@@ -200,7 +262,8 @@ func ValidateTunnelRuntime(cfg RemoteAccessConfig) error {
 	if _, err := NormalizeTunnelRelayURL(cfg.Tunnel.RelayURL); err != nil {
 		return err
 	}
-	if _, err := ValidateTunnelInstanceID(cfg.Tunnel.InstanceID); err != nil {
+	id, err := ValidateTunnelInstanceID(cfg.Tunnel.InstanceID)
+	if err != nil {
 		return err
 	}
 	if !IsValidTunnelSecret(strings.TrimSpace(cfg.Tunnel.Secret)) {
@@ -209,8 +272,14 @@ func ValidateTunnelRuntime(cfg RemoteAccessConfig) error {
 	if strings.TrimSpace(cfg.Tunnel.Secret) == strings.TrimSpace(cfg.Token) {
 		return invalidRemoteAccess("隧道密钥不能与远程访问 Token 相同")
 	}
-	if _, err := normalizeTunnelPublicBaseURL(cfg.PublicBaseURL, strings.TrimSpace(cfg.Tunnel.InstanceID)); err != nil {
-		return err
+	if strings.TrimSpace(cfg.Tunnel.PublicBaseURL) != "" {
+		if _, err := normalizeTunnelPublicBaseURL(cfg.Tunnel.PublicBaseURL, id); err != nil {
+			return err
+		}
+	} else if !cfg.Enabled && strings.TrimSpace(cfg.PublicBaseURL) != "" {
+		if _, err := normalizeTunnelPublicBaseURL(cfg.PublicBaseURL, id); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -234,8 +303,10 @@ func applyRemoteAccessConfigUpdate(cfg *FileConfig, patch RemoteAccessUpdateRequ
 	// Desktop sends enabled on every save. Only an on → off transition
 	// bypasses draft validation; an already disabled tunnel can be preconfigured.
 	disablingTunnel := ra.Tunnel.Enabled && patch.Tunnel != nil && patch.Tunnel.Enabled != nil && !*patch.Tunnel.Enabled
+	prevDefaultTunnelPublic := DefaultTunnelPublicBaseURL(ra.Tunnel.RelayURL, ra.Tunnel.InstanceID)
 	explicitRelayURL := false
 	explicitInstanceID := false
+	explicitTunnelPublicBaseURL := false
 	explicitSecret := ""
 
 	if patch.Enabled != nil {
@@ -277,6 +348,10 @@ func applyRemoteAccessConfigUpdate(cfg *FileConfig, patch RemoteAccessUpdateRequ
 				ra.Tunnel.InstanceID = strings.TrimSpace(*tp.InstanceID)
 				explicitInstanceID = true
 			}
+			if tp.PublicBaseURL != nil {
+				ra.Tunnel.PublicBaseURL = strings.TrimRight(strings.TrimSpace(*tp.PublicBaseURL), "/")
+				explicitTunnelPublicBaseURL = true
+			}
 			if tp.Secret != nil {
 				explicitSecret = strings.TrimSpace(*tp.Secret)
 				if explicitSecret != "" {
@@ -315,11 +390,31 @@ func applyRemoteAccessConfigUpdate(cfg *FileConfig, patch RemoteAccessUpdateRequ
 		if !IsValidTunnelSecret(ra.Tunnel.Secret) || ra.Tunnel.Secret == ra.Token {
 			ra.Tunnel.Secret = generateTunnelSecret(ra.Token)
 		}
-		publicBase, err := normalizeTunnelPublicBaseURL(ra.PublicBaseURL, instanceID)
-		if err != nil {
-			return err
+		// If the user previously relied on the auto-derived /i/<old-id> URL and
+		// updated relayUrl or instanceId without manually customizing it, follow
+		// the new default automatically.
+		if prevDefaultTunnelPublic != "" && ra.Tunnel.PublicBaseURL == prevDefaultTunnelPublic {
+			ra.Tunnel.PublicBaseURL = DefaultTunnelPublicBaseURL(relay, instanceID)
 		}
-		ra.PublicBaseURL = publicBase
+		switch {
+		case ra.Tunnel.PublicBaseURL != "":
+			publicBase, err := normalizeTunnelPublicBaseURL(ra.Tunnel.PublicBaseURL, instanceID)
+			if err != nil {
+				return err
+			}
+			ra.Tunnel.PublicBaseURL = publicBase
+		case explicitTunnelPublicBaseURL:
+			// Caller explicitly supports independent tunnel.publicBaseUrl and
+			// left it blank: auto-derive https://<relay-host>/i/<instance-id>.
+			ra.Tunnel.PublicBaseURL = DefaultTunnelPublicBaseURL(relay, instanceID)
+		default:
+			// Legacy caller without tunnel.publicBaseUrl: validate top-level publicBaseUrl.
+			publicBase, err := normalizeTunnelPublicBaseURL(ra.PublicBaseURL, instanceID)
+			if err != nil {
+				return err
+			}
+			ra.PublicBaseURL = publicBase
+		}
 		return nil
 	}
 
@@ -340,6 +435,18 @@ func applyRemoteAccessConfigUpdate(cfg *FileConfig, patch RemoteAccessUpdateRequ
 				return err
 			}
 			ra.Tunnel.InstanceID = instanceID
+		}
+		if explicitTunnelPublicBaseURL && ra.Tunnel.PublicBaseURL != "" && ra.Tunnel.InstanceID != "" {
+			if prevDefaultTunnelPublic != "" && ra.Tunnel.PublicBaseURL == prevDefaultTunnelPublic {
+				if derived := DefaultTunnelPublicBaseURL(ra.Tunnel.RelayURL, ra.Tunnel.InstanceID); derived != "" {
+					ra.Tunnel.PublicBaseURL = derived
+				}
+			}
+			publicBase, err := normalizeTunnelPublicBaseURL(ra.Tunnel.PublicBaseURL, ra.Tunnel.InstanceID)
+			if err != nil {
+				return err
+			}
+			ra.Tunnel.PublicBaseURL = publicBase
 		}
 		if explicitSecret != "" && explicitSecret == strings.TrimSpace(ra.Token) {
 			return invalidRemoteAccess("隧道密钥不能与远程访问 Token 相同")
@@ -364,6 +471,17 @@ func sanitizeDisabledTunnel(ra *RemoteAccessConfig) {
 			ra.Tunnel.InstanceID = id
 		} else {
 			ra.Tunnel.InstanceID = ""
+		}
+	}
+	if pub := strings.TrimRight(strings.TrimSpace(ra.Tunnel.PublicBaseURL), "/"); pub != "" {
+		if ra.Tunnel.InstanceID != "" {
+			if normalized, err := normalizeTunnelPublicBaseURL(pub, ra.Tunnel.InstanceID); err == nil {
+				ra.Tunnel.PublicBaseURL = normalized
+			} else {
+				ra.Tunnel.PublicBaseURL = ""
+			}
+		} else {
+			ra.Tunnel.PublicBaseURL = pub
 		}
 	}
 	secret := strings.TrimSpace(ra.Tunnel.Secret)

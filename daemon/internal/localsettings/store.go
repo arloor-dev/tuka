@@ -760,6 +760,14 @@ func (s *Store) Public(ctx context.Context, effectiveWorkspace, effectiveDefault
 	if _, err := ValidateTunnelInstanceID(tunnelInstanceView); err != nil {
 		tunnelInstanceView = ""
 	}
+	tunnelPublicBaseView := strings.TrimRight(strings.TrimSpace(cfg.RemoteAccess.Tunnel.PublicBaseURL), "/")
+	if tunnelPublicBaseView != "" && tunnelInstanceView != "" {
+		if normalized, err := normalizeTunnelPublicBaseURL(tunnelPublicBaseView, tunnelInstanceView); err == nil {
+			tunnelPublicBaseView = normalized
+		} else {
+			tunnelPublicBaseView = ""
+		}
+	}
 	tunnelSecret := strings.TrimSpace(cfg.RemoteAccess.Tunnel.Secret)
 	tunnelSecretValid := IsValidTunnelSecret(tunnelSecret) && tunnelSecret != strings.TrimSpace(cfg.RemoteAccess.Token)
 	deepSeek := redactProvider(cfg.DeepSeek)
@@ -825,10 +833,11 @@ func (s *Store) Public(ctx context.Context, effectiveWorkspace, effectiveDefault
 			PublicBaseURL:  strings.TrimSpace(cfg.RemoteAccess.PublicBaseURL),
 			AllowedOrigins: remoteOrigins,
 			Tunnel: &TunnelView{
-				Enabled:    cfg.RemoteAccess.Tunnel.Enabled,
-				RelayURL:   tunnelRelayView,
-				InstanceID: tunnelInstanceView,
-				HasSecret:  tunnelSecretValid,
+				Enabled:       cfg.RemoteAccess.Tunnel.Enabled,
+				RelayURL:      tunnelRelayView,
+				InstanceID:    tunnelInstanceView,
+				PublicBaseURL: tunnelPublicBaseView,
+				HasSecret:     tunnelSecretValid,
 				SecretMasked: func() string {
 					if !tunnelSecretValid {
 						return ""

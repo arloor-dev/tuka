@@ -786,15 +786,15 @@ impl SettingsInputs {
             }),
             remote_public_url: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("如 https://home.example.com（用于生成配对二维码）")
+                    .placeholder("留空自动探测局域网 IP，或填反代 URL")
             }),
             remote_allowed_origins: cx.new(|cx| {
                 TextareaState::new(window, cx)
-                    .auto_grow(2, 5)
-                    .placeholder("每行一个允许跨域的 Web Origin，如 https://web.example.com")
+                    .auto_grow(1, 4)
+                    .placeholder("https://web.example.com")
             }),
             remote_relay_url: cx.new(|cx| {
-                InputState::new(window, cx).placeholder("如 https://relay.example.com")
+                InputState::new(window, cx).placeholder("https://relay.example.com")
             }),
             remote_instance_id: cx.new(|cx| {
                 InputState::new(window, cx).placeholder("home-pc")
@@ -802,7 +802,7 @@ impl SettingsInputs {
             remote_secret_import: cx.new(|cx| {
                 InputState::new(window, cx)
                     .masked(true)
-                    .placeholder("导入现成隧道密钥（可选，留空保留当前）")
+                    .placeholder("64 位小写 hex，留空保持不变")
             }),
 
             idle_compaction_minutes: cx.new(|cx| {
@@ -970,11 +970,11 @@ impl SettingsInputs {
         } else {
             settings.remote_access.addr.clone()
         };
+        let (_, saved_lan_public_url) = effective_saved_remote_urls(settings);
         self.remote_addr
             .update(cx, |s, cx| s.set_value(addr, window, cx));
-        self.remote_public_url.update(cx, |s, cx| {
-            s.set_value(settings.remote_access.public_base_url.clone(), window, cx)
-        });
+        self.remote_public_url
+            .update(cx, |s, cx| s.set_value(saved_lan_public_url, window, cx));
         self.remote_allowed_origins.update(cx, |s, cx| {
             s.set_value(
                 settings.remote_access.allowed_origins.join("\n"),
@@ -1034,15 +1034,33 @@ impl SettingsInputs {
             || self.idle_compaction_min_tokens.read(cx).value().trim() != saved_tokens
     }
 
-    pub fn remote_dirty(&self, settings: &PublicSettings, cx: &App) -> bool {
+    pub fn remote_relay_dirty(&self, settings: &PublicSettings, cx: &App) -> bool {
+        self.remote_relay_url.read(cx).value().trim()
+            != settings.remote_access.tunnel.relay_url.trim()
+            || self.remote_instance_id.read(cx).value().trim()
+                != settings.remote_access.tunnel.instance_id.trim()
+            || !self
+                .remote_secret_import
+                .read(cx)
+                .value()
+                .trim()
+                .is_empty()
+    }
+
+    pub fn remote_lan_dirty(&self, settings: &PublicSettings, cx: &App) -> bool {
         let saved_addr = if settings.remote_access.addr.trim().is_empty() {
             "127.0.0.1:18789"
         } else {
             settings.remote_access.addr.as_str()
         };
+        let (_, saved_lan_public_url) = effective_saved_remote_urls(settings);
         self.remote_addr.read(cx).value().trim() != saved_addr
-            || self.remote_public_url.read(cx).value().trim()
-                != settings.remote_access.public_base_url.trim()
+            || self.remote_public_url.read(cx).value().trim() != saved_lan_public_url.as_str()
+    }
+
+    pub fn remote_dirty(&self, settings: &PublicSettings, cx: &App) -> bool {
+        self.remote_relay_dirty(settings, cx)
+            || self.remote_lan_dirty(settings, cx)
             || self
                 .remote_allowed_origins
                 .read(cx)
@@ -1055,16 +1073,6 @@ impl SettingsInputs {
                     .allowed_origins
                     .iter()
                     .map(String::as_str))
-            || self.remote_relay_url.read(cx).value().trim()
-                != settings.remote_access.tunnel.relay_url.trim()
-            || self.remote_instance_id.read(cx).value().trim()
-                != settings.remote_access.tunnel.instance_id.trim()
-            || !self
-                .remote_secret_import
-                .read(cx)
-                .value()
-                .trim()
-                .is_empty()
     }
 }
 
@@ -5370,14 +5378,125 @@ pub fn mask_remote_secret(secret: &str) -> String {
     format!("{prefix}••••{suffix}")
 }
 
+pub const TUKA_RELAY_GITHUB_URL: &str = "https://github.com/arloor-dev/tuka/tree/master/relay";
+
 pub(super) fn tunnel_secret_sync_hint(relay_url: &str) -> String {
     let target = match relay_url.trim() {
         "" => "Relay 服务端",
         url => url,
     };
-    format!("请在 {target} 更新 TUKA_RELAY_INSTANCES 中该实例的密钥并重建容器。")
+    format!("请在 {target} 更新环境变量 TUKA_RELAY_INSTANCES 中该实例的密钥并重启 tuka-relay 生效。")
 }
 
+fn extract_url_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let (_, rest) = trimmed.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    Some(authority.to_ascii_lowercase())
+}
+
+pub fn effective_saved_remote_urls(settings: &PublicSettings) -> (String, String) {
+    let ra = &settings.remote_access;
+    let tunnel_pub = ra.tunnel.public_base_url.trim();
+    let top_pub = ra.public_base_url.trim();
+    if !tunnel_pub.is_empty() {
+        return (tunnel_pub.to_string(), top_pub.to_string());
+    }
+    if !ra.enabled
+        && !top_pub.is_empty()
+        && let (Some(pub_host), Some(relay_host)) = (
+            extract_url_host(top_pub),
+            extract_url_host(&ra.tunnel.relay_url),
+        )
+        && pub_host == relay_host
+    {
+        return (top_pub.to_string(), String::new());
+    }
+    (String::new(), top_pub.to_string())
+}
+
+pub fn resolve_remote_pairing_targets(
+    revealed: &RemoteTokenReveal,
+    settings: &PublicSettings,
+) -> ((String, String), (String, String)) {
+    let relay = if !revealed.relay_connect_url.trim().is_empty() {
+        (
+            revealed.relay_base_url.trim().to_string(),
+            revealed.relay_connect_url.trim().to_string(),
+        )
+    } else if settings.remote_access.tunnel.enabled && !revealed.connect_url.trim().is_empty() {
+        (
+            revealed.base_url.trim().to_string(),
+            revealed.connect_url.trim().to_string(),
+        )
+    } else {
+        (String::new(), String::new())
+    };
+    let lan = if !revealed.lan_connect_url.trim().is_empty() {
+        (
+            revealed.lan_base_url.trim().to_string(),
+            revealed.lan_connect_url.trim().to_string(),
+        )
+    } else if !settings.remote_access.tunnel.enabled && !revealed.connect_url.trim().is_empty() {
+        (
+            revealed.base_url.trim().to_string(),
+            revealed.connect_url.trim().to_string(),
+        )
+    } else {
+        (String::new(), String::new())
+    };
+    (relay, lan)
+}
+
+pub fn format_relay_env_kv(instance_id: &str, secret: &str) -> String {
+    let id = instance_id.trim();
+    let sec = secret.trim();
+    let instance = if id.is_empty() { "home-pc" } else { id };
+    format!("TUKA_RELAY_INSTANCES={instance}={sec}")
+}
+
+/// Inserts display-only line breaks into long unbroken strings (such as 64-char
+/// hex secrets or `tuka://connect?...` URIs) so GPUI never overflows containers.
+/// Clipboard copy buttons always use the original unmodified value.
+pub(super) fn format_wrapped_mono_display(raw: &str, max_chars_per_line: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || max_chars_per_line == 0 {
+        return String::new();
+    }
+    let mut lines = Vec::new();
+    for line in trimmed.lines() {
+        let chars: Vec<char> = line.chars().collect();
+        if chars.len() <= max_chars_per_line {
+            lines.push(line.to_string());
+            continue;
+        }
+        for chunk in chars.chunks(max_chars_per_line) {
+            lines.push(chunk.iter().collect());
+        }
+    }
+    lines.join("\n")
+}
+
+pub(super) fn derived_relay_pairing_base_url(relay_url: &str, instance_id: &str) -> Option<String> {
+    let relay = relay_url.trim().trim_end_matches('/');
+    let id = instance_id.trim();
+    if relay.is_empty() || id.is_empty() {
+        return None;
+    }
+    let normalized = if let Some(rest) = relay.strip_prefix("wss://") {
+        format!("https://{rest}")
+    } else if relay.starts_with("https://") {
+        relay.to_string()
+    } else {
+        return None;
+    };
+    Some(format!("{normalized}/i/{id}"))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn build_remote_access_payload(
     enabled: bool,
     addr: &str,
@@ -5392,6 +5511,7 @@ pub fn build_remote_access_payload(
         "enabled": tunnel_enabled,
         "relayUrl": relay_url.trim(),
         "instanceId": instance_id.trim(),
+        "publicBaseUrl": "",
     });
     let secret = secret_import.trim();
     if !secret.is_empty() {
@@ -5409,72 +5529,343 @@ pub fn build_remote_access_payload(
     })
 }
 
+pub struct RemotePanelState<'a> {
+    pub enabled_draft: bool,
+    pub tunnel_enabled_draft: bool,
+    pub revealed: Option<&'a RemoteTokenReveal>,
+    pub relay_pairing_open: bool,
+    pub lan_pairing_open: bool,
+    pub token_open: bool,
+    pub tunnel_import_open: bool,
+    pub relay_qr_image: Option<std::sync::Arc<gpui::Image>>,
+    pub lan_qr_image: Option<std::sync::Arc<gpui::Image>>,
+    pub tunnel_secret_revealed: Option<&'a str>,
+}
+
+fn render_remote_pill(
+    id: &str,
+    label: impl Into<String>,
+    dot_color: Option<gpui::Hsla>,
+    bg: gpui::Hsla,
+    fg: gpui::Hsla,
+    border_color: gpui::Hsla,
+) -> Stateful<Div> {
+    let text = label.into();
+    let mut pill = h_flex()
+        .id(named_id(id.to_string()))
+        .flex_shrink_0()
+        .items_center()
+        .gap_1p5()
+        .px_2p5()
+        .py(px(3.))
+        .rounded_full()
+        .bg(bg)
+        .border_1()
+        .border_color(border_color);
+    if let Some(dot) = dot_color {
+        pill = pill.child(div().size(px(6.)).rounded_full().bg(dot));
+    }
+    pill.child(
+        div()
+            .text_xs()
+            .font_medium()
+            .text_color(fg)
+            .child(text),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_remote_pairing_section<T: 'static>(
+    key: &'static str,
+    title: &'static str,
+    is_open: bool,
+    has_unsaved_edits: bool,
+    base_url: String,
+    connect_url: String,
+    qr_image: Option<std::sync::Arc<gpui::Image>>,
+    empty_hint: &'static str,
+    extra_notice: Option<&'static str>,
+    cx: &mut Context<T>,
+    on_toggle_open: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
+    on_copy_text: impl Fn(&mut T, String, String, &mut Window, &mut Context<T>) + 'static + Clone,
+) -> AnyElement {
+    let theme = cx.theme();
+    let is_dark = theme.mode.is_dark();
+    let subtle_border = crate::ui::theme::subtle_card_border(is_dark);
+
+    let toggle_btn = if is_open {
+        Button::new(SharedString::from(format!("remote-{key}-hide-pairing")))
+            .secondary()
+            .small()
+            .label("收起")
+            .on_click(cx.listener(move |this, _, window, cx| {
+                on_toggle_open(this, false, window, cx);
+            }))
+    } else {
+        Button::new(SharedString::from(format!("remote-{key}-show-pairing")))
+            .secondary()
+            .small()
+            .label("显示配对码")
+            .on_click(cx.listener(move |this, _, window, cx| {
+                on_toggle_open(this, true, window, cx);
+            }))
+    };
+
+    let mut section = v_flex()
+        .pt_3()
+        .border_t_1()
+        .border_color(theme.border.opacity(0.65))
+        .gap_3()
+        .child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .flex_wrap()
+                .child(
+                    a11y_label(named_id(format!("remote-{key}-pairing-title")), title)
+                        .text_sm()
+                        .font_medium()
+                        .text_color(theme.foreground),
+                )
+                .child(toggle_btn),
+        );
+
+    if is_open {
+        if has_unsaved_edits {
+            section = section.child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_start()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(theme.warning.opacity(if is_dark { 0.16 } else { 0.10 }))
+                    .border_1()
+                    .border_color(theme.warning.opacity(0.35))
+                    .child(
+                        Icon::new(IconName::TriangleAlert)
+                            .xsmall()
+                            .flex_shrink_0()
+                            .mt(px(2.))
+                            .text_color(theme.warning),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(theme.foreground)
+                            .child("有未保存修改，配对码按已保存配置生成，请先保存。"),
+                    ),
+            );
+        }
+
+        if connect_url.is_empty() {
+            section = section.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px_3()
+                    .py_2p5()
+                    .rounded_md()
+                    .bg(theme.secondary.opacity(if is_dark { 0.55 } else { 0.75 }))
+                    .border_1()
+                    .border_color(subtle_border)
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(empty_hint),
+            );
+        } else {
+            if let Some(notice) = extra_notice {
+                section = section.child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .items_start()
+                        .gap_2()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .bg(theme.secondary.opacity(if is_dark { 0.5 } else { 0.75 }))
+                        .border_1()
+                        .border_color(subtle_border)
+                        .child(
+                            Icon::new(IconName::CircleAlert)
+                                .xsmall()
+                                .flex_shrink_0()
+                                .mt(px(2.))
+                                .text_color(theme.muted_foreground),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(notice),
+                        ),
+                );
+            }
+
+            let uri_copy = connect_url.clone();
+            let uri_display = format_wrapped_mono_display(&connect_url, 64);
+            let base_display = format_wrapped_mono_display(&base_url, 64);
+            let on_copy_uri = on_copy_text;
+
+            let mut row = h_flex()
+                .w_full()
+                .min_w_0()
+                .gap_4()
+                .items_start()
+                .flex_wrap()
+                .p_3()
+                .rounded(px(10.))
+                .bg(theme.secondary.opacity(if is_dark { 0.42 } else { 0.58 }))
+                .border_1()
+                .border_color(subtle_border);
+
+            if let Some(img) = qr_image {
+                row = row.child(
+                    div()
+                        .flex_shrink_0()
+                        .p_1p5()
+                        .rounded_lg()
+                        .bg(gpui::rgb(0xFFFFFF))
+                        .border_1()
+                        .border_color(theme.border)
+                        .child(gpui::img(img).size(px(148.))),
+                );
+            }
+
+            row = row.child(
+                v_flex()
+                    .flex_1()
+                    .min_w(px(240.))
+                    .overflow_hidden()
+                    .gap_2()
+                    .child(
+                        a11y_label(
+                            named_id(format!("remote-{key}-base-url")),
+                            base_display,
+                        )
+                        .w_full()
+                        .min_w_0()
+                        .font_family(theme.mono_font_family.clone())
+                        .text_xs()
+                        .font_medium()
+                        .text_color(theme.foreground),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .p_2()
+                            .rounded_md()
+                            .bg(theme.background.opacity(if is_dark { 0.72 } else { 0.94 }))
+                            .border_1()
+                            .border_color(subtle_border)
+                            .font_family(theme.mono_font_family.clone())
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(uri_display),
+                    )
+                    .child(
+                        h_flex().gap_2().flex_wrap().child(
+                            Button::new(SharedString::from(format!("remote-{key}-copy-uri")))
+                                .primary()
+                                .small()
+                                .icon(Icon::new(IconName::Copy).xsmall())
+                                .label("复制配对链接")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    on_copy_uri(
+                                        this,
+                                        uri_copy.clone(),
+                                        "已复制配对链接（tuka://connect）".into(),
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        ),
+                    ),
+            );
+            section = section.child(row);
+        }
+    }
+
+    section.into_any_element()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_remote_panel<T: 'static>(
     settings: &PublicSettings,
     status: &RemoteRuntimeStatus,
     inputs: &SettingsInputs,
-    enabled_draft: bool,
-    tunnel_enabled_draft: bool,
-    revealed: Option<&RemoteTokenReveal>,
-    tunnel_secret_revealed: Option<&str>,
-    qr_image: Option<std::sync::Arc<gpui::Image>>,
-    saving: bool,
+    state: RemotePanelState<'_>,
     cx: &mut Context<T>,
     on_toggle_enabled: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
     on_toggle_tunnel: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
-    on_save: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
-    on_reveal: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
-    on_hide: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
-    on_rotate: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
+    on_toggle_relay_pairing: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
+    on_toggle_lan_pairing: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
+    on_toggle_token_reveal: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
+    on_rotate_token: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
     on_reveal_tunnel_secret: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
     on_hide_tunnel_secret: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
     on_rotate_tunnel_secret: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
+    on_toggle_tunnel_import: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
     on_copy_text: impl Fn(&mut T, String, String, &mut Window, &mut Context<T>) + 'static + Clone,
 ) -> AnyElement {
     let theme = cx.theme();
-    let tunnel_active = status.tunnel.state != "disabled"
-        || settings.remote_access.tunnel.enabled
-        || tunnel_enabled_draft;
-    let (status_label, status_color) = match status.state.as_str() {
-        "listening" => (
-            format!(
-                "监听中 · {}",
-                if status.bound_addr.is_empty() {
-                    status.addr.as_str()
-                } else {
-                    status.bound_addr.as_str()
-                }
-            ),
-            theme.success,
-        ),
-        "error" => (
-            format!("监听失败：{}", status.last_error),
-            theme.danger,
-        ),
-        _ if tunnel_active => ("局域网监听已关闭".to_string(), theme.muted_foreground),
-        _ => ("未开启远程监听（仅本机桌面端可访问）".to_string(), theme.muted_foreground),
-    };
+    let is_dark = theme.mode.is_dark();
+    let subtle_border = crate::ui::theme::subtle_card_border(is_dark);
 
+    let tunnel_cfg = &settings.remote_access.tunnel;
     let tunnel_status = &status.tunnel;
-    let (tunnel_state_label, tunnel_state_color) = match tunnel_status.state.as_str() {
-        "connected" => {
-            let mut label = "已连接".to_string();
-            if !tunnel_status.instance_id.trim().is_empty() {
-                label.push_str(&format!(" · {}", tunnel_status.instance_id));
-            }
-            if !tunnel_status.relay_url.trim().is_empty() {
-                label.push_str(&format!(" @ {}", tunnel_status.relay_url));
-            }
-            if !tunnel_status.connected_at.trim().is_empty() {
-                label.push_str(&format!("（{}）", tunnel_status.connected_at));
-            }
-            (label, theme.success)
-        }
-        "connecting" => ("正在连接 Relay…".to_string(), theme.warning),
-        "error" => (
+    let (tunnel_pill_text, tunnel_pill_dot, tunnel_pill_bg, tunnel_pill_fg, tunnel_pill_border) =
+        match tunnel_status.state.as_str() {
+            "connected" => (
+                if tunnel_status.instance_id.trim().is_empty() {
+                    "已连接".to_string()
+                } else {
+                    format!("已连接 · {}", tunnel_status.instance_id.trim())
+                },
+                theme.success,
+                theme.success.opacity(if is_dark { 0.16 } else { 0.10 }),
+                theme.success,
+                theme.success.opacity(0.32),
+            ),
+            "connecting" => (
+                "连接中…".to_string(),
+                theme.warning,
+                theme.warning.opacity(if is_dark { 0.18 } else { 0.12 }),
+                theme.warning,
+                theme.warning.opacity(0.35),
+            ),
+            "error" => (
+                "连接失败".to_string(),
+                theme.danger,
+                theme.danger.opacity(if is_dark { 0.18 } else { 0.10 }),
+                theme.danger,
+                theme.danger.opacity(0.35),
+            ),
+            _ => (
+                "未开启".to_string(),
+                crate::ui::theme::quiet_text(is_dark),
+                theme.muted,
+                theme.muted_foreground,
+                subtle_border,
+            ),
+        };
+
+    let tunnel_detail_banner = match tunnel_status.state.as_str() {
+        "error" => Some((
             format!(
-                "连接失败：{}",
+                "中继连接失败：{}",
                 if tunnel_status.last_error.trim().is_empty() {
                     "未知错误"
                 } else {
@@ -5482,471 +5873,788 @@ pub fn render_remote_panel<T: 'static>(
                 }
             ),
             theme.danger,
-        ),
-        _ => ("未开启云端隧道".to_string(), theme.muted_foreground),
+            true,
+        )),
+        "connecting" => Some((
+            format!(
+                "正在向 {} 拨号建立加密隧道…",
+                if tunnel_status.relay_url.trim().is_empty() {
+                    "Relay 服务端"
+                } else {
+                    tunnel_status.relay_url.trim()
+                }
+            ),
+            theme.warning,
+            false,
+        )),
+        _ => None,
     };
 
-    let config_card = render_section_card(
-        "remote.listener",
-        "局域网监听",
-        "开启独立远程监听器供同一局域网内的 Tuka Web 与 Android 客户端直连。保存即时生效，不影响桌面端连接与运行中任务。",
-        cx,
-    )
-    .child(
-        h_flex()
-            .items_center()
-            .gap_2()
-            .px_3()
-            .py_2()
-            .rounded_md()
-            .bg(theme.secondary)
-            .child(div().size(px(8.)).rounded_full().bg(status_color))
-            .child(
-                a11y_status("remote-runtime-status", status_label.clone(), status_label)
-                    .text_xs()
-                    .text_color(theme.foreground),
-            ),
-    )
-    .child(
-        h_flex()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_1()
-                    .child(
-                        a11y_label("remote-enable-label", "启用局域网监听")
-                            .text_sm()
-                            .font_medium(),
-                    )
-                    .child(
-                        a11y_label(
-                            "remote-enable-hint",
-                            "开启后自动生成独立持久化访问 Token，可随时重置踢掉旧设备。",
-                        )
-                        .text_xs()
-                        .text_color(theme.muted_foreground),
-                    ),
-            )
-            .child(
-                Switch::new("remote-enabled-switch")
-                    .checked(enabled_draft)
-                    .on_click(cx.listener(move |this, checked: &bool, window, cx| {
-                        on_toggle_enabled(this, *checked, window, cx);
-                    })),
-            ),
-    )
-    .child(
-        v_flex()
-            .gap_1()
-            .child(a11y_label("remote-addr-label", "监听地址").text_xs().font_medium())
-            .child(Input::new(&inputs.remote_addr))
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child({
-                        let addr_entity = inputs.remote_addr.clone();
-                        Button::new("remote-preset-loopback")
-                            .secondary()
-                            .xsmall()
-                            .label("仅本机 127.0.0.1:18789")
-                            .on_click(cx.listener(move |_, _, window, cx| {
-                                addr_entity.update(cx, |s, cx| {
-                                    s.set_value("127.0.0.1:18789", window, cx);
-                                });
-                            }))
-                    })
-                    .child({
-                        let addr_entity = inputs.remote_addr.clone();
-                        Button::new("remote-preset-lan")
-                            .secondary()
-                            .xsmall()
-                            .label("所有网卡 0.0.0.0:18789")
-                            .on_click(cx.listener(move |_, _, window, cx| {
-                                addr_entity.update(cx, |s, cx| {
-                                    s.set_value("0.0.0.0:18789", window, cx);
-                                });
-                            }))
-                    }),
-            ),
-    )
-    .child(
-        v_flex()
-            .gap_1()
-            .child(
-                a11y_label(
-                    "remote-public-url-label",
-                    "公网 / 反代访问地址（配对地址，写入配对二维码）",
+    let (lan_pill_text, lan_pill_dot, lan_pill_bg, lan_pill_fg, lan_pill_border) =
+        match status.state.as_str() {
+            "listening" => {
+                let bound = if status.bound_addr.trim().is_empty() {
+                    status.addr.trim()
+                } else {
+                    status.bound_addr.trim()
+                };
+                (
+                    format!("监听中 · {bound}"),
+                    theme.success,
+                    theme.success.opacity(if is_dark { 0.16 } else { 0.10 }),
+                    theme.success,
+                    theme.success.opacity(0.32),
                 )
-                .text_xs()
-                .font_medium(),
-            )
-            .child(Input::new(&inputs.remote_public_url))
-            .child(
-                a11y_label(
-                    "remote-public-url-hint",
-                    "开启云端隧道时请使用 HTTPS。默认实例可用根路径，其他实例请在地址后加 /i/实例ID，例如 /i/home-pc。",
-                )
-                .text_xs()
-                .text_color(theme.muted_foreground),
+            }
+            "error" => (
+                "监听失败".to_string(),
+                theme.danger,
+                theme.danger.opacity(if is_dark { 0.18 } else { 0.10 }),
+                theme.danger,
+                theme.danger.opacity(0.35),
             ),
-    )
-    .child(
-        v_flex()
-            .gap_1()
-            .child(
-                a11y_label("remote-origins-label", "允许跨域的 Web 来源（每行一个 Origin）")
-                    .text_xs()
-                    .font_medium(),
-            )
-            .child(Textarea::new(&inputs.remote_allowed_origins)),
-    );
+            _ => (
+                "未开启".to_string(),
+                crate::ui::theme::quiet_text(is_dark),
+                theme.muted,
+                theme.muted_foreground,
+                subtle_border,
+            ),
+        };
 
-    let tunnel = &settings.remote_access.tunnel;
-    let tunnel_masked = if tunnel.has_secret {
-        tunnel.secret_masked.clone()
+    let lan_detail_banner = match status.state.as_str() {
+        "error" => Some((
+            format!("监听失败：{}", status.last_error.trim()),
+            theme.danger,
+            true,
+        )),
+        _ => None,
+    };
+
+    let relay_dirty = inputs.remote_relay_dirty(settings, cx)
+        || state.tunnel_enabled_draft != settings.remote_access.tunnel.enabled;
+    let lan_dirty = inputs.remote_lan_dirty(settings, cx)
+        || state.enabled_draft != settings.remote_access.enabled;
+
+    let ((relay_base_url, relay_connect_url), (lan_base_url, lan_connect_url)) = state
+        .revealed
+        .map(|info| resolve_remote_pairing_targets(info, settings))
+        .unwrap_or_default();
+
+    let draft_instance_id = inputs.remote_instance_id.read(cx).value().trim().to_string();
+    let guide_instance_id = if !draft_instance_id.is_empty() {
+        draft_instance_id.as_str()
+    } else if !tunnel_cfg.instance_id.trim().is_empty() {
+        tunnel_cfg.instance_id.trim()
     } else {
-        "尚未生成（开启隧道或点击下方按钮后自动生成）".to_string()
+        "home-pc"
     };
-    let mut tunnel_card = render_section_card(
-        "remote.tunnel",
-        "云端隧道",
-        "填写 HTTPS 或 WSS 地址。本机 tukad 主动建立加密隧道，无需公网入站端口，可独立于局域网监听启用。",
-        cx,
-    )
-    .child(
-        h_flex()
-            .items_center()
-            .gap_2()
-            .px_3()
-            .py_2()
-            .rounded_md()
-            .bg(theme.secondary)
-            .child(div().size(px(8.)).rounded_full().bg(tunnel_state_color))
-            .child(
-                a11y_status(
-                    "remote-tunnel-status",
-                    tunnel_state_label.clone(),
-                    tunnel_state_label,
-                )
-                .text_xs()
-                .text_color(theme.foreground),
-            ),
-    )
-    .child(
-        h_flex()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_1()
-                    .child(
-                        a11y_label("remote-tunnel-enable-label", "启用云端隧道")
-                            .text_sm()
-                            .font_medium(),
-                    )
-                    .child(
-                        a11y_label(
-                            "remote-tunnel-enable-hint",
-                            "保存后由本机引擎主动拨号 Relay 并自动重连；关闭局域网监听时只启用该入口。",
+    let draft_relay_url = inputs.remote_relay_url.read(cx).value().trim().to_string();
+
+    // -------------------------------------------------------------------------
+    // Card 1 (Preferred): 公网中继
+    // -------------------------------------------------------------------------
+    let tunnel_masked = if tunnel_cfg.has_secret {
+        tunnel_cfg.secret_masked.clone()
+    } else {
+        "尚未生成".to_string()
+    };
+
+    let show_import_input = state.tunnel_import_open
+        || !inputs
+            .remote_secret_import
+            .read(cx)
+            .value()
+            .trim()
+            .is_empty();
+
+    let mut relay_secret_box = v_flex()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .px_3()
+        .py_2p5()
+        .rounded(px(10.))
+        .bg(theme.secondary.opacity(if is_dark { 0.42 } else { 0.56 }))
+        .border_1()
+        .border_color(subtle_border)
+        .gap_2p5()
+        .child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .flex_wrap()
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w(px(180.))
+                        .items_center()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(
+                            a11y_label("remote-tunnel-secret-title", "隧道密钥")
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(theme.foreground),
                         )
+                        .child(
+                            a11y_label("remote-tunnel-secret-masked", tunnel_masked)
+                                .font_family(theme.mono_font_family.clone())
+                                .text_xs()
+                                .text_color(theme.muted_foreground),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .gap_1p5()
+                        .child(
+                            Button::new("remote-toggle-tunnel-import")
+                                .ghost()
+                                .xsmall()
+                                .label(if show_import_input { "收起导入" } else { "导入" })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    on_toggle_tunnel_import(this, window, cx);
+                                })),
+                        )
+                        .child(if state.tunnel_secret_revealed.is_some() {
+                            Button::new("remote-hide-tunnel-secret")
+                                .secondary()
+                                .xsmall()
+                                .label("隐藏")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    on_hide_tunnel_secret(this, window, cx);
+                                }))
+                        } else {
+                            Button::new("remote-reveal-tunnel-secret")
+                                .secondary()
+                                .xsmall()
+                                .label("显示")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    on_reveal_tunnel_secret(this, window, cx);
+                                }))
+                        })
+                        .child(
+                            Button::new("remote-rotate-tunnel-secret")
+                                .danger()
+                                .xsmall()
+                                .label("重置")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    on_rotate_tunnel_secret(this, window, cx);
+                                })),
+                        ),
+                ),
+        );
+
+    if let Some(secret) = state.tunnel_secret_revealed {
+        let secret_display = format_wrapped_mono_display(secret, 80);
+        let env_kv = format_relay_env_kv(guide_instance_id, secret);
+        let on_copy_env = on_copy_text.clone();
+        relay_secret_box = relay_secret_box.child(
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .gap_2()
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .p_2()
+                        .rounded_md()
+                        .bg(theme.background.opacity(if is_dark { 0.72 } else { 0.94 }))
+                        .border_1()
+                        .border_color(subtle_border)
+                        .font_family(theme.mono_font_family.clone())
+                        .text_xs()
+                        .text_color(theme.foreground)
+                        .child(secret_display),
+                )
+                .child(
+                    h_flex().gap_2().flex_wrap().child(
+                        Button::new("remote-copy-tunnel-env")
+                            .primary()
+                            .small()
+                            .icon(Icon::new(IconName::Copy).xsmall())
+                            .label("复制为 tuka-relay 环境变量")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                on_copy_env(
+                                    this,
+                                    env_kv.clone(),
+                                    "已复制 tuka-relay 环境变量（TUKA_RELAY_INSTANCES）".into(),
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    ),
+                ),
+        );
+    }
+
+    if show_import_input {
+        relay_secret_box = relay_secret_box.child(
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .gap_1()
+                .child(
+                    a11y_label("remote-tunnel-import-label", "导入已有密钥")
+                        .w_full()
+                        .min_w_0()
                         .text_xs()
                         .text_color(theme.muted_foreground),
-                    ),
-            )
-            .child(
-                Switch::new("remote-tunnel-enabled-switch")
-                    .checked(tunnel_enabled_draft)
-                    .on_click(cx.listener(move |this, checked: &bool, window, cx| {
-                        on_toggle_tunnel(this, *checked, window, cx);
-                    })),
-            ),
-    )
-    .child(
-        h_flex()
-            .gap_3()
-            .items_start()
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_1()
-                    .child(
-                        a11y_label("remote-tunnel-relay-label", "Relay 地址")
-                            .text_xs()
-                            .font_medium(),
-                    )
-                    .child(Input::new(&inputs.remote_relay_url)),
-            )
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_1()
-                    .child(
-                        a11y_label("remote-tunnel-instance-label", "实例 ID")
-                            .text_xs()
-                            .font_medium(),
-                    )
-                    .child(Input::new(&inputs.remote_instance_id)),
-            ),
-    )
-    .child(
-        v_flex()
-            .gap_1()
-            .child(
-                a11y_label(
-                    "remote-tunnel-import-label",
-                    "导入隧道密钥（32 字节 hex，共 64 位小写；留空保留当前密钥）",
                 )
-                .text_xs()
-                .font_medium(),
-            )
-            .child(Input::new(&inputs.remote_secret_import)),
-    )
-    .child(
+                .child(Input::new(&inputs.remote_secret_import)),
+        );
+    }
+
+    let mut relay_form = v_flex()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .gap_3();
+
+    relay_form = relay_form.child(
         h_flex()
+            .w_full()
+            .min_w_0()
             .items_center()
             .justify_between()
             .gap_2()
             .flex_wrap()
             .child(
                 a11y_label(
-                    "remote-tunnel-secret-masked",
-                    format!("当前隧道密钥：{tunnel_masked}"),
+                    "remote-relay-readme-hint",
+                    "服务端配置 TUKA_RELAY_INSTANCES 环境变量后重启 tuka-relay 生效。",
                 )
+                .flex_1()
+                .min_w(px(240.))
                 .text_xs()
                 .text_color(theme.muted_foreground),
             )
             .child(
-                h_flex()
-                    .gap_2()
-                    .child(if tunnel_secret_revealed.is_some() {
-                        Button::new("remote-hide-tunnel-secret")
-                            .secondary()
-                            .small()
-                            .label("隐藏密钥")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                on_hide_tunnel_secret(this, window, cx);
-                            }))
-                    } else {
-                        Button::new("remote-reveal-tunnel-secret")
-                            .secondary()
-                            .small()
-                            .label("显示隧道密钥")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                on_reveal_tunnel_secret(this, window, cx);
-                            }))
-                    })
-                    .child(
-                        Button::new("remote-rotate-tunnel-secret")
-                            .danger()
-                            .small()
-                            .label("重置隧道密钥")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                on_rotate_tunnel_secret(this, window, cx);
-                            })),
-                    ),
+                Button::new("remote-relay-github-link")
+                    .link()
+                    .xsmall()
+                    .label("tuka-relay README ↗")
+                    .on_click(|_, _, cx| {
+                        cx.open_url(TUKA_RELAY_GITHUB_URL);
+                    }),
             ),
-    )
-    .child(
-        a11y_label(
-            "remote-tunnel-rotate-hint",
-            format!(
-                "重置后，{}同步前隧道无法连接，现有配对 Token 不变。",
-                tunnel_secret_sync_hint(&tunnel.relay_url)
-            ),
-        )
-        .text_xs()
-        .text_color(theme.muted_foreground),
     );
 
-    if let Some(secret) = tunnel_secret_revealed {
-        let secret_val = secret.to_string();
-        let on_copy_secret = on_copy_text.clone();
-        tunnel_card = tunnel_card.child(
-            v_flex()
+    if let Some((detail, dot_color, is_err)) = tunnel_detail_banner {
+        relay_form = relay_form.child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .items_start()
                 .gap_2()
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .bg(if is_err {
+                    theme.danger.opacity(if is_dark { 0.16 } else { 0.09 })
+                } else {
+                    theme.secondary
+                })
+                .border_1()
+                .border_color(if is_err {
+                    theme.danger.opacity(0.32)
+                } else {
+                    subtle_border
+                })
+                .child(div().size(px(8.)).mt(px(4.)).flex_shrink_0().rounded_full().bg(dot_color))
                 .child(
-                    div()
-                        .p_2()
-                        .rounded_md()
-                        .bg(theme.secondary)
+                    a11y_status("remote-tunnel-status", detail.clone(), detail)
+                        .flex_1()
+                        .min_w_0()
                         .text_xs()
-                        .text_color(theme.foreground)
-                        .child(secret_val.clone()),
-                )
-                .child(
-                    Button::new("remote-copy-tunnel-secret")
-                        .primary()
-                        .small()
-                        .label("复制隧道密钥")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            on_copy_secret(
-                                this,
-                                secret_val.clone(),
-                                "已复制隧道密钥".into(),
-                                window,
-                                cx,
-                            );
-                        })),
+                        .text_color(theme.foreground),
                 ),
         );
     }
 
-    let save_row = h_flex().gap_2().child(
-        Button::new("remote-save-btn")
-            .primary()
-            .disabled(saving)
-            .label(if saving { "正在应用…" } else { "保存并立即生效" })
-            .on_click(cx.listener(move |this, _, window, cx| {
-                on_save(this, window, cx);
-            })),
-    );
+    let relay_pairing_preview = derived_relay_pairing_base_url(&draft_relay_url, &draft_instance_id)
+        .map(|u| format!("配对地址：{u}"))
+        .unwrap_or_else(|| "配对地址：https://<Relay域名>/i/<实例ID>".to_string());
 
-    let mut token_card = render_section_card(
-        "remote.pairing",
-        "访问凭据与配对链接",
-        "复制下方配对链接粘贴到 Tuka Web 或 Android 客户端「添加目标」即可一键接入。",
+    relay_form = relay_form
+        .child(
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .gap_1p5()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap_3()
+                        .items_start()
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1()
+                                .child(
+                                    a11y_label("remote-tunnel-relay-label", "Relay 地址")
+                                        .text_xs()
+                                        .font_medium(),
+                                )
+                                .child(Input::new(&inputs.remote_relay_url)),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1()
+                                .child(
+                                    a11y_label("remote-tunnel-instance-label", "实例 ID")
+                                        .text_xs()
+                                        .font_medium(),
+                                )
+                                .child(Input::new(&inputs.remote_instance_id)),
+                        ),
+                )
+                .child(
+                    a11y_label("remote-tunnel-pairing-preview", relay_pairing_preview)
+                        .w_full()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(theme.muted_foreground),
+                ),
+        )
+        .child(relay_secret_box);
+
+    let relay_header_badge = h_flex()
+        .items_center()
+        .gap_2p5()
+        .child(render_remote_pill(
+            "remote-tunnel-header-status",
+            tunnel_pill_text,
+            Some(tunnel_pill_dot),
+            tunnel_pill_bg,
+            tunnel_pill_fg,
+            tunnel_pill_border,
+        ))
+        .child(
+            Switch::new("remote-tunnel-enabled-switch")
+                .checked(state.tunnel_enabled_draft)
+                .on_click(cx.listener(move |this, checked: &bool, window, cx| {
+                    on_toggle_tunnel(this, *checked, window, cx);
+                })),
+        )
+        .into_any_element();
+
+    let relay_leading = h_flex()
+        .items_center()
+        .gap_2()
+        .child(
+            h_flex()
+                .size(px(28.))
+                .items_center()
+                .justify_center()
+                .rounded(px(8.))
+                .bg(theme.primary.opacity(if is_dark { 0.2 } else { 0.12 }))
+                .child(Icon::new(IconName::Globe).small().text_color(theme.primary)),
+        )
+        .into_any_element();
+
+    let relay_card = render_section_card_with_header(
+        "remote.tunnel",
+        "公网中继（首选）",
+        "本机主动出站连接 tuka-relay，免公网端口暴露。",
+        Some(relay_leading),
+        Some(relay_header_badge),
         cx,
+    )
+    .child(relay_form)
+    .child(render_remote_pairing_section(
+        "relay",
+        "公网中继配对码",
+        state.relay_pairing_open,
+        relay_dirty,
+        relay_base_url,
+        relay_connect_url,
+        state.relay_qr_image,
+        "请先填写并保存「Relay 地址」与「实例 ID」。",
+        None,
+        cx,
+        on_toggle_relay_pairing,
+        on_copy_text.clone(),
+    ));
+
+    // -------------------------------------------------------------------------
+    // Card 2 (Secondary): 局域网监听
+    // -------------------------------------------------------------------------
+    let theme = cx.theme();
+    let mut lan_form = v_flex()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .gap_3();
+
+    if let Some((detail, dot_color, is_err)) = lan_detail_banner {
+        lan_form = lan_form.child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .items_start()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .bg(if is_err {
+                    theme.danger.opacity(if is_dark { 0.16 } else { 0.09 })
+                } else {
+                    theme.secondary
+                })
+                .border_1()
+                .border_color(if is_err {
+                    theme.danger.opacity(0.32)
+                } else {
+                    subtle_border
+                })
+                .child(div().size(px(8.)).mt(px(4.)).flex_shrink_0().rounded_full().bg(dot_color))
+                .child(
+                    a11y_status("remote-runtime-status", detail.clone(), detail)
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(theme.foreground),
+                ),
+        );
+    }
+
+    lan_form = lan_form.child(
+        h_flex()
+            .w_full()
+            .min_w_0()
+            .gap_3()
+            .items_start()
+            .flex_wrap()
+            .child(
+                v_flex()
+                    .flex_basis(px(260.))
+                    .flex_grow(1.0)
+                    .flex_shrink(1.0)
+                    .min_w(px(220.))
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                a11y_label("remote-addr-label", "监听地址")
+                                    .text_xs()
+                                    .font_medium(),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .child({
+                                        let addr_entity = inputs.remote_addr.clone();
+                                        Button::new("remote-preset-loopback")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("仅本机")
+                                            .on_click(cx.listener(move |_, _, window, cx| {
+                                                addr_entity.update(cx, |s, cx| {
+                                                    s.set_value("127.0.0.1:18789", window, cx);
+                                                });
+                                            }))
+                                    })
+                                    .child({
+                                        let addr_entity = inputs.remote_addr.clone();
+                                        Button::new("remote-preset-lan")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("局域网")
+                                            .on_click(cx.listener(move |_, _, window, cx| {
+                                                addr_entity.update(cx, |s, cx| {
+                                                    s.set_value("0.0.0.0:18789", window, cx);
+                                                });
+                                            }))
+                                    }),
+                            ),
+                    )
+                    .child(Input::new(&inputs.remote_addr)),
+            )
+            .child(
+                v_flex()
+                    .flex_basis(px(320.))
+                    .flex_grow(1.3)
+                    .flex_shrink(1.0)
+                    .min_w(px(240.))
+                    .gap_1()
+                    .child(
+                        a11y_label("remote-public-url-label", "访问地址（可选）")
+                            .w_full()
+                            .min_w_0()
+                            .text_xs()
+                            .font_medium(),
+                    )
+                    .child(Input::new(&inputs.remote_public_url)),
+            ),
     );
 
+    let lan_header_badge = h_flex()
+        .items_center()
+        .gap_2p5()
+        .child(render_remote_pill(
+            "remote-lan-header-status",
+            lan_pill_text,
+            Some(lan_pill_dot),
+            lan_pill_bg,
+            lan_pill_fg,
+            lan_pill_border,
+        ))
+        .child(
+            Switch::new("remote-enabled-switch")
+                .checked(state.enabled_draft)
+                .on_click(cx.listener(move |this, checked: &bool, window, cx| {
+                    on_toggle_enabled(this, *checked, window, cx);
+                })),
+        )
+        .into_any_element();
+
+    let lan_leading = h_flex()
+        .items_center()
+        .gap_2()
+        .child(
+            h_flex()
+                .size(px(28.))
+                .items_center()
+                .justify_center()
+                .rounded(px(8.))
+                .bg(theme.secondary)
+                .border_1()
+                .border_color(subtle_border)
+                .child(
+                    Icon::new(IconName::Laptop)
+                        .small()
+                        .text_color(theme.muted_foreground),
+                ),
+        )
+        .into_any_element();
+
+    let lan_is_loopback = lan_base_url.starts_with("http://127.0.0.1")
+        || lan_base_url.starts_with("http://localhost")
+        || lan_base_url.starts_with("http://[::1]");
+    let lan_loopback_notice = lan_is_loopback
+        .then_some("当前为本机回环地址，其他设备直连请改监听 0.0.0.0:18789 或填写访问地址。");
+
+    let lan_card = render_section_card_with_header(
+        "remote.listener",
+        "局域网监听",
+        "同局域网直连（监听 0.0.0.0）；如需公网访问，反向代理与 HTTPS 证书需自行解决。",
+        Some(lan_leading),
+        Some(lan_header_badge),
+        cx,
+    )
+    .child(lan_form)
+    .child(render_remote_pairing_section(
+        "lan",
+        "局域网配对码",
+        state.lan_pairing_open,
+        lan_dirty,
+        lan_base_url,
+        lan_connect_url,
+        state.lan_qr_image,
+        "暂未获取到局域网配对地址，请先保存后重试。",
+        lan_loopback_notice,
+        cx,
+        on_toggle_lan_pairing,
+        on_copy_text.clone(),
+    ));
+
+    // -------------------------------------------------------------------------
+    // Card 3 (Shared): 配对 Token 与跨域白名单
+    // -------------------------------------------------------------------------
+    let theme = cx.theme();
     let masked = if settings.remote_access.has_token {
         settings.remote_access.token_masked.clone()
     } else {
-        "尚未生成（开启远程访问或点击下方按钮后自动生成）".to_string()
+        "尚未生成".to_string()
     };
 
-    token_card = token_card.child(
+    let security_leading = h_flex()
+        .size(px(28.))
+        .items_center()
+        .justify_center()
+        .rounded(px(8.))
+        .bg(theme.secondary)
+        .border_1()
+        .border_color(subtle_border)
+        .child(
+            Icon::new(IconName::Shield)
+                .small()
+                .text_color(theme.muted_foreground),
+        )
+        .into_any_element();
+
+    let mut security_card = render_section_card_with_header(
+        "remote.pairing",
+        "配对 Token 与跨域",
+        "公网中继与局域网监听共用此凭据与跨域白名单，重置 Token 会使旧设备立即失效。",
+        Some(security_leading),
+        None,
+        cx,
+    )
+    .child(
         h_flex()
+            .w_full()
+            .min_w_0()
             .items_center()
             .justify_between()
-            .gap_2()
+            .gap_3()
+            .flex_wrap()
+            .px_3()
+            .py_2p5()
+            .rounded(px(10.))
+            .bg(theme.secondary.opacity(if is_dark { 0.42 } else { 0.56 }))
+            .border_1()
+            .border_color(subtle_border)
             .child(
-                a11y_label("remote-token-masked", format!("当前 Token：{masked}"))
-                    .text_xs()
-                    .text_color(theme.muted_foreground),
+                h_flex()
+                    .flex_1()
+                    .min_w(px(200.))
+                    .items_center()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        a11y_label("remote-token-title", "配对 Token")
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(theme.foreground),
+                    )
+                    .child(
+                        a11y_label("remote-token-masked", masked)
+                            .font_family(theme.mono_font_family.clone())
+                            .text_xs()
+                            .text_color(theme.muted_foreground),
+                    ),
             )
             .child(
                 h_flex()
-                    .gap_2()
-                    .child(if revealed.is_some() {
+                    .flex_shrink_0()
+                    .gap_1p5()
+                    .child(if state.token_open {
                         Button::new("remote-hide-token")
                             .secondary()
-                            .small()
-                            .label("隐藏二维码与明文")
+                            .xsmall()
+                            .label("隐藏")
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                on_hide(this, window, cx);
+                                on_toggle_token_reveal(this, false, window, cx);
                             }))
                     } else {
                         Button::new("remote-reveal-token")
-                            .primary()
-                            .small()
-                            .label("显示配对二维码")
+                            .secondary()
+                            .xsmall()
+                            .label("显示")
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                on_reveal(this, window, cx);
+                                on_toggle_token_reveal(this, true, window, cx);
                             }))
                     })
                     .child(
                         Button::new("remote-rotate-token")
                             .danger()
-                            .small()
-                            .label("重置 Token")
+                            .xsmall()
+                            .label("重置")
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                on_rotate(this, window, cx);
+                                on_rotate_token(this, window, cx);
                             })),
                     ),
             ),
     );
 
-    if let Some(info) = revealed {
-        let on_copy_token = on_copy_text.clone();
-        let on_copy_uri = on_copy_text;
+    if state.token_open
+        && let Some(info) = state.revealed
+    {
         let token_val = info.token.clone();
-        let uri_val = info.connect_url.clone();
-        let mut reveal_row = h_flex().gap_4().items_start().flex_wrap();
-        if let Some(img) = qr_image {
-            reveal_row = reveal_row.child(
-                div()
-                    .p_2()
-                    .rounded_lg()
-                    .bg(gpui::rgb(0xFFFFFF))
-                    .border_1()
-                    .border_color(theme.border)
-                    .child(gpui::img(img).size(px(184.))),
-            );
-        }
-        reveal_row = reveal_row.child(
+        let token_display = format_wrapped_mono_display(&info.token, 80);
+        let on_copy_token = on_copy_text;
+        security_card = security_card.child(
             v_flex()
-                .flex_1()
-                .min_w(px(220.))
+                .w_full()
+                .min_w_0()
                 .gap_2()
-                .child(
-                    a11y_label("remote-base-url", format!("连接地址：{}", info.base_url))
-                        .text_xs()
-                        .font_medium(),
-                )
+                .p_3()
+                .rounded(px(10.))
+                .bg(theme.secondary.opacity(if is_dark { 0.42 } else { 0.56 }))
+                .border_1()
+                .border_color(subtle_border)
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
                         .p_2()
                         .rounded_md()
-                        .bg(theme.secondary)
+                        .bg(theme.background.opacity(if is_dark { 0.72 } else { 0.94 }))
+                        .border_1()
+                        .border_color(subtle_border)
+                        .font_family(theme.mono_font_family.clone())
                         .text_xs()
                         .text_color(theme.foreground)
-                        .child(info.connect_url.clone()),
+                        .child(token_display),
                 )
                 .child(
-                    h_flex()
-                        .gap_2()
-                        .flex_wrap()
-                        .child(
-                            Button::new("remote-copy-uri")
-                                .primary()
-                                .small()
-                                .label("复制配对链接")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    on_copy_uri(
-                                        this,
-                                        uri_val.clone(),
-                                        "已复制配对链接（tuka://connect）".into(),
-                                        window,
-                                        cx,
-                                    );
-                                })),
-                        )
-                        .child(
-                            Button::new("remote-copy-token")
-                                .secondary()
-                                .small()
-                                .label("仅复制 Token")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    on_copy_token(
-                                        this,
-                                        token_val.clone(),
-                                        "已复制远程访问 Token".into(),
-                                        window,
-                                        cx,
-                                    );
-                                })),
-                        ),
+                    h_flex().gap_2().child(
+                        Button::new("remote-copy-token")
+                            .primary()
+                            .small()
+                            .icon(Icon::new(IconName::Copy).xsmall())
+                            .label("复制配对 Token")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                on_copy_token(
+                                    this,
+                                    token_val.clone(),
+                                    "已复制共享配对 Token".into(),
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    ),
                 ),
         );
-        token_card = token_card.child(reveal_row);
     }
+
+    security_card = security_card.child(
+        v_flex()
+            .pt_3()
+            .border_t_1()
+            .border_color(theme.border.opacity(0.65))
+            .gap_1p5()
+            .child(
+                a11y_label("remote-origins-label", "允许跨域的 Web Origin（每行一个）")
+                    .text_xs()
+                    .font_medium(),
+            )
+            .child(Textarea::new(&inputs.remote_allowed_origins))
+            .child(
+                a11y_label(
+                    "remote-origins-hint",
+                    "仅在浏览器使用 Web 端直连本机时需要填写；填协议 + 域名（含非默认端口），如 https://tuka.example.com，不含路径。",
+                )
+                .w_full()
+                .min_w_0()
+                .text_xs()
+                .text_color(theme.muted_foreground),
+            ),
+    );
 
     v_flex()
         .w_full()
         .gap_4()
-        .child(config_card)
-        .child(tunnel_card)
-        .child(save_row)
-        .child(token_card)
+        .child(relay_card)
+        .child(lan_card)
+        .child(security_card)
         .into_any_element()
 }
 
@@ -6428,13 +7136,18 @@ pub fn render_macos_permissions_content<T: 'static>(
 mod tests {
     use super::{
         CodexUsage, DEEPSEEK_WEB_SEARCH_MODE_HOSTED, DEEPSEEK_WEB_SEARCH_MODE_NATIVE,
-        OpenCodeUsage, SettingsTab, UsageLevel, UsageRefresh, format_openai_plan_label,
+        OpenCodeUsage, SettingsTab, UsageLevel, UsageRefresh, accept_remote_sensitive_response,
+        build_remote_access_payload, effective_saved_remote_urls, format_openai_plan_label,
+        format_relay_env_kv, format_wrapped_mono_display, mask_remote_secret,
         move_deepseek_web_search_priority, normalize_deepseek_web_search_mode,
-        accept_remote_sensitive_response, build_remote_access_payload, mask_remote_secret,
-        normalize_deepseek_web_search_priority, tunnel_secret_sync_hint, usage_level,
+        normalize_deepseek_web_search_priority, resolve_remote_pairing_targets,
+        tunnel_secret_sync_hint, usage_level,
     };
     use crate::api::client::OpenCodeUsageSnapshot;
-    use crate::api::types::{CodexUsageSnapshot, CodexUsageWindow, OpenAiOAuthAccount};
+    use crate::api::types::{
+        CodexUsageSnapshot, CodexUsageWindow, OpenAiOAuthAccount, PublicSettings,
+        RemoteTokenReveal,
+    };
     use std::collections::HashSet;
     use std::time::{Duration, Instant};
 
@@ -6704,12 +7417,13 @@ mod tests {
             serde_json::json!("wss://relay.example.com:8443")
         );
         assert_eq!(tunnel["instanceId"], serde_json::json!("home-pc"));
+        assert_eq!(tunnel["publicBaseUrl"], serde_json::json!(""));
         assert!(!tunnel.contains_key("secret"));
 
         let imported = build_remote_access_payload(
             true,
             "0.0.0.0:18789",
-            "https://home.example.com/i/home-pc",
+            "http://192.168.1.10:18789",
             &origins,
             false,
             "wss://relay.example.com:8443",
@@ -6718,8 +7432,60 @@ mod tests {
         );
         let tunnel2 = imported["remoteAccess"]["tunnel"].as_object().unwrap();
         assert_eq!(tunnel2["enabled"], serde_json::json!(false));
+        assert_eq!(tunnel2["publicBaseUrl"], serde_json::json!(""));
         assert_eq!(tunnel2["secret"], serde_json::json!("abcd"));
         assert_eq!(imported["remoteAccess"]["enabled"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn effective_saved_remote_urls_separates_legacy_relay_url() {
+        let mut legacy = PublicSettings::default();
+        legacy.remote_access.enabled = false;
+        legacy.remote_access.public_base_url = "https://relay.example.com/i/home-pc".into();
+        legacy.remote_access.tunnel.relay_url = "https://relay.example.com".into();
+        legacy.remote_access.tunnel.instance_id = "home-pc".into();
+        let (tunnel_url, lan_url) = effective_saved_remote_urls(&legacy);
+        assert_eq!(tunnel_url, "https://relay.example.com/i/home-pc");
+        assert_eq!(lan_url, "");
+
+        let mut split = PublicSettings::default();
+        split.remote_access.enabled = true;
+        split.remote_access.public_base_url = "http://192.168.1.10:18789".into();
+        split.remote_access.tunnel.relay_url = "https://relay.example.com".into();
+        split.remote_access.tunnel.public_base_url = "https://relay.example.com/i/home-pc".into();
+        let (tunnel_url2, lan_url2) = effective_saved_remote_urls(&split);
+        assert_eq!(tunnel_url2, "https://relay.example.com/i/home-pc");
+        assert_eq!(lan_url2, "http://192.168.1.10:18789");
+    }
+
+    #[test]
+    fn resolve_remote_pairing_targets_returns_independent_urls_and_env_entry() {
+        let settings = PublicSettings::default();
+        let reveal = RemoteTokenReveal {
+            token: "shared-token".into(),
+            relay_base_url: "https://relay.example.com/i/mac".into(),
+            relay_connect_url: "tuka://connect?v=1&url=https%3A%2F%2Frelay.example.com%2Fi%2Fmac&token=shared-token".into(),
+            lan_base_url: "http://192.168.1.20:18789".into(),
+            lan_connect_url: "tuka://connect?v=1&url=http%3A%2F%2F192.168.1.20%3A18789&token=shared-token".into(),
+            ..Default::default()
+        };
+        let ((r_base, r_uri), (l_base, l_uri)) =
+            resolve_remote_pairing_targets(&reveal, &settings);
+        assert_eq!(r_base, "https://relay.example.com/i/mac");
+        assert!(r_uri.contains("shared-token"));
+        assert_eq!(l_base, "http://192.168.1.20:18789");
+        assert!(l_uri.contains("shared-token"));
+        assert_ne!(r_uri, l_uri);
+        assert_eq!(
+            format_relay_env_kv(" mac-pro ", " abcd "),
+            "TUKA_RELAY_INSTANCES=mac-pro=abcd"
+        );
+        assert_eq!(
+            format_relay_env_kv("  ", " abcd "),
+            "TUKA_RELAY_INSTANCES=home-pc=abcd"
+        );
+        assert_eq!(format_wrapped_mono_display("abcdef", 4), "abcd\nef");
+        assert_eq!(format_wrapped_mono_display("abcd", 4), "abcd");
     }
 
 

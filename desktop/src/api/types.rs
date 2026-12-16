@@ -607,6 +607,8 @@ pub struct TunnelSettingsView {
     #[serde(default)]
     pub instance_id: String,
     #[serde(default)]
+    pub public_base_url: String,
+    #[serde(default)]
     pub has_secret: bool,
     #[serde(default)]
     pub secret_masked: String,
@@ -687,6 +689,14 @@ pub struct RemoteTokenReveal {
     pub base_url: String,
     #[serde(default)]
     pub connect_url: String,
+    #[serde(default)]
+    pub relay_base_url: String,
+    #[serde(default)]
+    pub relay_connect_url: String,
+    #[serde(default)]
+    pub lan_base_url: String,
+    #[serde(default)]
+    pub lan_connect_url: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]

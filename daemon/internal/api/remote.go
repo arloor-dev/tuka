@@ -277,15 +277,8 @@ func (s *Server) revealRemoteToken(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.Remote != nil && (cfg.Enabled || cfg.Tunnel.Enabled) {
 		s.cfg.Remote.Apply(r.Context(), cfg)
 	}
-	baseURL := effectiveRemoteBaseURL(cfg, s.cfg.Remote)
-	hostName, _ := os.Hostname()
-	writeJSON(w, http.StatusOK, map[string]any{
-		"token":         cfg.Token,
-		"addr":          cfg.Addr,
-		"publicBaseUrl": cfg.PublicBaseURL,
-		"baseUrl":       baseURL,
-		"connectUrl":    BuildConnectURI(baseURL, cfg.Token, hostName),
-	})
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, buildRemoteTokenRevealPayload(cfg, s.cfg.Remote))
 }
 
 func (s *Server) rotateRemoteToken(w http.ResponseWriter, r *http.Request) {
@@ -311,15 +304,39 @@ func (s *Server) rotateRemoteToken(w http.ResponseWriter, r *http.Request) {
 	} else {
 		s.SetRemoteRuntime(cfg.Token, cfg.AllowedOrigins)
 	}
-	baseURL := effectiveRemoteBaseURL(cfg, s.cfg.Remote)
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, buildRemoteTokenRevealPayload(cfg, s.cfg.Remote))
+}
+
+func buildRemoteTokenRevealPayload(cfg localsettings.RemoteAccessConfig, controller RemoteController) map[string]string {
 	hostName, _ := os.Hostname()
-	writeJSON(w, http.StatusOK, map[string]any{
-		"token":         cfg.Token,
-		"addr":          cfg.Addr,
-		"publicBaseUrl": cfg.PublicBaseURL,
-		"baseUrl":       baseURL,
-		"connectUrl":    BuildConnectURI(baseURL, cfg.Token, hostName),
-	})
+	relayBaseURL := localsettings.EffectiveTunnelPublicBaseURL(cfg)
+	relayConnectURL := ""
+	if relayBaseURL != "" {
+		relayConnectURL = BuildConnectURI(relayBaseURL, cfg.Token, hostName)
+	}
+	lanBaseURL := effectiveLANBaseURL(cfg, controller)
+	lanConnectURL := ""
+	if lanBaseURL != "" {
+		lanConnectURL = BuildConnectURI(lanBaseURL, cfg.Token, hostName)
+	}
+	baseURL := lanBaseURL
+	connectURL := lanConnectURL
+	if cfg.Tunnel.Enabled && relayBaseURL != "" {
+		baseURL = relayBaseURL
+		connectURL = relayConnectURL
+	}
+	return map[string]string{
+		"token":           cfg.Token,
+		"addr":            cfg.Addr,
+		"publicBaseUrl":   cfg.PublicBaseURL,
+		"baseUrl":         baseURL,
+		"connectUrl":      connectURL,
+		"relayBaseUrl":    relayBaseURL,
+		"relayConnectUrl": relayConnectURL,
+		"lanBaseUrl":      lanBaseURL,
+		"lanConnectUrl":   lanConnectURL,
+	}
 }
 
 func (s *Server) revealTunnelSecret(w http.ResponseWriter, r *http.Request) {
@@ -376,12 +393,11 @@ func (s *Server) rotateTunnelSecret(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"secret": cfg.Tunnel.Secret})
 }
 
-func effectiveRemoteBaseURL(cfg localsettings.RemoteAccessConfig, controller RemoteController) string {
+func effectiveLANBaseURL(cfg localsettings.RemoteAccessConfig, controller RemoteController) string {
 	if pub := strings.TrimRight(strings.TrimSpace(cfg.PublicBaseURL), "/"); pub != "" {
-		return pub
-	}
-	if cfg.Tunnel.Enabled {
-		return ""
+		if cfg.Enabled || !localsettings.IsLegacyRelayPublicURL(cfg) {
+			return pub
+		}
 	}
 	addr := strings.TrimSpace(cfg.Addr)
 	if controller != nil {
@@ -395,9 +411,47 @@ func effectiveRemoteBaseURL(cfg localsettings.RemoteAccessConfig, controller Rem
 	host, port, err := net.SplitHostPort(addr)
 	if err == nil {
 		if host == "" || host == "0.0.0.0" || host == "::" {
-			host = "127.0.0.1"
+			if lanIP := detectPreferredLANIP(); lanIP != "" {
+				host = lanIP
+			} else {
+				host = "127.0.0.1"
+			}
 		}
 		addr = net.JoinHostPort(host, port)
 	}
 	return "http://" + addr
+}
+
+func detectPreferredLANIP() string {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return ""
+	}
+	var fallback string
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			ipNet, ok := a.(*net.IPNet)
+			if !ok || ipNet.IP == nil {
+				continue
+			}
+			ip4 := ipNet.IP.To4()
+			if ip4 == nil || ip4.IsLoopback() || ip4.IsLinkLocalUnicast() {
+				continue
+			}
+			if ip4.IsPrivate() {
+				return ip4.String()
+			}
+			if fallback == "" {
+				fallback = ip4.String()
+			}
+		}
+	}
+	return fallback
 }

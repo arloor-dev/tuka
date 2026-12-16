@@ -38,11 +38,10 @@ var (
 
 // Config configures a relay server. Zero values take documented defaults.
 type Config struct {
-	Listen          string
-	Instances       map[string]string // instance ID -> 64-char lowercase hex secret
-	DefaultInstance string
-	TrustProxy      bool
-	Logger          *slog.Logger
+	Listen     string
+	Instances  map[string]string // instance ID -> 64-char lowercase hex secret
+	TrustProxy bool
+	Logger     *slog.Logger
 
 	HandshakeTimeout          time.Duration
 	KeepAliveInterval         time.Duration
@@ -201,18 +200,11 @@ func ConfigFromEnv(getenv func(string) string, logger *slog.Logger) (Config, err
 	if err != nil {
 		return Config{}, err
 	}
-	def := strings.TrimSpace(getenv("TUKA_RELAY_DEFAULT_INSTANCE"))
-	if def != "" {
-		if _, ok := instances[def]; !ok {
-			return Config{}, fmt.Errorf("TUKA_RELAY_DEFAULT_INSTANCE %q is not registered", def)
-		}
-	}
 	cfg := Config{
-		Listen:          strings.TrimSpace(getenv("TUKA_RELAY_LISTEN")),
-		Instances:       instances,
-		DefaultInstance: def,
-		TrustProxy:      ParseBoolEnv(getenv("TUKA_RELAY_TRUST_PROXY")),
-		Logger:          logger,
+		Listen:     strings.TrimSpace(getenv("TUKA_RELAY_LISTEN")),
+		Instances:  instances,
+		TrustProxy: ParseBoolEnv(getenv("TUKA_RELAY_TRUST_PROXY")),
+		Logger:     logger,
 	}
 	if cfg.Listen == "" {
 		cfg.Listen = DefaultListen

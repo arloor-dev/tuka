@@ -43,7 +43,7 @@ services:
     # 仅引入隧道实例密钥（权限 0600，不入 Git）；不继承业务服务的 HTTP 代理环境变量。
     # 文件内容示例（占位符，切勿提交真实值）：
     #   TUKA_RELAY_INSTANCES=node-a=<secret-a>,node-b=<secret-b>
-    # 不设置 TUKA_RELAY_DEFAULT_INSTANCE，业务请求必须指定 /i/<实例>/。
+    # 所有业务请求均通过 /i/<实例>/ 转发。
     env_file:
       - /etc/stock-stack/tuka-tunnel.env
     environment:

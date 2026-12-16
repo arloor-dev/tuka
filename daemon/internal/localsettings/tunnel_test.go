@@ -430,3 +430,63 @@ func TestTunnelExplicitDisableIgnoresInvalidReplacementFields(t *testing.T) {
 		t.Fatalf("stale invalid tunnel fields were not sanitized: %+v", cfg2.Tunnel)
 	}
 }
+
+func TestTunnelIndependentPublicBaseURLCoexistsWithLANAndAutoFollowsInstanceID(t *testing.T) {
+	ctx := context.Background()
+	store, _ := newTestSettingsStore(t)
+
+	// Enable both public relay (leaving tunnel.publicBaseUrl empty for auto-derive)
+	// and LAN listener with an HTTP LAN address.
+	_, err := store.Update(ctx, UpdateRequest{RemoteAccess: &RemoteAccessUpdateRequest{
+		Enabled:       ptr(true),
+		Addr:          ptr("0.0.0.0:18789"),
+		PublicBaseURL: ptr("http://192.168.1.10:18789"),
+		Tunnel: &TunnelUpdateRequest{
+			Enabled:       ptr(true),
+			RelayURL:      ptr("https://relay.example.com/"),
+			InstanceID:    ptr("home-pc"),
+			PublicBaseURL: ptr(""),
+		},
+	}})
+	if err != nil {
+		t.Fatalf("simultaneous relay + lan save failed: %v", err)
+	}
+	cfg, err := store.RemoteAccess(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.PublicBaseURL != "http://192.168.1.10:18789" {
+		t.Fatalf("lan publicBaseUrl=%q want http://192.168.1.10:18789", cfg.PublicBaseURL)
+	}
+	if cfg.Tunnel.PublicBaseURL != "https://relay.example.com/i/home-pc" {
+		t.Fatalf("auto-derived tunnel publicBaseUrl=%q want https://relay.example.com/i/home-pc", cfg.Tunnel.PublicBaseURL)
+	}
+	if err := ValidateTunnelRuntime(cfg); err != nil {
+		t.Fatalf("ValidateTunnelRuntime rejected coexisting config: %v", err)
+	}
+
+	// Updating instanceId automatically updates the auto-derived tunnel publicBaseUrl.
+	_, err = store.Update(ctx, UpdateRequest{RemoteAccess: &RemoteAccessUpdateRequest{
+		Enabled:       ptr(false),
+		PublicBaseURL: ptr("http://192.168.1.10:18789"),
+		Tunnel: &TunnelUpdateRequest{
+			Enabled:       ptr(true),
+			RelayURL:      ptr("https://relay.example.com"),
+			InstanceID:    ptr("mac-mini"),
+			PublicBaseURL: ptr("https://relay.example.com/i/home-pc"),
+		},
+	}})
+	if err != nil {
+		t.Fatalf("updating instanceId failed: %v", err)
+	}
+	cfg2, err := store.RemoteAccess(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg2.Tunnel.PublicBaseURL != "https://relay.example.com/i/mac-mini" {
+		t.Fatalf("tunnel publicBaseUrl did not follow instanceId: %q", cfg2.Tunnel.PublicBaseURL)
+	}
+	if err := ValidateTunnelRuntime(cfg2); err != nil {
+		t.Fatalf("ValidateTunnelRuntime rejected updated config: %v", err)
+	}
+}

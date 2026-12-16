@@ -338,3 +338,71 @@ func TestTunnelSecretConcurrentOperationsRemainConsistent(t *testing.T) {
 		t.Fatalf("runtime applied stale tunnel secret: applied=%q stored=%q", ctrl.lastSecret(), cfg.Tunnel.Secret)
 	}
 }
+
+func TestRemoteTokenRevealAndRotateReturnIndependentRelayAndLANPairingURIs(t *testing.T) {
+	srv, localKey, _, _ := newTestPhase1Server(t, false)
+	store := srv.cfg.Settings
+	ctrl := &fakeRemoteController{status: RemoteStatus{State: "listening", Enabled: true, Addr: "0.0.0.0:18789", BoundAddr: "0.0.0.0:18789", Tunnel: TunnelStatus{State: "connected"}}}
+	srv.SetRemoteController(ctrl)
+
+	_, err := store.Update(context.Background(), localsettings.UpdateRequest{RemoteAccess: &localsettings.RemoteAccessUpdateRequest{
+		Enabled:       boolPtr(true),
+		Addr:          strPtr("0.0.0.0:18789"),
+		PublicBaseURL: strPtr("https://home.example.com"),
+		Tunnel: &localsettings.TunnelUpdateRequest{
+			Enabled:       boolPtr(true),
+			RelayURL:      strPtr("https://relay.example.com"),
+			InstanceID:    strPtr("mac-pro"),
+			PublicBaseURL: strPtr(""),
+		},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/chat/remote/token/reveal", nil)
+	req.Header.Set("Authorization", "Bearer "+localKey)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("reveal status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("reveal missing Cache-Control no-store")
+	}
+	var revealed map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &revealed); err != nil {
+		t.Fatal(err)
+	}
+	if revealed["relayBaseUrl"] != "https://relay.example.com/i/mac-pro" {
+		t.Fatalf("relayBaseUrl=%q", revealed["relayBaseUrl"])
+	}
+	if revealed["lanBaseUrl"] != "https://home.example.com" {
+		t.Fatalf("lanBaseUrl=%q", revealed["lanBaseUrl"])
+	}
+	if !strings.Contains(revealed["relayConnectUrl"], revealed["token"]) || !strings.Contains(revealed["lanConnectUrl"], revealed["token"]) {
+		t.Fatalf("both pairing URIs must share the same token: %+v", revealed)
+	}
+	if revealed["relayConnectUrl"] == revealed["lanConnectUrl"] {
+		t.Fatalf("relay and lan pairing URIs must point to distinct URLs: %+v", revealed)
+	}
+
+	// Rotate updates the shared token in both URIs simultaneously.
+	req = httptest.NewRequest(http.MethodPost, "/api/chat/remote/token/rotate", nil)
+	req.Header.Set("Authorization", "Bearer "+localKey)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("rotate status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var rotated map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &rotated); err != nil {
+		t.Fatal(err)
+	}
+	if rotated["token"] == revealed["token"] || len(rotated["token"]) < 32 {
+		t.Fatalf("rotate did not change token")
+	}
+	if !strings.Contains(rotated["relayConnectUrl"], rotated["token"]) || !strings.Contains(rotated["lanConnectUrl"], rotated["token"]) {
+		t.Fatalf("rotated URIs do not share the new token: %+v", rotated)
+	}
+}

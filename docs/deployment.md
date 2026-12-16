@@ -113,11 +113,11 @@ tar -C /mnt/c/Users/arloor/tuka/android-bff --exclude=target -cf - . | tar -C "$
 | `node-a` | `https://relay.example.com` | `https://relay.example.com/i/node-a` |
 | `node-b` | `https://relay.example.com` | `https://relay.example.com/i/node-b` |
 
-- **路由**。各设备均通过 `GET /tunnel/v1/connect` 握手，使用各自的 `Authorization: Bearer <tunnel-secret>` 和 `X-Tuka-Instance-ID`。反代保留实例前缀，relay 转发时去掉前缀。示例中没有默认实例，根路径的业务接口和 `/_relay/` 不对外开放。已配对客户端需改为对应实例的公网地址，原 remote token 不变。
+- **路由**。各设备均通过 `GET /tunnel/v1/connect` 握手，使用各自的 `Authorization: Bearer <tunnel-secret>` 和 `X-Tuka-Instance-ID`。反代保留实例前缀，relay 转发时去掉前缀。所有业务请求统一走 `/i/<实例ID>/`，根路径业务接口和 `/_relay/` 不对外开放。已配对客户端需使用对应实例的公网地址，原 remote token 不变。
 - **业务鉴权**：隧道复用 daemon remote token（配对协议 `tuka://connect?v=1&url=...&token=...` 不变）、媒体 ticket 和 `ScopeRemoteClient`；远端仍无法调用管理接口（403），relay 不配置、不持久化 remote token。
 - **首次安装**：获得上线授权后，将 [Compose 模板](../deploy/stack/compose.yaml) 的 `tuka-relay` 合并进宿主机的 `/opt/stock-stack/compose.yaml`，替换 `TUKA_RELAY_TLS_SERVER_NAME` 和证书目录挂载的 `source`，准备实例密钥并按下文核对证书挂载。部署脚本会检查 Compose、环境文件、证书权限与证书链，启动后通过 HTTPS 探活。
 - **构建与部署**：在开发机设置 `REMOTE` 为 SSH 目标，例如 `REMOTE=deploy@host.example.com ./relay/deploy.sh`。[脚本](../relay/deploy.sh) 在本机交叉编译（`CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath`），`relay/Dockerfile` 仅 `COPY --chmod=0755 build/tuka-relay`，推送 `quay.io/arloor/app:tuka-relay` 后由宿主机拉取并更新 Compose 的 `tuka-relay` 服务。禁止把源码拷到生产机或在其上编译。
-- **实例密钥**。通过可信渠道写入宿主机 `/etc/stock-stack/tuka-tunnel.env`（权限 `0600`），格式为 `TUKA_RELAY_INSTANCES=node-a=<secret-a>,node-b=<secret-b>`，各使用独立的 64 位小写十六进制密钥。不要设置 `TUKA_RELAY_DEFAULT_INSTANCE`。日志、状态和二维码不得出现 tunnel secret 或完整查询串。
+- **实例密钥**。通过可信渠道写入宿主机 `/etc/stock-stack/tuka-tunnel.env`（权限 `0600`），格式为 `TUKA_RELAY_INSTANCES=node-a=<secret-a>,node-b=<secret-b>`，各使用独立的 64 位小写十六进制密钥。日志、状态和二维码不得出现 tunnel secret 或完整查询串。
 - **验收与回滚**。先验证各实例的 `/healthz`、`/api/chat/capabilities`、SSE 和跨实例拒绝访问，确认无前缀的业务请求返回 404。部署前备份反代和实例配置，失败时恢复上一可用的配置与镜像，核对已配对地址和域名解析。
 - **密钥轮换**：在维护窗口点击设置页「重置隧道密钥」或在桌面端本机调用 `POST /api/chat/remote/tunnel/secret/rotate`，同步更新宿主机的 `/etc/stock-stack/tuka-tunnel.env` 并 `docker compose up -d --force-recreate tuka-relay`（仅 `restart` 不会重载 env）；验证旧密钥 401、新密钥可连、原配对 token 未变化。
 - **限额与排障**：单实例 64 条活跃流、全局 96 条（超限 503）；WSS 握手 15s、开流 10s、普通响应头 60s、上传/长操作响应头与上传读入 5m、请求体 64 MiB、容器内存 128 MiB。`/i/<id>` 离线返回 503，未知实例/歧义路径 404；可用本机 relay 探活区分 relay 进程与桌面端离线。状态可在桌面端「远程访问」页或 `GET /api/chat/remote/status` 的 `remote.tunnel` 查看。

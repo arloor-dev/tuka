@@ -449,7 +449,12 @@ pub struct TukaApp {
     remote_enabled_draft: bool,
     remote_tunnel_enabled_draft: bool,
     remote_revealed: Option<RemoteTokenReveal>,
-    remote_qr_image: Option<std::sync::Arc<gpui::Image>>,
+    remote_relay_qr_image: Option<std::sync::Arc<gpui::Image>>,
+    remote_lan_qr_image: Option<std::sync::Arc<gpui::Image>>,
+    remote_relay_pairing_open: bool,
+    remote_lan_pairing_open: bool,
+    remote_token_open: bool,
+    remote_tunnel_import_open: bool,
     remote_tunnel_secret_revealed: Option<String>,
     remote_sensitive_generation: u64,
     remote_pairing_seq: u64,
@@ -918,7 +923,12 @@ impl TukaApp {
             remote_enabled_draft: false,
             remote_tunnel_enabled_draft: false,
             remote_revealed: None,
-            remote_qr_image: None,
+            remote_relay_qr_image: None,
+            remote_lan_qr_image: None,
+            remote_relay_pairing_open: false,
+            remote_lan_pairing_open: false,
+            remote_token_open: false,
+            remote_tunnel_import_open: false,
             remote_tunnel_secret_revealed: None,
             remote_sensitive_generation: 0,
             remote_pairing_seq: 0,
@@ -1161,7 +1171,20 @@ impl TukaApp {
     fn invalidate_pairing(&mut self) {
         self.remote_pairing_seq = self.remote_pairing_seq.wrapping_add(1);
         self.remote_revealed = None;
-        self.remote_qr_image = None;
+        self.remote_relay_qr_image = None;
+        self.remote_lan_qr_image = None;
+        self.remote_relay_pairing_open = false;
+        self.remote_lan_pairing_open = false;
+        self.remote_token_open = false;
+    }
+
+    fn maybe_clear_remote_pairing(&mut self) {
+        if !self.remote_relay_pairing_open
+            && !self.remote_lan_pairing_open
+            && !self.remote_token_open
+        {
+            self.invalidate_pairing();
+        }
     }
 
     fn invalidate_tunnel_secret(&mut self) {
@@ -1173,6 +1196,7 @@ impl TukaApp {
         self.remote_sensitive_generation = self.remote_sensitive_generation.wrapping_add(1);
         self.invalidate_pairing();
         self.invalidate_tunnel_secret();
+        self.remote_tunnel_import_open = false;
     }
 
     /// Captures lightweight session & draft state before destroying the window on close-to-tray.
@@ -2446,10 +2470,29 @@ impl TukaApp {
                         != new_remote_access.has_token
                         || old_remote_access.token_masked
                             != new_remote_access.token_masked
+                        || old_remote_access.addr.trim() != new_remote_access.addr.trim()
                         || old_remote_access
                             .public_base_url
                             .trim_end_matches('/')
                             != new_remote_access
+                                .public_base_url
+                                .trim_end_matches('/')
+                        || old_remote_access
+                            .tunnel
+                            .relay_url
+                            .trim_end_matches('/')
+                            != new_remote_access
+                                .tunnel
+                                .relay_url
+                                .trim_end_matches('/')
+                        || old_remote_access.tunnel.instance_id.trim()
+                            != new_remote_access.tunnel.instance_id.trim()
+                        || old_remote_access
+                            .tunnel
+                            .public_base_url
+                            .trim_end_matches('/')
+                            != new_remote_access
+                                .tunnel
                                 .public_base_url
                                 .trim_end_matches('/');
                     if pairing_changed {
@@ -7495,18 +7538,14 @@ impl TukaApp {
                             mask_remote_secret(&info.secret);
                         this.remote_tunnel_secret_revealed = Some(info.secret);
                         this.refresh_settings_and_feishu(window, cx);
-                        this.set_banner(
-                            if rotate {
-                                let hint = tunnel_secret_sync_hint(
-                                    &this.settings.remote_access.tunnel.relay_url,
-                                );
-                                format!("隧道密钥已重置。{hint}")
-                            } else {
-                                "已生成隧道密钥".to_string()
-                            },
-                            false,
-                            cx,
-                        );
+                        if rotate {
+                            let hint = tunnel_secret_sync_hint(
+                                &this.settings.remote_access.tunnel.relay_url,
+                            );
+                            this.set_banner(format!("隧道密钥已重置。{hint}"), false, cx);
+                        } else {
+                            cx.notify();
+                        }
                     }
                     Ok(Err(err)) => {
                         this.set_banner(format!("获取隧道密钥失败：{err}"), true, cx);
@@ -7542,7 +7581,7 @@ impl TukaApp {
                     alert
                         .title("重置隧道密钥？")
                         .description(format!(
-                            "重置会断开当前隧道，现有配对 Token 不变。{hint}"
+                            "重置会断开当前公网中继连接，共享配对 Token 不变。{hint}"
                         ))
                         .confirm()
                         .ok_text("重置密钥")
@@ -7557,6 +7596,91 @@ impl TukaApp {
                 });
             });
         });
+    }
+
+    fn confirm_rotate_remote_token(&mut self, cx: &mut Context<Self>) {
+        let handle = self.window_handle;
+        let entity = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, cx| {
+                if window.has_active_dialog(cx) {
+                    return;
+                }
+                window.open_alert_dialog(cx, move |alert, _, _| {
+                    let entity = entity.clone();
+                    alert
+                        .title("重置共享配对 Token？")
+                        .description("公网中继与局域网监听共用此配对 Token。重置后，所有已配对的 Web 与 Android 设备将立即失效并需重新配对，隧道密钥不受影响。")
+                        .confirm()
+                        .ok_text("重置 Token")
+                        .ok_variant(ButtonVariant::Danger)
+                        .cancel_text("取消")
+                        .on_ok(move |_, window, cx| {
+                            let _ = entity.update(cx, |this, cx| {
+                                this.fetch_remote_pairing(true, window, cx);
+                            });
+                            true
+                        })
+                });
+            });
+        });
+    }
+
+    fn toggle_remote_relay_pairing(
+        &mut self,
+        show: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.remote_relay_pairing_open = show;
+        if show {
+            if self.remote_revealed.is_none() {
+                self.fetch_remote_pairing(false, window, cx);
+            } else {
+                cx.notify();
+            }
+        } else {
+            self.maybe_clear_remote_pairing();
+            cx.notify();
+        }
+    }
+
+    fn toggle_remote_lan_pairing(
+        &mut self,
+        show: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.remote_lan_pairing_open = show;
+        if show {
+            if self.remote_revealed.is_none() {
+                self.fetch_remote_pairing(false, window, cx);
+            } else {
+                cx.notify();
+            }
+        } else {
+            self.maybe_clear_remote_pairing();
+            cx.notify();
+        }
+    }
+
+    fn toggle_remote_token_reveal(
+        &mut self,
+        show: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.remote_token_open = show;
+        if show {
+            if self.remote_revealed.is_none() {
+                self.fetch_remote_pairing(false, window, cx);
+            } else {
+                cx.notify();
+            }
+        } else {
+            self.maybe_clear_remote_pairing();
+            cx.notify();
+        }
     }
 
     fn fetch_remote_pairing(&mut self, rotate: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -7589,27 +7713,49 @@ impl TukaApp {
                 }
                 match res {
                     Ok(Ok(info)) => {
-                        let qr = encode_qr(&info.connect_url).map(|m| m.to_gpui_image(5));
+                        let ((_, relay_uri), (_, lan_uri)) =
+                            resolve_remote_pairing_targets(&info, &this.settings);
+                        let relay_qr = if relay_uri.is_empty() {
+                            None
+                        } else {
+                            encode_qr(&relay_uri).map(|m| m.to_gpui_image(5))
+                        };
+                        let lan_qr = if lan_uri.is_empty() {
+                            None
+                        } else {
+                            encode_qr(&lan_uri).map(|m| m.to_gpui_image(5))
+                        };
                         this.settings.remote_access.has_token = true;
                         this.settings.remote_access.token_masked =
                             mask_remote_secret(&info.token);
                         this.remote_revealed = Some(info);
-                        this.remote_qr_image = qr;
+                        this.remote_relay_qr_image = relay_qr;
+                        this.remote_lan_qr_image = lan_qr;
                         this.refresh_settings_and_feishu(window, cx);
-                        this.set_banner(
-                            if rotate {
-                                "已重置远程访问 Token，旧设备将立即失效"
-                            } else {
-                                "已生成配对二维码"
-                            },
-                            false,
-                            cx,
-                        );
+                        if rotate {
+                            this.set_banner(
+                                "已重置配对 Token，旧设备将立即失效",
+                                false,
+                                cx,
+                            );
+                        } else {
+                            cx.notify();
+                        }
                     }
                     Ok(Err(err)) => {
+                        if this.remote_revealed.is_none() {
+                            this.remote_relay_pairing_open = false;
+                            this.remote_lan_pairing_open = false;
+                            this.remote_token_open = false;
+                        }
                         this.set_banner(format!("获取远程凭据失败：{err}"), true, cx);
                     }
                     Err(err) => {
+                        if this.remote_revealed.is_none() {
+                            this.remote_relay_pairing_open = false;
+                            this.remote_lan_pairing_open = false;
+                            this.remote_token_open = false;
+                        }
                         this.set_banner(format!("获取远程凭据失败：{err}"), true, cx);
                     }
                 }
@@ -17838,12 +17984,18 @@ impl TukaApp {
                 &self.settings,
                 &self.remote_status,
                 &self.settings_inputs,
-                self.remote_enabled_draft,
-                self.remote_tunnel_enabled_draft,
-                self.remote_revealed.as_ref(),
-                self.remote_tunnel_secret_revealed.as_deref(),
-                self.remote_qr_image.clone(),
-                self.settings_saving,
+                RemotePanelState {
+                    enabled_draft: self.remote_enabled_draft,
+                    tunnel_enabled_draft: self.remote_tunnel_enabled_draft,
+                    revealed: self.remote_revealed.as_ref(),
+                    relay_pairing_open: self.remote_relay_pairing_open,
+                    lan_pairing_open: self.remote_lan_pairing_open,
+                    token_open: self.remote_token_open,
+                    tunnel_import_open: self.remote_tunnel_import_open,
+                    relay_qr_image: self.remote_relay_qr_image.clone(),
+                    lan_qr_image: self.remote_lan_qr_image.clone(),
+                    tunnel_secret_revealed: self.remote_tunnel_secret_revealed.as_deref(),
+                },
                 cx,
                 |this, checked, _, cx| {
                     this.remote_enabled_draft = checked;
@@ -17853,19 +18005,20 @@ impl TukaApp {
                     this.remote_tunnel_enabled_draft = checked;
                     cx.notify();
                 },
-                |this, window, cx| this.save_remote_settings(window, cx),
-                |this, window, cx| this.fetch_remote_pairing(false, window, cx),
-                |this, _, cx| {
-                    this.invalidate_pairing();
-                    cx.notify();
-                },
-                |this, window, cx| this.fetch_remote_pairing(true, window, cx),
+                |this, show, window, cx| this.toggle_remote_relay_pairing(show, window, cx),
+                |this, show, window, cx| this.toggle_remote_lan_pairing(show, window, cx),
+                |this, show, window, cx| this.toggle_remote_token_reveal(show, window, cx),
+                |this, _, cx| this.confirm_rotate_remote_token(cx),
                 |this, window, cx| this.fetch_tunnel_secret(false, window, cx),
                 |this, _, cx| {
                     this.invalidate_tunnel_secret();
                     cx.notify();
                 },
                 |this, _, cx| this.confirm_rotate_tunnel_secret(cx),
+                |this, _, cx| {
+                    this.remote_tunnel_import_open = !this.remote_tunnel_import_open;
+                    cx.notify();
+                },
                 |this, text, label, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                     this.set_banner(label, false, cx);
@@ -18580,7 +18733,8 @@ impl TukaApp {
         let tab_key = self.settings_tab.key();
         let is_memory_tab = self.settings_tab == SettingsTab::Memory;
         let show_models_sticky_bar = self.settings_tab == SettingsTab::Models;
-        let saving_models = self.settings_saving;
+        let show_remote_sticky_bar = self.settings_tab == SettingsTab::RemoteAccess;
+        let saving_settings = self.settings_saving;
         let panel_host = if is_memory_tab {
             v_flex()
                 .id("settings-scroll")
@@ -18700,14 +18854,57 @@ impl TukaApp {
                                     .accessibility_id("tuka.settings.models.save")
                                     .accessibility_label("保存模型配置并生效")
                                     .primary()
-                                    .disabled(saving_models)
-                                    .label(if saving_models {
+                                    .disabled(saving_settings)
+                                    .label(if saving_settings {
                                         "保存中…"
                                     } else {
                                         "保存并生效"
                                     })
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.save_models_settings(window, cx);
+                                    })),
+                            ),
+                    ),
+            );
+        }
+
+        if show_remote_sticky_bar {
+            settings_root = settings_root.child(
+                h_flex()
+                    .id("settings-remote-sticky-footer")
+                    .w_full()
+                    .flex_shrink_0()
+                    .bg(header_bg)
+                    .border_t_1()
+                    .border_color(border.opacity(0.75))
+                    .px_6()
+                    .py_3()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .max_w(px(820.))
+                            .mx_auto()
+                            .justify_between()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                a11y_label("remote-save-hint", "保存即时生效")
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                            .child(
+                                Button::new("remote-save-btn")
+                                    .accessibility_id("tuka.settings.remote.save")
+                                    .accessibility_label("保存远程访问配置并生效")
+                                    .primary()
+                                    .disabled(saving_settings)
+                                    .label(if saving_settings {
+                                        "正在应用…"
+                                    } else {
+                                        "保存并生效"
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.save_remote_settings(window, cx);
                                     })),
                             ),
                     ),
