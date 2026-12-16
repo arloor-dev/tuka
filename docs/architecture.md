@@ -74,9 +74,9 @@ Tuka 原生适配四类主流模型 Provider，并在 `daemon/internal/harness/m
 | **Grok (xAI)** | Responses API | 内置原生 Hosted Web Search，支持高上下文预算 |
 | **Google Gemini** | Vertex AI（API Key / GCP ADC / 服务账号 JSON）或 Google AI Studio | 支持 Thought Signatures 保留、原生 Web Search、超大上下文窗口 |
 
-- **OpenCode Go 路由**：复用 Responses 适配器，设置 `store=false`。`x-opencode-session` 复用按会话、模型和 Agent 隔离的匿名缓存键；无会话的辅助请求在重试前生成一次随机键。标题与子代理不强制指定思考等级，Go 请求省略 `temperature`。工具续接同时保留明文推理和仅含 `encrypted_content` 的签名，回放时移除推理项的输出态 `status`。输入预算取目录中 `limit.input` 与 `limit.context` 已声明正值的较小者。`web_search` 是本地函数，不给 Go 网关发送托管搜索工具；搜索后端缺失时保留相同的输入声明，在调用时报告配置错误。
+- **OpenCode Go 路由**：复用 Responses 适配器，设置 `store=false`。`x-opencode-session` 复用按会话、模型和 Agent 隔离的匿名缓存键；无会话的辅助请求在重试前生成一次随机键。标题生成不指定思考等级。浏览器和电脑子代理仅在当前会话模型的目录条目明确支持 `low` 时使用该档位，否则沿用模型默认。Go 请求省略 `temperature`。工具续接同时保留明文推理和仅含 `encrypted_content` 的签名，回放时移除推理项的输出态 `status`。输入预算取目录中 `limit.input` 与 `limit.context` 已声明正值的较小者。`web_search` 是本地函数，不给 Go 网关发送托管搜索工具；搜索后端缺失时保留相同的输入声明，在调用时报告配置错误。
 - **DeepSeek 配置**：仍可设置 API Key 和 Base URL；旧的 `DEEPSEEK_MODEL`、`DEEPSEEK_VISION_MODEL`、`deepseek.model`、`deepseek.visionModel` 不再生效。
-- **专用桥接通道**包括主对话（`ThinkingHigh`）、上下文压缩、辅助任务、联网搜索（`ThinkingLow` + `HostedToolWebSearch`）与自动化子代理（`ThinkingLow`）。上下文压缩使用独立派生通道，继承主模型及其思考强度，仅实验性 Cache-Safe Fork 在前台触发时继承发起方的 `HostedTools` 以保住缓存前缀，超时为 8 分钟。`AuxiliaryLLM`（`ThinkingOff`）用于标题生成；`inspect_image` 将图片排入下一次模型请求，不调用独立视觉模型。
+- **专用桥接通道**包括主对话（`ThinkingHigh`）、上下文压缩、辅助任务、联网搜索（`ThinkingLow` + `HostedToolWebSearch`）与自动化子代理（`ThinkingLow`）。所有提供商的浏览器和电脑子代理都使用主对话本轮选中的模型及其目录额度，独立估算各自历史的用量。主代理与子代理的上下文压缩都使用本轮模型和主对话的思考强度。仅实验性 Cache-Safe Fork 在前台触发时继承发起方的 `HostedTools` 以保住缓存前缀，超时为 8 分钟。`AuxiliaryLLM`（`ThinkingOff`）用于标题生成；`inspect_image` 将图片排入下一次模型请求，不调用独立视觉模型。
 - **长期记忆**由 `memory.enabled` 控制，默认关闭。启用后，[记忆服务](../daemon/internal/usermemory/service.go)独立于模型提供商运行。助手可在会话内主动调用 `memory_write` 和 `memory_delete`，用户可通过各端界面手动管理笔记。会话结束后不再触发模型调用来生成记忆。[记忆插件](../daemon/internal/usermemory/plugin.go)只在符合条件的会话首轮和压缩后的下一轮追加快照。编辑笔记不会改写历史快照、系统指令或工具声明。
 - **弹性重试与退避**：普通瞬态故障最多重试 3 次（1s–4s 退避）；遇到限流（429）自动扩展至最多 6 次指数退避（2s–30s）。
 - **本地上下文压缩（Compaction）**默认启用**实验性 Cache-Safe Fork（`cache_safe_fork`）**，也可切换回传统压缩（`legacy`）。默认触发阈值为输入预算的 90%（`0 < context.triggerRatio <= 0.95`）。

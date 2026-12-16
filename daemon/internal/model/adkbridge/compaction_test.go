@@ -496,28 +496,50 @@ func TestRunnerCompactionStreamsLifecycleStatusEvents(t *testing.T) {
 	}
 }
 
-func TestWorkerSnapshotDoesNotInheritParentOrMutateSharedSummary(t *testing.T) {
-	summary := &Bridge{Backend: &recordingBackend{}, DefaultModel: "worker"}
-	parent := &Bridge{DefaultModel: "worker", Summary: summary}
-	limit := int64(256000)
-	child := &Bridge{DefaultModel: "worker", Summary: summary, CompactionRatio: 0.9, ResolveBudget: func(_ context.Context, id string) TurnBudget {
-		if id != "worker" {
-			t.Fatal(id)
+func TestWorkerInheritsTurnModelAndIsolatesCompaction(t *testing.T) {
+	summary := &Bridge{DefaultModel: "startup", Thinking: tukemodel.ThinkingRequest{Level: tukemodel.ThinkingHigh}}
+	child := &Bridge{DefaultModel: "startup", Thinking: tukemodel.ThinkingRequest{Level: tukemodel.ThinkingLow}, CompactionRatio: 0.9}
+	parent := &Bridge{DefaultModel: "startup", Summary: summary, Worker: child}
+	child.ResolveBudget = func(_ context.Context, id string) TurnBudget {
+		if id != "updated" {
+			t.Fatalf("worker unexpectedly queried the catalog for %q", id)
 		}
-		return TurnBudget{Limits: tukemodel.TokenLimits{Context: limit, Output: 4096}}
-	}}
-	outer := parent.WithTurnModel(t.Context(), "parent", tukemodel.ThinkingHigh)
-	outer = parent.WithTurnBudget(outer, TurnBudget{Limits: tukemodel.TokenLimits{Context: 500000}})
-	ctx, threshold := child.BindWorker(outer, 8192, 450000)
-	limit = 128000
-	_, next := child.BindWorker(outer, 8192, 450000)
-	if threshold != 230400 || next != 115200 || summary.SummaryLimit(ctx, 8192) != 256000 || summary.SummaryLimit(outer, 8192) != 500000 {
-		t.Fatalf("invalid snapshots: %d %d", threshold, next)
+		return TurnBudget{Limits: tukemodel.TokenLimits{Context: 128000}}
 	}
-	for c, want := range map[context.Context]string{outer: "parent", ctx: "worker"} {
-		_, req, err := summary.prepare(c, &adkmodel.LLMRequest{Contents: []*genai.Content{genai.NewContentFromText("test", genai.RoleUser)}})
-		if err != nil || req.Model != want {
-			t.Fatalf("expected %s, got %s: %v", want, req.Model, err)
+	first := parent.WithTurnModel(t.Context(), "model-a", tukemodel.ThinkingMax)
+	first = parent.WithTurnBudget(first, TurnBudget{
+		Limits:        tukemodel.TokenLimits{Context: 256000, Output: 4096},
+		PreviousModel: "old", Rejection: &SwitchRejection{},
+		AcceptSwitch: func(agent.InvocationContext) error { t.Fatal("worker committed parent switch"); return nil },
+	})
+	second := parent.WithTurnModel(t.Context(), "model-b", tukemodel.ThinkingAuto)
+	second = parent.WithTurnBudget(second, TurnBudget{Limits: tukemodel.TokenLimits{Context: 500000}, TextOnly: true})
+	parent.SetDefaults("updated", tukemodel.ThinkingMedium)
+	for _, tc := range []struct {
+		ctx   context.Context
+		id    string
+		level tukemodel.ThinkingLevel
+		limit int64
+	}{
+		{first, "model-a", tukemodel.ThinkingMax, 256000},
+		{second, "model-b", tukemodel.ThinkingAuto, 500000},
+		{t.Context(), "updated", tukemodel.ThinkingMedium, 128000},
+	} {
+		ctx, threshold := child.BindWorker(tc.ctx, 8192, 450000)
+		if threshold != int(float64(tc.limit)*.9) || child.SummaryLimit(ctx, 8192) != tc.limit {
+			t.Fatalf("%s worker threshold=%d, input=%d", tc.id, threshold, child.SummaryLimit(ctx, 8192))
+		}
+		if budget := ctx.Value(turnBudgetKey{child}).(*TurnBudget); budget.AcceptSwitch != nil || budget.Rejection != nil || budget.PreviousModel != "" || budget.TextOnly != (tc.id == "model-b") {
+			t.Fatalf("invalid worker snapshot: %+v", budget)
+		}
+		if tc.id != "updated" && summary.SummaryLimit(ctx, 8192) != tc.limit {
+			t.Fatalf("%s summary lost its budget", tc.id)
+		}
+		for bridge, level := range map[*Bridge]tukemodel.ThinkingLevel{parent: tc.level, summary: tc.level, child: tukemodel.ThinkingLow} {
+			_, req, err := bridge.prepare(ctx, &adkmodel.LLMRequest{Contents: []*genai.Content{genai.NewContentFromText("test", genai.RoleUser)}})
+			if err != nil || req.Model != tc.id || req.Thinking.Level != level {
+				t.Fatalf("expected %s/%s, got %s/%s: %v", tc.id, level, req.Model, req.Thinking.Level, err)
+			}
 		}
 	}
 }

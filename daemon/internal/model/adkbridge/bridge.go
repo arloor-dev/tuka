@@ -66,6 +66,7 @@ type Bridge struct {
 	Role                    string
 	ResolveBudget           func(context.Context, string) TurnBudget
 	Summary                 *Bridge
+	Worker                  *Bridge // shares the main model, with its own execution effort
 	Steering                *hitl.SteerBroker
 	// Observer, when set, receives one notification per completed
 	// GenerateContent call for observability. Nil disables reporting.
@@ -123,6 +124,9 @@ func (b *Bridge) SetDefaults(id string, level tukemodel.ThinkingLevel) {
 	b.defaultsMu.Unlock()
 	if b.Summary != nil && b.Summary != b {
 		b.Summary.SetDefaults(id, level)
+	}
+	if b.Worker != nil {
+		b.Worker.SetDefaults(id, "")
 	}
 }
 
@@ -378,6 +382,10 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 				return
 			}
 			canonical.MaxOutputTokens = effective.MaxOutput
+			// Execution effort is independent of the shared summarizer.
+			if b.Role == "worker" && budget.WorkerThinking != "" {
+				canonical.Thinking.Level = budget.WorkerThinking
+			}
 			// Old defaults and non-interactive runs may predate the current catalog.
 			if !budget.SupportsThinking(canonical.Thinking.Level) {
 				canonical.Thinking.Level = tukemodel.ThinkingAuto
@@ -1155,6 +1163,7 @@ type TurnBudget struct {
 	Limits         tukemodel.TokenLimits
 	TextOnly       bool
 	ThinkingLevels []tukemodel.ThinkingLevel // nil: unknown, empty: model default only
+	WorkerThinking tukemodel.ThinkingLevel   // optional override for multi-step workers
 	PreviousLimits tukemodel.TokenLimits
 	PreviousModel  string
 	AcceptSwitch   func(agent.InvocationContext) error
@@ -1168,6 +1177,14 @@ func (b *Bridge) WithTurnBudget(ctx context.Context, budget TurnBudget) context.
 	budget.logged = new(atomic.Bool)
 	if b.Summary != nil {
 		ctx = b.Summary.WithTurnBudget(ctx, TurnBudget{Limits: budget.Limits, ThinkingLevels: budget.ThinkingLevels})
+	}
+	if b.Worker != nil {
+		// Reuse the selected model's capabilities without the main session's
+		// pending switch, rejection state or commit callback.
+		ctx = b.Worker.WithTurnBudget(ctx, TurnBudget{
+			Limits: budget.Limits, TextOnly: budget.TextOnly,
+			ThinkingLevels: budget.ThinkingLevels, WorkerThinking: budget.WorkerThinking,
+		})
 	}
 	return context.WithValue(ctx, turnBudgetKey{b}, &budget)
 }
@@ -1184,18 +1201,27 @@ func (b *Bridge) BindDefault(ctx context.Context) context.Context {
 	return b.WithTurnBudget(ctx, b.ResolveBudget(ctx, modelID))
 }
 
-// BindWorker snapshots the actual worker model, never the parent's selection.
+// BindWorker freezes the turn selection for a run, including standalone
+// workers started without a parent turn. Compaction uses the main summary bridge.
 func (b *Bridge) BindWorker(ctx context.Context, output int32, fallback int) (context.Context, int) {
-	if b.ResolveBudget == nil {
-		return ctx, fallback
+	choice, _ := ctx.Value(turnModelKey{b}).(turnModel)
+	if choice.id == "" {
+		id, thinking := b.Defaults()
+		choice = turnModel{id, thinking.Level}
+		ctx = b.WithTurnModel(ctx, id, thinking.Level)
 	}
-	modelID, thinking := b.Defaults()
-	budget := b.ResolveBudget(ctx, modelID)
-	ctx = b.WithTurnModel(ctx, modelID, thinking.Level)
-	ctx = b.WithTurnBudget(ctx, budget)
+	budget, _ := ctx.Value(turnBudgetKey{b}).(*TurnBudget)
+	if budget == nil {
+		if b.ResolveBudget == nil {
+			return ctx, fallback
+		}
+		resolved := b.ResolveBudget(ctx, choice.id)
+		budget = &resolved
+		ctx = b.WithTurnBudget(ctx, resolved)
+	}
 	effective := b.resolve(budget.Limits, int64(output), fallback)
 	if b.Logger != nil {
-		b.Logger.InfoContext(ctx, "worker_budget_resolved", "model", modelID, "source", budget.Limits.Source, "input_limit", effective.MaxInput, "compaction_threshold", effective.Threshold)
+		b.Logger.InfoContext(ctx, "worker_budget_resolved", "model", choice.id, "source", budget.Limits.Source, "input_limit", effective.MaxInput, "compaction_threshold", effective.Threshold)
 	}
 	return ctx, effective.Threshold
 }
@@ -1217,11 +1243,15 @@ func (b *Bridge) CompactionThresholdFor(l tukemodel.TokenLimits) int {
 	return b.resolve(l, 0, b.CompactionThreshold).Threshold
 }
 
-// WithTurnModel scopes a choice to this bridge and run. Auxiliary models share
-// the context, and other sessions share the bridge, but neither inherits it.
+// WithTurnModel scopes the model to this turn's main, summary and automation
+// calls. Only the main and summary calls share the selected reasoning effort.
 func (b *Bridge) WithTurnModel(ctx context.Context, id string, level tukemodel.ThinkingLevel) context.Context {
 	if b.Summary != nil {
 		ctx = b.Summary.WithTurnModel(ctx, id, level)
+	}
+	if b.Worker != nil {
+		_, thinking := b.Worker.Defaults()
+		ctx = b.Worker.WithTurnModel(ctx, id, thinking.Level)
 	}
 	return context.WithValue(ctx, turnModelKey{b}, turnModel{id, level})
 }

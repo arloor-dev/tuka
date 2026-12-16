@@ -438,8 +438,11 @@ func TestWorkerSummarizeRPCPreservesPrefixAndPromptCacheKey(t *testing.T) {
 				t.Fatal(err)
 			}
 			backend := &cacheKeyRecordingBackend{}
-			bridge := &adkbridge.Bridge{Backend: backend, DefaultModel: "gpt-6.2-sol"}
-			summarizer, err := contextcompact.NewSummarizer(contextcompact.Config{Mode: mode, Model: bridge})
+			bridge := &adkbridge.Bridge{Backend: backend, DefaultModel: "startup", Thinking: tukemodel.ThinkingRequest{Level: tukemodel.ThinkingLow}}
+			compactor := &adkbridge.Bridge{Backend: backend, DefaultModel: "startup"}
+			parent := &adkbridge.Bridge{Worker: bridge, Summary: compactor}
+			ctx = parent.WithTurnModel(ctx, "gpt-6.2-sol", tukemodel.ThinkingHigh)
+			summarizer, err := contextcompact.NewSummarizer(contextcompact.Config{Mode: mode, Model: compactor})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -468,6 +471,12 @@ func TestWorkerSummarizeRPCPreservesPrefixAndPromptCacheKey(t *testing.T) {
 			}
 			if len(backend.requests) != 3 {
 				t.Fatalf("backend requests=%d, want initial model, summary, and resumed model requests", len(backend.requests))
+			}
+			for i, want := range []tukemodel.ThinkingLevel{tukemodel.ThinkingLow, tukemodel.ThinkingHigh, tukemodel.ThinkingLow} {
+				req := backend.requests[i]
+				if req.Model != "gpt-6.2-sol" || req.Thinking.Level != want {
+					t.Fatalf("request %d used %s/%s, want session model with %s", i, req.Model, req.Thinking.Level, want)
+				}
 			}
 			summary, modelReq := backend.requests[1], backend.requests[2]
 			if mode == contextcompact.ModeLegacy {
@@ -526,7 +535,9 @@ func TestWorkerPreservesPromptCacheKeyAcrossSubprocessSteps(t *testing.T) {
 			t.Fatal(err)
 		}
 		backend := &cacheKeyRecordingBackend{}
-		bridge := &adkbridge.Bridge{Backend: backend, DefaultModel: "gpt-6.2-sol"}
+		bridge := &adkbridge.Bridge{Backend: backend, DefaultModel: "startup", Thinking: tukemodel.ThinkingRequest{Level: tukemodel.ThinkingLow}}
+		parent := &adkbridge.Bridge{Worker: bridge}
+		ctx = parent.WithTurnModel(ctx, "gpt-6.2-sol", tukemodel.ThinkingHigh)
 		r, err := New(llmagent.Config{Name: "worker_cache", Instruction: "stable", Model: bridge, Tools: []tool.Tool{probe}}, executable, nil, sessions, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -534,6 +545,11 @@ func TestWorkerPreservesPromptCacheKeyAcrossSubprocessSteps(t *testing.T) {
 		for _, err := range r.RunExclusive(ctx, "u", "s", genai.NewContentFromText("go", genai.RoleUser), agent.RunConfig{MaxLLMCalls: 4}) {
 			if err != nil {
 				t.Fatal(err)
+			}
+		}
+		for _, req := range backend.requests {
+			if req.Model != "gpt-6.2-sol" || req.Thinking.Level != tukemodel.ThinkingLow {
+				t.Fatalf("wrong execution model or effort: %q/%s", req.Model, req.Thinking.Level)
 			}
 		}
 		return backend.keys

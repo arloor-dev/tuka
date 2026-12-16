@@ -259,14 +259,13 @@ func buildModelStack(
 		Thinking: tukemodel.ThinkingRequest{Level: tukemodel.ThinkingLow, PreserveItems: true},
 	}
 	if providerID == ProviderOpenCodeGo {
-		// Effort support varies across gateway models. Auxiliary calls should
-		// not force low/none on models which only accept high or max.
+		// Omit effort by default. The worker's catalog snapshot can opt it into low.
 		auxiliaryLLM.Thinking.Level = tukemodel.ThinkingAuto
 		subagentLLM.Thinking.Level = tukemodel.ThinkingAuto
 	}
 	mainLLM.CacheSafeForkCompaction = contextcompact.NormalizeMode(modelCfg.CompactionMode) == contextcompact.ModeCacheSafeFork
 	subagentLLM.CacheSafeForkCompaction = mainLLM.CacheSafeForkCompaction
-	subagentLLM.Summary = compactionLLM
+	mainLLM.Worker = subagentLLM
 	subagentLLM.Logger = logger
 	subagentLLM.Role = "worker"
 	subagentLLM.CompactionRatio = mainLLM.CompactionRatio

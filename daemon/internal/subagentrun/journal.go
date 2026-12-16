@@ -93,6 +93,19 @@ type Run struct {
 	pending                 map[string]pendingRunTool
 }
 
+// ModelName resolves the same turn-specific ID used for inference. Models
+// outside the daemon bridge may only provide a static display name.
+func ModelName(ctx context.Context, llm adkmodel.LLM, fallback string) string {
+	if m, ok := llm.(interface {
+		EffectiveModel(context.Context, string) string
+	}); ok {
+		if id := m.EffectiveModel(ctx, ""); id != "" {
+			return id
+		}
+	}
+	return fallback
+}
+
 // Count actual model invocations, not BeforeModel callbacks: ADK checks its
 // call budget after callbacks, so counting callbacks overstates cutoff runs.
 type Model struct {
@@ -108,7 +121,7 @@ func (m *Model) GenerateContent(ctx context.Context, req *adkmodel.LLMRequest, s
 		m.Run.modelCalls++
 		call := m.Run.modelCalls
 		m.Run.mu.Unlock()
-		m.Run.Record("model_start", map[string]any{"model_call": call, "phase": m.Phase, "model": m.Name()})
+		m.Run.Record("model_start", map[string]any{"model_call": call, "phase": m.Phase, "model": ModelName(ctx, m.LLM, m.Name())})
 		status, errText := "completed", ""
 		defer func() {
 			if ctx.Err() != nil {

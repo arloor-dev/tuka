@@ -352,7 +352,8 @@ func (s *subagentService) Run(toolCtx agent.Context, input ComputerAgentInput) (
 			s.onUsage(parentSessionID, invID, callID, usage)
 		})
 	}
-	journal.Record("run_start", map[string]any{"run_id": journal.ID, "user_id": userID, "session_id": parentSessionID, "invocation_id": toolCtx.InvocationID(), "call_id": toolCtx.FunctionCallID(), "task": task, "model": s.modelName, "platform": s.manager.Platform(), "max_llm_calls": s.maxLLMCalls, "timeout_ms": s.timeout.Milliseconds()})
+	modelName := subagentrun.ModelName(runCtx, s.model, s.modelName)
+	journal.Record("run_start", map[string]any{"run_id": journal.ID, "user_id": userID, "session_id": parentSessionID, "invocation_id": toolCtx.InvocationID(), "call_id": toolCtx.FunctionCallID(), "task": task, "model": modelName, "platform": s.manager.Platform(), "max_llm_calls": s.maxLLMCalls, "timeout_ms": s.timeout.Milliseconds()})
 	s.logger.Info("computer run journal started", "session_id", parentSessionID, "run_id", journal.ID, "trace_path", journal.Path)
 	defer func() {
 		output.RunID, output.TracePath = journal.ID, journal.Path
@@ -419,7 +420,7 @@ func (s *subagentService) Run(toolCtx agent.Context, input ComputerAgentInput) (
 		}
 	}()
 
-	if bindErr := journal.Bind(toolCtx, s.sessions, SubagentName, map[string]any{"task": task, "model": s.modelName, "instruction": instruction}); bindErr != nil {
+	if bindErr := journal.Bind(toolCtx, s.sessions, SubagentName, map[string]any{"task": task, "model": modelName, "instruction": instruction}); bindErr != nil {
 		return output, bindErr
 	}
 

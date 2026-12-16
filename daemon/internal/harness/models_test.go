@@ -15,10 +15,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/arloor/tuka/daemon/internal/api"
 	"github.com/arloor/tuka/daemon/internal/contextcompact"
 	tukemodel "github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
 	"github.com/arloor/tuka/daemon/internal/model/provider/gemini"
+	"github.com/arloor/tuka/daemon/internal/subagentrun"
 	"github.com/arloor/tuka/daemon/internal/subagentvision"
 	adkmodel "google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
@@ -32,7 +34,11 @@ func TestGeminiSubagentReplaysToolSignatures(t *testing.T) {
 	}{{"Vertex AI", false}, {"AI Studio", true}} {
 		t.Run(mode.name, func(t *testing.T) {
 			ctx := context.Background()
+			const selected = "gemini-4-neon"
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if !strings.HasSuffix(r.URL.Path, "/models/"+selected+":streamGenerateContent") {
+					t.Errorf("worker used wrong model: %s", r.URL.Path)
+				}
 				var req struct {
 					Contents []*genai.Content `json:"contents"`
 				}
@@ -88,7 +94,9 @@ func TestGeminiSubagentReplaysToolSignatures(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			ctx = stack.LLM.WithTurnModel(ctx, selected, tukemodel.ThinkingHigh)
 			req := &adkmodel.LLMRequest{
+				Model:    gemini.DefaultModel,
 				Contents: []*genai.Content{genai.NewContentFromText("Take a screenshot.", genai.RoleUser)},
 			}
 			for step := range 3 {
@@ -443,6 +451,80 @@ func TestCompactionModeStack(t *testing.T) {
 	}
 }
 
+func TestOpenCodeGoWorkerEffortFromCatalog(t *testing.T) {
+	for _, tc := range []struct {
+		name, model, efforts, execution, summary string
+	}{
+		{"low preferred over off and minimal", "worker", `["none","minimal","low","high","max"]`, "low", "high"},
+		{"low only", "worker", `["low"]`, "low", ""},
+		{"high and max", "worker", `["high","max"]`, "", "high"},
+		{"only max", "worker", `["max"]`, "", ""},
+		{"off and high", "worker", `["none","high"]`, "", "high"},
+		{"no levels", "worker", `[]`, "", ""},
+		{"unknown model", "unknown", `["low"]`, "", "high"},
+		{"offline hints only", "deepseek-v4.1-flash", `["low"]`, "", "high"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var catalogCalls int
+			var efforts []string
+			client := &http.Client{Transport: idleModelTransport(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/inference/go/v1/models" {
+					catalogCalls++
+					w.Header().Set("Content-Type", "application/json")
+					fmt.Fprintf(w, `{"data":[{"id":"worker","type":"chat","go":{"monthly_usage":{"go":10}},"capabilities":{"tools":{"supported":true},"reasoning":{"effort":%s,"default":{"type":"effort","value":"max"}}}}]}`, tc.efforts)
+					return
+				}
+				var req struct {
+					Model     string
+					Reasoning struct{ Effort string }
+				}
+				wantModel := tc.model
+				if len(efforts) == 3 {
+					wantModel = "startup" // Title generation is independent of the session.
+				}
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Model != wantModel {
+					t.Fatalf("model=%q, want %q, err=%v", req.Model, wantModel, err)
+				}
+				efforts = append(efforts, req.Reasoning.Effort)
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprintln(w, `data: {"type":"response.output_text.delta","output_index":0,"delta":"Done"}`)
+				fmt.Fprintln(w)
+				fmt.Fprintln(w, `data: {"type":"response.completed","response":{"status":"completed","output":[]}}`)
+				fmt.Fprintln(w)
+			})}
+			stack, err := buildModelStack(t.Context(), ModelConfig{
+				Provider: ProviderOpenCodeGo, Model: "startup", APIKey: "fixture",
+				Thinking: tukemodel.ThinkingRequest{Level: tukemodel.ThinkingAuto, PreserveItems: true},
+			}, client, nil, slog.Default())
+			if err != nil {
+				t.Fatal(err)
+			}
+			catalogs := api.NewModelCatalogs("")
+			stack.LLM.ResolveBudget = func(ctx context.Context, id string) adkbridge.TurnBudget {
+				return catalogs.RuntimeBudget(ctx, api.ModelRuntime{MainLLM: stack.LLM}, id)
+			}
+			stack.SubagentLLM.ResolveBudget = stack.LLM.ResolveBudget
+			parent := stack.LLM.WithTurnModel(t.Context(), tc.model, tukemodel.ThinkingHigh)
+			parent = stack.LLM.WithTurnBudget(parent, stack.LLM.ResolveBudget(parent, tc.model))
+			ctx, _ := stack.SubagentLLM.BindWorker(parent, 8192, 450000)
+			if got := subagentrun.ModelName(ctx, stack.SubagentLLM, "startup"); got != tc.model {
+				t.Fatalf("journal model = %q, want %q", got, tc.model)
+			}
+			req := &adkmodel.LLMRequest{Contents: []*genai.Content{genai.NewContentFromText("start", genai.RoleUser)}}
+			for _, llm := range []adkmodel.LLM{stack.SubagentLLM, stack.SubagentLLM, stack.CompactionLLM, stack.AuxiliaryLLM, stack.LLM} {
+				for _, err := range llm.GenerateContent(ctx, req, false) {
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if want := []string{tc.execution, tc.execution, tc.summary, "", tc.summary}; !slices.Equal(efforts, want) || catalogCalls != 1 {
+				t.Fatalf("efforts=%q, want %q, catalog calls=%d", efforts, want, catalogCalls)
+			}
+		})
+	}
+}
+
 func TestResponsesSubagentToolContinuation(t *testing.T) {
 	for _, tc := range []struct {
 		provider, model string
@@ -452,7 +534,7 @@ func TestResponsesSubagentToolContinuation(t *testing.T) {
 		{ProviderOpenAI, "gpt-5.4", true},
 		{ProviderDeepSeek, "deepseek-flash", false},
 		{ProviderGrok, "grok-4", false},
-		{ProviderOpenCodeGo, "", false},
+		{ProviderOpenCodeGo, "glm-5.4", false},
 	} {
 		t.Run(fmt.Sprintf("%s/oauth=%t", tc.provider, tc.oauth), func(t *testing.T) {
 			reasoning := `{"type":"reasoning","id":"rs","summary":[],"encrypted_content":"opaque"}`
@@ -463,11 +545,15 @@ func TestResponsesSubagentToolContinuation(t *testing.T) {
 			client := &http.Client{Transport: idleModelTransport(func(w http.ResponseWriter, r *http.Request) {
 				requests++
 				var req struct {
+					Model   string
 					Input   []map[string]any `json:"input"`
 					Include []string         `json:"include"`
 				}
 				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 					t.Fatal(err)
+				}
+				if req.Model != tc.model {
+					t.Errorf("worker model %q, want %q", req.Model, tc.model)
 				}
 				w.Header().Set("Content-Type", "text/event-stream")
 				if requests == 1 {
@@ -489,14 +575,16 @@ func TestResponsesSubagentToolContinuation(t *testing.T) {
 				}
 				fmt.Fprint(w, "data: "+`{"type":"response.output_text.delta","output_index":0,"delta":"Done"}`+"\n\ndata: "+`{"type":"response.completed","response":{"status":"completed","output":[]}}`+"\n\n")
 			})}
-			stack, err := buildModelStack(t.Context(), ModelConfig{Provider: tc.provider, Model: tc.model, APIKey: "fixture", OpenAIOAuth: tc.oauth}, client, nil, slog.Default())
+			stack, err := buildModelStack(t.Context(), ModelConfig{Provider: tc.provider, Model: "startup", APIKey: "fixture", OpenAIOAuth: tc.oauth}, client, nil, slog.Default())
 			if err != nil {
 				t.Fatal(err)
 			}
-			req := &adkmodel.LLMRequest{Contents: []*genai.Content{genai.NewContentFromText("start", genai.RoleUser)}}
+			// No compaction hook: the session model must already be in the tool context.
+			ctx := stack.LLM.WithTurnModel(t.Context(), tc.model, tukemodel.ThinkingHigh)
+			req := &adkmodel.LLMRequest{Model: "startup", Contents: []*genai.Content{genai.NewContentFromText("start", genai.RoleUser)}}
 			for step := range 2 {
 				var result *genai.Content
-				for resp, err := range stack.SubagentLLM.GenerateContent(t.Context(), req, false) {
+				for resp, err := range stack.SubagentLLM.GenerateContent(ctx, req, false) {
 					if err != nil {
 						t.Fatal(err)
 					}

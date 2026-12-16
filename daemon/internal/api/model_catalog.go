@@ -213,6 +213,11 @@ func (catalog modelCatalog) budgetFor(runtime ModelRuntime, id string) adkbridge
 	if llm := runtime.MainLLM; llm != nil && llm.Backend != nil && llm.Backend.ID() == "opencode-go" {
 		budget.TextOnly = !catalog.openCodeImages(id)
 		budget.ThinkingLevels = catalog.openCodeLevels(id)
+		// Offline hints can validate a user's choice, but never opt a worker
+		// into an explicit effort without a declaration from this model.
+		if option := catalog.lookup(id); option != nil && !option.Inferred && slices.Contains(option.Levels, model.ThinkingLow) {
+			budget.WorkerThinking = model.ThinkingLow
+		}
 	}
 	return budget
 }

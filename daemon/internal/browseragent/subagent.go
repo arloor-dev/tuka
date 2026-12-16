@@ -444,12 +444,13 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 			s.onUsage(parentSessionID, invID, callID, usage)
 		})
 	}
+	modelName := subagentrun.ModelName(runCtx, s.model, s.modelName)
 	journal.Record("run_start", map[string]any{
 		"started_at": started.UTC(), "setup_duration_ms": time.Since(started).Milliseconds(),
 		"run_id": journal.ID, "user_id": userID, "session_id": parentSessionID,
 		"invocation_id": toolCtx.InvocationID(), "call_id": toolCtx.FunctionCallID(),
 		"task": task, "url": startURL, "tab_group": groupSpec.Title,
-		"model": s.modelName, "browser": sess.Spec.Kind, "profile": sess.Spec.ProfileDir,
+		"model": modelName, "browser": sess.Spec.Kind, "profile": sess.Spec.ProfileDir,
 		"mode": sess.Mode, "max_llm_calls": s.maxLLMCalls, "timeout_ms": s.timeout.Milliseconds(),
 	})
 	s.logger.Info("browser run journal started", "session_id", parentSessionID, "run_id", journal.ID, "trace_path", journal.Path)
@@ -503,7 +504,7 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 		}
 	}()
 
-	if bindErr := journal.Bind(toolCtx, s.sessions, SubagentName, map[string]any{"task": task, "model": s.modelName, "instruction": browserSubagentInstruction}); bindErr != nil {
+	if bindErr := journal.Bind(toolCtx, s.sessions, SubagentName, map[string]any{"task": task, "model": modelName, "instruction": browserSubagentInstruction}); bindErr != nil {
 		return output, bindErr
 	}
 
