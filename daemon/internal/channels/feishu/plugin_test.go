@@ -149,29 +149,29 @@ func TestStreamAgentMirrorsEventsToRunObserver(t *testing.T) {
 			AppName:  "tuke",
 			Sessions: service,
 			Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
-			OnRunEvent: func(kind, sessionID, _ string) {
-				if sessionID != "feishu-live" {
-					t.Errorf("event sessionID = %q", sessionID)
-				}
-				lifecycle = append(lifecycle, kind)
-			},
 		},
 	}
-	plugin.SetRunObserver(func(userID, sessionID string, cancel context.CancelFunc) (func(*session.Event), func()) {
-		if userID != "owner" || sessionID != "feishu-live" || cancel == nil {
-			t.Errorf("observer args = %q %q cancel=%v", userID, sessionID, cancel != nil)
+	plugin.SetRunObserver(func(userID, source string, turn *tukaruntime.ChannelRun) (func(*session.Event), func(error)) {
+		if userID != "owner" || source != sessionSourceFeishu || turn.SessionID != "feishu-live" || turn.Cancel == nil {
+			t.Errorf("observer args = %q %q %q", userID, source, turn.SessionID)
 		}
-		lifecycle = append(lifecycle, "observer_registered")
+		lifecycle = append(lifecycle, "run_started")
 		return func(event *session.Event) {
-			if event == nil || event.Content == nil {
-				return
-			}
-			for _, part := range event.Content.Parts {
-				if part != nil && part.Text == "最终答案" {
-					seenAnswer++
+				if event == nil || event.Content == nil {
+					return
 				}
+				for _, part := range event.Content.Parts {
+					if part != nil && part.Text == "最终答案" {
+						seenAnswer++
+					}
+				}
+			}, func(err error) {
+				if err != nil || turn.Context.Err() != nil {
+					t.Errorf("unexpected failure: %v, context: %v", err, turn.Context.Err())
+				}
+				turn.Close()
+				lifecycle = append(lifecycle, "run_finished")
 			}
-		}, func() { lifecycle = append(lifecycle, "observer_released") }
 	})
 	created, err := service.Create(t.Context(), &session.CreateRequest{
 		AppName: "tuke", UserID: "owner", SessionID: "feishu-live", State: map[string]any{"source": "feishu"},
@@ -183,13 +183,13 @@ func TestStreamAgentMirrorsEventsToRunObserver(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := plugin.streamAgent(turn, ModelRuntime{Runner: adkRunner}, "grok", "owner", "你好", nil, nil); err != nil {
+	if err := plugin.streamAgent(turn, ModelRuntime{Runner: adkRunner}, "grok", "owner", sessionSourceFeishu, "你好", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if seenAnswer != 1 {
 		t.Fatalf("mirrored answer=%d", seenAnswer)
 	}
-	wantLifecycle := []string{"observer_registered", "run_started", "observer_released", "run_finished"}
+	wantLifecycle := []string{"run_started", "run_finished"}
 	if strings.Join(lifecycle, ",") != strings.Join(wantLifecycle, ",") {
 		t.Fatalf("lifecycle = %v, want %v", lifecycle, wantLifecycle)
 	}

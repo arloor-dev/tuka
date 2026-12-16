@@ -103,5 +103,6 @@ func (s *Server) rollbackSession(w http.ResponseWriter, r *http.Request) {
 		s.internalError(w, "rollback session", err)
 		return
 	}
+	s.runs.clearLastError(user, id)
 	s.getSession(w, r)
 }

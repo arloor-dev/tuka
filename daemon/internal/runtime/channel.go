@@ -20,6 +20,10 @@ type ChannelRun struct {
 	release   func()
 }
 
+// ChannelRunObserver mirrors a live turn. Its finish callback records the outcome
+// and releases the reservation before publishing the final event.
+type ChannelRunObserver func(userID, source string, turn *ChannelRun) (appendEvent func(*session.Event), finish func(error))
+
 // BeginChannelRun reserves a new ID or reloads the selected conversation under
 // its reservation. A waiting turn must not reuse a stale model or empty flag.
 func BeginChannelRun(ctx context.Context, sessions session.Service, app, user string, selected session.Session) (*ChannelRun, error) {

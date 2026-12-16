@@ -166,12 +166,10 @@ type Config struct {
 	OnStatus func(state, lastError string)
 	// OnBindRequest notifies the desktop UI when a Feishu user invokes /bind.
 	OnBindRequest func(openID, code string)
-	// OnRunEvent notifies the desktop UI when a Feishu or scheduled run starts or finishes.
-	OnRunEvent func(kind, sessionID, source string)
 	// ObserveRun mirrors the live ADK event stream into the product run buffer so
 	// clients that open the session can follow partial progress through run_events.
-	// cancel is the same function that stops this run. append may be nil.
-	ObserveRun RunObserver
+	// The observer releases the turn before publishing the final status.
+	ObserveRun tukaruntime.ChannelRunObserver
 	// OnTitleUpdated notifies connected clients when an async title rewrite persists.
 	OnTitleUpdated func(sessionID, title string)
 	// Questions coordinates in-turn Human-in-the-Loop user questions.
@@ -241,16 +239,12 @@ type Plugin struct {
 	statusError     string
 	allowedGroups   map[string]struct{}
 	observeMu       sync.RWMutex
-	observeRun      RunObserver
+	observeRun      tukaruntime.ChannelRunObserver
 }
-
-// RunObserver records one channel-owned run into the product live-event buffer.
-// release must be called when the run ends, including on error or cancellation.
-type RunObserver func(userID, sessionID string, cancel context.CancelFunc) (append func(event *session.Event), release func())
 
 // SetRunObserver installs the live-event mirror after the HTTP server exists.
 // It is safe to call before Start.
-func (p *Plugin) SetRunObserver(observer RunObserver) {
+func (p *Plugin) SetRunObserver(observer tukaruntime.ChannelRunObserver) {
 	if p == nil {
 		return
 	}
@@ -259,7 +253,7 @@ func (p *Plugin) SetRunObserver(observer RunObserver) {
 	p.observeMu.Unlock()
 }
 
-func (p *Plugin) runObserver() RunObserver {
+func (p *Plugin) runObserver() tukaruntime.ChannelRunObserver {
 	if p == nil {
 		return nil
 	}
@@ -893,7 +887,7 @@ func (p *Plugin) runAgent(ctx context.Context, scope conversationScope, message 
 	if isNew && prepersisted && runtime.TitleGenerator != nil && visibleRuneCount(content) >= titleGenerationMinRunes {
 		titleDone = p.startAsyncTitleRewrite(ctx, scope.userID, sessionID, initialTitle, runtime.TitleGenerator, content)
 	}
-	runErr = p.streamAgent(turn, runtime, modelName, scope.userID, prompt, imageParts, responses, options...)
+	runErr = p.streamAgent(turn, runtime, modelName, scope.userID, sessionSourceFeishu, prompt, imageParts, responses, options...)
 	if runErr == nil {
 		p.waitForAsyncTitle(titleDone, titleApplyWait)
 	}
@@ -1076,7 +1070,7 @@ func (p *Plugin) RunScheduled(ctx context.Context, ownerUserID, openID, taskName
 		}
 	}
 	runPrompt := fmt.Sprintf("这是定时任务「%s」的自动执行。请按下面的指令完成，并把结果整理成清晰易读的 Markdown。\n\n%s", taskName, prompt)
-	err = p.streamAgent(turn, runtime, modelName, userID, runPrompt, nil, responses)
+	err = p.streamAgent(turn, runtime, modelName, userID, sessioncatalog.SourceSchedule, runPrompt, nil, responses)
 	if responses != nil {
 		finishContext, finishCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer finishCancel()
@@ -1112,27 +1106,16 @@ func (p *Plugin) closeInterruptedToolCalls(ctx context.Context, userID, sessionI
 	}
 }
 
-func (p *Plugin) streamAgent(turn *tukaruntime.ChannelRun, runtime ModelRuntime, modelName, userID, prompt string, imageParts []*genai.Part, responses *responseCardSet, options ...runner.RunOption) (runErr error) {
+func (p *Plugin) streamAgent(turn *tukaruntime.ChannelRun, runtime ModelRuntime, modelName, userID, source, prompt string, imageParts []*genai.Part, responses *responseCardSet, options ...runner.RunOption) (runErr error) {
 	sessionID := turn.SessionID
-	publishedRunStart := false
-	defer func() {
-		if publishedRunStart && p.cfg.OnRunEvent != nil {
-			p.cfg.OnRunEvent("run_finished", sessionID, sessionSourceFeishu)
-		}
-	}()
-	defer turn.Close()
-	ctx, cancel := turn.Context, turn.Cancel
+	ctx := turn.Context
 	var appendLive func(*session.Event)
 	if observer := p.runObserver(); observer != nil {
-		appendEvent, releaseObserver := observer(userID, sessionID, cancel)
-		if releaseObserver != nil {
-			defer releaseObserver()
-		}
-		appendLive = appendEvent
-	}
-	if p.cfg.OnRunEvent != nil {
-		publishedRunStart = true
-		p.cfg.OnRunEvent("run_started", sessionID, sessionSourceFeishu)
+		var finish func(error)
+		appendLive, finish = observer(userID, source, turn)
+		defer func() { finish(runErr) }()
+	} else {
+		defer turn.Close()
 	}
 	p.closeInterruptedToolCalls(ctx, userID, sessionID)
 	defer func() {

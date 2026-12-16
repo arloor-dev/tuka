@@ -205,6 +205,8 @@ pub struct EarlyToolResult {
 #[serde(rename_all = "camelCase")]
 pub struct SessionDetailResponse {
     #[serde(default)]
+    pub last_run_error: Option<ErrorView>,
+    #[serde(default)]
     pub can_compact: Option<bool>,
     pub session: SessionSummary,
     #[serde(default)]
@@ -1129,6 +1131,16 @@ mod tests {
         ModelsResponse, OpenAiOAuthStatus, ProviderCatalog, ProviderView, PublicSettings,
         RemoteAccessSettingsView, RemoteRuntimeStatus, RunEventsResponse, TunnelSecretReveal,
     };
+
+    #[test]
+    fn session_detail_accepts_last_run_error_and_legacy_responses() {
+        let mut payload = serde_json::json!({"session":{"id":"s", "title":"", "updatedAt":""}});
+        let old: super::SessionDetailResponse = serde_json::from_value(payload.clone()).unwrap();
+        assert!(old.last_run_error.is_none());
+        payload["lastRunError"] = serde_json::json!({"code":"timeout", "message":"模型响应超时"});
+        let detail: super::SessionDetailResponse = serde_json::from_value(payload).unwrap();
+        assert_eq!(detail.last_run_error.unwrap().message, "模型响应超时");
+    }
 
     #[test]
     fn remote_tunnel_views_default_missing_fields_for_old_daemons() {

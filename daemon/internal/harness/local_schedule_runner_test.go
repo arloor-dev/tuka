@@ -29,10 +29,15 @@ func TestHybridScheduleRunnerLocalMirrorsEventsToRunEventsEndpoint(t *testing.T)
 	service := services.Sessions
 	partialSent := make(chan struct{})
 	releaseRun := make(chan struct{})
+	fail := false
 	fakeAgent, err := agent.New(agent.Config{
 		Name: "schedule_agent",
 		Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
 			return func(yield func(*session.Event, error) bool) {
+				if fail {
+					yield(nil, context.DeadlineExceeded)
+					return
+				}
 				partial := session.NewEvent(ctx, ctx.InvocationID())
 				partial.Author = "schedule_agent"
 				partial.LLMResponse = model.LLMResponse{
@@ -83,7 +88,7 @@ func TestHybridScheduleRunnerLocalMirrorsEventsToRunEventsEndpoint(t *testing.T)
 		runtimes:     map[string]api.ModelRuntime{"grok": {Runner: adkRunner}},
 		defaultModel: "grok",
 	}
-	schedRunner.SetRunObserver(server.ObserveExternalRun)
+	schedRunner.SetRunObserver(server.ObserveChannelRun)
 
 	type runResult struct {
 		sessionID string
@@ -148,5 +153,25 @@ func TestHybridScheduleRunnerLocalMirrorsEventsToRunEventsEndpoint(t *testing.T)
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("scheduled run did not finish")
+	}
+
+	// No UI is listening during the failure. Loading the session must still
+	// recover the classified error, not just a stopped run with no reply.
+	fail = true
+	failedID, err := schedRunner.RunScheduled(t.Context(), "local", "", "早报", "", "模拟失败")
+	if err == nil || failedID == "" {
+		t.Fatalf("expected a failed scheduled turn, got %q: %v", failedID, err)
+	}
+	req = httptest.NewRequest(http.MethodGet, "/api/chat/sessions/"+failedID, nil)
+	req.Header.Set("Authorization", "Bearer "+internalKey)
+	rec = httptest.NewRecorder()
+	server.ServeHTTP(rec, req)
+	var detail struct {
+		Running      bool           `json:"running"`
+		LastRunError *api.ErrorView `json:"lastRunError"`
+	}
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &detail) != nil ||
+		detail.Running || detail.LastRunError == nil || detail.LastRunError.Code != "timeout" {
+		t.Fatalf("failed schedule recovery: %d %s", rec.Code, rec.Body)
 	}
 }

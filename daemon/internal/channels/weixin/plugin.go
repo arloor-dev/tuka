@@ -74,9 +74,6 @@ var markdownCodeOrImageRe = regexp.MustCompile(
 		"`+[^`\\n]*`+|" + `\\[\\!]|` + markdownImagePattern,
 )
 
-// RunObserver mirrors live ADK events into the product run buffer.
-type RunObserver func(userID, sessionID string, cancel context.CancelFunc) (append func(event *session.Event), release func())
-
 type TitleGenerator interface {
 	Generate(ctx context.Context, message string) (string, error)
 }
@@ -136,10 +133,9 @@ type Config struct {
 	Client            *Client
 	BotAgent          string
 	MaxConcurrentRuns int
-	ObserveRun        RunObserver
+	ObserveRun        tukaruntime.ChannelRunObserver
 	OnStatus          func(StatusSnapshot)
 	OnLoginUpdated    func(LoginState)
-	OnRunEvent        func(kind, sessionID, source string)
 	OnTitleUpdated    func(sessionID, title string)
 }
 
@@ -174,7 +170,7 @@ type Plugin struct {
 	status   StatusSnapshot
 
 	observeMu  sync.RWMutex
-	observeRun RunObserver
+	observeRun tukaruntime.ChannelRunObserver
 
 	reloadCh chan struct{}
 
@@ -261,7 +257,7 @@ func New(cfg Config) (*Plugin, error) {
 	return p, nil
 }
 
-func (p *Plugin) SetRunObserver(observer RunObserver) {
+func (p *Plugin) SetRunObserver(observer tukaruntime.ChannelRunObserver) {
 	if p == nil {
 		return
 	}
@@ -270,7 +266,7 @@ func (p *Plugin) SetRunObserver(observer RunObserver) {
 	p.observeMu.Unlock()
 }
 
-func (p *Plugin) runObserver() RunObserver {
+func (p *Plugin) runObserver() tukaruntime.ChannelRunObserver {
 	if p == nil {
 		return nil
 	}
@@ -1005,29 +1001,17 @@ func (p *Plugin) runAgent(ctx context.Context, acct weixinstate.Account, prompt 
 	return answer, runErr
 }
 
-func (p *Plugin) executeRunner(turn *tukaruntime.ChannelRun, rt ModelRuntime, modelName, userID, prompt string, imageParts []*genai.Part, options ...runner.RunOption) (string, error) {
+func (p *Plugin) executeRunner(turn *tukaruntime.ChannelRun, rt ModelRuntime, modelName, userID, prompt string, imageParts []*genai.Part, options ...runner.RunOption) (answer string, runErr error) {
 	sessionID := turn.SessionID
-	publishedStart := false
-	defer func() {
-		if publishedStart && p.cfg.OnRunEvent != nil {
-			p.cfg.OnRunEvent("run_finished", sessionID, sessionSourceWeixin)
-		}
-	}()
-	defer turn.Close()
-	ctx, cancel := turn.Context, turn.Cancel
+	ctx := turn.Context
 	var appendLive func(*session.Event)
 	if observer := p.runObserver(); observer != nil {
-		appendEvent, releaseObserver := observer(userID, sessionID, cancel)
-		if releaseObserver != nil {
-			defer releaseObserver()
-		}
-		appendLive = appendEvent
+		var finish func(error)
+		appendLive, finish = observer(userID, sessionSourceWeixin, turn)
+		defer func() { finish(runErr) }()
+	} else {
+		defer turn.Close()
 	}
-	if p.cfg.OnRunEvent != nil {
-		publishedStart = true
-		p.cfg.OnRunEvent("run_started", sessionID, sessionSourceWeixin)
-	}
-
 	modelSystem := strings.TrimSpace(rt.ModelSystem)
 	if modelSystem == "" {
 		modelSystem = modelName
@@ -1039,7 +1023,6 @@ func (p *Plugin) executeRunner(turn *tukaruntime.ChannelRun, rt ModelRuntime, mo
 	ctx, runSpans := telemetry.StartRunSpans(telemetry.ContextWithRunInfo(ctx, runInfo), runInfo, prompt)
 	var runTokens int64
 	var finalAnswer string
-	var runErr error
 	defer func() { runSpans.End(runTokens, finalAnswer, runErr) }()
 
 	input := genai.NewContentFromText(prompt, genai.RoleUser)
@@ -1057,7 +1040,6 @@ func (p *Plugin) executeRunner(turn *tukaruntime.ChannelRun, rt ModelRuntime, mo
 	var lastNonEmptyText string
 	for event, err := range events {
 		if err != nil {
-			runErr = err
 			return "", err
 		}
 		if event == nil {

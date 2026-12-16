@@ -7018,6 +7018,226 @@ pub(crate) fn format_openai_plan_label(raw: &str) -> String {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub fn render_notification_card<T: 'static>(
+    cx: &mut Context<T>,
+    on_test_notification: fn(&mut T, &mut Window, &mut Context<T>),
+) -> impl IntoElement + use<T> {
+    use crate::notifications::permission::{self, Permission, Status};
+
+    const NOTIFICATIONS_SETTINGS_URL: &str =
+        "x-apple.systempreferences:com.apple.preference.notifications";
+
+    let status = cx
+        .try_global::<Permission>()
+        .map(|p| p.status)
+        .unwrap_or_default();
+    let theme = cx.theme();
+    let is_dark = theme.mode.is_dark();
+
+    let (badge_dot, badge_bg, badge_fg, badge_border, badge_label, description) = match status {
+        Status::Checking => (
+            theme.muted_foreground,
+            theme.muted,
+            theme.muted_foreground,
+            theme.border,
+            "检测中",
+            "正在读取 macOS 通知权限状态…",
+        ),
+        Status::Requesting => (
+            theme.warning,
+            theme.warning.opacity(if is_dark { 0.16 } else { 0.10 }),
+            theme.warning,
+            theme.warning.opacity(0.30),
+            "等待授权",
+            "请在系统弹窗中确认是否允许 Tuka 发送通知。",
+        ),
+        Status::NotDetermined => (
+            theme.warning,
+            theme.warning.opacity(if is_dark { 0.16 } else { 0.10 }),
+            theme.warning,
+            theme.warning.opacity(0.30),
+            "未授权",
+            "尚未向系统请求通知权限，授权后可在后台或托盘驻留时收到提醒。",
+        ),
+        Status::Allowed => (
+            theme.success,
+            theme.success.opacity(if is_dark { 0.16 } else { 0.10 }),
+            theme.success,
+            theme.success.opacity(0.30),
+            "已授权",
+            "已开启系统通知；若未看到横幅，请检查系统通知样式或专注模式。",
+        ),
+        Status::Denied => (
+            theme.warning,
+            theme.warning.opacity(if is_dark { 0.16 } else { 0.10 }),
+            theme.warning,
+            theme.warning.opacity(0.30),
+            "已拒绝",
+            "系统已拒绝通知权限，请在「系统设置 → 通知 → Tuka」中开启（无需重启）。",
+        ),
+        Status::Failed => (
+            theme.danger,
+            theme.danger.opacity(if is_dark { 0.16 } else { 0.10 }),
+            theme.danger,
+            theme.danger.opacity(0.30),
+            "检测失败",
+            "未能读取通知权限状态，可重试检测或前往系统设置查看。",
+        ),
+        Status::Unbundled => (
+            theme.muted_foreground,
+            theme.muted,
+            theme.muted_foreground,
+            theme.border,
+            "未打包",
+            "当前为未打包开发环境，请从 Tuka.app 启动以启用系统通知。",
+        ),
+    };
+
+    let status_badge = h_flex()
+        .id("macos-notification-status")
+        .accessibility_id("tuka.settings.notifications.status")
+        .role(Role::Status)
+        .flex_shrink_0()
+        .items_center()
+        .gap_1p5()
+        .px_2p5()
+        .py_0p5()
+        .rounded_full()
+        .bg(badge_bg)
+        .border_1()
+        .border_color(badge_border)
+        .text_xs()
+        .font_medium()
+        .text_color(badge_fg)
+        .child(div().size(px(6.)).rounded_full().bg(badge_dot))
+        .child(badge_label)
+        .into_any_element();
+
+    let leading_icon = h_flex()
+        .size(px(28.))
+        .items_center()
+        .justify_center()
+        .rounded(px(8.))
+        .bg(theme.primary.opacity(if is_dark { 0.18 } else { 0.10 }))
+        .child(Icon::new(IconName::Bell).small().text_color(theme.primary))
+        .into_any_element();
+
+    let open_settings_btn = |primary: bool| {
+        let btn = Button::new("macos-notification-open-settings")
+            .accessibility_id("tuka.settings.notifications.open-settings")
+            .accessibility_label("打开系统通知设置")
+            .small()
+            .icon(Icon::new(IconName::ExternalLink).xsmall())
+            .label("打开设置")
+            .on_click(|_, _, cx| cx.open_url(NOTIFICATIONS_SETTINGS_URL));
+        if primary {
+            btn.primary()
+        } else {
+            btn.secondary()
+        }
+    };
+
+    let mut actions = h_flex().flex_shrink_0().items_center().gap_2();
+    match status {
+        Status::NotDetermined => {
+            actions = actions.child(
+                Button::new("macos-notification-request")
+                    .accessibility_id("tuka.settings.notifications.request")
+                    .accessibility_label("请求系统通知授权")
+                    .small()
+                    .primary()
+                    .label("请求授权")
+                    .on_click(|_, _, cx| permission::request(cx)),
+            );
+        }
+        Status::Allowed => {
+            actions = actions
+                .child(
+                    Button::new("macos-notification-test")
+                        .accessibility_id("tuka.settings.notifications.test")
+                        .accessibility_label("发送测试通知")
+                        .small()
+                        .secondary()
+                        .label("发送测试通知")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            on_test_notification(this, window, cx);
+                        })),
+                )
+                .child(open_settings_btn(false));
+        }
+        Status::Denied => {
+            actions = actions.child(open_settings_btn(true)).child(
+                Button::new("macos-notification-refresh")
+                    .accessibility_id("tuka.settings.notifications.refresh")
+                    .accessibility_label("重新检测通知权限")
+                    .small()
+                    .secondary()
+                    .label("重新检测")
+                    .on_click(|_, _, cx| permission::refresh(cx)),
+            );
+        }
+        Status::Failed => {
+            actions = actions
+                .child(
+                    Button::new("macos-notification-refresh")
+                        .accessibility_id("tuka.settings.notifications.refresh")
+                        .accessibility_label("重新检测通知权限")
+                        .small()
+                        .primary()
+                        .label("重新检测")
+                        .on_click(|_, _, cx| permission::refresh(cx)),
+                )
+                .child(open_settings_btn(false));
+        }
+        Status::Checking => {
+            actions = actions.child(
+                Button::new("macos-notification-checking")
+                    .small()
+                    .secondary()
+                    .disabled(true)
+                    .label("检测中…"),
+            );
+        }
+        Status::Requesting => {
+            actions = actions.child(
+                Button::new("macos-notification-requesting")
+                    .small()
+                    .secondary()
+                    .disabled(true)
+                    .label("等待确认…"),
+            );
+        }
+        Status::Unbundled => {}
+    }
+
+    render_section_card_with_header(
+        "workspace.notifications",
+        "系统通知",
+        "对话完成、失败或需要你回复时通过 macOS 通知中心提醒。",
+        Some(leading_icon),
+        Some(status_badge),
+        cx,
+    )
+    .child(
+        h_flex()
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(description),
+            )
+            .when(status != Status::Unbundled, |row| row.child(actions)),
+    )
+}
+
 pub struct PermissionActions<T: 'static> {
     pub on_open_settings:
         fn(&mut T, crate::macos_permissions::PermissionPane, &mut Window, &mut Context<T>),
@@ -7116,11 +7336,13 @@ pub fn render_macos_permissions_content<T: 'static>(
                     .on_click(cx.listener(move |this, _, _, cx| on_refresh(this, cx))),
             )
             .child(
-                Button::new(SharedString::from(format!("{id_prefix}-macos-permissions-reset")))
-                    .small()
-                    .secondary()
-                    .label("撤销授权")
-                    .on_click(cx.listener(move |this, _, _, cx| on_reset(this, cx))),
+                Button::new(SharedString::from(format!(
+                    "{id_prefix}-macos-permissions-reset"
+                )))
+                .small()
+                .secondary()
+                .label("撤销授权")
+                .on_click(cx.listener(move |this, _, _, cx| on_reset(this, cx))),
             )
             .child(
                 Button::new(SharedString::from(format!("{id_prefix}-macos-permissions-relaunch")))

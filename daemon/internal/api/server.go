@@ -1038,10 +1038,16 @@ func (s *Server) getSession(w http.ResponseWriter, request *http.Request) {
 	if summary.Model == "" {
 		summary.Model = adkbridge.HistoryProvider(history, s.defaultModel())
 	}
+	running := s.sessionRunning(userID, stored.ID())
 	payload := map[string]any{
 		"session": summary,
 		"events":  window.Events,
-		"running": s.sessionRunning(userID, stored.ID()),
+		"running": running,
+	}
+	if !running {
+		if lastErr := s.runs.lastError(userID, sessionID); lastErr != nil {
+			payload["lastRunError"] = lastErr
+		}
 	}
 	payload["canCompact"] = s.cfg.ManualCompaction != nil && s.cfg.ManualCompaction.HasCompactableHistory(stored)
 	if llm := s.cfg.Runtimes[summary.Model].MainLLM; llm != nil {
@@ -1195,12 +1201,6 @@ func (s *Server) renameSession(w http.ResponseWriter, request *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "会话不存在")
 		return
 	}
-	publishedRunStart := false
-	defer func() {
-		if publishedRunStart && s.cfg.Events != nil {
-			s.cfg.Events.Publish("run_finished", map[string]any{"sessionId": sessionID, "source": "desktop"})
-		}
-	}()
 	defer func() {
 		if s.cfg.Steer != nil {
 			s.cfg.Steer.ClearSession(userID, sessionID)
@@ -1276,6 +1276,7 @@ func (s *Server) deleteSession(w http.ResponseWriter, request *http.Request) {
 	if s.cfg.Steer != nil {
 		s.cfg.Steer.ClearSession(userID, sessionID)
 	}
+	s.runs.clearLastError(userID, sessionID)
 	if s.cfg.BrowserSessions != nil {
 		s.cfg.BrowserSessions.CloseSession(userID, sessionID)
 	}
@@ -1293,6 +1294,39 @@ func (s *Server) sessionRunning(userID, sessionID string) bool {
 		return guard.RunActive(s.cfg.AppName, userID, sessionID)
 	}
 	return s.runs.running(userID, sessionID)
+}
+
+// ObserveChannelRun keeps the SSE outcome and the recoverable session error in
+// sync for Feishu, Weixin and scheduled tasks, even with no UI connected.
+func (s *Server) ObserveChannelRun(userID, source string, turn *tukaruntime.ChannelRun) (func(*session.Event), func(error)) {
+	sessionID := turn.SessionID
+	appendEvent, unregister := s.ObserveExternalRun(userID, sessionID, turn.Cancel)
+	if s.cfg.Events != nil {
+		s.cfg.Events.PublishForUser(userID, "run_started", map[string]any{"sessionId": sessionID, "source": source})
+	}
+	return appendEvent, func(runErr error) {
+		// Some runners stop yielding without returning an error on cancellation.
+		// Check before Close, which cancels the context even on success.
+		if runErr == nil {
+			runErr = turn.Context.Err()
+		}
+		payload := map[string]any{"sessionId": sessionID, "source": source, "status": "completed"}
+		if runErr != nil {
+			view := classifyError(runErr)
+			if view.Code == string(contracts.ErrCancelled) {
+				payload["status"] = "cancelled"
+			} else {
+				payload["status"] = "error"
+				payload["error"] = &view
+				s.runs.setLastError(userID, sessionID, view)
+			}
+		}
+		unregister()
+		turn.Close()
+		if s.cfg.Events != nil {
+			s.cfg.Events.PublishForUser(userID, "run_finished", payload)
+		}
+	}
 }
 
 // ObserveExternalRun records a channel-owned run (Feishu or a scheduled task)
@@ -1562,7 +1596,7 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 			if runFinishErr != nil {
 				payload["error"] = runFinishErr
 			}
-			s.cfg.Events.Publish("run_finished", payload)
+			s.cfg.Events.PublishForUser(userID, "run_finished", payload)
 		}
 	}()
 	release, acquired := s.turns.tryAcquire(userID, sessionID)
@@ -1886,7 +1920,7 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 	defer unregister()
 	if s.cfg.Events != nil {
 		publishedRunStart = true
-		s.cfg.Events.Publish("run_started", map[string]any{"sessionId": sessionID, "source": "desktop"})
+		s.cfg.Events.PublishForUser(userID, "run_started", map[string]any{"sessionId": sessionID, "source": "desktop"})
 	}
 	if err := stream.writeEvent("session", map[string]any{
 		"sessionId": sessionID, "title": title, "isNew": isNew, "model": selectedModel,

@@ -1966,6 +1966,69 @@ func TestRunEventsReturnsActivePartialStreamWithCursor(t *testing.T) {
 	}
 }
 
+func TestChannelRunOutcomeAndSessionRecovery(t *testing.T) {
+	hub := NewEventHub()
+	server, service := testServer(t, func(cfg *Config) { cfg.Events = hub })
+	_, events := hub.subscribeWithScope(ScopeLocalAdmin, "owner")
+	_, other := hub.subscribeWithScope(ScopeLocalAdmin, "other")
+	defer hub.Close()
+	const sid = "channel-session"
+	if _, err := service.Create(t.Context(), &session.CreateRequest{
+		AppName: "tuke", UserID: "owner", SessionID: sid,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		source, status string
+		err            error
+		cancel         bool
+	}{
+		{"schedule", "error", context.DeadlineExceeded, false},
+		{"feishu", "completed", nil, false},
+		{"weixin", "error", errors.New("private provider diagnostic"), false},
+		{"weixin", "cancelled", context.Canceled, false},
+		{"schedule", "cancelled", nil, true},
+	} {
+		ctx, cancel := context.WithCancel(t.Context())
+		_, finish := server.ObserveChannelRun("owner", tc.source, &runtime.ChannelRun{
+			SessionID: sid, Context: ctx, Cancel: cancel,
+		})
+		if server.runs.lastError("owner", sid) != nil || !server.sessionRunning("owner", sid) {
+			t.Fatal("new run did not reset the previous outcome")
+		}
+		if tc.cancel {
+			cancel()
+		}
+		finish(tc.err)
+		if ctx.Err() == nil || server.sessionRunning("owner", sid) {
+			t.Fatal("turn was not released")
+		}
+		cancel()
+		if len(events) != 2 || len(other) != 0 {
+			t.Fatalf("unexpected lifecycle: owner=%d other=%d", len(events), len(other))
+		}
+		start, end := <-events, <-events
+		if start.Type != "run_started" || end.Type != "run_finished" || end.Payload["status"] != tc.status ||
+			end.Payload["sessionId"] != sid || end.Payload["source"] != tc.source {
+			t.Fatalf("unexpected events: %+v %+v", start, end)
+		}
+		want, _ := end.Payload["error"].(*ErrorView)
+		if (want != nil) != (tc.status == "error") || (want != nil && (want.Message == "" || strings.Contains(want.Message, "private"))) {
+			t.Fatalf("invalid public error: %#v", want)
+		}
+		req := httptest.NewRequest(http.MethodGet, "/api/chat/sessions/"+sid, nil)
+		setTestIdentity(req, "owner")
+		rec := httptest.NewRecorder()
+		server.ServeHTTP(rec, req)
+		var detail struct {
+			LastRunError *ErrorView `json:"lastRunError"`
+		}
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &detail) != nil || !reflect.DeepEqual(detail.LastRunError, want) {
+			t.Fatalf("session recovery for %s: %d %s", tc.status, rec.Code, rec.Body)
+		}
+	}
+}
+
 func TestObserveExternalRunFeedsRunEvents(t *testing.T) {
 	service := session.InMemoryService()
 	if _, err := service.Create(context.Background(), &session.CreateRequest{
@@ -2266,7 +2329,7 @@ func TestSteerEndpointValidationAndFollowUpContinuation(t *testing.T) {
 	service := session.InMemoryService()
 	steerBroker := hitl.NewSteerBroker()
 	hub := NewEventHub()
-	subID, sub := hub.subscribe()
+	subID, sub := hub.subscribeWithScope(ScopeLocalAdmin, "alice")
 	defer hub.unsubscribe(subID)
 
 	turnStarted := make(chan struct{}, 1)
@@ -2414,12 +2477,16 @@ func TestDeleteSessionPublishesDeletedEvent(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	server.runs.setLastError("alice", "sess-del-1", classifyError(context.DeadlineExceeded))
 	req := httptest.NewRequest(http.MethodDelete, "/api/chat/sessions/sess-del-1", nil)
 	setTestIdentity(req, "alice")
 	rec := httptest.NewRecorder()
 	server.ServeHTTP(rec, req)
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("delete status = %d, want 204, body = %s", rec.Code, rec.Body.String())
+	}
+	if server.runs.lastError("alice", "sess-del-1") != nil {
+		t.Fatal("deleted session retained its last error")
 	}
 
 	select {
@@ -3112,7 +3179,7 @@ func TestRunSSETerminalErrorIsPublishedAndClearedOnNextRun(t *testing.T) {
 	service := session.InMemoryService()
 	hub := NewEventHub()
 	defer hub.Close()
-	_, events := hub.subscribe()
+	_, events := hub.subscribeWithScope(ScopeLocalAdmin, "owner")
 	successStarted := make(chan struct{})
 	finishSuccess := make(chan struct{})
 	fake, err := agent.New(agent.Config{
@@ -3178,6 +3245,18 @@ func TestRunSSETerminalErrorIsPublishedAndClearedOnNextRun(t *testing.T) {
 	}
 	poll := func(wantRunning bool, wantError *ErrorView) {
 		t.Helper()
+		detailReq := httptest.NewRequest(http.MethodGet, "/api/chat/sessions/"+sessionID, nil)
+		setTestIdentity(detailReq, userID)
+		detailRec := httptest.NewRecorder()
+		server.ServeHTTP(detailRec, detailReq)
+		var detail struct {
+			Running      bool       `json:"running"`
+			LastRunError *ErrorView `json:"lastRunError"`
+		}
+		if detailRec.Code != http.StatusOK || json.Unmarshal(detailRec.Body.Bytes(), &detail) != nil ||
+			detail.Running != wantRunning || !reflect.DeepEqual(detail.LastRunError, wantError) {
+			t.Fatalf("session detail status=%d body=%s", detailRec.Code, detailRec.Body)
+		}
 		request := httptest.NewRequest(http.MethodGet, "/api/chat/sessions/"+sessionID+"/run_events", nil)
 		setTestIdentity(request, userID)
 		response := httptest.NewRecorder()

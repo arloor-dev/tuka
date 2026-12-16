@@ -32,6 +32,7 @@ func TestRollbackEndpointOwnershipBusyAndReplay(t *testing.T) {
 	if err := services.Sessions.AppendEvent(ctx, created.Session, e); err != nil {
 		t.Fatal(err)
 	}
+	server.runs.setLastError("owner", "chat", classifyError(context.DeadlineExceeded))
 	for _, tc := range []struct {
 		user, body string
 		busy       bool
@@ -62,6 +63,9 @@ func TestRollbackEndpointOwnershipBusyAndReplay(t *testing.T) {
 		}
 		if tc.status == 200 && !strings.Contains(w.Body.String(), `"events":[]`) {
 			t.Fatalf("not truncated: %s", w.Body.String())
+		}
+		if (server.runs.lastError("owner", "chat") == nil) != (tc.status == 200) {
+			t.Fatalf("only successful rollback should clear the last error (status=%d)", tc.status)
 		}
 	}
 }

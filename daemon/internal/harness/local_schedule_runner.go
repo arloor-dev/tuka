@@ -32,12 +32,11 @@ type hybridScheduleRunner struct {
 	settings     *localsettings.Store
 	feishu       *feishu.Plugin
 	weixin       *weixin.Plugin
-	events       *api.EventHub
 	observeMu    sync.RWMutex
-	observeRun   feishu.RunObserver
+	observeRun   tukaruntime.ChannelRunObserver
 }
 
-func (r *hybridScheduleRunner) SetRunObserver(observer feishu.RunObserver) {
+func (r *hybridScheduleRunner) SetRunObserver(observer tukaruntime.ChannelRunObserver) {
 	if r == nil {
 		return
 	}
@@ -46,7 +45,7 @@ func (r *hybridScheduleRunner) SetRunObserver(observer feishu.RunObserver) {
 	r.observeMu.Unlock()
 }
 
-func (r *hybridScheduleRunner) runObserver() feishu.RunObserver {
+func (r *hybridScheduleRunner) runObserver() tukaruntime.ChannelRunObserver {
 	if r == nil {
 		return nil
 	}
@@ -55,7 +54,7 @@ func (r *hybridScheduleRunner) runObserver() feishu.RunObserver {
 	return r.observeRun
 }
 
-func (r *hybridScheduleRunner) RunScheduled(ctx context.Context, ownerUserID, openID, taskName, sessionTitle, prompt string) (string, error) {
+func (r *hybridScheduleRunner) RunScheduled(ctx context.Context, ownerUserID, openID, taskName, sessionTitle, prompt string) (sessionID string, runErr error) {
 	if strings.TrimSpace(sessionTitle) == "" {
 		sessionTitle = taskName
 	}
@@ -89,15 +88,9 @@ func (r *hybridScheduleRunner) RunScheduled(ctx context.Context, ownerUserID, op
 	if err != nil {
 		return "", err
 	}
-	sessionID := turn.SessionID
-	publishedRunStart := false
-	defer func() {
-		if publishedRunStart && r.events != nil {
-			r.events.Publish("run_finished", map[string]any{"sessionId": sessionID, "source": "schedule"})
-		}
-	}()
 	defer turn.Close()
-	runCtx, cancel := turn.Context, turn.Cancel
+	sessionID = turn.SessionID
+	runCtx := turn.Context
 	_, err = r.sessions.Create(runCtx, &session.CreateRequest{
 		AppName:   r.appName,
 		UserID:    ownerUserID,
@@ -115,26 +108,20 @@ func (r *hybridScheduleRunner) RunScheduled(ctx context.Context, ownerUserID, op
 	}
 	var appendLive func(*session.Event)
 	if observer := r.runObserver(); observer != nil {
-		appendEvent, releaseObserver := observer(ownerUserID, sessionID, cancel)
-		if releaseObserver != nil {
-			defer releaseObserver()
-		}
-		appendLive = appendEvent
-	}
-	if r.events != nil {
-		publishedRunStart = true
-		r.events.Publish("run_started", map[string]any{"sessionId": sessionID, "source": "schedule"})
+		var finish func(error)
+		appendLive, finish = observer(ownerUserID, "schedule", turn)
+		defer func() { finish(runErr) }()
 	}
 	runPrompt := fmt.Sprintf("这是定时任务「%s」的自动执行。请按下面的指令完成，并把结果整理成清晰易读的 Markdown。\n\n%s", taskName, prompt)
 	input := genai.NewContentFromText(runPrompt, genai.RoleUser)
 	runCtx = rt.MainLLM.BindDefault(runCtx)
 	var finalAnswer, lastAnswer string
-	for event, runErr := range rt.Runner.Run(runCtx, ownerUserID, sessionID, input, agent.RunConfig{
+	for event, eventErr := range rt.Runner.Run(runCtx, ownerUserID, sessionID, input, agent.RunConfig{
 		StreamingMode: agent.StreamingModeSSE,
 		MaxLLMCalls:   300,
 	}, runner.WithYieldUserMessage()) {
-		if runErr != nil {
-			return sessionID, runErr
+		if eventErr != nil {
+			return sessionID, eventErr
 		}
 		if event != nil {
 			if appendLive != nil {

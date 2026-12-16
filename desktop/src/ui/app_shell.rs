@@ -3,6 +3,8 @@ use crate::api::types::*;
 use crate::autostart::AutostartStatus;
 use crate::macos_permissions::{self, MacOsPermissionStatus};
 use crate::markdown::incremental::IncrementalMarkdownDoc;
+#[cfg(target_os = "macos")]
+use crate::notifications::permission as notification_permission;
 use crate::sidecar::SidecarManager;
 use crate::state::message_queue::MessageQueue;
 use crate::state::session_vm::{DisplayTurn, SessionViewModel, ToolCallItem, WorkCommand};
@@ -587,6 +589,16 @@ impl TukaApp {
         });
 
         let mut subs = Vec::new();
+        #[cfg(target_os = "macos")]
+        subs.push(
+            cx.observe_global::<notification_permission::Permission>(|this, cx| {
+                if this.active_page == ActivePage::Settings
+                    && this.settings_tab == SettingsTab::Workspace
+                {
+                    this.notify_if_visible(cx);
+                }
+            }),
+        );
         subs.push(cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() && this.macos_permissions.supported {
                 this.cancel_floating_drag_bar();
@@ -1219,6 +1231,7 @@ impl TukaApp {
     pub fn restore_reopen_state(
         &mut self,
         state: WindowReopenState,
+        notification_session: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1234,11 +1247,19 @@ impl TukaApp {
             self.composer_input
                 .update(cx, |s, cx| s.set_value(state.composer_text, window, cx));
         }
-        if !state.session_id.is_empty() {
+        // Preserve the previous composer's ownership, but only replay the target.
+        if let Some(session_id) = notification_session {
+            self.open_session_from_notification(session_id, cx);
+        } else if !state.session_id.is_empty() {
             self.reload_session(state.session_id, None, cx);
         } else {
             self.refresh_workspace(cx);
         }
+    }
+
+    /// Opens the conversation targeted by a clicked macOS notification.
+    pub fn open_session_from_notification(&mut self, session_id: String, cx: &mut Context<Self>) {
+        self.load_session(session_id, cx);
     }
 
     fn set_banner(&mut self, msg: impl Into<String>, is_error: bool, cx: &mut Context<Self>) {
@@ -3016,8 +3037,8 @@ impl TukaApp {
                             {
                                 if evt.payload["source"] == "manual_compaction" {
                                     this.compacting_sessions.remove(sid);
-                                    this.run_notices.remove(sid);
                                 }
+                                this.run_notices.remove(sid);
                                 this.running_sessions.insert(sid.to_string());
                                 this.ensure_active_session_metadata(sid.to_string(), cx);
                                 if this.current_vm.session_id == sid
@@ -3443,6 +3464,10 @@ impl TukaApp {
     }
 
     fn refresh_macos_permissions(&mut self, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        if self.active_page == ActivePage::Settings && self.settings_tab == SettingsTab::Workspace {
+            notification_permission::refresh(cx);
+        }
         let status = macos_permissions::check_permissions();
         let changed = status != self.macos_permissions;
         self.permission_restart_highlighted |=
@@ -3828,10 +3853,10 @@ impl TukaApp {
     }
 
     fn open_settings_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
-        if tab == SettingsTab::Workspace && self.macos_permissions.supported {
-            self.refresh_macos_permissions(cx);
-        }
         if self.active_page == ActivePage::Settings && self.settings_tab == tab {
+            if tab == SettingsTab::Workspace && self.macos_permissions.supported {
+                self.refresh_macos_permissions(cx);
+            }
             return;
         }
         if self.confirm_discard(move |this, _, cx| this.open_settings_tab(tab, cx), cx) {
@@ -3840,6 +3865,9 @@ impl TukaApp {
         self.clear_remote_sensitive();
         self.active_page = ActivePage::Settings;
         self.settings_tab = tab;
+        if tab == SettingsTab::Workspace && self.macos_permissions.supported {
+            self.refresh_macos_permissions(cx);
+        }
         self.autostart_status = crate::autostart::status();
         self.record_nav(NavEntry::Settings(tab));
         if tab == SettingsTab::Models {
@@ -4601,7 +4629,18 @@ impl TukaApp {
                         if !is_running {
                             this.running_sessions.remove(&sid);
                             this.cancelling_sessions.remove(&sid);
-                            this.send_next_queued_message(sid.clone(), cx);
+                            if let Some(error) = detail.last_run_error {
+                                // No window may have been listening when this turn failed.
+                                // Keep any newer, more specific live notice and don't drain
+                                // the outbox simply because the user opened a failed turn.
+                                if error.code != "cancelled" && !error.message.trim().is_empty() {
+                                    this.run_notices
+                                        .entry(sid.clone())
+                                        .or_insert((error.message, false));
+                                }
+                            } else {
+                                this.send_next_queued_message(sid.clone(), cx);
+                            }
                         }
                         this.refresh_workspace(cx);
                         if is_running {
@@ -4965,6 +5004,8 @@ impl TukaApp {
             let Some(id) = self.message_queue.push(request) else {
                 return;
             };
+            #[cfg(target_os = "macos")]
+            notification_permission::on_message(cx);
             self.work.plan_mode = false;
             self.composer_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
@@ -5374,6 +5415,8 @@ impl TukaApp {
     }
 
     fn start_run_request(&mut self, req: RunSSERequest, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        notification_permission::on_message(cx);
         self.chat_models.dirty = false;
         self.run_notices.remove(&self.current_vm.session_id);
         self.chat_models
@@ -18446,9 +18489,22 @@ impl TukaApp {
                     cx.notify();
                 },
             );
-            v_flex()
-                .gap_4()
-                .child(update_card)
+            let mut workspace_cards = v_flex().gap_4().child(update_card);
+            #[cfg(target_os = "macos")]
+            {
+                workspace_cards = workspace_cards.child(render_notification_card(
+                    cx,
+                    |this, _, cx| {
+                        notification_permission::test_notification(cx);
+                        this.set_banner(
+                            "已发送测试通知；若未弹出，请检查系统通知样式或专注模式",
+                            false,
+                            cx,
+                        );
+                    },
+                ));
+            }
+            workspace_cards
                 .when(self.macos_permissions.supported, |body| {
                     body.child(
                         render_section_card(

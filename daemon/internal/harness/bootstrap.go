@@ -207,14 +207,14 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 	questionBroker := hitl.NewBroker()
 	questionBroker.AddHooks(hitl.Hooks{
 		OnRequested: func(q hitl.PendingQuestion) {
-			eventHub.Publish("user_question_requested", map[string]any{
+			eventHub.PublishForUser(q.UserID, "user_question_requested", map[string]any{
 				"sessionId": q.SessionID,
 				"requestId": q.RequestID,
 				"question":  q,
 			})
 		},
 		OnResolved: func(q hitl.PendingQuestion, res hitl.Resolution) {
-			eventHub.Publish("user_question_resolved", map[string]any{
+			eventHub.PublishForUser(q.UserID, "user_question_resolved", map[string]any{
 				"sessionId": q.SessionID,
 				"requestId": q.RequestID,
 				"status":    res.Status,
@@ -829,9 +829,6 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 			OnBindRequest: func(openID, code string) {
 				eventHub.Publish("feishu_bind_request", map[string]any{"openId": openID, "code": code})
 			},
-			OnRunEvent: func(kind, sessionID, source string) {
-				eventHub.Publish(kind, map[string]any{"sessionId": sessionID, "source": source})
-			},
 			OnTitleUpdated: func(sessionID, title string) {
 				eventHub.Publish("session_title_updated", map[string]any{"sessionId": sessionID, "title": title})
 			},
@@ -900,9 +897,6 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 			OnLoginUpdated: func(st weixin.LoginState) {
 				eventHub.PublishLocalAdmin("weixin_login_updated", map[string]any{"login": st})
 			},
-			OnRunEvent: func(kind, sessionID, source string) {
-				eventHub.Publish(kind, map[string]any{"sessionId": sessionID, "source": source})
-			},
 			OnTitleUpdated: func(sessionID, title string) {
 				eventHub.Publish("session_title_updated", map[string]any{"sessionId": sessionID, "title": title})
 			},
@@ -933,7 +927,6 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		settings:     settingsStore,
 		feishu:       app.feishu,
 		weixin:       app.weixin,
-		events:       eventHub,
 	}
 	app.scheduler = scheduletask.NewScheduler(scheduleService, schedRunner, logger)
 	app.scheduler.SetOnFinished(func(task scheduletask.Task, status, sessionID, lastError string) {
@@ -1089,12 +1082,12 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 	}
 	recordEarlyToolResult = productAPI.RecordEarlyToolResult
 	if app.feishu != nil {
-		app.feishu.SetRunObserver(productAPI.ObserveExternalRun)
+		app.feishu.SetRunObserver(productAPI.ObserveChannelRun)
 	}
 	if app.weixin != nil {
-		app.weixin.SetRunObserver(productAPI.ObserveExternalRun)
+		app.weixin.SetRunObserver(productAPI.ObserveChannelRun)
 	}
-	schedRunner.SetRunObserver(productAPI.ObserveExternalRun)
+	schedRunner.SetRunObserver(productAPI.ObserveChannelRun)
 	app.headless = cfg.Headless
 	app.remoteInitCfg = cfg.HTTP.RemoteAccess
 	if !cfg.Headless && (app.remoteInitCfg.Enabled || app.remoteInitCfg.Tunnel.Enabled) {

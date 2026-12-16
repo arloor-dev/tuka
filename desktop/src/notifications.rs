@@ -1,0 +1,468 @@
+use crate::api::client::ApiClient;
+use crate::api::types::{GlobalEvent, PendingQuestion};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::time::Duration;
+
+pub mod permission;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationKind {
+    RunFinished,
+    Question,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopNotification {
+    pub kind: NotificationKind,
+    pub session_id: String,
+    pub title: String,
+    pub body: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum NotificationCommand {
+    Show(DesktopNotification),
+    Dismiss(String),
+}
+
+#[derive(Default)]
+struct NotificationState {
+    // Only outstanding questions need tracking. Completion replaces the same tag.
+    questions: HashMap<String, String>,
+}
+
+fn normalize_text(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn truncate_text(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max_chars).collect();
+    out.push('…');
+    out
+}
+
+fn notification_for_run_finished(session_id: &str, payload: &Value) -> Option<DesktopNotification> {
+    let status = payload.get("status").and_then(Value::as_str);
+    let error = payload.get("error").filter(|value| !value.is_null());
+    let error_code = error
+        .and_then(|err| err.get("code"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if status == Some("cancelled") || error_code.eq_ignore_ascii_case("cancelled") {
+        return None;
+    }
+    let (title, body) = if status == Some("error") || error.is_some() {
+        let message = error
+            .and_then(|err| err.get("message"))
+            .and_then(Value::as_str)
+            .map(normalize_text)
+            .unwrap_or_default();
+        let body = if message.is_empty() {
+            "AI 任务未能完成，点击查看详情".to_string()
+        } else {
+            truncate_text(&message, 120)
+        };
+        ("Tuka 对话失败", body)
+    } else if status == Some("completed") {
+        ("Tuka 对话已完成", "AI 回复已完成，点击返回对话".to_string())
+    } else {
+        // Older channel events carry no outcome. Do not announce success.
+        return None;
+    };
+    Some(DesktopNotification {
+        kind: NotificationKind::RunFinished,
+        session_id: session_id.to_string(),
+        title: title.to_string(),
+        body,
+    })
+}
+
+fn notification_for_question(pending: &PendingQuestion) -> DesktopNotification {
+    let first_question = pending
+        .questions
+        .iter()
+        .map(|item| normalize_text(&item.question))
+        .find(|text| !text.is_empty());
+    let mut body = match first_question {
+        Some(text) => truncate_text(&text, 120),
+        None => "AI 正在等待你的回复，点击返回对话".to_string(),
+    };
+    if pending.questions.len() > 1 {
+        body.push_str(&format!("（共 {} 个问题）", pending.questions.len()));
+    }
+    DesktopNotification {
+        kind: NotificationKind::Question,
+        session_id: pending.session_id.trim().to_owned(),
+        title: "Tuka 需要你的回复".to_string(),
+        body,
+    }
+}
+
+impl NotificationState {
+    // The global stream does not replay events missed during a disconnect.
+    fn reconcile(&mut self, pending: &[PendingQuestion]) -> Vec<NotificationCommand> {
+        let mut commands = Vec::new();
+        self.questions.retain(|sid, request| {
+            let live = pending
+                .iter()
+                .any(|q| q.session_id == *sid && q.request_id == *request);
+            if !live {
+                commands.push(NotificationCommand::Dismiss(sid.clone()));
+            }
+            live
+        });
+        commands
+    }
+
+    fn handle(&mut self, event: &GlobalEvent) -> Option<NotificationCommand> {
+        let payload = &event.payload;
+        if event.event_type == "user_question_requested" {
+            let pending: PendingQuestion =
+                serde_json::from_value(payload.get("question")?.clone()).ok()?;
+            if pending.session_id.trim().is_empty() || pending.request_id.trim().is_empty() {
+                return None;
+            }
+            let notification = notification_for_question(&pending);
+            self.questions
+                .insert(notification.session_id.clone(), pending.request_id);
+            return Some(NotificationCommand::Show(notification));
+        }
+        let sid = payload.get("sessionId")?.as_str()?.trim();
+        if sid.is_empty() {
+            return None;
+        }
+        match event.event_type.as_str() {
+            "user_question_resolved" => {
+                // A late resolution must not dismiss the next question or a result.
+                if self.questions.get(sid)? != payload.get("requestId")?.as_str()? {
+                    return None;
+                }
+            }
+            "run_finished" if payload["source"] != "manual_compaction" => {
+                if let Some(notification) = notification_for_run_finished(sid, payload) {
+                    self.questions.remove(sid);
+                    return Some(NotificationCommand::Show(notification));
+                }
+            }
+            "run_started" => {}
+            "session_deleted" => {
+                self.questions.remove(sid);
+                return Some(NotificationCommand::Dismiss(sid.to_owned()));
+            }
+            _ => return None,
+        }
+        self.questions
+            .remove(sid)
+            .map(|_| NotificationCommand::Dismiss(sid.to_owned()))
+    }
+}
+
+/// Subscribes to the daemon's global event stream independently from any window so that
+/// notifications still fire when the main window has been parked in the menu bar/tray.
+pub fn spawn_event_watcher(
+    rt: tokio::runtime::Handle,
+    api: ApiClient,
+    notifications: async_channel::Sender<NotificationCommand>,
+) {
+    rt.spawn(async move {
+        let (event_tx, event_rx) = async_channel::bounded::<GlobalEvent>(64);
+        let snapshot_api = api.clone();
+        let forward = tokio::spawn(async move {
+            let mut state = NotificationState::default();
+            while let Ok(event) = event_rx.recv().await {
+                // Reconcile before handling buffered events so a newer question
+                // or completion cannot be removed by an older snapshot.
+                if event.event_type == "global_connected" && !state.questions.is_empty() {
+                    let snapshot = snapshot_api.list_pending_questions();
+                    if let Ok(Ok(pending)) =
+                        tokio::time::timeout(Duration::from_secs(3), snapshot).await
+                    {
+                        for command in state.reconcile(&pending) {
+                            if notifications.send(command).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if let Some(command) = state.handle(&event)
+                    && notifications.send(command).await.is_err()
+                {
+                    break;
+                }
+            }
+        });
+        loop {
+            if event_tx.is_closed() {
+                break;
+            }
+            if let Err(err) = api.subscribe_global_events(event_tx.clone()).await {
+                tracing::debug!(error = %err, "notification event stream disconnected");
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        forward.abort();
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn event(event_type: &str, payload: Value) -> GlobalEvent {
+        GlobalEvent {
+            event_type: event_type.to_string(),
+            payload,
+            timestamp: String::new(),
+        }
+    }
+
+    fn notification_for_event(event: &GlobalEvent) -> Option<DesktopNotification> {
+        match NotificationState::default().handle(event) {
+            Some(NotificationCommand::Show(notification)) => Some(notification),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn run_finished_creates_completion_notification() {
+        let notif = notification_for_event(&event(
+            "run_finished",
+            json!({"sessionId": "s1", "source": "desktop", "status": "completed"}),
+        ))
+        .expect("notification");
+        assert_eq!(notif.kind, NotificationKind::RunFinished);
+        assert_eq!(notif.session_id, "s1");
+        assert_eq!(notif.title, "Tuka 对话已完成");
+        assert!(notif.body.contains("点击"));
+    }
+
+    #[test]
+    fn run_finished_skips_manual_compaction_and_cancelled_runs() {
+        for payload in [
+            json!({"sessionId": "s1", "source": "manual_compaction", "status": "completed"}),
+            json!({"sessionId": "s1", "source": "desktop", "status": "cancelled"}),
+            json!({"sessionId": "s1", "status": "error", "error": {"code": "cancelled", "message": "stopped"}}),
+            json!({"sessionId": "", "status": "completed"}),
+            json!({"sessionId": "s1", "source": "schedule"}),
+            json!({"sessionId": "s1", "status": "unknown"}),
+        ] {
+            assert_eq!(
+                notification_for_event(&event("run_finished", payload)),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn run_finished_reports_failure_message() {
+        let notif = notification_for_event(&event(
+            "run_finished",
+            json!({
+                "sessionId": "s2",
+                "status": "error",
+                "error": {"code": "provider_error", "message": "模型请求失败\n请稍后重试"}
+            }),
+        ))
+        .expect("notification");
+        assert_eq!(notif.title, "Tuka 对话失败");
+        assert_eq!(notif.body, "模型请求失败 请稍后重试");
+    }
+
+    #[test]
+    fn question_event_uses_question_text_and_counts_extra_questions() {
+        let notif = notification_for_event(&event(
+            "user_question_requested",
+            json!({
+                "sessionId": "s3",
+                "requestId": "q1",
+                "question": {
+                    "requestId": "q1",
+                    "sessionId": "s3",
+                    "questions": [
+                        {"id": "1", "question": "  是否继续部署？  "},
+                        {"id": "2", "question": "另一个问题"}
+                    ]
+                }
+            }),
+        ))
+        .expect("notification");
+        assert_eq!(notif.kind, NotificationKind::Question);
+        assert_eq!(notif.session_id, "s3");
+        assert_eq!(notif.title, "Tuka 需要你的回复");
+        assert_eq!(notif.body, "是否继续部署？（共 2 个问题）");
+    }
+
+    #[test]
+    fn question_event_falls_back_when_question_text_is_missing() {
+        let notif = notification_for_event(&event(
+            "user_question_requested",
+            json!({
+                "question": {
+                    "requestId": "q1",
+                    "sessionId": "s4",
+                    "questions": []
+                }
+            }),
+        ))
+        .expect("notification");
+        assert!(notif.body.contains("等待你的回复"));
+    }
+
+    #[test]
+    fn unknown_and_malformed_events_are_ignored() {
+        assert_eq!(
+            notification_for_event(&event("run_started", json!({"sessionId": "s1"}))),
+            None
+        );
+        assert_eq!(
+            notification_for_event(&event("user_question_requested", json!({}))),
+            None
+        );
+    }
+
+    #[test]
+    fn only_the_current_question_can_be_dismissed_by_resolution() {
+        let mut state = NotificationState::default();
+        let requested = |id: &str| {
+            event(
+                "user_question_requested",
+                json!({
+                    "question": {"sessionId": "s", "requestId": id, "questions": []}
+                }),
+            )
+        };
+        let resolved = |id: &str| {
+            event(
+                "user_question_resolved",
+                json!({"sessionId": "s", "requestId": id}),
+            )
+        };
+        for id in ["a", "b"] {
+            assert!(matches!(
+                state.handle(&requested(id)),
+                Some(NotificationCommand::Show(_))
+            ));
+        }
+        assert_eq!(state.handle(&resolved("a")), None);
+        assert_eq!(
+            state.handle(&resolved("b")),
+            Some(NotificationCommand::Dismiss("s".into()))
+        );
+        assert_eq!(state.handle(&resolved("b")), None);
+        state.handle(&requested("c"));
+        assert!(matches!(
+            state.handle(&event(
+                "run_finished",
+                json!({"sessionId": "s", "status": "completed"})
+            )),
+            Some(NotificationCommand::Show(_))
+        ));
+        assert_eq!(state.handle(&resolved("c")), None);
+    }
+
+    #[test]
+    fn cancellation_retracts_a_pending_question_even_without_resolution() {
+        for payload in [
+            json!({"sessionId":"s", "status":"cancelled"}),
+            json!({"sessionId":"s", "status":"error", "error":{"code":"cancelled"}}),
+            json!({"sessionId":"s", "source":"schedule"}),
+        ] {
+            let mut state = NotificationState::default();
+            state.handle(&event(
+                "user_question_requested",
+                json!({"question":{"sessionId":"s", "requestId":"q"}}),
+            ));
+            assert_eq!(
+                state.handle(&event("run_finished", payload)),
+                Some(NotificationCommand::Dismiss("s".into()))
+            );
+            assert!(state.questions.is_empty());
+        }
+    }
+
+    #[test]
+    fn reconnect_only_retracts_questions_no_longer_pending() {
+        let mut state = NotificationState::default();
+        for sid in ["a", "b"] {
+            state.handle(&event(
+                "user_question_requested",
+                json!({
+                    "question": {"sessionId": sid, "requestId": "q"}
+                }),
+            ));
+        }
+        let live = serde_json::from_value(json!({"sessionId":"b", "requestId":"q"})).unwrap();
+        assert_eq!(
+            state.reconcile(&[live]),
+            [NotificationCommand::Dismiss("a".into())]
+        );
+        assert_eq!(
+            state.reconcile(&[]),
+            [NotificationCommand::Dismiss("b".into())]
+        );
+        assert!(state.reconcile(&[]).is_empty());
+    }
+
+    #[test]
+    fn truncates_long_text_with_ellipsis() {
+        let text = "一".repeat(130);
+        let truncated = truncate_text(&text, 120);
+        assert_eq!(truncated.chars().count(), 121);
+        assert!(truncated.ends_with('…'));
+    }
+
+    #[test]
+    fn event_watcher_forwards_notifications_from_global_sse() {
+        use crate::api::client::ApiClient;
+        use crate::sidecar::DaemonEndpoint;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake daemon");
+        let addr = listener.local_addr().expect("fake daemon addr");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept event stream client");
+            let mut request = [0u8; 2048];
+            let _ = stream.read(&mut request);
+            let payload = r#"{"type":"run_finished","timestamp":"","payload":{"sessionId":"s-live","source":"desktop","status":"completed"}}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\nevent: run_finished\ndata: {payload}\n\n"
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        });
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("build test runtime");
+        let api = ApiClient::new(DaemonEndpoint {
+            base_url: format!("http://{addr}"),
+            token: "test-token".to_string(),
+            data_dir: String::new(),
+            managed: false,
+        });
+        let (tx, rx) = async_channel::unbounded();
+        spawn_event_watcher(rt.handle().clone(), api, tx);
+        let notification = rt
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                    .await
+                    .expect("notification timeout")
+            })
+            .expect("notification channel closed");
+        let NotificationCommand::Show(notification) = notification else {
+            panic!("expected a completion notification");
+        };
+        assert_eq!(notification.session_id, "s-live");
+        assert_eq!(notification.title, "Tuka 对话已完成");
+        server.join().expect("fake daemon thread");
+        rt.shutdown_background();
+    }
+}
