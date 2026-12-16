@@ -4,6 +4,7 @@ import com.anonymous.stocknative.nativeapp.core.network.ApiException
 import java.io.IOException
 import java.net.SocketTimeoutException
 import kotlinx.coroutines.CancellationException
+import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -100,5 +101,27 @@ class TukaTargetHealthTest {
         assertEquals(1_000L, nextOnlineHealthCheckDelayMs(lastCheckedAtMs = 20_000L, nowMs = 50_000L, intervalMs = 20_000L))
         assertEquals(1_000L, nextOnlineHealthCheckDelayMs(lastCheckedAtMs = 30_500L, nowMs = 50_000L, intervalMs = 20_000L))
         assertEquals(20_000L, nextOnlineHealthCheckDelayMs(lastCheckedAtMs = 60_000L, nowMs = 50_000L, intervalMs = 20_000L))
+    }
+
+    @Test
+    fun `error message parses nested error objects without leaking serialization exceptions`() {
+        val json = Json
+        assertEquals(
+            "目标 Tuka 实例离线",
+            parseTukaErrorMessage(
+                json,
+                """{"error":{"code":"instance_offline","message":"tunnel instance offline"}}""",
+                503,
+            ),
+        )
+        assertEquals("bad gateway", parseTukaErrorMessage(json, """{"error":"bad gateway"}""", 502))
+        assertEquals(
+            "Tuka Token 无效或已过期（401）",
+            parseTukaErrorMessage(json, """{"error":{"code":"unauthorized"}}""", 401),
+        )
+        assertEquals(
+            "请求失败(503)",
+            parseTukaErrorMessage(json, "<html>service unavailable</html>", 503),
+        )
     }
 }

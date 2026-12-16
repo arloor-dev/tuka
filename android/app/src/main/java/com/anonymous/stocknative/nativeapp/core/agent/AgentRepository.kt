@@ -25,6 +25,9 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -153,7 +156,8 @@ class AgentRepository(
             val msg = when {
                 requiresLogin -> err.message ?: "登录状态已失效，请重新登录后使用云端默认 Tuka"
                 isAuth -> err.message ?: "目标 Tuka 鉴权失败，请检查 Token"
-                else -> err.message ?: "无法连接到目标 Tuka"
+                err is ApiException -> err.message ?: "无法连接到目标 Tuka"
+                else -> "无法连接到目标 Tuka"
             }
             healthRegistry.recordFailure(
                 target = target,
@@ -890,22 +894,40 @@ class AgentRepository(
         )
     }
 
-    private fun errorMessage(body: String, code: Int): String {
-        val record = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull()
-        val fromBody = listOf("message", "error", "detail")
-            .firstNotNullOfOrNull { key ->
-                record?.get(key)?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
-            }
-        return fromBody ?: when (code) {
-            401 -> "Tuka Token 无效或已过期（401）"
-            404 -> "目标资源不存在（404）"
-            else -> "请求失败($code)"
-        }
-    }
+    private fun errorMessage(body: String, code: Int): String =
+        parseTukaErrorMessage(json, body, code)
 
     companion object {
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
     }
+}
+
+internal fun parseTukaErrorMessage(json: Json, body: String, code: Int): String {
+    val root = runCatching { json.parseToJsonElement(body) }.getOrNull()
+    val errorObject = (root as? JsonObject)?.get("error") as? JsonObject
+    val errorCode = (errorObject?.get("code") as? JsonPrimitive)?.contentOrNull
+    if (errorCode == "instance_offline") {
+        return "目标 Tuka 实例离线"
+    }
+    val fromBody = extractErrorMessage(root)
+    return fromBody ?: when (code) {
+        401 -> "Tuka Token 无效或已过期（401）"
+        404 -> "目标资源不存在（404）"
+        else -> "请求失败($code)"
+    }
+}
+
+private fun extractErrorMessage(element: JsonElement?): String? {
+    if (element == null) return null
+    if (element is JsonPrimitive) {
+        return element.takeIf { it.isString }?.contentOrNull?.takeIf { it.isNotBlank() }
+    }
+    if (element !is JsonObject) return null
+    for (key in listOf("message", "error", "detail", "msg")) {
+        val text = element[key]?.let(::extractErrorMessage)?.takeIf { it.isNotBlank() }
+        if (text != null) return text
+    }
+    return null
 }
 
 internal fun readRawSseFrames(
