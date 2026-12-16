@@ -29,13 +29,39 @@ func newTestShellService(t *testing.T, cfg ShellServiceConfig) *ShellService {
 func TestResolveShellUnixFallbackChain(t *testing.T) {
 	cases := []struct {
 		name      string
+		goos      string
 		available map[string]string
 		wantPath  string
 		wantKind  shellKind
 		wantLabel string
 	}{
 		{
+			name:      "prefers zsh when present",
+			goos:      "darwin",
+			available: map[string]string{"bash": "/bin/bash", "zsh": "/bin/zsh", "sh": "/bin/sh"},
+			wantPath:  "/bin/zsh",
+			wantKind:  shellKindZsh,
+			wantLabel: "zsh",
+		},
+		{
+			name:      "falls back to bash when zsh is absent",
+			goos:      "darwin",
+			available: map[string]string{"bash": "/bin/bash", "sh": "/bin/sh"},
+			wantPath:  "/bin/bash",
+			wantKind:  shellKindBash,
+			wantLabel: "bash",
+		},
+		{
+			name:      "falls back to sh when zsh and bash are absent",
+			goos:      "darwin",
+			available: map[string]string{"sh": "/bin/sh"},
+			wantPath:  "/bin/sh",
+			wantKind:  shellKindSh,
+			wantLabel: "sh",
+		},
+		{
 			name:      "prefers bash when present",
+			goos:      "linux",
 			available: map[string]string{"bash": "/bin/bash", "zsh": "/bin/zsh", "sh": "/bin/sh"},
 			wantPath:  "/bin/bash",
 			wantKind:  shellKindBash,
@@ -43,6 +69,7 @@ func TestResolveShellUnixFallbackChain(t *testing.T) {
 		},
 		{
 			name:      "falls back to zsh when bash is absent",
+			goos:      "linux",
 			available: map[string]string{"zsh": "/bin/zsh", "sh": "/bin/sh"},
 			wantPath:  "/bin/zsh",
 			wantKind:  shellKindZsh,
@@ -50,6 +77,7 @@ func TestResolveShellUnixFallbackChain(t *testing.T) {
 		},
 		{
 			name:      "falls back to sh when bash and zsh are absent",
+			goos:      "linux",
 			available: map[string]string{"sh": "/bin/sh"},
 			wantPath:  "/bin/sh",
 			wantKind:  shellKindSh,
@@ -58,14 +86,14 @@ func TestResolveShellUnixFallbackChain(t *testing.T) {
 	}
 
 	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run(tc.goos+"/"+tc.name, func(t *testing.T) {
 			lookPath := func(name string) (string, error) {
 				if p, ok := tc.available[name]; ok {
 					return p, nil
 				}
 				return "", exec.ErrNotFound
 			}
-			gotPath, gotKind, gotLabel, err := resolveShell("darwin", "", lookPath, func(string) string { return "" })
+			gotPath, gotKind, gotLabel, err := resolveShell(tc.goos, "", lookPath, nil)
 			if err != nil {
 				t.Fatalf("resolveShell: %v", err)
 			}
@@ -368,7 +396,9 @@ func TestShellRunTimesOutProcessGroup(t *testing.T) {
 		MaxTimeout:     time.Second,
 	})
 	started := time.Now()
-	output, err := service.Run(context.Background(), ShellInput{Command: "sleep 10 & wait"})
+	// A shell waiting on a killed background job can exit successfully before
+	// SIGKILL reaches it. Keep the group leader blocked in sleep instead.
+	output, err := service.Run(context.Background(), ShellInput{Command: "sleep 10 & exec sleep 10"})
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}

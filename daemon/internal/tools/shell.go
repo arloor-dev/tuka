@@ -68,7 +68,7 @@ type ShellServiceConfig struct {
 	// LocalEnvironment preserves local developer paths and home, excluding provider credentials.
 	LocalEnvironment bool
 	// Executable optionally pins a specific shell binary. When empty, Tuka
-	// auto-detects the local shell (Unix: bash -> zsh -> sh; Windows: pwsh -> powershell -> cmd).
+	// prefers zsh on macOS, pwsh on Windows, and bash on other platforms.
 	Executable       string
 	WorkingDirectory string
 	// SandboxExecutable re-executes Tuka as a Landlock launcher. When it is
@@ -254,12 +254,15 @@ func resolveShell(goos, configured string, lookPath func(string) (string, error)
 	}
 
 	var candidates []string
-	if goos == "windows" {
+	switch goos {
+	case "darwin":
+		candidates = []string{"zsh", "bash", "sh"}
+	case "windows":
 		candidates = []string{"pwsh", "powershell", "cmd"}
 		if comSpec := strings.TrimSpace(getenv("ComSpec")); comSpec != "" {
 			candidates = append(candidates, comSpec)
 		}
-	} else {
+	default:
 		candidates = []string{"bash", "zsh", "sh"}
 	}
 
