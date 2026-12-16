@@ -36,6 +36,34 @@ services:
       - no-new-privileges:true
     mem_limit: 256m
 
+  tuka-relay:
+    image: quay.io/arloor/app:tuka-relay
+    restart: unless-stopped
+    network_mode: host
+    # 仅引入隧道实例密钥（权限 0600，不入 Git）；不继承业务服务的 HTTP 代理环境变量。
+    # 文件内容示例（占位符，切勿提交真实值）：
+    #   TUKA_RELAY_INSTANCES=node-a=<secret-a>,node-b=<secret-b>
+    # 不设置 TUKA_RELAY_DEFAULT_INSTANCE，业务请求必须指定 /i/<实例>/。
+    env_file:
+      - /etc/stock-stack/tuka-tunnel.env
+    environment:
+      TUKA_RELAY_LISTEN: 127.0.0.1:4580
+      # 部署时将示例域名和下方 source 替换为实际证书域名和证书输出目录。
+      TUKA_RELAY_TLS_SERVER_NAME: relay.example.com
+      TUKA_RELAY_TLS_CERT_FILE: /run/tuka-relay-tls/fullchain.cer
+      TUKA_RELAY_TLS_KEY_FILE: /run/tuka-relay-tls/key
+    # 复用 proxy.service 的 ACME 输出目录，续期后 relay 自动重读。
+    volumes:
+      - type: bind
+        source: /etc/tuka-relay/tls
+        target: /run/tuka-relay-tls
+        read_only: true
+        bind:
+          create_host_path: false
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 400m
+
   android-bff:
     image: quay.io/arloor/app:tuka-android-bff
     restart: unless-stopped

@@ -597,6 +597,21 @@ impl Default for ContextSettings {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TunnelSettingsView {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub relay_url: String,
+    #[serde(default)]
+    pub instance_id: String,
+    #[serde(default)]
+    pub has_secret: bool,
+    #[serde(default)]
+    pub secret_masked: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteAccessSettingsView {
@@ -612,6 +627,23 @@ pub struct RemoteAccessSettingsView {
     pub public_base_url: String,
     #[serde(default)]
     pub allowed_origins: Vec<String>,
+    #[serde(default)]
+    pub tunnel: TunnelSettingsView,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TunnelRuntimeStatus {
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub relay_url: String,
+    #[serde(default)]
+    pub instance_id: String,
+    #[serde(default)]
+    pub connected_at: String,
+    #[serde(default)]
+    pub last_error: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
@@ -629,6 +661,15 @@ pub struct RemoteRuntimeStatus {
     pub public_base_url: String,
     #[serde(default)]
     pub last_error: String,
+    #[serde(default)]
+    pub tunnel: TunnelRuntimeStatus,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TunnelSecretReveal {
+    #[serde(default)]
+    pub secret: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -1076,8 +1117,48 @@ pub struct WorkspaceGitDiff {
 mod tests {
     use super::{
         ModelsResponse, OpenAiOAuthStatus, ProviderCatalog, ProviderView, PublicSettings,
-        RunEventsResponse,
+        RemoteAccessSettingsView, RemoteRuntimeStatus, RunEventsResponse, TunnelSecretReveal,
     };
+
+    #[test]
+    fn remote_tunnel_views_default_missing_fields_for_old_daemons() {
+        let old_remote: RemoteAccessSettingsView = serde_json::from_str(
+            r#"{"enabled":true,"addr":"127.0.0.1:18789","hasToken":true,"tokenMasked":"abc","allowedOrigins":[]}"#,
+        )
+        .unwrap();
+        assert!(old_remote.enabled);
+        assert!(!old_remote.tunnel.enabled);
+        assert!(old_remote.tunnel.relay_url.is_empty());
+        assert!(!old_remote.tunnel.has_secret);
+
+        let view: RemoteAccessSettingsView = serde_json::from_str(
+            r#"{"enabled":false,"tunnel":{"enabled":true,"relayUrl":"wss://relay.example.com","instanceId":"home-pc","hasSecret":true,"secretMasked":"012••••cdef"}}"#,
+        )
+        .unwrap();
+        assert!(!view.enabled);
+        assert!(view.tunnel.enabled);
+        assert_eq!(view.tunnel.instance_id, "home-pc");
+        assert_eq!(view.tunnel.secret_masked, "012••••cdef");
+
+        let old_status: RemoteRuntimeStatus = serde_json::from_str(
+            r#"{"state":"listening","enabled":true,"addr":"127.0.0.1:18789"}"#,
+        )
+        .unwrap();
+        assert_eq!(old_status.state, "listening");
+        assert_eq!(old_status.tunnel.state, "");
+        assert!(old_status.tunnel.connected_at.is_empty());
+
+        let status: RemoteRuntimeStatus = serde_json::from_str(
+            r#"{"state":"disabled","enabled":false,"tunnel":{"state":"connected","relayUrl":"wss://relay.example.com","instanceId":"home-pc","connectedAt":"2026-12-16T08:00:00Z","lastError":""}}"#,
+        )
+        .unwrap();
+        assert_eq!(status.tunnel.state, "connected");
+        assert_eq!(status.tunnel.connected_at, "2026-12-16T08:00:00Z");
+
+        let reveal: TunnelSecretReveal =
+            serde_json::from_str(r#"{"secret":"0123456789abcdef"}"#).unwrap();
+        assert_eq!(reveal.secret, "0123456789abcdef");
+    }
 
     #[test]
     fn catalog_limits_and_switch_error_decode() {

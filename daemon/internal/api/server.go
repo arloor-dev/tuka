@@ -180,6 +180,7 @@ type Server struct {
 	ticketSalt           [32]byte
 	staticAllowedOrigins map[string]struct{}
 	modelChoiceMu        sync.Mutex
+	remoteOpsMu          sync.Mutex
 	remoteMu             sync.RWMutex
 	remoteAPIKeyHash     [sha256.Size]byte
 	hasRemoteAPIKey      bool
@@ -564,6 +565,8 @@ func NewServer(cfg Config) (*Server, error) {
 	mux.HandleFunc("GET /api/chat/remote/status", server.getRemoteStatus)
 	mux.HandleFunc("POST /api/chat/remote/token/reveal", server.revealRemoteToken)
 	mux.HandleFunc("POST /api/chat/remote/token/rotate", server.rotateRemoteToken)
+	mux.HandleFunc("POST /api/chat/remote/tunnel/secret/reveal", server.revealTunnelSecret)
+	mux.HandleFunc("POST /api/chat/remote/tunnel/secret/rotate", server.rotateTunnelSecret)
 	mux.HandleFunc("POST /api/chat/media-ticket", server.issueMediaTicket)
 	mux.HandleFunc("GET /api/chat/events", server.streamGlobalEvents)
 	mux.HandleFunc("GET /api/chat/models", server.listModels)

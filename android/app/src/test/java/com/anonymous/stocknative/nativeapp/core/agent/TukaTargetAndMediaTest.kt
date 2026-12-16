@@ -232,4 +232,52 @@ class TukaTargetAndMediaTest {
         assertEquals("q1", runEvents.pendingQuestion!!.questions[0].id)
         assertEquals(2, runEvents.pendingQuestion!!.questions[0].options.size)
     }
+
+    @Test
+    fun `tunnel instance base paths preserve prefix and isolate same-domain media auth`() {
+        val home = customTarget.copy(
+            id = "tunnel-home-pc",
+            baseUrl = normalizeTukaBaseUrl(" https://relay.example.com/i/home-pc/ "),
+            token = "a".repeat(64),
+        )
+        val laptop = customTarget.copy(
+            id = "tunnel-laptop",
+            baseUrl = normalizeTukaBaseUrl("https://relay.example.com/i/laptop"),
+            token = "b".repeat(64),
+        )
+        val root = customTarget.copy(
+            id = "tunnel-root",
+            baseUrl = normalizeTukaBaseUrl("https://relay.example.com"),
+            token = "c".repeat(64),
+        )
+        assertEquals("https://relay.example.com/i/home-pc", home.baseUrl)
+        assertEquals("https://relay.example.com/i/laptop", laptop.baseUrl)
+
+        val homeMedia = "https://relay.example.com/i/home-pc/api/chat/media/abc".toHttpUrl()
+        val laptopMedia = "https://relay.example.com/i/laptop/api/chat/media/abc".toHttpUrl()
+        val rootMedia = "https://relay.example.com/api/chat/media/abc".toHttpUrl()
+        val nearby = "https://relay.example.com/i/home-pc2/api/chat/media/abc".toHttpUrl()
+
+        assertTrue(AgentImageProxy.matchesTukaApiUrl(homeMedia, home))
+        assertFalse(AgentImageProxy.matchesTukaApiUrl(homeMedia, laptop))
+        assertFalse(AgentImageProxy.matchesTukaApiUrl(homeMedia, root))
+        assertTrue(AgentImageProxy.matchesTukaApiUrl(laptopMedia, laptop))
+        assertFalse(AgentImageProxy.matchesTukaApiUrl(laptopMedia, home))
+        assertTrue(AgentImageProxy.matchesTukaApiUrl(rootMedia, root))
+        assertFalse(AgentImageProxy.matchesTukaApiUrl(rootMedia, home))
+        assertFalse(AgentImageProxy.matchesTukaApiUrl(nearby, home))
+
+        val resolved = AgentImageProxy.resolve("/api/chat/media/abc", home, thumbnailWidth = 640)
+        assertNotNull(resolved)
+        assertEquals(
+            "https://relay.example.com/i/home-pc/api/chat/media/abc?w=640",
+            resolved!!.coilData,
+        )
+
+        val uri = "tuka://connect?v=1&url=https%3A%2F%2Frelay.example.com%2Fi%2Fhome-pc&token=$token64"
+        val parsed = parseTukaConnectUri(uri)
+        assertNotNull(parsed)
+        assertEquals("https://relay.example.com/i/home-pc", parsed!!.baseUrl)
+    }
+
 }

@@ -360,7 +360,11 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 			}
 		}
 	}
-	allowedOrigins = append(allowedOrigins, fileCfg.RemoteAccess.AllowedOrigins...)
+	if headless {
+		// Desktop mode keeps persisted remote origins dynamic so removing an
+		// origin from settings revokes it immediately without a restart.
+		allowedOrigins = append(allowedOrigins, fileCfg.RemoteAccess.AllowedOrigins...)
+	}
 
 	description := agentapp.DefaultDescription
 	if headless {

@@ -22,6 +22,7 @@ import {
 } from "~/lib/tuka-health";
 import {
   BUILTIN_DEFAULT_TUKA_TARGET,
+  parseTukaConnectUri,
   type TukaTarget,
 } from "~/lib/tuka-targets";
 import { stripInternalProxyParams } from "~/routes/api/agent/tuka-proxy";
@@ -353,5 +354,89 @@ describe("tukaFetch & probeTukaTarget timeouts and classification", () => {
     assert.equal(res, null);
     assert.equal(getCachedTargetHealth(abortTarget)?.status, "online");
     assert.equal(getCachedTargetHealth(abortTarget)?.latencyMs, 18);
+  });
+});
+
+describe("tunnel instance base path prefixes", () => {
+  const prefixedTarget: TukaTarget = {
+    id: "tunnel-home-pc",
+    name: "Home PC",
+    baseUrl: "https://relay.example.com/i/home-pc",
+    token: "b".repeat(64),
+    isDefault: false,
+    connectionMode: "direct",
+    createdAt: 2,
+  };
+  const rootTarget: TukaTarget = {
+    ...prefixedTarget,
+    id: "tunnel-root",
+    baseUrl: "https://relay.example.com",
+    token: "c".repeat(64),
+  };
+
+  it("keeps /i/<instance> for direct health, capabilities, media and pairing URLs", async () => {
+    const urls: Array<{ url: string; auth: string | null }> = [];
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      const url = String(input);
+      const headers = new Headers(init?.headers);
+      urls.push({ url, auth: headers.get("Authorization") });
+      if (url.endsWith("/healthz")) {
+        return new Response(JSON.stringify({ ok: true, app: "tuka" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(
+        JSON.stringify({ app: "tuka", version: "1.2.3", mode: "desktop", features: {} }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }) as typeof fetch;
+
+    const health = await probeTukaTarget(prefixedTarget);
+    assert.equal(health.status, "online");
+    assert.deepEqual(
+      urls.map((u) => u.url),
+      ["https://relay.example.com/i/home-pc/api/chat/capabilities"],
+    );
+    assert.equal(urls[0].auth, `Bearer ${prefixedTarget.token}`);
+
+    urls.length = 0;
+    await tukaFetch(prefixedTarget, "healthz");
+    await tukaFetch(prefixedTarget, "media/abc?w=320");
+    assert.deepEqual(
+      urls.map((u) => u.url),
+      [
+        "https://relay.example.com/i/home-pc/healthz",
+        "https://relay.example.com/i/home-pc/api/chat/media/abc?w=320",
+      ],
+    );
+    assert.equal(urls[1].auth, `Bearer ${prefixedTarget.token}`);
+
+    const rootAsset = resolveTukaAsset("tuka-media://abc", rootTarget, {
+      thumbnailWidth: 640,
+    });
+    assert.equal(
+      rootAsset?.directUrl,
+      `https://relay.example.com/api/chat/media/abc?w=640&token=${rootTarget.token}`,
+    );
+    assert.notEqual(rootTarget.token, prefixedTarget.token);
+    const prefixedAsset = resolveTukaAsset("/api/chat/media/abc", prefixedTarget, {
+      thumbnailWidth: 640,
+    });
+    assert.equal(
+      prefixedAsset?.directUrl,
+      `https://relay.example.com/i/home-pc/api/chat/media/abc?w=640&token=${prefixedTarget.token}`,
+    );
+
+    const parsed = parseTukaConnectUri(
+      `tuka://connect?v=1&url=${encodeURIComponent("https://relay.example.com/i/home-pc/")}&token=${"b".repeat(64)}`,
+    );
+    assert.equal(parsed?.baseUrl, "https://relay.example.com/i/home-pc");
+
+    // Root and prefixed targets stay isolated in the health cache.
+    const cached = await probeAndCacheTargetHealth(prefixedTarget);
+    assert.equal(cached?.status, "online");
+    assert.equal(getCachedTargetHealth(prefixedTarget)?.status, "online");
+    assert.equal(getCachedTargetHealth(rootTarget), undefined);
   });
 });

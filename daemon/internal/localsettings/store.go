@@ -268,30 +268,33 @@ type ContextUpdateRequest struct {
 
 // RemoteAccessConfig configures optional remote Web/Android access to tukad.
 type RemoteAccessConfig struct {
-	Enabled        bool     `json:"enabled"`
-	Addr           string   `json:"addr,omitempty"`
-	Token          string   `json:"token,omitempty"`
-	PublicBaseURL  string   `json:"publicBaseUrl,omitempty"`
-	AllowedOrigins []string `json:"allowedOrigins,omitempty"`
+	Enabled        bool         `json:"enabled"`
+	Addr           string       `json:"addr,omitempty"`
+	Token          string       `json:"token,omitempty"`
+	PublicBaseURL  string       `json:"publicBaseUrl,omitempty"`
+	AllowedOrigins []string     `json:"allowedOrigins,omitempty"`
+	Tunnel         TunnelConfig `json:"tunnel,omitzero"`
 }
 
 // RemoteAccessView is the redacted view of RemoteAccessConfig returned to UI.
 type RemoteAccessView struct {
-	Enabled        bool     `json:"enabled"`
-	Addr           string   `json:"addr"`
-	HasToken       bool     `json:"hasToken"`
-	TokenMasked    string   `json:"tokenMasked,omitempty"`
-	PublicBaseURL  string   `json:"publicBaseUrl,omitempty"`
-	AllowedOrigins []string `json:"allowedOrigins"`
+	Enabled        bool        `json:"enabled"`
+	Addr           string      `json:"addr"`
+	HasToken       bool        `json:"hasToken"`
+	TokenMasked    string      `json:"tokenMasked,omitempty"`
+	PublicBaseURL  string      `json:"publicBaseUrl,omitempty"`
+	AllowedOrigins []string    `json:"allowedOrigins"`
+	Tunnel         *TunnelView `json:"tunnel,omitempty"`
 }
 
 // RemoteAccessUpdateRequest updates remote access settings via PUT /api/chat/settings.
 type RemoteAccessUpdateRequest struct {
-	Enabled           *bool    `json:"enabled,omitempty"`
-	Addr              *string  `json:"addr,omitempty"`
-	PublicBaseURL     *string  `json:"publicBaseUrl,omitempty"`
-	AllowedOrigins    []string `json:"allowedOrigins,omitempty"`
-	HasAllowedOrigins bool     `json:"hasAllowedOrigins,omitempty"`
+	Enabled           *bool                `json:"enabled,omitempty"`
+	Addr              *string              `json:"addr,omitempty"`
+	PublicBaseURL     *string              `json:"publicBaseUrl,omitempty"`
+	AllowedOrigins    []string             `json:"allowedOrigins,omitempty"`
+	HasAllowedOrigins bool                 `json:"hasAllowedOrigins,omitempty"`
+	Tunnel            *TunnelUpdateRequest `json:"tunnel,omitempty"`
 }
 
 const DefaultRemoteAddr = "127.0.0.1:18789"
@@ -749,6 +752,16 @@ func (s *Store) Public(ctx context.Context, effectiveWorkspace, effectiveDefault
 	if remoteOrigins == nil {
 		remoteOrigins = []string{}
 	}
+	tunnelRelayView := strings.TrimSpace(cfg.RemoteAccess.Tunnel.RelayURL)
+	if _, err := NormalizeTunnelRelayURL(tunnelRelayView); err != nil {
+		tunnelRelayView = ""
+	}
+	tunnelInstanceView := strings.TrimSpace(cfg.RemoteAccess.Tunnel.InstanceID)
+	if _, err := ValidateTunnelInstanceID(tunnelInstanceView); err != nil {
+		tunnelInstanceView = ""
+	}
+	tunnelSecret := strings.TrimSpace(cfg.RemoteAccess.Tunnel.Secret)
+	tunnelSecretValid := IsValidTunnelSecret(tunnelSecret) && tunnelSecret != strings.TrimSpace(cfg.RemoteAccess.Token)
 	deepSeek := redactProvider(cfg.DeepSeek)
 	deepSeek.Model = deepseek.DefaultModel
 	deepSeek.DefaultModel = deepseek.DefaultModel
@@ -811,6 +824,18 @@ func (s *Store) Public(ctx context.Context, effectiveWorkspace, effectiveDefault
 			TokenMasked:    maskSecret(cfg.RemoteAccess.Token),
 			PublicBaseURL:  strings.TrimSpace(cfg.RemoteAccess.PublicBaseURL),
 			AllowedOrigins: remoteOrigins,
+			Tunnel: &TunnelView{
+				Enabled:    cfg.RemoteAccess.Tunnel.Enabled,
+				RelayURL:   tunnelRelayView,
+				InstanceID: tunnelInstanceView,
+				HasSecret:  tunnelSecretValid,
+				SecretMasked: func() string {
+					if !tunnelSecretValid {
+						return ""
+					}
+					return maskSecret(tunnelSecret)
+				}(),
+			},
 		},
 
 		GoogleAIStudio:    studio,
@@ -947,9 +972,8 @@ func (s *Store) UpdateWithDefaultCheck(ctx context.Context, req UpdateRequest, a
 		}
 	}
 	if req.RemoteAccess != nil {
-		applyRemoteAccessUpdate(&cfg.RemoteAccess, *req.RemoteAccess)
-		if cfg.RemoteAccess.Enabled && len(strings.TrimSpace(cfg.RemoteAccess.Token)) < 32 {
-			cfg.RemoteAccess.Token = generateRandomTokenHex(32)
+		if err := applyRemoteAccessConfigUpdate(&cfg, *req.RemoteAccess); err != nil {
+			return false, err
 		}
 	}
 	if req.DefaultModel != nil {

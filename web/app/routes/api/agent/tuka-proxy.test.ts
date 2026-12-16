@@ -161,3 +161,133 @@ describe("tuka-proxy user identity forwarding", () => {
     assert.equal(fetchCalled, false);
   });
 });
+
+describe("tuka-proxy with /i/<instance> tunnel prefix", () => {
+  it("forwards health, capabilities, media, SSE and uploads under the instance prefix", async () => {
+    const calls: Array<{ url: string; method: string; auth: string | null; hasBody: boolean; duplex?: string }> = [];
+    globalThis.fetch = (async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const headers = new Headers(init?.headers);
+      calls.push({
+        url,
+        method: init?.method ?? "GET",
+        auth: headers.get("Authorization"),
+        hasBody: init?.body !== undefined && init?.body !== null,
+        duplex: (init as { duplex?: string } | undefined)?.duplex,
+      });
+      if (url.endsWith("/api/chat/events")) {
+        const stream = new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode("data: one\n\n"));
+            controller.close();
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      }
+      if (url.includes("/api/chat/media/")) {
+        return new Response(new Uint8Array([1, 2, 3]), {
+          status: 200,
+          headers: {
+            "Content-Type": "image/png",
+            "Content-Disposition": 'inline; filename="a.png"',
+            ETag: '"etag-1"',
+          },
+        });
+      }
+      if (url.endsWith("/healthz")) {
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.includes("/api/chat/media?") || url.endsWith("/api/chat/media")) {
+        return new Response(JSON.stringify({ media: { id: "abc" } }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ app: "tuka", mode: "desktop" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    const cookie = await makeSessionCookie("alice@example.com");
+    const targetHeaders = {
+      Cookie: cookie,
+      "X-Tuka-Target-URL": "https://93.184.216.34/i/home-pc",
+      "X-Tuka-Target-Token": "instance-token",
+    };
+
+    const healthResp = await loader(
+      makeLoaderArgs(
+        new Request("https://web.example.com/api/agent/tuka/healthz", { headers: targetHeaders }),
+        "healthz",
+      ),
+    );
+    assert.equal(healthResp.status, 200);
+    assert.equal(calls[0].url, "https://93.184.216.34/i/home-pc/healthz");
+
+    const capResp = await loader(
+      makeLoaderArgs(
+        new Request("https://web.example.com/api/agent/tuka/capabilities", { headers: targetHeaders }),
+        "capabilities",
+      ),
+    );
+    assert.equal(capResp.status, 200);
+    assert.equal(calls[1].url, "https://93.184.216.34/i/home-pc/api/chat/capabilities");
+    assert.equal(calls[1].auth, "Bearer instance-token");
+
+    const mediaResp = await loader(
+      makeLoaderArgs(
+        new Request("https://web.example.com/api/agent/tuka/media/abc?w=320", { headers: targetHeaders }),
+        "media/abc",
+      ),
+    );
+    assert.equal(mediaResp.status, 200);
+    assert.equal(calls[2].url, "https://93.184.216.34/i/home-pc/api/chat/media/abc?w=320");
+    assert.equal(mediaResp.headers.get("Content-Disposition"), 'inline; filename="a.png"');
+    assert.equal(mediaResp.headers.get("ETag"), '"etag-1"');
+    assert.deepEqual([...new Uint8Array(await mediaResp.arrayBuffer())], [1, 2, 3]);
+
+    const sseResp = await loader(
+      makeLoaderArgs(
+        new Request("https://web.example.com/api/agent/tuka/events", { headers: targetHeaders }),
+        "events",
+      ),
+    );
+    assert.equal(sseResp.status, 200);
+    assert.equal(calls[3].url, "https://93.184.216.34/i/home-pc/api/chat/events");
+    assert.equal(
+      sseResp.headers.get("Cache-Control"),
+      "no-cache, no-store, no-transform",
+    );
+    assert.equal(sseResp.headers.get("X-Accel-Buffering"), "no");
+    assert.equal(await sseResp.text(), "data: one\n\n");
+
+    const body = JSON.stringify({ message: "hello" });
+    const uploadResp = await action(
+      makeActionArgs(
+        new Request("https://web.example.com/api/agent/tuka/run_sse", {
+          method: "POST",
+          headers: {
+            ...targetHeaders,
+            "Content-Type": "application/json",
+            "Last-Event-ID": "evt-7",
+          },
+          body,
+        }),
+        "run_sse",
+      ),
+    );
+    assert.equal(uploadResp.status, 200);
+    assert.equal(calls[4].url, "https://93.184.216.34/i/home-pc/api/chat/run_sse");
+    assert.equal(calls[4].method, "POST");
+    assert.equal(calls[4].auth, "Bearer instance-token");
+    assert.equal(calls[4].hasBody, true);
+    assert.equal(calls[4].duplex, "half");
+  });
+});

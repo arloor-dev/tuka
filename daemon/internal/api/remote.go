@@ -37,14 +37,24 @@ func AuthScopeFromContext(ctx context.Context) AuthScope {
 	return ScopeLocalAdmin
 }
 
+// TunnelStatus describes the live state of the optional outbound tunnel.
+type TunnelStatus struct {
+	State       string `json:"state"` // "disabled" | "connecting" | "connected" | "error"
+	RelayURL    string `json:"relayUrl,omitempty"`
+	InstanceID  string `json:"instanceId,omitempty"`
+	ConnectedAt string `json:"connectedAt,omitempty"`
+	LastError   string `json:"lastError,omitempty"`
+}
+
 // RemoteStatus describes the live state of the optional remote HTTP listener.
 type RemoteStatus struct {
-	State         string `json:"state"` // "disabled" | "listening" | "error"
-	Enabled       bool   `json:"enabled"`
-	Addr          string `json:"addr"`
-	BoundAddr     string `json:"boundAddr,omitempty"`
-	PublicBaseURL string `json:"publicBaseUrl,omitempty"`
-	LastError     string `json:"lastError,omitempty"`
+	State         string       `json:"state"` // "disabled" | "listening" | "error"
+	Enabled       bool         `json:"enabled"`
+	Addr          string       `json:"addr"`
+	BoundAddr     string       `json:"boundAddr,omitempty"`
+	PublicBaseURL string       `json:"publicBaseUrl,omitempty"`
+	LastError     string       `json:"lastError,omitempty"`
+	Tunnel        TunnelStatus `json:"tunnel"`
 }
 
 // RemoteController bridges API remote endpoints with the harness RemoteListenerManager.
@@ -222,16 +232,25 @@ func (s *Server) getRemoteStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	status := RemoteStatus{
-		State: "disabled",
-		Addr:  localsettings.DefaultRemoteAddr,
+		State:  "disabled",
+		Addr:   localsettings.DefaultRemoteAddr,
+		Tunnel: TunnelStatus{State: "disabled"},
 	}
 	if s.cfg.Remote != nil {
 		status = s.cfg.Remote.Status()
+		if status.Tunnel.State == "" {
+			status.Tunnel.State = "disabled"
+		}
 	} else if s.cfg.Settings != nil {
 		if cfg, err := s.cfg.Settings.RemoteAccess(r.Context()); err == nil {
 			status.Enabled = cfg.Enabled
 			status.Addr = cfg.Addr
 			status.PublicBaseURL = cfg.PublicBaseURL
+			status.Tunnel = TunnelStatus{
+				State:      "disabled",
+				RelayURL:   cfg.Tunnel.RelayURL,
+				InstanceID: cfg.Tunnel.InstanceID,
+			}
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"remote": status})
@@ -248,12 +267,14 @@ func (s *Server) revealRemoteToken(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "unavailable", "本地设置未启用")
 		return
 	}
+	s.remoteOpsMu.Lock()
+	defer s.remoteOpsMu.Unlock()
 	cfg, err := s.cfg.Settings.EnsureRemoteToken(r.Context())
 	if err != nil {
 		s.internalError(w, "ensure remote token", err)
 		return
 	}
-	if s.cfg.Remote != nil && cfg.Enabled {
+	if s.cfg.Remote != nil && (cfg.Enabled || cfg.Tunnel.Enabled) {
 		s.cfg.Remote.Apply(r.Context(), cfg)
 	}
 	baseURL := effectiveRemoteBaseURL(cfg, s.cfg.Remote)
@@ -278,6 +299,8 @@ func (s *Server) rotateRemoteToken(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "unavailable", "本地设置未启用")
 		return
 	}
+	s.remoteOpsMu.Lock()
+	defer s.remoteOpsMu.Unlock()
 	cfg, err := s.cfg.Settings.RotateRemoteToken(r.Context())
 	if err != nil {
 		s.internalError(w, "rotate remote token", err)
@@ -299,9 +322,66 @@ func (s *Server) rotateRemoteToken(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) revealTunnelSecret(w http.ResponseWriter, r *http.Request) {
+	if !s.requireLocalAdmin(w, r) {
+		return
+	}
+	if _, ok := s.userID(w, r); !ok {
+		return
+	}
+	if s.cfg.Settings == nil {
+		writeError(w, http.StatusServiceUnavailable, "unavailable", "本地设置未启用")
+		return
+	}
+	s.remoteOpsMu.Lock()
+	defer s.remoteOpsMu.Unlock()
+	cfg, err := s.cfg.Settings.EnsureTunnelSecret(r.Context())
+	if err != nil {
+		s.internalError(w, "ensure tunnel secret", err)
+		return
+	}
+	if s.cfg.Remote != nil && (cfg.Enabled || cfg.Tunnel.Enabled) {
+		s.cfg.Remote.Apply(r.Context(), cfg)
+	} else if s.cfg.Remote == nil {
+		s.SetRemoteRuntime(cfg.Token, cfg.AllowedOrigins)
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]any{"secret": cfg.Tunnel.Secret})
+}
+
+func (s *Server) rotateTunnelSecret(w http.ResponseWriter, r *http.Request) {
+	if !s.requireLocalAdmin(w, r) {
+		return
+	}
+	if _, ok := s.userID(w, r); !ok {
+		return
+	}
+	if s.cfg.Settings == nil {
+		writeError(w, http.StatusServiceUnavailable, "unavailable", "本地设置未启用")
+		return
+	}
+	s.remoteOpsMu.Lock()
+	defer s.remoteOpsMu.Unlock()
+	cfg, err := s.cfg.Settings.RotateTunnelSecret(r.Context())
+	if err != nil {
+		s.internalError(w, "rotate tunnel secret", err)
+		return
+	}
+	if s.cfg.Remote != nil && (cfg.Enabled || cfg.Tunnel.Enabled) {
+		s.cfg.Remote.Apply(r.Context(), cfg)
+	} else if s.cfg.Remote == nil {
+		s.SetRemoteRuntime(cfg.Token, cfg.AllowedOrigins)
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]any{"secret": cfg.Tunnel.Secret})
+}
+
 func effectiveRemoteBaseURL(cfg localsettings.RemoteAccessConfig, controller RemoteController) string {
 	if pub := strings.TrimRight(strings.TrimSpace(cfg.PublicBaseURL), "/"); pub != "" {
 		return pub
+	}
+	if cfg.Tunnel.Enabled {
+		return ""
 	}
 	addr := strings.TrimSpace(cfg.Addr)
 	if controller != nil {

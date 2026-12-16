@@ -60,6 +60,9 @@ func (s *Server) getSettings(w http.ResponseWriter, request *http.Request) {
 		st := s.cfg.OpenAIOAuth.Status()
 		view.OpenAIOAuth = &st
 	}
+	if AuthScopeFromContext(request.Context()) != ScopeLocalAdmin || s.cfg.Headless {
+		view.RemoteAccess.Tunnel = nil
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"settings": view})
 }
 
@@ -85,6 +88,10 @@ func (s *Server) updateSettings(w http.ResponseWriter, request *http.Request) {
 	if hasOtherFields && !isLocalAdmin {
 		writeError(w, http.StatusForbidden, "forbidden", "仅允许在本机桌面端修改该设置")
 		return
+	}
+	if req.RemoteAccess != nil {
+		s.remoteOpsMu.Lock()
+		defer s.remoteOpsMu.Unlock()
 	}
 	var (
 		restartRequired bool
@@ -134,7 +141,7 @@ func (s *Server) updateSettings(w http.ResponseWriter, request *http.Request) {
 			_, ok := s.cfg.Runtimes[candidate]
 			return ok
 		})
-		if err == localsettings.ErrInvalidThinking || err == localsettings.ErrInvalidDefaultModel || err == localsettings.ErrInvalidWebSearch {
+		if err == localsettings.ErrInvalidThinking || err == localsettings.ErrInvalidDefaultModel || err == localsettings.ErrInvalidWebSearch || errors.Is(err, localsettings.ErrInvalidRemoteAccess) {
 			writeError(w, http.StatusBadRequest, "invalid_argument", err.Error())
 			return
 		}
@@ -178,6 +185,9 @@ func (s *Server) updateSettings(w http.ResponseWriter, request *http.Request) {
 	if isLocalAdmin && !s.cfg.Headless && s.cfg.OpenAIOAuth != nil {
 		st := s.cfg.OpenAIOAuth.Status()
 		view.OpenAIOAuth = &st
+	}
+	if !isLocalAdmin || s.cfg.Headless {
+		view.RemoteAccess.Tunnel = nil
 	}
 	payload := map[string]any{
 		"settings":        view,

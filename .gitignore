@@ -1,6 +1,9 @@
 # Build outputs
 /daemon/tukad
 /daemon/tukad.exe
+/relay/build/
+/relay/tuka-relay
+/relay/tuka-relay.exe
 /desktop/target
 /android-bff/target
 /android/build
@@ -21,4 +24,5 @@
 /data
 /workspace
 .env
+tuka-tunnel.env
 .DS_Store

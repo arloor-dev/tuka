@@ -14,19 +14,31 @@ PULL=${PULL:-0}
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-BUILD_DIR="${REPO_ROOT}"
-
-# Avoid building directly from /mnt/* on WSL.
-if [[ "${REPO_ROOT}" == /mnt/* ]]; then
-  BUILD_DIR="${HOME}/build/tuka"
-  rm -rf "${BUILD_DIR}" && mkdir -p "${BUILD_DIR}"
-  tar -C "${REPO_ROOT}" \
-    --exclude="daemon/tukad.exe" \
-    --exclude="daemon/tukad" \
-    -cf - daemon builtin-skills | tar -C "${BUILD_DIR}" -xf -
+# Compile on the developer machine. Keep the build and image context off /mnt in WSL.
+mkdir -p "$HOME/build"
+STAGE_DIR=$(mktemp -d "$HOME/build/tukad-cloud.XXXXXXXX")
+trap 'rm -rf "$STAGE_DIR"' EXIT
+mkdir "$STAGE_DIR/daemon"
+if [[ -n "${TUKAD_BINARY:-}" ]]; then
+  cp "$TUKAD_BINARY" "$STAGE_DIR/daemon/tukad"
+else
+  DAEMON_DIR="$REPO_ROOT/daemon"
+  if [[ "$DAEMON_DIR" == /mnt/* ]]; then
+    mkdir "$STAGE_DIR/src"
+    tar -C "$DAEMON_DIR" --exclude='./tukad.exe' --exclude='./tukad' -cf - . | tar -C "$STAGE_DIR/src" -xf -
+    DAEMON_DIR="$STAGE_DIR/src"
+  fi
+  (cd "$DAEMON_DIR" && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
+    ${TUKA_BUILD_TAGS:+-tags "$TUKA_BUILD_TAGS"} -trimpath -ldflags="-s -w" \
+    -o "$STAGE_DIR/daemon/tukad" ./cmd/tukad)
 fi
-
-cd "${BUILD_DIR}"
+if command -v file >/dev/null && ! file "$STAGE_DIR/daemon/tukad" | grep -Eq 'ELF.*(x86-64|x86_64|AMD64).*statically linked'; then
+  echo "Expected a static linux/amd64 tukad binary" >&2
+  exit 1
+fi
+cp "$REPO_ROOT/daemon/Dockerfile" "$REPO_ROOT/daemon/Dockerfile.dockerignore" "$STAGE_DIR/daemon/"
+cp -R "$REPO_ROOT/builtin-skills" "$STAGE_DIR/"
+cd "$STAGE_DIR"
 
 if ! docker buildx inspect "${BUILDER}" >/dev/null 2>&1; then
   docker buildx create \
@@ -42,6 +54,7 @@ fi
 BUILD_ARGS=(
   --builder "${BUILDER}"
   --file daemon/Dockerfile
+  --platform linux/amd64
   --tag "${IMAGE}"
   --network host
   --build-arg "HTTP_PROXY=${HTTP_PROXY:-}"

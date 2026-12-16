@@ -15,6 +15,7 @@
 | `android/` | `tuka-android` | Kotlin + Jetpack Compose | 原生 Android 客户端（AI 助手直连多端 `tukad`、行情自选、版本更新） |
 | `web/` | `tuka-web` | React Router 7 + React 19 + MySQL | Web 页面与同源 BFF（`/api/agent/tuka/*` 代理 `tukad`、兼容旧 `/api/agent/*`、股票/行情/设置） |
 | `android-bff/` | `android-bff` | Rust (`axum` + `sqlx`/MySQL) | Android 端账号登录、自选股、人气榜、GitHub Release 更新检查与 APK 代理下载 |
+| `relay/` | `tuka-relay` | Go（WebSocket + yamux） | 接收桌面端 `tukad` 出站隧道并转发公网 HTTP 请求到 `RemoteHandler()` |
 | `computer-use/` | `win-ctl` / `mac-ctl` | Rust (Win) / Swift (macOS) | 后台优先原生桌面操控控制器 |
 | `browser-use/` | Browser Skill | Markdown | 供外部 Agent 复用已登录浏览器子代理的 Skill 定义 |
 | `builtin-skills/` | 内置 Skills | Markdown / Scripts | 内置技能（`agent-browser`、`computer-use` 等） |
@@ -26,6 +27,7 @@
 - Android：[`android/AGENTS.md`](android/AGENTS.md)
 - Web：[`web/AGENTS.md`](web/AGENTS.md)
 - Android BFF：[`android-bff/AGENTS.md`](android-bff/AGENTS.md)
+- Relay：[`relay/README.md`](relay/README.md)
 
 专题指南：
 - 本地开发与联调：[`docs/local-development.md`](docs/local-development.md)

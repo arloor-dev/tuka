@@ -91,4 +91,16 @@ func TestRemoteListenerManagerHotLifecycle(t *testing.T) {
 	if stOff.State != "disabled" {
 		t.Fatalf("expected disabled state, got %+v", stOff)
 	}
+
+	// Reuse the actual port immediately, even if the previous Serve goroutine
+	// has not started accepting connections yet.
+	cfg := localsettings.RemoteAccessConfig{Addr: st.BoundAddr, Token: token2}
+	for i := range 10 {
+		cfg.Enabled = true
+		if s := mgr.Apply(t.Context(), cfg); s.State != "listening" || s.BoundAddr != cfg.Addr {
+			t.Fatalf("re-enable %d on %s: %+v", i, cfg.Addr, s)
+		}
+		cfg.Enabled = false
+		mgr.Apply(t.Context(), cfg)
+	}
 }

@@ -1097,6 +1097,15 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 	schedRunner.SetRunObserver(productAPI.ObserveExternalRun)
 	app.headless = cfg.Headless
 	app.remoteInitCfg = cfg.HTTP.RemoteAccess
+	if !cfg.Headless && (app.remoteInitCfg.Enabled || app.remoteInitCfg.Tunnel.Enabled) {
+		// Persist a generated token before exposing either remote entry.
+		if ensured, ensureErr := settingsStore.EnsureRemoteToken(ctx); ensureErr != nil {
+			logger.Warn("ensure remote access token failed", "error", ensureErr)
+			app.remoteInitCfg.Token = ""
+		} else {
+			app.remoteInitCfg = ensured
+		}
+	}
 	if !cfg.Headless {
 		remoteMgr := newRemoteListenerManager(apiContext, productAPI, eventHub, logger)
 		productAPI.SetRemoteController(remoteMgr)
@@ -1362,7 +1371,7 @@ func (a *App) Run(ctx context.Context) error {
 	if a.idleCompactor != nil {
 		a.idleCompactor.Start(ctx)
 	}
-	if a.remoteManager != nil && a.remoteInitCfg.Enabled {
+	if a.remoteManager != nil && (a.remoteInitCfg.Enabled || a.remoteInitCfg.Tunnel.Enabled) {
 		a.remoteManager.Apply(ctx, a.remoteInitCfg)
 	}
 	if a.onReady != nil {
