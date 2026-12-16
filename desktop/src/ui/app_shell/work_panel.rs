@@ -67,6 +67,9 @@ impl TukaApp {
         }
         let artifacts = self.current_vm.work_artifacts();
         let doc = artifacts.documents.iter().find(|doc| doc.key == key);
+        if self.api.remote.is_some() && matches!(action, WorkAction::Reveal | WorkAction::Restore) {
+            return self.set_banner("远端仅展示已投影的内容", false, cx);
+        }
         match action {
             WorkAction::ExitPlan => unreachable!(),
             WorkAction::Read => {

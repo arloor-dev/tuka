@@ -280,6 +280,11 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 						st.RestartRequired = true
 					}
 				}
+				// The initiating remote desktop owns the restart confirmation.
+				if st.RemoteCallback {
+					eventHub.Publish("instance_settings_changed", nil)
+					return
+				}
 				eventHub.PublishLocalAdmin("openai_oauth_updated", map[string]any{
 					"status":          st,
 					"restartRequired": st.RestartRequired,
@@ -1020,6 +1025,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 	}
 
 	apiConfig := api.Config{
+		RestartEngine: cfg.RestartEngine, EnvironmentOverrides: cfg.EnvironmentOverrides,
 		BrowserTasks:  browserTasks,
 		ComputerTasks: computerTasks,
 		ControlRuns:   controlRuns,

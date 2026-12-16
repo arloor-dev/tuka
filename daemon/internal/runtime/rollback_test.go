@@ -334,3 +334,35 @@ func TestRollbackSameTimestampAcrossBatches(t *testing.T) {
 		}
 	}
 }
+
+func TestRestartAdmission(t *testing.T) {
+	svc := &serializedSessionService{}
+	release, ok := svc.AcquireRun("a", "u", "s", func() {})
+	if !ok || svc.FreezeForRestart() {
+		t.Fatal("active run did not block restart")
+	}
+	release()
+	release, ok = svc.TryAcquireBackgroundCommit("a", "u", "s")
+	if !ok || svc.FreezeForRestart() {
+		t.Fatal("active write did not block restart")
+	}
+	release()
+	if !svc.FreezeForRestart() {
+		t.Fatal("idle freeze")
+	}
+	if _, ok := svc.AcquireRun("a", "u", "s", func() {}); ok {
+		t.Fatal("run admitted")
+	}
+	if _, ok := svc.TryAcquireBackgroundCommit("a", "u", "s"); ok {
+		t.Fatal("write admitted")
+	}
+	if _, err := svc.BeginRollback(t.Context(), "a", "u", "s"); err == nil {
+		t.Fatal("rollback admitted")
+	}
+	svc.ThawAfterBusy()
+	release, ok = svc.AcquireRun("a", "u", "s", func() {})
+	if !ok {
+		t.Fatal("not thawed")
+	}
+	release()
+}

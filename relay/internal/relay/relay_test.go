@@ -351,6 +351,16 @@ func TestRoutingPrefixQueryHeadersAndEscapedPath(t *testing.T) {
 	}, "tunnel never came online")
 	// drain health request
 	<-got
+	managed, _ := http.NewRequest(http.MethodGet, ts.URL+"/i/"+testInstance+"/api/chat/capabilities", nil)
+	managed.Header.Set("Authorization", "Tuka-Instance test")
+	res, e := http.DefaultClient.Do(managed)
+	if e != nil {
+		t.Fatal(e)
+	}
+	res.Body.Close()
+	if (<-got).auth != "Tuka-Instance test" {
+		t.Fatal("lost management header")
+	}
 
 	rawQuery := "x=1;y=2&token=abc&repeat=1&repeat=2&enc=%2F%20"
 	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/i/"+testInstance+"/api/chat/capabilities?"+rawQuery, nil)

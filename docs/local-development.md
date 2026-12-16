@@ -36,7 +36,27 @@ chmod +x scripts/dev.sh
 
 - 桌面端自动通过随机空闲 Loopback 端口 + stdin 32 字节 Bearer Token 托管 `tukad`。
 - 并行调试多实例时，可设置 `TUKA_DATA_DIR` 指向临时目录（或 `TUKA_ALLOW_MULTI_INSTANCE=1`）。
-- 桌面端可在「设置 → 远程连接」开启远程监听并展示 `tuka://connect?...` 二维码，供 Android 或 Web 端扫码直连本机 `tukad`。
+- 桌面端可在「设置 → 远程访问」开启远程监听并展示 `tuka://connect?...` 二维码，供 Android 或 Web 端扫码直连本机 `tukad`。
+
+### 远程实例联调与恢复
+
+- 给测试客户端和各个引擎设置**不同的** `TUKA_DATA_DIR`，监听只用独立的回环端口。测试可设 `TUKA_BROWSER_RELAY_ADDR=127.0.0.1:0` 避免占用日常实例的浏览器桥接端口。`TUKA_DAEMON_URL` / `TUKA_DAEMON_TOKEN` 仍是兼容的外部启动模式，非托管，不是添加多个远程窗口的入口。
+- 目标 Desktop 开启「远程访问」后，在客户端「实例管理」填地址或导入配对串。SSH 需要系统 `ssh`、已信任的主机和免交互认证，服务端须允许 TCP 转发；可先用 `ssh -o BatchMode=yes -o StrictHostKeyChecking=yes <别名> true` 检查支持该命令的测试主机。SSH 端口不是服务端口；默认服务端口是 `18789`。无需把远端监听暴露到公网。不要使用内部 Sidecar 的随机端口。
+- `GET /healthz` 只能判断服务可达。连接成功需通过携带实例 Token 的能力探测和模型读取，模型列表可为空。旧引擎或丢弃管理鉴权的代理可能只能对话；检查 `instanceManagementV1`、`permissions` 和代理的 Authorization 转发，不能通过伪造用户头解决。直接持有普通 Token 即可管理适用设置，旧 Token 外借后务必轮换。
+- **401 / 身份变更**：先打开本机窗口，关闭对应远端窗口后编辑连接、重填 Token。若地址已被另一台实例复用，请新增连接而非恢复旧会话。凭据库不可用时只用一次，不在 JSON 或日志中保存 Token。TLS 和主机密钥错误应先核对证书、域名或主机指纹，不要关闭校验。
+- **设置冲突或未生效**：409 时保留草稿，核对并刷新目标配置后再提交。环境变量优先项需在目标环境调整。OAuth 回传只允许 HTTPS、SSH 或回环；登录需在发起桌面的浏览器完成。更改监听、Relay 或轮换前保留目标本机访问途径，若断连或回执丢失，从目标本机恢复监听并重新配对。
+- **忙碌或重启结果不明**：完成运行和待答问题后再确认重启。60 秒内未验证新代次，先重连、检查目标服务日志、配置和监听状态，不要连续发重启请求。独立服务、无头容器或旧版宿主用原服务管理器重启。消息提交中断也先核对会话，避免重复执行。
+
+从仓库根目录在隔离的 macOS 测试环境验证真实引擎（Windows 请相应改用 `.exe`）：
+
+```bash
+mkdir -p desktop/target/debug
+(cd daemon && go build -o ../desktop/target/debug/tukad ./cmd/tukad)
+(cd desktop && TMPDIR=/private/tmp TUKA_BROWSER_RELAY_ADDR=127.0.0.1:0 \
+  TUKA_DAEMON_BIN="$PWD/target/debug/tukad" cargo test --locked --offline api::client::connection)
+```
+
+上述测试覆盖受管重启、无头权限与双目标同名会话。默认不连接真实 SSH 主机，系统凭据库、跨机转发及各平台原生窗口需另行验收。
 
 ### 桌面端模型列表与思考等级
 
@@ -47,7 +67,7 @@ chmod +x scripts/dev.sh
 - **Grok 密钥去向**：只请求当前生效的 Base URL 下的 `/models`（`GROK_BASE_URL` 优先于保存的设置，均为空时默认 `https://api.x.ai/v1`）。不跟随重定向，不跨地址回退。
 - 优先使用上游声明的思考等级。Grok 优先读取 xAI 的 `capabilities.reasoning_effort` 和 `capabilities.default_reasoning_effort`，兼容旧网关的 `reasoning_efforts`。只提供模型 ID 或思考能力标记的接口按模型系列推断，界面标注“推断”；Gemini 2.5 的低、中、高分别对应 1024、4096、16384 个思考 token 的预算。
 
-本机管理接口 `POST /api/chat/settings/models` 接收 `provider`（`deepseek`、`opencode-go`、`openai`、`openaiOAuth`、`grok`、`gemini`、`googleAiStudio`）和可选的临时 `apiKey`。远程客户端和无头模式不能调用。`GET /api/chat/models` 仍返回已配置的运行时列表。
+管理接口 `POST /api/chat/settings/models` 接收 `provider`（`deepseek`、`opencode-go`、`openai`、`openaiOAuth`、`grok`、`gemini`、`googleAiStudio`）和可选的临时 `apiKey`。本机管理员和直接持有实例 Token 的管理请求可调用；普通远程 Bearer 和默认云端代理不能提交临时凭据。`GET /api/chat/models` 仍返回已配置的运行时列表。
 
 桌面端自动请求带 `preferCache: true`，优先读取 `config.json` 同级 `model-catalogs/` 中的目录。每个认证来源保留一份，按连接和凭据指纹校验，不保存密钥或上游原始响应。缓存 6 小时后先展示旧目录，再后台刷新（`refreshAfterSeconds` 为剩余秒数）。失败保留上次成功结果，60 秒后重试。临时 Key 不读写缓存。运行时同连接的并发查询合并，冷启动最多等待 5 秒，过期时先用旧数据并异步刷新，失败后 30 秒内不重复探测。
 
@@ -64,7 +84,7 @@ chmod +x scripts/dev.sh
 3. 思考强度按目录声明校验。目录提供默认等级时，选择该模型会使用该等级。未指定等级或旧配置的等级不再受支持时，由模型自行决定。
 4. 联网搜索与 DeepSeek 各自保存偏好。默认 `webSearchMode: "deepseek_native"` 直接读取已有 DeepSeek 的 API Key 和 Base URL，查询发往该地址的 `/v1/tools/search`，费用由 DeepSeek 账户承担。没有 DeepSeek Key 仍可对话，但不能使用该搜索方式。
 5. 切换到「其他模型内置搜索能力」（`hosted_model`）时，按 `webSearchPriority` 选首个已配置项，默认 Grok → OpenAI（包括 ChatGPT 登录）→ Gemini。查询由对应账户处理，失败不会自动转给下一家。
-6. 配置密钥后，打开「设置 → 模型」或恢复窗口时自动查询套餐用量（30 秒内重复打开不重复查询）。模型页可见时约每 5 分钟更新一次，离开页面或隐藏窗口后暂停。点击「刷新套餐用量」可立即查询；刷新失败时保留上次成功的数值并标注失败。模型页同时以相对倒计时显示 5 小时、周、月三个时间段距重置还需等待的时间（如「2 小时 15 分钟后」「3 天 4 小时后」，不足 1 分钟显示「即将重置」）。本机管理接口 `GET /api/chat/settings/opencode-go/usage` 只返回 5 小时、周、月三个已用百分比和上游的 `resetsAt` 重置时间，不转发现有其他上游响应字段，也不向远程或无头客户端开放。是否允许额度用尽后使用余额，取决于 OpenCode 工作区设置。
+6. 配置密钥后，打开「设置 → 模型」或恢复窗口时自动查询套餐用量（30 秒内重复打开不重复查询）。模型页可见时约每 5 分钟更新一次，离开页面或隐藏窗口后暂停。点击「刷新套餐用量」可立即查询；刷新失败时保留上次成功的数值并标注失败。模型页同时以相对倒计时显示 5 小时、周、月三个时间段距重置还需等待的时间（如「2 小时 15 分钟后」「3 天 4 小时后」，不足 1 分钟显示「即将重置」）。管理接口 `GET /api/chat/settings/opencode-go/usage` 只返回 5 小时、周、月三个已用百分比和上游的 `resetsAt` 重置时间，不转发现有其他上游响应字段，仅限本机管理员和已授权的实例管理请求。是否允许额度用尽后使用余额，取决于 OpenCode 工作区设置。
 
 ### 已修复问题与诊断：macOS 外接屏唤醒后界面不重绘 / 会话加载排查
 

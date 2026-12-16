@@ -19,7 +19,7 @@ type WeixinController interface {
 }
 
 func (s *Server) weixinEnabled(w http.ResponseWriter, r *http.Request) bool {
-	if !s.requireLocalAdmin(w, r) {
+	if !s.requireDesktopSettings(w, r) {
 		return false
 	}
 	if s.cfg.Headless || s.cfg.Weixin == nil {
@@ -33,7 +33,7 @@ func (s *Server) getWeixinStatus(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.userID(w, r); !ok {
 		return
 	}
-	if !s.requireLocalAdmin(w, r) {
+	if !s.requireDesktopSettings(w, r) {
 		return
 	}
 	if s.cfg.Headless || s.cfg.Weixin == nil {

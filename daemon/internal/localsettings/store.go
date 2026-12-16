@@ -8,6 +8,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -354,19 +355,21 @@ type FeishuView struct {
 
 // PublicView is the secret-redacted settings snapshot served by GET /api/chat/settings.
 type PublicView struct {
-	DefaultModel string           `json:"defaultModel"`
-	WorkspaceDir string           `json:"workspaceDir"`
-	DataDir      string           `json:"dataDir"`
-	DeepSeek     ProviderView     `json:"deepseek"`
-	OpenAI       ProviderView     `json:"openai"`
-	OpenCodeGo   ProviderView     `json:"opencode-go"`
-	Grok         ProviderView     `json:"grok"`
-	Gemini       ProviderView     `json:"gemini"`
-	Feishu       FeishuView       `json:"feishu"`
-	Memory       MemoryConfig     `json:"memory"`
-	Context      ContextConfig    `json:"context"`
-	Telemetry    TelemetryConfig  `json:"telemetry"`
-	RemoteAccess RemoteAccessView `json:"remoteAccess"`
+	EnvironmentOverrides []string         `json:"environmentOverrides,omitempty"`
+	Revision             string           `json:"revision,omitempty"`
+	DefaultModel         string           `json:"defaultModel"`
+	WorkspaceDir         string           `json:"workspaceDir"`
+	DataDir              string           `json:"dataDir"`
+	DeepSeek             ProviderView     `json:"deepseek"`
+	OpenAI               ProviderView     `json:"openai"`
+	OpenCodeGo           ProviderView     `json:"opencode-go"`
+	Grok                 ProviderView     `json:"grok"`
+	Gemini               ProviderView     `json:"gemini"`
+	Feishu               FeishuView       `json:"feishu"`
+	Memory               MemoryConfig     `json:"memory"`
+	Context              ContextConfig    `json:"context"`
+	Telemetry            TelemetryConfig  `json:"telemetry"`
+	RemoteAccess         RemoteAccessView `json:"remoteAccess"`
 
 	GoogleAIStudio    ProviderView        `json:"googleAiStudio"`
 	UseGoogleAIStudio bool                `json:"useGoogleAiStudio"`
@@ -377,17 +380,19 @@ type PublicView struct {
 // Empty secret strings keep the existing stored value; set ClearAPIKey/ClearAppSecret
 // to explicitly erase a stored credential.
 type UpdateRequest struct {
-	DefaultModel *string                    `json:"defaultModel,omitempty"`
-	WorkspaceDir *string                    `json:"workspaceDir,omitempty"`
-	DeepSeek     *ProviderUpdateRequest     `json:"deepseek,omitempty"`
-	OpenAI       *ProviderUpdateRequest     `json:"openai,omitempty"`
-	OpenCodeGo   *ProviderUpdateRequest     `json:"opencode-go,omitempty"`
-	Grok         *ProviderUpdateRequest     `json:"grok,omitempty"`
-	Gemini       *ProviderUpdateRequest     `json:"gemini,omitempty"`
-	Feishu       *FeishuUpdateRequest       `json:"feishu,omitempty"`
-	Memory       *MemoryUpdateRequest       `json:"memory,omitempty"`
-	Context      *ContextUpdateRequest      `json:"context,omitempty"`
-	RemoteAccess *RemoteAccessUpdateRequest `json:"remoteAccess,omitempty"`
+	ExpectedRevision string                     `json:"-"`
+	RemoteEdit       bool                       `json:"-"`
+	DefaultModel     *string                    `json:"defaultModel,omitempty"`
+	WorkspaceDir     *string                    `json:"workspaceDir,omitempty"`
+	DeepSeek         *ProviderUpdateRequest     `json:"deepseek,omitempty"`
+	OpenAI           *ProviderUpdateRequest     `json:"openai,omitempty"`
+	OpenCodeGo       *ProviderUpdateRequest     `json:"opencode-go,omitempty"`
+	Grok             *ProviderUpdateRequest     `json:"grok,omitempty"`
+	Gemini           *ProviderUpdateRequest     `json:"gemini,omitempty"`
+	Feishu           *FeishuUpdateRequest       `json:"feishu,omitempty"`
+	Memory           *MemoryUpdateRequest       `json:"memory,omitempty"`
+	Context          *ContextUpdateRequest      `json:"context,omitempty"`
+	RemoteAccess     *RemoteAccessUpdateRequest `json:"remoteAccess,omitempty"`
 
 	GoogleAIStudio    *ProviderUpdateRequest `json:"googleAiStudio,omitempty"`
 	UseGoogleAIStudio *bool                  `json:"useGoogleAiStudio,omitempty"`
@@ -807,6 +812,7 @@ func (s *Store) Public(ctx context.Context, effectiveWorkspace, effectiveDefault
 	contextView.IdleCompactionMinutes = NormalizeIdleCompactionMinutes(contextView.IdleCompactionMinutes)
 	contextView.IdleCompactionMinTokens = NormalizeIdleCompactionMinTokens(contextView.IdleCompactionMinTokens)
 	return PublicView{
+		Revision:     configRevision(cfg),
 		DefaultModel: defaultModel,
 		WorkspaceDir: workspace,
 		DataDir:      s.dataDir,
@@ -908,6 +914,19 @@ func (s *Store) UpdateWithDefaultCheck(ctx context.Context, req UpdateRequest, a
 	cfg, err := LoadFile(s.configPath)
 	if err != nil {
 		return false, err
+	}
+	if req.RemoteEdit {
+		current := cfg
+		if dm, e := s.getKV(ctx, KeyDefaultModel); e == nil && dm != "" {
+			current.DefaultModel = dm
+		}
+		s.applyModelChoicesLocked(ctx, &current)
+		if req.ExpectedRevision == "" || req.ExpectedRevision != configRevision(current) {
+			return false, ErrSettingsConflict
+		}
+		if err := validateRemoteSecrets(cfg, req); err != nil {
+			return false, err
+		}
 	}
 	original := cfg
 	if req.WorkspaceDir != nil {
@@ -1447,4 +1466,53 @@ func maskSecret(secret string) string {
 		return "••••••"
 	}
 	return trimmed[:3] + "••••" + trimmed[len(trimmed)-4:]
+}
+
+var ErrSettingsConflict = errors.New("配置已被其他客户端修改，请刷新后再保存")
+var ErrRemoteSecret = errors.New("更换服务地址时请重新填写凭据或明确清空旧密钥；环境变量凭据请在目标主机上修改")
+var revisionSalt = func() (salt [32]byte) { _, _ = rand.Read(salt[:]); return }()
+
+func configRevision(c FileConfig) string {
+	b, _ := json.Marshal(c)
+	return fmt.Sprintf("%x", sha256.Sum256(append(revisionSalt[:], b...)))
+}
+func validateRemoteSecrets(c FileConfig, r UpdateRequest) error {
+	for _, item := range []struct {
+		patch *ProviderUpdateRequest
+		old   ProviderConfig
+		env   []string
+	}{
+		{r.DeepSeek, c.DeepSeek, []string{"DEEPSEEK_API_KEY"}},
+		{r.OpenAI, c.OpenAI, []string{"OPENAI_API_KEY"}},
+		{r.Grok, c.Grok, []string{"GROK_API_KEY"}},
+		{r.Gemini, c.Gemini, []string{"VERTEX_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "GEMINI_API_KEY", "GOOGLE_API_KEY"}},
+		{r.GoogleAIStudio, c.GoogleAIStudio, []string{"GOOGLE_API_KEY", "GEMINI_API_KEY"}},
+		{r.OpenCodeGo, c.OpenCodeGo, []string{"OPENCODE_API_KEY"}},
+	} {
+		p := item.patch
+		if p == nil || p.BaseURL == nil || strings.TrimRight(strings.TrimSpace(*p.BaseURL), "/") == strings.TrimRight(item.old.BaseURL, "/") {
+			continue
+		}
+		for _, env := range item.env {
+			if os.Getenv(env) != "" {
+				return ErrRemoteSecret
+			}
+		}
+		if item.old.APIKey != "" && !p.ClearAPIKey && (p.APIKey == nil || strings.TrimSpace(*p.APIKey) == "" || *p.APIKey == item.old.APIKey) {
+			return ErrRemoteSecret
+		}
+		if item.old.CredentialsFile != "" && (p.CredentialsFile == nil || *p.CredentialsFile == item.old.CredentialsFile) {
+			return ErrRemoteSecret
+		}
+	}
+	if p := r.RemoteAccess; p != nil && p.Tunnel != nil {
+		t := p.Tunnel
+		if t.RelayURL != nil && *t.RelayURL != c.RemoteAccess.Tunnel.RelayURL && c.RemoteAccess.Tunnel.Secret != "" && (t.Secret == nil || strings.TrimSpace(*t.Secret) == "" || *t.Secret == c.RemoteAccess.Tunnel.Secret) {
+			return ErrRemoteSecret
+		}
+	}
+	if p := r.Feishu; p != nil && p.AppID != nil && *p.AppID != c.Feishu.AppID && (os.Getenv("FEISHU_APP_SECRET") != "" || (c.Feishu.AppSecret != "" && !p.ClearAppSecret && (p.AppSecret == nil || strings.TrimSpace(*p.AppSecret) == "" || *p.AppSecret == c.Feishu.AppSecret))) {
+		return ErrRemoteSecret
+	}
+	return nil
 }

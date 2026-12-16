@@ -309,7 +309,7 @@ func TestDynamicRegistrationAndReauthReuse(t *testing.T) {
 	if q2.Get("ext_agent_host_id") != hostID {
 		t.Fatalf("ext_agent_host_id changed across runs: %q vs %q", q2.Get("ext_agent_host_id"), hostID)
 	}
-	mgr.Cancel()
+	mgr.Cancel(false)
 }
 
 func TestSingleFlightRefreshAndEarliestRefreshAt(t *testing.T) {
@@ -466,7 +466,7 @@ func TestMissingPlanUsageScopeRejected(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer mgr.Cancel()
+	defer mgr.Cancel(false)
 	parsed, _ := url.Parse(startRes.AuthorizeURL)
 	if parsed.Query().Get("prompt") != "consent" {
 		t.Fatalf("expected prompt=consent when reauthorizing without plan scope, got %q", parsed.Query().Get("prompt"))
@@ -640,7 +640,7 @@ func TestMultiAccountLoginSwitchReauthAndLogout(t *testing.T) {
 
 	// 4. Switch back to Alice personal and verify Token() + persisted legacy mirror.
 	beforeSwitch := mgr.Status()
-	switched, err := mgr.SwitchAccount(aliceID)
+	switched, err := mgr.SwitchAccount(aliceID, false)
 	if err != nil {
 		t.Fatalf("SwitchAccount(alice): %v", err)
 	}
@@ -695,7 +695,7 @@ func TestMultiAccountLoginSwitchReauthAndLogout(t *testing.T) {
 	}
 
 	// 6. Logout active Bob — revokes rt_bob_2 and auto-switches to remaining usable account (Alice).
-	if err := mgr.LogoutAccount(context.Background(), bobID, false); err != nil {
+	if err := mgr.LogoutAccount(context.Background(), bobID, false, false); err != nil {
 		t.Fatalf("LogoutAccount(bob): %v", err)
 	}
 	mock.mu.Lock()
@@ -759,7 +759,7 @@ func TestRefreshDoesNotClobberConcurrentAccountSwitch(t *testing.T) {
 	}()
 
 	time.Sleep(20 * time.Millisecond)
-	if _, err := mgr.SwitchAccount("acct-b"); err != nil {
+	if _, err := mgr.SwitchAccount("acct-b", false); err != nil {
 		t.Fatalf("SwitchAccount(acct-b): %v", err)
 	}
 	if err := <-done; err != nil {
@@ -1368,5 +1368,62 @@ func TestTokenExchangeForbiddenHTMLSurfacesHTTP403(t *testing.T) {
 	st := mgr.Status()
 	if !strings.Contains(st.LastError, "HTTP 403") {
 		t.Fatalf("Status().LastError = %q, want HTTP 403", st.LastError)
+	}
+}
+
+func TestRemoteCallbackSingleUse(t *testing.T) {
+	mock := newMockOIDCServer(t)
+	var events []Status
+	m, err := NewManager(Config{CallbackAddr: "invalid", OnChange: func(st Status) { events = append(events, st) }, DataDir: t.TempDir(), AppName: "Tuka", Issuer: mock.server.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	start, e := m.StartWithOptions(context.Background(), StartOptions{CallbackPort: 42319})
+	if e != nil {
+		t.Fatal(e)
+	}
+	u, _ := url.Parse(start.AuthorizeURL)
+	q := u.Query()
+	mock.mu.Lock()
+	mock.expectNonce = q.Get("nonce")
+	mock.mu.Unlock()
+	send := func(state string, want int) {
+		r := httptest.NewRequest("POST", "/", nil)
+		w := httptest.NewRecorder()
+		m.CompleteRemote(w, r, start.FlowID, url.Values{"code": {"auth_code_1"}, "state": {state}, "client_id": {mock.issuedClientID}})
+		if w.Code != want {
+			t.Fatal(w.Code)
+		}
+	}
+	send("bad", 400)
+	send(q.Get("state"), 200)
+	if !m.Status().Connected {
+		t.Fatal("not connected")
+	}
+	send(q.Get("state"), 410)
+	ctx := context.Background()
+	if _, err := m.SwitchAccount(m.Status().ActiveAccountID, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.StartWithOptions(ctx, StartOptions{CallbackPort: 42319}); err != nil || !m.Cancel(true) {
+		t.Fatal("cancel remote", err)
+	}
+	failed, err := m.StartWithOptions(ctx, StartOptions{CallbackPort: 42319})
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth, _ := url.Parse(failed.AuthorizeURL)
+	m.CompleteRemote(httptest.NewRecorder(), httptest.NewRequest("POST", "/", nil), failed.FlowID, url.Values{"state": {auth.Query().Get("state")}, "error": {"access_denied"}})
+	if err := m.LogoutAccount(ctx, "", false, true); err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 5 {
+		t.Fatal(len(events))
+	}
+	for i, event := range events {
+		if !event.RemoteCallback {
+			t.Fatalf("event %d leaked into local OAuth channel", i)
+		}
 	}
 }

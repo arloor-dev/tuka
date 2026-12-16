@@ -205,6 +205,14 @@ async fn tuka_proxy_forwards_json_sse_multipart_and_media_for_authenticated_user
     let app = create_router(AppState::test_default().with_tuka_proxy(proxy));
     let mobile_token = login_demo(&app).await;
 
+    let forged = Request::builder()
+        .uri("/api/agent/tuka/capabilities")
+        .header(header::AUTHORIZATION, "Tuka-Instance spoofed")
+        .header("x-tuke-user-id", "local")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(app.clone().oneshot(forged).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+
     // 1. healthz
     let (status, body) = request_json(
         &app,

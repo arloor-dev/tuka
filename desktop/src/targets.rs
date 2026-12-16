@@ -1,0 +1,320 @@
+use crate::{api::client::ApiClient, sidecar::DaemonEndpoint, ssh_tunnel::Tunnel, target_secrets};
+use anyhow::{Context, Result, ensure};
+use reqwest::Url;
+use serde::{Deserialize, Serialize};
+use std::{path::PathBuf, sync::Arc};
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+pub enum Transport {
+    Direct(String),
+    Ssh {
+        host: String,
+        port: Option<u16>,
+        service: u16,
+    },
+}
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+pub struct Profile {
+    pub id: String,
+    pub name: String,
+    pub transport: Transport,
+    #[serde(default)]
+    pub expected: String,
+}
+#[derive(Default, Clone, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Capabilities {
+    pub instance_id: String,
+    pub boot_id: String,
+    pub mode: String,
+    pub platform: String,
+    pub version: String,
+    pub features: std::collections::HashMap<String, bool>,
+    pub permissions: std::collections::HashMap<String, bool>,
+}
+impl Capabilities {
+    pub fn can(&self, key: &str) -> bool {
+        self.permissions.get(key) == Some(&true)
+    }
+}
+#[derive(Default, Clone, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DirectoryPage {
+    pub fallback: bool,
+    pub breadcrumbs: Vec<Entry>,
+    pub home: String,
+    pub current: String,
+    pub parent: String,
+    pub roots: Vec<String>,
+    pub entries: Vec<Entry>,
+    pub next_cursor: String,
+}
+#[derive(Clone, Deserialize)]
+pub struct Entry {
+    pub name: String,
+    pub path: String,
+}
+
+pub fn normalize(raw: &str) -> Result<String> {
+    let raw = raw.trim();
+    ensure!(
+        !raw.is_empty()
+            && !raw.contains(['\\', '?', '#'])
+            && !raw
+                .split('/')
+                .any(|s| s == ".." || s == "." || s.to_ascii_lowercase().contains("%2e")),
+        "实例地址无效"
+    );
+    let rest = raw.split_once("://").map_or(raw, |(_, s)| s);
+    let lower = rest.to_ascii_lowercase();
+    ensure!(
+        !rest.starts_with('/')
+            && !rest.contains("//")
+            && !raw.chars().any(char::is_control)
+            && !["%2f", "%5c", "%25", "%00"]
+                .iter()
+                .any(|p| lower.contains(p)),
+        "地址路径不明确"
+    );
+    let parsed = Url::parse(&if raw.contains("://") {
+        raw.to_string()
+    } else {
+        format!("https://{raw}")
+    })?;
+    ensure!(
+        matches!(parsed.scheme(), "http" | "https")
+            && parsed.has_host()
+            && parsed.username().is_empty()
+            && parsed.password().is_none(),
+        "请输入不含账号密码的 HTTP(S) 地址"
+    );
+    let mut v = parsed.as_str().trim_end_matches('/');
+    for suffix in ["/api/chat", "/api", "/healthz"] {
+        if let Some(base) = v.strip_suffix(suffix) {
+            v = base;
+            break;
+        }
+    }
+    Ok(v.trim_end_matches('/').to_owned())
+}
+pub fn pairing(raw: &str) -> Result<(String, String, String)> {
+    let url = Url::parse(raw.trim())?;
+    ensure!(
+        url.scheme() == "tuka"
+            && url.host_str() == Some("connect")
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.port().is_none()
+            && url.fragment().is_none()
+            && matches!(url.path(), "" | "/"),
+        "无效的配对链接"
+    );
+    for key in ["url", "token"] {
+        ensure!(
+            url.query_pairs().filter(|(k, _)| k == key).count() == 1,
+            "配对链接缺少或重复字段"
+        )
+    }
+    ensure!(
+        url.query_pairs()
+            .any(|(k, v)| k == "token" && !v.trim().is_empty()),
+        "配对链接缺少 Token"
+    );
+    let get = |key: &str| {
+        url.query_pairs()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.into_owned())
+            .unwrap_or_default()
+    };
+    Ok((get("name"), normalize(&get("url"))?, get("token")))
+}
+fn file() -> PathBuf {
+    crate::instance::resolve_data_dir().join("desktop-targets.json")
+}
+#[derive(Serialize, Deserialize)]
+struct Registry {
+    version: u8,
+    targets: Vec<Profile>,
+}
+pub fn read() -> Result<Vec<Profile>> {
+    let path = file();
+    if !path.exists() {
+        return Ok(vec![]);
+    }
+    let data: Registry = serde_json::from_slice(&std::fs::read(path)?)?;
+    ensure!(data.version == 1, "实例列表版本不兼容");
+    for p in &data.targets {
+        ensure!(
+            p.id.len() == 32 && p.id.bytes().all(|c| c.is_ascii_hexdigit()),
+            "无效实例 ID"
+        );
+        if let Transport::Direct(url) = &p.transport {
+            ensure!(&normalize(url)? == url, "实例地址无效");
+        }
+    }
+    Ok(data.targets)
+}
+pub fn save(profiles: &[Profile]) -> Result<()> {
+    let path = file();
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    let tmp = path.with_extension("tmp");
+    std::fs::write(
+        &tmp,
+        serde_json::to_vec_pretty(&Registry {
+            version: 1,
+            targets: profiles.to_vec(),
+        })?,
+    )?;
+    std::fs::rename(tmp, path)?;
+    Ok(())
+}
+pub fn id() -> String {
+    format!("{:032x}", rand::random::<u128>())
+}
+impl Profile {
+    pub fn credential_key(&self) -> String {
+        use sha2::{Digest, Sha256};
+        format!(
+            "{}-{:x}",
+            self.id,
+            Sha256::digest(serde_json::to_vec(&self.transport).expect("serializable transport"))
+        )
+    }
+    pub fn label(&self) -> String {
+        format!(
+            "{} · {}",
+            self.name,
+            match self.transport {
+                Transport::Ssh { .. } => "SSH",
+                _ => "直连",
+            }
+        )
+    }
+    pub fn prefs(&self) -> PathBuf {
+        crate::instance::resolve_data_dir()
+            .join("instances")
+            .join(&self.id)
+            .join("ui.json")
+    }
+    pub async fn dial(&self) -> Result<(String, Option<Tunnel>)> {
+        match &self.transport {
+            Transport::Direct(base) => Ok((normalize(base)?, None)),
+            Transport::Ssh {
+                host,
+                port,
+                service,
+            } => {
+                let (t, url) = Tunnel::start(host, *port, *service).await?;
+                Ok((url, Some(t)))
+            }
+        }
+    }
+    pub async fn connect(&self, mut token: String) -> Result<ApiClient> {
+        let from_store = token.is_empty();
+        if from_store {
+            let key = self.credential_key();
+            token = tokio::task::spawn_blocking(move || target_secrets::load(&key))
+                .await?
+                .context("请编辑实例，重新填写 Token")?;
+        }
+        ensure!(
+            !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic()),
+            "实例 Token 无效"
+        );
+        let (base_url, tunnel) = self.dial().await?;
+        let mut api = ApiClient::new(DaemonEndpoint {
+            base_url,
+            token,
+            data_dir: String::new(),
+            managed: false,
+        });
+        api.remote = Some(Arc::new(Remote {
+            remembered: from_store.into(),
+            closed: Default::default(),
+            close: Default::default(),
+            workspace: Default::default(),
+            retry: Default::default(),
+            callback: Default::default(),
+            wake: Default::default(),
+            pool: Default::default(),
+            dial_lock: Default::default(),
+            profile: self.clone(),
+            tunnel: tokio::sync::Mutex::new(tunnel),
+            caps: Default::default(),
+            generation: Default::default(),
+            online: Default::default(),
+        }));
+        api.validate_target().await?;
+        Ok(api)
+    }
+}
+pub struct Remote {
+    pub remembered: std::sync::atomic::AtomicBool,
+    pub closed: std::sync::atomic::AtomicBool,
+    pub close: tokio::sync::Notify,
+    pub workspace: std::sync::RwLock<(String, String)>,
+    pub retry: tokio::sync::Notify,
+    pub callback: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
+    pub wake: tokio::sync::Notify,
+    pub pool: crate::system_proxy::DynamicClient,
+    pub dial_lock: tokio::sync::Mutex<()>,
+    pub profile: Profile,
+    pub tunnel: tokio::sync::Mutex<Option<Tunnel>>,
+    pub caps: std::sync::RwLock<Capabilities>,
+    pub generation: std::sync::atomic::AtomicU64,
+    pub online: std::sync::atomic::AtomicBool,
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn parse_routes() {
+        assert_eq!(
+            normalize("host/i/example/api/chat/").unwrap(),
+            "https://host/i/example"
+        );
+        assert!(normalize("https://user:pass@host").is_err());
+        assert!(normalize("ssh://host").is_err());
+        assert_eq!(
+            pairing("tuka://connect?url=https%3A%2F%2Fexample.org%2Fi%2Ffoo&name=dev&token=sample")
+                .unwrap()
+                .1,
+            "https://example.org/i/foo"
+        );
+        assert!(!crate::ssh_tunnel::valid_host("-oProxyCommand=x"));
+        assert!(crate::ssh_tunnel::valid_host("user@windows"));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn reject_ambiguous_targets() {
+    for raw in [
+        "https://site/%2e%2e",
+        "site/a%2fb",
+        "site//a",
+        "site/a?token=x",
+        "ftp://site",
+        "https://site/%255c",
+    ] {
+        assert!(normalize(raw).is_err());
+    }
+    for raw in [
+        "tuka://connect?url=a&url=b&token=x",
+        "tuka://connect?url=a&token=x&token=y",
+        "tuka://connect?url=a&token=",
+        "tuka://connect?url=a",
+    ] {
+        assert!(pairing(raw).is_err());
+    }
+    let mut a = Profile {
+        id: id(),
+        name: "lab".into(),
+        transport: Transport::Direct("https://site".into()),
+        expected: String::new(),
+    };
+    let key = a.credential_key();
+    a.name = "new name".into();
+    assert_eq!(key, a.credential_key());
+    a.transport = Transport::Direct("https://site/i/b".into());
+    assert_ne!(key, a.credential_key());
+}

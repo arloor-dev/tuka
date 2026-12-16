@@ -1454,6 +1454,8 @@ fn render_radio_group<V: 'static>(
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_models_panel<T: 'static>(
+    is_remote: bool,
+    oauth_available: bool,
     settings: &PublicSettings,
     inputs: &SettingsInputs,
     selected_default_model: &str,
@@ -1671,10 +1673,11 @@ pub fn render_models_panel<T: 'static>(
                 cx.listener(move |this, _, window, cx| on_clear_key(this, provider, window, cx)),
             )
     };
+    let key_scope = if is_remote { "当前实例" } else { "本机" };
     let ds_hint = if settings.deepseek.has_api_key {
-        format!("密钥已保存在本机 ({})", settings.deepseek.api_key_masked)
+        format!("密钥已保存在{key_scope} ({})", settings.deepseek.api_key_masked)
     } else {
-        "尚未填写 API Key · 密钥仅保存在本机".into()
+        format!("尚未填写 API Key · 密钥保存在{key_scope}")
     };
     let oa_hint = if use_openai_oauth {
         let acct_count = openai_oauth.accounts.len();
@@ -1693,11 +1696,11 @@ pub fn render_models_panel<T: 'static>(
             };
             if !openai_oauth.plan_type.is_empty() {
                 format!(
-                    "已授权 ChatGPT 订阅额度（{acct} · {}{count_suffix}）· 令牌仅保存在本机",
+                    "已授权 ChatGPT 订阅额度（{acct} · {}{count_suffix}）· 令牌仅保存在{key_scope}",
                     format_openai_plan_label(&openai_oauth.plan_type)
                 )
             } else {
-                format!("已授权 ChatGPT 订阅额度（{acct}{count_suffix}）· 令牌仅保存在本机")
+                format!("已授权 ChatGPT 订阅额度（{acct}{count_suffix}）· 令牌仅保存在{key_scope}")
             }
         } else if openai_oauth.needs_reauth {
             if acct_count > 1 {
@@ -1713,19 +1716,19 @@ pub fn render_models_panel<T: 'static>(
             "通过官方 Sign in with ChatGPT 使用您的 ChatGPT / Codex 订阅额度（默认模型 gpt-6.2-sol），支持多账号登录与切换".into()
         }
     } else if settings.openai.has_api_key {
-        format!("密钥已保存在本机 ({})", settings.openai.api_key_masked)
+        format!("密钥已保存在{key_scope} ({})", settings.openai.api_key_masked)
     } else {
         "尚未填写 API Key".into()
     };
     let gr_hint = if settings.grok.has_api_key {
-        format!("密钥已保存在本机 ({})", settings.grok.api_key_masked)
+        format!("密钥已保存在{key_scope} ({})", settings.grok.api_key_masked)
     } else {
         "尚未填写 API Key".into()
     };
     let gm_hint = if use_google_ai_studio {
         if settings.google_ai_studio.has_api_key {
             format!(
-                "密钥已保存在本机 ({})",
+                "密钥已保存在{key_scope} ({})",
                 settings.google_ai_studio.api_key_masked
             )
         } else {
@@ -2096,7 +2099,7 @@ pub fn render_models_panel<T: 'static>(
                 )),
                 cx,
             )
-            .child(render_radio_group(
+            .when(oauth_available,|card|card.child(render_radio_group(
                 "tuka.settings.models.openai.mode",
                 &["Sign in with ChatGPT（订阅额度）", "API Key"],
                 usize::from(!use_openai_oauth),
@@ -2104,7 +2107,7 @@ pub fn render_models_panel<T: 'static>(
                     on_select_openai_mode(this, index == 0, window, cx);
                 },
                 cx,
-            ))
+            )))
             .when(use_openai_oauth, |card| {
                 let auth_url_copy = openai_oauth_authorize_url.map(str::to_string);
                 let accounts = openai_oauth.accounts.clone();
@@ -3463,6 +3466,8 @@ fn render_channel_status_row(
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_channels_panel<T: 'static>(
+    is_remote: bool,
+    weixin_available: bool,
     settings: &PublicSettings,
     feishu_status: &FeishuRuntimeStatus,
     feishu_bind: &FeishuBindStatus,
@@ -3681,7 +3686,11 @@ pub fn render_channels_panel<T: 'static>(
         "feishu.pairing",
         "飞书账号安全配对（6 位配对码）",
         if creds_configured || feishu_bind.bound {
-            "为保护本机 Shell 与文件工具，未配对的飞书私聊默认拒绝执行。请在飞书私聊机器人发送 /bind 获取 6 位配对码后在此确认。"
+            if is_remote {
+                "为保护目标实例 Shell 与文件工具，未配对的飞书私聊默认拒绝执行。请在飞书私聊机器人发送 /bind 获取 6 位配对码后在此确认。"
+            } else {
+                "为保护本机 Shell 与文件工具，未配对的飞书私聊默认拒绝执行。请在飞书私聊机器人发送 /bind 获取 6 位配对码后在此确认。"
+            }
         } else {
             "请先在下方填写并保存 App ID 与 App Secret，连接建立后再在飞书私聊发送 /bind 获取 6 位配对码。"
         },
@@ -3884,7 +3893,11 @@ pub fn render_channels_panel<T: 'static>(
         "weixin.account",
         "个人微信扫码登录（ClawBot）",
         if weixin_status.bound {
-            "微信已与当前本机 Tuka 账号绑定，仅响应你本人微信号发送的私聊消息。"
+            if is_remote {
+                "微信已与当前实例 Tuka 账号绑定，仅响应你本人微信号发送的私聊消息。"
+            } else {
+                "微信已与当前本机 Tuka 账号绑定，仅响应你本人微信号发送的私聊消息。"
+            }
         } else {
             "在手机微信「我 → 设置 → 插件」启用 ClawBot 后，点击下方按钮生成二维码并扫码绑定。"
         },
@@ -4109,7 +4122,7 @@ pub fn render_channels_panel<T: 'static>(
     let guide_card = render_section_card(
         "channels.guide",
         "支持能力与常用命令",
-        "飞书与微信端对话均与本机 Tuka 桌面端共享同一套会话列表、模型设置、本地技能、长期记忆与定时任务推送。",
+        "飞书与微信端对话均与当前实例共享同一套会话列表、模型设置、本地技能、长期记忆与定时任务推送。",
         cx,
     )
     .child(
@@ -4129,9 +4142,10 @@ pub fn render_channels_panel<T: 'static>(
     } else {
         page = page.child(feishu_creds_card).child(feishu_bind_card);
     }
-    page.child(weixin_account_card)
-        .child(guide_card)
-        .into_any_element()
+    page.when(weixin_available, |page| {
+        page.child(weixin_account_card).child(guide_card)
+    })
+    .into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5184,6 +5198,7 @@ fn summarize_release_notes(raw: &str) -> String {
 }
 
 pub fn render_workspace_panel<T: 'static>(
+    is_remote: bool,
     settings: &PublicSettings,
     autostart: &AutostartStatus,
     cx: &mut Context<T>,
@@ -5246,15 +5261,31 @@ pub fn render_workspace_panel<T: 'static>(
         ));
     }
 
-    v_flex()
-        .w_full()
-        .gap_4()
-        .child(autostart_card)
+    let mut panel = v_flex().w_full().gap_4().child(autostart_card);
+    if is_remote {
+        panel = panel.child(
+            div()
+                .pt_2()
+                .text_xs()
+                .font_semibold()
+                .text_color(theme.muted_foreground)
+                .child("远端实例目录（保存在目标机器）"),
+        );
+    }
+    panel
         .child(
             render_section_card(
                 "workspace.agent-dir",
-                "Agent 工作区目录",
-                "shell、Read、Write、Edit、Grep、Glob 的默认工作目录，与本地数据目录严格隔离。",
+                if is_remote {
+                    "远端 Agent 工作区目录"
+                } else {
+                    "Agent 工作区目录"
+                },
+                if is_remote {
+                    "远端实例上 shell、Read、Write、Edit、Grep、Glob 的默认工作目录，与数据目录严格隔离。"
+                } else {
+                    "shell、Read、Write、Edit、Grep、Glob 的默认工作目录，与本地数据目录严格隔离。"
+                },
                 cx,
             )
             .child(render_copyable_path_box(
@@ -5277,31 +5308,37 @@ pub fn render_workspace_panel<T: 'static>(
                                 on_pick_workspace(this, window, cx)
                             })),
                     )
-                    .child(
-                        Button::new("ws-open-btn")
-                            .accessibility_id("tuka.settings.workspace.open")
-                            .accessibility_label(if cfg!(target_os = "windows") {
-                                "在资源管理器中打开工作区目录"
-                            } else {
-                                "在访达中打开工作区目录"
-                            })
-                            .secondary()
-                            .icon(Icon::new(IconName::ExternalLink).xsmall())
-                            .label(if cfg!(target_os = "windows") {
-                                "在资源管理器中打开"
-                            } else {
-                                "在访达中打开"
-                            })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                on_open_dir(this, ws.clone(), window, cx)
-                            })),
-                    ),
+                    .when(!is_remote, |row| {
+                        row.child(
+                            Button::new("ws-open-btn")
+                                .accessibility_id("tuka.settings.workspace.open")
+                                .accessibility_label(if cfg!(target_os = "windows") {
+                                    "在资源管理器中打开工作区目录"
+                                } else {
+                                    "在访达中打开工作区目录"
+                                })
+                                .secondary()
+                                .icon(Icon::new(IconName::ExternalLink).xsmall())
+                                .label(if cfg!(target_os = "windows") {
+                                    "在资源管理器中打开"
+                                } else {
+                                    "在访达中打开"
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    on_open_dir(this, ws.clone(), window, cx)
+                                })),
+                        )
+                    }),
             ),
         )
         .child(
             render_section_card(
                 "workspace.data-dir",
-                "本地数据存储目录",
+                if is_remote {
+                    "远端数据存储目录"
+                } else {
+                    "本地数据存储目录"
+                },
                 "包含 tuka.db（SQLite WAL）、media/blobs/、memory/、browser-extension/ 与 config.json。",
                 cx,
             )
@@ -5311,44 +5348,46 @@ pub fn render_workspace_panel<T: 'static>(
                 dd.clone(),
                 cx,
             ))
-            .child({
+            .when(!is_remote, |card| {
                 let ext_dir = std::path::PathBuf::from(&dd)
                     .join("browser-extension")
                     .to_string_lossy()
                     .to_string();
-                h_flex()
-                    .gap_2()
-                    .flex_wrap()
-                    .child(
-                        Button::new("data-open-btn")
-                            .accessibility_id("tuka.settings.workspace.open-data-dir")
-                            .accessibility_label(if cfg!(target_os = "windows") {
-                                "在资源管理器中打开本地数据存储目录"
-                            } else {
-                                "在访达中打开本地数据存储目录"
-                            })
-                            .secondary()
-                            .icon(Icon::new(IconName::ExternalLink).xsmall())
-                            .label(if cfg!(target_os = "windows") {
-                                "在资源管理器中打开数据目录"
-                            } else {
-                                "在访达中打开数据目录"
-                            })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                on_open_dir(this, dd.clone(), window, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("ext-open-btn")
-                            .accessibility_id("tuka.settings.workspace.open-browser-extension")
-                            .accessibility_label("打开 Edge/Chrome Browser Bridge 扩展目录")
-                            .secondary()
-                            .icon(Icon::new(IconName::Layers).xsmall())
-                            .label("打开 Browser Bridge 扩展目录")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                on_open_dir(this, ext_dir.clone(), window, cx)
-                            })),
-                    )
+                card.child(
+                    h_flex()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(
+                            Button::new("data-open-btn")
+                                .accessibility_id("tuka.settings.workspace.open-data-dir")
+                                .accessibility_label(if cfg!(target_os = "windows") {
+                                    "在资源管理器中打开本地数据存储目录"
+                                } else {
+                                    "在访达中打开本地数据存储目录"
+                                })
+                                .secondary()
+                                .icon(Icon::new(IconName::ExternalLink).xsmall())
+                                .label(if cfg!(target_os = "windows") {
+                                    "在资源管理器中打开数据目录"
+                                } else {
+                                    "在访达中打开数据目录"
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    on_open_dir(this, dd.clone(), window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("ext-open-btn")
+                                .accessibility_id("tuka.settings.workspace.open-browser-extension")
+                                .accessibility_label("打开 Edge/Chrome Browser Bridge 扩展目录")
+                                .secondary()
+                                .icon(Icon::new(IconName::Layers).xsmall())
+                                .label("打开 Browser Bridge 扩展目录")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    on_open_dir(this, ext_dir.clone(), window, cx)
+                                })),
+                        ),
+                )
             }),
         )
         .into_any_element()
@@ -6501,7 +6540,7 @@ pub fn render_remote_panel<T: 'static>(
     let mut security_card = render_section_card_with_header(
         "remote.pairing",
         "配对 Token 与跨域",
-        "公网中继与局域网监听共用此凭据与跨域白名单，重置 Token 会使旧设备立即失效。",
+        "公网中继与局域网共用 Token。直接持有新旧 Token 均可管理整个实例，包括设置与受管重启；曾外借请立即轮换。",
         Some(security_leading),
         None,
         cx,

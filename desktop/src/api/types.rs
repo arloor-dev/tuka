@@ -669,14 +669,14 @@ pub struct RemoteRuntimeStatus {
     pub tunnel: TunnelRuntimeStatus,
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct TunnelSecretReveal {
     #[serde(default)]
     pub secret: String,
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteTokenReveal {
     #[serde(default)]
@@ -786,7 +786,7 @@ pub struct OpenAiOAuthStatus {
 }
 
 #[allow(dead_code)]
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct StartOpenAiOAuthResponse {
     #[serde(default)]
@@ -859,6 +859,10 @@ pub struct CodexUsageSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct PublicSettings {
+    #[serde(default)]
+    pub environment_overrides: Vec<String>,
+    #[serde(default)]
+    pub revision: String,
     #[serde(default)]
     pub default_model: String,
     #[serde(default)]

@@ -135,6 +135,7 @@ func (s *Server) streamGlobalEvents(w http.ResponseWriter, request *http.Request
 	w.Header().Set("Cache-Control", "no-cache, no-transform")
 	w.Header().Set("Connection", "keep-alive")
 	w.WriteHeader(http.StatusOK)
+	flusher.Flush()
 
 	// Send initial snapshot of Feishu status immediately upon connecting.
 	if s.cfg.FeishuStatus != nil {

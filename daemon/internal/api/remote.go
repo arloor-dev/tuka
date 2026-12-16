@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"runtime"
 	"strings"
 
 	"github.com/arloor/tuka/daemon/internal/localsettings"
@@ -154,6 +155,10 @@ func (s *Server) withRemoteAuthentication(next http.Handler) http.Handler {
 			writeError(w, http.StatusUnauthorized, "unauthorized", "远程访问凭据未配置")
 			return
 		}
+		if managed, ok := s.authorizeInstance(r, remoteHash); ok {
+			next.ServeHTTP(w, managed)
+			return
+		}
 		if s.authenticateRequest(r, remoteHash) {
 			next.ServeHTTP(w, r.WithContext(WithAuthScope(r.Context(), ScopeRemoteClient)))
 			return
@@ -163,10 +168,16 @@ func (s *Server) withRemoteAuthentication(next http.Handler) http.Handler {
 }
 
 func (s *Server) authenticateRequest(r *http.Request, keyHash [sha256.Size]byte) bool {
+	if len(r.Header.Values("Authorization")) > 1 {
+		return false
+	}
 	parts := strings.Fields(r.Header.Get("Authorization"))
 	if len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") {
 		providedHash := sha256.Sum256([]byte(parts[1]))
 		return subtle.ConstantTimeCompare(providedHash[:], keyHash[:]) == 1
+	}
+	if len(parts) > 0 {
+		return false
 	}
 	if isReadOnlyMediaRequest(r) {
 		if ticket := strings.TrimSpace(r.URL.Query().Get("ticket")); ticket != "" {
@@ -201,31 +212,46 @@ func (s *Server) getCapabilities(w http.ResponseWriter, r *http.Request) {
 	if version == "" {
 		version = "dev"
 	}
+	manager := manage(r)
+	desktop := manager && !s.cfg.Headless
 	writeJSON(w, http.StatusOK, map[string]any{
-		"app":     s.cfg.AppName,
+		"app":        s.cfg.AppName,
+		"instanceId": s.instanceID,
+		"bootId":     s.bootID,
+		"platform":   runtime.GOOS,
+		"permissions": map[string]bool{
+			"editSettings":       manager && s.cfg.Settings != nil,
+			"browseDirectories":  manager,
+			"manageRemoteAccess": desktop && s.cfg.Remote != nil,
+			"manageOAuth":        desktop && s.cfg.OpenAIOAuth != nil,
+			"manageWeixin":       desktop && s.cfg.Weixin != nil,
+			"restartEngine":      desktop && s.cfg.RestartEngine != nil && s.instanceID != "",
+		},
 		"version": version,
 		"mode":    mode,
 		"features": map[string]bool{
-			"projects":         s.cfg.Projects != nil,
-			"workspaceFiles":   true,
-			"git":              true,
-			"browserAgent":     len(s.cfg.BrowserTasks) > 0,
-			"computerAgent":    len(s.cfg.ComputerTasks) > 0,
-			"askUser":          s.cfg.Questions != nil,
-			"steer":            s.cfg.Steer != nil,
-			"memories":         s.cfg.Memories != nil,
-			"schedules":        s.cfg.Schedules != nil,
-			"feishu":           s.cfg.FeishuBind != nil,
-			"weixin":           !s.cfg.Headless && s.cfg.Weixin != nil,
-			"mediaThumbnails":  s.cfg.Media != nil,
-			"mediaTickets":     true,
-			"manualCompaction": s.cfg.ManualCompaction != nil,
+			"instanceManagementV1": true,
+			"directoryBrowser":     true,
+			"projects":             s.cfg.Projects != nil,
+			"workspaceFiles":       true,
+			"git":                  true,
+			"browserAgent":         len(s.cfg.BrowserTasks) > 0,
+			"computerAgent":        len(s.cfg.ComputerTasks) > 0,
+			"askUser":              s.cfg.Questions != nil,
+			"steer":                s.cfg.Steer != nil,
+			"memories":             s.cfg.Memories != nil,
+			"schedules":            s.cfg.Schedules != nil,
+			"feishu":               s.cfg.FeishuBind != nil,
+			"weixin":               !s.cfg.Headless && s.cfg.Weixin != nil,
+			"mediaThumbnails":      s.cfg.Media != nil,
+			"mediaTickets":         true,
+			"manualCompaction":     s.cfg.ManualCompaction != nil,
 		},
 	})
 }
 
 func (s *Server) getRemoteStatus(w http.ResponseWriter, r *http.Request) {
-	if !s.requireLocalAdmin(w, r) {
+	if !s.requireDesktopSettings(w, r) {
 		return
 	}
 	if _, ok := s.userID(w, r); !ok {
@@ -282,7 +308,7 @@ func (s *Server) revealRemoteToken(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) rotateRemoteToken(w http.ResponseWriter, r *http.Request) {
-	if !s.requireLocalAdmin(w, r) {
+	if !s.requireDesktopSettings(w, r) {
 		return
 	}
 	if _, ok := s.userID(w, r); !ok {
@@ -299,12 +325,19 @@ func (s *Server) rotateRemoteToken(w http.ResponseWriter, r *http.Request) {
 		s.internalError(w, "rotate remote token", err)
 		return
 	}
-	if s.cfg.Remote != nil {
+	// Revoke the previous credential immediately. Switching the transport itself
+	// waits for the receipt, so a client cannot lose the newly issued value.
+	s.SetRemoteRuntime(cfg.Token, cfg.AllowedOrigins)
+	if directManagement(r) && s.cfg.Remote != nil {
+		defer s.applyAfterResponse(w)
+	} else if s.cfg.Remote != nil {
 		s.cfg.Remote.Apply(r.Context(), cfg)
-	} else {
-		s.SetRemoteRuntime(cfg.Token, cfg.AllowedOrigins)
 	}
 	w.Header().Set("Cache-Control", "no-store")
+	if directManagement(r) {
+		writeJSON(w, http.StatusOK, map[string]string{"token": cfg.Token})
+		return
+	}
 	writeJSON(w, http.StatusOK, buildRemoteTokenRevealPayload(cfg, s.cfg.Remote))
 }
 
@@ -367,7 +400,7 @@ func (s *Server) revealTunnelSecret(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) rotateTunnelSecret(w http.ResponseWriter, r *http.Request) {
-	if !s.requireLocalAdmin(w, r) {
+	if !s.requireDesktopSettings(w, r) {
 		return
 	}
 	if _, ok := s.userID(w, r); !ok {
@@ -384,7 +417,9 @@ func (s *Server) rotateTunnelSecret(w http.ResponseWriter, r *http.Request) {
 		s.internalError(w, "rotate tunnel secret", err)
 		return
 	}
-	if s.cfg.Remote != nil && (cfg.Enabled || cfg.Tunnel.Enabled) {
+	if directManagement(r) && s.cfg.Remote != nil {
+		defer s.applyAfterResponse(w)
+	} else if s.cfg.Remote != nil && (cfg.Enabled || cfg.Tunnel.Enabled) {
 		s.cfg.Remote.Apply(r.Context(), cfg)
 	} else if s.cfg.Remote == nil {
 		s.SetRemoteRuntime(cfg.Token, cfg.AllowedOrigins)

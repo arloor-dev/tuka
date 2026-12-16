@@ -242,6 +242,11 @@ fn render_markdown_doc_styled(
     on_preview_image: Option<&OnPreviewImage>,
     cx: &App,
 ) -> AnyElement {
+    let workspace_root = if api.remote.is_some() {
+        "\0remote"
+    } else {
+        workspace_root
+    };
     let mut container = v_flex()
         .id(named_id(format!("{turn_key}:md")))
         .role(Role::Document)
@@ -329,6 +334,11 @@ pub(crate) fn render_document_block(
     preview: &OnPreviewImage,
     cx: &App,
 ) -> AnyElement {
+    let workspace_root = if api.remote.is_some() {
+        "\0remote"
+    } else {
+        workspace_root
+    };
     let (block, id, open) = if let Some(block) = doc.committed_blocks().get(index) {
         (block, format!("{turn}:c:{index}"), false)
     } else {
@@ -1467,6 +1477,17 @@ pub(crate) fn resolve_markdown_link(root: &str, reference: &str) -> Option<Markd
     if !is_supported_markdown_link(reference) {
         return None;
     }
+    if root == "\0remote"
+        && !Url::parse(reference)
+            .is_ok_and(|url| matches!(url.scheme(), "http" | "https" | "mailto"))
+    {
+        return Some(MarkdownLinkTarget {
+            kind: MarkdownLinkKind::File,
+            copy_text: reference.to_string(),
+            open_url: None,
+            reveal_path: None,
+        });
+    }
     if let Some(url) = safe_markdown_url(root, reference) {
         if url.scheme() == "file" {
             let path = url.to_file_path().ok()?;
@@ -1507,7 +1528,7 @@ pub(crate) fn resolve_markdown_link_for_menu(
     reference: &str,
 ) -> Option<MarkdownLinkTarget> {
     let mut target = resolve_markdown_link(root, reference)?;
-    if target.kind == MarkdownLinkKind::File && target.reveal_path.is_none() {
+    if root != "\0remote" && target.kind == MarkdownLinkKind::File && target.reveal_path.is_none() {
         target.reveal_path = workspace_reveal_path(root, Path::new(&target.copy_text));
     }
     Some(target)
@@ -1935,6 +1956,11 @@ fn render_inline_spans(
     on_preview_image: Option<&OnPreviewImage>,
     cx: &App,
 ) -> AnyElement {
+    let workspace_root = if api.remote.is_some() {
+        "\0remote"
+    } else {
+        workspace_root
+    };
     // Render contiguous non-image spans as a single selectable GPUI rich text element
     // so bold, italic, code, and links wrap continuously without breaking Chinese punctuation.
     if !spans.iter().any(|s| matches!(s, InlineSpan::Image { .. })) {

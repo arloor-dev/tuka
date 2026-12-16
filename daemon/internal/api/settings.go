@@ -15,6 +15,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/localsettings"
 	"github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/model/provider/openairesponses"
+	"github.com/arloor/tuka/daemon/internal/workspace"
 )
 
 // UpdateDefaultModel is shared by the settings endpoint and bound IM accounts.
@@ -56,11 +57,15 @@ func (s *Server) getSettings(w http.ResponseWriter, request *http.Request) {
 		s.internalError(w, "load local settings", err)
 		return
 	}
-	if AuthScopeFromContext(request.Context()) == ScopeLocalAdmin && !s.cfg.Headless && s.cfg.OpenAIOAuth != nil {
+	if manage(request) {
+		view.EnvironmentOverrides = s.cfg.EnvironmentOverrides
+	}
+	if manage(request) && !s.cfg.Headless && s.cfg.OpenAIOAuth != nil {
 		st := s.cfg.OpenAIOAuth.Status()
+		st.RestartRequired = !s.cfg.OpenAIOAuthActive && st.Connected && st.PlanUsageGranted && !st.NeedsReauth
 		view.OpenAIOAuth = &st
 	}
-	if AuthScopeFromContext(request.Context()) != ScopeLocalAdmin || s.cfg.Headless {
+	if !manage(request) || s.cfg.Headless {
 		view.RemoteAccess.Tunnel = nil
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"settings": view})
@@ -79,14 +84,31 @@ func (s *Server) updateSettings(w http.ResponseWriter, request *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_argument", "设置请求格式无效")
 		return
 	}
-	isLocalAdmin := AuthScopeFromContext(request.Context()) == ScopeLocalAdmin
-	if req.RemoteAccess != nil && !isLocalAdmin {
-		writeError(w, http.StatusForbidden, "forbidden", "仅允许在本机桌面端修改远程访问配置")
+	if directManagement(request) {
+		req.RemoteEdit = true
+		req.ExpectedRevision = request.Header.Get("If-Match")
+		if s.cfg.Headless && req.OpenAI != nil && req.OpenAI.AuthMode != nil && localsettings.NormalizeOpenAIAuthMode(*req.OpenAI.AuthMode) == localsettings.OpenAIAuthModeChatGPTOAuth {
+			writeError(w, 403, "forbidden", "无头实例不支持桌面 OAuth")
+			return
+		}
+		if req.WorkspaceDir != nil {
+			root, err := workspace.BrowseRoot(*req.WorkspaceDir, s.cfg.WorkspaceLoader.Denied)
+			if err != nil {
+				writeError(w, 400, "invalid_argument", "工作目录不可用")
+				return
+			}
+			req.WorkspaceDir = &root
+		}
+	}
+	isLocalAdmin := manage(request)
+	if req.RemoteAccess != nil && (!isLocalAdmin || s.cfg.Headless) {
+		writeError(w, http.StatusForbidden, "forbidden", "此连接无权修改远程访问配置")
 		return
 	}
-	hasOtherFields := req.HasNonDefaultModelFields()
+	// Direct clients always use the conditional store path, even for a single default.
+	hasOtherFields := req.HasNonDefaultModelFields() || req.RemoteEdit
 	if hasOtherFields && !isLocalAdmin {
-		writeError(w, http.StatusForbidden, "forbidden", "仅允许在本机桌面端修改该设置")
+		writeError(w, http.StatusForbidden, "forbidden", "此连接无权修改该设置")
 		return
 	}
 	if req.RemoteAccess != nil {
@@ -141,6 +163,14 @@ func (s *Server) updateSettings(w http.ResponseWriter, request *http.Request) {
 			_, ok := s.cfg.Runtimes[candidate]
 			return ok
 		})
+		if err == localsettings.ErrSettingsConflict {
+			writeError(w, 409, "settings_conflict", err.Error())
+			return
+		}
+		if err == localsettings.ErrRemoteSecret {
+			writeError(w, 400, "invalid_argument", err.Error())
+			return
+		}
 		if err == localsettings.ErrInvalidThinking || err == localsettings.ErrInvalidDefaultModel || err == localsettings.ErrInvalidWebSearch || errors.Is(err, localsettings.ErrInvalidRemoteAccess) {
 			writeError(w, http.StatusBadRequest, "invalid_argument", err.Error())
 			return
@@ -155,8 +185,12 @@ func (s *Server) updateSettings(w http.ResponseWriter, request *http.Request) {
 	if req.RemoteAccess != nil {
 		if remoteCfg, cfgErr := s.cfg.Settings.RemoteAccess(request.Context()); cfgErr == nil {
 			if s.cfg.Remote != nil {
-				st := s.cfg.Remote.Apply(request.Context(), remoteCfg)
-				remoteStatus = &st
+				if directManagement(request) {
+					defer s.applyAfterResponse(w)
+				} else {
+					st := s.cfg.Remote.Apply(request.Context(), remoteCfg)
+					remoteStatus = &st
+				}
 			} else {
 				s.SetRemoteRuntime(remoteCfg.Token, remoteCfg.AllowedOrigins)
 			}
@@ -182,8 +216,12 @@ func (s *Server) updateSettings(w http.ResponseWriter, request *http.Request) {
 		s.internalError(w, "reload local settings", err)
 		return
 	}
+	if isLocalAdmin {
+		view.EnvironmentOverrides = s.cfg.EnvironmentOverrides
+	}
 	if isLocalAdmin && !s.cfg.Headless && s.cfg.OpenAIOAuth != nil {
 		st := s.cfg.OpenAIOAuth.Status()
+		st.RestartRequired = !s.cfg.OpenAIOAuthActive && st.Connected && st.PlanUsageGranted && !st.NeedsReauth
 		view.OpenAIOAuth = &st
 	}
 	if !isLocalAdmin || s.cfg.Headless {
@@ -195,6 +233,9 @@ func (s *Server) updateSettings(w http.ResponseWriter, request *http.Request) {
 	}
 	if remoteStatus != nil {
 		payload["remote"] = remoteStatus
+	}
+	if s.cfg.Events != nil {
+		s.cfg.Events.Publish("instance_settings_changed", nil)
 	}
 	writeJSON(w, http.StatusOK, payload)
 }
@@ -260,7 +301,7 @@ func (s *Server) exportSession(w http.ResponseWriter, request *http.Request) {
 
 // updateModelChoice updates the instance-wide concrete model and thinking level
 // for one configured provider, optionally switching the default provider. It is
-// intentionally narrow: credentials and connection fields remain local-admin only.
+// intentionally narrow: credentials and connections require separate instance management permission.
 func (s *Server) updateModelChoice(w http.ResponseWriter, request *http.Request) {
 	if _, ok := s.userID(w, request); !ok {
 		return
@@ -395,5 +436,22 @@ func (s *Server) updateModelChoice(w http.ResponseWriter, request *http.Request)
 		"defaultModel": s.defaultModel(),
 		"provider":     runtimeProvider,
 		"chatModel":    s.chatModelView(request.Context(), modelRuntime.MainLLM, choice),
+	})
+}
+
+// Do not disconnect a relay or listener until the caller has its receipt. A
+// later save may have superseded this one, so read the latest snapshot.
+func (s *Server) applyAfterResponse(w http.ResponseWriter) {
+	_ = http.NewResponseController(w).Flush()
+	time.AfterFunc(150*time.Millisecond, func() {
+		s.remoteOpsMu.Lock()
+		defer s.remoteOpsMu.Unlock()
+		ctx := s.cfg.DaemonContext
+		if ctx.Err() != nil {
+			return
+		}
+		if latest, e := s.cfg.Settings.RemoteAccess(ctx); e == nil {
+			s.cfg.Remote.Apply(ctx, latest)
+		}
 	})
 }

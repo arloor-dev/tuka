@@ -198,6 +198,11 @@ impl TukaApp {
             });
         };
         let choose_model = choose.clone();
+        let promote = self.api.caps().can("editSettings") && !self.settings_saving;
+        let target = cx.weak_entity();
+        let selected = provider.to_owned();
+        let choice = current.clone();
+        let label = self.api.label();
         let id = current.id.clone();
         let follows_default = models.selection.as_ref().is_none_or(|m| m.id.is_empty());
         let default_label = format!(
@@ -230,6 +235,52 @@ impl TukaApp {
                     .scrollable(true)
                     .max_h(px(320.))
                     .label(format!("{provider_name} · 当前对话"));
+                if promote {
+                    let target = target.clone();
+                    let selected = selected.clone();
+                    let choice = choice.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(format!("将当前模型和思考强度设为「{label}」默认值"))
+                            .on_click(move |_, _, cx| {
+                                let _ = target.update(cx, |a, cx| {
+                                    if a.settings_saving {
+                                        return;
+                                    }
+                                    a.settings_saving = true;
+                                    let api = a.api.clone();
+                                    let selected = selected.clone();
+                                    let choice = choice.clone();
+                                    let job = a.rt.spawn(async move {
+                                        api.update_model_choice(&selected, &choice).await
+                                    });
+                                    cx.spawn(async move |this, cx| {
+                                        let result = job.await;
+                                        let _ = this.update(cx, |a, cx| {
+                                            a.settings_saving = false;
+                                            match result {
+                                                Ok(Ok(())) => {
+                                                    a.instances.refresh = true;
+                                                    a.set_banner(
+                                                        "已更新目标实例的默认模型与思考强度",
+                                                        false,
+                                                        cx,
+                                                    )
+                                                }
+                                                Ok(Err(e)) => a.set_banner(e.to_string(), true, cx),
+                                                _ => a.set_banner(
+                                                    "更新结果待确认，请刷新设置",
+                                                    true,
+                                                    cx,
+                                                ),
+                                            }
+                                            cx.notify()
+                                        });
+                                    })
+                                    .detach();
+                                });
+                            }),
+                    );
+                }
                 let reset = choose_model.clone();
                 menu = menu.item(
                     PopupMenuItem::new(default_label.clone())

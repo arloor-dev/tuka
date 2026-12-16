@@ -1,3 +1,5 @@
+mod callback;
+pub mod connection;
 use crate::api::types::*;
 use crate::sidecar::DaemonEndpoint;
 use anyhow::{Context, Result, anyhow};
@@ -40,23 +42,22 @@ pub struct OpenCodeUsageSnapshot {
 
 #[derive(Clone)]
 pub struct ApiClient {
-    http: Client,
+    pub remote: Option<Arc<crate::targets::Remote>>,
     endpoint: Arc<RwLock<DaemonEndpoint>>,
 }
 
 impl ApiClient {
     pub fn new(endpoint: DaemonEndpoint) -> Self {
-        let http = Client::builder()
-            .no_proxy()
-            .build()
-            .expect("build reqwest client");
         Self {
-            http,
+            remote: None,
             endpoint: Arc::new(RwLock::new(endpoint)),
         }
     }
 
     pub fn update_endpoint(&self, endpoint: DaemonEndpoint) {
+        if self.remote.is_some() {
+            return;
+        }
         *self.endpoint.write().unwrap() = endpoint;
     }
 
@@ -65,10 +66,28 @@ impl ApiClient {
     }
 
     /// Resolves a relative `/api/chat/media/...` or `tuka-media://<sha256>` URI
-    /// to a loopback URL carrying the daemon auth token.
+    /// to a logical remote resource or a local-only authenticated loopback URL.
     pub fn authenticated_media_url(&self, raw_url: &str) -> String {
         let ep = self.endpoint();
         let trimmed = raw_url.trim();
+        if self.remote.is_some() {
+            if let Some(id) = trimmed.strip_prefix("tuka-media://") {
+                return self.media(&format!(
+                    "/api/chat/media/{}",
+                    url_encode(id.trim_matches('/'))
+                ));
+            }
+            if let Some(id) = trimmed
+                .strip_prefix("/api/chat/media/")
+                .and_then(|s| s.split(['?', '#']).next())
+                && id
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c))
+            {
+                return self.media(&format!("/api/chat/media/{id}"));
+            }
+            return String::new();
+        }
         if let Some(id) = trimmed.strip_prefix("tuka-media://") {
             let id = id.trim_matches('/');
             if !id.is_empty() {
@@ -95,6 +114,12 @@ impl ApiClient {
     /// Resolves an external `http(s)://` image URL through `tukad`'s image proxy
     /// so clients inherit SSRF checks, MIME sniffing, and local caching.
     pub fn authenticated_image_proxy_url(&self, target_url: &str) -> String {
+        if self.remote.is_some() {
+            return self.media(&format!(
+                "/api/chat/image_proxy?url={}",
+                url_encode(target_url.trim())
+            ));
+        }
         let ep = self.endpoint();
         format!(
             "{}/api/chat/image_proxy?url={}&token={}",
@@ -107,6 +132,18 @@ impl ApiClient {
     /// Resolves a workspace or subagent screenshot path through `tukad`'s
     /// `/api/chat/workspace/file` endpoint with daemon-enforced path policy.
     pub fn authenticated_workspace_file_url(&self, raw_path: &str) -> String {
+        if let Some(r) = &self.remote {
+            let scope = r.workspace.read().unwrap();
+            let query = if scope.0.is_empty() {
+                format!("projectId={}", url_encode(&scope.1))
+            } else {
+                format!("sessionId={}", url_encode(&scope.0))
+            };
+            return self.media(&format!(
+                "/api/chat/workspace/file?path={}&{query}",
+                url_encode(raw_path.trim())
+            ));
+        }
         let ep = self.endpoint();
         format!(
             "{}/api/chat/workspace/file?path={}&token={}",
@@ -116,19 +153,34 @@ impl ApiClient {
         )
     }
 
+    pub fn screenshot(&self, path: &Path) -> gpui::ImageSource {
+        if self.remote.is_some() {
+            self.authenticated_workspace_file_url(&path.to_string_lossy())
+                .into()
+        } else {
+            path.to_owned().into()
+        }
+    }
     pub async fn download_preview_image(
         &self,
         source: &str,
     ) -> Result<std::sync::Arc<gpui::Image>> {
+        let (format, bytes) = self.preview_bytes(source).await?;
+        Ok(Arc::new(gpui::Image::from_bytes(format, bytes)))
+    }
+    async fn preview_bytes(&self, source: &str) -> Result<(gpui::ImageFormat, Vec<u8>)> {
         let endpoint = self.endpoint();
         let origin = reqwest::Url::parse(&endpoint.base_url)?;
         let mut url = reqwest::Url::parse(source).map_err(|_| anyhow::anyhow!("图片地址无效"))?;
         anyhow::ensure!(
-            url.origin() == origin.origin()
-                && (url.path().starts_with("/api/chat/media/")
-                    || url.path() == "/api/chat/image_proxy"
-                    || url.path() == "/api/chat/workspace/file"),
-            "图片未通过本地媒体服务加载"
+            (if self.remote.is_some() {
+                url.scheme() == "tuka-image" && url.host_str() == Some(self.remote_id())
+            } else {
+                url.origin() == origin.origin()
+            }) && (url.path().starts_with("/api/chat/media/")
+                || url.path() == "/api/chat/image_proxy"
+                || url.path() == "/api/chat/workspace/file"),
+            "图片未通过当前实例的媒体服务加载"
         );
         let query = url
             .query_pairs()
@@ -140,12 +192,18 @@ impl ApiClient {
             url.query_pairs_mut().extend_pairs(query);
         }
         let response = self
-            .http
-            .get(url)
-            .bearer_auth(endpoint.token)
+            .request(
+                Method::GET,
+                &format!(
+                    "{}{}",
+                    url.path(),
+                    url.query().map(|q| format!("?{q}")).unwrap_or_default()
+                ),
+            )
+            .await?
             .send()
             .await
-            .map_err(|_| anyhow::anyhow!("无法连接本地媒体服务"))?;
+            .map_err(|_| anyhow::anyhow!("无法连接当前实例的媒体服务"))?;
         anyhow::ensure!(
             response.status().is_success(),
             "媒体服务返回 {}",
@@ -170,17 +228,7 @@ impl ApiClient {
             );
             bytes.extend_from_slice(&chunk);
         }
-        Ok(std::sync::Arc::new(gpui::Image::from_bytes(format, bytes)))
-    }
-
-    fn request(&self, method: Method, path: &str) -> RequestBuilder {
-        let ep = self.endpoint();
-        let url = format!("{}{path}", ep.base_url);
-        let mut req = self.http.request(method, url);
-        if !ep.token.is_empty() {
-            req = req.bearer_auth(&ep.token);
-        }
-        req.header("X-Tuke-User-ID", "local")
+        Ok((format, bytes))
     }
 
     async fn check_json<T: serde::de::DeserializeOwned>(
@@ -201,9 +249,9 @@ impl ApiClient {
             {
                 return Err(anyhow!("{}", err.message));
             }
-            return Err(anyhow!("HTTP {status}: {text}"));
+            return Err(anyhow!("HTTP {status}"));
         }
-        serde_json::from_str(&text).with_context(|| format!("decode JSON: {text}"))
+        serde_json::from_str(&text).context("响应格式错误")
     }
 
     pub async fn list_projects(&self) -> Result<Vec<Project>> {
@@ -213,6 +261,7 @@ impl ApiClient {
         }
         let resp = self
             .request(Method::GET, "/api/chat/projects")
+            .await?
             .send()
             .await?;
         Ok(Self::check_json::<Wrap>(resp, None).await?.projects)
@@ -233,6 +282,7 @@ impl ApiClient {
         };
         let resp = self
             .request(method, &path)
+            .await?
             .json(&json!({"name":name,"roots":roots}))
             .send()
             .await?;
@@ -245,13 +295,11 @@ impl ApiClient {
                 Method::DELETE,
                 &format!("/api/chat/projects/{}", url_encode(id)),
             )
+            .await?
             .send()
             .await?;
         if !resp.status().is_success() {
-            return Err(anyhow!(
-                "delete project failed: {}",
-                resp.text().await.unwrap_or_default()
-            ));
+            return Err(anyhow!("delete project failed: {}", resp.status()));
         }
         Ok(())
     }
@@ -266,7 +314,7 @@ impl ApiClient {
             url_encode(project),
             url_encode(session)
         );
-        Self::check_json(self.request(Method::GET, &path).send().await?, None).await
+        Self::check_json(self.request(Method::GET, &path).await?.send().await?, None).await
     }
 
     pub async fn workspace_git_status(
@@ -279,7 +327,7 @@ impl ApiClient {
             url_encode(project),
             url_encode(session)
         );
-        Self::check_json(self.request(Method::GET, &path).send().await?, None).await
+        Self::check_json(self.request(Method::GET, &path).await?.send().await?, None).await
     }
 
     pub async fn workspace_git_diff(
@@ -294,11 +342,15 @@ impl ApiClient {
             url_encode(session),
             url_encode(file_path)
         );
-        Self::check_json(self.request(Method::GET, &path).send().await?, None).await
+        Self::check_json(self.request(Method::GET, &path).await?.send().await?, None).await
     }
 
     pub async fn list_models(&self) -> Result<ModelsResponse> {
-        let resp = self.request(Method::GET, "/api/chat/models").send().await?;
+        let resp = self
+            .request(Method::GET, "/api/chat/models")
+            .await?
+            .send()
+            .await?;
         Self::check_json(resp, None).await
     }
 
@@ -327,6 +379,7 @@ impl ApiClient {
         }
         let resp = self
             .request(Method::GET, &path)
+            .await?
             .timeout(SESSION_RPC_TIMEOUT)
             .send()
             .await?;
@@ -339,6 +392,7 @@ impl ApiClient {
                     Method::GET,
                     &format!("{path}&cursor={}", url_encode(&result.next_cursor)),
                 )
+                .await?
                 .timeout(SESSION_RPC_TIMEOUT)
                 .send()
                 .await?;
@@ -366,6 +420,7 @@ impl ApiClient {
                 Method::GET,
                 &format!("/api/chat/sessions/{}", url_encode(session_id)),
             )
+            .await?
             .timeout(SESSION_RPC_TIMEOUT);
         let mut timing = None;
         if let Some((request_id, http_timing)) = trace {
@@ -393,6 +448,7 @@ impl ApiClient {
                     url_encode(session_id)
                 ),
             )
+            .await?
             .timeout(SESSION_RPC_TIMEOUT)
             .send()
             .await?;
@@ -407,6 +463,7 @@ impl ApiClient {
         }
         let resp = self
             .request(Method::GET, "/api/chat/questions")
+            .await?
             .send()
             .await?;
         Ok(Self::check_json::<Wrap>(resp, None).await?.questions)
@@ -425,6 +482,7 @@ impl ApiClient {
         );
         let resp = self
             .request(Method::POST, &path)
+            .await?
             .json(&req)
             .send()
             .await?;
@@ -436,7 +494,7 @@ impl ApiClient {
             {
                 return Err(anyhow!("{}", err.message));
             }
-            return Err(anyhow!("answer question failed ({status}): {text}"));
+            return Err(anyhow!("answer question failed ({status})"));
         }
         Ok(())
     }
@@ -447,6 +505,7 @@ impl ApiClient {
                 Method::PATCH,
                 &format!("/api/chat/sessions/{}", url_encode(id)),
             )
+            .await?
             .json(&serde_json::json!({"title": title}))
             .send()
             .await?;
@@ -459,6 +518,7 @@ impl ApiClient {
             Method::PATCH,
             &format!("/api/chat/sessions/{}/navigation", url_encode(id)),
         )
+        .await?
         .timeout(SESSION_RPC_TIMEOUT)
         .json(&patch)
         .send()
@@ -473,6 +533,7 @@ impl ApiClient {
                 Method::DELETE,
                 &format!("/api/chat/sessions/{}", url_encode(session_id)),
             )
+            .await?
             .timeout(SESSION_RPC_TIMEOUT)
             .send()
             .await?;
@@ -489,15 +550,16 @@ impl ApiClient {
         {
             return Err(anyhow!("{}", err.message));
         }
-        Err(anyhow!("delete session failed ({status}): {text}"))
+        Err(anyhow!("delete session failed ({status})"))
     }
 
     pub async fn steer_run(&self, session_id: &str, message: &str) -> Result<SteerRunOutcome> {
         let resp = self
             .request(
                 Method::POST,
-                &format!("/api/chat/sessions/{session_id}/steer"),
+                &format!("/api/chat/sessions/{}/steer", url_encode(session_id)),
             )
+            .await?
             .json(&json!({ "message": message }))
             .send()
             .await?;
@@ -515,20 +577,20 @@ impl ApiClient {
             {
                 return Err(anyhow!("{}", err.message));
             }
-            return Err(anyhow!("steer run failed ({status}): {text}"));
+            return Err(anyhow!("steer run failed ({status})"));
         }
         #[derive(Deserialize)]
         struct Wrap {
             steer: SteerMessage,
         }
-        let wrapped: Wrap = serde_json::from_str(&text)
-            .with_context(|| format!("decode steer_run JSON: {text}"))?;
+        let wrapped: Wrap = serde_json::from_str(&text).context("插话响应格式错误")?;
         Ok(SteerRunOutcome::Queued(wrapped.steer))
     }
 
     pub async fn browser_bridge_connected(&self) -> Result<Option<bool>> {
         let snapshot: Value = Self::check_json(
             self.request(Method::GET, "/api/chat/control-runs")
+                .await?
                 .timeout(std::time::Duration::from_secs(3))
                 .send()
                 .await?,
@@ -542,23 +604,25 @@ impl ApiClient {
         let resp = self
             .request(
                 Method::POST,
-                &format!("/api/chat/sessions/{session_id}/cancel"),
+                &format!("/api/chat/sessions/{}/cancel", url_encode(session_id)),
             )
+            .await?
             .send()
             .await?;
         if !resp.status().is_success() {
-            return Err(anyhow!(
-                "cancel run failed: {}",
-                resp.text().await.unwrap_or_default()
-            ));
+            return Err(anyhow!("cancel run failed: {}", resp.status()));
         }
         Ok(())
     }
 
     pub async fn restore_artifact(&self, sid: &str, id: &str, file: &str, content: &str) -> Result<String> {
         let path = format!("/api/chat/sessions/{}/artifacts/restore", url_encode(sid));
-        let resp = self.request(Method::POST, &path)
-            .json(&json!({"id":id,"file":file,"content":content})).send().await?;
+        let resp = self
+            .request(Method::POST, &path)
+            .await?
+            .json(&json!({"id":id,"file":file,"content":content}))
+            .send()
+            .await?;
         let data: Value = Self::check_json(resp, None).await?;
         data["file_path"].as_str().map(str::to_owned).ok_or_else(|| anyhow!("缺少恢复路径"))
     }
@@ -573,6 +637,7 @@ impl ApiClient {
                 Method::POST,
                 &format!("/api/chat/sessions/{}/rollback", url_encode(session_id)),
             )
+            .await?
             .timeout(SESSION_RPC_TIMEOUT)
             .json(&json!({ "eventId": event_id }))
             .send()
@@ -584,6 +649,7 @@ impl ApiClient {
         let path = format!("/api/chat/sessions/{}/compact", url_encode(session_id));
         let resp = self
             .request(Method::POST, &path)
+            .await?
             .timeout(SESSION_RPC_TIMEOUT)
             .send()
             .await?;
@@ -594,21 +660,45 @@ impl ApiClient {
         let resp = self
             .request(
                 Method::GET,
-                &format!("/api/chat/sessions/{session_id}/export"),
+                &format!("/api/chat/sessions/{}/export", url_encode(session_id)),
             )
+            .await?
             .send()
             .await?;
         let status = resp.status();
         let body = resp.text().await?;
         if !status.is_success() {
-            return Err(anyhow!("export failed ({status}): {body}"));
+            return Err(anyhow!("export failed ({status})"));
         }
         Ok(body)
     }
 
     pub async fn import_local_media(&self, local_path: &Path) -> Result<MediaObject> {
+        if self.remote.is_some() {
+            let filename = local_path
+                .file_name()
+                .context("无效文件名")?
+                .to_string_lossy()
+                .into_owned();
+            let path = local_path.to_owned();
+            let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+                use std::io::Read;
+                let mut data = vec![];
+                let file = std::fs::File::open(path)?;
+                anyhow::ensure!(file.metadata()?.is_file(), "只能上传普通文件");
+                file.take(MAX_MEDIA_BYTES as u64 + 1)
+                    .read_to_end(&mut data)?;
+                anyhow::ensure!(data.len() <= MAX_MEDIA_BYTES, "附件超过 50 MiB");
+                Ok(data)
+            })
+            .await??;
+            return self
+                .upload_media_bytes(bytes, &filename, "application/octet-stream")
+                .await;
+        }
         let resp = self
             .request(Method::POST, "/api/chat/media")
+            .await?
             .json(&json!({ "path": local_path.to_string_lossy() }))
             .send()
             .await?;
@@ -633,6 +723,7 @@ impl ApiClient {
         let form = reqwest::multipart::Form::new().part("file", part);
         let resp = self
             .request(Method::POST, "/api/chat/media")
+            .await?
             .multipart(form)
             .send()
             .await?;
@@ -649,39 +740,66 @@ impl ApiClient {
         req: RunSSERequest,
         tx: async_channel::Sender<RunStreamMessage>,
     ) -> Result<()> {
-        let resp = self
+        if let Some(remote) = &self.remote {
+            let closed = remote.close.notified();
+            if remote.closed.load(std::sync::atomic::Ordering::SeqCst) {
+                return Ok(());
+            }
+            tokio::select! {
+                _ = closed => Ok(()),
+                _ = tx.closed() => Ok(()),
+                result = self.read_run(req, tx.clone()) => result,
+            }
+        } else {
+            self.read_run(req, tx).await
+        }
+    }
+    async fn read_run(
+        &self,
+        req: RunSSERequest,
+        tx: async_channel::Sender<RunStreamMessage>,
+    ) -> Result<()> {
+        let mut terminal = false;
+        let generation = self.generation();
+        let request = self
             .request(Method::POST, "/api/chat/run_sse")
-            .json(&req)
-            .send()
-            .await
-            .context("connect run_sse")?;
+            .await?
+            .json(&req);
+        let resp = if self.remote.is_some() {
+            tokio::time::timeout(SESSION_RPC_TIMEOUT, request.send()).await?
+        } else {
+            request.send().await
+        }
+        .context("connect run_sse")?;
         if !resp.status().is_success() {
             let text = resp.text().await.unwrap_or_default();
             if let Ok(err) = serde_json::from_str::<ErrorView>(&text) {
                 let _ = tx.send(RunStreamMessage::Error(err)).await;
                 return Ok(());
             }
-            return Err(anyhow!("run_sse failed: {text}"));
+            return Err(anyhow!("消息提交结果未确认，请刷新会话"));
         }
 
         let mut stream = resp.bytes_stream();
-        let mut buffer = String::new();
+        let mut buffer = Vec::<u8>::new();
         let mut current_event = String::new();
         let mut current_data = String::new();
 
         while let Some(chunk) = stream.next().await {
+            anyhow::ensure!(generation == self.generation(), "服务连接已变更");
             let bytes = chunk.context("read SSE chunk")?;
-            let text = String::from_utf8_lossy(&bytes);
-            buffer.push_str(&text);
+            buffer.extend_from_slice(&bytes);
 
-            while let Some(pos) = buffer.find('\n') {
-                let mut line = buffer[..pos].to_string();
+            // A multibyte code point may be split across transport chunks.
+            while let Some(pos) = buffer.iter().position(|&b| b == b'\n') {
+                let mut line = String::from_utf8_lossy(&buffer[..pos]).into_owned();
                 buffer.drain(..=pos);
                 if line.ends_with('\r') {
                     line.pop();
                 }
                 if line.is_empty() {
                     if !current_data.is_empty() {
+                        terminal |= matches!(current_event.as_str(), "done" | "error");
                         dispatch_run_sse(&current_event, &current_data, &tx).await;
                     }
                     current_event.clear();
@@ -702,8 +820,13 @@ impl ApiClient {
             }
         }
         if !current_data.is_empty() {
+            terminal |= matches!(current_event.as_str(), "done" | "error");
             dispatch_run_sse(&current_event, &current_data, &tx).await;
         }
+        anyhow::ensure!(
+            terminal || self.remote.is_none(),
+            "消息结果待确认，请刷新会话"
+        );
         Ok(())
     }
 
@@ -711,10 +834,9 @@ impl ApiClient {
         &self,
         tx: async_channel::Sender<GlobalEvent>,
     ) -> Result<()> {
-        let resp = self
-            .request(Method::GET, "/api/chat/events")
-            .send()
-            .await
+        let request = self.request(Method::GET, "/api/chat/events").await?;
+        let resp = tokio::time::timeout(SESSION_RPC_TIMEOUT, request.send())
+            .await?
             .context("connect global events")?;
         if !resp.status().is_success() {
             return Err(anyhow!("global events HTTP {}", resp.status()));
@@ -731,14 +853,15 @@ impl ApiClient {
             return Ok(());
         }
         let mut stream = resp.bytes_stream();
-        let mut buffer = String::new();
+        let mut buffer = Vec::<u8>::new();
         let mut current_data = String::new();
 
         while let Some(chunk) = stream.next().await {
             let bytes = chunk?;
-            buffer.push_str(&String::from_utf8_lossy(&bytes));
-            while let Some(pos) = buffer.find('\n') {
-                let mut line = buffer[..pos].to_string();
+            buffer.extend_from_slice(&bytes);
+            // A multibyte code point may be split across transport chunks.
+            while let Some(pos) = buffer.iter().position(|&b| b == b'\n') {
+                let mut line = String::from_utf8_lossy(&buffer[..pos]).into_owned();
                 buffer.drain(..=pos);
                 if line.ends_with('\r') {
                     line.pop();
@@ -772,6 +895,7 @@ impl ApiClient {
         }
         let resp = self
             .request(Method::GET, "/api/chat/settings")
+            .await?
             .send()
             .await?;
         Ok(Self::check_json::<Wrap>(resp, None).await?.settings)
@@ -794,6 +918,7 @@ impl ApiClient {
         }
         let resp = self
             .request(Method::GET, "/api/chat/settings/opencode-go/usage")
+            .await?
             .timeout(SESSION_RPC_TIMEOUT)
             .send()
             .await?;
@@ -821,6 +946,17 @@ impl ApiClient {
         base_url: Option<&str>,
         prefer_cache: bool,
     ) -> Result<ProviderCatalog> {
+        if self.remote.is_some() && key.trim().is_empty() && base_url.is_none_or(|v| v.is_empty()) {
+            return Self::check_json(
+                self.request(Method::GET, "/api/chat/model-catalog")
+                    .await?
+                    .query(&[("provider", provider)])
+                    .send()
+                    .await?,
+                None,
+            )
+            .await;
+        }
         let mut payload = json!({"provider":provider,"apiKey":key,"preferCache":prefer_cache});
         if let Some(base_url) =
             base_url.filter(|url| !url.trim().is_empty() && !key.trim().is_empty())
@@ -829,6 +965,7 @@ impl ApiClient {
         }
         let resp = self
             .request(Method::POST, "/api/chat/settings/models")
+            .await?
             .timeout(SESSION_RPC_TIMEOUT)
             .json(&payload)
             .send()
@@ -836,7 +973,23 @@ impl ApiClient {
         Self::check_json(resp, None).await
     }
 
-    pub async fn update_settings(&self, payload: Value) -> Result<(PublicSettings, bool)> {
+    pub async fn update_model_choice(&self, provider: &str, model: &ChatModel) -> Result<()> {
+        let resp = self.request(Method::PUT,"/api/chat/settings/model-choice").await?
+            .json(&json!({
+                "provider": provider,
+                "defaultProvider": provider,
+                "model": model.id,
+                "thinkingLevel": model.thinking_level
+            }))
+            .send().await?;
+        Self::check_json::<Value>(resp, None).await?;
+        Ok(())
+    }
+    pub async fn update_settings(
+        &self,
+        payload: Value,
+        revision: &str,
+    ) -> Result<(PublicSettings, bool)> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Wrap {
@@ -846,6 +999,8 @@ impl ApiClient {
         }
         let resp = self
             .request(Method::PUT, "/api/chat/settings")
+            .await?
+            .header("If-Match", revision)
             .json(&payload)
             .send()
             .await?;
@@ -858,20 +1013,32 @@ impl ApiClient {
         add_account: bool,
         account_id: Option<&str>,
     ) -> Result<StartOpenAiOAuthResponse> {
+        let listener = self.bind_callback().await?;
+        let port = listener
+            .as_ref()
+            .and_then(|l| l.local_addr().ok())
+            .map(|a| a.port())
+            .unwrap_or_default();
         let resp = self
             .request(Method::POST, "/api/chat/auth/openai/start")
+            .await?
             .json(&json!({
-                "addAccount": add_account,
+                "addAccount": add_account,"callbackPort":port,
                 "accountId": account_id.unwrap_or(""),
             }))
             .send()
             .await?;
-        Self::check_json(resp, None).await
+        let flow = Self::check_json(resp, None).await?;
+        if let Some(listener) = listener {
+            self.start_callback(listener, &flow)?
+        }
+        Ok(flow)
     }
 
     pub async fn openai_oauth_usage(&self) -> Result<CodexUsageSnapshot> {
         let resp = self
             .request(Method::GET, "/api/chat/auth/openai/usage")
+            .await?
             .timeout(SESSION_RPC_TIMEOUT)
             .send()
             .await?;
@@ -892,6 +1059,7 @@ impl ApiClient {
         }
         let resp = self
             .request(Method::POST, "/api/chat/auth/openai/switch")
+            .await?
             .json(&json!({ "accountId": account_id }))
             .send()
             .await?;
@@ -900,6 +1068,7 @@ impl ApiClient {
     }
 
     pub async fn cancel_openai_oauth(&self) -> Result<OpenAiOAuthStatus> {
+        self.cancel_callback();
         #[derive(Deserialize)]
         struct Wrap {
             #[serde(default)]
@@ -907,6 +1076,7 @@ impl ApiClient {
         }
         let resp = self
             .request(Method::POST, "/api/chat/auth/openai/cancel")
+            .await?
             .send()
             .await?;
         Ok(Self::check_json::<Wrap>(resp, None).await?.status)
@@ -927,6 +1097,7 @@ impl ApiClient {
         }
         let resp = self
             .request(Method::POST, "/api/chat/auth/openai/logout")
+            .await?
             .json(&json!({
                 "accountId": account_id.unwrap_or(""),
                 "resetClient": reset_client,
@@ -940,6 +1111,7 @@ impl ApiClient {
     pub async fn get_feishu_status(&self) -> Result<FeishuRuntimeStatus> {
         let resp = self
             .request(Method::GET, "/api/chat/feishu/status")
+            .await?
             .send()
             .await?;
         Self::check_json(resp, None).await
@@ -948,6 +1120,7 @@ impl ApiClient {
     pub async fn get_feishu_bind(&self) -> Result<FeishuBindStatus> {
         let resp = self
             .request(Method::GET, "/api/chat/feishu/bind")
+            .await?
             .send()
             .await?;
         Self::check_json(resp, None).await
@@ -956,6 +1129,7 @@ impl ApiClient {
     pub async fn confirm_feishu_bind(&self, code: &str) -> Result<()> {
         let resp = self
             .request(Method::POST, "/api/chat/feishu/bind")
+            .await?
             .json(&json!({ "code": code.trim() }))
             .send()
             .await?;
@@ -966,6 +1140,7 @@ impl ApiClient {
     pub async fn unbind_feishu(&self) -> Result<()> {
         let resp = self
             .request(Method::DELETE, "/api/chat/feishu/bind")
+            .await?
             .send()
             .await?;
         let _: Value = Self::check_json(resp, None).await?;
@@ -975,6 +1150,7 @@ impl ApiClient {
     pub async fn get_weixin_status(&self) -> Result<WeixinRuntimeStatus> {
         let resp = self
             .request(Method::GET, "/api/chat/weixin/status")
+            .await?
             .send()
             .await?;
         Self::check_json(resp, None).await
@@ -983,13 +1159,16 @@ impl ApiClient {
     pub async fn start_weixin_login(&self) -> Result<WeixinLoginState> {
         let resp = self
             .request(Method::POST, "/api/chat/weixin/login/start")
+            .await?
             .send()
             .await?;
         Self::check_json(resp, None).await
     }
 
     pub async fn get_weixin_login_status(&self, session_id: &str) -> Result<WeixinLoginState> {
-        let mut req = self.request(Method::GET, "/api/chat/weixin/login/status");
+        let mut req = self
+            .request(Method::GET, "/api/chat/weixin/login/status")
+            .await?;
         if !session_id.trim().is_empty() {
             req = req.query(&[("sessionId", session_id.trim())]);
         }
@@ -1004,6 +1183,7 @@ impl ApiClient {
     ) -> Result<WeixinLoginState> {
         let resp = self
             .request(Method::POST, "/api/chat/weixin/login/verify")
+            .await?
             .json(&json!({
                 "sessionId": session_id.trim(),
                 "code": code.trim(),
@@ -1016,6 +1196,7 @@ impl ApiClient {
     pub async fn reconnect_weixin(&self) -> Result<WeixinRuntimeStatus> {
         let resp = self
             .request(Method::POST, "/api/chat/weixin/reconnect")
+            .await?
             .send()
             .await?;
         Self::check_json(resp, None).await
@@ -1029,6 +1210,7 @@ impl ApiClient {
         }
         let resp = self
             .request(Method::DELETE, "/api/chat/weixin/account")
+            .await?
             .send()
             .await?;
         let wrapped: Wrap = Self::check_json(resp, None).await?;
@@ -1043,6 +1225,7 @@ impl ApiClient {
         }
         let resp = self
             .request(Method::GET, "/api/chat/schedules")
+            .await?
             .send()
             .await?;
         Ok(Self::check_json::<Wrap>(resp, None).await?.schedules)
@@ -1055,6 +1238,7 @@ impl ApiClient {
         }
         let resp = self
             .request(Method::POST, "/api/chat/schedules")
+            .await?
             .json(draft)
             .send()
             .await?;
@@ -1063,7 +1247,8 @@ impl ApiClient {
 
     pub async fn delete_schedule(&self, id: i64) -> Result<()> {
         let resp = self
-            .request(Method::DELETE, &format!("/api/chat/schedules/{id}"))
+            .request(Method::DELETE, &format!("/api/chat/schedules/{}", id))
+            .await?
             .send()
             .await?;
         if !resp.status().is_success() {
@@ -1078,7 +1263,8 @@ impl ApiClient {
             schedule: ScheduleView,
         }
         let resp = self
-            .request(Method::POST, &format!("/api/chat/schedules/{id}/run"))
+            .request(Method::POST, &format!("/api/chat/schedules/{}/run", id))
+            .await?
             .send()
             .await?;
         Ok(Self::check_json::<Wrap>(resp, None).await?.schedule)
@@ -1087,6 +1273,7 @@ impl ApiClient {
     pub async fn list_memories(&self) -> Result<Vec<MemoryEntryView>> {
         let resp = self
             .request(Method::GET, "/api/chat/memories")
+            .await?
             .send()
             .await?;
         if resp.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
@@ -1109,6 +1296,7 @@ impl ApiClient {
     pub async fn read_memory_file(&self, path: &str) -> Result<MemoryFileView> {
         let resp = self
             .request(Method::GET, &memory_file_route(path))
+            .await?
             .send()
             .await?;
         Self::check_json(resp, None).await
@@ -1117,6 +1305,7 @@ impl ApiClient {
     pub async fn search_memories(&self, query: &str) -> Result<Vec<MemorySearchMatch>> {
         let resp = self
             .request(Method::GET, "/api/chat/memories/search")
+            .await?
             .query(&[("q", query)])
             .send()
             .await?;
@@ -1134,6 +1323,7 @@ impl ApiClient {
     ) -> Result<MemoryEntryView> {
         let resp = self
             .memory_mutation_request(Method::PUT, path, expected_revision, Some(content))
+            .await?
             .send()
             .await?;
         Self::check_json(resp, None).await
@@ -1142,6 +1332,7 @@ impl ApiClient {
     pub async fn delete_memory_file(&self, path: &str, expected_revision: &str) -> Result<()> {
         let resp = self
             .memory_mutation_request(Method::DELETE, path, expected_revision, None)
+            .await?
             .send()
             .await?;
         if resp.status().is_success() {
@@ -1150,18 +1341,21 @@ impl ApiClient {
         Self::check_json(resp, None).await
     }
 
-    fn memory_mutation_request(
+    async fn memory_mutation_request(
         &self,
         method: Method,
         path: &str,
         expected_revision: &str,
         content: Option<&str>,
-    ) -> RequestBuilder {
+    ) -> Result<RequestBuilder> {
         let mut body = json!({ "expectedRevision": expected_revision });
         if let Some(content) = content {
             body["content"] = json!(content);
         }
-        self.request(method, &memory_file_route(path)).json(&body)
+        Ok(self
+            .request(method, &memory_file_route(path))
+            .await?
+            .json(&body))
     }
 
     pub async fn get_remote_status(&self) -> Result<RemoteRuntimeStatus> {
@@ -1171,14 +1365,36 @@ impl ApiClient {
         }
         let resp = self
             .request(Method::GET, "/api/chat/remote/status")
+            .await?
             .send()
             .await?;
         Ok(Self::check_json::<Wrap>(resp, None).await?.remote)
     }
 
     pub async fn reveal_remote_token(&self) -> Result<RemoteTokenReveal> {
+        if let Some(r) = &self.remote {
+            let crate::targets::Transport::Direct(base) = &r.profile.transport else {
+                anyhow::bail!("请在目标本机生成配对链接，SSH 本地转发端口不能分享")
+            };
+            let token = self.endpoint().token;
+            let mut url = reqwest::Url::parse("tuka://connect")?;
+            url.query_pairs_mut()
+                .append_pair("v", "1")
+                .append_pair("url", base)
+                .append_pair("token", &token)
+                .append_pair("name", &r.profile.name);
+            return Ok(RemoteTokenReveal {
+                token,
+                base_url: base.clone(),
+                connect_url: url.to_string(),
+                lan_base_url: base.clone(),
+                lan_connect_url: url.to_string(),
+                ..Default::default()
+            });
+        }
         let resp = self
             .request(Method::POST, "/api/chat/remote/token/reveal")
+            .await?
             .send()
             .await?;
         Self::check_json(resp, None).await
@@ -1187,14 +1403,35 @@ impl ApiClient {
     pub async fn rotate_remote_token(&self) -> Result<RemoteTokenReveal> {
         let resp = self
             .request(Method::POST, "/api/chat/remote/token/rotate")
+            .await?
             .send()
-            .await?;
-        Self::check_json(resp, None).await
+            .await
+            .context("轮换结果未确认，请在目标本机检查配对状态，不要重复轮换")?;
+        let info: RemoteTokenReveal = Self::check_json(resp, None)
+            .await
+            .context("未获取新凭据，请在目标本机检查配对状态")?;
+        if let Some(r) = &self.remote {
+            anyhow::ensure!(!info.token.is_empty(), "轮换结果未知，请从目标本机恢复");
+            self.endpoint.write().unwrap().token = info.token.clone();
+            r.retry.notify_one();
+            if r.remembered.load(std::sync::atomic::Ordering::Acquire) {
+                let key = r.profile.credential_key();
+                let token = info.token.clone();
+                tokio::task::spawn_blocking(move || crate::target_secrets::store(&key, &token))
+                    .await?
+                    .context("已轮换，系统凭据库更新失败，请在目标本机恢复配对")?;
+            }
+            if matches!(r.profile.transport, crate::targets::Transport::Direct(_)) {
+                return self.reveal_remote_token().await;
+            }
+        }
+        Ok(info)
     }
 
     pub async fn reveal_tunnel_secret(&self) -> Result<TunnelSecretReveal> {
         let resp = self
             .request(Method::POST, "/api/chat/remote/tunnel/secret/reveal")
+            .await?
             .send()
             .await?;
         Self::check_json(resp, None).await
@@ -1203,6 +1440,7 @@ impl ApiClient {
     pub async fn rotate_tunnel_secret(&self) -> Result<TunnelSecretReveal> {
         let resp = self
             .request(Method::POST, "/api/chat/remote/tunnel/secret/rotate")
+            .await?
             .send()
             .await?;
         Self::check_json(resp, None).await
@@ -1323,6 +1561,8 @@ mod tests {
         ] {
             let req = api
                 .memory_mutation_request(method.clone(), path, "r1", content)
+                .await
+                .unwrap()
                 .build()
                 .unwrap();
             assert_eq!(req.method(), &method);

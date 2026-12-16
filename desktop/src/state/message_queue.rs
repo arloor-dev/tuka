@@ -9,7 +9,7 @@ pub struct QueuedMessage {
 }
 
 /// Desktop outbox, independent of the currently displayed session and draft.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct MessageQueue {
     messages: HashMap<String, Vec<QueuedMessage>>,
     active: HashSet<String>,
@@ -18,6 +18,18 @@ pub struct MessageQueue {
 }
 
 impl MessageQueue {
+    pub fn parked(&self) -> Self {
+        let mut state = self.clone();
+        state.active.clear();
+        for (sid, items) in &mut state.messages {
+            state.paused.insert(sid.clone());
+            for item in items {
+                item.sending = false
+            }
+        }
+        state
+    }
+
     pub fn push(&mut self, request: RunSSERequest) -> Option<usize> {
         let sid = request
             .session_id
@@ -144,6 +156,23 @@ mod tests {
             images: vec![],
             files: vec![],
         }
+    }
+
+    #[test]
+    fn parked_queue_never_replays_an_unconfirmed_send() {
+        let mut queue = MessageQueue::default();
+        let id = queue.push(request("a", "pending")).unwrap();
+        queue.push(request("b", "later"));
+        queue.begin_idle("a", id).unwrap();
+        let mut parked = queue.parked();
+        for sid in ["a", "b"] {
+            assert!(parked.is_paused(sid));
+            assert_eq!(parked.next(sid), None);
+            assert!(!parked.messages(sid)[0].sending);
+        }
+        parked.resume("a");
+        assert_eq!(parked.next("a"), Some(id));
+        assert!(parked.is_paused("b"));
     }
 
     #[test]

@@ -33,7 +33,7 @@ func (s *stubOpenAIOAuth) StartWithOptions(_ context.Context, opts openaioauth.S
 	s.status.Pending = true
 	return s.startRes, nil
 }
-func (s *stubOpenAIOAuth) SwitchAccount(accountID string) (openaioauth.Status, error) {
+func (s *stubOpenAIOAuth) SwitchAccount(accountID string, _ bool) (openaioauth.Status, error) {
 	s.switchCalled = true
 	s.lastSwitchID = accountID
 	found := false
@@ -54,12 +54,12 @@ func (s *stubOpenAIOAuth) SwitchAccount(accountID string) (openaioauth.Status, e
 	}
 	return s.status, nil
 }
-func (s *stubOpenAIOAuth) Cancel() bool {
+func (s *stubOpenAIOAuth) Cancel(_ bool) bool {
 	s.cancelCalled = true
 	s.status.Pending = false
 	return true
 }
-func (s *stubOpenAIOAuth) LogoutAccount(_ context.Context, accountID string, resetClient bool) error {
+func (s *stubOpenAIOAuth) LogoutAccount(_ context.Context, accountID string, resetClient, _ bool) error {
 	s.logoutCalled = true
 	s.lastLogoutID = accountID
 	s.lastResetClient = resetClient

@@ -376,7 +376,43 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 		ComputerAgent: !headless,
 	})
 
-	cfg := harness.Config{
+	var overridden []string
+	for _, name := range []string{
+		"TUKA_WORKSPACE_DIR",
+		"DEEPSEEK_API_KEY",
+		"DEEPSEEK_BASE_URL",
+		"OPENAI_API_KEY",
+		"OPENAI_BASE_URL",
+		"OPENAI_MODEL",
+		"GROK_API_KEY",
+		"GROK_BASE_URL",
+		"GROK_MODEL",
+		"OPENCODE_API_KEY",
+		"OPENCODE_MODEL",
+		"VERTEX_API_KEY",
+		"GOOGLE_APPLICATION_CREDENTIALS",
+		"GEMINI_API_KEY",
+		"GOOGLE_API_KEY",
+		"GOOGLE_VERTEX_BASE_URL",
+		"GEMINI_BASE_URL",
+		"GOOGLE_CLOUD_PROJECT",
+		"GCP_PROJECT",
+		"GOOGLE_CLOUD_LOCATION",
+		"GOOGLE_CLOUD_REGION",
+		"GEMINI_MODEL",
+		"FEISHU_APP_ID",
+		"FEISHU_APP_SECRET",
+		"TUKA_MEMORY_ENABLED",
+		"TUKA_COMPACTION_CACHE_SAFE_FORK",
+		"TUKA_IDLE_COMPACTION_ENABLED",
+		"TUKA_IDLE_COMPACTION_MINUTES",
+		"TUKA_IDLE_COMPACTION_MIN_TOKENS",
+	} {
+		if strings.TrimSpace(getenv(name)) != "" {
+			overridden = append(overridden, name)
+		}
+	}
+	cfg := harness.Config{EnvironmentOverrides: overridden,
 		AppName:     appName,
 		AgentName:   "tuka_general_agent",
 		Description: description,

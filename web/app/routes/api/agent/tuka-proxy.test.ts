@@ -77,6 +77,7 @@ describe("tuka-proxy user identity forwarding", () => {
       method: "GET",
       headers: {
         Cookie: cookie,
+        Authorization: "Tuka-Instance spoofed",
         "X-Tuke-User-ID": "spoofed@example.com",
       },
     });

@@ -6961,6 +6961,7 @@ dependencies = [
  "raw-window-handle",
  "reqwest",
  "rfd",
+ "security-framework",
  "semver",
  "serde",
  "serde_json",

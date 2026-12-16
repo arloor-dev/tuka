@@ -181,3 +181,18 @@ func TestCloseReleasesPartiallyAcquiredSlots(t *testing.T) {
 		t.Fatal("close must release the partially acquired computer slot")
 	}
 }
+
+func TestFreezeForRestart(t *testing.T) {
+	r := New()
+	l, err := r.Begin(t.Context(), "u", "s", "browser_agent", "test")
+	if err != nil || r.FreezeForRestart() {
+		t.Fatal("active control did not block restart")
+	}
+	l.Finish(nil)
+	if !r.FreezeForRestart() {
+		t.Fatal("idle freeze")
+	}
+	if _, err = r.Begin(t.Context(), "u", "s", "computer_agent", "test"); err == nil {
+		t.Fatal("control admitted")
+	}
+}

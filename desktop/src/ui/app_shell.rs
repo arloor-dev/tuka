@@ -87,6 +87,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod chat_models;
+mod directory_picker;
+mod instances;
 mod quote;
 pub(crate) mod work_panel;
 use work_panel::OnWorkAction;
@@ -240,9 +242,14 @@ struct SessionReplayTiming {
     finished_at: Option<Instant>,
 }
 
+type QuestionSnapshot = (usize, HashMap<String, Vec<String>>, HashMap<String, String>);
 /// Lightweight UI state preserved across window close-to-tray destruction and reopen.
 #[derive(Clone, Default)]
 pub struct WindowReopenState {
+    queue: MessageQueue,
+    questions: HashMap<String, QuestionSnapshot>,
+    restart: bool,
+
     pub(crate) session_id: String,
     pub(crate) selected_project: String,
     pub(crate) composer_key: String,
@@ -276,6 +283,9 @@ struct TaskList {
 }
 
 pub struct TukaApp {
+    picker: Option<directory_picker::Picker>,
+    instances: instances::Instances,
+    restored_questions: HashMap<String, QuestionSnapshot>,
     rt: tokio::runtime::Handle,
     sidecar: SidecarManager,
     api: ApiClient,
@@ -302,6 +312,8 @@ pub struct TukaApp {
     permission_guide_open: bool,
     permission_guide_dismissed: bool,
     permission_guide_focus: FocusHandle,
+    instances_focus: FocusHandle,
+    picker_focus: FocusHandle,
     permission_restart_highlighted: bool,
     settings_tab_focus: Vec<FocusHandle>,
     is_dark: bool,
@@ -495,6 +507,7 @@ pub struct TukaApp {
 
 impl Drop for TukaApp {
     fn drop(&mut self) {
+        self.api.close_remote();
         if self.floating_bar_task.take().is_some() {
             macos_permissions::hide_floating_drag_bar();
         }
@@ -600,6 +613,9 @@ impl TukaApp {
             }),
         );
         subs.push(cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                crate::window_host::activated(this.api.remote_id(), cx)
+            }
             if window.is_window_active() && this.macos_permissions.supported {
                 this.cancel_floating_drag_bar();
                 this.refresh_macos_permissions(cx);
@@ -761,9 +777,12 @@ impl TukaApp {
         let auto_download_updates = preferences.auto_download_updates;
         let update_download_source = preferences.update_download_source;
         let skipped_update_version = preferences.skipped_update_version.clone();
-        let pending_restore_project = (!preferences.last_project_id.is_empty())
-            .then(|| preferences.last_project_id.clone());
+        let pending_restore_project =
+            (!preferences.last_project_id.is_empty()).then(|| preferences.last_project_id.clone());
         let app = Self {
+            picker: None,
+            instances: Default::default(),
+            restored_questions: Default::default(),
             rt,
             sidecar,
             api,
@@ -787,6 +806,8 @@ impl TukaApp {
             permission_guide_open: false,
             permission_guide_dismissed: false,
             permission_guide_focus: cx.focus_handle(),
+            instances_focus: cx.focus_handle(),
+            picker_focus: cx.focus_handle(),
             permission_restart_highlighted: false,
             settings_tab_focus: SettingsTab::all()
                 .iter()
@@ -1138,22 +1159,100 @@ impl TukaApp {
 
     pub fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.activate_window();
+        if self.busy_for_close() {
+            self.set_banner("请等待保存、上传、重启或消息提交确认完成后再退出", true, cx);
+            return;
+        }
         if self.confirm_discard(|this, window, cx| this.request_quit(window, cx), cx) {
             return;
         }
-        self.save_window_preferences(window, false);
+        let current = cx.entity().entity_id();
+        let pending = cx.global::<crate::MainWindowHost>().windows.slots.iter()
+            .filter(|slot| slot.view.entity_id() != current)
+            .find(|slot| {
+                let app = slot.view.read(cx);
+                app.is_dirty(cx) || app.busy_for_close()
+            })
+            .map(|slot| (slot.window, slot.view.clone()));
+        if let Some((other, view)) = pending {
+            cx.defer(move |cx| {
+                let _ = other.update(cx, |_, window, cx| {
+                    view.update(cx, |app, cx| app.request_quit(window, cx))
+                });
+            });
+            return;
+        }
+        self.save_window_preferences(window, false, cx);
         self.clear_remote_sensitive();
+        crate::mark_host_quitting(cx);
         cx.quit();
     }
 
-    pub fn confirm_close(&self, cx: &mut Context<Self>) -> bool {
+    pub fn confirm_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.busy_for_close() {
+            self.set_banner("请等待保存、上传、重启或消息提交确认完成后再退出", true, cx);
+            return true;
+        }
         self.confirm_discard(|this, window, cx| this.request_quit(window, cx), cx)
     }
 
-    pub fn save_window_preferences(&mut self, window: &Window, show_tray_hint: bool) -> bool {
+    fn sync_global_preferences(&self, next: &DesktopPreferences, cx: &mut Context<Self>) {
+        use gpui::BorrowAppContext;
+        if !cx.has_global::<crate::MainWindowHost>() {
+            return;
+        }
+        let current = cx.entity().entity_id();
+        cx.update_global::<crate::MainWindowHost, _>(|host, cx| {
+            if !host.windows.prefs.merge_global(next) {
+                return;
+            }
+            // GPUI serializes writers. Preserve the local window's independent state on disk.
+            let mut local = DesktopPreferences::load(&host.preferences_path);
+            local.merge_global(next);
+            if let Err(error) = local.save(&host.preferences_path) {
+                tracing::warn!(%error,"saving shared preferences failed")
+            }
+            for slot in &host.windows.slots {
+                if slot.view.entity_id() == current {
+                    continue;
+                }
+                let appearance = slot.view.update(cx, |other, cx| {
+                    let changed = other.is_dark != next.dark
+                        || other.ui_scale_pct != next.ui_scale_pct
+                        || other.ui_text_smoothing != next.ui_text_smoothing;
+                    other.preferences.merge_global(next);
+                    other.is_dark = next.dark;
+                    other.ui_scale_pct = next.ui_scale_pct;
+                    other.ui_text_smoothing = next.ui_text_smoothing;
+                    other.auto_check_updates = next.auto_check_updates;
+                    other.auto_download_updates = next.auto_download_updates;
+                    other.update_download_source = next.update_download_source;
+                    other.skipped_update_version = next.skipped_update_version.clone();
+                    cx.notify();
+                    changed
+                });
+                if appearance {
+                    let win = slot.window;
+                    let view = slot.view.downgrade();
+                    cx.defer(move |cx| {
+                        let _ = win.update(cx, |_, w, cx| {
+                            let _ = view.update(cx, |a, cx| a.apply_appearance(w, cx));
+                        });
+                    });
+                }
+            }
+        });
+    }
+    pub fn save_window_preferences(
+        &mut self,
+        window: &Window,
+        show_tray_hint: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let mut next = self.current_preferences(window);
         let show_hint = show_tray_hint && !next.tray_hint_shown;
         next.tray_hint_shown |= show_hint;
+        self.sync_global_preferences(&next, cx);
         self.preferences = next;
         self.preferences_save = None;
         if let Err(error) = self.preferences.save(&self.preferences_path) {
@@ -1213,7 +1312,24 @@ impl TukaApp {
 
     /// Captures lightweight session & draft state before destroying the window on close-to-tray.
     pub fn capture_reopen_state(&self, cx: &App) -> WindowReopenState {
+        let mut questions = self.restored_questions.clone();
+        for (k, v) in &self.question_drafts {
+            questions.insert(
+                k.clone(),
+                (
+                    v.active_index,
+                    v.selections.clone(),
+                    v.custom_inputs
+                        .iter()
+                        .map(|(id, e)| (id.clone(), e.read(cx).value().to_string()))
+                        .collect(),
+                ),
+            );
+        }
         WindowReopenState {
+            queue: self.message_queue.parked(),
+            questions,
+            restart: self.instances.restart,
             session_id: self.current_vm.session_id.clone(),
             selected_project: if !self.projects_loaded && self.selected_project.is_empty() {
                 self.pending_restore_project.clone().unwrap_or_default()
@@ -1235,6 +1351,9 @@ impl TukaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.message_queue = state.queue;
+        self.restored_questions = state.questions;
+        self.instances.restart = state.restart;
         self.selected_project = state.selected_project;
         self.pending_restore_project = None;
         if let Some(NavEntry::Home { project_id }) = self.nav_history.get_mut(self.nav_index) {
@@ -1262,7 +1381,7 @@ impl TukaApp {
         self.load_session(session_id, cx);
     }
 
-    fn set_banner(&mut self, msg: impl Into<String>, is_error: bool, cx: &mut Context<Self>) {
+    pub fn set_banner(&mut self, msg: impl Into<String>, is_error: bool, cx: &mut Context<Self>) {
         if is_error {
             self.toast = None;
             self.toast_timer = None;
@@ -1698,6 +1817,7 @@ impl TukaApp {
                             api.download_preview_image(uri.as_ref()).await?
                         }
                         Err(gpui::Resource::Path(path)) => {
+                            anyhow::ensure!(api.remote.is_none(), "不能读取远端文件路径");
                             let image = tokio::task::spawn_blocking(move || {
                                 anyhow::ensure!(
                                     std::fs::metadata(&path)?.len() <= MAX_MEDIA_BYTES as u64,
@@ -1807,6 +1927,7 @@ impl TukaApp {
     }
 
     fn refresh_pending_questions(&mut self, cx: &mut Context<Self>) {
+        let generation = self.api.generation();
         let api = self.api.clone();
         let rt = self.rt.clone();
         cx.spawn(async move |this, cx| {
@@ -1815,6 +1936,9 @@ impl TukaApp {
                 .await;
             if let Ok(Ok(questions)) = res {
                 let _ = this.update(cx, |this, cx| {
+                    if this.api.generation() != generation {
+                        return;
+                    }
                     this.pending_questions.clear();
                     let mut live_req_ids = HashSet::new();
                     for q in questions {
@@ -1875,6 +1999,7 @@ impl TukaApp {
     }
 
     fn refresh_models(&mut self, cx: &mut Context<Self>) {
+        let generation = self.api.generation();
         let api = self.api.clone();
         let rt = self.rt.clone();
         let window_id = self.window_handle.window_id();
@@ -1897,6 +2022,9 @@ impl TukaApp {
             let ok = matches!(&result, Ok(Ok(_)));
             let apply_at = Instant::now();
             let applied = this.update(cx, |this, cx| {
+                if this.api.generation() != generation {
+                    return;
+                }
                 this.models_loading = false;
                 match result {
                     Ok(Ok(resp)) => {
@@ -2424,6 +2552,7 @@ impl TukaApp {
     }
 
     fn refresh_settings_and_feishu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let generation = self.api.generation();
         let api = self.api.clone();
         let rt = self.rt.clone();
         cx.spawn_in(window, async move |this, cx| {
@@ -2439,6 +2568,38 @@ impl TukaApp {
                 .await;
             if let Ok(Ok((settings, f_stat, f_bind, w_stat, r_stat))) = res {
                 let _ = this.update_in(cx, |this, window, cx| {
+                    if this.api.generation() != generation {
+                        return;
+                    }
+                    if std::mem::take(&mut this.instances.callback_pending) {
+                        if let Some(status) = settings.open_ai_oauth.clone() {
+                            this.set_oauth_status(status.clone());
+                            if status.pending
+                                || status.needs_reauth
+                                || !status.last_error.is_empty()
+                                || !status.connected
+                                || !status.plan_usage_granted
+                            {
+                                this.set_banner("未确认订阅授权，请检查目标账号状态", true, cx)
+                            } else if status.restart_required {
+                                this.pending_restart(cx)
+                            } else {
+                                this.set_banner("目标实例已完成授权", false, cx)
+                            }
+                        }
+                    }
+                    if !this.settings_saving
+                        && this.is_dirty(cx)
+                        && !this.settings.revision.is_empty()
+                        && this.settings.revision != settings.revision
+                    {
+                        this.set_banner(
+                            "目标设置已变更，已保留本地草稿。请放弃修改后刷新。",
+                            true,
+                            cx,
+                        );
+                        return;
+                    }
                     let clean_sources: Vec<_> = MODEL_SOURCES
                         .into_iter()
                         .filter(|source| {
@@ -2705,6 +2866,23 @@ impl TukaApp {
         let bridge_visible = self.window_visible_flag.clone();
         let bridge_wake = self.window_visible_notify.clone();
         let bridge_handle = rt.spawn(async move {
+            if let Some(r) = &control_api.remote {
+                loop {
+                    r.wake.notified().await;
+                    if control_tx
+                        .send(GlobalEvent {
+                            event_type: "oauth_callback".into(),
+                            payload: json!(null),
+                            timestamp: String::new(),
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                return;
+            }
             let mut previous = None;
             loop {
                 if !bridge_visible.load(Ordering::Relaxed) {
@@ -2735,6 +2913,9 @@ impl TukaApp {
         let events_handle = rt.spawn(async move {
             loop {
                 let _ = api.subscribe_global_events(tx.clone()).await;
+                if let Some(r) = &api.remote {
+                    r.online.store(false, Ordering::SeqCst);
+                }
                 if tx
                     .send(GlobalEvent {
                         event_type: "global_disconnected".into(),
@@ -2745,6 +2926,35 @@ impl TukaApp {
                     .is_err()
                 {
                     break;
+                }
+                if let Some(r) = &api.remote {
+                    let mut delay = 1;
+                    let mut blocked = false;
+                    loop {
+                        if blocked {
+                            r.retry.notified().await;
+                        } else {
+                            let jitter = rand::random::<u64>() % 500;
+                            tokio::select! {
+                                _ = tokio::time::sleep(Duration::from_millis(delay * 1000 + jitter)) => {},
+                                _ = r.retry.notified() => {},
+                            }
+                        }
+                        let Err(error) = api.validate_target().await else { break };
+                        let msg = error.to_string();
+                        blocked = ["401", "403", "身份已变化", "主机密钥", "证书校验", "不兼容"]
+                            .iter().any(|reason| msg.contains(reason));
+                        let event = GlobalEvent {
+                            event_type: "connection_error".into(),
+                            payload: json!(msg),
+                            timestamp: String::new(),
+                        };
+                        if tx.send(event).await.is_err() {
+                            return;
+                        }
+                        delay = (delay * 2).min(30);
+                    }
+                    continue;
                 }
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 let sidecar_check = sidecar.clone();
@@ -2769,6 +2979,23 @@ impl TukaApp {
                 if this
                     .update(cx, |this, cx| {
                     let mut changed = false;
+                    if evt.event_type == "connection_error" {
+                        this.set_banner(evt.payload.as_str().unwrap_or("连接失败").to_string(), true, cx);
+                        return;
+                    }
+                    let reconnected = this.global_reconnecting && evt.event_type == "global_connected";
+                    if evt.event_type == "instance_settings_changed"
+                        || (this.api.remote.is_some() && (reconnected
+                            || matches!(evt.event_type.as_str(), "oauth_callback" | "chat_model_updated")))
+                    {
+                        this.instances.refresh = true;
+                        this.instances.reload |= reconnected;
+                        changed = true;
+                        if evt.event_type == "oauth_callback" {
+                            this.openai_oauth_authorize_url = None;
+                            this.instances.callback_pending = true;
+                        }
+                    }
                     if !matches!(
                         evt.event_type.as_str(),
                         "browser_bridge_status" | "browser_bridge_status_unavailable" | "global_disconnected"
@@ -3482,6 +3709,9 @@ impl TukaApp {
     }
 
     fn maybe_prompt_macos_permissions_for_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        if self.api.remote.is_some() {
+            return;
+        }
         if !self.macos_permissions.supported
             || !macos_permissions::payload_indicates_macos_permission_error(text)
         {
@@ -3719,7 +3949,7 @@ impl TukaApp {
         }
         self.cancel_floating_drag_bar();
         if macos_permissions::relaunch_app(self.macos_permissions.app_bundle_path.as_deref()) {
-            self.save_window_preferences(window, false);
+            self.save_window_preferences(window, false, cx);
             cx.quit();
         } else {
             self.set_banner("无法重启 Tuka", true, cx);
@@ -4047,7 +4277,7 @@ impl TukaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.save_window_preferences(window, false);
+        self.save_window_preferences(window, false, cx);
         let updater = self.updater.clone();
         let task = self.rt.spawn(async move {
             match downloaded_path {
@@ -4937,6 +5167,9 @@ impl TukaApp {
     }
 
     fn submit_current_message(&mut self, steer: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.api.online() || self.instances.restarting {
+            return self.set_banner("目标未连通，已保留草稿", true, cx);
+        }
         if self.session_loading
             || self
                 .pending_questions
@@ -5106,6 +5339,10 @@ impl TukaApp {
     }
 
     fn steer_queued_message(&mut self, sid: String, id: usize, cx: &mut Context<Self>) {
+        if !self.api.online() || self.instances.restarting {
+            self.message_queue.pause(&sid);
+            return;
+        }
         if self.compacting_sessions.contains(&sid) || self.pending_questions.contains_key(&sid) {
             return;
         }
@@ -5428,6 +5665,9 @@ impl TukaApp {
         let epoch = self.view_epoch;
         self.run_stream_gen += 1;
         let stream_gen = self.run_stream_gen;
+        if self.api.remote.is_some() {
+            self.instances.awaiting_receipt.insert(stream_gen);
+        }
         self.banner_message = None;
         cx.notify();
 
@@ -5437,6 +5677,18 @@ impl TukaApp {
         let (tx, rx) = async_channel::bounded::<RunStreamMessage>(256);
 
         rt.spawn(async move {
+            if api.remote.is_some() {
+                if api.run_sse(req, tx.clone()).await.is_err() {
+                    let _ = tx.send(RunStreamMessage::Error(ErrorView {
+                        previous_model: String::new(),
+                        previous_thinking_level: String::new(),
+                        code: "transport_error".into(),
+                        message: "远端流连接中断，提交结果未确认，请刷新会话后核对。不会自动重发。".into(),
+                        retryable: false,
+                    })).await;
+                }
+                return;
+            }
             let sidecar_check = sidecar.clone();
             match tokio::task::spawn_blocking(move || sidecar_check.ensure_running()).await {
                 Ok(Ok(Some(new_ep))) => api.update_endpoint(new_ep),
@@ -5574,6 +5826,9 @@ impl TukaApp {
                 let batch = std::mem::take(&mut pending);
                 last_flush = Some(Instant::now());
                 let _ = this.update(cx, |this, cx| {
+                    if batch.iter().any(|msg| matches!(msg, RunStreamMessage::Session(_) | RunStreamMessage::Error(_) | RunStreamMessage::Done)) {
+                        this.instances.awaiting_receipt.remove(&stream_gen);
+                    }
                     for msg in &batch {
                         if let RunStreamMessage::Error(e) = msg
                             && e.code == "model_switch_context_exceeded"
@@ -5671,7 +5926,11 @@ impl TukaApp {
                                     this.question_drafts.remove(&old.request_id);
                                 }
                                 clear_reply_banner(&mut this.action_banners, &sid);
-                                if was_cancelled && !sid.is_empty() && !this.session_loading {
+                                if (was_cancelled
+                                    || err.code == "transport_error" && this.api.remote.is_some())
+                                    && !sid.is_empty()
+                                    && !this.session_loading
+                                {
                                     this.reload_session(sid, None, cx);
                                 }
                                 this.run_notices.insert(
@@ -5694,6 +5953,8 @@ impl TukaApp {
                 });
             }
             let _ = this.update(cx, |this, cx| {
+                // A cancelled reader or malformed response can close without a terminal event.
+                this.instances.awaiting_receipt.remove(&stream_gen);
                 if this.view_epoch == epoch
                     && this.run_stream_gen == stream_gen
                     && this.current_vm.running
@@ -5864,6 +6125,12 @@ impl TukaApp {
     }
 
     fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picker.take().is_some() {
+            return cx.notify();
+        }
+        if self.handle_instances_escape(cx) {
+            return;
+        }
         if self.permission_guide_open && !window.has_active_dialog(cx) {
             self.dismiss_permission_guide(window, cx);
             cx.stop_propagation();
@@ -5992,11 +6259,20 @@ impl TukaApp {
             custom_inputs.insert(q.id.clone(), input_entity);
         }
 
+        let (active_index, selections, values) = self
+            .restored_questions
+            .remove(&pending.request_id)
+            .unwrap_or_default();
+        for (k, v) in values {
+            if let Some(e) = custom_inputs.get(&k) {
+                e.update(cx, |s, cx| s.set_value(v, window, cx))
+            }
+        }
         self.question_drafts.insert(
             pending.request_id.clone(),
             QuestionDraft {
-                active_index: 0,
-                selections: HashMap::new(),
+                active_index: active_index.min(total.saturating_sub(1)),
+                selections,
                 custom_inputs,
                 _subscriptions: subscriptions,
                 submitting: false,
@@ -6682,6 +6958,9 @@ impl TukaApp {
     }
 
     fn default_use_openai_oauth(&self) -> bool {
+        if self.api.remote.is_some() && !self.api.caps().can("manageOAuth") {
+            return false;
+        }
         if self.settings.openai.auth_mode.is_empty()
             && let Some(model) = self.chat_models.defaults.get("openai")
         {
@@ -6698,6 +6977,9 @@ impl TukaApp {
     }
 
     fn restart_sidecar_for_openai_oauth(&mut self, cx: &mut Context<Self>) {
+        if self.api.remote.is_some() || !self.api.endpoint().managed {
+            return;
+        }
         if self.settings_saving {
             return;
         }
@@ -6821,7 +7103,7 @@ impl TukaApp {
                 .spawn(async move {
                     let (status, restart_required) =
                         api.switch_openai_oauth_account(&account_id).await?;
-                    if restart_required {
+                    if restart_required && api.remote.is_none() && api.endpoint().managed {
                         let new_ep =
                             tokio::task::spawn_blocking(move || sidecar.restart()).await??;
                         api.update_endpoint(new_ep);
@@ -6847,7 +7129,9 @@ impl TukaApp {
                             this.settings.openai.auth_mode = "chatgpt_oauth".to_string();
                             this.openai_oauth_mode_draft = None;
                         }
-                        if restarted {
+                        if restarted && !this.api.endpoint().managed {
+                            this.pending_restart(cx)
+                        } else if restarted {
                             this.refresh_models(cx);
                             this.refresh_settings_and_feishu(window, cx);
                             this.set_banner(
@@ -6925,7 +7209,7 @@ impl TukaApp {
                     let (status, restart_required) = api
                         .logout_openai_oauth(account_id.as_deref(), false)
                         .await?;
-                    if restart_required {
+                    if restart_required && api.remote.is_none() && api.endpoint().managed {
                         let new_ep =
                             tokio::task::spawn_blocking(move || sidecar.restart()).await??;
                         api.update_endpoint(new_ep);
@@ -6950,7 +7234,9 @@ impl TukaApp {
                             None
                         };
                         this.set_oauth_status(status);
-                        if restarted {
+                        if restarted && !this.api.endpoint().managed {
+                            this.pending_restart(cx)
+                        } else if restarted {
                             this.refresh_models(cx);
                             this.refresh_settings_and_feishu(window, cx);
                             this.set_banner("已退出 ChatGPT 订阅登录，本地引擎已重启", false, cx);
@@ -7392,7 +7678,17 @@ impl TukaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.current_vm.running || !self.running_sessions.is_empty() {
+        if self.api.remote.is_some() || self.current_vm.running || !self.running_sessions.is_empty()
+        {
+            let (title, description, ok_text) = if self.api.remote.is_some() {
+                (
+                    "保存至远端实例？",
+                    "配置会影响所有客户端；清空的密钥不能恢复。更改监听或 Relay 可能断开当前连接，请确保可在目标本机恢复配对。引擎不会自动重启。",
+                    "确认保存",
+                )
+            } else {
+                (title, description, ok_text)
+            };
             let entity = cx.entity().downgrade();
             window.open_alert_dialog(cx, move |alert, _, _| {
                 let entity = entity.clone();
@@ -7538,6 +7834,9 @@ impl TukaApp {
             &secret_import,
         );
         self.clear_remote_sensitive();
+        if self.api.remote.is_some() {
+            return self.confirm_settings_restart(payload, "", "", "", "取消", window, cx);
+        }
         self.apply_settings_update(payload, window, cx);
     }
 
@@ -7642,6 +7941,7 @@ impl TukaApp {
     }
 
     fn confirm_rotate_remote_token(&mut self, cx: &mut Context<Self>) {
+        let target = self.api.label();
         let handle = self.window_handle;
         let entity = cx.entity().downgrade();
         cx.defer(move |cx| {
@@ -7652,8 +7952,8 @@ impl TukaApp {
                 window.open_alert_dialog(cx, move |alert, _, _| {
                     let entity = entity.clone();
                     alert
-                        .title("重置共享配对 Token？")
-                        .description("公网中继与局域网监听共用此配对 Token。重置后，所有已配对的 Web 与 Android 设备将立即失效并需重新配对，隧道密钥不受影响。")
+                        .title(format!("重置「{target}」共享配对 Token？"))
+                        .description("公网中继与局域网监听共用此配对 Token。重置会断开其他设备，需重新配对。若未收到新 Token，请从目标本机恢复。隧道密钥不受影响。")
                         .confirm()
                         .ok_text("重置 Token")
                         .ok_variant(ButtonVariant::Danger)
@@ -8065,18 +8365,21 @@ impl TukaApp {
         self.set_banner("正在保存设置…", false, cx);
         let api = self.api.clone();
         let sidecar = self.sidecar.clone();
+        let revision = self.settings.revision.clone();
         // Dispatch immediately on tokio so settings updates do not queue behind ForegroundExecutor.
         let task = self.rt.spawn(async move {
-            let sidecar_check = sidecar.clone();
-            if let Some(new_ep) =
-                tokio::task::spawn_blocking(move || sidecar_check.ensure_running()).await??
-            {
-                api.update_endpoint(new_ep);
-            } else {
-                api.update_endpoint(sidecar.endpoint());
+            if api.remote.is_none() {
+                let sidecar_check = sidecar.clone();
+                if let Some(new_ep) =
+                    tokio::task::spawn_blocking(move || sidecar_check.ensure_running()).await??
+                {
+                    api.update_endpoint(new_ep);
+                } else {
+                    api.update_endpoint(sidecar.endpoint());
+                }
             }
-            let (updated, restart) = api.update_settings(payload).await?;
-            if restart {
+            let (updated, restart) = api.update_settings(payload, &revision).await?;
+            if restart && api.remote.is_none() && api.endpoint().managed {
                 let new_ep = tokio::task::spawn_blocking(move || sidecar.restart()).await??;
                 api.update_endpoint(new_ep);
             }
@@ -8153,6 +8456,10 @@ impl TukaApp {
                             if saved_memory_enabled || restarted {
                                 this.refresh_management_tabs(cx);
                             }
+                        }
+                        if restarted && !this.api.endpoint().managed {
+                            this.pending_restart(cx);
+                            return;
                         }
                         this.set_banner(
                             if fallback_default {
@@ -8261,11 +8568,14 @@ impl TukaApp {
         self.conversation_steps_mode = mode;
         self.activity_overrides.clear();
         self.timeline_plan_cache.invalidate_activity_rows();
-        self.save_window_preferences(window, false);
+        self.save_window_preferences(window, false, cx);
         cx.notify();
     }
 
     fn open_in_finder(&self, path: String) {
+        if self.api.remote.is_some() {
+            return;
+        }
         #[cfg(target_os = "macos")]
         {
             let _ = std::process::Command::new("open").arg(path).spawn();
@@ -8555,6 +8865,7 @@ impl TukaApp {
     }
 
     fn refresh_projects(&mut self, cx: &mut Context<Self>) {
+        let generation = self.api.generation();
         let api = self.api.clone();
         let rt = self.rt.clone();
         self.projects_request += 1;
@@ -8562,7 +8873,7 @@ impl TukaApp {
         cx.spawn(async move |this, cx| {
             let result = rt.spawn(async move { api.list_projects().await }).await;
             let _ = this.update(cx, |this, cx| {
-                if this.projects_request != request {
+                if this.api.generation() != generation || this.projects_request != request {
                     return;
                 }
                 match result {
@@ -8800,6 +9111,9 @@ impl TukaApp {
     }
 
     fn pick_project_folders(&mut self, cx: &mut Context<Self>) {
+        if self.api.remote.is_some() {
+            return self.pick_remote(directory_picker::Purpose::Edit, cx);
+        }
         let rt = self.rt.clone();
         let edit_id = self.project_edit_id.clone();
         cx.spawn(async move |this, cx| {
@@ -8839,6 +9153,9 @@ impl TukaApp {
         }
         if self.project_saving {
             return;
+        }
+        if self.api.remote.is_some() {
+            return self.pick_remote(directory_picker::Purpose::New, cx);
         }
         let api = self.api.clone();
         let rt = self.rt.clone();
@@ -8936,6 +9253,9 @@ impl TukaApp {
     fn append_folders_to_project(&mut self, project: Project, cx: &mut Context<Self>) {
         if self.project_saving {
             return;
+        }
+        if self.api.remote.is_some() {
+            return self.pick_remote(directory_picker::Purpose::Append(project), cx);
         }
         let api = self.api.clone();
         let rt = self.rt.clone();
@@ -12548,45 +12868,61 @@ impl TukaApp {
                             .items_center()
                             .flex_shrink_0()
                             .gap_1()
-                            .child(
-                                h_flex()
-                                    .id("sidebar-browser-status")
-                                    .accessibility_id("tuka.statusbar.browser")
-                                    .role(Role::Button)
-                                    .aria_label(browser_tip)
-                                    .tooltip(move |window, cx| {
-                                        Tooltip::new(browser_tip).build(window, cx)
-                                    })
-                                    .focusable()
-                                    .tab_stop(true)
-                                    .h(px(30.))
-                                    .px_2()
-                                    .gap_1()
-                                    .justify_center()
-                                    .items_center()
-                                    .rounded(px(8.))
-                                    .bg(theme.popover.opacity(0.75))
-                                    .border_1()
-                                    .border_color(card_border)
-                                    .hover(move |s| s.bg(theme.popover).border_color(hover_border))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.open_settings_tab(SettingsTab::Browser, cx);
-                                    }))
-                                    .on_key_down(cx.listener(|this, event, _, cx| {
-                                        if is_activation_key(event) {
-                                            cx.stop_propagation();
-                                            this.open_settings_tab(SettingsTab::Browser, cx);
-                                        }
-                                    }))
-                                    .child(div().size(px(7.)).rounded_full().bg(browser_color))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_medium()
-                                            .text_color(theme.foreground.opacity(0.78))
-                                            .child("插件"),
-                                    ),
+                            .when(
+                                !(self.api.remote.is_some()
+                                    && self.api.caps().mode == "headless"),
+                                |footer| {
+                                    footer.child(
+                                        h_flex()
+                                            .id("sidebar-browser-status")
+                                            .accessibility_id("tuka.statusbar.browser")
+                                            .role(Role::Button)
+                                            .aria_label(browser_tip)
+                                            .tooltip(move |window, cx| {
+                                                Tooltip::new(browser_tip).build(window, cx)
+                                            })
+                                            .focusable()
+                                            .tab_stop(true)
+                                            .h(px(30.))
+                                            .px_2()
+                                            .gap_1()
+                                            .justify_center()
+                                            .items_center()
+                                            .rounded(px(8.))
+                                            .bg(theme.popover.opacity(0.75))
+                                            .border_1()
+                                            .border_color(card_border)
+                                            .hover(move |s| {
+                                                s.bg(theme.popover).border_color(hover_border)
+                                            })
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.open_settings_tab(SettingsTab::Browser, cx);
+                                            }))
+                                            .on_key_down(cx.listener(|this, event, _, cx| {
+                                                if is_activation_key(event) {
+                                                    cx.stop_propagation();
+                                                    this.open_settings_tab(
+                                                        SettingsTab::Browser,
+                                                        cx,
+                                                    );
+                                                }
+                                            }))
+                                            .child(
+                                                div()
+                                                    .size(px(7.))
+                                                    .rounded_full()
+                                                    .bg(browser_color),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_medium()
+                                                    .text_color(theme.foreground.opacity(0.78))
+                                                    .child("插件"),
+                                            ),
+                                    )
+                                },
                             )
                             .child(
                                 h_flex()
@@ -13615,7 +13951,10 @@ impl TukaApp {
             .child(
                 Button::new("composer-env-pill")
                     .accessibility_id("tuka.chat.composer.env")
-                    .accessibility_label("当前运行环境：本机，点击配置项目目录")
+                    .accessibility_label(format!(
+                        "当前运行环境：{}，点击配置项目目录",
+                        self.api.label()
+                    ))
                     .tooltip(if primary_root.is_empty() {
                         "配置项目目录".to_string()
                     } else {
@@ -13624,11 +13963,15 @@ impl TukaApp {
                     .ghost()
                     .xsmall()
                     .icon(
-                        Icon::new(IconName::Laptop)
+                        Icon::new(self.instance_icon())
                             .xsmall()
-                            .text_color(theme.muted_foreground),
+                            .text_color(if self.api.remote.is_some() {
+                                theme.primary
+                            } else {
+                                theme.muted_foreground
+                            }),
                     )
-                    .label("本机")
+                    .label(self.instance_short_name())
                     .on_click(cx.listener(|this, _, window, cx| {
                         let project = this
                             .projects
@@ -15149,7 +15492,7 @@ impl TukaApp {
                     .iter()
                     .filter_map(|v| v.as_str())
                     .map(PathBuf::from)
-                    .filter(|p| p.exists())
+                    .filter(|p| self.api.remote.is_some() || p.exists())
                     .collect()
             })
             .unwrap_or_default();
@@ -15160,7 +15503,7 @@ impl TukaApp {
                     return None;
                 }
                 let path = step.screenshot_path.as_ref()?;
-                path.exists()
+                (self.api.remote.is_some() || path.exists())
                     .then(|| (*n, step.action.clone(), path.clone()))
             })
             .collect();
@@ -15768,14 +16111,21 @@ impl TukaApp {
                         )),
                 );
                 if is_screenshot_step(&step.action)
-                    && let Some(path) = step.screenshot_path.as_ref().filter(|p| p.exists())
+                    && let Some(path) = step
+                        .screenshot_path
+                        .as_ref()
+                        .filter(|p| self.api.remote.is_some() || p.exists())
                 {
                     let shot_key = subagent_step_shot_key(&agent_prefix, *n);
                     let shot_title = format!("第 {n:02} 步 · {}", step.action);
-                    let open_target = Some(path.to_string_lossy().into_owned());
+                    let open_target = self
+                        .api
+                        .remote
+                        .is_none()
+                        .then(|| path.to_string_lossy().into_owned());
                     let fallback_item = ImagePreviewItem {
                         key: shot_key.clone(),
-                        source: path.clone().into(),
+                        source: self.api.screenshot(&path),
                         title: shot_title.clone(),
                         open_target,
                     };
@@ -15821,14 +16171,14 @@ impl TukaApp {
                         shot_card = shot_card.max_h(px(180.));
                         shot_card.style().aspect_ratio = Some((w as f32) / (h as f32).max(1.0));
                         shot_card = shot_card.child(
-                            img(path.clone())
+                            img(self.api.screenshot(&path))
                                 .image_cache(&self.subagent_image_cache)
                                 .size_full()
                                 .object_fit(gpui::ObjectFit::Contain),
                         );
                     } else {
                         shot_card = shot_card.child(
-                            img(path.clone())
+                            img(self.api.screenshot(&path))
                                 .image_cache(&self.subagent_image_cache)
                                 .w_full()
                                 .max_h(px(180.)),
@@ -16030,10 +16380,14 @@ impl TukaApp {
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned)
                         .unwrap_or_else(|| format!("页面截图 {}", idx + 1));
-                    let open_target = Some(path.to_string_lossy().into_owned());
+                    let open_target = self
+                        .api
+                        .remote
+                        .is_none()
+                        .then(|| path.to_string_lossy().into_owned());
                     let fallback_item = ImagePreviewItem {
                         key: shot_key.clone(),
-                        source: path.clone().into(),
+                        source: self.api.screenshot(&path),
                         title: shot_title.clone(),
                         open_target,
                     };
@@ -16079,14 +16433,14 @@ impl TukaApp {
                         gallery_card = gallery_card.max_h(px(220.));
                         gallery_card.style().aspect_ratio = Some((w as f32) / (h as f32).max(1.0));
                         gallery_card = gallery_card.child(
-                            img(path)
+                            img(self.api.screenshot(&path))
                                 .image_cache(&self.subagent_image_cache)
                                 .size_full()
                                 .object_fit(gpui::ObjectFit::Contain),
                         );
                     } else {
                         gallery_card = gallery_card.child(
-                            img(path)
+                            img(self.api.screenshot(&path))
                                 .image_cache(&self.subagent_image_cache)
                                 .w_full()
                                 .max_h(px(220.)),
@@ -16298,6 +16652,7 @@ impl TukaApp {
                         this.navigate_forward(cx);
                     })),
             )
+            .child(self.render_instance_pill(cx))
             .child(
                 h_flex()
                     .id("top-search-btn")
@@ -17853,7 +18208,81 @@ impl TukaApp {
             tab_nav = tab_nav.child(tab_el);
         }
 
+        let is_remote = self.api.remote.is_some();
+        let caps = self.api.caps();
+        let can_edit_settings = !is_remote || caps.can("editSettings");
+        let can_manage_remote_access = !is_remote || caps.can("manageRemoteAccess");
         let body = match self.settings_tab {
+            SettingsTab::RemoteAccess if !can_manage_remote_access => v_flex()
+                .w_full()
+                .gap_2()
+                .p_5()
+                .rounded_xl()
+                .border_1()
+                .border_color(card_border)
+                .bg(cx.theme().popover)
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Icon::new(IconName::Globe)
+                                .small()
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_semibold()
+                                .text_color(cx.theme().foreground)
+                                .child("此实例未启用远程监听管理"),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .line_height(gpui::relative(1.5))
+                        .text_color(cx.theme().muted_foreground)
+                        .child("当前连接的远端实例未开放远程监听与配对管理权限（例如无头云端或受限代理）。如需调整，请在目标机器本机配置。"),
+                )
+                .into_any_element(),
+            SettingsTab::Models | SettingsTab::Channels | SettingsTab::Workspace
+                if !can_edit_settings =>
+            {
+                v_flex()
+                    .w_full()
+                    .gap_2()
+                    .p_5()
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(card_border)
+                    .bg(cx.theme().popover)
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Icon::new(IconName::Shield)
+                                    .small()
+                                    .text_color(cx.theme().warning),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(cx.theme().foreground)
+                                    .child("当前连接不支持修改实例设置"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .line_height(gpui::relative(1.5))
+                            .text_color(cx.theme().muted_foreground)
+                            .child("此连接可用于正常对话，但管理通路不可用。请升级目标引擎版本或检查代理鉴权策略。"),
+                    )
+                    .into_any_element()
+            }
             SettingsTab::Models | SettingsTab::Channels
                 if self.settings_saving && !self.settings_saving_inline =>
             {
@@ -17864,6 +18293,8 @@ impl TukaApp {
                     .into_any_element()
             }
             SettingsTab::Models => render_models_panel(
+                is_remote,
+                !is_remote || caps.can("manageOAuth"),
                 &self.settings,
                 &self.settings_inputs,
                 self.default_model_draft
@@ -17977,6 +18408,10 @@ impl TukaApp {
                     cx.notify();
                 },
                 |this, window, cx| {
+                    if this.api.remote.is_some() {
+                        this.set_banner("请填写目标机器上的凭据文件路径", false, cx);
+                        return;
+                    }
                     let rt = this.rt.clone();
                     cx.spawn_in(window, async move |this, cx| {
                         let path = rt
@@ -18068,6 +18503,8 @@ impl TukaApp {
                 },
             ),
             SettingsTab::Channels => render_channels_panel(
+                is_remote,
+                !is_remote || caps.can("manageWeixin"),
                 &self.settings,
                 &self.feishu_status,
                 &self.feishu_bind,
@@ -18155,13 +18592,16 @@ impl TukaApp {
                 |this, window, cx| this.start_weixin_login(window, cx),
                 |this, code, window, cx| this.submit_weixin_verify_code(code, window, cx),
                 |this, window, cx| this.reconnect_weixin(window, cx),
-                |_, window, cx| {
+                |this, window, cx| {
+                    let target = this.api.label();
                     let entity = cx.entity().downgrade();
                     window.open_alert_dialog(cx, move |alert, _, _| {
                         let entity = entity.clone();
                         alert
-                            .title("退出个人微信连接？")
-                            .description("退出后将清除本机保存的微信登录凭据，可通过重新扫码恢复连接。")
+                            .title(format!("退出「{target}」个人微信连接？"))
+                            .description(
+                                "退出后将清除该实例保存的微信登录凭据，可通过重新扫码恢复连接。",
+                            )
                             .confirm()
                             .ok_text("退出连接")
                             .ok_variant(ButtonVariant::Danger)
@@ -18420,11 +18860,15 @@ impl TukaApp {
                 )
             }
             SettingsTab::Workspace => render_workspace_panel(
+                is_remote,
                 &self.settings,
                 &self.autostart_status,
                 cx,
                 |this, enabled, _, cx| this.toggle_autostart(enabled, cx),
                 |this, window, cx| {
+                    if this.api.remote.is_some() {
+                        return this.pick_remote(directory_picker::Purpose::Workspace, cx);
+                    }
                     let rt = this.rt.clone();
                     cx.spawn_in(window, async move |this, cx| {
                         let folder = rt
@@ -18489,21 +18933,30 @@ impl TukaApp {
                     cx.notify();
                 },
             );
-            let mut workspace_cards = v_flex().gap_4().child(update_card);
+            let workspace_cards = v_flex()
+                .gap_4()
+                .when(is_remote, |col| {
+                    col.child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("本机桌面端设置（全局生效，不影响远端实例）"),
+                    )
+                })
+                .child(update_card);
             #[cfg(target_os = "macos")]
-            {
-                workspace_cards = workspace_cards.child(render_notification_card(
-                    cx,
-                    |this, _, cx| {
-                        notification_permission::test_notification(cx);
-                        this.set_banner(
-                            "已发送测试通知；若未弹出，请检查系统通知样式或专注模式",
-                            false,
-                            cx,
-                        );
-                    },
-                ));
-            }
+            let workspace_cards = workspace_cards.child(render_notification_card(
+                cx,
+                |this, _, cx| {
+                    notification_permission::test_notification(cx);
+                    this.set_banner(
+                        "已发送测试通知；若未弹出，请检查系统通知样式或专注模式",
+                        false,
+                        cx,
+                    );
+                },
+            ));
             workspace_cards
                 .when(self.macos_permissions.supported, |body| {
                     body.child(
@@ -18788,8 +19241,10 @@ impl TukaApp {
         let tab_label = self.settings_tab.label();
         let tab_key = self.settings_tab.key();
         let is_memory_tab = self.settings_tab == SettingsTab::Memory;
-        let show_models_sticky_bar = self.settings_tab == SettingsTab::Models;
-        let show_remote_sticky_bar = self.settings_tab == SettingsTab::RemoteAccess;
+        let show_models_sticky_bar =
+            self.settings_tab == SettingsTab::Models && can_edit_settings;
+        let show_remote_sticky_bar =
+            self.settings_tab == SettingsTab::RemoteAccess && can_manage_remote_access;
         let saving_settings = self.settings_saving;
         let panel_host = if is_memory_tab {
             v_flex()
@@ -18839,6 +19294,80 @@ impl TukaApp {
             .min_h_0()
             .min_w_0()
             .bg(canvas_bg);
+        if is_remote {
+            let short_name = self.instance_short_name();
+            let env_overrides = self.settings.environment_overrides.clone();
+            settings_root = settings_root.child(
+                v_flex()
+                    .w_full()
+                    .flex_shrink_0()
+                    .px_5()
+                    .py_2()
+                    .gap_1()
+                    .bg(cx.theme().primary.opacity(0.06))
+                    .border_b_1()
+                    .border_color(cx.theme().primary.opacity(0.2))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Icon::new(self.instance_icon())
+                                            .xsmall()
+                                            .text_color(cx.theme().primary),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_medium()
+                                            .text_color(cx.theme().foreground)
+                                            .truncate()
+                                            .child(format!("正在管理远端实例「{short_name}」")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .truncate()
+                                            .child("· 外观、缩放与客户端更新仅影响本机桌面端"),
+                                    ),
+                            )
+                            .child(
+                                Button::new("manage-instances")
+                                    .accessibility_id("tuka.settings.manage-instances")
+                                    .accessibility_label("打开实例管理")
+                                    .xsmall()
+                                    .secondary()
+                                    .label("实例管理")
+                                    .on_click(
+                                        cx.listener(|a, _, _, cx| a.show_instances(None, cx)),
+                                    ),
+                            ),
+                    )
+                    .when(!env_overrides.is_empty(), |banner| {
+                        banner.child(
+                            h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .text_xs()
+                                .text_color(cx.theme().warning)
+                                .child(Icon::new(IconName::TriangleAlert).xsmall())
+                                .child(format!(
+                                    "目标环境变量优先，保存配置不会覆盖：{}",
+                                    env_overrides.join("、")
+                                )),
+                        )
+                    }),
+            );
+        }
         if !standalone_workspace {
             settings_root = settings_root.child(
                 h_flex()
@@ -18900,7 +19429,11 @@ impl TukaApp {
                             .child(
                                 a11y_label(
                                     "models-save-hint",
-                                    "保存后自动重载模型配置，密钥仅保存在本机",
+                                    if self.api.remote.is_some() {
+                                        "密钥保存在目标实例；需重启时将另行提示"
+                                    } else {
+                                        "保存后自动重载模型配置，密钥仅保存在本机"
+                                    },
                                 )
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground),
@@ -19511,6 +20044,26 @@ impl Focusable for TukaApp {
 
 impl Render for TukaApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(r) = &self.api.remote {
+            let mut scope = r.workspace.write().unwrap();
+            if scope.0 != self.current_vm.session_id || scope.1 != self.selected_project {
+                *scope = (
+                    self.current_vm.session_id.clone(),
+                    self.selected_project.clone(),
+                )
+            }
+        }
+        if self.window_visible && std::mem::take(&mut self.instances.refresh) {
+            if std::mem::take(&mut self.instances.reload) {
+                self.bootstrap_data(window, cx);
+                if !self.current_vm.session_id.is_empty() && !self.session_loading {
+                    self.reload_session(self.current_vm.session_id.clone(), None, cx)
+                }
+            } else {
+                self.refresh_models(cx);
+                self.refresh_settings_and_feishu(window, cx)
+            }
+        }
         begin_render_frame();
         if self.timeline_scrollbar_used.replace(false) {
             self.follow_output = self.timeline_plan_cache.rows.state.as_ref().map_or_else(
@@ -19625,6 +20178,7 @@ impl Render for TukaApp {
 
         let preferences = self.current_preferences(window);
         if self.preferences != preferences {
+            self.sync_global_preferences(&preferences, cx);
             self.preferences = preferences;
             self.preferences_save = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor()
@@ -19905,7 +20459,7 @@ impl Render for TukaApp {
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
                         .child(Spinner::new().xsmall())
-                        .child("正在重连本地引擎…"),
+                        .child(format!("正在重连「{}」引擎…", self.api.label())),
                 )
             })
             .child(main_area);
@@ -20078,6 +20632,12 @@ impl Render for TukaApp {
             shell = shell.child(self.render_permission_guide(window, cx));
         }
 
+        if self.picker.is_some() {
+            shell = shell.child(self.render_picker(window, cx))
+        }
+        if self.instances.visible {
+            shell = shell.child(self.render_instances(window, cx));
+        }
         shell
     }
 }
@@ -20102,6 +20662,9 @@ fn seed_session_image_dimensions(
 ) {
     for ev in &detail.events {
         seed_event_image_dimensions(ev, api);
+    }
+    if api.remote.is_some() {
+        return;
     }
     for (url, dimensions) in &detail.image_dimensions {
         record_image_dimensions(
@@ -20571,10 +21134,10 @@ fn derive_project_name_from_root(root: &str) -> String {
     if trimmed.is_empty() {
         return "workspace".to_string();
     }
-    let path = Path::new(trimmed);
-    let candidate = path
-        .file_name()
-        .and_then(|s| s.to_str())
+    let candidate = trimmed
+        .trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(trimmed);
@@ -20599,10 +21162,11 @@ fn suggest_unique_project_name(roots: &[String], existing: &[Project], ignore_id
     if !name_taken(&base) {
         return base;
     }
-    if let Some(parent_name) = Path::new(primary.trim())
-        .parent()
-        .and_then(|p| p.file_name())
-        .and_then(|s| s.to_str())
+    if let Some(parent_name) = primary
+        .trim()
+        .trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .nth(1)
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {

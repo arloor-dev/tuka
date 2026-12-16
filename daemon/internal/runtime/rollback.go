@@ -41,7 +41,7 @@ func (s *serializedSessionService) TryAcquireBackgroundCommit(app, user, id stri
 	key := app + "\x00" + user + "\x00" + id
 	s.registryMu.Lock()
 	defer s.registryMu.Unlock()
-	if s.runs[key] != nil || s.rollbacks[key] || s.bgCommits[key] != nil {
+	if s.restarting || s.runs[key] != nil || s.rollbacks[key] || s.bgCommits[key] != nil {
 		return nil, false
 	}
 	if s.bgCommits == nil {
@@ -67,7 +67,7 @@ func (s *serializedSessionService) AcquireRun(app, user, id string, cancel conte
 		s.registryMu.Lock()
 	}
 	defer s.registryMu.Unlock()
-	if s.runs[key] != nil || s.rollbacks[key] {
+	if s.restarting || s.runs[key] != nil || s.rollbacks[key] {
 		return nil, false
 	}
 	if s.runs == nil {
@@ -121,7 +121,7 @@ func (s *serializedSessionService) BeginRollback(ctx context.Context, app, user,
 		s.registryMu.Unlock()
 		return nil, err
 	}
-	if s.rollbacks[key] {
+	if s.restarting || s.rollbacks[key] {
 		s.registryMu.Unlock()
 		return nil, ErrSessionBusy
 	}
@@ -259,4 +259,19 @@ func (s *serializedSessionService) Rollback(ctx context.Context, app, user, id, 
 		return session.ErrNotFound
 	}
 	return tx.Commit()
+}
+
+func (s *serializedSessionService) FreezeForRestart() bool {
+	s.registryMu.Lock()
+	defer s.registryMu.Unlock()
+	if s.restarting || len(s.runs)+len(s.bgCommits)+len(s.rollbacks) > 0 {
+		return false
+	}
+	s.restarting = true
+	return true
+}
+func (s *serializedSessionService) ThawAfterBusy() {
+	s.registryMu.Lock()
+	s.restarting = false
+	s.registryMu.Unlock()
 }

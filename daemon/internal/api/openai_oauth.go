@@ -5,23 +5,24 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/arloor/tuka/daemon/internal/contracts"
 	"github.com/arloor/tuka/daemon/internal/openaioauth"
 )
 
-// OpenAIOAuthController abstracts the local-only Sign in with ChatGPT manager.
+// OpenAIOAuthController abstracts the desktop-hosted Sign in with ChatGPT manager.
 type OpenAIOAuthController interface {
 	Token(context.Context) (string, error)
 	Status() openaioauth.Status
 	StartWithOptions(ctx context.Context, opts openaioauth.StartOptions) (openaioauth.StartResult, error)
-	SwitchAccount(accountID string) (openaioauth.Status, error)
-	Cancel() bool
-	LogoutAccount(ctx context.Context, accountID string, resetClient bool) error
+	SwitchAccount(accountID string, remote bool) (openaioauth.Status, error)
+	Cancel(remote bool) bool
+	LogoutAccount(ctx context.Context, accountID string, resetClient, remote bool) error
 }
 
-func (s *Server) requireLocalOpenAIOAuth(w http.ResponseWriter, request *http.Request) bool {
+func (s *Server) requireOpenAIOAuth(w http.ResponseWriter, request *http.Request) bool {
 	if _, ok := s.userID(w, request); !ok {
 		return false
 	}
@@ -29,8 +30,8 @@ func (s *Server) requireLocalOpenAIOAuth(w http.ResponseWriter, request *http.Re
 		writeError(w, http.StatusServiceUnavailable, "unavailable", "当前模式不支持 Sign in with ChatGPT（仅本地桌面模式可用）")
 		return false
 	}
-	if AuthScopeFromContext(request.Context()) != ScopeLocalAdmin {
-		writeError(w, http.StatusForbidden, "forbidden", "仅允许在本机桌面端操作 ChatGPT 订阅登录")
+	if !manage(request) {
+		writeError(w, http.StatusForbidden, "forbidden", "此连接无权管理 ChatGPT 订阅登录")
 		return false
 	}
 	return true
@@ -52,7 +53,7 @@ func (s *Server) writeOpenAIOAuthError(w http.ResponseWriter, op string, err err
 var queryLocalCodexUsage = openaioauth.QueryLocalCodexUsage
 
 func (s *Server) getOpenAIOAuthStatus(w http.ResponseWriter, request *http.Request) {
-	if !s.requireLocalOpenAIOAuth(w, request) {
+	if !s.requireOpenAIOAuth(w, request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -61,7 +62,7 @@ func (s *Server) getOpenAIOAuthStatus(w http.ResponseWriter, request *http.Reque
 }
 
 func (s *Server) getOpenAIOAuthUsage(w http.ResponseWriter, request *http.Request) {
-	if !s.requireLocalOpenAIOAuth(w, request) {
+	if !s.requireOpenAIOAuth(w, request) {
 		return
 	}
 	st := s.cfg.OpenAIOAuth.Status()
@@ -75,12 +76,13 @@ func (s *Server) getOpenAIOAuthUsage(w http.ResponseWriter, request *http.Reques
 }
 
 func (s *Server) startOpenAIOAuth(w http.ResponseWriter, request *http.Request) {
-	if !s.requireLocalOpenAIOAuth(w, request) {
+	if !s.requireOpenAIOAuth(w, request) {
 		return
 	}
 	var req struct {
-		AddAccount bool   `json:"addAccount"`
-		AccountID  string `json:"accountId"`
+		CallbackPort uint16 `json:"callbackPort"`
+		AddAccount   bool   `json:"addAccount"`
+		AccountID    string `json:"accountId"`
 	}
 	if request.Body != nil {
 		if err := decodeJSON(request.Body, 4<<10, &req); err != nil && err != io.EOF {
@@ -88,7 +90,11 @@ func (s *Server) startOpenAIOAuth(w http.ResponseWriter, request *http.Request) 
 			return
 		}
 	}
-	res, err := s.cfg.OpenAIOAuth.StartWithOptions(request.Context(), openaioauth.StartOptions{
+	if directManagement(request) && req.CallbackPort < 1024 {
+		writeError(w, 400, "invalid_argument", "缺少有效客户端回调端口")
+		return
+	}
+	res, err := s.cfg.OpenAIOAuth.StartWithOptions(request.Context(), openaioauth.StartOptions{CallbackPort: req.CallbackPort,
 		AddAccount: req.AddAccount,
 		AccountID:  strings.TrimSpace(req.AccountID),
 	})
@@ -105,7 +111,7 @@ func (s *Server) startOpenAIOAuth(w http.ResponseWriter, request *http.Request) 
 }
 
 func (s *Server) switchOpenAIOAuth(w http.ResponseWriter, request *http.Request) {
-	if !s.requireLocalOpenAIOAuth(w, request) {
+	if !s.requireOpenAIOAuth(w, request) {
 		return
 	}
 	var req struct {
@@ -120,7 +126,7 @@ func (s *Server) switchOpenAIOAuth(w http.ResponseWriter, request *http.Request)
 		writeError(w, http.StatusBadRequest, "invalid_argument", "accountId 不能为空")
 		return
 	}
-	st, err := s.cfg.OpenAIOAuth.SwitchAccount(accountID)
+	st, err := s.cfg.OpenAIOAuth.SwitchAccount(accountID, directManagement(request))
 	if err != nil {
 		s.writeOpenAIOAuthError(w, "switch openai oauth account", err)
 		return
@@ -133,10 +139,10 @@ func (s *Server) switchOpenAIOAuth(w http.ResponseWriter, request *http.Request)
 }
 
 func (s *Server) cancelOpenAIOAuth(w http.ResponseWriter, request *http.Request) {
-	if !s.requireLocalOpenAIOAuth(w, request) {
+	if !s.requireOpenAIOAuth(w, request) {
 		return
 	}
-	cancelled := s.cfg.OpenAIOAuth.Cancel()
+	cancelled := s.cfg.OpenAIOAuth.Cancel(directManagement(request))
 	writeJSON(w, http.StatusOK, map[string]any{
 		"cancelled": cancelled,
 		"status":    s.cfg.OpenAIOAuth.Status(),
@@ -144,7 +150,7 @@ func (s *Server) cancelOpenAIOAuth(w http.ResponseWriter, request *http.Request)
 }
 
 func (s *Server) logoutOpenAIOAuth(w http.ResponseWriter, request *http.Request) {
-	if !s.requireLocalOpenAIOAuth(w, request) {
+	if !s.requireOpenAIOAuth(w, request) {
 		return
 	}
 	var req struct {
@@ -157,7 +163,7 @@ func (s *Server) logoutOpenAIOAuth(w http.ResponseWriter, request *http.Request)
 			return
 		}
 	}
-	if err := s.cfg.OpenAIOAuth.LogoutAccount(request.Context(), strings.TrimSpace(req.AccountID), req.ResetClient); err != nil {
+	if err := s.cfg.OpenAIOAuth.LogoutAccount(request.Context(), strings.TrimSpace(req.AccountID), req.ResetClient, directManagement(request)); err != nil {
 		s.writeOpenAIOAuthError(w, "logout openai oauth", err)
 		return
 	}
@@ -167,4 +173,23 @@ func (s *Server) logoutOpenAIOAuth(w http.ResponseWriter, request *http.Request)
 		"status":          st,
 		"restartRequired": restartRequired,
 	})
+}
+
+func (s *Server) completeOAuth(w http.ResponseWriter, r *http.Request) {
+	if !s.requireOpenAIOAuth(w, r) {
+		return
+	}
+	var input struct {
+		FlowID string     `json:"flowId"`
+		Params url.Values `json:"params"`
+	}
+	controller, ok := s.cfg.OpenAIOAuth.(interface {
+		CompleteRemote(http.ResponseWriter, *http.Request, string, url.Values)
+	})
+	if !ok || decodeJSON(r.Body, 16384, &input) != nil || input.FlowID == "" {
+		writeError(w, 400, "invalid_argument", "无效回调")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	controller.CompleteRemote(w, r, input.FlowID, input.Params)
 }

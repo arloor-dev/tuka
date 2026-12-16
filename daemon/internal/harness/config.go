@@ -35,11 +35,12 @@ const (
 // Config is the product-neutral daemon assembly. Bootstrap does not read
 // environment variables directly; cmd/tukad maps config.json/flags/env into this value.
 type Config struct {
-	AppName     string
-	AgentName   string
-	Description string
-	Instruction string
-	Logger      *slog.Logger
+	EnvironmentOverrides []string
+	AppName              string
+	AgentName            string
+	Description          string
+	Instruction          string
+	Logger               *slog.Logger
 
 	Isolation      IsolationConfig
 	Models         []ModelConfig
@@ -58,7 +59,8 @@ type Config struct {
 	HTTPClient *http.Client
 	NewAgent   func(agentapp.Config) (agent.Agent, error)
 	// OnReady is invoked with the bound listener address once HTTP starts listening.
-	OnReady func(boundAddr string)
+	OnReady       func(boundAddr string)
+	RestartEngine func()
 }
 
 type IsolationConfig struct {

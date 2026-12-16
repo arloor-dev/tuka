@@ -40,6 +40,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/usermemory"
 	"github.com/arloor/tuka/daemon/internal/work"
 	"github.com/arloor/tuka/daemon/internal/workspace"
+	"github.com/google/uuid"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/runner"
@@ -76,6 +77,8 @@ var errInvalidSessionID = errors.New("invalid session id")
 const MinimumInternalAPIKeyBytes = 32
 
 type Config struct {
+	EnvironmentOverrides   []string
+	RestartEngine          func()
 	BrowserTasks           map[string]*browseragent.TaskRunner
 	ComputerTasks          map[string]*computeragent.TaskRunner
 	ControlRuns            *controlrun.Registry
@@ -174,6 +177,8 @@ type ModelRuntime struct {
 }
 
 type Server struct {
+	writes               sync.RWMutex
+	bootID, instanceID   string
 	cfg                  Config
 	defaultModelMu       sync.RWMutex
 	internalAPIKeyHash   [sha256.Size]byte
@@ -553,6 +558,8 @@ func NewServer(cfg Config) (*Server, error) {
 		}
 	}
 	server := &Server{
+		bootID:               uuid.NewString(),
+		instanceID:           persistentID(cfg.WorkDataDir),
 		cfg:                  cfg,
 		internalAPIKeyHash:   internalAPIKeyHash,
 		ticketSalt:           newTicketSalt(),
@@ -561,6 +568,9 @@ func NewServer(cfg Config) (*Server, error) {
 		admit:                newRunAdmission(cfg.MaxConcurrentRuns, cfg.RunStartsPerMinute),
 	}
 	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/chat/instance/restart", server.restartEngine)
+	mux.HandleFunc("GET /api/chat/workspace/directories", server.directories)
+	mux.HandleFunc("POST /api/chat/auth/openai/complete", server.completeOAuth)
 	mux.HandleFunc("GET /api/chat/capabilities", server.getCapabilities)
 	mux.HandleFunc("GET /api/chat/remote/status", server.getRemoteStatus)
 	mux.HandleFunc("POST /api/chat/remote/token/reveal", server.revealRemoteToken)
@@ -637,8 +647,8 @@ func NewServer(cfg Config) (*Server, error) {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "app": cfg.AppName})
 	})
-	server.handler = server.withHeaders(server.withGzipCompression(server.withInternalAuthentication(mux)))
-	server.remoteHandler = server.withHeaders(server.withGzipCompression(server.withRemoteAuthentication(mux)))
+	server.handler = server.withHeaders(server.withGzipCompression(server.withInternalAuthentication(server.guardWrites(mux))))
+	server.remoteHandler = server.withHeaders(server.withGzipCompression(server.withRemoteAuthentication(server.guardWrites(mux))))
 	return server, nil
 }
 
@@ -667,6 +677,12 @@ func (s *Server) withInternalAuthentication(next http.Handler) http.Handler {
 		if r.URL.Path == "/healthz" || r.Method == http.MethodOptions {
 			next.ServeHTTP(w, r)
 			return
+		}
+		if s.cfg.Headless {
+			if managed, ok := s.authorizeInstance(r, s.internalAPIKeyHash); ok {
+				next.ServeHTTP(w, managed)
+				return
+			}
 		}
 		if !s.authenticateRequest(r, s.internalAPIKeyHash) {
 			writeError(w, http.StatusUnauthorized, "unauthorized", "缺少有效的内部凭据")

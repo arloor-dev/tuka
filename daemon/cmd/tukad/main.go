@@ -197,6 +197,9 @@ func main() {
 		}
 	}
 
+	if watchParentStdin && tokenStdin && !cfg.Headless && os.Getenv("TUKA_MANAGED_RESTART_V1") == "1" {
+		cfg.RestartEngine = stop
+	}
 	app, err := harness.Bootstrap(ctx, cfg)
 	if err != nil {
 		logger.Error("bootstrap tukad failed", "error", err)

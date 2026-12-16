@@ -184,6 +184,7 @@ type serializedSessionService struct {
 	reader     *gorm.DB
 	readDB     *sql.DB
 	registryMu sync.RWMutex
+	restarting bool
 	writeMu    sync.Mutex
 }
 

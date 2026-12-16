@@ -7,7 +7,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DaemonEndpoint {
     pub base_url: String,
     pub token: String,
@@ -51,7 +51,25 @@ pub struct SidecarManager {
     endpoint: Arc<Mutex<DaemonEndpoint>>,
 }
 
+impl std::fmt::Debug for DaemonEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DaemonEndpoint")
+            .field("managed", &self.managed)
+            .finish_non_exhaustive()
+    }
+}
 impl SidecarManager {
+    pub fn external(ep: DaemonEndpoint) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(ManagedState {
+                spawn: None,
+                running: None,
+                shutting_down: false,
+            })),
+            endpoint: Arc::new(Mutex::new(ep)),
+        }
+    }
+
     /// Connects to an external daemon if `TUKA_DAEMON_URL` is provided,
     /// otherwise spawns and handshakes with the local `tukad` binary.
     pub fn start_or_connect() -> Result<Self> {
@@ -250,7 +268,8 @@ fn spawn_daemon(
 ) -> Result<(DaemonEndpoint, RunningChild)> {
     let token = generate_token_hex(32);
     let mut cmd = Command::new(daemon_bin);
-    cmd.arg("--addr")
+    cmd.env("TUKA_MANAGED_RESTART_V1", "1")
+        .arg("--addr")
         .arg("127.0.0.1:0")
         .arg("--token-stdin")
         .arg("--watch-stdin")

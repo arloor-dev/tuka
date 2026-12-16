@@ -12,11 +12,15 @@ mod markdown;
 #[cfg(target_os = "macos")]
 mod notifications;
 mod sidecar;
+mod ssh_tunnel;
 mod state;
 mod system_proxy;
+mod target_secrets;
+mod targets;
 mod tray;
 mod ui;
 mod updater;
+mod window_host;
 
 use crate::api::client::ApiClient;
 use crate::sidecar::SidecarManager;
@@ -259,27 +263,13 @@ mod mac_icon {
 mod win_window {
     use gpui::Window;
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use std::sync::atomic::{AtomicIsize, Ordering};
+
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::System::Memory::SetProcessWorkingSetSizeEx;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         IsIconic, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
     };
-
-    pub static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
-
-    pub fn record_hwnd(window: &Window) {
-        if let Ok(handle) = HasWindowHandle::window_handle(window) {
-            if let RawWindowHandle::Win32(win32) = handle.as_raw() {
-                MAIN_HWND.store(win32.hwnd.get(), Ordering::SeqCst);
-            }
-        }
-    }
-
-    pub fn clear_hwnd() {
-        MAIN_HWND.store(0, Ordering::SeqCst);
-    }
 
     /// Gently asks Windows to move cold working-set pages to the standby list once the app is
     /// parked in the system tray, without losing any application state.
@@ -290,8 +280,14 @@ mod win_window {
         }
     }
 
-    pub fn show_main_window() {
-        let raw = MAIN_HWND.load(Ordering::SeqCst);
+    pub fn show(window: &Window) {
+        let Ok(handle) = HasWindowHandle::window_handle(window) else {
+            return;
+        };
+        let RawWindowHandle::Win32(w) = handle.as_raw() else {
+            return;
+        };
+        let raw = w.hwnd.get();
         if raw != 0 {
             let hwnd = raw as HWND;
             unsafe {
@@ -320,7 +316,7 @@ struct MainWindowHost {
     pending_notification_session: Option<String>,
     main_window: Option<gpui::WindowHandle<Root>>,
     app_entity: Option<Entity<TukaApp>>,
-    reopen_state: Option<WindowReopenState>,
+    windows: window_host::Windows,
 }
 
 impl gpui::Global for MainWindowHost {}
@@ -340,6 +336,9 @@ fn mark_host_quitting(cx: &mut gpui::App) {
     if cx.has_global::<MainWindowHost>() {
         cx.update_global::<MainWindowHost, _>(|host, _| {
             host.quitting = true;
+            for slot in &host.windows.slots {
+                slot.api.close_remote();
+            }
             host.hiding_to_tray = false;
         });
     }
@@ -415,11 +414,17 @@ fn prepare_close_or_hide_window(
     has_tray: bool,
     cx: &mut gpui::App,
 ) -> WindowCloseDisposition {
-    if !has_tray && app_view.update(cx, |app, cx| app.confirm_close(cx)) {
+    let multiple = cx.global::<MainWindowHost>().windows.slots.len() > 1;
+    if (has_tray || multiple) && app_view.update(cx, |app, cx| app.defer_unsafe_close(cx)) {
         return WindowCloseDisposition::Cancel;
     }
-    let show_hint = app_view.update(cx, |app, _| app.save_window_preferences(window, has_tray));
-    if !has_tray {
+    if !has_tray && !multiple && app_view.update(cx, |app, cx| app.confirm_close(cx)) {
+        return WindowCloseDisposition::Cancel;
+    }
+    let show_hint = app_view.update(cx, |app, cx| {
+        app.save_window_preferences(window, has_tray && !multiple, cx)
+    });
+    if !has_tray && !multiple {
         WindowCloseDisposition::Quit
     } else {
         WindowCloseDisposition::Hide { show_hint }
@@ -472,23 +477,39 @@ fn finish_hide_to_tray(
     show_hint: bool,
     cx: &mut gpui::App,
 ) -> bool {
-    if DESTROY_WINDOW_ON_HIDE {
+    if DESTROY_WINDOW_ON_HIDE || cx.global::<MainWindowHost>().windows.slots.len() > 1 {
         let reopen_state = app_view.map(|view| view.read(cx).capture_reopen_state(cx));
         if let Some(view) = app_view {
             view.update(cx, |app, cx| app.release_background_caches(window, cx));
         }
         if cx.has_global::<MainWindowHost>() {
             cx.update_global::<MainWindowHost, _>(|host, _| {
-                host.reopen_state = reopen_state;
+                if let Some(i) = host
+                    .windows
+                    .slots
+                    .iter()
+                    .position(|s| Some(&s.view) == app_view)
+                {
+                    let slot = host.windows.slots.remove(i);
+                    slot.api.close_remote();
+                    host.windows.last = slot.key.clone();
+                    if let Some(state) = reopen_state {
+                        host.windows.parked.insert(slot.key, state);
+                    }
+                }
+                host.recent();
+                if host.main_window.is_some() {
+                    return;
+                }
                 host.opening_window = false;
                 host.hiding_to_tray = cfg!(target_os = "macos") || show_hint;
                 host.showing_tray_hint = show_hint;
-                host.main_window = None;
-                host.app_entity = None;
             });
+            window_host::notify_all_views(cx);
         }
-        #[cfg(target_os = "windows")]
-        win_window::clear_hwnd();
+        if cx.global::<MainWindowHost>().main_window.is_some() {
+            return true;
+        }
 
         if show_hint {
             spawn_tray_hint_dialog(cx);
@@ -526,28 +547,75 @@ fn finish_hide_to_tray(
 }
 
 fn open_main_window(start_hidden: bool, activate_after_open: bool, cx: &mut gpui::App) {
+    open_target_window(start_hidden, activate_after_open, None, cx)
+}
+
+fn open_target_window(
+    start_hidden: bool,
+    activate_after_open: bool,
+    target: Option<ApiClient>,
+    cx: &mut gpui::App,
+) {
     let Some(host) = cx.try_global::<MainWindowHost>() else {
         return;
     };
-    if host.opening_window || host.quitting {
+    let api = target.unwrap_or_else(|| host.api.clone());
+    let is_local = api.remote.is_none();
+    let key = api.remote_id().to_string();
+    let instance = if api.remote.is_some() {
+        api.identity()
+    } else {
+        host.windows.local_id.clone()
+    };
+    let identity = if instance.is_empty() {
+        key.clone()
+    } else {
+        instance.clone()
+    };
+    if host.quitting
+        || host.windows.pending.contains(&identity)
+        || host.windows.pending.contains(&key)
+        || host.windows.slots.iter().any(|s| s.key == key)
+    {
         return;
     }
-    let (rt, sidecar, api, updater, preferences_path, has_tray) = cx
-        .update_global::<MainWindowHost, _>(|host, _| {
-            host.opening_window = true;
-            host.hiding_to_tray = false;
-            (
-                host.rt.clone(),
-                host.sidecar.clone(),
-                host.api.clone(),
-                host.updater.clone(),
-                host.preferences_path.clone(),
-                host.has_tray,
-            )
-        });
-
-    let preferences = ui::preferences::DesktopPreferences::load(&preferences_path);
-    let bounds = preferences.window_bounds(cx);
+    let (rt, updater, has_tray) = (host.rt.clone(), host.updater.clone(), host.has_tray);
+    let (sidecar, preferences_path) = match &api.remote {
+        Some(r) => (SidecarManager::external(api.endpoint()), r.profile.prefs()),
+        None => (host.sidecar.clone(), host.preferences_path.clone()),
+    };
+    let mut preferences = ui::preferences::DesktopPreferences::load(&preferences_path);
+    preferences.merge_global(&host.windows.prefs);
+    let reopen_state = cx.update_global::<MainWindowHost, _>(|host, _| {
+        host.windows.pending.insert(identity.clone());
+        host.windows.pending.insert(key.clone());
+        host.opening_window = true;
+        host.hiding_to_tray = false;
+        host.windows.parked.get(&key).cloned()
+    });
+    let open_count = cx.global::<MainWindowHost>().windows.slots.len();
+    let mut bounds = preferences.window_bounds(cx);
+    if !preferences.has_saved_window()
+        && open_count > 0
+        && let gpui::WindowBounds::Windowed(mut rect) = bounds
+    {
+        let step = ((open_count % 5) as f32).max(1.0) * 28.0;
+        rect.origin.x += px(step);
+        rect.origin.y += px(step);
+        if let Some(display) = cx
+            .displays()
+            .into_iter()
+            .find(|d| d.bounds().intersects(&rect))
+            .or_else(|| cx.primary_display())
+        {
+            let db = display.bounds();
+            let max_x = (db.origin.x + db.size.width - rect.size.width).max(db.origin.x);
+            let max_y = (db.origin.y + db.size.height - rect.size.height).max(db.origin.y);
+            rect.origin.x = rect.origin.x.min(max_x).max(db.origin.x);
+            rect.origin.y = rect.origin.y.min(max_y).max(db.origin.y);
+        }
+        bounds = gpui::WindowBounds::Windowed(rect);
+    }
     let window_opts = WindowOptions {
         window_bounds: Some(bounds),
         window_min_size: Some(size(px(980.), px(640.))),
@@ -556,7 +624,7 @@ fn open_main_window(start_hidden: bool, activate_after_open: bool, cx: &mut gpui
         // The custom title bar handles both dragging and double-clicks on macOS.
         app_owns_titlebar_drag: cfg!(target_os = "macos"),
         titlebar: Some(TitlebarOptions {
-            title: Some("Tuka".into()),
+            title: Some(format!("Tuka · {}", api.label()).into()),
             appears_transparent: cfg!(any(target_os = "windows", target_os = "macos")),
             traffic_light_position: cfg!(target_os = "macos").then_some(point(px(14.), px(14.))),
         }),
@@ -566,10 +634,8 @@ fn open_main_window(start_hidden: bool, activate_after_open: bool, cx: &mut gpui
     let app_entity: Rc<std::cell::RefCell<Option<Entity<TukaApp>>>> =
         Rc::new(std::cell::RefCell::new(None));
     let app_entity_for_build = app_entity.clone();
+    let slot_api = api.clone();
     let open_task = cx.open_window(window_opts, move |window, cx| {
-        #[cfg(target_os = "windows")]
-        win_window::record_hwnd(window);
-
         ui::theme::apply(
             if preferences.dark {
                 ThemeMode::Dark
@@ -594,13 +660,15 @@ fn open_main_window(start_hidden: bool, activate_after_open: bool, cx: &mut gpui
             )
         });
 
-        // Consume the latest click at build time, including clicks while opening.
-        let (reopen_state, target) = cx.update_global::<MainWindowHost, _>(|host, _| {
-            (
-                host.reopen_state.take(),
-                host.pending_notification_session.take(),
-            )
-        });
+        // Only the local API has a notification watcher. Remote windows must not
+        // consume clicks while opening concurrently with the local window.
+        let target = if is_local {
+            cx.update_global::<MainWindowHost, _>(|host, _| {
+                host.pending_notification_session.take()
+            })
+        } else {
+            None
+        };
         if let Some(state) = reopen_state {
             view.update(cx, |app, cx| {
                 app.restore_reopen_state(state, target, window, cx)
@@ -639,19 +707,43 @@ fn open_main_window(start_hidden: bool, activate_after_open: bool, cx: &mut gpui
 
     cx.spawn(async move |cx| {
         let result = open_task.await;
+        cx.update(|cx| {
+            cx.update_global::<MainWindowHost, _>(|h, _| {
+                h.windows.pending.remove(&identity);
+                h.windows.pending.remove(&key);
+                h.opening_window = !h.windows.pending.is_empty();
+            })
+        });
         cx.update(|cx| match result {
             Ok(main_window) => {
                 let entity = app_entity.borrow_mut().take();
                 let mut open_updates = false;
                 let mut pending_notification_session = None;
                 if cx.has_global::<MainWindowHost>() {
-                    cx.update_global::<MainWindowHost, _>(|host, _| {
-                        host.opening_window = false;
-                        host.main_window = Some(main_window);
-                        host.app_entity = entity.clone();
+                    cx.update_global::<MainWindowHost, _>(|host, _cx| {
+                        if let Some(view) = entity.clone() {
+                            host.windows.parked.remove(&key);
+                            host.windows.slots.push(window_host::Slot {
+                                api: slot_api,
+                                key,
+                                window: main_window,
+                                view,
+                                instance,
+                            });
+                            host.recent();
+                            if let Some(msg) = host.windows.error.take() {
+                                let view = host.app_entity.clone().unwrap();
+                                _cx.defer(move |cx| {
+                                    view.update(cx, |a, cx| a.show_instances(Some(msg), cx))
+                                });
+                            }
+                        }
                         open_updates = std::mem::take(&mut host.pending_open_updates);
-                        pending_notification_session = host.pending_notification_session.take();
+                        if is_local {
+                            pending_notification_session = host.pending_notification_session.take();
+                        }
                     });
+                    window_host::notify_all_views(cx);
                 }
                 if let Some(session_id) = pending_notification_session
                     && let Some(view) = &entity
@@ -666,9 +758,12 @@ fn open_main_window(start_hidden: bool, activate_after_open: bool, cx: &mut gpui
                 if activate_after_open {
                     #[cfg(target_os = "macos")]
                     mac_icon::unhide_app();
-                    #[cfg(target_os = "windows")]
-                    win_window::show_main_window();
-                    let _ = main_window.update(cx, |_, window, _| window.activate_window());
+
+                    let _ = main_window.update(cx, |_, window, _| {
+                        #[cfg(windows)]
+                        win_window::show(window);
+                        window.activate_window()
+                    });
                     cx.activate(true);
                 }
             }
@@ -701,13 +796,13 @@ fn open_updates_window(cx: &mut gpui::App) {
     if let Some((Some(win), Some(view))) = existing
         && win
             .update(cx, |_, window, cx| {
+                #[cfg(windows)]
+                win_window::show(window);
                 window.activate_window();
                 view.update(cx, |app, cx| app.open_updates_from_external(cx));
             })
             .is_ok()
     {
-        #[cfg(target_os = "windows")]
-        win_window::show_main_window();
         cx.activate(true);
         return;
     }
@@ -735,16 +830,27 @@ fn open_or_activate_main_window(cx: &mut gpui::App) {
         .and_then(|host| host.main_window);
     if let Some(win) = existing
         && win
-            .update(cx, |_, window, _| window.activate_window())
+            .update(cx, |_, window, _| {
+                #[cfg(windows)]
+                win_window::show(window);
+                window.activate_window()
+            })
             .is_ok()
     {
-        #[cfg(target_os = "windows")]
-        win_window::show_main_window();
         cx.activate(true);
         return;
     }
 
-    open_main_window(false, true, cx);
+    let last = &cx.global::<MainWindowHost>().windows.last;
+    if let Some(p) = targets::read()
+        .unwrap_or_default()
+        .into_iter()
+        .find(|p| p.id == *last)
+    {
+        window_host::connect(p, cx)
+    } else {
+        open_main_window(false, true, cx)
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -754,33 +860,25 @@ fn open_session_from_notification(session_id: String, cx: &mut gpui::App) {
         return;
     }
     mac_icon::unhide_app();
-    let (window, view, opening) = cx.update_global::<MainWindowHost, _>(|host, _| {
+    let local_view = cx.update_global::<MainWindowHost, _>(|host, _| {
         host.hiding_to_tray = false;
         host.pending_open_updates = false;
-        (
-            host.main_window,
-            host.app_entity.clone(),
-            host.opening_window,
-        )
+        let view = host
+            .windows
+            .slots
+            .iter()
+            .find(|slot| slot.api.remote.is_none())
+            .map(|slot| slot.view.clone());
+        if view.is_none() {
+            host.pending_notification_session = Some(session_id.to_owned());
+        }
+        view
     });
-    if let (Some(win), Some(view)) = (window, view)
-        && win
-            .update(cx, |_, window, cx| {
-                window.activate_window();
-                view.update(cx, |app, cx| {
-                    app.open_session_from_notification(session_id.to_owned(), cx)
-                });
-            })
-            .is_ok()
-    {
-        cx.activate(true);
-        return;
-    }
-    cx.update_global::<MainWindowHost, _>(|host, _| {
-        host.pending_notification_session = Some(session_id.to_owned());
-    });
-    if !opening {
-        open_main_window(false, true, cx);
+    window_host::local(cx);
+    if let Some(view) = local_view {
+        view.update(cx, |app, cx| {
+            app.open_session_from_notification(session_id.to_owned(), cx)
+        });
     }
 }
 
@@ -828,11 +926,13 @@ fn hide_or_quit_main_window(cx: &mut gpui::App) {
         });
         if let Err(err) = outcome {
             tracing::warn!(error = %err, "main window unavailable during hide/quit");
+            let remaining = cx.update_global::<MainWindowHost, _>(|host, _| {
+                host.windows.slots.retain(|slot| slot.window.window_id() != win.window_id());
+                host.recent();
+                host.main_window.is_some()
+            });
+            if remaining { return; }
             if has_tray {
-                cx.update_global::<MainWindowHost, _>(|host, _| {
-                    host.main_window = None;
-                    host.app_entity = None;
-                });
                 cx.hide();
             } else {
                 cx.quit();
@@ -1034,11 +1134,16 @@ fn main() {
         std::process::exit(1);
     });
     let endpoint = sidecar.endpoint();
-    let preferences_path = std::path::Path::new(&endpoint.data_dir).join("desktop-ui.json");
+    let client_dir = if endpoint.data_dir.is_empty() {
+        instance::resolve_data_dir()
+    } else {
+        PathBuf::from(&endpoint.data_dir)
+    };
+    let preferences_path = client_dir.join("desktop-ui.json");
     let initial_prefs = ui::preferences::DesktopPreferences::load(&preferences_path);
     let updater = UpdateManager::new(
         rt_handle.clone(),
-        PathBuf::from(&endpoint.data_dir),
+        client_dir,
         UpdateSettings {
             auto_check: initial_prefs.auto_check_updates,
             auto_download: initial_prefs.auto_download_updates,
@@ -1047,7 +1152,26 @@ fn main() {
         },
     );
     let mut update_loop = Some(updater.spawn_background_loop());
+    let managed = endpoint.managed;
     let api = ApiClient::new(endpoint);
+    let local_id = if managed {
+        std::fs::read_to_string(preferences_path.with_file_name("instance-id"))
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                rt_handle.block_on(async {
+                    tokio::time::timeout(Duration::from_secs(2), api.capabilities(false))
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .map(|c| c.instance_id)
+                        .unwrap_or_default()
+                })
+            })
+    } else {
+        String::new()
+    };
 
     let mut sidecar_watchdog = spawn_sidecar_watchdog(
         &rt_handle,
@@ -1163,7 +1287,11 @@ fn main() {
             pending_notification_session: None,
             main_window: None,
             app_entity: None,
-            reopen_state: None,
+            windows: window_host::Windows {
+                prefs: initial_prefs.clone(),
+                local_id,
+                ..Default::default()
+            },
         });
 
         // The notification tag carries the target session so clicking any native
@@ -1303,6 +1431,14 @@ fn main() {
         cx.spawn(async move |cx| {
             while let Ok(cmd) = tray_rx.recv().await {
                 match cmd {
+                    TrayCommand::Local => { cx.update(window_host::local); }
+                    TrayCommand::Instance(id) => {
+                        cx.update(|cx| {
+                            if let Some(p) = targets::read().unwrap_or_default().into_iter().find(|p| p.id == id) {
+                                window_host::connect(p, cx);
+                            }
+                        });
+                    }
                     TrayCommand::ShowWindow => {
                         cx.update(|cx| {
                             open_or_activate_main_window(cx);
@@ -1349,8 +1485,7 @@ fn main() {
                                 .try_global::<MainWindowHost>()
                                 .map(|host| (host.main_window, host.app_entity.clone()));
                             if let Some((Some(win), Some(view))) = existing {
-                                #[cfg(target_os = "windows")]
-                                win_window::show_main_window();
+
                                 cx.activate(true);
                                 if win
                                     .update(cx, |_, window, cx| {

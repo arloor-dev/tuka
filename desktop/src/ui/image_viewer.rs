@@ -512,6 +512,8 @@ pub fn resolve_markdown_image_source(
             api.authenticated_image_proxy_url(url).into(),
             Some(url.to_string()),
         ))
+    } else if api.remote.is_some() {
+        Some((api.authenticated_workspace_file_url(url).into(), None))
     } else if let Some(path) =
         workspace_file_url(workspace_root, url).and_then(|u| u.to_file_path().ok())
     {
@@ -708,7 +710,10 @@ pub fn collect_subagent_images_with_steps(
 ) -> Vec<ImagePreviewItem> {
     let mut out = Vec::new();
     for (step, action, path) in step_screenshots {
-        let open_target = Some(path.to_string_lossy().into_owned());
+        let open_target = api
+            .remote
+            .is_none()
+            .then(|| path.to_string_lossy().into_owned());
         let label = if action.trim().is_empty() {
             "screenshot"
         } else {
@@ -716,7 +721,7 @@ pub fn collect_subagent_images_with_steps(
         };
         out.push(ImagePreviewItem {
             key: subagent_step_shot_key(prefix, *step),
-            source: path.clone().into(),
+            source: api.screenshot(path),
             title: format!("第 {step:02} 步 · {label}"),
             open_target,
         });
@@ -731,10 +736,13 @@ pub fn collect_subagent_images_with_steps(
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| format!("页面截图 {}", idx + 1));
-        let open_target = Some(path.to_string_lossy().into_owned());
+        let open_target = api
+            .remote
+            .is_none()
+            .then(|| path.to_string_lossy().into_owned());
         out.push(ImagePreviewItem {
             key: format!("{prefix}:shot:{idx}"),
-            source: path.clone().into(),
+            source: api.screenshot(path),
             title,
             open_target,
         });

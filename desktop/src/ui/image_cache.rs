@@ -1202,6 +1202,9 @@ async fn fetch_uri_bytes(
     http_client: &Arc<dyn HttpClient>,
     uri: &SharedUri,
 ) -> Result<Vec<u8>, ImageCacheError> {
+    if uri.as_ref().starts_with("tuka-image://") {
+        return Ok(crate::api::client::connection::image_bytes(uri.as_ref()).await?);
+    }
     let mut response = http_client
         .get(uri.as_ref(), ().into(), true)
         .await

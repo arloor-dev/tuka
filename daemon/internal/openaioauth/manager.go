@@ -96,6 +96,7 @@ type AccountSummary struct {
 // Status is the secret-redacted OAuth state returned to desktop UI and SSE subscribers.
 // Top-level account fields mirror the currently active account for backward compatibility.
 type Status struct {
+	RemoteCallback   bool             `json:"-"`
 	Connected        bool             `json:"connected"`
 	PlanUsageGranted bool             `json:"planUsageGranted"`
 	ActiveAccountID  string           `json:"activeAccountId,omitempty"`
@@ -120,6 +121,7 @@ type Status struct {
 
 // StartOptions customizes how an OAuth authorization flow is initiated.
 type StartOptions struct {
+	CallbackPort uint16
 	// AccountID re-authorizes a specific stored account (reusing its client_id and login_hint).
 	AccountID string
 	// AddAccount registers a fresh dynamic client to add another ChatGPT account.
@@ -136,6 +138,7 @@ type StartResult struct {
 var safeClientIDPattern = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,200}$`)
 
 type pendingFlow struct {
+	remote          bool
 	id              string
 	mode            string
 	targetAccountID string
@@ -365,11 +368,16 @@ func (m *Manager) StartWithOptions(ctx context.Context, opts StartOptions) (Star
 		return StartResult{}, fmt.Errorf("generate OIDC nonce: %w", err)
 	}
 
-	ln, err := net.Listen("tcp", m.cfg.CallbackAddr)
-	if err != nil {
-		return StartResult{}, fmt.Errorf("listen loopback callback: %w", err)
+	// A remote login listens on the initiating desktop, never on the target.
+	var ln net.Listener
+	boundAddr := fmt.Sprintf("127.0.0.1:%d", opts.CallbackPort)
+	if opts.CallbackPort == 0 {
+		ln, err = net.Listen("tcp", m.cfg.CallbackAddr)
+		if err != nil {
+			return StartResult{}, fmt.Errorf("listen loopback callback: %w", err)
+		}
+		boundAddr = ln.Addr().String()
 	}
-	boundAddr := ln.Addr().String()
 	redirectURI := "http://" + boundAddr + callbackPath
 
 	m.mu.Lock()
@@ -391,7 +399,9 @@ func (m *Manager) StartWithOptions(ctx context.Context, opts StartOptions) (Star
 		acct, idx := m.record.FindAccount(targetReq)
 		if idx < 0 {
 			m.mu.Unlock()
-			_ = ln.Close()
+			if ln != nil {
+				_ = ln.Close()
+			}
 			return StartResult{}, ErrAccountNotFound
 		}
 		mode = PendingModeReauth
@@ -420,7 +430,9 @@ func (m *Manager) StartWithOptions(ctx context.Context, opts StartOptions) (Star
 		m.record.UpdatedAt = m.now().UTC()
 		if saveErr := SaveRecord(m.storePath, m.record); saveErr != nil {
 			m.mu.Unlock()
-			_ = ln.Close()
+			if ln != nil {
+				_ = ln.Close()
+			}
 			return StartResult{}, saveErr
 		}
 	}
@@ -435,6 +447,7 @@ func (m *Manager) StartWithOptions(ctx context.Context, opts StartOptions) (Star
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	flow := &pendingFlow{
+		remote:          opts.CallbackPort != 0,
 		id:              flowID,
 		mode:            mode,
 		targetAccountID: targetAccountID,
@@ -460,6 +473,9 @@ func (m *Manager) StartWithOptions(ctx context.Context, opts StartOptions) (Star
 	})
 
 	go func() {
+		if flow.remote {
+			return
+		}
 		if serveErr := srv.Serve(ln); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 			m.logger.Warn("openai oauth callback server stopped", "error", serveErr)
 		}
@@ -504,7 +520,7 @@ func (m *Manager) StartWithOptions(ctx context.Context, opts StartOptions) (Star
 }
 
 // SwitchAccount sets the active ChatGPT account used for subsequent OpenAI API calls.
-func (m *Manager) SwitchAccount(accountID string) (Status, error) {
+func (m *Manager) SwitchAccount(accountID string, remote bool) (Status, error) {
 	targetID := strings.TrimSpace(accountID)
 	if targetID == "" {
 		return Status{}, contracts.E(contracts.ErrInvalidArgument, "accountId 不能为空", nil)
@@ -538,20 +554,23 @@ func (m *Manager) SwitchAccount(accountID string) (Status, error) {
 	status := m.statusLocked()
 	m.mu.Unlock()
 
+	status.RemoteCallback = remote
 	m.notifyChange(status)
 	return status, nil
 }
 
 // Cancel aborts any active authorization flow and closes its temporary listener.
-func (m *Manager) Cancel() bool {
+func (m *Manager) Cancel(remote bool) bool {
 	m.mu.Lock()
 	if m.pending == nil {
 		m.mu.Unlock()
 		return false
 	}
-	m.stopPendingLocked(m.pending)
+	flow := m.pending
+	m.stopPendingLocked(flow)
 	status := m.statusLocked()
 	m.mu.Unlock()
+	status.RemoteCallback = remote || flow.remote
 	m.notifyChange(status)
 	return true
 }
@@ -691,12 +710,12 @@ func needsBackgroundRefresh(acct AccountRecord, now time.Time, refreshLead, maxA
 
 // Logout revokes the active account's refresh token (best-effort) and removes it locally.
 func (m *Manager) Logout(ctx context.Context, resetClient bool) error {
-	return m.LogoutAccount(ctx, "", resetClient)
+	return m.LogoutAccount(ctx, "", resetClient, false)
 }
 
 // LogoutAccount revokes the specified account's refresh token (best-effort) and removes it locally.
 // When accountID is empty, the currently active account is logged out.
-func (m *Manager) LogoutAccount(ctx context.Context, accountID string, resetClient bool) error {
+func (m *Manager) LogoutAccount(ctx context.Context, accountID string, resetClient, remote bool) error {
 	targetReq := strings.TrimSpace(accountID)
 
 	var targetID string
@@ -726,6 +745,7 @@ func (m *Manager) LogoutAccount(ctx context.Context, accountID string, resetClie
 			m.flowError = ""
 			status := m.statusLocked()
 			m.mu.Unlock()
+			status.RemoteCallback = remote
 			m.notifyChange(status)
 			return nil
 		}
@@ -783,6 +803,7 @@ func (m *Manager) LogoutAccount(ctx context.Context, accountID string, resetClie
 		if curIdx < 0 {
 			status := m.statusLocked()
 			m.mu.Unlock()
+			status.RemoteCallback = remote
 			m.notifyChange(status)
 			return nil
 		}
@@ -826,6 +847,7 @@ func (m *Manager) LogoutAccount(ctx context.Context, accountID string, resetClie
 		status := m.statusLocked()
 		m.mu.Unlock()
 
+		status.RemoteCallback = remote
 		m.notifyChange(status)
 		return nil
 	}
@@ -1176,7 +1198,7 @@ func (m *Manager) handleCallback(flow *pendingFlow, w http.ResponseWriter, r *ht
 
 	// Claim this flow atomically so duplicate browser requests cannot double-redeem the code.
 	m.mu.Lock()
-	if m.pending != flow {
+	if m.pending != flow || !m.now().Before(flow.expiresAt) {
 		m.mu.Unlock()
 		writeCallbackHTML(w, http.StatusGone, false, "此次登录请求已结束，请回到 Tuka 查看最新状态。")
 		return
@@ -1199,14 +1221,14 @@ func (m *Manager) handleCallback(flow *pendingFlow, w http.ResponseWriter, r *ht
 		if msg == "" {
 			msg = errCode
 		}
-		m.recordFailure("ChatGPT 授权未完成: " + msg)
+		m.recordFailure(flow, "ChatGPT 授权未完成: "+msg)
 		writeCallbackHTML(w, http.StatusOK, false, "授权未完成："+msg+"。请关闭此页面并返回 Tuka。")
 		return
 	}
 
 	codes := q["code"]
 	if len(codes) != 1 || strings.TrimSpace(codes[0]) == "" {
-		m.recordFailure("回调缺少授权码（code）")
+		m.recordFailure(flow, "回调缺少授权码（code）")
 		writeCallbackHTML(w, http.StatusBadRequest, false, "回调缺少授权码，请回到 Tuka 重新登录。")
 		return
 	}
@@ -1214,7 +1236,7 @@ func (m *Manager) handleCallback(flow *pendingFlow, w http.ResponseWriter, r *ht
 
 	clientIDs := q["client_id"]
 	if len(clientIDs) > 1 {
-		m.recordFailure("回调包含多个 client_id")
+		m.recordFailure(flow, "回调包含多个 client_id")
 		writeCallbackHTML(w, http.StatusBadRequest, false, "回调参数无效，请回到 Tuka 重新登录。")
 		return
 	}
@@ -1223,7 +1245,7 @@ func (m *Manager) handleCallback(flow *pendingFlow, w http.ResponseWriter, r *ht
 		issuedClientID = strings.TrimSpace(clientIDs[0])
 	}
 	if flow.initialClientID != "" && issuedClientID != "" && issuedClientID != flow.initialClientID {
-		m.recordFailure("回调返回的 client_id 与已注册客户端不一致")
+		m.recordFailure(flow, "回调返回的 client_id 与已注册客户端不一致")
 		writeCallbackHTML(w, http.StatusBadRequest, false, "客户端注册标识不一致，请回到 Tuka 重试。")
 		return
 	}
@@ -1232,7 +1254,7 @@ func (m *Manager) handleCallback(flow *pendingFlow, w http.ResponseWriter, r *ht
 		effectiveClientID = flow.initialClientID
 	}
 	if effectiveClientID == "" || effectiveClientID == DynamicAgentClientID || !safeClientIDPattern.MatchString(effectiveClientID) {
-		m.recordFailure("OpenAI 回调未返回有效的动态注册 client_id")
+		m.recordFailure(flow, "OpenAI 回调未返回有效的动态注册 client_id")
 		writeCallbackHTML(w, http.StatusBadRequest, false, "未能获取有效的客户端标识，请回到 Tuka 重试。")
 		return
 	}
@@ -1277,7 +1299,7 @@ func (m *Manager) handleCallback(flow *pendingFlow, w http.ResponseWriter, r *ht
 			"error", err,
 		)
 		msg := formatOAuthExchangeError("换取 ChatGPT 访问令牌失败", oauthErr, statusCode, err)
-		m.recordFailure(msg)
+		m.recordFailure(flow, msg)
 		writeCallbackHTML(w, http.StatusOK, false, msg+"。请关闭此页面并返回 Tuka 重试。")
 		return
 	}
@@ -1286,7 +1308,7 @@ func (m *Manager) handleCallback(flow *pendingFlow, w http.ResponseWriter, r *ht
 	if strings.TrimSpace(tok.IDToken) != "" {
 		verifiedAccount, verifyErr := m.verifyIDToken(exchangeCtx, doc, tok.IDToken, effectiveClientID, flow.nonce)
 		if verifyErr != nil {
-			m.recordFailure("校验 ChatGPT 身份令牌失败: " + verifyErr.Error())
+			m.recordFailure(flow, "校验 ChatGPT 身份令牌失败: "+verifyErr.Error())
 			writeCallbackHTML(w, http.StatusOK, false, "身份令牌校验失败，请回到 Tuka 重试。")
 			return
 		}
@@ -1297,7 +1319,7 @@ func (m *Manager) handleCallback(flow *pendingFlow, w http.ResponseWriter, r *ht
 	scopes := parseScopeList(tok.Scope)
 	hasPlanUsage := HasPlanUsageScope(scopes)
 	if hasPlanUsage && strings.TrimSpace(tok.AccessToken) == "" {
-		m.recordFailure("OpenAI 未返回访问令牌（access_token）")
+		m.recordFailure(flow, "OpenAI 未返回访问令牌（access_token）")
 		writeCallbackHTML(w, http.StatusOK, false, "未能获取访问令牌，请回到 Tuka 重新登录。")
 		return
 	}
@@ -1367,6 +1389,7 @@ func (m *Manager) handleCallback(flow *pendingFlow, w http.ResponseWriter, r *ht
 	status := m.statusLocked()
 	m.mu.Unlock()
 
+	status.RemoteCallback = flow.remote
 	m.notifyChange(status)
 
 	if !status.PlanUsageGranted {
@@ -1442,6 +1465,7 @@ func (m *Manager) expireFlow(flow *pendingFlow) {
 	}
 	status := m.statusLocked()
 	m.mu.Unlock()
+	status.RemoteCallback = flow.remote
 	m.notifyChange(status)
 }
 
@@ -1457,7 +1481,7 @@ func (m *Manager) stopPendingLocked(flow *pendingFlow) {
 	}(flow.server)
 }
 
-func (m *Manager) recordFailure(msg string) {
+func (m *Manager) recordFailure(flow *pendingFlow, msg string) {
 	m.mu.Lock()
 	m.flowError = msg
 	if len(m.record.Accounts) == 0 {
@@ -1467,6 +1491,7 @@ func (m *Manager) recordFailure(msg string) {
 	}
 	status := m.statusLocked()
 	m.mu.Unlock()
+	status.RemoteCallback = flow.remote
 	m.notifyChange(status)
 }
 
@@ -1762,4 +1787,34 @@ p{margin:0;line-height:1.6;color:#475569;font-size:14px}
 <script>history.replaceState(null,"","/auth/complete");</script>
 </body>
 </html>`, html.EscapeString(title), accent, html.EscapeString(badge), html.EscapeString(message))
+}
+
+// CompleteRemote reuses provider validation and the same single-use claim as loopback.
+func (m *Manager) CompleteRemote(w http.ResponseWriter, r *http.Request, id string, q url.Values) {
+	m.mu.Lock()
+	flow := m.pending
+	m.mu.Unlock()
+	if flow == nil || !flow.remote || flow.id != id || !m.now().Before(flow.expiresAt) {
+		http.Error(w, "expired flow", 410)
+		return
+	}
+	for k, values := range q {
+		switch k {
+		case "state", "code", "client_id", "iss", "error", "error_description":
+			if len(values) == 1 {
+				continue
+			}
+		}
+		http.Error(w, "invalid callback", http.StatusBadRequest)
+		return
+	}
+	// Do not persist untrusted provider descriptions or echo arbitrary input.
+	if q.Has("error") {
+		q.Set("error", "access_denied")
+		q.Del("error_description")
+	}
+	callback := r.Clone(r.Context())
+	callback.Host = flow.boundAddr
+	callback.URL.RawQuery = q.Encode()
+	m.handleCallback(flow, w, callback)
 }

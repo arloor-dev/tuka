@@ -183,6 +183,30 @@ impl Default for DesktopPreferences {
 }
 
 impl DesktopPreferences {
+    /// Copy only process-wide controls; never propagate navigation or bounds.
+    pub(crate) fn merge_global(&mut self, other: &Self) -> bool {
+        if self.dark == other.dark
+            && self.ui_scale_pct == other.ui_scale_pct
+            && self.ui_text_smoothing == other.ui_text_smoothing
+            && self.auto_check_updates == other.auto_check_updates
+            && self.auto_download_updates == other.auto_download_updates
+            && self.update_download_source == other.update_download_source
+            && self.skipped_update_version == other.skipped_update_version
+            && self.tray_hint_shown == other.tray_hint_shown
+        {
+            return false;
+        }
+        self.dark = other.dark;
+        self.ui_scale_pct = other.ui_scale_pct;
+        self.ui_text_smoothing = other.ui_text_smoothing;
+        self.auto_check_updates = other.auto_check_updates;
+        self.auto_download_updates = other.auto_download_updates;
+        self.update_download_source = other.update_download_source;
+        self.skipped_update_version = other.skipped_update_version.clone();
+        self.tray_hint_shown = other.tray_hint_shown;
+        true
+    }
+
     pub fn load(path: &Path) -> Self {
         let mut prefs: Self = std::fs::read(path)
             .ok()
@@ -215,6 +239,10 @@ impl DesktopPreferences {
             height: bounds.size.height.into(),
             maximized,
         });
+    }
+
+    pub fn has_saved_window(&self) -> bool {
+        self.window.is_some()
     }
 
     pub fn window_bounds(&self, cx: &App) -> WindowBounds {
@@ -253,6 +281,20 @@ impl DesktopPreferences {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn global_sync_preserves_navigation() {
+        let mut a = DesktopPreferences::default();
+        let mut b = a.clone();
+        a.last_project_id = "local".into();
+        b.last_project_id = "remote".into();
+        b.dark = !a.dark;
+        b.tray_hint_shown = true;
+        assert!(a.merge_global(&b));
+        assert_eq!(a.last_project_id, "local");
+        assert_eq!(a.dark, b.dark);
+        assert!(!a.merge_global(&b));
+    }
 
     #[test]
     fn preferences_round_trip_and_bad_data_falls_back() {

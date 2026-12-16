@@ -47,6 +47,16 @@ func (s *Server) projects(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "invalid_argument", "项目格式无效")
 		return
 	}
+	if AuthScopeFromContext(r.Context()) == ScopeRemoteClient {
+		for i, root := range input.Roots {
+			v, err := workspace.BrowseRoot(root, s.cfg.WorkspaceLoader.Denied)
+			if err != nil {
+				writeError(w, 400, "invalid_argument", "远端工作区路径不可用")
+				return
+			}
+			input.Roots[i] = v
+		}
+	}
 	p, err := s.cfg.Projects.Save(r.Context(), user, r.PathValue("projectID"), input.Name, input.Roots)
 	if errors.Is(err, sql.ErrNoRows) {
 		writeError(w, 404, "not_found", "Project 不存在")

@@ -62,6 +62,22 @@ flowchart TB
 
 ---
 
+### 桌面多实例与信任边界
+
+`desktop/src/window_host.rs` 在 GPUI 线程登记窗口、打开中的目标和内存恢复快照。每个工作台固定绑定自己的 `ApiClient`。只有本机托管端点受 Sidecar 看门狗管理，远端断开不回落到本机。SSH 只把临时回环端口转发到目标回环服务；它不决定权限，也不是缓存键。新端按持久化的 `instanceId` 去重，旧端退化为按连接地址识别，无法判定不同入口是否指向同一引擎。SSH 与直连故意不自动换路。
+
+| 请求 | 服务端处理 |
+| --- | --- |
+| 业务 Bearer | 先读取 `GET /api/chat/capabilities`，普通会话、媒体及 SSE 保持原权限。默认 Web 和 Android 代理自行生成服务 Bearer，附带登录用户身份，不代发管理鉴权。 |
+| `Authorization: Tuka-Instance <同一个普通实例 Token>` | 新引擎声明 `features.instanceManagementV1` 后再探测 `permissions`。仅对直接校验凭据且未携带代理用户头、重复鉴权或查询串凭据的请求赋予管理能力。Relay 保留前缀后的管理请求头。 |
+| 本机内部管理员 | 仍与远程身份分离；原始密钥显示、私有事件和本机专属 Artifact 路径恢复不因可编辑设置而开放。 |
+
+管理权限按实际加载的服务裁剪。`PUT /api/chat/settings` 的远程管理请求携带 `If-Match`，在设置写锁内核对 `revision`；缺失或过期返回 409。密钥只支持替换或显式清空，切换服务来源不能直接沿用旧密钥。`instance_settings_changed` 只通知失效，接收方按权限重读。远程 OAuth 在发起桌面绑定一次性回环回调，目标持有 PKCE、校验状态并通过 `POST /api/chat/auth/openai/complete` 完成交换。账号操作不触发宿主本机的自动重启流程。
+
+`GET /api/chat/workspace/directories` 由目标解析绝对路径和链接，仅分页返回本层目录。项目落库再次校验根目录。预览仍走限定会话或项目的 `workspace/file`；远端媒体使用实例域内的逻辑地址，由专用下载器附加 Bearer，不在图片地址中放置实例 Token。上传本机附件走 multipart。
+
+`POST /api/chat/instance/restart` 校验 `expectedBootId`，拒绝并发写、运行中会话及独立自动化任务。冻结后先返回 202，再由目标引擎退出、目标桌面的看门狗恢复。请求方只探测、不重放 POST；必须核对原 `instanceId`、新的 `bootId` 以及配置和模型可读性。`TUKA_MANAGED_RESTART_V1` 是父进程协议标记，不是访问凭证。
+
 ## 2. 多模型引擎与弹性上下文
 
 Tuka 原生适配四类主流模型 Provider，并在 `daemon/internal/harness/models.go` 中构建统一模型栈：
@@ -113,6 +129,9 @@ Tuka **零 MySQL 依赖、零对象存储 / media-gateway 依赖**，全部状�
 
 ```text
 <data_dir>/
+├── instance-id                  # 当前引擎的持久随机标识；bootId 只在进程内
+├── desktop-targets.json         # 本机连接元数据，不含 Token
+├── instances/<id>/ui.json       # 分实例窗口和导航偏好；草稿和暂停队列只驻内存
 ├── config.json                  # 本地配置与密钥（Unix 0600，界面返回脱敏视图）
 ├── desktop-ui.json              # 桌面端主题、侧栏/检视器开关与窗口位置记忆
 ├── desktop.lock / desktop.pid   # 单实例进程锁

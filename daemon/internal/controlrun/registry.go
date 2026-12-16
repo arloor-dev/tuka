@@ -240,3 +240,15 @@ func (r *Registry) HandoverBrowser() {
 		}
 	}
 }
+
+func (r *Registry) FreezeForRestart() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, run := range r.runs {
+		if !run.finished {
+			return false
+		}
+	}
+	r.closed = true
+	return true
+}

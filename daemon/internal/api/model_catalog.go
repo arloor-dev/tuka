@@ -580,7 +580,7 @@ func (s *Server) discoverModels(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.userID(w, r); !ok {
 		return
 	}
-	if s.cfg.Headless || AuthScopeFromContext(r.Context()) != ScopeLocalAdmin {
+	if !manage(r) || (s.cfg.Headless && !directManagement(r)) {
 		writeError(w, http.StatusForbidden, "forbidden", "仅允许在本机桌面端拉取模型")
 		return
 	}
@@ -899,7 +899,7 @@ func (s *Server) openCodeUsage(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.userID(w, r); !ok {
 		return
 	}
-	if s.cfg.Headless || AuthScopeFromContext(r.Context()) != ScopeLocalAdmin || s.cfg.Settings == nil {
+	if !manage(r) || (s.cfg.Headless && !directManagement(r)) || s.cfg.Settings == nil {
 		writeError(w, http.StatusForbidden, "forbidden", "仅允许在本机桌面端查询套餐用量")
 		return
 	}
