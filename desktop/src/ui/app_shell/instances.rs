@@ -752,6 +752,9 @@ impl TukaApp {
             cx.notify();
             return false;
         }
+        if let Some(original) = original {
+            window_host::disconnect(&original.id, cx);
+        }
         self.show_instances(None, cx);
         window_host::refresh_tray(cx);
         true
@@ -1620,7 +1623,9 @@ impl TukaApp {
                                 if is_window_open {
                                     a.close_instances(cx);
                                 }
-                                window_host::connect(q.clone(), cx);
+                                let profile = q.clone();
+                                // The connection updates this view, so wait for the listener to release it.
+                                cx.defer(move |cx| window_host::connect(profile, cx));
                             }))
                             .into_any_element()
                     };

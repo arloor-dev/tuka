@@ -26,6 +26,45 @@ pub enum NotificationCommand {
     Dismiss(String),
 }
 
+pub type NotificationSender = async_channel::Sender<(ApiClient, NotificationCommand)>;
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct NotificationTarget {
+    pub key: String,
+    pub instance: Option<String>,
+    pub session: String,
+}
+
+impl NotificationTarget {
+    pub fn tag(api: &ApiClient, session: &str) -> String {
+        if api.remote.is_none() {
+            return session.to_owned();
+        }
+        format!(
+            "remote:{}",
+            serde_json::json!([api.remote_id(), api.identity(), session])
+        )
+    }
+
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        let (key, instance, session) = if let Some(remote) = tag.strip_prefix("remote:") {
+            let (key, instance, session): (String, String, String) =
+                serde_json::from_str(remote).ok()?;
+            if key.is_empty() || key == "local" || instance.is_empty() {
+                return None;
+            }
+            (key, Some(instance), session)
+        } else {
+            ("local".to_owned(), None, tag.to_owned())
+        };
+        (!session.trim().is_empty()).then_some(Self {
+            key,
+            instance,
+            session,
+        })
+    }
+}
+
 #[derive(Default)]
 struct NotificationState {
     // Only outstanding questions need tracking. Completion replaces the same tag.
@@ -166,47 +205,51 @@ impl NotificationState {
 pub fn spawn_event_watcher(
     rt: tokio::runtime::Handle,
     api: ApiClient,
-    notifications: async_channel::Sender<NotificationCommand>,
+    notifications: NotificationSender,
 ) {
     rt.spawn(async move {
         let (event_tx, event_rx) = async_channel::bounded::<GlobalEvent>(64);
-        let snapshot_api = api.clone();
-        let forward = tokio::spawn(async move {
-            let mut state = NotificationState::default();
-            while let Ok(event) = event_rx.recv().await {
-                // Reconcile before handling buffered events so a newer question
-                // or completion cannot be removed by an older snapshot.
-                if event.event_type == "global_connected" && !state.questions.is_empty() {
-                    let snapshot = snapshot_api.list_pending_questions();
-                    if let Ok(Ok(pending)) =
-                        tokio::time::timeout(Duration::from_secs(3), snapshot).await
-                    {
-                        for command in state.reconcile(&pending) {
-                            if notifications.send(command).await.is_err() {
-                                return;
-                            }
-                        }
-                    }
-                    continue;
+        let stream = async {
+            loop {
+                if let Err(err) = api.subscribe_global_events(event_tx.clone()).await {
+                    tracing::debug!(error = %err, "notification event stream disconnected");
                 }
-                if let Some(command) = state.handle(&event)
-                    && notifications.send(command).await.is_err()
-                {
-                    break;
-                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
             }
-        });
-        loop {
-            if event_tx.is_closed() {
-                break;
-            }
-            if let Err(err) = api.subscribe_global_events(event_tx.clone()).await {
-                tracing::debug!(error = %err, "notification event stream disconnected");
-            }
-            tokio::time::sleep(Duration::from_secs(2)).await;
+        };
+        tokio::select! {
+            _ = stream => {},
+            _ = forward_events(api.clone(), event_rx, notifications) => {},
         }
-        forward.abort();
     });
+}
+
+pub async fn forward_events(
+    api: ApiClient,
+    events: async_channel::Receiver<GlobalEvent>,
+    notifications: NotificationSender,
+) {
+    let mut state = NotificationState::default();
+    while let Ok(event) = events.recv().await {
+        // Reconcile before handling buffered events so a newer question
+        // or completion cannot be removed by an older snapshot.
+        if event.event_type == "global_connected" && !state.questions.is_empty() {
+            let snapshot = api.list_pending_questions();
+            if let Ok(Ok(pending)) = tokio::time::timeout(Duration::from_secs(3), snapshot).await {
+                for command in state.reconcile(&pending) {
+                    if notifications.send((api.clone(), command)).await.is_err() {
+                        return;
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some(command) = state.handle(&event)
+            && notifications.send((api.clone(), command)).await.is_err()
+        {
+            break;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -457,7 +500,7 @@ mod tests {
                     .expect("notification timeout")
             })
             .expect("notification channel closed");
-        let NotificationCommand::Show(notification) = notification else {
+        let (_, NotificationCommand::Show(notification)) = notification else {
             panic!("expected a completion notification");
         };
         assert_eq!(notification.session_id, "s-live");

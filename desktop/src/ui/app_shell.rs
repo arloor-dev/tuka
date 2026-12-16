@@ -507,7 +507,7 @@ pub struct TukaApp {
 
 impl Drop for TukaApp {
     fn drop(&mut self) {
-        self.api.close_remote();
+        self.api.cancel_callback();
         if self.floating_bar_task.take().is_some() {
             macos_permissions::hide_floating_drag_bar();
         }
@@ -2865,19 +2865,39 @@ impl TukaApp {
         let control_tx = tx.clone();
         let bridge_visible = self.window_visible_flag.clone();
         let bridge_wake = self.window_visible_notify.clone();
+        let remote_events = control_api
+            .remote
+            .as_ref()
+            .map(|r| (r.clone(), r.events.subscribe()));
         let bridge_handle = rt.spawn(async move {
-            if let Some(r) = &control_api.remote {
+            if let Some((remote, mut events)) = remote_events {
+                if !control_api.online()
+                    && control_tx.send(GlobalEvent {
+                        event_type: "global_disconnected".into(),
+                        payload: json!(null),
+                        timestamp: String::new(),
+                    }).await.is_err()
+                {
+                    return;
+                }
                 loop {
-                    r.wake.notified().await;
-                    if control_tx
-                        .send(GlobalEvent {
+                    let event = tokio::select! {
+                        received = events.recv() => match received {
+                            Ok(event) => event,
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => GlobalEvent {
+                                event_type: "global_events_lagged".into(),
+                                payload: json!(null),
+                                timestamp: String::new(),
+                            },
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        },
+                        _ = remote.wake.notified() => GlobalEvent {
                             event_type: "oauth_callback".into(),
                             payload: json!(null),
                             timestamp: String::new(),
-                        })
-                        .await
-                        .is_err()
-                    {
+                        },
+                    };
+                    if control_tx.send(event).await.is_err() {
                         break;
                     }
                 }
@@ -2910,69 +2930,39 @@ impl TukaApp {
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }
         });
-        let events_handle = rt.spawn(async move {
-            loop {
-                let _ = api.subscribe_global_events(tx.clone()).await;
-                if let Some(r) = &api.remote {
-                    r.online.store(false, Ordering::SeqCst);
-                }
-                if tx
-                    .send(GlobalEvent {
-                        event_type: "global_disconnected".into(),
-                        payload: json!(null),
-                        timestamp: String::new(),
-                    })
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-                if let Some(r) = &api.remote {
-                    let mut delay = 1;
-                    let mut blocked = false;
-                    loop {
-                        if blocked {
-                            r.retry.notified().await;
-                        } else {
-                            let jitter = rand::random::<u64>() % 500;
-                            tokio::select! {
-                                _ = tokio::time::sleep(Duration::from_millis(delay * 1000 + jitter)) => {},
-                                _ = r.retry.notified() => {},
-                            }
-                        }
-                        let Err(error) = api.validate_target().await else { break };
-                        let msg = error.to_string();
-                        blocked = ["401", "403", "身份已变化", "主机密钥", "证书校验", "不兼容"]
-                            .iter().any(|reason| msg.contains(reason));
-                        let event = GlobalEvent {
-                            event_type: "connection_error".into(),
-                            payload: json!(msg),
-                            timestamp: String::new(),
-                        };
-                        if tx.send(event).await.is_err() {
-                            return;
-                        }
-                        delay = (delay * 2).min(30);
-                    }
-                    continue;
-                }
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                let sidecar_check = sidecar.clone();
-                if let Ok(Ok(Some(new_ep))) =
-                    tokio::task::spawn_blocking(move || sidecar_check.ensure_running()).await
-                {
-                    tracing::warn!(
-                        base_url = %new_ep.base_url,
-                        "respawned exited tukad sidecar and updated desktop API endpoint"
-                    );
-                    api.update_endpoint(new_ep);
-                } else {
-                    api.update_endpoint(sidecar.endpoint());
-                }
-            }
-        });
         self.bg_tokio_tasks.push(bridge_handle);
-        self.bg_tokio_tasks.push(events_handle);
+        if self.api.remote.is_none() {
+            let events_handle = rt.spawn(async move {
+                loop {
+                    let _ = api.subscribe_global_events(tx.clone()).await;
+                    if tx
+                        .send(GlobalEvent {
+                            event_type: "global_disconnected".into(),
+                            payload: json!(null),
+                            timestamp: String::new(),
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    let sidecar_check = sidecar.clone();
+                    if let Ok(Ok(Some(new_ep))) =
+                        tokio::task::spawn_blocking(move || sidecar_check.ensure_running()).await
+                    {
+                        tracing::warn!(
+                            base_url = %new_ep.base_url,
+                            "respawned exited tukad sidecar and updated desktop API endpoint"
+                        );
+                        api.update_endpoint(new_ep);
+                    } else {
+                        api.update_endpoint(sidecar.endpoint());
+                    }
+                }
+            });
+            self.bg_tokio_tasks.push(events_handle);
+        }
 
         let listener_task = cx.spawn(async move |this, cx| {
             while let Ok(evt) = rx.recv().await {
@@ -2983,7 +2973,8 @@ impl TukaApp {
                         this.set_banner(evt.payload.as_str().unwrap_or("连接失败").to_string(), true, cx);
                         return;
                     }
-                    let reconnected = this.global_reconnecting && evt.event_type == "global_connected";
+                    let reconnected = (this.global_reconnecting && evt.event_type == "global_connected")
+                        || evt.event_type == "global_events_lagged";
                     if evt.event_type == "instance_settings_changed"
                         || (this.api.remote.is_some() && (reconnected
                             || matches!(evt.event_type.as_str(), "oauth_callback" | "chat_model_updated")))

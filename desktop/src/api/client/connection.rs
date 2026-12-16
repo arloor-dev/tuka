@@ -210,6 +210,63 @@ impl ApiClient {
             }
         }
     }
+
+    pub async fn watch_remote_events(
+        &self,
+        remote: &Remote,
+        tx: async_channel::Sender<GlobalEvent>,
+    ) {
+        let stream = async {
+            loop {
+                let _ = self.subscribe_global_events(tx.clone()).await;
+                remote.online.store(false, SeqCst);
+                let _ = tx
+                    .send(GlobalEvent {
+                        event_type: "global_disconnected".into(),
+                        payload: Value::Null,
+                        timestamp: String::new(),
+                    })
+                    .await;
+                let mut delay = 1;
+                let mut blocked = false;
+                loop {
+                    if blocked {
+                        remote.retry.notified().await;
+                    } else {
+                        let jitter = rand::random::<u64>() % 500;
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_millis(delay * 1000 + jitter)) => {},
+                            _ = remote.retry.notified() => {},
+                        }
+                    }
+                    let Err(error) = self.validate_target().await else {
+                        break;
+                    };
+                    let msg = error.to_string();
+                    blocked = ["401", "403", "身份已变化", "主机密钥", "证书校验", "不兼容"]
+                        .iter()
+                        .any(|reason| msg.contains(reason));
+                    let _ = tx
+                        .send(GlobalEvent {
+                            event_type: "connection_error".into(),
+                            payload: json!(msg),
+                            timestamp: String::new(),
+                        })
+                        .await;
+                    delay = (delay * 2).min(30);
+                }
+            }
+        };
+        let closed = remote.close.notified();
+        if remote.closed.load(SeqCst) {
+            return;
+        }
+        tokio::select! {
+            _ = closed => {},
+            _ = stream => {},
+        }
+    }
+
     pub async fn validate_target(&self) -> Result<()> {
         let r = self.remote.as_ref().context("非远程实例")?;
         let _guard = r.dial_lock.lock().await;

@@ -313,13 +313,29 @@ struct MainWindowHost {
     showing_tray_hint: bool,
     quitting: bool,
     pending_open_updates: bool,
-    pending_notification_session: Option<String>,
+    #[cfg(target_os = "macos")]
+    pending_notification_sessions:
+        std::collections::HashMap<String, notifications::NotificationTarget>,
+    #[cfg(target_os = "macos")]
+    notifications: notifications::NotificationSender,
     main_window: Option<gpui::WindowHandle<Root>>,
     app_entity: Option<Entity<TukaApp>>,
     windows: window_host::Windows,
 }
 
 impl gpui::Global for MainWindowHost {}
+
+#[cfg(target_os = "macos")]
+impl MainWindowHost {
+    fn take_notification_session(&mut self, key: &str, instance: &str) -> Option<String> {
+        let target = self.pending_notification_sessions.remove(key)?;
+        target
+            .instance
+            .as_deref()
+            .is_none_or(|expected| expected == instance)
+            .then_some(target.session)
+    }
+}
 
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 fn should_reopen_on_os_activation(
@@ -336,8 +352,8 @@ fn mark_host_quitting(cx: &mut gpui::App) {
     if cx.has_global::<MainWindowHost>() {
         cx.update_global::<MainWindowHost, _>(|host, _| {
             host.quitting = true;
-            for slot in &host.windows.slots {
-                slot.api.close_remote();
+            for api in host.windows.connected.values() {
+                api.close_remote();
             }
             host.hiding_to_tray = false;
         });
@@ -491,7 +507,10 @@ fn finish_hide_to_tray(
                     .position(|s| Some(&s.view) == app_view)
                 {
                     let slot = host.windows.slots.remove(i);
-                    slot.api.close_remote();
+                    #[cfg(not(target_os = "macos"))]
+                    if let Some(api) = host.windows.connected.remove(&slot.key) {
+                        api.close_remote();
+                    }
                     host.windows.last = slot.key.clone();
                     if let Some(state) = reopen_state {
                         host.windows.parked.insert(slot.key, state);
@@ -560,7 +579,6 @@ fn open_target_window(
         return;
     };
     let api = target.unwrap_or_else(|| host.api.clone());
-    let is_local = api.remote.is_none();
     let key = api.remote_id().to_string();
     let instance = if api.remote.is_some() {
         api.identity()
@@ -635,6 +653,8 @@ fn open_target_window(
         Rc::new(std::cell::RefCell::new(None));
     let app_entity_for_build = app_entity.clone();
     let slot_api = api.clone();
+    #[cfg(target_os = "macos")]
+    let (notification_key, notification_instance) = (key.clone(), instance.clone());
     let open_task = cx.open_window(window_opts, move |window, cx| {
         ui::theme::apply(
             if preferences.dark {
@@ -660,15 +680,12 @@ fn open_target_window(
             )
         });
 
-        // Only the local API has a notification watcher. Remote windows must not
-        // consume clicks while opening concurrently with the local window.
-        let target = if is_local {
-            cx.update_global::<MainWindowHost, _>(|host, _| {
-                host.pending_notification_session.take()
-            })
-        } else {
-            None
-        };
+        #[cfg(target_os = "macos")]
+        let target = cx.update_global::<MainWindowHost, _>(|host, _| {
+            host.take_notification_session(&notification_key, &notification_instance)
+        });
+        #[cfg(not(target_os = "macos"))]
+        let target = None;
         if let Some(state) = reopen_state {
             view.update(cx, |app, cx| {
                 app.restore_reopen_state(state, target, window, cx)
@@ -718,13 +735,19 @@ fn open_target_window(
             Ok(main_window) => {
                 let entity = app_entity.borrow_mut().take();
                 let mut open_updates = false;
+                #[cfg(target_os = "macos")]
                 let mut pending_notification_session = None;
                 if cx.has_global::<MainWindowHost>() {
                     cx.update_global::<MainWindowHost, _>(|host, _cx| {
                         if let Some(view) = entity.clone() {
+                            #[cfg(target_os = "macos")]
+                            {
+                                pending_notification_session =
+                                    host.take_notification_session(&key, &instance);
+                            }
                             host.windows.parked.remove(&key);
+                            host.watch_remote(&slot_api);
                             host.windows.slots.push(window_host::Slot {
-                                api: slot_api,
                                 key,
                                 window: main_window,
                                 view,
@@ -739,12 +762,10 @@ fn open_target_window(
                             }
                         }
                         open_updates = std::mem::take(&mut host.pending_open_updates);
-                        if is_local {
-                            pending_notification_session = host.pending_notification_session.take();
-                        }
                     });
                     window_host::notify_all_views(cx);
                 }
+                #[cfg(target_os = "macos")]
                 if let Some(session_id) = pending_notification_session
                     && let Some(view) = &entity
                 {
@@ -772,6 +793,8 @@ fn open_target_window(
                 if cx.has_global::<MainWindowHost>() {
                     cx.update_global::<MainWindowHost, _>(|host, _| {
                         host.opening_window = false;
+                        #[cfg(target_os = "macos")]
+                        host.pending_notification_sessions.remove(&key);
                     });
                 }
             }
@@ -854,31 +877,68 @@ fn open_or_activate_main_window(cx: &mut gpui::App) {
 }
 
 #[cfg(target_os = "macos")]
-fn open_session_from_notification(session_id: String, cx: &mut gpui::App) {
-    let session_id = session_id.trim();
-    if session_id.is_empty() || !cx.has_global::<MainWindowHost>() {
+fn open_session_from_notification(tag: String, cx: &mut gpui::App) {
+    let Some(mut target) = notifications::NotificationTarget::from_tag(&tag) else {
+        return;
+    };
+    let Some(host) = cx.try_global::<MainWindowHost>() else {
+        return;
+    };
+    if host.quitting {
         return;
     }
-    mac_icon::unhide_app();
-    let local_view = cx.update_global::<MainWindowHost, _>(|host, _| {
+    if let Some(slot) = host.windows.slots.iter().find(|slot| {
+        target
+            .instance
+            .as_ref()
+            .map_or(slot.key == target.key, |id| &slot.instance == id)
+    }) {
+        let (key, view) = (slot.key.clone(), slot.view.clone());
+        window_host::focus(&key, cx);
+        view.update(cx, |app, cx| {
+            app.open_session_from_notification(target.session, cx)
+        });
+        return;
+    }
+    let profile = if let Some(instance) = &target.instance {
+        if let Some(api) = host
+            .windows
+            .connected
+            .values()
+            .find(|api| api.identity() == *instance)
+        {
+            target.key = api.remote_id().to_owned();
+        }
+        let Some(profile) = targets::read()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|profile| profile.id == target.key)
+        else {
+            return;
+        };
+        if (!profile.expected.is_empty() && profile.expected != *instance)
+            || host
+                .windows
+                .connected
+                .get(&profile.id)
+                .is_some_and(|api| api.identity() != *instance)
+        {
+            return;
+        }
+        Some(profile)
+    } else {
+        None
+    };
+    cx.update_global::<MainWindowHost, _>(|host, _| {
         host.hiding_to_tray = false;
         host.pending_open_updates = false;
-        let view = host
-            .windows
-            .slots
-            .iter()
-            .find(|slot| slot.api.remote.is_none())
-            .map(|slot| slot.view.clone());
-        if view.is_none() {
-            host.pending_notification_session = Some(session_id.to_owned());
-        }
-        view
+        host.pending_notification_sessions
+            .insert(target.key.clone(), target);
     });
-    window_host::local(cx);
-    if let Some(view) = local_view {
-        view.update(cx, |app, cx| {
-            app.open_session_from_notification(session_id.to_owned(), cx)
-        });
+    if let Some(profile) = profile {
+        window_host::connect(profile, cx);
+    } else {
+        window_host::local(cx);
     }
 }
 
@@ -1272,6 +1332,8 @@ fn main() {
             cx.set_quit_mode(QuitMode::Explicit);
         }
         let start_hidden = start_hidden && has_tray;
+        #[cfg(target_os = "macos")]
+        let (notification_tx, notification_rx) = async_channel::bounded(64);
         cx.set_global(MainWindowHost {
             rt: rt_handle.clone(),
             sidecar: sidecar_for_run.clone(),
@@ -1284,7 +1346,10 @@ fn main() {
             showing_tray_hint: false,
             quitting: false,
             pending_open_updates: false,
-            pending_notification_session: None,
+            #[cfg(target_os = "macos")]
+            pending_notification_sessions: Default::default(),
+            #[cfg(target_os = "macos")]
+            notifications: notification_tx.clone(),
             main_window: None,
             app_entity: None,
             windows: window_host::Windows {
@@ -1294,18 +1359,18 @@ fn main() {
             },
         });
 
-        // The notification tag carries the target session so clicking any native
-        // notification can reopen the main window directly on that conversation.
         #[cfg(target_os = "macos")]
         {
-            use notifications::{NotificationCommand, permission};
-            permission::install_response_handler(cx, |session_id, cx| {
-                open_session_from_notification(session_id, cx);
-            });
-            let (tx, rx) = async_channel::bounded(64);
-            notifications::spawn_event_watcher(rt_handle.clone(), api.clone(), tx);
+            use notifications::{NotificationCommand, NotificationTarget, permission};
+            permission::install_response_handler(cx, open_session_from_notification);
+            notifications::spawn_event_watcher(rt_handle.clone(), api.clone(), notification_tx);
             cx.spawn(async move |cx| {
-                while let Ok(command) = rx.recv().await {
+                while let Ok((api, command)) = notification_rx.recv().await {
+                    if api.remote.as_ref().is_some_and(|remote| {
+                        remote.closed.load(std::sync::atomic::Ordering::SeqCst)
+                    }) {
+                        continue;
+                    }
                     cx.update(|cx| match command {
                         NotificationCommand::Show(notification) => {
                             tracing::info!(
@@ -1313,18 +1378,22 @@ fn main() {
                                 session_id = %notification.session_id,
                                 "queueing desktop notification"
                             );
+                            let mut title = notification.title;
+                            if api.remote.is_some() {
+                                title.push_str(&format!(" · {}", api.label()));
+                            }
                             permission::show(
                                 gpui::SystemNotification {
-                                    tag: notification.session_id.into(),
-                                    title: notification.title.into(),
+                                    tag: NotificationTarget::tag(&api, &notification.session_id).into(),
+                                    title: title.into(),
                                     body: notification.body.into(),
                                     actions: Vec::new(),
                                 },
                                 cx,
                             );
                         }
-                        NotificationCommand::Dismiss(tag) => {
-                            permission::dismiss(&tag, cx);
+                        NotificationCommand::Dismiss(session) => {
+                            permission::dismiss(&NotificationTarget::tag(&api, &session), cx);
                         }
                     });
                 }
