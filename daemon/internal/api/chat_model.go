@@ -68,9 +68,7 @@ func (m ChatModel) valid(ctx context.Context, llm *adkbridge.Bridge) bool {
 		}
 		provider = "grok_responses"
 	case "opencode-go":
-		if levels := openairesponses.InferredLevels(provider, m.ID); len(levels) > 0 {
-			return m.ThinkingLevel == model.ThinkingAuto || slices.Contains(levels, m.ThinkingLevel)
-		}
+		// The turn's catalog snapshot validates model-specific effort levels.
 		provider = "openai"
 	case "openai":
 		// Compatible endpoints may expose custom IDs and effort lists.
@@ -103,7 +101,13 @@ func (s *Server) chatModelView(ctx context.Context, llm *adkbridge.Bridge, m Cha
 	provider := llm.Backend.ID()
 	var levels []model.ThinkingLevel
 	switch provider {
-	case "openai", "grok", "opencode-go":
+	case "opencode-go":
+		catalog := s.cfg.ModelCatalogs.cachedCatalog(s.cfg.Runtimes[provider])
+		levels = catalog.openCodeLevels(m.ID)
+		if levels != nil && !slices.Contains(levels, m.ThinkingLevel) {
+			m.ThinkingLevel = model.ThinkingAuto
+		}
+	case "openai", "grok":
 		levels = openairesponses.InferredLevels(provider, m.ID)
 		if provider == "openai" && s.cfg.OpenAIOAuthActive {
 			provider = "openaiOAuth"

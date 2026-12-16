@@ -500,11 +500,11 @@ func TestWorkerSnapshotDoesNotInheritParentOrMutateSharedSummary(t *testing.T) {
 	summary := &Bridge{Backend: &recordingBackend{}, DefaultModel: "worker"}
 	parent := &Bridge{DefaultModel: "worker", Summary: summary}
 	limit := int64(256000)
-	child := &Bridge{DefaultModel: "worker", Summary: summary, CompactionRatio: 0.9, ResolveLimits: func(_ context.Context, id string) tukemodel.TokenLimits {
+	child := &Bridge{DefaultModel: "worker", Summary: summary, CompactionRatio: 0.9, ResolveBudget: func(_ context.Context, id string) TurnBudget {
 		if id != "worker" {
 			t.Fatal(id)
 		}
-		return tukemodel.TokenLimits{Context: limit, Output: 4096}
+		return TurnBudget{Limits: tukemodel.TokenLimits{Context: limit, Output: 4096}}
 	}}
 	outer := parent.WithTurnModel(t.Context(), "parent", tukemodel.ThinkingHigh)
 	outer = parent.WithTurnBudget(outer, TurnBudget{Limits: tukemodel.TokenLimits{Context: 500000}})

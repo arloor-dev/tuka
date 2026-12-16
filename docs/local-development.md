@@ -40,7 +40,7 @@ chmod +x scripts/dev.sh
 
 ### 桌面端模型列表与思考等级
 
-桌面端启动或保存模型配置后，自动加载已启用的 OpenAI、Grok、DeepSeek、OpenCode Go 和 Gemini 模型目录。「设置 → 模型」仍可手动刷新或使用临时 Key 测试。拉取不修改配置，也可以继续手填模型名。修改 OpenAI、Grok Base URL 或 Vertex AI 连接参数时先保存，再拉取。旧配置未指定 `thinkingLevel` 时沿用 `high`；“模型默认”表示不指定思考等级。
+桌面端启动或保存模型配置后，自动加载已启用的 OpenAI、Grok、DeepSeek、OpenCode Go 和 Gemini 模型目录。「设置 → 模型」仍可手动刷新或使用临时 Key 测试。拉取不修改配置，也可以继续手填模型名。修改 OpenAI、Grok Base URL 或 Vertex AI 连接参数时先保存，再拉取。旧配置未指定 `thinkingLevel` 时，OpenCode Go 使用模型默认，其他提供商沿用 `high`；“模型默认”表示不指定思考等级。
 
 - DeepSeek 固定 `deepseek-flash`，使用已配置的连接读取 `/models` 的 `context_window`、`max_output_tokens` 和 `effort`。没有配置密钥时只提供本地思考等级。
 - OpenAI API Key 使用配置的 Base URL；ChatGPT 登录模式只请求 OpenAI 官方接口。Gemini 按当前选择的 Google AI Studio 或 Vertex AI 身份分页查询。
@@ -60,10 +60,11 @@ chmod +x scripts/dev.sh
 ### OpenCode Go
 
 1. 在桌面端「设置 → 模型 → OpenCode Go」填写已开通 Go 的工作区 API Key，保存后在新对话选择 OpenCode Go。无需修改 OpenAI 或 DeepSeek 的模型配置。使用 DeepSeek 时，在 [OpenCode 工作区隐私设置](https://opencode.ai/docs/console/go/) 的「地区」中开启 **允许使用托管在中国的模型**（该页面没有单独的 Global 选项）。
-2. 模型留空默认使用 `deepseek-v4.1-flash`，也可从目录选择其他支持工具的 Go 对话模型。图片支持以具体模型的目录声明为准；未取得目录时仅默认 Flash 可用图片。目录不代表当前工作区一定有权调用。命令行可通过 `OPENCODE_API_KEY`、`OPENCODE_MODEL` 配置；提供商 ID 和 `config.json` 配置节均为 `opencode-go`，网关地址固定。
-3. 联网搜索与 DeepSeek 各自保存偏好。默认 `webSearchMode: "deepseek_native"` 直接读取已有 DeepSeek 的 API Key 和 Base URL，查询发往该地址的 `/v1/tools/search`，费用由 DeepSeek 账户承担。没有 DeepSeek Key 仍可对话，但不能使用该搜索方式。
-4. 切换到「其他模型内置搜索能力」（`hosted_model`）时，按 `webSearchPriority` 选首个已配置项，默认 Grok → OpenAI（包括 ChatGPT 登录）→ Gemini。查询由对应账户处理，失败不会自动转给下一家。
-5. 配置密钥后，打开「设置 → 模型」或恢复窗口时自动查询套餐用量（30 秒内重复打开不重复查询）。模型页可见时约每 5 分钟更新一次，离开页面或隐藏窗口后暂停。点击「刷新套餐用量」可立即查询；刷新失败时保留上次成功的数值并标注失败。模型页同时以相对倒计时显示 5 小时、周、月三个时间段距重置还需等待的时间（如「2 小时 15 分钟后」「3 天 4 小时后」，不足 1 分钟显示「即将重置」）。本机管理接口 `GET /api/chat/settings/opencode-go/usage` 只返回 5 小时、周、月三个已用百分比和上游的 `resetsAt` 重置时间，不转发现有其他上游响应字段，也不向远程或无头客户端开放。是否允许额度用尽后使用余额，取决于 OpenCode 工作区设置。
+2. 模型留空默认使用 `deepseek-v4.1-flash`，也可从目录选择其他支持工具的 Go 对话模型。图片支持以具体模型的目录声明为准；未取得目录时仅默认 Flash 可用图片。切换模型时也会检查实际回放的历史图片，目标模型不支持时保留原模型和对话记录。目录不代表当前工作区一定有权调用。命令行可通过 `OPENCODE_API_KEY`、`OPENCODE_MODEL` 配置；提供商 ID 和 `config.json` 配置节均为 `opencode-go`，网关地址固定。
+3. 思考强度按目录声明校验。目录提供默认等级时，选择该模型会使用该等级。未指定等级或旧配置的等级不再受支持时，由模型自行决定。
+4. 联网搜索与 DeepSeek 各自保存偏好。默认 `webSearchMode: "deepseek_native"` 直接读取已有 DeepSeek 的 API Key 和 Base URL，查询发往该地址的 `/v1/tools/search`，费用由 DeepSeek 账户承担。没有 DeepSeek Key 仍可对话，但不能使用该搜索方式。
+5. 切换到「其他模型内置搜索能力」（`hosted_model`）时，按 `webSearchPriority` 选首个已配置项，默认 Grok → OpenAI（包括 ChatGPT 登录）→ Gemini。查询由对应账户处理，失败不会自动转给下一家。
+6. 配置密钥后，打开「设置 → 模型」或恢复窗口时自动查询套餐用量（30 秒内重复打开不重复查询）。模型页可见时约每 5 分钟更新一次，离开页面或隐藏窗口后暂停。点击「刷新套餐用量」可立即查询；刷新失败时保留上次成功的数值并标注失败。模型页同时以相对倒计时显示 5 小时、周、月三个时间段距重置还需等待的时间（如「2 小时 15 分钟后」「3 天 4 小时后」，不足 1 分钟显示「即将重置」）。本机管理接口 `GET /api/chat/settings/opencode-go/usage` 只返回 5 小时、周、月三个已用百分比和上游的 `resetsAt` 重置时间，不转发现有其他上游响应字段，也不向远程或无头客户端开放。是否允许额度用尽后使用余额，取决于 OpenCode 工作区设置。
 
 ### 已修复问题与诊断：macOS 外接屏唤醒后界面不重绘 / 会话加载排查
 

@@ -765,6 +765,7 @@ func (s *Store) Public(ctx context.Context, effectiveWorkspace, effectiveDefault
 	}
 	openAI.OAuthThinkingLevels = openairesponses.InferredLevels("openai", oauthID)
 	oc := redactProvider(cfg.OpenCodeGo)
+	oc.ThinkingLevel = cmp.Or(oc.ThinkingLevel, model.ThinkingAuto)
 	oc.DefaultModel = cmp.Or(strings.TrimSpace(os.Getenv("OPENCODE_MODEL")), openairesponses.OpenCodeGoModel)
 	oc.ThinkingLevels = openairesponses.InferredLevels("opencode-go", cmp.Or(oc.Model, oc.DefaultModel))
 	oc.WebSearchMode = NormalizeDeepSeekWebSearchMode(cfg.OpenCodeGo.WebSearchMode)

@@ -30,6 +30,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/hitl"
 	"github.com/arloor/tuka/daemon/internal/localmedia"
 	"github.com/arloor/tuka/daemon/internal/localsettings"
+	"github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
 	"github.com/arloor/tuka/daemon/internal/model/resilience"
 	tukeruntime "github.com/arloor/tuka/daemon/internal/runtime"
@@ -1669,6 +1670,9 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 	if input.ChatModel != nil {
 		choice = *input.ChatModel
 	}
+	if selectedModel == "opencode-go" && choice.ID != "" && choice.ThinkingLevel == "" {
+		choice.ThinkingLevel = model.ThinkingAuto
+	}
 	if !choice.valid(runContext, modelRuntime.MainLLM) {
 		writeError(w, http.StatusBadRequest, "invalid_argument", "当前提供商不支持该模型或思考强度，请重新选择或恢复默认")
 		return
@@ -1676,6 +1680,16 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 	turnChoice := choice
 	if turnChoice.ID == "" && modelRuntime.MainLLM != nil {
 		turnChoice = bridgeChatDefaults(modelRuntime.MainLLM)
+	}
+	var catalog modelCatalog
+	var budget adkbridge.TurnBudget
+	if selectedModel == "opencode-go" {
+		catalog = s.cfg.ModelCatalogs.runtimeCatalog(runContext, modelRuntime)
+		budget = catalog.budgetFor(modelRuntime, turnChoice.ID)
+		if input.ChatModel != nil && !budget.SupportsThinking(choice.ThinkingLevel) {
+			writeError(w, http.StatusBadRequest, "invalid_argument", "该模型不支持所选思考强度，请重新选择或使用模型默认")
+			return
+		}
 	}
 	if turnChoice.ID != "" {
 		runContext = modelRuntime.MainLLM.WithTurnModel(runContext, turnChoice.ID, turnChoice.ThinkingLevel)
@@ -1686,7 +1700,7 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 	}
 	imageParts := make([]*genai.Part, 0, len(input.Images))
 	if len(input.Images) > 0 {
-		if selectedModel == "opencode-go" && !s.cfg.ModelCatalogs.openCodeImages(runContext, modelRuntime, turnChoice.ID, true) {
+		if budget.TextOnly {
 			writeError(w, http.StatusBadRequest, "unsupported_capability", "该 OpenCode Go 模型未声明图片支持，请切换至支持图片的模型")
 			return
 		}
@@ -1918,14 +1932,19 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 			last, _ = v.(string)
 		}
 		old := cmp.Or(previous.ID, last, defaults.ID)
-		catalog := s.cfg.ModelCatalogs.runtimeCatalog(runContext, modelRuntime)
-		budget := adkbridge.TurnBudget{Limits: catalog.limitsFor(modelRuntime, target), PreviousModel: old, PreviousLimits: catalog.limitsFor(modelRuntime, old), Rejection: &rejection}
+		if selectedModel != "opencode-go" {
+			catalog = s.cfg.ModelCatalogs.runtimeCatalog(runContext, modelRuntime)
+			budget.Limits = catalog.limitsFor(modelRuntime, target)
+		}
+		budget.PreviousModel = old
+		budget.PreviousLimits = catalog.limitsFor(modelRuntime, old)
+		budget.Rejection = &rejection
 		if !isNew && (choice != previous || last != target) {
 			delta := choice.stateDelta()
 			maps.Copy(delta, turnDelta)
 			delta[sessionModelKey] = selectedModel
 			delta["lastChatModel"] = target
-			if budget.Limits.HasInputBudget() && old != target {
+			if old != target && (budget.Limits.HasInputBudget() || budget.TextOnly) {
 				var pending *tukeruntime.PendingInput
 				runContext, pending = tukeruntime.StageInput(runContext, sessionID)
 				options = nil // Publish the user event only after its atomic write with the selection.
@@ -2155,7 +2174,7 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 			defaults := bridgeChatDefaults(rt.MainLLM)
 			entry["chatModel"] = s.chatModelView(r.Context(), rt.MainLLM, defaults)
 			if name == "opencode-go" {
-				entry["supportsImages"] = s.cfg.ModelCatalogs.openCodeImages(r.Context(), rt, defaults.ID, false)
+				entry["supportsImages"] = s.cfg.ModelCatalogs.cachedCatalog(rt).openCodeImages(defaults.ID)
 			}
 		}
 		models = append(models, entry)

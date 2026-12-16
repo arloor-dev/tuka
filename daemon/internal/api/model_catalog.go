@@ -57,7 +57,7 @@ type cachedCatalog struct {
 
 const (
 	catalogTTL     = 6 * time.Hour
-	catalogVersion = 2 // Older picker entries don't include advertised token limits.
+	catalogVersion = 3 // v2 omitted OpenCode Go input limits and advertised reasoning defaults.
 )
 
 type CatalogProfile struct {
@@ -198,11 +198,20 @@ func projectCatalog(source, defaultID string, models []model.ModelDescriptor) mo
 	return modelCatalog{Models: options, Source: source, Default: defaultID, RefreshAfter: int64(catalogTTL / time.Second)}
 }
 
-// RuntimeLimits discovers against the inference backend if no matching fresh
+// RuntimeBudget discovers against the inference backend if no matching fresh
 // settings or runtime snapshot is available. OAuth's active account is read
 // again after discovery so an account switch can't cache mismatched limits.
-func (c *ModelCatalogs) RuntimeLimits(ctx context.Context, runtime ModelRuntime, modelID string) model.TokenLimits {
-	return c.runtimeCatalog(ctx, runtime).limitsFor(runtime, modelID)
+func (c *ModelCatalogs) RuntimeBudget(ctx context.Context, runtime ModelRuntime, modelID string) adkbridge.TurnBudget {
+	return c.runtimeCatalog(ctx, runtime).budgetFor(runtime, modelID)
+}
+
+func (catalog modelCatalog) budgetFor(runtime ModelRuntime, id string) adkbridge.TurnBudget {
+	budget := adkbridge.TurnBudget{Limits: catalog.limitsFor(runtime, id)}
+	if llm := runtime.MainLLM; llm != nil && llm.Backend != nil && llm.Backend.ID() == "opencode-go" {
+		budget.TextOnly = !catalog.openCodeImages(id)
+		budget.ThinkingLevels = catalog.openCodeLevels(id)
+	}
+	return budget
 }
 
 // Only use published specifications for exact IDs on their own endpoint.
@@ -279,42 +288,59 @@ func (p CatalogProfile) fallback(id string, l model.TokenLimits) model.TokenLimi
 	return l
 }
 
-// Keep the provider list offline. For an image turn, resolve the actual model
-// against the same directory used to compute its input budget.
-func (c *ModelCatalogs) openCodeImages(ctx context.Context, runtime ModelRuntime, id string, refresh bool) bool {
-	var catalog modelCatalog
-	if refresh {
-		catalog = c.runtimeCatalog(ctx, runtime)
-	} else if runtime.CatalogProfile != nil {
-		profile := runtime.CatalogProfile()
-		c.mu.Lock()
-		entry, ok := c.loadLocked(profile.source, profile)
-		c.mu.Unlock()
-		if ok {
-			catalog = entry.Catalog
-		}
+// Keep the provider list offline. A chat turn uses its own catalog snapshot.
+func (c *ModelCatalogs) cachedCatalog(runtime ModelRuntime) modelCatalog {
+	if runtime.CatalogProfile == nil {
+		return modelCatalog{}
 	}
-	for _, option := range catalog.Models {
-		if option.ID == id && option.SupportsImages != nil {
-			return *option.SupportsImages
+	profile := runtime.CatalogProfile()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.loadLocked(profile.source, profile)
+	if !ok || entry.Version != catalogVersion {
+		return modelCatalog{}
+	}
+	return entry.Catalog
+}
+
+func (catalog modelCatalog) openCodeLevels(id string) []model.ThinkingLevel {
+	if option := catalog.lookup(id); option != nil {
+		// An advertised model with no effort list only accepts the provider default.
+		if option.Levels == nil {
+			return []model.ThinkingLevel{}
 		}
+		return option.Levels
+	}
+	return openairesponses.InferredLevels("opencode-go", id)
+}
+
+func (catalog modelCatalog) openCodeImages(id string) bool {
+	if option := catalog.lookup(id); option != nil && option.SupportsImages != nil {
+		return *option.SupportsImages
 	}
 	return id == openairesponses.OpenCodeGoModel
 }
 
-func (catalog modelCatalog) tokenLimits(modelID string) model.TokenLimits {
-	for _, option := range catalog.Models {
-		if option.ID == modelID {
-			return option.Limits
-		}
-	}
-	// An explicit entry always beats an alias, regardless of list order.
-	for _, option := range catalog.Models {
-		if slices.Contains(option.Aliases, modelID) {
-			return option.Limits
-		}
+func (catalog modelCatalog) tokenLimits(id string) model.TokenLimits {
+	if option := catalog.lookup(id); option != nil {
+		return option.Limits
 	}
 	return model.TokenLimits{}
+}
+
+func (catalog modelCatalog) lookup(id string) *catalogOption {
+	// An explicit entry always beats an alias, regardless of list order.
+	for i := range catalog.Models {
+		if catalog.Models[i].ID == id {
+			return &catalog.Models[i]
+		}
+	}
+	for i := range catalog.Models {
+		if slices.Contains(catalog.Models[i].Aliases, id) {
+			return &catalog.Models[i]
+		}
+	}
+	return nil
 }
 
 func (c *ModelCatalogs) runtimeCatalog(ctx context.Context, runtime ModelRuntime) modelCatalog {
@@ -653,7 +679,7 @@ func (s *Server) discoverModels(w http.ResponseWriter, r *http.Request) {
 		catalogs.mu.Lock()
 		entry, ok := catalogs.loadLocked(profile.source, profile)
 		catalogs.mu.Unlock()
-		if ok {
+		if ok && entry.Version == catalogVersion {
 			entry.Catalog.RefreshAfter = entry.refreshAfter()
 			entry.Catalog.Default = defaultID
 			writeJSON(w, http.StatusOK, entry.Catalog.forPicker(profile))

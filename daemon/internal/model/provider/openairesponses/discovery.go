@@ -270,10 +270,13 @@ func (b *Backend) openCodeModels(raw []byte) ([]model.ModelDescriptor, error) {
 		Data []struct {
 			ID, Name, Type string
 			Modalities     struct{ Input []string }
-			Limit          struct{ Context, Output int64 }
+			Limit          struct{ Context, Input, Output int64 }
 			Capabilities   struct {
 				Tools     struct{ Supported bool }
-				Reasoning struct{ Effort []string }
+				Reasoning struct {
+					Effort  []string
+					Default struct{ Type, Value string }
+				}
 			}
 			Go struct {
 				Monthly map[string]json.RawMessage `json:"monthly_usage"`
@@ -303,8 +306,8 @@ func (b *Backend) openCodeModels(raw []byte) ([]model.ModelDescriptor, error) {
 			}
 		}
 		def := model.ThinkingAuto
-		if slices.Contains(caps.ThinkingLevels, model.ThinkingHigh) {
-			def = model.ThinkingHigh
+		if d := m.Capabilities.Reasoning.Default; d.Type == "effort" && slices.Contains(caps.ThinkingLevels, catalogLevel(d.Value)) {
+			def = catalogLevel(d.Value)
 		}
 		caps.MaxContextTokens = max(0, m.Limit.Context)
 		caps.MaxOutputTokens = max(0, m.Limit.Output)
@@ -317,7 +320,7 @@ func (b *Backend) openCodeModels(raw []byte) ([]model.ModelDescriptor, error) {
 		}
 		out = append(out, model.ModelDescriptor{
 			ID: m.ID, DisplayName: m.Name, DefaultThinking: def, Capabilities: caps, SupportsImages: images,
-			TokenLimits: model.TokenLimits{Context: caps.MaxContextTokens, Output: caps.MaxOutputTokens},
+			TokenLimits: model.TokenLimits{Context: caps.MaxContextTokens, Input: max(0, m.Limit.Input), Output: caps.MaxOutputTokens},
 		})
 	}
 	if len(out) == 0 {

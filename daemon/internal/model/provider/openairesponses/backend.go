@@ -142,9 +142,12 @@ func OpenAIOAuthProfile() ProviderProfile {
 func OpenCodeGoProfile() ProviderProfile {
 	return ProviderProfile{
 		ID: "opencode-go", DisplayName: "OpenCode Go", ThinkingProvider: "openai",
-		ThinkingReplay: "plain_text_items", StrictToolSchema: tukemodel.Conditional,
-		ExposeReasoningText: true, OmitReasoningStatusReplay: true,
-		SupportsStore: true, ForceStoreFalse: true, SupportsJSONObjectFormat: true,
+		ThinkingReplay: "mixed_items", StrictToolSchema: tukemodel.Conditional,
+		// Go translates both plaintext reasoning and opaque signatures, including
+		// signatures with an empty summary. Neither representation replaces the other.
+		SupportsEncryptedItems: true, ExposeReasoningText: true, OmitReasoningStatusReplay: true,
+		OmitTemperature: true, // Auxiliary requests can target models without sampling controls.
+		SupportsStore:   true, ForceStoreFalse: true, SupportsJSONObjectFormat: true,
 	}
 }
 

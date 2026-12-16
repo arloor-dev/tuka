@@ -170,7 +170,9 @@ func TestWorkerCompaction(t *testing.T) {
 			// Derive the trigger from a model snapshot before exercising both runner paths.
 			base := opts.Config
 			base.TokenThreshold = 90000
-			bridge := &adkbridge.Bridge{DefaultModel: "worker-test", CompactionRatio: 0.8, ResolveLimits: func(context.Context, string) tukemodel.TokenLimits { return tukemodel.TokenLimits{Context: 150} }}
+			bridge := &adkbridge.Bridge{DefaultModel: "worker-test", CompactionRatio: 0.8, ResolveBudget: func(context.Context, string) adkbridge.TurnBudget {
+				return adkbridge.TurnBudget{Limits: tukemodel.TokenLimits{Context: 150}}
+			}}
 			ctx = opts.BindWorker(ctx, llmagent.Config{Model: bridge, GenerateContentConfig: &genai.GenerateContentConfig{MaxOutputTokens: 25}})
 			if base.TokenThreshold != 90000 || opts.Config.TokenThreshold != 120 {
 				t.Fatal("worker threshold not isolated")

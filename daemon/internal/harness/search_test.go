@@ -93,11 +93,11 @@ func TestOpenCodeGoSearchRoundTrip(t *testing.T) {
 			t.Setenv("HOME", root)
 			t.Setenv("USERPROFILE", root)
 			token := strings.Repeat("k", 64)
-			models := []ModelConfig{{Provider: ProviderOpenCodeGo, APIKey: "go-fixture", BaseURL: "https://ignored.invalid", DeepSeekNativeSearch: true, Thinking: tukemodel.ThinkingRequest{Level: tukemodel.ThinkingHigh}}}
+			models := []ModelConfig{{Provider: ProviderOpenCodeGo, APIKey: "go-fixture", BaseURL: "https://ignored.invalid", DeepSeekNativeSearch: true, Thinking: tukemodel.ThinkingRequest{Level: tukemodel.ThinkingHigh, PreserveItems: true}}}
 			if nativeKey {
 				models = append(models, ModelConfig{Provider: ProviderDeepSeek, APIKey: "ds-fixture", BaseURL: "https://search.test/custom", WebSearchModel: ProviderGrok})
 			}
-			var calls, searches atomic.Int32
+			var calls, searches, titles atomic.Int32
 			var session atomic.Value
 			transport := idleModelTransport(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.String() == "https://search.test/custom/v1/tools/search" {
@@ -113,15 +113,17 @@ func TestOpenCodeGoSearchRoundTrip(t *testing.T) {
 					t.Error("wrong gateway or credentials")
 				}
 				if r.URL.Path == "/inference/go/v1/models" {
-					fmt.Fprint(w, `{"data":[{"id":"deepseek-v4.1-flash","type":"chat","go":{"monthly_usage":{"go":100}},"capabilities":{"tools":{"supported":true}},"limit":{"context":1000000}}]}`)
+					fmt.Fprint(w, `{"data":[{"id":"deepseek-v4.1-flash","type":"chat","go":{"monthly_usage":{"go":100}},"capabilities":{"tools":{"supported":true},"reasoning":{"effort":["low","high","max"]}},"limit":{"context":1000000}}]}`)
 					return
 				}
 				var req struct {
-					Model     string
-					Tools     []struct{ Type, Name string }
-					Input     json.RawMessage
-					Store     *bool
-					Reasoning struct{ Effort string }
+					Model       string
+					Tools       []struct{ Type, Name string }
+					Input       json.RawMessage
+					Store       *bool
+					Include     []string
+					Temperature *float64
+					Reasoning   struct{ Effort string }
 				}
 				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 					t.Error(err)
@@ -133,7 +135,18 @@ func TestOpenCodeGoSearchRoundTrip(t *testing.T) {
 					t.Error("invalid Go Responses request")
 				}
 				output := `[{"type":"message","id":"msg-test","role":"assistant","status":"completed","content":[{"type":"output_text","text":"search-finished"}]}]`
-				if len(req.Tools) > 0 {
+				if req.Temperature != nil {
+					t.Error("unexpected temperature on OpenCode Go request")
+				}
+				if len(req.Tools) == 0 {
+					titles.Add(1)
+					if req.Reasoning.Effort != "" || len(req.Include) != 0 {
+						t.Error("title requested reasoning parameters")
+					}
+				} else {
+					if len(req.Include) != 1 || req.Include[0] != "reasoning.encrypted_content" {
+						t.Errorf("missing encrypted reasoning opt-in: %v", req.Include)
+					}
 					n := calls.Add(1)
 					found := false
 					for _, tool := range req.Tools {
@@ -149,8 +162,33 @@ func TestOpenCodeGoSearchRoundTrip(t *testing.T) {
 					}
 					if n == 1 {
 						session.Store(key)
-						output = `[{"type":"function_call","call_id":"call_fixture","name":"web_search","arguments":"{\"query\":\"test\"}"}]`
+						output = `[{"type":"function_call","call_id":"call_fixture","name":"web_search","arguments":"{\"query\":\"test\"}"},` +
+							`{"type":"reasoning","id":"rs_1","summary":[],"status":"completed","encrypted_content":"opaque-signature","extension":"preserved"},` +
+							`{"type":"reasoning","id":"rs_2","summary":[{"type":"summary_text","text":"plain-summary"}]}]`
 					} else {
+						var replay []struct {
+							Type, Status, Extension string
+							Encrypted               string `json:"encrypted_content"`
+							Summary                 []struct{ Text string }
+						}
+						if err := json.Unmarshal(req.Input, &replay); err != nil {
+							t.Error(err)
+							return
+						}
+						var reasoning int
+						for _, item := range replay {
+							if item.Type != "reasoning" {
+								continue
+							}
+							reasoning++
+							if item.Status != "" || (reasoning == 1 && (item.Encrypted != "opaque-signature" || item.Extension != "preserved")) ||
+								(reasoning == 2 && (len(item.Summary) != 1 || item.Summary[0].Text != "plain-summary")) {
+								t.Errorf("bad replay item: %+v", item)
+							}
+						}
+						if reasoning != 2 {
+							t.Errorf("replayed %d reasoning items", reasoning)
+						}
 						if session.Load() != key {
 							t.Error("session routing changed during tool replay")
 						}
@@ -179,8 +217,8 @@ func TestOpenCodeGoSearchRoundTrip(t *testing.T) {
 			r.Header.Set("Authorization", "Bearer "+token)
 			rec := httptest.NewRecorder()
 			app.Handler.ServeHTTP(rec, r)
-			if rec.Code != 200 || calls.Load() != 2 || (nativeKey && searches.Load() != 1) || (!nativeKey && searches.Load() != 0) || !strings.Contains(rec.Body.String(), "search-finished") {
-				t.Fatalf("status=%d, model calls=%d, searches=%d, has error=%t", rec.Code, calls.Load(), searches.Load(), strings.Contains(rec.Body.String(), "event: error"))
+			if rec.Code != 200 || titles.Load() != 1 || calls.Load() != 2 || (nativeKey && searches.Load() != 1) || (!nativeKey && searches.Load() != 0) || !strings.Contains(rec.Body.String(), "search-finished") {
+				t.Fatalf("status=%d, titles=%d, model calls=%d, searches=%d, has error=%t", rec.Code, titles.Load(), calls.Load(), searches.Load(), strings.Contains(rec.Body.String(), "event: error"))
 			}
 		})
 	}

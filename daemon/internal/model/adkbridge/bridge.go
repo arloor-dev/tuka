@@ -64,7 +64,7 @@ type Bridge struct {
 	FallbackInput           int64
 	Logger                  *slog.Logger
 	Role                    string
-	ResolveLimits           func(context.Context, string) tukemodel.TokenLimits
+	ResolveBudget           func(context.Context, string) TurnBudget
 	Summary                 *Bridge
 	Steering                *hitl.SteerBroker
 	// Observer, when set, receives one notification per completed
@@ -196,8 +196,9 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 		var compactionStreamStopped bool
 		threshold := b.CompactionThreshold
 		budget, _ := ctx.Value(turnBudgetKey{b}).(*TurnBudget)
-		if budget == nil && b.ResolveLimits != nil {
-			budget = &TurnBudget{Limits: b.ResolveLimits(ctx, canonical.Model)}
+		if budget == nil && b.ResolveBudget != nil {
+			resolved := b.ResolveBudget(ctx, canonical.Model)
+			budget = &resolved
 		}
 		var effective tukemodel.ModelBudget
 		if budget != nil {
@@ -217,6 +218,16 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 			}
 			budgetBefore = estimate.BudgetUsed()
 			if budget != nil && budget.AcceptSwitch != nil {
+				// Check the assembled history, after ADK applies any compaction
+				// checkpoint and before the staged message and choice are committed.
+				if budget.TextOnly && slices.ContainsFunc(canonical.Messages, func(m tukemodel.Message) bool { return len(m.Images) > 0 }) {
+					if budget.Rejection != nil {
+						*budget.Rejection = SwitchRejection{Previous: budget.PreviousModel, Target: canonical.Model}
+					}
+					yield(nil, contracts.E(contracts.ErrModelSwitchContext, fmt.Sprintf(
+						"当前对话包含图片，%s 不支持图片输入。请切回 %s 或选择支持图片的模型。", canonical.Model, budget.PreviousModel), nil))
+					return
+				}
 				previousLimit := b.inputBudget(budget.PreviousLimits)
 				if budget.Limits.HasInputBudget() && (!budget.PreviousLimits.HasInputBudget() || currentLimit < previousLimit) &&
 					int64(estimate.PromptTokens()) > currentLimit {
@@ -367,6 +378,10 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 				return
 			}
 			canonical.MaxOutputTokens = effective.MaxOutput
+			// Old defaults and non-interactive runs may predate the current catalog.
+			if !budget.SupportsThinking(canonical.Thinking.Level) {
+				canonical.Thinking.Level = tukemodel.ThinkingAuto
+			}
 		}
 		canonical.RequestTimeout = b.RequestTimeout
 		canonical.PromptCacheKey = promptCacheKey(ctx, canonical.Model)
@@ -1138,43 +1153,49 @@ type TurnBudget struct {
 	logged         *atomic.Bool
 	Rejection      *SwitchRejection
 	Limits         tukemodel.TokenLimits
+	TextOnly       bool
+	ThinkingLevels []tukemodel.ThinkingLevel // nil: unknown, empty: model default only
 	PreviousLimits tukemodel.TokenLimits
 	PreviousModel  string
 	AcceptSwitch   func(agent.InvocationContext) error
 }
 
+func (budget TurnBudget) SupportsThinking(level tukemodel.ThinkingLevel) bool {
+	return level == "" || level == tukemodel.ThinkingAuto || budget.ThinkingLevels == nil || slices.Contains(budget.ThinkingLevels, level)
+}
+
 func (b *Bridge) WithTurnBudget(ctx context.Context, budget TurnBudget) context.Context {
 	budget.logged = new(atomic.Bool)
 	if b.Summary != nil {
-		ctx = b.Summary.WithTurnBudget(ctx, TurnBudget{Limits: budget.Limits})
+		ctx = b.Summary.WithTurnBudget(ctx, TurnBudget{Limits: budget.Limits, ThinkingLevels: budget.ThinkingLevels})
 	}
 	return context.WithValue(ctx, turnBudgetKey{b}, &budget)
 }
 
 // BindDefault snapshots non-interactive runs (scheduled tasks and Feishu).
 func (b *Bridge) BindDefault(ctx context.Context) context.Context {
-	if b == nil || b.ResolveLimits == nil {
+	if b == nil || b.ResolveBudget == nil {
 		return ctx
 	}
 	modelID, thinking := b.Defaults()
 	if modelID != "" {
 		ctx = b.WithTurnModel(ctx, modelID, thinking.Level)
 	}
-	return b.WithTurnBudget(ctx, TurnBudget{Limits: b.ResolveLimits(ctx, modelID)})
+	return b.WithTurnBudget(ctx, b.ResolveBudget(ctx, modelID))
 }
 
 // BindWorker snapshots the actual worker model, never the parent's selection.
 func (b *Bridge) BindWorker(ctx context.Context, output int32, fallback int) (context.Context, int) {
-	if b.ResolveLimits == nil {
+	if b.ResolveBudget == nil {
 		return ctx, fallback
 	}
 	modelID, thinking := b.Defaults()
-	limits := b.ResolveLimits(ctx, modelID)
+	budget := b.ResolveBudget(ctx, modelID)
 	ctx = b.WithTurnModel(ctx, modelID, thinking.Level)
-	ctx = b.WithTurnBudget(ctx, TurnBudget{Limits: limits})
-	effective := b.resolve(limits, int64(output), fallback)
+	ctx = b.WithTurnBudget(ctx, budget)
+	effective := b.resolve(budget.Limits, int64(output), fallback)
 	if b.Logger != nil {
-		b.Logger.InfoContext(ctx, "worker_budget_resolved", "model", modelID, "source", limits.Source, "input_limit", effective.MaxInput, "compaction_threshold", effective.Threshold)
+		b.Logger.InfoContext(ctx, "worker_budget_resolved", "model", modelID, "source", budget.Limits.Source, "input_limit", effective.MaxInput, "compaction_threshold", effective.Threshold)
 	}
 	return ctx, effective.Threshold
 }

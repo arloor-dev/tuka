@@ -1,17 +1,20 @@
 package api
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/localsettings"
 	"github.com/arloor/tuka/daemon/internal/model"
+	"github.com/arloor/tuka/daemon/internal/model/provider/openairesponses"
 )
 
 // UpdateDefaultModel is shared by the settings endpoint and bound IM accounts.
@@ -103,6 +106,26 @@ func (s *Server) updateSettings(w http.ResponseWriter, request *http.Request) {
 			return
 		}
 	} else if hasOtherFields {
+		if patch := req.OpenCodeGo; patch != nil && patch.ThinkingLevel != nil && *patch.ThinkingLevel != "" && *patch.ThinkingLevel != model.ThinkingAuto {
+			rt := s.cfg.Runtimes["opencode-go"]
+			id := bridgeChatDefaults(rt.MainLLM).ID
+			if patch.Model != nil {
+				id = strings.TrimSpace(*patch.Model)
+			}
+			if id == "" {
+				id = cmp.Or(strings.TrimSpace(os.Getenv("OPENCODE_MODEL")), openairesponses.OpenCodeGoModel)
+			}
+			// Keep credential updates offline. The first turn resolves a fresh
+			// catalog for a new connection.
+			var catalog modelCatalog
+			if !patch.ClearAPIKey && (patch.APIKey == nil || strings.TrimSpace(*patch.APIKey) == "") {
+				catalog = s.cfg.ModelCatalogs.cachedCatalog(rt)
+			}
+			if levels := catalog.openCodeLevels(id); levels != nil && !slices.Contains(levels, *patch.ThinkingLevel) {
+				writeError(w, http.StatusBadRequest, "invalid_argument", "该模型不支持所选思考强度，请重新选择或使用模型默认")
+				return
+			}
+		}
 		if req.DefaultModel != nil {
 			s.modelChoiceMu.Lock()
 			defer s.modelChoiceMu.Unlock()
@@ -284,36 +307,35 @@ func (s *Server) updateModelChoice(w http.ResponseWriter, request *http.Request)
 	if modelID == "" {
 		modelID = defaults.ID
 	}
-	level := model.ThinkingLevel(strings.TrimSpace(req.ThinkingLevel))
-	if level == "" {
-		level = defaults.ThinkingLevel
-	}
-	if level == "" {
-		level = model.ThinkingHigh
+	requestedLevel := model.ThinkingLevel(strings.TrimSpace(req.ThinkingLevel))
+	level := cmp.Or(requestedLevel, defaults.ThinkingLevel, model.ThinkingHigh)
+	if runtimeProvider == "opencode-go" && requestedLevel == "" && (modelID != defaults.ID || defaults.ThinkingLevel == "") {
+		level = model.ThinkingAuto
 	}
 	choice := ChatModel{ID: modelID, ThinkingLevel: level}
 	if !choice.valid(request.Context(), modelRuntime.MainLLM) {
 		writeError(w, http.StatusBadRequest, "invalid_argument", "当前提供商不支持该模型或思考强度")
 		return
 	}
-	if choice.ID != defaults.ID {
+	if choice.ID != defaults.ID || runtimeProvider == "opencode-go" {
 		catalog := s.cfg.ModelCatalogs.runtimeCatalog(request.Context(), modelRuntime)
-		var matched *catalogOption
-		for i := range catalog.Models {
-			option := &catalog.Models[i]
-			if option.ID == choice.ID || slices.Contains(option.Aliases, choice.ID) {
-				matched = option
-				break
-			}
-		}
-		if matched == nil {
+		matched := catalog.lookup(choice.ID)
+		if matched == nil && choice.ID != defaults.ID {
 			writeError(w, http.StatusBadRequest, "invalid_argument", "当前提供商模型目录中不存在该模型")
 			return
 		}
-		if len(matched.Levels) > 0 && choice.ThinkingLevel != model.ThinkingAuto &&
-			!slices.Contains(matched.Levels, choice.ThinkingLevel) {
-			writeError(w, http.StatusBadRequest, "invalid_argument", "该模型不支持所选思考强度")
-			return
+		var levels []model.ThinkingLevel
+		if runtimeProvider == "opencode-go" {
+			levels = catalog.openCodeLevels(choice.ID)
+		} else if matched != nil && len(matched.Levels) > 0 {
+			levels = matched.Levels
+		}
+		if levels != nil && choice.ThinkingLevel != model.ThinkingAuto && !slices.Contains(levels, choice.ThinkingLevel) {
+			if runtimeProvider != "opencode-go" || requestedLevel != "" {
+				writeError(w, http.StatusBadRequest, "invalid_argument", "该模型不支持所选思考强度，请重新选择或使用模型默认")
+				return
+			}
+			choice.ThinkingLevel = model.ThinkingAuto
 		}
 	}
 	defaultProvider := strings.ToLower(strings.TrimSpace(req.DefaultProvider))

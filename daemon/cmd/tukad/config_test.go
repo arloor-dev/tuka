@@ -665,7 +665,7 @@ func TestOpenCodeGoIndependentSearchAndDefaults(t *testing.T) {
 					t.Error("DeepSeek search preference changed")
 				}
 			case harness.ProviderOpenCodeGo:
-				if m.Model != "deepseek-v4.1-flash" || m.BaseURL != openairesponses.OpenCodeGoBaseURL || m.APIKey != "go-fixture" || m.OpenAIOAuth || len(m.HostedTools) != 0 {
+				if m.Thinking.Level != "auto" || !m.Thinking.PreserveItems || m.Model != "deepseek-v4.1-flash" || m.BaseURL != openairesponses.OpenCodeGoBaseURL || m.APIKey != "go-fixture" || m.OpenAIOAuth || len(m.HostedTools) != 0 {
 					t.Error("incorrect OpenCode Go profile")
 				}
 				if m.WebSearchModel != tc.want || m.DeepSeekNativeSearch != (tc.want == "") {

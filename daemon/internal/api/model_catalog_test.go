@@ -121,7 +121,7 @@ func TestCatalogCacheIsolationAndOfflineRefresh(t *testing.T) {
 			return NewCatalogProfile("openai", "saved-key", upstream.URL+"/v1", "", "", "")
 		},
 	}
-	if limits := srv.cfg.ModelCatalogs.RuntimeLimits(t.Context(), runtime, "saved-model"); limits.Context != 500000 || calls.Load() != 2 {
+	if limits := srv.cfg.ModelCatalogs.RuntimeBudget(t.Context(), runtime, "saved-model").Limits; limits.Context != 500000 || calls.Load() != 2 {
 		t.Fatalf("runtime should reuse the saved catalog, not the draft: limits=%+v calls=%d", limits, calls.Load())
 	}
 	path := filepath.Join(filepath.Dir(srv.cfg.Settings.ConfigPath()), "model-catalogs", "openai.json")
@@ -213,7 +213,7 @@ func TestRuntimeCatalogAccountIsolationAndFailureBackoff(t *testing.T) {
 		{"acct-e", 272000, 244800, 6},
 	} {
 		account.Store(tc.account)
-		limits := catalogs.RuntimeLimits(t.Context(), runtime, "gpt-test")
+		limits := catalogs.RuntimeBudget(t.Context(), runtime, "gpt-test").Limits
 		got := runtime.MainLLM.CompactionThresholdFor(limits)
 		if limits.Context != tc.window || got != tc.threshold || calls.Load() != tc.calls {
 			t.Fatalf("%q: got window=%d threshold=%d calls=%d; want window=%d threshold=%d calls=%d",
@@ -256,7 +256,7 @@ func TestRuntimeCatalogKeepsStalePickerSnapshot(t *testing.T) {
 			raw := modelCatalog{Models: []catalogOption{{ID: "gpt-test"}}}
 			raw.Models[0].Limits.Context = 500000
 			saveCatalog(filepath.Join(catalogs.dir, "openai.json"), cachedCatalog{tc.version, profile.identity, tc.updated, raw})
-			if got := catalogs.RuntimeLimits(t.Context(), runtime, "gpt-test"); got.HasInputBudget() != tc.want {
+			if got := catalogs.RuntimeBudget(t.Context(), runtime, "gpt-test").Limits; got.HasInputBudget() != tc.want {
 				t.Fatalf("runtime limits=%+v, want known=%t", got, tc.want)
 			}
 		})
@@ -280,7 +280,7 @@ func TestRuntimeCatalogConcurrentColdStart(t *testing.T) {
 	c := NewModelCatalogs("")
 	results := make(chan int64, 24)
 	for range cap(results) {
-		go func() { results <- c.RuntimeLimits(t.Context(), runtime, "gpt-window").Context }()
+		go func() { results <- c.RuntimeBudget(t.Context(), runtime, "gpt-window").Limits.Context }()
 	}
 	close(gate)
 	for range cap(results) {
@@ -288,7 +288,7 @@ func TestRuntimeCatalogConcurrentColdStart(t *testing.T) {
 			t.Fatalf("unexpected window %d", got)
 		}
 	}
-	if got := c.RuntimeLimits(t.Context(), runtime, "gpt-alias"); got.Context != 256000 || got.Source != "cached" {
+	if got := c.RuntimeBudget(t.Context(), runtime, "gpt-alias").Limits; got.Context != 256000 || got.Source != "cached" {
 		t.Fatalf("alias budget: %+v", got)
 	}
 	if calls.Load() != 1 {
@@ -464,7 +464,7 @@ func TestOpenCodeGoCatalogAndLocalUsage(t *testing.T) {
 			catalogCalls.Add(1)
 			fmt.Fprint(w, `{"data":[
     {"id":"deepseek-v4.1-flash","name":"DeepSeek Flash","modalities":{"input":["text","image/png"]},"type":"chat","go":{"monthly_usage":{"go":100}},"capabilities":{"tools":{"supported":true},"reasoning":{"effort":["low","high","max"]}},"limit":{"context":1000000,"output":384000}},
-    {"id":"other","type":"chat","modalities":{"input":["text"]},"go":{"monthly_usage":{"go":10}},"capabilities":{"tools":{"supported":true}}},
+    {"id":"other","type":"chat","modalities":{"input":["text"]},"go":{"monthly_usage":{"go":10}},"capabilities":{"tools":{"supported":true},"reasoning":{"effort":["high","max"],"default":{"type":"effort","value":"max"}}},"limit":{"context":1050000,"input":922000,"output":128000}},
     {"id":"free","type":"chat","go":{"monthly_usage":null},"capabilities":{"tools":{"supported":true}}},
     {"id":"no-tool","type":"chat","go":{"monthly_usage":{"go":10}}},
     {"id":"decision","type":"decision","go":{"monthly_usage":{"go":10}},"capabilities":{"tools":{"supported":true}}}
@@ -509,7 +509,14 @@ func TestOpenCodeGoCatalogAndLocalUsage(t *testing.T) {
 	}
 	srv.cfg.OpenAIOAuthActive = true
 	srv.cfg.Runtimes = map[string]ModelRuntime{"opencode-go": {MainLLM: &adkbridge.Bridge{Backend: backend, DefaultModel: openairesponses.OpenCodeGoModel}, CatalogProfile: func() CatalogProfile { return NewCatalogProfile("opencode-go", fixture, "", "", "", "") }}}
-	got := request("POST", "/api/chat/settings/models", `{"provider":"opencode-go"}`, local, 200)
+	// An otherwise fresh v2 cache lacks the gateway's separate input cap.
+	rt := srv.cfg.Runtimes["opencode-go"]
+	profileID := rt.CatalogProfile()
+	srv.cfg.ModelCatalogs.storeLocked(profileID.source, profileID, cachedCatalog{
+		Version: 2, Identity: profileID.identity, Updated: time.Now(),
+		Catalog: modelCatalog{Models: []catalogOption{{ID: "other", Limits: model.TokenLimits{Context: 1050000}}}},
+	})
+	got := request("POST", "/api/chat/settings/models", `{"provider":"opencode-go","preferCache":true}`, local, 200)
 	var catalog modelCatalog
 	if json.Unmarshal([]byte(got), &catalog) != nil || catalog.Source != "opencode-go" || len(catalog.Models) != 2 || catalog.Models[0].ID != openairesponses.OpenCodeGoModel || catalog.Models[0].Limits.Context != 1000000 || catalog.Models[0].Limits.Output != 384000 || !slices.Equal(catalog.Models[0].Levels, []model.ThinkingLevel{"low", "high", "max"}) {
 		t.Fatal("unexpected Go catalog")
@@ -517,16 +524,26 @@ func TestOpenCodeGoCatalogAndLocalUsage(t *testing.T) {
 	if catalog.Models[0].SupportsImages == nil || !*catalog.Models[0].SupportsImages || catalog.Models[1].SupportsImages == nil || *catalog.Models[1].SupportsImages {
 		t.Fatal("incorrect image capabilities")
 	}
+	if catalog.Models[0].Default != model.ThinkingAuto || catalog.Models[1].Default != model.ThinkingMax || catalog.Models[1].Limits.InputBudget() != 922000 {
+		t.Fatalf("incorrect defaults or input limit: %+v", catalog.Models)
+	}
+	budget := srv.cfg.ModelCatalogs.RuntimeBudget(t.Context(), rt, "other")
+	if got := budget.Limits.Budget(163840, 0, 0.9, 1); got.Threshold != 829800 || got.MaxOutput != 128000 {
+		t.Fatalf("unexpected effective budget: %+v", got)
+	}
 	request("GET", "/api/chat/model-catalog?provider=opencode-go", "", remote, 200)
 	request("PUT", "/api/chat/settings/model-choice", `{"provider":"opencode-go","model":"deepseek-v4.1-flash","thinkingLevel":"medium"}`, remote, 400)
 	selected := request("PUT", "/api/chat/settings/model-choice", `{"provider":"opencode-go","model":"other","thinkingLevel":"auto"}`, remote, 200)
+	request("PUT", "/api/chat/settings", `{"opencode-go":{"model":"other","thinkingLevel":"low"}}`, local, 400)
+	request("PUT", "/api/chat/settings/model-choice", `{"provider":"opencode-go","model":"other","thinkingLevel":"low"}`, remote, 400)
+	request("POST", "/api/chat/run_sse", `{"model":"opencode-go","message":"test","chatModel":{"id":"other","thinkingLevel":"low"}}`, local, 400)
 	if got := request("GET", "/api/chat/models", "", remote, 200); !strings.Contains(got, `"supportsImages":false`) {
 		t.Fatal("text-only model advertised image support")
 	}
 	if got := request("POST", "/api/chat/run_sse", `{"model":"opencode-go","message":"test","images":[{"name":"image.png"}]}`, local, 400); !strings.Contains(got, "unsupported_capability") {
 		t.Fatal("text-only model did not reject the image before upload")
 	}
-	if !strings.Contains(selected, `"catalogProvider":"opencode-go"`) || !strings.Contains(selected, `"thinkingLevels":[]`) || catalogCalls.Load() != 1 || usageCalls.Load() != 3 {
+	if !strings.Contains(selected, `"catalogProvider":"opencode-go"`) || !strings.Contains(selected, `"thinkingLevels":["high","max"]`) || catalogCalls.Load() != 1 || usageCalls.Load() != 3 {
 		t.Fatalf("switch/cache mismatch: catalogs=%d usage=%d", catalogCalls.Load(), usageCalls.Load())
 	}
 }

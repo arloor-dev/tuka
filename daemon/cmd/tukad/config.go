@@ -263,6 +263,9 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 	}
 
 	oc := fileCfg.OpenCodeGo
+	if oc.ThinkingLevel == "" {
+		oc.ThinkingLevel = tukemodel.ThinkingAuto
+	}
 	if key := firstNonEmpty(getenv("OPENCODE_API_KEY"), oc.APIKey); key != "" {
 		maxInput := oc.MaxInputTokens
 		if maxInput <= 0 {

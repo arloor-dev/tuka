@@ -29,7 +29,6 @@ import (
 	"github.com/arloor/tuka/daemon/internal/hitl"
 	"github.com/arloor/tuka/daemon/internal/localmedia"
 	"github.com/arloor/tuka/daemon/internal/localsettings"
-	tukemodel "github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
 	"github.com/arloor/tuka/daemon/internal/model/provider/openairesponses"
 	"github.com/arloor/tuka/daemon/internal/openaioauth"
@@ -346,10 +345,10 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		}
 		modelRuntimes[id] = api.ModelRuntime{MainLLM: stack.LLM, ModelSystem: id, CatalogProfile: resolveProfile}
 		rt := modelRuntimes[id]
-		stack.LLM.ResolveLimits = func(ctx context.Context, name string) tukemodel.TokenLimits {
-			return catalogs.RuntimeLimits(ctx, rt, name)
+		stack.LLM.ResolveBudget = func(ctx context.Context, name string) adkbridge.TurnBudget {
+			return catalogs.RuntimeBudget(ctx, rt, name)
 		}
-		stack.SubagentLLM.ResolveLimits = stack.LLM.ResolveLimits
+		stack.SubagentLLM.ResolveBudget = stack.LLM.ResolveBudget
 		providers = append(providers, id)
 	}
 	app.Providers = providers
@@ -755,17 +754,17 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 					modelName = cmp.Or(defaultModel, stack.ModelName)
 					thinkingLevel = defaultThinking.Level
 				}
-				limits := catalogs.RuntimeLimits(ctx, modelRuntime, modelName)
+				budget := catalogs.RuntimeBudget(ctx, modelRuntime, modelName)
 				return contextcompact.IdleModelTarget{
 					Provider: provider,
 					BindSummary: func(ctx context.Context) context.Context {
 						if modelName != "" {
 							ctx = stack.LLM.WithTurnModel(ctx, modelName, thinkingLevel)
 						}
-						return stack.LLM.WithTurnBudget(ctx, adkbridge.TurnBudget{Limits: limits})
+						return stack.LLM.WithTurnBudget(ctx, budget)
 					},
 					Summarizer:         stack.Compaction.Summarizer,
-					HardThreshold:      stack.LLM.CompactionThresholdFor(limits),
+					HardThreshold:      stack.LLM.CompactionThresholdFor(budget.Limits),
 					EventRetentionSize: idleRetention,
 					Estimate: func(estCtx context.Context, events []*session.Event) (int, error) {
 						if modelName != "" {
