@@ -12,6 +12,11 @@ pub enum Transport {
         service: u16,
     },
 }
+impl Transport {
+    pub fn is_relay(&self) -> bool {
+        matches!(self, Transport::Direct(url) if crate::relay_transport::pin(url).is_ok())
+    }
+}
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct Profile {
     pub id: String,
@@ -213,9 +218,10 @@ impl Profile {
         format!(
             "{} · {}",
             self.name,
-            match self.transport {
+            match &self.transport {
                 Transport::Ssh { .. } => "SSH",
-                _ => "直连",
+                t if t.is_relay() => "加密中继",
+                Transport::Direct(_) => "直连",
             }
         )
     }
@@ -242,9 +248,14 @@ impl Profile {
         let from_store = token.is_empty();
         if from_store {
             let key = self.credential_key();
+            let missing_msg = if self.transport.is_relay() {
+                "未找到已保存的配对凭据，请编辑实例并重新配对"
+            } else {
+                "请编辑实例，重新填写 Token"
+            };
             token = tokio::task::spawn_blocking(move || target_secrets::load(&key))
                 .await?
-                .context("请编辑实例，重新填写 Token")?;
+                .context(missing_msg)?;
         }
         ensure!(
             !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic()),

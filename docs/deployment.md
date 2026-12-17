@@ -114,7 +114,7 @@ tar -C /mnt/c/Users/arloor/tuka/android-bff --exclude=target -cf - . | tar -C "$
 - **路由**。反代保留原始 Host（含非标准端口）和 WebSocket Upgrade。桌面端连接 `/tunnel/v2/connect`，客户端连接 `/i/<设备指纹>/e2e`，客户端外层不得携带 Authorization。业务鉴权仅在内层完成。请勿对外开放 `/_relay/`。
 - **构建与部署**：在开发机设置 `REMOTE` 为 SSH 目标，例如 `REMOTE=deploy@host.example.com ./relay/deploy.sh`。[脚本](../relay/deploy.sh) 在本机交叉编译（`CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath`），`relay/Dockerfile` 仅 `COPY --chmod=0755 build/tuka-relay`，推送 `quay.io/arloor/app:tuka-relay` 后由宿主机拉取并更新 Compose 的 `tuka-relay` 服务。禁止把源码拷到生产机或在其上编译。
 - **变更与验收**。修改环境文件后执行 `docker compose up -d --force-recreate tuka-relay`。验证本机探活、桌面端「已连接」状态、一次性配对和配对后的 SSE。中继离线设备返回 503，普通 HTTP 业务路径返回 404。若变更失败，恢复上次可用的镜像和配置。
-- **配对**。桌面端默认地址为 `https://relay.arloor.com`，自建时填写实际 HTTPS 地址。桌面端配对码有效期 5 分钟，`tukad pair` 默认 4 小时。每次生成覆盖尚未使用的旧码，重启 `tukad` 后失效。
+- **配对**。在桌面端「设置 → 远程访问 → 公网中继」填写已部署中继的 HTTPS 地址。桌面端配对码有效期 5 分钟，`tukad pair` 默认 4 小时。每次生成覆盖尚未使用的旧码，重启 `tukad` 后失效。
 
 <a id="relay-tls"></a>
 #### relay 证书权限与 HTTPS 上游

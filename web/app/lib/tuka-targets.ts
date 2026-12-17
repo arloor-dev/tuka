@@ -25,9 +25,39 @@ export interface TukaTargetStoreState {
 }
 
 export interface ParsedTukaConnectUri {
+  version: "1" | "2";
   baseUrl: string;
   token: string;
   name: string;
+}
+
+export interface RelayEndpointInfo {
+  host: string;
+  fingerprint: string;
+}
+
+export function parseRelayEndpointInfo(baseUrl: string): RelayEndpointInfo | null {
+  if (!baseUrl) return null;
+  try {
+    const parsed = new URL(baseUrl);
+    if (parsed.protocol !== "https:") return null;
+    const match = /^\/i\/([a-f0-9]{64})$/.exec(parsed.pathname);
+    if (!match) return null;
+    return { host: parsed.host, fingerprint: match[1] };
+  } catch {
+    return null;
+  }
+}
+
+export function shortRelayFingerprint(fingerprint: string): string {
+  if (fingerprint.length >= 12) {
+    return `${fingerprint.slice(0, 8)}…${fingerprint.slice(-4)}`;
+  }
+  return fingerprint;
+}
+
+export function isRelayV2Target(target: Pick<TukaTarget, "baseUrl" | "token">): boolean {
+  return target.token.startsWith("t2.") || parseRelayEndpointInfo(target.baseUrl) !== null;
 }
 
 export const BUILTIN_DEFAULT_TUKA_TARGET: TukaTarget = {
@@ -86,6 +116,12 @@ export function displayTargetEndpoint(target: TukaTarget): string {
   if (target.isDefault) {
     return "云端无头 Tuka（服务端代理，需登录）";
   }
+  if (isRelayV2Target(target)) {
+    const info = parseRelayEndpointInfo(target.baseUrl);
+    if (info) {
+      return `${info.host} · 指纹 ${shortRelayFingerprint(info.fingerprint)}`;
+    }
+  }
   return target.baseUrl || "未配置地址";
 }
 
@@ -118,8 +154,11 @@ export function parseTukaConnectUri(raw: string): ParsedTukaConnectUri | null {
       token = `t2.${pin}.${pair}.${random}`;
     } else if (version !== "1" || parsed.searchParams.has("pair") || token.startsWith("t2.")) return null;
     const name =
-      (parsed.searchParams.get("name") || "").trim() || deriveTargetName(baseUrl);
-    return { baseUrl, token, name };
+      (parsed.searchParams.get("name") || "").trim() ||
+      (version === "2"
+        ? parseRelayEndpointInfo(baseUrl)?.host || deriveTargetName(baseUrl)
+        : deriveTargetName(baseUrl));
+    return { version: version === "2" ? "2" : "1", baseUrl, token, name };
   } catch {
     return null;
   }

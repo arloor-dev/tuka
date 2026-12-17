@@ -13,6 +13,7 @@ import {
 import {
   computeHealthRetryDelayMs,
   computeSessionRetryDelayMs,
+  formatTargetOnlineMeta,
   getCachedTargetHealth,
   isConnectivityFailure,
   nextOnlineHealthCheckDelayMs,
@@ -22,6 +23,8 @@ import {
 } from "~/lib/tuka-health";
 import {
   BUILTIN_DEFAULT_TUKA_TARGET,
+  displayTargetEndpoint,
+  parseRelayEndpointInfo,
   parseTukaConnectUri,
   type TukaTarget,
 } from "~/lib/tuka-targets";
@@ -457,6 +460,37 @@ describe("v2 relay pairing", () => {
     assert.equal(parseTukaConnectUri(link + "&v=1"), null);
     assert.equal(parseTukaConnectUri(link + "&token=legacy"), null);
     assert.equal(parseTukaConnectUri(link.replace("https", "http")), null);
+  });
+
+  it("formats relay endpoint summary and online meta as end-to-end encrypted", () => {
+    const parsed = parseTukaConnectUri(link)!;
+    assert.equal(parsed.version, "2");
+    assert.deepEqual(parseRelayEndpointInfo(baseUrl), {
+      host: "relay.example",
+      fingerprint: pin,
+    });
+    const target: TukaTarget = {
+      ...BUILTIN_DEFAULT_TUKA_TARGET,
+      ...parsed,
+      isDefault: false,
+      connectionMode: "direct",
+    };
+    assert.equal(
+      displayTargetEndpoint(target),
+      `relay.example · 指纹 ${"c".repeat(8)}…${"c".repeat(4)}`,
+    );
+    assert.equal(
+      formatTargetOnlineMeta(target, {
+        targetId: target.id,
+        targetKey: "k",
+        status: "online",
+        error: null,
+        latencyMs: 38,
+        checkedAt: Date.now(),
+        consecutiveFailures: 0,
+      }),
+      "在线 · 端到端加密 (38ms)",
+    );
   });
 
   it("fails closed on a mismatched target even when proxy mode was saved", async () => {

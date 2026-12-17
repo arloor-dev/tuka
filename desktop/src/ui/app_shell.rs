@@ -6621,7 +6621,6 @@ impl TukaApp {
             .small()
             .rounded_full()
             .icon(Icon::new(IconName::Plus).small())
-            .tooltip("添加附件与切换模式")
             .dropdown_menu_with_anchor(gpui::Anchor::BottomLeft, move |mut menu, _, cx| {
                 let Some(entity) = app.upgrade() else {
                     return menu;
@@ -7840,27 +7839,6 @@ impl TukaApp {
                     s.set_value("", window, cx);
                 });
                 cx.notify();
-            }
-            RelayV2Action::SwitchToOfficialRelay => {
-                if self.confirm_discard(
-                    |this, window, cx| {
-                        this.handle_relay_v2_action(
-                            RelayV2Action::SwitchToOfficialRelay,
-                            window,
-                            cx,
-                        )
-                    },
-                    cx,
-                ) {
-                    return;
-                }
-                let payload = build_relay_official_switch_payload(true);
-                self.clear_remote_sensitive();
-                if self.api.remote.is_some() {
-                    self.confirm_settings_restart(payload, "", "", "", "取消", window, cx);
-                    return;
-                }
-                self.apply_settings_update(payload, window, cx);
             }
         }
     }
@@ -13623,7 +13601,6 @@ impl TukaApp {
             Button::new("chat-model-selector")
                 .accessibility_id("tuka.chat.model-selector")
                 .accessibility_label(format!("选择模型提供商，当前：{label}"))
-                .tooltip("切换新对话使用的模型提供商")
                 .secondary()
                 .small()
                 .rounded_full()
@@ -13690,20 +13667,10 @@ impl TukaApp {
                             .map(OpenAiOAuthAccount::display_label)
                             .unwrap_or_else(|| "ChatGPT 账号".to_string());
                         let short_label = compact_account_pill_label(&full_label);
-                        let active_plan = active_acct
-                            .as_ref()
-                        .map(|a| crate::ui::settings_view::format_openai_plan_label(&a.plan_type))
-                            .unwrap_or_default();
-                        let tip = if active_plan.is_empty() {
-                            format!("切换 ChatGPT 订阅账号（当前：{full_label}）")
-                        } else {
-                            format!("切换 ChatGPT 订阅账号（当前：{full_label} · {active_plan}）")
-                        };
                         let app_acct = cx.weak_entity();
                         Button::new("chat-openai-account-selector")
                             .accessibility_id("tuka.chat.openai-account-selector")
                             .accessibility_label(format!("切换 ChatGPT 账号，当前：{full_label}"))
-                            .tooltip(tip)
                             .secondary()
                             .small()
                             .rounded_full()
@@ -13894,11 +13861,6 @@ impl TukaApp {
                         "当前运行环境：{}，点击配置项目目录",
                         self.api.label()
                     ))
-                    .tooltip(if primary_root.is_empty() {
-                        "配置项目目录".to_string()
-                    } else {
-                        abbreviate_home(&primary_root)
-                    })
                     .ghost()
                     .xsmall()
                     .icon(

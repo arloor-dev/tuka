@@ -189,6 +189,8 @@ impl ApiClient {
                     anyhow!("实例响应超时")
                 } else if format!("{e:?}").to_lowercase().contains("certificate") {
                     anyhow!("TLS 证书校验失败，请检查证书和域名")
+                } else if self.remote.as_ref().is_some_and(|r| r.relay.is_some()) {
+                    anyhow!("目标实例离线或中继隧道未连接")
                 } else if self.remote.as_ref().is_some_and(|r| {
                     matches!(r.profile.transport, crate::targets::Transport::Ssh { .. })
                 }) {
@@ -198,7 +200,12 @@ impl ApiClient {
                 }
             })?;
         match resp.status().as_u16() {
-            401 => anyhow::bail!("401：请编辑实例并重新输入 Token"),
+            401 => {
+                if self.remote.as_ref().is_some_and(|r| r.relay.is_some()) {
+                    anyhow::bail!("401：设备授权已撤销或配对码已过期，请编辑实例并重新配对")
+                }
+                anyhow::bail!("401：请编辑实例并重新输入 Token")
+            }
             403 => anyhow::bail!("403：实例拒绝访问"),
             200 => {}
             s => anyhow::bail!("能力探测失败 HTTP {s}"),

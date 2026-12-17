@@ -26,6 +26,9 @@ data class TukaTarget(
     val usesMobileSessionAuth: Boolean
         get() = isBuiltIn
 
+    val isRelayV2: Boolean
+        get() = token.startsWith("t2.") || parseRelayEndpointInfo(baseUrl) != null
+
     val isConfigured: Boolean
         get() = normalizeTukaBaseUrl(baseUrl).isNotEmpty() &&
             (usesMobileSessionAuth || token.trim().length >= MIN_TUKA_TOKEN_LENGTH)
@@ -38,11 +41,39 @@ data class TukaTarget(
         }
 }
 
+data class RelayEndpointInfo(
+    val host: String,
+    val fingerprint: String,
+)
+
+fun parseRelayEndpointInfo(baseUrl: String): RelayEndpointInfo? {
+    val trimmed = baseUrl.trim()
+    if (trimmed.isEmpty()) return null
+    return runCatching {
+        val uri = URI(trimmed)
+        if (uri.scheme?.lowercase() != "https") return null
+        val host = uri.host?.takeIf { it.isNotBlank() } ?: return null
+        val authority = if (uri.port != -1) "$host:${uri.port}" else host
+        val match = Regex("^/i/([a-f0-9]{64})$").matchEntire((uri.rawPath ?: "").trimEnd('/'))
+            ?: return null
+        RelayEndpointInfo(host = authority, fingerprint = match.groupValues[1])
+    }.getOrNull()
+}
+
+fun shortRelayFingerprint(fingerprint: String): String =
+    if (fingerprint.length >= 12) {
+        "${fingerprint.take(8)}…${fingerprint.takeLast(4)}"
+    } else {
+        fingerprint
+    }
+
 fun displayTukaTargetEndpoint(target: TukaTarget): String =
     if (target.usesMobileSessionAuth) {
         "云端无头 Tuka（服务端代理，需登录）"
-    } else if (target.token.startsWith("t2.")) {
-        "端到端加密 · ${URI(target.baseUrl).host}"
+    } else if (target.isRelayV2) {
+        parseRelayEndpointInfo(target.baseUrl)?.let { info ->
+            "${info.host} · 指纹 ${shortRelayFingerprint(info.fingerprint)}"
+        } ?: target.baseUrl.ifBlank { "未配置地址" }
     } else {
         target.baseUrl.ifBlank { "未配置地址" }
     }
@@ -60,6 +91,7 @@ data class ParsedTukaConnectUri(
     val baseUrl: String,
     val token: String,
     val name: String,
+    val version: String = "1",
 )
 
 fun normalizeTukaBaseUrl(raw: String): String {
@@ -109,7 +141,8 @@ fun parseTukaConnectUri(raw: String): ParsedTukaConnectUri? {
     }
 
     val baseUrl = normalizeTukaBaseUrl(params["url"].orEmpty())
-    val token = when (params["v"] ?: "1") {
+    val version = params["v"] ?: "1"
+    val token = when (version) {
         "1" -> params["token"].orEmpty().trim().takeUnless { "pair" in params || it.startsWith("t2.") } ?: return null
         "2" -> {
             val pin = Regex("https://[^/]+/i/([a-f0-9]{64})").matchEntire(baseUrl)?.groupValues?.get(1) ?: return null
@@ -122,10 +155,16 @@ fun parseTukaConnectUri(raw: String): ParsedTukaConnectUri? {
     }
     val name = params["name"].orEmpty().trim()
     if (baseUrl.isEmpty() || token.length < MIN_TUKA_TOKEN_LENGTH) return null
+    val fallbackName = if (version == "2") {
+        parseRelayEndpointInfo(baseUrl)?.host ?: hostLabelFromTukaUrl(baseUrl)
+    } else {
+        hostLabelFromTukaUrl(baseUrl)
+    }
     return ParsedTukaConnectUri(
         baseUrl = baseUrl,
         token = token,
-        name = name.ifEmpty { hostLabelFromTukaUrl(baseUrl) },
+        name = name.ifEmpty { fallbackName },
+        version = version,
     )
 }
 

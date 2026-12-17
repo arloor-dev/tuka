@@ -76,10 +76,17 @@ func TestTunnelConnectURLRequiresTLS(t *testing.T) {
 	}
 }
 
-func TestZeroConfigRelayIdentity(t *testing.T) {
+func TestTunnelRequiresExplicitRelayURL(t *testing.T) {
 	store, _ := newTestSettingsStore(t)
 	ctx := t.Context()
 	_, err := store.Update(ctx, UpdateRequest{RemoteAccess: &RemoteAccessUpdateRequest{Tunnel: &TunnelUpdateRequest{Enabled: ptr(true)}}})
+	if !errors.Is(err, ErrInvalidRemoteAccess) {
+		t.Fatalf("enabling tunnel without relay URL err = %v", err)
+	}
+	_, err = store.Update(ctx, UpdateRequest{RemoteAccess: &RemoteAccessUpdateRequest{Tunnel: &TunnelUpdateRequest{
+		Enabled:  ptr(true),
+		RelayURL: ptr("https://relay.example"),
+	}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,7 +95,7 @@ func TestZeroConfigRelayIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	tun := cfg.Tunnel
-	if tun.RelayURL != DefaultRelayURL || tun.AccessToken != "" || len(tun.InstanceID) != 64 || tun.Identity == "" {
+	if tun.RelayURL != "https://relay.example" || tun.AccessToken != "" || len(tun.InstanceID) != 64 || tun.Identity == "" {
 		t.Fatal("missing auto-generated identity")
 	}
 	if err = ValidateTunnelRuntime(cfg); err != nil {

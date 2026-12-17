@@ -344,7 +344,9 @@ export async function probeTukaTarget(
           ? serverErr || "请先登录后再使用默认云端 Tuka。"
           : target.isDefault
             ? serverErr || "云端默认 Tuka 鉴权失败，请重新登录或检查服务端配置。"
-            : serverErr || "目标 Tuka 鉴权失败，请检查 Token。",
+            : target.token.startsWith("t2.")
+              ? serverErr || "本设备授权已被目标端撤销，请编辑该目标并粘贴新配对码重新配对。"
+              : serverErr || "目标 Tuka 鉴权失败，请检查 Token。",
       };
     }
     if (!capResp.ok) {
@@ -391,9 +393,11 @@ export async function probeTukaTarget(
         ? error.message
         : "无法连接到目标 Tuka 服务";
     const friendly =
-      !timedOut && effectiveConnectionMode(target) === "direct"
-        ? `${rawMsg}（请确认本机/局域网 Tuka 已启动且允许当前源访问）`
-        : rawMsg;
+      !timedOut && target.token.startsWith("t2.")
+        ? rawMsg
+        : !timedOut && effectiveConnectionMode(target) === "direct"
+          ? `${rawMsg}（请确认本机/局域网 Tuka 已启动且允许当前源访问）`
+          : rawMsg;
     return {
       status: "offline",
       latencyMs,
@@ -408,18 +412,21 @@ export async function testTukaTarget(
   signal?: AbortSignal,
 ): Promise<TukaTargetTestResult> {
   const startedAt = Date.now();
+  const isRelayV2 = target.token.startsWith("t2.");
   try {
-    const healthResp = await tukaFetch(target, "healthz", {
-      method: "GET",
-      cache: "no-store",
-      signal,
-      timeoutMs: DEFAULT_TUKA_PROBE_TIMEOUT_MS,
-    });
-    if (!healthResp.ok) {
-      return {
-        ok: false,
-        error: `健康检查失败（HTTP ${healthResp.status}）`,
-      };
+    if (!isRelayV2) {
+      const healthResp = await tukaFetch(target, "healthz", {
+        method: "GET",
+        cache: "no-store",
+        signal,
+        timeoutMs: DEFAULT_TUKA_PROBE_TIMEOUT_MS,
+      });
+      if (!healthResp.ok) {
+        return {
+          ok: false,
+          error: `健康检查失败（HTTP ${healthResp.status}）`,
+        };
+      }
     }
 
     const capResp = await tukaFetch(target, "capabilities", {
@@ -432,7 +439,9 @@ export async function testTukaTarget(
     if (capResp.status === 401 || capResp.status === 403) {
       return {
         ok: false,
-        error: "鉴权失败（Token 无效或未填写）",
+        error: isRelayV2
+          ? "配对码已过期、已被使用或授权已撤销，请在目标端重新生成配对码"
+          : "鉴权失败（Token 无效或未填写）",
       };
     }
     if (!capResp.ok) {

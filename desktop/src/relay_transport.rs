@@ -38,6 +38,30 @@ pub fn pin(base: &str) -> Result<String> {
     Ok(id.to_owned())
 }
 
+pub fn endpoint_info(base: &str) -> Option<(String, String)> {
+    let fingerprint = pin(base).ok()?;
+    let url = Url::parse(base).ok()?;
+    let host = url.host_str()?;
+    let authority = match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    };
+    Some((authority, fingerprint))
+}
+
+pub fn short_pin(fingerprint: &str) -> String {
+    if fingerprint.len() >= 12 {
+        format!("{}…{}", &fingerprint[..8], &fingerprint[fingerprint.len() - 4..])
+    } else {
+        fingerprint.to_owned()
+    }
+}
+
+pub fn format_endpoint_summary(base: &str) -> Option<String> {
+    let (host, fingerprint) = endpoint_info(base)?;
+    Some(format!("{host} · 指纹 {}", short_pin(&fingerprint)))
+}
+
 #[derive(Debug)]
 struct Pinned(String);
 impl ServerCertVerifier for Pinned {
@@ -239,6 +263,22 @@ mod tests {
         assert!(pairing(&link.replace("https:", "http:")).is_err());
         assert!(pairing(&format!("{link}&v=1")).is_err());
         assert!(pairing(&format!("{link}&token=abc")).is_err());
+        assert_eq!(
+            endpoint_info(&base),
+            Some(("relay.example".into(), id.clone()))
+        );
+        assert_eq!(
+            format_endpoint_summary(&base),
+            Some("relay.example · 指纹 bbbbbbbb…bbbb".into())
+        );
+        let p = Profile {
+            id: crate::targets::id(),
+            name: "MacMini".into(),
+            transport: Transport::Direct(base),
+            expected: String::new(),
+        };
+        assert!(p.transport.is_relay());
+        assert_eq!(p.label(), "MacMini · 加密中继");
     }
 
     #[tokio::test]

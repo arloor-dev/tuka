@@ -267,7 +267,7 @@ func TestRelayV2EndToEnd(t *testing.T) {
 	for _, mode := range []string{"token", "allowlist"} {
 		t.Run(mode, func(t *testing.T) {
 			srv, hub, admin, store := newTunnelTestServer(t)
-			cfg := tunnelConfig(t, store, localsettings.DefaultRelayURL)
+			cfg := tunnelConfig(t, store, "https://relay.example")
 			auth := "TUKA_RELAY_ACCESS_TOKENS=desk=" + token
 			if mode == "allowlist" {
 				auth = "TUKA_RELAY_ALLOWED_IDS=" + cfg.Tunnel.InstanceID

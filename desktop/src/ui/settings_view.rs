@@ -794,7 +794,7 @@ impl SettingsInputs {
             }),
             remote_relay_url: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("留空使用官方中继（https://relay.arloor.com），或填写自建 HTTPS 地址")
+                    .placeholder("填写自建中继的 HTTPS 地址，例如 https://relay.example.com")
             }),
             remote_relay_access_token: cx.new(|cx| {
                 InputState::new(window, cx)
@@ -5444,19 +5444,6 @@ pub fn mask_remote_secret(secret: &str) -> String {
 }
 
 pub const TUKA_RELAY_GITHUB_URL: &str = "https://github.com/arloor-dev/tuka/tree/master/relay";
-pub const DEFAULT_OFFICIAL_RELAY_URL: &str = "https://relay.arloor.com";
-
-pub fn is_custom_relay_url(relay_url: &str) -> bool {
-    let trimmed = relay_url.trim().trim_end_matches('/');
-    if trimmed.is_empty() {
-        return false;
-    }
-    let normalized = trimmed
-        .to_ascii_lowercase()
-        .replacen("wss://", "https://", 1);
-    let normalized = normalized.strip_suffix(":443").unwrap_or(&normalized);
-    normalized != DEFAULT_OFFICIAL_RELAY_URL
-}
 
 pub fn resolve_remote_pairing_targets(
     revealed: &RemoteTokenReveal,
@@ -5617,24 +5604,11 @@ pub fn build_remote_access_payload(
     })
 }
 
-pub fn build_relay_official_switch_payload(enabled: bool) -> serde_json::Value {
-    serde_json::json!({
-        "remoteAccess": {
-            "tunnel": {
-                "clearAccessToken": true,
-                "enabled": enabled,
-                "relayUrl": "",
-            }
-        }
-    })
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RelayV2Action {
     RefreshDevices,
     RequestRevokeDevice { id: String, label: SharedString },
     ToggleClearAccessToken(bool),
-    SwitchToOfficialRelay,
 }
 
 pub struct RemotePanelState<'a> {
@@ -6056,8 +6030,6 @@ pub fn render_remote_panel<T: 'static>(
         .map(|info| resolve_remote_pairing_targets(info, settings))
         .unwrap_or_default();
 
-    let draft_relay_url = inputs.remote_relay_url.read(cx).value().trim().to_string();
-
     // -------------------------------------------------------------------------
     // Card 1 (Preferred): 公网中继
     // -------------------------------------------------------------------------
@@ -6078,7 +6050,7 @@ pub fn render_remote_panel<T: 'static>(
             .child(
                 a11y_label(
                     "remote-relay-readme-hint",
-                    "端到端加密传输，中继节点无法读取对话明文。支持官方公共中继或自建中继。",
+                    "端到端加密传输，中继节点无法读取对话明文。请填写自建中继的 HTTPS 地址。",
                 )
                 .flex_1()
                 .min_w(px(240.))
@@ -6097,8 +6069,6 @@ pub fn render_remote_panel<T: 'static>(
     );
 
     if let Some((detail, dot_color, is_err)) = tunnel_detail_banner {
-        let show_v2_self_hosted_recovery =
-            is_err && is_custom_relay_url(&tunnel_cfg.relay_url);
         let mut status_content = v_flex().flex_1().min_w_0().gap_2().child(
             a11y_status("remote-tunnel-status", detail.clone(), detail)
                 .w_full()
@@ -6106,8 +6076,7 @@ pub fn render_remote_panel<T: 'static>(
                 .text_xs()
                 .text_color(theme.foreground),
         );
-        if show_v2_self_hosted_recovery {
-            let switch_official = on_relay_v2_action.clone();
+        if is_err {
             status_content = status_content
                 .child(
                     div()
@@ -6120,22 +6089,6 @@ pub fn render_remote_panel<T: 'static>(
                         .items_center()
                         .gap_2()
                         .flex_wrap()
-                        .child(
-                            Button::new("remote-v2-error-use-official")
-                                .accessibility_id("tuka.settings.remote.v2-error-use-official")
-                                .secondary()
-                                .xsmall()
-                                .disabled(state.saving)
-                                .label("改用官方中继并清除令牌")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    switch_official(
-                                        this,
-                                        RelayV2Action::SwitchToOfficialRelay,
-                                        window,
-                                        cx,
-                                    );
-                                })),
-                        )
                         .child(
                             Button::new("remote-v2-error-readme")
                                 .link()
@@ -6172,40 +6125,17 @@ pub fn render_remote_panel<T: 'static>(
         );
     }
 
-    let draft_is_custom = is_custom_relay_url(&draft_relay_url);
-    let relay_entity = inputs.remote_relay_url.clone();
-    let reset_token = on_relay_v2_action.clone();
     let has_access_token = tunnel_cfg.has_access_token;
-    let mut relay_label_row = h_flex()
+    let relay_label_row = h_flex()
         .w_full()
         .items_center()
         .justify_between()
         .gap_2()
         .child(
-            a11y_label("remote-tunnel-relay-label", "中继地址（可选）")
+            a11y_label("remote-tunnel-relay-label", "中继地址")
                 .text_xs()
                 .font_medium(),
         );
-    if draft_is_custom {
-        relay_label_row = relay_label_row.child(
-            Button::new("remote-v2-reset-official-relay")
-                .secondary()
-                .xsmall()
-                .label("恢复官方中继")
-                .disabled(state.saving)
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    reset_token(
-                        this,
-                        RelayV2Action::ToggleClearAccessToken(has_access_token),
-                        window,
-                        cx,
-                    );
-                    relay_entity.update(cx, |s, cx| {
-                        s.set_value(DEFAULT_OFFICIAL_RELAY_URL, window, cx);
-                    });
-                })),
-        );
-    }
     relay_form = relay_form.child(
         v_flex()
             .gap_1()
@@ -6214,15 +6144,7 @@ pub fn render_remote_panel<T: 'static>(
             .child(
                 a11y_label(
                     "remote-tunnel-v2-relay-helper",
-                    if draft_is_custom {
-                        format!(
-                            "恢复为 {DEFAULT_OFFICIAL_RELAY_URL} 时将清除自建中继令牌，保存后生效。"
-                        )
-                    } else {
-                        format!(
-                            "留空默认连接 {DEFAULT_OFFICIAL_RELAY_URL}，也可填写自建中继的 HTTPS 地址。"
-                        )
-                    },
+                    "填写自建中继的 HTTPS 地址（例如 https://relay.example.com）；更换地址时请同时更换或清除旧令牌。",
                 )
                 .w_full()
                 .min_w_0()
@@ -7672,11 +7594,9 @@ pub fn render_macos_permissions_content<T: 'static>(
 mod tests {
     use super::{
         CodexUsage, DEEPSEEK_WEB_SEARCH_MODE_HOSTED, DEEPSEEK_WEB_SEARCH_MODE_NATIVE,
-        DEFAULT_OFFICIAL_RELAY_URL, OpenCodeUsage, SettingsTab, UsageLevel, UsageRefresh,
-        accept_remote_sensitive_response, build_relay_official_switch_payload,
-        build_remote_access_payload,
-        format_openai_plan_label, format_wrapped_mono_display,
-        format_tukad_pair_command, installed_tukad_pair_command, is_custom_relay_url, mask_remote_secret,
+        OpenCodeUsage, SettingsTab, UsageLevel, UsageRefresh, accept_remote_sensitive_response,
+        build_remote_access_payload, format_openai_plan_label, format_wrapped_mono_display,
+        format_tukad_pair_command, installed_tukad_pair_command, mask_remote_secret,
         move_deepseek_web_search_priority, normalize_deepseek_web_search_mode,
         normalize_deepseek_web_search_priority, resolve_remote_pairing_targets,
         usage_level,
@@ -7998,24 +7918,6 @@ mod tests {
             installed_tukad_pair_command("windows", true),
             r"%LOCALAPPDATA%\Programs\Tuka\tukad.exe pair --ttl 4h"
         );
-    }
-
-    #[test]
-    fn official_relay_switch_clears_credentials() {
-        assert!(!is_custom_relay_url(""));
-        assert!(!is_custom_relay_url("   "));
-        assert!(!is_custom_relay_url(DEFAULT_OFFICIAL_RELAY_URL));
-        assert!(!is_custom_relay_url("HTTPS://RELAY.ARLOOR.COM:443/"));
-        assert!(!is_custom_relay_url("wss://relay.arloor.com"));
-        assert!(is_custom_relay_url("https://relay.example.com"));
-        assert!(is_custom_relay_url("https://relay.arloor.com:8443"));
-
-        let switch_official = build_relay_official_switch_payload(true);
-        let ra2 = switch_official["remoteAccess"].as_object().unwrap();
-        assert_eq!(ra2.len(), 1);
-        assert_eq!(ra2["tunnel"]["clearAccessToken"], serde_json::json!(true));
-        assert_eq!(ra2["tunnel"]["enabled"], serde_json::json!(true));
-        assert_eq!(ra2["tunnel"]["relayUrl"], serde_json::json!(""));
     }
 
     #[test]

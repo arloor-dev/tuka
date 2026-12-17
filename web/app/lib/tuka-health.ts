@@ -223,9 +223,11 @@ export function formatTargetOnlineMeta(
   }
   const base = target.isDefault
     ? "在线 · 云端实例"
-    : effectiveConnectionMode(target) === "direct"
-      ? "在线 · 本地直连"
-      : "在线 · 远程代理";
+    : target.token.startsWith("t2.")
+      ? "在线 · 端到端加密"
+      : effectiveConnectionMode(target) === "direct"
+        ? "在线 · 本地直连"
+        : "在线 · 远程代理";
   if (typeof entry.latencyMs === "number" && entry.latencyMs > 0) {
     return `${base} (${entry.latencyMs}ms)`;
   }

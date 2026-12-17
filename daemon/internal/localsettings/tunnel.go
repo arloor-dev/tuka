@@ -76,7 +76,7 @@ func IsValidHex64(s string) bool { return hex64Pattern.MatchString(s) }
 func NormalizeTunnelRelayURL(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return "", invalidRemoteAccess("隧道 Relay 地址不能为空")
+		return "", invalidRemoteAccess("请填写自建中继的 HTTPS 地址")
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil {
@@ -217,9 +217,6 @@ func applyRemoteAccessConfigUpdate(cfg *FileConfig, patch RemoteAccessUpdateRequ
 	if tp.RelayURL != nil {
 		t.RelayURL = strings.TrimSpace(*tp.RelayURL)
 	}
-	if t.RelayURL == "" {
-		t.RelayURL = DefaultRelayURL
-	}
 	relay, err := NormalizeTunnelRelayURL(t.RelayURL)
 	if err != nil {
 		return err
@@ -253,8 +250,6 @@ func TunnelConnectURL(relayURL string) (string, error) {
 	}
 	return strings.Replace(normalized, "https://", "wss://", 1) + "/tunnel/v2/connect", nil
 }
-
-const DefaultRelayURL = "https://relay.arloor.com"
 
 func (t TunnelConfig) DeviceKey() (*ecdsa.PrivateKey, string, error) {
 	der, err := base64.StdEncoding.DecodeString(t.Identity)

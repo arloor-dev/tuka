@@ -105,7 +105,7 @@ func TestParsePairingTTL(t *testing.T) {
 
 func pairingConfig(t *testing.T, s *Server) localsettings.RemoteAccessConfig {
 	t.Helper()
-	if _, err := s.cfg.Settings.Update(t.Context(), localsettings.UpdateRequest{RemoteAccess: &localsettings.RemoteAccessUpdateRequest{Tunnel: &localsettings.TunnelUpdateRequest{Enabled: boolPtr(true)}}}); err != nil {
+	if _, err := s.cfg.Settings.Update(t.Context(), localsettings.UpdateRequest{RemoteAccess: &localsettings.RemoteAccessUpdateRequest{Tunnel: &localsettings.TunnelUpdateRequest{Enabled: boolPtr(true), RelayURL: strPtr("https://relay.example")}}}); err != nil {
 		t.Fatal(err)
 	}
 	cfg, err := s.cfg.Settings.RemoteAccess(t.Context())

@@ -217,13 +217,21 @@ class AgentRepository(
                 baseUrl = normalized,
                 token = trimmedToken,
             )
-            if (!trimmedToken.startsWith("t2.")) execute(Request.Builder().url("${probeTarget.baseUrl}/healthz").get().build(), client = probeClient)
-            val capReq = Request.Builder()
-                .url("${probeTarget.baseUrl}/api/chat/capabilities")
-                .withTukaAuth(probeTarget)
-                .get()
-                .build()
-            json.decodeFromString<TukaCapabilitiesResponse>(execute(capReq, client = probeClient))
+            val isRelayV2 = trimmedToken.startsWith("t2.")
+            try {
+                if (!isRelayV2) execute(Request.Builder().url("${probeTarget.baseUrl}/healthz").get().build(), client = probeClient)
+                val capReq = Request.Builder()
+                    .url("${probeTarget.baseUrl}/api/chat/capabilities")
+                    .withTukaAuth(probeTarget)
+                    .get()
+                    .build()
+                json.decodeFromString<TukaCapabilitiesResponse>(execute(capReq, client = probeClient))
+            } catch (e: ApiException) {
+                if (isRelayV2 && e.statusCode == 401) {
+                    throw ApiException("配对码已过期、已被使用或授权已撤销，请在目标端重新生成配对码", statusCode = 401)
+                }
+                throw e
+            }
         }
 
     suspend fun getCapabilities(target: TukaTarget = requireTarget()): TukaCapabilitiesResponse =
@@ -233,7 +241,14 @@ class AgentRepository(
                 .withTukaAuth(target)
                 .get()
                 .build()
-            json.decodeFromString<TukaCapabilitiesResponse>(execute(request, client = probeClient))
+            try {
+                json.decodeFromString<TukaCapabilitiesResponse>(execute(request, client = probeClient))
+            } catch (e: ApiException) {
+                if (target.isRelayV2 && e.statusCode == 401) {
+                    throw ApiException("本设备授权已被目标端撤销，请编辑该目标并粘贴新配对码重新配对", statusCode = 401)
+                }
+                throw e
+            }
         }
 
     suspend fun listSessions(

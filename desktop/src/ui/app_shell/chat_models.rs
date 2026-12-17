@@ -219,9 +219,6 @@ impl TukaApp {
         let model = Button::new("chat-model-id")
             .accessibility_id("tuka.chat.model-id")
             .accessibility_label(format!("{provider_name} 对话模型：{id}"))
-            .tooltip(format!(
-                "{provider_name} · {id}，仅对本对话的下一条及后续消息生效"
-            ))
             .secondary()
             .small()
             .rounded_full()
@@ -325,7 +322,6 @@ impl TukaApp {
                 "思考强度：{}",
                 thinking_level_label(&current.thinking_level)
             ))
-            .tooltip("调整下一条及后续消息的思考强度")
             .secondary()
             .small()
             .rounded_full()

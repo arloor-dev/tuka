@@ -37,15 +37,34 @@ impl Drop for Instances {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FormMode {
+    Pair,
+    Direct,
+    Ssh,
+}
+
+#[derive(Clone)]
+struct ParsedPair {
+    raw: String,
+    base_url: String,
+    relay_host: String,
+    fingerprint: String,
+    token: String,
+}
+
 struct Form {
-    prefilled: Option<String>,
+    mode: FormMode,
+    parsed_pair: Option<ParsedPair>,
+    pair_error: Option<String>,
+    auto_filled_name: Option<String>,
     _changes: Vec<Subscription>,
     original: Option<Profile>,
-    ssh: bool,
     plain: bool,
     save_token: bool,
     name: Entity<InputState>,
     address: Entity<InputState>,
+    ssh_host: Entity<InputState>,
     port: Entity<InputState>,
     service: Entity<InputState>,
     token: Entity<InputState>,
@@ -53,8 +72,21 @@ struct Form {
 }
 
 impl Form {
+    fn is_relay_edit(&self) -> bool {
+        self.original
+            .as_ref()
+            .is_some_and(|p| p.transport.is_relay())
+    }
+
+    fn original_relay_info(&self) -> Option<(String, String)> {
+        let Transport::Direct(url) = &self.original.as_ref()?.transport else {
+            return None;
+        };
+        crate::relay_transport::endpoint_info(url)
+    }
+
     fn needs_plain_http_warning(&self, cx: &App) -> bool {
-        if self.ssh {
+        if self.mode != FormMode::Direct {
             return false;
         }
         let raw = self.address.read(cx).value();
@@ -70,12 +102,37 @@ impl Form {
             !name.is_empty() && name.chars().count() <= 50,
             "请填写实例名称（1–50 字）"
         );
-        let address = get(&self.address);
+
+        if self.mode == FormMode::Pair {
+            if let Some(old) = &self.original {
+                let mut p = old.clone();
+                p.name = name;
+                if let Some(parsed) = &self.parsed_pair {
+                    p.transport = Transport::Direct(parsed.base_url.clone());
+                    return Ok((p, parsed.token.clone()));
+                }
+                return Ok((p, String::new()));
+            }
+            let parsed = self
+                .parsed_pair
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("请先粘贴有效的公网中继配对链接"))?;
+            let p = Profile {
+                id: targets::id(),
+                name,
+                transport: Transport::Direct(parsed.base_url.clone()),
+                expected: String::new(),
+            };
+            return Ok((p, parsed.token.clone()));
+        }
+
         let token = get(&self.token);
-        let transport = if self.ssh {
+        let transport = if self.mode == FormMode::Ssh {
+            let host = get(&self.ssh_host);
+            ensure!(!host.is_empty(), "请填写 SSH 主机");
             let port = get(&self.port);
             Transport::Ssh {
-                host: address,
+                host,
                 port: if port.is_empty() {
                     None
                 } else {
@@ -89,7 +146,12 @@ impl Form {
                     .map_err(|_| anyhow::anyhow!("远端服务端口必须为 1–65535 的整数"))?,
             }
         } else {
+            let address = get(&self.address);
             let url = targets::normalize(&address)?;
+            ensure!(
+                crate::relay_transport::pin(&url).is_err(),
+                "公网中继地址需通过配对链接添加，请切换到「配对连接」标签页"
+            );
             ensure!(
                 self.plain || url.starts_with("https://") || crate::http::is_loopback_uri(&url),
                 "非回环 HTTP 会明文发送 Token 和配置，请先勾选下方风险确认，或改用 HTTPS / SSH"
@@ -152,7 +214,9 @@ fn format_version(version: &str) -> String {
 
 fn format_transport_address(transport: &Transport) -> String {
     match transport {
-        Transport::Direct(url) => url.clone(),
+        Transport::Direct(url) => {
+            crate::relay_transport::format_endpoint_summary(url).unwrap_or_else(|| url.clone())
+        }
         Transport::Ssh {
             host,
             port,
@@ -164,10 +228,18 @@ fn format_transport_address(transport: &Transport) -> String {
     }
 }
 
+fn format_fingerprint_two_lines(fingerprint: &str) -> String {
+    if fingerprint.len() == 64 {
+        format!("{}\n{}", &fingerprint[..32], &fingerprint[32..])
+    } else {
+        fingerprint.to_owned()
+    }
+}
+
 fn transport_badge_label(transport: &Transport) -> &'static str {
     match transport {
         Transport::Ssh { .. } => "SSH",
-        Transport::Direct(url) if crate::relay_transport::pin(url).is_ok() => "Relay",
+        t if t.is_relay() => "端到端加密",
         Transport::Direct(_) => "直连",
     }
 }
@@ -175,11 +247,19 @@ fn transport_badge_label(transport: &Transport) -> &'static str {
 fn transport_icon(transport: &Transport) -> IconName {
     match transport {
         Transport::Ssh { .. } => IconName::Terminal,
+        t if t.is_relay() => IconName::Shield,
         Transport::Direct(_) => IconName::Globe,
     }
 }
 
-fn rewrite_form_error(raw: String) -> String {
+fn rewrite_form_error(raw: String, is_relay: bool, is_pairing: bool) -> String {
+    if is_relay && raw.contains("401") {
+        return if is_pairing {
+            "401：配对码已过期、已被使用或无效，请在目标端重新生成配对码".into()
+        } else {
+            "401：设备授权已被目标端撤销，请编辑实例并粘贴新配对码重新配对".into()
+        };
+    }
     if raw.contains("401") && raw.contains("请编辑实例") {
         return "401：Token 无效或已过期，请核对后重试".into();
     }
@@ -444,27 +524,41 @@ impl TukaApp {
     fn edit_instance(
         &mut self,
         p: Option<Profile>,
-        ssh: bool,
+        initial_mode: FormMode,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let is_edit = p.is_some();
-        let (mut host, mut port, mut service) = (String::new(), String::new(), "18789".to_owned());
+        let mode = match &p {
+            Some(profile) => match &profile.transport {
+                Transport::Ssh { .. } => FormMode::Ssh,
+                t if t.is_relay() => FormMode::Pair,
+                Transport::Direct(_) => FormMode::Direct,
+            },
+            None => initial_mode,
+        };
+        let (mut direct_url, mut ssh_host, mut port, mut service) = (
+            String::new(),
+            String::new(),
+            String::new(),
+            "18789".to_owned(),
+        );
         let mut name = String::new();
         let mut plain = false;
         if let Some(p) = &p {
             name = p.name.clone();
             match &p.transport {
                 Transport::Direct(url) => {
-                    host = url.clone();
-                    plain = host.starts_with("http://") && !crate::http::is_loopback_uri(&host);
+                    direct_url = url.clone();
+                    plain = direct_url.starts_with("http://")
+                        && !crate::http::is_loopback_uri(&direct_url);
                 }
                 Transport::Ssh {
                     host: h,
                     port: p,
                     service: s,
                 } => {
-                    host = h.clone();
+                    ssh_host = h.clone();
                     port = p.map(|n| n.to_string()).unwrap_or_default();
                     service = s.to_string()
                 }
@@ -483,45 +577,39 @@ impl TukaApp {
         } else {
             "输入远端实例 Token"
         };
+        let pair_placeholder = if is_edit {
+            "粘贴新的 tuka://connect?v=2... 配对链接"
+        } else {
+            "粘贴 tuka://connect?v=2... 配对链接"
+        };
         let mut form = Form {
-            prefilled: None,
+            mode,
+            parsed_pair: None,
+            pair_error: None,
+            auto_filled_name: None,
             _changes: vec![],
-            ssh,
             plain,
             save_token: true,
             name: input("例如：上海生产节点、开发机", name, false),
-            address: input(
-                if ssh {
-                    "SSH Host 或 user@host"
-                } else {
-                    "https://host 或 Relay 完整地址"
-                },
-                host,
-                false,
-            ),
+            address: input("https://host 或 http://192.168.x.x:18789", direct_url, false),
+            ssh_host: input("SSH Host 或 user@host", ssh_host, false),
             port: input("留空使用 SSH 默认配置", port, false),
             service: input("默认 18789", service, false),
             token: input(token_placeholder, String::new(), true),
-            pair: input("粘贴 tuka://connect?... 配对链接", String::new(), false),
+            pair: input(pair_placeholder, String::new(), false),
             original: p,
         };
-        for watched in [&form.address, &form.port, &form.service] {
+        for watched in [&form.address, &form.ssh_host, &form.port, &form.service] {
             form._changes.push(cx.subscribe_in(
                 watched,
                 window,
                 |a, _, event: &InputEvent, w, cx| match event {
                     InputEvent::Change => {
                         if let Some(f) = &mut a.instances.form {
-                            if f.prefilled.take().as_deref()
-                                == Some(f.address.read(cx).value().as_ref())
-                            {
-                                cx.notify();
-                                return;
-                            }
                             if !f.needs_plain_http_warning(cx) {
                                 f.plain = false;
                             }
-                            if f.original.is_some() {
+                            if f.original.is_some() && f.mode != FormMode::Pair {
                                 f.token.update(cx, |s, cx| s.set_value("", w, cx));
                             }
                             cx.notify();
@@ -552,10 +640,19 @@ impl TukaApp {
         form._changes.push(cx.subscribe_in(
             &form.pair,
             window,
-            |a, _, event: &InputEvent, w, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    a.import_pair(w, cx);
+            |a, _, event: &InputEvent, w, cx| match event {
+                InputEvent::Change => a.sync_pair_input(w, cx),
+                InputEvent::PressEnter { .. } if a.instances.task.is_none() => {
+                    a.sync_pair_input(w, cx);
+                    if a.instances
+                        .form
+                        .as_ref()
+                        .is_some_and(|f| f.parsed_pair.is_some())
+                    {
+                        a.submit_instance(true, cx);
+                    }
                 }
+                _ => {}
             },
         ));
         self.instances.form = Some(form);
@@ -563,47 +660,123 @@ impl TukaApp {
         cx.notify()
     }
 
-    fn import_pair(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    fn sync_pair_input(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(f) = &mut self.instances.form else {
             return;
         };
-        let raw = f.pair.read(cx).value().to_string();
-        if raw.trim().is_empty() {
-            self.instances.notice = Some((NoticeTone::Warning, "请先粘贴配对链接".into()));
+        let raw = f.pair.read(cx).value().trim().to_string();
+        if raw.is_empty() {
+            f.parsed_pair = None;
+            f.pair_error = None;
             cx.notify();
+            return;
+        }
+        if f.parsed_pair.as_ref().is_some_and(|p| p.raw == raw) {
             return;
         }
         match targets::pairing(&raw) {
             Ok((name, url, token)) => {
-                f.plain = false;
-                f.prefilled = Some(url.clone());
-                for (e, v) in [
-                    (&f.name, name),
-                    (&f.address, url),
-                    (&f.token, token),
-                    (&f.pair, String::new()),
-                ] {
-                    e.update(cx, |s, cx| s.set_value(v, w, cx))
+                if token.starts_with("t2.") {
+                    let Some((relay_host, fingerprint)) =
+                        crate::relay_transport::endpoint_info(&url)
+                    else {
+                        f.parsed_pair = None;
+                        f.pair_error = Some("配对链接中的中继地址无效".into());
+                        cx.notify();
+                        return;
+                    };
+                    if let Some((_, old_pin)) = f.original_relay_info()
+                        && old_pin != fingerprint
+                    {
+                        f.parsed_pair = None;
+                        f.pair_error = Some(
+                            "该配对链接属于另一台设备（设备指纹不匹配），如需连接新设备请返回添加新实例"
+                                .into(),
+                        );
+                        cx.notify();
+                        return;
+                    }
+                    let suggested = if name.trim().is_empty() {
+                        relay_host.clone()
+                    } else {
+                        name.trim().to_string()
+                    };
+                    if f.original.is_none() {
+                        let current_name = f.name.read(cx).value().trim().to_string();
+                        let should_autofill = current_name.is_empty()
+                            || f.auto_filled_name.as_deref() == Some(current_name.as_str());
+                        if should_autofill {
+                            f.auto_filled_name = Some(suggested.clone());
+                            let name_input = f.name.clone();
+                            name_input.update(cx, |s, cx| s.set_value(suggested.clone(), w, cx));
+                        }
+                    }
+                    f.parsed_pair = Some(ParsedPair {
+                        raw,
+                        base_url: url,
+                        relay_host,
+                        fingerprint,
+                        token,
+                    });
+                    f.pair_error = None;
+                    self.instances.notice = None;
+                } else if f.original.is_none() {
+                    // Legacy v=1 direct/LAN link pasted into Pair tab -> smoothly switch to Direct tab.
+                    f.mode = FormMode::Direct;
+                    f.parsed_pair = None;
+                    f.pair_error = None;
+                    f.plain = false;
+                    for (e, v) in [
+                        (&f.name, name),
+                        (&f.address, url),
+                        (&f.token, token),
+                        (&f.pair, String::new()),
+                    ] {
+                        e.update(cx, |s, cx| s.set_value(v, w, cx));
+                    }
+                    self.instances.notice = Some((
+                        NoticeTone::Info,
+                        "已识别局域网 / HTTP(S) 直连链接，已自动切换到「HTTP(S) 直连」并预填"
+                            .into(),
+                    ));
+                } else {
+                    f.parsed_pair = None;
+                    f.pair_error =
+                        Some("当前为端到端加密中继实例，请粘贴公网中继（v=2）配对链接".into());
                 }
-                self.instances.notice = Some((
-                    NoticeTone::Success,
-                    "已从配对链接预填，请核对目标地址后测试连接或保存".into(),
-                ));
             }
-            Err(_) => {
-                self.instances.notice = Some((
-                    NoticeTone::Danger,
-                    "配对链接格式无效，请检查是否完整复制了 tuka://connect 链接".into(),
+            Err(err) => {
+                f.parsed_pair = None;
+                f.pair_error = Some(format!(
+                    "配对链接格式无效（{}），请完整复制 tuka://connect 链接",
+                    err
                 ));
             }
         }
-        cx.notify()
+        cx.notify();
+    }
+
+    fn clear_pair_input(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(f) = &mut self.instances.form else {
+            return;
+        };
+        f.parsed_pair = None;
+        f.pair_error = None;
+        let pair_input = f.pair.clone();
+        pair_input.update(cx, |s, cx| s.set_value("", w, cx));
+        self.instances.notice = None;
+        cx.notify();
     }
 
     fn submit_instance(&mut self, save: bool, cx: &mut Context<Self>) {
         let Some(f) = &self.instances.form else {
             return;
         };
+        let is_pair_mode = f.mode == FormMode::Pair;
+        let is_relay_target = is_pair_mode || f.is_relay_edit();
+        if is_pair_mode && !save {
+            return;
+        }
         let (mut p, token) = match f.profile(cx) {
             Ok(v) => v,
             Err(e) => {
@@ -617,22 +790,32 @@ impl TukaApp {
             return cx.notify();
         }
         let old = f.original.clone();
-        let remember = f.save_token;
+        let remember = if is_pair_mode { true } else { f.save_token };
         let supplied = !token.is_empty();
         if save
-            && old
-                .as_ref()
-                .is_some_and(|o| o.transport == p.transport && o.name != p.name)
+            && old.as_ref().is_some_and(|o| o.transport == p.transport)
             && !supplied
         {
-            self.persist_profile(p, cx);
+            if old.as_ref().is_some_and(|o| o.name != p.name) {
+                self.persist_profile(p, cx);
+            } else {
+                self.return_to_instances_list(cx);
+            }
             return;
         }
+        let is_v2_pairing = token.starts_with("t2.");
         let profile = p.clone();
         let job = self.rt.spawn(async move { profile.connect(token).await });
         let task_id = job.id();
         self.instances.task = Some(job.abort_handle());
-        self.instances.notice = Some((NoticeTone::Info, "正在验证连接与目标实例能力…".into()));
+        self.instances.notice = Some((
+            NoticeTone::Info,
+            if is_v2_pairing {
+                "正在与目标设备完成端到端加密配对…".into()
+            } else {
+                "正在验证连接与目标实例能力…".into()
+            },
+        ));
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = job.await;
@@ -698,7 +881,13 @@ impl TukaApp {
                                         } else {
                                             this.instances.notice = Some((
                                                 NoticeTone::Warning,
-                                                "凭据仅本次有效，下次连接需重新输入 Token".into(),
+                                                if is_v2_pairing {
+                                                    "无法写入系统凭据库，本次连接关闭后需重新配对"
+                                                        .into()
+                                                } else {
+                                                    "凭据仅本次有效，下次连接需重新输入 Token"
+                                                        .into()
+                                                },
                                             ));
                                             cx.notify()
                                         }
@@ -712,8 +901,10 @@ impl TukaApp {
                         }
                     }
                     Ok(Err(e)) => {
-                        this.instances.notice =
-                            Some((NoticeTone::Danger, rewrite_form_error(e.to_string())));
+                        this.instances.notice = Some((
+                            NoticeTone::Danger,
+                            rewrite_form_error(e.to_string(), is_relay_target, is_v2_pairing),
+                        ));
                     }
                     Err(_) => {
                         this.instances.notice =
@@ -768,17 +959,21 @@ impl TukaApp {
             return cx.notify();
         }
         let name = p.name.clone();
+        let is_relay = p.transport.is_relay();
+        let desc = if is_relay {
+            "将移除该远端实例在本机保存的设备凭据、窗口偏好与草稿。如需彻底吊销授权，请在目标端「已配对设备」中撤销。"
+        } else {
+            "将永久移除该远端实例在本机保存的凭据、窗口偏好、草稿与暂停队列，不会删除远端服务器上的任何数据。"
+        };
         let entity = cx.weak_entity();
         window.open_alert_dialog(cx, move |alert, _, _| {
             let entity = entity.clone();
             let profile = p.clone();
             alert
-                .title(format!("删除实例「{name}」？"))
-                .description(
-                    "将永久移除该实例在本机保存的凭据、窗口偏好、草稿与暂停队列，不会删除远端服务器上的任何数据。",
-                )
+                .title(format!("移除实例「{name}」？"))
+                .description(desc)
                 .confirm()
-                .ok_text("删除实例")
+                .ok_text("移除实例")
                 .ok_variant(ButtonVariant::Danger)
                 .cancel_text("取消")
                 .on_ok(move |_, _, cx| {
@@ -1029,21 +1224,14 @@ impl TukaApp {
 
         let (header_title, is_form) = match &panel.form {
             Some(f) if f.original.is_some() => (
-                if f.ssh {
-                    "编辑 SSH 实例"
-                } else {
-                    "编辑 HTTP(S) / Relay 实例"
+                match f.mode {
+                    FormMode::Pair => "编辑加密中继实例",
+                    FormMode::Direct => "编辑 HTTP(S) 实例",
+                    FormMode::Ssh => "编辑 SSH 实例",
                 },
                 true,
             ),
-            Some(f) => (
-                if f.ssh {
-                    "添加 SSH 实例"
-                } else {
-                    "添加 HTTP(S) / Relay 实例"
-                },
-                true,
-            ),
+            Some(_) => ("添加远端实例", true),
             None => ("实例管理", false),
         };
 
@@ -1101,139 +1289,515 @@ impl TukaApp {
             );
 
         let (body, footer) = if let Some(f) = &panel.form {
-            let show_plain_warning = f.needs_plain_http_warning(cx) || f.plain;
-            let mut form_body = v_flex().w_full().gap_3().child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(if f.ssh {
-                        "通过系统 OpenSSH 建立本地加密转发，自动复用已有密钥、SSH Agent 与已验证主机。"
-                    } else {
-                        "直连局域网 / HTTPS 实例或通过 tuka-relay 访问，请核对目标地址再保存。"
-                    }),
-            );
+            let is_edit = f.original.is_some();
+            let mut form_body = v_flex().w_full().gap_3();
 
-            if !f.ssh && f.original.is_none() {
-                form_body = form_body.child(
-                    v_flex()
-                        .gap_1()
+            // Mode segmented control (only when adding a new instance)
+            if !is_edit {
+                let active_mode = f.mode;
+                let mut tabs = h_flex()
+                    .w_full()
+                    .p_1()
+                    .gap_1()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(card_border)
+                    .bg(theme.sidebar);
+                for (mode, id, label, icon) in [
+                    (FormMode::Pair, "mode-pair", "配对连接", IconName::Shield),
+                    (FormMode::Direct, "mode-direct", "HTTP(S) 直连", IconName::Globe),
+                    (FormMode::Ssh, "mode-ssh", "SSH 隧道", IconName::Terminal),
+                ] {
+                    let active = active_mode == mode;
+                    tabs = tabs.child(
+                        h_flex()
+                            .id(id)
+                            .role(Role::Tab)
+                            .aria_label(label)
+                            .aria_selected(active)
+                            .focusable()
+                            .tab_stop(true)
+                            .cursor_pointer()
+                            .flex_1()
+                            .items_center()
+                            .justify_center()
+                            .gap_1p5()
+                            .px_2()
+                            .py_1p5()
+                            .rounded_md()
+                            .when(active, |el| {
+                                el.bg(theme.popover)
+                                    .border_1()
+                                    .border_color(card_border)
+                                    .text_color(theme.foreground)
+                            })
+                            .when(!active, |el| {
+                                el.text_color(theme.muted_foreground)
+                                    .hover(|s| s.bg(theme.secondary.opacity(0.6)))
+                            })
+                            .on_click(cx.listener(move |a, _, _, cx| {
+                                if let Some(f) = &mut a.instances.form {
+                                    f.mode = mode;
+                                    a.instances.notice = None;
+                                }
+                                cx.notify();
+                            }))
+                            .child(Icon::new(icon).xsmall().text_color(if active {
+                                theme.primary
+                            } else {
+                                theme.muted_foreground
+                            }))
+                            .child(div().text_xs().font_medium().child(label)),
+                    );
+                }
+                form_body = form_body.child(tabs);
+            }
+
+            if f.mode == FormMode::Pair {
+                let has_pair_text = !f.pair.read(cx).value().trim().is_empty();
+                if is_edit {
+                    form_body = form_body.child(
+                        v_flex()
+                            .gap_1()
+                            .child(render_field_label("实例名称", cx))
+                            .child(Input::new(&f.name)),
+                    );
+
+                    if let Some((relay_host, fingerprint)) = f.original_relay_info() {
+                        form_body = form_body.child(
+                            v_flex()
+                                .w_full()
+                                .gap_2()
+                                .p_3()
+                                .rounded_lg()
+                                .border_1()
+                                .border_color(card_border)
+                                .bg(theme.sidebar)
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            Icon::new(IconName::Shield)
+                                                .xsmall()
+                                                .text_color(theme.primary),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_medium()
+                                                .text_color(theme.foreground)
+                                                .child("端到端加密 · 公网中继"),
+                                        ),
+                                )
+                                .child(
+                                    v_flex()
+                                        .gap_1()
+                                        .child(
+                                            h_flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child("中继节点"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_family(theme.mono_font_family.clone())
+                                                        .text_color(theme.foreground)
+                                                        .child(relay_host),
+                                                ),
+                                        )
+                                        .child(
+                                            v_flex()
+                                                .gap_0p5()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child("目标设备指纹"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w_full()
+                                                        .px_2p5()
+                                                        .py_1p5()
+                                                        .rounded_md()
+                                                        .bg(theme.secondary.opacity(if is_dark {
+                                                            0.45
+                                                        } else {
+                                                            0.65
+                                                        }))
+                                                        .border_1()
+                                                        .border_color(card_border)
+                                                        .font_family(theme.mono_font_family.clone())
+                                                        .text_xs()
+                                                        .text_color(theme.foreground)
+                                                        .child(format_fingerprint_two_lines(
+                                                            &fingerprint,
+                                                        )),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .line_height(gpui::relative(1.4))
+                                        .text_color(theme.muted_foreground)
+                                        .child(
+                                            "独立设备凭据已保存在系统凭据库，仅含远程对话与工作区访问权限。",
+                                        ),
+                                ),
+                        );
+                    }
+
+                    let mut repair_box = v_flex()
+                        .w_full()
+                        .gap_1p5()
                         .p_3()
                         .rounded_lg()
                         .border_1()
                         .border_color(card_border)
                         .bg(theme.sidebar)
-                        .child(render_field_label("快速导入配对链接（可选）", cx))
                         .child(
                             h_flex()
+                                .w_full()
                                 .items_center()
+                                .justify_between()
                                 .gap_2()
-                                .child(div().flex_1().min_w_0().child(Input::new(&f.pair)))
-                                .child(
-                                    Button::new("import-pair")
-                                        .accessibility_id("tuka.instances.form.import-pair")
-                                        .accessibility_label("从配对链接预填表单")
-                                        .secondary()
-                                        .label("预填")
-                                        .on_click(cx.listener(|a, _, w, cx| a.import_pair(w, cx))),
-                                ),
-                        ),
-                );
-            }
-
-            form_body = form_body
-                .child(
-                    v_flex()
-                        .gap_1()
-                        .child(render_field_label("实例名称", cx))
-                        .child(Input::new(&f.name)),
-                )
-                .child(
-                    v_flex()
-                        .gap_1()
-                        .child(render_field_label(
-                            if f.ssh {
-                                "SSH 主机（Host 或 user@host）"
-                            } else {
-                                "连接地址（HTTP/HTTPS 或 Relay URL）"
-                            },
-                            cx,
-                        ))
-                        .child(Input::new(&f.address)),
-                );
-
-            if f.ssh {
-                form_body = form_body.child(
-                    h_flex()
-                        .w_full()
-                        .items_start()
-                        .gap_3()
+                                .child(render_field_label("重新配对（可选）", cx))
+                                .when(has_pair_text, |row| {
+                                    row.child(
+                                        Button::new("clear-pair")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("清空")
+                                            .on_click(cx.listener(|a, _, w, cx| {
+                                                a.clear_pair_input(w, cx)
+                                            })),
+                                    )
+                                }),
+                        )
                         .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_1()
-                                .child(render_field_label("SSH 端口（可选）", cx))
-                                .child(Input::new(&f.port)),
+                            div()
+                                .text_xs()
+                                .line_height(gpui::relative(1.4))
+                                .text_color(theme.muted_foreground)
+                                .child(
+                                    "当目标端撤销本设备授权或重置密钥后，粘贴新配对链接即可原地更新凭据。",
+                                ),
+                        )
+                        .child(Input::new(&f.pair));
+
+                    if let Some(err) = &f.pair_error {
+                        repair_box = repair_box.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.danger)
+                                .child(err.clone()),
+                        );
+                    } else if let Some(parsed) = &f.parsed_pair {
+                        repair_box = repair_box.child(
+                            h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    Icon::new(IconName::CircleCheck)
+                                        .xsmall()
+                                        .text_color(theme.success),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.success)
+                                        .child(format!(
+                                            "已识别同一设备的新配对码（{}），点击下方按钮立即完成重新配对",
+                                            parsed.relay_host
+                                        )),
+                                ),
+                        );
+                    }
+                    form_body = form_body.child(repair_box);
+                } else {
+                    form_body = form_body
+                        .child(
+                            div()
+                                .text_xs()
+                                .line_height(gpui::relative(1.45))
+                                .text_color(theme.muted_foreground)
+                                .child(
+                                    "在目标端「设置 → 远程访问 → 公网中继」或运行 tukad pair 生成一次性配对链接并粘贴到下方（若贴入局域网直连链接会自动切到直连页）。",
+                                ),
                         )
                         .child(
                             v_flex()
-                                .flex_1()
-                                .min_w_0()
                                 .gap_1()
-                                .child(render_field_label("远端 tukad 端口", cx))
-                                .child(Input::new(&f.service)),
-                        ),
-                );
-            } else if show_plain_warning {
-                form_body = form_body.child(render_checkbox_row(
-                    "plain-http",
-                    f.plain,
-                    "确认使用非回环 HTTP 明文传输（不推荐）",
-                    Some("该地址非本机回环且未加密，Token、消息与配置将以明文经过网络。建议优先使用 HTTPS 或 SSH。"),
-                    true,
-                    |a: &mut Self, _, cx| {
-                        if let Some(f) = &mut a.instances.form {
-                            f.plain = !f.plain;
-                        }
-                        cx.notify();
-                    },
-                    cx,
-                ));
-            }
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(render_field_label("配对链接", cx))
+                                        .when(has_pair_text, |row| {
+                                            row.child(
+                                                Button::new("clear-pair")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("清空")
+                                                    .on_click(cx.listener(|a, _, w, cx| {
+                                                        a.clear_pair_input(w, cx)
+                                                    })),
+                                            )
+                                        }),
+                                )
+                                .child(Input::new(&f.pair))
+                                .when_some(f.pair_error.clone(), |col, err| {
+                                    col.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.danger)
+                                            .child(err),
+                                    )
+                                }),
+                        );
 
-            form_body = form_body
-                .child(
-                    v_flex()
-                        .gap_1()
-                        .child(render_field_label("实例 Token", cx))
-                        .child(crate::ui::settings_view::with_secret_mask_toggle(
-                            Input::new(&f.token),
-                            &f.token,
-                            cx,
-                        )),
-                )
-                .child(render_checkbox_row(
-                    "remember",
-                    f.save_token,
-                    if f.save_token {
-                        "保存 Token 到系统凭据库"
-                    } else {
-                        "仅本次会话使用（不写入系统凭据库）"
-                    },
-                    Some("普通 Token 持有人可管理整个实例（含模型设置与重启），如曾外借请及时轮换。"),
-                    false,
-                    |a: &mut Self, _, cx| {
-                        if let Some(f) = &mut a.instances.form {
-                            f.save_token = !f.save_token;
-                        }
-                        cx.notify();
-                    },
-                    cx,
-                ));
+                    if let Some(parsed) = &f.parsed_pair {
+                        form_body = form_body
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .gap_2()
+                                    .p_3()
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(theme.primary.opacity(0.32))
+                                    .bg(theme.primary.opacity(if is_dark { 0.10 } else { 0.05 }))
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                Icon::new(IconName::Shield)
+                                                    .xsmall()
+                                                    .text_color(theme.primary),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_medium()
+                                                    .text_color(theme.foreground)
+                                                    .child("已识别端到端加密中继"),
+                                            ),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .gap_1()
+                                            .child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(theme.muted_foreground)
+                                                            .child("中继节点"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_family(
+                                                                theme.mono_font_family.clone(),
+                                                            )
+                                                            .text_color(theme.foreground)
+                                                            .child(parsed.relay_host.clone()),
+                                                    ),
+                                            )
+                                            .child(
+                                                v_flex()
+                                                    .gap_0p5()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(theme.muted_foreground)
+                                                            .child("目标设备指纹（供核对）"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .w_full()
+                                                            .px_2p5()
+                                                            .py_1p5()
+                                                            .rounded_md()
+                                                            .bg(theme.popover.opacity(0.8))
+                                                            .border_1()
+                                                            .border_color(card_border)
+                                                            .font_family(
+                                                                theme.mono_font_family.clone(),
+                                                            )
+                                                            .text_xs()
+                                                            .text_color(theme.foreground)
+                                                            .child(format_fingerprint_two_lines(
+                                                                &parsed.fingerprint,
+                                                            )),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .line_height(gpui::relative(1.4))
+                                            .text_color(theme.muted_foreground)
+                                            .child(
+                                                "一次性配对码认证后自动保存独立设备凭据到系统凭据库（不含远端管理权限），可在目标端「已配对设备」中随时撤销。",
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .gap_1()
+                                    .child(render_field_label("实例名称", cx))
+                                    .child(Input::new(&f.name)),
+                            );
+                    }
+                }
+            } else {
+                let is_ssh = f.mode == FormMode::Ssh;
+                let show_plain_warning = f.needs_plain_http_warning(cx) || f.plain;
+                form_body = form_body
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(if is_ssh {
+                                "通过系统 OpenSSH 建立本地加密转发，自动复用已有密钥、SSH Agent 与已验证主机。"
+                            } else {
+                                "手动直连局域网或自建 HTTPS 实例，请核对目标地址与访问 Token。"
+                            }),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(render_field_label("实例名称", cx))
+                            .child(Input::new(&f.name)),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(render_field_label(
+                                if is_ssh {
+                                    "SSH 主机（Host 或 user@host）"
+                                } else {
+                                    "服务地址（HTTP / HTTPS）"
+                                },
+                                cx,
+                            ))
+                            .child(Input::new(if is_ssh { &f.ssh_host } else { &f.address })),
+                    );
+
+                if is_ssh {
+                    form_body = form_body.child(
+                        h_flex()
+                            .w_full()
+                            .items_start()
+                            .gap_3()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .child(render_field_label("SSH 端口（可选）", cx))
+                                    .child(Input::new(&f.port)),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .child(render_field_label("远端 tukad 端口", cx))
+                                    .child(Input::new(&f.service)),
+                            ),
+                    );
+                } else if show_plain_warning {
+                    form_body = form_body.child(render_checkbox_row(
+                        "plain-http",
+                        f.plain,
+                        "确认使用非回环 HTTP 明文传输（不推荐）",
+                        Some(
+                            "该地址非本机回环且未加密，Token、消息与配置将以明文经过网络。建议优先使用公网中继或 SSH。",
+                        ),
+                        true,
+                        |a: &mut Self, _, cx| {
+                            if let Some(f) = &mut a.instances.form {
+                                f.plain = !f.plain;
+                            }
+                            cx.notify();
+                        },
+                        cx,
+                    ));
+                }
+
+                form_body = form_body
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(render_field_label("实例 Token", cx))
+                            .child(crate::ui::settings_view::with_secret_mask_toggle(
+                                Input::new(&f.token),
+                                &f.token,
+                                cx,
+                            )),
+                    )
+                    .child(render_checkbox_row(
+                        "remember",
+                        f.save_token,
+                        if f.save_token {
+                            "保存 Token 到系统凭据库"
+                        } else {
+                            "仅本次会话使用（不写入系统凭据库）"
+                        },
+                        Some(
+                            "直连/SSH 管理员 Token 持有人可管理整个实例（含模型设置与重启），如曾外借请及时轮换。",
+                        ),
+                        false,
+                        |a: &mut Self, _, cx| {
+                            if let Some(f) = &mut a.instances.form {
+                                f.save_token = !f.save_token;
+                            }
+                            cx.notify();
+                        },
+                        cx,
+                    ));
+            }
 
             if let Some((tone, msg)) = &panel.notice {
                 form_body = form_body.child(render_notice_bar(*tone, msg, cx));
             }
+
+            let is_pair = f.mode == FormMode::Pair;
+            let pair_ready = f.parsed_pair.is_some();
+            let save_disabled = busy || (is_pair && !is_edit && !pair_ready);
+            let save_label = if is_pair {
+                if busy {
+                    "配对中…"
+                } else if is_edit {
+                    if pair_ready {
+                        "重新配对并打开"
+                    } else {
+                        "保存名称"
+                    }
+                } else {
+                    "配对并打开"
+                }
+            } else if busy {
+                "验证中…"
+            } else {
+                "保存并打开"
+            };
 
             let form_footer = h_flex()
                 .w_full()
@@ -1253,22 +1817,26 @@ impl TukaApp {
                         .items_center()
                         .gap_2()
                         .when(busy, |row| row.child(Spinner::new().xsmall()))
-                        .child(
-                            Button::new("test-profile")
-                                .accessibility_id("tuka.instances.form.test")
-                                .accessibility_label("测试实例连接")
-                                .secondary()
-                                .disabled(busy)
-                                .label("测试连接")
-                                .on_click(cx.listener(|a, _, _, cx| a.submit_instance(false, cx))),
-                        )
+                        .when(!is_pair, |row| {
+                            row.child(
+                                Button::new("test-profile")
+                                    .accessibility_id("tuka.instances.form.test")
+                                    .accessibility_label("测试实例连接")
+                                    .secondary()
+                                    .disabled(busy)
+                                    .label("测试连接")
+                                    .on_click(cx.listener(|a, _, _, cx| {
+                                        a.submit_instance(false, cx)
+                                    })),
+                            )
+                        })
                         .child(
                             Button::new("save-profile")
                                 .accessibility_id("tuka.instances.form.save")
-                                .accessibility_label("保存实例并打开窗口")
+                                .accessibility_label(save_label)
                                 .primary()
-                                .disabled(busy)
-                                .label(if busy { "验证中…" } else { "保存并打开" })
+                                .disabled(save_disabled)
+                                .label(save_label)
                                 .on_click(cx.listener(|a, _, _, cx| a.submit_instance(true, cx))),
                         ),
                 );
@@ -1351,6 +1919,20 @@ impl TukaApp {
                                             .truncate()
                                             .child(r.profile.name.clone()),
                                     )
+                                    .when(r.profile.transport.is_relay(), |row| {
+                                        row.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px_1p5()
+                                                .py(px(1.))
+                                                .rounded(px(4.))
+                                                .bg(theme.primary.opacity(0.10))
+                                                .text_xs()
+                                                .font_medium()
+                                                .text_color(theme.primary)
+                                                .child("端到端加密"),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .flex_shrink_0()
@@ -1559,7 +2141,7 @@ impl TukaApp {
                             div()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
-                                .child("尚未添加远端实例，点击右下角添加 HTTP(S) / Relay 或 SSH 连接。"),
+                                .child("尚未添加远端实例，可通过公网中继配对、HTTP(S) 直连或 SSH 接入。"),
                         ),
                 );
             } else {
@@ -1583,6 +2165,7 @@ impl TukaApp {
                     let is_window_open = window_host::is_window_open(&p.id, cx);
                     let is_dialing = window_host::is_dialing(&p.id, cx);
                     let open_or_dialing = window_host::is_open(&p.id, cx);
+                    let is_relay = p.transport.is_relay();
                     let addr = format_transport_address(&p.transport);
                     let badge = transport_badge_label(&p.transport);
                     let icon = transport_icon(&p.transport);
@@ -1659,7 +2242,7 @@ impl TukaApp {
                                 .min_w_0()
                                 .items_center()
                                 .gap_2p5()
-                                .child(Icon::new(icon).small().text_color(if is_current {
+                                .child(Icon::new(icon).small().text_color(if is_current || is_relay {
                                     theme.primary
                                 } else {
                                     theme.muted_foreground
@@ -1688,9 +2271,18 @@ impl TukaApp {
                                                         .px_1p5()
                                                         .py(px(1.))
                                                         .rounded(px(4.))
-                                                        .bg(theme.secondary)
+                                                        .bg(if is_relay {
+                                                            theme.primary.opacity(0.10)
+                                                        } else {
+                                                            theme.secondary
+                                                        })
                                                         .text_xs()
-                                                        .text_color(theme.muted_foreground)
+                                                        .font_medium()
+                                                        .text_color(if is_relay {
+                                                            theme.primary
+                                                        } else {
+                                                            theme.muted_foreground
+                                                        })
                                                         .child(badge),
                                                 ),
                                         )
@@ -1724,18 +2316,18 @@ impl TukaApp {
                                             "编辑连接配置"
                                         })
                                         .on_click(cx.listener(move |a, _, w, cx| {
-                                            a.edit_instance(
-                                                Some(edit.clone()),
-                                                matches!(edit.transport, Transport::Ssh { .. }),
-                                                w,
-                                                cx,
-                                            )
+                                            let mode = match &edit.transport {
+                                                Transport::Ssh { .. } => FormMode::Ssh,
+                                                t if t.is_relay() => FormMode::Pair,
+                                                Transport::Direct(_) => FormMode::Direct,
+                                            };
+                                            a.edit_instance(Some(edit.clone()), mode, w, cx)
                                         })),
                                 )
                                 .child(
                                     Button::new(("delete-instance", i))
                                         .accessibility_id(format!("tuka.instances.item.{i}.delete"))
-                                        .accessibility_label(format!("删除 {}", p.name))
+                                        .accessibility_label(format!("移除 {}", p.name))
                                         .ghost()
                                         .xsmall()
                                         .disabled(open_or_dialing)
@@ -1751,7 +2343,7 @@ impl TukaApp {
                                         .tooltip(if open_or_dialing {
                                             "请先关闭对应窗口"
                                         } else {
-                                            "删除本机配置"
+                                            "移除此远端实例"
                                         })
                                         .on_click(cx.listener(move |a, _, w, cx| {
                                             a.confirm_delete_instance(del.clone(), w, cx)
@@ -1774,22 +2366,15 @@ impl TukaApp {
                 .justify_end()
                 .gap_2()
                 .child(
-                    Button::new("add-ssh")
-                        .accessibility_id("tuka.instances.add-ssh")
-                        .accessibility_label("添加 SSH 远端实例")
-                        .secondary()
-                        .icon(Icon::new(IconName::Plus).xsmall())
-                        .label("添加 SSH")
-                        .on_click(cx.listener(|a, _, w, cx| a.edit_instance(None, true, w, cx))),
-                )
-                .child(
                     Button::new("add-direct")
                         .accessibility_id("tuka.instances.add-direct")
-                        .accessibility_label("添加 HTTP(S) 或 Relay 远端实例")
+                        .accessibility_label("添加远端实例")
                         .primary()
                         .icon(Icon::new(IconName::Plus).xsmall())
-                        .label("添加 HTTP(S) / Relay")
-                        .on_click(cx.listener(|a, _, w, cx| a.edit_instance(None, false, w, cx))),
+                        .label("添加远端实例")
+                        .on_click(cx.listener(|a, _, w, cx| {
+                            a.edit_instance(None, FormMode::Pair, w, cx)
+                        })),
                 );
 
             (list_body.into_any_element(), list_footer.into_any_element())
