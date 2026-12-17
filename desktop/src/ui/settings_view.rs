@@ -1685,8 +1685,13 @@ pub fn render_models_panel<T: 'static>(
 
     let clear_key = |provider: &'static str, configured: bool| {
         let clearing = keys_to_clear.contains(provider);
-        Button::new(named_id(format!("clear-key:{provider}")))
-            .ghost()
+        let button = Button::new(named_id(format!("clear-key:{provider}")));
+        let button = if !configured || clearing {
+            button.secondary()
+        } else {
+            button.danger()
+        };
+        button
             .small()
             .label(if clearing {
                 "撤销清除密钥"
@@ -6240,9 +6245,14 @@ pub fn render_remote_panel<T: 'static>(
     );
     if has_access_token {
         let toggle = on_relay_v2_action.clone();
+        let clear_btn = Button::new("remote-relay-clear-access-token");
+        let clear_btn = if clearing {
+            clear_btn.secondary()
+        } else {
+            clear_btn.danger()
+        };
         token_label = token_label.child(
-            Button::new("remote-relay-clear-access-token")
-                .secondary()
+            clear_btn
                 .xsmall()
                 .disabled(state.saving)
                 .label(if clearing {
