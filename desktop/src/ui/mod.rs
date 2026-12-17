@@ -2,6 +2,8 @@ pub mod a11y;
 pub mod app_shell;
 pub mod chat_view;
 pub mod clipboard_image;
+#[cfg(feature="code-highlighting")]
+mod code_highlight;
 pub mod image_cache;
 pub mod image_viewer;
 pub mod markdown_view;

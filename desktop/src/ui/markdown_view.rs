@@ -536,7 +536,7 @@ fn render_piece(
                     h_flex()
                         .id(named_id(item_id.clone()))
                         .role(Role::ListItem)
-                        .aria_position_in_set(i + 1)
+                        .aria_position_in_set(i)
                         .aria_size_of_set(item_count)
                         .w_full()
                         .min_w_0()
@@ -1031,6 +1031,20 @@ impl RenderOnce for CodeBlockCard {
             source_hash,
             ..
         } = self;
+        #[cfg(feature = "code-highlighting")]
+        let syntax = (!self.open_fence)
+            .then(|| {
+                super::code_highlight::request(
+                    &id,
+                    &language,
+                    &code,
+                    line_count,
+                    self.slice.as_ref().and_then(|s| s.code_range.clone()),
+                    window,
+                    cx,
+                )
+            })
+            .flatten();
         let full_code = code.clone();
         let continued = self.slice.as_ref().is_some_and(|s| s.index > 0);
         let (code, tokens) =
@@ -1180,6 +1194,8 @@ impl RenderOnce for CodeBlockCard {
                         },
                     )
                 });
+                #[cfg(feature = "code-highlighting")]
+                let highlights = syntax.unwrap_or_else(|| highlights.collect());
                 HorizontalViewport {
                     shared: self.slice.map(|s| s.scroll),
                     id: body_id.clone(),

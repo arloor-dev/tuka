@@ -1,4 +1,5 @@
 use super::*;
+use gpui_base::ElementExt as _;
 use crate::ui::selectable_text::TimelineSelection;
 type CopyRows = Rc<dyn Fn(std::ops::Range<usize>, &App) -> String>;
 use crate::markdown::incremental::MdBlock;
@@ -94,7 +95,7 @@ impl Render for ChatTimelineView {
                 })
                 .size_full(),
             )
-            // GPUI 0.3.16 clears *all* size hints in the first prepaint and
+            // GPUI 0.3.0 clears *all* size hints in the first prepaint and
             // on width changes. Seed missing hints after layout, once per resize.
             .child(
                 gpui::canvas(
@@ -108,8 +109,8 @@ impl Render for ChatTimelineView {
                 )
                 .absolute(),
             );
-        // Keep the pane listener inside the cached view with its text registrations.
-        crate::ui::selectable_text::selection_panel(list, "timeline-selection", true)
+        // Keep the selection boundary inside the cached view with its text registrations.
+        list.contain_text_selection("timeline-selection")
     }
 }
 
@@ -833,7 +834,7 @@ impl TimelinePlanCache {
                     wrapper
                         .accessibility_id(ax)
                         .role(Role::Article)
-                        .aria_position_in_set(t + 1)
+                        .aria_position_in_set(t)
                         .aria_size_of_set(vm.turns.len())
                         .aria_label(format!("第 {} 条，Tuka 执行记录", t + 1))
                         .child(

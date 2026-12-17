@@ -53,7 +53,19 @@ struct ParsedPair {
     token: String,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum InvalidField {
+    Name,
+    Endpoint,
+    Port,
+    Service,
+    Token,
+    Pair,
+    General,
+}
+
 struct Form {
+    invalid: Option<(InvalidField, &'static str)>,
     mode: FormMode,
     parsed_pair: Option<ParsedPair>,
     pair_error: Option<String>,
@@ -95,13 +107,25 @@ impl Form {
         lower.starts_with("http://") && !crate::http::is_loopback_uri(trimmed)
     }
 
-    fn profile(&self, cx: &App) -> Result<(Profile, String)> {
+    fn field_error(&self, field: InvalidField, cx: &App) -> Option<impl IntoElement> {
+        let (_, message) = self.invalid.filter(|(f, _)| *f == field)?;
+        Some(
+            crate::ui::a11y::a11y_alert("instance-validation", message)
+                .text_xs()
+                .text_color(cx.theme().danger),
+        )
+    }
+    fn revalidate(&mut self, cx: &App) {
+        if let Some((field, _)) = self.invalid {
+            self.invalid = self.profile(cx).err().filter(|(f, _)| *f == field);
+        }
+    }
+    fn profile(&self, cx: &App) -> Result<(Profile, String), (InvalidField, &'static str)> {
         let get = |e: &Entity<InputState>| e.read(cx).value().trim().to_owned();
         let name = get(&self.name);
-        ensure!(
-            !name.is_empty() && name.chars().count() <= 50,
-            "请填写实例名称（1–50 字）"
-        );
+        if name.is_empty() || name.chars().count() > 50 {
+            return Err((InvalidField::Name, "请填写实例名称（1–50 字）"));
+        };
 
         if self.mode == FormMode::Pair {
             if let Some(old) = &self.original {
@@ -116,7 +140,7 @@ impl Form {
             let parsed = self
                 .parsed_pair
                 .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("请先粘贴有效的公网中继配对链接"))?;
+                .ok_or((InvalidField::Pair, "请先粘贴有效的公网中继配对链接"))?;
             let p = Profile {
                 id: targets::id(),
                 name,
@@ -129,7 +153,9 @@ impl Form {
         let token = get(&self.token);
         let transport = if self.mode == FormMode::Ssh {
             let host = get(&self.ssh_host);
-            ensure!(!host.is_empty(), "请填写 SSH 主机");
+            if host.is_empty() {
+                return Err((InvalidField::Endpoint, "请填写 SSH 主机"));
+            };
             let port = get(&self.port);
             Transport::Ssh {
                 host,
@@ -137,25 +163,38 @@ impl Form {
                     None
                 } else {
                     Some(
-                        port.parse()
-                            .map_err(|_| anyhow::anyhow!("SSH 端口必须为 1–65535 的整数"))?,
+                        port.parse::<u16>()
+                            .ok()
+                            .filter(|p| *p != 0)
+                            .ok_or((InvalidField::Port, "SSH 端口必须为 1–65535 的整数"))?,
                     )
                 },
                 service: get(&self.service)
-                    .parse()
-                    .map_err(|_| anyhow::anyhow!("远端服务端口必须为 1–65535 的整数"))?,
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|p| *p != 0)
+                    .ok_or((InvalidField::Service, "远端服务端口必须为 1–65535 的整数"))?,
             }
         } else {
             let address = get(&self.address);
-            let url = targets::normalize(&address)?;
-            ensure!(
-                crate::relay_transport::pin(&url).is_err(),
-                "公网中继地址需通过配对链接添加，请切换到「配对连接」标签页"
-            );
-            ensure!(
-                self.plain || url.starts_with("https://") || crate::http::is_loopback_uri(&url),
-                "非回环 HTTP 会明文发送 Token 和配置，请先勾选下方风险确认，或改用 HTTPS / SSH"
-            );
+            let url = targets::normalize(&address).map_err(|_| {
+                (
+                    InvalidField::Endpoint,
+                    "请填写有效的 HTTP 或 HTTPS 实例地址",
+                )
+            })?;
+            if crate::relay_transport::pin(&url).is_ok() {
+                return Err((
+                    InvalidField::Endpoint,
+                    "公网中继地址需通过配对链接添加，请切换到「配对连接」标签页",
+                ));
+            };
+            if !(self.plain || url.starts_with("https://") || crate::http::is_loopback_uri(&url)) {
+                return Err((
+                    InvalidField::Endpoint,
+                    "非回环 HTTP 会明文发送 Token 和配置，请先勾选下方风险确认，或改用 HTTPS / SSH",
+                ));
+            };
             Transport::Direct(url)
         };
         let mut p = Profile {
@@ -165,18 +204,24 @@ impl Form {
             expected: String::new(),
         };
         if let Some(old) = &self.original {
-            ensure!(
-                !old.expected.is_empty() || old.transport == p.transport,
-                "旧实例无法校验身份，更换地址请添加为新实例"
-            );
+            if old.expected.is_empty() && old.transport != p.transport {
+                return Err((
+                    InvalidField::General,
+                    "旧实例无法校验身份，更换地址请添加为新实例",
+                ));
+            };
             p.id = old.id.clone();
             p.expected = old.expected.clone();
-            ensure!(
-                old.transport == p.transport || !token.is_empty(),
-                "更改连接地址或端口后必须重新输入 Token"
-            )
+            if old.transport != p.transport && token.is_empty() {
+                return Err((
+                    InvalidField::Token,
+                    "更改连接地址或端口后必须重新输入 Token",
+                ));
+            }
         } else {
-            ensure!(!token.is_empty(), "请填写实例 Token")
+            if token.is_empty() {
+                return Err((InvalidField::Token, "请填写实例 Token"));
+            }
         };
         Ok((p, token))
     }
@@ -586,6 +631,7 @@ impl TukaApp {
             mode,
             parsed_pair: None,
             pair_error: None,
+            invalid: None,
             auto_filled_name: None,
             _changes: vec![],
             plain,
@@ -606,6 +652,7 @@ impl TukaApp {
                 |a, _, event: &InputEvent, w, cx| match event {
                     InputEvent::Change => {
                         if let Some(f) = &mut a.instances.form {
+                            f.revalidate(cx);
                             if !f.needs_plain_http_warning(cx) {
                                 f.plain = false;
                             }
@@ -629,7 +676,12 @@ impl TukaApp {
                 submit_input,
                 window,
                 |a, _, event: &InputEvent, _, cx| match event {
-                    InputEvent::Change => cx.notify(),
+                    InputEvent::Change => {
+                        if let Some(f) = &mut a.instances.form {
+                            f.revalidate(cx);
+                        }
+                        cx.notify()
+                    }
                     InputEvent::PressEnter { .. } if a.instances.task.is_none() => {
                         a.submit_instance(true, cx);
                     }
@@ -745,12 +797,9 @@ impl TukaApp {
                         Some("当前为端到端加密中继实例，请粘贴公网中继（v=2）配对链接".into());
                 }
             }
-            Err(err) => {
+            Err(_) => {
                 f.parsed_pair = None;
-                f.pair_error = Some(format!(
-                    "配对链接格式无效（{}），请完整复制 tuka://connect 链接",
-                    err
-                ));
+                f.pair_error = Some("配对链接格式无效，请完整复制 tuka://connect 链接".into());
             }
         }
         cx.notify();
@@ -769,7 +818,7 @@ impl TukaApp {
     }
 
     fn submit_instance(&mut self, save: bool, cx: &mut Context<Self>) {
-        let Some(f) = &self.instances.form else {
+        let Some(f) = &mut self.instances.form else {
             return;
         };
         let is_pair_mode = f.mode == FormMode::Pair;
@@ -779,11 +828,21 @@ impl TukaApp {
         }
         let (mut p, token) = match f.profile(cx) {
             Ok(v) => v,
-            Err(e) => {
-                self.instances.notice = Some((NoticeTone::Danger, e.to_string()));
+            Err((field, message)) => {
+                self.instances.notice = None;
+                match field {
+                    InvalidField::General => {
+                        self.instances.notice = Some((NoticeTone::Danger, message.to_owned()))
+                    }
+                    InvalidField::Pair => {
+                        f.pair_error.get_or_insert_with(|| message.to_owned());
+                    }
+                    _ => f.invalid = Some((field, message)),
+                }
                 return cx.notify();
             }
         };
+        f.invalid = None;
         if window_host::is_open(&p.id, cx) {
             self.instances.notice =
                 Some((NoticeTone::Warning, "请先关闭对应窗口，再修改连接配置".into()));
@@ -1338,6 +1397,7 @@ impl TukaApp {
                             .on_click(cx.listener(move |a, _, _, cx| {
                                 if let Some(f) = &mut a.instances.form {
                                     f.mode = mode;
+                                    f.invalid = None;
                                     a.instances.notice = None;
                                 }
                                 cx.notify();
@@ -1360,7 +1420,8 @@ impl TukaApp {
                         v_flex()
                             .gap_1()
                             .child(render_field_label("实例名称", cx))
-                            .child(Input::new(&f.name)),
+                            .child(Input::new(&f.name))
+                            .children(f.field_error(InvalidField::Name, cx)),
                     );
 
                     if let Some((relay_host, fingerprint)) = f.original_relay_info() {
@@ -1495,10 +1556,9 @@ impl TukaApp {
 
                     if let Some(err) = &f.pair_error {
                         repair_box = repair_box.child(
-                            div()
+                            crate::ui::a11y::a11y_alert("repair-pair-error", err.clone())
                                 .text_xs()
-                                .text_color(theme.danger)
-                                .child(err.clone()),
+                                .text_color(theme.danger),
                         );
                     } else if let Some(parsed) = &f.parsed_pair {
                         repair_box = repair_box.child(
@@ -1558,10 +1618,7 @@ impl TukaApp {
                                 .child(Input::new(&f.pair))
                                 .when_some(f.pair_error.clone(), |col, err| {
                                     col.child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.danger)
-                                            .child(err),
+                                        crate::ui::a11y::a11y_alert("pair-error",err).text_xs().text_color(theme.danger),
                                     )
                                 }),
                         );
@@ -1661,7 +1718,8 @@ impl TukaApp {
                                 v_flex()
                                     .gap_1()
                                     .child(render_field_label("实例名称", cx))
-                                    .child(Input::new(&f.name)),
+                                    .child(Input::new(&f.name))
+                                    .children(f.field_error(InvalidField::Name, cx)),
                             );
                     }
                 }
@@ -1683,7 +1741,8 @@ impl TukaApp {
                         v_flex()
                             .gap_1()
                             .child(render_field_label("实例名称", cx))
-                            .child(Input::new(&f.name)),
+                            .child(Input::new(&f.name))
+                            .children(f.field_error(InvalidField::Name, cx)),
                     )
                     .child(
                         v_flex()
@@ -1696,7 +1755,8 @@ impl TukaApp {
                                 },
                                 cx,
                             ))
-                            .child(Input::new(if is_ssh { &f.ssh_host } else { &f.address })),
+                            .child(Input::new(if is_ssh { &f.ssh_host } else { &f.address }))
+                            .children(f.field_error(InvalidField::Endpoint, cx)),
                     );
 
                 if is_ssh {
@@ -1711,7 +1771,8 @@ impl TukaApp {
                                     .min_w_0()
                                     .gap_1()
                                     .child(render_field_label("SSH 端口（可选）", cx))
-                                    .child(Input::new(&f.port)),
+                                    .child(Input::new(&f.port))
+                                    .children(f.field_error(InvalidField::Port, cx)),
                             )
                             .child(
                                 v_flex()
@@ -1719,7 +1780,8 @@ impl TukaApp {
                                     .min_w_0()
                                     .gap_1()
                                     .child(render_field_label("远端 tukad 端口", cx))
-                                    .child(Input::new(&f.service)),
+                                    .child(Input::new(&f.service))
+                                    .children(f.field_error(InvalidField::Service, cx)),
                             ),
                     );
                 } else if show_plain_warning {
@@ -1734,6 +1796,7 @@ impl TukaApp {
                         |a: &mut Self, _, cx| {
                             if let Some(f) = &mut a.instances.form {
                                 f.plain = !f.plain;
+                                f.revalidate(cx);
                             }
                             cx.notify();
                         },
@@ -1750,7 +1813,8 @@ impl TukaApp {
                                 Input::new(&f.token),
                                 &f.token,
                                 cx,
-                            )),
+                            ))
+                            .children(f.field_error(InvalidField::Token, cx)),
                     )
                     .child(render_checkbox_row(
                         "remember",
@@ -1833,7 +1897,6 @@ impl TukaApp {
                         .child(
                             Button::new("save-profile")
                                 .accessibility_id("tuka.instances.form.save")
-                                .accessibility_label(save_label)
                                 .primary()
                                 .disabled(save_disabled)
                                 .label(save_label)
@@ -2221,7 +2284,7 @@ impl TukaApp {
                     let row = h_flex()
                         .id(("instance-row", i))
                         .role(Role::ListItem)
-                        .aria_position_in_set(i + 1)
+                        .aria_position_in_set(i)
                         .aria_size_of_set(total)
                         .w_full()
                         .items_center()
@@ -2368,7 +2431,6 @@ impl TukaApp {
                 .child(
                     Button::new("add-direct")
                         .accessibility_id("tuka.instances.add-direct")
-                        .accessibility_label("添加远端实例")
                         .primary()
                         .icon(Icon::new(IconName::Plus).xsmall())
                         .label("添加远端实例")

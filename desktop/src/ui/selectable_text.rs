@@ -8,7 +8,7 @@ use gpui::{
 };
 use gpui_base::{
     TextSelection, TextSelectionCoverage, TextSelectionHandle, TextSelectionRegistration,
-    TextSelectionRun, TextSelectionScopeId,
+    TextSelectionRun,
 };
 use gpui_component::ActiveTheme as _;
 use std::cell::{Cell, RefCell};
@@ -154,7 +154,7 @@ fn register_hidden_endpoint(
     // A cached list can replay without running finish(). Keep off-screen
     // endpoints registered on the correct side of the viewport so upward and
     // downward cross-screen selections preserve highlights, copy order, and auto-scroll.
-    PaneRun {
+    SelectionRun {
         handle: handle.clone(),
         hitbox,
         bounds,
@@ -181,7 +181,7 @@ fn register_hidden_gap(
         }),
         |window| window.insert_hitbox(bounds, HitboxBehavior::Normal),
     );
-    PaneRun {
+    SelectionRun {
         handle: handle.clone(),
         hitbox,
         bounds,
@@ -575,10 +575,7 @@ pub fn clean_copy_text(text: &str) -> String {
     }
 }
 
-// gpui-base falls back to the preceding block by Y alone in whitespace.
-// Keep only the pressed pane in the default scope. WindowState restores that
-// scope on every frame, so switching the window's active scope loses the drag.
-struct PaneRun {
+struct SelectionRun {
     handle: TextSelectionHandle,
     hitbox: Hitbox,
     bounds: Bounds<Pixels>,
@@ -587,150 +584,16 @@ struct PaneRun {
     visible: bool,
 }
 
-impl PaneRun {
-    fn registration(&self, scope: TextSelectionScopeId) -> TextSelectionRegistration {
-        let registration = TextSelectionRegistration::new(self.hitbox.clone(), self.bounds)
+impl SelectionRun {
+    fn register(self, window: &mut Window, cx: &mut App) {
+        let mut registration = TextSelectionRegistration::new(self.hitbox, self.bounds)
             .with_scroll_offset(self.scroll)
             .with_document_order(self.order)
-            .with_scope(scope);
-        if self.visible {
-            registration.with_text_bounds(vec![self.bounds])
-        } else {
-            registration
-        }
-    }
-    fn register(self, window: &mut Window, cx: &mut App) {
-        let scope = PANE.with_borrow(|pane| pane.as_ref().map(|frame| frame.state.scope()));
-        let registration = self
-            .registration(scope.unwrap_or_default())
             .with_rendered_element(&self.handle, window, cx);
-        self.handle.register(registration, window, cx);
-        PANE.with_borrow_mut(|pane| {
-            if let Some(frame) = pane {
-                frame.runs.push(self);
-            }
-        });
-    }
-}
-
-struct PaneState {
-    active: Cell<bool>,
-    inactive: TextSelectionScopeId,
-}
-
-impl PaneState {
-    fn scope(&self) -> TextSelectionScopeId {
-        if self.active.get() {
-            TextSelectionScopeId::default()
-        } else {
-            self.inactive
+        if self.visible {
+            registration = registration.with_text_bounds(vec![self.bounds]);
         }
-    }
-}
-
-struct PaneFrame {
-    state: Rc<PaneState>,
-    runs: Vec<PaneRun>,
-}
-
-thread_local! {
-    static PANE: RefCell<Option<PaneFrame>> = const { RefCell::new(None) };
-}
-
-pub fn selection_panel(
-    panel: impl gpui::IntoElement,
-    id: &'static str,
-    primary: bool,
-) -> impl gpui::IntoElement {
-    SelectionPanel {
-        element: panel.into_any_element(),
-        id,
-        primary,
-    }
-}
-
-struct SelectionPanel {
-    element: gpui::AnyElement,
-    id: &'static str,
-    primary: bool,
-}
-
-impl Element for SelectionPanel {
-    type RequestLayoutState = ();
-    type PrepaintState = PaneFrame;
-    fn id(&self) -> Option<ElementId> {
-        Some(self.id.into())
-    }
-    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
-        None
-    }
-    fn request_layout(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, ()) {
-        (self.element.request_layout(window, cx), ())
-    }
-    fn prepaint(
-        &mut self,
-        id: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        _: Bounds<Pixels>,
-        _: &mut (),
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Self::PrepaintState {
-        let state = window.with_element_state(id.unwrap(), |old: Option<Rc<PaneState>>, _| {
-            let state = old.unwrap_or_else(|| {
-                Rc::new(PaneState {
-                    active: Cell::new(self.primary),
-                    inactive: TextSelectionScopeId::new(),
-                })
-            });
-            (state.clone(), state)
-        });
-        let previous = PANE.replace(Some(PaneFrame {
-            state,
-            runs: Vec::new(),
-        }));
-        self.element.prepaint(window, cx);
-        PANE.replace(previous).unwrap()
-    }
-
-    fn paint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        _: &mut (),
-        frame: &mut Self::PrepaintState,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        let state = frame.state.clone();
-        let runs = std::mem::take(&mut frame.runs);
-        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
-            if !phase.capture() || event.button != MouseButton::Left {
-                return;
-            }
-            let inside = bounds.contains(&event.position);
-            if state.active.replace(inside) == inside {
-                return;
-            }
-            if event.modifiers.shift {
-                TextSelection::clear(window, cx);
-            }
-            // The window selection layer picks its anchor in the bubble phase,
-            // before the next prepaint. Rebind the current geometry immediately.
-            let scope = state.scope();
-            for run in &runs {
-                run.handle.register(run.registration(scope), window, cx);
-            }
-            window.refresh();
-        });
-        self.element.paint(window, cx);
+        self.handle.register(registration, window, cx);
     }
 }
 
@@ -1237,7 +1100,7 @@ impl Element for SelectableRichText {
         }
         let hitbox = window.insert_hitbox(surface, HitboxBehavior::Normal);
         // Keep the origin relative to the text, not the clipped part of the cell.
-        PaneRun {
+        SelectionRun {
             handle: state.handle.clone(),
             hitbox: hitbox.clone(),
             bounds,

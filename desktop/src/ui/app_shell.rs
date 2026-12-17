@@ -47,7 +47,7 @@ use crate::ui::preferences::{
 };
 use crate::ui::qr::encode_qr;
 use crate::ui::question_panel::{QuestionDraft, QuestionPanelCallbacks, render_question_panel};
-use crate::ui::selectable_text::{begin_render_frame, selectable_text, selection_panel};
+use crate::ui::selectable_text::{begin_render_frame, selectable_text};
 use crate::ui::settings_view::*;
 use crate::ui::sidebar_model::{
     self, TaskFilter, TaskListScope, main_list_pinned_filter, parse_rfc3339_unix_secs,
@@ -65,7 +65,7 @@ use gpui::{
     Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled,
     StyledImage as _, Subscription, Window, actions, div, img, px,
 };
-use gpui_base::{GlobalState, TextSelection};
+use gpui_base::{ElementExt as _, GlobalState, TextSelection};
 use gpui_component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_component::input::{
     Escape as InputEscape, Input, InputEvent, InputState, Textarea, TextareaState,
@@ -88,8 +88,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod chat_models;
 mod directory_picker;
+#[cfg(all(debug_assertions, feature = "ui-driver"))]
+mod driver;
 mod instances;
+mod quick_search;
 mod quote;
+use quick_search::QuickSearch;
 pub(crate) mod work_panel;
 use work_panel::OnWorkAction;
 
@@ -283,6 +287,8 @@ struct TaskList {
 }
 
 pub struct TukaApp {
+    #[cfg(all(debug_assertions, feature = "ui-driver"))]
+    driver: Option<driver::Fixture>,
     picker: Option<directory_picker::Picker>,
     instances: instances::Instances,
     restored_questions: HashMap<String, QuestionSnapshot>,
@@ -301,7 +307,8 @@ pub struct TukaApp {
     window_handle: gpui::AnyWindowHandle,
     opened_at: Instant,
     preferences: DesktopPreferences,
-    preferences_path: PathBuf,
+    // Offline workspaces have no persistence target, including debounced writes.
+    preferences_path: Option<PathBuf>,
     preferences_save: Option<gpui::Task<()>>,
 
     active_page: ActivePage,
@@ -450,7 +457,7 @@ pub struct TukaApp {
     schedules: Vec<ScheduleView>,
     schedule_draft_kind: String,
     schedule_weekday: i32,
-    schedule_validation: Option<String>,
+    schedule_validation: bool,
     keys_to_clear: HashSet<String>,
     memories: Vec<MemoryEntryView>,
     memories_version: u64,
@@ -474,7 +481,8 @@ pub struct TukaApp {
     remote_pairing_seq: u64,
 
     // Inputs
-    search_input: Entity<InputState>,
+    search: QuickSearch,
+    list_generation: u64,
     composer_input: Entity<TextareaState>,
     settings_inputs: SettingsInputs,
 
@@ -526,7 +534,7 @@ impl TukaApp {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut app = Self::build_workspace(
-            rt, sidecar, api, updater, (preferences, preferences_path), window, cx,
+            rt, sidecar, api, updater, (preferences, Some(preferences_path)), window, cx,
         );
         app.bootstrap_data(window, cx);
         app.start_global_event_listener(cx);
@@ -583,11 +591,11 @@ impl TukaApp {
         sidecar: SidecarManager,
         api: ApiClient,
         updater: UpdateManager,
-        (preferences, preferences_path): (DesktopPreferences, PathBuf),
+        (preferences, preferences_path): (DesktopPreferences, Option<PathBuf>),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索对话与任务…"));
+        let search = QuickSearch::new(window, cx);
         let composer_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 7)
@@ -637,16 +645,6 @@ impl TukaApp {
             },
         ));
         subs.push(cx.subscribe_in(
-            &search_input,
-            window,
-            |this, _, event: &InputEvent, _, cx| {
-                if matches!(event, InputEvent::Change | InputEvent::PressEnter { .. }) {
-                    this.task_lists.remove(&TaskListScope::Search);
-                    this.refresh_sessions(cx);
-                }
-            },
-        ));
-        subs.push(cx.subscribe_in(
             &composer_input,
             window,
             |this, _, event: &InputEvent, window, cx| {
@@ -690,6 +688,8 @@ impl TukaApp {
             &settings_inputs.remote_relay_access_token,
             &settings_inputs.sched_name,
             &settings_inputs.sched_time,
+            &settings_inputs.idle_compaction_minutes,
+            &settings_inputs.idle_compaction_min_tokens,
         ] {
             subs.push(
                 cx.subscribe_in(input, window, |this, _, event: &InputEvent, _, cx| {
@@ -945,7 +945,7 @@ impl TukaApp {
             schedules: Vec::new(),
             schedule_draft_kind: "daily".into(),
             schedule_weekday: 1,
-            schedule_validation: None,
+            schedule_validation: false,
             keys_to_clear: HashSet::new(),
             memories: Vec::new(),
             memories_version: 0,
@@ -967,7 +967,10 @@ impl TukaApp {
             remote_clear_access_token: false,
             remote_sensitive_generation: 0,
             remote_pairing_seq: 0,
-            search_input,
+            #[cfg(all(debug_assertions, feature = "ui-driver"))]
+            driver: None,
+            search,
+            list_generation: 0,
             composer_input,
             settings_inputs,
             banner_message: None,
@@ -1012,21 +1015,20 @@ impl TukaApp {
         let sidecar = SidecarManager::new_unmanaged_for_test("http://127.0.0.1:1");
         let api = ApiClient::new(sidecar.endpoint());
         let rt = tokio::runtime::Handle::current();
-        let dir = std::env::temp_dir().join(format!("tuka-replay-{}", std::process::id()));
-        std::fs::create_dir(&dir).expect("isolated replay directory");
-        let updater = UpdateManager::new(rt.clone(), dir.clone(), crate::updater::UpdateSettings {
+        // The disabled updater probes its data path on construction. Never reuse
+        // a PID-based path: a previous replay may have left settings there.
+        let dir = std::env::temp_dir().join(format!("tuka-replay-{:032x}", rand::random::<u128>()));
+        let updater = UpdateManager::new(rt.clone(), dir, crate::updater::UpdateSettings {
             auto_check: false,
             auto_download: false,
             ..Default::default()
         });
         let mut app = Self::build_workspace(
-            rt, sidecar, api, updater, (Default::default(), dir.join("settings.json")), window, cx,
+            rt, sidecar, api, updater, (Default::default(), None), window, cx,
         );
         if std::env::var_os("TUKA_BENCH_NEUTRAL").is_some() {
             app.focus_handle.focus(window, cx);
         }
-        // The offline workspace never persists preferences.
-        let _ = std::fs::remove_dir(dir);
         app.sidebar_visible = false;
         app.inspector_visible = false;
         app.current_vm = vm;
@@ -1266,6 +1268,14 @@ impl TukaApp {
             }
         });
     }
+    fn persist_preferences(&self) {
+        if let Some(path) = &self.preferences_path
+            && let Err(error) = self.preferences.save(path)
+        {
+            tracing::warn!(%error, "saving desktop UI preferences failed");
+        }
+    }
+
     pub fn save_window_preferences(
         &mut self,
         window: &Window,
@@ -1278,9 +1288,7 @@ impl TukaApp {
         self.sync_global_preferences(&next, cx);
         self.preferences = next;
         self.preferences_save = None;
-        if let Err(error) = self.preferences.save(&self.preferences_path) {
-            tracing::warn!(%error, "saving desktop UI preferences failed");
-        }
+        self.persist_preferences();
         show_hint
     }
 
@@ -1643,6 +1651,173 @@ impl TukaApp {
         } else {
             self.open_image_viewer(vec![fallback], 0, gallery_source, cx);
         }
+    }
+
+    fn viewer_overlay(
+        &self,
+        viewer: &ImageViewerState,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> gpui::AnyElement {
+        let entity = cx.entity().clone();
+        let e_close = entity.clone();
+        let e_prev = entity.clone();
+        let e_next = entity.clone();
+        let e_select = entity.clone();
+        let e_zin = entity.clone();
+        let e_zout = entity.clone();
+        let e_reset = entity.clone();
+        let e_toggle = entity.clone();
+        let e_wheel = entity.clone();
+        let e_dstart = entity.clone();
+        let e_dmove = entity.clone();
+        let e_dend = entity.clone();
+        let e_transfer = entity.clone();
+        let e_open = entity;
+
+        let viewer_callbacks = ImageViewerCallbacks {
+            on_close: Rc::new(move |window, cx| {
+                e_close.update(cx, |this, cx| this.close_image_viewer(window, cx));
+            }),
+            on_prev: Rc::new(move |cx| {
+                e_prev.update(cx, |this, cx| {
+                    if let Some(v) = &mut this.image_viewer
+                        && v.prev()
+                    {
+                        cx.notify();
+                    }
+                });
+            }),
+            on_next: Rc::new(move |cx| {
+                e_next.update(cx, |this, cx| {
+                    if let Some(v) = &mut this.image_viewer
+                        && v.next()
+                    {
+                        cx.notify();
+                    }
+                });
+            }),
+            on_select: Rc::new(move |idx, cx| {
+                e_select.update(cx, |this, cx| {
+                    if let Some(v) = &mut this.image_viewer
+                        && v.select_index(idx)
+                    {
+                        cx.notify();
+                    }
+                });
+            }),
+            on_zoom_in: Rc::new(move |stage_bounds, fit_size, cx| {
+                e_zin.update(cx, |this, cx| {
+                    if let Some(v) = &mut this.image_viewer
+                        && v.zoom_in_in_stage(stage_bounds, fit_size)
+                    {
+                        cx.notify();
+                    }
+                });
+            }),
+            on_zoom_out: Rc::new(move |stage_bounds, fit_size, cx| {
+                e_zout.update(cx, |this, cx| {
+                    if let Some(v) = &mut this.image_viewer
+                        && v.zoom_out_in_stage(stage_bounds, fit_size)
+                    {
+                        cx.notify();
+                    }
+                });
+            }),
+            on_reset: Rc::new(move |cx| {
+                e_reset.update(cx, |this, cx| {
+                    if let Some(v) = &mut this.image_viewer {
+                        v.reset_transform();
+                        cx.notify();
+                    }
+                });
+            }),
+            on_toggle_zoom: Rc::new(move |cursor_pos, stage_bounds, fit_size, cx| {
+                e_toggle.update(cx, |this, cx| {
+                    if let Some(v) = &mut this.image_viewer {
+                        v.toggle_zoom_fit_at(cursor_pos, stage_bounds, fit_size);
+                        cx.notify();
+                    }
+                });
+            }),
+            on_wheel_zoom: Rc::new(move |delta_y, cursor_pos, stage_bounds, fit_size, cx| {
+                e_wheel.update(cx, |this, cx| {
+                    if let Some(v) = &mut this.image_viewer
+                        && v.zoom_by_wheel_at(delta_y, cursor_pos, stage_bounds, fit_size)
+                    {
+                        cx.notify();
+                    }
+                });
+            }),
+            on_drag_start: Rc::new(move |pos, cx| {
+                e_dstart.update(cx, |this, cx| {
+                    if let Some(v) = &mut this.image_viewer {
+                        v.start_drag(pos);
+                        cx.notify();
+                    }
+                });
+            }),
+            on_drag_move: Rc::new(move |pos, stage_size, fit_size, cx| {
+                e_dmove.update(cx, |this, cx| {
+                    let Some(v) = &mut this.image_viewer else {
+                        return false;
+                    };
+                    if v.drag_origin.is_none() {
+                        return false;
+                    }
+                    if v.update_drag(pos, stage_size, fit_size) {
+                        cx.notify();
+                    }
+                    true
+                })
+            }),
+            on_drag_end: Rc::new(move |cx| {
+                e_dend.update(cx, |this, cx| {
+                    if let Some(v) = &mut this.image_viewer
+                        && v.end_drag()
+                    {
+                        cx.notify();
+                        return true;
+                    }
+                    false
+                })
+            }),
+            on_transfer: Rc::new(move |item, save, cx| {
+                e_transfer.update(cx, |this, cx| {
+                    #[cfg(all(debug_assertions, feature = "ui-driver"))]
+                    if this.driver.is_some() {
+                        return;
+                    }
+                    this.transfer_preview_image(item, save, cx)
+                });
+            }),
+            on_open_external: Rc::new(move |target, cx| {
+                e_open.update(cx, |this, cx| {
+                    #[cfg(all(debug_assertions, feature = "ui-driver"))]
+                    if this.driver.is_some() {
+                        return;
+                    }
+                    this.open_external_image_target(target, cx);
+                });
+            }),
+        };
+
+        let thumb_cache = match viewer.gallery_source {
+            ImageGallerySource::Session => &self.session_image_cache,
+            ImageGallerySource::Subagent => &self.subagent_image_cache,
+        };
+        render_image_viewer_overlay(
+            viewer,
+            &self.image_viewer_focus,
+            self.image_feedback.as_deref(),
+            ViewerCaches {
+                full: &self.viewer_image_cache,
+                thumbnails: thumb_cache,
+            },
+            viewer_callbacks,
+            window,
+            cx,
+        )
     }
 
     fn close_image_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2112,7 +2287,7 @@ impl TukaApp {
         for id in active_ids {
             self.ensure_active_session_metadata(id, cx);
         }
-        let query = self.search_input.read(cx).value().trim().to_owned();
+        let query = self.search.server_query(cx);
         if !query.is_empty() {
             self.refresh_task_list(TaskListScope::Search, query, cx);
             return;
@@ -2131,8 +2306,8 @@ impl TukaApp {
             }
         } else {
             self.refresh_task_list(TaskListScope::Global, String::new(), cx);
-            }
         }
+    }
 
     fn ensure_active_session_metadata(&mut self, session_id: String, cx: &mut Context<Self>) {
         if self.active_session_cache.contains_key(&session_id)
@@ -2275,7 +2450,10 @@ impl TukaApp {
         let opened_at = self.opened_at;
         let queued_at = Instant::now();
         let expanded = list.show_all || scope == TaskListScope::Pinned;
-        list.generation = list.generation.wrapping_add(1);
+        self.list_generation = self.list_generation.wrapping_add(1);
+        list.generation = self.list_generation;
+        let api_generation = self.api.generation();
+        let expected_query = query.clone();
         let generation = list.generation;
         let immediate_fetch = query.is_empty().then(|| {
             let api = api.clone();
@@ -2332,11 +2510,19 @@ impl TukaApp {
                 let Some(list) = this.task_lists.get_mut(&scope) else {
                     return false;
                 };
-                if list.generation != generation {
+                if list.generation != generation
+                    || this.task_filter != filter
+                    || this.api.generation() != api_generation
+                    || (scope == TaskListScope::Search
+                        && (!this.search_visible || this.search.server_query(cx) != expected_query))
+                {
                     return false;
                 }
                 list.loading = None;
                 list.initial_load_logged |= log_initial_load;
+                if scope == TaskListScope::Search {
+                    this.search.failed = !ok;
+                }
                 match res {
                     Ok(Ok(mut page)) => {
                         if !deleting.is_empty() {
@@ -2388,7 +2574,7 @@ impl TukaApp {
         list.show_all = !list.show_all;
         if list.show_all && (list.loading.is_some() || !list.page.next_cursor.is_empty()) {
             let query = if scope == TaskListScope::Search {
-                self.search_input.read(cx).value().trim().to_owned()
+                self.search.server_query(cx)
             } else {
                 String::new()
             };
@@ -3552,6 +3738,7 @@ impl TukaApp {
             SettingsTab::Models => {
                 self.default_model_draft = None;
                 self.gemini_mode_draft = None;
+                self.settings_inputs.studio_key_required = false;
                 self.openai_oauth_mode_draft = None;
                 self.keys_to_clear.clear();
                 self.settings_inputs.pickers.clear();
@@ -3584,7 +3771,7 @@ impl TukaApp {
     fn reset_schedule_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.schedule_draft_kind = "daily".into();
         self.schedule_weekday = 1;
-        self.schedule_validation = None;
+        self.schedule_validation = false;
         self.settings_inputs
             .sched_name
             .update(cx, |s, cx| s.set_value("", window, cx));
@@ -6031,7 +6218,11 @@ impl TukaApp {
 
     fn restore_focus_after_inspector_hide(&self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.composer_input.focus_handle(cx).is_focused(window)
-            && !self.search_input.focus_handle(cx).is_focused(window)
+            && !self
+                .search
+                .state
+                .focus_handle(cx)
+                .contains_focused(window, cx)
         {
             self.focus_handle.focus(window, cx);
         }
@@ -6168,14 +6359,7 @@ impl TukaApp {
             }
             EscapeAction::Overlay => window.close_dialog(cx),
             EscapeAction::Page if self.diff_fullscreen => self.diff_fullscreen = false,
-            EscapeAction::Page if self.search_visible => {
-                self.search_visible = false;
-                self.search_input
-                    .update(cx, |s, cx| s.set_value("", window, cx));
-                self.task_lists.remove(&TaskListScope::Search);
-                self.refresh_sessions(cx);
-                self.focus_handle.focus(window, cx);
-            }
+            EscapeAction::Page if self.search_visible => self.close_search_overlay(window, cx),
             EscapeAction::Page => self.return_to_chat(window, cx),
             EscapeAction::Selection => TextSelection::clear(window, cx),
             EscapeAction::Inspector => {
@@ -6266,6 +6450,14 @@ impl TukaApp {
                 selections,
                 custom_inputs,
                 _subscriptions: subscriptions,
+                option_focus: (0..pending
+                    .questions
+                    .iter()
+                    .map(|q| q.options.len())
+                    .max()
+                    .unwrap_or(0))
+                    .map(|_| cx.focus_handle())
+                    .collect(),
                 submitting: false,
             },
         );
@@ -6363,7 +6555,17 @@ impl TukaApp {
         let Some(draft) = self.question_drafts.get(&pending.request_id) else {
             return;
         };
+        if draft.submitting {
+            return;
+        }
         if !draft.can_submit(&pending, cx) {
+            if let Some(i) = pending
+                .questions
+                .iter()
+                .position(|q| !draft.is_question_answered(&q.id, cx))
+            {
+                self.select_question_tab(i, cx);
+            }
             return;
         }
         let answers = draft.build_answers(&pending, cx);
@@ -6375,6 +6577,12 @@ impl TukaApp {
         }
         cx.notify();
 
+        #[cfg(all(debug_assertions, feature = "ui-driver"))]
+        if let Some(driver) = &mut self.driver {
+            driver.submitted += 1;
+            driver.result = serde_json::to_string(&answers).unwrap();
+            return;
+        }
         let sid = pending.session_id.clone();
         let req_id = pending.request_id.clone();
         let api = self.api.clone();
@@ -6419,6 +6627,10 @@ impl TukaApp {
     }
 
     fn dismiss_current_question(&mut self, cx: &mut Context<Self>) {
+        #[cfg(all(debug_assertions, feature = "ui-driver"))]
+        if self.driver.is_some() {
+            return;
+        }
         let Some(pending) = self
             .pending_questions
             .get(&self.current_vm.session_id)
@@ -7526,7 +7738,12 @@ impl TukaApp {
             inputs.will_be_configured(source, &self.settings, &self.keys_to_clear, running, cx)
         });
         if self.gemini_mode_draft == Some(true) && !available[3] {
-            self.set_banner("请先填写 Google AI Studio API Key", true, cx);
+            self.settings_inputs.studio_key_required = true;
+            self.settings_inputs
+                .google_ai_studio_key
+                .focus_handle(cx)
+                .focus(window, cx);
+            cx.notify();
             return;
         }
         let mut provider_changes = serde_json::Map::new();
@@ -7597,24 +7814,9 @@ impl TukaApp {
             .as_object()
             .is_some_and(|fields| fields.keys().any(|key| key != "defaultModel"));
         if has_model_changes && context_dirty {
-            let minutes = self
-                .settings_inputs
-                .idle_compaction_minutes
-                .read(cx)
-                .value();
-            let min_tokens = self
-                .settings_inputs
-                .idle_compaction_min_tokens
-                .read(cx)
-                .value();
-            let (minutes, min_tokens) =
-                match parse_idle_compaction_parameters(minutes.as_ref(), min_tokens.as_ref()) {
-                    Ok(parameters) => parameters,
-                    Err(message) => {
-                        self.set_banner(message, true, cx);
-                        return;
-                    }
-                };
+            let Some((minutes, min_tokens)) = self.validated_idle_parameters(window, cx) else {
+                return;
+            };
             payload["context"] = json!({
                 "idleCompactionEnabled": self.settings.context.idle_compaction_enabled,
                 "idleCompactionMinutes": minutes,
@@ -7678,6 +7880,28 @@ impl TukaApp {
         }
     }
 
+    fn validated_idle_parameters(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(i32, i32)> {
+        let inputs = &self.settings_inputs;
+        let minutes = inputs.idle_compaction_minutes.read(cx).value();
+        let tokens = inputs.idle_compaction_min_tokens.read(cx).value();
+        let values = parse_idle_compaction_parameters(&minutes, &tokens);
+        inputs.idle_validation.set(values.is_err());
+        if values.is_err() {
+            let field = if parse_idle_minutes(&minutes).is_err() {
+                &inputs.idle_compaction_minutes
+            } else {
+                &inputs.idle_compaction_min_tokens
+            };
+            field.focus_handle(cx).focus(window, cx);
+            cx.notify();
+        }
+        values.ok()
+    }
+
     fn save_idle_compaction_settings(
         &mut self,
         enabled_override: Option<bool>,
@@ -7693,24 +7917,9 @@ impl TukaApp {
             self.apply_settings_update(payload, window, cx);
             return;
         }
-        let minutes = self
-            .settings_inputs
-            .idle_compaction_minutes
-            .read(cx)
-            .value();
-        let min_tokens = self
-            .settings_inputs
-            .idle_compaction_min_tokens
-            .read(cx)
-            .value();
-        let (minutes, min_tokens) =
-            match parse_idle_compaction_parameters(minutes.as_ref(), min_tokens.as_ref()) {
-                Ok(parameters) => parameters,
-                Err(message) => {
-                    self.set_banner(message, true, cx);
-                    return;
-                }
-            };
+        let Some((minutes, min_tokens)) = self.validated_idle_parameters(window, cx) else {
+            return;
+        };
         let enabled = enabled_override.unwrap_or(self.settings.context.idle_compaction_enabled);
         let payload = json!({
             "context": {
@@ -8308,6 +8517,7 @@ impl TukaApp {
                         }
                         if gemini_mode_changed {
                             this.gemini_mode_draft = None;
+                            this.settings_inputs.studio_key_required = false;
                         }
                         if openai_mode_changed {
                             this.openai_oauth_mode_draft = None;
@@ -8834,7 +9044,7 @@ impl TukaApp {
                             }
                         }
                     if this.sidebar_group_by == SidebarGroupBy::Project
-                        && this.search_input.read(cx).value().trim().is_empty()
+                        && this.search.server_query(cx).is_empty()
                     {
                         this.refresh_sessions(cx);
                     } else {
@@ -10104,7 +10314,7 @@ impl TukaApp {
                 h_flex()
                     .id(named_id(format!("project-root:{index}")))
                     .role(Role::ListItem)
-                    .aria_position_in_set(index + 1)
+                    .aria_position_in_set(index)
                     .aria_size_of_set(root_count)
                     .items_center()
                     .gap_2()
@@ -10267,7 +10477,6 @@ impl TukaApp {
                     .child(
                         Button::new("proj-back-top")
                             .accessibility_id("tuka.project.back")
-                            .accessibility_label("返回工作台")
                             .secondary()
                             .xsmall()
                             .label("返回工作台")
@@ -10429,7 +10638,6 @@ impl TukaApp {
             .child(
                 Button::new("close-inspector")
                     .accessibility_id("tuka.inspector.close")
-                    .accessibility_label(close_inspector_tooltip)
                     .tooltip(close_inspector_tooltip)
                     .ghost()
                     .xsmall()
@@ -10513,7 +10721,7 @@ impl TukaApp {
             .role(Role::Tab)
             .aria_label(aria_label)
             .aria_selected(active)
-            .aria_position_in_set(tab.index() + 1)
+            .aria_position_in_set(tab.index())
             .aria_size_of_set(InspectorTab::ALL.len())
             .track_focus(&self.inspector_tab_focus[tab.index()])
             .tab_stop(true)
@@ -10921,7 +11129,7 @@ impl TukaApp {
                     .role(Role::ListItem)
                     .aria_label(file_aria)
                     .aria_selected(active)
-                    .aria_position_in_set(idx + 1)
+                    .aria_position_in_set(idx)
                     .aria_size_of_set(file_count)
                     .focusable()
                     .tab_stop(true)
@@ -11326,7 +11534,7 @@ impl TukaApp {
                     v_flex()
                         .id(named_id(format!("insp-root:{index}")))
                         .role(Role::ListItem)
-                        .aria_position_in_set(index + 1)
+                        .aria_position_in_set(index)
                         .aria_size_of_set(root_count)
                         .gap_1()
                         .p_3()
@@ -11514,7 +11722,7 @@ impl TukaApp {
                     v_flex()
                         .id(named_id(format!("insp-rule:{idx}")))
                         .role(Role::ListItem)
-                        .aria_position_in_set(idx + 1)
+                        .aria_position_in_set(idx)
                         .aria_size_of_set(rule_count)
                         .gap_1()
                         .px_3()
@@ -11586,7 +11794,7 @@ impl TukaApp {
                 let mut row = v_flex()
                     .id(named_id(format!("insp-skill:{idx}")))
                     .role(Role::ListItem)
-                    .aria_position_in_set(idx + 1)
+                    .aria_position_in_set(idx)
                     .aria_size_of_set(skill_count)
                     .gap_1p5()
                     .rounded(px(10.))
@@ -11815,7 +12023,7 @@ impl TukaApp {
                 h_flex()
                     .id(named_id(format!("insp-touched:{idx}")))
                     .role(Role::ListItem)
-                    .aria_position_in_set(idx + 1)
+                    .aria_position_in_set(idx)
                     .aria_size_of_set(touched_count)
                     .justify_between()
                     .items_center()
@@ -12073,7 +12281,7 @@ impl TukaApp {
                     .role(Role::ListItem)
                     .aria_label(title.clone())
                     .aria_selected(active)
-                    .aria_position_in_set(idx + 1)
+                    .aria_position_in_set(idx)
                     .aria_size_of_set(total_sessions)
                     .focusable()
                     .tab_stop(true)
@@ -12391,7 +12599,7 @@ impl TukaApp {
         let is_dark = self.is_dark;
         let quiet = crate::ui::theme::quiet_text(is_dark);
         let card_border = crate::ui::theme::subtle_card_border(is_dark);
-        let search_query_active = !self.search_input.read(cx).value().trim().is_empty();
+        let search_query_active = !self.search.server_query(cx).is_empty();
 
         let on_automations =
             self.active_page == ActivePage::Settings && self.settings_tab == SettingsTab::Schedules;
@@ -13425,9 +13633,7 @@ impl TukaApp {
             on_dismiss_browser_hint: Rc::new(move |cx| {
                 e_dismiss_browser.update(cx, |this, cx| {
                     this.preferences.browser_bridge_hint_dismissed = true;
-                    if let Err(error) = this.preferences.save(&this.preferences_path) {
-                        tracing::warn!(%error, "saving browser bridge hint preference failed");
-                    }
+                    this.persist_preferences();
                     cx.notify();
                 });
             }),
@@ -13989,7 +14195,7 @@ impl TukaApp {
                     div()
                         .id(named_id(format!("att-item:{idx}")))
                         .role(Role::ListItem)
-                        .aria_position_in_set(idx + 1)
+                        .aria_position_in_set(idx)
                         .aria_size_of_set(att_count)
                         .relative()
                         .size(px(64.))
@@ -14103,7 +14309,7 @@ impl TukaApp {
                 h_flex()
                     .id(named_id(format!("att-item:{idx}")))
                     .role(Role::ListItem)
-                    .aria_position_in_set(idx + 1)
+                    .aria_position_in_set(idx)
                     .aria_size_of_set(att_count)
                     .items_center()
                     .gap_1()
@@ -14367,6 +14573,53 @@ impl TukaApp {
         composer_box.into_any_element()
     }
 
+    fn question_card(&self, cx: &Context<Self>) -> Option<gpui::AnyElement> {
+        // Human-in-the-Loop pending question panel docked above composer
+        if let Some(pending_q) = self.pending_questions.get(&self.current_vm.session_id)
+            && let Some(draft) = self.question_drafts.get(&pending_q.request_id)
+        {
+            let entity = cx.entity();
+            let q_ent1 = entity.clone();
+            let q_ent2 = entity.clone();
+            let q_ent3 = entity.clone();
+            let q_ent4 = entity.clone();
+            let q_enter = entity.clone();
+            let q_callbacks = QuestionPanelCallbacks {
+                on_select_tab: Rc::new(move |idx, cx| {
+                    q_ent1.update(cx, |this, cx| this.select_question_tab(idx, cx));
+                }),
+                on_toggle_option: Rc::new(move |qid, label, cx| {
+                    q_ent2.update(cx, |this, cx| this.toggle_question_option(qid, label, cx));
+                }),
+                on_submit: Rc::new(move |cx| {
+                    q_ent3.update(cx, |this, cx| this.submit_current_question(cx));
+                }),
+                on_dismiss: Rc::new(move |cx| {
+                    q_ent4.update(cx, |this, cx| this.dismiss_current_question(cx));
+                }),
+            };
+            return Some(
+                chat_content_column()
+                    .pt_2()
+                    .pb_1()
+                    .child(render_question_panel(
+                        pending_q,
+                        draft,
+                        self.is_dark,
+                        &q_callbacks,
+                        &self.question_focus,
+                        move |submit, cx| {
+                            q_enter.update(cx, |this, cx| this.advance_question(submit, cx))
+                        },
+                        cx,
+                    ))
+                    .into_any_element(),
+            );
+        }
+
+        None
+    }
+
     fn render_chat_workspace(
         &mut self,
         window: &mut Window,
@@ -14408,7 +14661,6 @@ impl TukaApp {
         };
         let latest_plan = artifacts.latest_plan();
         let theme = cx.theme();
-        let entity = cx.entity();
         let primary_root = self
             .workspace_context
             .roots
@@ -15179,7 +15431,6 @@ impl TukaApp {
                                 .xsmall()
                                 .icon(Icon::new(IconName::Pencil).xsmall())
                                 .tooltip("放回输入框编辑")
-                                .accessibility_label("放回输入框编辑")
                                 .disabled(
                                     message.sending || question_pending || self.session_loading,
                                 )
@@ -15191,7 +15442,6 @@ impl TukaApp {
                             Button::new(("remove-queued", id))
                                 .ghost()
                                 .xsmall()
-                                .accessibility_label("移除排队消息")
                                 .tooltip("移除排队消息")
                                 .icon(Icon::new(IconName::X).xsmall())
                                 .disabled(message.sending)
@@ -15205,45 +15455,8 @@ impl TukaApp {
             root = root.child(queue_strip);
         }
 
-        // Human-in-the-Loop pending question panel docked above composer
-        if let Some(pending_q) = self.pending_questions.get(&self.current_vm.session_id)
-            && let Some(draft) = self.question_drafts.get(&pending_q.request_id)
-        {
-            let q_ent1 = entity.clone();
-            let q_ent2 = entity.clone();
-            let q_ent3 = entity.clone();
-            let q_ent4 = entity.clone();
-            let q_enter = entity.clone();
-            let q_callbacks = QuestionPanelCallbacks {
-                on_select_tab: Rc::new(move |idx, cx| {
-                    q_ent1.update(cx, |this, cx| this.select_question_tab(idx, cx));
-                }),
-                on_toggle_option: Rc::new(move |qid, label, cx| {
-                    q_ent2.update(cx, |this, cx| this.toggle_question_option(qid, label, cx));
-                }),
-                on_submit: Rc::new(move |cx| {
-                    q_ent3.update(cx, |this, cx| this.submit_current_question(cx));
-                }),
-                on_dismiss: Rc::new(move |cx| {
-                    q_ent4.update(cx, |this, cx| this.dismiss_current_question(cx));
-                }),
-            };
-            root = root.child(
-                chat_content_column()
-                    .pt_2()
-                    .pb_1()
-                    .child(render_question_panel(
-                        pending_q,
-                        draft,
-                        self.is_dark,
-                        &q_callbacks,
-                        &self.question_focus,
-                        move |submit, cx| {
-                            q_enter.update(cx, |this, cx| this.advance_question(submit, cx))
-                        },
-                        cx,
-                    )),
-            );
+        if let Some(panel) = self.question_card(cx) {
+            root = root.child(panel);
         }
 
         if self
@@ -15331,7 +15544,8 @@ impl TukaApp {
             .child(if virtual_enabled() {
                 root.into_any_element()
             } else {
-                selection_panel(root, "legacy-selection", true).into_any_element()
+                root.contain_text_selection("legacy-selection")
+                    .into_any_element()
             });
 
         if self.inspector_visible {
@@ -15344,11 +15558,7 @@ impl TukaApp {
                     .flat_map(|t| &t.tool_calls)
                     .find(|t| &t.invocation_id == inv && &t.call_id == call)
             {
-                workspace_row = workspace_row.child(selection_panel(
-                    self.render_subagent_detail_panel(tc, sid, cx),
-                    "subagent-selection",
-                    false,
-                ));
+                workspace_row = workspace_row.child(self.render_subagent_detail_panel(tc, sid, cx));
             } else {
                 workspace_row = workspace_row.child(self.chat_pane(ChatPane::Inspector, window, cx));
             }
@@ -16440,6 +16650,7 @@ impl TukaApp {
                         }
                     }),
             )
+            .contain_text_selection("subagent-selection")
     }
 
     fn render_top_chrome(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
@@ -16768,7 +16979,6 @@ impl TukaApp {
         right_cluster = right_cluster.child(
             Button::new("top-more-menu")
                 .accessibility_id("tuka.top.more")
-                .accessibility_label("更多选项")
                 .tooltip("更多选项")
                 .ghost()
                 .xsmall()
@@ -16978,384 +17188,6 @@ impl TukaApp {
             .child(left_cluster)
             .child(center_cluster)
             .child(right_cluster)
-    }
-
-    fn open_search_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.search_visible = true;
-        let search = self.search_input.focus_handle(cx);
-        window.on_next_frame(move |window, cx| search.focus(window, cx));
-        cx.notify();
-    }
-
-    fn close_search_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.search_visible = false;
-        self.search_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        self.task_lists.remove(&TaskListScope::Search);
-        self.refresh_sessions(cx);
-        self.focus_handle.focus(window, cx);
-        cx.notify();
-    }
-
-    fn collect_quick_search_sessions(&self, query: &str) -> (Vec<SessionListItem>, bool) {
-        let trimmed = query.trim();
-        if !trimmed.is_empty() {
-            if let Some(tasks) = self.task_lists.get(&TaskListScope::Search) {
-                let loading = tasks.loading.is_some();
-                if !tasks.page.sessions.is_empty() || !loading {
-                    return (
-                        tasks.page.sessions.iter().take(12).cloned().collect(),
-                        loading,
-                    );
-                }
-            }
-            let needle = trimmed.to_ascii_lowercase();
-            let mut seen = HashSet::new();
-            let mut matched = Vec::new();
-            for (scope, list) in &self.task_lists {
-                if matches!(scope, TaskListScope::Search) {
-                    continue;
-                }
-                for item in &list.page.sessions {
-                    if seen.insert(item.id.clone())
-                        && item.title.to_ascii_lowercase().contains(&needle)
-                    {
-                        matched.push(item.clone());
-                    }
-                }
-            }
-            matched.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-            matched.truncate(12);
-            return (matched, true);
-        }
-
-        let mut seen = HashSet::new();
-        let mut recent = Vec::new();
-        for (scope, list) in &self.task_lists {
-            if matches!(scope, TaskListScope::Search) {
-                continue;
-            }
-            for item in &list.page.sessions {
-                if !item.archived && seen.insert(item.id.clone()) {
-                    recent.push(item.clone());
-                }
-            }
-        }
-        recent.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-        recent.truncate(8);
-        (recent, false)
-    }
-
-    fn render_quick_search_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let is_dark = self.is_dark;
-        let card_border = crate::ui::theme::subtle_card_border(is_dark);
-        let hover_bg = theme.secondary.opacity(if is_dark { 0.85 } else { 0.9 });
-        let quiet = crate::ui::theme::quiet_text(is_dark);
-        let query = self.search_input.read(cx).value().to_string();
-        let query_trimmed = query.trim().to_string();
-        let (sessions, searching) = self.collect_quick_search_sessions(&query_trimmed);
-        let first_session_id = sessions.first().map(|s| s.id.clone());
-
-        let project_names: HashMap<&str, &str> = self
-            .projects
-            .iter()
-            .map(|p| (p.id.as_str(), p.name.as_str()))
-            .collect();
-
-        let mut body = v_flex()
-            .id("quick-search-results")
-            .max_h(px(420.))
-            .overflow_y_scroll()
-            .p_2()
-            .gap_1();
-
-        if query_trimmed.is_empty() {
-            let quick_actions: [(&str, &str, IconName, &str); 4] = [
-                (
-                    "new",
-                    "新建对话",
-                    IconName::Plus,
-                    if cfg!(target_os = "macos") { "⌘N" } else { "Ctrl+N" },
-                ),
-                ("schedules", "定时任务", IconName::Clock, ""),
-                ("memory", "长期记忆", IconName::Brain, ""),
-                (
-                    "settings",
-                    "设置",
-                    IconName::Settings,
-                    if cfg!(target_os = "macos") { "⌘," } else { "Ctrl+," },
-                ),
-            ];
-            body = body.child(
-                div()
-                    .px_2p5()
-                    .pt_1()
-                    .pb_0p5()
-                    .text_size(typography::META)
-                    .font_medium()
-                    .text_color(quiet)
-                    .child("快捷操作"),
-            );
-            for (action_key, title, icon, shortcut) in quick_actions {
-                let key_owned = action_key.to_string();
-                body = body.child(
-                    h_flex()
-                        .id(named_id(format!("quick-search-action:{action_key}")))
-                        .role(Role::Button)
-                        .aria_label(title)
-                        .cursor_pointer()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .px_2p5()
-                        .py_2()
-                        .rounded(px(8.))
-                        .hover(move |s| s.bg(hover_bg))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.close_search_overlay(window, cx);
-                            match key_owned.as_str() {
-                                "new" => this.new_task_from_sidebar(window, cx),
-                                "schedules" => this.open_settings_tab(SettingsTab::Schedules, cx),
-                                "memory" => this.open_settings_tab(SettingsTab::Memory, cx),
-                                "settings" => this.open_settings_tab(SettingsTab::Models, cx),
-                                _ => {}
-                            }
-                        }))
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    Icon::new(icon)
-                                        .xsmall()
-                                        .text_color(theme.muted_foreground),
-                                )
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(theme.foreground)
-                                        .child(title),
-                                ),
-                        )
-                        .when(!shortcut.is_empty(), |row| {
-                            row.child(div().text_xs().text_color(quiet).child(shortcut))
-                        }),
-                );
-            }
-        }
-
-        let section_title = if query_trimmed.is_empty() {
-            "最近对话".to_string()
-        } else if searching {
-            "正在跨项目搜索…".to_string()
-        } else {
-            format!("匹配对话（{}）", sessions.len())
-        };
-        body = body.child(
-            div()
-                .px_2p5()
-                .pt_2()
-                .pb_0p5()
-                .text_size(typography::META)
-                .font_medium()
-                .text_color(quiet)
-                .child(section_title),
-        );
-
-        if sessions.is_empty() && !searching {
-            body = body.child(
-                div()
-                    .px_3()
-                    .py_6()
-                    .text_center()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(if query_trimmed.is_empty() {
-                        "暂无历史对话"
-                    } else {
-                        "未找到匹配的对话，请尝试其他关键词"
-                    }),
-            );
-        } else {
-            for (idx, item) in sessions.iter().enumerate() {
-                let sid = item.id.clone();
-                let proj_label = if item.project_id.is_empty() {
-                    "默认工作区"
-                } else {
-                    project_names
-                        .get(item.project_id.as_str())
-                        .copied()
-                        .unwrap_or("项目")
-                };
-                let rel_time = format_relative_time(&item.updated_at);
-                let title_text = if item.title.trim().is_empty() {
-                    "未命名对话".to_string()
-                } else {
-                    item.title.clone()
-                };
-                body = body.child(
-                    h_flex()
-                        .id(named_id(format!("quick-search-session:{idx}:{}", item.id)))
-                        .role(Role::Button)
-                        .aria_label(title_text.clone())
-                        .cursor_pointer()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .px_2p5()
-                        .py_2()
-                        .rounded(px(8.))
-                        .hover(move |s| s.bg(hover_bg))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.close_search_overlay(window, cx);
-                            this.load_session(sid.clone(), cx);
-                        }))
-                        .child(
-                            h_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    Icon::new(IconName::MessageSquare)
-                                        .xsmall()
-                                        .text_color(theme.muted_foreground),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_sm()
-                                        .text_color(theme.foreground)
-                                        .child(title_text),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .flex_shrink_0()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .px_1p5()
-                                        .py_px()
-                                        .rounded_full()
-                                        .bg(crate::ui::theme::subtle_pill_bg(is_dark))
-                                        .text_size(typography::META)
-                                        .text_color(theme.muted_foreground)
-                                        .child(proj_label.to_string()),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(typography::META)
-                                        .text_color(quiet)
-                                        .child(rel_time),
-                                ),
-                        ),
-                );
-            }
-        }
-
-        div()
-            .id("quick-search-backdrop")
-            .accessibility_id("tuka.search.overlay")
-            .role(Role::Dialog)
-            .aria_label("快速搜索对话与操作")
-            .absolute()
-            .inset_0()
-            .bg(gpui::black().opacity(if is_dark { 0.55 } else { 0.25 }))
-            .flex()
-            .justify_center()
-            .items_start()
-            .pt(px(88.))
-            .px_4()
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    this.close_search_overlay(window, cx);
-                }),
-            )
-            .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" {
-                    cx.stop_propagation();
-                    this.close_search_overlay(window, cx);
-                } else if event.keystroke.key == "enter"
-                    && !event.keystroke.modifiers.modified()
-                    && let Some(sid) = first_session_id.clone()
-                {
-                    cx.stop_propagation();
-                    this.close_search_overlay(window, cx);
-                    this.load_session(sid, cx);
-                }
-            }))
-            .child(
-                v_flex()
-                    .id("quick-search-dialog")
-                    .w(px(580.))
-                    .max_w_full()
-                    .rounded(px(14.))
-                    .bg(theme.popover)
-                    .border_1()
-                    .border_color(card_border)
-                    .shadow_xl()
-                    .overflow_hidden()
-                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            .px_3()
-                            .py_2p5()
-                            .border_b_1()
-                            .border_color(theme.border.opacity(0.75))
-                            .child(
-                                div().flex_1().min_w_0().child(
-                                    Input::new(&self.search_input)
-                                        .role(Role::SearchInput)
-                                        .accessibility_id("tuka.sidebar.search")
-                                        .aria_label("搜索对话")
-                                        .prefix(
-                                            Icon::new(IconName::Search)
-                                                .xsmall()
-                                                .text_color(theme.muted_foreground),
-                                        )
-                                        .cleanable(true),
-                                ),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded(px(5.))
-                                    .bg(crate::ui::theme::subtle_pill_bg(is_dark))
-                                    .text_size(typography::META)
-                                    .text_color(quiet)
-                                    .child("Esc"),
-                            ),
-                    )
-                    .child(body)
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .px_3p5()
-                            .py_2()
-                            .border_t_1()
-                            .border_color(theme.border.opacity(0.65))
-                            .bg(theme.sidebar.opacity(0.55))
-                            .text_size(typography::META)
-                            .text_color(quiet)
-                            .child("跨项目搜索历史对话或一键跳转功能页")
-                            .child("Enter 打开首项 · Esc 关闭"),
-                    ),
-            )
     }
 
     fn memory_storage_dir(&self) -> Option<String> {
@@ -17727,6 +17559,7 @@ impl TukaApp {
         self.memory_workspace
             .list_scroll
             .set_offset(gpui::point(px(0.), px(0.)));
+        self.memory_workspace.validation = None;
         self.memory_workspace.doc = MemoryDocState::Editing {
             target: MemoryEditTarget::New { previous_path },
             previewing: false,
@@ -17755,6 +17588,7 @@ impl TukaApp {
         };
         self.memory_workspace.category_draft = form.category.clone();
         self.memory_workspace.conflict_notice = None;
+        self.memory_workspace.validation = None;
         self.memory_workspace.doc = MemoryDocState::Editing {
             target: MemoryEditTarget::Existing {
                 entry: Box::new(entry),
@@ -17873,7 +17707,8 @@ impl TukaApp {
             cx,
         );
         if let Err(err) = validate_memory_form(&form) {
-            self.set_banner(err.message, true, cx);
+            self.memory_workspace.validation = Some(err.clone());
+            cx.notify();
             let focus = match err.field {
                 MemoryFormField::Name => Some(self.settings_inputs.memory_name.focus_handle(cx)),
                 MemoryFormField::Summary => {
@@ -17881,7 +17716,7 @@ impl TukaApp {
                 }
                 MemoryFormField::Scope => Some(self.settings_inputs.memory_scope.focus_handle(cx)),
                 MemoryFormField::Body => Some(self.settings_inputs.memory_editor.focus_handle(cx)),
-                MemoryFormField::Category => None,
+                MemoryFormField::Category => Some(self.settings_inputs.category_focus.clone()),
             };
             if let Some(handle) = focus {
                 // Switch back to write tab if user triggered save from preview.
@@ -17890,6 +17725,11 @@ impl TukaApp {
                 }
                 window.on_next_frame(move |window, cx| handle.focus(window, cx));
             }
+            return;
+        }
+        self.memory_workspace.validation = None;
+        #[cfg(all(debug_assertions, feature = "ui-driver"))]
+        if self.driver.is_some() {
             return;
         }
         let (creating, path, revision) = match &self.memory_workspace.doc {
@@ -18051,7 +17891,7 @@ impl TukaApp {
                 .role(Role::Tab)
                 .aria_label(t.label())
                 .aria_selected(active)
-                .aria_position_in_set(idx + 1)
+                .aria_position_in_set(idx)
                 .aria_size_of_set(tab_count)
                 .track_focus(&self.settings_tab_focus[idx])
                 .tab_stop(true)
@@ -18260,6 +18100,7 @@ impl TukaApp {
                 |this, use_google_ai_studio, _, cx| {
                     if !this.settings_saving {
                         let default_mode = this.default_use_google_ai_studio();
+                        this.settings_inputs.studio_key_required = false;
                         this.gemini_mode_draft =
                             (use_google_ai_studio != default_mode).then_some(use_google_ai_studio);
                         this.prefill_provider_models(cx);
@@ -18520,7 +18361,7 @@ impl TukaApp {
                 &self.settings_inputs,
                 &self.schedule_draft_kind,
                 self.schedule_weekday,
-                self.schedule_validation.as_deref(),
+                self.schedule_validation,
                 cx,
                 |this, kind, _, cx| {
                     this.schedule_draft_kind = kind;
@@ -18547,20 +18388,23 @@ impl TukaApp {
                         timezone: "Asia/Shanghai".into(),
                         enabled: true,
                     };
-                    let valid_time = draft.time_of_day.split_once(':').is_some_and(|(h, m)| {
-                        h.len() == 2
-                            && m.len() == 2
-                            && h.parse::<u8>().is_ok_and(|h| h < 24)
-                            && m.parse::<u8>().is_ok_and(|m| m < 60)
-                    });
-                    if draft.name.trim().is_empty() || draft.prompt.trim().is_empty() || !valid_time
-                    {
-                        this.schedule_validation =
-                            Some("请填写任务名称、指令及有效时间（如 09:00）。".into());
+                    let errors = ScheduleErrors::validate(
+                        &draft.name, &draft.time_of_day, &draft.prompt,
+                    );
+                    if errors != ScheduleErrors::default() {
+                        this.schedule_validation = true;
+                        let focus = if errors.name.is_some() {
+                            this.settings_inputs.sched_name.focus_handle(cx)
+                        } else if errors.time.is_some() {
+                            this.settings_inputs.sched_time.focus_handle(cx)
+                        } else {
+                            this.settings_inputs.sched_prompt.focus_handle(cx)
+                        };
+                        focus.focus(window, cx);
                         cx.notify();
                         return;
                     }
-                    this.schedule_validation = None;
+                    this.schedule_validation = false;
                     cx.notify();
                     let api = this.api.clone();
                     let rt = this.rt.clone();
@@ -19289,7 +19133,6 @@ impl TukaApp {
                     .child(
                         Button::new("back-to-chat-btn")
                             .accessibility_id("tuka.settings.back-to-chat")
-                            .accessibility_label("返回对话")
                             .tooltip("返回对话 (Esc)")
                             .ghost()
                             .small()
@@ -19494,21 +19337,6 @@ impl CopyFeedback {
         })
         .detach();
     }
-}
-
-fn parse_idle_compaction_parameters(
-    minutes: &str,
-    min_tokens: &str,
-) -> Result<(i32, i32), &'static str> {
-    let minutes = match minutes.trim().parse::<i32>() {
-        Ok(value) if (1..=1440).contains(&value) => value,
-        _ => return Err("空闲时长须为 1–1440 之间的整数（分钟）"),
-    };
-    let min_tokens = match min_tokens.trim().parse::<i32>() {
-        Ok(value) if (5_000..=500_000).contains(&value) => value,
-        _ => return Err("最小上下文阈值须为 5000–500000 之间的整数（Token）"),
-    };
-    Ok((minutes, min_tokens))
 }
 
 const CHATGPT_USAGE_OVERVIEW_URL: &str = "https://chatgpt.com/settings/usage?tab=overview";
@@ -20026,6 +19854,12 @@ impl Focusable for TukaApp {
 
 impl Render for TukaApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(feature = "code-highlighting")]
+        super::code_highlight::scope(&self.current_vm.session_id, window, cx);
+        #[cfg(all(debug_assertions, feature = "ui-driver"))]
+        if self.driver.is_some() {
+            return self.render_driver(window, cx);
+        }
         if let Some(r) = &self.api.remote {
             let mut scope = r.workspace.write().unwrap();
             if scope.0 != self.current_vm.session_id || scope.1 != self.selected_project {
@@ -20162,16 +19996,14 @@ impl Render for TukaApp {
         if self.preferences != preferences {
             self.sync_global_preferences(&preferences, cx);
             self.preferences = preferences;
-            self.preferences_save = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor()
-                    .timer(Duration::from_millis(350))
-                    .await;
-                let _ = this.update(cx, |this, _| {
-                    if let Err(error) = this.preferences.save(&this.preferences_path) {
-                        tracing::warn!(%error, "saving desktop UI preferences failed");
-                    }
-                });
-            }));
+            if self.preferences_path.is_some() {
+                self.preferences_save = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(350))
+                        .await;
+                    let _ = this.update(cx, |this, _| this.persist_preferences());
+                }));
+            }
         }
 
         let mut content = v_flex()
@@ -20455,159 +20287,11 @@ impl Render for TukaApp {
             shell = shell.child(reader);
         }
         if let Some(viewer) = &self.image_viewer {
-            let entity = cx.entity().clone();
-            let e_close = entity.clone();
-            let e_prev = entity.clone();
-            let e_next = entity.clone();
-            let e_select = entity.clone();
-            let e_zin = entity.clone();
-            let e_zout = entity.clone();
-            let e_reset = entity.clone();
-            let e_toggle = entity.clone();
-            let e_wheel = entity.clone();
-            let e_dstart = entity.clone();
-            let e_dmove = entity.clone();
-            let e_dend = entity.clone();
-            let e_transfer = entity.clone();
-            let e_open = entity;
-
-            let viewer_callbacks = ImageViewerCallbacks {
-                on_close: Rc::new(move |window, cx| {
-                    e_close.update(cx, |this, cx| this.close_image_viewer(window, cx));
-                }),
-                on_prev: Rc::new(move |cx| {
-                    e_prev.update(cx, |this, cx| {
-                        if let Some(v) = &mut this.image_viewer
-                            && v.prev()
-                        {
-                            cx.notify();
-                        }
-                    });
-                }),
-                on_next: Rc::new(move |cx| {
-                    e_next.update(cx, |this, cx| {
-                        if let Some(v) = &mut this.image_viewer
-                            && v.next()
-                        {
-                            cx.notify();
-                        }
-                    });
-                }),
-                on_select: Rc::new(move |idx, cx| {
-                    e_select.update(cx, |this, cx| {
-                        if let Some(v) = &mut this.image_viewer
-                            && v.select_index(idx)
-                        {
-                            cx.notify();
-                        }
-                    });
-                }),
-                on_zoom_in: Rc::new(move |stage_bounds, fit_size, cx| {
-                    e_zin.update(cx, |this, cx| {
-                        if let Some(v) = &mut this.image_viewer
-                            && v.zoom_in_in_stage(stage_bounds, fit_size)
-                        {
-                            cx.notify();
-                        }
-                    });
-                }),
-                on_zoom_out: Rc::new(move |stage_bounds, fit_size, cx| {
-                    e_zout.update(cx, |this, cx| {
-                        if let Some(v) = &mut this.image_viewer
-                            && v.zoom_out_in_stage(stage_bounds, fit_size)
-                        {
-                            cx.notify();
-                        }
-                    });
-                }),
-                on_reset: Rc::new(move |cx| {
-                    e_reset.update(cx, |this, cx| {
-                        if let Some(v) = &mut this.image_viewer {
-                            v.reset_transform();
-                            cx.notify();
-                        }
-                    });
-                }),
-                on_toggle_zoom: Rc::new(move |cursor_pos, stage_bounds, fit_size, cx| {
-                    e_toggle.update(cx, |this, cx| {
-                        if let Some(v) = &mut this.image_viewer {
-                            v.toggle_zoom_fit_at(cursor_pos, stage_bounds, fit_size);
-                            cx.notify();
-                        }
-                    });
-                }),
-                on_wheel_zoom: Rc::new(move |delta_y, cursor_pos, stage_bounds, fit_size, cx| {
-                    e_wheel.update(cx, |this, cx| {
-                        if let Some(v) = &mut this.image_viewer
-                            && v.zoom_by_wheel_at(delta_y, cursor_pos, stage_bounds, fit_size)
-                        {
-                            cx.notify();
-                        }
-                    });
-                }),
-                on_drag_start: Rc::new(move |pos, cx| {
-                    e_dstart.update(cx, |this, cx| {
-                        if let Some(v) = &mut this.image_viewer {
-                            v.start_drag(pos);
-                            cx.notify();
-                        }
-                    });
-                }),
-                on_drag_move: Rc::new(move |pos, stage_size, fit_size, cx| {
-                    e_dmove.update(cx, |this, cx| {
-                        let Some(v) = &mut this.image_viewer else {
-                            return false;
-                        };
-                        if v.drag_origin.is_none() {
-                            return false;
-                        }
-                        if v.update_drag(pos, stage_size, fit_size) {
-                            cx.notify();
-                        }
-                        true
-                    })
-                }),
-                on_drag_end: Rc::new(move |cx| {
-                    e_dend.update(cx, |this, cx| {
-                        if let Some(v) = &mut this.image_viewer
-                            && v.end_drag()
-                        {
-                            cx.notify();
-                            return true;
-                        }
-                        false
-                    })
-                }),
-                on_transfer: Rc::new(move |item, save, cx| {
-                    e_transfer.update(cx, |this, cx| this.transfer_preview_image(item, save, cx));
-                }),
-                on_open_external: Rc::new(move |target, cx| {
-                    e_open.update(cx, |this, cx| {
-                        this.open_external_image_target(target, cx);
-                    });
-                }),
-            };
-
-            let thumb_cache = match viewer.gallery_source {
-                ImageGallerySource::Session => &self.session_image_cache,
-                ImageGallerySource::Subagent => &self.subagent_image_cache,
-            };
-            shell = shell.child(render_image_viewer_overlay(
-                viewer,
-                &self.image_viewer_focus,
-                self.image_feedback.as_deref(),
-                ViewerCaches {
-                    full: &self.viewer_image_cache,
-                    thumbnails: thumb_cache,
-                },
-                viewer_callbacks,
-                window,
-                cx,
-            ));
+            shell = shell.child(self.viewer_overlay(viewer, window, cx));
         }
 
         if self.search_visible {
-            shell = shell.child(self.render_quick_search_overlay(cx));
+            shell = shell.child(self.render_quick_search_overlay(window, cx));
         }
 
         if self.permission_guide_open && self.macos_permissions.supported {

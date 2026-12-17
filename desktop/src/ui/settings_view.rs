@@ -619,6 +619,9 @@ fn render_opencode_usage_panel<T: 'static>(
 }
 
 pub struct SettingsInputs {
+    pub category_focus: gpui::FocusHandle,
+    pub studio_key_required: bool,
+    pub idle_validation: std::cell::Cell<bool>,
     pub pickers: std::collections::HashMap<&'static str, ProviderPicker>,
     pub catalog_generation: u64,
     pub deepseek_key: Entity<InputState>,
@@ -672,6 +675,9 @@ pub struct SettingsInputs {
 impl SettingsInputs {
     pub fn new(window: &mut Window, cx: &mut App) -> Self {
         Self {
+            category_focus: cx.focus_handle(),
+            studio_key_required: false,
+            idle_validation: Default::default(),
             pickers: Default::default(),
             catalog_generation: 0,
             deepseek_key: cx.new(|cx| {
@@ -998,6 +1004,7 @@ impl SettingsInputs {
     }
 
     pub fn hydrate_context(&self, settings: &PublicSettings, window: &mut Window, cx: &mut App) {
+        self.idle_validation.set(false);
         let minutes = if settings.context.idle_compaction_minutes > 0 {
             settings.context.idle_compaction_minutes
         } else {
@@ -1430,7 +1437,7 @@ fn render_radio_group<V: 'static>(
                 .role(Role::RadioButton)
                 .aria_label(*label)
                 .aria_selected(selected)
-                .aria_position_in_set(idx + 1)
+                .aria_position_in_set(idx)
                 .aria_size_of_set(total)
                 .focusable()
                 .tab_stop(true)
@@ -3136,14 +3143,21 @@ pub fn render_models_panel<T: 'static>(
                 card.child(
                     h_flex()
                         .gap_3()
-                        .child(render_labeled_input(
-                            "models.gemini.ai-studio.key",
-                            "Google AI Studio API Key",
-                            "Google AI Studio API Key",
-                            &inputs.google_ai_studio_key,
-                            Some(InputContentType::Password),
-                            cx,
-                        ))
+                        .child(
+                            v_flex().flex_1()
+                                .child(render_labeled_input(
+                                    "models.gemini.ai-studio.key",
+                                    "Google AI Studio API Key",
+                                    "Google AI Studio API Key",
+                                    &inputs.google_ai_studio_key,
+                                    Some(InputContentType::Password),
+                                    cx,
+                                ))
+                                .when(inputs.studio_key_required
+                                    && inputs.google_ai_studio_key.read(cx).value().trim().is_empty(),
+                                    |col| col.child(a11y_alert("studio-key-error", "请先填写 Google AI Studio API Key")
+                                        .text_xs().text_color(theme.danger))),
+                        )
                         .child(clear_key("googleAiStudio", settings.google_ai_studio.has_api_key))
                         .child(render_labeled_input(
                             "models.gemini.ai-studio.model",
@@ -3371,20 +3385,24 @@ pub fn render_models_panel<T: 'static>(
                 h_flex()
                     .gap_3()
                     .items_end()
-                    .child(render_labeled_input(
+                    .child(checked_input(
                         "models.idle-compaction.minutes",
                         "空闲时长（分钟）",
                         "闲时自动压缩触发空闲时长（分钟）",
                         &inputs.idle_compaction_minutes,
-                        None,
+                        if inputs.idle_validation.get() {
+                            parse_idle_minutes(&inputs.idle_compaction_minutes.read(cx).value()).err()
+                        } else { None },
                         cx,
                     ))
-                    .child(render_labeled_input(
+                    .child(checked_input(
                         "models.idle-compaction.min-tokens",
                         "最小上下文阈值（Token）",
                         "闲时自动压缩最小上下文 Token 阈值",
                         &inputs.idle_compaction_min_tokens,
-                        None,
+                        if inputs.idle_validation.get() {
+                            parse_idle_tokens(&inputs.idle_compaction_min_tokens.read(cx).value()).err()
+                        } else { None },
                         cx,
                     ))
                     .child(
@@ -3809,7 +3827,7 @@ pub fn render_channels_panel<T: 'static>(
                     h_flex()
                         .id(named_id(format!("feishu-pending:{idx}")))
                         .role(Role::ListItem)
-                        .aria_position_in_set(idx + 1)
+                        .aria_position_in_set(idx)
                         .aria_size_of_set(pending_count)
                         .justify_between()
                         .items_center()
@@ -3906,7 +3924,6 @@ pub fn render_channels_panel<T: 'static>(
         h_flex().justify_end().child(
             Button::new("save-feishu-btn")
                 .accessibility_id("tuka.settings.feishu.save")
-                .accessibility_label("保存飞书配置并重连")
                 .primary()
                 .label("保存飞书配置并重连")
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -4174,13 +4191,80 @@ pub fn render_channels_panel<T: 'static>(
     .into_any_element()
 }
 
+pub(super) fn parse_idle_minutes(raw: &str) -> Result<i32, &'static str> {
+    raw.trim().parse().ok().filter(|v| (1..=1440).contains(v))
+        .ok_or("空闲时长须为 1–1440 之间的整数（分钟）")
+}
+
+fn parse_idle_tokens(raw: &str) -> Result<i32, &'static str> {
+    raw.trim().parse().ok().filter(|v| (5_000..=500_000).contains(v))
+        .ok_or("最小上下文阈值须为 5000–500000 之间的整数（Token）")
+}
+
+pub(super) fn parse_idle_compaction_parameters(
+    minutes: &str,
+    min_tokens: &str,
+) -> Result<(i32, i32), &'static str> {
+    Ok((parse_idle_minutes(minutes)?, parse_idle_tokens(min_tokens)?))
+}
+
+#[derive(Default, Debug, PartialEq)]
+pub struct ScheduleErrors {
+    pub name: Option<&'static str>,
+    pub time: Option<&'static str>,
+    pub prompt: Option<&'static str>,
+}
+impl ScheduleErrors {
+    pub fn validate(name: &str, time: &str, prompt: &str) -> Self {
+        let valid = time.split_once(':').is_some_and(|(h, m)| {
+            h.len() == 2
+                && m.len() == 2
+                && h.bytes().chain(m.bytes()).all(|b| b.is_ascii_digit())
+                && h < "24"
+                && m < "60"
+        });
+        Self {
+            name: name.trim().is_empty().then_some("请填写任务名称"),
+            time: (!valid).then_some("请填写有效时间（如 09:00）"),
+            prompt: prompt.trim().is_empty().then_some("请填写任务指令"),
+        }
+    }
+    pub fn from_inputs(inputs: &SettingsInputs, cx: &App) -> Self {
+        Self::validate(
+            &inputs.sched_name.read(cx).value(),
+            &inputs.sched_time.read(cx).value(),
+            &inputs.sched_prompt.read(cx).value(),
+        )
+    }
+}
+fn checked_input(
+    id: &'static str,
+    label: &str,
+    aria: &str,
+    input: &Entity<InputState>,
+    error: Option<&'static str>,
+    cx: &App,
+) -> AnyElement {
+    v_flex()
+        .flex_1()
+        .child(render_labeled_input(id, label, aria, input, None, cx))
+        .when_some(error, |col, e| {
+            col.child(
+                a11y_alert(named_id(format!("{id}-error")), e)
+                    .text_xs()
+                    .text_color(cx.theme().danger),
+            )
+        })
+        .into_any_element()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_schedules_panel<T: 'static>(
     schedules: &[ScheduleView],
     inputs: &SettingsInputs,
     draft_kind: &str,
     weekday: i32,
-    validation: Option<&str>,
+    validation: bool,
     cx: &mut Context<T>,
     on_pick_kind: impl Fn(&mut T, String, &mut Window, &mut Context<T>) + Copy + 'static,
     on_weekday: impl Fn(&mut T, i32, &mut Window, &mut Context<T>) + Copy + 'static,
@@ -4189,6 +4273,11 @@ pub fn render_schedules_panel<T: 'static>(
     on_open_session: impl Fn(&mut T, String, &mut Window, &mut Context<T>) + Copy + 'static,
     on_delete: impl Fn(&mut T, i64, &mut Window, &mut Context<T>) + Copy + 'static,
 ) -> AnyElement {
+    let errors = if validation {
+        ScheduleErrors::from_inputs(inputs, cx)
+    } else {
+        ScheduleErrors::default()
+    };
     let theme = cx.theme();
     let is_dark = theme.mode.is_dark();
     let card_border = crate::ui::theme::subtle_card_border(is_dark);
@@ -4282,20 +4371,20 @@ pub fn render_schedules_panel<T: 'static>(
     .child(
         h_flex()
             .gap_3()
-            .child(render_labeled_input(
+            .child(checked_input(
                 "schedules.name",
                 "任务名称",
                 "定时任务名称",
                 &inputs.sched_name,
-                None,
+                errors.name,
                 cx,
             ))
-            .child(render_labeled_input(
+            .child(checked_input(
                 "schedules.time",
                 "执行时间 · UTC+8 (HH:MM)",
                 "执行时间，格式 HH:MM，UTC+8",
                 &inputs.sched_time,
-                None,
+                errors.time,
                 cx,
             )),
     )
@@ -4328,7 +4417,7 @@ pub fn render_schedules_panel<T: 'static>(
         }
         card.child(weekdays)
     })
-    .when_some(validation, |card, message| {
+    .when_some(errors.prompt, |card, message| {
         card.child(
             a11y_alert("schedule-validation", message.to_owned())
                 .text_xs()
@@ -4345,7 +4434,6 @@ pub fn render_schedules_panel<T: 'static>(
         h_flex().justify_end().child(
             Button::new("create-sched-btn")
                 .accessibility_id("tuka.settings.schedules.create-btn")
-                .accessibility_label("创建定时任务")
                 .primary()
                 .small()
                 .label("创建定时任务")
@@ -4420,7 +4508,7 @@ pub fn render_schedules_panel<T: 'static>(
                 h_flex()
                     .id(named_id(format!("sched-item:{tid}")))
                     .role(Role::ListItem)
-                    .aria_position_in_set(idx + 1)
+                    .aria_position_in_set(idx)
                     .aria_size_of_set(sched_count)
                     .justify_between()
                     .items_center()
@@ -7392,7 +7480,6 @@ pub fn render_notification_card<T: 'static>(
                 .child(
                     Button::new("macos-notification-test")
                         .accessibility_id("tuka.settings.notifications.test")
-                        .accessibility_label("发送测试通知")
                         .small()
                         .secondary()
                         .label("发送测试通知")
@@ -7703,6 +7790,22 @@ mod tests {
         assert_eq!(usage_level(89), UsageLevel::Warning);
         assert_eq!(usage_level(90), UsageLevel::Danger);
         assert_eq!(usage_level(100), UsageLevel::Danger);
+    }
+
+    #[test]
+    fn schedule_validation_keeps_fields_independent() {
+        use super::ScheduleErrors;
+        for t in ["00:00", "23:59"] {
+            assert_eq!(
+                ScheduleErrors::validate("a", t, "b"),
+                ScheduleErrors::default()
+            );
+        }
+        for t in ["9:00", "24:00", "12:60", "+1:59", "", "凌晨"] {
+            assert!(ScheduleErrors::validate("a", t, "b").time.is_some());
+        }
+        let errors = ScheduleErrors::validate(" ", "09:00", " ");
+        assert!(errors.name.is_some() && errors.prompt.is_some() && errors.time.is_none());
     }
 
     #[test]

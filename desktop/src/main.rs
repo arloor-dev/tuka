@@ -1080,6 +1080,16 @@ fn spawn_sidecar_watchdog(
 }
 
 fn main() {
+    if std::env::args_os().any(|arg| arg == "--ui-driver") {
+        #[cfg(all(debug_assertions, feature = "ui-driver"))]
+        if std::env::var("GPUI_KIT_DRIVER").as_deref() == Ok("stdin") {
+            return ui::chat_view::bench::driver::run();
+        }
+        eprintln!(
+            "--ui-driver requires a Debug build with --features ui-driver and GPUI_KIT_DRIVER=stdin"
+        );
+        std::process::exit(2);
+    }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--timeline-bench")) {
         #[cfg(feature = "timeline-bench")]
         return ui::chat_view::bench::run(std::env::var("TUKA_BENCH_SCENE").expect("scene"));

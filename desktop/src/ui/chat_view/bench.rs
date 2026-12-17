@@ -13,6 +13,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(all(debug_assertions, feature = "ui-driver"))]
+pub(crate) mod driver;
+
 pub(crate) struct TableCellSample {
     pub surface: Bounds<gpui::Pixels>,
     pub layout: gpui::TextLayout,
@@ -298,29 +301,28 @@ impl Render for Replay {
                 .into_any_element()
         };
         let body = if std::env::var("TUKA_BENCH_VERIFY").as_deref() == Ok("panes") {
-            use ui::selectable_text::{selectable_text, selection_panel};
+            use gpui_base::ElementExt as _;
+            use ui::selectable_text::selectable_text;
             h_flex()
                 .size_full()
-                .child(selection_panel(
+                .child(
                     v_flex()
                         .flex_1()
                         .h_full()
                         .child(selectable_text("first", "FIRST").document_order(1 << 32))
                         .child(div().h(px(80.)))
-                        .child(selectable_text("last", "LAST").document_order(2 << 32)),
-                    "main-pane",
-                    true,
-                ))
-                .child(selection_panel(
+                        .child(selectable_text("last", "LAST").document_order(2 << 32))
+                        .contain_text_selection("main-pane"),
+                )
+                .child(
                     v_flex()
                         .w(px(240.))
                         .h_full()
                         .pt(px(30.))
                         .child(selectable_text("step", "STEP"))
-                        .child(selectable_text("reply", "REPLY")),
-                    "side-pane",
-                    false,
-                ))
+                        .child(selectable_text("reply", "REPLY"))
+                        .contain_text_selection("side-pane"),
+                )
                 .into_any_element()
         } else {
             body
@@ -1481,6 +1483,66 @@ async fn drive(
         );
     }
     if std::env::var_os("TUKA_BENCH_VERIFY").is_some() {
+        #[cfg(feature = "code-highlighting")]
+        if std::env::var("TUKA_BENCH_VERIFY").as_deref() == Ok("highlight") {
+            assert_eq!(scene, "S7");
+            executor.timer(Duration::from_millis(300)).await;
+            let anchor = cx
+                .update(|w, cx| {
+                    let list = view.read(cx).list(cx).unwrap().clone();
+                    list.scroll_to(gpui::ListOffset {
+                        item_ix: 1,
+                        offset_in_item: px(0.),
+                    });
+                    w.refresh();
+                    w.draw(cx).clear(cx);
+                    list.logical_scroll_top()
+                })
+                .unwrap();
+            for _ in 0..60 {
+                executor.timer(Duration::from_millis(50)).await;
+                if cx
+                    .update(|w, cx| ui::code_highlight::stats(w, cx).hits > 0)
+                    .unwrap()
+                {
+                    break;
+                }
+            }
+            cx.update(|w, cx| {
+                let replay = view.read(cx);
+                let list = replay.list(cx).unwrap().clone();
+                assert_eq!(list.logical_scroll_top(), anchor);
+                let text = replay.plan.selection_text(&replay.vm, 0..usize::MAX);
+                let code = (0..2000)
+                    .map(|j| format!("let v{j} = {j};\n"))
+                    .collect::<String>();
+                assert!(text.contains(code.trim_end()));
+                replay.plan.rows.selection.clone().select_all(text, w, cx);
+                list.scroll_to(gpui::ListOffset {
+                    item_ix: 5,
+                    offset_in_item: px(0.),
+                });
+                w.refresh();
+            })
+            .unwrap();
+            executor.timer(Duration::from_millis(250)).await;
+            cx.update(|w, cx| {
+                let stats = ui::code_highlight::stats(w, cx);
+                assert_eq!(stats.runs, 1);
+                assert!(stats.hits >= 2, "hits={}", stats.hits);
+                let copied = gpui_base::TextSelection::selected_text(w, cx);
+                let replay = view.read(cx);
+                let original = replay.plan.selection_text(&replay.vm, 0..usize::MAX);
+                assert_eq!(copied.as_bytes(), original.as_bytes());
+                println!(
+                    "PASS: highlighted 2000 lines, anchor and copy; parses={} hits={} elapsed_ms={} styles_us={}",
+                    stats.runs, stats.hits, stats.elapsed_ms, stats.styles_us
+                );
+                cx.quit();
+            })
+            .unwrap();
+            return;
+        }
         if std::env::var("TUKA_BENCH_VERIFY").as_deref() == Ok("stream") {
             verify_stream(cx, &view).await;
             return;
@@ -1558,7 +1620,73 @@ async fn drive(
                 })
                 .unwrap();
             }
-            println!("PASS: isolated timeline and subagent selections");
+            cx.update(|window, cx| {
+                let side = window.viewport_size().width - px(230.);
+                // Start on the other panel with Shift, in the main paragraph gap,
+                // and finally outside either containment boundary.
+                for (start, end, shift) in [
+                    (point(side, px(119.)), point(side + px(85.), px(154.)), true),
+                    (
+                        point(px(12.), px(150.)),
+                        point(side + px(85.), px(154.)),
+                        false,
+                    ),
+                    (
+                        point(px(12.), px(12.)),
+                        point(side + px(85.), px(154.)),
+                        false,
+                    ),
+                ] {
+                    let modifiers = gpui::Modifiers {
+                        shift,
+                        ..Default::default()
+                    };
+                    window.dispatch_event(
+                        PlatformInput::MouseDown(MouseDownEvent {
+                            position: start,
+                            button: MouseButton::Left,
+                            click_count: 1,
+                            modifiers,
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                    window.dispatch_event(
+                        PlatformInput::MouseMove(MouseMoveEvent {
+                            position: end,
+                            pressed_button: Some(MouseButton::Left),
+                            modifiers,
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                    window.dispatch_event(
+                        PlatformInput::MouseUp(MouseUpEvent {
+                            position: end,
+                            button: MouseButton::Left,
+                            click_count: 1,
+                            modifiers,
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                    window.draw(cx).clear(cx);
+                    let text = gpui_base::TextSelection::selected_text(window, cx);
+                    if shift {
+                        assert!(
+                            !text.contains("FIRST") && !text.contains("LAST"),
+                            "shift crossed panes: {text}"
+                        );
+                    } else {
+                        assert!(
+                            !text.contains("STEP") && !text.contains("REPLY"),
+                            "blank drag crossed panes: {text}"
+                        );
+                    }
+                }
+            })
+            .unwrap();
+            println!("PASS: isolated timeline and subagent selections, Shift and blank drags");
             cx.update(|_, cx| cx.quit()).unwrap();
             return;
         }

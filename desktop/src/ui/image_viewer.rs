@@ -968,7 +968,6 @@ pub fn render_image_viewer_overlay(
                     .ghost()
                     .xsmall()
                     .tooltip(label)
-                    .accessibility_label(label)
                     .icon(Icon::new(icon).xsmall().text_color(fg_bright))
                     .on_click(move |_, _, cx| transfer(item.clone(), save, cx)),
             );

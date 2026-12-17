@@ -547,7 +547,7 @@ impl TukaApp {
                     h_flex()
                         .id(("dir-entry-row", i))
                         .role(Role::ListItem)
-                        .aria_position_in_set(row_idx + 1)
+                        .aria_position_in_set(row_idx)
                         .aria_size_of_set(total)
                         .w_full()
                         .h(px(34.))

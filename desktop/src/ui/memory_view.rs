@@ -148,6 +148,7 @@ pub struct MemoryWorkspaceState {
     pub preview_scroll: ScrollHandle,
     /// Cached edit metrics refreshed on InputEvent::Change / state transitions so render()
     /// never clones up to 32 KiB of body text or rebuilds YAML frontmatter every frame.
+    pub validation: Option<MemoryValidationError>,
     pub edit_dirty: bool,
     pub edit_byte_len: usize,
     pub edit_scope_invalid: bool,
@@ -182,6 +183,7 @@ impl MemoryWorkspaceState {
             conflict_notice: None,
             list_scroll: ScrollHandle::new(),
             preview_scroll: ScrollHandle::new(),
+            validation: None,
             edit_dirty: false,
             edit_byte_len: 0,
             edit_scope_invalid: false,
@@ -233,7 +235,58 @@ impl MemoryWorkspaceState {
         self.edit_dirty
     }
 
+    pub fn name_field(&self, inputs: &SettingsInputs) -> impl IntoElement {
+        use gpui_base::TestSupportExt as _;
+        let error = self
+            .validation
+            .as_ref()
+            .filter(|err| err.field == MemoryFormField::Name);
+        let input = Input::new(&inputs.memory_name)
+            .accessibility_id("tuka.settings.memory.form.name")
+            .aria_label("记忆名称")
+            .appearance(false)
+            .px_0()
+            .py_0p5()
+            .h(px(36.))
+            .text_size(typography::HEADING_1)
+            .font_semibold();
+        // Field draws the message but does not expose its own AccessKit alert.
+        div()
+            .id("memory-title-field")
+            .test_support()
+            .w_full()
+            .when_some(error, |field, err| {
+                field.role(Role::Alert).aria_label(err.message.clone())
+            })
+            .child(
+                gpui_component::form::Field::new()
+                    .label_indent(false)
+                    .child(input)
+                    .when_some(error, |field, err| field.error(err.message.clone())),
+            )
+    }
+
+    pub fn field_error(&self, field: MemoryFormField, cx: &App) -> Option<impl IntoElement> {
+        let error = self.validation.as_ref().filter(|e| e.field == field)?;
+        Some(
+            crate::ui::a11y::a11y_alert(
+                named_id(format!("memory-{field:?}-error")),
+                error.message.clone(),
+            )
+            .text_xs()
+            .text_color(cx.theme().danger),
+        )
+    }
+
     pub fn recompute_edit_metrics(&mut self, inputs: &SettingsInputs, cx: &App) {
+        if let Some(previous) = self.validation.take()
+            && self.is_editing()
+        {
+            self.validation =
+                validate_memory_form(&memory_form_from_inputs(inputs, &self.category_draft, cx))
+                    .err()
+                    .filter(|err| err.field == previous.field);
+        }
         match &self.doc {
             MemoryDocState::Editing {
                 target: MemoryEditTarget::New { .. },
@@ -327,6 +380,7 @@ impl MemoryWorkspaceState {
 
     pub fn reset(&mut self, inputs: &SettingsInputs, window: &mut Window, cx: &mut App) {
         self.doc = MemoryDocState::Empty;
+        self.validation = None;
         self.category_draft = "preference".into();
         self.conflict_notice = None;
         self.edit_dirty = false;
@@ -1437,7 +1491,7 @@ fn render_memory_row<T: 'static>(
         .role(Role::ListItem)
         .aria_label(title.clone())
         .aria_selected(active)
-        .aria_position_in_set(idx + 1)
+        .aria_position_in_set(idx)
         .aria_size_of_set(entry_count)
         .focusable()
         .tab_stop(true)
@@ -2285,7 +2339,6 @@ fn render_editing_detail<T: 'static>(
                     row.child(
                         Button::new("memory-edit-delete")
                             .accessibility_id("tuka.settings.memory.edit-delete")
-                            .accessibility_label("删除记忆")
                             .tooltip("删除记忆")
                             .ghost()
                             .small()
@@ -2518,6 +2571,9 @@ fn render_editing_detail<T: 'static>(
             category_row = category_row.child(
                 Button::new(named_id(format!("mem-cat:{value}")))
                     .accessibility_id(format!("tuka.settings.memory.category.{value}"))
+                    .when(*value == "preference", |btn| {
+                        btn.track_focus(&props.inputs.category_focus)
+                    })
                     .tooltip(*hint)
                     .xsmall()
                     .label(*label)
@@ -2569,17 +2625,7 @@ fn render_editing_detail<T: 'static>(
                             .pb_2()
                             .border_b_1()
                             .border_color(border.opacity(0.65))
-                            .child(
-                                Input::new(&props.inputs.memory_name)
-                                    .accessibility_id("tuka.settings.memory.form.name")
-                                    .aria_label("记忆名称")
-                                    .appearance(false)
-                                    .px_0()
-                                    .py_0p5()
-                                    .h(px(36.))
-                                    .text_size(typography::HEADING_1)
-                                    .font_semibold(),
-                            ),
+                            .child(props.workspace.name_field(props.inputs)),
                     )
                     // 2. Unified compact properties card: Category + Scope + Summary
                     .child(
@@ -2699,6 +2745,8 @@ fn render_editing_detail<T: 'static>(
                                                     }),
                                             ),
                                     )
+                                    .children(props.workspace.field_error(MemoryFormField::Category, cx))
+                                    .children(props.workspace.field_error(MemoryFormField::Scope, cx))
                                     .child(
                                         h_flex()
                                             .w_full()
@@ -2750,6 +2798,8 @@ fn render_editing_detail<T: 'static>(
                                     ),
                             ),
                     )
+                    .children(props.workspace.field_error(MemoryFormField::Summary, cx))
+                    .children(props.workspace.field_error(MemoryFormField::Body, cx))
                     // 3. Full-height Markdown writing canvas card with internal scrolling
                     .child(
                         v_flex()

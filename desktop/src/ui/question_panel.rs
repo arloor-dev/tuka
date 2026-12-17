@@ -5,6 +5,7 @@ use gpui::{
     AnyElement, App, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Role,
     StatefulInteractiveElement as _, Styled, Subscription, div, px,
 };
+use gpui_base::{A11yDisabledExt as _, TestSupportExt as _};
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputState};
 use gpui_component::scroll::ScrollableElement as _;
@@ -21,6 +22,7 @@ pub struct QuestionDraft {
     pub custom_inputs: HashMap<String, Entity<InputState>>,
     pub _subscriptions: Vec<Subscription>,
     pub submitting: bool,
+    pub option_focus: Vec<gpui::FocusHandle>,
 }
 
 impl QuestionDraft {
@@ -131,6 +133,7 @@ pub fn render_question_panel(
     let question_id = current.id.clone();
     let toggle = callbacks.on_toggle_option.clone();
     let submitting = draft.submitting;
+    let handles = draft.option_focus[..options.len()].to_vec();
     let mut card = v_flex()
         .id(named_id(format!("hitl-panel:{}", pending.request_id)))
         .accessibility_id("tuka.chat.question-panel")
@@ -145,7 +148,23 @@ pub fn render_question_panel(
             if submitting || in_input {
                 return;
             }
-            if key.key == "enter" && !key.modifiers.shift && !key.modifiers.alt {
+            if !key.modifiers.modified()
+                && !handles.is_empty()
+                && matches!(key.key.as_str(), "up" | "down" | "left" | "right")
+            {
+                cx.stop_propagation();
+                let previous = matches!(key.key.as_str(), "up" | "left");
+                let n = handles.len();
+                let index = handles.iter().position(|h| h.is_focused(window));
+                let next = if previous {
+                    (index.unwrap_or(0) + n - 1) % n
+                } else {
+                    index.map_or(0, |i| (i + 1) % n)
+                };
+                handles[next].focus(window, cx);
+            } else if event.is_held {
+                return;
+            } else if key.key == "enter" && !key.modifiers.shift && !key.modifiers.alt {
                 cx.stop_propagation();
                 on_enter(key.modifiers.control || key.modifiers.platform, cx);
             } else if !key.modifiers.modified()
@@ -235,7 +254,9 @@ pub fn render_question_panel(
             let on_tab_key = callbacks.on_select_tab.clone();
             let mut tab_el = h_flex()
                 .id(named_id(format!("hitl-tab:{}:{idx}", pending.request_id)))
-                .role(Role::Button)
+                .test_support()
+                .role(Role::Tab)
+                .aria_selected(is_active)
                 .aria_label(tab_title.clone())
                 .focusable()
                 .tab_stop(!draft.submitting)
@@ -274,8 +295,13 @@ pub fn render_question_panel(
                         on_tab_click(idx, cx);
                     }
                 })
-                .on_key_down(move |ev, _, cx| {
-                    if !submitting && is_activation_key(ev) && ev.keystroke.key != "enter" {
+                .capture_key_down(move |ev, window, cx| {
+                    if !submitting && is_activation_key(ev) {
+                        window.prevent_default();
+                        if ev.is_held {
+                            cx.stop_propagation();
+                            return;
+                        }
                         cx.stop_propagation();
                         on_tab_key(idx, cx);
                     }
@@ -288,7 +314,7 @@ pub fn render_question_panel(
                         .text_color(theme.success),
                 );
             }
-            tabs = tabs.child(tab_el);
+            tabs = tabs.child(tab_el.a11y_disabled(submitting));
         }
         card = card.child(tabs);
     }
@@ -440,9 +466,20 @@ pub fn render_question_panel(
                         "hitl-opt:{}:{}:{opt_idx}",
                         pending.request_id, current.id
                     )))
-                    .role(Role::Button)
+                    .test_support()
+                    .role(if current.multi_select {
+                        Role::CheckBox
+                    } else {
+                        Role::RadioButton
+                    })
                     .aria_label(opt.label.clone())
-                    .focusable()
+                    .aria_description(opt.description.clone())
+                    .aria_toggled(if is_selected {
+                        gpui::accesskit::Toggled::True
+                    } else {
+                        gpui::accesskit::Toggled::False
+                    })
+                    .track_focus(&draft.option_focus[opt_idx])
                     .tab_stop(!draft.submitting)
                     .w_full()
                     .items_start()
@@ -469,14 +506,20 @@ pub fn render_question_panel(
                             toggle_click(qid_click.clone(), label_click.clone(), cx);
                         }
                     })
-                    .on_key_down(move |ev, _, cx| {
-                        if !submitting && is_activation_key(ev) && ev.keystroke.key != "enter" {
+                    .capture_key_down(move |ev, window, cx| {
+                        if !submitting && is_activation_key(ev) {
+                            window.prevent_default();
+                            if ev.is_held {
+                                cx.stop_propagation();
+                                return;
+                            }
                             cx.stop_propagation();
                             toggle_key(qid_key.clone(), label_key.clone(), cx);
                         }
                     })
                     .child(div().pt_0p5().child(indicator))
-                    .child(label_col),
+                    .child(label_col)
+                    .a11y_disabled(submitting),
             );
         }
         body = body.child(options_col);
@@ -490,7 +533,7 @@ pub fn render_question_panel(
             "其他或补充说明输入框"
         };
         body = body.child(
-            div().w_full().child(
+            div().id("question-supplement").w_full().child(
                 Input::new(input_entity)
                     .accessibility_id(format!("tuka.chat.question.input.{}", current.id))
                     .aria_label(input_label)
@@ -639,6 +682,7 @@ mod tests {
             custom_inputs: HashMap::new(),
             _subscriptions: Vec::new(),
             submitting: false,
+            option_focus: vec![],
         };
 
         draft.toggle_option(&single_q, "A");

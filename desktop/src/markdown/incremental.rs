@@ -76,14 +76,28 @@ pub enum CodeTokenKind {
 /// needs an appendable buffer; previous frames can retain their copy snapshot.
 #[derive(Debug, Clone)]
 pub enum CodeText {
-    Frozen(SharedString),
+    Frozen(
+        SharedString,
+        #[cfg(feature = "code-highlighting")] Arc<std::sync::OnceLock<[u8; 32]>>,
+    ),
     Streaming(Arc<String>),
 }
 
 impl CodeText {
+    /// Shared by all layout slices. Never digest a streaming delta or an offscreen fence.
+    #[cfg(feature = "code-highlighting")]
+    pub(crate) fn stable_digest(&self) -> Option<[u8; 32]> {
+        match self {
+            Self::Frozen(text, digest) => {
+                Some(*digest.get_or_init(|| Sha256::digest(text.as_bytes()).into()))
+            }
+            Self::Streaming(_) => None,
+        }
+    }
+
     pub fn shared(&self) -> SharedString {
         match self {
-            Self::Frozen(text) => text.clone(),
+            Self::Frozen(text, ..) => text.clone(),
             Self::Streaming(text) => SharedString::new(text.as_str()),
         }
     }
@@ -94,7 +108,7 @@ impl std::ops::Deref for CodeText {
 
     fn deref(&self) -> &str {
         match self {
-            Self::Frozen(text) => text.as_str(),
+            Self::Frozen(text, ..) => text.as_str(),
             Self::Streaming(text) => text.as_str(),
         }
     }
@@ -1176,7 +1190,11 @@ pub fn parse_blocks(markdown: &str) -> Vec<MdBlock> {
                             .then(|| SharedString::from(format!("{:x}", Sha256::digest(&code))));
                         blocks.push(MdBlock::CodeBlock {
                             language,
-                            code: CodeText::Frozen(SharedString::from(code)),
+                            code: CodeText::Frozen(
+                                SharedString::from(code),
+                                #[cfg(feature = "code-highlighting")]
+                                Default::default(),
+                            ),
                             line_count,
                             tokens,
                             source_hash,

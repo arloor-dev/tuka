@@ -38,6 +38,27 @@ chmod +x scripts/dev.sh
 - 并行调试多实例时，可设置 `TUKA_DATA_DIR` 指向临时目录（或 `TUKA_ALLOW_MULTI_INSTANCE=1`）。
 - 桌面端可在「设置 → 远程访问」开启远程监听并展示 `tuka://connect?...` 二维码，供 Android 或 Web 端扫码直连本机 `tukad`。
 
+### GPUI 依赖与离线 UI 回归
+
+`desktop/Cargo.lock` 锁定官方 `gpui` / `gpui_platform` 0.3.0 和 `gpui-base`、`gpui-component`、`gpui-kit-assets` 1.0.0。生产窗口仍由 `window_host` 管理，不通过 Kit Driver 开窗。Kit 的 `gpui-pre` 兼容特性和传递的宏包不代表进程中存在两个运行时。升级时检查 `cargo tree --locked -d` 和 `cargo tree --locked -e features -i gpui`，不要删除锁文件重新解析全部依赖。
+
+首次在各原生平台执行 `cargo fetch --locked` 后，可在 `desktop/` 离线验证：
+
+```sh
+cargo check --locked --offline --all-targets --features timeline-bench
+cargo test --locked --offline
+cargo test --locked --offline --features timeline-bench
+cargo test --locked --offline --no-default-features
+cargo build --locked --offline --features ui-driver
+python3 ../scripts/test-desktop-ui.py --binary target/debug/tuka
+```
+
+Windows 使用交互式用户会话和 `python ../scripts/test-desktop-ui.py --binary target/debug/tuka.exe`，不能在 SSH 服务的 Session 0 直接做前台验收。macOS 需要已解锁的图形会话。脚本只用 Python 标准库，向子进程传入 `--ui-driver` 和 `GPUI_KIT_DRIVER=stdin`，按窗口 ID 区分两个合成工作台。缺少显式启用、未编译 `ui-driver` 或非 Debug 时，传入该参数应退出 2，不回退到正常启动。不要给真实工作台启用调试通道。
+
+Driver 不启动守护进程、不读取真实会话；搜索、提问、字段校验、代码复制、主题和灯箱使用离线数据。脚本检查窗口隔离、命令错误和超时，正常场景必须退出 0。`id:` 匹配元素路径末段，不等同于 `accessibility_id`；Driver 不能替代系统辅助功能、真实 IME 或 Release 性能回放。回放命令与验收限制见[时间线性能文档](desktop-timeline-performance.md)。
+
+默认 `code-highlighting` 为已稳定的 Rust、Go、Python、JavaScript、TypeScript、Bash、JSON 代码块异步着色；流式尾部、未知语言、超预算或解析失败保留原词法着色。`cargo build --locked --offline --release --no-default-features` 可独立对照旧着色路径。`TUKA_TIMELINE_RENDERER=legacy` 则只切换时间线渲染器，不关闭高亮。两种开关都不需要修改守护进程。普通 Release、`timeline-bench` 与 `ui-driver` 分别构建并留存，不把回放产物用于发布。
+
 ### 设置保存与热更新
 
 `PUT /api/chat/settings` 与 `PUT /api/chat/settings/model-choice` 在保存前准备新的运行时，持久化成功后发布。后者只允许改模型、思考强度和默认提供商，不会顺带加载手改的连接或目录。SQLite 中的模型选择按鉴权配置分别保留，优先于启动时从文件和环境变量解析出的模型。桌面端以服务端 `restartRequired` 为准。

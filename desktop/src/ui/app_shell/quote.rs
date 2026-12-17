@@ -3,7 +3,6 @@ use crate::ui::selectable_text::QuoteAnchor;
 use gpui::{
     AvailableSpace, Bounds, KeyDownEvent, Modifiers, Pixels, Point, Size, WeakEntity, point, size,
 };
-use gpui_base::ElementExt as _;
 
 const QUOTE_TOOLBAR_GAP: Pixels = px(8.);
 
