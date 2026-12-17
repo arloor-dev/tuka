@@ -113,7 +113,11 @@ func (s *Server) updateSettings(w http.ResponseWriter, request *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_argument", "设置请求格式无效")
 		return
 	}
-	if directManagement(request) {
+	// Web and Android use the ordinary Bearer operation to select just a default
+	// model. Never downgrade a conditional write or a broader settings patch.
+	legacyDefault := viaRelay(request) && len(request.Header.Values("If-Match")) == 0 &&
+		req.DefaultModel != nil && !req.HasNonDefaultModelFields()
+	if directManagement(request) && !legacyDefault {
 		req.RemoteEdit = true
 		req.ExpectedRevision = request.Header.Get("If-Match")
 		if s.cfg.Headless && req.OpenAI != nil && req.OpenAI.AuthMode != nil && localsettings.NormalizeOpenAIAuthMode(*req.OpenAI.AuthMode) == localsettings.OpenAIAuthModeChatGPTOAuth {
@@ -134,7 +138,7 @@ func (s *Server) updateSettings(w http.ResponseWriter, request *http.Request) {
 		writeError(w, http.StatusForbidden, "forbidden", "此连接无权修改远程访问配置")
 		return
 	}
-	// Direct clients always use the conditional store path, even for a single default.
+	// Managed edits always use the conditional store path, even for a single default.
 	hasOtherFields := req.HasNonDefaultModelFields() || req.RemoteEdit
 	if hasOtherFields && !isLocalAdmin {
 		writeError(w, http.StatusForbidden, "forbidden", "此连接无权修改该设置")

@@ -152,7 +152,8 @@ impl ApiClient {
         if !probe && !caps.instance_id.is_empty() {
             req = req.header("Tuka-Expected-Instance", caps.instance_id);
         }
-        if admin {
+        let direct_admin = admin && remote.relay.is_none();
+        if direct_admin {
             let mut value =
                 reqwest::header::HeaderValue::from_str(&format!("Tuka-Instance {}", ep.token))?;
             value.set_sensitive(true);
@@ -305,15 +306,17 @@ impl ApiClient {
                 "实例身份已变化，请添加为新实例"
             )
         }
-        c.permissions.clear();
-        if c.features.get("instanceManagementV1") == Some(&true)
-            && let Ok(managed) = self.capabilities(true).await
-        {
-            anyhow::ensure!(
-                managed.instance_id == c.instance_id && managed.boot_id == c.boot_id,
-                "实例身份已变化"
-            );
-            c = managed;
+        if r.relay.is_none() {
+            c.permissions.clear();
+            if c.features.get("instanceManagementV1") == Some(&true)
+                && let Ok(managed) = self.capabilities(true).await
+            {
+                anyhow::ensure!(
+                    managed.instance_id == c.instance_id && managed.boot_id == c.boot_id,
+                    "实例身份已变化"
+                );
+                c = managed;
+            }
         }
         let resp = self
             .build_request(Method::GET, "/api/chat/models", false, true)

@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -299,6 +300,7 @@ func TestRelayV2EndToEnd(t *testing.T) {
 			cfg = tunnelConfig(t, store, relayURL)
 			id := cfg.Tunnel.InstanceID
 			mgr := newRemoteListenerManager(t.Context(), srv, hub, nil)
+			srv.SetRemoteController(mgr)
 			defer mgr.Close(context.Background())
 			mgr.tunnel.RootCAs = roots
 			connected := func() bool { return mgr.Status().Tunnel.State == "connected" }
@@ -312,6 +314,14 @@ func TestRelayV2EndToEnd(t *testing.T) {
 				cfg.Tunnel.AccessToken = token + "bad"
 				mgr.Apply(t.Context(), cfg)
 				waitForCondition(t, 5*time.Second, rejected, "changed token did not reconnect")
+				// Generating the invitation reapplies the persisted tunnel configuration.
+				if _, err := store.Update(t.Context(), localsettings.UpdateRequest{
+					RemoteAccess: &localsettings.RemoteAccessUpdateRequest{
+						Tunnel: &localsettings.TunnelUpdateRequest{AccessToken: &token},
+					},
+				}); err != nil {
+					t.Fatal(err)
+				}
 				cfg.Tunnel.AccessToken = token
 				mgr.Apply(t.Context(), cfg)
 			}
@@ -359,9 +369,37 @@ func TestRelayV2EndToEnd(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			var caps struct{ Permissions map[string]bool }
+			err = json.NewDecoder(resp.Body).Decode(&caps)
 			resp.Body.Close()
-			if resp.StatusCode != 200 || resp.ProtoMajor != 2 {
-				t.Fatal(resp.Status, resp.Proto)
+			if err != nil || resp.StatusCode != 200 || resp.ProtoMajor != 2 || !caps.Permissions["editSettings"] || !caps.Permissions["manageRemoteAccess"] {
+				t.Fatalf("paired capabilities: %s %s, permissions=%v, err=%v", resp.Status, resp.Proto, caps.Permissions, err)
+			}
+			// Exercise a real conditional settings write over the same pinned relay.
+			request.URL.Path = "/api/chat/settings"
+			resp, err = client.Do(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var before struct{ Settings localsettings.PublicView }
+			err = json.NewDecoder(resp.Body).Decode(&before)
+			resp.Body.Close()
+			if err != nil || resp.StatusCode != 200 || before.Settings.Revision == "" {
+				t.Fatalf("read settings: %s, err=%v", resp.Status, err)
+			}
+			want := !before.Settings.Memory.Enabled
+			body := `{"memory":{"enabled":` + strconv.FormatBool(want) + `}}`
+			put, _ := http.NewRequest(http.MethodPut, request.URL.String(), strings.NewReader(body))
+			put.Header = request.Header.Clone()
+			put.Header.Set("If-Match", before.Settings.Revision)
+			resp, err = client.Do(put)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			after, err := store.Public(t.Context(), "", "")
+			if resp.StatusCode != 200 || err != nil || after.Memory.Enabled != want || after.Revision == before.Settings.Revision {
+				t.Fatalf("paired settings write: %s, err=%v", resp.Status, err)
 			}
 		})
 	}

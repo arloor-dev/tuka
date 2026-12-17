@@ -21,12 +21,18 @@ func directManagement(r *http.Request) bool { return r.Context().Value(managemen
 func manage(r *http.Request) bool {
 	return directManagement(r) || AuthScopeFromContext(r.Context()) == ScopeLocalAdmin
 }
+
+// Both instance and paired credentials must identify a single, non-delegated caller.
+func (s *Server) validManagementRequest(r *http.Request) bool {
+	q := r.URL.Query()
+	return len(r.Header.Values("Authorization")) == 1 &&
+		len(r.Header.Values(s.cfg.UserHeader)) == 0 && len(r.Header.Values(defaultUserHeader)) == 0 &&
+		!q.Has("token") && !q.Has("ticket")
+}
+
 func (s *Server) authorizeInstance(r *http.Request, key [32]byte) (*http.Request, bool) {
-	if len(r.Header.Values("Authorization")) != 1 {
-		return r, false
-	}
 	f := strings.Fields(r.Header.Get("Authorization"))
-	if len(f) != 2 || !strings.EqualFold(f[0], "Tuka-Instance") || len(r.Header.Values(s.cfg.UserHeader)) != 0 || len(r.Header.Values(defaultUserHeader)) != 0 || r.URL.Query().Has("token") || r.URL.Query().Has("ticket") {
+	if len(f) != 2 || !strings.EqualFold(f[0], "Tuka-Instance") || !s.validManagementRequest(r) {
 		return r, false
 	}
 	sum := sha256.Sum256([]byte(f[1]))

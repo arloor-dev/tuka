@@ -110,8 +110,9 @@ func (s *Server) saveGrants() error {
 	return os.Rename(tmp.Name(), s.grantFile())
 }
 
+// Pairing grants management. X-Tuka-Client is only a label for the device list.
 func (s *Server) authorizeDevice(r *http.Request, root [32]byte, pin string, cancel *context.CancelFunc) bool {
-	if s.cfg.WorkDataDir == "" || len(r.Header.Values("Authorization")) != 1 {
+	if s.cfg.WorkDataDir == "" || !s.validManagementRequest(r) {
 		return false
 	}
 	value, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer t2.")

@@ -293,7 +293,16 @@ mod tests {
             expected: String::new(),
         };
         let api = profile.connect(token).await?;
-        ensure!(api.caps().mode == "desktop" && !api.caps().can("editSettings"));
+        let caps = api.caps();
+        ensure!(
+            caps.mode == "desktop"
+                && caps.can("editSettings")
+                && caps.can("browseDirectories")
+                && caps.can("manageRemoteAccess")
+        );
+        ensure!(!api.can_rotate_remote_token());
+        ensure!(!api.get_settings().await?.revision.is_empty());
+        api.get_remote_status().await?;
         let relay = api.remote.as_ref().unwrap().relay.as_ref().unwrap();
         let r = relay
             .http

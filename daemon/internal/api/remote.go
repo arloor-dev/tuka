@@ -163,6 +163,7 @@ func (s *Server) withRemoteAuthentication(next http.Handler) http.Handler {
 				writeError(w, 401, "unauthorized", "设备未配对或配对码已失效，请重新扫码")
 				return
 			}
+			ctx = context.WithValue(ctx, managementKey{}, true)
 			defer func() {
 				s.paired.mu.Lock()
 				delete(s.paired.active, &cancel)
@@ -337,8 +338,17 @@ func (s *Server) revealRemoteToken(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.pairingPayload(cfg, ttl))
 }
 
+func viaRelay(r *http.Request) bool {
+	_, ok := r.Context().Value(tunnel.DeviceIDKey{}).(string)
+	return ok
+}
+
 func (s *Server) rotateRemoteToken(w http.ResponseWriter, r *http.Request) {
 	if !s.requireDesktopSettings(w, r) {
+		return
+	}
+	if viaRelay(r) {
+		writeError(w, http.StatusForbidden, "forbidden", "中继设备不能重置共享配对 Token")
 		return
 	}
 	if _, ok := s.userID(w, r); !ok {

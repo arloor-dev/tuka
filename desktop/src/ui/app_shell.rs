@@ -17950,6 +17950,10 @@ impl TukaApp {
         }
 
         let is_remote = self.api.remote.is_some();
+        let can_share_lan = self.api.remote.as_ref().is_none_or(|r| {
+            r.relay.is_none()
+                && matches!(r.profile.transport, crate::targets::Transport::Direct(_))
+        });
         let caps = self.api.caps();
         let can_edit_settings = !is_remote || caps.can("editSettings");
         let can_manage_remote_access = !is_remote || caps.can("manageRemoteAccess");
@@ -18205,6 +18209,9 @@ impl TukaApp {
                 &self.remote_status,
                 &self.settings_inputs,
                 RemotePanelState {
+                    is_remote,
+                    can_share_lan,
+                    can_rotate_token: self.api.can_rotate_remote_token(),
                     enabled_draft: self.remote_enabled_draft,
                     tunnel_enabled_draft: self.remote_tunnel_enabled_draft,
                     revealed: self.remote_revealed.as_ref(),

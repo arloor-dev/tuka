@@ -1412,7 +1412,17 @@ impl ApiClient {
         Self::check_json(resp, None).await
     }
 
+    pub fn can_rotate_remote_token(&self) -> bool {
+        self.remote
+            .as_ref()
+            .is_none_or(|r| r.relay.is_none() && r.caps.read().unwrap().can("manageRemoteAccess"))
+    }
+
     pub async fn rotate_remote_token(&self) -> Result<RemoteTokenReveal> {
+        anyhow::ensure!(
+            self.can_rotate_remote_token(),
+            "当前连接不能重置共享配对 Token"
+        );
         let resp = self
             .request(Method::POST, "/api/chat/remote/token/rotate")
             .await?

@@ -1088,6 +1088,7 @@ pub(super) const MODEL_SOURCES: [&str; 7] = [
     "googleAiStudio",
 ];
 
+pub const DEEPSEEK_API_KEYS_URL: &str = "https://platform.deepseek.com/api_keys";
 pub const DEEPSEEK_WEB_SEARCH_MODE_NATIVE: &str = "deepseek_native";
 pub const DEEPSEEK_WEB_SEARCH_MODE_HOSTED: &str = "hosted_model";
 pub const DEEPSEEK_WEB_SEARCH_PROVIDERS: [&str; 3] = ["grok", "openai", "gemini"];
@@ -1363,12 +1364,13 @@ pub fn with_secret_mask_toggle(input: Input, state: &Entity<InputState>, cx: &Ap
     )
 }
 
-pub fn render_labeled_input(
+fn render_labeled_input_with_accessory(
     id: &str,
     label: &str,
     aria_label: &str,
     state: &Entity<InputState>,
     content_type: Option<InputContentType>,
+    label_accessory: Option<AnyElement>,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
@@ -1386,20 +1388,40 @@ pub fn render_labeled_input(
             input = input.content_type(ct);
         }
     }
+    let label_el = a11y_label(
+        named_id(format!("settings-field:{id}:label")),
+        label.to_string(),
+    )
+    .text_size(typography::SETTINGS_LABEL)
+    .font_medium()
+    .text_color(theme.muted_foreground);
+    let header: AnyElement = if let Some(accessory) = label_accessory {
+        h_flex()
+            .items_center()
+            .gap_2()
+            .child(label_el)
+            .child(accessory)
+            .into_any_element()
+    } else {
+        label_el.into_any_element()
+    };
     v_flex()
         .gap_1()
         .flex_1()
-        .child(
-            a11y_label(
-                named_id(format!("settings-field:{id}:label")),
-                label.to_string(),
-            )
-            .text_size(typography::SETTINGS_LABEL)
-            .font_medium()
-            .text_color(theme.muted_foreground),
-        )
+        .child(header)
         .child(input)
         .into_any_element()
+}
+
+pub fn render_labeled_input(
+    id: &str,
+    label: &str,
+    aria_label: &str,
+    state: &Entity<InputState>,
+    content_type: Option<InputContentType>,
+    cx: &App,
+) -> AnyElement {
+    render_labeled_input_with_accessory(id, label, aria_label, state, content_type, None, cx)
 }
 
 fn render_radio_group<V: 'static>(
@@ -3092,12 +3114,25 @@ pub fn render_models_panel<T: 'static>(
                 h_flex()
                     .gap_3()
                     .items_end()
-                    .child(render_labeled_input(
+                    .child(render_labeled_input_with_accessory(
                         "models.deepseek.key",
                         "API Key",
                         "DeepSeek API Key",
                         &inputs.deepseek_key,
                         Some(InputContentType::Password),
+                        Some(
+                            Button::new("deepseek-api-key-url")
+                                .accessibility_id("tuka.settings.models.deepseek.api-key-url")
+                                .accessibility_label("打开 DeepSeek 官方 API Key 创建页面")
+                                .tooltip(DEEPSEEK_API_KEYS_URL)
+                                .link()
+                                .xsmall()
+                                .label("创建 API Key ↗")
+                                .on_click(|_, _, cx| {
+                                    cx.open_url(DEEPSEEK_API_KEYS_URL);
+                                })
+                                .into_any_element(),
+                        ),
                         cx,
                     ))
                     .child(clear_key("deepseek", settings.deepseek.has_api_key)),
@@ -5700,6 +5735,9 @@ pub enum RelayV2Action {
 }
 
 pub struct RemotePanelState<'a> {
+    pub is_remote: bool,
+    pub can_share_lan: bool,
+    pub can_rotate_token: bool,
     pub enabled_draft: bool,
     pub tunnel_enabled_draft: bool,
     pub revealed: Option<&'a RemoteTokenReveal>,
@@ -6477,7 +6515,20 @@ pub fn render_remote_panel<T: 'static>(
             );
         }
     }
-    relay_form = relay_form.child(devices_section);
+    if state.is_remote {
+        relay_form = relay_form.child(
+            div()
+                .w_full()
+                .pt_3()
+                .border_t_1()
+                .border_color(theme.border.opacity(0.65))
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child("请在目标机器上生成中继配对码、查看或撤销已配对设备。下方命令也需在目标机器上执行。"),
+        );
+    } else {
+        relay_form = relay_form.child(devices_section);
+    }
 
     let relay_header_badge = h_flex()
         .items_center()
@@ -6579,35 +6630,37 @@ pub fn render_remote_panel<T: 'static>(
             div()
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child("适合无法同时操作两台设备时提前生成（可修改 --ttl，范围 1m–720h）。与上方桌面端共享唯一待配对名额，新生成会覆盖上一条未使用的配对码；重启应用后失效。"),
+                .child("可修改 --ttl，范围 1m–720h。桌面端和命令行共用一个配对名额，新码会覆盖未使用的旧码；重启应用后失效。"),
         );
 
-    let relay_card = render_section_card_with_header(
+    let mut relay_card = render_section_card_with_header(
         "remote.tunnel",
         "公网中继（首选）",
-        "本机主动出站连接 tuka-relay，免公网端口暴露。",
+        "无需开放公网端口。所有已配对设备均可管理此实例的设置，请只与可信设备配对。",
         Some(relay_leading),
         Some(relay_header_badge),
         cx,
     )
-    .child(relay_form)
-    .child(render_remote_pairing_section(
-        "relay",
-        "公网中继配对码",
-        Some("同时仅保留一条未使用的配对码，桌面端与命令行生成会相互覆盖；每个仅限一台设备使用，桌面端 5 分钟内有效，重启应用后失效。"),
-        "生成配对码",
-        state.relay_pairing_open,
-        relay_dirty,
-        relay_base_url,
-        relay_connect_url,
-        state.relay_qr_image,
-        "请先开启并保存公网中继。",
-        None,
-        cx,
-        on_toggle_relay_pairing,
-        on_copy_text.clone(),
-    ))
-    .child(cli_pair_box);
+    .child(relay_form);
+    if !state.is_remote {
+        relay_card = relay_card.child(render_remote_pairing_section(
+            "relay",
+            "公网中继配对码",
+            Some("同时仅保留一条未使用的配对码，桌面端与命令行生成会相互覆盖；每个仅限一台设备使用，桌面端 5 分钟内有效，重启应用后失效。"),
+            "生成配对码",
+            state.relay_pairing_open,
+            relay_dirty,
+            relay_base_url,
+            relay_connect_url,
+            state.relay_qr_image,
+            "请先开启并保存公网中继。",
+            None,
+            cx,
+            on_toggle_relay_pairing,
+            on_copy_text.clone(),
+        ));
+    }
+    relay_card = relay_card.child(cli_pair_box);
 
     // -------------------------------------------------------------------------
     // Card 2 (Secondary): 局域网监听
@@ -6771,7 +6824,16 @@ pub fn render_remote_panel<T: 'static>(
     let lan_loopback_notice = lan_is_loopback
         .then_some("当前为本机回环地址，其他设备直连请改监听 0.0.0.0:18789 或填写访问地址。");
 
-    let lan_card = render_section_card_with_header(
+    if !state.can_share_lan {
+        lan_form = lan_form.child(
+            div()
+                .w_full()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child("目标机器的局域网配对码请在其本机「设置 → 远程访问」查看和生成。"),
+        );
+    }
+    let mut lan_card = render_section_card_with_header(
         "remote.listener",
         "局域网监听",
         "同局域网直连（监听 0.0.0.0）；如需公网访问，反向代理与 HTTPS 证书需自行解决。",
@@ -6779,23 +6841,25 @@ pub fn render_remote_panel<T: 'static>(
         Some(lan_header_badge),
         cx,
     )
-    .child(lan_form)
-    .child(render_remote_pairing_section(
-        "lan",
-        "局域网配对码",
-        None,
-        "显示配对码",
-        state.lan_pairing_open,
-        lan_dirty,
-        lan_base_url,
-        lan_connect_url,
-        state.lan_qr_image,
-        "暂未获取到局域网配对地址，请先保存后重试。",
-        lan_loopback_notice,
-        cx,
-        on_toggle_lan_pairing,
-        on_copy_text.clone(),
-    ));
+    .child(lan_form);
+    if state.can_share_lan {
+        lan_card = lan_card.child(render_remote_pairing_section(
+            "lan",
+            "局域网配对码",
+            None,
+            "显示配对码",
+            state.lan_pairing_open,
+            lan_dirty,
+            lan_base_url,
+            lan_connect_url,
+            state.lan_qr_image,
+            "暂未获取到局域网配对地址，请先保存后重试。",
+            lan_loopback_notice,
+            cx,
+            on_toggle_lan_pairing,
+            on_copy_text.clone(),
+        ));
+    }
 
     // -------------------------------------------------------------------------
     // Card 3 (Shared): 配对 Token 与跨域白名单
@@ -6868,36 +6932,41 @@ pub fn render_remote_panel<T: 'static>(
                 h_flex()
                     .flex_shrink_0()
                     .gap_1p5()
-                    .child(if state.token_open {
-                        Button::new("remote-hide-token")
-                            .secondary()
-                            .xsmall()
-                            .label("隐藏")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                on_toggle_token_reveal(this, false, window, cx);
-                            }))
-                    } else {
-                        Button::new("remote-reveal-token")
-                            .secondary()
-                            .xsmall()
-                            .label("显示")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                on_toggle_token_reveal(this, true, window, cx);
-                            }))
+                    .when(state.can_share_lan, |row| {
+                        row.child(if state.token_open {
+                            Button::new("remote-hide-token")
+                                .secondary()
+                                .xsmall()
+                                .label("隐藏")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    on_toggle_token_reveal(this, false, window, cx);
+                                }))
+                        } else {
+                            Button::new("remote-reveal-token")
+                                .secondary()
+                                .xsmall()
+                                .label("显示")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    on_toggle_token_reveal(this, true, window, cx);
+                                }))
+                        })
                     })
-                    .child(
-                        Button::new("remote-rotate-token")
-                            .danger()
-                            .xsmall()
-                            .label("重置")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                on_rotate_token(this, window, cx);
-                            })),
-                    ),
+                    .when(state.can_rotate_token, |row| {
+                        row.child(
+                            Button::new("remote-rotate-token")
+                                .danger()
+                                .xsmall()
+                                .label("重置")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    on_rotate_token(this, window, cx);
+                                })),
+                        )
+                    }),
             ),
     );
 
-    if state.token_open
+    if state.can_share_lan
+        && state.token_open
         && let Some(info) = state.revealed
     {
         let token_val = info.token.clone();

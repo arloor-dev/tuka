@@ -73,10 +73,13 @@ flowchart TB
 | 请求 | 服务端处理 |
 | --- | --- |
 | 业务 Bearer | 先读取 `GET /api/chat/capabilities`，普通会话、媒体及 SSE 保持原权限。默认 Web 和 Android 代理自行生成服务 Bearer，附带登录用户身份，不代发管理鉴权。 |
-| `Authorization: Tuka-Instance <同一个普通实例 Token>` | 新引擎声明 `features.instanceManagementV1` 后再探测 `permissions`。仅对直接校验凭据且未携带代理用户头、重复鉴权或查询串凭据的请求赋予管理能力。公网中继 V2 使用独立的设备凭据，仅授予远程客户端权限。 |
+| `Authorization: Tuka-Instance <同一个普通实例 Token>` | 直连和 SSH 在引擎声明 `features.instanceManagementV1` 后二次探测 `permissions`。持有实例凭据的管理连接可重置共享 Token。 |
+| 公网中继 V2 设备 Bearer | 所有有效配对（含存量）均可管理实例，`X-Tuka-Client` 仅用于展示。桌面端保留首次能力探测的 `permissions`，不发 `Tuka-Instance`。设备不能读取或重置共享 Token。 |
 | 本机内部管理员 | 仍与远程身份分离；原始密钥显示、私有事件和本机专属 Artifact 路径恢复不因可编辑设置而开放。 |
 
-管理权限按实际加载的服务裁剪。`PUT /api/chat/settings` 的远程管理请求携带 `If-Match`，在设置写锁内核对 `revision`；缺失或过期返回 409。密钥只支持替换或显式清空，切换服务来源不能直接沿用旧密钥。`instance_settings_changed` 只通知失效，接收方按权限重读。远程 OAuth 在发起桌面绑定一次性回环回调，目标持有 PKCE、校验状态并通过 `POST /api/chat/auth/openai/complete` 完成交换。账号操作不触发宿主本机的自动重启流程。
+两类远程管理请求均拒绝代理用户头、重复鉴权及查询串 `token` / `ticket`，权限按实际加载的服务裁剪。中继配对码生成、设备列表和单设备撤销仅限目标本机。`PUT /api/chat/settings` 的远程管理请求携带 `If-Match`，在设置写锁内核对 `revision`；缺失或过期返回 409。为兼容 Web / Android，中继 Bearer 仅提交 `defaultModel` 且未带 `If-Match` 时沿用普通模型切换路径；带版本的请求不降级。
+
+密钥只支持替换或显式清空，切换服务来源不能直接沿用旧密钥。`instance_settings_changed` 只通知失效，接收方按权限重读。远程 OAuth 在发起桌面绑定一次性回环回调，目标持有 PKCE、校验状态并通过 `POST /api/chat/auth/openai/complete` 完成交换。账号操作不触发宿主本机的自动重启流程。
 
 `GET /api/chat/workspace/directories` 由目标解析绝对路径和链接，仅分页返回本层目录。项目落库再次校验根目录。预览仍走限定会话或项目的 `workspace/file`；远端媒体使用实例域内的逻辑地址，由专用下载器附加 Bearer，不在图片地址中放置实例 Token。上传本机附件走 multipart。
 
