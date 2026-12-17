@@ -534,3 +534,115 @@ func TestZeroConfigRelayIdentity(t *testing.T) {
 		t.Fatal("silent downgrade")
 	}
 }
+
+func TestTunnelExplicitUpgradeFromV1ToV2(t *testing.T) {
+	ctx := t.Context()
+
+	// Helper to create an active V1 store alongside an active LAN listener.
+	setupV1 := func(t *testing.T) *Store {
+		t.Helper()
+		store, _ := newTestSettingsStore(t)
+		_, err := store.Update(ctx, UpdateRequest{RemoteAccess: &RemoteAccessUpdateRequest{
+			Enabled:       ptr(true),
+			Addr:          ptr("0.0.0.0:18789"),
+			PublicBaseURL: ptr("http://192.168.1.10:18789"),
+			Tunnel: &TunnelUpdateRequest{
+				Enabled:       ptr(true),
+				RelayURL:      ptr("https://self.example.com"),
+				InstanceID:    ptr("home-pc"),
+				PublicBaseURL: ptr(""),
+			},
+		}})
+		if err != nil {
+			t.Fatalf("setup v1 failed: %v", err)
+		}
+		return store
+	}
+
+	// 1. Clearing instanceId without explicit e2ee=true must reject instead of silently upgrading.
+	store := setupV1(t)
+	if _, err := store.Update(ctx, UpdateRequest{RemoteAccess: &RemoteAccessUpdateRequest{
+		Tunnel: &TunnelUpdateRequest{
+			Enabled:    ptr(true),
+			RelayURL:   ptr("https://self.example.com"),
+			InstanceID: ptr(""),
+		},
+	}}); err == nil {
+		t.Fatal("clearing v1 instanceId without e2ee=true should fail validation")
+	}
+	stillV1, err := store.RemoteAccess(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stillV1.Tunnel.E2EE || stillV1.Tunnel.InstanceID != "home-pc" || !IsValidTunnelSecret(stillV1.Tunnel.Secret) {
+		t.Fatalf("failed v1 edit should not mutate config: %+v", stillV1.Tunnel)
+	}
+
+	// 2. Explicit upgrade to official relay clears secret, generates identity, and keeps LAN untouched.
+	if _, err := store.Update(ctx, UpdateRequest{RemoteAccess: &RemoteAccessUpdateRequest{
+		Tunnel: &TunnelUpdateRequest{
+			E2EE:          ptr(true),
+			Enabled:       ptr(true),
+			RelayURL:      ptr(""),
+			PublicBaseURL: ptr(""),
+		},
+	}}); err != nil {
+		t.Fatalf("upgrade to official v2 failed: %v", err)
+	}
+	upgraded, err := store.RemoteAccess(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !upgraded.Enabled || upgraded.Addr != "0.0.0.0:18789" || upgraded.PublicBaseURL != "http://192.168.1.10:18789" {
+		t.Fatalf("upgrade modified LAN settings: %+v", upgraded)
+	}
+	if !upgraded.Tunnel.E2EE || !upgraded.Tunnel.Enabled || upgraded.Tunnel.RelayURL != DefaultRelayURL ||
+		upgraded.Tunnel.Secret != "" || len(upgraded.Tunnel.InstanceID) != 64 || upgraded.Tunnel.Identity == "" ||
+		upgraded.Tunnel.PublicBaseURL != DefaultRelayURL+"/i/"+upgraded.Tunnel.InstanceID {
+		t.Fatalf("unexpected upgraded official v2 tunnel: %+v", upgraded.Tunnel)
+	}
+	if err := ValidateTunnelRuntime(upgraded); err != nil {
+		t.Fatalf("upgraded official v2 failed runtime validation: %v", err)
+	}
+
+	// 3. Explicit upgrade keeping self-hosted relay preserves its URL and derives /i/<id>.
+	storeSelf := setupV1(t)
+	if _, err := storeSelf.Update(ctx, UpdateRequest{RemoteAccess: &RemoteAccessUpdateRequest{
+		Tunnel: &TunnelUpdateRequest{
+			E2EE:          ptr(true),
+			Enabled:       ptr(true),
+			RelayURL:      ptr("https://self.example.com"),
+			PublicBaseURL: ptr(""),
+		},
+	}}); err != nil {
+		t.Fatalf("upgrade keeping self-hosted relay failed: %v", err)
+	}
+	selfCfg, err := storeSelf.RemoteAccess(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !selfCfg.Tunnel.E2EE || selfCfg.Tunnel.RelayURL != "https://self.example.com" ||
+		selfCfg.Tunnel.Secret != "" || selfCfg.Tunnel.PublicBaseURL != "https://self.example.com/i/"+selfCfg.Tunnel.InstanceID {
+		t.Fatalf("unexpected self-hosted v2 tunnel: %+v", selfCfg.Tunnel)
+	}
+
+	// 4. Explicit upgrade while disabling must still generate identity and clear v1 secret.
+	storeDisable := setupV1(t)
+	if _, err := storeDisable.Update(ctx, UpdateRequest{RemoteAccess: &RemoteAccessUpdateRequest{
+		Tunnel: &TunnelUpdateRequest{
+			E2EE:     ptr(true),
+			Enabled:  ptr(false),
+			RelayURL: ptr(""),
+		},
+	}}); err != nil {
+		t.Fatalf("upgrade while disabling failed: %v", err)
+	}
+	disCfg, err := storeDisable.RemoteAccess(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !disCfg.Tunnel.E2EE || disCfg.Tunnel.Enabled || disCfg.Tunnel.Secret != "" ||
+		len(disCfg.Tunnel.InstanceID) != 64 || disCfg.Tunnel.Identity == "" || disCfg.Tunnel.RelayURL != DefaultRelayURL {
+		t.Fatalf("upgrade while disabling left half-migrated state: %+v", disCfg.Tunnel)
+	}
+}

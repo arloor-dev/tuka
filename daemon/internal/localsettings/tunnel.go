@@ -328,6 +328,7 @@ func applyRemoteAccessConfigUpdate(cfg *FileConfig, patch RemoteAccessUpdateRequ
 	// Desktop sends enabled on every save. Only an on → off transition
 	// bypasses draft validation; an already disabled tunnel can be preconfigured.
 	disablingTunnel := ra.Tunnel.Enabled && patch.Tunnel != nil && patch.Tunnel.Enabled != nil && !*patch.Tunnel.Enabled
+	wasE2EE := ra.Tunnel.E2EE
 	prevDefaultTunnelPublic := DefaultTunnelPublicBaseURL(ra.Tunnel.RelayURL, ra.Tunnel.InstanceID)
 	explicitRelayURL := false
 	explicitInstanceID := false
@@ -375,12 +376,16 @@ func applyRemoteAccessConfigUpdate(cfg *FileConfig, patch RemoteAccessUpdateRequ
 		}
 		// An explicit disable is unconditional: ignore replacement tunnel fields
 		// in the same request, keep previously valid credentials, and leave
-		// stale invalid drafts out of the persisted config.
-		if !disablingTunnel {
+		// stale invalid drafts out of the persisted config. An explicit V1 -> V2
+		// upgrade in the same request still applies the target relay URL.
+		upgradingToE2EE := !wasE2EE && ra.Tunnel.E2EE
+		if !disablingTunnel || upgradingToE2EE {
 			if tp.RelayURL != nil {
 				ra.Tunnel.RelayURL = strings.TrimSpace(*tp.RelayURL)
 				explicitRelayURL = true
 			}
+		}
+		if !disablingTunnel {
 			if tp.InstanceID != nil {
 				ra.Tunnel.InstanceID = strings.TrimSpace(*tp.InstanceID)
 				explicitInstanceID = true
@@ -411,7 +416,7 @@ func applyRemoteAccessConfigUpdate(cfg *FileConfig, patch RemoteAccessUpdateRequ
 	}
 
 	if ra.Tunnel.E2EE {
-		if disablingTunnel {
+		if disablingTunnel && wasE2EE {
 			return nil
 		}
 		t := &ra.Tunnel

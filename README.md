@@ -104,6 +104,22 @@
 
 只有声明支持重启的桌面托管引擎能在确认后重启，运行中或等待答复时不会强制退出。独立服务和无头容器请在目标机器的服务管理器中操作。旧版目标可能只支持对话和手填路径。连接中断、Token 失效、重启结果未确认时，见[连接与恢复](docs/local-development.md#远程实例联调与恢复)。
 
+### 从命令行生成公网中继 V2 配对链接
+
+在运行 Tuka 的桌面机器上，以启动 Tuka 的用户执行 `tukad pair`。也可以通过 SSH 登录后执行。先在「设置 → 远程访问」启用公网中继 V2，等状态变为「已连接」。
+
+```sh
+# macOS
+/Applications/Tuka.app/Contents/MacOS/tukad pair
+```
+
+```powershell
+# Windows PowerShell
+& "$env:LOCALAPPDATA\Programs\Tuka\tukad.exe" pair
+```
+
+命令通过本机管理接口生成链接，标准输出仅包含一行 `tuka://connect?...`，可在 macOS 上接 `| pbcopy`。每次生成都会让上一张未使用的配对码失效。请在 5 分钟内用一台设备完成配对，勿把链接写入日志。使用自定义数据目录时，传入 `--data-dir <目录>` 或设置 `TUKA_DATA_DIR`。命令不会启动新实例，也不会自动升级 V1。
+
 ## 界面预览
 
 ### 桌面端（Desktop · Rust + GPUI）

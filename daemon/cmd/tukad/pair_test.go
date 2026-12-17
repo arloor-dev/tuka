@@ -1,0 +1,80 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/arloor/tuka/daemon/internal/computerclient"
+)
+
+func TestPairCommand(t *testing.T) {
+	id := strings.Repeat("a", 64)
+	base := "https://relay.example/i/" + id
+	link := "tuka://connect?name=Test&pair=" + strings.Repeat("b", 64) + "&url=" + url.QueryEscape(base) + "&v=2"
+	admin := strings.Repeat("c", 64)
+	for _, tc := range []struct {
+		name, state, reply string
+		wantPost, wantLink bool
+	}{
+		{"connected", "connected", link, true, true},
+		{"V1", "connected", "", false, false},
+		{"offline", "connecting", "", false, false},
+		{"disabled", "disabled", "", false, false},
+		{"legacy response", "connected", "tuka://connect?v=1&token=private", true, false},
+		{"mixed credentials", "connected", link + "&token=private", true, false},
+		{"other instance", "connected", strings.Replace(link, id, strings.Repeat("d", 64), 1), true, false},
+		{"malformed", "connected", "tuka://connect?pair=%private", true, false},
+		{"HTTP error", "connected", "", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var posts atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Authorization") != "Bearer "+admin {
+					t.Error("missing local authentication")
+					http.Error(w, "unauthorized", 401)
+					return
+				}
+				switch r.Method + " " + r.URL.Path {
+				case "GET /api/chat/settings":
+					fmt.Fprintf(w, `{"settings":{"remoteAccess":{"tunnel":{"enabled":%t,"e2ee":%t,"instanceId":%q,"publicBaseUrl":%q}}}}`, tc.state != "disabled", tc.name != "V1", id, base)
+				case "GET /api/chat/remote/status":
+					fmt.Fprintf(w, `{"remote":{"tunnel":{"state":%q,"instanceId":%q}}}`, tc.state, id)
+				case "POST /api/chat/remote/token/reveal":
+					posts.Add(1)
+					if tc.reply == "" {
+						http.Error(w, "private", 500)
+						return
+					}
+					json.NewEncoder(w).Encode(map[string]string{"relayConnectUrl": tc.reply, "token": "private", "connectUrl": "private"})
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			dir := t.TempDir()
+			cleanup, err := computerclient.Publish(dir, server.Listener.Addr().String(), admin)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cleanup()
+			got, err := pairCommand([]string{"--data-dir", dir})
+			if tc.wantLink {
+				if err != nil || got != link {
+					t.Fatal("expected only the V2 pairing link")
+				}
+			} else if err == nil || got != "" || strings.Contains(err.Error(), "private") {
+				t.Fatal("expected an error without credentials")
+			}
+			if n := posts.Load(); n > 1 || (n == 1) != tc.wantPost {
+				t.Fatalf("unexpected number of reveal requests: %d", n)
+			}
+		})
+	}
+}

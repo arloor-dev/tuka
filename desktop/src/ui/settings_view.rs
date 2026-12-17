@@ -794,7 +794,8 @@ impl SettingsInputs {
                     .placeholder("https://web.example.com")
             }),
             remote_relay_url: cx.new(|cx| {
-                InputState::new(window, cx).placeholder("留空使用官方中继，或填写自建 HTTPS 地址")
+                InputState::new(window, cx)
+                    .placeholder("留空使用官方中继（https://relay.arloor.com），或填写自建 HTTPS 地址")
             }),
             remote_instance_id: cx.new(|cx| InputState::new(window, cx).placeholder("home-pc")),
             remote_secret_import: cx.new(|cx| {
@@ -980,12 +981,19 @@ impl SettingsInputs {
                 cx,
             )
         });
+        let is_v1 = is_legacy_v1_tunnel(&settings.remote_access.tunnel);
+        let relay_placeholder = if is_v1 {
+            "https://relay.example.com"
+        } else {
+            "留空使用官方中继（https://relay.arloor.com），或填写自建 HTTPS 地址"
+        };
         self.remote_relay_url.update(cx, |s, cx| {
             s.set_value(
                 settings.remote_access.tunnel.relay_url.clone(),
                 window,
                 cx,
-            )
+            );
+            s.set_placeholder(relay_placeholder, window, cx);
         });
         self.remote_instance_id.update(cx, |s, cx| {
             s.set_value(
@@ -5416,6 +5424,23 @@ pub fn mask_remote_secret(secret: &str) -> String {
 }
 
 pub const TUKA_RELAY_GITHUB_URL: &str = "https://github.com/arloor-dev/tuka/tree/master/relay";
+pub const DEFAULT_OFFICIAL_RELAY_URL: &str = "https://relay.arloor.com";
+
+pub fn is_legacy_v1_tunnel(tunnel: &TunnelSettingsView) -> bool {
+    !tunnel.e2ee && (!tunnel.instance_id.trim().is_empty() || tunnel.has_secret)
+}
+
+pub fn is_custom_relay_url(relay_url: &str) -> bool {
+    let trimmed = relay_url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return false;
+    }
+    let normalized = trimmed
+        .to_ascii_lowercase()
+        .replacen("wss://", "https://", 1);
+    let normalized = normalized.strip_suffix(":443").unwrap_or(&normalized);
+    normalized != DEFAULT_OFFICIAL_RELAY_URL
+}
 
 pub(super) fn tunnel_secret_sync_hint(relay_url: &str) -> String {
     let target = match relay_url.trim() {
@@ -5540,6 +5565,7 @@ pub fn build_remote_access_payload(
     public_base_url: &str,
     allowed_origins: &[String],
     tunnel_enabled: bool,
+    e2ee: bool,
     relay_url: &str,
     instance_id: &str,
     secret_import: &str,
@@ -5547,15 +5573,17 @@ pub fn build_remote_access_payload(
     let mut tunnel = serde_json::json!({
         "enabled": tunnel_enabled,
         "relayUrl": relay_url.trim(),
-        "instanceId": instance_id.trim(),
         "publicBaseUrl": "",
     });
-    if instance_id.trim().is_empty() && secret_import.trim().is_empty() {
+    if e2ee {
         tunnel["e2ee"] = serde_json::json!(true);
-    }
-    let secret = secret_import.trim();
-    if !secret.is_empty() {
-        tunnel["secret"] = serde_json::json!(secret);
+        tunnel["instanceId"] = serde_json::json!("");
+    } else {
+        tunnel["instanceId"] = serde_json::json!(instance_id.trim());
+        let secret = secret_import.trim();
+        if !secret.is_empty() {
+            tunnel["secret"] = serde_json::json!(secret);
+        }
     }
     serde_json::json!({
         "remoteAccess": {
@@ -5569,6 +5597,41 @@ pub fn build_remote_access_payload(
     })
 }
 
+pub fn build_relay_v2_upgrade_payload(relay_url: &str) -> serde_json::Value {
+    serde_json::json!({
+        "remoteAccess": {
+            "tunnel": {
+                "e2ee": true,
+                "enabled": true,
+                "relayUrl": relay_url.trim(),
+                "publicBaseUrl": "",
+            }
+        }
+    })
+}
+
+pub fn build_relay_official_switch_payload(enabled: bool) -> serde_json::Value {
+    serde_json::json!({
+        "remoteAccess": {
+            "tunnel": {
+                "e2ee": true,
+                "enabled": enabled,
+                "relayUrl": "",
+                "publicBaseUrl": "",
+            }
+        }
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RelayV2Action {
+    ToggleUpgradePanel(bool),
+    SelectUpgradeUseOfficial(bool),
+    ConfirmUpgrade { use_official: bool },
+    DismissUpgradedNotice,
+    SwitchToOfficialRelay,
+}
+
 pub struct RemotePanelState<'a> {
     pub enabled_draft: bool,
     pub tunnel_enabled_draft: bool,
@@ -5580,6 +5643,11 @@ pub struct RemotePanelState<'a> {
     pub relay_qr_image: Option<std::sync::Arc<gpui::Image>>,
     pub lan_qr_image: Option<std::sync::Arc<gpui::Image>>,
     pub tunnel_secret_revealed: Option<&'a str>,
+    pub v2_upgrade_open: bool,
+    pub v2_upgrade_use_official: bool,
+    pub v2_upgraded_notice: bool,
+    pub is_remote_instance: bool,
+    pub saving: bool,
 }
 
 fn render_remote_pill(
@@ -5850,14 +5918,15 @@ pub fn render_remote_panel<T: 'static>(
     cx: &mut Context<T>,
     on_toggle_enabled: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
     on_toggle_tunnel: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
-    on_toggle_relay_pairing: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
+    on_toggle_relay_pairing: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + Clone + 'static,
     on_toggle_lan_pairing: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
     on_toggle_token_reveal: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
-    on_rotate_token: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
+    on_rotate_token: impl Fn(&mut T, &mut Window, &mut Context<T>) + Clone + 'static,
     on_reveal_tunnel_secret: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
     on_hide_tunnel_secret: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
     on_rotate_tunnel_secret: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
     on_device_action: impl Fn(&mut T, Option<String>, &mut Window, &mut Context<T>) + Clone + 'static,
+    on_relay_v2_action: impl Fn(&mut T, RelayV2Action, &mut Window, &mut Context<T>) + Clone + 'static,
     on_toggle_tunnel_import: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
     on_copy_text: impl Fn(&mut T, String, String, &mut Window, &mut Context<T>) + 'static + Clone,
 ) -> AnyElement {
@@ -5866,14 +5935,13 @@ pub fn render_remote_panel<T: 'static>(
     let subtle_border = crate::ui::theme::subtle_card_border(is_dark);
 
     let tunnel_cfg = &settings.remote_access.tunnel;
-    let encrypted =
-        tunnel_cfg.e2ee || (tunnel_cfg.instance_id.is_empty() && !tunnel_cfg.has_secret);
+    let encrypted = !is_legacy_v1_tunnel(tunnel_cfg);
     let tunnel_status = &status.tunnel;
     let (tunnel_pill_text, tunnel_pill_dot, tunnel_pill_bg, tunnel_pill_fg, tunnel_pill_border) =
         match tunnel_status.state.as_str() {
             "connected" => (
                 if encrypted {
-                    "已连接 · 端到端加密".to_string()
+                    "已连接".to_string()
                 } else if tunnel_status.instance_id.trim().is_empty() {
                     "已连接".to_string()
                 } else {
@@ -6162,40 +6230,703 @@ pub fn render_remote_panel<T: 'static>(
         .overflow_hidden()
         .gap_3();
 
-    relay_form = relay_form.child(
-        h_flex()
+    if encrypted {
+        relay_form = relay_form.child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .flex_wrap()
+                .child(
+                    a11y_label(
+                        "remote-relay-readme-hint",
+                        "开启并保存后点击下方「显示配对码」，每次仅供一台设备使用，5 分钟内有效。",
+                    )
+                    .flex_1()
+                    .min_w(px(240.))
+                    .text_xs()
+                    .text_color(theme.muted_foreground),
+                )
+                .child(
+                    Button::new("remote-relay-github-link")
+                        .link()
+                        .xsmall()
+                        .label("tuka-relay README ↗")
+                        .on_click(|_, _, cx| {
+                            cx.open_url(TUKA_RELAY_GITHUB_URL);
+                        }),
+                ),
+        );
+
+        if state.v2_upgraded_notice {
+            let dismiss = on_relay_v2_action.clone();
+            let show_pairing = on_toggle_relay_pairing.clone();
+            let rotate_token = on_rotate_token.clone();
+            let step1_text = match tunnel_status.state.as_str() {
+                "connected" => "1. 隧道已连接，端到端加密已生效。".to_string(),
+                "connecting" => format!(
+                    "1. 正在连接 {} 建立端到端加密隧道…",
+                    if tunnel_status.relay_url.trim().is_empty() {
+                        DEFAULT_OFFICIAL_RELAY_URL
+                    } else {
+                        tunnel_status.relay_url.trim()
+                    }
+                ),
+                "error" => "1. 当前连接失败，请参考下方排查提示或一键改用官方中继。".to_string(),
+                _ => "1. 已完成 V2 升级，开启右上角开关即可连接。".to_string(),
+            };
+            let mut step2_row = h_flex()
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .flex_wrap()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(220.))
+                        .text_xs()
+                        .text_color(theme.foreground)
+                        .child("2. 重新配对设备：旧版 V1 中继配对已失效，请重新扫码或粘贴新配对链接。"),
+                );
+            if !state.relay_pairing_open && !state.is_remote_instance {
+                step2_row = step2_row.child(
+                    Button::new("remote-v2-post-show-pairing")
+                        .primary()
+                        .xsmall()
+                        .label("显示配对码")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            show_pairing(this, true, window, cx);
+                        })),
+                );
+            }
+            let step3_row = h_flex()
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .flex_wrap()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(220.))
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("3. 安全建议（可选）：如旧版管理 Token 曾外借，建议顺手重置一次。"),
+                )
+                .child(
+                    Button::new("remote-v2-post-rotate-token")
+                        .secondary()
+                        .xsmall()
+                        .label("重置共享 Token")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            rotate_token(this, window, cx);
+                        })),
+                );
+
+            relay_form = relay_form.child(
+                v_flex()
+                    .id("remote-v2-upgraded-banner")
+                    .w_full()
+                    .min_w_0()
+                    .p_3()
+                    .rounded(px(10.))
+                    .bg(theme.success.opacity(if is_dark { 0.14 } else { 0.08 }))
+                    .border_1()
+                    .border_color(theme.success.opacity(0.32))
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Icon::new(IconName::Shield)
+                                            .small()
+                                            .text_color(theme.success),
+                                    )
+                                    .child(
+                                        a11y_label(
+                                            "remote-v2-upgraded-title",
+                                            "已升级至 V2 端到端加密中继",
+                                        )
+                                        .text_sm()
+                                        .font_semibold()
+                                        .text_color(theme.foreground),
+                                    ),
+                            )
+                            .child(
+                                Button::new("remote-v2-upgraded-dismiss")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("知道了")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        dismiss(
+                                            this,
+                                            RelayV2Action::DismissUpgradedNotice,
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.foreground)
+                            .child(step1_text),
+                    )
+                    .child(step2_row)
+                    .child(step3_row),
+            );
+        }
+    } else {
+        let saved_custom_relay = is_custom_relay_url(&tunnel_cfg.relay_url)
+            .then(|| tunnel_cfg.relay_url.trim().to_string());
+        let has_custom_relay = saved_custom_relay.is_some();
+        let effective_use_official = !has_custom_relay || state.v2_upgrade_use_official;
+
+        let toggle_upgrade = on_relay_v2_action.clone();
+        let upgrade_open = state.v2_upgrade_open;
+        let mut upgrade_card = v_flex()
+            .id("remote-v1-upgrade-card")
             .w_full()
             .min_w_0()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .flex_wrap()
+            .p_3()
+            .rounded(px(10.))
+            .bg(theme.warning.opacity(if is_dark { 0.13 } else { 0.08 }))
+            .border_1()
+            .border_color(theme.warning.opacity(0.32))
+            .gap_2p5()
             .child(
-                a11y_label(
-                    "remote-relay-readme-hint",
-                    if encrypted {
-                        "开启并保存后显示配对码，每次仅供一台设备使用，5 分钟内有效。"
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_start()
+                    .justify_between()
+                    .gap_3()
+                    .flex_wrap()
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w(px(240.))
+                            .items_start()
+                            .gap_2()
+                            .child(
+                                Icon::new(IconName::Shield)
+                                    .small()
+                                    .flex_shrink_0()
+                                    .mt(px(2.))
+                                    .text_color(theme.warning),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .child(
+                                        a11y_label(
+                                            "remote-v1-upgrade-title",
+                                            "当前使用旧版中继（V1）— 可升级至 V2 端到端加密",
+                                        )
+                                        .text_sm()
+                                        .font_semibold()
+                                        .text_color(theme.foreground),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("旧版 V1 在中继节点终止 TLS 且依赖服务端预设密钥；升级到 V2 后全程端到端加密、免配置隧道密钥，支持按设备独立扫码配对与单设备撤销。"),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap_2()
+                            .child(if upgrade_open {
+                                Button::new("remote-v2-upgrade-toggle")
+                                    .accessibility_id("tuka.settings.remote.v2-upgrade-toggle")
+                                    .secondary()
+                                    .small()
+                                    .label("收起指引")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        toggle_upgrade(
+                                            this,
+                                            RelayV2Action::ToggleUpgradePanel(false),
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                            } else {
+                                Button::new("remote-v2-upgrade-toggle")
+                                    .accessibility_id("tuka.settings.remote.v2-upgrade-toggle")
+                                    .primary()
+                                    .small()
+                                    .label("升级到 V2…")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        toggle_upgrade(
+                                            this,
+                                            RelayV2Action::ToggleUpgradePanel(true),
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                            }),
+                    ),
+            );
+
+        if upgrade_open {
+            let mut guide_body = v_flex()
+                .w_full()
+                .min_w_0()
+                .pt_2p5()
+                .border_t_1()
+                .border_color(theme.warning.opacity(0.24))
+                .gap_3();
+
+            // Step 1: Target relay selection
+            let mut step1_box = v_flex().w_full().min_w_0().gap_2().child(
+                a11y_label("remote-v2-step1-title", "1. 选择升级后的中继服务")
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(theme.foreground),
+            );
+
+            if let Some(custom_url) = saved_custom_relay {
+                let select_official = on_relay_v2_action.clone();
+                let select_self = on_relay_v2_action.clone();
+
+                let radio_dot = |selected: bool| {
+                    h_flex()
+                        .size(px(14.))
+                        .mt(px(2.))
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(if selected {
+                            theme.primary
+                        } else {
+                            theme.muted_foreground.opacity(0.5)
+                        })
+                        .when(selected, |d| {
+                            d.child(div().size(px(7.)).rounded_full().bg(theme.primary))
+                        })
+                };
+
+                let official_selected = effective_use_official;
+                let self_selected = !effective_use_official;
+
+                let official_card = div()
+                    .id("remote-v2-target-official")
+                    .accessibility_id("tuka.settings.remote.v2-target-official")
+                    .role(Role::RadioButton)
+                    .aria_label("切换到官方公共中继（推荐 · 零运维）")
+                    .aria_selected(official_selected)
+                    .cursor_pointer()
+                    .w_full()
+                    .min_w_0()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(if official_selected {
+                        theme.primary.opacity(if is_dark { 0.16 } else { 0.08 })
                     } else {
-                        "旧版中继需要服务端预设密钥。清空实例 ID 并保存可升级到加密中继，需重新配对。"
-                    },
+                        theme.background.opacity(if is_dark { 0.55 } else { 0.82 })
+                    })
+                    .border_1()
+                    .border_color(if official_selected {
+                        theme.primary.opacity(0.55)
+                    } else {
+                        subtle_border
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        select_official(
+                            this,
+                            RelayV2Action::SelectUpgradeUseOfficial(true),
+                            window,
+                            cx,
+                        );
+                    }))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .items_start()
+                            .gap_2()
+                            .child(radio_dot(official_selected))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_0p5()
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .flex_wrap()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .text_color(theme.foreground)
+                                                    .child("切换到官方公共中继（推荐 · 零运维）"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(theme.mono_font_family.clone())
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(DEFAULT_OFFICIAL_RELAY_URL),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("无需升级或维护自建 tuka-relay，升级后立即可用。"),
+                                    ),
+                            ),
+                    );
+
+                let mut self_content = v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(theme.foreground)
+                                    .child("保留当前自建中继"),
+                            )
+                            .child(
+                                div()
+                                    .font_family(theme.mono_font_family.clone())
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(custom_url),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("继续使用自有域名；升级前请确认自建服务端已开启 V2 入口。"),
+                    );
+
+                if self_selected {
+                    self_content = self_content.child(
+                        v_flex()
+                            .w_full()
+                            .min_w_0()
+                            .mt_1()
+                            .px_2p5()
+                            .py_2()
+                            .rounded_md()
+                            .bg(theme.secondary.opacity(if is_dark { 0.55 } else { 0.78 }))
+                            .border_1()
+                            .border_color(subtle_border)
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(theme.foreground)
+                                    .child("自建服务端升级前检查清单："),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("• tuka-relay 已更新到支持 V2 的版本"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("• 如仍保留 TUKA_RELAY_INSTANCES 兼容其他 V1 设备，已设置 TUKA_RELAY_PUBLIC=true；否则直接移除该环境变量"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("• 反向代理已转发 /tunnel/v2/connect 与 /i/（开启 WebSocket Upgrade）"),
+                            ),
+                    );
+                }
+
+                let self_card = div()
+                    .id("remote-v2-target-selfhosted")
+                    .accessibility_id("tuka.settings.remote.v2-target-selfhosted")
+                    .role(Role::RadioButton)
+                    .aria_label("保留当前自建中继")
+                    .aria_selected(self_selected)
+                    .cursor_pointer()
+                    .w_full()
+                    .min_w_0()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(if self_selected {
+                        theme.primary.opacity(if is_dark { 0.16 } else { 0.08 })
+                    } else {
+                        theme.background.opacity(if is_dark { 0.55 } else { 0.82 })
+                    })
+                    .border_1()
+                    .border_color(if self_selected {
+                        theme.primary.opacity(0.55)
+                    } else {
+                        subtle_border
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        select_self(
+                            this,
+                            RelayV2Action::SelectUpgradeUseOfficial(false),
+                            window,
+                            cx,
+                        );
+                    }))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .items_start()
+                            .gap_2()
+                            .child(radio_dot(self_selected))
+                            .child(self_content),
+                    );
+
+                step1_box = step1_box.child(official_card).child(self_card);
+            } else {
+                step1_box = step1_box.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .bg(theme.background.opacity(if is_dark { 0.55 } else { 0.82 }))
+                        .border_1()
+                        .border_color(subtle_border)
+                        .text_xs()
+                        .text_color(theme.foreground)
+                        .child(format!(
+                            "升级后将自动连接官方公共中继（{DEFAULT_OFFICIAL_RELAY_URL}），免服务端部署，升级后立即可用。"
+                        )),
+                );
+            }
+
+            // Step 2: Impact transparency
+            let mut step2_box = v_flex()
+                .w_full()
+                .min_w_0()
+                .gap_1()
+                .child(
+                    a11y_label("remote-v2-step2-title", "2. 升级影响说明")
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(theme.foreground),
                 )
-                .flex_1()
-                .min_w(px(240.))
-                .text_xs()
-                .text_color(theme.muted_foreground),
-            )
-            .child(
-                Button::new("remote-relay-github-link")
-                    .link()
-                    .xsmall()
-                    .label("tuka-relay README ↗")
-                    .on_click(|_, _, cx| {
-                        cx.open_url(TUKA_RELAY_GITHUB_URL);
-                    }),
-            ),
-    );
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("• 不可降级：将自动生成本机 P-256 设备身份并清除旧版 V1 隧道密钥，升级后无法退回 V1。"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("• 需重新配对：通过旧版 V1 中继连接的手机 / Web / 桌面端将断开，升级后请点击「显示配对码」重新扫码（局域网直连不受影响）。"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("• 安全建议：旧版 V1 与局域网共用管理 Token，如曾外借旧版链接，升级后建议在下方重置一次。"),
+                );
+
+            if state.is_remote_instance {
+                step2_box = step2_box.child(
+                    div()
+                        .text_xs()
+                        .font_medium()
+                        .text_color(theme.warning)
+                        .child("• 远端管理提示：若当前正通过旧版中继连接该主机，升级会立即断开当前连接；V2 配对码需在目标主机本机查看。"),
+                );
+            }
+
+            let confirm_action = on_relay_v2_action.clone();
+            let cancel_action = on_relay_v2_action.clone();
+            let confirm_label = if effective_use_official {
+                "确认升级并使用官方中继"
+            } else {
+                "确认升级并保留自建中继"
+            };
+
+            guide_body = guide_body
+                .child(step1_box)
+                .child(step2_box)
+                .child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .flex_wrap()
+                                .child(
+                                    Button::new("remote-v2-upgrade-confirm")
+                                        .accessibility_id("tuka.settings.remote.v2-upgrade-confirm")
+                                        .primary()
+                                        .small()
+                                        .disabled(state.saving)
+                                        .label(confirm_label)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            confirm_action(
+                                                this,
+                                                RelayV2Action::ConfirmUpgrade {
+                                                    use_official: effective_use_official,
+                                                },
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    Button::new("remote-v2-upgrade-cancel")
+                                        .secondary()
+                                        .small()
+                                        .label("取消")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cancel_action(
+                                                this,
+                                                RelayV2Action::ToggleUpgradePanel(false),
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                ),
+                        )
+                        .child(
+                            Button::new("remote-v2-upgrade-readme")
+                                .link()
+                                .xsmall()
+                                .label("查看自建 V2 配置文档 ↗")
+                                .on_click(|_, _, cx| {
+                                    cx.open_url(TUKA_RELAY_GITHUB_URL);
+                                }),
+                        ),
+                );
+
+            upgrade_card = upgrade_card.child(guide_body);
+        }
+
+        relay_form = relay_form.child(upgrade_card).child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .flex_wrap()
+                .child(
+                    a11y_label(
+                        "remote-relay-readme-hint",
+                        "以下为旧版 V1 静态实例配置（需与服务端 TUKA_RELAY_INSTANCES 一致）。",
+                    )
+                    .flex_1()
+                    .min_w(px(240.))
+                    .text_xs()
+                    .text_color(theme.muted_foreground),
+                )
+                .child(
+                    Button::new("remote-relay-github-link")
+                        .link()
+                        .xsmall()
+                        .label("tuka-relay README ↗")
+                        .on_click(|_, _, cx| {
+                            cx.open_url(TUKA_RELAY_GITHUB_URL);
+                        }),
+                ),
+        );
+    }
 
     if let Some((detail, dot_color, is_err)) = tunnel_detail_banner {
+        let show_v2_self_hosted_recovery =
+            encrypted && is_err && is_custom_relay_url(&tunnel_cfg.relay_url);
+        let mut status_content = v_flex().flex_1().min_w_0().gap_2().child(
+            a11y_status("remote-tunnel-status", detail.clone(), detail)
+                .w_full()
+                .min_w_0()
+                .text_xs()
+                .text_color(theme.foreground),
+        );
+        if show_v2_self_hosted_recovery {
+            let switch_official = on_relay_v2_action.clone();
+            status_content = status_content
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("自建 V2 中继排查：确认 tuka-relay 已升级到 V2、若保留 TUKA_RELAY_INSTANCES 则设置 TUKA_RELAY_PUBLIC=true，且反代已放行 /tunnel/v2/connect 与 /i/ 的 WebSocket 转发。"),
+                )
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(
+                            Button::new("remote-v2-error-use-official")
+                                .accessibility_id("tuka.settings.remote.v2-error-use-official")
+                                .secondary()
+                                .xsmall()
+                                .disabled(state.saving)
+                                .label("一键改用官方中继")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    switch_official(
+                                        this,
+                                        RelayV2Action::SwitchToOfficialRelay,
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            Button::new("remote-v2-error-readme")
+                                .link()
+                                .xsmall()
+                                .label("查看 V2 配置文档 ↗")
+                                .on_click(|_, _, cx| {
+                                    cx.open_url(TUKA_RELAY_GITHUB_URL);
+                                }),
+                        ),
+                );
+        }
         relay_form = relay_form.child(
             h_flex()
                 .w_full()
@@ -6217,26 +6948,59 @@ pub fn render_remote_panel<T: 'static>(
                     subtle_border
                 })
                 .child(div().size(px(8.)).mt(px(4.)).flex_shrink_0().rounded_full().bg(dot_color))
-                .child(
-                    a11y_status("remote-tunnel-status", detail.clone(), detail)
-                        .flex_1()
-                        .min_w_0()
-                        .text_xs()
-                        .text_color(theme.foreground),
-                ),
+                .child(status_content),
         );
     }
 
     if encrypted {
+        let draft_is_custom = is_custom_relay_url(&draft_relay_url);
+        let relay_entity = inputs.remote_relay_url.clone();
+        let mut relay_label_row = h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                a11y_label("remote-tunnel-relay-label", "中继地址（可选）")
+                    .text_xs()
+                    .font_medium(),
+            );
+        if draft_is_custom {
+            relay_label_row = relay_label_row.child(
+                Button::new("remote-v2-reset-official-relay")
+                    .ghost()
+                    .xsmall()
+                    .label("恢复官方中继")
+                    .on_click(cx.listener(move |_, _, window, cx| {
+                        relay_entity.update(cx, |s, cx| {
+                            s.set_value(DEFAULT_OFFICIAL_RELAY_URL, window, cx);
+                        });
+                    })),
+            );
+        }
         relay_form = relay_form.child(
             v_flex()
                 .gap_1()
+                .child(relay_label_row)
+                .child(Input::new(&inputs.remote_relay_url))
                 .child(
-                    a11y_label("remote-tunnel-relay-label", "中继地址（可选）")
-                        .text_xs()
-                        .font_medium(),
-                )
-                .child(Input::new(&inputs.remote_relay_url)),
+                    a11y_label(
+                        "remote-tunnel-v2-relay-helper",
+                        if draft_is_custom {
+                            format!(
+                                "当前配置为自建 V2 中继；留空或恢复为 {DEFAULT_OFFICIAL_RELAY_URL} 并保存可切回官方公共中继。"
+                            )
+                        } else {
+                            format!(
+                                "留空默认连接官方公共中继（{DEFAULT_OFFICIAL_RELAY_URL}），免服务端部署；也可填写自建 V2 中继的 HTTPS 地址。"
+                            )
+                        },
+                    )
+                    .w_full()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(theme.muted_foreground),
+                ),
         );
         let refresh = on_device_action.clone();
         relay_form = relay_form.child(
@@ -6312,9 +7076,33 @@ pub fn render_remote_panel<T: 'static>(
             .child(relay_secret_box);
     }
 
+    let (version_pill_text, version_pill_bg, version_pill_fg, version_pill_border) = if encrypted {
+        (
+            "V2 加密",
+            theme.primary.opacity(if is_dark { 0.16 } else { 0.10 }),
+            theme.primary,
+            theme.primary.opacity(0.28),
+        )
+    } else {
+        (
+            "旧版 V1",
+            theme.warning.opacity(if is_dark { 0.16 } else { 0.10 }),
+            theme.warning,
+            theme.warning.opacity(0.32),
+        )
+    };
+
     let relay_header_badge = h_flex()
         .items_center()
-        .gap_2p5()
+        .gap_2()
+        .child(render_remote_pill(
+            "remote-tunnel-version-pill",
+            version_pill_text,
+            None,
+            version_pill_bg,
+            version_pill_fg,
+            version_pill_border,
+        ))
         .child(render_remote_pill(
             "remote-tunnel-header-status",
             tunnel_pill_text,
@@ -7449,9 +8237,11 @@ pub fn render_macos_permissions_content<T: 'static>(
 mod tests {
     use super::{
         CodexUsage, DEEPSEEK_WEB_SEARCH_MODE_HOSTED, DEEPSEEK_WEB_SEARCH_MODE_NATIVE,
-        OpenCodeUsage, SettingsTab, UsageLevel, UsageRefresh, accept_remote_sensitive_response,
-        build_remote_access_payload, effective_saved_remote_urls, format_openai_plan_label,
-        format_relay_env_kv, format_wrapped_mono_display, mask_remote_secret,
+        DEFAULT_OFFICIAL_RELAY_URL, OpenCodeUsage, SettingsTab, UsageLevel, UsageRefresh,
+        accept_remote_sensitive_response, build_relay_official_switch_payload,
+        build_relay_v2_upgrade_payload, build_remote_access_payload, effective_saved_remote_urls,
+        format_openai_plan_label, format_relay_env_kv, format_wrapped_mono_display,
+        is_custom_relay_url, is_legacy_v1_tunnel, mask_remote_secret,
         move_deepseek_web_search_priority, normalize_deepseek_web_search_mode,
         normalize_deepseek_web_search_priority, resolve_remote_pairing_targets,
         tunnel_secret_sync_hint, usage_level,
@@ -7459,7 +8249,7 @@ mod tests {
     use crate::api::client::OpenCodeUsageSnapshot;
     use crate::api::types::{
         CodexUsageSnapshot, CodexUsageWindow, OpenAiOAuthAccount, PublicSettings,
-        RemoteTokenReveal,
+        RemoteTokenReveal, TunnelSettingsView,
     };
     use std::collections::HashSet;
     use std::time::{Duration, Instant};
@@ -7712,6 +8502,7 @@ mod tests {
             " https://home.example.com ",
             &origins,
             true,
+            false,
             " wss://relay.example.com:8443 ",
             " home-pc ",
             "   ",
@@ -7732,12 +8523,30 @@ mod tests {
         assert_eq!(tunnel["instanceId"], serde_json::json!("home-pc"));
         assert_eq!(tunnel["publicBaseUrl"], serde_json::json!(""));
         assert!(!tunnel.contains_key("secret"));
+        assert!(!tunnel.contains_key("e2ee"));
+
+        // Clearing instanceId in V1 mode must NOT implicitly trigger e2ee upgrade.
+        let v1_empty_id = build_remote_access_payload(
+            false,
+            "127.0.0.1:18789",
+            "",
+            &origins,
+            true,
+            false,
+            "https://relay.example.com",
+            "   ",
+            "   ",
+        );
+        let tunnel_v1_empty = v1_empty_id["remoteAccess"]["tunnel"].as_object().unwrap();
+        assert!(!tunnel_v1_empty.contains_key("e2ee"));
+        assert_eq!(tunnel_v1_empty["instanceId"], serde_json::json!(""));
 
         let imported = build_remote_access_payload(
             true,
             "0.0.0.0:18789",
             "http://192.168.1.10:18789",
             &origins,
+            false,
             false,
             "wss://relay.example.com:8443",
             "home-pc",
@@ -7748,6 +8557,65 @@ mod tests {
         assert_eq!(tunnel2["publicBaseUrl"], serde_json::json!(""));
         assert_eq!(tunnel2["secret"], serde_json::json!("abcd"));
         assert_eq!(imported["remoteAccess"]["enabled"], serde_json::json!(true));
+
+        let v2_payload = build_remote_access_payload(
+            false,
+            "127.0.0.1:18789",
+            "",
+            &origins,
+            true,
+            true,
+            "https://relay.example.com",
+            "ignored-id",
+            "ignored-secret",
+        );
+        let tunnel_v2 = v2_payload["remoteAccess"]["tunnel"].as_object().unwrap();
+        assert_eq!(tunnel_v2["e2ee"], serde_json::json!(true));
+        assert_eq!(tunnel_v2["instanceId"], serde_json::json!(""));
+        assert!(!tunnel_v2.contains_key("secret"));
+    }
+
+    #[test]
+    fn relay_v2_upgrade_helpers_and_classification() {
+        assert!(!is_legacy_v1_tunnel(&TunnelSettingsView::default()));
+        assert!(is_legacy_v1_tunnel(&TunnelSettingsView {
+            instance_id: "home-pc".into(),
+            ..Default::default()
+        }));
+        assert!(is_legacy_v1_tunnel(&TunnelSettingsView {
+            has_secret: true,
+            ..Default::default()
+        }));
+        assert!(!is_legacy_v1_tunnel(&TunnelSettingsView {
+            e2ee: true,
+            instance_id: "a".repeat(64),
+            ..Default::default()
+        }));
+
+        assert!(!is_custom_relay_url(""));
+        assert!(!is_custom_relay_url("   "));
+        assert!(!is_custom_relay_url(DEFAULT_OFFICIAL_RELAY_URL));
+        assert!(!is_custom_relay_url("HTTPS://RELAY.ARLOOR.COM:443/"));
+        assert!(!is_custom_relay_url("wss://relay.arloor.com"));
+        assert!(is_custom_relay_url("https://relay.example.com"));
+        assert!(is_custom_relay_url("https://relay.arloor.com:8443"));
+
+        let upgrade = build_relay_v2_upgrade_payload(" https://relay.example.com ");
+        let ra = upgrade["remoteAccess"].as_object().unwrap();
+        assert_eq!(ra.len(), 1);
+        assert_eq!(ra["tunnel"]["e2ee"], serde_json::json!(true));
+        assert_eq!(ra["tunnel"]["enabled"], serde_json::json!(true));
+        assert_eq!(
+            ra["tunnel"]["relayUrl"],
+            serde_json::json!("https://relay.example.com")
+        );
+
+        let switch_official = build_relay_official_switch_payload(true);
+        let ra2 = switch_official["remoteAccess"].as_object().unwrap();
+        assert_eq!(ra2.len(), 1);
+        assert_eq!(ra2["tunnel"]["e2ee"], serde_json::json!(true));
+        assert_eq!(ra2["tunnel"]["enabled"], serde_json::json!(true));
+        assert_eq!(ra2["tunnel"]["relayUrl"], serde_json::json!(""));
     }
 
     #[test]

@@ -32,6 +32,20 @@ func main() {
 	if hostenv.HandlePrintEnv(os.Args) {
 		return
 	}
+	if len(os.Args) >= 2 && os.Args[1] == "pair" {
+		link, err := pairCommand(os.Args[2:])
+		if err == flag.ErrHelp {
+			return
+		}
+		if err == nil {
+			_, err = fmt.Fprintln(os.Stdout, link)
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "tukad pair:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) >= 2 && os.Args[1] == "browser" {
 		if err := browserCommand(os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -71,6 +85,10 @@ func main() {
 		tokenStdin       bool
 		watchParentStdin bool
 	)
+	flag.Usage = func() {
+		fmt.Fprintln(flag.CommandLine.Output(), "Usage: tukad [flags] | tukad <pair|browser|computer-use> [options]")
+		flag.PrintDefaults()
+	}
 	flag.StringVar(&dataDir, "data-dir", "", "Tuka local data directory (default OS app support dir)")
 	flag.StringVar(&workspaceDir, "workspace-dir", "", "Agent working directory (default ~/tuka-workspace)")
 	flag.StringVar(&builtinSkillsDir, "builtin-skills-dir", "", "Built-in skills directory")
