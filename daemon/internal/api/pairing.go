@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/url"
 	"os"
@@ -28,7 +29,25 @@ type pairings struct {
 	active  map[*context.CancelFunc]string
 }
 
-func (s *Server) pairingPayload(cfg localsettings.RemoteAccessConfig) map[string]string {
+const (
+	DefaultPairingTTL = 5 * time.Minute
+	MinPairingTTL     = time.Minute
+	MaxPairingTTL     = 30 * 24 * time.Hour
+)
+
+// ParsePairingTTL validates a pairing link lifetime such as 5m or 24h.
+func ParsePairingTTL(raw string) (time.Duration, error) {
+	ttl, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, errors.New("配对码有效期格式无效，请使用如 30m、24h 的时长")
+	}
+	if ttl < MinPairingTTL || ttl > MaxPairingTTL {
+		return 0, errors.New("配对码有效期需在 1 分钟到 30 天之间")
+	}
+	return ttl, nil
+}
+
+func (s *Server) pairingPayload(cfg localsettings.RemoteAccessConfig, ttl time.Duration) map[string]string {
 	out := buildRemoteTokenRevealPayload(cfg, s.cfg.Remote)
 	if !cfg.Tunnel.E2EE {
 		return out
@@ -43,7 +62,7 @@ func (s *Server) pairingPayload(cfg localsettings.RemoteAccessConfig) map[string
 	p := &s.paired
 	p.mu.Lock()
 	p.pending = cfg.Tunnel.InstanceID + "." + pair
-	p.expires = time.Now().Add(5 * time.Minute)
+	p.expires = time.Now().Add(ttl)
 	p.mu.Unlock()
 	host, _ := os.Hostname()
 	q := url.Values{"url": {out["relayBaseUrl"]}, "v": {"2"}, "name": {host}, "pair": {pair}}

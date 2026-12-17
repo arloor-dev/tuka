@@ -309,6 +309,19 @@ func (s *Server) revealRemoteToken(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "unavailable", "本地设置未启用")
 		return
 	}
+	ttl := DefaultPairingTTL
+	if values, ok := r.URL.Query()["ttl"]; ok {
+		if len(values) != 1 {
+			writeError(w, http.StatusBadRequest, "invalid_ttl", "配对码有效期参数无效")
+			return
+		}
+		parsed, err := ParsePairingTTL(values[0])
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_ttl", err.Error())
+			return
+		}
+		ttl = parsed
+	}
 	s.remoteOpsMu.Lock()
 	defer s.remoteOpsMu.Unlock()
 	cfg, err := s.cfg.Settings.EnsureRemoteToken(r.Context())
@@ -320,7 +333,7 @@ func (s *Server) revealRemoteToken(w http.ResponseWriter, r *http.Request) {
 		s.cfg.Remote.Apply(r.Context(), cfg)
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, http.StatusOK, s.pairingPayload(cfg))
+	writeJSON(w, http.StatusOK, s.pairingPayload(cfg, ttl))
 }
 
 func (s *Server) rotateRemoteToken(w http.ResponseWriter, r *http.Request) {
@@ -364,7 +377,7 @@ func (s *Server) rotateRemoteToken(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"token": cfg.Token})
 		return
 	}
-	writeJSON(w, http.StatusOK, s.pairingPayload(cfg))
+	writeJSON(w, http.StatusOK, s.pairingPayload(cfg, DefaultPairingTTL))
 }
 
 func buildRemoteTokenRevealPayload(cfg localsettings.RemoteAccessConfig, controller RemoteController) map[string]string {

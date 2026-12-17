@@ -78,3 +78,40 @@ func TestPairCommand(t *testing.T) {
 		})
 	}
 }
+
+func TestPairCommandTTL(t *testing.T) {
+	id := strings.Repeat("a", 64)
+	base := "https://relay.example/i/" + id
+	link := "tuka://connect?name=Test&pair=" + strings.Repeat("b", 64) + "&url=" + url.QueryEscape(base) + "&v=2"
+	admin := strings.Repeat("c", 64)
+	var gotTTL []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "GET /api/chat/settings":
+			fmt.Fprintf(w, `{"settings":{"remoteAccess":{"tunnel":{"enabled":true,"e2ee":true,"instanceId":%q,"publicBaseUrl":%q}}}}`, id, base)
+		case "GET /api/chat/remote/status":
+			fmt.Fprintf(w, `{"remote":{"tunnel":{"state":"connected","instanceId":%q}}}`, id)
+		case "POST /api/chat/remote/token/reveal":
+			gotTTL = append(gotTTL, r.URL.RawQuery)
+			json.NewEncoder(w).Encode(map[string]string{"relayConnectUrl": link})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	dir := t.TempDir()
+	cleanup, err := computerclient.Publish(dir, server.Listener.Addr().String(), admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	if _, err := pairCommand([]string{"--data-dir", dir, "--ttl", "24h"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pairCommand([]string{"--data-dir", dir, "--ttl", "30s"}); err == nil {
+		t.Fatal("expected short ttl to be rejected")
+	}
+	if len(gotTTL) != 1 || gotTTL[0] != "ttl=24h" {
+		t.Fatalf("unexpected reveal queries: %q", gotTTL)
+	}
+}

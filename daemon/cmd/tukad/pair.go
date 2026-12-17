@@ -18,17 +18,23 @@ import (
 func pairCommand(args []string) (string, error) {
 	flags := flag.NewFlagSet("tukad pair", flag.ContinueOnError)
 	flags.Usage = func() {
-		fmt.Fprintln(flags.Output(), "Usage: tukad pair [--data-dir DIR]")
-		fmt.Fprintln(flags.Output(), "Print a one-time Relay V2 link from the running desktop daemon. Expires in 5 minutes and replaces any unused link.")
+		fmt.Fprintln(flags.Output(), "Usage: tukad pair [--data-dir DIR] [--ttl DURATION]")
+		fmt.Fprintln(flags.Output(), "Print a one-time Relay V2 link from the running desktop daemon. Expires in 5 minutes by default (--ttl accepts 1m to 720h) and replaces any unused link.")
 		flags.PrintDefaults()
 	}
 	var client computerclient.Client
 	flags.StringVar(&client.DataDir, "data-dir", firstNonEmpty(os.Getenv("TUKA_DATA_DIR"), defaultAppDataDir()), "Tuka daemon data directory")
+	ttlRaw := "5m"
+	flags.StringVar(&ttlRaw, "ttl", "5m", "Pairing link lifetime, from 1m to 720h (e.g. 30m, 24h)")
 	if err := flags.Parse(args); err != nil {
 		return "", err
 	}
 	if flags.NArg() != 0 {
 		return "", errors.New("unexpected arguments; use tukad pair --help")
+	}
+	ttl, err := api.ParsePairingTTL(ttlRaw)
+	if err != nil {
+		return "", err
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -55,10 +61,14 @@ func pairCommand(args []string) (string, error) {
 
 	// The reveal response also contains long-lived credentials. Only return a
 	// V2 link for the instance we checked, even if settings changed meanwhile.
+	revealPath := "/api/chat/remote/token/reveal"
+	if ttl != api.DefaultPairingTTL {
+		revealPath += "?ttl=" + url.QueryEscape(ttlRaw)
+	}
 	var result struct {
 		Link string `json:"relayConnectUrl"`
 	}
-	if err := client.Do(ctx, http.MethodPost, "/api/chat/remote/token/reveal", nil, &result); err != nil {
+	if err := client.Do(ctx, http.MethodPost, revealPath, nil, &result); err != nil {
 		return "", errors.New("生成配对链接失败，请检查本机 Tuka 是否仍在运行")
 	}
 	invalid := errors.New("未获得有效的 V2 配对链接，请检查中继配置")

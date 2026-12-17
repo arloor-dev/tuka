@@ -111,6 +111,8 @@
 ```sh
 # macOS
 /Applications/Tuka.app/Contents/MacOS/tukad pair
+# 需要较长有效期时显式指定时长（1m 到 720h，默认 5m）
+/Applications/Tuka.app/Contents/MacOS/tukad pair --ttl 24h
 ```
 
 ```powershell
@@ -118,7 +120,7 @@
 & "$env:LOCALAPPDATA\Programs\Tuka\tukad.exe" pair
 ```
 
-命令通过本机管理接口生成链接，标准输出仅包含一行 `tuka://connect?...`，可在 macOS 上接 `| pbcopy`。每次生成都会让上一张未使用的配对码失效。请在 5 分钟内用一台设备完成配对，勿把链接写入日志。使用自定义数据目录时，传入 `--data-dir <目录>` 或设置 `TUKA_DATA_DIR`。命令不会启动新实例，也不会自动升级 V1。
+命令通过本机管理接口生成链接，标准输出仅包含一行 `tuka://connect?...`，可在 macOS 上接 `| pbcopy`。默认 5 分钟有效；`--ttl` 可指定 1 分钟到 30 天（720h）的有效期，例如 `--ttl 24h`。每次生成都会让上一张未使用的配对码失效，配对码仅保存在守护进程内存中，重启桌面端或 `tukad` 后失效。请勿把链接写入日志。使用自定义数据目录时，传入 `--data-dir <目录>` 或设置 `TUKA_DATA_DIR`。命令不会启动新实例，也不会自动升级 V1。
 
 ## 界面预览
 

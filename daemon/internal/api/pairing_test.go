@@ -20,7 +20,7 @@ func TestPairingIsolationAndRevocation(t *testing.T) {
 	pin := strings.Repeat("c", 64)
 	cfg := localsettings.RemoteAccessConfig{Token: strings.Repeat("d", 64), Tunnel: localsettings.TunnelConfig{Enabled: true, E2EE: true, RelayURL: "https://relay.example", InstanceID: pin}}
 	s.SetRemoteRuntime(cfg.Token, nil)
-	link := s.pairingPayload(cfg)["connectUrl"]
+	link := s.pairingPayload(cfg, DefaultPairingTTL)["connectUrl"]
 	u, err := url.Parse(link)
 	if err != nil || u.Query().Get("v") != "2" || strings.Contains(link, cfg.Token) {
 		t.Fatal("invalid v2 pair link")
@@ -67,5 +67,34 @@ func TestPairingIsolationAndRevocation(t *testing.T) {
 	s.paired.expires = time.Now().Add(-time.Second)
 	if invoke(auth, true, "capabilities") != 401 {
 		t.Fatal("expired invitation accepted")
+	}
+}
+
+func TestParsePairingTTL(t *testing.T) {
+	for _, tc := range []struct {
+		raw     string
+		want    time.Duration
+		wantErr bool
+	}{
+		{"5m", 5 * time.Minute, false},
+		{"24h", 24 * time.Hour, false},
+		{"1m", time.Minute, false},
+		{"720h", 30 * 24 * time.Hour, false},
+		{"30s", 0, true},
+		{"721h", 0, true},
+		{"forever", 0, true},
+		{"", 0, true},
+	} {
+		got, err := ParsePairingTTL(tc.raw)
+		if (err != nil) != tc.wantErr || (!tc.wantErr && got != tc.want) {
+			t.Fatalf("ParsePairingTTL(%q) = %v, %v", tc.raw, got, err)
+		}
+	}
+	s, _, _, _ := newTestPhase1Server(t, false)
+	cfg := localsettings.RemoteAccessConfig{Token: strings.Repeat("d", 64), Tunnel: localsettings.TunnelConfig{Enabled: true, E2EE: true, RelayURL: "https://relay.example", InstanceID: strings.Repeat("c", 64)}}
+	before := time.Now()
+	s.pairingPayload(cfg, 24*time.Hour)
+	if wait := time.Until(s.paired.expires); wait < 23*time.Hour || wait > 24*time.Hour+time.Second || s.paired.expires.Before(before.Add(24*time.Hour)) {
+		t.Fatalf("long-lived pairing expiry not applied: %v", wait)
 	}
 }
