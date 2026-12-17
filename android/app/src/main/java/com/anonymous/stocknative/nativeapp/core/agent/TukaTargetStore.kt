@@ -78,6 +78,14 @@ fun displayTukaTargetEndpoint(target: TukaTarget): String =
         target.baseUrl.ifBlank { "未配置地址" }
     }
 
+/** 面向列表与设置摘要的连接方式文案（不暴露中继或服务域名）。 */
+fun displayTukaTargetConnectionSummary(target: TukaTarget): String =
+    when {
+        target.usesMobileSessionAuth -> "云端服务端代理"
+        target.isRelayV2 -> "端到端加密 · 公网中继"
+        else -> "自定义直连"
+    }
+
 data class TukaTargetState(
     val targets: List<TukaTarget> = emptyList(),
     val activeTargetId: String = BUILTIN_TUKA_TARGET_ID,

@@ -83,7 +83,7 @@ import com.anonymous.stocknative.nativeapp.core.agent.agentModelIcon
 import com.anonymous.stocknative.nativeapp.core.agent.agentModelLabel
 import com.anonymous.stocknative.nativeapp.core.agent.agentModelSubtitle
 import com.anonymous.stocknative.nativeapp.core.agent.agentThinkingLevelLabel
-import com.anonymous.stocknative.nativeapp.core.agent.displayTukaTargetEndpoint
+import com.anonymous.stocknative.nativeapp.core.agent.displayTukaTargetConnectionSummary
 import com.anonymous.stocknative.nativeapp.feature.agent.TukaTargetManagerSheet
 import com.anonymous.stocknative.nativeapp.core.data.AuthManager
 import com.anonymous.stocknative.nativeapp.core.data.HomeTab
@@ -385,7 +385,7 @@ fun SettingsScreen(
                     }
                     SettingsRow(
                         title = "Tuka 连接目标",
-                        subtitle = displayTukaTargetEndpoint(uiState.activeTarget),
+                        subtitle = displayTukaTargetConnectionSummary(uiState.activeTarget),
                         modifier = Modifier.testTag("settings.tukaTarget"),
                         showChevron = true,
                         onClick = { targetManagerOpen = true },
@@ -404,6 +404,7 @@ fun SettingsScreen(
                                 ) Danger else Primary,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.widthIn(max = 150.dp),
                             )
                         },
                     )

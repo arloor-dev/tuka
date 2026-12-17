@@ -37,6 +37,14 @@ internal val ChatTitleTextStyle = TextStyle(
     letterSpacing = 0.sp,
 )
 
+internal val ChatHeaderSubtitleTextStyle = TextStyle(
+    fontFamily = FontFamily.SansSerif,
+    fontWeight = FontWeight.Normal,
+    fontSize = 13.sp,
+    lineHeight = 18.sp,
+    letterSpacing = 0.sp,
+)
+
 internal val ChatUsageTextStyle = TextStyle(
     fontFamily = FontFamily.SansSerif,
     fontWeight = FontWeight.Normal,

@@ -107,6 +107,9 @@ class TukaTargetAndMediaTest {
         )
         assertTrue(relayTarget.isRelayV2)
         assertEquals("relay.arloor.com · 指纹 aaaaaaaa…aaaa", displayTukaTargetEndpoint(relayTarget))
+        assertEquals("端到端加密 · 公网中继", displayTukaTargetConnectionSummary(relayTarget))
+        assertEquals("云端服务端代理", displayTukaTargetConnectionSummary(proxyBuiltInTarget))
+        assertEquals("自定义直连", displayTukaTargetConnectionSummary(customTarget))
     }
 
     @Test

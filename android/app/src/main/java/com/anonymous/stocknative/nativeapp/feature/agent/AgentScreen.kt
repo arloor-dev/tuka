@@ -217,7 +217,6 @@ import com.anonymous.stocknative.nativeapp.core.agent.AgentPart
 import com.anonymous.stocknative.nativeapp.core.agent.AgentQuestionAnswer
 import com.anonymous.stocknative.nativeapp.core.agent.HostedToolKind
 import com.anonymous.stocknative.nativeapp.core.agent.TukaTarget
-import com.anonymous.stocknative.nativeapp.core.agent.displayTukaTargetEndpoint
 import com.anonymous.stocknative.nativeapp.core.data.AuthManager
 import com.anonymous.stocknative.nativeapp.core.agent.agentHostedToolKind
 import com.anonymous.stocknative.nativeapp.core.agent.agentHostedToolStatusFailed
@@ -1451,7 +1450,7 @@ internal fun AgentChatContent(
             }
             Column(
                 modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -1470,62 +1469,80 @@ internal fun AgentChatContent(
                         modifier = Modifier.weight(1f, fill = false),
                     )
                 }
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.FolderOpen,
-                        contentDescription = null,
-                        tint = TextSubtle,
-                        modifier = Modifier.size(12.dp),
-                    )
-                    Text(
-                        text = projectDisplayName(
-                            uiState.projects,
-                            uiState.composerProjectId,
-                            uiState.composerProjectFallbackName,
-                        ),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = TextSubtle,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
                 val dotColor = when {
                     uiState.connectionState == TukaConnectionState.ONLINE -> Success
                     uiState.connectionState == TukaConnectionState.CHECKING || uiState.connectionReconnecting -> Color(0xFFD97706)
                     else -> Danger
                 }
-                Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(CardVariant)
-                        .clickable(onClick = onOpenTargetManager)
-                        .padding(horizontal = 8.dp, vertical = 2.dp)
-                        .testTag("agent.targetSelector"),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(7.dp)
-                            .clip(CircleShape)
-                            .background(dotColor),
-                    )
-                    Text(
-                        text = uiState.activeTarget.name,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = TextMuted,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Icon(
-                        imageVector = Icons.Default.KeyboardArrowDown,
-                        contentDescription = "切换 Tuka 目标",
-                        tint = TextSubtle,
-                        modifier = Modifier.size(14.dp),
-                    )
+                val showHeaderProject = !uiState.projectEditable
+                BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                    val maxTargetWidth = if (showHeaderProject) maxWidth * 0.56f else maxWidth
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .widthIn(max = maxTargetWidth)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(CardVariant)
+                                .clickable(onClick = onOpenTargetManager)
+                                .padding(horizontal = 9.dp, vertical = 3.dp)
+                                .testTag("agent.targetSelector"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(8.dp)
+                                    .clip(CircleShape)
+                                    .background(dotColor),
+                            )
+                            Text(
+                                text = uiState.activeTarget.name,
+                                style = ChatHeaderSubtitleTextStyle,
+                                color = TextMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                            Icon(
+                                imageVector = Icons.Default.KeyboardArrowDown,
+                                contentDescription = "切换 Tuka 目标",
+                                tint = TextSubtle,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                        if (showHeaderProject) {
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f, fill = false)
+                                    .testTag("agent.projectBadge"),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.FolderOpen,
+                                    contentDescription = null,
+                                    tint = TextSubtle,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                Text(
+                                    text = projectDisplayName(
+                                        uiState.projects,
+                                        uiState.composerProjectId,
+                                        uiState.composerProjectFallbackName,
+                                    ),
+                                    style = ChatHeaderSubtitleTextStyle,
+                                    color = TextSubtle,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                            }
+                        }
+                    }
                 }
             }
             IconButton(onClick = onNewChat) {
@@ -1552,7 +1569,7 @@ internal fun AgentChatContent(
             ) {
                 NoticeBanner(
                     text = (uiState.connectionMessage
-                        ?: "无法连接到 Tuka（${displayTukaTargetEndpoint(uiState.activeTarget)}）") +
+                        ?: "无法连接到「${uiState.activeTarget.name}」") +
                         if (uiState.connectionState == TukaConnectionState.OFFLINE && !uiState.connectionReconnecting) {
                             "（将自动重试）"
                         } else {

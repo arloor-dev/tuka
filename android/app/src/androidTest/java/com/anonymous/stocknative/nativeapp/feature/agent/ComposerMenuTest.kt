@@ -6,13 +6,16 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
 import com.anonymous.stocknative.nativeapp.core.agent.AgentEvent
 import com.anonymous.stocknative.nativeapp.core.agent.AgentPart
+import com.anonymous.stocknative.nativeapp.core.agent.AgentProject
 import com.anonymous.stocknative.nativeapp.core.agent.TukaCapabilitiesFeatures
 import com.anonymous.stocknative.nativeapp.core.agent.TukaCapabilitiesResponse
+import com.anonymous.stocknative.nativeapp.core.agent.TukaTarget
 import com.anonymous.stocknative.nativeapp.ui.StockNativeTheme
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 
@@ -205,5 +208,44 @@ class ComposerMenuTest {
         plus.performClick()
         plan.assertIsNotSelected()
         rule.onNodeWithText("审阅 v1", substring = true).assertDoesNotExist()
+    }
+
+    @Test fun headerTargetAndProjectShareSingleRow() {
+        val longTarget = TukaTarget(
+            id = "long-target",
+            name = "Very Long Mac Mini Studio Development Instance Name",
+            baseUrl = "https://example.com",
+            token = "a".repeat(32),
+        )
+        val longProject = AgentProject(
+            id = "proj-1",
+            name = "very-long-monorepo-workspace-project-name",
+        )
+        val state = mutableStateOf(
+            AgentUiState(
+                activeTarget = longTarget,
+                targets = listOf(longTarget),
+                projects = listOf(longProject),
+                selectedProjectId = longProject.id,
+            ),
+        )
+        show { state.value }
+        rule.onNodeWithTag("agent.targetSelector").assertIsDisplayed()
+        rule.onNodeWithTag("agent.projectBadge").assertDoesNotExist()
+
+        rule.runOnIdle {
+            state.value = state.value.copy(
+                activeSessionId = "session-1",
+                events = listOf(AgentEvent(author = "user", parts = listOf(AgentPart(type = "text", text = "你好")))),
+            )
+        }
+        val targetBounds = rule.onNodeWithTag("agent.targetSelector").assertIsDisplayed().getUnclippedBoundsInRoot()
+        val projectBounds = rule.onNodeWithTag("agent.projectBadge").assertIsDisplayed().getUnclippedBoundsInRoot()
+        assertTrue("target should sit to the left of project", targetBounds.right <= projectBounds.left)
+        assertTrue(
+            "target and project should align on the same row",
+            targetBounds.top < projectBounds.bottom && projectBounds.top < targetBounds.bottom,
+        )
+        assertTrue("project should keep visible width under long target name", projectBounds.right > projectBounds.left)
     }
 }

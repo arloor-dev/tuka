@@ -7,6 +7,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -62,6 +64,7 @@ import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.semantics
@@ -76,7 +79,6 @@ import com.anonymous.stocknative.nativeapp.core.agent.TukaCapabilitiesResponse
 import com.anonymous.stocknative.nativeapp.core.agent.TukaConnectionState
 import com.anonymous.stocknative.nativeapp.core.agent.TukaTarget
 import com.anonymous.stocknative.nativeapp.core.agent.TukaTargetHealth
-import com.anonymous.stocknative.nativeapp.core.agent.displayTukaTargetEndpoint
 import com.anonymous.stocknative.nativeapp.core.agent.normalizeTukaBaseUrl
 import com.anonymous.stocknative.nativeapp.core.agent.parseRelayEndpointInfo
 import com.anonymous.stocknative.nativeapp.core.agent.parseTukaConnectUri
@@ -101,7 +103,7 @@ import com.anonymous.stocknative.nativeapp.ui.TextSubtle
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalComposeUiApi::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalComposeUiApi::class, ExperimentalLayoutApi::class)
 @Composable
 fun TukaTargetManagerSheet(
     targets: List<TukaTarget>,
@@ -164,56 +166,60 @@ fun TukaTargetManagerSheet(
                 .testTag("tuka.targets.sheet"),
             verticalArrangement = Arrangement.spacedBy(SpacingMd),
         ) {
-            Row(
+            Column(
                 modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(SpacingXs),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                Column(modifier = Modifier.weight(1f)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(SpacingXs),
+                ) {
                     Text(
                         text = "Tuka 连接目标",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                         color = TextPrimary,
+                        modifier = Modifier.weight(1f),
                     )
-                    Text(
-                        text = "默认云端目标经登录态服务端代理连接，也支持公网中继配对（端到端加密）或局域网直连",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = TextMuted,
-                    )
-                }
-                IconButton(
-                    onClick = onRefreshHealth,
-                    enabled = !anyChecking,
-                    modifier = Modifier.testTag("tuka.target.refreshHealth"),
-                ) {
-                    if (anyChecking) {
-                        LoadingSpinner(
-                            modifier = Modifier.size(16.dp),
-                            strokeWidth = 2.dp,
-                            color = Primary,
-                        )
-                    } else {
-                        Icon(
-                            imageVector = Icons.Default.Refresh,
-                            contentDescription = "刷新目标状态",
-                            tint = TextMuted,
-                            modifier = Modifier.size(20.dp),
-                        )
+                    IconButton(
+                        onClick = onRefreshHealth,
+                        enabled = !anyChecking,
+                        modifier = Modifier.testTag("tuka.target.refreshHealth"),
+                    ) {
+                        if (anyChecking) {
+                            LoadingSpinner(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = Primary,
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Default.Refresh,
+                                contentDescription = "刷新目标状态",
+                                tint = TextMuted,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            editingTarget = null
+                            editorOpen = true
+                        },
+                        contentPadding = PaddingValues(horizontal = SpacingMd, vertical = 6.dp),
+                        modifier = Modifier.testTag("tuka.target.add"),
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("添加", style = MaterialTheme.typography.labelLarge)
                     }
                 }
-                OutlinedButton(
-                    onClick = {
-                        editingTarget = null
-                        editorOpen = true
-                    },
-                    contentPadding = PaddingValues(horizontal = SpacingMd, vertical = 6.dp),
-                    modifier = Modifier.testTag("tuka.target.add"),
-                ) {
-                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("添加", style = MaterialTheme.typography.labelLarge)
-                }
+                Text(
+                    text = "支持云端代理、公网中继加密配对或局域网直连",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextMuted,
+                )
             }
 
             Column(verticalArrangement = Arrangement.spacedBy(SpacingSm)) {
@@ -302,71 +308,50 @@ fun TukaTargetManagerSheet(
                                 )
                             }
                         }
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                Text(
-                                    text = target.name,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                    color = TextPrimary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f, fill = false),
-                                )
-                                if (target.isBuiltIn) {
-                                    Text(
-                                        text = "默认",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = Primary,
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(999.dp))
-                                            .background(PrimaryContainer)
-                                            .padding(horizontal = 6.dp, vertical = 1.dp),
-                                    )
-                                } else if (target.isRelayV2) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(2.dp),
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(999.dp))
-                                            .background(PrimaryContainer)
-                                            .padding(horizontal = 6.dp, vertical = 1.dp),
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Default.Lock,
-                                            contentDescription = null,
-                                            tint = Primary,
-                                            modifier = Modifier.size(10.dp),
-                                        )
-                                        Text(
-                                            text = "端到端加密",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = Primary,
-                                        )
-                                    }
-                                }
-                                Text(
-                                    text = badgeLabel,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = badgeColor,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(999.dp))
-                                        .background(badgeBg)
-                                        .padding(horizontal = 6.dp, vertical = 1.dp)
-                                        .testTag("tuka.target.status.${target.id}"),
-                                )
-                            }
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
                             Text(
-                                text = displayTukaTargetEndpoint(target),
-                                style = MaterialTheme.typography.bodySmall,
-                                fontFamily = if (target.isBuiltIn) FontFamily.Default else FontFamily.Monospace,
-                                color = TextSubtle,
+                                text = target.name,
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                color = TextPrimary,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                if (target.isBuiltIn) {
+                                    TargetBadgePill(
+                                        text = "云端代理",
+                                        color = Primary,
+                                        background = PrimaryContainer,
+                                    )
+                                } else if (target.isRelayV2) {
+                                    TargetBadgePill(
+                                        text = "端到端加密",
+                                        color = Primary,
+                                        background = PrimaryContainer,
+                                        leadingIcon = Icons.Default.Lock,
+                                    )
+                                } else {
+                                    TargetBadgePill(
+                                        text = "自定义直连",
+                                        color = TextMuted,
+                                        background = Border.copy(alpha = 0.35f),
+                                        leadingIcon = Icons.Default.Language,
+                                    )
+                                }
+                                TargetBadgePill(
+                                    text = badgeLabel,
+                                    color = badgeColor,
+                                    background = badgeBg,
+                                    modifier = Modifier.testTag("tuka.target.status.${target.id}"),
+                                )
+                            }
                             val showMessageLine = (isUnhealthy || health?.state == TukaConnectionState.CHECKING) &&
                                 !health?.message.isNullOrBlank()
                             if (showMessageLine) {
@@ -380,30 +365,35 @@ fun TukaTargetManagerSheet(
                             }
                         }
                         if (!target.isBuiltIn) {
-                            IconButton(
-                                onClick = {
-                                    editingTarget = target
-                                    editorOpen = true
-                                },
-                                modifier = Modifier.size(34.dp),
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
                             ) {
-                                Icon(
-                                    imageVector = Icons.Default.Edit,
-                                    contentDescription = "编辑目标",
-                                    tint = TextMuted,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                            }
-                            IconButton(
-                                onClick = { deleteConfirmTarget = target },
-                                modifier = Modifier.size(34.dp),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Delete,
-                                    contentDescription = "移除目标",
-                                    tint = Danger,
-                                    modifier = Modifier.size(18.dp),
-                                )
+                                IconButton(
+                                    onClick = {
+                                        editingTarget = target
+                                        editorOpen = true
+                                    },
+                                    modifier = Modifier.size(34.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Edit,
+                                        contentDescription = "编辑目标",
+                                        tint = TextMuted,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { deleteConfirmTarget = target },
+                                    modifier = Modifier.size(34.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Delete,
+                                        contentDescription = "移除目标",
+                                        tint = Danger,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
                             }
                         }
                     }
@@ -437,9 +427,9 @@ fun TukaTargetManagerSheet(
             text = {
                 Text(
                     if (target.isRelayV2) {
-                        "将移除「${target.name}」（${displayTukaTargetEndpoint(target)}），并清除本地保存的设备凭据。如需彻底吊销，请在目标端「已配对设备」中撤销。"
+                        "将移除「${target.name}」，并清除本地保存的设备凭据。如需彻底吊销，请在目标端「已配对设备」中撤销。"
                     } else {
-                        "将移除「${target.name}」（${target.baseUrl}），本地保存的凭据也会清除。"
+                        "将移除「${target.name}」，本地保存的凭据也会清除。"
                     },
                 )
             },
@@ -458,6 +448,40 @@ fun TukaTargetManagerSheet(
                     Text("取消")
                 }
             },
+        )
+    }
+}
+
+@Composable
+private fun TargetBadgePill(
+    text: String,
+    color: Color,
+    background: Color,
+    modifier: Modifier = Modifier,
+    leadingIcon: ImageVector? = null,
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
+        modifier = modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(background)
+            .padding(horizontal = 7.dp, vertical = 2.dp),
+    ) {
+        if (leadingIcon != null) {
+            Icon(
+                imageVector = leadingIcon,
+                contentDescription = null,
+                tint = color,
+                modifier = Modifier.size(11.dp),
+            )
+        }
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelSmall,
+            color = color,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }
