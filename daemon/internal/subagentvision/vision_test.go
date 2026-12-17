@@ -157,6 +157,8 @@ type stubVisionModel struct {
 	rejectImages bool
 }
 
+func (*stubVisionModel) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func (m *stubVisionModel) Name() string { return "stub" }
 
 func (m *stubVisionModel) GenerateContent(_ context.Context, req *adkmodel.LLMRequest, _ bool) iter.Seq2[*adkmodel.LLMResponse, error] {

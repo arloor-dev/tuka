@@ -484,6 +484,13 @@ type FallbackModel struct {
 	Images *ImageBroker
 }
 
+func (m *FallbackModel) Capabilities() adkmodel.Capabilities {
+	if m != nil && m.Inner != nil {
+		return m.Inner.Capabilities()
+	}
+	return adkmodel.Capabilities{}
+}
+
 func (m *FallbackModel) Name() string {
 	if m == nil || m.Inner == nil {
 		return ""

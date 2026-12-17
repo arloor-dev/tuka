@@ -31,6 +31,8 @@ type instructionRecordingModel struct {
 	calls                  int
 }
 
+func (*instructionRecordingModel) Capabilities() model.Capabilities { return model.Capabilities{} }
+
 func (*instructionRecordingModel) Name() string { return "instruction-fixture" }
 
 func (m *instructionRecordingModel) GenerateContent(_ context.Context, request *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
@@ -123,6 +125,8 @@ func (m *instructionRecordingModel) recordedInstructions() []string {
 }
 
 type partialOnlyModel struct{}
+
+func (*partialOnlyModel) Capabilities() model.Capabilities { return model.Capabilities{} }
 
 func (*partialOnlyModel) Name() string { return "partial-only-fixture" }
 

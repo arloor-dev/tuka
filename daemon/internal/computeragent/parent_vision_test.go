@@ -30,6 +30,8 @@ type parentDesktopVisionModel struct {
 	headersPerCall []string
 }
 
+func (*parentDesktopVisionModel) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func (*parentDesktopVisionModel) Name() string { return "parent-desktop-vision" }
 
 func (m *parentDesktopVisionModel) GenerateContent(_ context.Context, req *adkmodel.LLMRequest, _ bool) iter.Seq2[*adkmodel.LLMResponse, error] {

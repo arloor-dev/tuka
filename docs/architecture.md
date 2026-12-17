@@ -2,7 +2,11 @@
 
 本文档面向希望深入了解 Tuka 内部架构、多模型栈、零外部依赖本地存储、打包签名策略以及完整测试验证流程的开发者。
 
-实施方案按版本写入数据目录，SQLite 事件保存方案引用和结构化 Todo。Plan 是单轮请求模式，不维护审批状态机；删除聊天不删除正式文件。详见[会话工作产物](work-artifacts.md)。
+ADK Go v2.10 的 `artifact.Service` 由 `internal/work.ArtifactService` 实现。启动时在 `harness` 创建一次，Runner 和 API 共用同一文件根与 SQLite 索引。`tuka-plan-<UUID>.md` 由本地服务分配唯一递增版本，其他命名交原内存服务。工具上下文自动记录 `ArtifactDelta`；会话可见性依据保留事件，不依据存储层最新版本。主 Agent 不启用 `OutputArtifact` 或 `load_artifacts`，不替换最终回答、不在系统指令注入目录。卡片回放仍保留调用参数中的正文。详见[会话工作产物](work-artifacts.md)。
+
+`database.AutoMigrate` 创建 `idx_events_app_user_session_ts_id`。只有表、键列顺序、降序、排序规则、唯一性和部分索引属性均符合预期才移除旧 `idx_events_session_lookup_v1`。只需状态的子会话和标题回退查询使用 `ExcludeEvents`，不能用这种句柄承载暂存输入。需要历史恢复、空会话判断、压缩或回滚时仍加载对应事件窗口。
+
+遥测的 `tuka.turn` 汇总一整轮输入、输出、用量与错误；同轮实时引导可触发多次 `Runner.Run`，每次由 ADK 创建独立的 `invocation → invoke_agent → generate_content / execute_tool`。ADK 原生推理指标和 Tuka 上报系列不叠加。`OBSERVABILITY_OPENTELEMETRY_TRACE_CONTENT=false` 时 OTLP 导出仅保留统计与必要标识，即使 ADK 的 `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` 打开，也不导出正文、工具参数、异常事件和状态描述。
 
 ---
 
@@ -96,6 +100,7 @@ Tuka 原生适配四类主流模型 Provider，并在 `daemon/internal/harness/m
 - **长期记忆**由 `memory.enabled` 控制，默认关闭。启用后，[记忆服务](../daemon/internal/usermemory/service.go)独立于模型提供商运行。助手可在会话内主动调用 `memory_write` 和 `memory_delete`，用户可通过各端界面手动管理笔记。会话结束后不再触发模型调用来生成记忆。[记忆插件](../daemon/internal/usermemory/plugin.go)只在符合条件的会话首轮和压缩后的下一轮追加快照。编辑笔记不会改写历史快照、系统指令或工具声明。
 - **弹性重试与退避**：普通瞬态故障最多重试 3 次（1s–4s 退避）；遇到限流（429）自动扩展至最多 6 次指数退避（2s–30s）。
 - **本地上下文压缩（Compaction）**默认启用**实验性 Cache-Safe Fork（`cache_safe_fork`）**，也可切换回传统压缩（`legacy`）。默认触发阈值为输入预算的 90%（`0 < context.triggerRatio <= 0.95`）。
+  - ADK v2.10 将续写交给模型适配器。`Bridge.prepare` 只在规范化后的有效尾项为 model 时，在请求副本末尾追加一次官方 user 续写，不落库、不进入压缩前缀比较。若下一次调用带工具结果，两次请求可共享到摘要末尾；实际缓存命中量由提供商决定。`adkcontextcompact` 仍是独立的版本锁定模块，保留组装后预算检查和零尾部保留。
   - **实验性 Cache-Safe Fork（默认启用）**：可在「设置 → 模型与密钥 → 上下文策略」关闭，或在 `config.json` 中显式设置 `context.cacheSafeForkEnabled=false`（缺省为 `true`）回退到传统压缩。环境变量 `TUKA_COMPACTION_CACHE_SAFE_FORK` 优先。切换需要重启引擎。前台同分支、同隔离域且零尾留时复用 `SystemInstruction`、`Tools`、`HostedTools`、`PromptCacheKey` 和完整 `original.Contents`，末尾追加压缩指令并禁用函数调用。默认全量重写，ADK 保护 `liveHead`。仅实验模式经 Worker IPC 传输压缩前缀。传统压缩（`legacy`）主 Agent 和自动化子代理默认保留最近 10 条事件，将早期历史转录成单轮纯文本独立摘要，不继承主请求的工具声明和缓存键覆盖。正数 `context.eventRetentionSize` 可覆盖两种模式的前台和子代理尾留。详见[上下文压缩机制与配置](context-compaction.md)。
   - **会话模型额度**：HTTP/SSE 对话和空闲压缩按会话选中的模型查目录。独立输入额度可直接使用，共享上下文窗口扣除请求实际设置的输出预算（ChatGPT OAuth 不发送 `max_output_tokens`）。显式配置的 `maxInputTokens` 仍是上限；同连接刷新失败保留上次成功的额度；缺少数据时仅对已核实的官方端点和精确模型 ID 使用内置规格，再回退到用户配置或 Provider 默认输入预算。设置页与运行时仅复用相同连接的目录，草稿结果不缓存。切到较小窗口时先用已组装的首个请求检查能否放下；预计超限时提示切回刚才的模型，不先压缩历史、不保存切换。ADK 首条用户事件仅在当前调用中预览，检查通过后与会话选模一起落库；拒绝时 SSE 返回 `model_switch_context_exceeded`，桌面端恢复输入和附件，不自动重发。
   - 摘要请求跟随被压缩的实际模型（非 OAuth 通道将 `MaxOutputTokens` 限制在 `min(8192, available/8)` 以保留触发余量）。飞书、定时任务在调用前绑定默认模型预算。

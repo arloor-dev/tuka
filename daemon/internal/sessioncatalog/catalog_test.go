@@ -636,7 +636,7 @@ func TestCatalogProductionQueryPlans(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	_, err = db.Exec(`CREATE TABLE sessions(app_name TEXT,user_id TEXT,id TEXT,state TEXT,update_time TIMESTAMP,PRIMARY KEY(app_name,user_id,id));CREATE TABLE events(app_name TEXT,user_id TEXT,session_id TEXT,timestamp TIMESTAMP,id TEXT);CREATE INDEX idx_events_session_lookup_v1 ON events(app_name,user_id,session_id,timestamp DESC,id DESC)`)
+	_, err = db.Exec(`CREATE TABLE sessions(app_name TEXT,user_id TEXT,id TEXT,state TEXT,update_time TIMESTAMP,PRIMARY KEY(app_name,user_id,id));CREATE TABLE events(app_name TEXT,user_id TEXT,session_id TEXT,timestamp TIMESTAMP,id TEXT);CREATE INDEX idx_events_app_user_session_ts_id ON events(app_name,user_id,session_id,timestamp DESC,id DESC)`)
 	if err != nil {
 		t.Fatal(err)
 	}

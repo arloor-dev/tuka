@@ -27,11 +27,13 @@ func (parentContext) FunctionCallID() string      { return "call" }
 
 type journalReads struct {
 	session.Service
-	limits []int
+	limits   []int
+	excluded []bool
 }
 
 func (s *journalReads) Get(ctx context.Context, req *session.GetRequest) (*session.GetResponse, error) {
 	s.limits = append(s.limits, req.NumRecentEvents)
+	s.excluded = append(s.excluded, req.ExcludeEvents)
 	return s.Service.Get(ctx, req)
 }
 
@@ -71,7 +73,7 @@ func TestJournalUsesTailForBookkeeping(t *testing.T) {
 	if err := run.Finish(ctx, map[string]any{"status": "done"}); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(reads.limits, []int{1, 1, 64, 1}) {
+	if !slices.Equal(reads.limits, []int{0, 0, 64, 0}) || !slices.Equal(reads.excluded, []bool{true, true, false, true}) {
 		t.Fatalf("unexpected reads %v", reads.limits)
 	}
 	got, err := svc.Sessions.Get(ctx, &session.GetRequest{AppName: "app", UserID: "owner", SessionID: "parent"})

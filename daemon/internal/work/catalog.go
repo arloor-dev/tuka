@@ -1,15 +1,20 @@
 package work
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"iter"
+	"log/slog"
 	"maps"
 	"path/filepath"
-	"strconv"
+	"slices"
 	"strings"
 
 	"github.com/google/uuid"
+	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/artifact"
 	"google.golang.org/adk/v2/session"
 )
 
@@ -20,16 +25,18 @@ const (
 )
 
 type entry struct {
+	tracked   bool
+	published bool
 	version
-	legacyEvent string
-	legacyCall  string
+	eventID string
+	callID  string
 }
 
 type catalog []entry
 
-func (c catalog) find(id string, rev int) *entry {
+func (c catalog) find(id string, rev *int64) *entry {
 	for i := len(c) - 1; i >= 0; i-- {
-		if c[i].ID == id && (rev == 0 || c[i].Revision == rev) {
+		if c[i].ID == id && (rev == nil || c[i].Revision == *rev) {
 			return &c[i]
 		}
 	}
@@ -67,12 +74,12 @@ func (c catalog) page(offset int) string {
 type legacySnapshot struct {
 	ID      string    `json:"work_id"`
 	Plan    *Document `json:"plan,omitempty"`
-	PlanRev int       `json:"plan_revision,omitempty"`
+	PlanRev int64     `json:"plan_revision,omitempty"`
 }
 
 type legacyReceipt struct {
 	WorkID   string `json:"work_id"`
-	Revision int    `json:"revision"`
+	Revision int64  `json:"revision"`
 }
 
 // migrate reconstructs file-backed references for historical pre-versionKey
@@ -113,7 +120,7 @@ func (f Files) migrate(sid string, ev *session.Event, call string, raw map[strin
 	if err != nil || f.commit(v) != nil {
 		return entry{}, false
 	}
-	return entry{version: v, legacyEvent: ev.ID, legacyCall: call}, true
+	return entry{version: v, eventID: ev.ID, callID: call}, true
 }
 
 func (f Files) Catalog(stored session.Session) catalog {
@@ -125,175 +132,227 @@ func (f Files) Catalog(stored session.Session) catalog {
 
 // CatalogFromEvents reuses an immutable snapshot, excluding any uncommitted invocation.
 func (f Files) CatalogFromEvents(id string, events session.Events, skipInvocation string) catalog {
-	var c catalog
-	calls := map[string]Document{}
-	for ev := range events.All() {
-		if (skipInvocation != "" && ev.InvocationID == skipInvocation) || ev.Partial {
+	return f.collect(id, events.All(), skipInvocation)
+}
+
+func (f Files) eventCatalog(sid string, ev *session.Event) catalog {
+	return f.collect(sid, slices.Values([]*session.Event{ev}), "")
+}
+
+// A receipt alone (especially a missing revision decoded as zero) cannot
+// authorize a plan. Bind it to the same event and exact stored file.
+func receipt(ev *session.Event) (entry, bool) {
+	if ev.ErrorCode != "" || ev.ErrorMessage != "" {
+		return entry{}, false
+	}
+	for res := range ev.FunctionResponses() {
+		if res.Name != "write_artifact" || res.Response["error"] != nil || res.Response["revision"] == nil {
 			continue
 		}
-		if f.root != "" && ev.Content != nil {
-			for _, part := range ev.Content.Parts {
-				if part == nil {
-					continue
-				}
-				if call := part.FunctionCall; call != nil && call.Name == "write_artifact" && call.ID != "" {
-					b, err := json.Marshal(call.Args)
-					if err != nil {
-						continue
-					}
-					var doc Document
-					if json.Unmarshal(b, &doc) == nil {
-						calls[ev.InvocationID+"\x00"+call.ID] = doc
-					}
-				}
-				if res := part.FunctionResponse; res != nil && res.Name == "write_artifact" {
-					key := ev.InvocationID + "\x00" + res.ID
-					doc, ok := calls[key]
-					delete(calls, key)
-					if !ok || res.Response["artifact_id"] != nil || res.Response["error"] != nil || ev.Actions.StateDelta[versionKey] != nil {
-						continue
-					}
-					if e, ok := f.migrate(id, ev, res.ID, res.Response, doc); ok {
-						c = append(c, e)
-					}
-				}
+		var r artifactReceipt
+		b, err := json.Marshal(res.Response)
+		if err != nil || json.Unmarshal(b, &r) != nil || r.ID == "" || r.File == "" || r.Hash == "" || r.Revision < 0 || r.Type != "implementation_plan" {
+			continue
+		}
+		n, ok := ev.Actions.ArtifactDelta[planName(r.ID)]
+		if !ok || n != r.Revision {
+			continue
+		}
+		return entry{tracked: true, eventID: ev.ID, callID: res.ID, version: version{ID: r.ID, File: r.File, Revision: n, Hash: r.Hash, Type: r.Type, Source: r.Source}}, true
+	}
+	return entry{}, false
+}
+
+func (f Files) collect(id string, events iter.Seq[*session.Event], skipInvocation string) catalog {
+	var c catalog
+	var refs []int
+	calls := map[string]map[string]any{}
+	for ev := range events {
+		if ev == nil || ev.Partial || (skipInvocation != "" && ev.InvocationID == skipInvocation) {
+			continue
+		}
+		if len(ev.Actions.ArtifactDelta) > 0 {
+			if e, ok := receipt(ev); ok {
+				refs = append(refs, len(c))
+				c = append(c, e)
+				continue
 			}
 		}
 		if raw, _ := ev.Actions.StateDelta[versionKey].(string); raw != "" {
 			var v version
-			if json.Unmarshal([]byte(raw), &v) == nil && v.ID != "" {
-				_ = f.Confirm(ev)
-				c = append(c, entry{version: v})
+			if json.Unmarshal([]byte(raw), &v) == nil && v.ID != "" && v.Revision >= 1 {
+				c = append(c, entry{eventID: ev.ID, version: v})
 			}
+			continue
+		}
+		// Only pre-versionKey events need a copy of the Markdown. Do not
+		// serialize every modern document on each session replay.
+		if f.root == "" {
+			continue
+		}
+		for call := range ev.FunctionCalls() {
+			if call.Name == "write_artifact" && call.ID != "" {
+				calls[ev.InvocationID+"\x00"+call.ID] = call.Args
+			}
+		}
+		if ev.Actions.StateDelta[legacyStateKey] == nil {
+			continue
+		}
+		for res := range ev.FunctionResponses() {
+			if res.Name != "write_artifact" || res.Response["artifact_id"] != nil || res.Response["error"] != nil {
+				continue
+			}
+			key := ev.InvocationID + "\x00" + res.ID
+			args, ok := calls[key]
+			if !ok {
+				continue
+			}
+			delete(calls, key)
+			var doc Document
+			b, err := json.Marshal(args)
+			if err != nil || json.Unmarshal(b, &doc) != nil {
+				continue
+			}
+			if e, ok := f.migrate(id, ev, res.ID, res.Response, doc); ok {
+				c = append(c, e)
+			}
+		}
+	}
+	if len(refs) != 0 {
+		f.resolveRefs(id, c, refs)
+		c = slices.DeleteFunc(c, func(e entry) bool { return e.ID == "" })
+	}
+	for i := range c {
+		if err := f.commit(c[i].version); err != nil {
+			slog.Warn("artifact unavailable for publication", "event", c[i].eventID)
+		} else {
+			c[i].published = true
 		}
 	}
 	return c
 }
 
-// Project only persisted responses. Resolve paths here, not in stored model history.
-func (f Files) Project(raw map[string]any, c catalog) map[string]any {
-	out := maps.Clone(raw)
-	delete(out, "approval")
-	id, _ := out["artifact_id"].(string)
-	file, _ := out["file"].(string)
-	if id == "" || file == "" {
-		return out
+// A single bounded lookup per snapshot (or one row for SSE), never a
+// session reload. A failed query leaves the new references unauthorized.
+func (f Files) resolveRefs(sid string, c catalog, refs []int) {
+	type key struct {
+		Name    string
+		Version int64
 	}
-	for _, e := range c {
-		if e.ID == id && e.File == file {
-			if err := f.commit(e.version); err == nil {
-				if r, err := f.read(e.version); err == nil {
-					if f.allowPath {
-						out["file_path"] = filepath.Join(f.root, id, file)
-					}
-					if r.Modified {
-						out["file_unavailable"] = true
-					}
-					return out
-				}
-			}
-			break
+	wanted := make([]key, 0, len(refs))
+	for _, i := range refs {
+		wanted = append(wanted, key{planName(c[i].ID), c[i].Revision})
+		c[i].ID = ""
+	}
+	if f.service == nil || sid != f.sid {
+		return
+	}
+	encoded, _ := json.Marshal(wanted)
+	rows, err := f.service.reader.Query(`
+		SELECT v.file_name, v.version, v.metadata
+		FROM json_each(?) j CROSS JOIN tuka_artifact_versions v
+		  ON v.file_name=json_extract(j.value,'$.Name') AND v.version=json_extract(j.value,'$.Version')
+		WHERE v.app_name=? AND v.user_id=? AND v.session_id=? AND v.status='stored'`,
+		string(encoded), f.app, f.user, sid)
+	if err != nil {
+		slog.Warn("artifact metadata unavailable", "error", err)
+		return
+	}
+	defer rows.Close()
+	found := map[key]version{}
+	for rows.Next() {
+		var k key
+		var raw string
+		var v version
+		if rows.Scan(&k.Name, &k.Version, &raw) != nil {
+			return
+		}
+		if json.Unmarshal([]byte(raw), &v) == nil && k.Name == planName(v.ID) && k.Version == v.Revision {
+			found[k] = v
 		}
 	}
-	out["file_unavailable"] = true
-	return out
+	if rows.Err() != nil {
+		return
+	}
+	for n, i := range refs {
+		v, ok := found[wanted[n]]
+		r := c[i]
+		if ok && r.Hash == v.Hash && r.File == v.File && r.Type == v.Type && r.Source == v.Source {
+			c[i].version = v
+		}
+	}
 }
 
-func (f Files) ProjectEvent(raw map[string]any, ev *session.Event) map[string]any {
-	text, _ := ev.Actions.StateDelta[versionKey].(string)
-	var v version
-	if json.Unmarshal([]byte(text), &v) != nil || v.ID == "" {
-		out := maps.Clone(raw)
-		delete(out, "approval")
+func (f Files) ProjectEvent(raw map[string]any, ev *session.Event, callID string) map[string]any {
+	return f.eventCatalog(f.sid, ev).ProjectResult(f, ev.ID, callID, raw)
+}
+
+func (c catalog) ProjectResult(f Files, eventID, callID string, raw map[string]any) map[string]any {
+	out := maps.Clone(raw)
+	delete(out, "approval")
+	delete(out, "file_path")
+	if raw["error"] != nil {
 		return out
 	}
-	return f.Project(raw, catalog{{version: v}})
-}
-
-func (c catalog) ProjectLegacy(f Files, eventID, callID string, raw map[string]any) map[string]any {
-	if raw["artifact_id"] != nil || eventID == "" {
-		return raw
-	}
 	for _, e := range c {
-		if e.legacyEvent == eventID && e.legacyCall == callID {
-			out := maps.Clone(raw)
+		if e.eventID != eventID || (e.callID != "" && e.callID != callID) {
+			continue
+		}
+		if raw["artifact_id"] == nil && raw["work_id"] != nil {
 			out["artifact_id"] = e.ID
 			out["file"] = e.File
 			out["sha256"] = e.Hash
-			delete(out, "approval")
-			return f.Project(out, catalog{e})
+		}
+		if out["artifact_id"] == e.ID && out["file"] == e.File {
+			if r, err := f.read(e.version); err == nil {
+				if f.allowPath && e.published {
+					out["file_path"] = filepath.Join(f.root, e.ID, e.File)
+				}
+				if !r.Modified && e.published {
+					return out
+				}
+			}
+			out["file_unavailable"] = true
+			return out
 		}
 	}
-	return raw
+	if raw["artifact_id"] != nil {
+		return map[string]any{"error": errArtifactUnavailable.Error()}
+	}
+	return out
 }
 
-func (f Files) Confirm(ev *session.Event) error {
-	if ev == nil || ev.Partial {
-		return nil
+// Resolve visibility before calling ADK. A nil storage version could reveal
+// a withdrawn write or an event that was never committed.
+func (t *turn) readVersion(ctx context.Context, e *entry) (ReadResult, error) {
+	if !e.tracked {
+		return t.files.read(e.version)
 	}
-	raw, _ := ev.Actions.StateDelta[versionKey].(string)
-	if raw == "" {
-		return nil
+	var loaded *artifact.LoadResponse
+	var err error
+	if ac, ok := ctx.(agent.Context); ok {
+		loaded, err = ac.Artifacts().LoadVersion(ctx, planName(e.ID), &e.Revision)
+	} else {
+		f := t.files
+		loaded, err = f.service.Load(ctx, &artifact.LoadRequest{AppName: f.app, UserID: f.user, SessionID: f.sid, FileName: planName(e.ID), Version: &e.Revision})
 	}
-	var v version
-	if err := json.Unmarshal([]byte(raw), &v); err != nil {
-		return err
+	if errors.Is(err, errArtifactModified) {
+		return t.files.read(e.version)
 	}
-	if v.ID == "" || v.File == "" {
-		return nil
-	}
-	return f.commit(v)
-}
-
-func (t *turn) saveVersion(id string, rev int, doc Document, r *artifactReceipt) (version, error) {
-	if doc.Source != "" {
-		v, err := t.files.resolve(doc.Source)
-		if err != nil {
-			return version{}, err
-		}
-		if _, err = t.files.read(v); err != nil {
-			return version{}, err
-		}
-		doc.Source = v.ID + "/" + v.File
-	}
-	v, err := t.files.stage(id, rev, doc)
 	if err != nil {
-		return version{}, err
-	}
-	r.ID = v.ID
-	r.File = v.File
-	r.Hash = v.Hash
-	r.Source = v.Source
-	return v, nil
-}
-
-func (t *turn) readVersion(v version) (ReadResult, error) {
-	if t.files.root != "" && v.File != "" {
-		return t.files.read(v)
-	}
-	key := v.ID + ":" + strconv.Itoa(v.Revision)
-	body, ok := t.memBodies[key]
-	if !ok {
 		return ReadResult{}, errArtifactUnavailable
 	}
-	return ReadResult{
-		ID:       v.ID,
-		Type:     v.Type,
-		Revision: v.Revision,
-		Title:    v.Title,
-		Summary:  v.Summary,
-		Content:  body,
-	}, nil
+	return ReadResult{ID: e.ID, Revision: e.Revision, Type: e.Type, Title: e.Title, Summary: e.Summary, Content: loaded.Part.Text}, nil
 }
 
-func (t *turn) lookup(req ReadRequest) (ReadResult, error) {
-	if req.Page > 0 && req.ID == "" && req.Path == "" && req.Revision == 0 && req.Type == "" && req.Page <= 100000 {
+func (t *turn) lookup(ctx context.Context, req ReadRequest) (ReadResult, error) {
+	if req.Page > 0 && req.ID == "" && req.Path == "" && req.Revision == nil && req.Type == "" && req.Page <= 100000 {
 		return ReadResult{Content: t.docs.page((req.Page - 1) * 8)}, nil
 	}
-	if req.Page != 0 || (req.Type != "" && req.Type != "implementation_plan") || req.Revision < 0 {
+	if req.Page != 0 || (req.Type != "" && req.Type != "implementation_plan") || (req.Revision != nil && (req.ID == "" || *req.Revision < 0)) {
 		return ReadResult{}, errors.New("请单独指定 path、id + revision 或 page")
 	}
-	if req.Path != "" && req.ID == "" && req.Revision == 0 {
+	if req.Path != "" && req.ID == "" && req.Revision == nil {
 		v, err := t.files.resolve(req.Path)
 		if err != nil {
 			return ReadResult{}, err
@@ -307,7 +366,7 @@ func (t *turn) lookup(req ReadRequest) (ReadResult, error) {
 	if e == nil {
 		return ReadResult{}, errArtifactUnavailable
 	}
-	return t.readVersion(e.version)
+	return t.readVersion(ctx, e)
 }
 
 // RestoreCopy publishes only bytes matching an already committed session version.

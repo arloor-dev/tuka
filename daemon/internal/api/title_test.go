@@ -33,6 +33,8 @@ type titleFixtureModel struct {
 	gate  <-chan struct{}
 }
 
+func (*titleFixtureModel) Capabilities() model.Capabilities { return model.Capabilities{} }
+
 func (m *titleFixtureModel) Name() string { return "title-fixture" }
 
 func (m *titleFixtureModel) GenerateContent(ctx context.Context, _ *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {

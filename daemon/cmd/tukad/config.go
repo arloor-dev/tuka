@@ -84,6 +84,13 @@ func resolveConfig(opts launchOptions, getenv func(string) string, logger *slog.
 		retentionOverride = &retention
 	}
 
+	pauseWrites := false
+	if raw := strings.TrimSpace(getenv("TUKA_PAUSE_ARTIFACT_WRITES")); raw != "" {
+		pauseWrites, err = strconv.ParseBool(raw)
+		if err != nil {
+			return harness.Config{}, fmt.Errorf("TUKA_PAUSE_ARTIFACT_WRITES must be a boolean")
+		}
+	}
 	headless := opts.Headless
 	if !headless {
 		if raw := strings.TrimSpace(getenv("TUKA_HEADLESS")); raw != "" {
@@ -426,15 +433,16 @@ func resolveConfig(opts launchOptions, getenv func(string) string, logger *slog.
 		}
 	}
 	cfg := harness.Config{EnvironmentOverrides: overridden,
-		AppName:     appName,
-		AgentName:   "tuka_general_agent",
-		Description: description,
-		Instruction: instruction,
-		Logger:      logger,
-		DataDir:     absDataDir,
-		ConfigPath:  configPath,
-		Version:     "0.2.0",
-		Headless:    headless,
+		AppName:             appName,
+		AgentName:           "tuka_general_agent",
+		Description:         description,
+		Instruction:         instruction,
+		Logger:              logger,
+		DataDir:             absDataDir,
+		ConfigPath:          configPath,
+		Version:             "0.2.0",
+		Headless:            headless,
+		PauseArtifactWrites: pauseWrites,
 		Isolation: harness.IsolationConfig{
 			DatabasePath:   filepath.Join(absDataDir, "sessions", "tuka.db"),
 			WorkspaceDir:   absWorkspaceDir,

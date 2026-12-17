@@ -51,6 +51,8 @@ type desktopModel struct {
 	entered chan struct{}
 }
 
+func (*desktopModel) Capabilities() model.Capabilities { return model.Capabilities{} }
+
 func (*desktopModel) Name() string { return "fixture" }
 func (m *desktopModel) GenerateContent(ctx context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
 	return func(yield func(*model.LLMResponse, error) bool) {

@@ -26,6 +26,8 @@ import (
 
 type inspectModel struct{ calls int }
 
+func (*inspectModel) Capabilities() model.Capabilities { return model.Capabilities{} }
+
 func (*inspectModel) Name() string { return "inspect-test" }
 
 func (m *inspectModel) GenerateContent(_ context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {

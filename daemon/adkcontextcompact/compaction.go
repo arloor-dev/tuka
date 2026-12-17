@@ -1,5 +1,5 @@
 // Package compactionbridge is the version-pinned adapter to ADK's tail
-// retention implementation. ADK v2.8 has no public prompt-count hook.
+// retention implementation. ADK v2.10 has no public prompt-count hook.
 package compactionbridge
 
 import (
@@ -14,6 +14,7 @@ import (
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/internal/agent/compactionctx"
 	"google.golang.org/adk/v2/internal/llminternal"
+	"google.golang.org/adk/v2/internal/llminternal/converters"
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
@@ -21,7 +22,10 @@ import (
 	"google.golang.org/genai"
 )
 
-// Keep in sync with compactionctx.maxFailuresPerInvocation in ADK v2.8.
+// ContinuationPrompt is the ADK provider suffix for model-ended histories.
+const ContinuationPrompt = converters.ContinuationPrompt
+
+// Keep in sync with compactionctx.maxFailuresPerInvocation in ADK v2.10.
 const adkCompactionFailureLimit = 3
 
 // Hooks observes local compaction execution. OnStart fires only after ADK has

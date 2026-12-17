@@ -33,6 +33,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/scheduletask"
 	webtools "github.com/arloor/tuka/daemon/internal/tools"
 	"github.com/arloor/tuka/daemon/internal/usermemory"
+	"github.com/arloor/tuka/daemon/internal/work"
 	"github.com/arloor/tuka/daemon/internal/workspace"
 	adkmodel "google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
@@ -156,6 +157,11 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 	app.addCloser(func(context.Context) { _ = services.Close() })
 	_ = os.Chmod(databasePath, 0o600)
 
+	plans, err := work.NewArtifactService(ctx, workDataDir, services.DB(), services.ReadDB(), services.Artifacts, cfg.PauseArtifactWrites)
+	if err != nil {
+		return app, fmt.Errorf("configure artifact storage: %w", err)
+	}
+	services.Artifacts = plans
 	mediaStore, err := localmedia.NewWithReader(ctx, mediaDir, services.DB(), services.ReadDB())
 	if err != nil {
 		return app, fmt.Errorf("configure local media store: %w", err)
@@ -631,6 +637,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		Version:            cfg.Version,
 		Headless:           cfg.Headless,
 		WorkDataDir:        workDataDir,
+		WorkArtifacts:      plans,
 		RunnerRestoresWork: true,
 		IdleCompaction:     app.idleCompactor,
 		ManualCompaction:   manualCompactor,

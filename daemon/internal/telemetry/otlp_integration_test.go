@@ -2,16 +2,23 @@ package telemetry
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
+	"os"
+	"os/exec"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/trace"
 	collectormetrics "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	collectortrace "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	metricsv1 "go.opentelemetry.io/proto/otlp/metrics/v1"
@@ -78,6 +85,20 @@ func testLogger() *slog.Logger {
 }
 
 func TestSetupExportsToAPMPlusEndpoint(t *testing.T) {
+	// ADK caches its tracer and capture mode at process initialization. Run
+	// each combination in a fresh process with the actual environment parser.
+	if os.Getenv("TUKA_TEST_OTLP_CHILD") == "" {
+		for _, pair := range [][2]string{{"true", "false"}, {"false", "SPAN_AND_EVENT"}} {
+			t.Run(pair[0], func(t *testing.T) {
+				cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestSetupExportsToAPMPlusEndpoint$")
+				cmd.Env = append(os.Environ(), "TUKA_TEST_OTLP_CHILD=1", envTraceContent+"="+pair[0], "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT="+pair[1])
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("OTLP: %v: %s", err, out)
+				}
+			})
+		}
+		return
+	}
 	// Start with ADK's new default; Setup must retain Tuke's existing format.
 	t.Setenv(envADKSchema, "otel_semconv_1_44")
 	previousTracer, previousMeter := otel.GetTracerProvider(), otel.GetMeterProvider()
@@ -112,6 +133,9 @@ func TestSetupExportsToAPMPlusEndpoint(t *testing.T) {
 	runADKTelemetryFixture(t, tele)
 
 	_, span := otel.Tracer("test").Start(context.Background(), "generate_content fixture")
+	span.SetAttributes(attribute.String("gen_ai.tool.call.arguments", "args-canary"))
+	span.RecordError(errors.New("exception-canary"), trace.WithStackTrace(true))
+	span.SetStatus(codes.Error, "status-canary")
 	span.End()
 	tele.Metrics.RecordLLMCall("deepseek", "https://api.deepseek.com", "deepseek-v4-flash", true,
 		contracts.TokenUsage{
@@ -139,6 +163,14 @@ func TestSetupExportsToAPMPlusEndpoint(t *testing.T) {
 	}
 	var foundSpan bool
 	for _, rs := range traces.spans {
+		if !traceContent() {
+			raw := rs.String()
+			for _, marker := range []string{"steer-input-canary", "args-canary", "exception-canary", "status-canary", "exception.stacktrace"} {
+				if strings.Contains(raw, marker) {
+					t.Fatalf("OTLP leaked %s while content disabled", marker)
+				}
+			}
+		}
 		if got := resourceServiceName(rs.Resource); got != "tuka-test" {
 			t.Fatalf("span resource service.name = %q", got)
 		}

@@ -701,3 +701,17 @@ func TestPresentationModelsOrder(t *testing.T) {
 		}
 	}
 }
+
+func TestPauseArtifactWritesConfig(t *testing.T) {
+	dir := t.TempDir()
+	env := map[string]string{"TUKA_PAUSE_ARTIFACT_WRITES": "true"}
+	opts := launchOptions{DataDir: dir, WorkspaceDir: dir, Token: "fixture"}
+	cfg, _, err := loadConfig(opts, func(k string) string { return env[k] }, slog.Default())
+	if err != nil || !cfg.PauseArtifactWrites {
+		t.Fatalf("write pause not configured: %v", err)
+	}
+	env["TUKA_PAUSE_ARTIFACT_WRITES"] = "typo"
+	if _, _, err = loadConfig(opts, func(k string) string { return env[k] }, slog.Default()); err == nil {
+		t.Fatal("invalid write pause accepted")
+	}
+}

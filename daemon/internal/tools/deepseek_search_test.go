@@ -235,7 +235,9 @@ func TestDeepSeekSearchValidationAndToolDeclaration(t *testing.T) {
 	if searchTool.Name() != "web_search" {
 		t.Fatalf("tool name = %q, want web_search", searchTool.Name())
 	}
-	declarer, ok := searchTool.(interface{ Declaration() *genai.FunctionDeclaration })
+	declarer, ok := searchTool.(interface {
+		Declaration() *genai.FunctionDeclaration
+	})
 	if !ok {
 		t.Fatal("tool does not expose a function declaration")
 	}
@@ -312,6 +314,8 @@ func TestDeepSeekSearchRetriesTransientErrorAndDoesNotFollowRedirect(t *testing.
 
 type stubDeclarationLLM struct{}
 
+func (stubDeclarationLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func (stubDeclarationLLM) Name() string { return "stub" }
 func (stubDeclarationLLM) GenerateContent(context.Context, *adkmodel.LLMRequest, bool) iter.Seq2[*adkmodel.LLMResponse, error] {
 	return func(func(*adkmodel.LLMResponse, error) bool) {}
@@ -326,7 +330,9 @@ func TestDeepSeekNativeAndModelSearchToolDeclarationsAreIdentical(t *testing.T) 
 	if err != nil {
 		t.Fatalf("NewModelSearchTool: %v", err)
 	}
-	type declarer interface{ Declaration() *genai.FunctionDeclaration }
+	type declarer interface {
+		Declaration() *genai.FunctionDeclaration
+	}
 	nativeDecl := nativeTool.(declarer).Declaration()
 	unavailable, err := NewUnavailableSearchTool()
 	if err != nil {

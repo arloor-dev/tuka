@@ -44,18 +44,19 @@ type Config struct {
 	Instruction          string
 	Logger               *slog.Logger
 
-	Isolation      IsolationConfig
-	Models         []ModelConfig
-	Tools          ToolsConfig
-	Memory         MemoryConfig
-	IdleCompaction IdleCompactionConfig
-	HTTP           HTTPConfig
-	Feishu         FeishuConfig
-	Limits         LimitsConfig
-	ConfigPath     string
-	DataDir        string
-	Version        string
-	Headless       bool
+	Isolation           IsolationConfig
+	Models              []ModelConfig
+	Tools               ToolsConfig
+	Memory              MemoryConfig
+	IdleCompaction      IdleCompactionConfig
+	HTTP                HTTPConfig
+	Feishu              FeishuConfig
+	Limits              LimitsConfig
+	ConfigPath          string
+	DataDir             string
+	Version             string
+	Headless            bool
+	PauseArtifactWrites bool
 
 	Telemetry  *telemetry.Telemetry
 	HTTPClient *http.Client

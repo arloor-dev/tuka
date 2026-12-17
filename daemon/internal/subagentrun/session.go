@@ -17,7 +17,7 @@ import (
 // An out-of-band parent event would invalidate mid-turn compaction snapshots.
 func (r *Run) Bind(ctx agent.Context, sessions session.Service, appName string, details map[string]any) error {
 	// Preserve the parent existence check before creating a durable child.
-	if _, err := sessions.Get(ctx, &session.GetRequest{AppName: ctx.AppName(), UserID: ctx.UserID(), SessionID: ctx.SessionID(), NumRecentEvents: 1}); err != nil {
+	if _, err := sessions.Get(ctx, &session.GetRequest{AppName: ctx.AppName(), UserID: ctx.UserID(), SessionID: ctx.SessionID(), ExcludeEvents: true}); err != nil {
 		return fmt.Errorf("load parent session: %w", err)
 	}
 	r.sessions, r.appName, r.userID = sessions, appName, ctx.UserID()
@@ -57,7 +57,7 @@ func (r *Run) Input(ctx context.Context, kind string, value any) error {
 	}
 	sess := agentworker.ModelSession(ctx)
 	if sess == nil || sess.ID() != r.ID {
-		stored, err := r.sessions.Get(ctx, &session.GetRequest{NumRecentEvents: 1, AppName: r.appName, UserID: r.userID, SessionID: r.ID})
+		stored, err := r.sessions.Get(ctx, &session.GetRequest{ExcludeEvents: true, AppName: r.appName, UserID: r.userID, SessionID: r.ID})
 		if err != nil {
 			return err
 		}
@@ -89,7 +89,7 @@ func (r *Run) Finish(ctx context.Context, data map[string]any) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	_, repairErr := tukaruntime.CloseInterruptedToolCalls(ctx, r.sessions, r.appName, r.userID, r.ID)
-	stored, err := r.sessions.Get(ctx, &session.GetRequest{NumRecentEvents: 1, AppName: r.appName, UserID: r.userID, SessionID: r.ID})
+	stored, err := r.sessions.Get(ctx, &session.GetRequest{ExcludeEvents: true, AppName: r.appName, UserID: r.userID, SessionID: r.ID})
 	if err != nil {
 		return err
 	}

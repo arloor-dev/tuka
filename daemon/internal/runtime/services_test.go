@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -402,5 +403,69 @@ func TestPersistentServicesRestoreFeishuSessionSelection(t *testing.T) {
 	}
 	if !ok || sessionID != "session-1" {
 		t.Fatalf("restored selection = (%q, %v), want (session-1, true)", sessionID, ok)
+	}
+}
+
+func TestEventLookupIndexUpgrade(t *testing.T) {
+	for _, tc := range []struct {
+		suffix string
+		keep   int
+	}{
+		{"DESC)", 0},
+		{"ASC)", 1},
+		{"DESC) WHERE id IS NOT NULL", 1},
+		{"COLLATE NOCASE DESC)", 1},
+	} {
+		path := filepath.Join(t.TempDir(), "legacy.db")
+		svc, err := NewPersistentServices(t.Context(), path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = svc.DB().Exec(`DROP INDEX ` + EventsSessionIndexName + `;
+			CREATE INDEX idx_events_session_lookup_v1
+			ON events(app_name,user_id,session_id,timestamp DESC,id ` + tc.suffix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		svc.Close()
+		for range 2 {
+			svc, err = NewPersistentServices(t.Context(), path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var n int
+			if err = svc.DB().QueryRow(`SELECT count(*) FROM pragma_index_list('events') WHERE name='idx_events_session_lookup_v1'`).Scan(&n); err != nil || n != tc.keep {
+				t.Fatalf("legacy index %s count=%d: %v", tc.suffix, n, err)
+			}
+			if n == 0 {
+				var detail string
+				var a, b, c int
+				err = svc.DB().QueryRow(`EXPLAIN QUERY PLAN SELECT * FROM events WHERE app_name=? AND user_id=? AND session_id=? ORDER BY timestamp DESC,id DESC LIMIT 1`, "a", "u", "s").Scan(&a, &b, &c, &detail)
+				if err != nil || !strings.Contains(detail, EventsSessionIndexName) {
+					t.Fatalf("plan=%s: %v", detail, err)
+				}
+			}
+			svc.Close()
+		}
+	}
+}
+
+func TestStateOnlyGetDoesNotClaimInputPreview(t *testing.T) {
+	svc, err := NewPersistentServices(t.Context(), filepath.Join(t.TempDir(), "preview.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+	ctx, p := StageInput(t.Context(), "s")
+	if _, err := svc.Sessions.Create(ctx, &session.CreateRequest{AppName: "app", UserID: "user", SessionID: "s"}); err != nil {
+		t.Fatal(err)
+	}
+	req := &session.GetRequest{AppName: "app", UserID: "user", SessionID: "s", ExcludeEvents: true}
+	if _, err := svc.Sessions.Get(ctx, req); err != nil || p.current != nil {
+		t.Fatalf("state read claimed preview: %v", err)
+	}
+	req.ExcludeEvents = false
+	if r, err := svc.Sessions.Get(ctx, req); err != nil || r.Session != p.current {
+		t.Fatalf("full read did not claim preview: %v", err)
 	}
 }

@@ -36,7 +36,7 @@ func UpdateGeneratedTitle(ctx context.Context, sessions session.Service, app, us
 
 	// Generic ADK stores (including InMemoryService) only expose AppendEvent.
 	stored, err := sessions.Get(sessioncatalog.WithReadSource(ctx, "title"), &session.GetRequest{
-		AppName: app, UserID: user, SessionID: id, NumRecentEvents: 1,
+		AppName: app, UserID: user, SessionID: id, ExcludeEvents: true,
 	})
 	if errors.Is(err, session.ErrNotFound) {
 		return false, nil

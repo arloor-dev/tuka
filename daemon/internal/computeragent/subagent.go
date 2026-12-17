@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1182,20 +1183,14 @@ func closeOpenSubagentCalls(ctx context.Context, sessions session.Service, appNa
 		if ev == nil || ev.Partial || ev.Content == nil {
 			continue
 		}
-		var calls []*genai.FunctionCall
-		var hasResp bool
-		for _, p := range ev.Content.Parts {
-			if p == nil {
-				continue
-			}
-			if p.FunctionResponse != nil && p.FunctionResponse.ID != "" {
-				answered[p.FunctionResponse.ID] = true
+		hasResp := false
+		for response := range ev.FunctionResponses() {
+			if response.ID != "" {
+				answered[response.ID] = true
 				hasResp = true
 			}
-			if p.FunctionCall != nil {
-				calls = append(calls, p.FunctionCall)
-			}
 		}
+		calls := slices.Collect(ev.FunctionCalls())
 		if len(calls) > 0 {
 			for _, c := range calls {
 				if c.ID != "" && !answered[c.ID] {

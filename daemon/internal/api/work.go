@@ -2,21 +2,51 @@ package api
 
 import (
 	"context"
+	"maps"
 	"net/http"
 
 	"github.com/arloor/tuka/daemon/internal/work"
 	"google.golang.org/adk/v2/session"
 )
 
-func (s *Server) workFiles(ctx context.Context, user string) work.Files {
-	return work.NewFiles(s.cfg.WorkDataDir, s.cfg.AppName, user, !s.cfg.Headless && user == s.cfg.DefaultUserID && AuthScopeFromContext(ctx) == ScopeLocalAdmin)
+func (s *Server) allowWorkPaths(ctx context.Context, user string) bool {
+	return !s.cfg.Headless && user == s.cfg.DefaultUserID && AuthScopeFromContext(ctx) == ScopeLocalAdmin
+}
+
+// A locally initiated tool call may also appear on a remote subscriber's
+// stream. Strip path arguments as well as projected paths, never mutate history.
+func hideWorkPaths(view *EventView) {
+	for i, p := range view.Parts {
+		if p.Name != "write_artifact" && p.Name != "read_artifact" {
+			continue
+		}
+		if raw, ok := p.Args.(map[string]any); ok && (raw["source_path"] != nil || raw["path"] != nil) {
+			args := maps.Clone(raw)
+			delete(args, "source_path")
+			delete(args, "path")
+			view.Parts[i].Args = args
+		}
+		if raw, ok := p.Result.(map[string]any); ok && raw["file_path"] != nil {
+			result := maps.Clone(raw)
+			delete(result, "file_path")
+			view.Parts[i].Result = result
+		}
+	}
+}
+
+func (s *Server) workFiles(ctx context.Context, user, sid string) work.Files {
+	allow := s.allowWorkPaths(ctx, user)
+	if s.cfg.WorkArtifacts != nil {
+		return s.cfg.WorkArtifacts.Files(s.cfg.AppName, user, sid, allow)
+	}
+	return work.NewFiles(s.cfg.WorkDataDir, s.cfg.AppName, user, allow)
 }
 
 // A separate part distinguishes the mode switch from a literal /plan command.
 // User text is trimmed on admission, so it cannot equal this newline-ended marker.
 const planCommandPrefix = "/plan\n"
 
-func projectWork(files work.Files, event *session.Event, view *EventView) {
+func projectWorkMode(event *session.Event, view *EventView) {
 	if event != nil && event.Author == "user" {
 		if mode, _ := event.Actions.StateDelta[work.TurnModeKey].(string); mode == "plan" {
 			view.Mode = "plan"
@@ -32,10 +62,17 @@ func projectWork(files work.Files, event *session.Event, view *EventView) {
 			}
 		}
 	}
+}
+
+func projectWork(files work.Files, event *session.Event, view *EventView) {
+	if !files.AllowsPath() {
+		hideWorkPaths(view)
+	}
+	projectWorkMode(event, view)
 	for i, p := range view.Parts {
 		if p.Type == "tool_result" && p.Name == "write_artifact" {
 			if raw, ok := p.Result.(map[string]any); ok {
-				view.Parts[i].Result = files.ProjectEvent(raw, event)
+				view.Parts[i].Result = files.ProjectEvent(raw, event, p.CallID)
 			}
 		}
 	}
@@ -70,7 +107,7 @@ func (s *Server) restoreArtifact(w http.ResponseWriter, r *http.Request) {
 		s.writeSessionLookupError(w, "restore artifact", err)
 		return
 	}
-	path, err := s.workFiles(r.Context(), user).RestoreCopy(stored, input.ID, input.File, input.Content)
+	path, err := s.workFiles(r.Context(), user, sid).RestoreCopy(stored, input.ID, input.File, input.Content)
 	if err != nil {
 		writeError(w, 409, "artifact_unavailable", err.Error())
 		return

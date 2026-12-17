@@ -581,13 +581,22 @@ func TestFirstTurnFullRewriteResumesAfterToolWithoutSuffix(t *testing.T) {
 		{Type: tukamodel.EventToolCallEnd, ToolCall: &tukamodel.ToolCall{ID: "read-1", Name: "read_fixture", Arguments: []byte(`{}`)}},
 		{Type: tukamodel.EventResponseDone, Finish: &tukamodel.Finish{Reason: "tool_call"}},
 	}}
+	reads := 0
 	read, err := functiontool.New(functiontool.Config{Name: "read_fixture", Description: "Read the fixture"}, func(agent.Context, struct{}) (map[string]any, error) {
+		reads++
+		if reads == 1 {
+			backend.events = []tukamodel.StreamEvent{
+				{Type: tukamodel.EventToolCallEnd, ToolCall: &tukamodel.ToolCall{ID: "read-2", Name: "read_fixture", Arguments: []byte(`{}`)}},
+				{Type: tukamodel.EventResponseDone, Finish: &tukamodel.Finish{Reason: "tool_call"}},
+			}
+			return map[string]any{"content": strings.Repeat(payload, 2000)}, nil
+		}
 		backend.events = []tukamodel.StreamEvent{
 			{Type: tukamodel.EventTextStart},
 			{Type: tukamodel.EventTextDelta, Delta: "done"},
 			{Type: tukamodel.EventResponseDone, Finish: &tukamodel.Finish{Reason: "stop"}},
 		}
-		return map[string]any{"content": strings.Repeat(payload, 2000)}, nil
+		return map[string]any{"content": "short"}, nil
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -619,13 +628,13 @@ func TestFirstTurnFullRewriteResumesAfterToolWithoutSuffix(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, err := range run.Run(t.Context(), "user", "session", genai.NewContentFromText(task, genai.RoleUser), agent.RunConfig{MaxLLMCalls: 2}) {
+	for _, err := range run.Run(t.Context(), "user", "session", genai.NewContentFromText(task, genai.RoleUser), agent.RunConfig{MaxLLMCalls: 3}) {
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
-	if len(backend.requests) != 2 || len(summaryBackend.requests) != 1 {
-		t.Fatalf("main calls=%d, summary calls=%d; want 2 and 1", len(backend.requests), len(summaryBackend.requests))
+	if reads != 2 || len(backend.requests) != 3 || len(summaryBackend.requests) != 1 {
+		t.Fatalf("main calls=%d, summary calls=%d; want 3 and 1", len(backend.requests), len(summaryBackend.requests))
 	}
 	if !slices.ContainsFunc(summaryBackend.request.Messages, func(m tukamodel.Message) bool {
 		return m.Role == "tool" && strings.Contains(m.Content, payload)
@@ -634,7 +643,7 @@ func TestFirstTurnFullRewriteResumesAfterToolWithoutSuffix(t *testing.T) {
 	}
 
 	// On turn one the live user instruction precedes the summary. With no
-	// request-only suffix, ADK alone must supply the final user turn.
+	// request-only suffix, the ADK provider adapter must supply the final user turn.
 	var messages []tukamodel.Message
 	var roles []string
 	var text strings.Builder
@@ -654,8 +663,17 @@ func TestFirstTurnFullRewriteResumesAfterToolWithoutSuffix(t *testing.T) {
 	}
 	if messages[0].Content != task || strings.Count(text.String(), task) != 1 ||
 		!strings.Contains(messages[1].Content, handoff) || strings.Count(text.String(), handoff) != 1 ||
-		strings.TrimSpace(messages[2].Content) == "" {
+		messages[2].Content != compactionbridge.ContinuationPrompt {
 		t.Fatal("expected one original instruction, one summary and a non-empty continuation")
+	}
+	// A second post-compaction request shares everything through the summary,
+	// but the request-only continuation must not appear in the tool history.
+	first, next := backend.requests[1], backend.requests[2]
+	prefix := first.Messages[:len(first.Messages)-1]
+	if len(next.Messages) <= len(prefix) || !reflect.DeepEqual(prefix, next.Messages[:len(prefix)]) ||
+		!reflect.DeepEqual(first.Tools, next.Tools) || first.PromptCacheKey == "" || first.PromptCacheKey != next.PromptCacheKey ||
+		next.Messages[len(prefix)].Role != "assistant" || slices.ContainsFunc(next.Messages, func(m tukamodel.Message) bool { return m.Content == compactionbridge.ContinuationPrompt }) {
+		t.Fatal("post-compaction prefix changed or continuation leaked into history")
 	}
 }
 
@@ -978,5 +996,28 @@ func TestCompactedWorkReplay(t *testing.T) {
 				first = msgs
 			}
 		})
+	}
+}
+
+func TestContinuationOnlyOnRequestCopy(t *testing.T) {
+	b := &Bridge{DefaultModel: "fixture"}
+	summary := genai.NewContentFromText("summary", genai.RoleModel)
+	user := genai.NewContentFromText("steer", genai.RoleUser)
+	shared := []*genai.Content{summary, user}
+	for _, tc := range []struct {
+		input []*genai.Content
+		want  int
+	}{{nil, 0}, {shared[:1], 1}, {shared, 0}, {[]*genai.Content{summary, nil}, 1}, {[]*genai.Content{{Role: genai.RoleUser, Parts: []*genai.Part{{InlineData: &genai.Blob{MIMEType: "image/png", Data: []byte{1}}}}}}, 0}} {
+		req := &adkmodel.LLMRequest{Contents: tc.input}
+		for range 2 {
+			normalized, _, err := b.prepare(t.Context(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(normalized.Contents) != len(tc.input)+tc.want || shared[1] != user {
+				t.Fatal("incorrect or shared continuation")
+			}
+			req = normalized
+		}
 	}
 }

@@ -27,6 +27,8 @@ import (
 // Drive actual ADK callbacks and shared file/shell services in concurrent runs.
 type workspaceModel struct{}
 
+func (*workspaceModel) Capabilities() model.Capabilities { return model.Capabilities{} }
+
 func (*workspaceModel) Name() string { return "workspace-test" }
 func (*workspaceModel) GenerateContent(_ context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
 	return func(yield func(*model.LLMResponse, error) bool) {
@@ -126,6 +128,8 @@ type recordingSystemModel struct {
 	mu           sync.Mutex
 	instructions []string
 }
+
+func (*recordingSystemModel) Capabilities() model.Capabilities { return model.Capabilities{} }
 
 func (*recordingSystemModel) Name() string { return "recording-system" }
 func (m *recordingSystemModel) GenerateContent(_ context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {

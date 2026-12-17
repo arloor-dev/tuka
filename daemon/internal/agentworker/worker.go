@@ -600,6 +600,8 @@ type remoteModel struct {
 	threshold    int
 }
 
+func (*remoteModel) Capabilities() model.Capabilities { return model.Capabilities{} }
+
 func (m *remoteModel) Name() string { return m.name }
 func (m *remoteModel) GenerateContent(ctx context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
 	return func(yield func(*model.LLMResponse, error) bool) {

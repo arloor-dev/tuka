@@ -41,23 +41,45 @@ func runADKTelemetryFixture(t *testing.T, tele *Telemetry) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	sessions := session.InMemoryService()
 	r, err := runner.New(runner.Config{
-		AppName: "compat", Agent: a, SessionService: session.InMemoryService(), AutoCreateSession: true,
+		AppName: "compat", Agent: a, SessionService: sessions, AutoCreateSession: true,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	info := RunInfo{AppName: "compat", AgentName: "compat_agent", UserID: "user", SessionID: "chat", System: "fixture"}
 	ctx, spans := StartRunSpans(ContextWithRunInfo(context.Background(), info), info, "question")
-	defer spans.End(13, "answer", nil)
-	for _, err := range r.Run(ctx, "user", "chat", genai.NewContentFromText("question", genai.RoleUser),
-		agent.RunConfig{StreamingMode: agent.StreamingModeSSE, MaxLLMCalls: -1}) {
-		if err != nil {
-			t.Fatal(err)
+	var total int64
+	for _, input := range []string{"question", "steer-input-canary"} {
+		for e, err := range r.Run(ctx, "user", "chat", genai.NewContentFromText(input, genai.RoleUser), agent.RunConfig{StreamingMode: agent.StreamingModeSSE, MaxLLMCalls: -1}) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			if e != nil && !e.Partial && e.UsageMetadata != nil {
+				total += int64(e.UsageMetadata.TotalTokenCount)
+			}
 		}
 	}
-	if fixture.calls != 2 {
-		t.Fatalf("model calls = %d, want tool call and final answer", fixture.calls)
+	spans.End(total, "answer", nil)
+	saved, err := sessions.Get(ctx, &session.GetRequest{AppName: "compat", UserID: "user", SessionID: "chat"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls, results int
+	for ev := range saved.Session.Events().All() {
+		if ev.Partial {
+			t.Fatal("partial persisted")
+		}
+		for range ev.FunctionCalls() {
+			calls++
+		}
+		for range ev.FunctionResponses() {
+			results++
+		}
+	}
+	if fixture.calls != 3 || calls != 1 || results != 1 || total != 39 {
+		t.Fatalf("model calls=%d tool calls=%d results=%d usage=%d", fixture.calls, calls, results, total)
 	}
 }
 
@@ -65,6 +87,8 @@ type adkTelemetryModel struct {
 	calls    int
 	enricher *LLMSpanEnricher
 }
+
+func (*adkTelemetryModel) Capabilities() model.Capabilities { return model.Capabilities{} }
 
 func (*adkTelemetryModel) Name() string { return "compat_model" }
 
@@ -85,6 +109,9 @@ func (m *adkTelemetryModel) GenerateContent(ctx context.Context, req *model.LLMR
 				FunctionCall: &genai.FunctionCall{ID: "echo-1", Name: "compat_echo", Args: map[string]any{}},
 			}}}
 			final.TurnComplete = false
+			if !yield(&model.LLMResponse{Content: final.Content, Partial: true}, nil) {
+				return
+			}
 		} else if !yield(&model.LLMResponse{
 			Content: genai.NewContentFromText("answer", genai.RoleModel), Partial: true,
 		}, nil) {
@@ -97,7 +124,8 @@ func (m *adkTelemetryModel) GenerateContent(ctx context.Context, req *model.LLMR
 
 func assertADKTelemetryCompatibility(t *testing.T, resources []*tracev1.ResourceSpans) {
 	t.Helper()
-	var root, agentSpan *tracev1.Span
+	var turn *tracev1.Span
+	roots, agents := map[string]*tracev1.Span{}, map[string]*tracev1.Span{}
 	var llmSpans, toolSpans []*tracev1.Span
 	for _, resource := range resources {
 		for _, scope := range resource.ScopeSpans {
@@ -105,10 +133,18 @@ func assertADKTelemetryCompatibility(t *testing.T, resources []*tracev1.Resource
 				switch {
 				case strings.HasPrefix(span.Name, "invoke_workflow"):
 					t.Fatalf("ADK introduced a second workflow span: %s", span.Name)
+				case span.Name == "tuka.turn":
+					if turn != nil || scope.Scope.GetName() != "tuka" {
+						t.Fatal("unexpected turn scope/count")
+					}
+					turn = span
 				case span.Name == "invocation":
-					root = span
+					if roots[string(span.SpanId)] != nil || scope.Scope.GetName() == "tuka" {
+						t.Fatal("duplicate or application-owned invocation")
+					}
+					roots[string(span.SpanId)] = span
 				case strings.HasPrefix(span.Name, "invoke_agent"):
-					agentSpan = span
+					agents[string(span.SpanId)] = span
 				case strings.HasPrefix(span.Name, "generate_content") && span.Name != "generate_content fixture":
 					llmSpans = append(llmSpans, span)
 				case strings.HasPrefix(span.Name, "execute_tool"):
@@ -117,15 +153,31 @@ func assertADKTelemetryCompatibility(t *testing.T, resources []*tracev1.Resource
 			}
 		}
 	}
-	if root == nil || agentSpan == nil || len(llmSpans) != 2 || len(toolSpans) != 1 {
-		t.Fatalf("unexpected ADK spans: root=%v agent=%v llm=%d tool=%d", root != nil, agentSpan != nil, len(llmSpans), len(toolSpans))
+	if turn == nil || len(roots) != 2 || len(agents) != 2 || len(llmSpans) != 3 || len(toolSpans) != 1 {
+		t.Fatalf("turn=%v invocations=%d agents=%d model=%d tools=%d", turn != nil, len(roots), len(agents), len(llmSpans), len(toolSpans))
 	}
-	if !bytes.Equal(agentSpan.ParentSpanId, root.SpanId) {
-		t.Fatal("ADK agent is not directly parented by Tuke's invocation")
+	var tokens int64
+	for _, attr := range turn.Attributes {
+		if attr.Key == "gen_ai.span.kind" {
+			t.Fatal("turn must not be a workflow")
+		}
+		if attr.Key == "gen_ai.usage.total_tokens" {
+			tokens = attr.Value.GetIntValue()
+		}
+	}
+	if tokens != 39 {
+		t.Fatalf("turn usage: %d", tokens)
+	}
+	for _, a := range agents {
+		root := roots[string(a.ParentSpanId)]
+		if root == nil || !bytes.Equal(root.ParentSpanId, turn.SpanId) {
+			t.Fatal("expected tuka.turn → ADK invocation → agent")
+		}
+		delete(roots, string(a.ParentSpanId))
 	}
 	var hasCompletion bool
 	for _, span := range llmSpans {
-		if !bytes.Equal(span.ParentSpanId, agentSpan.SpanId) {
+		if agents[string(span.ParentSpanId)] == nil {
 			t.Fatal("ADK model span is not parented by the agent")
 		}
 		attrs := map[string]string{}
@@ -137,7 +189,7 @@ func assertADKTelemetryCompatibility(t *testing.T, resources []*tracev1.Resource
 		}
 		hasCompletion = hasCompletion || attrs["gen_ai.completion.0.content"] == "answer"
 	}
-	if !hasCompletion {
+	if hasCompletion != traceContent() {
 		t.Fatal("streaming completion was lost from the exported model span")
 	}
 }

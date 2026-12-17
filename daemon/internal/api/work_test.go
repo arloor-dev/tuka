@@ -5,17 +5,21 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/arloor/tuka/daemon/internal/hitl"
+	"github.com/arloor/tuka/daemon/internal/runtime"
 	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
 	"github.com/arloor/tuka/daemon/internal/tools"
 	"github.com/arloor/tuka/daemon/internal/work"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/plugin"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool"
@@ -221,6 +225,179 @@ func TestPlanUserInputAndProjection(t *testing.T) {
 		}
 		if user.Mode != tc.badge || len(user.Parts) != 1 || user.Parts[0].Text != tc.message || (images != "" && user.Parts[0].Type != "image") {
 			t.Fatalf("unexpected user event: %+v", user)
+		}
+	}
+}
+
+// Exercise the production tool wrapper, event persistence, API projections and
+// real rollback transaction. Only the language model is scripted.
+func TestArtifactSSEAndRollback(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	svc, err := runtime.NewPersistentServices(ctx, filepath.Join(dir, "sessions.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+	plans, err := work.NewArtifactService(ctx, dir, svc.DB(), svc.ReadDB(), svc.Artifacts, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tools, err := work.NewToolset()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var call *genai.FunctionCall
+	var prefix string
+	ag, err := llmagent.New(llmagent.Config{Name: "fixture", Model: &titleFixtureModel{text: "done"}, Toolsets: []tool.Toolset{tools}, BeforeModelCallbacks: []llmagent.BeforeModelCallback{work.BeforeModel, func(_ agent.Context, req *model.LLMRequest) (*model.LLMResponse, error) {
+		raw, _ := json.Marshal([]any{req.Config.Tools, req.Config.SystemInstruction})
+		if prefix != "" && prefix != string(raw) {
+			t.Error("artifact changed the cache prefix")
+		}
+		prefix = string(raw)
+		if call == nil {
+			return nil, nil
+		}
+		fc := call
+		call = nil
+		return &model.LLMResponse{Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{FunctionCall: fc}}}}, nil
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	restore, err := plugin.New(plugin.Config{Name: "restore", BeforeRunCallback: work.BeforeRun})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := runner.New(runner.Config{AppName: "tuke", Agent: ag, SessionService: svc.Sessions, ArtifactService: plans, PluginConfig: runner.PluginConfig{Plugins: []*plugin.Plugin{restore}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, _ := testServer(t, func(c *Config) {
+		c.Sessions = svc.Sessions
+		c.Runner = run
+		c.RunnerRestoresWork = true
+		c.WorkArtifacts = plans
+		c.DefaultUserID = "owner"
+		c.SessionLookup = svc.Catalog
+	})
+	for _, sid := range []string{"chat", "import"} {
+		_, err = svc.Sessions.Create(ctx, &session.CreateRequest{AppName: "tuke", UserID: "owner", SessionID: sid, State: map[string]any{"modelProvider": "deepseek"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	request := func(method, path, body string) string {
+		t.Helper()
+		req := httptest.NewRequest(method, "/api/chat/"+path, strings.NewReader(body))
+		setTestIdentity(req, "owner")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != 200 {
+			t.Fatalf("%s: %d %s", path, rec.Code, rec.Body.String())
+		}
+		return rec.Body.String()
+	}
+	seq := 0
+	sid := "chat"
+	toolRun := func(name string, args map[string]any) map[string]any {
+		t.Helper()
+		seq++
+		call = &genai.FunctionCall{Name: name, Args: args, ID: fmt.Sprintf("call-%d", seq)}
+		body := request("POST", "run_sse", fmt.Sprintf(`{"sessionId":%q,"message":"task-%d"}`, sid, seq))
+		for _, frame := range parseSSE(t, []byte(body)) {
+			if frame.Name != "event" {
+				continue
+			}
+			var ev EventView
+			if err := json.Unmarshal(frame.Data, &ev); err != nil {
+				t.Fatal(err)
+			}
+			for _, part := range ev.Parts {
+				if part.Name == name && part.Type == "tool_result" {
+					return part.Result.(map[string]any)
+				}
+			}
+		}
+		t.Fatalf("no %s result: %.1200s", name, body)
+		return nil
+	}
+	var id, path string
+	write := func(n int) {
+		t.Helper()
+		r := toolRun("write_artifact", map[string]any{"id": id, "title": "Plan", "content": fmt.Sprintf("body-%d", n)})
+		if r["revision"] != float64(n) || r["file_path"] == nil || r["artifact_id"] == nil {
+			t.Fatalf("write v%d: %v", n, r)
+		}
+		if id != "" && id != r["artifact_id"] {
+			t.Fatal("artifact id changed")
+		}
+		id = r["artifact_id"].(string)
+		path = r["file_path"].(string)
+		if !strings.Contains(request("GET", "sessions/chat", ""), path) {
+			t.Fatal("detail missing SSE path")
+		}
+	}
+	write(0)
+	first := id
+	write(1)
+	write(2)
+	withdrawn := path
+	stored, err := srv.storedSession(ctx, "owner", "chat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cut string
+	for ev := range stored.Events().All() {
+		if ev.Author == "user" && ev.Content != nil {
+			cut = ev.ID
+		}
+	}
+	if cut == "" || strings.Contains(request("POST", "sessions/chat/rollback", fmt.Sprintf(`{"eventId":%q}`, cut)), withdrawn) {
+		t.Fatal("withdrawn version still projected")
+	}
+	if r := toolRun("read_artifact", map[string]any{"id": id}); r["content"] != "body-1" {
+		t.Fatalf("post rollback latest: %v", r)
+	}
+	if r := toolRun("read_artifact", map[string]any{"id": id, "revision": 0}); r["content"] != "body-0" || r["revision"] != float64(0) {
+		t.Fatalf("explicit zero: %v", r)
+	}
+	// A withdrawn version is still physically present, but not visible by ID.
+	snapshot, err := srv.storedSession(ctx, "owner", "chat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := plans.Files("tuke", "owner", "chat", false).Catalog(snapshot); len(got) != 2 || got[0].Revision != 0 || got[1].Revision != 1 {
+		t.Fatal("rollback failed to scope reads")
+	}
+	write(3)
+	id = ""
+	write(0)
+	if id == first {
+		t.Fatal("second document reused ID")
+	}
+	if r := toolRun("read_artifact", nil); r["artifact_id"] != id || r["revision"] != float64(0) {
+		t.Fatalf("default latest: %v", r)
+	}
+	if err = os.Remove(path + ".json"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(request("GET", "sessions/chat", ""), path) {
+		t.Fatal("sidecar recovery failed")
+	}
+	if _, err := os.Stat(path + ".json"); err != nil {
+		t.Fatal(err)
+	}
+	sid = "import"
+	imported := toolRun("write_artifact", map[string]any{"title": "imported", "content": "import", "source_path": path})
+	if imported["revision"] != float64(0) || imported["source"] == nil || imported["artifact_id"] == id {
+		t.Fatalf("source import: %v", imported)
+	}
+	srv.cfg.Headless = true
+	for _, sid := range []string{"chat", "import"} {
+		detail := request("GET", "sessions/"+sid, "")
+		if strings.Contains(detail, dir) || strings.Contains(detail, "file_path") || strings.Contains(detail, "source_path") || strings.Contains(detail, `"revision":2`) {
+			t.Fatal("headless leaked a path or withdrawn version")
 		}
 	}
 }

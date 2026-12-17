@@ -158,7 +158,7 @@ func TestPromptCachePrefixStability(t *testing.T) {
 }
 
 func TestSingleUpdateTodosPerModelResponse(t *testing.T) {
-	ctx := requestContext{turn: &turn{memBodies: map[string]string{}}}
+	ctx := requestContext{turn: &turn{}}
 	if _, err := updateTodos(ctx, List{Todos: []Todo{{ID: "1", Content: "first", Status: "in_progress"}}}); err != nil {
 		t.Fatal(err)
 	}
@@ -183,6 +183,8 @@ type scriptModel struct {
 	docID    string
 	requests [][]*genai.Content
 }
+
+func (*scriptModel) Capabilities() model.Capabilities { return model.Capabilities{} }
 
 func (*scriptModel) Name() string { return "test" }
 func (m *scriptModel) GenerateContent(_ context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
@@ -240,11 +242,12 @@ func TestWriteReadArtifactAndIndependentTodos(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, err := runner.New(runner.Config{PluginConfig: runner.PluginConfig{Plugins: []*plugin.Plugin{restore}}, AppName: "main", Agent: a, SessionService: svc, AutoCreateSession: true})
+	store := testStore(t, t.TempDir())
+	r, err := runner.New(runner.Config{ArtifactService: store, PluginConfig: runner.PluginConfig{Plugins: []*plugin.Plugin{restore}}, AppName: "main", Agent: a, SessionService: svc, AutoCreateSession: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	files := NewFiles(t.TempDir(), "main", "owner", false)
+	files := store.Files("main", "owner", "s1", false)
 	runCtx := files.Begin(ctx, nil)
 	for _, err := range r.Run(runCtx, "owner", "s1", genai.NewContentFromText("/plan design it", genai.RoleUser), agent.RunConfig{}) {
 		if err != nil {
@@ -273,6 +276,17 @@ func TestWriteReadArtifactAndIndependentTodos(t *testing.T) {
 			}
 		}
 	}
+	var sibling bool
+	for ev := range stored.Session.Events().All() {
+		for res := range ev.FunctionResponses() {
+			if res.Name == "read_artifact" {
+				sibling = res.Response["title"] == "test" && res.Response["revision"] != nil
+			}
+		}
+	}
+	if !sibling {
+		t.Fatal("parallel read saw an uncommitted sibling version")
+	}
 	if len(files.Catalog(stored.Session)) != 2 {
 		t.Fatal("expected two persisted revisions")
 	}
@@ -284,7 +298,7 @@ func TestWriteReadArtifactAndIndependentTodos(t *testing.T) {
 			}
 		}
 		got := current(pending)
-		if len(got.docs) != 2 || got.docs[1].Revision != 2 || got.docs[1].ID != m.docID {
+		if len(got.docs) != 2 || got.docs[1].Revision != 1 || got.docs[1].ID != m.docID {
 			t.Fatalf("unexpected restored work: %v", got.docs)
 		}
 		if tail := requestTailText(&model.LLMRequest{Contents: m.requests[len(m.requests)-1]}); tail != "continue" {

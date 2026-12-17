@@ -107,6 +107,7 @@ type Config struct {
 	Models             []string
 	DefaultModel       string
 	WorkDataDir        string
+	WorkArtifacts      *work.ArtifactService
 	RunnerRestoresWork bool // All configured runners have the work.BeforeRun plugin.
 	Sessions           session.Service
 	SessionLookup      *sessioncatalog.Store
@@ -1045,7 +1046,7 @@ func (s *Server) getSession(w http.ResponseWriter, request *http.Request) {
 	projectionStarted := time.Now()
 	projection := s.projector()
 	projection.restoreHostedSearches = true
-	files := s.workFiles(request.Context(), userID)
+	files := s.workFiles(request.Context(), userID, sessionID)
 	history := stored.Events()
 	catalog := files.CatalogFromEvents(stored.ID(), history, "")
 	storedEvents = history.Len()
@@ -1056,10 +1057,13 @@ func (s *Server) getSession(w http.ResponseWriter, request *http.Request) {
 			continue
 		}
 		view := projection.project(event)
-		projectWork(files, event, &view)
+		projectWorkMode(event, &view)
+		if !files.AllowsPath() {
+			hideWorkPaths(&view)
+		}
 		for j, p := range view.Parts {
 			if raw, ok := p.Result.(map[string]any); ok && p.Type == "tool_result" && p.Name == "write_artifact" {
-				view.Parts[j].Result = catalog.ProjectLegacy(files, event.ID, p.CallID, raw)
+				view.Parts[j].Result = catalog.ProjectResult(files, event.ID, p.CallID, raw)
 			}
 		}
 		if len(view.Parts) > 0 || view.Error != nil || view.Usage != nil {
@@ -1175,16 +1179,10 @@ func (s *Server) getRunEvents(w http.ResponseWriter, request *http.Request) {
 		cursor = parsed
 	}
 	events, nextCursor, running := s.runs.eventsAfter(userID, sessionID, cursor)
-	if AuthScopeFromContext(request.Context()) == ScopeRemoteClient {
+	if !s.allowWorkPaths(request.Context(), userID) {
 		for i, v := range events {
 			events[i].Parts = slices.Clone(v.Parts)
-			for j, p := range v.Parts {
-				if raw, ok := p.Result.(map[string]any); ok && p.Name == "write_artifact" {
-					copy := maps.Clone(raw)
-					delete(copy, "file_path")
-					events[i].Parts[j].Result = copy
-				}
-			}
+			hideWorkPaths(&events[i])
 		}
 	}
 	running = running || s.sessionRunning(userID, sessionID)
@@ -1301,13 +1299,8 @@ func (s *Server) deleteSession(w http.ResponseWriter, request *http.Request) {
 		s.writeSessionLookupError(w, "delete session lookup", lookupErr)
 		return
 	}
-	files := s.workFiles(request.Context(), userID)
+	files := s.workFiles(request.Context(), userID, sessionID)
 	_ = files.Catalog(stored)
-	for event := range stored.Events().All() {
-		if err := files.Confirm(event); err != nil {
-			s.cfg.Logger.Warn("artifact unavailable before chat deletion", "event", event.ID)
-		}
-	}
 	var err error
 	if s.cfg.Memories != nil && usermemory.Eligible(userID) {
 		err = s.cfg.Memories.DeleteSession(request.Context(), userID, sessionID)
@@ -1400,7 +1393,7 @@ func (s *Server) ObserveExternalRun(userID, sessionID string, cancel context.Can
 			return
 		}
 		view := projection.project(event)
-		projectWork(s.workFiles(WithAuthScope(context.Background(), ScopeRemoteClient), userID), event, &view)
+		projectWork(s.workFiles(WithAuthScope(context.Background(), ScopeRemoteClient), userID, sessionID), event, &view)
 		if len(view.Parts) == 0 && view.Error == nil && view.Usage == nil && !view.Reset {
 			return
 		}
@@ -1913,7 +1906,7 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 	// The work toolset is part of the session's cache prefix, not a property
 	// of the client that happens to be continuing it.
 	if reducedSource == "" {
-		files := s.workFiles(request.Context(), userID)
+		files := s.workFiles(request.Context(), userID, sessionID)
 		if s.cfg.RunnerRestoresWork {
 			runContext = files.BeginPending(runContext)
 		} else {
@@ -2037,7 +2030,7 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 						return err
 					}
 					view := projection.project(ev)
-					projectWork(s.workFiles(request.Context(), userID), ev, &view)
+					projectWork(s.workFiles(request.Context(), userID, sessionID), ev, &view)
 					s.runs.appendEvent(userID, sessionID, view)
 					if !stream.isGone() {
 						_ = stream.writeEvent("event", view)
@@ -2148,7 +2141,7 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 				continue
 			}
 			view := projection.project(event)
-			projectWork(s.workFiles(request.Context(), userID), event, &view)
+			projectWork(s.workFiles(request.Context(), userID, sessionID), event, &view)
 			if len(view.Parts) == 0 && view.Error == nil && view.Usage == nil && !view.Reset {
 				continue
 			}
@@ -2200,6 +2193,7 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 			}
 			if closedEvent := s.closeSteerInterruptedToolCalls(runContext, userID, sessionID, hitl.TakeTurnToolResults(turnCtx)); closedEvent != nil {
 				closedView := projection.project(closedEvent)
+				projectWork(s.workFiles(request.Context(), userID, sessionID), closedEvent, &closedView)
 				if len(closedView.Parts) > 0 {
 					s.runs.appendEvent(userID, sessionID, closedView)
 					if !stream.isGone() {

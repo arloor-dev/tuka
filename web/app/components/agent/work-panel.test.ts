@@ -11,7 +11,7 @@ test("work history keeps plan revisions and only the last successful list per re
   function add(
     name: string,
     artifact_id: string,
-    revision: number,
+    revision: number | undefined,
     failed = false,
   ) {
     const callId = String(events.length);
@@ -89,6 +89,20 @@ test("work history keeps plan revisions and only the last successful list per re
     onImageOpen: () => {},
   }));
   assert.doesNotMatch(successfulHtml, /agent-activity-summary|更新任务清单/);
+
+  events.length = 0;
+  const replay = () => workCards(buildToolExecutionIndex(events), events);
+  for (const n of [0, 1, 2]) add("write_artifact", "A", n);
+  assert.equal(replay()[0].revision, 2);
+  events.pop();
+  assert.equal(replay()[0].revision, 1);
+  add("write_artifact", "A", 3);
+  add("write_artifact", "B", 0);
+  add("write_artifact", "incomplete", undefined);
+  assert.deepEqual(replay().map(c => [c.artifactId, c.revision, c.status]), [
+    ["B", 0, "current"], ["A", 3, "current"], ["A", 1, "history"], ["A", 0, "history"],
+  ]);
+  assert.match(renderToStaticMarkup(createElement(WorkDocument, { card: replay()[0], todoExpanded: false, onToggleTodo: () => {} })), /v0/);
 });
 
 test("new activity folds inherit the previous todo list within a reply and reset on user messages", () => {
