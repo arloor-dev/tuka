@@ -23,6 +23,10 @@ type compactionThenRejectVisionModel struct {
 	emitCompaction bool
 }
 
+func (*compactionThenRejectVisionModel) Capabilities() adkmodel.Capabilities {
+	return adkmodel.Capabilities{}
+}
+
 func (m *compactionThenRejectVisionModel) Name() string { return "stub-compaction-vision" }
 
 func (m *compactionThenRejectVisionModel) GetGoogleLLMVariant() genai.Backend {

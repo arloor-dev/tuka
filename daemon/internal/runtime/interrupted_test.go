@@ -180,6 +180,8 @@ func TestCloseInterruptedToolCallsLeavesOtherHistoryAlone(t *testing.T) {
 
 type compactionProbeLLM struct{ requests [][]*genai.Content }
 
+func (*compactionProbeLLM) Capabilities() model.Capabilities { return model.Capabilities{} }
+
 func (m *compactionProbeLLM) Name() string { return "probe" }
 
 func (m *compactionProbeLLM) GenerateContent(_ context.Context, request *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {

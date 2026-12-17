@@ -1732,6 +1732,26 @@ mod tests {
                 ],
             )
         };
+        // Replay only retained events. The next save skips withdrawn A:v2.
+        let mut replay = SessionViewModel::new("rollback");
+        for (id, revision) in [("A", 0), ("A", 1), ("A", 3), ("B", 0)] {
+            replay.apply_event(&doc(id, revision, "implementation_plan"));
+            assert_eq!(replay.work_artifacts().latest_plan().unwrap().revision, revision);
+        }
+        let mut missing = doc("incomplete", 0, "implementation_plan");
+        missing.parts[1].result = Some(json!({"artifact_id":"incomplete"}));
+        replay.apply_event(&missing);
+        let history = replay.work_artifacts();
+        assert_eq!(
+            history.documents.iter().map(|d| (d.artifact_id, d.revision, d.status)).collect::<Vec<_>>(),
+            [
+                (Some("B"), 0, ArtifactStatus::Current),
+                (Some("A"), 3, ArtifactStatus::Current),
+                (Some("A"), 1, ArtifactStatus::Historical),
+                (Some("A"), 0, ArtifactStatus::Historical),
+            ]
+        );
+
         vm.apply_event(&doc("doc-1", 1, "implementation_plan"));
         assert_eq!(
             vm.work_artifacts().latest_plan().unwrap().file_path,

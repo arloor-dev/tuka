@@ -24,6 +24,8 @@ type recordingModel struct {
 	backend   genai.Backend
 }
 
+func (*recordingModel) Capabilities() model.Capabilities { return model.Capabilities{} }
+
 func (*recordingModel) Name() string { return "compaction-model" }
 
 func (m *recordingModel) GetGoogleLLMVariant() genai.Backend { return m.backend }

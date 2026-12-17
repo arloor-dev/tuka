@@ -130,6 +130,8 @@ func (b *Bridge) SetDefaults(id string, level tukamodel.ThinkingLevel) {
 	}
 }
 
+func (*Bridge) Capabilities() model.Capabilities { return model.Capabilities{} }
+
 func (b *Bridge) Name() string {
 	if b.Backend == nil {
 		return "tuka/unconfigured"
@@ -1295,6 +1297,16 @@ func (b *Bridge) prepare(ctx context.Context, request *model.LLMRequest) (*model
 		normalized.Model = defaultModel
 	}
 	normalized.Contents = normalizeToolHistory(request.Contents)
+	// ADK 2.10 delegates continuation to providers. Never modify shared history.
+	for _, tail := range slices.Backward(normalized.Contents) {
+		if tail == nil || len(tail.Parts) == 0 {
+			continue
+		}
+		if tail.Role == genai.RoleModel {
+			normalized.Contents = append(slices.Clip(normalized.Contents), genai.NewContentFromText(compactionbridge.ContinuationPrompt, genai.RoleUser))
+		}
+		break
+	}
 	canonical, err := toRequest(&normalized, defaultModel, thinking)
 	if override, ok := ctx.Value(hostedToolsContextKey{}).(hostedToolsOverride); ok {
 		canonical.HostedTools = override.tools

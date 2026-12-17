@@ -17,21 +17,25 @@ import (
 
 // Files is scoped to an authenticated principal. Never accept a storage root from a tool.
 type Files struct {
-	root      string
-	allowPath bool
+	root           string
+	allowPath      bool
+	service        *ArtifactService
+	app, user, sid string
 }
+
+func (f Files) AllowsPath() bool { return f.allowPath }
 
 func NewFiles(dataDir, app, user string, allowPath bool) Files {
 	if dataDir == "" {
 		return Files{}
 	}
 	owner := sha256.Sum256([]byte(app + "\x00" + user))
-	return Files{filepath.Join(dataDir, "artifacts", "v1", fmt.Sprintf("%x", owner[:16])), allowPath}
+	return Files{root: filepath.Join(dataDir, "artifacts", "v1", fmt.Sprintf("%x", owner[:16])), allowPath: allowPath, app: app, user: user}
 }
 
 type version struct {
 	ID       string    `json:"artifact_id"`
-	Revision int       `json:"revision"`
+	Revision int64     `json:"revision"`
 	Type     string    `json:"type"`
 	Title    string    `json:"title"`
 	Summary  string    `json:"summary,omitempty"`
@@ -92,7 +96,7 @@ func publish(root *os.Root, name string, b []byte) error {
 	return root.Link(tmp, name)
 }
 
-func (f Files) stage(id string, rev int, doc Document) (version, error) {
+func (f Files) stage(id string, rev int64, doc Document) (version, error) {
 	if id == "" {
 		id = uuid.NewString()
 	}
@@ -104,7 +108,7 @@ func (f Files) stage(id string, rev int, doc Document) (version, error) {
 	return stageBody(root, id, rev, doc, uuid.NewString(), time.Now().UTC())
 }
 
-func stageBody(root *os.Root, id string, rev int, doc Document, key string, created time.Time) (version, error) {
+func stageBody(root *os.Root, id string, rev int64, doc Document, key string, created time.Time) (version, error) {
 	header := "# " + doc.Title + "\n\n"
 	if strings.TrimSpace(strings.SplitN(doc.Content, "\n", 2)[0]) == "# "+doc.Title {
 		header = ""
@@ -180,7 +184,14 @@ func (f Files) commit(v version) error {
 	if err != nil {
 		return err
 	}
-	return publish(root, v.File+".json", meta)
+	err = publish(root, v.File+".json", meta)
+	if os.IsExist(err) {
+		existing, readErr := readFile(root, v.File+".json", 32768)
+		if readErr == nil && string(existing) == string(meta) {
+			return nil
+		}
+	}
+	return err
 }
 
 func (f Files) resolve(path string) (version, error) {

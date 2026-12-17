@@ -217,6 +217,8 @@ type scriptedModel struct {
 	calls     int
 }
 
+func (*scriptedModel) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func (m *scriptedModel) Name() string { return "scripted-test-model" }
 
 func (m *scriptedModel) GenerateContent(_ context.Context, _ *adkmodel.LLMRequest, _ bool) iter.Seq2[*adkmodel.LLMResponse, error] {
@@ -995,6 +997,8 @@ func TestComputerSubagentRetinaCropMapsLogicalCoordsWindowsAndMacOS(t *testing.T
 type dynamicComputerTestModel struct {
 	onCall func(req *adkmodel.LLMRequest) *adkmodel.LLMResponse
 }
+
+func (*dynamicComputerTestModel) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
 
 func (m *dynamicComputerTestModel) Name() string { return "dynamic-test" }
 

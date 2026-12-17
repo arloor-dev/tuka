@@ -60,7 +60,6 @@ func (spanKindProcessor) OnStart(ctx context.Context, span sdktrace.ReadWriteSpa
 		span.SetAttributes(
 			attribute.String("gen_ai.operation.name", "chain"),
 			attribute.String("gen_ai.span.kind", "workflow"),
-			attribute.Int64("gen_ai.usage.total_tokens", 0),
 		)
 	case strings.HasPrefix(name, "invoke_agent"), strings.HasPrefix(name, "agent_run"):
 		span.SetAttributes(
@@ -99,47 +98,45 @@ func (spanKindProcessor) OnEnd(sdktrace.ReadOnlySpan)      {}
 func (spanKindProcessor) Shutdown(context.Context) error   { return nil }
 func (spanKindProcessor) ForceFlush(context.Context) error { return nil }
 
-// RunSpans wraps one agent run with the invocation (workflow) root span
-// that veadk/ADK-python emit but adk-go does not (adk-go creates the
-// invoke_agent / generate_content / execute_tool spans itself). Methods
-// are nil-safe: with telemetry disabled the zero value is a no-op.
+// RunSpans aggregates one user turn, including any subsequent steer runs.
+// ADK owns the invocation workflow span for each Runner.Run.
 type RunSpans struct {
-	invocation trace.Span
+	turn trace.Span
 }
 
-// StartRunSpans opens the invocation root span and records the user input
+// StartRunSpans opens the turn root span and records the user input
 // on it (gen_ai.input plus gen_ai.user.message events, as in veadk).
 func StartRunSpans(ctx context.Context, info RunInfo, userInput string) (context.Context, *RunSpans) {
 	tracer := otel.Tracer("tuka")
-	ctx, invocation := tracer.Start(ctx, "invocation")
+	ctx, turn := tracer.Start(ctx, "tuka.turn")
 	if traceContent() && userInput != "" {
 		content := genai.NewContentFromText(userInput, genai.RoleUser)
 		if raw, err := json.Marshal(content); err == nil {
-			invocation.SetAttributes(attribute.String("gen_ai.input", string(raw)))
+			turn.SetAttributes(attribute.String("gen_ai.input", string(raw)))
 		}
-		invocation.AddEvent("gen_ai.user.message", trace.WithAttributes(
+		turn.AddEvent("gen_ai.user.message", trace.WithAttributes(
 			attribute.String("agent_name", info.AgentName),
 			attribute.String("app_name", info.AppName),
 			attribute.String("user_id", info.UserID),
 			attribute.String("session_id", info.SessionID),
 		))
-		invocation.AddEvent("gen_ai.user.message", trace.WithAttributes(
+		turn.AddEvent("gen_ai.user.message", trace.WithAttributes(
 			attribute.String("parts.0.type", "text"),
 			attribute.String("parts.0.content", userInput),
 		))
 	}
-	return ctx, &RunSpans{invocation: invocation}
+	return ctx, &RunSpans{turn: turn}
 }
 
 // End records the run outcome and closes the span. totalTokens is the
 // accumulated model usage of the whole run; output is the final assistant
 // text; runErr is the terminal run error, if any.
 func (r *RunSpans) End(totalTokens int64, output string, runErr error) {
-	if r == nil || r.invocation == nil {
+	if r == nil || r.turn == nil {
 		return
 	}
 	if totalTokens > 0 {
-		r.invocation.SetAttributes(attribute.Int64("gen_ai.usage.total_tokens", totalTokens))
+		r.turn.SetAttributes(attribute.Int64("gen_ai.usage.total_tokens", totalTokens))
 	}
 	if traceContent() && output != "" {
 		payload, err := json.Marshal(map[string]any{
@@ -149,15 +146,51 @@ func (r *RunSpans) End(totalTokens int64, output string, runErr error) {
 			}},
 		})
 		if err == nil {
-			r.invocation.SetAttributes(attribute.String("gen_ai.output", string(payload)))
+			r.turn.SetAttributes(attribute.String("gen_ai.output", string(payload)))
 		}
-		r.invocation.AddEvent("gen_ai.choice", trace.WithAttributes(
+		r.turn.AddEvent("gen_ai.choice", trace.WithAttributes(
 			attribute.String("message.parts.0.type", "text"),
 			attribute.String("message.parts.0.text", output),
 		))
 	}
 	if runErr != nil {
-		r.invocation.RecordError(runErr)
+		r.turn.RecordError(runErr)
 	}
-	r.invocation.End()
+	r.turn.End()
+}
+
+// ADK has its own capture setting and records exceptions independently.
+// Enforce the local no-content policy at the last boundary before OTLP,
+// retaining usage, routing and status but no arbitrary strings or stack traces.
+type metadataExporter struct{ sdktrace.SpanExporter }
+type metadataSpan struct{ sdktrace.ReadOnlySpan }
+
+func (e metadataExporter) ExportSpans(ctx context.Context, spans []sdktrace.ReadOnlySpan) error {
+	safe := make([]sdktrace.ReadOnlySpan, len(spans))
+	for i, s := range spans {
+		safe[i] = metadataSpan{s}
+	}
+	return e.SpanExporter.ExportSpans(ctx, safe)
+}
+func (s metadataSpan) Events() []sdktrace.Event { return nil }
+func (s metadataSpan) Status() sdktrace.Status {
+	return sdktrace.Status{Code: s.ReadOnlySpan.Status().Code}
+}
+func (s metadataSpan) Attributes() []attribute.KeyValue {
+	var attrs []attribute.KeyValue
+	for _, a := range s.ReadOnlySpan.Attributes() {
+		switch a.Key {
+		case "gen_ai.operation.name", "gen_ai.span.kind", "gen_ai.app.name",
+			"gen_ai.user.id", "gen_ai.session.id", "gen_ai.agent.name",
+			"gen_ai.system", "gen_ai.provider.name", "gen_ai.request.model",
+			"gen_ai.response.model", "gen_ai.request.type", "gen_ai.tool.name",
+			"gen_ai.prompt.base_span_id", "server.address", "error.type":
+		default:
+			if a.Value.Type() == attribute.STRING || a.Value.Type() == attribute.STRINGSLICE {
+				continue
+			}
+		}
+		attrs = append(attrs, a)
+	}
+	return attrs
 }

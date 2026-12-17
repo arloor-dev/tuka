@@ -49,6 +49,8 @@ type workerTestModel struct {
 	steps    int32
 }
 
+func (*workerTestModel) Capabilities() model.Capabilities { return model.Capabilities{} }
+
 func (m *workerTestModel) Name() string { return "worker-test" }
 func (m *workerTestModel) GenerateContent(ctx context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
 	return func(yield func(*model.LLMResponse, error) bool) {

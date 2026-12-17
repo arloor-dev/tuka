@@ -4,14 +4,13 @@ package work
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"strconv"
 	"strings"
 	"sync"
 
 	"github.com/google/uuid"
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/artifact"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool"
@@ -41,7 +40,7 @@ type Document struct {
 
 type ReadRequest struct {
 	ID       string `json:"id,omitempty"`
-	Revision int    `json:"revision,omitempty"`
+	Revision *int64 `json:"revision,omitempty"`
 	Path     string `json:"path,omitempty"`
 	Page     int    `json:"page,omitempty"`
 	Type     string `json:"type,omitempty" jsonschema:"Artifact to read: implementation_plan (default)"`
@@ -51,7 +50,7 @@ type ReadResult struct {
 	ID       string `json:"artifact_id,omitempty"`
 	Modified bool   `json:"externally_modified,omitempty"`
 	Type     string `json:"type"`
-	Revision int    `json:"revision"`
+	Revision int64  `json:"revision"`
 	Title    string `json:"title"`
 	Summary  string `json:"summary,omitempty"`
 	Content  string `json:"content"`
@@ -63,7 +62,7 @@ type artifactReceipt struct {
 	File     string `json:"file,omitempty"`
 	Hash     string `json:"sha256,omitempty"`
 	Source   string `json:"source,omitempty"`
-	Revision int    `json:"revision"`
+	Revision int64  `json:"revision"`
 }
 
 // TurnModeKey records immutable per-user-event mode metadata ("plan") on the
@@ -83,7 +82,8 @@ type todoReceipt struct {
 type turn struct {
 	files        Files
 	docs         catalog
-	memBodies    map[string]string
+	live         session.Session
+	seen         int
 	pending      bool
 	mu           sync.Mutex
 	docWritten   bool
@@ -114,7 +114,7 @@ func (f Files) Begin(ctx context.Context, stored session.Session) context.Contex
 // BeginPending attaches the turn before tool discovery. The runner already
 // loads full history; defer work recovery until that snapshot is available.
 func (f Files) BeginPending(ctx context.Context) context.Context {
-	return context.WithValue(ctx, turnKey{}, &turn{files: f, memBodies: map[string]string{}, pending: true})
+	return context.WithValue(ctx, turnKey{}, &turn{files: f, pending: true})
 }
 
 // BeforeRun never changes model inputs. Skip the just-appended (or staged)
@@ -122,6 +122,11 @@ func (f Files) BeginPending(ctx context.Context) context.Context {
 func BeforeRun(ctx agent.InvocationContext) (*genai.Content, error) {
 	if t := current(ctx); t != nil {
 		t.restore(ctx.Session(), ctx.InvocationID())
+		t.mu.Lock()
+		t.captureWrites()
+		t.live = ctx.Session()
+		t.seen = t.live.Events().Len()
+		t.mu.Unlock()
 	}
 	return nil, nil
 }
@@ -158,12 +163,28 @@ Plan 模式硬约束（仅当本轮用户请求以 ` + "`/plan`" + ` 开头时�
   4. 验证与回归清单：列出需新增或更新的测试文件、核心用例场景，以及具体的构建/测试验证命令。
 - 同时在 summary 中提炼关键决策、硬约束与验收标准，便于后续执行与恢复。`
 
+// Only inspect the Runner's committed events after the tool group has
+// finished. A parallel read in that group must see the previous snapshot.
+func (t *turn) captureWrites() {
+	if !t.docWritten || t.live == nil {
+		return
+	}
+	events := t.live.Events()
+	for ; t.seen < events.Len(); t.seen++ {
+		ev := events.At(t.seen)
+		if len(ev.Actions.ArtifactDelta) > 0 {
+			t.docs = append(t.docs, t.files.eventCatalog(t.live.ID(), ev)...)
+		}
+	}
+}
+
 func BeforeModel(ctx agent.Context, req *model.LLMRequest) (*model.LLMResponse, error) {
 	t := current(ctx)
 	if t == nil {
 		return nil, nil
 	}
 	t.mu.Lock()
+	t.captureWrites()
 	t.docWritten = false
 	t.todosWritten = false
 	t.mu.Unlock()
@@ -222,6 +243,10 @@ func validateTodos(todos []Todo) (completed int, err error) {
 	return completed, nil
 }
 
+func validDocument(doc Document) bool {
+	return strings.TrimSpace(doc.Title) != "" && strings.TrimSpace(doc.Content) != "" && len(doc.Title) <= 512 && len(doc.Content) <= 65536 && len(doc.Summary) <= 2048
+}
+
 func writeArtifact(ctx agent.Context, doc Document) (artifactReceipt, error) {
 	t := current(ctx)
 	if t == nil {
@@ -234,7 +259,7 @@ func writeArtifact(ctx agent.Context, doc Document) (artifactReceipt, error) {
 	if doc.Type != "implementation_plan" {
 		return artifactReceipt{}, errors.New("unsupported document type")
 	}
-	if strings.TrimSpace(doc.Title) == "" || strings.TrimSpace(doc.Content) == "" || len(doc.Title) > 512 || len(doc.Content) > 65536 || len(doc.Summary) > 2048 {
+	if !validDocument(doc) {
 		return artifactReceipt{}, errors.New("invalid title, summary or content length")
 	}
 
@@ -245,48 +270,46 @@ func writeArtifact(ctx agent.Context, doc Document) (artifactReceipt, error) {
 	}
 	t.docWritten = true
 
-	id := strings.TrimSpace(doc.ID)
-	rev := 1
-	if id != "" {
-		prev := t.docs.find(id, 0)
-		if prev == nil {
+	f := t.files
+	if f.service == nil || ctx.AppName() != f.app || ctx.UserID() != f.user || ctx.SessionID() != f.sid || ctx.Artifacts() == nil {
+		return artifactReceipt{}, errArtifactUnavailable
+	}
+	doc.ID = strings.TrimSpace(doc.ID)
+	floor := int64(-1)
+	if doc.ID != "" {
+		for _, e := range t.docs {
+			if e.ID == doc.ID {
+				floor = max(floor, e.Revision)
+			}
+		}
+		if floor < 0 {
 			return artifactReceipt{}, errors.New("未找到对应文档 ID，请留空 id 以新建文档")
 		}
-		rev = prev.Revision + 1
 	} else {
-		id = uuid.NewString()
+		doc.ID = uuid.NewString()
 	}
-
-	r := artifactReceipt{ID: id, Type: doc.Type, Revision: rev}
-	var v version
-	if t.files.root != "" {
-		var err error
-		v, err = t.saveVersion(id, rev, doc, &r)
+	if doc.Source != "" {
+		v, err := f.resolve(doc.Source)
 		if err != nil {
 			return artifactReceipt{}, err
 		}
-		meta, err := json.Marshal(v)
-		if err != nil {
+		if _, err = f.read(v); err != nil {
 			return artifactReceipt{}, err
 		}
-		if err = ctx.State().Set(versionKey, string(meta)); err != nil {
-			return artifactReceipt{}, err
-		}
-	} else {
-		if doc.Source != "" {
-			return artifactReceipt{}, errArtifactUnavailable
-		}
-		v = version{
-			ID:       id,
-			Revision: rev,
-			Type:     doc.Type,
-			Title:    doc.Title,
-			Summary:  doc.Summary,
-		}
-		t.memBodies[id+":"+strconv.Itoa(rev)] = doc.Content
+		doc.Source = v.ID + "/" + v.File
 	}
-	t.docs = append(t.docs, entry{version: v})
-	return r, nil
+	name := planName(doc.ID)
+	saveCtx := context.WithValue(ctx, saveKey{}, planSave{app: f.app, user: f.user, sid: f.sid, doc: doc, floor: floor})
+	saved, err := ctx.Artifacts().Save(saveCtx, name, genai.NewPartFromText(doc.Content))
+	if err != nil {
+		return artifactReceipt{}, err
+	}
+	meta, err := f.service.GetArtifactVersion(ctx, &artifact.GetArtifactVersionRequest{AppName: f.app, UserID: f.user, SessionID: f.sid, FileName: name, Version: &saved.Version})
+	if err != nil {
+		return artifactReceipt{}, err
+	}
+	m := meta.ArtifactVersion.CustomMetadata
+	return artifactReceipt{ID: doc.ID, Type: doc.Type, Revision: saved.Version, File: m["file"].(string), Hash: m["sha256"].(string), Source: doc.Source}, nil
 }
 
 func updateTodos(ctx agent.Context, list List) (todoReceipt, error) {
@@ -318,8 +341,8 @@ func readArtifact(ctx agent.Context, req ReadRequest) (ReadResult, error) {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if req.ID != "" || req.Path != "" || req.Page != 0 || req.Revision != 0 {
-		return t.lookup(req)
+	if req.ID != "" || req.Path != "" || req.Page != 0 || req.Revision != nil {
+		return t.lookup(ctx, req)
 	}
 	kind := strings.TrimSpace(req.Type)
 	if kind != "" && kind != "implementation_plan" {
@@ -329,7 +352,7 @@ func readArtifact(ctx agent.Context, req ReadRequest) (ReadResult, error) {
 	if v == nil {
 		return ReadResult{}, errors.New("当前会话没有实施方案")
 	}
-	return t.readVersion(v.version)
+	return t.readVersion(ctx, v)
 }
 
 // Do not advertise interactive chat tools to scheduled jobs or channel agents.

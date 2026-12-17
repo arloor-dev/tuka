@@ -4,12 +4,12 @@
 // (veadk/tracing/telemetry/exporters/apmplus_exporter.py) so both stacks
 // render in the same APMPlus AI observability dashboards.
 //
-// Traces: adk-go already creates invoke_agent / generate_content /
+// Traces: adk-go already creates invocation / invoke_agent / generate_content /
 // execute_tool spans through the global OpenTelemetry tracer provider;
 // Setup installs a provider that batch-exports them to APMPlus over OTLP
 // gRPC with the x-byteapm-appkey header.
 //
-// Metrics: adk-go records no metrics, so this package mirrors veadk's
+// Metrics: independent of ADK inference metrics, this package mirrors veadk's
 // MeterUploader instruments (gen_ai.* and apmplus_* series) and records
 // them from the model bridge and the agent tool callbacks.
 package telemetry
@@ -120,9 +120,13 @@ func Setup(ctx context.Context, cfg Config, logger *slog.Logger) (*Telemetry, er
 	if err != nil {
 		return nil, fmt.Errorf("create apmplus trace exporter: %w", err)
 	}
+	var exporter sdktrace.SpanExporter = traceExporter
+	if !traceContent() {
+		exporter = metadataExporter{traceExporter}
+	}
 	tracerProvider := sdktrace.NewTracerProvider(
 		sdktrace.WithSpanProcessor(newSpanKindProcessor()),
-		sdktrace.WithBatcher(traceExporter),
+		sdktrace.WithBatcher(exporter),
 		sdktrace.WithResource(res),
 	)
 

@@ -91,6 +91,8 @@ func TestLocalSkillToolsUseSessionCatalog(t *testing.T) {
 
 type localSkillModel struct{}
 
+func (*localSkillModel) Capabilities() model.Capabilities { return model.Capabilities{} }
+
 func (*localSkillModel) Name() string { return "local-skill-test" }
 func (*localSkillModel) GenerateContent(_ context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
 	return func(yield func(*model.LLMResponse, error) bool) {

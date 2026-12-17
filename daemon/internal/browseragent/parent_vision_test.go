@@ -32,6 +32,8 @@ type parentVisionCaptureModel struct {
 	headersPerCall []string
 }
 
+func (*parentVisionCaptureModel) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func (*parentVisionCaptureModel) Name() string { return "parent-vision-capture" }
 
 func (m *parentVisionCaptureModel) GenerateContent(_ context.Context, req *adkmodel.LLMRequest, _ bool) iter.Seq2[*adkmodel.LLMResponse, error] {
@@ -84,6 +86,10 @@ func (m *parentVisionCaptureModel) GenerateContent(_ context.Context, req *adkmo
 
 type twoShotBrowserSubagentModel struct {
 	calls int
+}
+
+func (*twoShotBrowserSubagentModel) Capabilities() adkmodel.Capabilities {
+	return adkmodel.Capabilities{}
 }
 
 func (*twoShotBrowserSubagentModel) Name() string { return "two-shot-browser-subagent" }

@@ -10,7 +10,7 @@
 
 | 模块 | 必备工具 | 说明 |
 | --- | --- | --- |
-| `daemon/` | [Go 1.26.10+](../daemon/go.mod) | 本地/无头引擎，零外部数据库依赖（SQLite WAL） |
+| `daemon/` | [Go 1.26.12+](../daemon/go.mod) | 本地/无头引擎，零外部数据库依赖（SQLite WAL） |
 | `desktop/` | Rust stable + Cargo | Windows 需 MSVC 工具链；macOS 需 Xcode Command Line Tools |
 | `android-bff/` | Rust stable + Cargo | `.cargo/config.toml` 默认开启 `SQLX_OFFLINE=true`，无 MySQL 也可编译测试 |
 | `web/` | Node.js 26+ / npm | React Router 7 + Vite 6 + Tailwind CSS 4 |
@@ -252,7 +252,10 @@ npm run android:debug:device
 ```powershell
 # 1. Go 守护进程
 cd daemon
+# adkcontextcompact 是独立模块，父模块 ./... 不覆盖它
+go -C adkcontextcompact test -gcflags="all=-N -l" ./...
 go test -gcflags="all=-N -l" ./...
+go test -gcflags="all=-N -l" -race ./internal/work ./internal/runtime ./internal/model/adkbridge ./internal/telemetry
 go test -race -gcflags="all=-N -l" ./internal/agentworker ./internal/controlrun ./internal/browseragent ./internal/computeragent ./internal/api ./internal/harness
 node --test internal/browseragent/tests/control.test.cjs
 

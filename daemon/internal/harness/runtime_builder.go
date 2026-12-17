@@ -452,7 +452,10 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 			stack.LLM.ContextEstimator.PDFPages = mediaStore.PDFPages
 		}
 		afterMainToolPublish := func(ctx agent.Context, t tool.Tool, _ map[string]any, result map[string]any, toolErr error) (map[string]any, error) {
-			if ctx == nil {
+			// A successful Save is only a reservation until the merged response
+			// commits its ArtifactDelta. Neither early events nor interrupt repair
+			// may turn a provisional receipt into a plan card.
+			if ctx == nil || (t != nil && t.Name() == "write_artifact") {
 				return nil, nil
 			}
 			callID := strings.TrimSpace(ctx.FunctionCallID())
@@ -468,9 +471,6 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 			if t != nil {
 				toolName = t.Name()
 			}
-			// Work tools complete instantly; publish their results like any
-			// sibling so the todo/artifact card updates before parallel
-			// long-running tools finish and emit the merged ADK event.
 			var resultPayload any
 			if toolErr != nil {
 				resultPayload = map[string]any{"error": toolErr.Error()}

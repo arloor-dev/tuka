@@ -1568,6 +1568,8 @@ type scriptedSubagentModel struct {
 	calls int
 }
 
+func (*scriptedSubagentModel) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func (*scriptedSubagentModel) Name() string { return "scripted-browser-subagent" }
 
 func (m *scriptedSubagentModel) GenerateContent(_ context.Context, _ *adkmodel.LLMRequest, _ bool) iter.Seq2[*adkmodel.LLMResponse, error] {
@@ -1610,6 +1612,8 @@ type scriptedParentModel struct {
 	seenPromptTexts []string
 }
 
+func (*scriptedParentModel) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func (*scriptedParentModel) Name() string { return "scripted-parent" }
 
 func (m *scriptedParentModel) GenerateContent(_ context.Context, req *adkmodel.LLMRequest, _ bool) iter.Seq2[*adkmodel.LLMResponse, error] {
@@ -1646,6 +1650,8 @@ type loopingSubagentModel struct {
 	calls           int
 	finalizePrompts []string
 }
+
+func (*loopingSubagentModel) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
 
 func (*loopingSubagentModel) Name() string { return "looping-subagent" }
 
@@ -1833,6 +1839,8 @@ type steeringSubagentModel struct {
 	calls        int
 	seenContents []string
 }
+
+func (*steeringSubagentModel) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
 
 func (m *steeringSubagentModel) Name() string { return "steering-subagent-model" }
 
@@ -2166,6 +2174,10 @@ type visionCaptureSubagentModel struct {
 	lastShotPath     string
 	requestTexts     []string
 	repeatScreenshot bool
+}
+
+func (*visionCaptureSubagentModel) Capabilities() adkmodel.Capabilities {
+	return adkmodel.Capabilities{}
 }
 
 func (m *visionCaptureSubagentModel) Name() string { return "vision-capture-sub" }
@@ -3053,6 +3065,8 @@ func TestBrowserSubagentSummaryPreservesActionAndPushesRelayNote(t *testing.T) {
 type dynamicBrowserTestModel struct {
 	onCall func(req *adkmodel.LLMRequest) *adkmodel.LLMResponse
 }
+
+func (*dynamicBrowserTestModel) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
 
 func (m *dynamicBrowserTestModel) Name() string { return "dynamic-browser-test" }
 

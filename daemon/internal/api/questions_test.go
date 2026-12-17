@@ -32,6 +32,8 @@ type askUserTestModel struct {
 	finishModel  chan struct{}
 }
 
+func (*askUserTestModel) Capabilities() model.Capabilities { return model.Capabilities{} }
+
 func (m *askUserTestModel) Name() string { return "ask-user-test-model" }
 
 func (m *askUserTestModel) GenerateContent(ctx context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {

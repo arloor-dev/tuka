@@ -596,6 +596,8 @@ func TestSubagentIntentTabGroupSwitchingWithRealAgentBrowser(t *testing.T) {
 
 type intentAwareSubagentModel struct{}
 
+func (*intentAwareSubagentModel) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func (*intentAwareSubagentModel) Name() string { return "intent-subagent" }
 
 func (m *intentAwareSubagentModel) GenerateContent(_ context.Context, req *adkmodel.LLMRequest, _ bool) iter.Seq2[*adkmodel.LLMResponse, error] {
@@ -647,6 +649,8 @@ type multiIntentParentModel struct {
 	turnIdx       int
 	toolResponses []string
 }
+
+func (*multiIntentParentModel) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
 
 func (*multiIntentParentModel) Name() string { return "multi-intent-parent" }
 

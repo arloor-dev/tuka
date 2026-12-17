@@ -10,7 +10,7 @@
 
 | 路径 | 模块名 | 技术栈 | 职责 |
 | --- | --- | --- | --- |
-| `daemon/` | `tukad` | Go（最低 1.26.10）+ Google ADK v2 + SQLite WAL | 核心 AI Agent 引擎，支持桌面端本地 Sidecar 与云端无头模式（`TUKA_HEADLESS=true`） |
+| `daemon/` | `tukad` | Go（最低 1.26.12）+ Google ADK v2 + SQLite WAL | 核心 AI Agent 引擎，支持桌面端本地 Sidecar 与云端无头模式（`TUKA_HEADLESS=true`） |
 | `desktop/` | `tuka-desktop` | Rust + GPUI (`gpui-component`) | Windows / macOS 原生三栏工作台、托管 `tukad`、局域网/远程连接二维码 |
 | `android/` | `tuka-android` | Kotlin + Jetpack Compose | 原生 Android 客户端（AI 助手直连多端 `tukad`、行情自选、版本更新） |
 | `web/` | `tuka-web` | React Router 7 + React 19 + MySQL | Web 页面与同源 BFF（`/api/agent/tuka/*` 代理 `tukad`、兼容旧 `/api/agent/*`、股票/行情/设置） |

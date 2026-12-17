@@ -18,20 +18,24 @@ import org.junit.Test
 class AgentTimelineTest {
     @Test
     fun workCardsTrackPlanVersionsAndIndependentTodos() {
-        val events = (1..2).map { revision ->
-            AgentEvent(invocationId = "turn", parts = listOf(
-                AgentPart(type = "tool_call", name = "write_artifact", callId = "$revision", args = buildJsonObject {
+        fun plan(id: String, revision: Int?) = AgentEvent(invocationId = "turn", parts = listOf(
+                AgentPart(type = "tool_call", name = "write_artifact", callId = "$id-$revision", args = buildJsonObject {
                     put("type", JsonPrimitive("implementation_plan"))
                     put("title", JsonPrimitive("Plan"))
                     put("content", JsonPrimitive("plan $revision"))
                 }),
-                AgentPart(type = "tool_result", name = "write_artifact", callId = "$revision", result = buildJsonObject {
-                    put("artifact_id", JsonPrimitive("doc-1"))
+                AgentPart(type = "tool_result", name = "write_artifact", callId = "$id-$revision", result = buildJsonObject {
+                    put("artifact_id", JsonPrimitive(id))
                     put("file_path", JsonPrimitive("/测试 files/v$revision.md"))
-                    put("revision", JsonPrimitive(revision))
+                    if (revision != null) put("revision", JsonPrimitive(revision))
                 }),
             ))
-        }
+        val replay = listOf(plan("A", 0), plan("A", 1), plan("A", 3), plan("B", 0), plan("missing", null))
+        val restored = workCards(replay, buildToolExecutionIndex(replay))
+        assertEquals(listOf(0, 3, 1, 0), restored.map { it.revision })
+        assertEquals(listOf("B", "A", "A", "A"), restored.map { it.artifactId })
+        assertEquals(listOf(WorkStatus.Current, WorkStatus.Current, WorkStatus.Historical, WorkStatus.Historical), restored.map { it.status })
+        val events = (1..2).map { plan("doc-1", it) }
         val cards = workCards(events, buildToolExecutionIndex(events))
         assertEquals(listOf("/测试 files/v2.md", "/测试 files/v1.md"), cards.map { it.path })
         assertEquals(listOf("plan 2", "plan 1"), cards.map { it.markdown })

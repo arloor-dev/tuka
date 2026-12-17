@@ -246,24 +246,23 @@ func (s *localSkillSource) openFile(sk Skill, relative string) (*os.File, error)
 // Discovery supplies only the first 64 KiB; loading supplies the complete file.
 func parseLocalSkill(data []byte) (*skill.Frontmatter, string, error) {
 	normalized := strings.ReplaceAll(string(data), "\r\n", "\n")
-	if !strings.HasPrefix(normalized, "---\n") {
-		return nil, "", fmt.Errorf("%w: missing YAML frontmatter", skill.ErrInvalidFrontmatter)
+	fm, body, parseErr := skill.ParseBytes([]byte(normalized))
+	if parseErr == nil {
+		return fm, body, nil
 	}
-	end := strings.Index(normalized[4:], "\n---\n")
-	if end < 0 {
-		return nil, "", fmt.Errorf("%w: missing closing frontmatter separator", skill.ErrInvalidFrontmatter)
+	headerText, ok := strings.CutPrefix(normalized, "---\n")
+	if !ok {
+		return nil, "", parseErr
+	}
+	headerText, body, ok = strings.Cut(headerText, "\n---\n")
+	if !ok {
+		headerText, ok = strings.CutSuffix(headerText, "\n---")
 	}
 	var header map[string]yaml.Node
-	if err := yaml.Unmarshal([]byte(normalized[4:4+end]), &header); err != nil {
-		return nil, "", fmt.Errorf("%w: %v", skill.ErrInvalidFrontmatter, err)
+	if !ok || yaml.Unmarshal([]byte(headerText), &header) != nil {
+		return nil, "", parseErr
 	}
-	for key := range header {
-		switch key {
-		case "name", "description", "license", "compatibility", "metadata", "allowed-tools":
-		default:
-			delete(header, key)
-		}
-	}
+	changed := false
 	// ADK exposes metadata as map[string]string, while local skills may use
 	// structured extension values (for example requires: {bins: [lark-cli]}).
 	// Preserve those values as YAML text rather than rejecting the whole skill.
@@ -277,17 +276,21 @@ func parseLocalSkill(data []byte) (*skill.Frontmatter, string, error) {
 			if err != nil {
 				return nil, "", fmt.Errorf("%w: %v", skill.ErrInvalidFrontmatter, err)
 			}
+			changed = true
 			metadata.Content[i] = &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: strings.TrimSpace(string(encoded))}
 		}
 		header["metadata"] = metadata
+	}
+	if !changed {
+		return nil, "", parseErr
 	}
 	encoded, err := yaml.Marshal(header)
 	if err != nil {
 		return nil, "", fmt.Errorf("%w: %v", skill.ErrInvalidFrontmatter, err)
 	}
-	fm, _, err := skill.ParseBytes([]byte("---\n" + string(encoded) + "---\n"))
+	fm, _, err = skill.ParseBytes([]byte("---\n" + string(encoded) + "---\n"))
 	if err != nil {
 		return nil, "", fmt.Errorf("%w: %v", skill.ErrInvalidFrontmatter, err)
 	}
-	return fm, normalized[4+end+len("\n---\n"):], nil
+	return fm, body, nil
 }

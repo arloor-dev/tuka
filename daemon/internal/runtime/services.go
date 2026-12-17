@@ -32,7 +32,7 @@ import (
 // EventsSessionIndexName indexes ADK's events table by session and timestamp order
 // so session loads (Get), deletions (Delete), and Feishu non-empty session checks
 // avoid full table scans.
-const EventsSessionIndexName = "idx_events_session_lookup_v1"
+const EventsSessionIndexName = "idx_events_app_user_session_ts_id"
 
 // Services groups the official ADK persistence services and local SQLite stores.
 type Services struct {
@@ -110,9 +110,8 @@ func newPersistentServices(ctx context.Context, databasePath string, separateRea
 	if err := database.AutoMigrate(service); err != nil {
 		return Services{}, fmt.Errorf("migrate ADK session service: %w", err)
 	}
-	if _, err := rawDB.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS `+EventsSessionIndexName+`
-		ON events (app_name, user_id, session_id, timestamp DESC, id DESC)`); err != nil {
-		return Services{}, fmt.Errorf("create events session lookup index: %w", err)
+	if err := retireLegacyEventsIndex(ctx, rawDB); err != nil {
+		return Services{}, fmt.Errorf("check legacy event index: %w", err)
 	}
 	if err := sessioncatalog.Migrate(ctx, rawDB); err != nil {
 		return Services{}, fmt.Errorf("migrate session catalog: %w", err)
@@ -235,7 +234,7 @@ func (s *serializedSessionService) Get(ctx context.Context, request *session.Get
 	if err != nil {
 		return nil, err
 	}
-	if p, _ := ctx.Value(pendingInputKey{}).(*PendingInput); p != nil && request.SessionID == p.id && request.NumRecentEvents == 0 && request.After.IsZero() && p.current == nil {
+	if p, _ := ctx.Value(pendingInputKey{}).(*PendingInput); p != nil && request.SessionID == p.id && !request.ExcludeEvents && request.NumRecentEvents == 0 && request.After.IsZero() && p.current == nil {
 		p.current = &previewSession{response.Session, p}
 		response.Session = p.current
 	}
@@ -316,4 +315,43 @@ func trackSessionActivity(current session.Session, event *session.Event) {
 		return
 	}
 	event.Actions.StateDelta[sessioncatalog.ActivityTimeStateKey] = event.Timestamp.UnixMilli()
+}
+
+// Only remove the exact lookup index superseded by ADK. A custom collation,
+// expression, partial or unique index can change query or write semantics.
+func retireLegacyEventsIndex(ctx context.Context, db *sql.DB) error {
+	const legacy = "idx_events_session_lookup_v1"
+	const keys = "app_name:0:BINARY,user_id:0:BINARY,session_id:0:BINARY,timestamp:1:BINARY,id:1:BINARY"
+	rows, err := db.QueryContext(ctx, `SELECT i.name,i.[unique],i.partial,
+ (SELECT group_concat(coalesce(x.name,'?')||':'||x.[desc]||':'||x.coll,',' ORDER BY x.seqno)
+ FROM pragma_index_xinfo(i.name) x WHERE x.[key]=1)
+ FROM pragma_index_list('events') i WHERE i.name IN (?,?)`, legacy, EventsSessionIndexName)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	found, matched := false, 0
+	for rows.Next() {
+		var name, columns string
+		var unique, partial bool
+		if err := rows.Scan(&name, &unique, &partial, &columns); err != nil {
+			return err
+		}
+		found = found || name == legacy
+		if !unique && !partial && columns == keys {
+			matched++
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if !found {
+		return nil
+	}
+	if matched != 2 {
+		slog.Warn("preserving non-equivalent events index", "name", legacy)
+		return nil
+	}
+	_, err = db.ExecContext(ctx, "DROP INDEX IF EXISTS "+legacy)
+	return err
 }

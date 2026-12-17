@@ -269,6 +269,8 @@ type chatModel struct {
 	args     map[string]any
 }
 
+func (*chatModel) Capabilities() model.Capabilities { return model.Capabilities{} }
+
 func (*chatModel) Name() string { return "chat-fixture" }
 func (m *chatModel) GenerateContent(_ context.Context, r *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
 	m.requests = append(m.requests, r)

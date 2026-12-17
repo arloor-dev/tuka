@@ -141,3 +141,22 @@ func TestLocalSkillSourceSymlinksAndDeniedPaths(t *testing.T) {
 		t.Fatalf("discovered denied skill: %v, %v", fms, err)
 	}
 }
+
+func TestOfficialLocalSkillFrontmatter(t *testing.T) {
+	for _, tail := range []string{"", "\r\nline\r\n"} {
+		home := t.TempDir()
+		dir := filepath.Join(home, ".agents", "skills", "sample")
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		data := "---\r\nname: sample\r\ndescription: test\r\nversion: 2\r\nallowed_tools: Read Write\r\n---" + tail
+		if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		src := workspace.Loader{Home: home}.SkillSource(nil)
+		fm, err := src.LoadFrontmatter(t.Context(), "sample")
+		if err != nil || !reflect.DeepEqual(fm.AllowedTools, []string{"Read", "Write"}) {
+			t.Fatalf("frontmatter=%v err=%v", fm, err)
+		}
+	}
+}

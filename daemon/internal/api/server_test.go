@@ -59,6 +59,7 @@ type countingSessionService struct {
 	getCalls    atomic.Int64
 	fullCalls   atomic.Int64
 	oneCalls    atomic.Int64
+	stateOnly   atomic.Int64
 	repairCalls atomic.Int64
 	afterCalls  atomic.Int64
 }
@@ -66,6 +67,8 @@ type countingSessionService struct {
 func (s *countingSessionService) Get(ctx context.Context, request *session.GetRequest) (*session.GetResponse, error) {
 	s.getCalls.Add(1)
 	switch {
+	case request.ExcludeEvents:
+		s.stateOnly.Add(1)
 	case !request.After.IsZero():
 		s.afterCalls.Add(1)
 	case request.NumRecentEvents == 1:
@@ -73,7 +76,7 @@ func (s *countingSessionService) Get(ctx context.Context, request *session.GetRe
 	case request.NumRecentEvents == 64:
 		s.repairCalls.Add(1)
 	}
-	if request.NumRecentEvents == 0 && request.After.IsZero() {
+	if !request.ExcludeEvents && request.NumRecentEvents == 0 && request.After.IsZero() {
 		s.fullCalls.Add(1)
 	}
 	return s.Service.Get(ctx, request)
@@ -2514,6 +2517,8 @@ type steerToolInterruptModel struct {
 	calls int
 }
 
+func (*steerToolInterruptModel) Capabilities() model.Capabilities { return model.Capabilities{} }
+
 func (m *steerToolInterruptModel) Name() string { return "steer-tool-interrupt-model" }
 
 func (m *steerToolInterruptModel) GenerateContent(ctx context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
@@ -2742,6 +2747,8 @@ type steerStreamingModel struct {
 	interrupted chan struct{}
 	finalPrompt []*genai.Content
 }
+
+func (*steerStreamingModel) Capabilities() model.Capabilities { return model.Capabilities{} }
 
 func (m *steerStreamingModel) Name() string { return "steer-streaming-model" }
 
@@ -3014,6 +3021,8 @@ type steerShellInterruptModel struct {
 	command string
 	calls   int
 }
+
+func (*steerShellInterruptModel) Capabilities() model.Capabilities { return model.Capabilities{} }
 
 func (m *steerShellInterruptModel) Name() string { return "steer-shell-interrupt-model" }
 
@@ -3403,7 +3412,7 @@ func TestSessionDetailAndWorkspaceReadOnce(t *testing.T) {
 	if want := sessionSummary(got.Session); !reflect.DeepEqual(payload.Session, want) {
 		t.Fatalf("summary: %+v want %+v", payload.Session, want)
 	}
-	if changed, err := server.persistGeneratedTitle(ctx, "owner", "chat", "updated", "auto"); err != nil || !changed || counted.fullCalls.Load() != 3 || counted.oneCalls.Load() != 1 {
+	if changed, err := server.persistGeneratedTitle(ctx, "owner", "chat", "updated", "auto"); err != nil || !changed || counted.fullCalls.Load() != 3 || counted.stateOnly.Load() != 1 || counted.oneCalls.Load() != 0 {
 		t.Fatalf("async title: %t %v", changed, err)
 	}
 }

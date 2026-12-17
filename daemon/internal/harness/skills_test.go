@@ -245,6 +245,8 @@ type stableToolsSequenceModel struct {
 	instructions []string
 }
 
+func (*stableToolsSequenceModel) Capabilities() model.Capabilities { return model.Capabilities{} }
+
 func (*stableToolsSequenceModel) Name() string { return "stable-tools-sequence" }
 
 func (m *stableToolsSequenceModel) GenerateContent(_ context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
