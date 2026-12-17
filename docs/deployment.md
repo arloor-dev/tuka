@@ -12,7 +12,7 @@ flowchart LR
 
     Proxy -->|"tuke.arloor.com/"| Web["Compose: web\n127.0.0.1:7780\ndocker.io/arloor/app:tuka-web"]
     Proxy -->|"tuke.arloor.com/mobile-api/"| BFF["Compose: android-bff\n127.0.0.1:4560\nquay.io/arloor/app:tuka-android-bff"]
-    Proxy -->|"HTTPS / WSS\nrelay.example.com/tunnel/v1/connect\n& /i/<instance>/"| Relay["Compose: tuka-relay\n127.0.0.1:4580\nquay.io/arloor/app:tuka-relay"]
+    Proxy -->|"HTTPS / WSS\nrelay.example.com/tunnel/v2/connect\n& /i/<fingerprint>/e2e"| Relay["Compose: tuka-relay\n127.0.0.1:4580\nquay.io/arloor/app:tuka-relay"]
     DesktopPC["桌面端本机 tukad\nRemoteHandler()"] ==>|"出站 WSS 443 + yamux"| Proxy
 
     Web -->|wg0| K3sTuka["k3s: default/tuka-agent\n192.168.5.16:18790\nquay.io/arloor/app:tuka"]
@@ -23,7 +23,7 @@ flowchart LR
 ```
 
 核心宿主机与集群分工：
-- **Compose 宿主机（Docker Compose `/opt/stock-stack/compose.yaml`）**：运行 `web`、`android-bff`、`tuka-relay` 与同机 `media-gateway`，密钥存放在服务器 `/etc/stock-stack/*.env`（权限 `0600`，不入 Git）。编排模板参考 [`deploy/stack/compose.yaml`](../deploy/stack/compose.yaml)。`tuka-relay` 在 `127.0.0.1:4580` 提供 HTTPS，只读挂载 `proxy.service` 的证书输出目录，单独引入 `/etc/stock-stack/tuka-tunnel.env`（仅 `TUKA_RELAY_INSTANCES`），不继承业务服务代理变量。
+- **Compose 宿主机（Docker Compose `/opt/stock-stack/compose.yaml`）**：运行 `web`、`android-bff`、`tuka-relay` 与同机 `media-gateway`，密钥存放在服务器 `/etc/stock-stack/*.env`（权限 `0600`，不入 Git）。编排模板参考 [`deploy/stack/compose.yaml`](../deploy/stack/compose.yaml)。`tuka-relay` 在 `127.0.0.1:4580` 提供 HTTPS，只读挂载 `proxy.service` 的证书输出目录，单独引入 `/etc/stock-stack/tuka-tunnel.env`（中继鉴权配置），不继承业务服务代理变量。
 - **k3s（`kubectl context=default`，`default` namespace）**：运行云端无头 `tuka-agent`（`replicas: 1`，PVC `tuka-agent-data`）。
 - **公网反代**：`ttl.arloor.com` 的 `proxy.service`（`/etc/location.yaml`，改动后执行 `systemctl restart proxy.service`）。
 
@@ -102,32 +102,24 @@ tar -C /mnt/c/Users/arloor/tuka/android-bff --exclude=target -cf - . | tar -C "$
   - `curl -fsS https://tuke.arloor.com/mobile-api/healthz` → `{"ok":true}`
   - `curl -fsS "https://tuke.arloor.com/mobile-api/api/mobile/app-release?currentVersion=0.1.10&currentVersionCode=1"` → 应返回最新 `vX.Y.Z+android.code.N`（兼容历史 `vX.Y.Z+code.N`）与 `release.apk` 下载地址。
 
-### 3.3.1 局域网桌面端出站隧道（`tuka-relay` / `relay/`）
+### 3.3.1 公网加密中继 V2（`tuka-relay` / `relay/`）
 
 新版桌面端通过 WSS 主动注册在线路由，手机、Web 和其他桌面端直接连接 Relay。内层 TLS 1.3 在目标 `tukad` 终止。局域网监听保持独立，公网中继默认关闭。
 
-**公共 v2** 使用 [Compose 模板](../deploy/stack/compose.yaml)，填写域名、证书链和私钥挂载位置即可。桌面端内置地址为 `https://relay.arloor.com`，发布前需要完成对应 DNS、证书和入口配置。自建用户可覆盖地址。无需 `tuka-tunnel.env` 或实例密钥。代理需要保留 Host（含非标准端口），两个入口都要支持 WebSocket Upgrade。前置代理清理转发头后才可启用 `TUKA_RELAY_TRUST_PROXY=true` 进行来源限流。公网服务应同时在入口设置连接和流量上限。
-
-**兼容旧版** 时保留原有 `env_file` 和 `/tunnel/v1/connect`。存在实例列表的服务默认仅开放 v1，另设 `TUKA_RELAY_PUBLIC=true` 才会兼容 v2。升级现有私有服务时不要直接移除白名单。以下表格及密钥操作只适用于 v1。
-
-| 实例 ID | Relay 地址 | 配对使用的公网访问地址 |
-| --- | --- | --- |
-| `node-a` | `https://relay.example.com` | `https://relay.example.com/i/node-a` |
-| `node-b` | `https://relay.example.com` | `https://relay.example.com/i/node-b` |
-
-- **路由**。各设备均通过 `GET /tunnel/v1/connect` 握手，使用各自的 `Authorization: Bearer <tunnel-secret>` 和 `X-Tuka-Instance-ID`。反代保留实例前缀，relay 转发时去掉前缀。所有业务请求统一走 `/i/<实例ID>/`，根路径业务接口和 `/_relay/` 不对外开放。已配对客户端需使用对应实例的公网地址，原 remote token 不变。
-- **业务鉴权**：隧道复用 daemon remote token（配对协议 `tuka://connect?v=1&url=...&token=...` 不变）、媒体 ticket 和 `ScopeRemoteClient`；远端仍无法调用管理接口（403），relay 不配置、不持久化 remote token。
-- **首次安装**：获得上线授权后，将 [Compose 模板](../deploy/stack/compose.yaml) 的 `tuka-relay` 合并进宿主机的 `/opt/stock-stack/compose.yaml`，替换 `TUKA_RELAY_TLS_SERVER_NAME` 和证书目录挂载的 `source`，旧版私有模式需另外准备实例密钥。部署脚本会检查 Compose、证书权限与证书链，启动后通过 HTTPS 探活。
+- **首次安装**。将 [Compose 模板](../deploy/stack/compose.yaml) 中的 `tuka-relay` 合并到宿主机的 `/opt/stock-stack/compose.yaml`，填写证书域名和目录。准备 `/etc/stock-stack/tuka-tunnel.env`，权限设为 `0600`。模板使用独立的 `env_file`，请勿提交该文件。
+- **鉴权模式**。默认 `TUKA_RELAY_ALLOW_ANONYMOUS=false`。至少配置一项，可同时配置。缺失时服务拒绝启动。
+  - `TUKA_RELAY_ACCESS_TOKENS` 使用逗号分隔的 `名称=令牌`。令牌至少 16 个字符，名称和令牌均不可重复。桌面端只填令牌值。提供错误令牌会在 WebSocket 升级前返回 401。
+  - `TUKA_RELAY_ALLOWED_IDS` 使用逗号分隔的设备公钥指纹。先在桌面端「设置 → 远程访问」保存中继地址，复制本机设备指纹（64 位小写十六进制）。白名单内的设备可以留空令牌。两种方式都需要通过 P-256 随机挑战签名。
+- **限额**。鉴权模式不限制隧道、并发流、注册与握手速率、每日流量或带宽。显式设置 `TUKA_RELAY_ALLOW_ANONYMOUS=true` 会向任意能证明持有设备私钥的设备开放注册，此时所有连接均受[匿名配额](../relay/README.md#匿名模式配额)约束。仅在可信入口覆盖转发头后开启 `TUKA_RELAY_TRUST_PROXY=true`。
+- **路由**。反代保留原始 Host（含非标准端口）和 WebSocket Upgrade。桌面端连接 `/tunnel/v2/connect`，客户端连接 `/i/<设备指纹>/e2e`，客户端外层不得携带 Authorization。业务鉴权仅在内层完成。请勿对外开放 `/_relay/`。
 - **构建与部署**：在开发机设置 `REMOTE` 为 SSH 目标，例如 `REMOTE=deploy@host.example.com ./relay/deploy.sh`。[脚本](../relay/deploy.sh) 在本机交叉编译（`CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath`），`relay/Dockerfile` 仅 `COPY --chmod=0755 build/tuka-relay`，推送 `quay.io/arloor/app:tuka-relay` 后由宿主机拉取并更新 Compose 的 `tuka-relay` 服务。禁止把源码拷到生产机或在其上编译。
-- **实例密钥**。通过可信渠道写入宿主机 `/etc/stock-stack/tuka-tunnel.env`（权限 `0600`），格式为 `TUKA_RELAY_INSTANCES=node-a=<secret-a>,node-b=<secret-b>`，各使用独立的 64 位小写十六进制密钥。日志、状态和二维码不得出现 tunnel secret 或完整查询串。
-- **验收与回滚**。先验证各实例的 `/healthz`、`/api/chat/capabilities`、SSE 和跨实例拒绝访问，确认无前缀的业务请求返回 404。部署前备份反代和实例配置，失败时恢复上一可用的配置与镜像，核对已配对地址和域名解析。
-- **密钥轮换**：在维护窗口点击设置页「重置隧道密钥」或在桌面端本机调用 `POST /api/chat/remote/tunnel/secret/rotate`，同步更新宿主机的 `/etc/stock-stack/tuka-tunnel.env` 并 `docker compose up -d --force-recreate tuka-relay`（仅 `restart` 不会重载 env）；验证旧密钥 401、新密钥可连、原配对 token 未变化。
-- **限额与排障**：单实例 64 条活跃流、全局 96 条（超限 503）；WSS 握手 15s、开流 10s、普通响应头 60s、上传/长操作响应头与上传读入 5m、请求体 64 MiB、容器内存 128 MiB。`/i/<id>` 离线返回 503，未知实例/歧义路径 404；可用本机 relay 探活区分 relay 进程与桌面端离线。状态可在桌面端「远程访问」页或 `GET /api/chat/remote/status` 的 `remote.tunnel` 查看。
+- **变更与验收**。修改环境文件后执行 `docker compose up -d --force-recreate tuka-relay`。验证本机探活、桌面端「已连接」状态、一次性配对和配对后的 SSE。中继离线设备返回 503，普通 HTTP 业务路径返回 404。若变更失败，恢复上次可用的镜像和配置。
+- **配对**。桌面端默认地址为 `https://relay.arloor.com`，自建时填写实际 HTTPS 地址。桌面端配对码有效期 5 分钟，`tukad pair` 默认 4 小时。每次生成覆盖尚未使用的旧码，重启 `tukad` 后失效。
 
 <a id="relay-tls"></a>
 #### relay 证书权限与 HTTPS 上游
 
-桌面端 Relay 地址填写实际域名，例如 `https://relay.example.com`，已有 `wss://` 地址仍可用。握手统一使用 WSS，回环地址也拒绝 `ws://` 和 `http://`。入口 `proxy.service` 终止公网 TLS，再向 relay 建立独立的 TLS 连接，v2 的两段外层连接只能看到路由和内层密文，v1 可读取业务内容。relay 要求 TLS 1.2 及以上，证书缺失、密钥不匹配、过期或域名错误时启动失败。
+桌面端 Relay 地址填写实际域名，例如 `https://relay.example.com`，已有 `wss://` 地址仍可用。握手统一使用 WSS，回环地址也拒绝 `ws://` 和 `http://`。入口 `proxy.service` 终止公网 TLS，再向 relay 建立独立的 TLS 连接，内层业务数据始终加密。relay 要求 TLS 1.2 及以上，证书缺失、密钥不匹配、过期或域名错误时启动失败。
 
 **宿主机准备**。核对反代证书目录中的证书链 `fullchain.cer` 和私钥 `key`。Compose 将该目录只读挂载到 `/run/tuka-relay-tls`，直接使用原文件。确认 UID `65532` 未被其他不受信任的服务占用，目录内没有该 UID 可读的其他私钥。不要挂载整个 ACME 账户目录。宿主机需要 Python 3、OpenSSL 和系统 CA，自动修复权限需要 `acl` 软件包。
 
@@ -146,7 +138,7 @@ openssl x509 -in /etc/tuka-relay/tls/fullchain.cer -noout -serial -enddate
 openssl s_client -connect 127.0.0.1:4580 -servername relay.example.com -verify_hostname relay.example.com -verify_return_error </dev/null 2>/dev/null | openssl x509 -noout -serial -enddate
 ```
 
-**配置 `/etc/location.yaml`**。以下为 v2 示例，`/i/` 前缀须保留。如需兼容旧设备，额外添加同样的 `/tunnel/v1/connect` 规则。
+**配置 `/etc/location.yaml`**。以下两个入口都需要支持 WebSocket，保留 `/i/` 前缀。
 
 ```yaml
 relay.example.com:
@@ -299,4 +291,4 @@ k3s 集群由 `argocd/settings` 应用自动同步 `https://github.com/arloor/se
 - `android/gradle.properties`、`android/app/build.gradle.kts` 及产出的 APK 均不包含任何 `TUKA_DEFAULT_TOKEN`（`release-native.js` 亦会自动拦截）；
 - `android-bff/deploy/k8s/android-bff.yaml`、`web/Dockerfile`、`*.env.example` 均仅包含占位符，不含真实数据库密码、会话密钥或 GitHub PAT；
 - `git status` 未追踪任何 `.env`、`local.properties`、`keystore.properties`、`*.apk` 或构建产物目录；
-- 仓库内文件与 `*.env.example` 不包含真实 tunnel secret 或 remote token；生产隧道密钥只写入 relay 宿主机的 `/etc/stock-stack/tuka-tunnel.env`（权限 `0600`，不入 Git）。入口反代与 relay 日志不记录 `Authorization`、握手 secret 或完整查询串。
+- 仓库内文件与 `*.env.example` 不包含真实中继接入令牌或远程访问 Token。服务端的接入令牌只写入 relay 宿主机的 `/etc/stock-stack/tuka-tunnel.env`（权限 `0600`，不入 Git）。入口反代与 relay 日志不记录 `Authorization`、接入令牌或完整查询串。

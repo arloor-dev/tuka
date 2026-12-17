@@ -91,7 +91,7 @@ func (m *Manager) Status() Status {
 }
 
 // Apply reconciles the desired tunnel configuration with the running session.
-// Only changes to enablement, relay URL, instance ID or secret reconnect.
+// Only changes to enablement, relay URL, identity or access token reconnect.
 // Apply never waits for network teardown; old sessions are canceled immediately
 // and drained asynchronously before the replacement generation starts.
 func (m *Manager) Apply(ctx context.Context, full localsettings.RemoteAccessConfig) Status {
@@ -197,10 +197,10 @@ func (m *Manager) transitionAndRun(runCtx context.Context, gen uint64, cfg local
 }
 
 func transportConfigChanged(a, b localsettings.TunnelConfig) bool {
-	return a.E2EE != b.E2EE || a.Identity != b.Identity || a.Enabled != b.Enabled ||
+	return a.Identity != b.Identity || a.Enabled != b.Enabled ||
 		strings.TrimSpace(a.RelayURL) != strings.TrimSpace(b.RelayURL) ||
 		strings.TrimSpace(a.InstanceID) != strings.TrimSpace(b.InstanceID) ||
-		strings.TrimSpace(a.Secret) != strings.TrimSpace(b.Secret)
+		strings.TrimSpace(a.AccessToken) != strings.TrimSpace(b.AccessToken)
 }
 
 func waitForDone(ctx context.Context, done chan struct{}, timeout time.Duration) {
@@ -272,7 +272,7 @@ func (m *Manager) run(ctx context.Context, gen uint64, cfg localsettings.TunnelC
 		kind, message := classifyError(err)
 		delay, next := reconnectDelay(backoff, onlineFor, kind)
 		backoff = next
-		m.logger.Warn("tuka tunnel disconnected", "kind", kind, "detail", sanitizeDetail(err, cfg.Secret, cfg.InstanceID))
+		m.logger.Warn("tuka tunnel disconnected", "kind", kind, "detail", sanitizeDetail(err, strings.TrimSpace(cfg.AccessToken)))
 		m.updateStatus(gen, Status{
 			State:      "error",
 			RelayURL:   strings.TrimSpace(cfg.RelayURL),
@@ -352,13 +352,13 @@ func classifyError(err error) (string, string) {
 	}
 }
 
-func sanitizeDetail(err error, secret, instanceID string) string {
+func sanitizeDetail(err error, accessToken string) string {
 	if err == nil {
 		return ""
 	}
 	text := err.Error()
-	if secret != "" {
-		text = strings.ReplaceAll(text, secret, "[redacted]")
+	if accessToken != "" {
+		text = strings.ReplaceAll(text, accessToken, "[redacted]")
 	}
 	if len(text) > 400 {
 		text = text[:400]
@@ -370,20 +370,11 @@ func sanitizeDetail(err error, secret, instanceID string) string {
 func (m *Manager) serveSession(ctx context.Context, gen uint64, cfg localsettings.TunnelConfig) (time.Duration, error) {
 	relayURL := strings.TrimSpace(cfg.RelayURL)
 	instanceID := strings.TrimSpace(cfg.InstanceID)
-	secret := strings.TrimSpace(cfg.Secret)
+	accessToken := strings.TrimSpace(cfg.AccessToken)
 	connectURL, err := localsettings.TunnelConnectURL(relayURL)
 	if err != nil {
 		return 0, &tunnelError{kind: errorKindConfig, message: "隧道 Relay 地址无效", err: err}
 	}
-	if _, err := localsettings.ValidateTunnelInstanceID(instanceID); err != nil {
-		return 0, &tunnelError{kind: errorKindConfig, message: "隧道实例 ID 无效", err: err}
-	}
-	if cfg.E2EE {
-		connectURL = strings.TrimSuffix(connectURL, "/tunnel/v1/connect") + "/tunnel/v2/connect"
-	} else if !localsettings.IsValidTunnelSecret(secret) {
-		return 0, &tunnelError{kind: errorKindConfig, message: "隧道密钥无效", err: nil}
-	}
-
 	sessionCtx, sessionCancel := context.WithCancel(ctx)
 	defer sessionCancel()
 
@@ -406,9 +397,8 @@ func (m *Manager) serveSession(ctx context.Context, gen uint64, cfg localsetting
 		},
 	}
 	header := http.Header{}
-	if !cfg.E2EE {
-		header.Set("Authorization", "Bearer "+secret)
-		header.Set("X-Tuka-Instance-ID", instanceID)
+	if accessToken != "" {
+		header.Set("Authorization", "Bearer "+accessToken)
 	}
 
 	dialCtx, dialCancel := context.WithTimeout(sessionCtx, handshakeTimeout)
@@ -424,22 +414,18 @@ func (m *Manager) serveSession(ctx context.Context, gen uint64, cfg localsetting
 		statusCode := 0
 		if resp != nil {
 			statusCode = resp.StatusCode
-		}
-		if cfg.E2EE && (statusCode == 401 || statusCode == 403 || statusCode == 404) {
-			return 0, &tunnelError{kind: errorKindConfig, message: "中继不支持加密注册或拒绝连接", err: dialErr}
+			if resp.Body != nil {
+				defer resp.Body.Close()
+			}
 		}
 		if statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden {
-			return 0, &tunnelError{kind: errorKindCredential, message: "隧道鉴权失败，请检查实例 ID 与密钥", err: dialErr}
+			return 0, &tunnelError{kind: errorKindCredential, message: "中继鉴权失败，请检查接入令牌或服务端白名单配置", err: dialErr}
 		}
 		if statusCode == http.StatusNotFound {
-			return 0, &tunnelError{kind: errorKindConfig, message: "Relay 未配置该实例或路由不存在", err: dialErr}
+			return 0, &tunnelError{kind: errorKindConfig, message: "中继不支持 V2 协议或未开放 /tunnel/v2/connect", err: dialErr}
 		}
 		if statusCode == http.StatusTooManyRequests {
 			return 0, &tunnelError{kind: errorKindNetwork, message: "Relay 握手限流，稍后重试", err: dialErr}
-		}
-		if resp != nil && resp.Body != nil {
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
-			_ = resp.Body.Close()
 		}
 		if errors.Is(dialErr, context.DeadlineExceeded) || errors.Is(dialCtx.Err(), context.DeadlineExceeded) {
 			return 0, &tunnelError{kind: errorKindTimeout, message: "连接 Relay 超时", err: dialErr}
@@ -450,13 +436,10 @@ func (m *Manager) serveSession(ctx context.Context, gen uint64, cfg localsetting
 		}
 		return 0, &tunnelError{kind: errorKindNetwork, message: "无法连接 Relay", err: dialErr}
 	}
-	var inner *tls.Config
-	if cfg.E2EE {
-		inner, err = authenticateDevice(sessionCtx, ws, cfg)
-		if err != nil {
-			ws.CloseNow()
-			return 0, &tunnelError{kind: errorKindCredential, message: "加密中继注册失败，请检查服务地址、版本及配额", err: err}
-		}
+	inner, err := authenticateDevice(sessionCtx, ws, cfg)
+	if err != nil {
+		ws.CloseNow()
+		return 0, &tunnelError{kind: errorKindCredential, message: "加密中继注册失败，请检查中继地址、接入令牌或白名单", err: err}
 	}
 	wsConn := websocket.NetConn(sessionCtx, ws, websocket.MessageBinary)
 	// NetConn disables the message limit, so restore it before yamux starts reading.
@@ -475,27 +458,17 @@ func (m *Manager) serveSession(ctx context.Context, gen uint64, cfg localsetting
 	}
 
 	httpSrv := &http.Server{
-		Handler:           m.handler,
-		BaseContext:       func(net.Listener) context.Context { return sessionCtx },
+		Handler:           http.MaxBytesHandler(m.handler, 64<<20),
+		BaseContext:       func(net.Listener) context.Context { return context.WithValue(sessionCtx, DeviceIDKey{}, instanceID) },
+		TLSConfig:         inner,
+		HTTP2:             &http.HTTP2Config{MaxConcurrentStreams: 32},
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 		MaxHeaderBytes:    1 << 20,
 		ErrorLog:          slog.NewLogLogger(m.logger.Handler(), slog.LevelError),
 	}
-	if inner != nil {
-		httpSrv.BaseContext = func(net.Listener) context.Context { return context.WithValue(sessionCtx, DeviceIDKey{}, instanceID) }
-		httpSrv.TLSConfig = inner
-		httpSrv.HTTP2 = &http.HTTP2Config{MaxConcurrentStreams: 32}
-		httpSrv.Handler = http.MaxBytesHandler(m.handler, 64<<20)
-	}
 	serveDone := make(chan error, 1)
-	go func() {
-		if inner != nil {
-			serveDone <- httpSrv.ServeTLS(session, "", "")
-		} else {
-			serveDone <- httpSrv.Serve(session)
-		}
-	}()
+	go func() { serveDone <- httpSrv.ServeTLS(session, "", "") }()
 	connectedAt := time.Now()
 	m.updateStatus(gen, Status{
 		State:       "connected",

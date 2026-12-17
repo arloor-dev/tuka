@@ -516,7 +516,7 @@ mod isolation {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     async fn mock(name: &'static str) -> Result<(ApiClient, tokio::task::JoinHandle<()>)> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let base = format!("http://{}/i/{name}", listener.local_addr()?);
+        let base = format!("http://{}/workspaces/{name}", listener.local_addr()?);
         let key = id();
         let expected = format!("authorization: Bearer {key}");
         let server = tokio::spawn(async move {
@@ -540,7 +540,7 @@ mod isolation {
                     }
                 }
                 let request = String::from_utf8_lossy(&data);
-                assert!(request.contains(&format!(" /i/{name}/api/chat/{route} HTTP")));
+                assert!(request.contains(&format!(" /workspaces/{name}/api/chat/{route} HTTP")));
                 assert!(
                     request.contains(&expected)
                         && !request.to_lowercase().contains("x-tuke-user-id")

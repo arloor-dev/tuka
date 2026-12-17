@@ -17,9 +17,10 @@ import (
 func TestPairingIsolationAndRevocation(t *testing.T) {
 	s, admin, _, _ := newTestPhase1Server(t, false)
 	s.cfg.WorkDataDir = t.TempDir()
-	pin := strings.Repeat("c", 64)
-	cfg := localsettings.RemoteAccessConfig{Token: strings.Repeat("d", 64), Tunnel: localsettings.TunnelConfig{Enabled: true, E2EE: true, RelayURL: "https://relay.example", InstanceID: pin}}
+	cfg := pairingConfig(t, s)
+	pin := cfg.Tunnel.InstanceID
 	s.SetRemoteRuntime(cfg.Token, nil)
+	old, _ := url.Parse(s.pairingPayload(cfg, DefaultPairingTTL)["connectUrl"])
 	link := s.pairingPayload(cfg, DefaultPairingTTL)["connectUrl"]
 	u, err := url.Parse(link)
 	if err != nil || u.Query().Get("v") != "2" || strings.Contains(link, cfg.Token) {
@@ -37,8 +38,11 @@ func TestPairingIsolationAndRevocation(t *testing.T) {
 		s.RemoteHandler().ServeHTTP(rec, req)
 		return rec.Code
 	}
+	if invoke(strings.Replace(auth, pair, old.Query().Get("pair"), 1), true, "capabilities") != 401 {
+		t.Fatal("replaced invitation accepted")
+	}
 	if invoke("Bearer "+cfg.Token, true, "capabilities") != 401 || invoke("Tuka-Instance "+cfg.Token, true, "capabilities") != 401 || invoke(auth, false, "capabilities") != 401 {
-		t.Fatal("legacy/v2 cross authentication")
+		t.Fatal("LAN/V2 cross authentication")
 	}
 	if invoke(auth, true, "capabilities") != 200 || invoke(auth, true, "remote/devices") != 403 {
 		t.Fatal("wrong scope")
@@ -91,10 +95,22 @@ func TestParsePairingTTL(t *testing.T) {
 		}
 	}
 	s, _, _, _ := newTestPhase1Server(t, false)
-	cfg := localsettings.RemoteAccessConfig{Token: strings.Repeat("d", 64), Tunnel: localsettings.TunnelConfig{Enabled: true, E2EE: true, RelayURL: "https://relay.example", InstanceID: strings.Repeat("c", 64)}}
+	cfg := pairingConfig(t, s)
 	before := time.Now()
 	s.pairingPayload(cfg, 24*time.Hour)
 	if wait := time.Until(s.paired.expires); wait < 23*time.Hour || wait > 24*time.Hour+time.Second || s.paired.expires.Before(before.Add(24*time.Hour)) {
 		t.Fatalf("long-lived pairing expiry not applied: %v", wait)
 	}
+}
+
+func pairingConfig(t *testing.T, s *Server) localsettings.RemoteAccessConfig {
+	t.Helper()
+	if _, err := s.cfg.Settings.Update(t.Context(), localsettings.UpdateRequest{RemoteAccess: &localsettings.RemoteAccessUpdateRequest{Tunnel: &localsettings.TunnelUpdateRequest{Enabled: boolPtr(true)}}}); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := s.cfg.Settings.RemoteAccess(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg
 }

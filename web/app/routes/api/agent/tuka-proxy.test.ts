@@ -163,7 +163,7 @@ describe("tuka-proxy user identity forwarding", () => {
   });
 });
 
-describe("tuka-proxy with /i/<instance> tunnel prefix", () => {
+describe("tuka-proxy with reverse proxy prefix", () => {
   it("forwards health, capabilities, media, SSE and uploads under the instance prefix", async () => {
     const calls: Array<{ url: string; method: string; auth: string | null; hasBody: boolean; duplex?: string }> = [];
     globalThis.fetch = (async (input, init) => {
@@ -219,7 +219,7 @@ describe("tuka-proxy with /i/<instance> tunnel prefix", () => {
     const cookie = await makeSessionCookie("alice@example.com");
     const targetHeaders = {
       Cookie: cookie,
-      "X-Tuka-Target-URL": "https://93.184.216.34/i/home-pc",
+      "X-Tuka-Target-URL": "https://93.184.216.34/workspaces/home-pc",
       "X-Tuka-Target-Token": "instance-token",
     };
 
@@ -230,7 +230,7 @@ describe("tuka-proxy with /i/<instance> tunnel prefix", () => {
       ),
     );
     assert.equal(healthResp.status, 200);
-    assert.equal(calls[0].url, "https://93.184.216.34/i/home-pc/healthz");
+    assert.equal(calls[0].url, "https://93.184.216.34/workspaces/home-pc/healthz");
 
     const capResp = await loader(
       makeLoaderArgs(
@@ -239,7 +239,7 @@ describe("tuka-proxy with /i/<instance> tunnel prefix", () => {
       ),
     );
     assert.equal(capResp.status, 200);
-    assert.equal(calls[1].url, "https://93.184.216.34/i/home-pc/api/chat/capabilities");
+    assert.equal(calls[1].url, "https://93.184.216.34/workspaces/home-pc/api/chat/capabilities");
     assert.equal(calls[1].auth, "Bearer instance-token");
 
     const mediaResp = await loader(
@@ -249,7 +249,7 @@ describe("tuka-proxy with /i/<instance> tunnel prefix", () => {
       ),
     );
     assert.equal(mediaResp.status, 200);
-    assert.equal(calls[2].url, "https://93.184.216.34/i/home-pc/api/chat/media/abc?w=320");
+    assert.equal(calls[2].url, "https://93.184.216.34/workspaces/home-pc/api/chat/media/abc?w=320");
     assert.equal(mediaResp.headers.get("Content-Disposition"), 'inline; filename="a.png"');
     assert.equal(mediaResp.headers.get("ETag"), '"etag-1"');
     assert.deepEqual([...new Uint8Array(await mediaResp.arrayBuffer())], [1, 2, 3]);
@@ -261,7 +261,7 @@ describe("tuka-proxy with /i/<instance> tunnel prefix", () => {
       ),
     );
     assert.equal(sseResp.status, 200);
-    assert.equal(calls[3].url, "https://93.184.216.34/i/home-pc/api/chat/events");
+    assert.equal(calls[3].url, "https://93.184.216.34/workspaces/home-pc/api/chat/events");
     assert.equal(
       sseResp.headers.get("Cache-Control"),
       "no-cache, no-store, no-transform",
@@ -285,7 +285,7 @@ describe("tuka-proxy with /i/<instance> tunnel prefix", () => {
       ),
     );
     assert.equal(uploadResp.status, 200);
-    assert.equal(calls[4].url, "https://93.184.216.34/i/home-pc/api/chat/run_sse");
+    assert.equal(calls[4].url, "https://93.184.216.34/workspaces/home-pc/api/chat/run_sse");
     assert.equal(calls[4].method, "POST");
     assert.equal(calls[4].auth, "Bearer instance-token");
     assert.equal(calls[4].hasBody, true);

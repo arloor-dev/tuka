@@ -23,7 +23,6 @@ func TestPairCommand(t *testing.T) {
 		wantPost, wantLink bool
 	}{
 		{"connected", "connected", link, true, true},
-		{"V1", "connected", "", false, false},
 		{"offline", "connecting", "", false, false},
 		{"disabled", "disabled", "", false, false},
 		{"legacy response", "connected", "tuka://connect?v=1&token=private", true, false},
@@ -42,7 +41,7 @@ func TestPairCommand(t *testing.T) {
 				}
 				switch r.Method + " " + r.URL.Path {
 				case "GET /api/chat/settings":
-					fmt.Fprintf(w, `{"settings":{"remoteAccess":{"tunnel":{"enabled":%t,"e2ee":%t,"instanceId":%q,"publicBaseUrl":%q}}}}`, tc.state != "disabled", tc.name != "V1", id, base)
+					fmt.Fprintf(w, `{"settings":{"remoteAccess":{"tunnel":{"enabled":%t,"instanceId":%q,"publicBaseUrl":%q}}}}`, tc.state != "disabled", id, base)
 				case "GET /api/chat/remote/status":
 					fmt.Fprintf(w, `{"remote":{"tunnel":{"state":%q,"instanceId":%q}}}`, tc.state, id)
 				case "POST /api/chat/remote/token/reveal":
@@ -88,7 +87,7 @@ func TestPairCommandTTL(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method + " " + r.URL.Path {
 		case "GET /api/chat/settings":
-			fmt.Fprintf(w, `{"settings":{"remoteAccess":{"tunnel":{"enabled":true,"e2ee":true,"instanceId":%q,"publicBaseUrl":%q}}}}`, id, base)
+			fmt.Fprintf(w, `{"settings":{"remoteAccess":{"tunnel":{"enabled":true,"instanceId":%q,"publicBaseUrl":%q}}}}`, id, base)
 		case "GET /api/chat/remote/status":
 			fmt.Fprintf(w, `{"remote":{"tunnel":{"state":"connected","instanceId":%q}}}`, id)
 		case "POST /api/chat/remote/token/reveal":
@@ -105,13 +104,19 @@ func TestPairCommandTTL(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer cleanup()
+	if _, err := pairCommand([]string{"--data-dir", dir}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pairCommand([]string{"--data-dir", dir, "--ttl", "5m"}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := pairCommand([]string{"--data-dir", dir, "--ttl", "24h"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := pairCommand([]string{"--data-dir", dir, "--ttl", "30s"}); err == nil {
 		t.Fatal("expected short ttl to be rejected")
 	}
-	if len(gotTTL) != 1 || gotTTL[0] != "ttl=24h" {
+	if len(gotTTL) != 3 || gotTTL[0] != "ttl=4h" || gotTTL[1] != "" || gotTTL[2] != "ttl=24h" {
 		t.Fatalf("unexpected reveal queries: %q", gotTTL)
 	}
 }

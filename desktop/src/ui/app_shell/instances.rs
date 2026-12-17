@@ -167,7 +167,7 @@ fn format_transport_address(transport: &Transport) -> String {
 fn transport_badge_label(transport: &Transport) -> &'static str {
     match transport {
         Transport::Ssh { .. } => "SSH",
-        Transport::Direct(url) if url.contains("/i/") => "Relay",
+        Transport::Direct(url) if crate::relay_transport::pin(url).is_ok() => "Relay",
         Transport::Direct(_) => "直连",
     }
 }

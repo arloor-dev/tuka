@@ -761,20 +761,15 @@ func (s *Store) Public(ctx context.Context, effectiveWorkspace, effectiveDefault
 	if _, err := NormalizeTunnelRelayURL(tunnelRelayView); err != nil {
 		tunnelRelayView = ""
 	}
-	tunnelInstanceView := strings.TrimSpace(cfg.RemoteAccess.Tunnel.InstanceID)
-	if _, err := ValidateTunnelInstanceID(tunnelInstanceView); err != nil {
-		tunnelInstanceView = ""
-	}
-	tunnelPublicBaseView := strings.TrimRight(strings.TrimSpace(cfg.RemoteAccess.Tunnel.PublicBaseURL), "/")
-	if tunnelPublicBaseView != "" && tunnelInstanceView != "" {
-		if normalized, err := normalizeTunnelPublicBaseURL(tunnelPublicBaseView, tunnelInstanceView); err == nil {
-			tunnelPublicBaseView = normalized
-		} else {
-			tunnelPublicBaseView = ""
+	t := cfg.RemoteAccess.Tunnel
+	var tunnelInstanceView, tunnelPublicBaseView string
+	if _, id, err := t.DeviceKey(); err == nil && id == t.InstanceID {
+		tunnelInstanceView = id
+		if t.PublicBaseURL == DefaultTunnelPublicBaseURL(tunnelRelayView, id) {
+			tunnelPublicBaseView = t.PublicBaseURL
 		}
 	}
-	tunnelSecret := strings.TrimSpace(cfg.RemoteAccess.Tunnel.Secret)
-	tunnelSecretValid := IsValidTunnelSecret(tunnelSecret) && tunnelSecret != strings.TrimSpace(cfg.RemoteAccess.Token)
+	tunnelToken := strings.TrimSpace(t.AccessToken)
 	deepSeek := redactProvider(cfg.DeepSeek)
 	deepSeek.Model = deepseek.DefaultModel
 	deepSeek.DefaultModel = deepseek.DefaultModel
@@ -839,18 +834,12 @@ func (s *Store) Public(ctx context.Context, effectiveWorkspace, effectiveDefault
 			PublicBaseURL:  strings.TrimSpace(cfg.RemoteAccess.PublicBaseURL),
 			AllowedOrigins: remoteOrigins,
 			Tunnel: &TunnelView{
-				E2EE:          cfg.RemoteAccess.Tunnel.E2EE,
-				Enabled:       cfg.RemoteAccess.Tunnel.Enabled,
-				RelayURL:      tunnelRelayView,
-				InstanceID:    tunnelInstanceView,
-				PublicBaseURL: tunnelPublicBaseView,
-				HasSecret:     tunnelSecretValid,
-				SecretMasked: func() string {
-					if !tunnelSecretValid {
-						return ""
-					}
-					return maskSecret(tunnelSecret)
-				}(),
+				Enabled:           cfg.RemoteAccess.Tunnel.Enabled,
+				RelayURL:          tunnelRelayView,
+				InstanceID:        tunnelInstanceView,
+				PublicBaseURL:     tunnelPublicBaseView,
+				HasAccessToken:    tunnelToken != "",
+				AccessTokenMasked: maskSecret(tunnelToken),
 			},
 		},
 
@@ -1159,42 +1148,6 @@ func applyContextUpdate(dst *ContextConfig, patch ContextUpdateRequest) (restart
 		dst.IdleCompactionMinTokens = NormalizeIdleCompactionMinTokens(*patch.IdleCompactionMinTokens)
 	}
 	return restartRequired
-}
-
-func applyRemoteAccessUpdate(dst *RemoteAccessConfig, patch RemoteAccessUpdateRequest) bool {
-	changed := false
-	if patch.Enabled != nil && *patch.Enabled != dst.Enabled {
-		dst.Enabled = *patch.Enabled
-		changed = true
-	}
-	if patch.Addr != nil {
-		val := strings.TrimSpace(*patch.Addr)
-		if val == "" {
-			val = DefaultRemoteAddr
-		}
-		if val != dst.Addr {
-			dst.Addr = val
-			changed = true
-		}
-	}
-	if patch.PublicBaseURL != nil {
-		val := strings.TrimRight(strings.TrimSpace(*patch.PublicBaseURL), "/")
-		if val != dst.PublicBaseURL {
-			dst.PublicBaseURL = val
-			changed = true
-		}
-	}
-	if patch.HasAllowedOrigins || patch.AllowedOrigins != nil {
-		cleaned := make([]string, 0, len(patch.AllowedOrigins))
-		for _, o := range patch.AllowedOrigins {
-			if trimmed := strings.TrimRight(strings.TrimSpace(o), "/"); trimmed != "" {
-				cleaned = append(cleaned, trimmed)
-			}
-		}
-		dst.AllowedOrigins = cleaned
-		changed = true
-	}
-	return changed
 }
 
 func generateRandomTokenHex(numBytes int) string {
@@ -1508,7 +1461,10 @@ func validateRemoteSecrets(c FileConfig, r UpdateRequest) error {
 	}
 	if p := r.RemoteAccess; p != nil && p.Tunnel != nil {
 		t := p.Tunnel
-		if t.RelayURL != nil && *t.RelayURL != c.RemoteAccess.Tunnel.RelayURL && c.RemoteAccess.Tunnel.Secret != "" && (t.Secret == nil || strings.TrimSpace(*t.Secret) == "" || *t.Secret == c.RemoteAccess.Tunnel.Secret) {
+		old := c.RemoteAccess.Tunnel
+		disabling := old.Enabled && t.Enabled != nil && !*t.Enabled
+		if !disabling && t.RelayURL != nil && *t.RelayURL != old.RelayURL && old.AccessToken != "" && !t.ClearAccessToken &&
+			(t.AccessToken == nil || strings.TrimSpace(*t.AccessToken) == "" || strings.TrimSpace(*t.AccessToken) == strings.TrimSpace(old.AccessToken)) {
 			return ErrRemoteSecret
 		}
 	}

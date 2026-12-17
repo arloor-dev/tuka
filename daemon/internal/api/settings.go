@@ -66,17 +66,22 @@ func (s *Server) getSettings(w http.ResponseWriter, request *http.Request) {
 		st.RestartRequired = !s.cfg.OpenAIOAuthActive && st.Connected && st.PlanUsageGranted && !st.NeedsReauth
 		view.OpenAIOAuth = &st
 	}
+	s.populateTunnelView(request, &view)
+	writeJSON(w, http.StatusOK, map[string]any{"settings": view})
+}
+
+func (s *Server) populateTunnelView(request *http.Request, view *localsettings.PublicView) {
 	if !manage(request) || s.cfg.Headless {
 		view.RemoteAccess.Tunnel = nil
+		return
 	}
-	if AuthScopeFromContext(request.Context()) == ScopeLocalAdmin && view.RemoteAccess.Tunnel != nil && view.RemoteAccess.Tunnel.E2EE {
+	if AuthScopeFromContext(request.Context()) == ScopeLocalAdmin && view.RemoteAccess.Tunnel != nil {
 		s.paired.mu.Lock()
+		defer s.paired.mu.Unlock()
 		if s.loadGrants() == nil {
 			view.RemoteAccess.Tunnel.Devices = maps.Clone(s.paired.grants)
 		}
-		s.paired.mu.Unlock()
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"settings": view})
 }
 
 func (s *Server) updateSettings(w http.ResponseWriter, request *http.Request) {
@@ -232,9 +237,7 @@ func (s *Server) updateSettings(w http.ResponseWriter, request *http.Request) {
 		st.RestartRequired = !s.cfg.OpenAIOAuthActive && st.Connected && st.PlanUsageGranted && !st.NeedsReauth
 		view.OpenAIOAuth = &st
 	}
-	if !isLocalAdmin || s.cfg.Headless {
-		view.RemoteAccess.Tunnel = nil
-	}
+	s.populateTunnelView(request, &view)
 	payload := map[string]any{
 		"settings":        view,
 		"restartRequired": restartRequired,

@@ -1435,24 +1435,6 @@ impl ApiClient {
         }
         Ok(info)
     }
-
-    pub async fn reveal_tunnel_secret(&self) -> Result<TunnelSecretReveal> {
-        let resp = self
-            .request(Method::POST, "/api/chat/remote/tunnel/secret/reveal")
-            .await?
-            .send()
-            .await?;
-        Self::check_json(resp, None).await
-    }
-
-    pub async fn rotate_tunnel_secret(&self) -> Result<TunnelSecretReveal> {
-        let resp = self
-            .request(Method::POST, "/api/chat/remote/tunnel/secret/rotate")
-            .await?
-            .send()
-            .await?;
-        Self::check_json(resp, None).await
-    }
 }
 
 async fn dispatch_run_sse(

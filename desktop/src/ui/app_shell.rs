@@ -468,14 +468,9 @@ pub struct TukaApp {
     remote_relay_pairing_open: bool,
     remote_lan_pairing_open: bool,
     remote_token_open: bool,
-    remote_tunnel_import_open: bool,
-    remote_v2_upgrade_open: bool,
-    remote_v2_upgrade_use_official: bool,
-    remote_v2_upgraded_notice: bool,
-    remote_tunnel_secret_revealed: Option<String>,
+    remote_clear_access_token: bool,
     remote_sensitive_generation: u64,
     remote_pairing_seq: u64,
-    remote_tunnel_secret_seq: u64,
 
     // Inputs
     search_input: Entity<InputState>,
@@ -964,14 +959,9 @@ impl TukaApp {
             remote_relay_pairing_open: false,
             remote_lan_pairing_open: false,
             remote_token_open: false,
-            remote_tunnel_import_open: false,
-            remote_v2_upgrade_open: false,
-            remote_v2_upgrade_use_official: true,
-            remote_v2_upgraded_notice: false,
-            remote_tunnel_secret_revealed: None,
+            remote_clear_access_token: false,
             remote_sensitive_generation: 0,
             remote_pairing_seq: 0,
-            remote_tunnel_secret_seq: 0,
             search_input,
             composer_input,
             settings_inputs,
@@ -1304,17 +1294,9 @@ impl TukaApp {
         }
     }
 
-    fn invalidate_tunnel_secret(&mut self) {
-        self.remote_tunnel_secret_seq = self.remote_tunnel_secret_seq.wrapping_add(1);
-        self.remote_tunnel_secret_revealed = None;
-    }
-
     fn clear_remote_sensitive(&mut self) {
         self.remote_sensitive_generation = self.remote_sensitive_generation.wrapping_add(1);
         self.invalidate_pairing();
-        self.invalidate_tunnel_secret();
-        self.remote_tunnel_import_open = false;
-        self.remote_v2_upgrade_open = false;
     }
 
     /// Captures lightweight session & draft state before destroying the window on close-to-tray.
@@ -2633,7 +2615,8 @@ impl TukaApp {
                         this.settings_inputs.hydrate_feishu(&settings, window, cx);
                         this.allow_unbound_dm_draft = settings.feishu.allow_unbound_dm;
                     }
-                    if !this.settings_inputs.remote_dirty(&this.settings, cx)
+                    if !this.remote_clear_access_token
+                        && !this.settings_inputs.remote_dirty(&this.settings, cx)
                         && this.remote_enabled_draft == this.settings.remote_access.enabled
                         && this.remote_tunnel_enabled_draft
                             == this.settings.remote_access.tunnel.enabled
@@ -2686,23 +2669,6 @@ impl TukaApp {
                                 .trim_end_matches('/');
                     if pairing_changed {
                         this.invalidate_pairing();
-                    }
-                    let tunnel_secret_changed = old_remote_access.tunnel.has_secret
-                        != new_remote_access.tunnel.has_secret
-                        || old_remote_access.tunnel.secret_masked
-                            != new_remote_access.tunnel.secret_masked;
-                    if tunnel_secret_changed {
-                        let still_matches = this
-                            .remote_tunnel_secret_revealed
-                            .as_ref()
-                            .is_some_and(|secret| {
-                                new_remote_access.tunnel.has_secret
-                                    && mask_remote_secret(secret)
-                                        == new_remote_access.tunnel.secret_masked
-                            });
-                        if !still_matches {
-                            this.invalidate_tunnel_secret();
-                        }
                     }
                     this.apply_synced_default_model(&synced_default);
                     if this.active_page == ActivePage::Settings
@@ -3509,7 +3475,8 @@ impl TukaApp {
                     || self.openai_oauth_mode_draft.is_some()
             }
             SettingsTab::RemoteAccess => {
-                self.settings_inputs.remote_dirty(&self.settings, cx)
+                self.remote_clear_access_token
+                    || self.settings_inputs.remote_dirty(&self.settings, cx)
                     || self.remote_enabled_draft != self.settings.remote_access.enabled
                     || self.remote_tunnel_enabled_draft
                         != self.settings.remote_access.tunnel.enabled
@@ -3589,6 +3556,7 @@ impl TukaApp {
                     .hydrate_context(&self.settings, window, cx);
             }
             SettingsTab::RemoteAccess => {
+                self.remote_clear_access_token = false;
                 self.remote_enabled_draft = self.settings.remote_access.enabled;
                 self.remote_tunnel_enabled_draft = self.settings.remote_access.tunnel.enabled;
                 self.settings_inputs
@@ -7807,31 +7775,20 @@ impl TukaApp {
             .value()
             .trim()
             .to_string();
-        let instance_id = self
+        let access_token = self
             .settings_inputs
-            .remote_instance_id
+            .remote_relay_access_token
             .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        let secret_import = self
-            .settings_inputs
-            .remote_secret_import
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        let e2ee = !is_legacy_v1_tunnel(&self.settings.remote_access.tunnel);
+            .value();
         let payload = build_remote_access_payload(
             self.remote_enabled_draft,
             &addr,
             &public_base_url,
             &origins,
             self.remote_tunnel_enabled_draft,
-            e2ee,
             &relay_url,
-            if e2ee { "" } else { &instance_id },
-            &secret_import,
+            &access_token,
+            self.remote_clear_access_token,
         );
         self.clear_remote_sensitive();
         if self.api.remote.is_some() {
@@ -7873,45 +7830,11 @@ impl TukaApp {
                         })
                 });
             }
-            RelayV2Action::ToggleUpgradePanel(open) => {
-                self.remote_v2_upgrade_open = open;
-                if open {
-                    self.remote_v2_upgrade_use_official = true;
-                }
-                cx.notify();
-            }
-            RelayV2Action::SelectUpgradeUseOfficial(use_official) => {
-                self.remote_v2_upgrade_use_official = use_official;
-                cx.notify();
-            }
-            RelayV2Action::ConfirmUpgrade { use_official } => {
-                if self.confirm_discard(
-                    move |this, window, cx| {
-                        this.handle_relay_v2_action(
-                            RelayV2Action::ConfirmUpgrade { use_official },
-                            window,
-                            cx,
-                        )
-                    },
-                    cx,
-                ) {
-                    return;
-                }
-                let target_url = if use_official {
-                    ""
-                } else {
-                    self.settings.remote_access.tunnel.relay_url.trim()
-                };
-                let payload = build_relay_v2_upgrade_payload(target_url);
-                self.clear_remote_sensitive();
-                if self.api.remote.is_some() {
-                    self.confirm_settings_restart(payload, "", "", "", "取消", window, cx);
-                    return;
-                }
-                self.apply_settings_update(payload, window, cx);
-            }
-            RelayV2Action::DismissUpgradedNotice => {
-                self.remote_v2_upgraded_notice = false;
+            RelayV2Action::ToggleClearAccessToken(clear) => {
+                self.remote_clear_access_token = clear;
+                self.settings_inputs.remote_relay_access_token.update(cx, |s, cx| {
+                    s.set_value("", window, cx);
+                });
                 cx.notify();
             }
             RelayV2Action::SwitchToOfficialRelay => {
@@ -7955,106 +7878,6 @@ impl TukaApp {
         .detach();
     }
 
-    fn fetch_tunnel_secret(
-        &mut self,
-        rotate: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.remote_tunnel_secret_seq = self.remote_tunnel_secret_seq.wrapping_add(1);
-        let request_seq = self.remote_tunnel_secret_seq;
-        let request_generation = self.remote_sensitive_generation;
-        let api = self.api.clone();
-        let rt = self.rt.clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let res = rt
-                .spawn(async move {
-                    if rotate {
-                        api.rotate_tunnel_secret().await
-                    } else {
-                        api.reveal_tunnel_secret().await
-                    }
-                })
-                .await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                let on_remote_page = this.active_page == ActivePage::Settings
-                    && this.settings_tab == SettingsTab::RemoteAccess;
-                if !accept_remote_sensitive_response(
-                    this.remote_sensitive_generation,
-                    request_generation,
-                    request_seq,
-                    this.remote_tunnel_secret_seq,
-                    on_remote_page,
-                ) {
-                    return;
-                }
-                match res {
-                    Ok(Ok(info)) => {
-                        this.settings.remote_access.tunnel.has_secret = true;
-                        this.settings.remote_access.tunnel.secret_masked =
-                            mask_remote_secret(&info.secret);
-                        this.remote_tunnel_secret_revealed = Some(info.secret);
-                        this.refresh_settings_and_feishu(window, cx);
-                        if rotate {
-                            let hint = tunnel_secret_sync_hint(
-                                &this.settings.remote_access.tunnel.relay_url,
-                            );
-                            this.set_banner(format!("隧道密钥已重置。{hint}"), false, cx);
-                        } else {
-                            cx.notify();
-                        }
-                    }
-                    Ok(Err(err)) => {
-                        this.set_banner(format!("获取隧道密钥失败：{err}"), true, cx);
-                    }
-                    Err(err) => {
-                        this.set_banner(format!("获取隧道密钥失败：{err}"), true, cx);
-                    }
-                }
-            });
-        })
-        .detach();
-    }
-
-    fn confirm_rotate_tunnel_secret(&mut self, cx: &mut Context<Self>) {
-        if self
-            .confirm_discard(
-                |this, _, cx| this.confirm_rotate_tunnel_secret(cx),
-                cx,
-            )
-        {
-            return;
-        }
-        let hint = tunnel_secret_sync_hint(&self.settings.remote_access.tunnel.relay_url);
-        let handle = self.window_handle;
-        let entity = cx.entity().downgrade();
-        cx.defer(move |cx| {
-            let _ = handle.update(cx, |_, window, cx| {
-                if window.has_active_dialog(cx) {
-                    return;
-                }
-                window.open_alert_dialog(cx, move |alert, _, _| {
-                    let entity = entity.clone();
-                    alert
-                        .title("重置隧道密钥？")
-                        .description(format!(
-                            "重置会断开当前公网中继连接，共享配对 Token 不变。{hint}"
-                        ))
-                        .confirm()
-                        .ok_text("重置密钥")
-                        .ok_variant(ButtonVariant::Danger)
-                        .cancel_text("取消")
-                        .on_ok(move |_, window, cx| {
-                            let _ = entity.update(cx, |this, cx| {
-                                this.fetch_tunnel_secret(true, window, cx);
-                            });
-                            true
-                        })
-                });
-            });
-        });
-    }
-
     fn confirm_rotate_remote_token(&mut self, cx: &mut Context<Self>) {
         let target = self.api.label();
         let handle = self.window_handle;
@@ -8092,11 +7915,7 @@ impl TukaApp {
     ) {
         self.remote_relay_pairing_open = show;
         if show {
-            if self.settings.remote_access.tunnel.e2ee || self.remote_revealed.is_none() {
-                self.fetch_remote_pairing(false, window, cx);
-            } else {
-                cx.notify();
-            }
+            self.fetch_remote_pairing(false, window, cx);
         } else {
             self.maybe_clear_remote_pairing();
             cx.notify();
@@ -8467,13 +8286,6 @@ impl TukaApp {
             .is_some();
         let saved_feishu = payload.get("feishu").is_some();
         let saved_remote = payload.get("remoteAccess").is_some();
-        let upgraded_relay_v2 = is_legacy_v1_tunnel(&self.settings.remote_access.tunnel)
-            && payload
-                .get("remoteAccess")
-                .and_then(|r| r.get("tunnel"))
-                .and_then(|t| t.get("e2ee"))
-                .and_then(serde_json::Value::as_bool)
-                == Some(true);
         let memory_only = saved_memory_enabled
             && !saved_models
             && !saved_context
@@ -8552,9 +8364,7 @@ impl TukaApp {
                             this.remote_tunnel_enabled_draft =
                                 updated.remote_access.tunnel.enabled;
                             this.clear_remote_sensitive();
-                            if upgraded_relay_v2 && updated.remote_access.tunnel.e2ee {
-                                this.remote_v2_upgraded_notice = true;
-                            }
+                            this.remote_clear_access_token = false;
                         }
                         if default_changed && !restarted {
                             this.apply_synced_default_model(&updated.default_model);
@@ -8605,8 +8415,6 @@ impl TukaApp {
                                 } else {
                                     "闲时自动压缩已关闭"
                                 }
-                            } else if upgraded_relay_v2 && this.settings.remote_access.tunnel.e2ee {
-                                "已升级至 V2 端到端加密中继，请重新扫码配对设备"
                             } else {
                                 "配置已保存"
                             },
@@ -8621,7 +8429,7 @@ impl TukaApp {
                         this.settings_saving_inline = false;
                         if saved_remote {
                             this.clear_remote_sensitive();
-                            this.settings_inputs.remote_secret_import.update(cx, |s, cx| {
+                            this.settings_inputs.remote_relay_access_token.update(cx, |s, cx| {
                                 s.set_value("", window, cx);
                             });
                         }
@@ -8634,7 +8442,7 @@ impl TukaApp {
                         this.settings_saving_inline = false;
                         if saved_remote {
                             this.clear_remote_sensitive();
-                            this.settings_inputs.remote_secret_import.update(cx, |s, cx| {
+                            this.settings_inputs.remote_relay_access_token.update(cx, |s, cx| {
                                 s.set_value("", window, cx);
                             });
                         }
@@ -18596,14 +18404,13 @@ impl TukaApp {
                     relay_pairing_open: self.remote_relay_pairing_open,
                     lan_pairing_open: self.remote_lan_pairing_open,
                     token_open: self.remote_token_open,
-                    tunnel_import_open: self.remote_tunnel_import_open,
+                    clear_access_token: self.remote_clear_access_token,
+                    cli_pair_command: crate::ui::settings_view::installed_tukad_pair_command(
+                        &caps.platform,
+                        is_remote,
+                    ),
                     relay_qr_image: self.remote_relay_qr_image.clone(),
                     lan_qr_image: self.remote_lan_qr_image.clone(),
-                    tunnel_secret_revealed: self.remote_tunnel_secret_revealed.as_deref(),
-                    v2_upgrade_open: self.remote_v2_upgrade_open,
-                    v2_upgrade_use_official: self.remote_v2_upgrade_use_official,
-                    v2_upgraded_notice: self.remote_v2_upgraded_notice,
-                    is_remote_instance: self.api.remote.is_some(),
                     saving: self.settings_saving,
                 },
                 cx,
@@ -18619,17 +18426,7 @@ impl TukaApp {
                 |this, show, window, cx| this.toggle_remote_lan_pairing(show, window, cx),
                 |this, show, window, cx| this.toggle_remote_token_reveal(show, window, cx),
                 |this, _, cx| this.confirm_rotate_remote_token(cx),
-                |this, window, cx| this.fetch_tunnel_secret(false, window, cx),
-                |this, _, cx| {
-                    this.invalidate_tunnel_secret();
-                    cx.notify();
-                },
-                |this, _, cx| this.confirm_rotate_tunnel_secret(cx),
                 |this, action, window, cx| this.handle_relay_v2_action(action, window, cx),
-                |this, _, cx| {
-                    this.remote_tunnel_import_open = !this.remote_tunnel_import_open;
-                    cx.notify();
-                },
                 |this, text, label, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                     this.set_banner(label, false, cx);

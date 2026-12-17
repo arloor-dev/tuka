@@ -312,16 +312,16 @@ mod tests {
     #[test]
     fn parse_routes() {
         assert_eq!(
-            normalize("host/i/example/api/chat/").unwrap(),
-            "https://host/i/example"
+            normalize("host/workspaces/example/api/chat/").unwrap(),
+            "https://host/workspaces/example"
         );
         assert!(normalize("https://user:pass@host").is_err());
         assert!(normalize("ssh://host").is_err());
         assert_eq!(
-            pairing("tuka://connect?url=https%3A%2F%2Fexample.org%2Fi%2Ffoo&name=dev&token=sample")
+            pairing("tuka://connect?url=https%3A%2F%2Fexample.org%2Fworkspaces%2Ffoo&name=dev&token=sample")
                 .unwrap()
                 .1,
-            "https://example.org/i/foo"
+            "https://example.org/workspaces/foo"
         );
         assert!(!crate::ssh_tunnel::valid_host("-oProxyCommand=x"));
         assert!(crate::ssh_tunnel::valid_host("user@windows"));
@@ -358,6 +358,6 @@ fn reject_ambiguous_targets() {
     let key = a.credential_key();
     a.name = "new name".into();
     assert_eq!(key, a.credential_key());
-    a.transport = Transport::Direct("https://site/i/b".into());
+    a.transport = Transport::Direct("https://site/workspaces/b".into());
     assert_ne!(key, a.credential_key());
 }

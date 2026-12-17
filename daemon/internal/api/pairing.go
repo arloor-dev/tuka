@@ -30,9 +30,10 @@ type pairings struct {
 }
 
 const (
-	DefaultPairingTTL = 5 * time.Minute
-	MinPairingTTL     = time.Minute
-	MaxPairingTTL     = 30 * 24 * time.Hour
+	DefaultCLIPairingTTL = 4 * time.Hour
+	DefaultPairingTTL    = 5 * time.Minute
+	MinPairingTTL        = time.Minute
+	MaxPairingTTL        = 30 * 24 * time.Hour
 )
 
 // ParsePairingTTL validates a pairing link lifetime such as 5m or 24h.
@@ -49,11 +50,7 @@ func ParsePairingTTL(raw string) (time.Duration, error) {
 
 func (s *Server) pairingPayload(cfg localsettings.RemoteAccessConfig, ttl time.Duration) map[string]string {
 	out := buildRemoteTokenRevealPayload(cfg, s.cfg.Remote)
-	if !cfg.Tunnel.E2EE {
-		return out
-	}
-	out["relayConnectUrl"] = ""
-	if !cfg.Tunnel.Enabled {
+	if !cfg.Tunnel.Enabled || out["relayBaseUrl"] == "" {
 		return out
 	}
 	nonce := make([]byte, 32)
@@ -126,7 +123,7 @@ func (s *Server) authorizeDevice(r *http.Request, root [32]byte, pin string, can
 		return false
 	}
 	for _, field := range fields {
-		if !localsettings.IsValidTunnelSecret(field) {
+		if !localsettings.IsValidHex64(field) {
 			return false
 		}
 	}

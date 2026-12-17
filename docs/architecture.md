@@ -69,7 +69,7 @@ flowchart TB
 | 请求 | 服务端处理 |
 | --- | --- |
 | 业务 Bearer | 先读取 `GET /api/chat/capabilities`，普通会话、媒体及 SSE 保持原权限。默认 Web 和 Android 代理自行生成服务 Bearer，附带登录用户身份，不代发管理鉴权。 |
-| `Authorization: Tuka-Instance <同一个普通实例 Token>` | 新引擎声明 `features.instanceManagementV1` 后再探测 `permissions`。仅对直接校验凭据且未携带代理用户头、重复鉴权或查询串凭据的请求赋予管理能力。Relay 保留前缀后的管理请求头。 |
+| `Authorization: Tuka-Instance <同一个普通实例 Token>` | 新引擎声明 `features.instanceManagementV1` 后再探测 `permissions`。仅对直接校验凭据且未携带代理用户头、重复鉴权或查询串凭据的请求赋予管理能力。公网中继 V2 使用独立的设备凭据，仅授予远程客户端权限。 |
 | 本机内部管理员 | 仍与远程身份分离；原始密钥显示、私有事件和本机专属 Artifact 路径恢复不因可编辑设置而开放。 |
 
 管理权限按实际加载的服务裁剪。`PUT /api/chat/settings` 的远程管理请求携带 `If-Match`，在设置写锁内核对 `revision`；缺失或过期返回 409。密钥只支持替换或显式清空，切换服务来源不能直接沿用旧密钥。`instance_settings_changed` 只通知失效，接收方按权限重读。远程 OAuth 在发起桌面绑定一次性回环回调，目标持有 PKCE、校验状态并通过 `POST /api/chat/auth/openai/complete` 完成交换。账号操作不触发宿主本机的自动重启流程。

@@ -29,7 +29,11 @@ func authenticateDevice(parent context.Context, ws *websocket.Conn, cfg localset
 	if err != nil {
 		return nil, err
 	}
-	u, err := url.Parse(cfg.RelayURL)
+	relayURL, err := localsettings.NormalizeTunnelRelayURL(cfg.RelayURL)
+	if err != nil {
+		return nil, err
+	}
+	u, err := url.Parse(relayURL)
 	if err != nil {
 		return nil, err
 	}

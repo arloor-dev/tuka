@@ -90,7 +90,7 @@ func TestRelayTLSRotation(t *testing.T) {
 		t.Fatal(err)
 	}
 	secret := strings.Repeat("b", 64)
-	r, err := relay.New(t.Context(), relay.Config{Logger: logger, Instances: map[string]string{"desk": secret}})
+	r, err := relay.New(t.Context(), relay.Config{Logger: logger, AccessTokens: map[string]string{"desk": secret}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,14 +130,17 @@ func TestRelayTLSRotation(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	ws, _, err := websocket.Dial(ctx, "wss://"+addr+"/tunnel/v1/connect", &websocket.DialOptions{
+	ws, _, err := websocket.Dial(ctx, "wss://"+addr+"/tunnel/v2/connect", &websocket.DialOptions{
 		HTTPClient: client,
-		HTTPHeader: http.Header{"Authorization": {"Bearer " + secret}, "X-Tuka-Instance-Id": {"desk"}},
+		HTTPHeader: http.Header{"Authorization": {"Bearer " + secret}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer ws.CloseNow()
+	if _, nonce, err := ws.Read(ctx); err != nil || len(nonce) != 32 {
+		t.Fatal("missing challenge", err)
+	}
 	ws.CloseRead(ctx)
 	replace(second, key1)
 	time.Sleep(5 * interval)

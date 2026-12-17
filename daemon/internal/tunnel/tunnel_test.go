@@ -1,6 +1,8 @@
 package tunnel
 
 import (
+	"errors"
+	"strings"
 	"testing"
 	"time"
 )
@@ -23,5 +25,13 @@ func TestReconnectDelay(t *testing.T) {
 				t.Fatalf("delay=%v next=%v, want [%v, %v] and %v", delay, next, tc.min, tc.max, tc.next)
 			}
 		})
+	}
+}
+
+func TestSanitizeDetailRedactsRelayAccessToken(t *testing.T) {
+	token := strings.Repeat("x", 32)
+	err := errors.New("Bearer " + token + " rejected " + token)
+	if sanitizeDetail(err, token) != "Bearer [redacted] rejected [redacted]" {
+		t.Fatal("relay token was not redacted")
 	}
 }

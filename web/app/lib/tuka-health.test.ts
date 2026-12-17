@@ -357,11 +357,11 @@ describe("tukaFetch & probeTukaTarget timeouts and classification", () => {
   });
 });
 
-describe("tunnel instance base path prefixes", () => {
+describe("direct target base path prefixes", () => {
   const prefixedTarget: TukaTarget = {
-    id: "tunnel-home-pc",
+    id: "direct-home-pc",
     name: "Home PC",
-    baseUrl: "https://relay.example.com/i/home-pc",
+    baseUrl: "https://proxy.example.com/workspaces/home-pc",
     token: "b".repeat(64),
     isDefault: false,
     connectionMode: "direct",
@@ -369,12 +369,12 @@ describe("tunnel instance base path prefixes", () => {
   };
   const rootTarget: TukaTarget = {
     ...prefixedTarget,
-    id: "tunnel-root",
-    baseUrl: "https://relay.example.com",
+    id: "direct-root",
+    baseUrl: "https://proxy.example.com",
     token: "c".repeat(64),
   };
 
-  it("keeps /i/<instance> for direct health, capabilities, media and pairing URLs", async () => {
+  it("keeps custom prefixes for direct health, capabilities, media and pairing URLs", async () => {
     const urls: Array<{ url: string; auth: string | null }> = [];
     globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
       const url = String(input);
@@ -396,7 +396,7 @@ describe("tunnel instance base path prefixes", () => {
     assert.equal(health.status, "online");
     assert.deepEqual(
       urls.map((u) => u.url),
-      ["https://relay.example.com/i/home-pc/api/chat/capabilities"],
+      ["https://proxy.example.com/workspaces/home-pc/api/chat/capabilities"],
     );
     assert.equal(urls[0].auth, `Bearer ${prefixedTarget.token}`);
 
@@ -406,8 +406,8 @@ describe("tunnel instance base path prefixes", () => {
     assert.deepEqual(
       urls.map((u) => u.url),
       [
-        "https://relay.example.com/i/home-pc/healthz",
-        "https://relay.example.com/i/home-pc/api/chat/media/abc?w=320",
+        "https://proxy.example.com/workspaces/home-pc/healthz",
+        "https://proxy.example.com/workspaces/home-pc/api/chat/media/abc?w=320",
       ],
     );
     assert.equal(urls[1].auth, `Bearer ${prefixedTarget.token}`);
@@ -417,7 +417,7 @@ describe("tunnel instance base path prefixes", () => {
     });
     assert.equal(
       rootAsset?.directUrl,
-      `https://relay.example.com/api/chat/media/abc?w=640&token=${rootTarget.token}`,
+      `https://proxy.example.com/api/chat/media/abc?w=640&token=${rootTarget.token}`,
     );
     assert.notEqual(rootTarget.token, prefixedTarget.token);
     const prefixedAsset = resolveTukaAsset("/api/chat/media/abc", prefixedTarget, {
@@ -425,13 +425,13 @@ describe("tunnel instance base path prefixes", () => {
     });
     assert.equal(
       prefixedAsset?.directUrl,
-      `https://relay.example.com/i/home-pc/api/chat/media/abc?w=640&token=${prefixedTarget.token}`,
+      `https://proxy.example.com/workspaces/home-pc/api/chat/media/abc?w=640&token=${prefixedTarget.token}`,
     );
 
     const parsed = parseTukaConnectUri(
-      `tuka://connect?v=1&url=${encodeURIComponent("https://relay.example.com/i/home-pc/")}&token=${"b".repeat(64)}`,
+      `tuka://connect?v=1&url=${encodeURIComponent("https://proxy.example.com/workspaces/home-pc/")}&token=${"b".repeat(64)}`,
     );
-    assert.equal(parsed?.baseUrl, "https://relay.example.com/i/home-pc");
+    assert.equal(parsed?.baseUrl, "https://proxy.example.com/workspaces/home-pc");
 
     // Root and prefixed targets stay isolated in the health cache.
     const cached = await probeAndCacheTargetHealth(prefixedTarget);

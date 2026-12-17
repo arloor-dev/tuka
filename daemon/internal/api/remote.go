@@ -382,10 +382,9 @@ func (s *Server) rotateRemoteToken(w http.ResponseWriter, r *http.Request) {
 
 func buildRemoteTokenRevealPayload(cfg localsettings.RemoteAccessConfig, controller RemoteController) map[string]string {
 	hostName, _ := os.Hostname()
-	relayBaseURL := localsettings.EffectiveTunnelPublicBaseURL(cfg)
-	relayConnectURL := ""
-	if relayBaseURL != "" && !cfg.Tunnel.E2EE {
-		relayConnectURL = BuildConnectURI(relayBaseURL, cfg.Token, hostName)
+	relayBaseURL := ""
+	if cfg.Tunnel.Enabled && localsettings.ValidateTunnelRuntime(cfg) == nil {
+		relayBaseURL = cfg.Tunnel.PublicBaseURL
 	}
 	lanBaseURL := effectiveLANBaseURL(cfg, controller)
 	lanConnectURL := ""
@@ -396,7 +395,7 @@ func buildRemoteTokenRevealPayload(cfg localsettings.RemoteAccessConfig, control
 	connectURL := lanConnectURL
 	if cfg.Tunnel.Enabled && relayBaseURL != "" {
 		baseURL = relayBaseURL
-		connectURL = relayConnectURL
+		connectURL = ""
 	}
 	return map[string]string{
 		"token":           cfg.Token,
@@ -405,73 +404,15 @@ func buildRemoteTokenRevealPayload(cfg localsettings.RemoteAccessConfig, control
 		"baseUrl":         baseURL,
 		"connectUrl":      connectURL,
 		"relayBaseUrl":    relayBaseURL,
-		"relayConnectUrl": relayConnectURL,
+		"relayConnectUrl": "",
 		"lanBaseUrl":      lanBaseURL,
 		"lanConnectUrl":   lanConnectURL,
 	}
 }
 
-func (s *Server) revealTunnelSecret(w http.ResponseWriter, r *http.Request) {
-	if !s.requireLocalAdmin(w, r) {
-		return
-	}
-	if _, ok := s.userID(w, r); !ok {
-		return
-	}
-	if s.cfg.Settings == nil {
-		writeError(w, http.StatusServiceUnavailable, "unavailable", "本地设置未启用")
-		return
-	}
-	s.remoteOpsMu.Lock()
-	defer s.remoteOpsMu.Unlock()
-	cfg, err := s.cfg.Settings.EnsureTunnelSecret(r.Context())
-	if err != nil {
-		s.internalError(w, "ensure tunnel secret", err)
-		return
-	}
-	if s.cfg.Remote != nil && (cfg.Enabled || cfg.Tunnel.Enabled) {
-		s.cfg.Remote.Apply(r.Context(), cfg)
-	} else if s.cfg.Remote == nil {
-		s.SetRemoteRuntime(cfg.Token, cfg.AllowedOrigins)
-	}
-	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, http.StatusOK, map[string]any{"secret": cfg.Tunnel.Secret})
-}
-
-func (s *Server) rotateTunnelSecret(w http.ResponseWriter, r *http.Request) {
-	if !s.requireDesktopSettings(w, r) {
-		return
-	}
-	if _, ok := s.userID(w, r); !ok {
-		return
-	}
-	if s.cfg.Settings == nil {
-		writeError(w, http.StatusServiceUnavailable, "unavailable", "本地设置未启用")
-		return
-	}
-	s.remoteOpsMu.Lock()
-	defer s.remoteOpsMu.Unlock()
-	cfg, err := s.cfg.Settings.RotateTunnelSecret(r.Context())
-	if err != nil {
-		s.internalError(w, "rotate tunnel secret", err)
-		return
-	}
-	if directManagement(r) && s.cfg.Remote != nil {
-		defer s.applyAfterResponse(w)
-	} else if s.cfg.Remote != nil && (cfg.Enabled || cfg.Tunnel.Enabled) {
-		s.cfg.Remote.Apply(r.Context(), cfg)
-	} else if s.cfg.Remote == nil {
-		s.SetRemoteRuntime(cfg.Token, cfg.AllowedOrigins)
-	}
-	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, http.StatusOK, map[string]any{"secret": cfg.Tunnel.Secret})
-}
-
 func effectiveLANBaseURL(cfg localsettings.RemoteAccessConfig, controller RemoteController) string {
 	if pub := strings.TrimRight(strings.TrimSpace(cfg.PublicBaseURL), "/"); pub != "" {
-		if cfg.Enabled || !localsettings.IsLegacyRelayPublicURL(cfg) {
-			return pub
-		}
+		return pub
 	}
 	addr := strings.TrimSpace(cfg.Addr)
 	if controller != nil {

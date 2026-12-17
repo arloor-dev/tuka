@@ -59,7 +59,7 @@ func main() {
 	go func() {
 		serveErr <- srv.ServeTLS(ln, "", "")
 	}()
-	logger.Info("tuka-relay listening on HTTPS", "addr", ln.Addr().String(), "instances", len(cfg.Instances))
+	logger.Info("tuka-relay listening on HTTPS", "addr", ln.Addr().String(), "allow_anonymous", cfg.AllowAnonymous, "access_tokens", len(cfg.AccessTokens), "allowed_ids", len(cfg.AllowedIDs))
 
 	exitCode := 0
 	select {

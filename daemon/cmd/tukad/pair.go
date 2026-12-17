@@ -19,13 +19,13 @@ func pairCommand(args []string) (string, error) {
 	flags := flag.NewFlagSet("tukad pair", flag.ContinueOnError)
 	flags.Usage = func() {
 		fmt.Fprintln(flags.Output(), "Usage: tukad pair [--data-dir DIR] [--ttl DURATION]")
-		fmt.Fprintln(flags.Output(), "Print a one-time Relay V2 link from the running desktop daemon. Expires in 5 minutes by default (--ttl accepts 1m to 720h) and replaces any unused link.")
+		fmt.Fprintln(flags.Output(), "Print a one-time Relay V2 link from the running desktop daemon. Each link expires in 4 hours by default and replaces any unused link. Unused links are held in memory and expire when tukad restarts.")
 		flags.PrintDefaults()
 	}
 	var client computerclient.Client
 	flags.StringVar(&client.DataDir, "data-dir", firstNonEmpty(os.Getenv("TUKA_DATA_DIR"), defaultAppDataDir()), "Tuka daemon data directory")
-	ttlRaw := "5m"
-	flags.StringVar(&ttlRaw, "ttl", "5m", "Pairing link lifetime, from 1m to 720h (e.g. 30m, 24h)")
+	var ttlRaw string
+	flags.StringVar(&ttlRaw, "ttl", fmt.Sprintf("%dh", api.DefaultCLIPairingTTL/time.Hour), "Pairing link lifetime, from 1m to 720h (e.g. 30m, 24h)")
 	if err := flags.Parse(args); err != nil {
 		return "", err
 	}
@@ -46,7 +46,7 @@ func pairCommand(args []string) (string, error) {
 		return "", err
 	}
 	tunnel := settings.Settings.RemoteAccess.Tunnel
-	if tunnel == nil || !tunnel.Enabled || !tunnel.E2EE {
+	if tunnel == nil || !tunnel.Enabled {
 		return "", errors.New("请先在桌面端「设置 → 远程访问」启用公网中继 V2")
 	}
 	var status struct {
@@ -78,7 +78,7 @@ func pairCommand(args []string) (string, error) {
 	}
 	q, err := url.ParseQuery(u.RawQuery)
 	if err != nil || len(q["v"]) != 1 || q.Get("v") != "2" || q.Has("token") ||
-		len(q["pair"]) != 1 || !localsettings.IsValidTunnelSecret(q.Get("pair")) ||
+		len(q["pair"]) != 1 || !localsettings.IsValidHex64(q.Get("pair")) ||
 		len(q["url"]) != 1 || q.Get("url") == "" || q.Get("url") != tunnel.PublicBaseURL {
 		return "", invalid
 	}

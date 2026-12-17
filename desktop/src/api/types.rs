@@ -612,8 +612,6 @@ pub struct TunnelSettingsView {
     #[serde(default)]
     pub devices: std::collections::BTreeMap<String, PairedDevice>,
     #[serde(default)]
-    pub e2ee: bool,
-    #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
     pub relay_url: String,
@@ -622,9 +620,9 @@ pub struct TunnelSettingsView {
     #[serde(default)]
     pub public_base_url: String,
     #[serde(default)]
-    pub has_secret: bool,
+    pub has_access_token: bool,
     #[serde(default)]
-    pub secret_masked: String,
+    pub access_token_masked: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -678,13 +676,6 @@ pub struct RemoteRuntimeStatus {
     pub last_error: String,
     #[serde(default)]
     pub tunnel: TunnelRuntimeStatus,
-}
-
-#[derive(Clone, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct TunnelSecretReveal {
-    #[serde(default)]
-    pub secret: String,
 }
 
 #[derive(Clone, Deserialize, Default)]
@@ -1144,7 +1135,7 @@ pub struct WorkspaceGitDiff {
 mod tests {
     use super::{
         ModelsResponse, OpenAiOAuthStatus, ProviderCatalog, ProviderView, PublicSettings,
-        RemoteAccessSettingsView, RemoteRuntimeStatus, RunEventsResponse, TunnelSecretReveal,
+        RemoteAccessSettingsView, RemoteRuntimeStatus, RunEventsResponse,
     };
 
     #[test]
@@ -1166,16 +1157,17 @@ mod tests {
         assert!(old_remote.enabled);
         assert!(!old_remote.tunnel.enabled);
         assert!(old_remote.tunnel.relay_url.is_empty());
-        assert!(!old_remote.tunnel.has_secret);
+        assert!(!old_remote.tunnel.has_access_token);
 
         let view: RemoteAccessSettingsView = serde_json::from_str(
-            r#"{"enabled":false,"tunnel":{"enabled":true,"relayUrl":"wss://relay.example.com","instanceId":"home-pc","hasSecret":true,"secretMasked":"012••••cdef"}}"#,
+            r#"{"enabled":false,"tunnel":{"enabled":true,"relayUrl":"wss://relay.example.com","instanceId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","hasAccessToken":true,"accessTokenMasked":"012••••cdef"}}"#,
         )
         .unwrap();
         assert!(!view.enabled);
         assert!(view.tunnel.enabled);
-        assert_eq!(view.tunnel.instance_id, "home-pc");
-        assert_eq!(view.tunnel.secret_masked, "012••••cdef");
+        assert_eq!(view.tunnel.instance_id, "a".repeat(64));
+        assert!(view.tunnel.has_access_token);
+        assert_eq!(view.tunnel.access_token_masked, "012••••cdef");
 
         let old_status: RemoteRuntimeStatus = serde_json::from_str(
             r#"{"state":"listening","enabled":true,"addr":"127.0.0.1:18789"}"#,
@@ -1186,15 +1178,11 @@ mod tests {
         assert!(old_status.tunnel.connected_at.is_empty());
 
         let status: RemoteRuntimeStatus = serde_json::from_str(
-            r#"{"state":"disabled","enabled":false,"tunnel":{"state":"connected","relayUrl":"wss://relay.example.com","instanceId":"home-pc","connectedAt":"2026-12-16T08:00:00Z","lastError":""}}"#,
+            r#"{"state":"disabled","enabled":false,"tunnel":{"state":"connected","relayUrl":"wss://relay.example.com","instanceId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","connectedAt":"2026-12-16T08:00:00Z","lastError":""}}"#,
         )
         .unwrap();
         assert_eq!(status.tunnel.state, "connected");
         assert_eq!(status.tunnel.connected_at, "2026-12-16T08:00:00Z");
-
-        let reveal: TunnelSecretReveal =
-            serde_json::from_str(r#"{"secret":"0123456789abcdef"}"#).unwrap();
-        assert_eq!(reveal.secret, "0123456789abcdef");
     }
 
     #[test]

@@ -578,8 +578,6 @@ func NewServer(cfg Config) (*Server, error) {
 	mux.HandleFunc("DELETE /api/chat/remote/devices/{id}", server.relayDevices)
 	mux.HandleFunc("POST /api/chat/remote/token/reveal", server.revealRemoteToken)
 	mux.HandleFunc("POST /api/chat/remote/token/rotate", server.rotateRemoteToken)
-	mux.HandleFunc("POST /api/chat/remote/tunnel/secret/reveal", server.revealTunnelSecret)
-	mux.HandleFunc("POST /api/chat/remote/tunnel/secret/rotate", server.rotateTunnelSecret)
 	mux.HandleFunc("POST /api/chat/media-ticket", server.issueMediaTicket)
 	mux.HandleFunc("GET /api/chat/events", server.streamGlobalEvents)
 	mux.HandleFunc("GET /api/chat/models", server.listModels)

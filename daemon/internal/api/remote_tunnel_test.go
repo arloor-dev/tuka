@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -49,13 +50,13 @@ func (f *fakeRemoteController) applyCount() int {
 	return len(f.applies)
 }
 
-func (f *fakeRemoteController) lastSecret() string {
+func (f *fakeRemoteController) lastAccessToken() string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if len(f.applies) == 0 {
 		return ""
 	}
-	return f.applies[len(f.applies)-1].Tunnel.Secret
+	return f.applies[len(f.applies)-1].Tunnel.AccessToken
 }
 
 func TestTunnelSettingsAPIAndRedaction(t *testing.T) {
@@ -84,9 +85,7 @@ func TestTunnelSettingsAPIAndRedaction(t *testing.T) {
 		t.Fatalf("missing/disabled tunnel view: %+v", ra)
 	}
 
-	// Local PUT enables tunnel only; token and secret are generated and secret
-	// never appears in the settings response.
-	body := `{"remoteAccess":{"enabled":false,"publicBaseUrl":"https://relay.example.com/i/home-pc","tunnel":{"enabled":true,"relayUrl":"wss://relay.example.com","instanceId":"home-pc"}}}`
+	body := `{"remoteAccess":{"enabled":false,"tunnel":{"enabled":true,"relayUrl":"wss://relay.example.com","accessToken":"test-only-access-token"}}}`
 	req = httptest.NewRequest(http.MethodPut, "/api/chat/settings", strings.NewReader(body))
 	req.Header.Set("Authorization", "Bearer "+localKey)
 	rec = httptest.NewRecorder()
@@ -99,29 +98,26 @@ func TestTunnelSettingsAPIAndRedaction(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !cfg.Tunnel.Enabled || cfg.Enabled {
-		t.Fatalf("unexpected config after PUT: %+v", cfg)
+		t.Fatal("unexpected config after PUT")
 	}
-	if !localsettings.IsValidTunnelSecret(cfg.Tunnel.Secret) || len(cfg.Token) < 32 {
-		t.Fatalf("missing generated credentials: %+v", cfg)
+	if cfg.Tunnel.AccessToken != "test-only-access-token" || cfg.Tunnel.Identity == "" || len(cfg.Token) < 32 {
+		t.Fatal("missing generated credentials")
 	}
-	if strings.Contains(rec.Body.String(), cfg.Tunnel.Secret) || strings.Contains(rec.Body.String(), cfg.Token) {
-		t.Fatalf("settings response leaked credentials: %s", rec.Body.String())
+	if strings.Contains(rec.Body.String(), cfg.Tunnel.AccessToken) || strings.Contains(rec.Body.String(), cfg.Token) {
+		t.Fatal("settings response leaked credentials")
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &wrap); err != nil {
 		t.Fatal(err)
 	}
 	ra = wrap.Settings["remoteAccess"].(map[string]any)
 	tunnelView = ra["tunnel"].(map[string]any)
-	if tunnelView["enabled"] != true || tunnelView["hasSecret"] != true || tunnelView["secretMasked"] == "" {
+	if tunnelView["enabled"] != true || tunnelView["hasAccessToken"] != true || tunnelView["accessTokenMasked"] != "tes••••oken" {
 		t.Fatalf("unexpected tunnel view after enable: %+v", tunnelView)
 	}
-	if _, exists := tunnelView["secret"]; exists {
-		t.Fatalf("raw secret field must not exist: %+v", tunnelView)
+	if _, exists := tunnelView["accessToken"]; exists {
+		t.Fatal("unexpected raw access token field")
 	}
-	if _, exists := tunnelView["hasSecret"]; !exists {
-		t.Fatalf("missing hasSecret: %+v", tunnelView)
-	}
-	if ctrl.applyCount() == 0 || ctrl.lastSecret() != cfg.Tunnel.Secret {
+	if ctrl.applyCount() == 0 || ctrl.lastAccessToken() != cfg.Tunnel.AccessToken {
 		t.Fatalf("remote controller was not applied with persisted config: count=%d", ctrl.applyCount())
 	}
 	var putResp map[string]any
@@ -138,7 +134,7 @@ func TestTunnelSettingsAPIAndRedaction(t *testing.T) {
 	}
 
 	// Invalid config maps to 400 invalid_argument and does not change stored config.
-	badBody := `{"remoteAccess":{"publicBaseUrl":"http://insecure.example.com","tunnel":{"enabled":true,"relayUrl":"wss://relay.example.com","instanceId":"home-pc"}}}`
+	badBody := `{"remoteAccess":{"tunnel":{"enabled":true,"relayUrl":"http://insecure.example.com"}}}`
 	req = httptest.NewRequest(http.MethodPut, "/api/chat/settings", strings.NewReader(badBody))
 	req.Header.Set("Authorization", "Bearer "+localKey)
 	rec = httptest.NewRecorder()
@@ -153,12 +149,12 @@ func TestTunnelSettingsAPIAndRedaction(t *testing.T) {
 		t.Fatalf("invalid config error body=%s", rec.Body.String())
 	}
 	after, _ := store.RemoteAccess(context.Background())
-	if after.Tunnel.Secret != cfg.Tunnel.Secret || after.PublicBaseURL != cfg.PublicBaseURL {
+	if after.Tunnel.AccessToken != cfg.Tunnel.AccessToken || after.PublicBaseURL != cfg.PublicBaseURL {
 		t.Fatal("failed validation mutated persisted config")
 	}
 
 	// Local remote status includes tunnel fields from the controller.
-	ctrl.status.Tunnel = TunnelStatus{State: "connected", RelayURL: "wss://relay.example.com", InstanceID: "home-pc", ConnectedAt: "2026-12-16T08:00:00Z"}
+	ctrl.status.Tunnel = TunnelStatus{State: "connected", RelayURL: "wss://relay.example.com", InstanceID: cfg.Tunnel.InstanceID, ConnectedAt: "2026-12-16T08:00:00Z"}
 	req = httptest.NewRequest(http.MethodGet, "/api/chat/remote/status", nil)
 	req.Header.Set("Authorization", "Bearer "+localKey)
 	rec = httptest.NewRecorder()
@@ -177,7 +173,7 @@ func TestTunnelSettingsAPIAndRedaction(t *testing.T) {
 	}
 }
 
-func TestTunnelSecretRevealRotateAndRemoteScope(t *testing.T) {
+func TestRemovedTunnelRoutesAndRemoteScope(t *testing.T) {
 	srv, localKey, _, _ := newTestPhase1Server(t, false)
 	store := srv.cfg.Settings
 	ctrl := &fakeRemoteController{status: RemoteStatus{State: "disabled", Addr: localsettings.DefaultRemoteAddr, Tunnel: TunnelStatus{State: "disabled"}}}
@@ -188,63 +184,24 @@ func TestTunnelSecretRevealRotateAndRemoteScope(t *testing.T) {
 		Enabled:       boolPtr(false),
 		PublicBaseURL: strPtr("https://relay.example.com"),
 		Tunnel: &localsettings.TunnelUpdateRequest{
-			Enabled:    boolPtr(true),
-			RelayURL:   strPtr("wss://relay.example.com"),
-			InstanceID: strPtr("home-pc"),
+			Enabled:     boolPtr(true),
+			RelayURL:    strPtr("wss://relay.example.com"),
+			AccessToken: strPtr("test-only-access-token"),
 		},
 	}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	cfg, _ := store.RemoteAccess(context.Background())
-
-	// Reveal local admin.
-	req := httptest.NewRequest(http.MethodPost, "/api/chat/remote/tunnel/secret/reveal", nil)
-	req.Header.Set("Authorization", "Bearer "+localKey)
-	rec := httptest.NewRecorder()
-	srv.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("reveal status=%d body=%s", rec.Code, rec.Body.String())
+	for _, op := range []string{"reveal", "rotate"} {
+		req := httptest.NewRequest(http.MethodPost, "/api/chat/remote/tunnel/secret/"+op, nil)
+		req.Header.Set("Authorization", "Bearer "+localKey)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("removed route %s: %d", op, rec.Code)
+		}
 	}
-	if rec.Header().Get("Cache-Control") != "no-store" {
-		t.Fatalf("reveal missing Cache-Control no-store: %q", rec.Header().Get("Cache-Control"))
-	}
-	var revealed struct {
-		Secret string `json:"secret"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &revealed); err != nil {
-		t.Fatal(err)
-	}
-	if revealed.Secret != cfg.Tunnel.Secret {
-		t.Fatalf("revealed secret mismatch")
-	}
-
-	// Rotate local admin rotates and applies config.
-	appliesBefore := ctrl.applyCount()
-	req = httptest.NewRequest(http.MethodPost, "/api/chat/remote/tunnel/secret/rotate", nil)
-	req.Header.Set("Authorization", "Bearer "+localKey)
-	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("rotate status=%d body=%s", rec.Code, rec.Body.String())
-	}
-	if rec.Header().Get("Cache-Control") != "no-store" {
-		t.Fatalf("rotate missing Cache-Control no-store")
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &revealed); err != nil {
-		t.Fatal(err)
-	}
-	if !localsettings.IsValidTunnelSecret(revealed.Secret) || revealed.Secret == cfg.Tunnel.Secret {
-		t.Fatalf("rotated secret invalid/unexpected")
-	}
-	after, _ := store.RemoteAccess(context.Background())
-	if after.Tunnel.Secret != revealed.Secret {
-		t.Fatal("rotated secret not persisted")
-	}
-	if ctrl.applyCount() <= appliesBefore || ctrl.lastSecret() != revealed.Secret {
-		t.Fatal("rotate did not reconnect configured tunnel")
-	}
-
 	// Remote scope: remote settings must omit tunnel; management endpoints 403.
 	srv.SetRemoteRuntime(cfg.Token, nil)
 	remote := func(method, path, body string) *httptest.ResponseRecorder {
@@ -258,8 +215,6 @@ func TestTunnelSecretRevealRotateAndRemoteScope(t *testing.T) {
 		{http.MethodGet, "/api/chat/remote/status", ""},
 		{http.MethodPost, "/api/chat/remote/token/reveal", ""},
 		{http.MethodPost, "/api/chat/remote/token/rotate", ""},
-		{http.MethodPost, "/api/chat/remote/tunnel/secret/reveal", ""},
-		{http.MethodPost, "/api/chat/remote/tunnel/secret/rotate", ""},
 		{http.MethodPut, "/api/chat/settings", `{"remoteAccess":{"enabled":false}}`},
 	} {
 		w := remote(tc.method, tc.path, tc.body)
@@ -274,70 +229,20 @@ func TestTunnelSecretRevealRotateAndRemoteScope(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("remote get settings status=%d body=%s", w.Code, w.Body.String())
 	}
-	if strings.Contains(w.Body.String(), `"tunnel"`) || strings.Contains(w.Body.String(), after.Tunnel.Secret) {
-		t.Fatalf("remote settings leaked tunnel config: %s", w.Body.String())
+	if strings.Contains(w.Body.String(), `"tunnel"`) || strings.Contains(w.Body.String(), cfg.Tunnel.AccessToken) {
+		t.Fatal("remote settings leaked tunnel config")
 	}
 	w = remote(http.MethodPut, "/api/chat/settings", `{"defaultModel":""}`)
 	// Empty default model is rejected; use a read-only path response check instead:
 	// the 400 doesn't include tunnel info either.
-	if strings.Contains(w.Body.String(), `"tunnel"`) || strings.Contains(w.Body.String(), after.Tunnel.Secret) {
-		t.Fatalf("remote settings error leaked tunnel config: %s", w.Body.String())
+	if strings.Contains(w.Body.String(), `"tunnel"`) || strings.Contains(w.Body.String(), cfg.Tunnel.AccessToken) {
+		t.Fatal("remote settings error leaked tunnel config")
 	}
 
-	// CORS static origins remain only env/loopback; persisted origins are applied dynamically.
-	if !srv.isOriginAllowed("https://web.example.com") {
-		// loopback only by default; not an assertion of failure.
-	}
 }
 
 func boolPtr(v bool) *bool    { return &v }
 func strPtr(v string) *string { return &v }
-
-func TestTunnelSecretConcurrentOperationsRemainConsistent(t *testing.T) {
-	srv, localKey, _, _ := newTestPhase1Server(t, false)
-	store := srv.cfg.Settings
-	ctrl := &fakeRemoteController{status: RemoteStatus{State: "disabled", Addr: localsettings.DefaultRemoteAddr, Tunnel: TunnelStatus{State: "disabled"}}}
-	srv.SetRemoteController(ctrl)
-	_, err := store.Update(context.Background(), localsettings.UpdateRequest{RemoteAccess: &localsettings.RemoteAccessUpdateRequest{
-		Enabled:       boolPtr(false),
-		PublicBaseURL: strPtr("https://relay.example.com"),
-		Tunnel: &localsettings.TunnelUpdateRequest{
-			Enabled:    boolPtr(true),
-			RelayURL:   strPtr("wss://relay.example.com"),
-			InstanceID: strPtr("home-pc"),
-		},
-	}})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	var wg sync.WaitGroup
-	for i := 0; i < 12; i++ {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			path := "/api/chat/remote/tunnel/secret/reveal"
-			if i%2 == 1 {
-				path = "/api/chat/remote/tunnel/secret/rotate"
-			}
-			req := httptest.NewRequest(http.MethodPost, path, nil)
-			req.Header.Set("Authorization", "Bearer "+localKey)
-			rec := httptest.NewRecorder()
-			srv.ServeHTTP(rec, req)
-			if rec.Code != http.StatusOK {
-				t.Errorf("%s status=%d body=%s", path, rec.Code, rec.Body.String())
-			}
-		}(i)
-	}
-	wg.Wait()
-	cfg, err := store.RemoteAccess(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ctrl.lastSecret() != cfg.Tunnel.Secret {
-		t.Fatalf("runtime applied stale tunnel secret: applied=%q stored=%q", ctrl.lastSecret(), cfg.Tunnel.Secret)
-	}
-}
 
 func TestRemoteTokenRevealAndRotateReturnIndependentRelayAndLANPairingURIs(t *testing.T) {
 	srv, localKey, _, _ := newTestPhase1Server(t, false)
@@ -350,10 +255,8 @@ func TestRemoteTokenRevealAndRotateReturnIndependentRelayAndLANPairingURIs(t *te
 		Addr:          strPtr("0.0.0.0:18789"),
 		PublicBaseURL: strPtr("https://home.example.com"),
 		Tunnel: &localsettings.TunnelUpdateRequest{
-			Enabled:       boolPtr(true),
-			RelayURL:      strPtr("https://relay.example.com"),
-			InstanceID:    strPtr("mac-pro"),
-			PublicBaseURL: strPtr(""),
+			Enabled:  boolPtr(true),
+			RelayURL: strPtr("https://relay.example.com"),
 		},
 	}})
 	if err != nil {
@@ -374,20 +277,19 @@ func TestRemoteTokenRevealAndRotateReturnIndependentRelayAndLANPairingURIs(t *te
 	if err := json.Unmarshal(rec.Body.Bytes(), &revealed); err != nil {
 		t.Fatal(err)
 	}
-	if revealed["relayBaseUrl"] != "https://relay.example.com/i/mac-pro" {
+	cfg, _ := store.RemoteAccess(t.Context())
+	if revealed["relayBaseUrl"] != "https://relay.example.com/i/"+cfg.Tunnel.InstanceID {
 		t.Fatalf("relayBaseUrl=%q", revealed["relayBaseUrl"])
 	}
 	if revealed["lanBaseUrl"] != "https://home.example.com" {
 		t.Fatalf("lanBaseUrl=%q", revealed["lanBaseUrl"])
 	}
-	if !strings.Contains(revealed["relayConnectUrl"], revealed["token"]) || !strings.Contains(revealed["lanConnectUrl"], revealed["token"]) {
-		t.Fatalf("both pairing URIs must share the same token: %+v", revealed)
-	}
-	if revealed["relayConnectUrl"] == revealed["lanConnectUrl"] {
-		t.Fatalf("relay and lan pairing URIs must point to distinct URLs: %+v", revealed)
+	relay, _ := url.Parse(revealed["relayConnectUrl"])
+	lan, _ := url.Parse(revealed["lanConnectUrl"])
+	if relay.Query().Get("v") != "2" || relay.Query().Has("token") || !localsettings.IsValidHex64(relay.Query().Get("pair")) || lan.Query().Get("v") != "1" || lan.Query().Get("token") != cfg.Token {
+		t.Fatal("incorrect pairing credentials")
 	}
 
-	// Rotate updates the shared token in both URIs simultaneously.
 	req = httptest.NewRequest(http.MethodPost, "/api/chat/remote/token/rotate", nil)
 	req.Header.Set("Authorization", "Bearer "+localKey)
 	rec = httptest.NewRecorder()
@@ -402,7 +304,7 @@ func TestRemoteTokenRevealAndRotateReturnIndependentRelayAndLANPairingURIs(t *te
 	if rotated["token"] == revealed["token"] || len(rotated["token"]) < 32 {
 		t.Fatalf("rotate did not change token")
 	}
-	if !strings.Contains(rotated["relayConnectUrl"], rotated["token"]) || !strings.Contains(rotated["lanConnectUrl"], rotated["token"]) {
-		t.Fatalf("rotated URIs do not share the new token: %+v", rotated)
+	if strings.Contains(rotated["relayConnectUrl"], rotated["token"]) || rotated["relayConnectUrl"] == revealed["relayConnectUrl"] || !strings.Contains(rotated["lanConnectUrl"], rotated["token"]) {
+		t.Fatal("incorrect rotated links")
 	}
 }

@@ -81,12 +81,17 @@ if [[ "$SKIP_REMOTE" != "1" ]]; then
 set -euo pipefail
 compose=$1
 service=$2
-env_file=/etc/stock-stack/tuka-tunnel.env
 dc=(docker compose -f "$compose")
 # Read only the public hostname and certificate mount. Never print the full config.
-tls_config=$("${dc[@]}" config --format json "$service" | python3 -c '
-import json, sys
+tls_config=$("${dc[@]}" config --no-env-resolution --format json "$service" | python3 -c '
+import json, os, stat, sys
 service = json.load(sys.stdin)["services"][sys.argv[1]]
+for entry in service.get("env_file", []):
+    path = entry if isinstance(entry, str) else entry["path"]
+    if isinstance(entry, dict) and not entry.get("required", True) and not os.path.exists(path):
+        continue
+    if not os.path.isfile(path) or stat.S_IMODE(os.stat(path).st_mode) != 0o600:
+        sys.exit("Expected relay env_file permissions 0600")
 mount, = (v for v in service["volumes"] if v["target"] == "/run/tuka-relay-tls")
 if mount["type"] != "bind" or not mount.get("read_only"):
     sys.exit("Expected a read-only relay TLS bind mount")
@@ -100,9 +105,8 @@ key=$tls_dir/key
 relay_uid=65532 # relay/Dockerfile
 if [[ ! "$server_name" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ || "$server_name" == relay.example.com ||
       "$tls_dir" != /* || "$tls_dir" == / || "$tls_dir" == *$'\n'* ]] ||
-   { [[ -e "$env_file" ]] && [[ $(stat -c %a "$env_file") != 600 ]]; } ||
    [[ ! -d "$tls_dir" || -L "$tls_dir" || ! -f "$cert" || -L "$cert" || ! -f "$key" || -L "$key" ]]; then
-  echo "[deploy] check Compose, tunnel env and proxy TLS paths in docs/deployment.md" >&2
+  echo "[deploy] check Compose and proxy TLS paths in docs/deployment.md" >&2
   exit 1
 fi
 

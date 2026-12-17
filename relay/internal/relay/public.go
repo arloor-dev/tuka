@@ -6,6 +6,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"crypto/x509"
 	"encoding/hex"
 	"io"
@@ -69,73 +70,116 @@ type meteredWriter struct {
 }
 
 func (w meteredWriter) Write(p []byte) (int, error) {
-	if err := w.quota.charge(w.ctx, len(p)); err != nil {
-		return 0, err
-	}
-	if err := w.global.charge(w.ctx, len(p)); err != nil {
-		return 0, err
+	if w.quota != nil {
+		if err := w.quota.charge(w.ctx, len(p)); err != nil {
+			return 0, err
+		}
+		if err := w.global.charge(w.ctx, len(p)); err != nil {
+			return 0, err
+		}
 	}
 	w.idle.Reset(2 * time.Minute)
 	return w.dst.Write(p)
 }
 
+// Always compare every configured digest, regardless of which token matched.
+func (r *Relay) tokenName(value string) string {
+	token, ok := strings.CutPrefix(value, "Bearer ")
+	if !ok {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(token))
+	var match string
+	for name, hash := range r.tokens {
+		if subtle.ConstantTimeCompare(sum[:], hash[:]) == 1 {
+			match = name
+		}
+	}
+	return match
+}
+
 func (r *Relay) handlePublic(w http.ResponseWriter, req *http.Request, path string) {
-	if req.Method != "GET" || req.URL.RawQuery != "" || req.Header.Get("Authorization") != "" {
+	if req.Method != http.MethodGet || req.URL.RawQuery != "" || req.URL.ForceQuery {
 		http.NotFound(w, req)
 		return
 	}
-	source := handshakeSourceIP(req, r.cfg.TrustProxy)
-	if !r.hsSource.allow(source) || !r.hsGlobal.allow("global") {
-		http.Error(w, "limited", 429)
-		return
-	}
-	if path == "/tunnel/v2/connect" {
-		if req.Header.Get("Origin") != "" || !tryAcquire(r.pending) {
-			http.Error(w, "unavailable", 503)
+	auth := req.Header.Values("Authorization")
+	var id, tokenName, source string
+	if path == tunnelConnectPath {
+		for _, origin := range req.Header.Values("Origin") {
+			if origin != "" {
+				http.NotFound(w, req)
+				return
+			}
+		}
+		if len(auth) == 1 {
+			tokenName = r.tokenName(auth[0])
+		}
+		if tokenName == "" && (len(auth) != 0 || (!r.cfg.AllowAnonymous && len(r.cfg.AllowedIDs) == 0)) {
+			writeRelayError(w, http.StatusUnauthorized, "unauthorized", "unauthorized")
 			return
 		}
-		defer func() { <-r.pending }()
-		r.register(w, req, source)
-		return
+	} else {
+		id = strings.TrimSuffix(strings.TrimPrefix(path, "/i/"), "/e2e")
+		if len(auth) != 0 || !ValidateDeviceID(id) {
+			http.NotFound(w, req)
+			return
+		}
 	}
-	id := strings.TrimSuffix(strings.TrimPrefix(path, "/i/"), "/e2e")
-	if !ValidateSecret(id) {
-		http.NotFound(w, req)
+	if r.cfg.AllowAnonymous {
+		source = handshakeSourceIP(req, r.cfg.TrustProxy)
+		if !r.hsSource.allow(source) || !r.hsGlobal.allow("global") {
+			http.Error(w, "limited", 429)
+			return
+		}
+	}
+	if path == tunnelConnectPath {
+		if r.cfg.AllowAnonymous {
+			if !tryAcquire(r.pending) {
+				http.Error(w, "unavailable", 503)
+				return
+			}
+			defer func() { <-r.pending }()
+		}
+		r.register(w, req, source, tokenName)
 		return
 	}
 	r.lifecycleMu.Lock()
 	s := r.public[id]
-	if r.clients[source] >= 16 {
-		r.lifecycleMu.Unlock()
-		http.Error(w, "busy", 503)
-		return
-	}
-	if s != nil {
-		r.clients[source]++
-	}
-	r.lifecycleMu.Unlock()
 	if s == nil {
+		r.lifecycleMu.Unlock()
 		http.Error(w, "offline", 503)
 		return
 	}
-	defer func() {
-		r.lifecycleMu.Lock()
-		r.clients[source]--
-		if r.clients[source] == 0 {
-			delete(r.clients, source)
+	if r.cfg.AllowAnonymous {
+		if r.clients[source] >= 16 {
+			r.lifecycleMu.Unlock()
+			http.Error(w, "busy", 503)
+			return
 		}
-		r.lifecycleMu.Unlock()
-	}()
-	if !tryAcquire(r.globalSem) {
-		http.Error(w, "busy", 503)
-		return
+		r.clients[source]++
 	}
-	defer func() { <-r.globalSem }()
-	if !tryAcquire(s.instance.sem) {
-		http.Error(w, "busy", 503)
-		return
+	r.lifecycleMu.Unlock()
+	if r.cfg.AllowAnonymous {
+		defer func() {
+			r.lifecycleMu.Lock()
+			r.clients[source]--
+			if r.clients[source] == 0 {
+				delete(r.clients, source)
+			}
+			r.lifecycleMu.Unlock()
+		}()
+		if !tryAcquire(r.globalSem) {
+			http.Error(w, "busy", 503)
+			return
+		}
+		defer func() { <-r.globalSem }()
+		if !tryAcquire(s.sem) {
+			http.Error(w, "busy", 503)
+			return
+		}
+		defer func() { <-s.sem }()
 	}
-	defer func() { <-s.instance.sem }()
 	// Browsers may connect from any Tuka origin. No ambient credentials are used.
 	ws, err := websocket.Accept(w, req, &websocket.AcceptOptions{InsecureSkipVerify: true, CompressionMode: websocket.CompressionDisabled})
 	if err != nil {
@@ -167,7 +211,7 @@ func (r *Relay) handlePublic(w http.ResponseWriter, req *http.Request, path stri
 	<-done
 }
 
-func (r *Relay) register(w http.ResponseWriter, req *http.Request, source string) {
+func (r *Relay) register(w http.ResponseWriter, req *http.Request, source, tokenName string) {
 	ws, err := websocket.Accept(w, req, nil)
 	if err != nil {
 		return
@@ -178,7 +222,7 @@ func (r *Relay) register(w http.ResponseWriter, req *http.Request, source string
 			ws.CloseNow()
 		}
 	}()
-	ctx, cancel := context.WithTimeout(r.ctx, 5*time.Second)
+	ctx, cancel := context.WithTimeout(r.ctx, r.cfg.HandshakeTimeout)
 	defer cancel()
 	ws.SetReadLimit(256)
 	nonce := make([]byte, 32)
@@ -205,7 +249,16 @@ func (r *Relay) register(w http.ResponseWriter, req *http.Request, source string
 	}
 	hash := sha256.Sum256(der)
 	id := hex.EncodeToString(hash[:])
-	if !r.hsInstance.allow(id) {
+	auth := "anonymous"
+	if _, allowed := r.cfg.AllowedIDs[id]; tokenName != "" {
+		auth = "token:" + tokenName
+	} else if allowed {
+		auth = "allowlist"
+	} else if !r.cfg.AllowAnonymous {
+		ws.Close(websocket.StatusPolicyViolation, "unauthorized")
+		return
+	}
+	if r.cfg.AllowAnonymous && !r.hsInstance.allow(id) {
 		return
 	}
 
@@ -222,30 +275,33 @@ func (r *Relay) register(w http.ResponseWriter, req *http.Request, source string
 		r.lifecycleMu.Unlock()
 		return
 	}
-	quota := r.usage[id]
-	if quota == nil {
-		if !r.enrollment.allow(source) {
-			r.lifecycleMu.Unlock()
-			return
-		}
-		if len(r.usage) >= 8192 {
-			for k, b := range r.usage {
-				if r.public[k] == nil {
-					b.mu.Lock()
-					expired := time.Now().After(b.expires)
-					b.mu.Unlock()
-					if expired {
-						delete(r.usage, k)
-					}
-				}
-			}
-			if len(r.usage) >= 8192 {
+	var quota *budget
+	if r.cfg.AllowAnonymous {
+		quota = r.usage[id]
+		if quota == nil {
+			if !r.enrollment.allow(source) {
 				r.lifecycleMu.Unlock()
 				return
 			}
+			if len(r.usage) >= 8192 {
+				for k, b := range r.usage {
+					if r.public[k] == nil {
+						b.mu.Lock()
+						expired := time.Now().After(b.expires)
+						b.mu.Unlock()
+						if expired {
+							delete(r.usage, k)
+						}
+					}
+				}
+				if len(r.usage) >= 8192 {
+					r.lifecycleMu.Unlock()
+					return
+				}
+			}
+			quota = &budget{expires: time.Now().Add(24 * time.Hour)}
+			r.usage[id] = quota
 		}
-		quota = &budget{expires: time.Now().Add(24 * time.Hour)}
-		r.usage[id] = quota
 	}
 	r.lifecycleMu.Unlock()
 	if ws.Write(ctx, websocket.MessageBinary, hash[:]) != nil {
@@ -261,10 +317,14 @@ func (r *Relay) register(w http.ResponseWriter, req *http.Request, source string
 	if err != nil {
 		return
 	}
-	inst := &instanceState{id: id, sem: make(chan struct{}, min(8, r.cfg.MaxStreamsPerInstance))}
-	s := newSession(r, inst, ws, conn, ym, sessionCtx, release)
-	s.source = source
-	s.quota = quota
+	s := &session{
+		id: id, relay: r, ctx: sessionCtx, cancel: release,
+		ws: ws, netConn: conn, ymx: ym, source: source, quota: quota,
+	}
+	if r.cfg.AllowAnonymous {
+		s.sem = make(chan struct{}, min(8, r.cfg.MaxStreamsPerInstance))
+		s.openSem = make(chan struct{}, r.cfg.MaxOpenWait)
+	}
 	r.lifecycleMu.Lock()
 	if !r.hasCapacity(id, source) {
 		r.lifecycleMu.Unlock()
@@ -279,12 +339,19 @@ func (r *Relay) register(w http.ResponseWriter, req *http.Request, source string
 	if old != nil {
 		old.close()
 	}
+	r.cfg.Logger.Info("tunnel connected", "instance", id, "auth", auth)
 	go r.superviseSession(s)
 }
 
 // Caller holds lifecycleMu. A reconnect replaces the previous session.
 func (r *Relay) hasCapacity(id, source string) bool {
-	if r.shuttingDown.Load() || (r.public[id] == nil && len(r.public) >= 512) {
+	if r.shuttingDown.Load() {
+		return false
+	}
+	if !r.cfg.AllowAnonymous {
+		return true
+	}
+	if r.public[id] == nil && len(r.public) >= 512 {
 		return false
 	}
 	count := 0
