@@ -90,10 +90,12 @@ python scripts/generate-icons.py
 | 模块 | 开发启动 | 测试 / 构建验证 | 注意事项 |
 | --- | --- | --- | --- |
 | `daemon/` | `.\scripts\dev.ps1` 或 `./scripts/dev.sh` | `cd daemon && go test -gcflags="all=-N -l" ./...` | macOS 路径断言差异可加 `TMPDIR=/private/tmp` |
-| `desktop/` | 同上 | `cd desktop && cargo test --offline` | 依赖本机已安装 Go（用于自动编译 `tukad`） |
+| `desktop/` | 同上 | `python3 scripts/test-desktop.py smoke` / `regression` | 通过 SSH 在原生测试机隔离构建，离线夹具不启动 `tukad` |
 | `android-bff/` | `cd android-bff && cargo run` | `cd android-bff && cargo test --locked` | `.cargo/config.toml` 默认 `SQLX_OFFLINE=true`；如本机设置了 `HTTP_PROXY`，跑 TLS E2E 测试前需清空代理环境变量 |
 | `web/` | `npm run web:dev` | `npm run web:typecheck && npm run web:build` | 首次运行先在 `web/` 执行 `npm ci` |
 | `android/` | `npm run android:debug:device` | `cd android && .\gradlew.bat testProdDebugUnitTest` | 默认云端目标经 `android-bff` 登录态代理访问；严禁向 APK 注入任何 `tukad` 静态 Token |
+
+桌面端分级回归、版本配对和长稳规范见 [`desktop/references/desktop-app-testing.md`](desktop/references/desktop-app-testing.md)。macOS UI、回归和性能只在 `ssh macmini` 执行，全程用 `caffeinate -diu` 保持测试机唤醒（统一入口自动处理，手动测试也须使用）。Windows 使用 `ssh windows` 的交互桌面。本机可用 `--dry-run` 和 `python3 -m unittest discover -s scripts/desktop_tests`，不得将诊断短测当作正式验收。
 
 Android 端到端真机/模拟器测试规范见 [`android/references/android-app-testing.md`](android/references/android-app-testing.md)。
 

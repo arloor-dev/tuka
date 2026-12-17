@@ -1,0 +1,81 @@
+# 桌面端测试规范
+
+从仓库根目录运行 [`scripts/test-desktop.py`](../../scripts/test-desktop.py)。控制端只打包、编排、收报告，不启动桌面程序。默认同时发给 `ssh macmini` 和 `ssh windows`，**同一台测试机内串行**。任何 macOS UI、桌面回归或性能测试都只在 macmini 运行。不得为通过测试而改断言、降门槛、混入失焦样本或连接真实用户工作台。
+
+## 先选测试范围
+
+```sh
+# 不联网、不开窗：检查 Python 测试框架和实际矩阵
+python3 -m unittest discover -s scripts/desktop_tests -v
+python3 scripts/test-desktop.py full --dry-run
+
+# 快速检查 / 定向重测 / 完整功能回归
+python3 scripts/test-desktop.py smoke
+python3 scripts/test-desktop.py regression --suite selection table quote
+python3 scripts/test-desktop.py regression --platform windows --suite driver gallery accessibility
+python3 scripts/test-desktop.py regression --platform macos --suite accessibility
+python3 scripts/test-desktop.py regression
+
+# 快速检查采样链路，不能据此给性能结论
+python3 scripts/test-desktop.py performance --quick --scenes S3 idle
+# 正式比较工作区和本地已提交版本；HEAD 可替换成受信任的 tag 或 commit
+python3 scripts/test-desktop.py performance --baseline HEAD
+python3 scripts/test-desktop.py soak
+python3 scripts/test-desktop.py full --platform all --baseline HEAD
+```
+
+- 日常改动先跑 `smoke`（Debug 交互含负例 + Release 工作台含最终锚点），再按下表重测受影响模块。`--platform macos|windows|all` 适用于所有级别。单平台或选跑只代表所选范围。
+- GPUI、Kit、字体、布局或渲染器升级至少跑 `regression`；涉及滚动、输入延迟或重绘再跑 `performance`，涉及图片缓存、窗口生命周期再跑 `soak`。`full` 包含全部回归、正式性能和两版长稳，不允许缩时或裁剪。为完整双端矩阵预留约两小时，首次编译和环境重试另计。
+- `performance`、`full` 默认基线为 `HEAD`。如果桌面构建输入没有未提交变化，这相当于 **A/A 自检**，不是升级前后比较；验证已提交改动须显式指定旧提交。`soak` 默认只测工作区，加 `--baseline REF` 测两版。
+
+## 环境与隔离
+
+1. 控制端需要 Python 3.9+、Git 和可免交互连接指定测试机的 OpenSSH（含 SCP）。远端需有 `tar`、原生 Rust/Cargo、平台编译工具链和已缓存的依赖。在测试机可信的 `desktop/` 目录预先执行 `cargo fetch --locked`，基线也必须可离线构建。脚本不自动安装软件、改系统设置、切 Git 分支或发布构建。
+2. macmini 使用 `python3`、`~/.cargo/bin/cargo`、Swift、`caffeinate` 和已登录解锁的图形会话。Windows 使用 PowerShell 7 作为 SSH shell，`python.exe`、用户 Cargo、MSVC、Windows PowerShell 和任务计划服务。SSH 的 Session 0 不能代表交互桌面；入口用当前账号注册 `Interactive`、`Limited` 的一次性任务，结束后注销。不要保持远程桌面锁屏、切换显示器或抢占焦点；先停止其他构建、性能跟踪和 UI 测试。合成复制操作可能改变测试机剪贴板。
+3. 工作区快照来自 Git 列出的桌面构建输入（含未忽略、未跟踪的 Rust 源码和指定图标资源）；基线用本地 Git commit 的 `git archive`。仅传源码、清单、锁文件、资源和测试脚本，不传 `.git`、本机 `target`、凭据、真实会话或附件。只运行信任的代码：Cargo 构建脚本和测试具有测试机当前用户权限，目录隔离不是安全沙箱。
+4. 远端 `tuka-desktop-tests/<run-id>/` 中分开解包，按机加锁，共用该测试工具专属 Cargo 依赖缓存。每个构建都使用 `--locked --offline`；切换版本前刷新源文件时间，切换特性前复制产物并记录 SHA-256。每个回放使用独立临时目录，清除继承的测试开关，未开启的存在型开关不能写成 `0`。不启动 `tukad`，不安装或覆盖应用，不给正式窗口启用 Driver。
+
+### macOS 全程保持唤醒
+
+统一入口在 **macmini 上**使用 `/usr/bin/caffeinate -diu` 启动整个 Python 测试进程。构建、回放间隔、性能采样和长稳测试都在同一段防休眠期间，随进程退出自动释放，不设固定超时或常驻后台任务。它防止系统和显示器因空闲休眠，不能解锁已锁定的会话，也不替代焦点检查。
+
+手工排障也要在 macmini 上保持唤醒。单条命令加 `caffeinate -diu` 前缀；连续执行多条命令时，在 `ssh macmini` 会话内运行 `caffeinate -diu /bin/zsh -l`，完成后用 `exit` 退出该子 Shell。可从另一条 SSH 连接执行 `pmset -g assertions`，按测试进程 PID 核对 `PreventUserIdleSystemSleep` 和 `PreventUserIdleDisplaySleep`，不要误把其他任务的防休眠状态算作本次测试。
+
+## 功能矩阵
+
+`regression --suite` 后可写多个模块，不传时全部执行。场景和成功标记统一维护在 [`suites.py`](../../scripts/desktop_tests/suites.py)。
+
+| 模块 | 构建及关键断言 |
+|---|---|
+| `build` | `check --all-targets --features timeline-bench`、普通/无默认特性 Release、拒绝 `--ui-driver`、单独执行离线 `streaming_cpu_probe`。不执行依赖配对服务的 ignored 测试。 |
+| `unit` | 默认、`timeline-bench`、`--no-default-features` 三组 Rust 单测，记录通过和忽略数量。 |
+| `driver` | Debug `ui-driver` + `--ui-driver` + `GPUI_KIT_DRIVER=stdin`。按窗口 ID 和夹具内容绑定两窗；搜索、键盘/鼠标提问、中文补充、校验、复制、主题、灯箱、跨窗隔离，以及未启用、错误命令、超时负例。 |
+| `selection` | S6 `panes`、`1`、`edges`：主/子区域隔离、跨屏 300 块、边缘拖选及释放停滚。 |
+| `table` / `highlight` | S11 表格命中、换行、选择、复制、引用；S7 两千行异步高亮、锚点及原文复制。 |
+| `quote` / `stream` | S6 工作台：引用、草稿、焦点、撤销；离屏追加、历史锚点、尾部跟随。 |
+| `workspace` | S6 滚动、滚动条、跳转、输入框、缩放、会话，必须同时验证 `follow=true` 和 `follow=false`。 |
+| `gallery` | Debug 合成小图开关、翻页、关闭 30 次，在 0/5/15/30 次及静置后抓取进程内存。不是大图下载或解码压力测试。 |
+| `accessibility` | macOS：S6 Release 工作台自身 AX 树、挂载节点和三类复制回调，不能降为“能开窗”。Windows：仅在夹具 PID 的两个窗口内用 UIA 聚焦“提问”、Invoke，验证 Alpha、Beta 两个选项。两端覆盖不同。 |
+| `isolation` | 三次在独立临时目录预置同 PID 的 `tuka-replay-<PID>/settings.json`，验证工作台通过、标记未被改写且未创建额外回放目录。 |
+
+Release 功能回放必须**退出码为 0 且命中场景专属成功标记**。AX 因失焦退出 2 属环境无效，最多尝试三次；节点缺失、panic、超时等按失败处理。Driver 的合成选择器不等于平台辅助功能 ID。S10 读取本地事件，不纳入远程框架；S11 只用于表格断言。
+
+## 性能与长稳判定
+
+- 两版均为 `timeline-bench` Release、`virtual`、完整离线工作台、各自独立进程。不是 [`bench-timeline.py --renderer both`](../../scripts/bench-timeline.py) 的单版本渲染器对照。macOS 性能采样经临时 `.app` 和 LaunchServices 启动，按唯一可执行路径查实际 PID；验收依赖回放输出和采样，不以 `open` 退出码代表应用通过。记录实际 AX 状态，不能和 AX 关闭的历史结果直接合并。
+- 正式场景 `S1 S3 S5 S6 S7 S8 idle`，可用 `performance --scenes S3 idle` 定向测。每场 5 对，按轮 AB/BA 交替，预热和静置各 5 秒、滚动 40 秒、停滚 5 秒。`idle` 单独用聚焦输入框的 S3，停滚观察 15 秒；`idle` 数值是 2–5 秒过渡期，`cpu_5_15` 是稳态。`--quick` 只有 1 对，滚动 4 秒，报告标注 `diagnostic`，不做正式预算判定。
+- 同场景所有有效样本的逻辑尺寸、turns、显示模式和 AX 状态必须一致。隐藏、失焦超过 50 ms、停滚焦点异常或显示条件不一致时整对作废，保留原始记录，最多尝试三对补足该轮。缺数、崩溃、超时、真卡顿和超预算不能靠重试洗掉。Windows 显示模式读取主屏，测试窗口应留在主屏。
+- 正式门禁用中位数：距离偏差 ≤2%；绘制 P95 ≤8.33 ms、P99 ≤16.67 ms；长滚 S3/S5（含 `idle` 的 S3）CPU ≤30% 单核；稳态 CPU ≤0.5% 且较基线增加 ≤0.2 个百分点。滚动 CPU、首帧、绘制 P95/P99、输入 P95 任一恶化超过 10% 也失败。任一有效轮绘制间隔 ≥500 ms 失败，包括短测和长稳。绘制 FPS 不是显示器呈现 FPS，首帧不含守护进程启动。
+- `soak` 每版一次 600 秒，每 10 秒切换 S4/S8，要求 60 个缓存检查点和逐分钟数据。macOS 看 `phys_footprint`，Windows 分开记录 RSS、私有工作集和 GPU 专用/共享字节；另看图片缓存和累计加载次数。按分钟检查平台值、持续增长和切换后能否回落。**没有设未经校准的泄漏阈值**；通过表示回放完整、计量有效且未触发停顿门禁，不等于排除泄漏。详细场景和历史结果见[性能记录](../../docs/desktop-timeline-performance.md)。
+
+## 证据与故障定位
+
+本机生成 `desktop/target/desktop-tests/<UTC 时间戳-随机串>/`，无需提交。`config.json` 为快照信息和执行矩阵，`index.json` 列平台状态。每个平台下有传输日志 `transport.log` 和 `results/`：先看 `summary.md`、`report.json`，再查 `worker.log`、构建与回放日志。性能 `<场景>-<轮次>-<尝试>-<版本>.json` 保存原始样本，`<场景>-attempts.json` 记录顺序和排除原因。用测试机、提交、脏状态、二进制哈希、显示条件、有效轮数、中位和最差值描述结论；不要只摘最佳轮。
+
+命令失败返回非零，包括传输/构建错误、环境无效、断言和门禁失败。已回收完整报告后仅清理本次远端目录，保留 Cargo 缓存。Ctrl-C 请求停止本次进程树；断网或强杀时检查报告中的远端路径和 Windows `TukaDesktopTest-<run-id>`，按本次 ID 核对，禁止按名称批量结束其他 Tuka 实例。锁屏先人工解锁，不得绕过登录；依赖缺失在测试机补齐，不静默改用联网构建。
+
+## 必须单独验收的项目
+
+- 固定显示器、缩放、主题和窗口大小，人工对照浅/深色、中文字体、代码/表格、选区、灯箱及高 DPI 截图；当前没有自动像素基线。
+- 验证真实 IME 候选/组合输入、剪贴板、系统读屏器、托盘销毁与恢复、外接屏睡眠唤醒、多实例通知。使用专门测试数据，避免截入个人信息。
+- 真实服务、安装更新与回滚另行授权、独立记录。上述人工项未执行时明确标为未覆盖，不能从 `full` 推断整机体验通过。

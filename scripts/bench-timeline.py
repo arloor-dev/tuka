@@ -1,4 +1,4 @@
-"""Run isolated Release timeline replays. Windows/Linux require psutil."""
+"""Run isolated Release timeline replays. Only Linux requires psutil."""
 import argparse
 import csv
 import ctypes
@@ -27,6 +27,35 @@ if sys.platform == "darwin":
         if libc.proc_pid_rusage(pid, 0, ctypes.byref(info)):
             raise ProcessLookupError(pid)
         return (info[2]+info[3])*ratio[0]/ratio[1]/1e9, info[8], info[9]
+elif sys.platform == "win32":
+    from ctypes import wintypes as wt
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.restype = wt.HANDLE
+    kernel.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+    kernel.CloseHandle.argtypes = [wt.HANDLE]
+
+    class ProcessMemoryCounters(ctypes.Structure):
+        _fields_ = [("cb", wt.DWORD), ("faults", wt.DWORD)] + [
+            (name, ctypes.c_size_t) for name in ("peak", "rss", "peak_paged", "paged",
+                                                "peak_nonpaged", "nonpaged", "pagefile", "peak_pagefile")]
+
+    def sample(pid):
+        # PROCESS_QUERY_INFORMATION | PROCESS_VM_READ. Working set is NOT private WS.
+        handle = kernel.OpenProcess(0x410, False, pid)
+        if not handle:
+            raise ProcessLookupError(pid)
+        try:
+            times = [ctypes.c_ulonglong() for _ in range(4)]
+            mem = ProcessMemoryCounters()
+            mem.cb = ctypes.sizeof(mem)
+            if not kernel.GetProcessTimes(wt.HANDLE(handle), *(ctypes.byref(t) for t in times)):
+                raise ProcessLookupError(pid)
+            if not kernel.K32GetProcessMemoryInfo(wt.HANDLE(handle), ctypes.byref(mem), mem.cb):
+                raise ProcessLookupError(pid)
+            return (times[2].value + times[3].value) / 1e7, mem.rss, None
+        finally:
+            kernel.CloseHandle(handle)
 else:
     import psutil
 
@@ -40,6 +69,20 @@ else:
 
 
 def display_mode():
+    if sys.platform == "win32":
+        class DisplayMode(ctypes.Structure):
+            # DEVMODEW display union, followed by the form name and display fields.
+            _fields_ = [("device", wt.WCHAR * 32), ("spec", wt.WORD), ("driver", wt.WORD),
+                        ("size", wt.WORD), ("extra", wt.WORD), ("fields", wt.DWORD),
+                        ("settings", ctypes.c_byte * 26), ("form", wt.WCHAR * 32),
+                        ("dpi", wt.WORD), ("bits", wt.DWORD), ("width", wt.DWORD),
+                        ("height", wt.DWORD), ("flags", wt.DWORD), ("hz", wt.DWORD),
+                        ("tail", wt.DWORD * 8)]
+        mode = DisplayMode()
+        mode.size = ctypes.sizeof(mode)
+        if not ctypes.windll.user32.EnumDisplaySettingsW(None, -1, ctypes.byref(mode)):
+            raise RuntimeError("Cannot query primary display mode")
+        return f"{mode.width}x{mode.height} @ {mode.hz}Hz"
     if sys.platform != "darwin":
         return None
     info = subprocess.check_output(["system_profiler", "SPDisplaysDataType"], text=True)
@@ -47,16 +90,15 @@ def display_mode():
                       if "Hz" in line or "Resolution:" in line)
 
 
-def run(args, scene, renderer, rep):
+def run(args, scene, renderer, rep, *, launch=subprocess.Popen, on_start=None):
     if sys.platform == "darwin":
         session = subprocess.check_output(["ioreg", "-n", "Root", "-d1"])
         if b'"CGSSessionScreenIsLocked"=Yes' in session:
             raise SystemExit("macOS session locked. Stopping before launching the next replay.")
     before = display_mode()
-    env = dict(os.environ, TUKA_BENCH_SCENE=scene, TUKA_TIMELINE_RENDERER=renderer,
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("TUKA_BENCH_", "GPUI_KIT_DRIVER"))}
+    env.update(TUKA_BENCH_SCENE=scene, TUKA_TIMELINE_RENDERER=renderer,
                TUKA_BENCH_SCALE=str(args.scale))
-    for flag in ("SOAK", "VERIFY", "MANUAL", "WORKSPACE", "AX", "NEUTRAL", "STEADY_BAR", "STEADY_CARET", "IDLE_PROBE"):
-        env.pop("TUKA_BENCH_" + flag, None)
     if args.soak:
         env["TUKA_BENCH_SOAK"] = "1"
     if args.idle_probe:
@@ -74,7 +116,9 @@ def run(args, scene, renderer, rep):
     if args.manual:
         env["TUKA_BENCH_MANUAL"] = "1"
         print(f"{scene} {renderer} – scroll manually when START appears", flush=True)
-    with subprocess.Popen([args.binary,"--timeline-bench"], env=env, stdin=subprocess.PIPE if scene=="S10" else subprocess.DEVNULL, stdout=subprocess.PIPE, text=True,encoding="utf8") as p:
+    with launch([args.binary, "--timeline-bench"], env=env,
+                stdin=subprocess.PIPE if scene == "S10" else subprocess.DEVNULL,
+                stdout=subprocess.PIPE, text=True, encoding="utf8") as p:
         if scene=="S10":
             p.stdin.write(args.events)
             p.stdin.close()
@@ -94,8 +138,10 @@ def run(args, scene, renderer, rep):
         reader.start()
         samples = []
         start = last = time.monotonic()
-        cpu, _, _ = sample(p.pid)
         try:
+            if on_start:
+                on_start(p)
+            cpu, _, _ = sample(p.pid)
             while p.poll() is None:
                 if time.monotonic()-start > 90+70*args.scale:
                     raise TimeoutError(scene)

@@ -40,9 +40,11 @@ chmod +x scripts/dev.sh
 
 ### GPUI 依赖与离线 UI 回归
 
+从仓库根目录运行 `python3 scripts/test-desktop.py smoke`；按模块重测如 `python3 scripts/test-desktop.py regression --suite selection table quote`。环境、全部套件和验收标准见[桌面端测试规范](../desktop/references/desktop-app-testing.md)。macOS 只在 `ssh macmini` 执行，Windows 通过 `ssh windows` 进入交互用户会话。
+
 `desktop/Cargo.lock` 锁定官方 `gpui` / `gpui_platform` 0.3.0 和 `gpui-base`、`gpui-component`、`gpui-kit-assets` 1.0.0。生产窗口仍由 `window_host` 管理，不通过 Kit Driver 开窗。Kit 的 `gpui-pre` 兼容特性和传递的宏包不代表进程中存在两个运行时。升级时检查 `cargo tree --locked -d` 和 `cargo tree --locked -e features -i gpui`，不要删除锁文件重新解析全部依赖。
 
-首次在各原生平台执行 `cargo fetch --locked` 后，可在 `desktop/` 离线验证：
+首次在各原生平台执行 `cargo fetch --locked` 后，以下是测试机 `desktop/` 目录中的底层命令，供定位问题时单独使用：
 
 ```sh
 cargo check --locked --offline --all-targets --features timeline-bench
@@ -50,7 +52,8 @@ cargo test --locked --offline
 cargo test --locked --offline --features timeline-bench
 cargo test --locked --offline --no-default-features
 cargo build --locked --offline --features ui-driver
-python3 ../scripts/test-desktop-ui.py --binary target/debug/tuka
+# macmini 手工运行；统一入口已自动保持唤醒
+caffeinate -diu python3 ../scripts/test-desktop-ui.py --binary target/debug/tuka
 ```
 
 Windows 使用交互式用户会话和 `python ../scripts/test-desktop-ui.py --binary target/debug/tuka.exe`，不能在 SSH 服务的 Session 0 直接做前台验收。macOS 需要已解锁的图形会话。脚本只用 Python 标准库，向子进程传入 `--ui-driver` 和 `GPUI_KIT_DRIVER=stdin`，按窗口 ID 区分两个合成工作台。缺少显式启用、未编译 `ui-driver` 或非 Debug 时，传入该参数应退出 2，不回退到正常启动。不要给真实工作台启用调试通道。

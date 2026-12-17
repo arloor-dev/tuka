@@ -2,9 +2,11 @@
 
 ## 运行方式
 
+版本对比与门禁使用仓库根目录 `python3 scripts/test-desktop.py performance --baseline HEAD`，长稳使用 `python3 scripts/test-desktop.py soak`，详见[桌面端测试规范](../desktop/references/desktop-app-testing.md)。下列底层脚本用于**同一版本比较渲染器**及诊断，不能用它的退出码代替版本门禁；macOS 只在 `ssh macmini` 上运行窗口测试。
+
 桌面端默认使用变高列表。若遇到定位、选择或辅助功能兼容性问题，启动进程前设置 `TUKA_TIMELINE_RENDERER=legacy` 可恢复全量时间线。设为 `virtual` 或清除此变量即可恢复新版。渲染器在进程内只选择一次。两条路径共用会话模型、Markdown 解析、图片缓存与导出逻辑，无需迁移数据。
 
-在仓库的 `desktop/` 目录运行下列命令。性能入口只在启用 `timeline-bench` 的构建中可用。它直接调用 GPUI 滚轮事件分发，不注入系统键鼠事件，不变更显示模式。请保持窗口前台可见，并避免同时构建或采样调用栈。
+在仓库的 `desktop/` 目录运行下列命令。macOS 手动测试时，先在 macmini 的 SSH 会话中执行 `caffeinate -diu /bin/zsh -l`，在该子 Shell 中完成构建和回放后执行 `exit`；统一入口已自动保持唤醒。性能入口只在启用 `timeline-bench` 的构建中可用。它直接调用 GPUI 滚轮事件分发，不注入系统键鼠事件，不变更显示模式。请保持窗口前台可见，并避免同时构建或采样调用栈。
 
 ```sh
 cargo test --offline
@@ -16,7 +18,7 @@ python3 ../scripts/bench-timeline.py --workspace --soak --renderer virtual
 TUKA_BENCH_VERIFY=1 TUKA_BENCH_SCENE=S6 TUKA_TIMELINE_RENDERER=virtual target/release/tuka --timeline-bench
 ```
 
-Windows 用 `python`，Windows 和 Linux 的采样脚本需要 psutil。macOS 使用系统进程采样接口。普通构建不会启动基准，也不包含逐帧统计。每轮独立进程只打开一个窗口，不启动或连接 tukad，因此不报告虚假的守护进程 CPU 数字。要测用户安装环境的总负载，需另行按 PID 同步采样 Tuka 和 tukad。
+Windows 用 `python`，Windows 和 macOS 使用系统进程采样接口，只有 Linux 需要 psutil。普通构建不会启动基准，也不包含逐帧统计。每轮独立进程只打开一个窗口，不启动或连接 tukad，因此不报告虚假的守护进程 CPU 数字。要测用户安装环境的总负载，需另行按 PID 同步采样 Tuka 和 tukad。
 
 默认测量独立时间线，顶部和底部分别留 85 和 130 逻辑像素。`--workspace` 加入工作台、标题栏、输入框和滚动条，左右侧栏关闭，跳过账号、数据同步和更新服务。两种环境的结果分开记录。`--scale 0.1 --repeat 1` 适合快速检查回放，不能用于性能验收。S10 通过标准输入接收本机 EventView JSON 数组，正文不会写入报告。手工对照可使用下列命令，在每次 START 后持续滚动 40 秒。
 
