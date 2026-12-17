@@ -490,3 +490,47 @@ func TestTunnelIndependentPublicBaseURLCoexistsWithLANAndAutoFollowsInstanceID(t
 		t.Fatalf("ValidateTunnelRuntime rejected updated config: %v", err)
 	}
 }
+
+func TestZeroConfigRelayIdentity(t *testing.T) {
+	store, _ := newTestSettingsStore(t)
+	ctx := t.Context()
+	_, err := store.Update(ctx, UpdateRequest{RemoteAccess: &RemoteAccessUpdateRequest{Tunnel: &TunnelUpdateRequest{Enabled: ptr(true)}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := store.RemoteAccess(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tun := cfg.Tunnel
+	if !tun.E2EE || tun.RelayURL != DefaultRelayURL || tun.Secret != "" || len(tun.InstanceID) != 64 || tun.Identity == "" {
+		t.Fatal("missing auto-generated identity")
+	}
+	if err = ValidateTunnelRuntime(cfg); err != nil {
+		t.Fatal(err)
+	}
+	view, err := store.Public(ctx, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, _ := json.Marshal(view)
+	if strings.Contains(string(data), tun.Identity) {
+		t.Fatal("private identity exposed")
+	}
+	_, err = store.Update(ctx, UpdateRequest{RemoteAccess: &RemoteAccessUpdateRequest{Tunnel: &TunnelUpdateRequest{RelayURL: ptr("https://another.example")}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = store.RemoteAccess(ctx)
+	if err != nil || cfg.Tunnel.InstanceID != tun.InstanceID || cfg.Tunnel.PublicBaseURL != "https://another.example/i/"+tun.InstanceID {
+		t.Fatal("changing relay lost identity")
+	}
+	cfg.Tunnel.InstanceID = strings.Repeat("0", 64)
+	if ValidateTunnelRuntime(cfg) == nil {
+		t.Fatal("mismatched pin accepted")
+	}
+	_, err = store.Update(ctx, UpdateRequest{RemoteAccess: &RemoteAccessUpdateRequest{Tunnel: &TunnelUpdateRequest{E2EE: ptr(false)}}})
+	if err == nil {
+		t.Fatal("silent downgrade")
+	}
+}

@@ -40,12 +40,8 @@ services:
     image: quay.io/arloor/app:tuka-relay
     restart: unless-stopped
     network_mode: host
-    # 仅引入隧道实例密钥（权限 0600，不入 Git）；不继承业务服务的 HTTP 代理环境变量。
-    # 文件内容示例（占位符，切勿提交真实值）：
-    #   TUKA_RELAY_INSTANCES=node-a=<secret-a>,node-b=<secret-b>
-    # 所有业务请求均通过 /i/<实例>/ 转发。
-    env_file:
-      - /etc/stock-stack/tuka-tunnel.env
+    # v2 公共中继无需设备清单。原有 v1 私有服务升级时请保留其 env_file。
+    # 旧服务只有显式设置 TUKA_RELAY_PUBLIC=true 才会同时开放 v2。
     environment:
       TUKA_RELAY_LISTEN: 127.0.0.1:4580
       # 部署时将示例域名和下方 source 替换为实际证书域名和证书输出目录。

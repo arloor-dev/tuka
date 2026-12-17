@@ -76,6 +76,7 @@ export function isLoopbackTukaUrl(baseUrl: string): boolean {
 
 export function effectiveConnectionMode(target: TukaTarget): "proxy" | "direct" {
   if (target.isDefault) return "proxy";
+  if (target.token.startsWith("t2.")) return "direct";
   if (target.connectionMode === "direct") return "direct";
   if (target.connectionMode === "proxy") return "proxy";
   return isLoopbackTukaUrl(target.baseUrl) ? "direct" : "proxy";
@@ -104,7 +105,18 @@ export function parseTukaConnectUri(raw: string): ParsedTukaConnectUri | null {
     const rawUrl = parsed.searchParams.get("url") || "";
     const baseUrl = normalizeTukaBaseUrl(rawUrl);
     if (!baseUrl) return null;
-    const token = (parsed.searchParams.get("token") || "").trim();
+    for (const key of ["url", "token", "pair", "v"]) {
+      if (parsed.searchParams.getAll(key).length > 1) return null;
+    }
+    const version = parsed.searchParams.get("v") ?? "1";
+    let token = (parsed.searchParams.get("token") || "").trim();
+    if (version === "2") {
+      const pin = /^https:\/\/[^/]+\/i\/([a-f0-9]{64})$/.exec(baseUrl)?.[1];
+      const pair = parsed.searchParams.get("pair") ?? "";
+      if (token || !pin || rawUrl !== baseUrl || !/^[a-f0-9]{64}$/.test(pair)) return null;
+      const random = Array.from(crypto.getRandomValues(new Uint8Array(32)), b => b.toString(16).padStart(2, "0")).join("");
+      token = `t2.${pin}.${pair}.${random}`;
+    } else if (version !== "1" || parsed.searchParams.has("pair") || token.startsWith("t2.")) return null;
     const name =
       (parsed.searchParams.get("name") || "").trim() || deriveTargetName(baseUrl);
     return { baseUrl, token, name };

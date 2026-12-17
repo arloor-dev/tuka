@@ -108,6 +108,42 @@ pub fn pairing(raw: &str) -> Result<(String, String, String)> {
             && matches!(url.path(), "" | "/"),
         "无效的配对链接"
     );
+    let one = |key: &str| url.query_pairs().filter(|(k, _)| k == key).count();
+    ensure!(one("v") <= 1, "重复的配对版本");
+    let param = |key: &str| {
+        url.query_pairs()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.into_owned())
+            .unwrap_or_default()
+    };
+    if param("v") == "2" {
+        ensure!(
+            one("url") == 1 && one("pair") == 1 && one("token") == 0,
+            "配对地址无效"
+        );
+        let base = normalize(&param("url"))?;
+        let pin = crate::relay_transport::pin(&base)?;
+        let pair = param("pair");
+        ensure!(
+            base == param("url")
+                && pair.len() == 64
+                && pair
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+            "配对码无效"
+        );
+        return Ok((
+            param("name"),
+            base,
+            format!("t2.{pin}.{pair}.{}{}", id(), id()),
+        ));
+    }
+    ensure!(
+        matches!(param("v").as_str(), "" | "1")
+            && one("pair") == 0
+            && !param("token").starts_with("t2."),
+        "不支持的配对版本"
+    );
     for key in ["url", "token"] {
         ensure!(
             url.query_pairs().filter(|(k, _)| k == key).count() == 1,
@@ -119,13 +155,7 @@ pub fn pairing(raw: &str) -> Result<(String, String, String)> {
             .any(|(k, v)| k == "token" && !v.trim().is_empty()),
         "配对链接缺少 Token"
     );
-    let get = |key: &str| {
-        url.query_pairs()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v.into_owned())
-            .unwrap_or_default()
-    };
-    Ok((get("name"), normalize(&get("url"))?, get("token")))
+    Ok((param("name"), normalize(&param("url"))?, param("token")))
 }
 fn file() -> PathBuf {
     crate::instance::resolve_data_dir().join("desktop-targets.json")
@@ -221,6 +251,15 @@ impl Profile {
             "实例 Token 无效"
         );
         let (base_url, tunnel) = self.dial().await?;
+        let relay = if token.starts_with("t2.") {
+            ensure!(
+                matches!(self.transport, Transport::Direct(_)),
+                "加密中继仅支持 HTTPS"
+            );
+            Some(crate::relay_transport::Relay::open(&base_url, &token).await?)
+        } else {
+            None
+        };
         let mut api = ApiClient::new(DaemonEndpoint {
             base_url,
             token,
@@ -228,6 +267,7 @@ impl Profile {
             managed: false,
         });
         api.remote = Some(Arc::new(Remote {
+            relay,
             remembered: from_store.into(),
             closed: Default::default(),
             close: Default::default(),
@@ -249,6 +289,7 @@ impl Profile {
     }
 }
 pub struct Remote {
+    pub relay: Option<crate::relay_transport::Relay>,
     pub remembered: std::sync::atomic::AtomicBool,
     pub closed: std::sync::atomic::AtomicBool,
     pub close: tokio::sync::Notify,

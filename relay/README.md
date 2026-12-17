@@ -1,11 +1,17 @@
 # tuka-relay
 
-`tuka-relay` 是 Tuka 桌面端**公网中继**服务端组件：桌面端 `tukad` 主动向 `tuka-relay` 建立出站 WSS + yamux 加密长连接，公网 Web / Android 客户端的请求由 `tuka-relay` 转发到对应桌面端的 `RemoteHandler()`，无需公网 IP 或路由器端口映射。
+## 公共中继 v2
 
-- `tuka-relay` 仅在内存中维护隧道会话，**不保存、不解析**桌面端的远程访问配对 Token（业务鉴权仍由桌面端 `tukad` 完成）。
-- 多台桌面端可共用同一个 Relay 域名（例如 `https://relay.example.com`），各自使用不同的实例 ID 与独立的 64 位隧道密钥，通过 `https://relay.example.com/i/<实例ID>` 路由，彼此隔离。
+桌面端开启「设置 → 远程访问 → 公网中继」并保存。地址留空使用 `https://relay.arloor.com`（上线前需由运营者配置），也可填自建 HTTPS 地址。连接后显示一次性配对码，Android 可打开链接，Web 和另一台桌面端可粘贴到目标管理页。每次显示新码都会让上一张未使用的码失效。5 分钟内完成首次认证。刷新已配对设备列表可以单独撤销访问。
 
----
+- `tukad` 在本地权限为 0600 的配置文件中持久化 P-256 私钥。实例 ID 为 DER 编码的公钥 SPKI 的 SHA-256 小写十六进制。勿分享配置文件或将同一配置复制到多台主机。
+- 桌面端通过 `/tunnel/v2/connect` 完成随机挑战签名。Relay 校验签名并从公钥计算 ID，仅在内存中登记在线连接。重启后桌面端自动重连。同一公钥的有效重连会替换旧连接。
+- 客户端连接 `/i/<id>/e2e`，通过 WebSocket 和 yamux 透传内层 TLS 1.3，严格校验来自配对链接的公钥指纹。HTTP/2、SSE、媒体和设备凭据均在加密通道内。Relay 仍可观察 IP、实例 ID、时间及流量大小，也能中断连接。Web 客户端还须信任提供静态资源的网站。
+- 扫码时各端生成独立随机凭据，首次认证原子消耗配对码，重复请求沿用该设备凭据。桌面端在 `relay-devices.json` 仅保存授权摘要、客户端类型和配对时间。最多 128 台设备。v2 设备获得远程客户端权限，不授予实例管理权限。局域网 Token 无法通过 v2 登录。重置本地远程 Token 会撤销全部设备。
+- Android 需要 TLS 1.3。Web 构建需要 Go，`npm run build` 自动生成 Web Worker 使用的 WASM 和匹配的运行时。静态服务器需将 `.wasm` 作为 `application/wasm` 返回。两个 BFF 都不经手 v2 业务请求。
+- 无实例清单时直接开放 v2。保留旧版实例清单的服务默认仅接受 v1，显式设置 `TUKA_RELAY_PUBLIC=true` 可同时启用 v2。私有部署请保留白名单并设置 `TUKA_RELAY_PUBLIC=false`，此时缺失白名单将拒绝启动。
+- 默认限制包括每个来源 10 条桌面隧道、16 条客户端连接、每 24 小时 60 个新身份，全局 512 条桌面隧道、32 个待验证握手、96 条活跃业务连接，每设备 8 条业务连接。双向合计每设备约 5 Mbit/s、每 24 小时 1 GiB，全局业务流量约 100 Mbit/s，允许一秒突发。统计在内存中，重启会重置。公钥证明无法阻止匿名用户反复创建新身份。公网入口还应限制连接、总流量与请求速率。
+- 默认按 TCP 来源地址限流。反代场景需在最外层**覆盖**转发头并启用 `TUKA_RELAY_TRUST_PROXY=true`，否则所有用户会共享代理 IP 的限额。请勿把配对链接、配置、凭据或私钥提交到 Git。
 
 ## 快速配置流程
 
@@ -32,7 +38,8 @@ REMOTE=deploy@host.example.com ./relay/deploy.sh
 
 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `TUKA_RELAY_INSTANCES` | **必填** | 逗号分隔的 `实例ID=密钥` 列表，例如 `node-a=<64位hex>,node-b=<64位hex>`。实例 ID 须匹配 `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$` 且不能为 `api` / `healthz`；密钥为 64 位小写十六进制字符串（可在桌面端「设置 → 远程访问 → 公网中继 → 显示密钥」获取） |
+| `TUKA_RELAY_PUBLIC` | 按实例列表自动选择 | 见上文公共和私有模式 |
+| `TUKA_RELAY_INSTANCES` | v1 专用 | 逗号分隔的 `实例ID=密钥` 列表，例如 `node-a=<64位hex>,node-b=<64位hex>`。实例 ID 须匹配 `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$` 且不能为 `api` / `healthz`；密钥为 64 位小写十六进制字符串（可在桌面端「设置 → 远程访问 → 公网中继 → 显示密钥」获取） |
 | `TUKA_RELAY_TLS_CERT_FILE` | **必填** | PEM 证书链文件（leaf + intermediates） |
 | `TUKA_RELAY_TLS_KEY_FILE` | **必填** | 与证书匹配的 PEM 私钥文件（可与证书在同一合并文件中） |
 | `TUKA_RELAY_TLS_SERVER_NAME` | **必填** | 证书期望匹配的主机名，例如 `relay.example.com` |
@@ -47,7 +54,6 @@ TUKA_RELAY_LISTEN=127.0.0.1:4580
 TUKA_RELAY_TLS_SERVER_NAME=relay.example.com
 TUKA_RELAY_TLS_CERT_FILE=/path/to/fullchain.cer
 TUKA_RELAY_TLS_KEY_FILE=/path/to/privkey.key
-TUKA_RELAY_INSTANCES=mac-studio=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 ```
 
 启动与生效方式（按你的部署方式任选其一）：
@@ -59,30 +65,24 @@ TUKA_RELAY_INSTANCES=mac-studio=0123456789abcdef0123456789abcdef0123456789abcdef
 
 ### 3. 配置前端反向代理
 
-桌面端支持填写 `https://` 或 `wss://` 格式的 Relay 地址，底层统一通过 `wss://<Relay域名>/tunnel/v1/connect` 握手；配对客户端默认访问 `https://<Relay域名>/i/<实例ID>`。
-
-入口反向代理需要满足以下要求：
-
-1. 上游使用 **HTTPS** 连接 `tuka-relay`（含回环 `127.0.0.1:4580`），SNI 设为 `TUKA_RELAY_TLS_SERVER_NAME` 对应域名；
-2. 使用 **HTTP/1.1** 以支持 WebSocket Upgrade，并关闭 SSE 缓冲；
-3. 转发以下两条路径（不要对外暴露 `/_relay/` 健康检查）：
-   - `/tunnel/v1/connect`：桌面端 WSS 隧道握手
-   - `/i/`：**保留 `/i/` 前缀**转发给 `tuka-relay`（`tuka-relay` 内部按实例 ID 路由并剥离前缀）
+公共 v2 需要转发 `/tunnel/v2/connect` 和 `/i/`，两者均使用 HTTPS 上游和 WebSocket Upgrade。保留原始 Host 和端口，禁止公开 `/_relay/`。需要兼容私有 v1 时，额外复制第一条规则并将 v2 改为 v1，同时关闭 SSE 缓冲。
 
 Nginx 参考配置：
 
 ```nginx
+map $http_upgrade $connection_upgrade { default upgrade; '' close; }
 server {
     listen 443 ssl http2;
     server_name relay.example.com;
 
     # 1) 桌面端 WSS 隧道握手
-    location = /tunnel/v1/connect {
-        proxy_pass https://127.0.0.1:4580/tunnel/v1/connect;
+    location = /tunnel/v2/connect {
+        proxy_pass https://127.0.0.1:4580/tunnel/v2/connect;
         proxy_http_version 1.1;
         proxy_ssl_server_name on;
         proxy_ssl_name relay.example.com;
-        proxy_set_header Host $host;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection "upgrade";
         proxy_read_timeout 3600s;
@@ -95,7 +95,10 @@ server {
         proxy_http_version 1.1;
         proxy_ssl_server_name on;
         proxy_ssl_name relay.example.com;
-        proxy_set_header Host $host;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
         proxy_set_header X-Forwarded-Host $host;
         proxy_set_header X-Forwarded-Proto https;
         proxy_buffering off;
@@ -108,7 +111,11 @@ server {
 
 更多代理与 TLS 证书权限示例见 [docs/deployment.md](../docs/deployment.md#relay-tls)。
 
-### 4. 在 Tuka 桌面端启用并配对
+## 旧版 v1 静态实例兼容
+
+以下内容仅适用于已有旧版自建配置，v1 的 TLS 在 Relay 终止，可读取业务明文。升级前先配置 v2 入口，然后在旧版设置区清空实例 ID 并保存。迁移后需重新配对，建议轮换旧版访问 Token。
+
+### 旧设备配对
 
 1. 打开 Tuka 桌面端 → **设置 → 远程访问 → 公网中继（首选）**；
 2. 填写 **Relay 地址**（如 `https://relay.example.com`）与 **实例 ID**（需与 `TUKA_RELAY_INSTANCES` 中一致）；

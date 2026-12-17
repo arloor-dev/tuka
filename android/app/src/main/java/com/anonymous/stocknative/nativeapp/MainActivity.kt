@@ -35,6 +35,7 @@ class MainActivity : ComponentActivity() {
         val container = (application as StockNativeApplication).appContainer
         val imported = container.tukaTargetStore.importConnectUri(raw, makeActive = true)
         if (imported != null) {
+            intent.data = null // An Activity recreation must not consume the QR again.
             Toast.makeText(this, "已切换到 Tuka 目标：${imported.name}", Toast.LENGTH_SHORT).show()
         }
     }

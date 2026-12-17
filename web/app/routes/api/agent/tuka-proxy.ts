@@ -206,6 +206,9 @@ async function resolveUpstreamTarget(
   | { ok: true; baseUrl: string; token: string; isDefault: boolean }
   | { ok: false; response: Response }
 > {
+  if (request.headers.get("X-Tuka-Target-Token")?.trim().startsWith("t2.")) {
+    return { ok: false, response: Response.json({ error: "加密目标仅支持端到端连接" }, { status: 400 }) };
+  }
   const headerUrl = request.headers.get("X-Tuka-Target-URL")?.trim();
   if (!headerUrl) {
     const def = getDefaultTukaTarget();

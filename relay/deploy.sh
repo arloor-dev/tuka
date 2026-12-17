@@ -100,7 +100,7 @@ key=$tls_dir/key
 relay_uid=65532 # relay/Dockerfile
 if [[ ! "$server_name" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ || "$server_name" == relay.example.com ||
       "$tls_dir" != /* || "$tls_dir" == / || "$tls_dir" == *$'\n'* ]] ||
-   [[ $(stat -c %a "$env_file") != 600 ]] || ! grep -q '^TUKA_RELAY_INSTANCES=' "$env_file" ||
+   { [[ -e "$env_file" ]] && [[ $(stat -c %a "$env_file") != 600 ]]; } ||
    [[ ! -d "$tls_dir" || -L "$tls_dir" || ! -f "$cert" || -L "$cert" || ! -f "$key" || -L "$key" ]]; then
   echo "[deploy] check Compose, tunnel env and proxy TLS paths in docs/deployment.md" >&2
   exit 1

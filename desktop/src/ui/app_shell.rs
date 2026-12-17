@@ -7821,7 +7821,11 @@ impl TukaApp {
             &origins,
             self.remote_tunnel_enabled_draft,
             &relay_url,
-            &instance_id,
+            if self.settings.remote_access.tunnel.e2ee {
+                ""
+            } else {
+                &instance_id
+            },
             &secret_import,
         );
         self.clear_remote_sensitive();
@@ -7944,7 +7948,7 @@ impl TukaApp {
                     let entity = entity.clone();
                     alert
                         .title(format!("重置「{target}」共享配对 Token？"))
-                        .description("公网中继与局域网监听共用此配对 Token。重置会断开其他设备，需重新配对。若未收到新 Token，请从目标本机恢复。隧道密钥不受影响。")
+                        .description("重置将撤销所有中继设备和原有局域网访问凭据，需重新配对。设备公钥保持不变。")
                         .confirm()
                         .ok_text("重置 Token")
                         .ok_variant(ButtonVariant::Danger)
@@ -7968,7 +7972,7 @@ impl TukaApp {
     ) {
         self.remote_relay_pairing_open = show;
         if show {
-            if self.remote_revealed.is_none() {
+            if self.settings.remote_access.tunnel.e2ee || self.remote_revealed.is_none() {
                 self.fetch_remote_pairing(false, window, cx);
             } else {
                 cx.notify();
@@ -18484,6 +18488,25 @@ impl TukaApp {
                     cx.notify();
                 },
                 |this, _, cx| this.confirm_rotate_tunnel_secret(cx),
+                |this, id, window, cx| {
+                    let Some(id) = id else {
+                        this.refresh_settings_and_feishu(window, cx);
+                        return;
+                    };
+                    let api = this.api.clone();
+                    let rt = this.rt.clone();
+                    cx.spawn_in(window, async move |this, cx| {
+                        let result = rt.spawn(async move { api.revoke_device(&id).await }).await;
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            if matches!(result, Ok(Ok(()))) {
+                                this.set_banner("已撤销中继设备", false, cx);
+                            } else {
+                                this.set_banner("撤销失败，请刷新后重试", true, cx);
+                            }
+                            this.refresh_settings_and_feishu(window, cx);
+                        });
+                    }).detach();
+                },
                 |this, _, cx| {
                     this.remote_tunnel_import_open = !this.remote_tunnel_import_open;
                     cx.notify();

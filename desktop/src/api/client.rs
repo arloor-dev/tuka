@@ -1371,11 +1371,19 @@ impl ApiClient {
         Ok(Self::check_json::<Wrap>(resp, None).await?.remote)
     }
 
+    pub async fn revoke_device(&self, id: &str) -> Result<()> {
+        anyhow::ensure!(self.remote.is_none() && id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()), "无效设备");
+        self.request(Method::DELETE, &format!("/api/chat/remote/devices/{id}"))
+            .await?.send().await?.error_for_status()?;
+        Ok(())
+    }
+
     pub async fn reveal_remote_token(&self) -> Result<RemoteTokenReveal> {
         if let Some(r) = &self.remote {
             let crate::targets::Transport::Direct(base) = &r.profile.transport else {
                 anyhow::bail!("请在目标本机生成配对链接，SSH 本地转发端口不能分享")
             };
+            anyhow::ensure!(r.relay.is_none(), "请在目标本机生成加密配对码");
             let token = self.endpoint().token;
             let mut url = reqwest::Url::parse("tuka://connect")?;
             url.query_pairs_mut()

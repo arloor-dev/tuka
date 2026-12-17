@@ -601,7 +601,18 @@ impl Default for ContextSettings {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct PairedDevice {
+    pub client: String,
+    pub created: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct TunnelSettingsView {
+    #[serde(default)]
+    pub devices: std::collections::BTreeMap<String, PairedDevice>,
+    #[serde(default)]
+    pub e2ee: bool,
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]

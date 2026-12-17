@@ -25,6 +25,8 @@ var (
 )
 
 type session struct {
+	source   string
+	quota    *budget
 	relay    *Relay
 	instance *instanceState
 	ctx      context.Context

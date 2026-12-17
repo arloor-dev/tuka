@@ -11,6 +11,7 @@ mod macos_permissions;
 mod markdown;
 #[cfg(target_os = "macos")]
 mod notifications;
+mod relay_transport;
 mod sidecar;
 mod ssh_tunnel;
 mod state;

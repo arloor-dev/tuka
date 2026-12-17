@@ -839,6 +839,7 @@ func (s *Store) Public(ctx context.Context, effectiveWorkspace, effectiveDefault
 			PublicBaseURL:  strings.TrimSpace(cfg.RemoteAccess.PublicBaseURL),
 			AllowedOrigins: remoteOrigins,
 			Tunnel: &TunnelView{
+				E2EE:          cfg.RemoteAccess.Tunnel.E2EE,
 				Enabled:       cfg.RemoteAccess.Tunnel.Enabled,
 				RelayURL:      tunnelRelayView,
 				InstanceID:    tunnelInstanceView,

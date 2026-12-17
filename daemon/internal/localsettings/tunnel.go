@@ -2,6 +2,13 @@ package localsettings
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/url"
@@ -27,6 +34,9 @@ func invalidRemoteAccess(format string, args ...any) error {
 
 // TunnelConfig configures the outbound WSS tunnel from desktop tukad to a relay.
 type TunnelConfig struct {
+	E2EE bool `json:"e2ee,omitempty"`
+	// Never exported in TunnelView or accepted from an API patch.
+	Identity      string `json:"identity,omitempty"`
 	Enabled       bool   `json:"enabled"`
 	RelayURL      string `json:"relayUrl,omitempty"`
 	InstanceID    string `json:"instanceId,omitempty"`
@@ -34,18 +44,26 @@ type TunnelConfig struct {
 	Secret        string `json:"secret,omitempty"`
 }
 
+type PairedDevice struct {
+	Client  string `json:"client"`
+	Created string `json:"created"`
+}
+
 // TunnelView is the redacted view of TunnelConfig returned to local admin UI.
 type TunnelView struct {
-	Enabled       bool   `json:"enabled"`
-	RelayURL      string `json:"relayUrl"`
-	InstanceID    string `json:"instanceId"`
-	PublicBaseURL string `json:"publicBaseUrl,omitempty"`
-	HasSecret     bool   `json:"hasSecret"`
-	SecretMasked  string `json:"secretMasked,omitempty"`
+	Devices       map[string]PairedDevice `json:"devices,omitempty"`
+	E2EE          bool                    `json:"e2ee"`
+	Enabled       bool                    `json:"enabled"`
+	RelayURL      string                  `json:"relayUrl"`
+	InstanceID    string                  `json:"instanceId"`
+	PublicBaseURL string                  `json:"publicBaseUrl,omitempty"`
+	HasSecret     bool                    `json:"hasSecret"`
+	SecretMasked  string                  `json:"secretMasked,omitempty"`
 }
 
 // TunnelUpdateRequest updates tunnel settings via PUT /api/chat/settings.
 type TunnelUpdateRequest struct {
+	E2EE          *bool   `json:"e2ee,omitempty"`
 	Enabled       *bool   `json:"enabled,omitempty"`
 	RelayURL      *string `json:"relayUrl,omitempty"`
 	InstanceID    *string `json:"instanceId,omitempty"`
@@ -266,6 +284,13 @@ func ValidateTunnelRuntime(cfg RemoteAccessConfig) error {
 	if err != nil {
 		return err
 	}
+	if cfg.Tunnel.E2EE {
+		_, fingerprint, err := cfg.Tunnel.DeviceKey()
+		if err != nil || fingerprint != id || cfg.Tunnel.Secret != "" || cfg.Tunnel.PublicBaseURL != DefaultTunnelPublicBaseURL(cfg.Tunnel.RelayURL, id) {
+			return invalidRemoteAccess("加密中继身份或地址无效")
+		}
+		return nil
+	}
 	if !IsValidTunnelSecret(strings.TrimSpace(cfg.Tunnel.Secret)) {
 		return invalidRemoteAccess("隧道密钥未生成或格式无效")
 	}
@@ -333,6 +358,18 @@ func applyRemoteAccessConfigUpdate(cfg *FileConfig, patch RemoteAccessUpdateRequ
 	}
 	if patch.Tunnel != nil {
 		tp := patch.Tunnel
+		if tp.E2EE == nil && tp.Enabled != nil && *tp.Enabled && tp.InstanceID == nil && tp.Secret == nil && ra.Tunnel.InstanceID == "" && ra.Tunnel.Secret == "" {
+			ra.Tunnel.E2EE = true
+		}
+		if tp.E2EE != nil {
+			if ra.Tunnel.E2EE && !*tp.E2EE {
+				return invalidRemoteAccess("已启用加密中继，不能降级")
+			}
+			if *tp.E2EE && IsLegacyRelayPublicURL(*ra) && !ra.Enabled {
+				ra.PublicBaseURL = ""
+			}
+			ra.Tunnel.E2EE = *tp.E2EE
+		}
 		if tp.Enabled != nil {
 			ra.Tunnel.Enabled = *tp.Enabled
 		}
@@ -373,6 +410,41 @@ func applyRemoteAccessConfigUpdate(cfg *FileConfig, patch RemoteAccessUpdateRequ
 		ra.Token = generateRandomTokenHex(32)
 	}
 
+	if ra.Tunnel.E2EE {
+		if disablingTunnel {
+			return nil
+		}
+		t := &ra.Tunnel
+		if t.RelayURL == "" {
+			t.RelayURL = DefaultRelayURL
+		}
+		relay, err := NormalizeTunnelRelayURL(t.RelayURL)
+		if err != nil {
+			return err
+		}
+		if t.Identity == "" {
+			key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+			if err != nil {
+				return err
+			}
+			der, err := x509.MarshalECPrivateKey(key)
+			if err != nil {
+				return err
+			}
+			t.Identity = base64.StdEncoding.EncodeToString(der)
+		}
+		_, id, err := t.DeviceKey()
+		if err != nil {
+			return err
+		}
+		// Keep default port and hostname spelling consistent with browser URL normalization.
+		relay = strings.TrimSuffix(strings.ToLower(relay), ":443")
+		t.RelayURL = relay
+		t.InstanceID = id
+		t.Secret = ""
+		t.PublicBaseURL = DefaultTunnelPublicBaseURL(relay, id)
+		return nil
+	}
 	if ra.Tunnel.Enabled {
 		relay, err := NormalizeTunnelRelayURL(ra.Tunnel.RelayURL)
 		if err != nil {
@@ -513,6 +585,9 @@ func (s *Store) EnsureTunnelSecret(ctx context.Context) (RemoteAccessConfig, err
 		cfg.RemoteAccess.Addr = DefaultRemoteAddr
 	}
 	secret := strings.TrimSpace(cfg.RemoteAccess.Tunnel.Secret)
+	if cfg.RemoteAccess.Tunnel.E2EE {
+		return RemoteAccessConfig{}, invalidRemoteAccess("加密中继无需隧道密钥")
+	}
 	if !IsValidTunnelSecret(secret) || secret == strings.TrimSpace(cfg.RemoteAccess.Token) {
 		cfg.RemoteAccess.Tunnel.Secret = generateTunnelSecret(cfg.RemoteAccess.Token)
 		if err := SaveFile(s.configPath, cfg); err != nil {
@@ -533,10 +608,32 @@ func (s *Store) RotateTunnelSecret(ctx context.Context) (RemoteAccessConfig, err
 	if strings.TrimSpace(cfg.RemoteAccess.Addr) == "" {
 		cfg.RemoteAccess.Addr = DefaultRemoteAddr
 	}
+	if cfg.RemoteAccess.Tunnel.E2EE {
+		return RemoteAccessConfig{}, invalidRemoteAccess("加密中继无需隧道密钥")
+	}
 	previous := strings.TrimSpace(cfg.RemoteAccess.Tunnel.Secret)
 	cfg.RemoteAccess.Tunnel.Secret = generateTunnelSecret(cfg.RemoteAccess.Token, previous)
 	if err := SaveFile(s.configPath, cfg); err != nil {
 		return RemoteAccessConfig{}, err
 	}
 	return cfg.RemoteAccess, nil
+}
+
+const DefaultRelayURL = "https://relay.arloor.com"
+
+func (t TunnelConfig) DeviceKey() (*ecdsa.PrivateKey, string, error) {
+	der, err := base64.StdEncoding.DecodeString(t.Identity)
+	if err != nil {
+		return nil, "", invalidRemoteAccess("设备身份无效")
+	}
+	k, err := x509.ParseECPrivateKey(der)
+	if err != nil || k.Curve != elliptic.P256() {
+		return nil, "", invalidRemoteAccess("设备身份无效")
+	}
+	pub, err := x509.MarshalPKIXPublicKey(&k.PublicKey)
+	if err != nil {
+		return nil, "", err
+	}
+	hash := sha256.Sum256(pub)
+	return k, hex.EncodeToString(hash[:]), nil
 }

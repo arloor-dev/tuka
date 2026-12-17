@@ -48,7 +48,13 @@ type Relay struct {
 	cancel    context.CancelFunc
 	globalSem chan struct{}
 
-	instances map[string]*instanceState
+	instances  map[string]*instanceState
+	public     map[string]*session // guarded by lifecycleMu, disjoint from immutable v1 table
+	pending    chan struct{}
+	clients    map[string]int
+	enrollment *rateLimiter
+	egress     budget
+	usage      map[string]*budget
 
 	hsGlobal   *rateLimiter
 	hsInstance *rateLimiter
@@ -64,7 +70,7 @@ type Relay struct {
 func New(ctx context.Context, cfg Config) (*Relay, error) {
 	cfg.applyDefaults()
 	if len(cfg.Instances) == 0 {
-		return nil, fmt.Errorf("at least one instance is required")
+		cfg.Public = true
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -73,6 +79,12 @@ func New(ctx context.Context, cfg Config) (*Relay, error) {
 		cfg:        cfg,
 		logger:     cfg.Logger,
 		globalSem:  make(chan struct{}, cfg.MaxGlobalStreams),
+		public:     make(map[string]*session),
+		pending:    make(chan struct{}, 32),
+		clients:    make(map[string]int),
+		enrollment: newRateLimiter(60, 24*time.Hour, cfg.RateMaxKeys),
+		egress:     budget{bps: 12500000},
+		usage:      make(map[string]*budget),
 		instances:  make(map[string]*instanceState, len(cfg.Instances)),
 		hsGlobal:   newRateLimiter(cfg.RateGlobalPerMinute, time.Minute, cfg.RateMaxKeys),
 		hsInstance: newRateLimiter(cfg.RateInstancePerMinute, time.Minute, cfg.RateMaxKeys),
@@ -167,6 +179,10 @@ func (r *Relay) serveHTTP(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 		writeJSON(rec, http.StatusOK, map[string]any{"ok": true})
+		return
+	}
+	if r.cfg.Public && (escaped == "/tunnel/v2/connect" || (strings.HasPrefix(escaped, "/i/") && strings.HasSuffix(escaped, "/e2e"))) {
+		r.handlePublic(rec, req, escaped)
 		return
 	}
 	if escaped == tunnelConnectPath {
@@ -366,6 +382,14 @@ func (r *Relay) superviseSession(s *session) {
 	case <-s.ctx.Done():
 	}
 	s.close()
+	if s.source != "" {
+		r.lifecycleMu.Lock()
+		if r.public[s.instance.id] == s {
+			delete(r.public, s.instance.id)
+		}
+		r.lifecycleMu.Unlock()
+		return
+	}
 	s.instance.mu.Lock()
 	stillCurrent := s.instance.session == s
 	if stillCurrent {

@@ -186,6 +186,7 @@ type Server struct {
 	staticAllowedOrigins map[string]struct{}
 	modelChoiceMu        sync.Mutex
 	remoteOpsMu          sync.Mutex
+	paired               pairings
 	remoteMu             sync.RWMutex
 	remoteAPIKeyHash     [sha256.Size]byte
 	hasRemoteAPIKey      bool
@@ -573,6 +574,8 @@ func NewServer(cfg Config) (*Server, error) {
 	mux.HandleFunc("POST /api/chat/auth/openai/complete", server.completeOAuth)
 	mux.HandleFunc("GET /api/chat/capabilities", server.getCapabilities)
 	mux.HandleFunc("GET /api/chat/remote/status", server.getRemoteStatus)
+	mux.HandleFunc("GET /api/chat/remote/devices", server.relayDevices)
+	mux.HandleFunc("DELETE /api/chat/remote/devices/{id}", server.relayDevices)
 	mux.HandleFunc("POST /api/chat/remote/token/reveal", server.revealRemoteToken)
 	mux.HandleFunc("POST /api/chat/remote/token/rotate", server.rotateRemoteToken)
 	mux.HandleFunc("POST /api/chat/remote/tunnel/secret/reveal", server.revealTunnelSecret)

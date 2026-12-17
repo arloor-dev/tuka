@@ -217,7 +217,7 @@ class AgentRepository(
                 baseUrl = normalized,
                 token = trimmedToken,
             )
-            execute(Request.Builder().url("${probeTarget.baseUrl}/healthz").get().build(), client = probeClient)
+            if (!trimmedToken.startsWith("t2.")) execute(Request.Builder().url("${probeTarget.baseUrl}/healthz").get().build(), client = probeClient)
             val capReq = Request.Builder()
                 .url("${probeTarget.baseUrl}/api/chat/capabilities")
                 .withTukaAuth(probeTarget)
@@ -714,7 +714,7 @@ class AgentRepository(
             .header("Accept", "text/event-stream")
             .get()
             .build()
-        val call = globalSseClient.newCall(request)
+        val call = globalSseClient.tukaCall(request)
         val thread = Thread {
             try {
                 call.execute().use { response ->
@@ -814,7 +814,7 @@ class AgentRepository(
             .post(payload.toRequestBody(JSON_MEDIA_TYPE))
             .build()
 
-        val call = sseClient.newCall(request)
+        val call = sseClient.tukaCall(request)
         val thread = Thread {
             try {
                 call.execute().use { response ->
@@ -850,7 +850,7 @@ class AgentRepository(
         request: Request,
         client: OkHttpClient = httpClient,
     ): String = suspendCancellableCoroutine { continuation ->
-        val call = client.newCall(request)
+        val call = client.tukaCall(request)
         continuation.invokeOnCancellation {
             call.cancel()
         }

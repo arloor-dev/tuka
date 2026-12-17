@@ -40,6 +40,7 @@ var (
 type Config struct {
 	Listen     string
 	Instances  map[string]string // instance ID -> 64-char lowercase hex secret
+	Public     bool              // Enable dynamic v2 alongside a private v1 allowlist.
 	TrustProxy bool
 	Logger     *slog.Logger
 
@@ -196,11 +197,24 @@ func ParseBoolEnv(raw string) bool {
 
 // ConfigFromEnv builds a Config from TUKA_RELAY_* environment variables.
 func ConfigFromEnv(getenv func(string) string, logger *slog.Logger) (Config, error) {
-	instances, err := ParseInstances(getenv("TUKA_RELAY_INSTANCES"))
-	if err != nil {
-		return Config{}, err
+	var instances map[string]string
+	if raw := getenv("TUKA_RELAY_INSTANCES"); strings.TrimSpace(raw) != "" {
+		var err error
+		instances, err = ParseInstances(raw)
+		if err != nil {
+			return Config{}, err
+		}
+	}
+	public := len(instances) == 0
+	if raw := strings.TrimSpace(getenv("TUKA_RELAY_PUBLIC")); raw != "" {
+		enabled, err := strconv.ParseBool(raw)
+		if err != nil || (!enabled && len(instances) == 0) {
+			return Config{}, fmt.Errorf("TUKA_RELAY_PUBLIC requires a boolean and private mode requires TUKA_RELAY_INSTANCES")
+		}
+		public = enabled
 	}
 	cfg := Config{
+		Public:     public,
 		Listen:     strings.TrimSpace(getenv("TUKA_RELAY_LISTEN")),
 		Instances:  instances,
 		TrustProxy: ParseBoolEnv(getenv("TUKA_RELAY_TRUST_PROXY")),

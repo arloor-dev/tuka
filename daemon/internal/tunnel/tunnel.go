@@ -197,7 +197,7 @@ func (m *Manager) transitionAndRun(runCtx context.Context, gen uint64, cfg local
 }
 
 func transportConfigChanged(a, b localsettings.TunnelConfig) bool {
-	return a.Enabled != b.Enabled ||
+	return a.E2EE != b.E2EE || a.Identity != b.Identity || a.Enabled != b.Enabled ||
 		strings.TrimSpace(a.RelayURL) != strings.TrimSpace(b.RelayURL) ||
 		strings.TrimSpace(a.InstanceID) != strings.TrimSpace(b.InstanceID) ||
 		strings.TrimSpace(a.Secret) != strings.TrimSpace(b.Secret)
@@ -378,7 +378,9 @@ func (m *Manager) serveSession(ctx context.Context, gen uint64, cfg localsetting
 	if _, err := localsettings.ValidateTunnelInstanceID(instanceID); err != nil {
 		return 0, &tunnelError{kind: errorKindConfig, message: "隧道实例 ID 无效", err: err}
 	}
-	if !localsettings.IsValidTunnelSecret(secret) {
+	if cfg.E2EE {
+		connectURL = strings.TrimSuffix(connectURL, "/tunnel/v1/connect") + "/tunnel/v2/connect"
+	} else if !localsettings.IsValidTunnelSecret(secret) {
 		return 0, &tunnelError{kind: errorKindConfig, message: "隧道密钥无效", err: nil}
 	}
 
@@ -404,8 +406,10 @@ func (m *Manager) serveSession(ctx context.Context, gen uint64, cfg localsetting
 		},
 	}
 	header := http.Header{}
-	header.Set("Authorization", "Bearer "+secret)
-	header.Set("X-Tuka-Instance-ID", instanceID)
+	if !cfg.E2EE {
+		header.Set("Authorization", "Bearer "+secret)
+		header.Set("X-Tuka-Instance-ID", instanceID)
+	}
 
 	dialCtx, dialCancel := context.WithTimeout(sessionCtx, handshakeTimeout)
 	ws, resp, dialErr := websocket.Dial(dialCtx, connectURL, &websocket.DialOptions{
@@ -420,6 +424,9 @@ func (m *Manager) serveSession(ctx context.Context, gen uint64, cfg localsetting
 		statusCode := 0
 		if resp != nil {
 			statusCode = resp.StatusCode
+		}
+		if cfg.E2EE && (statusCode == 401 || statusCode == 403 || statusCode == 404) {
+			return 0, &tunnelError{kind: errorKindConfig, message: "中继不支持加密注册或拒绝连接", err: dialErr}
 		}
 		if statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden {
 			return 0, &tunnelError{kind: errorKindCredential, message: "隧道鉴权失败，请检查实例 ID 与密钥", err: dialErr}
@@ -442,6 +449,14 @@ func (m *Manager) serveSession(ctx context.Context, gen uint64, cfg localsetting
 			return 0, &tunnelError{kind: errorKindConfig, message: "Relay TLS 证书校验失败", err: dialErr}
 		}
 		return 0, &tunnelError{kind: errorKindNetwork, message: "无法连接 Relay", err: dialErr}
+	}
+	var inner *tls.Config
+	if cfg.E2EE {
+		inner, err = authenticateDevice(sessionCtx, ws, cfg)
+		if err != nil {
+			ws.CloseNow()
+			return 0, &tunnelError{kind: errorKindCredential, message: "加密中继注册失败，请检查服务地址、版本及配额", err: err}
+		}
 	}
 	wsConn := websocket.NetConn(sessionCtx, ws, websocket.MessageBinary)
 	// NetConn disables the message limit, so restore it before yamux starts reading.
@@ -467,11 +482,20 @@ func (m *Manager) serveSession(ctx context.Context, gen uint64, cfg localsetting
 		MaxHeaderBytes:    1 << 20,
 		ErrorLog:          slog.NewLogLogger(m.logger.Handler(), slog.LevelError),
 	}
+	if inner != nil {
+		httpSrv.BaseContext = func(net.Listener) context.Context { return context.WithValue(sessionCtx, DeviceIDKey{}, instanceID) }
+		httpSrv.TLSConfig = inner
+		httpSrv.HTTP2 = &http.HTTP2Config{MaxConcurrentStreams: 32}
+		httpSrv.Handler = http.MaxBytesHandler(m.handler, 64<<20)
+	}
 	serveDone := make(chan error, 1)
 	go func() {
-		serveDone <- httpSrv.Serve(session)
+		if inner != nil {
+			serveDone <- httpSrv.ServeTLS(session, "", "")
+		} else {
+			serveDone <- httpSrv.Serve(session)
+		}
 	}()
-
 	connectedAt := time.Now()
 	m.updateStatus(gen, Status{
 		State:       "connected",

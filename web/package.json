@@ -6,6 +6,8 @@
     "node": ">=26"
   },
   "scripts": {
+    "prebuild": "node scripts/build-relay.mjs",
+    "predev": "node scripts/build-relay.mjs",
     "build": "react-router build",
     "dev": "react-router dev --host 0.0.0.0",
     "start": "react-router-serve ./build/server/index.js",

@@ -440,3 +440,27 @@ describe("tunnel instance base path prefixes", () => {
     assert.equal(getCachedTargetHealth(rootTarget), undefined);
   });
 });
+
+describe("v2 relay pairing", () => {
+  const pin = "c".repeat(64);
+  const baseUrl = `https://relay.example/i/${pin}`;
+  const link = `tuka://connect?v=2&url=${encodeURIComponent(baseUrl)}&pair=${"d".repeat(64)}`;
+
+  it("generates independent device credentials and keeps them out of media URLs", () => {
+    const parsed = parseTukaConnectUri(link)!;
+    assert.ok(parsed.token.startsWith(`t2.${pin}.`));
+    assert.notEqual(parsed.token, parseTukaConnectUri(link)?.token);
+    const target = { ...BUILTIN_DEFAULT_TUKA_TARGET, ...parsed, isDefault: false, connectionMode: "direct" as const };
+    const asset = resolveTukaAsset("tuka-media://abc", target)!;
+    assert.equal(asset.needsAuthFetch, true);
+    assert.ok(!JSON.stringify(asset).includes(parsed.token));
+    assert.equal(parseTukaConnectUri(link + "&v=1"), null);
+    assert.equal(parseTukaConnectUri(link + "&token=legacy"), null);
+    assert.equal(parseTukaConnectUri(link.replace("https", "http")), null);
+  });
+
+  it("fails closed on a mismatched target even when proxy mode was saved", async () => {
+    const target = { ...BUILTIN_DEFAULT_TUKA_TARGET, ...parseTukaConnectUri(link)!, isDefault: false, baseUrl: "https://wrong.example/i/bad" };
+    await assert.rejects(tukaFetch(target, "models"), /设备身份不匹配/);
+  });
+});

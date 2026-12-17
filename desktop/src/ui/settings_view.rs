@@ -794,11 +794,9 @@ impl SettingsInputs {
                     .placeholder("https://web.example.com")
             }),
             remote_relay_url: cx.new(|cx| {
-                InputState::new(window, cx).placeholder("https://relay.example.com")
+                InputState::new(window, cx).placeholder("留空使用官方中继，或填写自建 HTTPS 地址")
             }),
-            remote_instance_id: cx.new(|cx| {
-                InputState::new(window, cx).placeholder("home-pc")
-            }),
+            remote_instance_id: cx.new(|cx| InputState::new(window, cx).placeholder("home-pc")),
             remote_secret_import: cx.new(|cx| {
                 InputState::new(window, cx)
                     .masked(true)
@@ -5552,6 +5550,9 @@ pub fn build_remote_access_payload(
         "instanceId": instance_id.trim(),
         "publicBaseUrl": "",
     });
+    if instance_id.trim().is_empty() && secret_import.trim().is_empty() {
+        tunnel["e2ee"] = serde_json::json!(true);
+    }
     let secret = secret_import.trim();
     if !secret.is_empty() {
         tunnel["secret"] = serde_json::json!(secret);
@@ -5856,6 +5857,7 @@ pub fn render_remote_panel<T: 'static>(
     on_reveal_tunnel_secret: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
     on_hide_tunnel_secret: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
     on_rotate_tunnel_secret: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
+    on_device_action: impl Fn(&mut T, Option<String>, &mut Window, &mut Context<T>) + Clone + 'static,
     on_toggle_tunnel_import: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
     on_copy_text: impl Fn(&mut T, String, String, &mut Window, &mut Context<T>) + 'static + Clone,
 ) -> AnyElement {
@@ -5864,11 +5866,15 @@ pub fn render_remote_panel<T: 'static>(
     let subtle_border = crate::ui::theme::subtle_card_border(is_dark);
 
     let tunnel_cfg = &settings.remote_access.tunnel;
+    let encrypted =
+        tunnel_cfg.e2ee || (tunnel_cfg.instance_id.is_empty() && !tunnel_cfg.has_secret);
     let tunnel_status = &status.tunnel;
     let (tunnel_pill_text, tunnel_pill_dot, tunnel_pill_bg, tunnel_pill_fg, tunnel_pill_border) =
         match tunnel_status.state.as_str() {
             "connected" => (
-                if tunnel_status.instance_id.trim().is_empty() {
+                if encrypted {
+                    "已连接 · 端到端加密".to_string()
+                } else if tunnel_status.instance_id.trim().is_empty() {
                     "已连接".to_string()
                 } else {
                     format!("已连接 · {}", tunnel_status.instance_id.trim())
@@ -6167,7 +6173,11 @@ pub fn render_remote_panel<T: 'static>(
             .child(
                 a11y_label(
                     "remote-relay-readme-hint",
-                    "服务端配置 TUKA_RELAY_INSTANCES 环境变量后重启 tuka-relay 生效。",
+                    if encrypted {
+                        "开启并保存后显示配对码，每次仅供一台设备使用，5 分钟内有效。"
+                    } else {
+                        "旧版中继需要服务端预设密钥。清空实例 ID 并保存可升级到加密中继，需重新配对。"
+                    },
                 )
                 .flex_1()
                 .min_w(px(240.))
@@ -6217,56 +6227,90 @@ pub fn render_remote_panel<T: 'static>(
         );
     }
 
-    let relay_pairing_preview = derived_relay_pairing_base_url(&draft_relay_url, &draft_instance_id)
-        .map(|u| format!("配对地址：{u}"))
-        .unwrap_or_else(|| "配对地址：https://<Relay域名>/i/<实例ID>".to_string());
-
-    relay_form = relay_form
-        .child(
+    if encrypted {
+        relay_form = relay_form.child(
             v_flex()
-                .w_full()
-                .min_w_0()
-                .gap_1p5()
+                .gap_1()
                 .child(
-                    h_flex()
-                        .w_full()
-                        .min_w_0()
-                        .gap_3()
-                        .items_start()
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_1()
-                                .child(
-                                    a11y_label("remote-tunnel-relay-label", "Relay 地址")
-                                        .text_xs()
-                                        .font_medium(),
-                                )
-                                .child(Input::new(&inputs.remote_relay_url)),
-                        )
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_1()
-                                .child(
-                                    a11y_label("remote-tunnel-instance-label", "实例 ID")
-                                        .text_xs()
-                                        .font_medium(),
-                                )
-                                .child(Input::new(&inputs.remote_instance_id)),
-                        ),
-                )
-                .child(
-                    a11y_label("remote-tunnel-pairing-preview", relay_pairing_preview)
-                        .w_full()
-                        .min_w_0()
+                    a11y_label("remote-tunnel-relay-label", "中继地址（可选）")
                         .text_xs()
-                        .text_color(theme.muted_foreground),
-                ),
-        )
-        .child(relay_secret_box);
+                        .font_medium(),
+                )
+                .child(Input::new(&inputs.remote_relay_url)),
+        );
+        let refresh = on_device_action.clone();
+        relay_form = relay_form.child(
+            h_flex().w_full().justify_between().items_center()
+                .child(div().text_sm().child(format!("已配对设备 · {}", tunnel_cfg.devices.len())))
+                .child(Button::new("relay-refresh").xsmall().secondary().label("刷新")
+                    .on_click(cx.listener(move |this, _, window, cx| refresh(this, None, window, cx)))),
+        );
+        let mut devices: Vec<_> = tunnel_cfg.devices.iter().collect();
+        devices.sort_by(|a,b| b.1.created.cmp(&a.1.created));
+        for (index, (id, device)) in devices.into_iter().enumerate() {
+            let revoke = on_device_action.clone();
+            let id = id.clone();
+            let label = format!("{} · {} · {:.8}", device.client, device.created, id);
+            relay_form = relay_form.child(
+                h_flex().w_full().justify_between().items_center()
+                    .child(div().text_xs().child(label))
+                    .child(Button::new(("relay-revoke", index)).xsmall().danger().label("撤销")
+                        .on_click(cx.listener(move |this, _, window, cx| revoke(this, Some(id.clone()), window, cx)))),
+            );
+        }
+    } else {
+        let relay_pairing_preview =
+            derived_relay_pairing_base_url(&draft_relay_url, &draft_instance_id)
+                .map(|u| format!("配对地址：{u}"))
+                .unwrap_or_else(|| "配对地址：https://<Relay域名>/i/<实例ID>".to_string());
+
+        relay_form = relay_form
+            .child(
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_1p5()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap_3()
+                            .items_start()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .child(
+                                        a11y_label("remote-tunnel-relay-label", "Relay 地址")
+                                            .text_xs()
+                                            .font_medium(),
+                                    )
+                                    .child(Input::new(&inputs.remote_relay_url)),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .child(
+                                        a11y_label("remote-tunnel-instance-label", "实例 ID")
+                                            .text_xs()
+                                            .font_medium(),
+                                    )
+                                    .child(Input::new(&inputs.remote_instance_id)),
+                            ),
+                    )
+                    .child(
+                        a11y_label("remote-tunnel-pairing-preview", relay_pairing_preview)
+                            .w_full()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(theme.muted_foreground),
+                    ),
+            )
+            .child(relay_secret_box);
+    }
 
     let relay_header_badge = h_flex()
         .items_center()
@@ -6319,7 +6363,11 @@ pub fn render_remote_panel<T: 'static>(
         relay_base_url,
         relay_connect_url,
         state.relay_qr_image,
-        "请先填写并保存「Relay 地址」与「实例 ID」。",
+        if encrypted {
+            "请先开启并保存公网中继。"
+        } else {
+            "请先填写并保存「Relay 地址」与「实例 ID」。"
+        },
         None,
         cx,
         on_toggle_relay_pairing,
@@ -6540,7 +6588,11 @@ pub fn render_remote_panel<T: 'static>(
     let mut security_card = render_section_card_with_header(
         "remote.pairing",
         "配对 Token 与跨域",
-        "公网中继与局域网共用 Token。直接持有新旧 Token 均可管理整个实例，包括设置与受管重启；曾外借请立即轮换。",
+        if encrypted {
+            "此 Token 用于局域网管理，请勿分享。重置后，所有已配对的中继设备也需要重新扫码。"
+        } else {
+            "旧版中继与局域网共用管理 Token，曾外借请立即轮换。"
+        },
         Some(security_leading),
         None,
         cx,

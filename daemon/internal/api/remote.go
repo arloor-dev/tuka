@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/arloor/tuka/daemon/internal/localsettings"
+	"github.com/arloor/tuka/daemon/internal/tunnel"
 )
 
 // AuthScope distinguishes requests arriving via the local sidecar listener from
@@ -153,6 +154,21 @@ func (s *Server) withRemoteAuthentication(next http.Handler) http.Handler {
 		remoteHash, ok := s.currentRemoteKeyHash()
 		if !ok {
 			writeError(w, http.StatusUnauthorized, "unauthorized", "远程访问凭据未配置")
+			return
+		}
+		if pin, encrypted := r.Context().Value(tunnel.DeviceIDKey{}).(string); encrypted {
+			ctx, cancel := context.WithCancel(WithAuthScope(r.Context(), ScopeRemoteClient))
+			defer cancel()
+			if r.TLS == nil || !s.authorizeDevice(r, remoteHash, pin, &cancel) {
+				writeError(w, 401, "unauthorized", "设备未配对或配对码已失效，请重新扫码")
+				return
+			}
+			defer func() {
+				s.paired.mu.Lock()
+				delete(s.paired.active, &cancel)
+				s.paired.mu.Unlock()
+			}()
+			next.ServeHTTP(w, r.WithContext(ctx))
 			return
 		}
 		if managed, ok := s.authorizeInstance(r, remoteHash); ok {
@@ -304,7 +320,7 @@ func (s *Server) revealRemoteToken(w http.ResponseWriter, r *http.Request) {
 		s.cfg.Remote.Apply(r.Context(), cfg)
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, http.StatusOK, buildRemoteTokenRevealPayload(cfg, s.cfg.Remote))
+	writeJSON(w, http.StatusOK, s.pairingPayload(cfg))
 }
 
 func (s *Server) rotateRemoteToken(w http.ResponseWriter, r *http.Request) {
@@ -325,6 +341,16 @@ func (s *Server) rotateRemoteToken(w http.ResponseWriter, r *http.Request) {
 		s.internalError(w, "rotate remote token", err)
 		return
 	}
+	s.paired.mu.Lock()
+	s.paired.pending = ""
+	s.paired.grants = make(map[string]localsettings.PairedDevice)
+	for c := range s.paired.active {
+		(*c)()
+	}
+	if s.cfg.WorkDataDir != "" {
+		_ = os.Remove(s.grantFile())
+	}
+	s.paired.mu.Unlock()
 	// Revoke the previous credential immediately. Switching the transport itself
 	// waits for the receipt, so a client cannot lose the newly issued value.
 	s.SetRemoteRuntime(cfg.Token, cfg.AllowedOrigins)
@@ -338,14 +364,14 @@ func (s *Server) rotateRemoteToken(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"token": cfg.Token})
 		return
 	}
-	writeJSON(w, http.StatusOK, buildRemoteTokenRevealPayload(cfg, s.cfg.Remote))
+	writeJSON(w, http.StatusOK, s.pairingPayload(cfg))
 }
 
 func buildRemoteTokenRevealPayload(cfg localsettings.RemoteAccessConfig, controller RemoteController) map[string]string {
 	hostName, _ := os.Hostname()
 	relayBaseURL := localsettings.EffectiveTunnelPublicBaseURL(cfg)
 	relayConnectURL := ""
-	if relayBaseURL != "" {
+	if relayBaseURL != "" && !cfg.Tunnel.E2EE {
 		relayConnectURL = BuildConnectURI(relayBaseURL, cfg.Token, hostName)
 	}
 	lanBaseURL := effectiveLANBaseURL(cfg, controller)

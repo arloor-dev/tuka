@@ -319,6 +319,7 @@ class AgentImageAuthInterceptor(
     private val targetStore: TukaTargetStore,
     private val sessionStore: SessionStore,
 ) : Interceptor {
+    private val imageClient = OkHttpClient()
     override fun intercept(chain: Interceptor.Chain): Response {
         val request = chain.request()
         val state = targetStore.state.value
@@ -330,6 +331,10 @@ class AgentImageAuthInterceptor(
         }
         if (bearer.isNullOrBlank()) {
             return chain.proceed(request)
+        }
+        if (bearer.startsWith("t2.")) {
+            val authenticated = request.newBuilder().header("Authorization", "Bearer $bearer").build()
+            return imageClient.tukaCall(authenticated).execute()
         }
         return chain.proceed(
             request.newBuilder()
@@ -390,7 +395,7 @@ class AgentAttachmentDownloader(
                 .header("Authorization", "Bearer $bearer")
                 .get()
                 .build()
-            downloadClient.newCall(req).execute().use { resp ->
+            downloadClient.tukaCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) {
                     error("下载附件失败（HTTP ${resp.code}）")
                 }

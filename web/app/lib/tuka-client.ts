@@ -1,3 +1,4 @@
+import { relayFetch } from "./tuka-relay";
 import {
   effectiveConnectionMode,
   normalizeTukaBaseUrl,
@@ -257,8 +258,12 @@ export async function tukaFetch(
     url = appendProxyTargetParam(`/api/agent/tuka/${cleaned}`, target.id);
   }
 
+  if (target.token.startsWith("t2.")) headers.set("X-Tuka-Client", "Web");
+  const send = target.token.startsWith("t2.")
+    ? (url: string, init: RequestInit) => relayFetch(target.baseUrl, url, init)
+    : fetch;
   if (!timeoutMs || timeoutMs <= 0) {
-    return fetch(url, {
+    return send(url, {
       ...restInit,
       cache: effectiveCache,
       headers,
@@ -284,7 +289,7 @@ export async function tukaFetch(
   }, timeoutMs);
 
   try {
-    return await fetch(url, {
+    return await send(url, {
       ...restInit,
       cache: effectiveCache,
       headers,
@@ -532,7 +537,7 @@ export function resolveTukaAsset(
         originalRaw: trimmed,
       };
     }
-    if (mode === "direct") {
+    if (mode === "direct" && !target.token.startsWith("t2.")) {
       const base = normalizeTukaBaseUrl(target.baseUrl);
       const appendToken = (rel: string) => {
         if (!target.token) return `${base}/api/chat/${rel}`;

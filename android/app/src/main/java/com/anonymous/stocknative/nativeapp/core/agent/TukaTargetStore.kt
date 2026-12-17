@@ -41,6 +41,8 @@ data class TukaTarget(
 fun displayTukaTargetEndpoint(target: TukaTarget): String =
     if (target.usesMobileSessionAuth) {
         "云端无头 Tuka（服务端代理，需登录）"
+    } else if (target.token.startsWith("t2.")) {
+        "端到端加密 · ${URI(target.baseUrl).host}"
     } else {
         target.baseUrl.ifBlank { "未配置地址" }
     }
@@ -103,11 +105,21 @@ fun parseTukaConnectUri(raw: String): ParsedTukaConnectUri? {
         if (idx <= 0) continue
         val key = runCatching { URLDecoder.decode(pair.substring(0, idx), "UTF-8") }.getOrNull() ?: continue
         val value = runCatching { URLDecoder.decode(pair.substring(idx + 1), "UTF-8") }.getOrNull() ?: continue
-        params[key] = value
+        if (params.put(key, value) != null) return null
     }
 
     val baseUrl = normalizeTukaBaseUrl(params["url"].orEmpty())
-    val token = params["token"].orEmpty().trim()
+    val token = when (params["v"] ?: "1") {
+        "1" -> params["token"].orEmpty().trim().takeUnless { "pair" in params || it.startsWith("t2.") } ?: return null
+        "2" -> {
+            val pin = Regex("https://[^/]+/i/([a-f0-9]{64})").matchEntire(baseUrl)?.groupValues?.get(1) ?: return null
+            val pair = params["pair"] ?: return null
+            if ("token" in params || params["url"] != baseUrl || !pair.matches(Regex("[a-f0-9]{64}"))) return null
+            val bytes = ByteArray(32).also { java.security.SecureRandom().nextBytes(it) }
+            "t2.$pin.$pair." + bytes.joinToString("") { "%02x".format(it) }
+        }
+        else -> return null
+    }
     val name = params["name"].orEmpty().trim()
     if (baseUrl.isEmpty() || token.length < MIN_TUKA_TOKEN_LENGTH) return null
     return ParsedTukaConnectUri(
@@ -196,6 +208,15 @@ class TukaTargetStore(
 
     fun importConnectUri(raw: String, makeActive: Boolean = true): TukaTarget? {
         val parsed = parseTukaConnectUri(raw) ?: return null
+        if (parsed.token.startsWith("t2.")) {
+            val existing = _state.value.targets.firstOrNull {
+                it.baseUrl == parsed.baseUrl && it.token.substringBeforeLast('.') == parsed.token.substringBeforeLast('.')
+            }
+            if (existing != null) {
+                if (makeActive) selectTarget(existing.id)
+                return existing
+            }
+        }
         return upsertTarget(
             name = parsed.name,
             baseUrl = parsed.baseUrl,

@@ -467,7 +467,7 @@ private fun TukaTargetEditorDialog(
                             }
                         },
                         label = { Text("粘贴 tuka://connect 配对链接（可选）") },
-                        placeholder = { Text("tuka://connect?v=1&url=...&token=...") },
+                        placeholder = { Text("tuka://connect?v=2&url=...&pair=...") },
                         leadingIcon = { Icon(Icons.Default.Link, contentDescription = null, modifier = Modifier.size(18.dp)) },
                         singleLine = true,
                         modifier = Modifier
@@ -500,7 +500,9 @@ private fun TukaTargetEditorDialog(
                 OutlinedTextField(
                     value = token,
                     onValueChange = { token = it },
-                    label = { Text("Bearer Token（至少 32 位）") },
+                    readOnly = token.startsWith("t2."),
+                    visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                    label = { Text(if (token.startsWith("t2.")) "端到端加密 · 设备凭据" else "Bearer Token（至少 32 位）") },
                     placeholder = { Text("粘贴 Tuka 远程访问 Token") },
                     maxLines = 3,
                     modifier = Modifier

@@ -127,12 +127,20 @@ impl ApiClient {
         if let Some(t) = remote.tunnel.lock().await.as_mut() {
             anyhow::ensure!(t.alive(), "SSH 转发已断开")
         }
-        let http = remote.pool.get(&url, builder).await?;
+        let (http, url) = if let Some(relay) = &remote.relay {
+            (relay.http.clone(), format!("{}{path}", relay.origin))
+        } else {
+            anyhow::ensure!(!ep.token.starts_with("t2."), "加密中继连接已关闭");
+            (remote.pool.get(&url, builder).await?, url)
+        };
         anyhow::ensure!(
             probe || (generation == self.generation() && self.online()),
             "连接已变更，请刷新"
         );
         let mut req = http.request(method, url);
+        if remote.relay.is_some() {
+            req = req.header("X-Tuka-Client", "Desktop");
+        }
         if !matches!(path, "/api/chat/run_sse" | "/api/chat/events") {
             req = req.timeout(if probe {
                 Duration::from_secs(12)

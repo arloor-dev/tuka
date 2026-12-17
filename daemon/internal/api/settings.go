@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"slices"
@@ -67,6 +68,13 @@ func (s *Server) getSettings(w http.ResponseWriter, request *http.Request) {
 	}
 	if !manage(request) || s.cfg.Headless {
 		view.RemoteAccess.Tunnel = nil
+	}
+	if AuthScopeFromContext(request.Context()) == ScopeLocalAdmin && view.RemoteAccess.Tunnel != nil && view.RemoteAccess.Tunnel.E2EE {
+		s.paired.mu.Lock()
+		if s.loadGrants() == nil {
+			view.RemoteAccess.Tunnel.Devices = maps.Clone(s.paired.grants)
+		}
+		s.paired.mu.Unlock()
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"settings": view})
 }

@@ -347,7 +347,7 @@ export function TukaTargetManagerModal({
                             </span>
                           )}
                           <span className="rounded-full bg-[#f3f1ff] px-2 py-0.5 text-[10px] font-medium text-[#5b49ce]">
-                            {effectiveMode === "direct" ? "浏览器直连" : "服务端代理"}
+                            {target.token.startsWith("t2.") ? "端到端加密" : effectiveMode === "direct" ? "浏览器直连" : "服务端代理"}
                           </span>
                           <span
                             data-testid={`tuka.target.${target.id}.status`}
@@ -402,7 +402,7 @@ export function TukaTargetManagerModal({
                   type="text"
                   value={editing.connectUri}
                   onChange={(e) => handleConnectUriChange(e.target.value)}
-                  placeholder="tuka://connect?v=1&url=https://tuka.arloor.com&token=..."
+                  placeholder="tuka://connect?v=2&url=...&pair=..."
                   data-testid="tuka.editor.connectUri"
                   className="mt-1.5 w-full rounded-xl border border-slate-200 px-3 py-2 font-mono text-xs text-slate-800 outline-none transition-all focus:border-[#5b49ce] focus:ring-3 focus:ring-[#5b49ce]/15"
                 />
@@ -441,10 +441,11 @@ export function TukaTargetManagerModal({
 
               <div>
                 <label className="block text-xs font-medium text-slate-700">
-                  Bearer Token
+                  {editing.token.startsWith("t2.") ? "端到端加密 · 设备凭据" : "Bearer Token"}
                 </label>
                 <input
                   type="password"
+                  readOnly={editing.token.startsWith("t2.")}
                   value={editing.token}
                   onChange={(e) => {
                     setEditing({ ...editing, token: e.target.value });
@@ -458,9 +459,9 @@ export function TukaTargetManagerModal({
 
               <div>
                 <label className="block text-xs font-medium text-slate-700">
-                  连接方式
+                  {editing.token.startsWith("t2.") ? "端到端加密 · 浏览器直连中继" : "连接方式"}
                 </label>
-                <div className="mt-1.5 grid grid-cols-3 gap-2">
+                <div className={editing.token.startsWith("t2.") ? "hidden" : "mt-1.5 grid grid-cols-3 gap-2"}>
                   {(
                     [
                       { value: "auto", label: "自动判断" },
