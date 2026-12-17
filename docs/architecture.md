@@ -106,6 +106,7 @@ Tuka 原生适配四类主流模型 Provider，并在 `daemon/internal/harness/m
 - **OpenAI Prompt Cache 与 Sign in with ChatGPT（SIWC）路由约定**：
   - **系统提示词位置（GPT-6.2 差异）**：GPT-6.1 及以前版本将 Responses API 顶层 `instructions` 拼在前缀，可正常参与 Prompt Cache；但从 **GPT-6.2（如 `gpt-6.2-sol`）** 起，顶层 `instructions` 被服务端追加到 `input` 尾部且**永远不进缓存**，每轮均按全价未缓存输入计费。因此 `OpenAIOAuthProfile`（`daemon/internal/model/provider/openairesponses/backend.go`）统一将所有 `system` 消息（含开头与轮中）映射为 `input` 中的 `role: "developer"` 消息，不再抽到顶层 `instructions`。
   - **缓存路由粘性（`prompt_cache_key` vs `session_id` 请求头）**：标准 OpenAI API Key 通道通过请求体 `prompt_cache_key` 做缓存亲和路由与隔离统计；而 Sign in with ChatGPT（`chatgpt.tokens.use.direct`）虽然同样请求 `https://api.openai.com/v1/responses`，底层实际经 Codex 后端调度（响应头返回 `x-codex-*`），其节点亲和路由依赖 **HTTP 请求头 `session_id`**。若仅传请求体 `prompt_cache_key` 而不带 `session_id` 头，多轮请求会被打散到不同推理节点导致缓存命中率退化（实测对照组 0% vs 带 `session_id` + `developer` 达 97%+）。因此 `OpenAIOAuthProfile` 会将稳定的 `PromptCacheKey` 同步写入 `session_id` HTTP 请求头（DeepSeek / Grok 不发送该头）。
+  - `adkbridge` 对相同缓存键、模型和工具范围的相邻请求做**缓存停滞检测**。若相邻调用间隔均不超过 2 分钟，输入持续增长、连续至少三次命中同一非零 token 数，且上轮输入比命中数多至少 4096 token，会记录一次 `cache_read_stalled`。压缩、系统指令或历史前缀变化会重置检测。上轮末条消息是否原样保留单独记录，临时尾注本身不会触发告警。该诊断只保留指纹和计数，不能据此判断服务端的具体缓存策略。
   - **Prompt Cache 诊断开关**：可通过环境变量 `OPENAI_PROMPT_CACHE_DIAGNOSTICS=true` 开启自动对比诊断；`openairesponses.Backend` 会按 `PromptCacheKey` 追踪上一轮 `response_id`，并在后续请求中仅发送 `prompt_cache_options.comparison_response_id`（刻意省略 `mode`/`ttl`，因 `gpt-6.2-sol` 会以 HTTP 400 拒绝这两个字段）。服务端返回的 `prompt_cache_diagnostics` 会输出结构化日志（`cache_miss` 打 `Warn`）并持久化到事件 `custom_metadata["tuka.prompt_cache.diagnostics"]`。注：SIWC 路径强制 `store=false`，服务端当前返回 `unavailable`；标准 API Key 且 `store=true` 时可返回具体的 `cache_hit` / `cache_miss` 及 `reason`。
 - **系统提示词设计原则（面向现代推理 / 编码模型）**：
   - **留边界、砍微操（Less is More）**：现代 GPT（GPT-5+/Codex）与 Gemini 推理模型会高度字面化地遵循指令。主系统提示词（`daemon/internal/agentapp/agent.go`）只写清不可违背的**硬红线**（安全、权限边界、事实性、停止条件）与高层次目标，不编写过程级微操（如“修改前核对 git 状态”、“每步如何切片读文件”），避免字面严格遵循叠加自回归惯性诱发机械重复调用（历史上曾因“修改前核对 git 状态”在并行改动场景下触发上百次重复 `git status --short` 前缀）。
@@ -162,7 +163,7 @@ Tuka **零 MySQL 依赖、零对象存储 / media-gateway 依赖**，全部状�
 两池均设置 5 秒 busy timeout。Get/List 的每次调用都通过 GORM 事务内的 `database.NewSessionServiceFromDB(tx)` 执行，避免把旧 Session 与新 events、app/user state 拼在一起。事务涵盖 ADK 解码，返回后不再占用连接；不能跨模型、工具、文件探测或 HTTP 发送持有事务。长读会延后 WAL 回收。`registryMu` 仅保护运行、回滚与后台提交登记，释放后才能取消、等待或访问数据库。`writeMu` 串行化 ADK Create/Delete/AppendEvent 和回滚的读取、重放、提交，不阻塞普通读取。ADK 追加失败时本地对象可能已改变，不能用原句柄重试。
 
 - 目录按用户活动时间索引分页；混合列表保留置顶排序，固定非置顶省去常量排序，固定置顶先过滤导航记录。跨用户空闲扫描使用 `idx_sessions_idle_activity_v1`。工作区绑定、会话存在性、记忆来源及回滚目标均按应用、用户、会话精确查询。媒体尺寸按 SHA 去重，每批最多 256 个，关掉 Rows 再探测、回填。
-- 生产续聊先检查尾部 64 条未闭合调用，再读最近 1 条和 State。缺少有效 provider 时额外全读以恢复旧绑定。Runner 仍完整读历史，固定的 `work.BeforeRun` 从该快照恢复文档和 Todo，一轮仅一次，跳过本次输入。预提交、Steer、压缩后重载以及模型请求前缀规则不变。
+- 生产续聊先检查尾部 64 条未闭合调用，再读最近 1 条和 State。缺少有效 provider 时额外全读以恢复旧绑定。Runner 仍完整读历史，固定的 `work.BeforeRun` 从该快照恢复文档目录，一轮仅一次，跳过本次输入。预提交、Steer、压缩后重载以及模型请求前缀规则不变。
 - 浏览器和桌面自动化为每个 Run 创建独占子会话，父进程串行 RPC 在 `RunExclusive` 内复用完整句柄；追加没有完整句柄时只取最近 1 条。回调取用 `ModelSession`、同时间戳或倒序追加、压缩、错误都会使缓存失效。普通 `Run` 不假定独占；修复工具配对时不截断所需历史。
 - 回滚先验证单个目标，再预留、取消并等待清理。写锁内重新读完整历史、验证目标并解析旧 provider。按 ADK 的 `(timestamp,id)` 确定切点，按精确 ID 每批最多 256 条删除，与状态重放结果同事务提交并核对行数。提交后重新读取标准详情；不单独追加模型绑定事件。长回滚仍会阻塞其他写入。
 

@@ -170,40 +170,6 @@ func (f Files) CatalogFromEvents(id string, events session.Events, skipInvocatio
 	return c
 }
 
-func latestTodos(events session.Events, skipInvocation string) []Todo {
-	calls := map[string][]Todo{}
-	var latest []Todo
-	for ev := range events.All() {
-		if (skipInvocation != "" && ev.InvocationID == skipInvocation) || ev.Partial || ev.Content == nil {
-			continue
-		}
-		for _, part := range ev.Content.Parts {
-			if part == nil {
-				continue
-			}
-			if call := part.FunctionCall; call != nil && call.Name == "update_todos" && call.ID != "" {
-				b, err := json.Marshal(call.Args)
-				if err != nil {
-					continue
-				}
-				var list List
-				if json.Unmarshal(b, &list) == nil && len(list.Todos) > 0 {
-					calls[ev.InvocationID+"\x00"+call.ID] = list.Todos
-				}
-			}
-			if res := part.FunctionResponse; res != nil && res.Name == "update_todos" {
-				key := ev.InvocationID + "\x00" + res.ID
-				todos, ok := calls[key]
-				delete(calls, key)
-				if ok && res.Response["error"] == nil {
-					latest = todos
-				}
-			}
-		}
-	}
-	return latest
-}
-
 // Project only persisted responses. Resolve paths here, not in stored model history.
 func (f Files) Project(raw map[string]any, c catalog) map[string]any {
 	out := maps.Clone(raw)

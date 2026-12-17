@@ -129,10 +129,10 @@ Android 端到端真机/模拟器测试规范见 [`android/references/android-ap
   - `BeforeModel` 不得根据会话状态切换系统提示词。禁止将精确时间戳、随机 ID、一次性审批提示或每轮工作快照拼入 `SystemInstruction`；需要精确时间时按需调用 `current_time`。
   - [工作区插件](daemon/internal/workspace/snapshot.go) 在 `BeforeRun` 冻结指导文件与本地 Skill 元数据（忽略 `~/.codex/skills/.system`）。仅在没有有效快照、绑定根目录列表变化或压缩标记变化时重建。普通文件编辑不触发刷新；需要新内容时按需读取文件、调用 `load_skill` 或 `load_skill_resource`。
   - [记忆插件](daemon/internal/usermemory/plugin.go) 在符合条件的会话首次运行及压缩后追加新的记忆快照事件，不改写旧事件。笔记增删改不触发快照刷新，最新内容用 `memory_list` / `memory_read` 查询。
-  - 当前模式和工作快照（`work.BeforeModel`）、实时引导（`hitl.InjectSteeringIntoRequest`）、临时图片（`subagentvision.InjectIntoRequest`）只在请求尾部追加临时 `RoleUser` 内容，不回写持久化历史。方案正文按需通过 `read_artifact` 读取。
+  - `work.BeforeModel` 为 Auto 与 Plan 提供相同的静态规则。Plan 的 `/plan` 命令随本轮用户消息保存，禁止在工具循环或压缩后额外注入模式、Todo 或文档目录快照；方案目录与正文按需通过 `read_artifact` 读取。实时引导（`hitl.InjectSteeringIntoRequest`）和临时图片（`subagentvision.InjectIntoRequest`）的临时内容只追加在请求尾部，不回写持久化历史。
 - **`Tools` 声明列表与顺序严格恒定（零例外）**：
   - `Tools` 位于缓存前缀最前端，任意增删、隐藏、改写 Schema 或重排工具声明都会连带打穿整个 `SystemInstruction` 与历史对话缓存。
-  - **无论处于任何模式**（包括 Auto 和 Plan），都**严禁**按条件裁剪、隐藏、新增或重排 `Tools` 声明列表（包括 `read_artifact` 等所有工具）。需要强制执行的权限边界应在服务端工具执行阶段处理。当前 [Plan 模式](docs/work-artifacts.md) 通过请求尾部提示约束模型，不是工具级只读沙箱。
+  - **无论处于任何模式**（包括 Auto 和 Plan），都**严禁**按条件裁剪、隐藏、新增或重排 `Tools` 声明列表（包括 `read_artifact` 等所有工具）。需要强制执行的权限边界应在服务端工具执行阶段处理。当前 [Plan 模式](docs/work-artifacts.md) 通过静态模式规则和用户消息中的 `/plan` 命令约束模型，不提供工具级只读沙箱。
 - **GPT-6.2+ Responses API 的 `instructions` 放置位置与子代理缓存键红线**：
   - **踩坑记录**：GPT-6.1 及之前版本会将 Responses API 顶层 `instructions` 拼在前缀并正常命中缓存；但从 **GPT-6.2（如 `gpt-6.2-sol`）** 起，顶层 `instructions` 会被服务端追加到 `input` 尾部且**永远不进 Prompt Cache**，导致系统提示词每轮全价未缓存计费。
   - **实现约束**：`OpenAIOAuthProfile`（`daemon/internal/model/provider/openairesponses/backend.go`）必须将所有 `system` 消息留在 `input` 中并映射为 `role: "developer"`，**严禁**抽取到顶层 `instructions`；同时将稳定的 `PromptCacheKey` 同步写入 `session_id` HTTP 请求头，避免 Sign in with ChatGPT（Codex 后端）把多轮请求打散到不同推理节点（详见 [`docs/architecture.md`](docs/architecture.md)）。

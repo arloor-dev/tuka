@@ -403,3 +403,81 @@ func TestCanonicalToolJSONPreservesCachePrefixAcrossReload(t *testing.T) {
 		t.Fatalf("expected no cache anomalies after SQLite reload, got %+v", anomalies)
 	}
 }
+
+func TestCacheGuardStalled(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		inputs     []int64
+		read       int64
+		changeTail bool
+		want       int
+	}{
+		{"diverging tail", []int64{86360, 107600, 113088, 119504, 126325}, 86040, true, 2},
+		{"small initial gap", []int64{106414, 107568, 114052, 120308, 126425}, 106050, false, 3},
+		{"ordinary alignment", []int64{5100, 5150, 5200, 5300}, 5000, true, -1},
+		{"single large tool response", []int64{5100, 5200, 30000}, 5000, false, -1},
+		{"input shrank", []int64{20000, 21000, 12000, 13000}, 5000, true, -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var guard promptCacheGuard
+			now := time.Now()
+			req := cacheTestRequest()
+			for i, input := range tc.inputs {
+				if i > 0 {
+					if tc.changeTail {
+						req.Messages[len(req.Messages)-1].Content = "persisted result"
+					}
+					req.Messages = append(req.Messages, tukamodel.Message{Role: "assistant", Content: "next step"}, tukamodel.Message{Role: "user", Content: "sensitive ephemeral note"})
+				}
+				check := guard.checkBefore("key", req, "", false, "")
+				if len(check.anomalies) != 0 {
+					t.Fatalf("unexpected prefix warning: %+v", check.anomalies)
+				}
+				got := guard.recordAfter("key", check, contracts.TokenUsage{InputTokens: input, CacheReadTokens: tc.read}, true, nil, now.Add(time.Duration(i)*time.Second))
+				if i != tc.want {
+					if got != nil {
+						t.Fatalf("call %d: unexpected warning %+v", i, got)
+					}
+					continue
+				}
+				if got == nil || got.Code != contracts.CacheAnomalyStalled || got.TailDiverged != tc.changeTail ||
+					got.PrevInputTokens != tc.inputs[i-1] || got.CacheReadTokens != tc.read ||
+					strings.Contains(got.Summary(), "末条") != tc.changeTail || strings.Contains(got.Summary(), "sensitive") {
+					t.Fatalf("call %d: wrong stall warning %+v", i, got)
+				}
+			}
+		})
+	}
+}
+
+func TestCacheGuardStallReset(t *testing.T) {
+	for _, reset := range []string{"compaction", "expired", "usage missing", "read advanced", "model", "tool scope", "history"} {
+		t.Run(reset, func(t *testing.T) {
+			var guard promptCacheGuard
+			now := time.Now()
+			req := cacheTestRequest()
+			var scope string
+			for i := range 4 {
+				usage := contracts.TokenUsage{InputTokens: 10000 + int64(i)*1000, CacheReadTokens: 5000}
+				if i == 2 {
+					switch reset {
+					case "expired":
+						now = now.Add(3 * time.Minute)
+					case "read advanced":
+						usage.CacheReadTokens++
+					case "model":
+						req.Model = "different"
+					case "tool scope":
+						scope = "new"
+					case "history":
+						req.Messages[2].Content = "edited"
+					}
+				}
+				check := guard.checkBefore("key", req, scope, i == 2 && reset == "compaction", "")
+				if got := guard.recordAfter("key", check, usage, i != 2 || reset != "usage missing", nil, now); got != nil {
+					t.Fatalf("unexpected stall %d: %+v", i, got)
+				}
+			}
+		})
+	}
+}

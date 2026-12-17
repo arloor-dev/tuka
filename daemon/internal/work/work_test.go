@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"iter"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -92,11 +93,11 @@ func TestPromptCachePrefixStability(t *testing.T) {
 			}},
 		}
 	}
-	runReq := func(planMode bool, docs catalog, todos []Todo, trailingToolResp bool) (*model.LLMRequest, []*genai.Content) {
-		ctx := requestContext{turn: &turn{planMode: planMode, docs: docs, todos: todos}}
+	runReq := func(message string, docs catalog, trailingToolResp bool) (*model.LLMRequest, []*genai.Content) {
+		ctx := requestContext{turn: &turn{docs: docs}}
 		historyUser := genai.NewContentFromText("first question", genai.RoleUser)
 		historyModel := genai.NewContentFromText("first answer", genai.RoleModel)
-		tail := genai.NewContentFromText("continue", genai.RoleUser)
+		tail := genai.NewContentFromText(message, genai.RoleUser)
 		if trailingToolResp {
 			tail = &genai.Content{
 				Role: genai.RoleUser,
@@ -119,9 +120,9 @@ func TestPromptCachePrefixStability(t *testing.T) {
 		return req, originals
 	}
 
-	autoReq, autoOrig := runReq(false, nil, nil, false)
-	planReq, planOrig := runReq(true, catalog{{version: version{ID: "doc-1", Revision: 2, Title: "Auth Plan"}}}, []Todo{{ID: "1", Content: "step", Status: "blocked", Reason: "waiting"}}, false)
-	toolRespReq, toolRespOrig := runReq(true, nil, nil, true)
+	autoReq, autoOrig := runReq("continue", nil, false)
+	planReq, planOrig := runReq("/plan continue", catalog{{version: version{ID: "doc-1", Revision: 2, Title: "Auth Plan"}}}, false)
+	toolRespReq, toolRespOrig := runReq("", nil, true)
 
 	// Originals must never be mutated in place.
 	if len(autoOrig[2].Parts) != 1 || len(planOrig[2].Parts) != 1 || len(toolRespOrig[2].Parts) != 1 {
@@ -146,15 +147,13 @@ func TestPromptCachePrefixStability(t *testing.T) {
 	if string(autoTools) != string(planTools) || string(autoTools) != string(toolRespTools) {
 		t.Fatalf("Tools differed across modes:\nauto=%s\nplan=%s\ntoolResp=%s", autoTools, planTools, toolRespTools)
 	}
-	if strings.Contains(requestTailText(autoReq), planModePrompt) {
-		t.Fatal("Auto turn must not include planModePrompt")
+	if len(autoReq.Config.SystemInstruction.Parts) != 2 || autoReq.Config.SystemInstruction.Parts[1].Text != workPrompt ||
+		!strings.Contains(workPrompt, "/plan") || !strings.Contains(workPrompt, "实施方案质量标准") {
+		t.Fatal("missing static work-mode instructions")
 	}
-	planTail := requestTailText(planReq)
-	if !strings.Contains(planTail, planModePrompt) || !strings.Contains(planTail, "doc-1 v2 \"Auth Plan\"") || !strings.Contains(planTail, "waiting") {
-		t.Fatalf("unexpected plan tail: %q", planTail)
-	}
-	if !strings.Contains(requestTailText(toolRespReq), planModePrompt) {
-		t.Fatal("trailing function_response turn missing planModePrompt")
+	if !reflect.DeepEqual(autoReq.Contents, autoOrig) || !reflect.DeepEqual(planReq.Contents, planOrig) ||
+		!reflect.DeepEqual(toolRespReq.Contents, toolRespOrig) {
+		t.Fatal("work instructions must not modify the user message or tool result")
 	}
 }
 
@@ -171,20 +170,25 @@ func TestSingleUpdateTodosPerModelResponse(t *testing.T) {
 	if _, err := BeforeModel(ctx, req); err != nil {
 		t.Fatal(err)
 	}
+	if got := requestTailText(req); got != "next" {
+		t.Fatalf("successful update_todos appended transient state: %q", got)
+	}
 	if _, err := updateTodos(ctx, List{Todos: []Todo{{ID: "1", Content: "second", Status: "completed"}}}); err != nil {
 		t.Fatalf("expected update_todos after BeforeModel to succeed: %v", err)
 	}
 }
 
 type scriptModel struct {
-	calls int
-	docID string
+	calls    int
+	docID    string
+	requests [][]*genai.Content
 }
 
 func (*scriptModel) Name() string { return "test" }
 func (m *scriptModel) GenerateContent(_ context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
 	return func(yield func(*model.LLMResponse, error) bool) {
 		m.calls++
+		m.requests = append(m.requests, req.Contents)
 		// Capture artifact_id returned by first write_artifact so call 3 can revise it in place.
 		for _, c := range req.Contents {
 			if c == nil {
@@ -241,8 +245,8 @@ func TestWriteReadArtifactAndIndependentTodos(t *testing.T) {
 		t.Fatal(err)
 	}
 	files := NewFiles(t.TempDir(), "main", "owner", false)
-	runCtx := files.Begin(ctx, nil, true)
-	for _, err := range r.Run(runCtx, "owner", "s1", genai.NewContentFromText("design it", genai.RoleUser), agent.RunConfig{}) {
+	runCtx := files.Begin(ctx, nil)
+	for _, err := range r.Run(runCtx, "owner", "s1", genai.NewContentFromText("/plan design it", genai.RoleUser), agent.RunConfig{}) {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -251,16 +255,28 @@ func TestWriteReadArtifactAndIndependentTodos(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Reload in a second turn (stateless auto turn): latest open todos are recovered from history.
-	nextCtx := files.Begin(ctx, stored.Session, false)
-	nt := current(nextCtx)
-	if nt.planMode {
-		t.Fatal("next auto turn must not stay in plan mode")
+	// Each Plan request must include the entire previous input, including its
+	// last user message or tool result, with no extra transient work text.
+	if len(m.requests) != 3 {
+		t.Fatalf("got %d requests", len(m.requests))
 	}
-	if len(nt.todos) != 1 || nt.todos[0].ID != "1" || nt.todos[0].Status != "in_progress" {
-		t.Fatalf("expected latest todos recovered from history, got %+v", nt.todos)
+	for i, req := range m.requests {
+		raw, _ := json.Marshal(req)
+		if strings.Count(string(raw), "/plan design it") != 1 || strings.Contains(string(raw), "实施方案质量标准") ||
+			strings.Contains(string(raw), "当前工作上下文") || (i > 0 && !strings.Contains(string(raw), "verify")) {
+			t.Fatalf("request %d lost work history or duplicated it in the tail", i)
+		}
+		if i > 0 {
+			prev := m.requests[i-1]
+			if len(req) <= len(prev) || !reflect.DeepEqual(req[:len(prev)], prev) {
+				t.Fatalf("request %d diverged from previous input", i)
+			}
+		}
 	}
-	pending := files.BeginPending(ctx, false)
+	if len(files.Catalog(stored.Session)) != 2 {
+		t.Fatal("expected two persisted revisions")
+	}
+	pending := files.BeginPending(ctx)
 	for i := 0; i < 2; i++ {
 		for _, err := range r.Run(pending, "owner", "s1", genai.NewContentFromText("continue", genai.RoleUser), agent.RunConfig{}) {
 			if err != nil {
@@ -268,11 +284,16 @@ func TestWriteReadArtifactAndIndependentTodos(t *testing.T) {
 			}
 		}
 		got := current(pending)
-		if len(got.docs) != 2 || got.docs[1].Revision != 2 || got.docs[1].ID != m.docID || len(got.todos) != 1 || got.todos[0] != nt.todos[0] {
-			t.Fatalf("restored work differs: %v %v", got.docs, got.todos)
+		if len(got.docs) != 2 || got.docs[1].Revision != 2 || got.docs[1].ID != m.docID {
+			t.Fatalf("unexpected restored work: %v", got.docs)
+		}
+		if tail := requestTailText(&model.LLMRequest{Contents: m.requests[len(m.requests)-1]}); tail != "continue" {
+			t.Fatalf("continued turn got a transient tail: %q", tail)
 		}
 		// A subsequent Steer invocation must not reset in-turn changes.
-		got.todos[0].Content = "changed"
-		nt.todos[0].Content = "changed"
+		if i == 1 && got.docs[0].Title != "changed" {
+			t.Fatal("steer reset in-turn changes")
+		}
+		got.docs[0].Title = "changed"
 	}
 }

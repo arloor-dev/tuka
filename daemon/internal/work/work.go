@@ -1,4 +1,4 @@
-// Package work provides stateless per-turn plan prompting, versioned Markdown
+// Package work provides static work-mode instructions, versioned Markdown
 // artifact files, and an independent Todo progress tool for interactive chats.
 package work
 
@@ -84,8 +84,6 @@ type turn struct {
 	files        Files
 	docs         catalog
 	memBodies    map[string]string
-	todos        []Todo
-	planMode     bool
 	pending      bool
 	mu           sync.Mutex
 	docWritten   bool
@@ -102,22 +100,21 @@ func IsPlanMessage(message string) bool {
 	return len(fields) > 0 && fields[0] == "/plan"
 }
 
-// Begin attaches per-turn work context (stateless planMode flag, read-only
-// artifact catalog, and latest open todos) for an interactive chat turn.
-func Begin(ctx context.Context, stored session.Session, planMode bool) context.Context {
-	return (Files{}).Begin(ctx, stored, planMode)
+// Begin restores the artifact catalog for an interactive turn.
+func Begin(ctx context.Context, stored session.Session) context.Context {
+	return (Files{}).Begin(ctx, stored)
 }
 
-func (f Files) Begin(ctx context.Context, stored session.Session, planMode bool) context.Context {
-	ctx = f.BeginPending(ctx, planMode)
+func (f Files) Begin(ctx context.Context, stored session.Session) context.Context {
+	ctx = f.BeginPending(ctx)
 	current(ctx).restore(stored, "")
 	return ctx
 }
 
 // BeginPending attaches the turn before tool discovery. The runner already
 // loads full history; defer work recovery until that snapshot is available.
-func (f Files) BeginPending(ctx context.Context, planMode bool) context.Context {
-	return context.WithValue(ctx, turnKey{}, &turn{files: f, memBodies: map[string]string{}, planMode: planMode, pending: true})
+func (f Files) BeginPending(ctx context.Context) context.Context {
+	return context.WithValue(ctx, turnKey{}, &turn{files: f, memBodies: map[string]string{}, pending: true})
 }
 
 // BeforeRun never changes model inputs. Skip the just-appended (or staged)
@@ -139,29 +136,27 @@ func (t *turn) restore(stored session.Session, skipInvocation string) {
 	if stored != nil {
 		events := stored.Events()
 		t.docs = t.files.CatalogFromEvents(stored.ID(), events, skipInvocation)
-		t.todos = latestTodos(events, skipInvocation)
 	}
 }
 
-const workPrompt = `工作产物：默认直接回答或执行，不主动建卡片/清单。仅在 ≥3 个实质阶段（或用户要求）时用 update_todos；Auto 模式不主动写 implementation_plan（除非用户明确要求写方案/设计文档）。`
+const workPrompt = `工作模式：默认 Auto 模式；仅当本轮独立用户请求以独立命令 ` + "`/plan`" + ` 开头时进入 Plan 模式。工具调用与回执、实时引导和上下文压缩不改变本轮模式；下一轮独立用户请求重新判定，不继承上一轮模式。
 
-const planModePrompt = `当前为本轮 Plan 模式：仅做调研、澄清与方案编写，不要对工作区文件、系统环境或外部状态做任何实际变更。
+工作产物：默认不主动建卡片/清单。仅在 ≥3 个实质阶段（或用户要求）时用 update_todos；Auto 模式直接回答或执行，不主动写 implementation_plan（除非用户明确要求写方案/设计文档）。
 
-调研与决策：
-- 落笔前先充分只读排查相关代码、配置、调用链与测试，不得凭猜测写方案；存在影响架构或行为的关键歧义时先用 ask_user 澄清，常规可逆细节按仓库约定自行敲定。
+Plan 模式硬约束（仅当本轮用户请求以 ` + "`/plan`" + ` 开头时生效；Auto 模式不适用）：
+- 只读不改：仅做调研、澄清与方案编写，禁止对工作区文件、系统环境或外部状态做任何实际变更。
+- 先核实再落笔：充分只读排查相关代码、配置、调用链与测试，不得凭猜测写方案；影响架构或行为的关键歧义用 ask_user 澄清，常规可逆细节按仓库约定自行敲定。
+- 写完即停：用 write_artifact 写入完整方案后立即结束本轮；聊天正文仅用 1–3 句简述核心思路，并邀请用户审阅方案卡片、提出修改或确认开始执行。
 
-实施方案质量标准（通过 write_artifact 写入 implementation_plan）：
-- 若是在修订本会话已有方案，传入对应文档的 id 以递增版本号；新建方案则留空 id。
+实施方案质量标准（调用 write_artifact 写入 implementation_plan 时适用）：
+- 若修订本会话已有方案，传入对应文档的 id 以递增版本号（不确定时可用 read_artifact(page=1) 查目录）；新建方案则留空 id。
 - 以可直接评审并照单实施为标准，信息密集、克制准确，不写空泛套话，也不粘贴大段完整实现代码。
 - 按任务性质组织清晰结构（简单任务可精简，复杂改动推荐包含以下部分）：
   1. 背景与现状/根因：基于已核实的代码事实说明问题链路或现状，用反引号锚定具体文件路径、关键符号或行号（如 ` + "`path/to/file.go:42`" + `），必要时说明为何某些部分不应改动。
   2. 目标与约束：列出预期行为、范围边界、兼容性要求及不可破坏的不变量。
   3. 详细改动设计：按模块/文件分节，明确新增或修改的文件、核心类型/函数/字段签名、关键分支与边界处理（仅在接口或数据结构需要明确时附简短代码片段）。
   4. 验证与回归清单：列出需新增或更新的测试文件、核心用例场景，以及具体的构建/测试验证命令。
-- 同时在 summary 中提炼关键决策、硬约束与验收标准，便于后续执行与恢复。
-
-结束本轮：
-- 用 write_artifact 写入完整方案后立即结束本轮；聊天正文仅用 1–3 句简述核心思路，并邀请用户审阅方案卡片、提出修改或确认开始执行。禁止在本轮执行实际变更。`
+- 同时在 summary 中提炼关键决策、硬约束与验收标准，便于后续执行与恢复。`
 
 func BeforeModel(ctx agent.Context, req *model.LLMRequest) (*model.LLMResponse, error) {
 	t := current(ctx)
@@ -171,68 +166,18 @@ func BeforeModel(ctx agent.Context, req *model.LLMRequest) (*model.LLMResponse, 
 	t.mu.Lock()
 	t.docWritten = false
 	t.todosWritten = false
-	planMode := t.planMode
-	directory := t.docs.page(0)
-	var openTodos []Todo
-	if hasOpenTodos(t.todos) {
-		openTodos = append([]Todo(nil), t.todos...)
-	}
 	t.mu.Unlock()
 
 	if req.Config == nil {
 		req.Config = &genai.GenerateContentConfig{}
 	}
-	// Keep SystemInstruction 100% static across Auto and Plan turns so prefix
-	// caches stay warm; attach per-turn dynamic context at the tail of req.Contents.
+	// The user event carries /plan. Every tool step replays the same instructions
+	// and user input, without a transient suffix on the last tool response.
 	if req.Config.SystemInstruction == nil {
 		req.Config.SystemInstruction = &genai.Content{Role: genai.RoleUser}
 	}
 	req.Config.SystemInstruction.Parts = append(req.Config.SystemInstruction.Parts, genai.NewPartFromText(workPrompt))
-
-	var tailNotes []string
-	if directory != "" {
-		tailNotes = append(tailNotes, "会话文档目录（用 read_artifact(id) 读取）：\n"+directory)
-	}
-	if planMode {
-		tailNotes = append(tailNotes, planModePrompt)
-	}
-	if len(openTodos) > 0 {
-		raw, _ := json.Marshal(openTodos)
-		tailNotes = append(tailNotes, "当前未完成任务清单（供参考，更新请调用 update_todos）：\n"+string(raw))
-	}
-	if len(tailNotes) > 0 {
-		appendTailContext(req, "[当前工作上下文 — 仅作本轮状态参考]\n"+strings.Join(tailNotes, "\n"))
-	}
-
-	// Never change the declaration prefix.
 	return nil, nil
-}
-
-// appendTailContext attaches ephemeral per-request work context to the tail of
-// req.Contents without mutating SystemInstruction or persisted session history.
-// Merging into a trailing RoleUser content keeps alternating-role rules intact
-// across Gemini, OpenAI, Grok, and DeepSeek.
-func appendTailContext(req *model.LLMRequest, text string) {
-	if req == nil || text == "" {
-		return
-	}
-	if n := len(req.Contents); n > 0 && req.Contents[n-1] != nil && req.Contents[n-1].Role == genai.RoleUser {
-		cloned := *req.Contents[n-1]
-		prefix := ""
-		for _, part := range cloned.Parts {
-			if part != nil && !part.Thought && part.FunctionCall == nil && part.FunctionResponse == nil && part.Text != "" {
-				prefix = "\n\n"
-				break
-			}
-		}
-		parts := make([]*genai.Part, len(cloned.Parts), len(cloned.Parts)+1)
-		copy(parts, cloned.Parts)
-		parts = append(parts, genai.NewPartFromText(prefix+text))
-		cloned.Parts = parts
-		req.Contents[n-1] = &cloned
-		return
-	}
-	req.Contents = append(req.Contents, genai.NewContentFromText(text, genai.RoleUser))
 }
 
 func hasOpenTodos(todos []Todo) bool {
@@ -359,7 +304,6 @@ func updateTodos(ctx agent.Context, list List) (todoReceipt, error) {
 		return todoReceipt{}, errors.New("retry separately; at most one update_todos per model response")
 	}
 	t.todosWritten = true
-	t.todos = append([]Todo(nil), list.Todos...)
 	return todoReceipt{
 		Count:     len(list.Todos),
 		Completed: completed,

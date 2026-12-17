@@ -7,6 +7,7 @@ import (
 	"iter"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -18,6 +19,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/hitl"
 	tukamodel "github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/model/contextusage"
+	"github.com/arloor/tuka/daemon/internal/work"
 	"github.com/arloor/tuka/daemon/internal/workspace"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -897,6 +899,83 @@ func TestFullRewriteSummarizesOnlyTheSelectedBranch(t *testing.T) {
 				return strings.Contains(m.Content, "excluded branch text")
 			}) {
 				t.Fatal("the other branch was not visible to the child agent")
+			}
+		})
+	}
+}
+
+func TestCompactedWorkReplay(t *testing.T) {
+	for _, foreground := range []bool{true, false} {
+		t.Run(fmt.Sprintf("foreground=%t", foreground), func(t *testing.T) {
+			ctx := t.Context()
+			store := session.InMemoryService()
+			created, err := store.Create(ctx, &session.CreateRequest{AppName: "app", UserID: "user", SessionID: "session"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i, c := range []*genai.Content{
+				genai.NewContentFromText(strings.Repeat("large request ", 4000), genai.RoleUser),
+				{Role: genai.RoleModel, Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{ID: "todo", Name: "update_todos", Args: map[string]any{"todos": []any{map[string]any{"id": "t1", "content": "verify work", "status": "pending"}}}}}}},
+				{Role: genai.RoleUser, Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{ID: "todo", Name: "update_todos", Response: map[string]any{"active": true}}}}},
+				genai.NewContentFromText("old answer", genai.RoleModel),
+			} {
+				e := &session.Event{ID: fmt.Sprint(i), InvocationID: "old", Timestamp: time.Unix(int64(i+1), 0), Author: "testagent", LLMResponse: adkmodel.LLMResponse{Content: c}}
+				if i == 0 {
+					e.Author = "user"
+				}
+				if err := store.AppendEvent(ctx, created.Session, e); err != nil {
+					t.Fatal(err)
+				}
+			}
+			summary := &recordingSummarizer{}
+			if !foreground {
+				result := compactionbridge.CompactIdle(ctx, compactionbridge.IdleOptions{Session: created.Session, Sessions: store, Summarizer: summary})
+				if !result.Compacted {
+					t.Fatalf("compaction failed: %+v", result)
+				}
+			}
+			backend := &recordingBackend{events: []tukamodel.StreamEvent{
+				{Type: tukamodel.EventTextStart}, {Type: tukamodel.EventTextDelta, Delta: "answer"},
+				{Type: tukamodel.EventResponseDone, Finish: &tukamodel.Finish{Reason: "stop"}},
+			}}
+			b := &Bridge{Backend: backend, DefaultModel: "fixture", Role: "main", ContextEstimator: &contextusage.Estimator{}, CompactionThreshold: 4096}
+			root, err := agentapp.New(agentapp.Config{Name: "testagent", Model: b, BeforeModelCallbacks: []llmagent.BeforeModelCallback{work.BeforeModel}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			run, err := runner.New(runner.Config{AppName: "app", Agent: root, SessionService: store, Compaction: compactionbridge.RunnerConfig(&compaction.Config{TokenThreshold: b.CompactionThreshold, Summarizer: summary})})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var first []tukamodel.Message
+			for _, question := range []string{"/plan\ncontinue", "next"} {
+				stored, err := store.Get(ctx, &session.GetRequest{AppName: "app", UserID: "user", SessionID: "session"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				input := genai.NewContentFromText(question, genai.RoleUser)
+				if work.IsPlanMessage(question) {
+					input = genai.NewContentFromText("/plan\n", genai.RoleUser)
+					input.Parts = append(input.Parts, genai.NewPartFromText("continue"))
+				}
+				for _, err := range run.Run(work.Begin(ctx, stored.Session), "user", "session", input, agent.RunConfig{}) {
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				msgs := backend.request.Messages
+				for i, msg := range msgs {
+					if strings.Contains(msg.Content, "verify work") {
+						t.Fatalf("unexpected synthetic work checkpoint at %d: %+v", i, msg)
+					}
+				}
+				if summary.calls != 1 || msgs[len(msgs)-1].Content != question {
+					t.Fatalf("got %d summaries, %d messages, last=%q", summary.calls, len(msgs), msgs[len(msgs)-1].Content)
+				}
+				if first != nil && (len(msgs) <= len(first) || !reflect.DeepEqual(first, msgs[:len(first)])) {
+					t.Fatal("compacted prefix changed after reload")
+				}
+				first = msgs
 			}
 		})
 	}

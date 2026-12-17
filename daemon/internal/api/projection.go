@@ -21,6 +21,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
 	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
 	"github.com/arloor/tuka/daemon/internal/usermemory"
+	"github.com/arloor/tuka/daemon/internal/work"
 	"github.com/arloor/tuka/daemon/internal/workspace"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/genai"
@@ -771,7 +772,10 @@ func summarizeEvents(value session.Session, events session.Events) SessionSummar
 		if event == nil || event.Content == nil || event.Author != "user" {
 			continue
 		}
-		for _, part := range event.Content.Parts {
+		for i, part := range event.Content.Parts {
+			if i == 0 && part != nil && part.Text == planCommandPrefix && event.Actions.StateDelta[work.TurnModeKey] == "plan" {
+				continue
+			}
 			if part != nil && part.Text != "" && !part.Thought {
 				preview = compactText(part.Text, 72)
 				break

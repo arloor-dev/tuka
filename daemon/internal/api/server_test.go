@@ -2830,7 +2830,7 @@ func TestSteerInterruptsStreamingModelAndResetsUnfinalizedPartial(t *testing.T) 
 	runDone := make(chan struct{})
 	go func() {
 		defer close(runDone)
-		req := httptest.NewRequest(http.MethodPost, "/api/chat/run_sse", strings.NewReader(`{"sessionId":"sess-steer-stream","message":"initial prompt"}`))
+		req := httptest.NewRequest(http.MethodPost, "/api/chat/run_sse", strings.NewReader(`{"sessionId":"sess-steer-stream","message":"initial prompt","mode":"plan"}`))
 		setTestIdentity(req, "alice")
 		server.ServeHTTP(runRec, req)
 	}()
@@ -2897,6 +2897,25 @@ func TestSteerInterruptsStreamingModelAndResetsUnfinalizedPartial(t *testing.T) 
 	}
 	if !strings.Contains(getRec.Body.String(), steerText) {
 		t.Fatalf("expected persisted steer message in session detail: %s", getRec.Body.String())
+	}
+	// Both invocations belong to the same Plan turn. The command must be
+	// model-visible once per invocation but hidden in SSE and session detail.
+	if strings.Contains(body, "/plan") || strings.Contains(getRec.Body.String(), "/plan") ||
+		strings.Count(getRec.Body.String(), `"mode":"plan"`) != 2 {
+		t.Fatalf("unexpected Plan projection: %s", getRec.Body.String())
+	}
+	var users []string
+	for _, c := range streamModel.finalPrompt {
+		if c.Role == genai.RoleUser {
+			var text string
+			for _, part := range c.Parts {
+				text += part.Text
+			}
+			users = append(users, text)
+		}
+	}
+	if len(users) != 2 || users[0] != "/plan\ninitial prompt" || users[1] != "/plan\n"+steerText {
+		t.Fatalf("Plan command lost or duplicated after steering: %q", users)
 	}
 }
 

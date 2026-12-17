@@ -12,10 +12,17 @@ func (s *Server) workFiles(ctx context.Context, user string) work.Files {
 	return work.NewFiles(s.cfg.WorkDataDir, s.cfg.AppName, user, !s.cfg.Headless && user == s.cfg.DefaultUserID && AuthScopeFromContext(ctx) == ScopeLocalAdmin)
 }
 
+// A separate part distinguishes the mode switch from a literal /plan command.
+// User text is trimmed on admission, so it cannot equal this newline-ended marker.
+const planCommandPrefix = "/plan\n"
+
 func projectWork(files work.Files, event *session.Event, view *EventView) {
 	if event != nil && event.Author == "user" {
 		if mode, _ := event.Actions.StateDelta[work.TurnModeKey].(string); mode == "plan" {
 			view.Mode = "plan"
+			if len(view.Parts) > 0 && view.Parts[0].Type == "text" && view.Parts[0].Text == planCommandPrefix {
+				view.Parts = view.Parts[1:]
+			}
 		} else {
 			for _, p := range view.Parts {
 				if p.Type == "text" && work.IsPlanMessage(p.Text) {

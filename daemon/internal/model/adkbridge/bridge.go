@@ -760,7 +760,7 @@ func (b *Bridge) reportCacheAnomaly(ctx context.Context, diagnostics *contracts.
 			"prev_system_bytes", anomaly.PrevSystemBytes, "curr_system_bytes", anomaly.CurrSystemBytes,
 			"system_diff_offset", anomaly.SystemDiffOffset, "mutated_history_index", anomaly.MutatedHistoryIndex,
 			"input_tokens", anomaly.InputTokens, "cache_read_tokens", anomaly.CacheReadTokens,
-			"prev_input_tokens", anomaly.PrevInputTokens, "elapsed_ms", anomaly.Elapsed.Milliseconds())
+			"prev_input_tokens", anomaly.PrevInputTokens, "tail_diverged", anomaly.TailDiverged, "elapsed_ms", anomaly.Elapsed.Milliseconds())
 	}
 	if b.OnCacheAnomaly != nil {
 		b.OnCacheAnomaly(anomaly)

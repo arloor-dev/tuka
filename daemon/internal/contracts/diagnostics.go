@@ -68,6 +68,7 @@ const (
 	CacheAnomalySystemMutated        = "system_mutated"
 	CacheAnomalyHistoryPrefixMutated = "history_prefix_mutated"
 	CacheAnomalyUnexpectedMiss       = "unexpected_cache_miss"
+	CacheAnomalyStalled              = "cache_read_stalled"
 )
 
 // LLMCallDiagnostics carries non-fatal protocol and prompt cache anomalies

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http/httptest"
@@ -141,5 +142,85 @@ func TestRunSSEModeValidationAndRemovedWorkModeRoute(t *testing.T) {
 	server.ServeHTTP(rec, req)
 	if rec.Code != 400 {
 		t.Fatalf("expected 400 for invalid mode, got %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestPlanUserInputAndProjection(t *testing.T) {
+	svc := session.InMemoryService()
+	var inputs []string
+	var system string
+	ag, err := llmagent.New(llmagent.Config{
+		Name: "plan_test", Model: &titleFixtureModel{text: "done"},
+		BeforeModelCallbacks: []llmagent.BeforeModelCallback{work.BeforeModel,
+			func(_ agent.Context, req *model.LLMRequest) (*model.LLMResponse, error) {
+				raw, err := json.Marshal(req.Config.SystemInstruction)
+				if err != nil {
+					return nil, err
+				}
+				if system == "" {
+					system = string(raw)
+				}
+				if system != string(raw) || strings.Count(system, "实施方案质量标准") != 1 {
+					t.Error("work instructions changed across turns or missing from system prompt")
+				}
+				inputs = nil
+				for _, c := range req.Contents {
+					if c.Role != genai.RoleUser {
+						continue
+					}
+					var text string
+					for _, p := range c.Parts {
+						text += p.Text
+					}
+					inputs = append(inputs, text)
+				}
+				return nil, nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := runner.New(runner.Config{AppName: "tuke", Agent: ag, SessionService: svc})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, _ := testServer(t, func(cfg *Config) { cfg.Sessions, cfg.Runner = svc, run })
+	if _, err := svc.Create(t.Context(), &session.CreateRequest{AppName: "tuke", UserID: "owner", SessionID: "plan-test", State: map[string]any{"modelProvider": "deepseek"}}); err != nil {
+		t.Fatal(err)
+	}
+	var want []string
+	for _, tc := range []struct{ mode, message, modelText, badge string }{
+		{"auto", "start", "start", ""},
+		{"plan", "design", "/plan\ndesign", "plan"},
+		{"auto", "execute", "execute", ""},
+		{"plan", "/plan revise", "/plan revise", "plan"},
+		{"auto", "/plan", "/plan", "plan"},
+		{"auto", "/planning", "/planning", ""},
+		{"plan", "", "/plan\n", "plan"},
+	} {
+		var images string
+		if tc.message == "" {
+			images = fmt.Sprintf(`,"images":[{"name":"a.png","mimeType":"image/png","data":%q}]`, base64.StdEncoding.EncodeToString(testPNG(t, 2, 2)))
+		}
+		body := fmt.Sprintf(`{"sessionId":"plan-test","message":%q,"mode":%q%s}`, tc.message, tc.mode, images)
+		req := httptest.NewRequest("POST", "/api/chat/run_sse", strings.NewReader(body))
+		setTestIdentity(req, "owner")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		want = append(want, tc.modelText)
+		if rec.Code != 200 || !slices.Equal(inputs, want) {
+			t.Fatalf("got inputs %q, want %q, SSE %s", inputs, want, rec.Body.String())
+		}
+		var user EventView
+		for _, frame := range parseSSE(t, rec.Body.Bytes()) {
+			var view EventView
+			if frame.Name == "event" && json.Unmarshal(frame.Data, &view) == nil && view.Author == "user" {
+				user = view
+			}
+		}
+		if user.Mode != tc.badge || len(user.Parts) != 1 || user.Parts[0].Text != tc.message || (images != "" && user.Parts[0].Type != "image") {
+			t.Fatalf("unexpected user event: %+v", user)
+		}
 	}
 }

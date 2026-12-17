@@ -37,6 +37,7 @@ type PromptCacheAnomaly struct {
 	SystemDiffOffset, MutatedHistoryIndex           int
 	InputTokens, CacheReadTokens, PrevInputTokens   int64
 	Elapsed                                         time.Duration
+	TailDiverged                                    bool
 }
 
 // Summary returns a concise, privacy-safe Chinese diagnostic message for UI alerts.
@@ -72,6 +73,12 @@ func (a PromptCacheAnomaly) Summary() string {
 			return fmt.Sprintf("历史消息前缀被改写（第 %d 条）", a.MutatedHistoryIndex+1)
 		}
 		return "历史消息前缀被改写"
+	case contracts.CacheAnomalyStalled:
+		detail := ""
+		if a.TailDiverged {
+			detail = "，上轮末条消息未原样保留"
+		}
+		return fmt.Sprintf("输入持续增长，缓存命中停在 %d tok（上轮输入 %d，本轮 %d%s）", a.CacheReadTokens, a.PrevInputTokens, a.InputTokens, detail)
 	case contracts.CacheAnomalyUnexpectedMiss:
 		return fmt.Sprintf("前缀未变但缓存 0 命中（输入 %d tok，距上轮 %ds）", a.InputTokens, max(int64(0), int64(a.Elapsed/time.Second)))
 	default:
@@ -112,8 +119,10 @@ type cacheFingerprint struct {
 type cacheGuardEntry struct {
 	key string
 	cacheFingerprint
-	at          time.Time
-	inputTokens int64
+	at                          time.Time
+	inputTokens                 int64
+	cacheReadTokens             int64
+	repeatedRead, stallReported bool
 }
 
 type cacheGuardCheck struct {
@@ -121,7 +130,8 @@ type cacheGuardCheck struct {
 	anomalies                                                           []PromptCacheAnomaly
 	hasPrev, compacted, modelStable, toolScopeStable, localPrefixStable bool
 	prevAt                                                              time.Time
-	prevInputTokens                                                     int64
+	prevInputTokens, prevCacheReadTokens                                int64
+	repeatedRead, stallReported, tailDiverged                           bool
 }
 
 func (c cacheGuardCheck) anomaly(code, key, prevScope string) PromptCacheAnomaly {
@@ -164,6 +174,8 @@ func (g *promptCacheGuard) checkBefore(key string, req tukamodel.Request, toolSc
 
 	check.hasPrev = true
 	check.prevAt, check.prevInputTokens = prev.at, prev.inputTokens
+	check.prevCacheReadTokens = prev.cacheReadTokens
+	check.repeatedRead, check.stallReported = prev.repeatedRead, prev.stallReported
 	check.modelStable = prev.model == req.Model
 	check.toolScopeStable = prev.toolScope == toolScope
 	check.compacted = compacted || (compactionID != "" && compactionID != prev.compactionID)
@@ -186,7 +198,12 @@ func (g *promptCacheGuard) checkBefore(key string, req tukamodel.Request, toolSc
 		check.anomalies = append(check.anomalies, anomaly)
 	}
 	historyStable := true
-	for i := range min(len(prev.history), len(curr.history)) {
+	// Steering and images may legitimately change the last message.
+	// Track that boundary separately, without flagging each transient suffix.
+	if last := len(prev.history) - 1; last >= 0 {
+		check.tailDiverged = last >= len(curr.history) || prev.history[last] != curr.history[last]
+	}
+	for i := range min(len(prev.history), len(curr.history)) - 1 {
 		if prev.history[i] != curr.history[i] {
 			anomaly := check.anomaly(contracts.CacheAnomalyHistoryPrefixMutated, key, prev.toolScope)
 			anomaly.MutatedHistoryIndex = i
@@ -203,9 +220,22 @@ func (g *promptCacheGuard) recordAfter(key string, check cacheGuardCheck, usage 
 	if key == "" || callErr != nil {
 		return nil
 	}
+	elapsed := now.Sub(check.prevAt)
+	comparable := usageSeen && check.hasPrev && !check.compacted && check.modelStable && check.toolScopeStable &&
+		check.localPrefixStable && elapsed >= 0 && elapsed <= 2*time.Minute &&
+		check.prevInputTokens >= 4096 && usage.InputTokens >= 4096
 	entry := cacheGuardEntry{key: key, cacheFingerprint: check.current, at: now}
 	if usageSeen {
 		entry.inputTokens = usage.InputTokens
+		entry.cacheReadTokens = usage.CacheReadTokens
+	}
+	// Require three consecutive equal nonzero reads on growing requests.
+	// Compare against the previous input so a large new tool result alone
+	// cannot trigger an alert. Report just once per plateau.
+	entry.repeatedRead = comparable && usage.InputTokens > check.prevInputTokens &&
+		usage.CacheReadTokens > 0 && usage.CacheReadTokens == check.prevCacheReadTokens
+	if entry.repeatedRead {
+		entry.stallReported = check.stallReported || (check.repeatedRead && check.prevInputTokens-usage.CacheReadTokens >= 4096)
 	}
 
 	g.mu.Lock()
@@ -225,16 +255,20 @@ func (g *promptCacheGuard) recordAfter(key string, check cacheGuardCheck, usage 
 	}
 	g.mu.Unlock()
 
-	elapsed := now.Sub(check.prevAt)
-	if usageSeen && check.hasPrev && !check.compacted && check.modelStable && check.toolScopeStable &&
-		check.localPrefixStable && elapsed >= 0 && elapsed <= 2*time.Minute &&
-		check.prevInputTokens >= 4096 && usage.InputTokens >= 4096 && usage.CacheReadTokens == 0 {
-		anomaly := check.anomaly(contracts.CacheAnomalyUnexpectedMiss, key, check.current.toolScope)
-		anomaly.InputTokens, anomaly.CacheReadTokens = usage.InputTokens, usage.CacheReadTokens
-		anomaly.PrevInputTokens, anomaly.Elapsed = check.prevInputTokens, elapsed
-		return &anomaly
+	var code string
+	switch {
+	case comparable && usage.CacheReadTokens == 0:
+		code = contracts.CacheAnomalyUnexpectedMiss
+	case entry.stallReported && !check.stallReported:
+		code = contracts.CacheAnomalyStalled
+	default:
+		return nil
 	}
-	return nil
+	anomaly := check.anomaly(code, key, check.current.toolScope)
+	anomaly.TailDiverged = check.tailDiverged
+	anomaly.InputTokens, anomaly.CacheReadTokens = usage.InputTokens, usage.CacheReadTokens
+	anomaly.PrevInputTokens, anomaly.Elapsed = check.prevInputTokens, elapsed
+	return &anomaly
 }
 
 func fingerprintCacheRequest(req tukamodel.Request, scope string, system, history []tukamodel.Message) cacheFingerprint {
@@ -291,8 +325,8 @@ func fingerprintCacheRequest(req tukamodel.Request, scope string, system, histor
 	}
 	fp.toolsHash = [32]byte(toolsHash.Sum(nil))
 
-	if len(history) > 1 {
-		fp.history = make([][32]byte, len(history)-1)
+	if len(history) > 0 {
+		fp.history = make([][32]byte, len(history))
 		for i := range fp.history {
 			fp.history[i] = cacheMessageHash(history[i])
 		}

@@ -1915,9 +1915,9 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 	if reducedSource == "" {
 		files := s.workFiles(request.Context(), userID)
 		if s.cfg.RunnerRestoresWork {
-			runContext = files.BeginPending(runContext, planMode)
+			runContext = files.BeginPending(runContext)
 		} else {
-			runContext = files.Begin(runContext, existingSession, planMode)
+			runContext = files.Begin(runContext, existingSession)
 		}
 	}
 	runContext = sessioncatalog.WithReadSource(runContext, "runner")
@@ -2083,7 +2083,15 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 				currentContent = genai.NewContentFromText(strings.Join(merged, "\n\n"), genai.RoleUser)
 			}
 		}
-		events := modelRuntime.Runner.Run(turnCtx, userID, sessionID, currentContent, agent.RunConfig{
+		// ADK persists the user input once and retains it as the live head
+		// during compaction. Steer starts another invocation in the same turn.
+		// Keep the original parts intact for interrupted, uncommitted retries.
+		inputContent := currentContent
+		if planMode && !work.IsPlanMessage(currentContent.Parts[0].Text) {
+			inputContent = genai.NewContentFromText(planCommandPrefix, genai.RoleUser)
+			inputContent.Parts = append(inputContent.Parts, currentContent.Parts...)
+		}
+		events := modelRuntime.Runner.Run(turnCtx, userID, sessionID, inputContent, agent.RunConfig{
 			StreamingMode: agent.StreamingModeSSE, MaxLLMCalls: defaultMainTurnMaxLLMCalls,
 		}, currentOptions...)
 		openPartials := make(map[string]EventView)
@@ -2209,6 +2217,9 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 			parts = append(parts, item.Text)
 		}
 		currentOptions = []runner.RunOption{runner.WithYieldUserMessage()}
+		if planMode {
+			currentOptions = append(currentOptions, runner.WithStateDelta(turnDelta))
+		}
 		if turnInterruptedBySteer && !sawAnyEvent {
 			// Keep user parts when steer interrupts the turn before it can persist them.
 			cloned := &genai.Content{Role: genai.RoleUser, Parts: append([]*genai.Part(nil), currentContent.Parts...)}

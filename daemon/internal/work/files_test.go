@@ -1,17 +1,19 @@
 package work
 
 import (
+	"database/sql"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
-	"github.com/arloor/tuka/daemon/internal/runtime"
+	"github.com/glebarez/sqlite"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/session/database"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/genai"
 )
@@ -20,11 +22,18 @@ func TestFileBackedArtifacts(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "测试 data")
 	f := NewFiles(root, "main", "owner", true)
 	ctx := t.Context()
-	services, err := runtime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "file.db"))
+	db, err := sql.Open(sqlite.DriverName, filepath.Join(t.TempDir(), "file.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = services.Close() }()
+	defer db.Close()
+	sessions, err := database.NewSessionService(sqlite.Dialector{Conn: db})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := database.AutoMigrate(sessions); err != nil {
+		t.Fatal(err)
+	}
 	tools, err := NewToolset()
 	if err != nil {
 		t.Fatal(err)
@@ -38,12 +47,12 @@ func TestFileBackedArtifacts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, err := runner.New(runner.Config{AppName: "main", Agent: a, SessionService: services.Sessions, AutoCreateSession: true})
+	r, err := runner.New(runner.Config{AppName: "main", Agent: a, SessionService: sessions, AutoCreateSession: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	run := f.Begin(ctx, nil, true)
-	for ev, err := range r.Run(run, "owner", "a", genai.NewContentFromText("design test", genai.RoleUser), agent.RunConfig{}) {
+	run := f.Begin(ctx, nil)
+	for ev, err := range r.Run(run, "owner", "a", genai.NewContentFromText("/plan design test", genai.RoleUser), agent.RunConfig{}) {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -51,7 +60,7 @@ func TestFileBackedArtifacts(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	res, err := services.Sessions.Get(ctx, &session.GetRequest{AppName: "main", UserID: "owner", SessionID: "a"})
+	res, err := sessions.Get(ctx, &session.GetRequest{AppName: "main", UserID: "owner", SessionID: "a"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,8 +100,40 @@ func TestFileBackedArtifacts(t *testing.T) {
 		t.Fatalf("invalid restored reference: %+v err=%v", ref, err)
 	}
 
+	// Compact only through the first write. Compaction must not hide either
+	// persisted revision from the catalog or on-demand read_artifact lookups.
+	events := stored.Events()
+	marker := session.NewEvent(ctx, "compact")
+	marker.Author = "model"
+	for ev := range events.All() {
+		if ev.Actions.StateDelta[versionKey] != nil {
+			marker.Actions.Compaction = &session.EventCompaction{
+				StartTimestamp: events.At(0).Timestamp, EndTimestamp: ev.Timestamp,
+				CompactedContent: genai.NewContentFromText("summary", genai.RoleModel),
+			}
+			break
+		}
+	}
+	if err := sessions.AppendEvent(ctx, stored, marker); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := sessions.Get(ctx, &session.GetRequest{AppName: "main", UserID: "owner", SessionID: "a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	after := f.Begin(ctx, reloaded.Session)
+	if len(current(after).docs) != 2 {
+		t.Fatal("compaction hid the current artifact revision")
+	}
+	if page, err := current(after).lookup(ReadRequest{Page: 1}); err != nil || !strings.Contains(page.Content, c[1].ID+" v2") {
+		t.Fatalf("compaction broke artifact catalog lookup: %+v err=%v", page, err)
+	}
+	if prev, err := current(after).lookup(ReadRequest{ID: c[0].ID, Revision: 1}); err != nil || !strings.Contains(prev.Content, "文文") {
+		t.Fatalf("compaction hid earlier artifact body: %+v err=%v", prev, err)
+	}
+
 	// Deleting session keeps published artifact files readable.
-	if err = services.Sessions.Delete(ctx, &session.DeleteRequest{AppName: "main", UserID: "owner", SessionID: "a"}); err != nil {
+	if err = sessions.Delete(ctx, &session.DeleteRequest{AppName: "main", UserID: "owner", SessionID: "a"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = other.lookup(ReadRequest{Path: path}); err != nil {
@@ -193,7 +234,7 @@ func TestLegacyActiveWorkArtifactMigration(t *testing.T) {
 	if projected["artifact_id"] != cat[0].ID || projected["file_path"] == nil || projected["approval"] != nil {
 		t.Fatalf("unexpected legacy projection: %+v", projected)
 	}
-	readCtx := f.Begin(ctx, res.Session, false)
+	readCtx := f.Begin(ctx, res.Session)
 	readRes, err := readArtifact(requestContext{turn: current(readCtx)}, ReadRequest{})
 	if err != nil || readRes.ID != cat[0].ID || readRes.Content != "# Legacy\nBody" {
 		t.Fatalf("expected read_artifact() to find migrated legacy plan: %+v err=%v", readRes, err)
