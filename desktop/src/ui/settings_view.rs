@@ -1686,11 +1686,7 @@ pub fn render_models_panel<T: 'static>(
     let clear_key = |provider: &'static str, configured: bool| {
         let clearing = keys_to_clear.contains(provider);
         let button = Button::new(named_id(format!("clear-key:{provider}")));
-        let button = if !configured || clearing {
-            button.secondary()
-        } else {
-            button.danger()
-        };
+        let button = button.secondary();
         button
             .small()
             .label(if clearing {
