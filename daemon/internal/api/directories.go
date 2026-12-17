@@ -19,7 +19,11 @@ func (s *Server) directories(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	q := r.URL.Query()
 	limit, _ := strconv.Atoi(q.Get("limit"))
-	page, err := s.cfg.WorkspaceLoader.Browse(ctx, q.Get("path"), q.Get("cursor"), limit)
+	loader := s.cfg.WorkspaceLoader
+	if s.cfg.Runtime != nil {
+		loader.Fallback = s.runtime().WorkspaceDir
+	}
+	page, err := loader.Browse(ctx, q.Get("path"), q.Get("cursor"), limit)
 	if err != nil {
 		writeError(w, 400, "invalid_directory", "目录不可用、无权限或已变化，请刷新")
 		return

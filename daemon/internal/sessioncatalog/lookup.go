@@ -20,6 +20,16 @@ func (s *Store) CheckSession(ctx context.Context, app, user, sid string) error {
 	return err
 }
 
+// Title reads the current title without loading the session's event history.
+func (s *Store) Title(ctx context.Context, app, user, sid string) (string, error) {
+	var title sql.NullString
+	err := s.reader.QueryRowContext(ctx, `SELECT json_extract(state,'$.title') FROM sessions WHERE app_name=? AND user_id=? AND id=?`, app, user, sid).Scan(&title)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", session.ErrNotFound
+	}
+	return title.String, err
+}
+
 // WorkspaceRoots returns only the JSON array; absent legacy bindings are distinct
 // from a missing session. Keep parsing and fallback policy in workspace.
 func (s *Store) WorkspaceRoots(ctx context.Context, app, user, sid string) ([]any, error) {

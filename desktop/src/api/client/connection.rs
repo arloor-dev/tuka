@@ -233,7 +233,9 @@ impl ApiClient {
     ) {
         let stream = async {
             loop {
-                let _ = self.subscribe_global_events(tx.clone()).await;
+                let _ = self
+                    .subscribe_global_events(tx.clone(), cfg!(target_os = "macos"))
+                    .await;
                 remote.online.store(false, SeqCst);
                 let _ = tx
                     .send(GlobalEvent {
@@ -485,7 +487,7 @@ mod tests {
         let (tx, rx) = async_channel::bounded(4);
         let sse = tokio::spawn({
             let api = api.clone();
-            async move { api.subscribe_global_events(tx).await }
+            async move { api.subscribe_global_events(tx, false).await }
         });
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(3), rx.recv())

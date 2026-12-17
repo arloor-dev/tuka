@@ -42,7 +42,7 @@ func (p *Plugin) showModelMenu(
 	if !scope.bound || p.cfg.SetDefaultModel == nil {
 		defaultModel = ""
 	}
-	card, fallback, err := buildModelCard(scope, configuredModelProviders(p.cfg.Runtimes), modelName, defaultModel)
+	card, fallback, err := buildModelCard(scope, configuredModelProviders(p.runtime().Models), modelName, defaultModel)
 	if err != nil {
 		return fmt.Errorf("build Feishu model menu: %w", err)
 	}
@@ -183,7 +183,7 @@ func (p *Plugin) handleModelCardAction(
 	}
 	provider, _ := event.Action.Value["provider"].(string)
 	provider = strings.ToLower(strings.TrimSpace(provider))
-	if _, err := p.modelRuntime(provider); err != nil {
+	if _, err := p.runtime().modelRuntime(provider); err != nil {
 		p.cfg.Logger.Warn("reject unavailable Feishu model provider",
 			"message_id", event.MessageID, "provider", provider, "error", err)
 		return p.sendNotice(ctx, message, "该模型 Provider 不可用，请重新发送 /model 刷新菜单。")
@@ -205,7 +205,7 @@ func (p *Plugin) handleModelCardAction(
 		}
 		defaultModel = provider
 	}
-	card, _, err := buildModelCard(scope, configuredModelProviders(p.cfg.Runtimes), provider, defaultModel)
+	card, _, err := buildModelCard(scope, configuredModelProviders(p.runtime().Models), provider, defaultModel)
 	if err != nil {
 		return fmt.Errorf("build selected Feishu model card: %w", err)
 	}

@@ -70,7 +70,8 @@ func (s *Server) projects(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) resolveWorkspaceRoots(w http.ResponseWriter, r *http.Request, user string) ([]string, bool) {
-	roots := []string{s.cfg.WorkspaceDir}
+	fallback := s.runtime().WorkspaceDir
+	roots := []string{fallback}
 	if sid := r.URL.Query().Get("sessionId"); sid != "" {
 		if !safeIdentity.MatchString(sid) {
 			s.writeSessionLookupError(w, "workspace session", errInvalidSessionID)
@@ -82,14 +83,14 @@ func (s *Server) resolveWorkspaceRoots(w http.ResponseWriter, r *http.Request, u
 				s.writeSessionLookupError(w, "workspace session", err)
 				return nil, false
 			}
-			return workspace.RootsFromValue(value, s.cfg.WorkspaceDir), true
+			return workspace.RootsFromValue(value, fallback), true
 		}
 		sess, err := s.storedSession(r.Context(), user, sid)
 		if err != nil {
 			s.writeSessionLookupError(w, "workspace session", err)
 			return nil, false
 		}
-		roots = workspace.SessionRoots(sess.State(), s.cfg.WorkspaceDir)
+		roots = workspace.SessionRoots(sess.State(), fallback)
 	} else if id := r.URL.Query().Get("projectId"); id != "" {
 		if s.cfg.Projects == nil {
 			writeError(w, 503, "unavailable", "Project 服务未启用")

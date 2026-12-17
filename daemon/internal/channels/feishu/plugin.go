@@ -15,6 +15,7 @@ import (
 	"log/slog"
 	"net/http"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,6 +36,7 @@ import (
 	tukaruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
 	"github.com/arloor/tuka/daemon/internal/telemetry"
+	"github.com/arloor/tuka/daemon/internal/workspace"
 	_ "golang.org/x/image/webp"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/model"
@@ -120,8 +122,14 @@ type SessionSelectionStore interface {
 	Clear(ctx context.Context, scopeKey, ownerUserID string) error
 }
 
-// ModelRuntime contains the provider-specific dependencies selected for one
-// immutable conversation model binding.
+// RuntimeSnapshot keeps a turn's routing and workspace in one generation.
+type RuntimeSnapshot struct {
+	Models       map[string]ModelRuntime
+	DefaultModel string
+	WorkspaceDir string
+}
+
+// ModelRuntime contains the provider-specific dependencies of one conversation.
 type ModelRuntime struct {
 	BindBudget     func(context.Context) context.Context
 	Runner         *runner.Runner
@@ -133,6 +141,8 @@ type ModelRuntime struct {
 // credentials are used only by the official SDK and are never added to an ADK
 // session or model request.
 type Config struct {
+	LiveAccess        func() (active, allowUnbound bool, groups []string)
+	LiveRuntime       func() RuntimeSnapshot
 	AppID             string
 	AppSecret         string
 	AppName           string
@@ -346,9 +356,12 @@ func New(cfg Config) (*Plugin, error) {
 		allowedGroups:   allowedGroups,
 	}
 	plugin.registerHandlers()
-	if cfg.Questions != nil {
+	if cfg.LiveRuntime != nil {
+		plugin.cfg.Runtimes = nil
+	}
+	if cfg.Questions != nil && cfg.LiveAccess == nil {
 		cfg.Questions.AddHooks(hitl.Hooks{
-			OnRequested: plugin.onQuestionRequested,
+			OnRequested: plugin.OnQuestionRequested,
 		})
 	}
 	return plugin, nil
@@ -376,6 +389,26 @@ func (p *Plugin) setStatus(state, errMsg string) {
 	if p.cfg.OnStatus != nil {
 		p.cfg.OnStatus(state, errMsg)
 	}
+}
+
+func (p *Plugin) allowed(scope conversationScope, chatID string) bool {
+	if !p.cfg.StrictAccess {
+		return true
+	}
+	if p.cfg.LiveAccess != nil {
+		active, unbound, groups := p.cfg.LiveAccess()
+		if !active {
+			return false
+		}
+		if scope.kind == conversationPrivate {
+			return scope.bound || unbound
+		}
+		return slices.ContainsFunc(groups, func(id string) bool { return strings.TrimSpace(id) == strings.TrimSpace(chatID) })
+	}
+	if scope.kind == conversationPrivate {
+		return scope.bound || p.cfg.AllowUnboundDM
+	}
+	return p.isGroupAllowed(chatID)
 }
 
 func (p *Plugin) isGroupAllowed(chatID string) bool {
@@ -485,6 +518,11 @@ func (p *Plugin) Stop(ctx context.Context) error {
 }
 
 func (p *Plugin) handleMessage(eventContext context.Context, message *channeltypes.NormalizedMessage) error {
+	if p.cfg.LiveAccess != nil {
+		if active, _, _ := p.cfg.LiveAccess(); !active {
+			return nil
+		}
+	}
 	if message == nil || strings.TrimSpace(message.ChatID) == "" || strings.TrimSpace(message.MessageID) == "" {
 		return nil
 	}
@@ -514,10 +552,10 @@ func (p *Plugin) handleMessage(eventContext context.Context, message *channeltyp
 	if p.cfg.StrictAccess {
 		scope := p.resolveScope(eventContext, message)
 		if scope.kind == conversationPrivate {
-			if !scope.bound && !p.cfg.AllowUnboundDM {
+			if !p.allowed(scope, message.ChatID) {
 				return p.sendNotice(eventContext, message, "本机 Tuka 尚未绑定你的飞书账号。请发送 /bind 获取 6 位配对码，并在 Tuka 桌面端「设置 → 飞书」中输入确认后即可开始对话。")
 			}
-		} else if !p.isGroupAllowed(message.ChatID) {
+		} else if !p.allowed(scope, message.ChatID) {
 			p.cfg.Logger.Info("ignored Feishu message from non-whitelisted group", "chat_id", message.ChatID)
 			return nil
 		}
@@ -598,7 +636,7 @@ func (p *Plugin) activeSessionIDForUser(userID string) string {
 	return run.sessionID
 }
 
-func (p *Plugin) onQuestionRequested(q hitl.PendingQuestion) {
+func (p *Plugin) OnQuestionRequested(q hitl.PendingQuestion) {
 	msg := p.activeRunForSession(q.UserID, q.SessionID)
 	if msg == nil {
 		return
@@ -607,6 +645,9 @@ func (p *Plugin) onQuestionRequested(q hitl.PendingQuestion) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
+		if p.cfg.StrictAccess && !p.allowed(p.resolveScope(ctx, msg), msg.ChatID) {
+			return
+		}
 		if err := p.sendNotice(ctx, msg, notice); err != nil {
 			p.cfg.Logger.Warn("notify Feishu pending question", "session_id", q.SessionID, "error", err)
 		}
@@ -833,10 +874,14 @@ func (p *Plugin) runAgent(ctx context.Context, scope conversationScope, message 
 	if err := p.selectSession(ctx, scope, sessionID); err != nil {
 		return fmt.Errorf("persist current Feishu session: %w", err)
 	}
+	live := p.runtime()
 	if modelName == "" {
-		modelName = p.defaultModelForScope(ctx, scope)
+		modelName = live.DefaultModel
+		if p.cfg.LiveRuntime == nil {
+			modelName = p.defaultModelForScope(ctx, scope)
+		}
 	}
-	runtime, err := p.modelRuntime(modelName)
+	runtime, err := live.modelRuntime(modelName)
 	if err != nil {
 		return err
 	}
@@ -855,6 +900,9 @@ func (p *Plugin) runAgent(ctx context.Context, scope conversationScope, message 
 	prepersisted := false
 	if isNew {
 		state := p.newSessionState(ctx, scope.kind, content, modelName)
+		if live.WorkspaceDir != "" {
+			state[workspace.RootsKey] = []string{live.WorkspaceDir}
+		}
 		sessioncatalog.InitChannelTurn(state, current)
 		initialTitle, _ = state["title"].(string)
 		if p.cfg.Sessions != nil {
@@ -1016,8 +1064,12 @@ func (p *Plugin) RunScheduled(ctx context.Context, ownerUserID, openID, taskName
 		sessionTitle = taskName
 	}
 	userID := ownerUserID
-	modelName := p.defaultModelForUser(ctx, userID)
-	runtime, err := p.modelRuntime(modelName)
+	live := p.runtime()
+	modelName := live.DefaultModel
+	if p.cfg.LiveRuntime == nil {
+		modelName = p.defaultModelForUser(ctx, userID)
+	}
+	runtime, err := live.modelRuntime(modelName)
 	if err != nil {
 		return "", err
 	}
@@ -1028,17 +1080,16 @@ func (p *Plugin) RunScheduled(ctx context.Context, ownerUserID, openID, taskName
 	defer turn.Close()
 	ctx = turn.Context
 	sessionID := turn.SessionID
+	state := map[string]any{
+		"title": sessionTitle, "source": sessioncatalog.SourceSchedule,
+		"scheduleName": taskName, "modelProvider": modelName,
+		"createdAt": platform.Now(ctx).UTC().Format(time.RFC3339Nano),
+	}
+	if live.WorkspaceDir != "" {
+		state[workspace.RootsKey] = []string{live.WorkspaceDir}
+	}
 	_, err = p.cfg.Sessions.Create(ctx, &session.CreateRequest{
-		AppName:   p.cfg.AppName,
-		UserID:    userID,
-		SessionID: sessionID,
-		State: map[string]any{
-			"title":         sessionTitle,
-			"source":        sessioncatalog.SourceSchedule,
-			"scheduleName":  taskName,
-			"modelProvider": modelName,
-			"createdAt":     platform.Now(ctx).UTC().Format(time.RFC3339Nano),
-		},
+		AppName: p.cfg.AppName, UserID: userID, SessionID: sessionID, State: state,
 	})
 	if err != nil {
 		return "", fmt.Errorf("create scheduled Feishu session: %w", err)
@@ -1519,12 +1570,18 @@ func (p *Plugin) selectSession(ctx context.Context, scope conversationScope, ses
 
 func (p *Plugin) defaultModelForScope(ctx context.Context, scope conversationScope) string {
 	if !scope.bound {
+		if p.cfg.LiveRuntime != nil {
+			return p.cfg.LiveRuntime().DefaultModel
+		}
 		return strings.ToLower(strings.TrimSpace(p.cfg.DefaultModel))
 	}
 	return p.defaultModelForUser(ctx, scope.userID)
 }
 
 func (p *Plugin) defaultModelForUser(ctx context.Context, userID string) string {
+	if p.cfg.LiveRuntime != nil {
+		return p.cfg.LiveRuntime().DefaultModel
+	}
 	fallback := strings.ToLower(strings.TrimSpace(p.cfg.DefaultModel))
 	if p.cfg.ModelResolver == nil {
 		return fallback
@@ -1544,9 +1601,16 @@ func (p *Plugin) defaultModelForUser(ctx context.Context, userID string) string 
 	return modelName
 }
 
-func (p *Plugin) modelRuntime(modelName string) (ModelRuntime, error) {
+func (p *Plugin) runtime() RuntimeSnapshot {
+	if p.cfg.LiveRuntime != nil {
+		return p.cfg.LiveRuntime()
+	}
+	return RuntimeSnapshot{Models: p.cfg.Runtimes, DefaultModel: p.cfg.DefaultModel}
+}
+
+func (live RuntimeSnapshot) modelRuntime(modelName string) (ModelRuntime, error) {
 	modelName = strings.ToLower(strings.TrimSpace(modelName))
-	runtime, ok := p.cfg.Runtimes[modelName]
+	runtime, ok := live.Models[modelName]
 	if !ok || runtime.Runner == nil {
 		return ModelRuntime{}, fmt.Errorf("feishu conversation model %q is not configured", modelName)
 	}

@@ -148,17 +148,25 @@ func effectiveMaxIdleAge(s idleRuntimeSettings) time.Duration {
 
 // Apply updates idle compaction settings at runtime without restarting tukad.
 func (w *IdleWorker) Apply(enabled bool, idleAfter time.Duration, minTokens int) {
+	w.ApplyRuntime(enabled, idleAfter, minTokens, false)
+}
+
+// ApplyRuntime also invalidates scans whose summarizer or budget was replaced.
+func (w *IdleWorker) ApplyRuntime(enabled bool, idleAfter time.Duration, minTokens int, invalidate bool) {
 	if w == nil {
 		return
 	}
 	w.mu.Lock()
 	prev := w.settings
 	next := normalizeIdleSettings(enabled, idleAfter, minTokens, prev.scanInterval, prev.maxIdleAge)
-	changed := prev.enabled != next.enabled || prev.idleAfter != next.idleAfter || prev.minTokens != next.minTokens
+	changed := invalidate || prev.enabled != next.enabled || prev.idleAfter != next.idleAfter || prev.minTokens != next.minTokens
 	w.settings = next
 	if changed {
 		w.generation++
 		clear(w.attempted)
+		if invalidate {
+			clear(w.blacklisted)
+		}
 		if w.cycleCancel != nil {
 			w.cycleCancel()
 		}

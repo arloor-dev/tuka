@@ -3,7 +3,6 @@ package harness
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -17,7 +16,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/arloor/tuka/daemon/internal/agentapp"
 	"github.com/arloor/tuka/daemon/internal/api"
 	"github.com/arloor/tuka/daemon/internal/browseragent"
 	"github.com/arloor/tuka/daemon/internal/channels/feishu"
@@ -29,28 +27,17 @@ import (
 	"github.com/arloor/tuka/daemon/internal/hitl"
 	"github.com/arloor/tuka/daemon/internal/localmedia"
 	"github.com/arloor/tuka/daemon/internal/localsettings"
-	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
-	"github.com/arloor/tuka/daemon/internal/model/provider/openairesponses"
 	"github.com/arloor/tuka/daemon/internal/openaioauth"
 	"github.com/arloor/tuka/daemon/internal/processsandbox"
 	tukaruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"github.com/arloor/tuka/daemon/internal/scheduletask"
-	"github.com/arloor/tuka/daemon/internal/subagentrun"
-	"github.com/arloor/tuka/daemon/internal/subagentvision"
-	"github.com/arloor/tuka/daemon/internal/telemetry"
 	webtools "github.com/arloor/tuka/daemon/internal/tools"
 	"github.com/arloor/tuka/daemon/internal/usermemory"
-	"github.com/arloor/tuka/daemon/internal/work"
 	"github.com/arloor/tuka/daemon/internal/workspace"
-	"google.golang.org/adk/v2/agent"
-	"google.golang.org/adk/v2/agent/llmagent"
 	adkmodel "google.golang.org/adk/v2/model"
-	"google.golang.org/adk/v2/plugin"
-	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/skilltoolset/skill"
-	"google.golang.org/adk/v2/tuka/compactionbridge"
 	"google.golang.org/genai"
 )
 
@@ -65,7 +52,8 @@ type App struct {
 	Providers    []string
 
 	logger          *slog.Logger
-	feishu          *feishu.Plugin
+	feishu          *feishuManager
+	live            atomic.Pointer[generation]
 	weixin          *weixin.Plugin
 	scheduler       *scheduletask.Scheduler
 	memories        *usermemory.Service
@@ -196,7 +184,6 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 	home, _ := os.UserHomeDir()
 	workspaceLoader := workspace.Loader{Home: home, Fallback: workspaceDir, Denied: toolDeniedDirectories}
 	eventHub := api.NewEventHub()
-	var recordEarlyToolResult func(userID, sessionID, invocationID, callID, name string, result any)
 	app.eventHub = eventHub
 	controlRuns := controlrun.New()
 	app.controlRuns = controlRuns
@@ -251,6 +238,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		}
 	}
 
+	var server atomic.Pointer[api.Server]
 	var (
 		openAIOAuthMgr    *openaioauth.Manager
 		openAIOAuthActive bool
@@ -261,13 +249,26 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 			break
 		}
 	}
+	dynamic := cfg.ResolveSettings != nil
 	if !cfg.Headless {
 		mgr, oauthErr := openaioauth.NewManager(openaioauth.Config{
 			DataDir:                   dataDir,
 			AppName:                   "Tuka",
 			Logger:                    logger,
 			BackgroundRefreshInterval: openaioauth.DefaultBackgroundRefreshInterval,
+			ApplyAccount: func(st openaioauth.Status, activate bool) error {
+				if srv := server.Load(); dynamic && srv != nil {
+					return srv.ApplyOAuthAccount(st, activate)
+				}
+				return nil
+			},
 			OnChange: func(st openaioauth.Status) {
+				if dynamic {
+					if !st.RemoteCallback {
+						eventHub.PublishLocalAdmin("openai_oauth_updated", map[string]any{"status": st, "restartRequired": false})
+					}
+					return
+				}
 				if !st.Silent {
 					if st.Connected && st.PlanUsageGranted {
 						if _, setErr := settingsStore.SetOpenAIAuthMode(context.Background(), localsettings.OpenAIAuthModeChatGPTOAuth); setErr != nil {
@@ -298,84 +299,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		app.addCloser(func(context.Context) { mgr.Close() })
 	}
 
-	modelStacks := make(map[string]configuredModelStack, len(cfg.Models))
 	catalogs := api.NewModelCatalogs(settingsStore.ConfigPath())
-	modelRuntimes := make(map[string]api.ModelRuntime, len(cfg.Models))
-	providers := make([]string, 0, len(cfg.Models))
-	for _, modelCfg := range cfg.Models {
-		modelCfg.MediaReader = mediaStore.ReadByURI
-		choiceSource := modelCfg.Provider
-		if modelCfg.Provider == ProviderOpenAI && modelCfg.OpenAIOAuth {
-			choiceSource = "openaiOAuth"
-		} else if modelCfg.Provider == ProviderGemini && modelCfg.GeminiAIStudio {
-			choiceSource = "googleAiStudio"
-		}
-		if choice, ok, _ := settingsStore.ModelChoice(ctx, choiceSource); ok {
-			if choiceSource != ProviderDeepSeek && strings.TrimSpace(choice.Model) != "" {
-				modelCfg.Model = strings.TrimSpace(choice.Model)
-			}
-			if choice.ThinkingLevel != "" {
-				modelCfg.Thinking.Level = choice.ThinkingLevel
-			}
-		}
-		if modelCfg.Provider == ProviderOpenAI && modelCfg.OpenAIOAuth {
-			if openAIOAuthMgr == nil {
-				return app, fmt.Errorf("openai oauth is unavailable in headless mode")
-			}
-			modelCfg.BaseURL = openairesponses.DefaultBaseURL
-			modelCfg.APIKeyResolver = openAIOAuthMgr.Token
-			modelCfg.OnAuthRejected = openAIOAuthMgr.ForceRefresh
-		}
-		stack, stackErr := buildModelStack(ctx, modelCfg, modelClient, cfg.Telemetry, logger)
-		if stackErr != nil {
-			return app, stackErr
-		}
-		id := modelCfg.ID
-		if id == "" {
-			id = modelCfg.Provider
-		}
-		modelStacks[id] = stack
-		source := modelCfg.Provider
-		if modelCfg.GeminiAIStudio && source == ProviderGemini {
-			source = "googleAiStudio"
-		}
-		profile := api.NewCatalogProfile(source, modelCfg.APIKey, modelCfg.BaseURL, modelCfg.Project, modelCfg.Location, modelCfg.CredentialsFile)
-		resolveProfile := func() api.CatalogProfile { return profile }
-		if modelCfg.OpenAIOAuth && source == ProviderOpenAI {
-			resolveProfile = func() api.CatalogProfile {
-				return api.OAuthCatalogProfile(openAIOAuthMgr.Status())
-			}
-		} else if source == ProviderOpenAI && modelCfg.APIKeyResolver != nil {
-			resolveProfile = nil // An embedding-supplied resolver has no comparable static credential.
-		}
-		modelRuntimes[id] = api.ModelRuntime{MainLLM: stack.LLM, ModelSystem: id, CatalogProfile: resolveProfile}
-		rt := modelRuntimes[id]
-		stack.LLM.ResolveBudget = func(ctx context.Context, name string) adkbridge.TurnBudget {
-			return catalogs.RuntimeBudget(ctx, rt, name)
-		}
-		stack.SubagentLLM.ResolveBudget = stack.LLM.ResolveBudget
-		providers = append(providers, id)
-	}
-	app.Providers = providers
-	if storedDefault, err := settingsStore.DefaultModel(ctx, ""); err == nil && storedDefault != "" {
-		if _, ok := modelStacks[storedDefault]; ok {
-			app.DefaultModel = storedDefault
-		}
-	}
-	if app.DefaultModel == "" && len(providers) > 0 {
-		app.DefaultModel = providers[0]
-	}
-
-	var runnerPlugins []*plugin.Plugin
-	workspacePlugin, wsPluginErr := workspaceLoader.Plugin(services.Sessions)
-	if wsPluginErr != nil {
-		return app, fmt.Errorf("configure workspace snapshot plugin: %w", wsPluginErr)
-	}
-	workPlugin, err := plugin.New(plugin.Config{Name: "tuka_work_restore", BeforeRunCallback: work.BeforeRun})
-	if err != nil {
-		return app, fmt.Errorf("configure work restore plugin: %w", err)
-	}
-	runnerPlugins = append(runnerPlugins, workPlugin, workspacePlugin)
 	if cfg.Memory.Enabled {
 		directory := cfg.Memory.Directory
 		if directory == "" {
@@ -394,28 +318,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		app.memories = memories
 		app.addCloser(func(context.Context) { _ = memories.Close() })
 		services.Memory = memories
-		memoryPlugin, pluginErr := memories.Plugin()
-		if pluginErr != nil {
-			return app, pluginErr
-		}
-		runnerPlugins = append(runnerPlugins, memoryPlugin)
 		cfg.Instruction += usermemory.Instruction
-	}
-
-	agentTools, builtinSkills, err := assembleTools(
-		ctx, cfg, workspaceDir, toolDeniedDirectories, shellSandboxExecutable, questionBroker, logger, openAIOAuthActive,
-	)
-	if err != nil {
-		return app, err
-	}
-	skillSource := workspaceLoader.SkillSource(builtinSkills)
-
-	if app.memories != nil {
-		memoryTools, memToolErr := app.memories.Tools()
-		if memToolErr != nil {
-			return app, memToolErr
-		}
-		agentTools = append(agentTools, memoryTools...)
 	}
 
 	if cfg.Tools.BrowserAgent {
@@ -462,326 +365,29 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 	if err != nil {
 		return app, fmt.Errorf("configure image proxy: %w", err)
 	}
-	browserTasks := make(map[string]*browseragent.TaskRunner)
-	computerTasks := make(map[string]*computeragent.TaskRunner)
-	idleTargets := make(map[string]func(context.Context, session.Session) contextcompact.IdleModelTarget, len(modelStacks))
-	for _, provider := range providers {
-		stack := modelStacks[provider]
-		stack.SubagentLLM.ContextEstimator.PDFPages = mediaStore.PDFPages
-		workTools, workErr := work.NewToolset()
-		if workErr != nil {
-			return app, workErr
-		}
-		providerTools := make([]tool.Tool, 0, len(agentTools))
-		for _, candidate := range agentTools {
-			if candidate.Name() != webtools.ApplyPatchToolName || stack.EnableApplyPatch {
-				providerTools = append(providerTools, candidate)
-			}
-		}
-		// A borrowed search service must use its own endpoint and credentials,
-		// never the calling model's (in particular, not the OpenCode Go key).
-		var searchTool tool.Tool
-		var searchErr error
-		if stack.DeepSeekNativeSearch {
-			if ds, ok := modelStacks[ProviderDeepSeek]; ok {
-				searchTool, searchErr = webtools.NewDeepSeekSearchTool(webtools.DeepSeekSearchConfig{
-					HTTPClient: modelClient, BaseURL: ds.BaseURL, APIKey: ds.APIKey,
-				})
-			}
-		} else if searchStack, ok := modelStacks[stack.WebSearchModel]; stack.WebSearchModel != "" && ok {
-			searchTool, searchErr = webtools.NewModelSearchTool(searchStack.SearchLLM)
-		}
-		if searchErr == nil && searchTool == nil && provider == ProviderOpenCodeGo {
-			searchTool, searchErr = webtools.NewUnavailableSearchTool()
-		}
-		if searchErr != nil {
-			return app, searchErr
-		}
-		if searchTool != nil {
-			providerTools = append(providerTools, searchTool)
-		}
-		var inspectTool tool.Tool
-		var images *subagentvision.ImageBroker
-		if cfg.Tools.InspectImage {
-			images = subagentvision.NewImageBroker()
-			bridgeFor := func(ctx agent.Context) *adkbridge.Bridge {
-				if ctx.AgentName() == browseragent.SubagentName || ctx.AgentName() == computeragent.SubagentName {
-					return stack.SubagentLLM
-				}
-				return stack.LLM
-			}
-			images.ModelName = func(ctx agent.Context, name string) string { return bridgeFor(ctx).EffectiveModel(ctx, name) }
-			images.Fits = func(ctx agent.Context, req *adkmodel.LLMRequest) bool {
-				bridge := bridgeFor(ctx)
-				var output int64
-				if req.Config != nil {
-					output = int64(req.Config.MaxOutputTokens)
-				}
-				limit := bridge.SummaryLimit(ctx, output)
-				if limit <= 0 {
-					return true
-				}
-				used, err := bridge.EstimateBudget(ctx, req)
-				return err != nil || int64(used) <= limit
-			}
-			var inspectErr error
-			inspectTool, inspectErr = webtools.NewInspectImageTool(webtools.InspectImageConfig{
-				Enqueue: images.Enqueue, Remote: remoteImageFetcher,
-				Files: webtools.FileServiceConfig{
-					WorkingDirectory:  workspaceDir,
-					DeniedDirectories: toolDeniedDirectories,
-				},
-				MediaReader: mediaStore.ReadByURI,
-				RunDirs:     runScreenshotDirs,
-			})
-			if inspectErr != nil {
-				return app, fmt.Errorf("configure inspect_image: %w", inspectErr)
-			}
-			providerTools = append(providerTools, inspectTool)
-		}
-		if app.browserSessions != nil {
-			browserConfig := browseragent.ToolConfig{
-				WorkerExecutable: workerExecutable,
-				ControlRuns:      controlRuns,
-				SessionService:   services.Sessions,
-				Manager:          app.browserSessions,
-				OnProgress: func(sessionID, invocationID, callID string, step int, action string) {
-					eventHub.Publish("browser_agent_progress", map[string]any{"sessionId": sessionID, "invocationId": invocationID, "callId": callID, "step": step, "action": action})
-				},
-				OnScreenshot: func(sessionID, invocationID, callID string, step int, action, screenshotPath string) {
-					eventHub.Publish("browser_agent_progress", map[string]any{
-						"sessionId":      sessionID,
-						"invocationId":   invocationID,
-						"callId":         callID,
-						"step":           step,
-						"action":         action,
-						"screenshotPath": screenshotPath,
-					})
-				},
-				OnUsage: func(sessionID, invocationID, callID string, usage subagentrun.UsageSummary) {
-					eventHub.Publish("browser_agent_usage", map[string]any{
-						"sessionId":    sessionID,
-						"invocationId": invocationID,
-						"callId":       callID,
-						"usage":        usage,
-					})
-				},
-				OnCompaction: func(sessionID, invocationID, callID string, info subagentrun.CompactionSummary) {
-					eventHub.Publish("browser_agent_compaction", map[string]any{
-						"sessionId": sessionID, "invocationId": invocationID, "callId": callID, "compaction": info,
-					})
-				},
-				Compaction:       stack.SubagentCompaction,
-				EstimateBudget:   stack.SubagentLLM.EstimateBudget,
-				Model:            stack.SubagentLLM,
-				ModelName:        stack.ModelName,
-				InspectImageTool: inspectTool,
-				Images:           images,
-				Steer:            steerBroker,
-				RunLogDir:        filepath.Join(dataDir, "browser-runs"),
-				Logger:           logger,
-			}
-			browserTool, browserErr := browseragent.NewTool(browserConfig)
-			if browserErr != nil {
-				return app, fmt.Errorf("configure browser_agent: %w", browserErr)
-			}
-			providerTools = append(providerTools, browserTool)
-			taskRunner, err := browseragent.NewTaskRunner(browserConfig)
-			if err != nil {
-				return app, fmt.Errorf("configure external browser tasks: %w", err)
-			}
-			browserTasks[provider] = taskRunner
-		}
-		if app.computerCtl != nil {
-			computerConfig := computeragent.ToolConfig{
-				WorkerExecutable: workerExecutable,
-				ControlRuns:      controlRuns,
-				SessionService:   services.Sessions,
-				RunLogDir:        filepath.Join(dataDir, "computer-runs"),
-				Manager:          app.computerCtl,
-				OnProgress: func(sessionID, invocationID, callID string, step int, action string) {
-					eventHub.Publish("computer_agent_progress", map[string]any{"sessionId": sessionID, "invocationId": invocationID, "callId": callID, "step": step, "action": action})
-				},
-				OnScreenshot: func(sessionID, invocationID, callID string, step int, action, screenshotPath string) {
-					eventHub.Publish("computer_agent_progress", map[string]any{
-						"sessionId":      sessionID,
-						"invocationId":   invocationID,
-						"callId":         callID,
-						"step":           step,
-						"action":         action,
-						"screenshotPath": screenshotPath,
-					})
-				},
-				OnUsage: func(sessionID, invocationID, callID string, usage subagentrun.UsageSummary) {
-					eventHub.Publish("computer_agent_usage", map[string]any{
-						"sessionId":    sessionID,
-						"invocationId": invocationID,
-						"callId":       callID,
-						"usage":        usage,
-					})
-				},
-				OnCompaction: func(sessionID, invocationID, callID string, info subagentrun.CompactionSummary) {
-					eventHub.Publish("computer_agent_compaction", map[string]any{
-						"sessionId": sessionID, "invocationId": invocationID, "callId": callID, "compaction": info,
-					})
-				},
-				Compaction:       stack.SubagentCompaction,
-				EstimateBudget:   stack.SubagentLLM.EstimateBudget,
-				Model:            stack.SubagentLLM,
-				ModelName:        stack.ModelName,
-				InspectImageTool: inspectTool,
-				Images:           images,
-				Steer:            steerBroker,
-				Logger:           logger,
-			}
-			computerTool, computerErr := computeragent.NewTool(computerConfig)
-			if computerErr != nil {
-				return app, fmt.Errorf("configure computer_agent: %w", computerErr)
-			}
-			providerTools = append(providerTools, computerTool)
-			taskRunner, err := computeragent.NewTaskRunner(computerConfig)
-			if err != nil {
-				return app, err
-			}
-			computerTasks[provider] = taskRunner
-		}
-		agentSkillToolset, skillErr := newSkillToolset(ctx, skillSource)
-		if skillErr != nil {
-			return app, skillErr
-		}
-		skillToolsets := []tool.Toolset{agentSkillToolset, workTools}
-		stack.LLM.Steering = steerBroker
-		stack.LLM.ContextEstimator.PDFPages = mediaStore.PDFPages
-		afterMainToolPublish := func(ctx agent.Context, t tool.Tool, _ map[string]any, result map[string]any, toolErr error) (map[string]any, error) {
-			if ctx == nil {
-				return nil, nil
-			}
-			callID := strings.TrimSpace(ctx.FunctionCallID())
-			if callID != "" && toolErr == nil && len(result) > 0 {
-				hitl.RecordTurnToolResult(ctx, callID, result)
-			}
-			sessionID := strings.TrimSpace(ctx.SessionID())
-			if callID == "" || sessionID == "" {
-				return nil, nil
-			}
-			invocationID := strings.TrimSpace(ctx.InvocationID())
-			var toolName string
-			if t != nil {
-				toolName = t.Name()
-			}
-			// Work tools complete instantly; publish their results like any
-			// sibling so the todo/artifact card updates before parallel
-			// long-running tools finish and emit the merged ADK event.
-			var resultPayload any
-			if toolErr != nil {
-				resultPayload = map[string]any{"error": toolErr.Error()}
-			} else if result != nil {
-				if raw, err := json.Marshal(result); err == nil && len(raw) <= 64<<10 {
-					resultPayload = result
-				}
-			}
-			if recordEarlyToolResult != nil {
-				recordEarlyToolResult(strings.TrimSpace(ctx.UserID()), sessionID, invocationID, callID, toolName, resultPayload)
-			}
-			if eventHub != nil {
-				payload := map[string]any{
-					"sessionId": sessionID, "invocationId": invocationID, "callId": callID,
-				}
-				if t != nil {
-					payload["name"] = toolName
-				}
-				if resultPayload != nil {
-					payload["result"] = resultPayload
-				}
-				eventHub.Publish("tool_completed", payload)
-			}
-			return nil, nil
-		}
-		var mainModel adkmodel.LLM = stack.LLM
-		beforeModelCallbacks := []llmagent.BeforeModelCallback{workspaceLoader.BeforeModel, work.BeforeModel}
-		if images != nil {
-			beforeModelCallbacks = append(beforeModelCallbacks, images.BeforeModel)
-			mainModel = &subagentvision.FallbackModel{
-				Inner:  stack.LLM,
-				Images: images,
-			}
-		}
-		agentCfg := agentapp.Config{
-			Name: cfg.AgentName, Description: cfg.Description, Instruction: cfg.Instruction,
-			Model: mainModel, Tools: providerTools, Toolsets: skillToolsets,
-			MaxOutputTokens:      stack.MaxOutputTokens,
-			BeforeModelCallbacks: beforeModelCallbacks,
-			BeforeToolCallbacks:  []llmagent.BeforeToolCallback{workspaceLoader.BeforeTool},
-			AfterToolCallbacks:   []llmagent.AfterToolCallback{afterMainToolPublish},
-			OnToolErrorCallbacks: []llmagent.OnToolErrorCallback{webtools.RecoverToolError},
-		}
-		if images != nil {
-			agentCfg.AfterAgentCallbacks = []agent.AfterAgentCallback{images.AfterAgent}
-		}
-		if cfg.Telemetry != nil {
-			toolTracker := telemetry.NewToolTracker(cfg.Telemetry.Metrics)
-			agentCfg.BeforeToolCallbacks = append(agentCfg.BeforeToolCallbacks, toolTracker.BeforeTool)
-			agentCfg.AfterToolCallbacks = append(agentCfg.AfterToolCallbacks, toolTracker.AfterTool)
-		}
-		rootAgent, agentErr := cfg.NewAgent(agentCfg)
-		if agentErr != nil {
-			return app, agentErr
-		}
-		adkRunner, runnerErr := runner.New(runner.Config{
-			AppName: cfg.AppName, Agent: rootAgent,
-			SessionService: services.Sessions, ArtifactService: services.Artifacts, MemoryService: services.Memory,
-			AutoCreateSession: true,
-			Compaction:        compactionbridge.RunnerConfig(stack.Compaction),
-			PluginConfig:      runner.PluginConfig{Plugins: runnerPlugins},
-		})
-		if runnerErr != nil {
-			return app, fmt.Errorf("create %s ADK runner: %w", provider, runnerErr)
-		}
-		modelRuntime := modelRuntimes[provider]
-		modelRuntime.Runner = adkRunner
-		modelRuntime.TitleGenerator = &api.TitleGenerator{
-			Model: stack.AuxiliaryLLM, ModelName: stack.ModelName,
-			MaxOutputTokens: defaultTitleMaxTokens, Timeout: defaultTitleTimeout,
-		}
-		modelRuntimes[provider] = modelRuntime
-		if stack.Compaction != nil && stack.Compaction.Summarizer != nil && stack.LLM != nil {
-			idleRetention := min(stack.Compaction.EventRetentionSize, contextcompact.MaxIdleEventRetentionSize)
-			if stack.LLM.CacheSafeForkCompaction {
-				idleRetention = 0
-			}
-			toolDecls := buildIdleToolDeclarations(append(providerTools, workTools...))
-			idleTargets[provider] = func(ctx context.Context, sess session.Session) contextcompact.IdleModelTarget {
-				choice := api.SessionChatModel(sess)
-				modelName := choice.ID
-				thinkingLevel := choice.ThinkingLevel
-				if modelName == "" {
-					defaultModel, defaultThinking := stack.LLM.Defaults()
-					modelName = cmp.Or(defaultModel, stack.ModelName)
-					thinkingLevel = defaultThinking.Level
-				}
-				budget := catalogs.RuntimeBudget(ctx, modelRuntime, modelName)
-				return contextcompact.IdleModelTarget{
-					Provider: provider,
-					BindSummary: func(ctx context.Context) context.Context {
-						if modelName != "" {
-							ctx = stack.LLM.WithTurnModel(ctx, modelName, thinkingLevel)
-						}
-						return stack.LLM.WithTurnBudget(ctx, budget)
-					},
-					Summarizer:         stack.Compaction.Summarizer,
-					HardThreshold:      stack.LLM.CompactionThresholdFor(budget.Limits),
-					EventRetentionSize: idleRetention,
-					Estimate: func(estCtx context.Context, events []*session.Event) (int, error) {
-						if modelName != "" {
-							estCtx = stack.LLM.WithTurnModel(estCtx, modelName, thinkingLevel)
-						}
-						return stack.LLM.EstimateBudget(estCtx, buildIdleEstimateRequest(modelName, cfg.Instruction, toolDecls, events))
-					},
-				}
-			}
-		}
-	}
 
+	builder := &runtimeBuilder{
+		app: app, cfg: cfg, services: services, media: mediaStore, modelClient: modelClient,
+		catalogs: catalogs, oauth: openAIOAuthMgr, questions: questionBroker, steer: steerBroker,
+		images: remoteImageFetcher, workerExecutable: workerExecutable, sandbox: shellSandboxExecutable,
+		dataDir: dataDir, denied: toolDeniedDirectories, screenshots: runScreenshotDirs,
+	}
+	// Do not keep the initial keys and model objects alive via the factory.
+	builder.cfg.Models = nil
+	builder.cfg.Feishu = FeishuConfig{}
+	initial, err := settingsStore.Candidate(ctx)
+	if err != nil {
+		return app, err
+	}
+	if initial.Default == "" {
+		initial.Default = initial.File.DefaultModel
+	}
+	first, err := builder.build(ctx, nil, cfg, initial)
+	if err != nil {
+		return app, err
+	}
+	cfg.Models, cfg.Feishu = nil, FeishuConfig{}
+	app.DefaultModel, app.Providers = first.DefaultModel, first.Models
 	imageFetcher := &compositeImageFetcher{local: mediaStore, remote: remoteImageFetcher}
 	if mediaStore != nil {
 		imageFetcher.remote = localmedia.NewRemoteImageCache(mediaStore, remoteImageFetcher.FetchImage)
@@ -792,98 +398,62 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 	updateDefaultModel := func(ctx context.Context, provider string) error {
 		return productAPI.UpdateDefaultModel(ctx, provider)
 	}
-	var feishuStatusFn func() (string, string)
-	if cfg.Feishu.AppID != "" && len(modelRuntimes) > 0 {
-		imageFiles, imageFilesErr := webtools.NewFileService(webtools.FileServiceConfig{
-			WorkingDirectory:  workspaceDir,
-			DeniedDirectories: toolDeniedDirectories,
-		})
-		if imageFilesErr != nil {
-			logger.Warn("Feishu local image reader unavailable", "error", imageFilesErr)
-		}
-		feishuImages := &channelImageFetcher{
-			compositeImageFetcher: imageFetcher,
-			files:                 imageFiles,
-			runDirs:               runScreenshotDirs,
-		}
-		feishuRuntimes := make(map[string]feishu.ModelRuntime, len(modelRuntimes))
-		for name, rt := range modelRuntimes {
-			feishuRuntimes[name] = feishu.ModelRuntime{
-				Runner: rt.Runner, ModelSystem: rt.ModelSystem, BindBudget: rt.MainLLM.BindDefault,
-				TitleGenerator: rt.TitleGenerator,
-			}
-		}
-		feishuCfg := feishu.Config{
-			AppID: cfg.Feishu.AppID, AppSecret: cfg.Feishu.AppSecret,
-			AppName: cfg.AppName, Runtimes: feishuRuntimes, DefaultModel: app.DefaultModel,
-			Sessions: services.Sessions, Logger: logger,
-			SessionCatalog: services.Catalog, SessionSelections: services.FeishuSelections,
-			MaxConcurrentRuns:   cfg.Limits.MaxConcurrentRuns,
-			AgentName:           cfg.AgentName,
-			Binder:              feishuBinder,
-			ModelResolver:       settingsStore,
-			SetDefaultModel:     updateDefaultModel,
-			Images:              feishuImages,
-			Media:               mediaStore,
-			StrictAccess:        true,
-			AllowUnboundDM:      cfg.Feishu.AllowUnboundDM,
-			AllowedGroupChatIDs: cfg.Feishu.AllowedGroupChatIDs,
-			OnStatus: func(state, errMsg string) {
-				eventHub.Publish("feishu_status", map[string]any{"state": state, "error": errMsg})
-			},
-			OnBindRequest: func(openID, code string) {
-				eventHub.Publish("feishu_bind_request", map[string]any{"openId": openID, "code": code})
-			},
-			OnTitleUpdated: func(sessionID, title string) {
-				eventHub.Publish("session_title_updated", map[string]any{"sessionId": sessionID, "title": title})
-			},
-			Questions: questionBroker,
-		}
-		if app.memories != nil {
-			feishuCfg.Memories = app.memories
-		}
-		feishuPlugin, feishuErr := feishu.New(feishuCfg)
-		if feishuErr != nil {
-			return app, fmt.Errorf("configure Feishu bot: %w", feishuErr)
-		}
-		app.feishu = feishuPlugin
-		feishuStatusFn = feishuPlugin.Status
-		app.addCloser(func(context.Context) {
-			stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			if stopErr := feishuPlugin.Stop(stopCtx); stopErr != nil {
-				logger.Warn("stop Feishu bot", "error", stopErr)
-			}
-		})
-	} else {
-		feishuStatusFn = func() (string, string) { return "disabled", "" }
+
+	channelImages := &channelImageFetcher{compositeImageFetcher: imageFetcher, currentFiles: func() *webtools.FileService { return app.live.Load().files }, runDirs: runScreenshotDirs}
+	feishuCfg := feishu.Config{
+		AppName: cfg.AppName,
+		LiveRuntime: func() feishu.RuntimeSnapshot {
+			g := app.live.Load()
+			return feishu.RuntimeSnapshot{Models: g.feishuModels, DefaultModel: g.DefaultModel, WorkspaceDir: g.WorkspaceDir}
+		},
+		Sessions:          services.Sessions,
+		Logger:            logger,
+		SessionCatalog:    services.Catalog,
+		SessionSelections: services.FeishuSelections,
+		MaxConcurrentRuns: cfg.Limits.MaxConcurrentRuns,
+		AgentName:         cfg.AgentName,
+		Binder:            feishuBinder,
+		ModelResolver:     settingsStore,
+		SetDefaultModel:   updateDefaultModel,
+		Images:            channelImages,
+		Media:             mediaStore,
+		StrictAccess:      true,
+
+		OnStatus: func(state, errMsg string) {
+			eventHub.Publish("feishu_status", map[string]any{"state": state, "error": errMsg})
+		},
+		OnBindRequest: func(openID, code string) {
+			eventHub.Publish("feishu_bind_request", map[string]any{"openId": openID, "code": code})
+		},
+		OnTitleUpdated: func(sessionID, title string) {
+			eventHub.Publish("session_title_updated", map[string]any{"sessionId": sessionID, "title": title})
+		},
+		Questions: questionBroker,
+	}
+	if app.memories != nil {
+		feishuCfg.Memories = app.memories
 	}
 
+	app.feishu = &feishuManager{cfg: feishuCfg, live: &app.live}
+	if err := app.feishu.prepare(nil, first); err != nil {
+		return app, err
+	}
+	app.live.Store(first)
+	questionBroker.AddHooks(hitl.Hooks{OnRequested: func(q hitl.PendingQuestion) {
+		if ch := app.live.Load().feishu; ch != nil {
+			ch.OnQuestionRequested(q)
+		}
+	}})
+	app.addCloser(app.feishu.close)
 	if !cfg.Headless && services.WeixinState != nil {
-		imageFiles, imageFilesErr := webtools.NewFileService(webtools.FileServiceConfig{
-			WorkingDirectory:  workspaceDir,
-			DeniedDirectories: toolDeniedDirectories,
-		})
-		if imageFilesErr != nil {
-			logger.Warn("Weixin local image reader unavailable", "error", imageFilesErr)
-		}
-		weixinImages := &channelImageFetcher{
-			compositeImageFetcher: imageFetcher,
-			files:                 imageFiles,
-			runDirs:               runScreenshotDirs,
-		}
-		weixinRuntimes := make(map[string]weixin.ModelRuntime, len(modelRuntimes))
-		for name, rt := range modelRuntimes {
-			weixinRuntimes[name] = weixin.ModelRuntime{
-				Runner: rt.Runner, ModelSystem: rt.ModelSystem, BindBudget: rt.MainLLM.BindDefault,
-				TitleGenerator: rt.TitleGenerator,
-			}
-		}
 		weixinCfg := weixin.Config{
-			AppName:           cfg.AppName,
-			AgentName:         cfg.AgentName,
-			BotAgent:          fmt.Sprintf("Tuka/%s", cmp.Or(strings.TrimSpace(cfg.Version), "0.0.0")),
-			Runtimes:          weixinRuntimes,
+			AppName:   cfg.AppName,
+			AgentName: cfg.AgentName,
+			BotAgent:  fmt.Sprintf("Tuka/%s", cmp.Or(strings.TrimSpace(cfg.Version), "0.0.0")),
+			LiveRuntime: func() weixin.RuntimeSnapshot {
+				g := app.live.Load()
+				return weixin.RuntimeSnapshot{Models: g.weixinModels, DefaultModel: g.DefaultModel, WorkspaceDir: g.WorkspaceDir}
+			},
 			DefaultModel:      app.DefaultModel,
 			Sessions:          services.Sessions,
 			SessionCatalog:    services.Catalog,
@@ -891,8 +461,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 			ModelResolver:     settingsStore,
 			SetDefaultModel:   updateDefaultModel,
 			Media:             mediaStore,
-			Images:            weixinImages,
-			WorkspaceDir:      workspaceDir,
+			Images:            channelImages,
 			MaxConcurrentRuns: cfg.Limits.MaxConcurrentRuns,
 			Questions:         questionBroker,
 			Logger:            logger,
@@ -927,10 +496,9 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 	schedRunner := &hybridScheduleRunner{
 		appName:      cfg.AppName,
 		sessions:     services.Sessions,
-		runtimes:     modelRuntimes,
+		live:         &app.live,
 		defaultModel: app.DefaultModel,
 		settings:     settingsStore,
-		feishu:       app.feishu,
 		weixin:       app.weixin,
 	}
 	app.scheduler = scheduletask.NewScheduler(scheduleService, schedRunner, logger)
@@ -949,15 +517,9 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 	app.cancelAPIRuns = cancelAPIRuns
 
 	resolveCompactionTarget := func(ctx context.Context, sess session.Session) (contextcompact.IdleModelTarget, bool) {
-		id := api.SessionProvider(sess, "")
-		if id == "" {
-			if dm, dmErr := settingsStore.DefaultModel(ctx, ""); dmErr == nil && dm != "" {
-				id = dm
-			} else {
-				id = app.DefaultModel
-			}
-		}
-		target, ok := idleTargets[id]
+		live := app.live.Load()
+		id := api.SessionProvider(sess, live.DefaultModel)
+		target, ok := live.idleTargets[id]
 		if !ok {
 			return contextcompact.IdleModelTarget{}, false
 		}
@@ -965,7 +527,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 	}
 
 	var manualCompactor api.ManualCompactionController
-	if len(idleTargets) > 0 {
+	if cfg.ResolveSettings != nil || len(first.idleTargets) > 0 {
 		manualCompactor = contextcompact.NewManualCompactor(contextcompact.ManualCompactorConfig{
 			Sessions:     services.Sessions,
 			ResolveModel: resolveCompactionTarget,
@@ -976,7 +538,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		})
 	}
 
-	if len(idleTargets) > 0 && services.Catalog != nil {
+	if (cfg.ResolveSettings != nil || len(first.idleTargets) > 0) && services.Catalog != nil {
 		idleCompactor := contextcompact.NewIdleWorker(contextcompact.IdleWorkerConfig{
 			AppName:      cfg.AppName,
 			Enabled:      cfg.IdleCompaction.Enabled,
@@ -1026,9 +588,9 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 
 	apiConfig := api.Config{
 		RestartEngine: cfg.RestartEngine, EnvironmentOverrides: cfg.EnvironmentOverrides,
-		BrowserTasks:  browserTasks,
-		ComputerTasks: computerTasks,
-		ControlRuns:   controlRuns,
+		Runtime: func() api.RuntimeSnapshot { return app.live.Load().RuntimeSnapshot },
+
+		ControlRuns: controlRuns,
 		BrowserBridgeConnected: func() bool {
 			if app.browserSessions == nil {
 				return false
@@ -1036,10 +598,9 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 			relay := app.browserSessions.Relay()
 			return relay != nil && relay.Connected()
 		},
-		AppName:            cfg.AppName,
-		Sessions:           services.Sessions,
-		Runtimes:           modelRuntimes,
-		Models:             providers,
+		AppName:  cfg.AppName,
+		Sessions: services.Sessions,
+
 		DefaultModel:       app.DefaultModel,
 		SessionCatalog:     services.Catalog,
 		SessionLookup:      services.Catalog,
@@ -1061,7 +622,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		DaemonContext:      apiContext,
 		Questions:          questionBroker,
 		Steer:              steerBroker,
-		FeishuStatus:       feishuStatusFn,
+		FeishuStatus:       app.feishu.status,
 		AgentName:          cfg.AgentName,
 		Memories:           app.memories,
 		FeishuBind:         feishuBinder,
@@ -1074,7 +635,6 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		IdleCompaction:     app.idleCompactor,
 		ManualCompaction:   manualCompactor,
 		OpenAIOAuth:        openAIOAuthMgr,
-		OpenAIOAuthActive:  openAIOAuthActive,
 	}
 	if app.weixin != nil {
 		apiConfig.Weixin = app.weixin
@@ -1082,14 +642,26 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 	if app.browserSessions != nil {
 		apiConfig.BrowserSessions = app.browserSessions
 	}
+	if cfg.ResolveSettings != nil {
+		apiConfig.PrepareSettings = builder.prepare
+	} else {
+		apiConfig.Runtime = nil
+		apiConfig.Models = first.Models
+		apiConfig.Runtimes = first.Runtimes
+		apiConfig.BrowserTasks = first.BrowserTasks
+		apiConfig.ComputerTasks = first.ComputerTasks
+		apiConfig.OpenAIOAuthActive = first.OpenAIOAuthActive
+	}
 	productAPI, err = api.NewServer(apiConfig)
 	if err != nil {
 		return app, err
 	}
-	recordEarlyToolResult = productAPI.RecordEarlyToolResult
-	if app.feishu != nil {
-		app.feishu.SetRunObserver(productAPI.ObserveChannelRun)
+	builder.recordEarlyToolResult = productAPI.RecordEarlyToolResult
+	app.feishu.observe = productAPI.ObserveChannelRun
+	if first.feishu != nil {
+		first.feishu.SetRunObserver(productAPI.ObserveChannelRun)
 	}
+	server.Store(productAPI)
 	if app.weixin != nil {
 		app.weixin.SetRunObserver(productAPI.ObserveChannelRun)
 	}
@@ -1158,8 +730,9 @@ func (c *compositeImageFetcher) FetchImage(ctx context.Context, rawURL string) (
 // image proxy uses compositeImageFetcher directly and accepts no native paths.
 type channelImageFetcher struct {
 	*compositeImageFetcher
-	files   *webtools.FileService
-	runDirs []string
+	currentFiles func() *webtools.FileService
+	files        *webtools.FileService
+	runDirs      []string
 }
 
 func (f *channelImageFetcher) FetchImage(ctx context.Context, source string) ([]byte, string, error) {
@@ -1168,10 +741,14 @@ func (f *channelImageFetcher) FetchImage(ctx context.Context, source string) ([]
 	case localmedia.RemoteImage, localmedia.StoredImage:
 		return f.compositeImageFetcher.FetchImage(ctx, source)
 	case localmedia.LocalImage:
-		if f.files == nil {
+		files := f.files
+		if f.currentFiles != nil {
+			files = f.currentFiles()
+		}
+		if files == nil {
 			return nil, "", fmt.Errorf("local image reader unavailable")
 		}
-		return f.files.ReadChannelImage(ctx, source, f.runDirs)
+		return files.ReadChannelImage(ctx, source, f.runDirs)
 	default:
 		return nil, "", fmt.Errorf("invalid channel image source")
 	}
@@ -1385,11 +962,7 @@ func (a *App) Run(ctx context.Context) error {
 		serveErrors <- httpServer.Serve(ln)
 	}()
 	if a.feishu != nil {
-		go func() {
-			if feishuErr := a.feishu.Start(ctx); feishuErr != nil && ctx.Err() == nil {
-				a.logger.Error("Feishu bot stopped unexpectedly", "error", feishuErr)
-			}
-		}()
+		a.feishu.start(ctx)
 	}
 	if a.weixin != nil {
 		go func() {

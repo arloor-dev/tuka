@@ -28,6 +28,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/telemetry"
 	"github.com/arloor/tuka/daemon/internal/usermemory"
 	"github.com/arloor/tuka/daemon/internal/weixinstate"
+	"github.com/arloor/tuka/daemon/internal/workspace"
 	"github.com/google/uuid"
 	_ "golang.org/x/image/webp"
 	"google.golang.org/adk/v2/agent"
@@ -96,6 +97,13 @@ type MemoryManager interface {
 	Delete(ctx context.Context, userID, name, expected string) error
 }
 
+// RuntimeSnapshot keeps a turn's routing and workspace in one generation.
+type RuntimeSnapshot struct {
+	Models       map[string]ModelRuntime
+	DefaultModel string
+	WorkspaceDir string
+}
+
 type ModelRuntime struct {
 	BindBudget     func(context.Context) context.Context
 	Runner         *runner.Runner
@@ -115,6 +123,7 @@ type StatusSnapshot struct {
 }
 
 type Config struct {
+	LiveRuntime       func() RuntimeSnapshot
 	AppName           string
 	AgentName         string
 	Runtimes          map[string]ModelRuntime
@@ -750,7 +759,7 @@ func (p *Plugin) prepareInboundTurn(ctx context.Context, acct weixinstate.Accoun
 				if err != nil {
 					p.cfg.Logger.Warn("download weixin file failed", "error", err)
 					parts = append(parts, fmt.Sprintf("（%s文件 %s 下载失败）", label, fi.FileName))
-				} else if savedPath, saveErr := p.saveInboundWorkspaceFile(fi.FileName, data); saveErr == nil {
+				} else if savedPath, saveErr := p.saveInboundWorkspaceFile(ctx, acct, fi.FileName, data); saveErr == nil {
 					name := strings.TrimSpace(fi.FileName)
 					if name == "" {
 						name = filepath.Base(savedPath)
@@ -766,7 +775,7 @@ func (p *Plugin) prepareInboundTurn(ctx context.Context, acct weixinstate.Accoun
 				if err != nil {
 					p.cfg.Logger.Warn("download weixin video failed", "error", err)
 					parts = append(parts, fmt.Sprintf("（%s视频下载失败）", label))
-				} else if savedPath, saveErr := p.saveInboundWorkspaceFile("weixin-video.mp4", data); saveErr == nil {
+				} else if savedPath, saveErr := p.saveInboundWorkspaceFile(ctx, acct, "weixin-video.mp4", data); saveErr == nil {
 					mediaSummary = "[视频]"
 					parts = append(parts, fmt.Sprintf("用户发送了%s视频文件，已保存至 `%s`。", label, savedPath))
 				}
@@ -776,7 +785,7 @@ func (p *Plugin) prepareInboundTurn(ctx context.Context, acct weixinstate.Accoun
 			if vo != nil && vo.Media != nil && strings.TrimSpace(vo.Text) == "" {
 				data, err := p.client.DownloadMedia(ctx, acct.CDNBaseURL, vo.Media, "", maxCDNDownloadBytes)
 				if err == nil {
-					if savedPath, saveErr := p.saveInboundWorkspaceFile("weixin-voice.silk", data); saveErr == nil {
+					if savedPath, saveErr := p.saveInboundWorkspaceFile(ctx, acct, "weixin-voice.silk", data); saveErr == nil {
 						mediaSummary = "[语音]"
 						parts = append(parts, fmt.Sprintf("用户发送了一段语音（未附带转写文本），原始文件已保存至 `%s`。", savedPath))
 					}
@@ -825,11 +834,24 @@ func (p *Plugin) buildImagePart(ctx context.Context, data []byte) (inboundImage,
 	}, true
 }
 
-func (p *Plugin) saveInboundWorkspaceFile(filename string, data []byte) (string, error) {
-	if strings.TrimSpace(p.cfg.WorkspaceDir) == "" {
+func (p *Plugin) saveInboundWorkspaceFile(ctx context.Context, acct weixinstate.Account, filename string, data []byte) (string, error) {
+	root := p.cfg.WorkspaceDir
+	if p.cfg.LiveRuntime != nil {
+		root = p.cfg.LiveRuntime().WorkspaceDir
+		current, err := p.currentSession(ctx, acct)
+		if err != nil {
+			return "", err
+		}
+		if current != nil {
+			if roots := workspace.SessionRoots(current.State(), root); len(roots) > 0 {
+				root = roots[0]
+			}
+		}
+	}
+	if strings.TrimSpace(root) == "" {
 		return "", fmt.Errorf("workspace directory unavailable")
 	}
-	dir := filepath.Join(p.cfg.WorkspaceDir, "media", "weixin-inbound")
+	dir := filepath.Join(root, "media", "weixin-inbound")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
@@ -847,7 +869,7 @@ func (p *Plugin) saveInboundWorkspaceFile(filename string, data []byte) (string,
 	if err := os.WriteFile(target, data, 0o600); err != nil {
 		return "", err
 	}
-	rel, err := filepath.Rel(p.cfg.WorkspaceDir, target)
+	rel, err := filepath.Rel(root, target)
 	if err != nil {
 		return target, nil
 	}
@@ -920,7 +942,8 @@ func (p *Plugin) executeAgentTurn(ctx context.Context, acct weixinstate.Account,
 }
 
 func (p *Plugin) runAgent(ctx context.Context, acct weixinstate.Account, prompt string, images []inboundImage, run *activeRun) (string, error) {
-	if len(p.cfg.Runtimes) == 0 {
+	live := p.runtime()
+	if len(live.Models) == 0 {
 		return "", contracts.E(contracts.ErrInvalidArgument, "尚未配置模型 API Key，请先在 Tuka 桌面端设置中配置模型后再对话。", nil)
 	}
 	current, err := p.currentSession(ctx, acct)
@@ -941,9 +964,12 @@ func (p *Plugin) runAgent(ctx context.Context, acct weixinstate.Account, prompt 
 		return "", fmt.Errorf("persist weixin session selection: %w", err)
 	}
 	if modelName == "" {
-		modelName = p.defaultModelForUser(ctx, acct.OwnerUserID)
+		modelName = live.DefaultModel
+		if p.cfg.LiveRuntime == nil {
+			modelName = p.defaultModelForUser(ctx, acct.OwnerUserID)
+		}
 	}
-	rt, err := p.modelRuntime(modelName)
+	rt, err := live.modelRuntime(modelName)
 	if err != nil {
 		return "", err
 	}
@@ -962,6 +988,9 @@ func (p *Plugin) runAgent(ctx context.Context, acct weixinstate.Account, prompt 
 	prepersisted := false
 	if isNew {
 		state := p.newSessionState(ctx, prompt, modelName)
+		if live.WorkspaceDir != "" {
+			state[workspace.RootsKey] = []string{live.WorkspaceDir}
+		}
 		sessioncatalog.InitChannelTurn(state, current)
 		initialTitle, _ = state["title"].(string)
 		if current == nil {
@@ -1522,6 +1551,9 @@ func (p *Plugin) newSessionState(ctx context.Context, content, modelName string)
 }
 
 func (p *Plugin) defaultModelForUser(ctx context.Context, userID string) string {
+	if p.cfg.LiveRuntime != nil {
+		return p.cfg.LiveRuntime().DefaultModel
+	}
 	fallback := strings.ToLower(strings.TrimSpace(p.cfg.DefaultModel))
 	if p.cfg.ModelResolver == nil {
 		return fallback
@@ -1531,15 +1563,22 @@ func (p *Plugin) defaultModelForUser(ctx context.Context, userID string) string 
 		return fallback
 	}
 	name = strings.ToLower(strings.TrimSpace(name))
-	if _, ok := p.cfg.Runtimes[name]; !ok {
+	if _, ok := p.runtime().Models[name]; !ok {
 		return fallback
 	}
 	return name
 }
 
-func (p *Plugin) modelRuntime(modelName string) (ModelRuntime, error) {
+func (p *Plugin) runtime() RuntimeSnapshot {
+	if p.cfg.LiveRuntime != nil {
+		return p.cfg.LiveRuntime()
+	}
+	return RuntimeSnapshot{Models: p.cfg.Runtimes, DefaultModel: p.cfg.DefaultModel}
+}
+
+func (live RuntimeSnapshot) modelRuntime(modelName string) (ModelRuntime, error) {
 	modelName = strings.ToLower(strings.TrimSpace(modelName))
-	rt, ok := p.cfg.Runtimes[modelName]
+	rt, ok := live.Models[modelName]
 	if !ok || rt.Runner == nil {
 		return ModelRuntime{}, fmt.Errorf("weixin conversation model %q is not configured", modelName)
 	}

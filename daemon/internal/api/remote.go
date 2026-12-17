@@ -230,6 +230,7 @@ func (s *Server) getCapabilities(w http.ResponseWriter, r *http.Request) {
 	}
 	manager := manage(r)
 	desktop := manager && !s.cfg.Headless
+	live := s.runtime()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"app":        s.cfg.AppName,
 		"instanceId": s.instanceID,
@@ -251,8 +252,8 @@ func (s *Server) getCapabilities(w http.ResponseWriter, r *http.Request) {
 			"projects":             s.cfg.Projects != nil,
 			"workspaceFiles":       true,
 			"git":                  true,
-			"browserAgent":         len(s.cfg.BrowserTasks) > 0,
-			"computerAgent":        len(s.cfg.ComputerTasks) > 0,
+			"browserAgent":         len(live.BrowserTasks) > 0,
+			"computerAgent":        len(live.ComputerTasks) > 0,
 			"askUser":              s.cfg.Questions != nil,
 			"steer":                s.cfg.Steer != nil,
 			"memories":             s.cfg.Memories != nil,

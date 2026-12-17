@@ -256,8 +256,6 @@ func NormalizeIdleCompactionMinTokens(tokens int) int {
 }
 
 // ContextUpdateRequest updates context compaction settings via PUT /api/chat/settings.
-// Mode, trigger ratio and retention changes require a daemon restart; idle compaction
-// settings apply immediately at runtime.
 type ContextUpdateRequest struct {
 	CacheSafeForkEnabled    *bool    `json:"cacheSafeForkEnabled,omitempty"`
 	TriggerRatio            *float64 `json:"triggerRatio,omitempty"`
@@ -559,28 +557,40 @@ func (s *Store) ConfigPath() string { return s.configPath }
 func (s *Store) Load(ctx context.Context) (FileConfig, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	cfg, err := LoadFile(s.configPath)
+	next, err := s.candidateLocked(ctx)
 	if err != nil {
 		return FileConfig{}, err
 	}
-	if dm, err := s.getKV(ctx, KeyDefaultModel); err == nil && dm != "" {
-		cfg.DefaultModel = dm
-	}
-	s.applyModelChoicesLocked(ctx, &cfg)
-	return cfg, nil
+	return next.merged(), nil
 }
 
-func (s *Store) readModelChoicesLocked(ctx context.Context) map[string]ModelChoice {
+func (next Candidate) merged() FileConfig {
+	cfg := next.File
+	if next.Default != "" {
+		cfg.DefaultModel = next.Default
+	}
+	applyModelChoices(&cfg, next.Choices)
+	return cfg
+}
+
+func (s *Store) readModelChoicesLocked(ctx context.Context) (map[string]ModelChoice, error) {
 	choices := make(map[string]ModelChoice)
-	if s.db != nil {
-		if raw, err := s.getKV(ctx, KeyModelChoices); err == nil && strings.TrimSpace(raw) != "" {
-			_ = json.Unmarshal([]byte(raw), &choices)
+	raw, err := s.getKV(ctx, KeyModelChoices)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return nil, err
+	}
+	if strings.TrimSpace(raw) != "" {
+		if err := json.Unmarshal([]byte(raw), &choices); err != nil {
+			return nil, err
+		}
+		if choices == nil {
+			choices = make(map[string]ModelChoice)
 		}
 	}
 	for source, choice := range s.modelChoiceMemory {
 		choices[source] = choice
 	}
-	return choices
+	return choices, nil
 }
 
 func (s *Store) writeModelChoicesLocked(ctx context.Context, choices map[string]ModelChoice) error {
@@ -609,8 +619,7 @@ func (s *Store) writeModelChoicesLocked(ctx context.Context, choices map[string]
 	return nil
 }
 
-func (s *Store) applyModelChoicesLocked(ctx context.Context, cfg *FileConfig) {
-	choices := s.readModelChoicesLocked(ctx)
+func applyModelChoices(cfg *FileConfig, choices map[string]ModelChoice) {
 	if len(choices) == 0 {
 		return
 	}
@@ -647,9 +656,9 @@ func (s *Store) applyModelChoicesLocked(ctx context.Context, cfg *FileConfig) {
 func (s *Store) ModelChoice(ctx context.Context, source string) (ModelChoice, bool, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	choices := s.readModelChoicesLocked(ctx)
+	choices, err := s.readModelChoicesLocked(ctx)
 	choice, ok := choices[source]
-	return choice, ok, nil
+	return choice, ok, err
 }
 
 // SetModelChoice persists a provider profile's model and thinking level without
@@ -657,7 +666,10 @@ func (s *Store) ModelChoice(ctx context.Context, source string) (ModelChoice, bo
 func (s *Store) SetModelChoice(ctx context.Context, source string, choice ModelChoice) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	choices := s.readModelChoicesLocked(ctx)
+	choices, err := s.readModelChoicesLocked(ctx)
+	if err != nil {
+		return err
+	}
 	if strings.TrimSpace(choice.Model) == "" && choice.ThinkingLevel == "" {
 		delete(choices, source)
 	} else {
@@ -669,8 +681,7 @@ func (s *Store) SetModelChoice(ctx context.Context, source string, choice ModelC
 	return s.writeModelChoicesLocked(ctx, choices)
 }
 
-func (s *Store) updateLegacyModelOverridesLocked(ctx context.Context, req UpdateRequest) (bool, error) {
-	choices := s.readModelChoicesLocked(ctx)
+func updateLegacyModelOverrides(choices map[string]ModelChoice, req UpdateRequest) bool {
 	changed := false
 	patch := func(source string, modelField *string, levelField *model.ThinkingLevel) {
 		if modelField == nil && levelField == nil {
@@ -719,12 +730,7 @@ func (s *Store) updateLegacyModelOverridesLocked(ctx context.Context, req Update
 	if p := req.GoogleAIStudio; p != nil {
 		patch("googleAiStudio", p.Model, p.ThinkingLevel)
 	}
-	if changed {
-		if err := s.writeModelChoicesLocked(ctx, choices); err != nil {
-			return false, err
-		}
-	}
-	return changed, nil
+	return changed
 }
 
 // Public returns the secret-redacted settings view for the desktop UI.
@@ -855,6 +861,12 @@ func (s *Store) Update(ctx context.Context, req UpdateRequest) (bool, error) {
 
 // UpdateWithDefaultCheck validates a requested default before committing any changes.
 func (s *Store) UpdateWithDefaultCheck(ctx context.Context, req UpdateRequest, available func(string) bool) (restartRequired bool, err error) {
+	return s.UpdatePrepared(ctx, req, available, nil)
+}
+
+// UpdatePrepared computes the candidate including SQLite overrides under the
+// revision lock. A failed preparation or write never publishes a new runtime.
+func (s *Store) UpdatePrepared(ctx context.Context, req UpdateRequest, available func(string) bool, prepare Prepare) (restartRequired bool, err error) {
 	for _, p := range []*ProviderUpdateRequest{req.DeepSeek, req.OpenCodeGo} {
 		if p == nil {
 			continue
@@ -901,16 +913,13 @@ func (s *Store) UpdateWithDefaultCheck(ctx context.Context, req UpdateRequest, a
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	cfg, err := LoadFile(s.configPath)
+	next, err := s.candidateLocked(ctx)
 	if err != nil {
 		return false, err
 	}
+	cfg := next.File
 	if req.RemoteEdit {
-		current := cfg
-		if dm, e := s.getKV(ctx, KeyDefaultModel); e == nil && dm != "" {
-			current.DefaultModel = dm
-		}
-		s.applyModelChoicesLocked(ctx, &current)
+		current := next.merged()
 		if req.ExpectedRevision == "" || req.ExpectedRevision != configRevision(current) {
 			return false, ErrSettingsConflict
 		}
@@ -996,25 +1005,31 @@ func (s *Store) UpdateWithDefaultCheck(ctx context.Context, req UpdateRequest, a
 	}
 	if req.DefaultModel != nil {
 		dm := strings.ToLower(strings.TrimSpace(*req.DefaultModel))
-		if available != nil && (dm == "" || (!available(dm) && !providerConnectionChanged(dm, original, cfg))) {
+		if prepare == nil && available != nil && (dm == "" || (!available(dm) && !providerConnectionChanged(dm, original, cfg))) {
 			return false, ErrInvalidDefaultModel
 		}
 		cfg.DefaultModel = dm
-		err = s.saveWithDefaultLocked(ctx, cfg)
-	} else {
-		err = SaveFile(s.configPath, cfg)
 	}
-	if err != nil {
+	next.File = cfg
+	if req.DefaultModel != nil {
+		next.Default, next.RequireDefault = cfg.DefaultModel, true
+	}
+	changed := updateLegacyModelOverrides(next.Choices, req)
+	var publish func()
+	if prepare != nil {
+		publish, err = prepare(ctx, next)
+		if err != nil {
+			return false, err
+		}
+	}
+	if err = s.commitLocked(ctx, next, writes{file: true, choices: changed, defaultModel: req.DefaultModel != nil}); err != nil {
 		return false, err
 	}
-	overrideChanged, overrideErr := s.updateLegacyModelOverridesLocked(ctx, req)
-	if overrideErr != nil {
-		return false, overrideErr
+	if publish != nil {
+		publish()
+		return cfg.Memory.Enabled != original.Memory.Enabled, nil
 	}
-	if overrideChanged {
-		restartRequired = true
-	}
-	return restartRequired, nil
+	return restartRequired || changed, nil
 }
 
 func providerConnectionChanged(provider string, before, after FileConfig) bool {
@@ -1203,27 +1218,7 @@ func (s *Store) SetDefaultModel(ctx context.Context, modelID string) error {
 		return err
 	}
 	cfg.DefaultModel = strings.ToLower(strings.TrimSpace(modelID))
-	return s.saveWithDefaultLocked(ctx, cfg)
-}
-
-// DefaultModel reads SQLite first. Don't expose a new default there if writing
-// config.json fails and the runtime keeps using the previous provider.
-func (s *Store) saveWithDefaultLocked(ctx context.Context, cfg FileConfig) error {
-	if s.db == nil {
-		return SaveFile(s.configPath, cfg)
-	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, upsertSetting, KeyDefaultModel, cfg.DefaultModel, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
-		return err
-	}
-	if err := SaveFile(s.configPath, cfg); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return s.commitLocked(ctx, Candidate{File: cfg, Default: cfg.DefaultModel}, writes{file: true, defaultModel: true})
 }
 
 // SetDefaultModelOnly persists the dynamic default model exclusively in SQLite
@@ -1387,8 +1382,10 @@ func applyFeishuUpdate(dst *FeishuConfig, patch FeishuUpdateRequest) bool {
 				cleaned = append(cleaned, trimmed)
 			}
 		}
-		dst.AllowedGroupChatIDs = cleaned
-		changed = true
+		if !slices.Equal(dst.AllowedGroupChatIDs, cleaned) {
+			dst.AllowedGroupChatIDs = cleaned
+			changed = true
+		}
 	}
 	return changed
 }

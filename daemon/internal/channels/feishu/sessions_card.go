@@ -289,7 +289,15 @@ func (p *Plugin) handleSessionCardAction(
 	return nil
 }
 
-func (p *Plugin) scopeForCardAction(
+func (p *Plugin) scopeForCardAction(ctx context.Context, event *channeltypes.CardActionEvent) (*channeltypes.NormalizedMessage, conversationScope, error) {
+	msg, scope, err := p.cardScope(ctx, event)
+	if err == nil && !p.allowed(scope, msg.ChatID) {
+		return nil, conversationScope{}, fmt.Errorf("card access denied")
+	}
+	return msg, scope, err
+}
+
+func (p *Plugin) cardScope(
 	ctx context.Context,
 	event *channeltypes.CardActionEvent,
 ) (*channeltypes.NormalizedMessage, conversationScope, error) {

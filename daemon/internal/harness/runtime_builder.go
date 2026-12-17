@@ -1,0 +1,643 @@
+package harness
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+
+	"github.com/arloor/tuka/daemon/internal/agentapp"
+	"github.com/arloor/tuka/daemon/internal/api"
+	"github.com/arloor/tuka/daemon/internal/browseragent"
+	"github.com/arloor/tuka/daemon/internal/channels/feishu"
+	"github.com/arloor/tuka/daemon/internal/channels/weixin"
+	"github.com/arloor/tuka/daemon/internal/computeragent"
+	"github.com/arloor/tuka/daemon/internal/contextcompact"
+	"github.com/arloor/tuka/daemon/internal/hitl"
+	"github.com/arloor/tuka/daemon/internal/localmedia"
+	"github.com/arloor/tuka/daemon/internal/localsettings"
+	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
+	"github.com/arloor/tuka/daemon/internal/model/provider/openairesponses"
+	"github.com/arloor/tuka/daemon/internal/openaioauth"
+	tukaruntime "github.com/arloor/tuka/daemon/internal/runtime"
+	"github.com/arloor/tuka/daemon/internal/subagentrun"
+	"github.com/arloor/tuka/daemon/internal/subagentvision"
+	"github.com/arloor/tuka/daemon/internal/telemetry"
+	webtools "github.com/arloor/tuka/daemon/internal/tools"
+	"github.com/arloor/tuka/daemon/internal/work"
+	"github.com/arloor/tuka/daemon/internal/workspace"
+	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/agent/llmagent"
+	adkmodel "google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/plugin"
+	"google.golang.org/adk/v2/runner"
+	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tool"
+	"google.golang.org/adk/v2/tool/skilltoolset/skill"
+	"google.golang.org/adk/v2/tuka/compactionbridge"
+)
+
+// A generation owns only model-scoped objects. Process resources (SQLite,
+// brokers, HTTP clients, browser sessions and transports) outlive generations.
+type generation struct {
+	api.RuntimeSnapshot
+	specs        map[string]ModelConfig
+	stacks       map[string]configuredModelStack
+	idleTargets  map[string]func(context.Context, session.Session) contextcompact.IdleModelTarget
+	feishuModels map[string]feishu.ModelRuntime
+	weixinModels map[string]weixin.ModelRuntime
+	files        *webtools.FileService
+	feishu       *feishu.Plugin
+	channel      FeishuConfig
+	idle         IdleCompactionConfig
+	oauthAccount string
+}
+
+type runtimeBuilder struct {
+	app                                *App
+	cfg                                Config
+	services                           tukaruntime.Services
+	media                              *localmedia.Store
+	modelClient                        *http.Client
+	catalogs                           *api.ModelCatalogs
+	oauth                              *openaioauth.Manager
+	questions                          *hitl.Broker
+	steer                              *hitl.SteerBroker
+	images                             *webtools.FetchService
+	workerExecutable, sandbox, dataDir string
+	denied, screenshots                []string
+	builtin                            skill.Source
+	recordEarlyToolResult              func(userID, sessionID, invocationID, callID, name string, result any)
+}
+
+func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Config, candidate localsettings.Candidate) (*generation, error) {
+	cfg := b.cfg
+	workspaceDir := options.Isolation.WorkspaceDir
+	toolDeniedDirectories := b.denied
+	if old != nil && workspaceDir != old.WorkspaceDir {
+		if _, err := workspace.NormalizeRoots([]string{workspaceDir}, toolDeniedDirectories); err != nil {
+			return nil, err
+		}
+		if err := ValidateWorkspaceIsolation(cfg.Isolation.DatabasePath, workspaceDir); err != nil {
+			return nil, err
+		}
+	}
+	app, logger := b.app, b.cfg.Logger
+	services, mediaStore := b.services, b.media
+	modelClient, catalogs, openAIOAuthMgr := b.modelClient, b.catalogs, b.oauth
+	next := &generation{specs: make(map[string]ModelConfig), channel: options.Feishu, idle: options.IdleCompaction}
+	next.WorkspaceDir = workspaceDir
+	next.DefaultModel = options.HTTP.DefaultModel
+	next.Models = make([]string, 0, len(options.Models))
+	for _, modelCfg := range options.Models {
+		choiceSource := modelCfg.Provider
+		if modelCfg.Provider == ProviderOpenAI && modelCfg.OpenAIOAuth {
+			choiceSource = "openaiOAuth"
+			if openAIOAuthMgr != nil {
+				next.oauthAccount = openAIOAuthMgr.Status().ActiveAccountID
+			}
+		} else if modelCfg.Provider == ProviderGemini && modelCfg.GeminiAIStudio {
+			choiceSource = "googleAiStudio"
+		}
+		if choice, ok := candidate.Choices[choiceSource]; ok {
+			if choiceSource != ProviderDeepSeek && strings.TrimSpace(choice.Model) != "" {
+				modelCfg.Model = strings.TrimSpace(choice.Model)
+			}
+			if choice.ThinkingLevel != "" {
+				modelCfg.Thinking.Level = choice.ThinkingLevel
+			}
+		}
+
+		id := cmp.Or(modelCfg.ID, modelCfg.Provider)
+		next.Models = append(next.Models, id)
+		next.specs[id] = modelCfg
+		next.OpenAIOAuthActive = next.OpenAIOAuthActive || modelCfg.OpenAIOAuth
+	}
+	if _, ok := next.specs[candidate.Default]; ok {
+		next.DefaultModel = candidate.Default
+	} else if candidate.RequireDefault {
+		return nil, localsettings.ErrInvalidDefaultModel
+	}
+	if next.DefaultModel == "" && len(next.Models) > 0 {
+		next.DefaultModel = next.Models[0]
+	}
+	sameWorkspace := old != nil && old.WorkspaceDir == workspaceDir
+	if sameWorkspace && old.oauthAccount == next.oauthAccount && reflect.DeepEqual(old.specs, next.specs) && slices.Equal(old.Models, next.Models) {
+		// Preference, idle scheduling and ACL-only edits leave every runner intact.
+		if old.DefaultModel == next.DefaultModel && reflect.DeepEqual(old.channel, next.channel) && old.idle == next.idle {
+			return old, nil
+		}
+		reused := *old
+		reused.DefaultModel, reused.channel, reused.idle = next.DefaultModel, next.channel, next.idle
+		return &reused, nil
+	}
+	if sameWorkspace {
+		next.files = old.files
+	} else {
+		files, err := webtools.NewFileService(webtools.FileServiceConfig{WorkingDirectory: workspaceDir, DeniedDirectories: toolDeniedDirectories})
+		if err != nil {
+			return nil, err
+		}
+		next.files = files
+	}
+	providers := next.Models
+	modelStacks := make(map[string]configuredModelStack, len(providers))
+	modelRuntimes := make(map[string]api.ModelRuntime, len(providers))
+	changed := make(map[string]bool)
+	for _, id := range providers {
+		modelCfg := next.specs[id]
+		if sameWorkspace && (!modelCfg.OpenAIOAuth || old.oauthAccount == next.oauthAccount) && reflect.DeepEqual(old.specs[id], modelCfg) {
+			modelStacks[id], modelRuntimes[id] = old.stacks[id], old.Runtimes[id]
+			continue
+		}
+		changed[id] = true
+		modelCfg.MediaReader = mediaStore.ReadByURI
+		if modelCfg.Provider == ProviderOpenAI && modelCfg.OpenAIOAuth {
+			if openAIOAuthMgr == nil {
+				return nil, fmt.Errorf("openai oauth is unavailable in headless mode")
+			}
+			modelCfg.BaseURL = openairesponses.DefaultBaseURL
+			modelCfg.APIKeyResolver, modelCfg.OnAuthRejected = openAIOAuthMgr.AccountCredentials(next.oauthAccount)
+		}
+		stack, stackErr := buildModelStack(ctx, modelCfg, modelClient, cfg.Telemetry, logger)
+		if stackErr != nil {
+			return nil, stackErr
+		}
+		modelStacks[id] = stack
+		source := modelCfg.Provider
+		if modelCfg.GeminiAIStudio && source == ProviderGemini {
+			source = "googleAiStudio"
+		}
+		profile := api.NewCatalogProfile(source, modelCfg.APIKey, modelCfg.BaseURL, modelCfg.Project, modelCfg.Location, modelCfg.CredentialsFile)
+		resolveProfile := func() api.CatalogProfile { return profile }
+		if modelCfg.OpenAIOAuth && source == ProviderOpenAI {
+			accountID := next.oauthAccount
+			resolveProfile = func() api.CatalogProfile {
+				st := openAIOAuthMgr.Status()
+				if st.ActiveAccountID != accountID {
+					return api.OAuthCatalogProfile(openaioauth.Status{})
+				}
+				return api.OAuthCatalogProfile(st)
+			}
+		} else if source == ProviderOpenAI && modelCfg.APIKeyResolver != nil {
+			resolveProfile = nil // An embedding-supplied resolver has no comparable static credential.
+		}
+		modelRuntimes[id] = api.ModelRuntime{MainLLM: stack.LLM, ModelSystem: id, CatalogProfile: resolveProfile}
+		rt := modelRuntimes[id]
+		stack.LLM.ResolveBudget = func(ctx context.Context, name string) adkbridge.TurnBudget {
+			return catalogs.RuntimeBudget(ctx, rt, name)
+		}
+		stack.SubagentLLM.ResolveBudget = stack.LLM.ResolveBudget
+	}
+	home, _ := os.UserHomeDir()
+	workspaceLoader := workspace.Loader{Home: home, Fallback: workspaceDir, Denied: toolDeniedDirectories}
+	var runnerPlugins []*plugin.Plugin
+	workspacePlugin, wsPluginErr := workspaceLoader.Plugin(services.Sessions)
+	if wsPluginErr != nil {
+		return nil, fmt.Errorf("configure workspace snapshot plugin: %w", wsPluginErr)
+	}
+	workPlugin, err := plugin.New(plugin.Config{Name: "tuka_work_restore", BeforeRunCallback: work.BeforeRun})
+	if err != nil {
+		return nil, fmt.Errorf("configure work restore plugin: %w", err)
+	}
+	runnerPlugins = append(runnerPlugins, workPlugin, workspacePlugin)
+	if app.memories != nil {
+		memoryPlugin, err := app.memories.Plugin()
+		if err != nil {
+			return nil, err
+		}
+		runnerPlugins = append(runnerPlugins, memoryPlugin)
+	}
+	// Built-in skills are a startup resource. Reloading a model must not
+	// rescan skill directories or change their set in existing sessions.
+	if old != nil {
+		cfg.Tools.SkillsDir = ""
+	}
+	agentTools, builtinSkills, err := assembleTools(ctx, cfg, workspaceDir, toolDeniedDirectories, b.sandbox, b.questions, logger, next.OpenAIOAuthActive)
+	if err != nil {
+		return nil, err
+	}
+	if old == nil {
+		b.builtin = builtinSkills
+	}
+	skillSource := workspaceLoader.SkillSource(b.builtin)
+
+	if app.memories != nil {
+		memoryTools, memToolErr := app.memories.Tools()
+		if memToolErr != nil {
+			return nil, memToolErr
+		}
+		agentTools = append(agentTools, memoryTools...)
+	}
+
+	remoteImageFetcher, runScreenshotDirs := b.images, b.screenshots
+	workerExecutable, controlRuns, eventHub, steerBroker, dataDir := b.workerExecutable, app.controlRuns, app.eventHub, b.steer, b.dataDir
+	browserTasks := make(map[string]*browseragent.TaskRunner)
+	computerTasks := make(map[string]*computeragent.TaskRunner)
+	idleTargets := make(map[string]func(context.Context, session.Session) contextcompact.IdleModelTarget, len(modelStacks))
+	for _, provider := range providers {
+		stack := modelStacks[provider]
+
+		// Search borrows a second provider's credentials; changing or removing
+		// that provider also invalidates the borrower's tool binding.
+		borrowed := stack.WebSearchModel
+		if stack.DeepSeekNativeSearch {
+			borrowed = ProviderDeepSeek
+		}
+		if !changed[provider] && (borrowed == "" || old.stacks[borrowed].LLM == modelStacks[borrowed].LLM) {
+			if task := old.BrowserTasks[provider]; task != nil {
+				browserTasks[provider] = task
+			}
+			if task := old.ComputerTasks[provider]; task != nil {
+				computerTasks[provider] = task
+			}
+			if target := old.idleTargets[provider]; target != nil {
+				idleTargets[provider] = target
+			}
+			continue
+		}
+		if changed[provider] {
+			stack.SubagentLLM.ContextEstimator.PDFPages = mediaStore.PDFPages
+		}
+		workTools, workErr := work.NewToolset()
+		if workErr != nil {
+			return nil, workErr
+		}
+		providerTools := make([]tool.Tool, 0, len(agentTools))
+		for _, candidate := range agentTools {
+			if candidate.Name() != webtools.ApplyPatchToolName || stack.EnableApplyPatch {
+				providerTools = append(providerTools, candidate)
+			}
+		}
+		// A borrowed search service must use its own endpoint and credentials,
+		// never the calling model's (in particular, not the OpenCode Go key).
+		var searchTool tool.Tool
+		var searchErr error
+		if stack.DeepSeekNativeSearch {
+			if ds, ok := modelStacks[ProviderDeepSeek]; ok {
+				searchTool, searchErr = webtools.NewDeepSeekSearchTool(webtools.DeepSeekSearchConfig{
+					HTTPClient: modelClient, BaseURL: ds.BaseURL, APIKey: ds.APIKey,
+				})
+			}
+		} else if searchStack, ok := modelStacks[stack.WebSearchModel]; stack.WebSearchModel != "" && ok {
+			searchTool, searchErr = webtools.NewModelSearchTool(searchStack.SearchLLM)
+		}
+		if searchErr == nil && searchTool == nil && (provider == ProviderOpenCodeGo || provider == ProviderDeepSeek) {
+			searchTool, searchErr = webtools.NewUnavailableSearchTool()
+		}
+		if searchErr != nil {
+			return nil, searchErr
+		}
+		if searchTool != nil {
+			providerTools = append(providerTools, searchTool)
+		}
+		var inspectTool tool.Tool
+		var images *subagentvision.ImageBroker
+		if cfg.Tools.InspectImage {
+			images = subagentvision.NewImageBroker()
+			bridgeFor := func(ctx agent.Context) *adkbridge.Bridge {
+				if ctx.AgentName() == browseragent.SubagentName || ctx.AgentName() == computeragent.SubagentName {
+					return stack.SubagentLLM
+				}
+				return stack.LLM
+			}
+			images.ModelName = func(ctx agent.Context, name string) string { return bridgeFor(ctx).EffectiveModel(ctx, name) }
+			images.Fits = func(ctx agent.Context, req *adkmodel.LLMRequest) bool {
+				bridge := bridgeFor(ctx)
+				var output int64
+				if req.Config != nil {
+					output = int64(req.Config.MaxOutputTokens)
+				}
+				limit := bridge.SummaryLimit(ctx, output)
+				if limit <= 0 {
+					return true
+				}
+				used, err := bridge.EstimateBudget(ctx, req)
+				return err != nil || int64(used) <= limit
+			}
+			var inspectErr error
+			inspectTool, inspectErr = webtools.NewInspectImageTool(webtools.InspectImageConfig{
+				Enqueue: images.Enqueue, Remote: remoteImageFetcher,
+				Files: webtools.FileServiceConfig{
+					WorkingDirectory:  workspaceDir,
+					DeniedDirectories: toolDeniedDirectories,
+				},
+				MediaReader: mediaStore.ReadByURI,
+				RunDirs:     runScreenshotDirs,
+			})
+			if inspectErr != nil {
+				return nil, fmt.Errorf("configure inspect_image: %w", inspectErr)
+			}
+			providerTools = append(providerTools, inspectTool)
+		}
+		if app.browserSessions != nil {
+			browserConfig := browseragent.ToolConfig{
+				WorkerExecutable: workerExecutable,
+				ControlRuns:      controlRuns,
+				SessionService:   services.Sessions,
+				Manager:          app.browserSessions,
+				OnProgress: func(sessionID, invocationID, callID string, step int, action string) {
+					eventHub.Publish("browser_agent_progress", map[string]any{"sessionId": sessionID, "invocationId": invocationID, "callId": callID, "step": step, "action": action})
+				},
+				OnScreenshot: func(sessionID, invocationID, callID string, step int, action, screenshotPath string) {
+					eventHub.Publish("browser_agent_progress", map[string]any{
+						"sessionId":      sessionID,
+						"invocationId":   invocationID,
+						"callId":         callID,
+						"step":           step,
+						"action":         action,
+						"screenshotPath": screenshotPath,
+					})
+				},
+				OnUsage: func(sessionID, invocationID, callID string, usage subagentrun.UsageSummary) {
+					eventHub.Publish("browser_agent_usage", map[string]any{
+						"sessionId":    sessionID,
+						"invocationId": invocationID,
+						"callId":       callID,
+						"usage":        usage,
+					})
+				},
+				OnCompaction: func(sessionID, invocationID, callID string, info subagentrun.CompactionSummary) {
+					eventHub.Publish("browser_agent_compaction", map[string]any{
+						"sessionId": sessionID, "invocationId": invocationID, "callId": callID, "compaction": info,
+					})
+				},
+				Compaction:       stack.SubagentCompaction,
+				EstimateBudget:   stack.SubagentLLM.EstimateBudget,
+				Model:            stack.SubagentLLM,
+				ModelName:        stack.ModelName,
+				InspectImageTool: inspectTool,
+				Images:           images,
+				Steer:            steerBroker,
+				RunLogDir:        filepath.Join(dataDir, "browser-runs"),
+				Logger:           logger,
+			}
+			browserTool, browserErr := browseragent.NewTool(browserConfig)
+			if browserErr != nil {
+				return nil, fmt.Errorf("configure browser_agent: %w", browserErr)
+			}
+			providerTools = append(providerTools, browserTool)
+			taskRunner, err := browseragent.NewTaskRunner(browserConfig)
+			if err != nil {
+				return nil, fmt.Errorf("configure external browser tasks: %w", err)
+			}
+			browserTasks[provider] = taskRunner
+		}
+		if app.computerCtl != nil {
+			computerConfig := computeragent.ToolConfig{
+				WorkerExecutable: workerExecutable,
+				ControlRuns:      controlRuns,
+				SessionService:   services.Sessions,
+				RunLogDir:        filepath.Join(dataDir, "computer-runs"),
+				Manager:          app.computerCtl,
+				OnProgress: func(sessionID, invocationID, callID string, step int, action string) {
+					eventHub.Publish("computer_agent_progress", map[string]any{"sessionId": sessionID, "invocationId": invocationID, "callId": callID, "step": step, "action": action})
+				},
+				OnScreenshot: func(sessionID, invocationID, callID string, step int, action, screenshotPath string) {
+					eventHub.Publish("computer_agent_progress", map[string]any{
+						"sessionId":      sessionID,
+						"invocationId":   invocationID,
+						"callId":         callID,
+						"step":           step,
+						"action":         action,
+						"screenshotPath": screenshotPath,
+					})
+				},
+				OnUsage: func(sessionID, invocationID, callID string, usage subagentrun.UsageSummary) {
+					eventHub.Publish("computer_agent_usage", map[string]any{
+						"sessionId":    sessionID,
+						"invocationId": invocationID,
+						"callId":       callID,
+						"usage":        usage,
+					})
+				},
+				OnCompaction: func(sessionID, invocationID, callID string, info subagentrun.CompactionSummary) {
+					eventHub.Publish("computer_agent_compaction", map[string]any{
+						"sessionId": sessionID, "invocationId": invocationID, "callId": callID, "compaction": info,
+					})
+				},
+				Compaction:       stack.SubagentCompaction,
+				EstimateBudget:   stack.SubagentLLM.EstimateBudget,
+				Model:            stack.SubagentLLM,
+				ModelName:        stack.ModelName,
+				InspectImageTool: inspectTool,
+				Images:           images,
+				Steer:            steerBroker,
+				Logger:           logger,
+			}
+			computerTool, computerErr := computeragent.NewTool(computerConfig)
+			if computerErr != nil {
+				return nil, fmt.Errorf("configure computer_agent: %w", computerErr)
+			}
+			providerTools = append(providerTools, computerTool)
+			taskRunner, err := computeragent.NewTaskRunner(computerConfig)
+			if err != nil {
+				return nil, err
+			}
+			computerTasks[provider] = taskRunner
+		}
+		agentSkillToolset, skillErr := newSkillToolset(ctx, skillSource)
+		if skillErr != nil {
+			return nil, skillErr
+		}
+		skillToolsets := []tool.Toolset{agentSkillToolset, workTools}
+		if changed[provider] {
+			stack.LLM.Steering = steerBroker
+			stack.LLM.ContextEstimator.PDFPages = mediaStore.PDFPages
+		}
+		afterMainToolPublish := func(ctx agent.Context, t tool.Tool, _ map[string]any, result map[string]any, toolErr error) (map[string]any, error) {
+			if ctx == nil {
+				return nil, nil
+			}
+			callID := strings.TrimSpace(ctx.FunctionCallID())
+			if callID != "" && toolErr == nil && len(result) > 0 {
+				hitl.RecordTurnToolResult(ctx, callID, result)
+			}
+			sessionID := strings.TrimSpace(ctx.SessionID())
+			if callID == "" || sessionID == "" {
+				return nil, nil
+			}
+			invocationID := strings.TrimSpace(ctx.InvocationID())
+			var toolName string
+			if t != nil {
+				toolName = t.Name()
+			}
+			// Work tools complete instantly; publish their results like any
+			// sibling so the todo/artifact card updates before parallel
+			// long-running tools finish and emit the merged ADK event.
+			var resultPayload any
+			if toolErr != nil {
+				resultPayload = map[string]any{"error": toolErr.Error()}
+			} else if result != nil {
+				if raw, err := json.Marshal(result); err == nil && len(raw) <= 64<<10 {
+					resultPayload = result
+				}
+			}
+			if b.recordEarlyToolResult != nil {
+				b.recordEarlyToolResult(strings.TrimSpace(ctx.UserID()), sessionID, invocationID, callID, toolName, resultPayload)
+			}
+			if eventHub != nil {
+				payload := map[string]any{
+					"sessionId": sessionID, "invocationId": invocationID, "callId": callID,
+				}
+				if t != nil {
+					payload["name"] = toolName
+				}
+				if resultPayload != nil {
+					payload["result"] = resultPayload
+				}
+				eventHub.Publish("tool_completed", payload)
+			}
+			return nil, nil
+		}
+		var mainModel adkmodel.LLM = stack.LLM
+		beforeModelCallbacks := []llmagent.BeforeModelCallback{workspaceLoader.BeforeModel, work.BeforeModel}
+		if images != nil {
+			beforeModelCallbacks = append(beforeModelCallbacks, images.BeforeModel)
+			mainModel = &subagentvision.FallbackModel{
+				Inner:  stack.LLM,
+				Images: images,
+			}
+		}
+		agentCfg := agentapp.Config{
+			Name: cfg.AgentName, Description: cfg.Description, Instruction: cfg.Instruction,
+			Model: mainModel, Tools: providerTools, Toolsets: skillToolsets,
+			MaxOutputTokens:      stack.MaxOutputTokens,
+			BeforeModelCallbacks: beforeModelCallbacks,
+			BeforeToolCallbacks:  []llmagent.BeforeToolCallback{workspaceLoader.BeforeTool},
+			AfterToolCallbacks:   []llmagent.AfterToolCallback{afterMainToolPublish},
+			OnToolErrorCallbacks: []llmagent.OnToolErrorCallback{webtools.RecoverToolError},
+		}
+		if images != nil {
+			agentCfg.AfterAgentCallbacks = []agent.AfterAgentCallback{images.AfterAgent}
+		}
+		if cfg.Telemetry != nil {
+			toolTracker := telemetry.NewToolTracker(cfg.Telemetry.Metrics)
+			agentCfg.BeforeToolCallbacks = append(agentCfg.BeforeToolCallbacks, toolTracker.BeforeTool)
+			agentCfg.AfterToolCallbacks = append(agentCfg.AfterToolCallbacks, toolTracker.AfterTool)
+		}
+		rootAgent, agentErr := cfg.NewAgent(agentCfg)
+		if agentErr != nil {
+			return nil, agentErr
+		}
+		adkRunner, runnerErr := runner.New(runner.Config{
+			AppName: cfg.AppName, Agent: rootAgent,
+			SessionService: services.Sessions, ArtifactService: services.Artifacts, MemoryService: services.Memory,
+			AutoCreateSession: true,
+			Compaction:        compactionbridge.RunnerConfig(stack.Compaction),
+			PluginConfig:      runner.PluginConfig{Plugins: runnerPlugins},
+		})
+		if runnerErr != nil {
+			return nil, fmt.Errorf("create %s ADK runner: %w", provider, runnerErr)
+		}
+		modelRuntime := modelRuntimes[provider]
+		modelRuntime.Runner = adkRunner
+		modelRuntime.TitleGenerator = &api.TitleGenerator{
+			Model: stack.AuxiliaryLLM, ModelName: stack.ModelName,
+			MaxOutputTokens: defaultTitleMaxTokens, Timeout: defaultTitleTimeout,
+		}
+		modelRuntimes[provider] = modelRuntime
+		if stack.Compaction != nil && stack.Compaction.Summarizer != nil && stack.LLM != nil {
+			idleRetention := min(stack.Compaction.EventRetentionSize, contextcompact.MaxIdleEventRetentionSize)
+			if stack.LLM.CacheSafeForkCompaction {
+				idleRetention = 0
+			}
+			toolDecls := buildIdleToolDeclarations(append(providerTools, workTools...))
+			idleTargets[provider] = func(ctx context.Context, sess session.Session) contextcompact.IdleModelTarget {
+				choice := api.SessionChatModel(sess)
+				modelName := choice.ID
+				thinkingLevel := choice.ThinkingLevel
+				if modelName == "" {
+					defaultModel, defaultThinking := stack.LLM.Defaults()
+					modelName = cmp.Or(defaultModel, stack.ModelName)
+					thinkingLevel = defaultThinking.Level
+				}
+				budget := catalogs.RuntimeBudget(ctx, modelRuntime, modelName)
+				return contextcompact.IdleModelTarget{
+					Provider: provider,
+					BindSummary: func(ctx context.Context) context.Context {
+						if modelName != "" {
+							ctx = stack.LLM.WithTurnModel(ctx, modelName, thinkingLevel)
+						}
+						return stack.LLM.WithTurnBudget(ctx, budget)
+					},
+					Summarizer:         stack.Compaction.Summarizer,
+					HardThreshold:      stack.LLM.CompactionThresholdFor(budget.Limits),
+					EventRetentionSize: idleRetention,
+					Estimate: func(estCtx context.Context, events []*session.Event) (int, error) {
+						if modelName != "" {
+							estCtx = stack.LLM.WithTurnModel(estCtx, modelName, thinkingLevel)
+						}
+						return stack.LLM.EstimateBudget(estCtx, buildIdleEstimateRequest(modelName, cfg.Instruction, toolDecls, events))
+					},
+				}
+			}
+		}
+	}
+
+	next.Runtimes, next.stacks = modelRuntimes, modelStacks
+	next.BrowserTasks, next.ComputerTasks = browserTasks, computerTasks
+	next.idleTargets = idleTargets
+	next.feishuModels = make(map[string]feishu.ModelRuntime, len(providers))
+	next.weixinModels = make(map[string]weixin.ModelRuntime, len(providers))
+	for name, rt := range modelRuntimes {
+		next.feishuModels[name] = feishu.ModelRuntime{Runner: rt.Runner, ModelSystem: rt.ModelSystem, BindBudget: rt.MainLLM.BindDefault, TitleGenerator: rt.TitleGenerator}
+		next.weixinModels[name] = weixin.ModelRuntime{Runner: rt.Runner, ModelSystem: rt.ModelSystem, BindBudget: rt.MainLLM.BindDefault, TitleGenerator: rt.TitleGenerator}
+	}
+	return next, nil
+}
+
+// Store serializes candidate creation and publication, including OAuth and the
+// narrow model-choice endpoint. Reads on the request path are lock-free.
+func (b *runtimeBuilder) prepare(ctx context.Context, candidate localsettings.Candidate) (func(), error) {
+	if b.app.closed.Load() {
+		return nil, context.Canceled
+	}
+	old := b.app.live.Load()
+	var options Config
+	if candidate.PreferenceOnly {
+		options.Isolation.WorkspaceDir = old.WorkspaceDir
+		options.HTTP.DefaultModel = old.DefaultModel
+		options.Feishu, options.IdleCompaction = old.channel, old.idle
+		for _, id := range old.Models {
+			options.Models = append(options.Models, old.specs[id])
+		}
+	} else {
+		var err error
+		options, err = b.cfg.ResolveSettings(candidate.File)
+		if err != nil {
+			return nil, localsettings.ErrRuntimeConfig
+		}
+	}
+	next, err := b.build(ctx, old, options, candidate)
+	if err == localsettings.ErrInvalidDefaultModel {
+		return nil, err
+	}
+	if err != nil {
+		return nil, localsettings.ErrRuntimeConfig
+	}
+	if next == old {
+		return func() {}, nil
+	}
+	if err = b.app.feishu.prepare(old, next); err != nil {
+		return nil, localsettings.ErrRuntimeConfig
+	}
+	idle := options.IdleCompaction
+	invalidate := old.DefaultModel != next.DefaultModel || old.oauthAccount != next.oauthAccount ||
+		old.WorkspaceDir != next.WorkspaceDir || !reflect.DeepEqual(old.specs, next.specs)
+	return func() {
+		b.app.live.Store(next)
+		if old.feishu != next.feishu {
+			b.app.feishu.changed()
+		}
+		if w := b.app.idleCompactor; w != nil {
+			w.ApplyRuntime(idle.Enabled, idle.IdleAfter, idle.MinTokens, invalidate)
+		}
+	}, nil
+}

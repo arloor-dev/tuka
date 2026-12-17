@@ -84,6 +84,13 @@ fn truncate_text(text: &str, max_chars: usize) -> String {
     out
 }
 
+fn session_title(payload: &Value) -> Option<String> {
+    payload["sessionTitle"]
+        .as_str()
+        .map(normalize_text)
+        .filter(|title| !title.is_empty())
+}
+
 fn notification_for_run_finished(session_id: &str, payload: &Value) -> Option<DesktopNotification> {
     let status = payload.get("status").and_then(Value::as_str);
     let error = payload.get("error").filter(|value| !value.is_null());
@@ -105,9 +112,15 @@ fn notification_for_run_finished(session_id: &str, payload: &Value) -> Option<De
         } else {
             truncate_text(&message, 120)
         };
-        ("Tuka 对话失败", body)
+        let title = session_title(payload)
+            .map(|title| format!("对话失败 · {}", truncate_text(&title, 48)))
+            .unwrap_or_else(|| "Tuka 对话失败".to_owned());
+        (title, body)
     } else if status == Some("completed") {
-        ("Tuka 对话已完成", "AI 回复已完成，点击返回对话".to_string())
+        let body = session_title(payload)
+            .map(|title| truncate_text(&title, 120))
+            .unwrap_or_else(|| "AI 回复已完成，点击返回对话".to_owned());
+        ("Tuka 对话已完成".to_owned(), body)
     } else {
         // Older channel events carry no outcome. Do not announce success.
         return None;
@@ -115,28 +128,35 @@ fn notification_for_run_finished(session_id: &str, payload: &Value) -> Option<De
     Some(DesktopNotification {
         kind: NotificationKind::RunFinished,
         session_id: session_id.to_string(),
-        title: title.to_string(),
+        title,
         body,
     })
 }
 
-fn notification_for_question(pending: &PendingQuestion) -> DesktopNotification {
-    let first_question = pending
+fn notification_for_question(pending: &PendingQuestion, payload: &Value) -> DesktopNotification {
+    let questions: Vec<_> = pending
         .questions
         .iter()
         .map(|item| normalize_text(&item.question))
-        .find(|text| !text.is_empty());
-    let mut body = match first_question {
-        Some(text) => truncate_text(&text, 120),
-        None => "AI 正在等待你的回复，点击返回对话".to_string(),
+        .filter(|text| !text.is_empty())
+        .collect();
+    let mut title = if questions.len() > 1 {
+        format!("{} 个问题待回复", questions.len())
+    } else {
+        "需要你的回复".to_owned()
     };
-    if pending.questions.len() > 1 {
-        body.push_str(&format!("（共 {} 个问题）", pending.questions.len()));
+    if let Some(session) = session_title(payload) {
+        title.push_str(&format!(" · {}", truncate_text(&session, 48)));
     }
+    let body = if questions.is_empty() {
+        "AI 正在等待你的回复，点击返回对话".to_owned()
+    } else {
+        truncate_text(&questions.join(" · "), 120)
+    };
     DesktopNotification {
         kind: NotificationKind::Question,
         session_id: pending.session_id.trim().to_owned(),
-        title: "Tuka 需要你的回复".to_string(),
+        title,
         body,
     }
 }
@@ -165,7 +185,7 @@ impl NotificationState {
             if pending.session_id.trim().is_empty() || pending.request_id.trim().is_empty() {
                 return None;
             }
-            let notification = notification_for_question(&pending);
+            let notification = notification_for_question(&pending, payload);
             self.questions
                 .insert(notification.session_id.clone(), pending.request_id);
             return Some(NotificationCommand::Show(notification));
@@ -211,7 +231,7 @@ pub fn spawn_event_watcher(
         let (event_tx, event_rx) = async_channel::bounded::<GlobalEvent>(64);
         let stream = async {
             loop {
-                if let Err(err) = api.subscribe_global_events(event_tx.clone()).await {
+                if let Err(err) = api.subscribe_global_events(event_tx.clone(), true).await {
                     tracing::debug!(error = %err, "notification event stream disconnected");
                 }
                 tokio::time::sleep(Duration::from_secs(2)).await;
@@ -286,6 +306,19 @@ mod tests {
     }
 
     #[test]
+    fn run_finished_uses_title_without_hiding_errors() {
+        let mut payload =
+            json!({"sessionId": "s1", "sessionTitle": "  修复\n登录问题 ", "status": "completed"});
+        let completed = notification_for_event(&event("run_finished", payload.clone())).unwrap();
+        assert_eq!(completed.body, "修复 登录问题");
+        payload["status"] = json!("error");
+        payload["error"] = json!({"message": "请求超时"});
+        let failed = notification_for_event(&event("run_finished", payload)).unwrap();
+        assert_eq!(failed.title, "对话失败 · 修复 登录问题");
+        assert_eq!(failed.body, "请求超时");
+    }
+
+    #[test]
     fn run_finished_skips_manual_compaction_and_cancelled_runs() {
         for payload in [
             json!({"sessionId": "s1", "source": "manual_compaction", "status": "completed"}),
@@ -318,18 +351,19 @@ mod tests {
     }
 
     #[test]
-    fn question_event_uses_question_text_and_counts_extra_questions() {
+    fn question_event_shows_session_and_multiple_questions() {
         let notif = notification_for_event(&event(
             "user_question_requested",
             json!({
                 "sessionId": "s3",
+                "sessionTitle": "服务升级",
                 "requestId": "q1",
                 "question": {
                     "requestId": "q1",
                     "sessionId": "s3",
                     "questions": [
                         {"id": "1", "question": "  是否继续部署？  "},
-                        {"id": "2", "question": "另一个问题"}
+                        {"id": "2", "question": "部署到哪个环境？"}
                     ]
                 }
             }),
@@ -337,8 +371,25 @@ mod tests {
         .expect("notification");
         assert_eq!(notif.kind, NotificationKind::Question);
         assert_eq!(notif.session_id, "s3");
-        assert_eq!(notif.title, "Tuka 需要你的回复");
-        assert_eq!(notif.body, "是否继续部署？（共 2 个问题）");
+        assert_eq!(notif.title, "2 个问题待回复 · 服务升级");
+        assert_eq!(notif.body, "是否继续部署？ · 部署到哪个环境？");
+    }
+
+    #[test]
+    fn question_without_session_title_keeps_the_question_visible() {
+        let notif = notification_for_event(&event(
+            "user_question_requested",
+            json!({
+                "sessionTitle": " \n ",
+                "question": {"sessionId":"s", "requestId":"q", "questions":[
+                    {"id":"1", "question":" "},
+                    {"id":"2", "question":"保留\n旧配置吗？"}
+                ]}
+            }),
+        ))
+        .unwrap();
+        assert_eq!(notif.title, "需要你的回复");
+        assert_eq!(notif.body, "保留 旧配置吗？");
     }
 
     #[test]
@@ -464,16 +515,23 @@ mod tests {
     fn event_watcher_forwards_notifications_from_global_sse() {
         use crate::api::client::ApiClient;
         use crate::sidecar::DaemonEndpoint;
-        use std::io::{Read, Write};
+        use std::io::{BufRead, BufReader, Write};
         use std::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake daemon");
         let addr = listener.local_addr().expect("fake daemon addr");
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept event stream client");
-            let mut request = [0u8; 2048];
-            let _ = stream.read(&mut request);
-            let payload = r#"{"type":"run_finished","timestamp":"","payload":{"sessionId":"s-live","source":"desktop","status":"completed"}}"#;
+            let mut titles_requested = false;
+            for line in BufReader::new(&stream).lines() {
+                let line = line.unwrap();
+                if line.is_empty() {
+                    break;
+                }
+                titles_requested |= line.eq_ignore_ascii_case("x-tuka-notification-titles: 1");
+            }
+            assert!(titles_requested);
+            let payload = r#"{"type":"run_finished","timestamp":"","payload":{"sessionId":"s-live","sessionTitle":"测试对话","source":"desktop","status":"completed"}}"#;
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\nevent: run_finished\ndata: {payload}\n\n"
             );
@@ -505,6 +563,7 @@ mod tests {
         };
         assert_eq!(notification.session_id, "s-live");
         assert_eq!(notification.title, "Tuka 对话已完成");
+        assert_eq!(notification.body, "测试对话");
         server.join().expect("fake daemon thread");
         rt.shutdown_background();
     }

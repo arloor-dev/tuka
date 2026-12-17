@@ -1427,3 +1427,35 @@ func TestRemoteCallbackSingleUse(t *testing.T) {
 		}
 	}
 }
+
+func TestAccountCredentialsStayPinnedUntilLogout(t *testing.T) {
+	dir := t.TempDir()
+	rec := Record{ActiveAccountID: "a"}
+	for _, id := range []string{"a", "b"} {
+		rec.Accounts = append(rec.Accounts, AccountRecord{ID: id, ClientID: id, AccessToken: "fixture-" + id, GrantedScopes: []string{ScopeDirectPlanUsage}, ExpiresAt: time.Now().Add(time.Hour)})
+	}
+	if err := SaveRecord(DefaultStorePath(dir), rec); err != nil {
+		t.Fatal(err)
+	}
+	m, err := NewManager(Config{DataDir: dir, AppName: "Tuka"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	resolve, refresh := m.AccountCredentials("a")
+	if _, err = m.SwitchAccount("b", false); err != nil {
+		t.Fatal(err)
+	}
+	if token, err := resolve(t.Context()); err != nil || token != "fixture-a" {
+		t.Fatal("old generation followed account switch")
+	}
+	if token, err := refresh(t.Context(), "stale"); err != nil || token != "fixture-a" {
+		t.Fatal("refresh followed account switch")
+	}
+	if err = m.LogoutAccount(t.Context(), "a", false, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = resolve(t.Context()); err == nil {
+		t.Fatal("logged-out generation must fail closed")
+	}
+}

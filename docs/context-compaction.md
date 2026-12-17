@@ -11,7 +11,7 @@
 
 `context.eventRetentionSize` 为正数时覆盖两种模式的前台和子代理默认值。缺省、零或负值使用模式默认值。零尾留时 ADK 仍保护当前轮首条用户消息 `liveHead`。
 
-在桌面端「设置 → 模型与密钥 → 上下文策略」切换「同上下文全量压缩（Cache-Safe Fork）」。保存后自动重启本地引擎，有任务运行时会先请求确认。闲时自动压缩有独立开关，可实时启停。
+在桌面端「设置 → 模型与密钥 → 上下文策略」切换「同上下文全量压缩（Cache-Safe Fork）」。通过设置 API 保存后，压缩模式、阈值、尾留量和模型预算从下一轮开始生效，不会重启引擎或中断前台任务。闲时自动压缩有独立开关；替换压缩配置时会取消旧扫描，按新参数重新调度。
 
 也可在 `config.json` 的 `context` 对象中显式设置 `"cacheSafeForkEnabled": false` 关闭（缺省视为 `true`），重启后生效。环境变量 `TUKA_COMPACTION_CACHE_SAFE_FORK` 优先于文件和桌面设置，按 Go 的 `strconv.ParseBool` 解析。设为 `false` 可强制使用传统模式，未设置或无效时沿用文件值（文件未设置时默认启用）。日志字段 `compaction_mode` 和前台 OTel 属性 `tuka.compaction.mode` 可用于核对实际模式。
 

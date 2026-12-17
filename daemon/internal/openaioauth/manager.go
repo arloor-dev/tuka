@@ -72,7 +72,10 @@ type Config struct {
 	HTTPClient              *http.Client
 	Logger                  *slog.Logger
 	Now                     func() time.Time
-	// OnChange is invoked asynchronously whenever the OAuth status transitions
+	// ApplyAccount runs after credential persistence, outside the manager lock.
+	// Only a login or explicit switch may activate OAuth over an API key.
+	ApplyAccount func(Status, bool) error
+	// OnChange is invoked synchronously whenever the OAuth status transitions
 	// (callback completed/failed, account switch, refresh invalid_grant, logout, etc.).
 	OnChange func(Status)
 }
@@ -555,8 +558,7 @@ func (m *Manager) SwitchAccount(accountID string, remote bool) (Status, error) {
 	m.mu.Unlock()
 
 	status.RemoteCallback = remote
-	m.notifyChange(status)
-	return status, nil
+	return status, m.accountChanged(status, true)
 }
 
 // Cancel aborts any active authorization flow and closes its temporary listener.
@@ -746,8 +748,7 @@ func (m *Manager) LogoutAccount(ctx context.Context, accountID string, resetClie
 			status := m.statusLocked()
 			m.mu.Unlock()
 			status.RemoteCallback = remote
-			m.notifyChange(status)
-			return nil
+			return m.accountChanged(status, false)
 		}
 
 		candidateID := targetReq
@@ -804,8 +805,7 @@ func (m *Manager) LogoutAccount(ctx context.Context, accountID string, resetClie
 			status := m.statusLocked()
 			m.mu.Unlock()
 			status.RemoteCallback = remote
-			m.notifyChange(status)
-			return nil
+			return m.accountChanged(status, false)
 		}
 		removed := m.record.Accounts[curIdx]
 		remaining := make([]AccountRecord, 0, len(m.record.Accounts)-1)
@@ -848,9 +848,25 @@ func (m *Manager) LogoutAccount(ctx context.Context, accountID string, resetClie
 		m.mu.Unlock()
 
 		status.RemoteCallback = remote
-		m.notifyChange(status)
-		return nil
+		return m.accountChanged(status, false)
 	}
+}
+
+// AccountCredentials pins a runner to one account while allowing its tokens
+// to rotate. After logout, fail closed instead of charging a different account.
+func (m *Manager) AccountCredentials(id string) (func(context.Context) (string, error), func(context.Context, string) (string, error)) {
+	resolve := func(ctx context.Context, rejected string, force bool) (string, error) {
+		if id == "" {
+			return "", ErrAccountNotFound
+		}
+		token, _, err := m.refreshAccountLocked(ctx, id, rejected, force, false)
+		return token, err
+	}
+	token := func(ctx context.Context) (string, error) { return resolve(ctx, "", false) }
+	refresh := func(ctx context.Context, rejected string) (string, error) {
+		return resolve(ctx, strings.TrimSpace(rejected), true)
+	}
+	return token, refresh
 }
 
 // Token returns a valid OAuth access token for calling https://api.openai.com/v1,
@@ -1390,7 +1406,10 @@ func (m *Manager) handleCallback(flow *pendingFlow, w http.ResponseWriter, r *ht
 	m.mu.Unlock()
 
 	status.RemoteCallback = flow.remote
-	m.notifyChange(status)
+	if err := m.accountChanged(status, true); err != nil {
+		writeCallbackHTML(w, http.StatusInternalServerError, false, ErrApplyAccount.Error())
+		return
+	}
 
 	if !status.PlanUsageGranted {
 		writeCallbackHTML(w, http.StatusOK, false, "已完成 ChatGPT 登录，但未授予订阅额度权限。请返回 Tuka 点击「重新授权」并勾选允许使用订阅额度。")
@@ -1520,6 +1539,20 @@ func (m *Manager) markAccountReauthRequired(accountID, msg string, expectedVersi
 	m.mu.Unlock()
 	m.notifyChange(status)
 	return false, "", false
+}
+
+var ErrApplyAccount = errors.New("账号状态已更新，但无法应用模型设置，请检查配置后重试")
+
+func (m *Manager) accountChanged(status Status, activate bool) error {
+	if m.cfg.ApplyAccount != nil {
+		if err := m.cfg.ApplyAccount(status, activate); err != nil {
+			status.LastError = ErrApplyAccount.Error()
+			m.notifyChange(status)
+			return ErrApplyAccount
+		}
+	}
+	m.notifyChange(status)
+	return nil
 }
 
 func (m *Manager) notifyChange(status Status) {

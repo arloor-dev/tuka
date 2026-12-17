@@ -35,6 +35,8 @@ const (
 // Config is the product-neutral daemon assembly. Bootstrap does not read
 // environment variables directly; cmd/tukad maps config.json/flags/env into this value.
 type Config struct {
+	// ResolveSettings maps a proposed file to effective options. Nil for static embedders.
+	ResolveSettings      func(localsettings.FileConfig) (Config, error)
 	EnvironmentOverrides []string
 	AppName              string
 	AgentName            string

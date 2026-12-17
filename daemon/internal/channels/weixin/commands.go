@@ -202,7 +202,7 @@ func (p *Plugin) useSessionCommand(ctx context.Context, acct weixinstate.Account
 }
 
 func (p *Plugin) modelCommand(ctx context.Context, acct weixinstate.Account, peerUserID, contextToken string, args []string) error {
-	providers := configuredModelProviders(p.cfg.Runtimes)
+	providers := configuredModelProviders(p.runtime().Models)
 	if len(providers) == 0 {
 		return p.sendText(ctx, acct, peerUserID, contextToken, "尚未配置可用模型。")
 	}
@@ -240,7 +240,7 @@ func (p *Plugin) modelCommand(ctx context.Context, acct weixinstate.Account, pee
 		return p.sendText(ctx, acct, peerUserID, contextToken, "当前回复仍在执行，请先发送 /stop 或等待完成后再切换模型。")
 	}
 	provider := strings.ToLower(strings.TrimSpace(args[0]))
-	if _, err := p.modelRuntime(provider); err != nil {
+	if _, err := p.runtime().modelRuntime(provider); err != nil {
 		return p.sendText(ctx, acct, peerUserID, contextToken, fmt.Sprintf("不支持的模型 %q，请发送 /model 查看可用列表。", provider))
 	}
 	current, err := p.currentSession(ctx, acct)

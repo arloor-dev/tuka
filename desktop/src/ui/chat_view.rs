@@ -2636,10 +2636,8 @@ fn render_turn(
             bubble = bubble.child(body);
         }
 
-        let user_group: SharedString = format!("user-turn-group:{turn_idx}").into();
         let mut wrap = v_flex()
             .id(named_id(turn_id.clone()))
-            .group(user_group.clone())
             .accessibility_id(format!("tuka.chat.turn.{turn_idx}"))
             .role(Role::Article)
             .aria_label(format!("第 {} 条，任务指令", turn_idx + 1))
@@ -2650,42 +2648,57 @@ fn render_turn(
             .gap_1()
             .child(bubble);
 
-        if !turn.user_text.is_empty() {
-            wrap = wrap.child(h_flex().justify_end().child(copy_button(
-                format!("{turn_id}:copy-user"),
-                match work_badge {
+        let has_copy = !turn.user_text.is_empty();
+        let has_rollback = !turn.event_id.is_empty();
+        if has_copy || has_rollback {
+            let mut actions = h_flex()
+                .id(named_id(format!("{turn_id}:user-actions")))
+                .w_full()
+                .items_center()
+                .justify_end()
+                .gap_1();
+            if has_copy {
+                let copy_key = format!("{turn_id}:copy-user");
+                let is_copied = callbacks.copied_key.as_deref() == Some(copy_key.as_str());
+                let copy_text = match work_badge {
                     Some(label) if user_body.is_empty() => label.to_owned(),
                     Some(label) => format!("{label}\n{user_body}"),
                     None => user_body.to_owned(),
-                },
-                "复制消息",
-                None,
-                cx,
-            )));
-        }
-        if !turn.event_id.is_empty() {
-            let eid = turn.event_id.clone();
-            let cb = callbacks.on_rollback.clone();
-            wrap = wrap.child(
-                h_flex().w_full().justify_end().child(
+                };
+                actions = actions.child(
                     div()
-                        .id(named_id(format!("{turn_id}:rollback-actions")))
-                        .opacity(0.0)
-                        .group_hover(user_group, |s| s.opacity(0.85))
-                        .focusable()
-                        .in_focus(|s| s.opacity(1.0))
+                        .opacity(if is_copied { 1.0 } else { 0.72 })
+                        .hover(|s| s.opacity(1.0))
+                        .child(
+                            copy_button(copy_key, copy_text, "复制消息", Some("复制"), cx)
+                                .accessibility_id(format!("tuka.chat.turn.{turn_idx}.copy")),
+                        ),
+                );
+            }
+            if has_rollback {
+                let eid = turn.event_id.clone();
+                let cb = callbacks.on_rollback.clone();
+                actions = actions.child(
+                    div()
+                        .opacity(0.72)
+                        .hover(|s| s.opacity(1.0))
                         .child(
                             Button::new(named_id(SharedString::from(format!("rb:{turn_id}"))))
                                 .accessibility_id(format!("tuka.chat.turn.{turn_idx}.rollback"))
                                 .accessibility_label("回滚到此轮")
+                                .tooltip("回滚到此轮")
                                 .ghost()
                                 .xsmall()
                                 .icon(Icon::new(IconName::RotateCcw).xsmall())
-                                .label("回滚到此轮")
-                                .on_click(move |_, window, cx| cb(eid.clone(), window, cx)),
+                                .label("回滚")
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    cb(eid.clone(), window, cx);
+                                }),
                         ),
-                ),
-            );
+                );
+            }
+            wrap = wrap.child(actions);
         }
 
         return wrap.into_any_element();
@@ -4726,6 +4739,34 @@ fn tool_result_has_error(tc: &ToolCallItem) -> bool {
     res.get("timed_out").and_then(|v| v.as_bool()) == Some(true)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShellStderrTone {
+    Neutral,
+    Warning,
+    Danger,
+}
+
+fn shell_stderr_tone(tc: &ToolCallItem) -> ShellStderrTone {
+    if tc.is_interrupted_result() {
+        return ShellStderrTone::Neutral;
+    }
+    let Some(res) = &tc.result else {
+        return ShellStderrTone::Neutral;
+    };
+    if res.get("timed_out").and_then(|v| v.as_bool()) == Some(true) {
+        return ShellStderrTone::Warning;
+    }
+    if res.get("error").is_some() {
+        return ShellStderrTone::Danger;
+    }
+    if let Some(code) = res.get("exit_code").and_then(|v| v.as_i64())
+        && code != 0
+    {
+        return ShellStderrTone::Danger;
+    }
+    ShellStderrTone::Neutral
+}
+
 fn arg_str<'a>(tc: &'a ToolCallItem, key: &str) -> &'a str {
     tc.args
         .as_ref()
@@ -5752,6 +5793,11 @@ fn render_shell_tool_card(
             .restrict_scroll_to_axis()
             .border_t_1()
             .border_color(theme.border.opacity(0.6));
+        let stderr_color = match shell_stderr_tone(tc) {
+            ShellStderrTone::Danger => theme.danger,
+            ShellStderrTone::Warning => theme.warning,
+            ShellStderrTone::Neutral => theme.muted_foreground,
+        };
         for (index, (label, text)) in outputs
             .into_iter()
             .enumerate()
@@ -5766,7 +5812,7 @@ fn render_shell_tool_card(
                 v_flex()
                     .gap_1()
                     .text_color(if index == 1 {
-                        theme.danger
+                        stderr_color
                     } else {
                         theme.foreground
                     })
@@ -8189,5 +8235,35 @@ mod tests {
         cache.sync(&vm, true);
         assert_eq!(cache.items.len(), 2);
         assert_ne!(cache.key, key1);
+    }
+
+    #[test]
+    fn shell_stderr_tone_follows_exit_status() {
+        use serde_json::json;
+        let vm = replay(json!([
+            {"id":"a","invocationId":"run","parts":[
+                {"type":"tool_call","name":"shell","callId":"ok"},
+                {"type":"tool_call","name":"shell","callId":"fail"},
+                {"type":"tool_call","name":"shell","callId":"timeout"},
+                {"type":"tool_call","name":"shell","callId":"err"},
+                {"type":"tool_call","name":"shell","callId":"cancelled"},
+                {"type":"tool_call","name":"shell","callId":"plain"}
+            ]},
+            {"id":"r","invocationId":"run","parts":[
+                {"type":"tool_result","callId":"ok","result":{"exit_code":0,"stderr":"Switched to branch 'main'"}},
+                {"type":"tool_result","callId":"fail","result":{"exit_code":1,"stderr":"fatal: not a git repo"}},
+                {"type":"tool_result","callId":"timeout","result":{"exit_code":-1,"timed_out":true,"stderr":"still running"}},
+                {"type":"tool_result","callId":"err","result":{"error":"spawn failed","stderr":"exec error"}},
+                {"type":"tool_result","callId":"cancelled","result":{"error_code":"cancelled","error":"aborted: stopped","exit_code":130,"stderr":"interrupted"}},
+                {"type":"tool_result","callId":"plain","result":{"stderr":"diagnostic info"}}
+            ]}
+        ]));
+        let calls = &vm.turns[0].tool_calls;
+        assert_eq!(shell_stderr_tone(&calls[0]), ShellStderrTone::Neutral);
+        assert_eq!(shell_stderr_tone(&calls[1]), ShellStderrTone::Danger);
+        assert_eq!(shell_stderr_tone(&calls[2]), ShellStderrTone::Warning);
+        assert_eq!(shell_stderr_tone(&calls[3]), ShellStderrTone::Danger);
+        assert_eq!(shell_stderr_tone(&calls[4]), ShellStderrTone::Neutral);
+        assert_eq!(shell_stderr_tone(&calls[5]), ShellStderrTone::Neutral);
     }
 }

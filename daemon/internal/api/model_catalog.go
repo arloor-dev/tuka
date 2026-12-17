@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"weak"
 
 	"github.com/arloor/tuka/daemon/internal/contracts"
 	"github.com/arloor/tuka/daemon/internal/model"
@@ -139,7 +140,7 @@ type ModelCatalogs struct {
 	mu       sync.Mutex
 	entries  map[any]cachedCatalog
 	pending  map[probeKey]chan struct{}
-	failures map[*adkbridge.Bridge]catalogFailure
+	failures map[weak.Pointer[adkbridge.Bridge]]catalogFailure
 }
 
 type probeKey struct {
@@ -156,7 +157,7 @@ func NewModelCatalogs(configPath string) *ModelCatalogs {
 	if configPath != "" {
 		dir = filepath.Join(filepath.Dir(configPath), "model-catalogs")
 	}
-	return &ModelCatalogs{dir: dir, pending: make(map[probeKey]chan struct{}), entries: make(map[any]cachedCatalog), failures: make(map[*adkbridge.Bridge]catalogFailure)}
+	return &ModelCatalogs{dir: dir, pending: make(map[probeKey]chan struct{}), entries: make(map[any]cachedCatalog), failures: make(map[weak.Pointer[adkbridge.Bridge]]catalogFailure)}
 }
 
 func (c *ModelCatalogs) loadLocked(key any, profile CatalogProfile) (cachedCatalog, bool) {
@@ -372,11 +373,22 @@ func (c *ModelCatalogs) runtimeCatalog(ctx context.Context, runtime ModelRuntime
 	if profile.source != "" && !profile.private && profile.identity == "" {
 		return modelCatalog{} // No active OAuth account.
 	}
-	var key any = llm // Embedders without a known connection only get a private memory cache.
+	var key any = weak.Make(llm) // Embedders without a known connection only get a private memory cache.
 	if profile.source != "" && !profile.private {
 		key = profile.source
 	}
 	c.mu.Lock()
+	// Retired generations must not keep credentials alive via catalog caches.
+	for id, failure := range c.failures {
+		if id.Value() == nil || time.Now().After(failure.retryAt) {
+			delete(c.failures, id)
+		}
+	}
+	for k := range c.entries {
+		if id, ok := k.(weak.Pointer[adkbridge.Bridge]); ok && id.Value() == nil {
+			delete(c.entries, k)
+		}
+	}
 	entry, ok := c.loadLocked(key, profile)
 	entry.Catalog.cached = true
 	if ok && entry.refreshAfter() > 0 {
@@ -387,7 +399,7 @@ func (c *ModelCatalogs) runtimeCatalog(ctx context.Context, runtime ModelRuntime
 		entry = cachedCatalog{}
 		ok = false
 	}
-	failure := c.failures[llm]
+	failure := c.failures[weak.Make(llm)]
 	if failure.profile == profile && time.Now().Before(failure.retryAt) {
 		c.mu.Unlock()
 		return entry.Catalog
@@ -446,10 +458,10 @@ func (c *ModelCatalogs) refresh(ctx context.Context, runtime ModelRuntime, key a
 		if llm.Logger != nil {
 			llm.Logger.WarnContext(ctx, "model_catalog_refresh_failed", "provider", profile.source, "using_stale_cache", len(stale.Models) > 0)
 		}
-		c.failures[llm] = catalogFailure{profile, time.Now().Add(30 * time.Second)}
+		c.failures[weak.Make(llm)] = catalogFailure{profile, time.Now().Add(30 * time.Second)}
 		return stale
 	}
-	delete(c.failures, llm)
+	delete(c.failures, weak.Make(llm))
 	source := cmp.Or(profile.source, llm.Backend.ID())
 	catalog := projectCatalog(source, bridgeChatDefaults(llm).ID, models)
 	c.storeLocked(key, profile, cachedCatalog{catalogVersion, profile.identity, time.Now(), catalog})
@@ -750,6 +762,7 @@ func (s *Server) configuredModelCatalog(w http.ResponseWriter, r *http.Request) 
 		s.internalError(w, "load local settings", err)
 		return
 	}
+	live := s.runtime()
 	logical := provider
 	switch provider {
 	case "openaioauth":
@@ -757,12 +770,12 @@ func (s *Server) configuredModelCatalog(w http.ResponseWriter, r *http.Request) 
 	case "googleaistudio":
 		logical = "gemini"
 	}
-	if _, ok := s.cfg.Runtimes[logical]; !ok {
+	if _, ok := live.Runtimes[logical]; !ok {
 		writeError(w, http.StatusBadRequest, "invalid_argument", "不支持的模型提供商")
 		return
 	}
 	source := logical
-	if logical == "openai" && (provider == "openaioauth" || s.cfg.OpenAIOAuthActive) {
+	if logical == "openai" && (provider == "openaioauth" || live.OpenAIOAuthActive) {
 		source = "openaiOAuth"
 	} else if logical == "gemini" && (provider == "googleaistudio" || cfg.UseGoogleAIStudio) {
 		source = "googleAiStudio"
@@ -846,7 +859,7 @@ func (s *Server) configuredModelCatalog(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, "invalid_argument", "不支持的模型提供商")
 		return
 	}
-	if llm := s.cfg.Runtimes[logical].MainLLM; llm != nil {
+	if llm := live.Runtimes[logical].MainLLM; llm != nil {
 		if effective := bridgeChatDefaults(llm).ID; effective != "" {
 			defaultID = effective
 		}

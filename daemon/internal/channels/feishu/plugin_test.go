@@ -3010,3 +3010,25 @@ func TestScheduledSessionReservedDuringFeishuCardSetup(t *testing.T) {
 		t.Fatalf("failed card setup did not release the reservation: id=%q err=%v", id, err)
 	}
 }
+
+func TestLiveAccessRevokesExistingScopes(t *testing.T) {
+	active, unbound := true, true
+	groups := []string{"one"}
+	p := &Plugin{cfg: Config{StrictAccess: true, LiveAccess: func() (bool, bool, []string) { return active, unbound, groups }}}
+	dm, group := conversationScope{kind: conversationPrivate}, conversationScope{kind: conversationGroup}
+	if !p.allowed(dm, "dm") || !p.allowed(group, "one") || p.allowed(group, "two") {
+		t.Fatal("initial access policy")
+	}
+	unbound, groups = false, []string{"two"}
+	if p.allowed(dm, "dm") || p.allowed(group, "one") || !p.allowed(group, "two") {
+		t.Fatal("stale policy after ACL change")
+	}
+	dm.bound = true
+	if !p.allowed(dm, "dm") {
+		t.Fatal("bound DM should remain available")
+	}
+	active = false
+	if p.allowed(dm, "dm") || p.allowed(group, "two") {
+		t.Fatal("retired bot still has access")
+	}
+}

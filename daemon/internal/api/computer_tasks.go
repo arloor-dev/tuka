@@ -30,11 +30,12 @@ func (s *Server) computerTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", "task must contain 1–8000 characters and the body must be one JSON object")
 		return
 	}
+	live := s.runtime()
 	model := strings.TrimSpace(input.Model)
 	if model == "" {
-		model = s.defaultModel()
+		model = live.DefaultModel
 	}
-	tasks := s.cfg.ComputerTasks[model]
+	tasks := live.ComputerTasks[model]
 	if tasks == nil {
 		writeError(w, http.StatusServiceUnavailable, "unavailable", "computer tasks unavailable for model: "+model)
 		return

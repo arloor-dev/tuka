@@ -3313,7 +3313,7 @@ pub fn render_models_panel<T: 'static>(
                     .child(
                         a11y_label(
                             "cache-safe-fork-compaction-enabled-label",
-                            "切换后自动重启本地引擎生效",
+                            "保存后从下一轮生效，不中断当前任务",
                         )
                         .text_sm()
                         .font_medium(),

@@ -22,12 +22,12 @@ import (
 // UpdateDefaultModel is shared by the settings endpoint and bound IM accounts.
 // Keep persistence, live routing and the client notification in the same order.
 func (s *Server) UpdateDefaultModel(ctx context.Context, provider string) error {
-	provider = strings.ToLower(strings.TrimSpace(provider))
-	if _, ok := s.cfg.Runtimes[provider]; !ok || provider == "" {
-		return localsettings.ErrInvalidDefaultModel
-	}
 	s.modelChoiceMu.Lock()
 	defer s.modelChoiceMu.Unlock()
+	provider = strings.ToLower(strings.TrimSpace(provider))
+	if _, ok := s.runtime().Runtimes[provider]; !ok || provider == "" {
+		return localsettings.ErrInvalidDefaultModel
+	}
 	if err := s.persistDefaultModel(ctx, provider); err != nil {
 		return err
 	}
@@ -38,6 +38,9 @@ func (s *Server) UpdateDefaultModel(ctx context.Context, provider string) error 
 func (s *Server) persistDefaultModel(ctx context.Context, provider string) error {
 	if s.cfg.Settings == nil {
 		return errors.New("local settings unavailable")
+	}
+	if s.cfg.PrepareSettings != nil {
+		return s.cfg.Settings.Select(ctx, "", localsettings.ModelChoice{}, provider, s.cfg.Headless, s.cfg.PrepareSettings)
 	}
 	if s.cfg.Headless {
 		return s.cfg.Settings.SetDefaultModelOnly(ctx, provider)
@@ -53,21 +56,34 @@ func (s *Server) getSettings(w http.ResponseWriter, request *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "unavailable", "本地设置未启用")
 		return
 	}
-	view, err := s.cfg.Settings.Public(request.Context(), s.cfg.WorkspaceDir, s.defaultModel())
+	view, err := s.settingsView(request)
 	if err != nil {
 		s.internalError(w, "load local settings", err)
 		return
 	}
+	writeJSON(w, http.StatusOK, map[string]any{"settings": view})
+}
+
+func (s *Server) settingsView(request *http.Request) (localsettings.PublicView, error) {
+	live := s.runtime()
+	view, err := s.cfg.Settings.Public(request.Context(), live.WorkspaceDir, live.DefaultModel)
+	if err != nil {
+		return view, err
+	}
+	if s.cfg.Runtime != nil {
+		live = s.runtime()
+		view.DefaultModel, view.WorkspaceDir = live.DefaultModel, live.WorkspaceDir
+	}
 	if manage(request) {
 		view.EnvironmentOverrides = s.cfg.EnvironmentOverrides
-	}
-	if manage(request) && !s.cfg.Headless && s.cfg.OpenAIOAuth != nil {
-		st := s.cfg.OpenAIOAuth.Status()
-		st.RestartRequired = !s.cfg.OpenAIOAuthActive && st.Connected && st.PlanUsageGranted && !st.NeedsReauth
-		view.OpenAIOAuth = &st
+		if !s.cfg.Headless && s.cfg.OpenAIOAuth != nil {
+			st := s.cfg.OpenAIOAuth.Status()
+			st.RestartRequired = s.cfg.PrepareSettings == nil && !live.OpenAIOAuthActive && st.Connected && st.PlanUsageGranted && !st.NeedsReauth
+			view.OpenAIOAuth = &st
+		}
 	}
 	s.populateTunnelView(request, &view)
-	writeJSON(w, http.StatusOK, map[string]any{"settings": view})
+	return view, nil
 }
 
 func (s *Server) populateTunnelView(request *http.Request, view *localsettings.PublicView) {
@@ -148,8 +164,11 @@ func (s *Server) updateSettings(w http.ResponseWriter, request *http.Request) {
 			return
 		}
 	} else if hasOtherFields {
+		s.modelChoiceMu.Lock()
+		defer s.modelChoiceMu.Unlock()
+		prevDefault := s.defaultModel()
 		if patch := req.OpenCodeGo; patch != nil && patch.ThinkingLevel != nil && *patch.ThinkingLevel != "" && *patch.ThinkingLevel != model.ThinkingAuto {
-			rt := s.cfg.Runtimes["opencode-go"]
+			rt := s.runtime().Runtimes["opencode-go"]
 			id := bridgeChatDefaults(rt.MainLLM).ID
 			if patch.Model != nil {
 				id = strings.TrimSpace(*patch.Model)
@@ -168,14 +187,10 @@ func (s *Server) updateSettings(w http.ResponseWriter, request *http.Request) {
 				return
 			}
 		}
-		if req.DefaultModel != nil {
-			s.modelChoiceMu.Lock()
-			defer s.modelChoiceMu.Unlock()
-		}
-		restartRequired, err = s.cfg.Settings.UpdateWithDefaultCheck(request.Context(), req, func(candidate string) bool {
-			_, ok := s.cfg.Runtimes[candidate]
+		restartRequired, err = s.cfg.Settings.UpdatePrepared(request.Context(), req, func(candidate string) bool {
+			_, ok := s.runtime().Runtimes[candidate]
 			return ok
-		})
+		}, s.cfg.PrepareSettings)
 		if err == localsettings.ErrSettingsConflict {
 			writeError(w, 409, "settings_conflict", err.Error())
 			return
@@ -184,13 +199,16 @@ func (s *Server) updateSettings(w http.ResponseWriter, request *http.Request) {
 			writeError(w, 400, "invalid_argument", err.Error())
 			return
 		}
-		if err == localsettings.ErrInvalidThinking || err == localsettings.ErrInvalidDefaultModel || err == localsettings.ErrInvalidWebSearch || errors.Is(err, localsettings.ErrInvalidRemoteAccess) {
+		if err == localsettings.ErrRuntimeConfig || err == localsettings.ErrInvalidThinking || err == localsettings.ErrInvalidDefaultModel || err == localsettings.ErrInvalidWebSearch || errors.Is(err, localsettings.ErrInvalidRemoteAccess) {
 			writeError(w, http.StatusBadRequest, "invalid_argument", err.Error())
 			return
 		}
 		if err != nil {
 			s.internalError(w, "update local settings", err)
 			return
+		}
+		if s.cfg.PrepareSettings != nil && prevDefault != s.defaultModel() {
+			s.setDefaultModel(s.defaultModel())
 		}
 	}
 
@@ -209,7 +227,7 @@ func (s *Server) updateSettings(w http.ResponseWriter, request *http.Request) {
 			}
 		}
 	}
-	if req.Context != nil && s.cfg.IdleCompaction != nil {
+	if s.cfg.PrepareSettings == nil && req.Context != nil && s.cfg.IdleCompaction != nil {
 		if ctxCfg, cfgErr := s.cfg.Settings.Context(request.Context()); cfgErr == nil {
 			s.cfg.IdleCompaction.Apply(
 				ctxCfg.IdleCompactionEnabled,
@@ -218,26 +236,17 @@ func (s *Server) updateSettings(w http.ResponseWriter, request *http.Request) {
 			)
 		}
 	}
-	if hasOtherFields && req.DefaultModel != nil && !restartRequired {
+	if s.cfg.PrepareSettings == nil && hasOtherFields && req.DefaultModel != nil && !restartRequired {
 		candidate := strings.ToLower(strings.TrimSpace(*req.DefaultModel))
-		if _, ok := s.cfg.Runtimes[candidate]; ok {
+		if _, ok := s.runtime().Runtimes[candidate]; ok {
 			s.setDefaultModel(candidate)
 		}
 	}
-	view, err := s.cfg.Settings.Public(request.Context(), s.cfg.WorkspaceDir, s.defaultModel())
+	view, err := s.settingsView(request)
 	if err != nil {
 		s.internalError(w, "reload local settings", err)
 		return
 	}
-	if isLocalAdmin {
-		view.EnvironmentOverrides = s.cfg.EnvironmentOverrides
-	}
-	if isLocalAdmin && !s.cfg.Headless && s.cfg.OpenAIOAuth != nil {
-		st := s.cfg.OpenAIOAuth.Status()
-		st.RestartRequired = !s.cfg.OpenAIOAuthActive && st.Connected && st.PlanUsageGranted && !st.NeedsReauth
-		view.OpenAIOAuth = &st
-	}
-	s.populateTunnelView(request, &view)
 	payload := map[string]any{
 		"settings":        view,
 		"restartRequired": restartRequired,
@@ -359,7 +368,8 @@ func (s *Server) updateModelChoice(w http.ResponseWriter, request *http.Request)
 	case "googleaistudio":
 		runtimeProvider = "gemini"
 	}
-	modelRuntime, ok := s.cfg.Runtimes[runtimeProvider]
+	live := s.runtime()
+	modelRuntime, ok := live.Runtimes[runtimeProvider]
 	if !ok || modelRuntime.MainLLM == nil {
 		writeError(w, http.StatusBadRequest, "invalid_argument", "不支持的模型提供商")
 		return
@@ -402,31 +412,38 @@ func (s *Server) updateModelChoice(w http.ResponseWriter, request *http.Request)
 	}
 	defaultProvider := strings.ToLower(strings.TrimSpace(req.DefaultProvider))
 	if defaultProvider != "" {
-		if _, ok := s.cfg.Runtimes[defaultProvider]; !ok {
+		if _, ok := live.Runtimes[defaultProvider]; !ok {
 			writeError(w, http.StatusBadRequest, "invalid_argument", "不支持的默认模型")
 			return
 		}
 	}
-	source := s.catalogProviderName(request.Context(), modelRuntime.MainLLM)
-	previousChoice, hadPreviousChoice, _ := s.cfg.Settings.ModelChoice(request.Context(), source)
-	if err := s.cfg.Settings.SetModelChoice(request.Context(), source, localsettings.ModelChoice{
-		Model: choice.ID, ThinkingLevel: choice.ThinkingLevel,
-	}); err != nil {
-		s.internalError(w, "update model choice", err)
-		return
-	}
-	if defaultProvider != "" {
-		if err := s.persistDefaultModel(request.Context(), defaultProvider); err != nil {
-			rollback := localsettings.ModelChoice{}
-			if hadPreviousChoice {
-				rollback = previousChoice
-			}
-			_ = s.cfg.Settings.SetModelChoice(request.Context(), source, rollback)
-			s.internalError(w, "update default model", err)
+	source := live.catalogProviderName(request.Context(), modelRuntime.MainLLM)
+	if s.cfg.PrepareSettings != nil {
+		if err := s.cfg.Settings.Select(request.Context(), source, localsettings.ModelChoice{Model: choice.ID, ThinkingLevel: choice.ThinkingLevel}, defaultProvider, s.cfg.Headless, s.cfg.PrepareSettings); err != nil {
+			s.internalError(w, "update model choice", err)
 			return
 		}
+	} else {
+		previousChoice, hadPreviousChoice, _ := s.cfg.Settings.ModelChoice(request.Context(), source)
+		if err := s.cfg.Settings.SetModelChoice(request.Context(), source, localsettings.ModelChoice{
+			Model: choice.ID, ThinkingLevel: choice.ThinkingLevel,
+		}); err != nil {
+			s.internalError(w, "update model choice", err)
+			return
+		}
+		if defaultProvider != "" {
+			if err := s.persistDefaultModel(request.Context(), defaultProvider); err != nil {
+				rollback := localsettings.ModelChoice{}
+				if hadPreviousChoice {
+					rollback = previousChoice
+				}
+				_ = s.cfg.Settings.SetModelChoice(request.Context(), source, rollback)
+				s.internalError(w, "update default model", err)
+				return
+			}
+		}
+		modelRuntime.MainLLM.SetDefaults(choice.ID, choice.ThinkingLevel)
 	}
-	modelRuntime.MainLLM.SetDefaults(choice.ID, choice.ThinkingLevel)
 	if defaultProvider != "" {
 		s.setDefaultModel(defaultProvider)
 	}
@@ -446,7 +463,7 @@ func (s *Server) updateModelChoice(w http.ResponseWriter, request *http.Request)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"defaultModel": s.defaultModel(),
 		"provider":     runtimeProvider,
-		"chatModel":    s.chatModelView(request.Context(), modelRuntime.MainLLM, choice),
+		"chatModel":    s.chatModelView(request.Context(), live, modelRuntime.MainLLM, choice),
 	})
 }
 

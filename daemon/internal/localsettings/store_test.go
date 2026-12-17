@@ -520,3 +520,38 @@ func TestOpenCodeGoSettings(t *testing.T) {
 		t.Fatal("invalid search mode accepted")
 	}
 }
+
+func TestSelectRollsBackBothPreferencesOnFileFailure(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	db, err := sql.Open(sqlite.DriverName, filepath.Join(dir, "settings.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	path := filepath.Join(dir, "config.json")
+	store, err := New(ctx, dir, path, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = store.SetDefaultModelOnly(ctx, "deepseek"); err != nil {
+		t.Fatal(err)
+	}
+	published := false
+	err = store.Select(ctx, "openai", ModelChoice{Model: "gpt-test"}, "openai", false, func(context.Context, Candidate) (func(), error) {
+		// A directory at the destination forces atomic rename to fail, even as root.
+		if err := os.Mkdir(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+		return func() { published = true }, nil
+	})
+	if err == nil || published {
+		t.Fatal("published despite failed config write")
+	}
+	if got, err := store.getKV(ctx, KeyDefaultModel); err != nil || got != "deepseek" {
+		t.Fatal("default preference was not rolled back")
+	}
+	if _, ok, err := store.ModelChoice(ctx, "openai"); err != nil || ok {
+		t.Fatal("model preference was not rolled back")
+	}
+}

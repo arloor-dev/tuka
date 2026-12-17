@@ -38,6 +38,10 @@ func (s *Server) requireOpenAIOAuth(w http.ResponseWriter, request *http.Request
 }
 
 func (s *Server) writeOpenAIOAuthError(w http.ResponseWriter, op string, err error) {
+	if errors.Is(err, openaioauth.ErrApplyAccount) {
+		writeError(w, http.StatusInternalServerError, "settings_failed", err.Error())
+		return
+	}
 	if errors.Is(err, openaioauth.ErrAccountNotFound) {
 		writeError(w, http.StatusNotFound, "not_found", err.Error())
 		return
@@ -131,7 +135,7 @@ func (s *Server) switchOpenAIOAuth(w http.ResponseWriter, request *http.Request)
 		s.writeOpenAIOAuthError(w, "switch openai oauth account", err)
 		return
 	}
-	restartRequired := !s.cfg.OpenAIOAuthActive && st.Connected && st.PlanUsageGranted
+	restartRequired := s.cfg.PrepareSettings == nil && !s.runtime().OpenAIOAuthActive && st.Connected && st.PlanUsageGranted
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":          st,
 		"restartRequired": restartRequired,
@@ -168,7 +172,7 @@ func (s *Server) logoutOpenAIOAuth(w http.ResponseWriter, request *http.Request)
 		return
 	}
 	st := s.cfg.OpenAIOAuth.Status()
-	restartRequired := (s.cfg.OpenAIOAuthActive && !st.Connected) || (!s.cfg.OpenAIOAuthActive && st.Connected && st.PlanUsageGranted)
+	restartRequired := s.cfg.PrepareSettings == nil && ((s.runtime().OpenAIOAuthActive && !st.Connected) || (!s.runtime().OpenAIOAuthActive && st.Connected && st.PlanUsageGranted))
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":          st,
 		"restartRequired": restartRequired,
@@ -192,4 +196,19 @@ func (s *Server) completeOAuth(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	controller.CompleteRemote(w, r, input.FlowID, input.Params)
+}
+
+// ApplyOAuthAccount runs outside the OAuth mutex. A probe can cause a status
+// notification while modelChoiceMu is held, so serialize via the store only.
+func (s *Server) ApplyOAuthAccount(st openaioauth.Status, activate bool) error {
+	before := s.defaultModel()
+	activate = activate && st.Connected && st.PlanUsageGranted && !st.NeedsReauth
+	err := s.cfg.Settings.RefreshOAuth(s.cfg.DaemonContext, activate, s.cfg.PrepareSettings)
+	if err != nil {
+		s.cfg.Logger.Warn("could not apply OAuth settings")
+	} else if current := s.defaultModel(); current != before {
+		s.setDefaultModel(current)
+	}
+	s.cfg.Events.Publish("instance_settings_changed", nil)
+	return err
 }

@@ -81,11 +81,11 @@ func (m ChatModel) valid(ctx context.Context, llm *adkbridge.Bridge) bool {
 
 // Provide offline hints without contacting an upstream on every session load.
 // The desktop's explicitly fetched catalog takes precedence over these hints.
-func (s *Server) catalogProviderName(ctx context.Context, llm *adkbridge.Bridge) string {
+func (live RuntimeSnapshot) catalogProviderName(ctx context.Context, llm *adkbridge.Bridge) string {
 	provider := llm.Backend.ID()
 	switch provider {
 	case "openai":
-		if s.cfg.OpenAIOAuthActive {
+		if live.OpenAIOAuthActive {
 			return "openaiOAuth"
 		}
 	case "gemini":
@@ -97,19 +97,19 @@ func (s *Server) catalogProviderName(ctx context.Context, llm *adkbridge.Bridge)
 	return provider
 }
 
-func (s *Server) chatModelView(ctx context.Context, llm *adkbridge.Bridge, m ChatModel) map[string]any {
+func (s *Server) chatModelView(ctx context.Context, live RuntimeSnapshot, llm *adkbridge.Bridge, m ChatModel) map[string]any {
 	provider := llm.Backend.ID()
 	var levels []model.ThinkingLevel
 	switch provider {
 	case "opencode-go":
-		catalog := s.cfg.ModelCatalogs.cachedCatalog(s.cfg.Runtimes[provider])
+		catalog := s.cfg.ModelCatalogs.cachedCatalog(live.Runtimes[provider])
 		levels = catalog.openCodeLevels(m.ID)
 		if levels != nil && !slices.Contains(levels, m.ThinkingLevel) {
 			m.ThinkingLevel = model.ThinkingAuto
 		}
 	case "openai", "grok":
 		levels = openairesponses.InferredLevels(provider, m.ID)
-		if provider == "openai" && s.cfg.OpenAIOAuthActive {
+		if provider == "openai" && live.OpenAIOAuthActive {
 			provider = "openaiOAuth"
 		}
 	default:

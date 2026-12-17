@@ -30,11 +30,12 @@ func (s *Server) browserTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", "live attachment uses the active browser profile; omit the profile override")
 		return
 	}
+	live := s.runtime()
 	model := strings.TrimSpace(input.Model)
 	if model == "" {
-		model = s.defaultModel()
+		model = live.DefaultModel
 	}
-	tasks := s.cfg.BrowserTasks[model]
+	tasks := live.BrowserTasks[model]
 	if tasks == nil {
 		writeError(w, http.StatusServiceUnavailable, "unavailable", "browser tasks unavailable for model: "+model)
 		return

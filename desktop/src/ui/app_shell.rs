@@ -482,7 +482,6 @@ pub struct TukaApp {
     action_banners: Vec<(String, BannerAction)>,
     toast: Option<String>,
     toast_timer: Option<gpui::Task<()>>,
-    copied_seq: u64,
     image_viewer: Option<ImageViewerState>,
     image_feedback: Option<String>,
     image_viewer_focus: FocusHandle,
@@ -973,7 +972,6 @@ impl TukaApp {
             action_banners: Vec::new(),
             toast: None,
             toast_timer: None,
-            copied_seq: 0,
             image_viewer: None,
             image_feedback: None,
             image_viewer_focus,
@@ -997,11 +995,7 @@ impl TukaApp {
             _subscriptions: subs,
         };
 
-        let copy_target = cx.entity().downgrade();
-        cx.set_global(CopyFeedback {
-            target: copy_target,
-            copied_key: None,
-        });
+        CopyFeedback::register(cx.entity().downgrade(), cx);
         app.composer_input.focus_handle(cx).focus(window, cx);
         app
     }
@@ -1434,30 +1428,8 @@ impl TukaApp {
     }
 
     fn copy_with_feedback(&mut self, key: String, text: String, cx: &mut Context<Self>) {
-        #[cfg(feature = "timeline-bench")]
-        if super::chat_view::bench::COPY_SINK.with_borrow_mut(|sink| {
-            sink.as_mut().map(|items| items.push(text.clone())).is_some()
-        }) {
-            return;
-        }
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.copied_seq = self.copied_seq.wrapping_add(1);
-        let seq = self.copied_seq;
-        cx.global_mut::<CopyFeedback>().copied_key = Some(key);
+        CopyFeedback::copy_from_entity(key, text, cx.entity_id(), cx);
         cx.notify();
-        let rt = self.rt.clone();
-        cx.spawn(async move |this, cx| {
-            let _ = rt
-                .spawn(async { tokio::time::sleep(Duration::from_millis(1800)).await })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                if this.copied_seq == seq {
-                    cx.global_mut::<CopyFeedback>().copied_key = None;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
     }
 
     fn thumbnail_cache(&self, source: ImageGallerySource) -> &Entity<TukaImageCache> {
@@ -2911,7 +2883,7 @@ impl TukaApp {
         if self.api.remote.is_none() {
             let events_handle = rt.spawn(async move {
                 loop {
-                    let _ = api.subscribe_global_events(tx.clone()).await;
+                    let _ = api.subscribe_global_events(tx.clone(), false).await;
                     if tx
                         .send(GlobalEvent {
                             event_type: "global_disconnected".into(),
@@ -7605,15 +7577,7 @@ impl TukaApp {
             return;
         }
         if provider_changes {
-            self.confirm_settings_restart(
-                payload,
-                "保存模型设置？",
-                "修改模型或密钥可能重启本地引擎，并中断正在运行的任务。",
-                "保存设置",
-                "继续编辑",
-                window,
-                cx,
-            );
+            self.confirm_remote_settings(payload, window, cx);
         } else {
             self.apply_settings_update(payload, window, cx);
         }
@@ -7625,39 +7589,24 @@ impl TukaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.confirm_settings_restart(
+        self.confirm_remote_settings(
             json!({"context": {"cacheSafeForkEnabled": enabled}}),
-            "切换上下文压缩机制？",
-            "切换上下文压缩机制需要重启本地引擎，并会中断正在运行的任务。",
-            "切换并重启",
-            "取消",
             window,
             cx,
         );
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn confirm_settings_restart(
+    fn confirm_remote_settings(
         &mut self,
         payload: serde_json::Value,
-        title: &'static str,
-        description: &'static str,
-        ok_text: &'static str,
-        cancel_text: &'static str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.api.remote.is_some() || self.current_vm.running || !self.running_sessions.is_empty()
-        {
-            let (title, description, ok_text) = if self.api.remote.is_some() {
-                (
-                    "保存至远端实例？",
-                    "配置会影响所有客户端；清空的密钥不能恢复。更改监听或 Relay 可能断开当前连接，请确保可在目标本机恢复配对。引擎不会自动重启。",
-                    "确认保存",
-                )
-            } else {
-                (title, description, ok_text)
-            };
+        if self.api.remote.is_some() {
+            let title = "保存至远端实例？";
+            let description = "配置会影响所有客户端；清空的密钥不能恢复。更改监听或 Relay 可能断开当前连接，请确保可在目标本机恢复配对。引擎不会自动重启。";
+            let ok_text = "确认保存";
+            let cancel_text = "取消";
             let entity = cx.entity().downgrade();
             window.open_alert_dialog(cx, move |alert, _, _| {
                 let entity = entity.clone();
@@ -7794,10 +7743,7 @@ impl TukaApp {
             self.remote_clear_access_token,
         );
         self.clear_remote_sensitive();
-        if self.api.remote.is_some() {
-            return self.confirm_settings_restart(payload, "", "", "", "取消", window, cx);
-        }
-        self.apply_settings_update(payload, window, cx);
+        self.confirm_remote_settings(payload, window, cx);
     }
 
     fn handle_relay_v2_action(
@@ -11318,8 +11264,9 @@ impl TukaApp {
                 let p_term = path.clone();
                 let p_copy = path.clone();
                 let copy_key = format!("insp-root-copy:{index}");
-                let is_copied =
-                    cx.global::<CopyFeedback>().copied_key.as_deref() == Some(copy_key.as_str());
+                let is_copied = cx
+                    .try_global::<CopyFeedback>()
+                    .is_some_and(|feedback| feedback.copied_key.as_deref() == Some(copy_key.as_str()));
                 let kind = if index == 0 {
                     "默认工作目录"
                 } else {
@@ -13159,7 +13106,9 @@ impl TukaApp {
             selected_agent,
             running: self.current_vm.running,
             steps_mode: self.conversation_steps_mode,
-            copied_key: cx.global::<CopyFeedback>().copied_key.clone(),
+            copied_key: cx
+                .try_global::<CopyFeedback>()
+                .and_then(|feedback| feedback.copied_key.clone()),
             on_copy_text: Rc::new(move |key, text, cx| {
                 copy_entity.update(cx, |app, cx| {
                     app.copy_with_feedback(key, text, cx);
@@ -19400,12 +19349,101 @@ impl TukaApp {
     }
 }
 
+#[derive(Default)]
 struct CopyFeedback {
-    target: gpui::WeakEntity<TukaApp>,
+    targets: Vec<gpui::WeakEntity<TukaApp>>,
     copied_key: Option<String>,
+    seq: u64,
 }
 
 impl gpui::Global for CopyFeedback {}
+
+impl CopyFeedback {
+    fn register(target: gpui::WeakEntity<TukaApp>, cx: &mut App) {
+        if !cx.has_global::<Self>() {
+            cx.set_global(Self::default());
+        }
+        let feedback = cx.global_mut::<Self>();
+        feedback.targets.retain(|existing| {
+            existing.upgrade().is_some() && existing.entity_id() != target.entity_id()
+        });
+        feedback.targets.push(target);
+    }
+
+    fn notify_targets(skip: Option<gpui::EntityId>, cx: &mut App) {
+        let live: Vec<Entity<TukaApp>> = cx
+            .try_global::<Self>()
+            .map(|feedback| {
+                feedback
+                    .targets
+                    .iter()
+                    .filter(|weak| Some(weak.entity_id()) != skip)
+                    .filter_map(gpui::WeakEntity::upgrade)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if cx.has_global::<Self>() {
+            cx.global_mut::<Self>()
+                .targets
+                .retain(|weak| weak.upgrade().is_some());
+        }
+        for target in live {
+            target.update(cx, |_, cx| cx.notify());
+        }
+    }
+
+    fn copy(key: String, text: String, window: Option<&mut Window>, cx: &mut App) {
+        Self::copy_inner(key, text, None, window, cx);
+    }
+
+    fn copy_from_entity(key: String, text: String, owner: gpui::EntityId, cx: &mut App) {
+        Self::copy_inner(key, text, Some(owner), None, cx);
+    }
+
+    fn copy_inner(
+        key: String,
+        text: String,
+        skip: Option<gpui::EntityId>,
+        window: Option<&mut Window>,
+        cx: &mut App,
+    ) {
+        #[cfg(feature = "timeline-bench")]
+        if super::chat_view::bench::COPY_SINK.with_borrow_mut(|sink| {
+            sink.as_mut().map(|items| items.push(text.clone())).is_some()
+        }) {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        if !cx.has_global::<Self>() {
+            cx.set_global(Self::default());
+        }
+        let seq = {
+            let feedback = cx.global_mut::<Self>();
+            feedback.seq = feedback.seq.wrapping_add(1);
+            feedback.copied_key = Some(key);
+            feedback.seq
+        };
+        Self::notify_targets(skip, cx);
+        if let Some(window) = window {
+            window.refresh();
+        }
+        cx.spawn(async move |cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1800))
+                .await;
+            let _ = cx.update(|cx| {
+                let should_clear = cx
+                    .try_global::<Self>()
+                    .is_some_and(|feedback| feedback.seq == seq);
+                if should_clear {
+                    cx.global_mut::<Self>().copied_key = None;
+                    Self::notify_targets(None, cx);
+                }
+            });
+        })
+        .detach();
+    }
+}
 
 fn parse_idle_compaction_parameters(
     minutes: &str,
@@ -19701,31 +19739,28 @@ pub(crate) fn copy_button_lazy(
     let feedback = cx.try_global::<CopyFeedback>();
     let copied =
         feedback.is_some_and(|feedback| feedback.copied_key.as_deref() == Some(key.as_ref()));
-    let target = feedback.map(|feedback| feedback.target.clone());
     let hint = if copied { "已复制" } else { description };
+    let icon = Icon::new(if copied {
+        IconName::CircleCheck
+    } else {
+        IconName::Copy
+    })
+    .xsmall();
+    let icon = if copied {
+        icon.text_color(cx.theme().success)
+    } else {
+        icon
+    };
     let button = Button::new(named_id(key.clone()))
         .ghost()
         .xsmall()
-        .icon(
-            Icon::new(if copied {
-                IconName::CircleCheck
-            } else {
-                IconName::Copy
-            })
-            .xsmall(),
-        )
+        .icon(icon)
         .tooltip(hint.to_owned())
         .accessibility_label(hint.to_owned())
-        .on_click(move |_, _, cx| {
+        .on_click(move |_, window, cx| {
             cx.stop_propagation();
             let text = build_text();
-            if let Some(target) = &target {
-                let _ = target.update(cx, |this, cx| {
-                    this.copy_with_feedback(key.to_string(), text, cx)
-                });
-            } else {
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
-            }
+            CopyFeedback::copy(key.to_string(), text, Some(window), cx);
         });
     if let Some(label) = label {
         button.label(if copied {

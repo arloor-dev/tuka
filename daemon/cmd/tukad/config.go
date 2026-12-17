@@ -47,10 +47,21 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 		return harness.Config{}, localsettings.FileConfig{}, err
 	}
 
+	resolve := func(file localsettings.FileConfig) (harness.Config, error) {
+		return resolveConfig(opts, getenv, logger, absDataDir, configPath, file)
+	}
+	cfg, err := resolve(fileCfg)
+	cfg.ResolveSettings = resolve
+	return cfg, fileCfg, err
+}
+
+// Startup and live edits must agree on profile selection, environment overrides,
+// search dependencies and compaction defaults. Never re-read a half-saved file.
+func resolveConfig(opts launchOptions, getenv func(string) string, logger *slog.Logger, absDataDir, configPath string, fileCfg localsettings.FileConfig) (harness.Config, error) {
 	workspaceDir := firstNonEmpty(opts.WorkspaceDir, getenv("TUKA_WORKSPACE_DIR"), fileCfg.WorkspaceDir, defaultWorkspaceDir())
 	absWorkspaceDir, err := filepath.Abs(workspaceDir)
 	if err != nil {
-		return harness.Config{}, localsettings.FileConfig{}, fmt.Errorf("resolve workspace dir: %w", err)
+		return harness.Config{}, fmt.Errorf("resolve workspace dir: %w", err)
 	}
 
 	builtinSkillsDir := firstNonEmpty(opts.BuiltinSkillsDir, getenv("TUKA_BUILTIN_SKILLS_DIR"), detectBuiltinSkillsDir())
@@ -381,6 +392,8 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 		"TUKA_WORKSPACE_DIR",
 		"DEEPSEEK_API_KEY",
 		"DEEPSEEK_BASE_URL",
+		"DEEPSEEK_WEB_SEARCH_MODE",
+		"DEEPSEEK_WEB_SEARCH_PRIORITY",
 		"OPENAI_API_KEY",
 		"OPENAI_BASE_URL",
 		"OPENAI_MODEL",
@@ -475,7 +488,7 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 			RunStartsPerMinute: 30,
 		},
 	}
-	return cfg, fileCfg, nil
+	return cfg, nil
 }
 
 func detectBuiltinSkillsDir() string {

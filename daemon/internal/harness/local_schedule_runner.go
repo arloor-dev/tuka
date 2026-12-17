@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/api"
@@ -13,6 +14,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/hitl"
 	"github.com/arloor/tuka/daemon/internal/localsettings"
 	tukaruntime "github.com/arloor/tuka/daemon/internal/runtime"
+	"github.com/arloor/tuka/daemon/internal/workspace"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/runner"
@@ -25,6 +27,7 @@ import (
 // list when Feishu is absent or unbound, optionally forwarding finished output
 // to a bound desktop Weixin session.
 type hybridScheduleRunner struct {
+	live         *atomic.Pointer[generation]
 	appName      string
 	sessions     session.Service
 	runtimes     map[string]api.ModelRuntime
@@ -58,27 +61,34 @@ func (r *hybridScheduleRunner) RunScheduled(ctx context.Context, ownerUserID, op
 	if strings.TrimSpace(sessionTitle) == "" {
 		sessionTitle = taskName
 	}
-	if r.feishu != nil && strings.TrimSpace(openID) != "" {
-		sessionID, err := r.feishu.RunScheduled(ctx, ownerUserID, openID, taskName, sessionTitle, prompt)
+	bot, runtimes, modelName := r.feishu, r.runtimes, r.defaultModel
+	var roots []string
+	if r.live != nil {
+		active := r.live.Load()
+		bot, runtimes, modelName = active.feishu, active.Runtimes, active.DefaultModel
+		roots = []string{active.WorkspaceDir}
+	}
+	if bot != nil && strings.TrimSpace(openID) != "" {
+		sessionID, err := bot.RunScheduled(ctx, ownerUserID, openID, taskName, sessionTitle, prompt)
 		if err == nil && r.weixin != nil {
 			r.pushWeixinFromSession(ctx, ownerUserID, sessionTitle, sessionID)
 		}
 		return sessionID, err
 	}
-	if len(r.runtimes) == 0 {
+	if len(runtimes) == 0 {
 		return "", fmt.Errorf("尚未配置模型 API Key，无法执行定时任务")
 	}
-	modelName := r.defaultModel
-	if r.settings != nil {
+
+	if r.settings != nil && r.live == nil {
 		if pref, err := r.settings.DefaultModel(ctx, ownerUserID); err == nil && pref != "" {
-			if _, ok := r.runtimes[pref]; ok {
+			if _, ok := runtimes[pref]; ok {
 				modelName = pref
 			}
 		}
 	}
-	rt, ok := r.runtimes[modelName]
+	rt, ok := runtimes[modelName]
 	if !ok {
-		for k, v := range r.runtimes {
+		for k, v := range runtimes {
 			modelName = k
 			rt = v
 			break
@@ -96,11 +106,12 @@ func (r *hybridScheduleRunner) RunScheduled(ctx context.Context, ownerUserID, op
 		UserID:    ownerUserID,
 		SessionID: sessionID,
 		State: map[string]any{
-			"title":         sessionTitle,
-			"source":        "schedule",
-			"scheduleName":  taskName,
-			"modelProvider": modelName,
-			"createdAt":     platform.Now(ctx).UTC().Format(time.RFC3339Nano),
+			workspace.RootsKey: roots,
+			"title":            sessionTitle,
+			"source":           "schedule",
+			"scheduleName":     taskName,
+			"modelProvider":    modelName,
+			"createdAt":        platform.Now(ctx).UTC().Format(time.RFC3339Nano),
 		},
 	})
 	if err != nil {

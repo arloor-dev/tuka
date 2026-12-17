@@ -1,10 +1,41 @@
 package api
 
 import (
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/arloor/tuka/daemon/internal/runtime"
+	"google.golang.org/adk/v2/session"
 )
+
+func TestNotificationTitleScopedToSubscriber(t *testing.T) {
+	ctx := t.Context()
+	services, err := runtime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "titles.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer services.Close()
+	server, _ := testServer(t, func(cfg *Config) { cfg.SessionLookup = services.Catalog })
+	_, err = services.Sessions.Create(ctx, &session.CreateRequest{
+		AppName: server.cfg.AppName, UserID: "alice", SessionID: "chat",
+		State: map[string]any{"title": "通知文案"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, typ := range []string{"run_finished", "user_question_requested"} {
+		evt := GlobalEvent{Type: typ, Payload: map[string]any{"sessionId": "chat", "status": "completed"}}
+		got := server.withNotificationTitle(ctx, "alice", evt)
+		if got.Payload["sessionTitle"] != "通知文案" || evt.Payload["sessionTitle"] != nil {
+			t.Fatalf("enriched = %v, original = %v", got, evt)
+		}
+		if other := server.withNotificationTitle(ctx, "bob", evt); other.Payload["sessionTitle"] != nil {
+			t.Fatalf("unexpected title for other user: %v", other)
+		}
+	}
+}
 
 func TestEventHubClose(t *testing.T) {
 	hub := NewEventHub()

@@ -191,9 +191,10 @@ func main() {
 			removeEndpoint()
 		}
 	}()
+	endpointDir := cfg.DataDir
 	cfg.OnReady = func(boundAddr string) {
 		var err error
-		removeEndpoint, err = computerclient.Publish(cfg.DataDir, boundAddr, token)
+		removeEndpoint, err = computerclient.Publish(endpointDir, boundAddr, token)
 		if err != nil {
 			logger.Error("publish computer endpoint failed", "error", err)
 			stop()
@@ -204,7 +205,7 @@ func main() {
 			"ready":   true,
 			"addr":    boundAddr,
 			"pid":     os.Getpid(),
-			"dataDir": cfg.DataDir,
+			"dataDir": endpointDir,
 		}
 		if encoded, err := json.Marshal(handshake); err == nil {
 			_, _ = fmt.Fprintln(handshakeOut, string(encoded))

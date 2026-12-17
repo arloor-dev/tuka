@@ -76,7 +76,21 @@ var errInvalidSessionID = errors.New("invalid session id")
 
 const MinimumInternalAPIKeyBytes = 32
 
+// RuntimeSnapshot is immutable after publication. A turn takes one snapshot
+// before selecting a provider and keeps its runner through the entire stream.
+type RuntimeSnapshot struct {
+	Runtimes          map[string]ModelRuntime
+	Models            []string
+	DefaultModel      string
+	WorkspaceDir      string
+	OpenAIOAuthActive bool
+	BrowserTasks      map[string]*browseragent.TaskRunner
+	ComputerTasks     map[string]*computeragent.TaskRunner
+}
+
 type Config struct {
+	Runtime                func() RuntimeSnapshot
+	PrepareSettings        localsettings.Prepare
 	EnvironmentOverrides   []string
 	RestartEngine          func()
 	BrowserTasks           map[string]*browseragent.TaskRunner
@@ -658,16 +672,29 @@ func (s *Server) SetRemoteController(ctrl RemoteController) {
 	s.cfg.Remote = ctrl
 }
 
-func (s *Server) defaultModel() string {
+func (s *Server) runtime() RuntimeSnapshot {
+	if s.cfg.Runtime != nil {
+		return s.cfg.Runtime()
+	}
 	s.defaultModelMu.RLock()
 	defer s.defaultModelMu.RUnlock()
-	return s.cfg.DefaultModel
+	return RuntimeSnapshot{
+		Runtimes: s.cfg.Runtimes, Models: s.cfg.Models, DefaultModel: s.cfg.DefaultModel,
+		WorkspaceDir: s.cfg.WorkspaceDir, OpenAIOAuthActive: s.cfg.OpenAIOAuthActive,
+		BrowserTasks: s.cfg.BrowserTasks, ComputerTasks: s.cfg.ComputerTasks,
+	}
 }
 
+func (s *Server) defaultModel() string { return s.runtime().DefaultModel }
+
 func (s *Server) setDefaultModel(model string) {
-	s.defaultModelMu.Lock()
-	s.cfg.DefaultModel = model
-	s.defaultModelMu.Unlock()
+	if s.cfg.Runtime == nil {
+		s.defaultModelMu.Lock()
+		s.cfg.DefaultModel = model
+		s.defaultModelMu.Unlock()
+	} else {
+		model = s.defaultModel()
+	}
 	if s.cfg.Events != nil {
 		s.cfg.Events.Publish("default_model_updated", map[string]any{"defaultModel": model})
 	}
@@ -1067,9 +1094,10 @@ func (s *Server) getSession(w http.ResponseWriter, request *http.Request) {
 		}
 	}
 	payload["canCompact"] = s.cfg.ManualCompaction != nil && s.cfg.ManualCompaction.HasCompactableHistory(stored)
-	if llm := s.cfg.Runtimes[summary.Model].MainLLM; llm != nil {
+	live := s.runtime()
+	if llm := live.Runtimes[summary.Model].MainLLM; llm != nil {
 		if choice := SessionChatModel(stored); choice.ID != "" {
-			payload["chatModel"] = s.chatModelView(ctx, llm, choice)
+			payload["chatModel"] = s.chatModelView(ctx, live, llm, choice)
 		}
 	}
 	if window.Windowed {
@@ -1669,7 +1697,8 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 		return
 	}
 	projectID := strings.TrimSpace(input.ProjectID)
-	roots := []string{s.cfg.WorkspaceDir}
+	live := s.runtime()
+	roots := []string{live.WorkspaceDir}
 	if isNew && projectID != "" {
 		if s.cfg.Projects == nil {
 			writeError(w, 503, "unavailable", "Project 服务未启用")
@@ -1697,28 +1726,28 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 	if isNew {
 		selectedModel = requestedModel
 		if selectedModel == "" {
-			selectedModel = s.defaultModel()
+			selectedModel = live.DefaultModel
 		}
-		if _, supported := s.cfg.Runtimes[selectedModel]; !supported {
+		if _, supported := live.Runtimes[selectedModel]; !supported {
 			writeError(w, http.StatusBadRequest, "invalid_argument", "不支持的模型")
 			return
 		}
 	} else {
-		selectedModel = s.sessionModel(existingSession)
+		selectedModel = SessionProvider(existingSession, live.DefaultModel)
 		if requestedModel != "" && requestedModel != selectedModel {
 			writeError(w, http.StatusConflict, "model_locked", "对话开始后不能修改模型提供商")
 			return
 		}
-		if _, supported := s.cfg.Runtimes[selectedModel]; !supported {
+		if _, supported := live.Runtimes[selectedModel]; !supported {
 			writeError(w, http.StatusConflict, "model_unavailable", "该会话使用的模型已下线，无法继续对话，请新建会话")
 			return
 		}
 	}
-	if len(s.cfg.Runtimes) == 0 {
+	if len(live.Runtimes) == 0 {
 		writeError(w, http.StatusBadRequest, "no_models_configured", "尚未配置模型凭据，请先在设置中配置 DeepSeek、OpenCode Go、OpenAI、Grok 或 GCP Gemini")
 		return
 	}
-	modelRuntime := s.cfg.Runtimes[selectedModel]
+	modelRuntime := live.Runtimes[selectedModel]
 	previous := SessionChatModel(existingSession)
 	choice := previous
 	if input.ChatModel != nil {
@@ -2209,10 +2238,11 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 // catalog. It is not user-specific: internal authentication still applies,
 // but no user header is required.
 func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
-	names := s.cfg.Models
+	live := s.runtime()
+	names := live.Models
 	if len(names) == 0 {
-		names = make([]string, 0, len(s.cfg.Runtimes))
-		for name := range s.cfg.Runtimes {
+		names = make([]string, 0, len(live.Runtimes))
+		for name := range live.Runtimes {
 			names = append(names, name)
 		}
 		sort.Strings(names)
@@ -2224,9 +2254,9 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 			"supportsImages": modelSupportsImages(name),
 			"supportsFiles":  modelSupportsFiles(name),
 		}
-		if rt := s.cfg.Runtimes[name]; rt.MainLLM != nil {
+		if rt := live.Runtimes[name]; rt.MainLLM != nil {
 			defaults := bridgeChatDefaults(rt.MainLLM)
-			entry["chatModel"] = s.chatModelView(r.Context(), rt.MainLLM, defaults)
+			entry["chatModel"] = s.chatModelView(r.Context(), live, rt.MainLLM, defaults)
 			if name == "opencode-go" {
 				entry["supportsImages"] = s.cfg.ModelCatalogs.cachedCatalog(rt).openCodeImages(defaults.ID)
 			}
@@ -2234,7 +2264,7 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 		models = append(models, entry)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"defaultModel": s.defaultModel(),
+		"defaultModel": live.DefaultModel,
 		"models":       models,
 	})
 }

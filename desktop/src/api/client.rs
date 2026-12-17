@@ -833,8 +833,12 @@ impl ApiClient {
     pub async fn subscribe_global_events(
         &self,
         tx: async_channel::Sender<GlobalEvent>,
+        notification_titles: bool,
     ) -> Result<()> {
-        let request = self.request(Method::GET, "/api/chat/events").await?;
+        let mut request = self.request(Method::GET, "/api/chat/events").await?;
+        if notification_titles {
+            request = request.header("X-Tuka-Notification-Titles", "1");
+        }
         let resp = tokio::time::timeout(SESSION_RPC_TIMEOUT, request.send())
             .await?
             .context("connect global events")?;

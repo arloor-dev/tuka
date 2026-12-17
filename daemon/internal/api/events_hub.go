@@ -1,8 +1,10 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"strings"
 	"sync"
@@ -149,6 +151,7 @@ func (s *Server) streamGlobalEvents(w http.ResponseWriter, request *http.Request
 
 	id, ch := s.cfg.Events.subscribeWithScope(AuthScopeFromContext(request.Context()), userID)
 	defer s.cfg.Events.unsubscribe(id)
+	notificationTitles := request.Header.Get("X-Tuka-Notification-Titles") == "1"
 
 	keepalive := time.NewTicker(25 * time.Second)
 	defer keepalive.Stop()
@@ -165,11 +168,39 @@ func (s *Server) streamGlobalEvents(w http.ResponseWriter, request *http.Request
 			if !open {
 				return
 			}
+			if notificationTitles {
+				evt = s.withNotificationTitle(request.Context(), userID, evt)
+			}
 			if err := writeGlobalSSE(w, flusher, evt); err != nil {
 				return
 			}
 		}
 	}
+}
+
+func (s *Server) withNotificationTitle(ctx context.Context, userID string, evt GlobalEvent) GlobalEvent {
+	sid, _ := evt.Payload["sessionId"].(string)
+	if sid == "" || s.cfg.SessionLookup == nil {
+		return evt
+	}
+	switch evt.Type {
+	case "run_finished":
+		if evt.Payload["source"] == "manual_compaction" || evt.Payload["status"] == "cancelled" {
+			return evt
+		}
+	case "user_question_requested":
+	default:
+		return evt
+	}
+	ctx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	title, err := s.cfg.SessionLookup.Title(ctx, s.cfg.AppName, userID, sid)
+	if err == nil && strings.TrimSpace(title) != "" {
+		// EventHub shares the original map with every subscriber.
+		evt.Payload = maps.Clone(evt.Payload)
+		evt.Payload["sessionTitle"] = title
+	}
+	return evt
 }
 
 func writeGlobalSSE(w http.ResponseWriter, flusher http.Flusher, evt GlobalEvent) error {
