@@ -54,36 +54,40 @@ func (l Loader) Plugin(sessions session.Service) (*plugin.Plugin, error) {
 	return plugin.New(plugin.Config{
 		Name: "tuke_workspace_snapshot",
 		BeforeRunCallback: func(ctx agent.InvocationContext) (*genai.Content, error) {
-			return l.ensureSessionSnapshot(ctx, sessions)
+			_, _, err := l.EnsureSessionSnapshot(ctx, sessions)
+			return nil, err
 		},
 	})
 }
 
-func (l Loader) ensureSessionSnapshot(ctx agent.InvocationContext, sessions session.Service) (*genai.Content, error) {
+// EnsureSessionSnapshot freezes instructions and skill metadata together. Return
+// both prompt versions so a request assembled before compaction can replace
+// exactly the workspace part without reloading the files or replaying callbacks.
+func (l Loader) EnsureSessionSnapshot(ctx agent.InvocationContext, sessions session.Service) (previous, current string, err error) {
 	if ctx == nil || sessions == nil {
-		return nil, nil
+		return "", "", nil
 	}
 	sess := ctx.Session()
 	if sess == nil {
-		return nil, nil
+		return "", "", nil
 	}
 	roots := SessionRoots(sess.State(), l.Fallback)
 	if len(roots) > 0 {
 		// Never silently fall back when a bound directory is moved or deleted.
 		if _, err := NormalizeRoots(roots, l.Denied); err != nil {
-			return nil, err
+			return "", "", err
 		}
 	}
 	mark := compactionMark(sess.Events())
-	if existing, ok := loadSessionSnapshot(sess.State()); ok &&
-		slices.Equal(existing.Roots, roots) && existing.CompactionMark == mark {
-		return nil, nil
+	existing, ok := loadSessionSnapshot(sess.State())
+	if ok && slices.Equal(existing.Roots, roots) && existing.CompactionMark == mark {
+		return existing.Prompt, existing.Prompt, nil
 	}
 	loaded := l.Load(roots)
 	snap := makeContextSnapshot(roots, mark, loaded)
 	raw, err := json.Marshal(snap)
 	if err != nil {
-		return nil, err
+		return "", "", err
 	}
 	event := session.NewEvent(ctx, "metadata-workspace-"+ctx.InvocationID())
 	event.Author = "system"
@@ -93,9 +97,9 @@ func (l Loader) ensureSessionSnapshot(ctx agent.InvocationContext, sessions sess
 	event.Actions.StateDelta = map[string]any{contextSnapshotKey: string(raw)}
 	event.CustomMetadata = map[string]any{snapshotMetadataKey: ctx.InvocationID()}
 	if err := sessions.AppendEvent(ctx, sess, event); err != nil {
-		return nil, err
+		return "", "", err
 	}
-	return nil, nil
+	return existing.Prompt, snap.Prompt, nil
 }
 
 func compactionMark(events session.Events) string {

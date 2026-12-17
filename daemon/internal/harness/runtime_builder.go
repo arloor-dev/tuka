@@ -448,6 +448,7 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 		}
 		skillToolsets := []tool.Toolset{agentSkillToolset, workTools}
 		if changed[provider] {
+			stack.LLM.AfterCompaction = agentapp.AfterCompaction(workspaceLoader, services.Sessions, agentSkillToolset)
 			stack.LLM.Steering = steerBroker
 			stack.LLM.ContextEstimator.PDFPages = mediaStore.PDFPages
 		}

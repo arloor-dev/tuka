@@ -2,6 +2,7 @@ package adkbridge
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"iter"
@@ -21,6 +22,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/model/contextusage"
 	"github.com/arloor/tuka/daemon/internal/work"
 	"github.com/arloor/tuka/daemon/internal/workspace"
+	"github.com/glebarez/sqlite"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -28,11 +30,14 @@ import (
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
 	adkmodel "google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/plugin"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/session/compaction"
+	"google.golang.org/adk/v2/session/database"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/functiontool"
+	"google.golang.org/adk/v2/tool/skilltoolset"
 	"google.golang.org/adk/v2/tuka/compactionbridge"
 	"google.golang.org/genai"
 )
@@ -577,6 +582,41 @@ func TestFirstTurnFullRewriteResumesAfterToolWithoutSuffix(t *testing.T) {
 		payload = "large tool result "
 		handoff = "fixture inspected"
 	)
+	db, err := sql.Open(sqlite.DriverName, filepath.Join(t.TempDir(), "session.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	store, err := database.NewSessionService(sqlite.Dialector{Conn: db})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := database.AutoMigrate(store); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	loader := workspace.Loader{Fallback: dir}
+	wsPlugin, err := loader.Plugin(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	skills, err := skilltoolset.New(t.Context(), skilltoolset.Config{Source: loader.SkillSource(nil)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	skillDir := filepath.Join(dir, ".agents", "skills", "fixture")
+	if err := os.MkdirAll(skillDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	editWorkspace := func(version string) error {
+		if err := os.WriteFile(filepath.Join(dir, "AGENTS.md"), []byte("rules-"+version), 0600); err != nil {
+			return err
+		}
+		return os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("---\nname: fixture\ndescription: catalog-"+version+"\n---\nbody"), 0600)
+	}
+	if err := editWorkspace("v1"); err != nil {
+		t.Fatal(err)
+	}
 	backend := &recordingBackend{events: []tukamodel.StreamEvent{
 		{Type: tukamodel.EventToolCallEnd, ToolCall: &tukamodel.ToolCall{ID: "read-1", Name: "read_fixture", Arguments: []byte(`{}`)}},
 		{Type: tukamodel.EventResponseDone, Finish: &tukamodel.Finish{Reason: "tool_call"}},
@@ -585,11 +625,17 @@ func TestFirstTurnFullRewriteResumesAfterToolWithoutSuffix(t *testing.T) {
 	read, err := functiontool.New(functiontool.Config{Name: "read_fixture", Description: "Read the fixture"}, func(agent.Context, struct{}) (map[string]any, error) {
 		reads++
 		if reads == 1 {
+			if err := editWorkspace("v2"); err != nil {
+				return nil, err
+			}
 			backend.events = []tukamodel.StreamEvent{
 				{Type: tukamodel.EventToolCallEnd, ToolCall: &tukamodel.ToolCall{ID: "read-2", Name: "read_fixture", Arguments: []byte(`{}`)}},
 				{Type: tukamodel.EventResponseDone, Finish: &tukamodel.Finish{Reason: "tool_call"}},
 			}
 			return map[string]any{"content": strings.Repeat(payload, 2000)}, nil
+		}
+		if err := editWorkspace("v3"); err != nil {
+			return nil, err
 		}
 		backend.events = []tukamodel.StreamEvent{
 			{Type: tukamodel.EventTextStart},
@@ -611,16 +657,23 @@ func TestFirstTurnFullRewriteResumesAfterToolWithoutSuffix(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var anomalies []PromptCacheAnomaly
 	main := &Bridge{
 		Backend: backend, DefaultModel: "fixture-model", Summary: summary, CacheSafeForkCompaction: true,
-		ContextEstimator: &contextusage.Estimator{}, CompactionThreshold: 1200,
+		ContextEstimator: &contextusage.Estimator{}, CompactionThreshold: 4096,
+		AfterCompaction: agentapp.AfterCompaction(loader, store, skills),
+		OnCacheAnomaly:  func(a PromptCacheAnomaly) { anomalies = append(anomalies, a) },
 	}
-	root, err := llmagent.New(llmagent.Config{Name: "main", Model: main, Tools: []tool.Tool{read}})
+	root, err := agentapp.New(agentapp.Config{
+		Name: "main", Instruction: "static instruction", Model: main, Tools: []tool.Tool{read},
+		Toolsets: []tool.Toolset{skills}, BeforeModelCallbacks: []llmagent.BeforeModelCallback{loader.BeforeModel, work.BeforeModel},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	run, err := runner.New(runner.Config{
-		AppName: "testapp", Agent: root, SessionService: session.InMemoryService(), AutoCreateSession: true,
+		AppName: "testapp", Agent: root, SessionService: store, AutoCreateSession: true,
+		PluginConfig: runner.PluginConfig{Plugins: []*plugin.Plugin{wsPlugin}},
 		Compaction: compactionbridge.RunnerConfig(&compaction.Config{
 			TokenThreshold: main.CompactionThreshold, EventRetentionSize: 0, Summarizer: summarizer,
 		}),
@@ -628,7 +681,7 @@ func TestFirstTurnFullRewriteResumesAfterToolWithoutSuffix(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, err := range run.Run(t.Context(), "user", "session", genai.NewContentFromText(task, genai.RoleUser), agent.RunConfig{MaxLLMCalls: 3}) {
+	for _, err := range run.Run(work.Begin(t.Context(), nil), "user", "session", genai.NewContentFromText(task, genai.RoleUser), agent.RunConfig{MaxLLMCalls: 3}) {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -674,6 +727,40 @@ func TestFirstTurnFullRewriteResumesAfterToolWithoutSuffix(t *testing.T) {
 		!reflect.DeepEqual(first.Tools, next.Tools) || first.PromptCacheKey == "" || first.PromptCacheKey != next.PromptCacheKey ||
 		next.Messages[len(prefix)].Role != "assistant" || slices.ContainsFunc(next.Messages, func(m tukamodel.Message) bool { return m.Content == compactionbridge.ContinuationPrompt }) {
 		t.Fatal("post-compaction prefix changed or continuation leaked into history")
+	}
+
+	// The fork uses v1. The very first resumed call must already use v2.
+	// Neither a subsequent tool step nor reopening the session may pick up v3.
+	for _, err := range run.Run(work.Begin(t.Context(), nil), "user", "session", genai.NewContentFromText("follow up", genai.RoleUser), agent.RunConfig{}) {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := backend.requests[0].Messages[0].Content
+	if !strings.Contains(before, "rules-v1") || !strings.Contains(before, "catalog-v1") || summaryBackend.request.Messages[0].Content != before {
+		t.Fatal("summary fork did not retain the original system prefix")
+	}
+	want := strings.NewReplacer("rules-v1", "rules-v2", "catalog-v1", "catalog-v2").Replace(before)
+	for i, req := range backend.requests[1:] {
+		if req.Messages[0].Content != want || req.PromptCacheKey != first.PromptCacheKey || !reflect.DeepEqual(req.Tools, first.Tools) {
+			t.Errorf("resumed call %d has a stale or unstable workspace prefix", i+1)
+		}
+	}
+	if len(anomalies) != 0 {
+		t.Errorf("unexpected cache anomaly after foreground compaction: %s", anomalies[0].Code)
+	}
+	stored, err := store.Get(t.Context(), &session.GetRequest{AppName: "testapp", UserID: "user", SessionID: "session"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var snapshots int
+	for e := range stored.Session.Events().All() {
+		if workspace.IsSnapshot(e) {
+			snapshots++
+		}
+	}
+	if snapshots != 2 || len(summaryBackend.requests) != 1 {
+		t.Fatalf("got %d snapshots and %d summaries, want 2 and 1", snapshots, len(summaryBackend.requests))
 	}
 }
 

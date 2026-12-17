@@ -8,7 +8,6 @@ import (
 	"sort"
 	"strings"
 
-	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/skilltoolset"
 	"google.golang.org/adk/v2/tool/skilltoolset/skill"
 )
@@ -110,7 +109,7 @@ func (s *filteredSkillSource) LoadResource(ctx context.Context, name, relPath st
 
 const skillSystemInstruction = `技能按需渐进加载：仅当任务确实适用或用户指定时，先调用 load_skill(name="<SKILL_NAME>") 读取完整说明并简短告知用户，再按需用 load_skill_resource 读取 references/assets/scripts。勿把技能列表当成必做任务。`
 
-func newSkillToolset(ctx context.Context, source skill.Source) (tool.Toolset, error) {
+func newSkillToolset(ctx context.Context, source skill.Source) (*skilltoolset.SkillToolset, error) {
 	result, err := skilltoolset.New(ctx, skilltoolset.Config{
 		Source:            source,
 		SystemInstruction: skillSystemInstruction,

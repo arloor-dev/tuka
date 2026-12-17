@@ -68,6 +68,9 @@ type Bridge struct {
 	Summary                 *Bridge
 	Worker                  *Bridge // shares the main model, with its own execution effort
 	Steering                *hitl.SteerBroker
+	// AfterCompaction refreshes the assembled request after a foreground
+	// summary commits, before consuming steering and measuring the new prefix.
+	AfterCompaction func(agent.InvocationContext, *model.LLMRequest) error
 	// Observer, when set, receives one notification per completed
 	// GenerateContent call for observability. Nil disables reporting.
 	Observer CallObserver
@@ -309,6 +312,12 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 		if err := ctx.Err(); err != nil {
 			yield(nil, contracts.ContextError("model request", err))
 			return
+		}
+		if compactResult.Compacted && b.AfterCompaction != nil {
+			if err := b.AfterCompaction(ic, request); err != nil {
+				yield(nil, fmt.Errorf("refresh request after compaction: %w", err))
+				return
+			}
 		}
 		if b.Steering != nil && !hitl.TurnInterruptSteer(ctx) && ic != nil && ic.Session() != nil {
 			sess := ic.Session()
