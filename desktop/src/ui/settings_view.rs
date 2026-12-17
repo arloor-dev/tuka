@@ -901,6 +901,7 @@ impl SettingsInputs {
         {
             key.update(cx, |s, cx| {
                 s.set_value("", window, cx);
+                s.set_masked(true, window, cx);
                 s.set_placeholder(placeholder, window, cx);
             });
         }
@@ -914,6 +915,7 @@ impl SettingsInputs {
         };
         self.feishu_app_secret.update(cx, |s, cx| {
             s.set_value("", window, cx);
+            s.set_masked(true, window, cx);
             s.set_placeholder(secret_placeholder, window, cx);
         });
         self.feishu_app_id.update(cx, |s, cx| {
@@ -985,6 +987,7 @@ impl SettingsInputs {
         });
         self.remote_relay_access_token.update(cx, |s, cx| {
             s.set_value("", window, cx);
+            s.set_masked(true, window, cx);
             let hint = if tunnel.has_access_token {
                 format!("已配置（{}），留空保持不变", tunnel.access_token_masked)
             } else {
@@ -1323,6 +1326,36 @@ fn render_copyable_path_box(
         .into_any_element()
 }
 
+/// Attaches a password reveal/hide suffix button that immediately refreshes the
+/// host window so both the masked text and the eye icon update on the same click.
+/// Hidden while the field is empty so redacted saved-key placeholders never show
+/// a non-functional reveal icon.
+pub fn with_secret_mask_toggle(input: Input, state: &Entity<InputState>, cx: &App) -> Input {
+    if state.read(cx).value().is_empty() {
+        return input;
+    }
+    let masked = state.read(cx).presentation().is_masked();
+    let label = if masked { "显示明文" } else { "隐藏明文" };
+    let state_for_click = state.clone();
+    input.suffix(
+        Button::new(("secret-toggle-mask", state.entity_id()))
+            .icon(if masked {
+                IconName::Eye
+            } else {
+                IconName::EyeOff
+            })
+            .accessibility_label(label)
+            .tooltip(label)
+            .xsmall()
+            .text()
+            .tab_stop(false)
+            .on_click(move |_, window, cx| {
+                state_for_click.update(cx, |s, cx| s.toggle_masked(window, cx));
+                window.refresh();
+            }),
+    )
+}
+
 pub fn render_labeled_input(
     id: &str,
     label: &str,
@@ -1341,7 +1374,7 @@ pub fn render_labeled_input(
             // macOS maps it to NSTextContentTypePassword and spawns SafariPlatformSupport's
             // persistent "AutoFill (Tuka)" helper popup. InputState::masked(true) alone still
             // exposes Role::PasswordInput for screen readers & redacted accessibility reads.
-            input = input.mask_toggle();
+            input = with_secret_mask_toggle(input, state, cx);
         } else {
             input = input.content_type(ct);
         }
@@ -6257,8 +6290,11 @@ pub fn render_remote_panel<T: 'static>(
                 ),
         );
     } else {
-        token_field =
-            token_field.child(Input::new(&inputs.remote_relay_access_token).mask_toggle());
+        token_field = token_field.child(with_secret_mask_toggle(
+            Input::new(&inputs.remote_relay_access_token),
+            &inputs.remote_relay_access_token,
+            cx,
+        ));
     }
     relay_form = relay_form.child(token_field);
     if !tunnel_cfg.instance_id.is_empty() {

@@ -684,6 +684,10 @@ impl TukaApp {
             &settings_inputs.feishu_app_id,
             &settings_inputs.feishu_app_secret,
             &settings_inputs.feishu_allowed_groups,
+            &settings_inputs.remote_addr,
+            &settings_inputs.remote_public_url,
+            &settings_inputs.remote_relay_url,
+            &settings_inputs.remote_relay_access_token,
             &settings_inputs.sched_name,
             &settings_inputs.sched_time,
         ] {

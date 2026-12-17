@@ -540,11 +540,12 @@ impl TukaApp {
             form._changes.push(cx.subscribe_in(
                 submit_input,
                 window,
-                |a, _, event: &InputEvent, _, cx| {
-                    if matches!(event, InputEvent::PressEnter { .. }) && a.instances.task.is_none()
-                    {
+                |a, _, event: &InputEvent, _, cx| match event {
+                    InputEvent::Change => cx.notify(),
+                    InputEvent::PressEnter { .. } if a.instances.task.is_none() => {
                         a.submit_instance(true, cx);
                     }
+                    _ => {}
                 },
             ));
         }
@@ -1205,7 +1206,11 @@ impl TukaApp {
                     v_flex()
                         .gap_1()
                         .child(render_field_label("实例 Token", cx))
-                        .child(Input::new(&f.token).mask_toggle()),
+                        .child(crate::ui::settings_view::with_secret_mask_toggle(
+                            Input::new(&f.token),
+                            &f.token,
+                            cx,
+                        )),
                 )
                 .child(render_checkbox_row(
                     "remember",
