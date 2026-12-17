@@ -477,7 +477,12 @@ pub struct SessionViewModel {
     partial_by_response: HashMap<String, usize>,
     /// Monotonic revision bumped on every mutation to `turns` or tool results.
     revision: u64,
+    // Revisions after this one only appended to the already visible last text segment.
+    last_structural_revision: u64,
 }
+
+// (turn, segment) -> byte length before the first delta in this batch.
+type PendingMarkdown = HashMap<(usize, usize), usize>;
 
 impl SessionViewModel {
     pub fn revision(&self) -> u64 {
@@ -504,6 +509,11 @@ impl SessionViewModel {
 
     fn bump_revision(&mut self) {
         self.revision = self.revision.wrapping_add(1);
+        self.last_structural_revision = self.revision;
+    }
+
+    pub fn only_tail_text_since(&self, revision: u64) -> bool {
+        self.last_structural_revision <= revision && revision < self.revision
     }
 
     #[cfg(test)]
@@ -531,9 +541,7 @@ impl SessionViewModel {
             running,
             ..Self::default()
         };
-        for event in events {
-            vm.apply_event(event);
-        }
+        vm.apply_events(events);
         vm
     }
 
@@ -738,12 +746,40 @@ impl SessionViewModel {
         "正在分析任务与仓库上下文…".into()
     }
 
+    #[cfg(any(test, feature = "timeline-bench"))]
     pub fn apply_event(&mut self, event: &EventView) {
+        self.apply_events([event]);
+    }
+
+    /// Preserve event ordering, ID dedup, usage and tool updates. Only defer the
+    /// derived Markdown blocks; a reset or canonical event can move/remove turns.
+    pub fn apply_events<'a>(&mut self, events: impl IntoIterator<Item = &'a EventView>) {
+        let mut dirty = PendingMarkdown::new();
+        for event in events {
+            if !event.partial || event.reset {
+                self.flush_markdown(&mut dirty);
+            }
+            self.apply_one(event, &mut dirty);
+        }
+        self.flush_markdown(&mut dirty);
+    }
+
+    fn flush_markdown(&mut self, dirty: &mut PendingMarkdown) {
+        for ((turn, segment), start) in dirty.drain() {
+            match &mut self.turns[turn].segments[segment] {
+                TurnSegment::Thinking(doc) | TurnSegment::Text(doc) => doc.parse_from(start),
+                _ => unreachable!("only markdown segments are buffered"),
+            }
+        }
+    }
+
+    fn apply_one(&mut self, event: &EventView, dirty: &mut PendingMarkdown) {
         if event.reset && event.partial && event.response_id.is_empty() {
             return;
         }
         // Stamp every affected response with the same revision, even for
         // a batch of parallel results or a partial replaced in place.
+        let structural = self.last_structural_revision;
         self.bump_revision();
         // ADK reuses the final event ID for every delta in a streamed response.
         // Only canonical snapshots enter the dedup set; otherwise the first
@@ -780,7 +816,9 @@ impl SessionViewModel {
         }
 
         if event.partial {
-            self.apply_partial(event);
+            if self.apply_partial(event, dirty) {
+                self.last_structural_revision = structural;
+            }
         } else {
             self.apply_canonical(event);
         }
@@ -834,7 +872,7 @@ impl SessionViewModel {
         }
     }
 
-    fn apply_partial(&mut self, event: &EventView) {
+    fn apply_partial(&mut self, event: &EventView, dirty: &mut PendingMarkdown) -> bool {
         if !event.response_id.is_empty()
             && event
                 .parts
@@ -844,29 +882,40 @@ impl SessionViewModel {
                 !turn.partial && turn.response_id == event.response_id && turn.is_compaction()
             })
         {
-            return;
+            return false;
         }
         let resp_key = response_identity(event);
         if let Some(&idx) = self.partial_by_response.get(&resp_key)
             && idx < self.turns.len()
             && self.turns[idx].partial
         {
+            let last = idx + 1 == self.turns.len();
             let turn = &mut self.turns[idx];
+            let append = last
+                && !turn.is_user()
+                && !turn.is_compaction()
+                && event.error.is_none()
+                && turn.error.is_none()
+                && event.usage.is_none()
+                && !event.parts.is_empty()
+                && event.parts.iter().all(|p| p.part_type == "text")
+                && matches!(turn.segments.last(), Some(TurnSegment::Text(doc)) if !doc.raw_text().trim_start().is_empty());
             turn.activity_revision = self.revision;
-            apply_parts_incremental(turn, &event.parts);
+            apply_parts_incremental(turn, idx, &event.parts, dirty);
             if event.usage.is_some() {
                 turn.usage = event.usage.clone();
             }
             if event.error.is_some() {
                 turn.error = event.error.clone();
             }
-            return;
+            return append;
         }
         let mut turn = DisplayTurn::new(event, format!("partial:{resp_key}"), self.revision);
-        apply_parts_incremental(&mut turn, &event.parts);
         let idx = self.turns.len();
+        apply_parts_incremental(&mut turn, idx, &event.parts, dirty);
         self.turns.push(turn);
         self.partial_by_response.insert(resp_key, idx);
+        false
     }
 
     fn apply_canonical(&mut self, event: &EventView) {
@@ -1143,33 +1192,42 @@ fn response_identity(event: &EventView) -> String {
     }
 }
 
-fn apply_parts_incremental(turn: &mut DisplayTurn, parts: &[EventPart]) {
+fn apply_parts_incremental(
+    turn: &mut DisplayTurn,
+    idx: usize,
+    parts: &[EventPart],
+    dirty: &mut PendingMarkdown,
+) {
     let is_user = turn.is_user();
     for part in parts {
         match part.part_type.as_str() {
-            "thinking" => {
-                if !is_user && !part.text.is_empty() {
-                    if let Some(TurnSegment::Thinking(doc)) = turn.segments.last_mut() {
-                        doc.push_delta(&part.text);
-                    } else {
-                        let mut doc = IncrementalMarkdownDoc::new();
-                        doc.push_delta(&part.text);
-                        turn.segments.push(TurnSegment::Thinking(doc));
-                    }
-                }
-            }
-            "text" => {
-                if !part.text.is_empty() {
-                    if is_user {
+            "thinking" | "text" if !part.text.is_empty() => {
+                let thinking = part.part_type == "thinking";
+                if is_user {
+                    if !thinking {
                         turn.user_text.push_str(&part.text);
-                    } else if let Some(TurnSegment::Text(doc)) = turn.segments.last_mut() {
-                        doc.push_delta(&part.text);
-                    } else {
-                        let mut doc = IncrementalMarkdownDoc::new();
-                        doc.push_delta(&part.text);
-                        turn.segments.push(TurnSegment::Text(doc));
                     }
+                    continue;
                 }
+                if !matches!(
+                    (thinking, turn.segments.last()),
+                    (true, Some(TurnSegment::Thinking(_))) | (false, Some(TurnSegment::Text(_)))
+                ) {
+                    let doc = IncrementalMarkdownDoc::new();
+                    turn.segments.push(if thinking {
+                        TurnSegment::Thinking(doc)
+                    } else {
+                        TurnSegment::Text(doc)
+                    });
+                }
+                let segment = turn.segments.len() - 1;
+                let (TurnSegment::Thinking(doc) | TurnSegment::Text(doc)) =
+                    &mut turn.segments[segment]
+                else {
+                    unreachable!()
+                };
+                dirty.entry((idx, segment)).or_insert(doc.raw_text().len());
+                doc.append_unparsed(&part.text);
             }
             "hosted_tool_status" => {
                 let prev_len = turn.hosted_tools.len();
@@ -1368,6 +1426,84 @@ mod tests {
             text: t.into(),
             ..text_part("")
         }
+    }
+
+    #[test]
+    fn batch_flushes_once_per_segment_and_preserves_event_boundaries() {
+        let mut vm = SessionViewModel::new("batch");
+        let partial = |id, part| make_event(id, id, "i", "assistant", true, false, vec![part]);
+        let mut a = partial("a", text_part("你"));
+        a.usage = Some(UsageView {
+            total_tokens: 17,
+            ..Default::default()
+        });
+        vm.apply_events(&[
+            a,
+            partial("b", text_part("另一条")),
+            partial("a", text_part("好")),
+            partial("a", thinking_part("考虑")),
+            partial("a", thinking_part("中")),
+            partial("a", text_part("后续")),
+        ]);
+        assert_eq!(vm.revision(), 6);
+        assert_eq!(vm.turns[0].usage.as_ref().unwrap().total_tokens, 17);
+        let [
+            TurnSegment::Text(first),
+            TurnSegment::Thinking(thinking),
+            TurnSegment::Text(last),
+        ] = vm.turns[0].segments.as_slice()
+        else {
+            panic!()
+        };
+        for (doc, text) in [(first, "你好"), (thinking, "考虑中"), (last, "后续")] {
+            assert_eq!(doc.stream_flushes, 1);
+            assert_eq!(
+                doc.tail_blocks(),
+                crate::markdown::incremental::parse_blocks(text)
+            );
+        }
+        vm.apply_events(&[
+            partial("b", text_part("回复")),
+            make_event("a", "a", "i", "assistant", true, true, vec![]),
+            partial("b", text_part("。")),
+            partial("a", text_part("重试")),
+            make_event(
+                "a",
+                "a",
+                "i",
+                "assistant",
+                false,
+                false,
+                vec![text_part("最终")],
+            ),
+        ]);
+        let TurnSegment::Text(doc) = &vm.turns[0].segments[0] else {
+            panic!()
+        };
+        assert_eq!(doc.raw_text(), "另一条回复。");
+        assert!(!vm.turns[1].partial);
+    }
+
+    #[test]
+    fn tail_revision_stops_at_non_tail_and_structural_changes() {
+        let mut vm = SessionViewModel::new("batch");
+        let delta = |id, part| make_event(id, id, "i", "assistant", true, false, vec![part]);
+        vm.apply_events(&[delta("a", text_part("A")), delta("b", text_part(" "))]);
+        let blank = vm.revision();
+        vm.apply_event(&delta("b", text_part("B")));
+        assert!(!vm.only_tail_text_since(blank));
+        let first = vm.revision();
+        vm.apply_events(&[delta("b", text_part("1")), delta("b", text_part("2"))]);
+        assert!(vm.only_tail_text_since(first));
+        vm.apply_events(&[delta("a", text_part("older")), delta("b", text_part("3"))]);
+        assert!(!vm.only_tail_text_since(first));
+        assert!(vm.only_tail_text_since(vm.revision() - 1));
+        let last = vm.revision();
+        vm.apply_events(&[
+            delta("b", thinking_part("思考")),
+            delta("b", text_part("新段")),
+        ]);
+        assert!(!vm.only_tail_text_since(last));
     }
 
     #[test]

@@ -4,8 +4,7 @@ type CopyRows = Rc<dyn Fn(std::ops::Range<usize>, &App) -> String>;
 use crate::markdown::incremental::MdBlock;
 use crate::ui::markdown_view::{self, BlockSlice};
 use gpui::{
-    AppContext as _, Context, FollowMode, ListAlignment, ListState, Pixels, Render, ScrollHandle,
-    Window,
+    AppContext as _, Context, FollowMode, ListAlignment, ListState, Pixels, Render, Window,
 };
 use std::sync::OnceLock;
 
@@ -75,6 +74,8 @@ impl ChatTimelineView {
 }
 impl Render for ChatTimelineView {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(feature = "timeline-bench")]
+        super::bench::TIMELINE_RENDERS.set(super::bench::TIMELINE_RENDERS.get() + 1);
         let row = self.row.clone();
         let state = self.state.clone();
         let selection = self.selection.clone();
@@ -143,6 +144,8 @@ pub struct TimelineRowPlan {
     pub selection: TimelineSelection,
     revision: Option<(u64, usize, bool, bool, ConversationStepsMode)>,
     rows: Vec<TimelineRow>,
+    // Cursor into the last assistant document at the preceding layout.
+    tail: Option<TailCursor>,
     pub state: Option<ListState>,
     metrics: Option<(Pixels, f32)>,
 }
@@ -163,17 +166,103 @@ fn identity(item: &TimelineItem) -> (usize, usize) {
     }
 }
 
+#[derive(Clone, Copy)]
+struct TailCursor {
+    item: usize,
+    body_index: usize,
+    first_block: usize,
+    fence_start: Option<usize>,
+    first_row: usize,
+}
+
+impl TimelineRowPlan {
+    /// Prove the entire mutable suffix (including padding on the preceding row)
+    /// is below the viewport. Unknown measurements are not evidence of invisibility.
+    pub fn tail_below_viewport(&self, vm: &SessionViewModel, cx: &App) -> bool {
+        let (Some(state), Some(tail), Some((rev, len, running, false, _))) =
+            (&self.state, self.tail, self.revision)
+        else {
+            return false;
+        };
+        if self.session != vm.session_id
+            || len != vm.turns.len()
+            || running != vm.running
+            || !vm.only_tail_text_since(rev)
+            || state.is_following_tail()
+            || state.is_scrollbar_dragging()
+            || self.selection.has_selection(cx)
+        {
+            return false;
+        }
+        let viewport = state.viewport_bounds();
+        if viewport.size.height <= px(0.) {
+            return false;
+        }
+        for i in state.logical_scroll_top().item_ix..tail.first_row.saturating_sub(1) {
+            let Some(bounds) = state.bounds_for_item(i) else {
+                return false;
+            };
+            if bounds.bottom() >= viewport.bottom() {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn tail_cursor(&self, items: &[TimelineItem], vm: &SessionViewModel) -> Option<TailCursor> {
+        let row = self.rows.last()?;
+        if row.item + 1 != items.len() || !matches!(row.key.part, Part::Block(..)) {
+            return None;
+        }
+        let TimelineItem::AssistantBody {
+            turn_idx, seg_idx, ..
+        } = items[row.item]
+        else {
+            return None;
+        };
+        let turn = &vm.turns[turn_idx];
+        if !turn.partial || turn_idx + 1 != vm.turns.len() || seg_idx + 1 != turn.segments.len() {
+            return None;
+        }
+        let TurnSegment::Text(doc) = &turn.segments[seg_idx] else {
+            return None;
+        };
+        let first_block = doc.committed_blocks().len();
+        // All rows before this boundary are frozen, including headers.
+        let first_row = self.rows.partition_point(|r| {
+            r.item < row.item
+                || match r.key.part {
+                    Part::Block(b, _) => b < first_block,
+                    _ => true,
+                }
+        });
+        Some(TailCursor {
+            item: row.item,
+            body_index: row.key.segment,
+            first_block,
+            fence_start: doc.literal_fence_start(),
+            first_row,
+        })
+    }
+}
+
 fn build_rows(
     plan: &TimelinePlanCache,
     vm: &SessionViewModel,
     running: bool,
     overrides: &HashMap<String, bool>,
     steps_mode: ConversationStepsMode,
+    resume: Option<TailCursor>,
 ) -> Vec<TimelineRow> {
     let mut rows = Vec::new();
     let mut last_body_turn = None;
     let mut body_index = 0;
-    for (i, item) in plan.items.iter().enumerate() {
+    for (i, item) in plan
+        .items
+        .iter()
+        .enumerate()
+        .skip(resume.map_or(0, |r| r.item))
+    {
         if matches!(item, TimelineItem::ReplyUsageFooter(_))
             && i > 0
             && matches!(
@@ -207,7 +296,7 @@ fn build_rows(
             } else {
                 body_index = 0;
             }
-            body_index
+            resume.map_or(body_index, |r| r.body_index)
         } else {
             segment
         };
@@ -345,7 +434,7 @@ fn build_rows(
         } = item
             && let TurnSegment::Text(doc) = &turn.segments[segment]
         {
-            if plan.show_headers[i] {
+            if resume.is_none() && plan.show_headers[i] {
                 add(Part::Header, None, 0);
             }
             for (b, block) in doc
@@ -353,6 +442,7 @@ fn build_rows(
                 .iter()
                 .chain(doc.tail_blocks())
                 .enumerate()
+                .skip(resume.map_or(0, |r| r.first_block))
             {
                 let version = if turn.partial && b >= doc.committed_blocks().len() {
                     vm.revision()
@@ -370,9 +460,22 @@ fn build_rows(
                     }
                     _ => 1,
                 };
-                let scroll = (pieces > 1).then(ScrollHandle::new);
-                let mut offset = 0;
-                for k in 0..pieces {
+                // Keep one horizontal scroll handle, including newly appended slices.
+                let prior = resume
+                    .and_then(|r| plan.rows.rows.get(r.first_row))
+                    .filter(|row| matches!(row.key.part, Part::Block(block, _) if block == b))
+                    .and_then(|row| row.slice.as_ref())
+                    .filter(|s| {
+                        pieces > 1
+                            && s.index < pieces
+                            && s.code_range.is_some() == matches!(block, MdBlock::CodeBlock { .. })
+                    });
+                let scroll =
+                    (pieces > 1).then(|| prior.map(|s| s.scroll.clone()).unwrap_or_default());
+                let mut offset = prior
+                    .and_then(|s| s.code_range.as_ref())
+                    .map_or(0, |r| r.start);
+                for k in prior.map_or(0, |s| s.index)..pieces {
                     let code_range = if pieces > 1
                         && let MdBlock::CodeBlock { code, .. } = block
                     {
@@ -423,6 +526,8 @@ fn build_rows(
             );
         }
     }
+    #[cfg(feature = "timeline-bench")]
+    super::bench::PLANNED_ROWS.set(super::bench::PLANNED_ROWS.get() + rows.len());
     rows
 }
 
@@ -468,8 +573,33 @@ impl TimelinePlanCache {
         let key = (vm.revision(), vm.turns.len(), running, notice, steps_mode);
         let same = self.rows.session == vm.session_id && self.rows.state.is_some();
         if !same || self.rows.revision != Some(key) {
-            let mut next = build_rows(self, vm, running, overrides, steps_mode);
-            let count = next.len() + usize::from(notice);
+            let mut resume = self.rows.tail.filter(|_| {
+                same && self
+                    .rows
+                    .revision
+                    .is_some_and(|(rev, len, run, old_notice, mode)| {
+                        vm.only_tail_text_since(rev)
+                            && len == vm.turns.len()
+                            && run == running
+                            && !notice
+                            && !old_notice
+                            && mode == steps_mode
+                    })
+            });
+            // For a continuing literal fence, only the last 50-line slice can grow.
+            // Any parser fallback, closing fence or table width change revisits the block.
+            if let Some(cursor) = &mut resume
+                && let Some(start) = cursor.fence_start
+                && let Some(TurnSegment::Text(doc)) =
+                    vm.turns.last().and_then(|t| t.segments.last())
+                && doc.literal_fence_start() == Some(start)
+                && self.rows.rows.last().is_some_and(|r| r.slice.is_some())
+            {
+                cursor.first_row = self.rows.rows.len() - 1;
+            }
+            let base = resume.map_or(0, |r| r.first_row);
+            let mut next = build_rows(self, vm, running, overrides, steps_mode, resume);
+            let count = base + next.len() + usize::from(notice);
             if !same {
                 self.rows.selection = Default::default();
                 let overdraw = (height * 0.75).clamp(px(400.), px(1200.));
@@ -480,7 +610,13 @@ impl TimelinePlanCache {
                 self.rows.session.clone_from(&vm.session_id);
             } else {
                 let state = self.rows.state.as_ref().unwrap();
-                let old = &self.rows.rows;
+                let old = &self.rows.rows[base..];
+                // A newly appended block moves bottom padding off the frozen last row.
+                if base > 0 && old.is_empty() != next.is_empty() {
+                    state.remeasure_items(base - 1..base);
+                    #[cfg(feature = "timeline-bench")]
+                    super::bench::INVALIDATED.set(super::bench::INVALIDATED.get() + 1);
+                }
                 let prefix = old
                     .iter()
                     .zip(&next)
@@ -493,19 +629,24 @@ impl TimelinePlanCache {
                     .take_while(|(a, b)| a.key == b.key)
                     .count();
                 if old.len() != prefix + suffix || next.len() != prefix + suffix {
+                    let changed = base + prefix..base + old.len() - suffix;
                     self.rows
                         .selection
-                        .splice(prefix..old.len() - suffix, next.len() - prefix - suffix);
+                        .splice(changed.clone(), next.len() - prefix - suffix);
                     let anchor = state.logical_scroll_top();
-                    let inside = (prefix..old.len() - suffix).contains(&anchor.item_ix);
+                    let inside = changed.contains(&anchor.item_ix);
                     let restore = if inside && !state.is_following_tail() {
-                        next.iter().position(|r| r.key == old[anchor.item_ix].key)
+                        next.iter()
+                            .position(|r| r.key == old[anchor.item_ix - base].key)
                     } else {
                         None
                     };
-                    state.splice(prefix..old.len() - suffix, next.len() - prefix - suffix);
+                    state.splice(changed, next.len() - prefix - suffix);
                     if let Some(item_ix) = restore {
-                        state.scroll_to(gpui::ListOffset { item_ix, ..anchor });
+                        state.scroll_to(gpui::ListOffset {
+                            item_ix: base + item_ix,
+                            ..anchor
+                        });
                     }
                 }
                 let len = state.item_count();
@@ -513,31 +654,50 @@ impl TimelinePlanCache {
                     state.splice(len.min(count)..len, count.saturating_sub(len));
                 }
                 let end = next.len();
+                // Restore the handle once per block; newly inserted slices must
+                // inherit the same offset even if their own key has no match.
+                let mut shared_scroll: Option<gpui::ScrollHandle> = None;
                 for (idx, row) in next.iter_mut().enumerate() {
                     let prev_idx = if idx < prefix {
-                        idx
+                        Some(idx)
                     } else if idx >= end - suffix {
-                        old.len() - (end - idx)
+                        Some(old.len() - (end - idx))
                     } else {
-                        continue;
+                        None
                     };
+                    if let Some(slice) = &mut row.slice {
+                        if slice.index == 0 || idx == 0 {
+                            if let Some(prev) = prev_idx.and_then(|i| old[i].slice.as_ref())
+                                && slice.code_range.is_some() == prev.code_range.is_some()
+                            {
+                                slice.scroll = prev.scroll.clone();
+                            }
+                            shared_scroll = Some(slice.scroll.clone());
+                        } else if let Some(scroll) = &shared_scroll {
+                            slice.scroll = scroll.clone();
+                        }
+                    }
+                    let Some(prev_idx) = prev_idx else { continue };
                     let prev = &old[prev_idx];
                     // The bottom padding moves from the last block to the
                     // footer even when the committed block itself is unchanged.
                     if row.version != prev.version
                         || (idx + 1 == end) != (prev_idx + 1 == old.len())
                     {
-                        state.remeasure_items(idx..idx + 1);
+                        state.remeasure_items(base + idx..base + idx + 1);
                         #[cfg(feature = "timeline-bench")]
                         super::bench::INVALIDATED.set(super::bench::INVALIDATED.get() + 1);
-                    }
-                    if let (Some(a), Some(b)) = (&mut row.slice, &prev.slice) {
-                        a.scroll = b.scroll.clone();
                     }
                 }
             }
             self.rows.revision = Some(key);
-            self.rows.rows = next;
+            if base == 0 {
+                self.rows.rows = next;
+            } else {
+                self.rows.rows.truncate(base);
+                self.rows.rows.extend(next);
+            }
+            self.rows.tail = self.rows.tail_cursor(&self.items, vm);
         }
         self.rows.state.clone().unwrap()
     }
@@ -545,7 +705,7 @@ impl TimelinePlanCache {
     pub fn touched_count(&mut self, vm: &SessionViewModel) -> usize {
         if let Some((sid, rev, count)) = &self.rows.touched
             && sid == &vm.session_id
-            && *rev == vm.revision()
+            && (*rev == vm.revision() || vm.only_tail_text_since(*rev))
         {
             return *count;
         }
@@ -899,6 +1059,145 @@ mod tests {
             ConversationStepsMode::Default,
             px(800.),
         )
+    }
+
+    #[test]
+    fn incremental_rows_match_cold_plan_across_slice_and_segment_boundaries() {
+        let mut vm = model(json!([
+            {"author":"user", "parts":[{"type":"text","text":"任务"}]},
+            {"author":"assistant","partial":true,"responseId":"r","parts":[
+                {"type":"text","text":"前言"},{"type":"thinking","text":"思考"},
+                {"type":"tool_call","callId":"x","name":"Read"},
+                {"type":"text","text":"后文\n\n"}]}
+        ]));
+        let mut plan = TimelinePlanCache::default();
+        let state = sync(&mut plan, &vm);
+        let delta = |text: &str| {
+            serde_json::from_value(json!({
+                "author":"assistant","partial":true,"responseId":"r",
+                "parts":[{"type":"text","text":text}]
+            }))
+            .unwrap()
+        };
+        let check = |plan: &mut TimelinePlanCache, vm: &SessionViewModel| {
+            let mut cold = TimelinePlanCache::default();
+            assert_eq!(
+                sync(plan, vm).item_count(),
+                sync(&mut cold, vm).item_count()
+            );
+            for (a, b) in plan.rows.rows.iter().zip(&cold.rows.rows) {
+                assert_eq!(a.key, b.key);
+                assert_eq!(a.item, b.item);
+                assert_eq!(
+                    a.slice.as_ref().map(|s| (s.index, &s.code_range)),
+                    b.slice.as_ref().map(|s| (s.index, &s.code_range))
+                );
+            }
+            assert_eq!(
+                plan.selection_text(vm, 0..usize::MAX),
+                cold.selection_text(vm, 0..usize::MAX)
+            );
+        };
+        let anchor = gpui::ListOffset {
+            item_ix: 1,
+            offset_in_item: px(3.),
+        };
+        state.scroll_to(anchor);
+        vm.apply_event(&delta("正文"));
+        vm.apply_event(&delta("。\n\n```rust\n"));
+        check(&mut plan, &vm);
+        let mut stable = None;
+        for i in 1..=151 {
+            vm.apply_event(&delta(&format!("let 值 = {i};\n")));
+            check(&mut plan, &vm);
+            if i == 101 {
+                let first = plan.rows.rows.len() - 3;
+                stable = Some((first, plan.rows.rows[first].version));
+                plan.rows.rows[first]
+                    .slice
+                    .as_ref()
+                    .unwrap()
+                    .scroll
+                    .set_offset(gpui::point(px(-17.), px(0.)));
+            }
+        }
+        let (first, version) = stable.unwrap();
+        assert_eq!(plan.rows.rows[first].version, version);
+        assert_eq!(
+            plan.selection_text(&vm, first..first + 4).lines().count(),
+            151
+        );
+        vm.apply_event(&delta("```\n\n|列|值|\n|---|---|\n"));
+        check(&mut plan, &vm);
+        for i in 0..62 {
+            vm.apply_event(&delta(&format!("|数据|{i}|\n")));
+            if i == 60 {
+                plan.invalidate_activity_rows();
+            }
+            check(&mut plan, &vm);
+            let last = plan.rows.rows.last().unwrap();
+            if i == 59 {
+                last.slice
+                    .as_ref()
+                    .unwrap()
+                    .scroll
+                    .set_offset(gpui::point(px(-8.), px(0.)));
+            } else if i >= 60 {
+                assert_eq!(last.slice.as_ref().unwrap().scroll.offset().x, px(-8.));
+            }
+        }
+        for row in &plan.rows.rows[first..first + 4] {
+            assert_eq!(row.slice.as_ref().unwrap().scroll.offset().x, px(-17.));
+        }
+        vm.apply_event(&delta("\n结尾"));
+        check(&mut plan, &vm);
+        assert_eq!(state.logical_scroll_top(), anchor);
+    }
+
+    /// CPU-only probe: no window, network, drawing, or sleep in the measured loop.
+    #[test]
+    #[ignore = "release-mode streaming benchmark"]
+    fn streaming_cpu_probe() {
+        for (history, code, count) in [(10, false, 400), (2000, false, 400), (0, true, 2000)] {
+            let events: Vec<_> = (0..history)
+                .map(|i| {
+                    json!({
+                        "id":format!("e{i}"), "author":if i % 3 == 0 {"user"} else {"assistant"},
+                        "parts":[{"type":"text","text":"第一段。\n\n第二段。"}]
+                    })
+                })
+                .collect();
+            let mut delta: crate::api::types::EventView = serde_json::from_value(json!({
+                "author":"assistant", "responseId":"live", "partial":true,
+                "parts":[{"type":"text","text":""}]
+            }))
+            .unwrap();
+            let mut samples = Vec::new();
+            for _ in 0..5 {
+                let mut vm = model(serde_json::Value::Array(events.clone()));
+                let mut plan = TimelinePlanCache::default();
+                delta.parts[0].text = if code { "```rust\n" } else { "开始\n\n" }.into();
+                vm.apply_event(&delta);
+                sync(&mut plan, &vm);
+                delta.parts[0].text = if code {
+                    "let value = records.iter().map(|v| v + 1).sum::<i32>();\n"
+                } else {
+                    "正文。\n\n"
+                }
+                .into();
+                let start = std::time::Instant::now();
+                for _ in 0..count {
+                    vm.apply_event(&delta);
+                    std::hint::black_box(sync(&mut plan, &vm));
+                }
+                samples.push(start.elapsed());
+            }
+            samples.sort();
+            println!(
+                "history={history}, code={code}, pushes={count}: {:?}",
+                samples[2]
+            );
+        }
     }
 
     #[test]

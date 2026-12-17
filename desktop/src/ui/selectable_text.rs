@@ -294,6 +294,21 @@ impl TimelineSelection {
         })
     }
 
+    // A drag can already own endpoints before it is eligible for quoting.
+    pub fn has_selection(&self, cx: &App) -> bool {
+        let state = self.0.borrow();
+        state.all.is_some()
+            || !state.gaps.is_empty()
+            || state
+                .edges
+                .iter()
+                .flatten()
+                .any(|edge| edge.snapshot(cx).is_some())
+            || state.runs.values().any(|run| {
+                run.state.handle.has_local_selection(cx) || run.state.handle.snapshot(cx).is_some()
+            })
+    }
+
     pub fn can_quote(&self, cx: &App) -> bool {
         let state = self.0.borrow();
         state

@@ -35,6 +35,30 @@ python3 ../scripts/bench-timeline.py --workspace --events-stdin --scenes S10 --m
 
 **已知限制**：官方版本缓存命中时没有重放 AccessKit 子树。macOS Release 工作台 S6 回归中，未激活 AX 时滚轮、流式锚点、滚动条、跳转、跟随、输入框、缩放与会话切换均通过。激活 AX 后，首次检查只有 8 个标识，缺少 `tuka.top-chrome`，检查失败，后续复制按钮操作未执行。界面可见时，读屏器或电脑操控工具仍可能无法定位部分控件。保留原检查和失败判据。需要绕过这组缓存时可手动选择 `legacy`，代价是恢复全量渲染。
 
+### 流式追加与上翻阅读（2026-12-17）
+
+- SSE 仍按原有 50 ms 节奏刷新，轮询按页处理。逐事件更新原文、顺序与 revision，同一批内每个正文或思考段只解析一次；遇到 reset、最终事件先完成待解析的段。仅向末尾已有可见正文追加时复用时间线结构，新增段、工具、用量变化、重试和回放走常规更新。
+- 只对无缩进、独立顶层、LF 换行且正文与解析结果逐字一致的非 Mermaid 开放围栏增量追加。从原末行或跨行字符串开头重做高亮；超长单行和跨行字符串仍可能扫描很长的前缀。超过 100 行后连续追加只重建最后的 50 行分片和新增分片。围栏闭合、复杂 Markdown 和可能改变列宽的表格保守重算活动块。
+- 上翻后，仅当已测量的行足以证明变化区（含上一行的底部间距）完全在视口下方时，才通过独立 GPUI 通知更新列表规划和滚动条，复用历史视图。跟随、拖动滚动条、选区活动和无法判定时正常重绘。窗口隐藏时生产路径仍走原有可见性控制。
+
+在 `desktop/` 复测：
+
+```sh
+cargo test --release --locked --offline --features timeline-bench streaming_cpu_probe -- --ignored --nocapture
+cargo build --release --locked --offline --features timeline-bench
+TUKA_BENCH_WORKSPACE=1 TUKA_BENCH_VERIFY=stream TUKA_BENCH_SCENE=S6 TUKA_TIMELINE_RENDERER=virtual target/release/tuka --timeline-bench
+```
+
+macOS arm64 Release，同一探针在 `0bdd226` 和本次改动上各取 5 次中位数。单位为**整组循环耗时**，每次追加均更新模型并规划列表，不含初始历史构造、绘制、网络或等待，不代表帧率或进程 CPU 占用。
+
+| 输入 | 基线 | 优化后 |
+| --- | ---: | ---: |
+| 10 条历史，追加 400 段正文 | 7.440 ms | 1.191 ms |
+| 2,000 条历史，追加 400 段正文 | 72.330 ms | 1.585 ms |
+| 未闭合 Rust 代码块，逐行追加 2,000 行 | 350.027 ms | 2.747 ms |
+
+S6 工作台回放在可见窗口上翻并稳定后，每 50 ms 追加一段，共 20 段，新增和规划均为 20 行，完整规划 0 次，`ChatTimelineView::render` 0 次，阅读锚点不变。跳回末尾后继续追加，最后一行进入视口并保持跟随。`stream` 验证模式固定输入光标，排除闪烁引起的无关重绘；普通应用不改变光标设置。功能回放在系统报告窗口被遮挡时手动驱动 GPUI 布局，不作为前台性能样本。
+
 ### 官方 GPUI 统一缓存路径复测
 
 2026-12-13，macOS Release 完整工作台 S3，980×951，60 Hz，`--scale .15 --idle-probe`。两组各一次，均在前台，停滚观察 15 秒。仅用于验证缓存行为。两个状态下首次画布采样时均已累计构建 11 行，此后计数保持不变。AX 激活不代表节点完整，功能检查结果见上文。

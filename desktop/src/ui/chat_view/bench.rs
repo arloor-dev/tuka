@@ -27,6 +27,9 @@ thread_local! {
     static IDLE_ROWS: std::cell::RefCell<Option<Vec<usize>>> = const { std::cell::RefCell::new(None) };
     pub static ROWS:Cell<usize>=const{Cell::new(0)};
     pub static BLOCKS:Cell<usize>=const{Cell::new(0)};
+    pub static PLAN_BUILDS: Cell<usize> = const { Cell::new(0) };
+    pub static PLANNED_ROWS: Cell<usize> = const { Cell::new(0) };
+    pub static TIMELINE_RENDERS: Cell<usize> = const { Cell::new(0) };
     pub static INVALIDATED:Cell<usize>=const{Cell::new(0)};
     pub(crate) static TABLE_CELLS: std::cell::RefCell<Option<Vec<TableCellSample>>> = const { std::cell::RefCell::new(None) };
     pub(crate) static LINE_MAPS: Cell<usize> = const { Cell::new(0) };
@@ -190,8 +193,7 @@ impl Replay {
     fn change(&mut self, cx: &mut Context<Self>, update: impl FnOnce(&mut SessionViewModel)) {
         if let Some(app) = &self.workspace {
             app.update(cx, |app, cx| {
-                app.replay_change(update);
-                cx.notify();
+                app.replay_change(update, cx);
             });
         } else {
             update(&mut self.vm);
@@ -750,7 +752,10 @@ fn open_replay(scene: String, scale: f64, cx: &mut App) {
                 cx,
             );
         }
-        if std::env::var_os("TUKA_BENCH_STEADY_CARET").is_some() {
+        // The stream verifier counts timeline renders, not unrelated blink refreshes.
+        if std::env::var_os("TUKA_BENCH_STEADY_CARET").is_some()
+            || std::env::var("TUKA_BENCH_VERIFY").as_deref() == Ok("stream")
+        {
             gpui_component::Theme::update(cx, |theme| {
                 theme.cursor_blink = gpui_base::input::CursorBlink::steady();
             });
@@ -1047,6 +1052,114 @@ async fn verify_quote(cx: &mut gpui::AsyncWindowContext, view: &gpui::Entity<Rep
     );
 }
 
+// Occluded AppKit windows can miss display ticks. Drive layout in functional
+// replays only; refresh() would force cached views to render and mask bugs.
+fn draw_if_occluded(cx: &mut gpui::AsyncWindowContext) {
+    cx.update(|window, cx| {
+        if !window.is_visible() {
+            window.draw(cx).clear(cx);
+        }
+    })
+    .unwrap();
+}
+
+async fn verify_stream(cx: &mut gpui::AsyncWindowContext, view: &gpui::Entity<Replay>) {
+    let executor = cx.background_executor().clone();
+    let mut anchor = gpui::ListOffset::default();
+    let mut count = 0;
+    for stage in 0..=27 {
+        let delay = if (5..=24).contains(&stage) { 50 } else { 300 };
+        executor.timer(Duration::from_millis(delay)).await;
+        draw_if_occluded(cx);
+        cx.update(|window, cx| {
+            let list = view.read(cx).list(cx).unwrap().clone();
+            let append = |cx: &mut App| {
+                let delta = serde_json::from_value(json!({
+                    "author":"assistant", "partial":true,"responseId":"stream",
+                    "parts":[{"type":"text","text":format!("流式段落 {stage}。\n\n")}]
+                }))
+                .unwrap();
+                view.update(cx, |v, cx| {
+                    v.change(cx, |vm| {
+                        vm.running = true;
+                        vm.apply_event(&delta);
+                    })
+                });
+            };
+            match stage {
+                0 => append(cx),
+                1 => {
+                    assert!(list.is_following_tail());
+                    window.dispatch_event(
+                        PlatformInput::Scroll(ScrollEvent {
+                            position: list.viewport_bounds().center(),
+                            delta: ScrollDelta::Pixels(point(px(0.), px(2400.))),
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                }
+                // Moving the anchor bypasses caching once. Allow the first stable
+                // layout to establish a reusable prepaint range before counting.
+                2 | 3 => view.update(cx, |_, cx| cx.notify()),
+                4 => {
+                    assert!(!list.is_following_tail());
+                    anchor = list.logical_scroll_top();
+                    count = list.item_count();
+                    println!(
+                        "stream replay: visible={} count={count}",
+                        window.is_visible()
+                    );
+                    TIMELINE_RENDERS.set(0);
+                    PLAN_BUILDS.set(0);
+                    PLANNED_ROWS.set(0);
+                }
+                5..=24 => {
+                    assert_eq!(list.logical_scroll_top(), anchor);
+                    append(cx);
+                }
+                25 => {
+                    println!(
+                        "offscreen: rows={} added={} plans={} renders={}",
+                        PLANNED_ROWS.get(),
+                        list.item_count() as isize - count as isize,
+                        PLAN_BUILDS.get(),
+                        TIMELINE_RENDERS.get()
+                    );
+                    assert_eq!(list.logical_scroll_top(), anchor);
+                    assert_eq!(list.item_count(), count + 20);
+                    assert_eq!(PLANNED_ROWS.get(), 20);
+                    assert_eq!(PLAN_BUILDS.get(), 0);
+                    assert_eq!(TIMELINE_RENDERS.get(), 0);
+                    list.set_follow_mode(gpui::FollowMode::Tail);
+                    view.read(cx)
+                        .workspace
+                        .clone()
+                        .unwrap()
+                        .update(cx, |_, cx| cx.notify());
+                }
+                26 => {
+                    assert!(list.is_following_tail());
+                    assert!(list.bounds_for_item(count + 19).is_some());
+                    TIMELINE_RENDERS.set(0);
+                    append(cx);
+                }
+                _ => {
+                    assert!(TIMELINE_RENDERS.get() > 0);
+                    assert_eq!(list.item_count(), count + 21);
+                    assert!(list.bounds_for_item(count + 20).is_some());
+                    assert_eq!(list.is_scrolled_to_end(), Some(true));
+                    println!(
+                        "PASS: offscreen streaming, history anchor, tail follow and visible append"
+                    );
+                    cx.quit();
+                }
+            }
+        })
+        .unwrap();
+    }
+}
+
 async fn verify_workspace(cx: &mut gpui::AsyncWindowContext, view: &gpui::Entity<Replay>) {
     let executor = cx.background_executor().clone();
     let mut anchor = gpui::ListOffset::default();
@@ -1055,6 +1168,7 @@ async fn verify_workspace(cx: &mut gpui::AsyncWindowContext, view: &gpui::Entity
     let ax = cfg!(target_os = "macos") && std::env::var_os("TUKA_BENCH_AX").is_some();
     for stage in 0..=if ax { 19 } else { 14 } {
         executor.timer(Duration::from_millis(250)).await;
+        draw_if_occluded(cx);
         cx.update(|window, cx| {
             let list = view.read(cx).list(cx).unwrap().clone();
             let bounds = list.viewport_bounds();
@@ -1285,6 +1399,7 @@ async fn verify_final_anchor(cx: &mut gpui::AsyncWindowContext, view: &gpui::Ent
         let mut row_height = px(0.);
         for stage in 0..=5 {
             executor.timer(Duration::from_millis(200)).await;
+            draw_if_occluded(cx);
             cx.update(|window, cx| {
                 let list = view.read(cx).list(cx).unwrap().clone();
                 if stage >= 2 {
@@ -1366,6 +1481,10 @@ async fn drive(
         );
     }
     if std::env::var_os("TUKA_BENCH_VERIFY").is_some() {
+        if std::env::var("TUKA_BENCH_VERIFY").as_deref() == Ok("stream") {
+            verify_stream(cx, &view).await;
+            return;
+        }
         if std::env::var("TUKA_BENCH_VERIFY").as_deref() == Ok("edges") {
             verify_edge_scroll(cx, &view).await;
             return;
@@ -1551,6 +1670,9 @@ async fn drive(
                 ROWS.set(0);
                 BLOCKS.set(0);
                 INVALIDATED.set(0);
+                PLAN_BUILDS.set(0);
+                PLANNED_ROWS.set(0);
+                TIMELINE_RENDERS.set(0);
                 println!("START {}", t);
             }
             let mut delta = (offset - previous).abs();
@@ -1613,6 +1735,8 @@ async fn drive(
                     "interval95":(!h.present_interval_histogram.is_empty()).then(||h.present_interval_histogram.value_at_quantile(0.95) as f64/1e6),
                     "latency95":(!latency.is_empty()).then(||latency.value_at_quantile(0.95) as f64/1e6),
                     "rows":ROWS.get(),"blocks":BLOCKS.get(),"invalidated":INVALIDATED.get(),
+                    "plan_builds":PLAN_BUILDS.get(),"planned_rows":PLANNED_ROWS.get(),
+                    "timeline_renders":TIMELINE_RENDERS.get(),
                     "size":format!("{:?}",window.viewport_size())
                 });
                 println!("RESULT {result}");

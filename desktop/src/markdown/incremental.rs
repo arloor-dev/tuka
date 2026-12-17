@@ -72,6 +72,40 @@ pub enum CodeTokenKind {
     Number,
 }
 
+/// Frozen blocks share their GPUI text directly. Only a live literal fence
+/// needs an appendable buffer; previous frames can retain their copy snapshot.
+#[derive(Debug, Clone)]
+pub enum CodeText {
+    Frozen(SharedString),
+    Streaming(Arc<String>),
+}
+
+impl CodeText {
+    pub fn shared(&self) -> SharedString {
+        match self {
+            Self::Frozen(text) => text.clone(),
+            Self::Streaming(text) => SharedString::new(text.as_str()),
+        }
+    }
+}
+
+impl std::ops::Deref for CodeText {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        match self {
+            Self::Frozen(text) => text.as_str(),
+            Self::Streaming(text) => text.as_str(),
+        }
+    }
+}
+
+impl PartialEq for CodeText {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum MdBlock {
     Heading {
@@ -83,9 +117,9 @@ pub enum MdBlock {
     },
     CodeBlock {
         language: String,
-        code: SharedString,
+        code: CodeText,
         line_count: usize,
-        tokens: Arc<[(Range<usize>, CodeTokenKind)]>,
+        tokens: Arc<Vec<(Range<usize>, CodeTokenKind)>>,
         source_hash: Option<SharedString>,
     },
     BlockQuote {
@@ -104,13 +138,23 @@ pub enum MdBlock {
     ThematicBreak,
 }
 
-pub fn tokenize_code_block(code: &str, language: &str) -> Arc<[(Range<usize>, CodeTokenKind)]> {
+fn tokenize_code_block(code: &str, language: &str) -> Arc<Vec<(Range<usize>, CodeTokenKind)>> {
+    let mut tokens = Vec::new();
+    lex_code(code, language, 0, &mut tokens);
+    Arc::new(tokens)
+}
+
+fn lex_code(
+    code: &str,
+    language: &str,
+    offset: usize,
+    tokens: &mut Vec<(Range<usize>, CodeTokenKind)>,
+) {
     let lang_lower = language.trim().to_ascii_lowercase();
     if matches!(lang_lower.as_str(), "diff" | "patch") {
-        return Arc::from([]);
+        return;
     }
     let mut chars = code.char_indices().peekable();
-    let mut tokens = Vec::new();
     let hash_comment = matches!(
         lang_lower.as_str(),
         "sh" | "bash"
@@ -208,9 +252,8 @@ pub fn tokenize_code_block(code: &str, language: &str) -> Arc<[(Range<usize>, Co
             continue;
         };
         let end = chars.peek().map_or(code.len(), |(i, _)| *i);
-        tokens.push((start..end, kind));
+        tokens.push((offset + start..offset + end, kind));
     }
-    Arc::from(tokens)
 }
 
 /// Estimates relative column display weights so long columns receive more horizontal
@@ -312,6 +355,13 @@ fn clean_preview_line(line: &str) -> String {
     out
 }
 
+#[derive(Debug, Clone, Copy)]
+struct LiteralFence {
+    marker: char,
+    width: usize,
+    body_start: usize,
+}
+
 /// Incremental block-level Markdown document.
 ///
 /// While streaming tokens arrive, already-closed top-level blocks are frozen
@@ -327,6 +377,10 @@ pub struct IncrementalMarkdownDoc {
     committed: Vec<MdBlock>,
     tail: Vec<MdBlock>,
     parse_calls_on_committed: usize,
+    // Only unindented, top-level fences with literal, LF-only bodies qualify.
+    open_code: Option<LiteralFence>,
+    #[cfg(test)]
+    pub(crate) stream_flushes: usize,
 }
 
 impl IncrementalMarkdownDoc {
@@ -346,6 +400,7 @@ impl IncrementalMarkdownDoc {
             self.finalize();
             return;
         }
+        self.open_code = None;
         self.char_count.take();
         self.first_preview.take();
         self.last_preview.take();
@@ -356,7 +411,14 @@ impl IncrementalMarkdownDoc {
     }
 
     /// Appends a streaming delta and only parses newly closed blocks + active tail.
+    #[cfg(test)]
     pub fn push_delta(&mut self, delta: &str) {
+        let start = self.raw_full.len();
+        self.append_unparsed(delta);
+        self.parse_from(start);
+    }
+
+    pub(crate) fn append_unparsed(&mut self, delta: &str) {
         if delta.is_empty() {
             return;
         }
@@ -366,6 +428,62 @@ impl IncrementalMarkdownDoc {
         self.first_preview.take();
         self.last_preview.take();
         self.raw_full.push_str(delta);
+    }
+
+    pub(crate) fn parse_from(&mut self, start: usize) {
+        let delta = &self.raw_full[start..];
+        if delta.is_empty() {
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.stream_flushes += 1;
+        }
+        if let Some(fence) = self.open_code.take()
+            && let [
+                MdBlock::CodeBlock {
+                    language,
+                    code: CodeText::Streaming(code),
+                    tokens,
+                    line_count,
+                    ..
+                },
+            ] = self.tail.as_mut_slice()
+            && !delta.contains(['\r', '\0'])
+        {
+            // The previous unfinished line could now be a closing fence, even
+            // when the new delta contains only the final backtick or a newline.
+            let line = code.rfind('\n').map_or(0, |n| n + 1);
+            let changed_lines = &self.raw_full[fence.body_start + line..];
+            if !changed_lines
+                .lines()
+                .any(|s| is_closing_fence(s.trim(), fence.marker, fence.width))
+            {
+                let code = Arc::make_mut(code);
+                let tokens = Arc::make_mut(tokens);
+                // A quoted token may span the line boundary. Replay that token
+                // from its opener, including escapes, rather than guessing state.
+                let keep = tokens.partition_point(|(r, _)| r.end < line);
+                let resume = tokens.get(keep).map_or(line, |(r, _)| line.min(r.start));
+                tokens.truncate(keep);
+                *line_count -= usize::from(line < code.len());
+                // At EOF pulldown-cmark consumes 1..3 spaces as potential
+                // fence indentation. Recover them from raw_full on the next push.
+                let last = changed_lines.rsplit('\n').next().unwrap();
+                let pending = if last.len() < 4 && last.bytes().all(|c| c == b' ') {
+                    last.len()
+                } else {
+                    0
+                };
+                code.push_str(
+                    &self.raw_full[fence.body_start + code.len()..self.raw_full.len() - pending],
+                );
+                *line_count += code[line..].lines().count();
+                lex_code(&code[resume..], language, resume, tokens);
+                self.open_code = Some(fence);
+                return;
+            }
+        }
         if delta.contains('\n') {
             self.advance_committed_boundary();
         }
@@ -375,10 +493,28 @@ impl IncrementalMarkdownDoc {
         } else {
             parse_blocks(active_slice)
         };
+        if let [MdBlock::CodeBlock { language, code, .. }] = self.tail.as_mut_slice()
+            && !language.eq_ignore_ascii_case("mermaid")
+            && let Some((opener, body)) = active_slice.split_once('\n')
+            && let Some(fence) = parse_opening_fence(opener)
+            && !body.contains(['\r', '\0'])
+            && &**code == body
+            && !body
+                .lines()
+                .any(|s| is_closing_fence(s.trim(), fence.0, fence.1))
+        {
+            *code = CodeText::Streaming(Arc::new(body.to_owned()));
+            self.open_code = Some(LiteralFence {
+                marker: fence.0,
+                width: fence.1,
+                body_start: self.raw_full.len() - body.len(),
+            });
+        }
     }
 
     /// Freezes any remaining tail into `committed` once streaming completes.
     pub fn finalize(&mut self) {
+        self.open_code = None;
         if self.committed_offset < self.raw_full.len() {
             let slice = &self.raw_full[self.committed_offset..];
             if !slice.trim().is_empty() {
@@ -394,12 +530,19 @@ impl IncrementalMarkdownDoc {
         &self.committed
     }
 
+    pub(crate) fn literal_fence_start(&self) -> Option<usize> {
+        self.open_code.map(|fence| fence.body_start)
+    }
+
     pub fn tail_blocks(&self) -> &[MdBlock] {
         &self.tail
     }
 
     /// Whether the uncommitted streaming tail still has an open code fence.
     pub fn has_open_fence(&self) -> bool {
+        if self.open_code.is_some() {
+            return true;
+        }
         let mut fence = None;
         for line in self.raw_full[self.committed_offset..].lines() {
             let trimmed = line.trim_start();
@@ -1033,7 +1176,7 @@ pub fn parse_blocks(markdown: &str) -> Vec<MdBlock> {
                             .then(|| SharedString::from(format!("{:x}", Sha256::digest(&code))));
                         blocks.push(MdBlock::CodeBlock {
                             language,
-                            code: SharedString::from(code),
+                            code: CodeText::Frozen(SharedString::from(code)),
                             line_count,
                             tokens,
                             source_hash,
@@ -1124,6 +1267,36 @@ fn heading_level_u8(level: HeadingLevel) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streaming_fences_match_parser_at_every_character() {
+        for markdown in [
+            "```rust\nlet 中文 = 1.25; // comment\nlet s = \"a\\\"b\nc\";\n\n```\n\ntail",
+            "~~~~python\n# note\n```\n~~~\n  ~~~~\n\nmore",
+            "```rust\nlet x = 2;\n```not closed\n```\n",
+            "```rust\na\r\nb\r\n```\r\n",
+            "  ```js\n  let foo = `bar`;\n  ```",
+            "```mermaid\ngraph LR\nA --> B\n```",
+            "```diff\n+你好\n-x\n```",
+            "```rust\n    \n  x\n   \n\tlet s = \"text\nmore\nend\";\n```",
+            "~~~rust\nlet s = 1;\n   ~~~\n\nmore",
+            "```rust\n  \t\n    ```\nlet second = 2;\n```",
+            "~~~sh\n#foo\n\t\n\n~~~",
+        ] {
+            let mut doc = IncrementalMarkdownDoc::new();
+            for c in markdown.chars() {
+                doc.push_delta(c.encode_utf8(&mut [0; 4]));
+                assert_eq!(
+                    doc.all_blocks().cloned().collect::<Vec<_>>(),
+                    parse_blocks(doc.raw_text()),
+                    "{:?}",
+                    doc.raw_text()
+                );
+            }
+            doc.finalize();
+            assert_eq!(doc.committed_blocks(), parse_blocks(markdown));
+        }
+    }
 
     #[test]
     fn thinking_preview_extracts_meaningful_line_and_tracks_latest_while_streaming() {
@@ -1306,7 +1479,7 @@ mod tests {
                 code,
                 line_count: 1,
                 ..
-            } if language == "md" && code.as_ref() == format!("![代码块]({path})\n")
+            } if language == "md" && &**code == format!("![代码块]({path})\n")
         ));
 
         // Streaming must match oneshot parsing identically.
@@ -1358,7 +1531,7 @@ mod tests {
         else {
             panic!("expected mermaid code block");
         };
-        let expected = format!("{:x}", Sha256::digest(code.as_ref()));
+        let expected = format!("{:x}", Sha256::digest(code.as_bytes()));
         assert_eq!(source_hash.as_deref(), Some(expected.as_str()));
         assert_eq!(expected.len(), 64);
     }
@@ -1604,7 +1777,7 @@ https://codeblock.example.com/ignored
         // Fenced code block stays untouched.
         assert!(matches!(
             &blocks[6],
-            MdBlock::CodeBlock { code, .. } if code.as_ref() == "https://codeblock.example.com/ignored\n"
+            MdBlock::CodeBlock { code, .. } if &**code == "https://codeblock.example.com/ignored\n"
         ));
 
         // Incremental streaming matches oneshot parsing identically.

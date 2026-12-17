@@ -1,10 +1,10 @@
 use crate::api::client::ApiClient;
 pub use crate::markdown::diff::{DiffLine, DiffLineKind};
 use crate::markdown::incremental::{
-    CellAlign, CodeTokenKind, IncrementalMarkdownDoc, InlineSpan, InlineStyle, MdBlock,
+    CellAlign, CodeText, CodeTokenKind, IncrementalMarkdownDoc, InlineSpan, InlineStyle, MdBlock,
 };
 use crate::ui::a11y::{a11y_label_with, a11y_status, is_activation_key, named_id};
-use crate::ui::app_shell::{copy_button, copy_button_lazy};
+use crate::ui::app_shell::copy_button_lazy;
 use crate::ui::image_cache::{fit_inline_box, lookup_image_dimensions};
 use crate::ui::image_viewer::{ImagePreviewItem, OnPreviewImage, resolve_markdown_image_source};
 use crate::ui::mermaid;
@@ -1012,9 +1012,9 @@ struct CodeBlockCard {
     slice: Option<BlockSlice>,
     id: SharedString,
     language: String,
-    code: SharedString,
+    code: CodeText,
     line_count: usize,
-    tokens: Arc<[(Range<usize>, CodeTokenKind)]>,
+    tokens: Arc<Vec<(Range<usize>, CodeTokenKind)>>,
     source_hash: Option<SharedString>,
     open_fence: bool,
     on_preview_image: Option<OnPreviewImage>,
@@ -1042,12 +1042,9 @@ impl RenderOnce for CodeBlockCard {
                     .take_while(|(range, _)| range.start < end)
                     .map(|(r, k)| (r.start.saturating_sub(start)..r.end.min(end) - start, *k))
                     .collect::<Vec<_>>();
-                (
-                    SharedString::from(code[start..end].to_owned()),
-                    Arc::from(highlights),
-                )
+                (SharedString::new(&code[start..end]), Arc::new(highlights))
             } else {
-                (code, tokens)
+                (code.shared(), tokens)
             };
         let lang_lower = language.trim().to_ascii_lowercase();
         let lang_label = if lang_lower == "mermaid" {
@@ -1263,9 +1260,9 @@ impl RenderOnce for CodeBlockCard {
                     )
                     .child(
                         actions.child(
-                            copy_button(
+                            copy_button_lazy(
                                 copy_id,
-                                full_code,
+                                move || full_code.to_string(),
                                 &format!("复制 {lang_label} 代码"),
                                 Some("复制"),
                                 cx,

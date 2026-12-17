@@ -1351,6 +1351,17 @@ impl TimelinePlanCache {
         if hit {
             return;
         }
+        if let Some((sid, rev, len, run)) = &mut self.key
+            && sid == &vm.session_id
+            && *len == turn_count
+            && *run == running
+            && vm.only_tail_text_since(*rev)
+        {
+            *rev = revision;
+            return;
+        }
+        #[cfg(feature = "timeline-bench")]
+        bench::PLAN_BUILDS.set(bench::PLAN_BUILDS.get() + 1);
         let items = timeline_items(&vm.turns, running);
         self.last_user_idx = vm.turns.iter().rposition(DisplayTurn::is_user);
         self.show_headers = timeline_assistant_headers(&items);

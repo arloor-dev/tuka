@@ -400,6 +400,7 @@ pub struct TukaApp {
     timeline_scrollbar_used: Rc<std::cell::Cell<bool>>,
     timeline_context_menu_open: Rc<std::cell::Cell<bool>>,
     timeline_plan_cache: TimelinePlanCache,
+    stream_frame: Entity<()>,
     window_visible: bool,
     window_visible_flag: Arc<AtomicBool>,
     window_visible_notify: Arc<tokio::sync::Notify>,
@@ -898,6 +899,7 @@ impl TukaApp {
             timeline_scrollbar_used: Rc::new(std::cell::Cell::new(false)),
             timeline_context_menu_open: Rc::new(std::cell::Cell::new(false)),
             timeline_plan_cache: TimelinePlanCache::default(),
+            stream_frame: cx.new(|_| ()),
             window_visible,
             window_visible_flag,
             window_visible_notify,
@@ -1057,12 +1059,39 @@ impl TukaApp {
     }
 
     #[cfg(feature = "timeline-bench")]
-    pub(crate) fn replay_change(&mut self, change: impl FnOnce(&mut SessionViewModel)) {
+    pub(crate) fn replay_change(
+        &mut self,
+        change: impl FnOnce(&mut SessionViewModel),
+        cx: &mut Context<Self>,
+    ) {
+        let rev = self.current_vm.revision();
         let old = self.current_vm.session_id.clone();
         change(&mut self.current_vm);
         if self.current_vm.session_id != old {
             self.follow_output = true;
             self.timeline_scroll.scroll_to_bottom();
+            cx.notify();
+        } else {
+            self.notify_stream(rev, cx);
+        }
+    }
+
+    fn notify_stream(&mut self, before: u64, cx: &mut Context<Self>) {
+        if virtual_enabled()
+            && !self.follow_output
+            && self.active_page == ActivePage::Chat
+            && !self.diff_fullscreen
+            && self.current_vm.only_tail_text_since(before)
+            && self
+                .timeline_plan_cache
+                .rows
+                .tail_below_viewport(&self.current_vm, cx)
+        {
+            // Schedule layout (including row planning and the scrollbar) without
+            // invalidating the cached history or masking unrelated owner notifications.
+            self.stream_frame.update(cx, |_, cx| cx.notify());
+        } else {
+            cx.notify();
         }
     }
 
@@ -5006,14 +5035,15 @@ impl TukaApp {
                         {
                             return false;
                         }
-                        let mut changed = reset_preview || !page.events.is_empty();
+                        let before = this.current_vm.revision();
+                        let mut changed = reset_preview;
                         if reset_preview {
                             this.current_vm.drop_partial_previews();
                         }
                         for ev in &page.events {
                             seed_event_image_dimensions(ev, &this.api);
-                            this.current_vm.apply_event(ev);
                         }
+                        this.current_vm.apply_events(&page.events);
                         for item in &page.early_tool_results {
                             changed |= this.current_vm.apply_early_tool_result(
                                 &item.invocation_id,
@@ -5048,7 +5078,9 @@ impl TukaApp {
                                 .insert(session_id.clone(), pending_steers);
                             changed = true;
                         }
-                        if changed {
+                        if !changed && !page.events.is_empty() && this.window_visible {
+                            this.notify_stream(before, cx);
+                        } else if changed || !page.events.is_empty() {
                             this.notify_if_visible(cx);
                         }
                         true
@@ -5795,8 +5827,13 @@ impl TukaApp {
                     if this.view_epoch != epoch || this.run_stream_gen != stream_gen {
                         return;
                     }
-                    for msg in batch {
-                        match msg {
+                    let before = this.current_vm.revision();
+                    // Group adjacent events without moving them into a second buffer.
+                    // Session and terminal messages remain strict ordering barriers.
+                    let is_event = |m: &RunStreamMessage| matches!(m, RunStreamMessage::Event(_));
+                    let events_only = batch.iter().all(is_event);
+                    for group in batch.chunk_by(|a, b| is_event(a) && is_event(b)) {
+                        match &group[0] {
                             RunStreamMessage::Session(ev) => {
                                 accepted = true;
                                 let title_only_update = !ev.session_id.is_empty()
@@ -5815,28 +5852,36 @@ impl TukaApp {
                                 }
                                 if !ev.model.is_empty() {
                                     this.current_vm.model = ev.model.clone();
-                                    this.selected_model = ev.model;
+                                    this.selected_model.clone_from(&ev.model);
                                 }
                                 this.refresh_sessions_if_visible(cx);
                                 if !title_only_update {
                                     this.refresh_workspace(cx);
                                 }
                             }
-                            RunStreamMessage::Event(ev) => {
-                                seed_event_image_dimensions(&ev, &this.api);
-                                if this.macos_permissions.supported {
-                                    for part in &ev.parts {
-                                        if part.part_type == "tool_result"
-                                            && let Some(result) = &part.result
-                                        {
-                                            this.maybe_prompt_macos_permissions_for_text(
-                                                &result.to_string(),
-                                                cx,
-                                            );
+                            RunStreamMessage::Event(_) => {
+                                let events = group.iter().map(|msg| {
+                                    let RunStreamMessage::Event(ev) = msg else {
+                                        unreachable!()
+                                    };
+                                    ev.as_ref()
+                                });
+                                for ev in events.clone() {
+                                    seed_event_image_dimensions(ev, &this.api);
+                                    if this.macos_permissions.supported {
+                                        for part in &ev.parts {
+                                            if part.part_type == "tool_result"
+                                                && let Some(result) = &part.result
+                                            {
+                                                this.maybe_prompt_macos_permissions_for_text(
+                                                    &result.to_string(),
+                                                    cx,
+                                                );
+                                            }
                                         }
                                     }
                                 }
-                                this.current_vm.apply_event(&ev);
+                                this.current_vm.apply_events(events);
                             }
                             RunStreamMessage::Done => {
                                 this.current_vm.running = false;
@@ -5881,7 +5926,7 @@ impl TukaApp {
                                         if was_cancelled {
                                             "任务已停止".into()
                                         } else {
-                                            err.message
+                                            err.message.clone()
                                         },
                                         was_cancelled,
                                     ),
@@ -5891,7 +5936,11 @@ impl TukaApp {
                             }
                         }
                     }
-                    this.notify_if_visible(cx);
+                    if events_only && this.window_visible {
+                        this.notify_stream(before, cx);
+                    } else {
+                        this.notify_if_visible(cx);
+                    }
                 });
             }
             let _ = this.update(cx, |this, cx| {
@@ -14533,6 +14582,8 @@ impl TukaApp {
                 .aria_label("任务对话与执行记录")
                 .size_full();
             let virtual_state = if virtual_enabled() {
+                // Track offscreen stream frames independently of TukaApp::notify.
+                self.stream_frame.read(cx);
                 let state = self.timeline_plan_cache.prepare_list(
                     &self.current_vm,
                     callbacks.running,
