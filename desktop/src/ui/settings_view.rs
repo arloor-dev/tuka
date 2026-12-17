@@ -5625,6 +5625,8 @@ pub fn build_relay_official_switch_payload(enabled: bool) -> serde_json::Value {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RelayV2Action {
+    RefreshDevices,
+    RequestRevokeDevice { id: String, label: SharedString },
     ToggleUpgradePanel(bool),
     SelectUpgradeUseOfficial(bool),
     ConfirmUpgrade { use_official: bool },
@@ -5925,7 +5927,6 @@ pub fn render_remote_panel<T: 'static>(
     on_reveal_tunnel_secret: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
     on_hide_tunnel_secret: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
     on_rotate_tunnel_secret: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
-    on_device_action: impl Fn(&mut T, Option<String>, &mut Window, &mut Context<T>) + Clone + 'static,
     on_relay_v2_action: impl Fn(&mut T, RelayV2Action, &mut Window, &mut Context<T>) + Clone + 'static,
     on_toggle_tunnel_import: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
     on_copy_text: impl Fn(&mut T, String, String, &mut Window, &mut Context<T>) + 'static + Clone,
@@ -7002,24 +7003,55 @@ pub fn render_remote_panel<T: 'static>(
                     .text_color(theme.muted_foreground),
                 ),
         );
-        let refresh = on_device_action.clone();
+        let refresh = on_relay_v2_action.clone();
         relay_form = relay_form.child(
-            h_flex().w_full().justify_between().items_center()
-                .child(div().text_sm().child(format!("已配对设备 · {}", tunnel_cfg.devices.len())))
-                .child(Button::new("relay-refresh").xsmall().secondary().label("刷新")
-                    .on_click(cx.listener(move |this, _, window, cx| refresh(this, None, window, cx)))),
+            h_flex()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .child(
+                    div()
+                        .text_sm()
+                        .child(format!("已配对设备 · {}", tunnel_cfg.devices.len())),
+                )
+                .child(
+                    Button::new("relay-refresh")
+                        .xsmall()
+                        .secondary()
+                        .label("刷新")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            refresh(this, RelayV2Action::RefreshDevices, window, cx)
+                        })),
+                ),
         );
         let mut devices: Vec<_> = tunnel_cfg.devices.iter().collect();
-        devices.sort_by(|a,b| b.1.created.cmp(&a.1.created));
+        devices.sort_by(|a, b| b.1.created.cmp(&a.1.created));
         for (index, (id, device)) in devices.into_iter().enumerate() {
-            let revoke = on_device_action.clone();
+            let revoke = on_relay_v2_action.clone();
             let id = id.clone();
-            let label = format!("{} · {} · {:.8}", device.client, device.created, id);
+            let label = SharedString::from(format!(
+                "{} · {} · {:.8}",
+                device.client, device.created, id
+            ));
             relay_form = relay_form.child(
-                h_flex().w_full().justify_between().items_center()
-                    .child(div().text_xs().child(label))
-                    .child(Button::new(("relay-revoke", index)).xsmall().danger().label("撤销")
-                        .on_click(cx.listener(move |this, _, window, cx| revoke(this, Some(id.clone()), window, cx)))),
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .child(div().text_xs().child(label.clone()))
+                    .child(
+                        Button::new(("relay-revoke", index))
+                            .xsmall()
+                            .danger()
+                            .label("撤销")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let action = RelayV2Action::RequestRevokeDevice {
+                                    id: id.clone(),
+                                    label: label.clone(),
+                                };
+                                revoke(this, action, window, cx);
+                            })),
+                    ),
             );
         }
     } else {

@@ -7847,6 +7847,32 @@ impl TukaApp {
         cx: &mut Context<Self>,
     ) {
         match action {
+            RelayV2Action::RefreshDevices => self.refresh_settings_and_feishu(window, cx),
+            RelayV2Action::RequestRevokeDevice { id, label } => {
+                if window.has_active_dialog(cx) {
+                    return;
+                }
+                let entity = cx.entity().downgrade();
+                window.open_alert_dialog(cx, move |alert, _, _| {
+                    let entity = entity.clone();
+                    let id = id.clone();
+                    alert
+                        .title("撤销此设备的公网中继授权？")
+                        .description(format!(
+                            "{label}\n撤销后，此设备的中继连接将立即断开，需重新配对才能再次连接。其他设备不受影响。"
+                        ))
+                        .confirm()
+                        .ok_text("确认撤销")
+                        .ok_variant(ButtonVariant::Danger)
+                        .cancel_text("取消")
+                        .on_ok(move |_, window, cx| {
+                            let _ = entity.update(cx, |this, cx| {
+                                this.revoke_relay_device(id.clone(), window, cx);
+                            });
+                            true
+                        })
+                });
+            }
             RelayV2Action::ToggleUpgradePanel(open) => {
                 self.remote_v2_upgrade_open = open;
                 if open {
@@ -7910,6 +7936,23 @@ impl TukaApp {
                 self.apply_settings_update(payload, window, cx);
             }
         }
+    }
+
+    fn revoke_relay_device(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let api = self.api.clone();
+        let task = self.rt.spawn(async move { api.revoke_device(&id).await });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if matches!(result, Ok(Ok(()))) {
+                    this.set_banner("已撤销中继设备", false, cx);
+                } else {
+                    this.set_banner("撤销失败，请刷新后重试", true, cx);
+                }
+                this.refresh_settings_and_feishu(window, cx);
+            });
+        })
+        .detach();
     }
 
     fn fetch_tunnel_secret(
@@ -18582,25 +18625,6 @@ impl TukaApp {
                     cx.notify();
                 },
                 |this, _, cx| this.confirm_rotate_tunnel_secret(cx),
-                |this, id, window, cx| {
-                    let Some(id) = id else {
-                        this.refresh_settings_and_feishu(window, cx);
-                        return;
-                    };
-                    let api = this.api.clone();
-                    let rt = this.rt.clone();
-                    cx.spawn_in(window, async move |this, cx| {
-                        let result = rt.spawn(async move { api.revoke_device(&id).await }).await;
-                        let _ = this.update_in(cx, |this, window, cx| {
-                            if matches!(result, Ok(Ok(()))) {
-                                this.set_banner("已撤销中继设备", false, cx);
-                            } else {
-                                this.set_banner("撤销失败，请刷新后重试", true, cx);
-                            }
-                            this.refresh_settings_and_feishu(window, cx);
-                        });
-                    }).detach();
-                },
                 |this, action, window, cx| this.handle_relay_v2_action(action, window, cx),
                 |this, _, cx| {
                     this.remote_tunnel_import_open = !this.remote_tunnel_import_open;
