@@ -271,6 +271,8 @@ func buildModelStack(
 		compactionLLM.Thinking.Level = tukamodel.ThinkingAuto
 	}
 	if providerID == ProviderOpenCodeGo || modelCfg.Provider == ProviderThirdPartyResponses {
+		// Reasoning summaries are for the main conversation only.
+		compactionLLM.Thinking.Summary = false
 		// Omit effort by default. The worker's catalog snapshot can opt it into low.
 		auxiliaryLLM.Thinking.Level = tukamodel.ThinkingAuto
 		subagentLLM.Thinking.Level = tukamodel.ThinkingAuto

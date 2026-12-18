@@ -215,3 +215,24 @@ func TestOAuthApplyPatchRequiresDeclaredToolAndCompleteCall(t *testing.T) {
 		})
 	}
 }
+
+func TestOAuthMixedToolResultReplay(t *testing.T) {
+	b := Backend{profile: OpenAIOAuthProfile()}
+	wire, err := b.toWireRequest(tukamodel.Request{Model: DefaultModel, Messages: []tukamodel.Message{
+		{Role: "assistant", ToolCalls: []tukamodel.ToolCall{
+			{ID: "read", Name: "Read", Arguments: json.RawMessage(`{}`)},
+			{ID: "patch", Name: codexApplyPatchName, Arguments: json.RawMessage(`{"patch":"example"}`)},
+		}, RawItems: json.RawMessage(`[{"type":"function_call","call_id":"patch"},{"type":"function_call","call_id":"read"}]`)},
+		{Role: "tool", ToolCallID: "read", Content: `{"result":"ok"}`},
+		{Role: "tool", ToolCallID: "patch", Content: `{"message":"done"}`},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	items := wire.Input.OfInputItemList
+	if len(items) != 4 || items[0].OfCustomToolCall == nil || items[1].OfFunctionCall == nil ||
+		items[2].OfCustomToolCallOutput == nil || items[2].OfCustomToolCallOutput.CallID != "patch" ||
+		items[3].OfFunctionCallOutput == nil || items[3].OfFunctionCallOutput.CallID.Value != "read" {
+		t.Fatalf("mixed call outputs: %+v", items)
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"slices"
+	"strings"
 	"sync"
 	"unicode/utf8"
 
@@ -107,7 +108,14 @@ func (e *Estimator) Measure(ctx context.Context, req model.Request) Estimate {
 			}
 			out.Reserve += reserve
 		}
-		if len(msg.Images)+len(msg.Files) > 0 {
+		for _, attachment := range msg.ToolMedia {
+			if strings.HasPrefix(attachment.MIMEType, "image/") {
+				out.Reserve += 2048
+			} else {
+				out.Reserve += 8192
+			}
+		}
+		if len(msg.Images)+len(msg.Files)+len(msg.ToolMedia) > 0 {
 			out.calibratable = false
 		}
 	}

@@ -18,8 +18,11 @@ import (
 
 	"github.com/arloor/tuka/daemon/internal/contracts"
 	tukamodel "github.com/arloor/tuka/daemon/internal/model"
+	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
 	"github.com/arloor/tuka/daemon/internal/model/contextusage"
 	"github.com/arloor/tuka/daemon/internal/model/resilience"
+	adkmodel "google.golang.org/adk/v2/model"
+	"google.golang.org/genai"
 )
 
 func TestResponsesRequestTimeout(t *testing.T) {
@@ -462,7 +465,7 @@ func TestResponsesAcceptsAndReplaysHostedWebSearchCall(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(rawWire), `"type":"web_search_call"`) ||
+	if strings.Count(string(rawWire), `"type":"web_search_call"`) != 1 || strings.Contains(string(rawWire), "_call_output") || !strings.Contains(string(rawWire), "https://example.com/extra") ||
 		!strings.Contains(string(rawWire), `"id":"ws_1"`) {
 		t.Fatalf("request did not replay hosted web search call: %s", rawWire)
 	}
@@ -1888,5 +1891,136 @@ func TestResponsesOrderedReplay(t *testing.T) {
 				t.Fatalf("unexpected filtered replay: %v", items)
 			}
 		})
+	}
+}
+
+func TestResponsesParallelResultReplay(t *testing.T) {
+	for _, p := range []ProviderProfile{openAIProfile(), OpenCodeGoProfile(), ThirdPartyResponsesProfile(testConnection), DeepSeekProfile(), GrokProfile()} {
+		t.Run(p.ID, func(t *testing.T) {
+			var n int
+			client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				n++
+				w := httptest.NewRecorder()
+				w.Header().Set("Content-Type", "text/event-stream")
+				if n == 1 {
+					// A gateway may complete the last call first.
+					calls := []json.RawMessage{
+						json.RawMessage(`{"type":"function_call","id":"f1","call_id":"a","name":"lookup","arguments":"{}","extra_content":{"google":{"thought_signature":"fixture-sig"}}}`),
+						json.RawMessage(`{"type":"function_call","id":"f2","call_id":"b","name":"lookup","arguments":"{}"}`),
+						json.RawMessage(`{"type":"function_call","id":"f3","call_id":"c","name":"lookup","arguments":"{}"}`),
+					}
+					emitSSE(t, w, "response.output_item.done", map[string]any{"output_index": 2, "item": calls[2]})
+					emitSSE(t, w, "response.completed", map[string]any{"response": map[string]any{"status": "completed", "output": calls}})
+					return w.Result(), nil
+				}
+				var req struct {
+					Input []struct {
+						Type   string
+						CallID string `json:"call_id"`
+						Output json.RawMessage
+						Extra  json.RawMessage `json:"extra_content"`
+					}
+				}
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Input) != 7 {
+					t.Fatalf("request: %+v, err=%v", req, err)
+				}
+				for i, id := range []string{"a", "b", "c"} {
+					call, result := req.Input[i+1], req.Input[i+4]
+					if call.Type != "function_call" || call.CallID != id || result.Type != "function_call_output" || result.CallID != id {
+						t.Errorf("wrong call/result pair %d: %+v %+v", i, call, result)
+					}
+					if strings.Contains(string(call.Extra), "fixture-sig") != (p.isGateway() && i == 0) {
+						t.Errorf("signature on %s: %s", id, call.Extra)
+					}
+					switch id {
+					case "a":
+						var media []struct {
+							Type, Text string
+							Image      string `json:"image_url"`
+						}
+						if json.Unmarshal(result.Output, &media) != nil || len(media) != 2 || media[0].Type != "input_text" || media[0].Text != `{"value":"first"}` || media[1].Type != "input_image" || media[1].Image != "data:image/png;base64,aW1hZ2U=" {
+							t.Errorf("tool output: %s", result.Output)
+						}
+					case "b":
+						if !strings.Contains(string(result.Output), "failed") {
+							t.Errorf("error lost: %s", result.Output)
+						}
+					case "c":
+						if !strings.Contains(string(result.Output), "aborted") {
+							t.Errorf("missing abort: %s", result.Output)
+						}
+					}
+				}
+				emitSSE(t, w, "response.completed", map[string]any{"response": map[string]any{"status": "completed", "output": []any{}}})
+				return w.Result(), nil
+			})}
+			model := p.FixedModel
+			if model == "" {
+				model = "fixture"
+			}
+			b := mustBackend(t, Config{Profile: &p, BaseURL: "https://gateway.invalid/v1", Model: model, HTTPClient: client, APIKey: func(context.Context) (string, error) { return "fixture", nil }})
+			bridge := &adkbridge.Bridge{Backend: b, DefaultModel: model, Thinking: tukamodel.ThinkingRequest{PreserveItems: true}}
+			req := &adkmodel.LLMRequest{Contents: []*genai.Content{genai.NewContentFromText("start", genai.RoleUser)}}
+			for resp, err := range bridge.GenerateContent(t.Context(), req, false) {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !resp.Partial {
+					req.Contents = append(req.Contents, resp.Content)
+				}
+			}
+			req.Contents = append(req.Contents, &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{
+				{FunctionResponse: &genai.FunctionResponse{ID: "b", Name: "lookup", Response: map[string]any{"error": "failed"}}},
+				{FunctionResponse: &genai.FunctionResponse{ID: "a", Name: "lookup", Response: map[string]any{"value": "first"}, Parts: []*genai.FunctionResponsePart{genai.NewFunctionResponsePartFromBytes([]byte("image"), "image/png")}}},
+				{FunctionResponse: &genai.FunctionResponse{ID: "a", Name: "lookup", Response: map[string]any{"value": "duplicate"}}},
+			}})
+			for _, err := range bridge.GenerateContent(t.Context(), req, false) {
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if n != 2 {
+				t.Fatalf("requests=%d", n)
+			}
+		})
+	}
+}
+
+func TestHostedReplaySnapshotIdentity(t *testing.T) {
+	previous := json.RawMessage(`{"type":"web_search_call","id":"ws","encrypted_content":"first","action":{"type":"search","sources":[{"url":"https://example.com/one"}]}}`)
+	for _, other := range []json.RawMessage{
+		json.RawMessage(`{"type":"web_search_call","id":"other"}`),
+		json.RawMessage(`{"type":"code_interpreter_call","id":"ws"}`),
+	} {
+		if merged := mergeReplaySnapshots(previous, other); !bytes.Equal(merged, other) {
+			t.Fatalf("cross-item state: %s", merged)
+		}
+	}
+	raw, _ := json.Marshal([]json.RawMessage{previous, json.RawMessage(`{"type":"web_search_call","id":"ws","encrypted_content":"second","action":{"type":"search","query":"final"}}`)})
+	b := Backend{profile: openAIProfile()}
+	items, err := b.responseInputItems(t.Context(), tukamodel.Message{Role: "assistant", RawItems: raw})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := json.Marshal(items)
+	if len(items) != 1 || !strings.Contains(string(got), "https://example.com/one") || !strings.Contains(string(got), "final") || !strings.Contains(string(got), "second") || strings.Contains(string(got), "first") {
+		t.Fatalf("bad replay: %s", got)
+	}
+}
+
+func TestResponsesToolFileReplay(t *testing.T) {
+	msg := tukamodel.Message{Role: "tool", ToolCallID: "c", Content: "{}", ToolMedia: []tukamodel.ToolMedia{{MIMEType: "application/pdf", Name: "report.pdf", Data: []byte("pdf")}}}
+	b := Backend{profile: openAIProfile()}
+	items, err := b.responseInputItems(t.Context(), msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(items)
+	if !strings.Contains(string(raw), `"type":"input_file"`) || !strings.Contains(string(raw), "report.pdf") || !strings.Contains(string(raw), "data:application/pdf;base64,cGRm") {
+		t.Fatalf("file missing: %s", raw)
+	}
+	b.profile = DeepSeekProfile()
+	if _, err = b.responseInputItems(t.Context(), msg); contracts.CodeOf(err) != contracts.ErrUnsupportedCapability {
+		t.Fatalf("expected unsupported file, got %v", err)
 	}
 }

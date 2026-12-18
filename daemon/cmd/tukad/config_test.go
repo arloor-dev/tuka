@@ -617,6 +617,9 @@ func TestLoadConfigDeepSeekWebSearchModesAndPriority(t *testing.T) {
 						continue
 					}
 					found = true
+					if !m.Thinking.Summary || !m.Thinking.PreserveItems {
+						t.Error("third-party main chat must request summaries and preserve replay")
+					}
 					if m.DeepSeekNativeSearch != tc.native || m.WebSearchModel != tc.model {
 						t.Fatalf("got native=%v model=%q, want native=%v model=%q", m.DeepSeekNativeSearch, m.WebSearchModel, tc.native, tc.model)
 					}
@@ -725,7 +728,7 @@ func TestOpenCodeGoConflictingLegacySearchAndDefaults(t *testing.T) {
 					t.Error("DeepSeek search preference changed")
 				}
 			case harness.ProviderOpenCodeGo:
-				if m.Thinking.Level != "auto" || !m.Thinking.PreserveItems || m.Model != "deepseek-v4.1-flash" || m.BaseURL != openairesponses.OpenCodeGoBaseURL || m.APIKey != "go-fixture" || m.OpenAIOAuth || len(m.HostedTools) != 0 {
+				if m.Thinking.Level != "auto" || !m.Thinking.PreserveItems || !m.Thinking.Summary || m.Model != "deepseek-v4.1-flash" || m.BaseURL != openairesponses.OpenCodeGoBaseURL || m.APIKey != "go-fixture" || m.OpenAIOAuth || len(m.HostedTools) != 0 {
 					t.Error("incorrect OpenCode Go profile")
 				}
 				if m.WebSearchModel != tc.want || m.DeepSeekNativeSearch != (tc.want == "") {

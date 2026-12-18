@@ -76,8 +76,23 @@
 
 - 三方连接与 OpenCode Go 使用 `store=false`，由客户端发送有效历史。主会话和多步子代理开启 `PreserveItems`。思考强度控制本次生成，切换到自动或关闭时仍需保留历史签名。
 - [OpenAI 的无状态回放说明](https://developers.openai.com/api/docs/guides/reasoning)指出，当前官方接口在无状态模式下默认返回加密推理。为兼容仍需显式请求的网关，Tuka 会发送 `include: ["reasoning.encrypted_content"]`。标题等不保存续接项的任务无需请求该字段。
-- 仅当流开始前收到 HTTP 400 或 422，且错误明确拒绝该唯一的 `include` 参数或值时，移除它重试一次。保留历史、模型、工具和思考设置。当前后端实例按模型记住结果，重建实例后重新判断。其他参数错误、鉴权失败、限流或流中断不得触发此降级。
-- 这项降级只影响向上游请求新密文。网关仍返回的密文必须继续保存，历史中已有的推理项和工具签名必须继续回放。
+- 主会话明确选择低、中、高等思考强度时，同时发送 `reasoning.effort` 和 `reasoning.summary: "auto"`。「自动」省略整个 `reasoning` 对象，「关闭」只发 `effort: "none"`。标题、上下文压缩和子代理不主动请求展示摘要。
+- 只有在流开始前收到 HTTP 400 或 422，且错误明确指出不支持 `reasoning.summary` 或 `include` 时，才移除被拒绝的可选参数重试。两项分别协商，每项最多移除一次。保留思考强度、历史、工具和另一个未被拒绝的参数。当前后端实例按模型记住结果，重建实例后重新判断。
+- 思考强度不支持、普通参数错误、鉴权失败、限流或流中断都不能触发这两项降级。无论是否主动请求摘要或密文，都继续处理上游实际返回的内容。
+
+### 思考展示与用量统计
+
+「思考 201」来自 `usage.output_tokens_details.reasoning_tokens`。这个数字只说明上游报告的用量。要显示思考正文，还要有上游提供的可展示文本。旧会话缺少的展示事件不会从已保存的回放数据中补造。
+
+| 上游事件或字段 | 三方 Responses 与 OpenCode Go 的展示行为 |
+| --- | --- |
+| `response.reasoning_text.delta` | 实时显示网关发来的明文思考增量 |
+| `response.reasoning_summary_text.delta` | 实时显示摘要增量。对同一输出项，明文和摘要采用先到达的非空来源，避免重复 |
+| `response.reasoning_summary_text.done`、`response.reasoning_summary_part.done` | 按 `summary_index` 核对已展示的摘要。完整文本以已展示文本开头时，只补缺少的后缀 |
+| `response.output_item.done` 或 `response.completed` 中的 `reasoning.summary[]` | 未发增量也可展示摘要。多个摘要段落分开显示，重复快照不重复追加。终态改写已展示的前缀时保留先前文本 |
+| 仅有 `reasoning.content[]`、`encrypted_content`、工具签名或用量 | 不生成思考正文。不要从回放对象、密文或 Token 数推测文本 |
+
+[网关适配器](../daemon/internal/model/provider/openairesponses/gateway.go)按输出项独立去重。[ADK 桥接层](../daemon/internal/model/adkbridge/bridge.go)把展示增量写成 `Thought: true` 的 Part。[API 投影](../daemon/internal/api/projection.go)将其转换为 `type: "thinking"`，实时 SSE 提供增量，会话历史保留最终文本。`DisplaySafeThinkingSummaryMetadataKey` 只标记摘要，投影层不依赖这个标记来判断是否展示。因此适配器必须明确选择可展示字段。
 
 ### 流式归并与工具绑定
 
@@ -95,10 +110,54 @@
 1. [Responses 适配器](../daemon/internal/model/provider/openairesponses/backend.go)在 `EventResponseDone` 汇总 `OpaqueItems`。[ADK 桥接层](../daemon/internal/model/adkbridge/bridge.go)把连接身份和这些项封装到 `genai.Part.ThoughtSignature`，优先挂到首个工具调用。即使整轮没有正文，也要保留有效状态。这里的 `ThoughtSignature` 是 Tuka 内部存储载体，不能直接填入厂商的签名字段。
 2. 下一次调用从历史还原 `Message.RawItems` 和 `ReplayProvider`。三方连接按持久连接 ID 隔离，发送前拒绝来源不匹配的历史。不得按模型名或显示名把历史转交给另一连接。旧会话缺失的签名无法从正文推导。
 3. 只在请求副本上规范化历史，避免回写已发送的前缀。需要释放上下文时走[上下文压缩](context-compaction.md)。勿为兼容某个网关动态增删工具声明或改写系统提示词。
-4. 保存和展示分别由 `ReplayReasoningText` 与 `ExposeReasoningText` 控制。三方连接保存明文推理项用于续接。不得将原始推理、签名、密文或完整请求体写入用户可见的 SSE、诊断日志或公开测试数据。
+4. `ReplayReasoningText` 控制明文推理项的回放，`ExposeReasoningText` 控制明文增量的展示。只向客户端发送选定的展示文本，禁止直接转发 `OpaqueItems`、签名、密文或完整请求体。诊断日志和公开测试数据不得包含真实思考内容或凭据。
 5. `PromptInput` 和出站请求共用回放规范化逻辑。明文摘要和推理正文计入文本预算，密文和保留调用的签名按不透明项预留，正文与工具参数只计一次。详见[预算估算器](../daemon/internal/model/contextusage/estimate.go)。
 
-## 4. 新增厂商或字段时如何验收
+## 4. 工具调用与结果回放
+
+先检查发给主模型的工具声明、首轮输出类型和实际执行方。同一个 `web_search` 在不同连接上走不同协议。三方 Responses 和 OpenCode Go 通过 Tuka 的函数调用搜索，即使用另一家模型执行搜索，主模型也只收到这次函数的结果。内置 OpenAI、Grok 的主模型可以直接使用托管搜索。见[搜索装配](../daemon/internal/harness/runtime_builder.go)和[模型配置](../daemon/cmd/tukad/config.go)。
+
+| 执行方与类型 | 首轮记录 | 后续请求 |
+| --- | --- | --- |
+| Tuka 运行的普通函数，含命令、文件操作、借用搜索 | Responses 的 `function_call` | 相同 `call_id` 的 `function_call_output`。纯文本使用字符串，含附件时使用有序内容数组 |
+| Codex OAuth 的自定义补丁工具 | `custom_tool_call`，原始补丁放在 `input` | `custom_tool_call_output`，保留 `call_id` 和执行结果。按实际调用类型匹配，不能仅凭名字把历史 JSON 函数改成自定义工具 |
+| 原生 Gemini 的客户端函数 | 模型的 `functionCall` Part | 用户侧的 `functionResponse`，保留名称、ID、结构化 `response` 和有序 `parts` |
+| 厂商托管工具 | 搜索、代码执行等厂商输出项或 Part | 保存厂商返回的调用与结果状态，禁止再执行或追加本地函数结果 |
+
+### 同步函数的配对与中断恢复
+
+以同名并行函数 A、B、C 为例，实际调用顺序是 A、B、C。结果 B 先返回，随后收到 A 和重复的 B，C 因中断没有结果。第二轮应包含下列连续记录。
+
+```json
+[
+  {"type":"function_call","call_id":"a","name":"lookup","arguments":"{}"},
+  {"type":"function_call","call_id":"b","name":"lookup","arguments":"{}"},
+  {"type":"function_call","call_id":"c","name":"lookup","arguments":"{}"},
+  {"type":"function_call_output","call_id":"a","output":"{\"value\":42}"},
+  {"type":"function_call_output","call_id":"b","output":"{\"error\":\"failed\"}"},
+  {"type":"function_call_output","call_id":"c","output":"{\"error\":\"aborted: tool call has no recorded result (interrupted turn or expired confirmation)\"}"}
+]
+```
+
+- [桥接层](../daemon/internal/model/adkbridge/history.go)按调用 ID 配对，允许结果跨多个事件。先放完同批调用，再按调用顺序放结果，之后保留用户补充文本、图片等内容。失败结果也占一个位置。同一次调用只取第一份真实结果。后续新调用显式复用 ID 时重新配对。
+- 缺项只在请求副本中补 `aborted`。真实结果优先于 Tuka 自己的中断占位。已正确配对的历史保持原样，修复不修改 Session 事件。以上规则仅用于当前同步工具，未来接入异步或流式多段工具时需单独实现生命周期。
+- 上游 SSE 的完成顺序可能与 `output_index` 不同。Responses 在还原调用位置后，再按实际出站调用顺序排列同批结果。Gemini 保持签名在原 Part 上。详见 [Google 并行函数规则](https://docs.cloud.google.com/gemini/platform/models/capabilities/thinking/thought-signatures)、[DeepSeek 工具配对](https://api-docs.deepseek.com/guides/tool_calls/)和 [OpenAI 函数调用](https://developers.openai.com/api/docs/guides/function-calling)。
+- 压缩后只剩结果时，Responses 沿用最小历史调用恢复 ID 和名称。原生 Gemini 无法恢复原签名，改用带 `[tool_result]` 标记的历史数据保留原结果，避免伪造签名。孤立结果不得插入另一批调用与结果之间。
+- 显式提供的 `FunctionResponse.Parts` 随所属调用传递。Responses 先写 `input_text`，再依次写 `input_image` 或 `input_file`。DeepSeek 仅接收文本和图片，其他附件明确报错。Codex 补丁结果只支持文本。图片与文件单独预留上下文预算。子代理临时截图仍走原来的注入流程。
+
+### 托管工具的状态与厂商边界
+
+| 路径 | 需要保留的状态与约束 |
+| --- | --- |
+| [OpenAI Responses](https://developers.openai.com/api/docs/guides/conversation-state) | 无状态续接保留可回放输出项。Tuka 支持的 `web_search_call` 保留 ID、`action`、来源和位置。界面上的引用链接无法替代搜索项 |
+| [DeepSeek Responses](https://api-docs.deepseek.com/guides/responses_api/) | 原样传回已收到的 `web_search_call` 以便上游恢复搜索结果。是否能声明托管搜索取决于实际模型 |
+| [Grok](https://docs.grok.com/developers/tools/advanced-usage) | 保留 Web、X 搜索和代码解释器的调用项、已返回的密文与结果。部分 X 搜索和视觉工具以 `custom_tool_call` 返回，由 Grok 执行。只接收适配器认识的托管类型 |
+| [Gemini 原生 Part](https://docs.cloud.google.com/gemini-enterprise-agent-platform/reference/rest/Shared.Types/Content) | 即使整轮没有签名也保存 `toolCall`、`toolResponse`、`executableCode`、`codeExecutionResult`，保留相邻文本边界。当前 Go SDK v1.77 的 AI Studio 接口可回传上述四种 Part。Vertex 输入不接受前两种，出站时排除它们，保留代码和结果，历史封装不变 |
+| [Claude 原生 Messages](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool) | 新增原生适配器时需按原顺序保留 `server_tool_use`、`web_search_tool_result`、加密内容和引用索引。当前仓库未实现原生 Messages 接入，Claude 经网关时按实际 Responses 契约验收 |
+
+流式归并时按原位置、类型和稳定标识核对快照。后发快照可以补充或更新非空字段，缺省或空的结果数组和密文不能覆盖已有内容。保留同一搜索动作先前给出的来源。不同的非空 ID、调用 ID、工具名或类型之间严禁借用密文。不要把托管结果中的私有字段直接转成展示事件、日志或提示词。
+
+## 5. 新增厂商或字段时如何验收
 
 1. 用本地模拟网关构造首轮 SSE 和第二轮请求预期。记录字段路径、事件阶段、空值和 ID 关系，用合成值替换真实输入与凭据。先证明当前实现会漏掉哪一项。
 2. 在 [ProviderProfile](../daemon/internal/model/provider/openairesponses/backend.go) 核对加密项、明文回放、展示、有序回放和输出字段过滤能力。只改 `ThinkingReplay` 描述不会改变请求。新增签名路径时同时检查 [gateway.go](../daemon/internal/model/provider/openairesponses/gateway.go) 的采集与恢复白名单。
@@ -111,16 +170,19 @@
 cd daemon
 go test -gcflags="all=-N -l" -count=1 \
   ./internal/model/provider/{openairesponses,gemini,deepseek,grok} \
-  ./internal/model/adkbridge ./internal/harness \
-  -run '^Test(Gateway.*|RejectsEncryptedInclude|ThirdPartyWire|ThirdPartyErrorsAndOrigin|OpenCodeGoSearchRoundTrip|ResponsesSubagentToolContinuation|GeminiSubagentReplaysToolSignatures|SignedPartBoundariesSurviveStreamReplay|ResponsesRequestDecodingAndStatelessReplay|EncryptedOnlyReasoningReplayOmitsOutputStatus|BridgePersistsAndReplaysOpaqueProviderReasoning|BridgePreservesOpaqueReasoningWithoutVisibleText)$'
+  ./internal/model/adkbridge ./internal/model/contextusage ./internal/harness \
+  -run '^Test(NormalizeToolHistory.*|ResponsesParallelResultReplay|HostedReplaySnapshotIdentity|GeminiHosted.*|ResponsesToolFileReplay|EstimateCountsToolReplayButNotAttachmentPayloads|OAuthMixedToolResultReplay|OAuthApplyPatchRunsAndReplaysInBoundWorkspace|ResponsesAcceptsAndReplaysHostedWebSearchCall|ResponsesManualReplayHostedSearchesAndVision|Gateway.*|RejectsEncryptedInclude|ThirdPartyWire|ThirdPartyErrorsAndOrigin|OpenCodeGoSearchRoundTrip|ResponsesSubagentToolContinuation|GeminiSubagentReplaysToolSignatures|SignedPartBoundariesSurviveStreamReplay|ResponsesRequestDecodingAndStatelessReplay|EncryptedOnlyReasoningReplayOmitsOutputStatus|BridgePersistsAndReplaysOpaqueProviderReasoning|BridgePreservesOpaqueReasoningWithoutVisibleText)$'
 ```
 
 修改共享适配器后，在 `daemon/` 运行 `go test -gcflags="all=-N -l" ./...`。macOS 如遇临时目录路径断言差异，可在命令前加 `TMPDIR=/private/tmp`。
 
 | 症状 | 优先检查 | 回归用例 |
 | --- | --- | --- |
+| 并行调用结果错位、重复或中断后报错 | 检查第二轮的调用顺序、结果 ID、重复结果和缺失位置 | [桥接层恢复](../daemon/internal/model/adkbridge/bridge_test.go)、[Responses 出站请求](../daemon/internal/model/provider/openairesponses/backend_test.go)、[Gemini 出站请求](../daemon/internal/model/provider/gemini/gemini_test.go) |
+| 搜索后追问丢失来源或代码执行状态 | 比较 `output_item.done` 与 `response.completed`，检查精简快照是否覆盖结果。原生 Gemini 检查无签名 Part | [Grok](../daemon/internal/model/provider/grok/grok_test.go)、[DeepSeek](../daemon/internal/model/provider/deepseek/deepseek_test.go)、[Gemini](../daemon/internal/model/provider/gemini/gemini_test.go) |
 | 首轮成功，工具返回后提示缺少签名 | 比较原始字段路径、`call_id` 和第二轮调用，检查终态是否补发签名 | [TestGatewayParallelSignatures](../daemon/internal/model/provider/openairesponses/gateway_test.go) |
 | 摘要可见但续接丢推理 | 检查有无完整推理项、终态空字段覆盖、`PreserveItems` 和桥接层封装 | [TestGatewayMixedReasoningSnapshots](../daemon/internal/model/provider/openairesponses/gateway_test.go)、[桥接层测试](../daemon/internal/model/adkbridge/bridge_test.go) |
-| 首轮报参数不支持或反复重试 | 核对是否仅拒绝 `include`，确认重试保留原有历史且未影响其他模型 | [TestGatewayEncryptedIncludeNegotiation](../daemon/internal/model/provider/openairesponses/gateway_test.go) |
+| 有思考 Token 却没有文字，或摘要显示两次 | 对照上游事件、实时 `thinking` Part 和会话详情，检查同一输出项的摘要索引 | [TestGatewayThinkingDisplay](../daemon/internal/model/provider/openairesponses/gateway_test.go)、[实时与历史验证](../daemon/internal/harness/search_test.go) |
+| 首轮报参数不支持或反复重试 | 核对被拒绝的字段，确认只移除 `reasoning.summary` 或 `include`，保留强度、历史和其他模型的设置 | [TestGatewaySummaryNegotiation 和 TestGatewayEncryptedIncludeNegotiation](../daemon/internal/model/provider/openairesponses/gateway_test.go) |
 | 正文重复、工具错位、调用被执行两次 | 检查输出顺序、重复的终态事件和 ADK 历史中的实际调用 | [TestOpenCodeGoSearchRoundTrip](../daemon/internal/harness/search_test.go)、[有序回放测试](../daemon/internal/model/provider/openairesponses/backend_test.go) |
 | 主会话正常，浏览器或电脑子代理失败 | 检查子代理的连接、模型、签名保存和每一步工具结果 | [Responses 与原生 Gemini 子代理测试](../daemon/internal/harness/models_test.go) |

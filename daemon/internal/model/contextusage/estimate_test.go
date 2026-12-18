@@ -58,6 +58,12 @@ func TestEstimateCountsToolReplayButNotAttachmentPayloads(t *testing.T) {
 		t.Fatal("large tool result did not change estimate")
 	}
 	req.Messages[2].Content = `{"data":"short"}`
+	req.Messages[2].ToolMedia = []model.ToolMedia{{MIMEType: "image/png", Data: make([]byte, 40000)}, {MIMEType: "application/pdf", URL: strings.Repeat("x", 40000)}}
+	toolMedia := e.Measure(t.Context(), req)
+	if toolMedia.Local != small.Local || toolMedia.Reserve-small.Reserve != 2048+8192 || toolMedia.calibratable {
+		t.Fatalf("tool result media: %+v", toolMedia)
+	}
+	req.Messages[2].ToolMedia = nil
 	req.Messages = append(req.Messages, model.Message{
 		Role: "user", Images: []model.ImageInput{{URL: strings.Repeat("a", 40000)}},
 		Files:    []model.FileInput{{URL: strings.Repeat("b", 40000)}},

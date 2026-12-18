@@ -116,7 +116,8 @@ func ThirdPartyResponsesProfile(connectionID string) ProviderProfile {
 	return ProviderProfile{
 		ID: connectionID, ThirdParty: true, DisplayName: "三方 Responses API",
 		ThinkingProvider: "openai", ThinkingReplay: "mixed_items", StrictToolSchema: tukamodel.Conditional,
-		SupportsEncryptedItems: true, ReplayReasoningText: true, OrderedReplay: true, OmitReasoningStatusReplay: true,
+		SupportsEncryptedItems: true, ReplayReasoningText: true, ExposeReasoningText: true,
+		SupportsReasoningSummary: true, OrderedReplay: true, OmitReasoningStatusReplay: true,
 		OmitTemperature: true, SupportsStore: true, ForceStoreFalse: true, SystemAsDeveloper: true,
 	}
 }
@@ -163,7 +164,7 @@ func OpenCodeGoProfile() ProviderProfile {
 		// Go translates both plaintext reasoning and opaque signatures, including
 		// signatures with an empty summary. Neither representation replaces the other.
 		SupportsEncryptedItems: true, ReplayReasoningText: true, ExposeReasoningText: true,
-		OrderedReplay: true, OmitReasoningStatusReplay: true,
+		SupportsReasoningSummary: true, OrderedReplay: true, OmitReasoningStatusReplay: true,
 		OmitTemperature: true, // Auxiliary requests can target models without sampling controls.
 		SupportsStore:   true, ForceStoreFalse: true, SupportsJSONObjectFormat: true,
 	}
@@ -216,6 +217,7 @@ type Backend struct {
 	// Learned only from explicit provider rejection; scoped to this endpoint.
 	minimumThinking      sync.Map // model ID -> tukamodel.ThinkingLevel
 	omitEncryptedInclude sync.Map // model ID -> struct{}
+	omitReasoningSummary sync.Map // model ID -> struct{}
 
 	cacheDiagMu         sync.Mutex
 	lastResponseByCache map[string]string
@@ -463,13 +465,18 @@ func (b *Backend) Stream(ctx context.Context, req tukamodel.Request) (tukamodel.
 					return nil, contracts.E(contracts.ErrAuthRequired, "ChatGPT 登录授权刷新失败，请在设置中重新登录", refreshErr)
 				}
 			}
-			// Only negotiate before the stream starts, on an explicit rejection
-			// of our sole include. The next attempt cannot enter this branch.
-			if b.profile.isGateway() && len(wire.Include) == 1 && wire.Include[0] == responses.ResponseIncludableReasoningEncryptedContent &&
-				(response.StatusCode == http.StatusBadRequest || response.StatusCode == http.StatusUnprocessableEntity) && rejectsEncryptedInclude(raw) {
-				b.omitEncryptedInclude.Store(req.Model, struct{}{})
-				touch()
-				continue
+			// Each optional field can be removed once, only before streaming.
+			if b.profile.isGateway() && (response.StatusCode == http.StatusBadRequest || response.StatusCode == http.StatusUnprocessableEntity) {
+				if wire.Reasoning.Summary != "" && rejectsGatewayParameter(raw, "reasoning.summary") {
+					b.omitReasoningSummary.Store(req.Model, struct{}{})
+					touch()
+					continue
+				}
+				if len(wire.Include) == 1 && wire.Include[0] == responses.ResponseIncludableReasoningEncryptedContent && rejectsGatewayParameter(raw, "include") {
+					b.omitEncryptedInclude.Store(req.Model, struct{}{})
+					touch()
+					continue
+				}
 			}
 			if !b.profile.ThirdParty && response.StatusCode == http.StatusBadRequest && b.profile.ThinkingProvider == "openai" &&
 				req.Thinking.Level == tukamodel.ThinkingOff && req.Thinking.AllowEnable {
@@ -632,7 +639,8 @@ func (b *Backend) toWireRequestContext(ctx context.Context, req tukamodel.Reques
 	if b.profile.SupportsCodexApplyPatch {
 		patchCallIDs = make(map[string]bool)
 	}
-	for _, message := range req.Messages {
+	var callOrder map[string]int
+	for index, message := range req.Messages {
 		if len(message.RawItems) > 0 && message.ReplayProvider != b.profile.ID && (b.profile.ThirdParty || tukamodel.IsResponsesConnection(message.ReplayProvider)) {
 			return wire, contracts.E(contracts.ErrInvalidArgument, "无法跨连接回放模型历史", nil)
 		}
@@ -640,17 +648,45 @@ func (b *Backend) toWireRequestContext(ctx context.Context, req tukamodel.Reques
 		if err != nil {
 			return responses.ResponseNewParams{}, err
 		}
+		if len(message.ToolCalls) > 1 {
+			// ADK records completion order. Ordered replay can restore calls
+			// in a different order from their output_index markers.
+			callOrder = make(map[string]int, len(message.ToolCalls))
+			for i, item := range items {
+				if id := item.GetCallID(); id != nil {
+					callOrder[*id] = i
+				}
+			}
+		}
 		if patchCallIDs != nil {
 			for i, item := range items {
 				if item.OfCustomToolCall != nil && item.OfCustomToolCall.Name == codexApplyPatchName {
 					patchCallIDs[item.OfCustomToolCall.CallID] = true
+				} else if item.OfFunctionCall != nil {
+					delete(patchCallIDs, item.OfFunctionCall.CallID)
 				}
 				if item.OfFunctionCallOutput != nil && patchCallIDs[message.ToolCallID] {
+					if len(message.ToolMedia) > 0 {
+						return wire, contracts.E(contracts.ErrUnsupportedCapability, "apply_patch results must be text", nil)
+					}
 					items[i] = responses.ResponseInputItemParamOfCustomToolCallOutput(message.ToolCallID, codexApplyPatchResultText(message.Content))
+					delete(patchCallIDs, message.ToolCallID)
 				}
 			}
 		}
 		wire.Input.OfInputItemList = append(wire.Input.OfInputItemList, items...)
+		if callOrder != nil && message.Role == "tool" && (index+1 == len(req.Messages) || req.Messages[index+1].Role != "tool") {
+			input := wire.Input.OfInputItemList
+			first := len(input)
+			for first > 0 && (input[first-1].OfFunctionCallOutput != nil || input[first-1].OfCustomToolCallOutput != nil) {
+				first--
+			}
+			results := input[first:]
+			sort.SliceStable(results, func(i, j int) bool {
+				return callOrder[*results[i].GetCallID()] < callOrder[*results[j].GetCallID()]
+			})
+			callOrder = nil
+		}
 	}
 	if len(wire.Input.OfInputItemList) == 0 {
 		return responses.ResponseNewParams{}, contracts.E(contracts.ErrInvalidArgument, b.profile.DisplayName+" input is empty", nil)
@@ -768,7 +804,7 @@ func (b *Backend) toWireRequestContext(ctx context.Context, req tukamodel.Reques
 			return responses.ResponseNewParams{}, err
 		}
 		wire.Reasoning.Effort = shared.ReasoningEffort(effort)
-		if b.profile.SupportsReasoningSummary && req.Thinking.Summary && effort != "none" {
+		if _, omit := b.omitReasoningSummary.Load(req.Model); !omit && b.profile.SupportsReasoningSummary && req.Thinking.Summary && effort != "none" {
 			summary := b.profile.ReasoningSummary
 			if summary == "" {
 				summary = shared.ReasoningSummaryAuto
@@ -844,7 +880,7 @@ func (b *Backend) normalizedReplay(rawItems json.RawMessage) ([]responses.Respon
 		var payloadKey string
 		switch item.Type {
 		case "message", "function_call":
-			if !b.profile.OrderedReplay || (item.Type == "message" && item.Role != "assistant") ||
+			if (item.Type == "message" && (!b.profile.OrderedReplay || item.Role != "assistant")) ||
 				(item.Type == "function_call" && item.CallID == "") {
 				return nil, contracts.E(contracts.ErrInvalidArgument, "invalid assistant replay item", nil)
 			}
@@ -902,6 +938,12 @@ func (b *Backend) normalizedReplay(rawItems json.RawMessage) ([]responses.Respon
 			index, exists = payloadIndexes[payloadKey]
 		}
 		if exists {
+			if item.Type != "reasoning" {
+				merged := mergeReplaySnapshots(json.RawMessage(normalized[index].RawJSON()), raw)
+				if err := json.Unmarshal(merged, &item); err != nil {
+					return nil, contracts.E(contracts.ErrInvalidArgument, "invalid hosted tool history", err)
+				}
+			}
 			previousPayloadKey := normalizedPayloadKeys[index]
 			if payloadIndexes[previousPayloadKey] == index {
 				delete(payloadIndexes, previousPayloadKey)
@@ -1054,6 +1096,48 @@ func (b *Backend) responseInputItems(ctx context.Context, message tukamodel.Mess
 			return nil, contracts.E(contracts.ErrInvalidArgument, b.profile.DisplayName+" function output is missing call id", nil)
 		}
 		item := responses.ResponseInputItemParamOfFunctionCallOutput(message.Content)
+		if len(message.ToolMedia) > 0 {
+			output := responses.ResponseFunctionCallOutputItemListParam{responses.ResponseFunctionCallOutputItemParamOfInputText(message.Content)}
+			for _, media := range message.ToolMedia {
+				data, mimeType, uri := media.Data, media.MIMEType, media.URL
+				if _, local := localmedia.ParseReference(uri); local {
+					if b.cfg.MediaReader == nil {
+						return nil, contracts.E(contracts.ErrUnavailable, "local media store is not configured", nil)
+					}
+					var resolved string
+					data, resolved, err = b.cfg.MediaReader(ctx, uri)
+					if err != nil {
+						return nil, contracts.E(contracts.ErrUnavailable, "read local tool result", err)
+					}
+					if resolved != "" {
+						mimeType = resolved
+					}
+				}
+				if len(data) > 0 {
+					uri = "data:" + mimeType + ";base64," + base64.StdEncoding.EncodeToString(data)
+				} else if !strings.HasPrefix(uri, "https://") {
+					return nil, contracts.E(contracts.ErrUnsupportedCapability, "unsupported tool result URI", nil)
+				}
+				if strings.HasPrefix(mimeType, "image/") {
+					output = append(output, responses.ResponseFunctionCallOutputItemUnionParam{OfInputImage: &responses.ResponseInputImageContentParam{ImageURL: openai.String(uri)}})
+				} else {
+					if b.profile.ID == "deepseek" {
+						return nil, contracts.E(contracts.ErrUnsupportedCapability, "DeepSeek tool results support text and images only", nil)
+					}
+					file := &responses.ResponseInputFileContentParam{}
+					if media.Name != "" {
+						file.Filename = openai.String(media.Name)
+					}
+					if len(data) > 0 {
+						file.FileData = openai.String(uri)
+					} else {
+						file.FileURL = openai.String(uri)
+					}
+					output = append(output, responses.ResponseFunctionCallOutputItemUnionParam{OfInputFile: file})
+				}
+			}
+			item = responses.ResponseInputItemParamOfFunctionCallOutput(output)
+		}
 		item.OfFunctionCallOutput.CallID = param.NewOpt(message.ToolCallID)
 		items = append(items, item)
 	default:
@@ -1534,6 +1618,14 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 			if item.Type == "" || !json.Valid(raw) {
 				return item, fmt.Errorf("invalid %s output item", provider)
 			}
+			// Grok can omit both the name and call_id in its compact terminal
+			// snapshot. Restore them before checking the hosted-tool allowlist.
+			if item.Type == "custom_tool_call" && b.profile.SupportsXSearch && item.Name == "" && len(opaqueItems[index]) > 0 {
+				raw = mergeReplaySnapshots(opaqueItems[index], raw)
+				if err := json.Unmarshal(raw, &item); err != nil {
+					return item, err
+				}
+			}
 			customName, isHostedCustomCall := hostedCustomToolName(item.Name, item.CallID)
 			isHostedCustomCall = item.Type == "custom_tool_call" && isHostedCustomCall
 			if item.Type == "web_search_call" || item.Type == "x_search_call" || (isHostedCustomCall && customName == "x_search") {
@@ -1582,8 +1674,8 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 				// that terminal copy is otherwise identical, retain the earlier ID-bearing
 				// representation so stateless replay remains maximally compatible.
 				if previous, exists := opaqueItems[index]; exists {
-					if captureReasoning && b.profile.isGateway() {
-						opaqueItems[index] = mergeGatewayReasoning(previous, raw)
+					if !captureReasoning || b.profile.isGateway() {
+						opaqueItems[index] = mergeReplaySnapshots(previous, raw)
 						return item, nil
 					}
 					var previousIdentity, currentIdentity struct {
@@ -1624,6 +1716,47 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 				rawType = textEndRawType
 			}
 			return yield(tukamodel.StreamEvent{Type: tukamodel.EventTextEnd, RawType: rawType}, nil)
+		}
+		// A gateway may deliver both text and a summary for one reasoning
+		// item, then repeat the same summary in several terminal snapshots.
+		displayed := make(map[int]*gatewayThought)
+		emitThinking := func(index int, id, rawType, text string, summaryIndex int64) bool {
+			if b.profile.isGateway() {
+				if displayed[index] == nil {
+					displayed[index] = &gatewayThought{}
+				}
+				text = displayed[index].delta(rawType, summaryIndex, text)
+				if text == "" {
+					return true
+				}
+			}
+			if !closeText("") || (thinkingStarted && thinkingOutputIndex != index && !closeThinking("")) {
+				return false
+			}
+			thinkingEndRawType = "response.reasoning_summary_text.done"
+			if rawType == "response.reasoning_text.delta" {
+				thinkingEndRawType = "response.reasoning_text.done"
+			}
+			if !thinkingStarted {
+				thinkingStarted = true
+				thinkingOutputIndex = index
+				if !yield(tukamodel.StreamEvent{Type: tukamodel.EventThinkingStart, ItemID: id, Index: index, RawType: rawType}, nil) {
+					return false
+				}
+			}
+			return text == "" || yield(tukamodel.StreamEvent{Type: tukamodel.EventThinkingDelta, ItemID: id, Index: index, Delta: text, RawType: rawType}, nil)
+		}
+		finishReasoning := func(index int, item responses.ResponseOutputItemUnion) bool {
+			// Only summary text is displayable from a snapshot. Keep content,
+			// encrypted_content and all signature fields in the replay path.
+			if b.profile.isGateway() {
+				for i, part := range item.Summary {
+					if (part.Type == "" || part.Type == "summary_text") && !emitThinking(index, item.ID, "response.reasoning_summary_text.done", part.Text, int64(i)) {
+						return false
+					}
+				}
+			}
+			return !thinkingStarted || thinkingOutputIndex != index || closeThinking("")
 		}
 		// Some Responses endpoints send the text only in the completed item.
 		// Fill it in once, even when both item.done and response.completed arrive.
@@ -1776,6 +1909,9 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 					fail(contracts.ErrProviderProtocol, "decode "+provider+" response output item", err)
 					return false
 				}
+				if item.Type == "reasoning" && b.profile.isGateway() && !finishReasoning(resolvedIndex, item) {
+					return false
+				}
 				if !finishMessage(resolvedIndex, item, eventType) {
 					return false
 				}
@@ -1852,7 +1988,7 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 				reason = "other"
 			}
 			terminal = true
-			if b.profile.OrderedReplay {
+			if b.profile.OrderedReplay || len(completedTools) > 1 {
 				for callID, index := range completedTools {
 					marker := map[string]any{"type": "function_call", "call_id": callID}
 					maps.Copy(marker, tools[index].signatures)
@@ -1988,10 +2124,23 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 			case "response.queued", "response.in_progress",
 				"response.content_part.added", "response.content_part.done",
 				"response.output_text.done", "response.refusal.done",
-				"response.reasoning_summary_part.added", "response.reasoning_summary_part.done",
-				"response.reasoning_summary_text.done", "response.reasoning_text.done":
-				// Lifecycle or provider-private reasoning events do not change the
-				// canonical stream. Only display-safe reasoning summaries are exposed.
+				"response.reasoning_summary_part.added", "response.reasoning_text.done":
+				// Lifecycle events and raw reasoning snapshots are not display inputs.
+			case "response.reasoning_summary_part.done", "response.reasoning_summary_text.done":
+				if !b.profile.isGateway() {
+					continue
+				}
+				text := payload.Text
+				if payload.Type == "response.reasoning_summary_part.done" {
+					if payload.Part.Type != "" && payload.Part.Type != "summary_text" {
+						continue
+					}
+					text = payload.Part.Text
+				}
+				index, payload.ItemID = resolveOutputItem(index, payload.ItemID)
+				if !emitThinking(index, payload.ItemID, payload.Type, text, payload.SummaryIndex) {
+					return
+				}
 			case "response.web_search_call.in_progress", "response.web_search_call.searching", "response.web_search_call.completed":
 				index, payload.ItemID = resolveOutputItem(index, payload.ItemID)
 				status := strings.TrimPrefix(payload.Type, "response.web_search_call.")
@@ -2025,49 +2174,12 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 				}
 				// Code remains provider-private; clients receive only lifecycle status.
 				_, payload.ItemID = resolveOutputItem(index, payload.ItemID)
-			case "response.reasoning_summary_text.delta":
-				index, payload.ItemID = resolveOutputItem(index, payload.ItemID)
-				if !closeText("") {
-					return
-				}
-				if thinkingStarted && thinkingOutputIndex != index {
-					if !closeThinking("") {
-						return
-					}
-				}
-				thinkingEndRawType = "response.reasoning_summary_text.done"
-				if !thinkingStarted {
-					thinkingStarted = true
-					thinkingOutputIndex = index
-					if !yield(tukamodel.StreamEvent{Type: tukamodel.EventThinkingStart, ItemID: payload.ItemID, Index: index, RawType: payload.Type}, nil) {
-						return
-					}
-				}
-				if payload.Delta != "" && !yield(tukamodel.StreamEvent{Type: tukamodel.EventThinkingDelta, ItemID: payload.ItemID, Index: index, Delta: payload.Delta, RawType: payload.Type}, nil) {
-					return
-				}
-			case "response.reasoning_text.delta":
-				if !b.profile.ExposeReasoningText {
+			case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
+				if payload.Type == "response.reasoning_text.delta" && !b.profile.ExposeReasoningText {
 					continue
 				}
 				index, payload.ItemID = resolveOutputItem(index, payload.ItemID)
-				if !closeText("") {
-					return
-				}
-				if thinkingStarted && thinkingOutputIndex != index {
-					if !closeThinking("") {
-						return
-					}
-				}
-				thinkingEndRawType = "response.reasoning_text.done"
-				if !thinkingStarted {
-					thinkingStarted = true
-					thinkingOutputIndex = index
-					if !yield(tukamodel.StreamEvent{Type: tukamodel.EventThinkingStart, ItemID: payload.ItemID, Index: index, RawType: payload.Type}, nil) {
-						return
-					}
-				}
-				if payload.Delta != "" && !yield(tukamodel.StreamEvent{Type: tukamodel.EventThinkingDelta, ItemID: payload.ItemID, Index: index, Delta: payload.Delta, RawType: payload.Type}, nil) {
+				if !emitThinking(index, payload.ItemID, payload.Type, payload.Delta, payload.SummaryIndex) {
 					return
 				}
 			case "response.output_text.delta", "response.refusal.delta":
@@ -2229,10 +2341,8 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 						}
 					}
 				case "reasoning":
-					if thinkingStarted && thinkingOutputIndex == index {
-						if !closeThinking("") {
-							return
-						}
+					if !finishReasoning(index, item) {
+						return
 					}
 				case "web_search_call":
 				case "x_search_call":

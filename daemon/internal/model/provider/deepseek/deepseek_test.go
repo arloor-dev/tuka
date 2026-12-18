@@ -159,7 +159,7 @@ func TestResponsesRequestDecodingAndStatelessReplay(t *testing.T) {
 				case "reasoning":
 					reasoningReplay = item["id"] == "rs_1" && len(item["content"].([]any)) == 1
 				case "web_search_call":
-					searchReplay = item["id"] == "ws_1"
+					searchReplay = item["id"] == "ws_1" && item["results"] != nil && item["action"] != nil
 				}
 			}
 			if !reasoningReplay || !searchReplay {
@@ -189,7 +189,8 @@ func TestResponsesRequestDecodingAndStatelessReplay(t *testing.T) {
 		}
 		searchItem := map[string]any{
 			"id": "ws_1", "type": "web_search_call", "status": "completed",
-			"action": map[string]any{"type": "search", "query": "latest information"},
+			"action":  map[string]any{"type": "search", "query": "latest information"},
+			"results": []any{map[string]any{"url": "https://example.com/fixture"}},
 		}
 		emitDeepSeekSSE(t, writer, "response.output_item.done", map[string]any{"output_index": 0, "item": reasoningItem})
 		emitDeepSeekSSE(t, writer, "response.output_item.done", map[string]any{"output_index": 1, "item": searchItem})
@@ -197,7 +198,7 @@ func TestResponsesRequestDecodingAndStatelessReplay(t *testing.T) {
 			"response": map[string]any{
 				"id": fmt.Sprintf("resp_%d", call), "model": DefaultModel, "status": "completed",
 				"output": []any{
-					reasoningItem, searchItem,
+					reasoningItem, map[string]any{"type": "web_search_call", "id": "ws_1", "status": "completed"},
 					map[string]any{"id": "msg_1", "type": "message", "role": "assistant", "status": "completed", "content": []any{map[string]any{"type": "output_text", "text": "搜索完成。", "annotations": []any{}}}},
 				},
 				"usage": map[string]any{

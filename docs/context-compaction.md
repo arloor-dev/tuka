@@ -133,7 +133,7 @@ const (
    - 前台按选窗与可见事件的分支和隔离域决定是否复用 `original.Contents`。按窗口构造内容时，前台及闲时入口都优先读取原始事件，补回 ADK 快照省略的 `ThoughtSignature`。
 4. 工具配对一致性：
    - ADK `TailRetention` 选窗本身尽量不拆散 `FunctionCall` / `FunctionResponse` 对；
-   - `adkbridge.Bridge.prepare` 已内置 `normalizeToolHistory`，可在偶发中断/孤立调用时自动补齐闭合，防止 Provider 报 400。
+   - `adkbridge.Bridge.prepare` 已内置 `normalizeToolHistory`，按原调用顺序配对同步结果、去重并补齐中断位置。原生 Gemini 的孤立结果保留为带标记的历史数据，其他 Responses 连接恢复最小调用。详见[工具调用与结果回放](model-provider-replay.md#4-工具调用与结果回放)。
    - Gemini 摘要直接消费事件快照时，缺少 `ThoughtSignature` 的工具调用及对应结果在同一次请求内转换为文本 part，保留参数和结果。
 5. 末尾追加 `RoleUser` 压缩指令：
    - 作为独立的 `genai.NewContentFromText(instruction, genai.RoleUser)` 追加在切片最末尾，**不修改前序最后一条 `Content`**（避免破坏最后一条历史消息的缓存匹配）；

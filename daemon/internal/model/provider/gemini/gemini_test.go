@@ -1021,3 +1021,123 @@ func TestToolChoiceNonePreservesHostedTools(t *testing.T) {
 		t.Fatalf("expected consecutive user turns merged into 1 content, got %#v", capturedBody["contents"])
 	}
 }
+
+func TestGeminiHostedAndParallelToolReplay(t *testing.T) {
+	for _, studio := range []bool{true, false} {
+		t.Run(fmt.Sprintf("studio=%v", studio), func(t *testing.T) {
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := requests.Add(1)
+				if n == 1 {
+					extra := ""
+					if studio {
+						extra = `{"toolCall":{"id":"s","toolType":"GOOGLE_SEARCH","args":{"q":"key"}}},{"toolResponse":{"id":"s","toolType":"GOOGLE_SEARCH","response":{"value":"opaque"}}},`
+					}
+					writeSSEChunks(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"before"},`+extra+`{"executableCode":{"language":"PYTHON","code":"print(42)"}},{"codeExecutionResult":{"outcome":"OUTCOME_OK","output":"42"}},{"text":"after"}]},"finishReason":"STOP"}]}`)
+					return
+				}
+				var req struct{ Contents []*genai.Content }
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Contents) != int(n)*2-1 {
+					t.Errorf("request %d: %v, contents=%v", n, err, req.Contents)
+					return
+				}
+				parts := req.Contents[1].Parts
+				if studio {
+					if len(parts) != 6 || parts[1].ToolCall == nil || parts[1].ToolCall.ID != "s" || parts[2].ToolResponse == nil || parts[2].ToolResponse.Response["value"] != "opaque" {
+						t.Errorf("lost server search: %+v", parts)
+					} else {
+						parts = append(parts[:1:1], parts[3:]...)
+					}
+				}
+				if len(parts) != 4 || parts[0].Text != "before" || parts[1].ExecutableCode == nil || parts[1].ExecutableCode.Code != "print(42)" || parts[2].CodeExecutionResult == nil || parts[2].CodeExecutionResult.Output != "42" || parts[3].Text != "after" {
+					t.Errorf("lost hosted code: %+v", parts)
+				}
+				if n == 2 {
+					writeSSEChunks(w, `{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"a","name":"lookup","args":{}},"thoughtSignature":"c2ln"},{"functionCall":{"id":"b","name":"lookup","args":{}}},{"functionCall":{"id":"c","name":"lookup","args":{}}}]},"finishReason":"STOP"}]}`)
+					return
+				}
+				calls, results := req.Contents[3].Parts, req.Contents[4].Parts
+				if len(calls) != 3 || string(calls[0].ThoughtSignature) != "sig" || len(results) != 3 {
+					t.Errorf("bad pairing: calls=%+v results=%+v", calls, results)
+				} else {
+					for i, id := range []string{"a", "b", "c"} {
+						fr := results[i].FunctionResponse
+						if calls[i].FunctionCall.ID != id || fr == nil || fr.ID != id || fr.Name != "lookup" || (id == "c" && fr.Response["error"] == nil) || (id != "c" && fr.Response["value"] != id) {
+							t.Errorf("result %d: %+v", i, fr)
+						}
+					}
+					if fr := results[0].FunctionResponse; fr == nil || len(fr.Parts) != 1 || fr.Parts[0].InlineData == nil || string(fr.Parts[0].InlineData.Data) != "image" {
+						t.Errorf("lost result image: %+v", fr)
+					}
+				}
+				writeSSEChunks(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"done"}]},"finishReason":"STOP"}]}`)
+			}))
+			defer server.Close()
+			b, err := New(Config{UseDeveloperAPI: studio, BaseURL: server.URL, HTTPClient: server.Client(), APIKey: func(context.Context) (string, error) { return "fixture", nil }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			bridge := &adkbridge.Bridge{Backend: b, DefaultModel: DefaultModel, Thinking: tukamodel.ThinkingRequest{PreserveItems: true}}
+			req := &adkmodel.LLMRequest{}
+			for _, text := range []string{"start", "continue", ""} {
+				if text != "" {
+					req.Contents = append(req.Contents, genai.NewContentFromText(text, genai.RoleUser))
+				} else {
+					for _, id := range []string{"b", "a", "b"} {
+						fr := &genai.FunctionResponse{ID: id, Name: "lookup", Response: map[string]any{"value": id}}
+						if id == "a" {
+							fr.Parts = []*genai.FunctionResponsePart{genai.NewFunctionResponsePartFromBytes([]byte("image"), "image/png")}
+						}
+						req.Contents = append(req.Contents, &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{FunctionResponse: fr}}})
+					}
+				}
+				for resp, err := range bridge.GenerateContent(t.Context(), req, false) {
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !resp.Partial {
+						req.Contents = append(req.Contents, resp.Content)
+					}
+				}
+			}
+			if requests.Load() != 3 {
+				t.Fatalf("requests=%d", requests.Load())
+			}
+		})
+	}
+}
+
+func TestGeminiHostedReplayAfterToolFiltering(t *testing.T) {
+	parts := []*genai.Part{
+		{Text: "start", ThoughtSignature: []byte("text-sig")},
+		{ToolCall: &genai.ToolCall{ID: "hosted"}}, {ToolResponse: &genai.ToolResponse{ID: "hosted"}},
+		{FunctionCall: &genai.FunctionCall{ID: "removed", Name: "lookup"}, ThoughtSignature: []byte("removed-sig")},
+		{ExecutableCode: &genai.ExecutableCode{Code: "print(42)"}}, {CodeExecutionResult: &genai.CodeExecutionResult{Output: "42"}},
+		{Text: "end"},
+	}
+	a := partAccumulator{parts: parts}
+	items, err := a.encodeOpaqueItems()
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(items)
+	msg := tukamodel.Message{Role: "assistant", Content: "startend", RawItems: raw}
+	for _, studio := range []bool{false, true} {
+		b := Backend{cfg: Config{UseDeveloperAPI: studio}}
+		got, err := b.buildAssistantParts(msg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := 4
+		if studio {
+			want = 6
+		}
+		if len(got) != want || string(got[0].ThoughtSignature) != "text-sig" || got[want-3].ExecutableCode == nil || got[want-2].CodeExecutionResult == nil || got[want-1].Text != "end" || (studio && (got[1].ToolCall == nil || got[2].ToolResponse == nil)) {
+			t.Fatalf("filtered replay: %+v", got)
+		}
+		projected, err := b.PromptInput(tukamodel.Request{Messages: []tukamodel.Message{msg}})
+		if err != nil || projected.Messages[0].OpaqueReplay != want-1 {
+			t.Fatalf("estimate: %+v, %v", projected, err)
+		}
+	}
+}

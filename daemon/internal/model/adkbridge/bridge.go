@@ -1309,7 +1309,7 @@ func (b *Bridge) prepare(ctx context.Context, request *model.LLMRequest) (*model
 	} else if normalized.Model == "" || normalized.Model == b.Name() {
 		normalized.Model = defaultModel
 	}
-	normalized.Contents = normalizeToolHistory(request.Contents)
+	normalized.Contents = normalizeToolHistory(request.Contents, b.Backend != nil && b.Backend.ID() == "gemini")
 	// ADK 2.10 delegates continuation to providers. Never modify shared history.
 	for _, tail := range slices.Backward(normalized.Contents) {
 		if tail == nil || len(tail.Parts) == 0 {
@@ -1542,7 +1542,25 @@ func contentToMessages(content *genai.Content, fallbackRole string) ([]tukamodel
 			if err != nil {
 				return nil, fmt.Errorf("marshal function response %q: %w", part.FunctionResponse.ID, err)
 			}
+			var media []tukamodel.ToolMedia
+			for _, attachment := range part.FunctionResponse.Parts {
+				if attachment == nil || (attachment.InlineData == nil) == (attachment.FileData == nil) {
+					return nil, contracts.E(contracts.ErrInvalidArgument, "invalid tool result attachment", nil)
+				}
+				m := tukamodel.ToolMedia{MediaProcessing: string(attachment.MediaProcessing)}
+				if blob := attachment.InlineData; blob != nil {
+					m.Data, m.MIMEType, m.Name = blob.Data, blob.MIMEType, blob.DisplayName
+				} else {
+					file := attachment.FileData
+					m.URL, m.MIMEType, m.Name = file.FileURI, file.MIMEType, file.DisplayName
+				}
+				if m.MIMEType == "" || (len(m.Data) == 0 && m.URL == "") {
+					return nil, contracts.E(contracts.ErrInvalidArgument, "empty tool result attachment or MIME type", nil)
+				}
+				media = append(media, m)
+			}
 			toolMessages = append(toolMessages, tukamodel.Message{
+				ToolMedia:  media,
 				Role:       "tool",
 				ToolCallID: part.FunctionResponse.ID,
 				Name:       part.FunctionResponse.Name,

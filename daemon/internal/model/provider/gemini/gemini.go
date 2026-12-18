@@ -729,14 +729,14 @@ func (b *Backend) buildContents(ctx context.Context, messages []tukamodel.Messag
 			appendContent(genai.RoleUser, parts)
 
 		case "assistant":
-			parts, err := buildAssistantParts(msg)
+			parts, err := b.buildAssistantParts(msg)
 			if err != nil {
 				return nil, nil, err
 			}
 			appendContent(genai.RoleModel, parts)
 
 		case "tool":
-			part, err := buildToolResponsePart(msg)
+			part, err := b.buildToolResponsePart(ctx, msg)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -897,13 +897,13 @@ func (b *Backend) PromptInput(req tukamodel.Request) (tukamodel.Request, error) 
 		if len(msg.RawItems) == 0 || msg.Role != "assistant" {
 			continue
 		}
-		parts, err := buildAssistantParts(*msg)
+		parts, err := b.buildAssistantParts(*msg)
 		if err != nil {
 			return tukamodel.Request{}, err
 		}
 		msg.RawItems, msg.Content, msg.ToolCalls = nil, "", nil
 		for _, part := range parts {
-			if len(part.ThoughtSignature) > 0 {
+			if len(part.ThoughtSignature) > 0 || hostedPart(part) {
 				msg.OpaqueReplay++
 			}
 			if part.Text != "" {
@@ -921,10 +921,22 @@ func (b *Backend) PromptInput(req tukamodel.Request) (tukamodel.Request, error) 
 	return req, nil
 }
 
-func buildAssistantParts(msg tukamodel.Message) ([]*genai.Part, error) {
+func (b *Backend) buildAssistantParts(msg tukamodel.Message) ([]*genai.Part, error) {
 	// Replay preserved Gemini parts verbatim when available and consistent with
 	// msg.ToolCalls so ThoughtSignatures survive multi-turn tool loops intact.
 	replayed, replaySigsByCallID := decodeOpaqueParts(msg.RawItems)
+	// genai v1.77 rejects Developer API search parts on Vertex input.
+	// Keep the envelope intact so a later Developer API replay is lossless.
+	if !b.cfg.UseDeveloperAPI {
+		replayed = slices.DeleteFunc(replayed, func(p *genai.Part) bool { return p.ToolCall != nil || p.ToolResponse != nil })
+	}
+	// A historical tool can be filtered by ADK. Keep the positions of
+	// the remaining parts, without resurrecting the removed call.
+	replayed = slices.DeleteFunc(replayed, func(p *genai.Part) bool {
+		return p.FunctionCall != nil && p.FunctionCall.ID != "" && !slices.ContainsFunc(msg.ToolCalls, func(call tukamodel.ToolCall) bool {
+			return p.FunctionCall.ID == call.ID && p.FunctionCall.Name == call.Name
+		})
+	})
 	if len(replayed) > 0 && toolCallsMatchParts(msg.ToolCalls, replayed) {
 		if msg.SourceNote != "" {
 			replayed = append(replayed, genai.NewPartFromText(msg.SourceNote))
@@ -933,6 +945,13 @@ func buildAssistantParts(msg tukamodel.Message) ([]*genai.Part, error) {
 	}
 
 	parts := make([]*genai.Part, 0, 1+len(msg.ToolCalls))
+	// ADK may have removed calls from the history. Retain independent
+	// hosted exchanges without reviving filtered function calls.
+	for _, part := range replayed {
+		if hostedPart(part) {
+			parts = append(parts, part)
+		}
+	}
 	if msg.Content != "" {
 		parts = append(parts, genai.NewPartFromText(msg.Content))
 	}
@@ -999,7 +1018,7 @@ func sanitizeReplayPart(part *genai.Part) *genai.Part {
 	// Vertex AI rejects PartMetadata on input parts.
 	cp.PartMetadata = nil
 	if len(cp.ThoughtSignature) == 0 && cp.FunctionCall == nil && cp.Text == "" && cp.InlineData == nil && cp.FileData == nil &&
-		cp.ExecutableCode == nil && cp.CodeExecutionResult == nil && cp.ToolCall == nil && cp.ToolResponse == nil {
+		!hostedPart(&cp) {
 		return nil
 	}
 	return &cp
@@ -1026,7 +1045,7 @@ func toolCallsMatchParts(calls []tukamodel.ToolCall, parts []*genai.Part) bool {
 	return true
 }
 
-func buildToolResponsePart(msg tukamodel.Message) (*genai.Part, error) {
+func (b *Backend) buildToolResponsePart(ctx context.Context, msg tukamodel.Message) (*genai.Part, error) {
 	if strings.TrimSpace(msg.Name) == "" {
 		return nil, contracts.E(contracts.ErrInvalidArgument, "Gemini tool response requires function name", nil)
 	}
@@ -1040,8 +1059,35 @@ func buildToolResponsePart(msg tukamodel.Message) (*genai.Part, error) {
 	if payload == nil {
 		payload = map[string]any{}
 	}
+	var media []*genai.FunctionResponsePart
+	for _, m := range msg.ToolMedia {
+		p := &genai.FunctionResponsePart{}
+		if b.cfg.UseDeveloperAPI {
+			p.MediaProcessing = genai.MediaProcessing(m.MediaProcessing)
+		}
+		if _, local := localmedia.ParseReference(m.URL); local {
+			if b.cfg.MediaReader == nil {
+				return nil, contracts.E(contracts.ErrUnavailable, "local media store is not configured", nil)
+			}
+			data, resolved, err := b.cfg.MediaReader(ctx, m.URL)
+			if err != nil {
+				return nil, contracts.E(contracts.ErrUnavailable, "read local tool result", err)
+			}
+			m.Data = data
+			if resolved != "" {
+				m.MIMEType = resolved
+			}
+		}
+		if len(m.Data) > 0 {
+			p.InlineData = &genai.FunctionResponseBlob{Data: m.Data, MIMEType: m.MIMEType, DisplayName: m.Name}
+		} else {
+			p.FileData = &genai.FunctionResponseFileData{FileURI: m.URL, MIMEType: m.MIMEType, DisplayName: m.Name}
+		}
+		media = append(media, p)
+	}
 	return &genai.Part{
 		FunctionResponse: &genai.FunctionResponse{
+			Parts:    media,
 			ID:       msg.ToolCallID,
 			Name:     msg.Name,
 			Response: payload,
@@ -1267,7 +1313,7 @@ func (b *Backend) runStream(
 					return
 				}
 
-			case len(part.ThoughtSignature) > 0:
+			case len(part.ThoughtSignature) > 0 || hostedPart(part):
 				rawParts.addPart(part)
 			}
 		}
@@ -1305,7 +1351,7 @@ func (b *Backend) runStream(
 	}
 
 	var opaqueItems []json.RawMessage
-	if req.Thinking.PreserveItems && rawParts.hasAnySignature() {
+	if req.Thinking.PreserveItems && rawParts.needsReplay() {
 		var encodeErr error
 		opaqueItems, encodeErr = rawParts.encodeOpaqueItems()
 		if encodeErr != nil {
@@ -1333,13 +1379,13 @@ type partAccumulator struct {
 func (a *partAccumulator) addPart(part *genai.Part) {
 	// Signatures are positional, including an empty trailing part. Only
 	// coalesce unsigned text deltas belonging to the same kind of content.
-	if len(part.ThoughtSignature) == 0 && part.FunctionCall == nil {
+	if len(part.ThoughtSignature) == 0 && part.FunctionCall == nil && !hostedPart(part) {
 		if part.Text == "" {
 			return
 		}
 		if len(a.parts) > 0 {
 			last := a.parts[len(a.parts)-1]
-			if last.FunctionCall == nil && last.Thought == part.Thought && len(last.ThoughtSignature) == 0 {
+			if last.Text != "" && last.Thought == part.Thought && len(last.ThoughtSignature) == 0 {
 				last.Text += part.Text
 				return
 			}
@@ -1351,9 +1397,13 @@ func (a *partAccumulator) addPart(part *genai.Part) {
 	a.parts = append(a.parts, &cp)
 }
 
-func (a *partAccumulator) hasAnySignature() bool {
+func hostedPart(p *genai.Part) bool {
+	return p.ToolCall != nil || p.ToolResponse != nil || p.ExecutableCode != nil || p.CodeExecutionResult != nil
+}
+
+func (a *partAccumulator) needsReplay() bool {
 	for _, p := range a.parts {
-		if p != nil && len(p.ThoughtSignature) > 0 {
+		if p != nil && (len(p.ThoughtSignature) > 0 || hostedPart(p)) {
 			return true
 		}
 	}

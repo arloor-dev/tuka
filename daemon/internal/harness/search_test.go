@@ -94,11 +94,11 @@ func TestOpenCodeGoSearchRoundTrip(t *testing.T) {
 				t.Setenv("HOME", root)
 				t.Setenv("USERPROFILE", root)
 				token := strings.Repeat("k", 64)
-				models := []ModelConfig{{Provider: ProviderOpenCodeGo, APIKey: "go-fixture", BaseURL: "https://ignored.invalid", DeepSeekNativeSearch: true, Thinking: tukamodel.ThinkingRequest{Level: tukamodel.ThinkingHigh, PreserveItems: true}}}
+				models := []ModelConfig{{Provider: ProviderOpenCodeGo, APIKey: "go-fixture", BaseURL: "https://ignored.invalid", DeepSeekNativeSearch: true, Thinking: tukamodel.ThinkingRequest{Level: tukamodel.ThinkingHigh, PreserveItems: true, Summary: true}}}
 				id := ProviderOpenCodeGo
 				if third {
 					id = "responses-" + strings.Repeat("a", 32)
-					models[0] = ModelConfig{ID: id, Provider: ProviderThirdPartyResponses, DisplayName: "test", Model: "deepseek-v4.1-flash", BaseURL: "https://fixture.invalid/v1", APIKey: "go-fixture", DeepSeekNativeSearch: true, Thinking: tukamodel.ThinkingRequest{Level: tukamodel.ThinkingHigh, PreserveItems: true}}
+					models[0] = ModelConfig{ID: id, Provider: ProviderThirdPartyResponses, DisplayName: "test", Model: "deepseek-v4.1-flash", BaseURL: "https://fixture.invalid/v1", APIKey: "go-fixture", DeepSeekNativeSearch: true, Thinking: tukamodel.ThinkingRequest{Level: tukamodel.ThinkingHigh, PreserveItems: true, Summary: true}}
 				}
 				if nativeKey {
 					models = append(models, ModelConfig{Provider: ProviderDeepSeek, APIKey: "ds-fixture", BaseURL: "https://search.test/custom", WebSearchModel: ProviderGrok})
@@ -136,7 +136,7 @@ func TestOpenCodeGoSearchRoundTrip(t *testing.T) {
 						Store       *bool
 						Include     []string
 						Temperature *float64
-						Reasoning   struct{ Effort string }
+						Reasoning   struct{ Effort, Summary string }
 					}
 					if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 						t.Error(err)
@@ -153,7 +153,7 @@ func TestOpenCodeGoSearchRoundTrip(t *testing.T) {
 					}
 					if len(req.Tools) == 0 {
 						titles.Add(1)
-						if req.Reasoning.Effort != "" || len(req.Include) != 0 {
+						if req.Reasoning.Effort != "" || req.Reasoning.Summary != "" || len(req.Include) != 0 {
 							t.Error("title requested reasoning parameters")
 						}
 					} else {
@@ -170,7 +170,7 @@ func TestOpenCodeGoSearchRoundTrip(t *testing.T) {
 								found = true
 							}
 						}
-						if !found || req.Reasoning.Effort != "high" {
+						if !found || req.Reasoning.Effort != "high" || req.Reasoning.Summary != "auto" {
 							t.Error("missing search function or incorrect reasoning")
 						}
 						if n == 1 {
@@ -219,7 +219,9 @@ func TestOpenCodeGoSearchRoundTrip(t *testing.T) {
 						}
 					}
 					w.Header().Set("Content-Type", "text/event-stream")
-					if !strings.Contains(output, "function_call") {
+					if strings.Contains(output, "function_call") {
+						fmt.Fprint(w, "data: "+`{"type":"response.reasoning_text.delta","item_id":"rs_1","output_index":0,"delta":"live-thinking"}`+"\n\n")
+					} else {
 						fmt.Fprint(w, "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg-test\",\"delta\":\"search-finished\"}\n\n")
 					}
 					fmt.Fprintf(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-test\",\"model\":%q,\"status\":\"completed\",\"output\":%s}}\n\n", req.Model, output)
@@ -235,9 +237,34 @@ func TestOpenCodeGoSearchRoundTrip(t *testing.T) {
 				r.Header.Set("Authorization", "Bearer "+token)
 				rec := httptest.NewRecorder()
 				app.Handler.ServeHTTP(rec, r)
-				for _, private := range []string{"opaque-signature", "private-reasoning", "call-signature"} {
-					if strings.Contains(rec.Body.String(), private) {
-						t.Errorf("leaked continuation data: %s", private)
+				var sessionInfo struct {
+					SessionID string `json:"sessionId"`
+				}
+				for line := range strings.SplitSeq(rec.Body.String(), "\n") {
+					if data, ok := strings.CutPrefix(line, "data:"); ok && json.Unmarshal([]byte(data), &sessionInfo) == nil && sessionInfo.SessionID != "" {
+						break
+					}
+				}
+				if sessionInfo.SessionID == "" {
+					t.Fatal("missing session event")
+				}
+				detail := httptest.NewRequest(http.MethodGet, "/api/chat/sessions/"+sessionInfo.SessionID, nil)
+				detail.Header.Set("Authorization", "Bearer "+token)
+				history := httptest.NewRecorder()
+				app.Handler.ServeHTTP(history, detail)
+				for source, body := range map[string]string{"live": rec.Body.String(), "history": history.Body.String()} {
+					for _, private := range []string{"opaque-signature", "private-reasoning", "call-signature"} {
+						if strings.Contains(body, private) {
+							t.Errorf("%s leaked continuation data: %s", source, private)
+						}
+					}
+					for _, visible := range []string{"live-thinking", "plain-summary"} {
+						if !strings.Contains(body, visible) || !strings.Contains(body, `"type":"thinking"`) {
+							t.Errorf("%s missing thinking: %s", source, visible)
+						}
+						if source == "history" && strings.Count(body, visible) != 1 {
+							t.Errorf("expected one historical copy of %s", visible)
+						}
 					}
 				}
 				if rec.Code != 200 || titles.Load() != 1 || calls.Load() != 2 || (nativeKey && searches.Load() != 1) || (!nativeKey && searches.Load() != 0) || !strings.Contains(rec.Body.String(), "search-finished") {

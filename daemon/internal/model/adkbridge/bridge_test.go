@@ -345,7 +345,7 @@ func TestNormalizeToolHistoryPreservesLateResponseWithRecoveredCall(t *testing.T
 		lateResponse,
 		genai.NewContentFromText("continue", genai.RoleUser),
 	}
-	normalized := normalizeToolHistory(contents)
+	normalized := normalizeToolHistory(contents, false)
 	if len(normalized) != 4 || normalized[2] != lateResponse {
 		t.Fatalf("normalized history=%#v", normalized)
 	}
@@ -394,7 +394,7 @@ func TestNormalizeToolHistoryClosesDanglingCallAndKeepsCleanPrefixStable(t *test
 		{Role: genai.RoleModel, Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{ID: "done", Name: "lookup"}}}},
 		{Role: genai.RoleUser, Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{ID: "done", Name: "lookup"}}}},
 	}
-	if normalized := normalizeToolHistory(clean); &normalized[0] != &clean[0] {
+	if normalized := normalizeToolHistory(clean, false); &normalized[0] != &clean[0] {
 		t.Fatal("clean history must pass through unchanged")
 	}
 
@@ -402,7 +402,7 @@ func TestNormalizeToolHistoryClosesDanglingCallAndKeepsCleanPrefixStable(t *test
 	dangling = append(dangling, &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{
 		FunctionCall: &genai.FunctionCall{ID: "dead", Name: "lookup"},
 	}}})
-	normalized := normalizeToolHistory(dangling)
+	normalized := normalizeToolHistory(dangling, false)
 	if len(normalized) != 4 || normalized[0] != clean[0] || normalized[1] != clean[1] || normalized[2] != dangling[2] {
 		t.Fatalf("normalized history did not preserve original prefix: %#v", normalized)
 	}
@@ -835,5 +835,78 @@ func TestSearchSourcesSurviveNextRequest(t *testing.T) {
 		if strings.Count(msg.Content, "https://example.org/detail") != 1 || !strings.Contains(msg.Content, "Details") || !strings.Contains(msg.Content, "web_fetch") || strings.Contains(msg.Content, "invalid") || (len(msg.RawItems) > 0) != preserve {
 			t.Fatalf("preserve=%v message=%+v", preserve, msg)
 		}
+	}
+}
+
+func TestNormalizeToolHistoryParallelRepair(t *testing.T) {
+	call := &genai.Content{Role: genai.RoleModel}
+	for _, id := range []string{"a", "b", "c"} {
+		call.Parts = append(call.Parts, &genai.Part{FunctionCall: &genai.FunctionCall{ID: id, Name: "lookup"}})
+	}
+	call.Parts[0].ThoughtSignature = []byte("signed")
+	a := &genai.Part{FunctionResponse: &genai.FunctionResponse{ID: "a", Name: "lookup", Response: map[string]any{"value": "first"}}}
+	b := &genai.Part{FunctionResponse: &genai.FunctionResponse{ID: "b", Name: "lookup", Response: map[string]any{"error": "failed"}}}
+	duplicate := &genai.Part{FunctionResponse: &genai.FunctionResponse{ID: "a", Name: "lookup", Response: map[string]any{"value": "duplicate"}}}
+	text := genai.NewPartFromText("steering")
+	image := genai.NewPartFromBytes([]byte("image"), "image/png")
+	next := &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{call.Parts[0]}}
+	last := &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{duplicate}}
+	history := []*genai.Content{call, {Role: genai.RoleUser, Parts: []*genai.Part{b, text}},
+		{Role: genai.RoleUser, Parts: []*genai.Part{a, duplicate, image}}, next, last}
+	before, _ := json.Marshal(history)
+	got := normalizeToolHistory(history, false)
+	after, _ := json.Marshal(history)
+	if string(before) != string(after) {
+		t.Fatal("mutated durable history")
+	}
+	if len(got) != 6 || got[0] != call || len(got[1].Parts) != 3 || got[1].Parts[0] != a || got[1].Parts[1] != b ||
+		got[1].Parts[2].FunctionResponse.ID != "c" || got[1].Parts[2].FunctionResponse.Response["error"] != abortedToolCallMessage ||
+		!reflect.DeepEqual(got[2].Parts, []*genai.Part{text}) || !reflect.DeepEqual(got[3].Parts, []*genai.Part{image}) || got[4] != next || got[5] != last {
+		raw, _ := json.Marshal(got)
+		t.Fatalf("bad repair %s", raw)
+	}
+	if again := normalizeToolHistory(got, false); &again[0] != &got[0] {
+		t.Fatal("second pass changed repaired history")
+	}
+}
+
+func TestNormalizeToolHistoryDuplicateOrphan(t *testing.T) {
+	part := &genai.Part{FunctionResponse: &genai.FunctionResponse{ID: "late", Name: "lookup", Response: map[string]any{"value": 42}}}
+	got := normalizeToolHistory([]*genai.Content{{Role: genai.RoleUser, Parts: []*genai.Part{part, part}}}, false)
+	if len(got) != 2 || len(got[0].Parts) != 1 || len(got[1].Parts) != 1 || got[1].Parts[0] != part {
+		t.Fatalf("duplicate recovered: %+v", got)
+	}
+}
+
+func TestNormalizeToolHistoryLateAndCurrentResults(t *testing.T) {
+	a := &genai.Part{FunctionResponse: &genai.FunctionResponse{ID: "a", Name: "lookup", Response: map[string]any{"value": 42}}}
+	late := &genai.Part{FunctionResponse: &genai.FunctionResponse{ID: "late", Name: "lookup", Response: map[string]any{"value": "preserved"}}}
+	history := []*genai.Content{
+		{Role: genai.RoleModel, Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{ID: "a", Name: "lookup"}, ThoughtSignature: []byte("signed")}}},
+		{Role: genai.RoleUser, Parts: []*genai.Part{a, late, late}},
+	}
+	for _, native := range []bool{false, true} {
+		got := normalizeToolHistory(history, native)
+		if len(got) < 3 || got[0] != history[0] || len(got[1].Parts) != 1 || got[1].Parts[0] != a {
+			t.Fatalf("late result separated real pair: %v", got)
+		}
+		if native {
+			if len(got) != 3 || len(got[2].Parts) != 1 || !strings.Contains(got[2].Parts[0].Text, "preserved") || got[2].Parts[0].FunctionCall != nil {
+				t.Fatalf("unsigned recovery: %v", got)
+			}
+		} else if len(got) != 4 || got[2].Parts[0].FunctionCall.ID != "late" || len(got[3].Parts) != 1 || got[3].Parts[0] != late {
+			t.Fatalf("late pair: %v", got)
+		}
+	}
+}
+
+func TestNormalizeToolHistoryLateResultReplacesAbort(t *testing.T) {
+	call := &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{ID: "a", Name: "lookup"}}}}
+	history := normalizeToolHistory([]*genai.Content{call}, false)
+	result := &genai.FunctionResponse{ID: "a", Response: map[string]any{"value": 42}}
+	history = append(history, &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{FunctionResponse: result}}})
+	got := normalizeToolHistory(history, false)
+	if len(got) != 2 || got[1].Parts[0].FunctionResponse.Name != "lookup" || got[1].Parts[0].FunctionResponse.Response["value"] != 42 || result.Name != "" {
+		t.Fatalf("late result: %+v", got)
 	}
 }

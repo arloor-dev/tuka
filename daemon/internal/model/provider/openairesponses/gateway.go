@@ -53,40 +53,108 @@ func gatewaySignatures(raw string) map[string]any {
 	return result
 }
 
-// Gateways sometimes send ciphertext on item.done and only a summary on
-// response.completed (or vice versa). Keep both for the same output slot.
-func mergeGatewayReasoning(previous, latest json.RawMessage) json.RawMessage {
+// Streamed and terminal copies may each contain only part of the
+// reasoning or hosted tool state. Never combine different identities.
+func mergeReplaySnapshots(previous, latest json.RawMessage) json.RawMessage {
 	if bytes.Equal(previous, latest) {
 		return previous
 	}
 	var prior, current map[string]json.RawMessage
 	if json.Unmarshal(previous, &prior) != nil || json.Unmarshal(latest, &current) != nil ||
-		string(prior["type"]) != `"reasoning"` {
+		!bytes.Equal(prior["type"], current["type"]) {
 		return latest
 	}
-	var oldID, newID string
-	_ = json.Unmarshal(prior["id"], &oldID)
-	_ = json.Unmarshal(current["id"], &newID)
-	if oldID != "" && newID != "" && oldID != newID {
-		return latest
+	for _, key := range []string{"id", "call_id", "name"} {
+		var oldID, newID string
+		_ = json.Unmarshal(prior[key], &oldID)
+		_ = json.Unmarshal(current[key], &newID)
+		if oldID != "" && newID != "" && oldID != newID {
+			return latest
+		}
 	}
-	for key, value := range current {
-		switch key {
-		case "id", "encrypted_content", "summary", "content":
-			switch string(value) {
-			case `""`, "null", "[]":
-				if _, exists := prior[key]; exists {
-					continue
-				}
+	changed := false
+	for key, value := range prior {
+		v, ok := current[key]
+		// A completed action can contain the final query but omit sources
+		// supplied on item.done. Keep the two together for the same action.
+		if key == "action" && len(v) > 2 && v[0] == '{' && len(value) > 2 && value[0] == '{' {
+			var earlier, later map[string]json.RawMessage
+			if json.Unmarshal(value, &earlier) == nil && json.Unmarshal(v, &later) == nil &&
+				bytes.Equal(earlier["type"], later["type"]) && len(earlier["sources"]) > 2 && len(later["sources"]) <= 2 {
+				later["sources"] = earlier["sources"]
+				current[key], _ = json.Marshal(later)
+				changed = true
+			}
+			continue
+		}
+		if ok {
+			switch string(v) {
+			case `""`, "null", "[]", "{}":
+			default:
+				continue
+			}
+			switch key {
+			case "id", "encrypted_content", "summary", "content", "results", "outputs", "action", "code", "input", "call_id", "name", "container_id":
+			default:
+				continue
 			}
 		}
-		prior[key] = value
+		current[key] = value
+		changed = true
 	}
-	merged, _ := json.Marshal(prior)
+	if !changed {
+		return latest
+	}
+	merged, _ := json.Marshal(current)
 	return merged
 }
 
-func rejectsEncryptedInclude(raw []byte) bool {
+// Each output item uses the first non-empty source, plaintext or summary.
+// Store the displayed summary prefix per summary_index for terminal snapshots.
+type gatewayThought struct {
+	plain     bool
+	summaries map[int64]*strings.Builder
+}
+
+func (g *gatewayThought) delta(rawType string, index int64, text string) string {
+	if text == "" || (!g.plain && g.summaries == nil && strings.TrimSpace(text) == "") {
+		return ""
+	}
+	if rawType == "response.reasoning_text.delta" {
+		if g.summaries != nil {
+			return ""
+		}
+		g.plain = true
+		return text
+	}
+	if g.plain {
+		return ""
+	}
+	if g.summaries == nil {
+		g.summaries = make(map[int64]*strings.Builder)
+	}
+	part := g.summaries[index]
+	prefix := ""
+	if part == nil {
+		if len(g.summaries) > 0 {
+			prefix = "\n\n"
+		}
+		part = &strings.Builder{}
+		g.summaries[index] = part
+	}
+	if rawType != "response.reasoning_summary_text.delta" {
+		// Do not replace already displayed text if the final summary differs.
+		suffix, ok := strings.CutPrefix(text, part.String())
+		if !ok || suffix == "" {
+			return ""
+		}
+		text = suffix
+	}
+	part.WriteString(text)
+	return prefix + text
+}
+
+func rejectsGatewayParameter(raw []byte, parameter string) bool {
 	var body struct {
 		Error  struct{ Code, Param, Message string }
 		Detail []struct {
@@ -100,20 +168,34 @@ func rejectsEncryptedInclude(raw []byte) bool {
 	// FastAPI reports unknown top-level fields as a 422 validation error.
 	if len(body.Detail) == 1 {
 		d := body.Detail[0]
-		return d.Type == "extra_forbidden" && len(d.Loc) == 2 && d.Loc[0] == "body" && d.Loc[1] == "include"
+		if d.Type != "extra_forbidden" || len(d.Loc) < 2 || d.Loc[0] != "body" {
+			return false
+		}
+		if parameter == "reasoning.summary" {
+			return len(d.Loc) == 3 && d.Loc[1] == "reasoning" && d.Loc[2] == "summary"
+		}
+		return len(d.Loc) == 2 && d.Loc[1] == parameter
 	}
 	e := body.Error
 	message := strings.ToLower(e.Message)
-	switch e.Param {
-	case "include", "include[0]", "include.0", "reasoning.encrypted_content":
+	param := e.Param
+	if param == "include[0]" || param == "include.0" || param == "reasoning.encrypted_content" {
+		param = "include"
+	}
+	switch param {
+	case parameter:
 		switch e.Code {
 		case "unsupported_parameter", "unknown_parameter", "unsupported_value", "invalid_value", "invalid_enum_value":
 			return true
 		}
 	case "":
-		// Don't mistake prose such as "unsupported values include ..." for
-		// rejection of this field. Only accept a named parameter or value.
-		if !strings.Contains(message, "reasoning.encrypted_content") &&
+		// Require the full parameter path. Avoid matching unrelated errors
+		// such as "unsupported values include ...".
+		if parameter == "reasoning.summary" {
+			if !strings.Contains(message, "reasoning.summary") {
+				return false
+			}
+		} else if !strings.Contains(message, "reasoning.encrypted_content") &&
 			!strings.Contains(message, "'include'") && !strings.Contains(message, `"include"`) &&
 			!strings.HasPrefix(message, "include ") && !strings.Contains(message, "parameter: include") {
 			return false

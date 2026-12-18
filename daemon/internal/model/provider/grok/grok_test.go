@@ -90,11 +90,11 @@ func TestResponsesManualReplayHostedSearchesAndVision(t *testing.T) {
 					_, hasStatus := item["status"]
 					reasoningReplay = hasSummary && !hasStatus && item["encrypted_content"] == "encrypted-reasoning-1"
 				case "web_search_call":
-					webSearchReplay = item["id"] == "ws_1"
+					webSearchReplay = item["id"] == "ws_1" && item["encrypted_content"] == "fixture-web" && item["extension"] == "retained"
 				case "custom_tool_call":
 					switch item["name"] {
 					case "x_keyword_search":
-						xSearchReplay = item["id"] == "xs_1"
+						xSearchReplay = item["id"] == "xs_1" && item["encrypted_content"] == "fixture-x" && item["results"] != nil
 					case "search_images":
 						imageSearchReplay = item["id"] == "img_search_1"
 					case "view_image":
@@ -103,7 +103,7 @@ func TestResponsesManualReplayHostedSearchesAndVision(t *testing.T) {
 						videoViewReplay = item["id"] == "view_video_1"
 					}
 				case "code_interpreter_call":
-					codeReplay = item["id"] == "ci_1"
+					codeReplay = item["id"] == "ci_1" && item["encrypted_content"] == "fixture-code" && item["outputs"] != nil
 				}
 			}
 			if !reasoningReplay || !webSearchReplay || !xSearchReplay || !imageSearchReplay ||
@@ -187,6 +187,10 @@ func TestResponsesManualReplayHostedSearchesAndVision(t *testing.T) {
 			"container_id": "container_1", "code": "print(42)",
 			"outputs": []any{map[string]any{"type": "logs", "logs": "42\n"}},
 		}
+		searchItem["encrypted_content"] = "fixture-web"
+		searchItem["extension"] = "retained"
+		xSearchItem["encrypted_content"] = "fixture-x"
+		codeItem["encrypted_content"] = "fixture-code"
 		emitGrokSSE(t, writer, "response.output_item.done", map[string]any{"output_index": 0, "item": reasoningItem})
 		emitGrokSSE(t, writer, "response.output_item.done", map[string]any{"output_index": 1, "item": searchItem})
 		emitGrokSSE(t, writer, "response.output_item.done", map[string]any{"output_index": 2, "item": xSearchItem})
@@ -194,6 +198,15 @@ func TestResponsesManualReplayHostedSearchesAndVision(t *testing.T) {
 			emitGrokSSE(t, writer, "response.output_item.done", map[string]any{"output_index": offset + 3, "item": item})
 		}
 		emitGrokSSE(t, writer, "response.output_item.done", map[string]any{"output_index": 6, "item": codeItem})
+		// A compact terminal snapshot must not replace earlier tool state.
+		delete(searchItem, "encrypted_content")
+		delete(searchItem, "extension")
+		xSearchItem["encrypted_content"] = ""
+		delete(xSearchItem, "results")
+		delete(xSearchItem, "name")
+		delete(xSearchItem, "call_id")
+		delete(codeItem, "encrypted_content")
+		codeItem["outputs"] = []any{}
 		emitGrokSSE(t, writer, "response.completed", map[string]any{
 			"response": map[string]any{
 				"id": fmt.Sprintf("resp_%d", call), "model": "grok-4.6-build", "status": "completed",

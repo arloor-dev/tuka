@@ -289,7 +289,7 @@ func resolveConfig(opts launchOptions, getenv func(string) string, logger *slog.
 			CompactionMode:        compactionMode,
 			EventRetentionSize:    retentionOverride,
 			EnableLocalCompaction: true,
-			Thinking:              tukamodel.ThinkingRequest{Level: oc.MainThinking(), PreserveItems: true},
+			Thinking:              tukamodel.ThinkingRequest{Level: oc.MainThinking(), PreserveItems: true, Summary: true},
 		}
 		configureSearch(&cfg)
 		models = append(models, cfg)
@@ -310,7 +310,7 @@ func resolveConfig(opts launchOptions, getenv func(string) string, logger *slog.
 			MaxInputTokens:  maxInput, InputLimitOverride: c.MaxInputTokens,
 			TriggerRatio: triggerRatio, CompactionMode: compactionMode,
 			EventRetentionSize: retentionOverride, EnableLocalCompaction: true,
-			Thinking: tukamodel.ThinkingRequest{Level: c.ThinkingLevel, PreserveItems: true},
+			Thinking: tukamodel.ThinkingRequest{Level: c.ThinkingLevel, PreserveItems: true, Summary: true},
 		}
 		if cfg.Thinking.Level == "" {
 			cfg.Thinking.Level = tukamodel.ThinkingAuto

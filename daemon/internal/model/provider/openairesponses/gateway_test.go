@@ -97,13 +97,13 @@ func TestGatewayMixedReasoningSnapshots(t *testing.T) {
                 {"type":"reasoning","content":[{"type":"reasoning_text","text":"private"}]}
             ]`)}})
 			msg := model.Message{Role: "assistant", ReplayProvider: p.ID}
-			var visible string
+			var visible []string
 			for e, err := range b.decode(t.Context(), func() {}, w.Result(), "", "", "", false, false) {
 				if err != nil {
 					t.Fatal(err)
 				}
 				if e.Type == model.EventThinkingDelta {
-					visible += e.Delta
+					visible = append(visible, e.Delta)
 				}
 				if e.Type == model.EventResponseDone {
 					msg.RawItems, err = json.Marshal(e.OpaqueItems)
@@ -112,7 +112,7 @@ func TestGatewayMixedReasoningSnapshots(t *testing.T) {
 					}
 				}
 			}
-			if (p.ThirdParty && visible != "") || (!p.ThirdParty && visible != "private") {
+			if !slices.Equal(visible, []string{"private", "summary"}) {
 				t.Fatalf("unexpected thinking delta %q", visible)
 			}
 			req := model.Request{Messages: []model.Message{msg}}
@@ -210,8 +210,145 @@ func TestRejectsEncryptedInclude(t *testing.T) {
 		{`{"error":{"message":"Invalid request"}}`, false},
 		{`{"detail":[{"type":"extra_forbidden","loc":["body","tools",0,"include"]}]}`, false},
 	} {
-		if rejectsEncryptedInclude([]byte(tc.body)) != tc.reject {
+		if rejectsGatewayParameter([]byte(tc.body), "include") != tc.reject {
 			t.Errorf("wrong include negotiation for %s", tc.body)
 		}
+	}
+}
+
+func TestGatewayThinkingDisplay(t *testing.T) {
+	for _, p := range []ProviderProfile{ThirdPartyResponsesProfile(testConnection), OpenCodeGoProfile()} {
+		t.Run(p.ID, func(t *testing.T) {
+			b := Backend{profile: p}
+			w := httptest.NewRecorder()
+			emitSSE(t, w, "response.reasoning_summary_text.delta", map[string]any{"output_index": 0, "item_id": "r0", "delta": " "})
+			emitSSE(t, w, "response.reasoning_text.delta", map[string]any{"output_index": 0, "item_id": "r0", "delta": "stream"})
+			emitSSE(t, w, "response.reasoning_summary_text.delta", map[string]any{"output_index": 0, "item_id": "r0", "delta": "duplicate"})
+			emitSSE(t, w, "response.reasoning_text.delta", map[string]any{"output_index": 0, "item_id": "r0", "delta": "ed"})
+			emitSSE(t, w, "response.reasoning_summary_text.delta", map[string]any{"output_index": 1, "item_id": "r1", "delta": "part"})
+			emitSSE(t, w, "response.reasoning_text.delta", map[string]any{"output_index": 1, "item_id": "r1", "delta": "duplicate"})
+			emitSSE(t, w, "response.reasoning_summary_text.done", map[string]any{"output_index": 1, "item_id": "r1", "text": "partial"})
+			emitSSE(t, w, "response.reasoning_summary_part.done", map[string]any{"output_index": 1, "item_id": "r1", "summary_index": 1, "part": map[string]string{"type": "summary_text", "text": "next"}})
+			output := []json.RawMessage{
+				json.RawMessage(`{"type":"reasoning","id":"r0","summary":[{"type":"summary_text","text":"duplicate"}]}`),
+				json.RawMessage(`{"type":"reasoning","id":"r1","summary":[{"type":"summary_text","text":"partial"},{"type":"summary_text","text":"next"}]}`),
+				json.RawMessage(`{"type":"reasoning","id":"r2","summary":[{"type":"summary_text","text":"item"}]}`),
+				json.RawMessage(`{"type":"reasoning","id":"r3","summary":[{"type":"summary_text","text":"terminal"}]}`),
+				json.RawMessage(`{"type":"reasoning","id":"r4","summary":[],"encrypted_content":"secret","content":[{"type":"reasoning_text","text":"private"}]}`),
+			}
+			for i := range 3 {
+				emitSSE(t, w, "response.output_item.done", map[string]any{"output_index": i, "item": output[i]})
+			}
+			emitSSE(t, w, "response.completed", map[string]any{"response": map[string]any{"status": "completed", "output": output}})
+			var parts []string
+			open := false
+			for e, err := range b.decode(t.Context(), func() {}, w.Result(), "", "", "", false, false) {
+				if err != nil {
+					t.Fatal(err)
+				}
+				switch e.Type {
+				case model.EventThinkingStart:
+					if open {
+						t.Fatal("nested thinking start")
+					}
+					open = true
+					parts = append(parts, "")
+				case model.EventThinkingDelta:
+					if !open || e.Index != len(parts)-1 || strings.Contains(e.RawType, "summary") != (e.Index != 0) {
+						t.Fatalf("bad thinking event %+v", e)
+					}
+					parts[e.Index] += e.Delta
+				case model.EventThinkingEnd:
+					if !open {
+						t.Fatal("extra thinking end")
+					}
+					open = false
+				}
+			}
+			if open || !slices.Equal(parts, []string{"streamed", "partial\n\nnext", "item", "terminal"}) {
+				t.Fatalf("unexpected thoughts: %q", parts)
+			}
+		})
+	}
+}
+
+func TestGatewaySummaryNegotiation(t *testing.T) {
+	for _, p := range []ProviderProfile{OpenCodeGoProfile(), ThirdPartyResponsesProfile(testConnection)} {
+		t.Run(p.ID, func(t *testing.T) {
+			var attempts []string
+			client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				var req struct {
+					Model     string
+					Reasoning struct{ Effort, Summary string }
+					Include   []string
+					Input     json.RawMessage
+				}
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Fatal(err)
+				}
+				if req.Reasoning.Effort != "high" || !strings.Contains(string(req.Input), "sig") {
+					t.Fatal("lost reasoning effort or history")
+				}
+				attempts = append(attempts, fmt.Sprintf("%s/%s/%d", req.Model, req.Reasoning.Summary, len(req.Include)))
+				w := httptest.NewRecorder()
+				switch {
+				case req.Model == "bad-effort":
+					http.Error(w, `{"error":{"param":"reasoning.effort","code":"unsupported_value"}}`, 400)
+				case req.Model == "both" && len(req.Include) > 0:
+					http.Error(w, `{"error":{"param":"include","code":"unsupported_parameter"}}`, 400)
+				case req.Model == "both" && req.Reasoning.Summary != "":
+					http.Error(w, `{"detail":[{"loc":["body","reasoning","summary"],"type":"extra_forbidden"}]}`, 422)
+				case req.Model == "always" || req.Reasoning.Summary != "":
+					http.Error(w, `{"error":{"param":"reasoning.summary","code":"unsupported_parameter"}}`, 400)
+				default:
+					w.Header().Set("Content-Type", "text/event-stream")
+					emitSSE(t, w, "response.reasoning_text.delta", map[string]any{"delta": "visible"})
+					emitSSE(t, w, "response.completed", map[string]any{"response": map[string]any{"status": "completed", "output": []any{}}})
+				}
+				return w.Result(), nil
+			})}
+			b := mustBackend(t, Config{Profile: &p, BaseURL: "https://gateway.invalid/v1", Model: "fixture", HTTPClient: client, APIKey: func(context.Context) (string, error) { return "fixture", nil }})
+			req := model.Request{Thinking: model.ThinkingRequest{Summary: true, PreserveItems: true}, Messages: []model.Message{
+				{Role: "assistant", ReplayProvider: p.ID, RawItems: json.RawMessage(`[{"type":"reasoning","encrypted_content":"sig"}]`)},
+				{Role: "user", Content: "next"},
+			}}
+			for _, level := range []model.ThinkingLevel{model.ThinkingAuto, model.ThinkingOff} {
+				req.Thinking.Level = level
+				wire, err := b.toWireRequest(req)
+				if err != nil || wire.Reasoning.Summary != "" {
+					t.Fatalf("%s requested summary or failed: %v", level, err)
+				}
+			}
+			req.Thinking.Level = model.ThinkingHigh
+			for _, id := range []string{"fixture", "fixture", "both", "bad-effort", "always"} {
+				req.Model = id
+				stream, err := b.Stream(t.Context(), req)
+				if id == "bad-effort" || id == "always" {
+					if err == nil {
+						t.Fatalf("ignored rejection for %s", id)
+					}
+					continue
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				var text string
+				for event, err := range stream {
+					if err != nil {
+						t.Fatal(err)
+					}
+					if event.Type == model.EventThinkingDelta {
+						text += event.Delta
+					}
+				}
+				if text != "visible" {
+					t.Fatalf("lost plaintext after fallback: %q", text)
+				}
+			}
+			want := []string{"fixture/auto/1", "fixture//1", "fixture//1", "both/auto/1", "both/auto/0", "both//0", "bad-effort/auto/1", "always/auto/1", "always//1"}
+			if !slices.Equal(attempts, want) {
+				t.Fatalf("requests=%q want=%q", attempts, want)
+			}
+		})
 	}
 }

@@ -154,6 +154,7 @@ type Message struct {
 	Content         string          `json:"content,omitempty"`
 	Thinking        string          `json:"reasoning_content,omitempty"`
 	ToolCalls       []ToolCall      `json:"tool_calls,omitempty"`
+	ToolMedia       []ToolMedia     `json:"-"` // ordered attachments belonging to this result only
 	ToolCallID      string          `json:"tool_call_id,omitempty"`
 	Name            string          `json:"name,omitempty"`
 	RawItems        json.RawMessage `json:"raw_items,omitempty"`
@@ -163,6 +164,12 @@ type Message struct {
 	CacheBreakpoint bool            `json:"cache_breakpoint,omitempty"`
 	Images          []ImageInput    `json:"images,omitempty"`
 	Files           []FileInput     `json:"files,omitempty"`
+}
+
+type ToolMedia struct {
+	Name, MIMEType, URL string
+	Data                []byte
+	MediaProcessing     string
 }
 
 type ImageInput struct {
