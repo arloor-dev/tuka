@@ -129,6 +129,12 @@ func TestStoredLegacyTunnelFailsIndependently(t *testing.T) {
 	if err := os.WriteFile(path, []byte(old), 0600); err != nil {
 		t.Fatal(err)
 	}
+	if err := store.InitTunnelIdentity(); err != nil {
+		t.Fatal(err)
+	}
+	if raw, err := os.ReadFile(path); err != nil || string(raw) != old {
+		t.Fatal("startup rewrote legacy tunnel configuration", err)
+	}
 	cfg, err := store.RemoteAccess(t.Context())
 	if err != nil || ValidateLANRuntime(cfg) != nil || ValidateTunnelRuntime(cfg) == nil {
 		t.Fatal("invalid tunnel affected LAN", err)
@@ -193,5 +199,19 @@ func TestRelayAccessTokenUpdates(t *testing.T) {
 	cfg, err = store.RemoteAccess(t.Context())
 	if err != nil || cfg.Tunnel.AccessToken != "" {
 		t.Fatal("token not cleared")
+	}
+
+	*patch = TunnelUpdateRequest{Enabled: ptr(true), AccessToken: &token}
+	if _, err := store.Update(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	*patch = TunnelUpdateRequest{Enabled: ptr(false), RelayURL: ptr(""), ClearAccessToken: true}
+	if _, err := store.Update(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = store.RemoteAccess(t.Context())
+	old.AccessToken = ""
+	if err != nil || cfg.Tunnel != old {
+		t.Fatal("disabling with explicit clear should remove only the saved relay token")
 	}
 }

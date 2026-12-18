@@ -170,6 +170,11 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 	if err != nil {
 		return app, fmt.Errorf("configure local settings: %w", err)
 	}
+	if !cfg.Headless {
+		if err := settingsStore.InitTunnelIdentity(); err != nil {
+			logger.Warn("initialize relay device identity failed", "error", err)
+		}
+	}
 	bindStore, err := feishubind.NewStore(ctx, services.DB())
 	if err != nil {
 		return app, fmt.Errorf("configure feishu bind store: %w", err)

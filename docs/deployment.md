@@ -109,7 +109,7 @@ tar -C /mnt/c/Users/arloor/tuka/android-bff --exclude=target -cf - . | tar -C "$
 - **首次安装**。将 [Compose 模板](../deploy/stack/compose.yaml) 中的 `tuka-relay` 合并到宿主机的 `/opt/stock-stack/compose.yaml`，填写证书域名和目录。准备 `/etc/stock-stack/tuka-tunnel.env`，权限设为 `0600`。模板使用独立的 `env_file`，请勿提交该文件。
 - **鉴权模式**。默认 `TUKA_RELAY_ALLOW_ANONYMOUS=false`。至少配置一项，可同时配置。缺失时服务拒绝启动。
   - `TUKA_RELAY_ACCESS_TOKENS` 使用逗号分隔的 `名称=令牌`。令牌至少 16 个字符，名称和令牌均不可重复。桌面端只填令牌值。提供错误令牌会在 WebSocket 升级前返回 401。
-  - `TUKA_RELAY_ALLOWED_IDS` 使用逗号分隔的设备公钥指纹。先在桌面端「设置 → 远程访问」保存中继地址，复制本机设备指纹（64 位小写十六进制）。白名单内的设备可以留空令牌。两种方式都需要通过 P-256 随机挑战签名。
+  - `TUKA_RELAY_ALLOWED_IDS` 使用逗号分隔的设备公钥指纹。在桌面端「设置 → 远程访问 → 公网中继」直接复制本机设备指纹（64 位小写十六进制），无需先配置中继。白名单内的设备无需令牌；若已保存令牌，改用白名单时点「清除令牌」并保存。两种方式都需要通过 P-256 随机挑战签名。
 - **限额**。鉴权模式不限制隧道、并发流、注册与握手速率、每日流量或带宽。显式设置 `TUKA_RELAY_ALLOW_ANONYMOUS=true` 会向任意能证明持有设备私钥的设备开放注册，此时所有连接均受[匿名配额](../relay/README.md#匿名模式配额)约束。仅在可信入口覆盖转发头后开启 `TUKA_RELAY_TRUST_PROXY=true`。
 - **路由**。反代保留原始 Host（含非标准端口）和 WebSocket Upgrade。桌面端连接 `/tunnel/v2/connect`，客户端连接 `/i/<设备指纹>/e2e`，客户端外层不得携带 Authorization。业务鉴权仅在内层完成。请勿对外开放 `/_relay/`。
 - **构建与部署**：在开发机设置 `REMOTE` 为 SSH 目标，例如 `REMOTE=deploy@host.example.com ./relay/deploy.sh`。[脚本](../relay/deploy.sh) 在本机交叉编译（`CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath`），`relay/Dockerfile` 仅 `COPY --chmod=0755 build/tuka-relay`，推送 `quay.io/arloor/app:tuka-relay` 后由宿主机拉取并更新 Compose 的 `tuka-relay` 服务。禁止把源码拷到生产机或在其上编译。

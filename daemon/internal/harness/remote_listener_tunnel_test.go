@@ -240,6 +240,57 @@ func TestTunnelInvalidIdentityAndUntrustedRelay(t *testing.T) {
 	waitForCondition(t, 3*time.Second, func() bool { return strings.Contains(mgr.Status().Tunnel.LastError, "TLS 证书校验失败") }, "untrusted relay accepted")
 }
 
+func TestBootstrapRelayIdentityBeforeConfiguration(t *testing.T) {
+	root := t.TempDir()
+	data := filepath.Join(root, "data")
+	cfg := Config{
+		AppName: "relay-test", DataDir: data, ConfigPath: filepath.Join(data, "config.json"),
+		Isolation: IsolationConfig{DatabasePath: filepath.Join(data, "sessions.db"), WorkspaceDir: filepath.Join(root, "workspace")},
+		HTTP:      HTTPConfig{InternalAPIKey: strings.Repeat("a", 64)},
+		Models:    []ModelConfig{{ID: ProviderDeepSeek, Provider: ProviderDeepSeek, APIKey: "fixture"}},
+	}
+	var first string
+	for _, mode := range []string{"headless", "desktop", "restart"} {
+		cfg.Headless = mode == "headless"
+		app, err := Bootstrap(t.Context(), cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest("GET", "/api/chat/settings", nil)
+		req.Header.Set("Authorization", "Bearer "+cfg.HTTP.InternalAPIKey)
+		rec := httptest.NewRecorder()
+		app.Handler.ServeHTTP(rec, req)
+		app.Close(t.Context())
+		var resp struct{ Settings localsettings.PublicView }
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &resp) != nil {
+			t.Fatalf("%s: invalid settings response (HTTP %d)", mode, rec.Code)
+		}
+		file, err := localsettings.LoadFile(cfg.ConfigPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tun := resp.Settings.RemoteAccess.Tunnel
+		if cfg.Headless {
+			if tun != nil || file.RemoteAccess.Tunnel.Identity != "" {
+				t.Fatal("headless startup exposed or created a tunnel identity")
+			}
+			continue
+		}
+		if tun == nil || tun.Enabled || tun.RelayURL != "" || tun.PublicBaseURL != "" || tun.HasAccessToken ||
+			resp.Settings.RemoteAccess.Enabled || resp.Settings.RemoteAccess.HasToken {
+			t.Fatalf("%s: expected unconfigured remote access", mode)
+		}
+		_, id, err := file.RemoteAccess.Tunnel.DeviceKey()
+		if err != nil || !localsettings.IsValidHex64(id) || tun.InstanceID != id || strings.Contains(rec.Body.String(), file.RemoteAccess.Tunnel.Identity) {
+			t.Fatalf("%s: expected only the persisted public fingerprint", mode)
+		}
+		if first != "" && first != id {
+			t.Fatal("startup changed the fingerprint")
+		}
+		first = id
+	}
+}
+
 // Exercise the actual relay executable across the Go module boundary, including
 // the outer WSS connection and a pinned inner HTTP/2 request.
 func TestRelayV2EndToEnd(t *testing.T) {
@@ -268,10 +319,16 @@ func TestRelayV2EndToEnd(t *testing.T) {
 	for _, mode := range []string{"token", "allowlist"} {
 		t.Run(mode, func(t *testing.T) {
 			srv, hub, admin, store := newTunnelTestServer(t)
-			cfg := tunnelConfig(t, store, "https://relay.example")
 			auth := "TUKA_RELAY_ACCESS_TOKENS=desk=" + token
 			if mode == "allowlist" {
-				auth = "TUKA_RELAY_ALLOWED_IDS=" + cfg.Tunnel.InstanceID
+				if err := store.InitTunnelIdentity(); err != nil {
+					t.Fatal(err)
+				}
+				view, err := store.Public(t.Context(), "", "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				auth = "TUKA_RELAY_ALLOWED_IDS=" + view.RemoteAccess.Tunnel.InstanceID
 			}
 			cmd := exec.CommandContext(t.Context(), bin)
 			cmd.Env = []string{
@@ -297,7 +354,7 @@ func TestRelayV2EndToEnd(t *testing.T) {
 				}
 			}
 			relayURL := "https://" + startup.Addr
-			cfg = tunnelConfig(t, store, relayURL)
+			cfg := tunnelConfig(t, store, relayURL)
 			id := cfg.Tunnel.InstanceID
 			mgr := newRemoteListenerManager(t.Context(), srv, hub, nil)
 			srv.SetRemoteController(mgr)

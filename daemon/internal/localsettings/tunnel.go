@@ -202,14 +202,17 @@ func applyRemoteAccessConfigUpdate(cfg *FileConfig, patch RemoteAccessUpdateRequ
 	}
 
 	// LAN-only updates never repair or activate an invalid stored identity.
-	// Turning off the tunnel always succeeds, even with incomplete drafts.
-	if tp == nil || disabling {
+	if tp == nil {
 		return nil
 	}
 	if tp.ClearAccessToken {
 		t.AccessToken = ""
-	} else if tp.AccessToken != nil && strings.TrimSpace(*tp.AccessToken) != "" {
+	} else if !disabling && tp.AccessToken != nil && strings.TrimSpace(*tp.AccessToken) != "" {
 		t.AccessToken = strings.TrimSpace(*tp.AccessToken)
+	}
+	// Disabling honors explicit removal but ignores all draft values.
+	if disabling {
+		return nil
 	}
 	if err := validateAccessToken(t.AccessToken); err != nil {
 		return err
@@ -221,6 +224,34 @@ func applyRemoteAccessConfigUpdate(cfg *FileConfig, patch RemoteAccessUpdateRequ
 	if err != nil {
 		return err
 	}
+	if err := t.ensureDeviceIdentity(); err != nil {
+		return err
+	}
+	t.RelayURL = relay
+	t.PublicBaseURL = DefaultTunnelPublicBaseURL(relay, t.InstanceID)
+	return nil
+}
+
+// InitTunnelIdentity provisions a fresh desktop before a relay is configured.
+// Leave stale or incomplete identities for an explicit tunnel settings update.
+func (s *Store) InitTunnelIdentity() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cfg, err := LoadFile(s.configPath)
+	if err != nil {
+		return err
+	}
+	t := &cfg.RemoteAccess.Tunnel
+	if t.Enabled || t.Identity != "" || t.InstanceID != "" || t.PublicBaseURL != "" {
+		return nil
+	}
+	if err := t.ensureDeviceIdentity(); err != nil {
+		return err
+	}
+	return SaveFile(s.configPath, cfg)
+}
+
+func (t *TunnelConfig) ensureDeviceIdentity() error {
 	_, id, err := t.DeviceKey()
 	if err != nil {
 		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -237,9 +268,7 @@ func applyRemoteAccessConfigUpdate(cfg *FileConfig, patch RemoteAccessUpdateRequ
 			return err
 		}
 	}
-	t.RelayURL = relay
 	t.InstanceID = id
-	t.PublicBaseURL = DefaultTunnelPublicBaseURL(relay, id)
 	return nil
 }
 

@@ -805,7 +805,7 @@ impl SettingsInputs {
             remote_relay_access_token: cx.new(|cx| {
                 InputState::new(window, cx)
                     .masked(true)
-                    .placeholder("可选；若中继开启令牌鉴权请填写")
+                    .placeholder("使用指纹白名单时无需填写")
             }),
 
             idle_compaction_minutes: cx.new(|cx| {
@@ -997,7 +997,7 @@ impl SettingsInputs {
             let hint = if tunnel.has_access_token {
                 format!("已配置（{}），留空保持不变", tunnel.access_token_masked)
             } else {
-                "可选；若中继开启令牌鉴权请填写".to_string()
+                "使用指纹白名单时无需填写".to_string()
             };
             s.set_placeholder(hint, window, cx);
         });
@@ -5600,8 +5600,7 @@ pub fn resolve_remote_pairing_targets(
     (relay, lan)
 }
 
-/// Inserts display-only line breaks into long unbroken strings (such as 64-char
-/// fingerprints or `tuka://connect?...` URIs) so GPUI never overflows containers.
+/// Inserts display-only line breaks into long strings such as `tuka://connect?...` URIs.
 /// Clipboard copy buttons always use the original unmodified value.
 pub(super) fn format_wrapped_mono_display(raw: &str, max_chars_per_line: usize) -> String {
     let trimmed = raw.trim();
@@ -6176,7 +6175,7 @@ pub fn render_remote_panel<T: 'static>(
             .child(
                 a11y_label(
                     "remote-relay-readme-hint",
-                    "端到端加密传输，中继节点无法读取对话明文。请填写自建中继的 HTTPS 地址。",
+                    "端到端加密传输，中继节点无法读取对话明文。",
                 )
                 .flex_1()
                 .min_w(px(240.))
@@ -6252,6 +6251,80 @@ pub fn render_remote_panel<T: 'static>(
     }
 
     let has_access_token = tunnel_cfg.has_access_token;
+    let clearing = state.clear_access_token;
+    if !tunnel_cfg.instance_id.is_empty() {
+        let fingerprint = tunnel_cfg.instance_id.clone();
+        // Allow wrapping between groups without changing the clipboard value.
+        let digits: Vec<_> = fingerprint.chars().collect();
+        let copy = on_copy_text.clone();
+        relay_form = relay_form.child(
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .gap_1()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            a11y_label("relay-device-id", "本机设备指纹")
+                                .text_xs()
+                                .font_medium(),
+                        )
+                        .child(
+                            Button::new("relay-copy-device-id")
+                                .secondary()
+                                .xsmall()
+                                .icon(Icon::new(IconName::Copy).xsmall())
+                                .label("复制指纹")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    copy(
+                                        this,
+                                        fingerprint.clone(),
+                                        "已复制本机设备指纹".into(),
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .flex_wrap()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .bg(theme.secondary.opacity(if is_dark { 0.45 } else { 0.65 }))
+                        .border_1()
+                        .border_color(subtle_border)
+                        .font_family(theme.mono_font_family.clone())
+                        .text_xs()
+                        .text_color(theme.foreground)
+                        .children(digits.chunks(8).map(|group| {
+                            div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .child(group.iter().collect::<String>())
+                        })),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(if clearing {
+                            "令牌尚未清除。如需改用白名单，请先将此指纹加入 TUKA_RELAY_ALLOWED_IDS。"
+                        } else if has_access_token {
+                            "改用指纹白名单时，将指纹加入 TUKA_RELAY_ALLOWED_IDS，再点击「清除令牌」并保存。"
+                        } else {
+                            "将此指纹加入中继白名单 TUKA_RELAY_ALLOWED_IDS 后，无需接入令牌。"
+                        }),
+                ),
+        );
+    }
+
     let relay_label_row = h_flex()
         .w_full()
         .items_center()
@@ -6278,7 +6351,6 @@ pub fn render_remote_panel<T: 'static>(
                 .text_color(theme.muted_foreground),
             ),
     );
-    let clearing = state.clear_access_token;
     let mut token_label = h_flex().w_full().items_center().justify_between().child(
         a11y_label(
             "remote-relay-access-token-label",
@@ -6351,64 +6423,6 @@ pub fn render_remote_panel<T: 'static>(
         ));
     }
     relay_form = relay_form.child(token_field);
-    if !tunnel_cfg.instance_id.is_empty() {
-        let fingerprint = tunnel_cfg.instance_id.clone();
-        let copy = on_copy_text.clone();
-        relay_form = relay_form.child(
-            v_flex()
-                .w_full()
-                .gap_1p5()
-                .child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            a11y_label("relay-device-id", "本机设备指纹")
-                                .text_xs()
-                                .font_medium(),
-                        )
-                        .child(
-                            Button::new("relay-copy-device-id")
-                                .secondary()
-                                .xsmall()
-                                .icon(Icon::new(IconName::Copy).xsmall())
-                                .label("复制指纹")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    copy(
-                                        this,
-                                        fingerprint.clone(),
-                                        "已复制本机设备指纹".into(),
-                                        window,
-                                        cx,
-                                    );
-                                })),
-                        ),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .px_3()
-                        .py_2()
-                        .rounded_md()
-                        .bg(theme.secondary.opacity(if is_dark { 0.45 } else { 0.65 }))
-                        .border_1()
-                        .border_color(subtle_border)
-                        .font_family(theme.mono_font_family.clone())
-                        .text_xs()
-                        .text_color(theme.foreground)
-                        .child(format_wrapped_mono_display(&tunnel_cfg.instance_id, 64)),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child("可用于自建中继白名单 TUKA_RELAY_ALLOWED_IDS"),
-                ),
-        );
-    }
 
     let refresh = on_relay_v2_action.clone();
     let mut devices_section = v_flex()
