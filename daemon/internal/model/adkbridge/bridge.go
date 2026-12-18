@@ -1258,7 +1258,11 @@ func (b *Bridge) CompactionThresholdFor(l tukamodel.TokenLimits) int {
 // calls. Only the main and summary calls share the selected reasoning effort.
 func (b *Bridge) WithTurnModel(ctx context.Context, id string, level tukamodel.ThinkingLevel) context.Context {
 	if b.Summary != nil {
-		ctx = b.Summary.WithTurnModel(ctx, id, level)
+		summaryLevel := level
+		if b.Backend != nil && tukamodel.IsResponsesConnection(b.Backend.ID()) {
+			summaryLevel = tukamodel.ThinkingAuto
+		}
+		ctx = b.Summary.WithTurnModel(ctx, id, summaryLevel)
 	}
 	if b.Worker != nil {
 		_, thinking := b.Worker.Defaults()
@@ -1509,10 +1513,11 @@ func contentToMessages(content *genai.Content, fallbackRole string) ([]tukamodel
 				if err != nil {
 					return nil, err
 				}
-				if len(message.RawItems) > 0 && !bytes.Equal(message.RawItems, rawItems) {
+				if len(message.RawItems) > 0 && (message.ReplayProvider != env.Provider || !bytes.Equal(message.RawItems, rawItems)) {
 					return nil, contracts.E(contracts.ErrProviderProtocol, "content contains conflicting provider continuation signatures", nil)
 				}
 				message.RawItems = rawItems
+				message.ReplayProvider = env.Provider
 			}
 		}
 		switch {

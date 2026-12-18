@@ -535,8 +535,10 @@ func TestResponsesSubagentToolContinuation(t *testing.T) {
 		{ProviderDeepSeek, "deepseek-flash", false},
 		{ProviderGrok, "grok-4", false},
 		{ProviderOpenCodeGo, "glm-5.4", false},
+		{ProviderThirdPartyResponses, "gateway/model", false},
 	} {
 		t.Run(fmt.Sprintf("%s/oauth=%t", tc.provider, tc.oauth), func(t *testing.T) {
+			gateway := tc.provider == ProviderOpenCodeGo || tc.provider == ProviderThirdPartyResponses
 			reasoning := `{"type":"reasoning","id":"rs","summary":[],"encrypted_content":"opaque"}`
 			if tc.provider == ProviderDeepSeek {
 				reasoning = `{"type":"reasoning","id":"rs","content":[{"type":"reasoning_text","text":"plan"}]}`
@@ -560,12 +562,14 @@ func TestResponsesSubagentToolContinuation(t *testing.T) {
 					if tc.provider != ProviderDeepSeek && !slices.Contains(req.Include, "reasoning.encrypted_content") {
 						t.Errorf("include=%v", req.Include)
 					}
-					fmt.Fprintf(w, "data: "+`{"type":"response.completed","response":{"status":"completed","output":[%s,{"type":"function_call","id":"fc","call_id":"c1","name":"lookup","arguments":"{}"}]}}`+"\n\n", reasoning)
+					fmt.Fprintf(w, "data: "+`{"type":"response.completed","response":{"status":"completed","output":[%s,{"type":"function_call","id":"fc","call_id":"c1","name":"lookup","arguments":"{}","thought_signature":"signed-worker"}]}}`+"\n\n", reasoning)
 					return
 				}
 				if len(req.Input) != 4 || req.Input[1]["type"] != "reasoning" || req.Input[2]["type"] != "function_call" ||
 					req.Input[2]["call_id"] != "c1" || req.Input[3]["type"] != "function_call_output" || req.Input[3]["call_id"] != "c1" {
 					t.Errorf("incomplete continuation: %v", req.Input)
+				} else if (req.Input[2]["thought_signature"] == "signed-worker") != gateway {
+					t.Errorf("wrong worker signature: %v", req.Input[2])
 				} else if tc.provider == ProviderDeepSeek {
 					if !strings.Contains(fmt.Sprint(req.Input[1]["content"]), "plan") {
 						t.Errorf("missing plaintext reasoning: %v", req.Input[1])
@@ -575,7 +579,12 @@ func TestResponsesSubagentToolContinuation(t *testing.T) {
 				}
 				fmt.Fprint(w, "data: "+`{"type":"response.output_text.delta","output_index":0,"delta":"Done"}`+"\n\ndata: "+`{"type":"response.completed","response":{"status":"completed","output":[]}}`+"\n\n")
 			})}
-			stack, err := buildModelStack(t.Context(), ModelConfig{Provider: tc.provider, Model: "startup", APIKey: "fixture", OpenAIOAuth: tc.oauth}, client, nil, slog.Default())
+			cfg := ModelConfig{Provider: tc.provider, Model: "startup", APIKey: "fixture", OpenAIOAuth: tc.oauth}
+			if tc.provider == ProviderThirdPartyResponses {
+				cfg.ID = "responses-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+				cfg.BaseURL = "https://gateway.invalid/v1"
+			}
+			stack, err := buildModelStack(t.Context(), cfg, client, nil, slog.Default())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -601,5 +610,26 @@ func TestResponsesSubagentToolContinuation(t *testing.T) {
 				t.Fatalf("requests=%d", requests)
 			}
 		})
+	}
+}
+
+func TestThirdPartyAuxiliaryIdentityAndThinking(t *testing.T) {
+	const id = "responses-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	cfg := ModelConfig{ID: id, Provider: ProviderThirdPartyResponses, DisplayName: "gateway", BaseURL: "https://gateway.invalid/v1", APIKey: "fixture", Model: "org/model", Thinking: tukamodel.ThinkingRequest{Level: tukamodel.ThinkingHigh, PreserveItems: true}}
+	stack, err := buildModelStack(t.Context(), cfg, http.DefaultClient, nil, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bridge := range []*adkbridge.Bridge{stack.AuxiliaryLLM.(*adkbridge.Bridge), stack.SubagentLLM, stack.LLM.Summary} {
+		if bridge.Backend.ID() != id || bridge.Thinking.Level != tukamodel.ThinkingAuto || len(bridge.HostedTools) != 0 {
+			t.Fatal("wrong auxiliary profile")
+		}
+	}
+	if stack.LLM.Thinking.Level != "high" || stack.LLM.Backend.ID() != id {
+		t.Fatal("changed main profile")
+	}
+	cfg.APIKey = ""
+	if _, err = buildModelStack(t.Context(), cfg, http.DefaultClient, nil, slog.Default()); err == nil {
+		t.Fatal("accepted missing connection key")
 	}
 }

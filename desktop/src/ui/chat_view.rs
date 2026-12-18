@@ -165,7 +165,7 @@ pub fn format_compact_tokens(tokens: i32) -> String {
 }
 
 /// Formats exact token counts with thousands separators (e.g. `910,699`, `2,518`, `388`).
-fn format_exact_tokens(tokens: i64) -> String {
+pub(super) fn format_exact_tokens(tokens: i64) -> String {
     let negative = tokens < 0;
     let digits = tokens.unsigned_abs().to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3 + usize::from(negative));

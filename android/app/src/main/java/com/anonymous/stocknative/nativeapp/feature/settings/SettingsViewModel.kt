@@ -42,6 +42,7 @@ data class SettingsUiState(
     val updateInfo: AppReleaseCheckResult? = null,
     val defaultModel: String = AGENT_MODEL_DEEPSEEK,
     /** 模型目录来自 Tuka `/api/chat/models`；加载前只兜底 DeepSeek。 */
+    val modelNames: Map<String, String> = emptyMap(),
     val availableModels: List<String> = listOf(AGENT_MODEL_DEEPSEEK),
     val modelLoading: Boolean = false,
     val modelSaving: Boolean = false,
@@ -166,6 +167,7 @@ class SettingsViewModel(
                     else -> null
                 },
                 defaultModel = AGENT_MODEL_DEEPSEEK,
+                modelNames = emptyMap(),
                 availableModels = listOf(AGENT_MODEL_DEEPSEEK),
                 modelLoading = false,
                 modelSaving = false,
@@ -312,11 +314,14 @@ class SettingsViewModel(
                     _uiState.update {
                         it.copy(
                             defaultModel = settings.defaultModel,
-                            availableModels = settings.models.ifEmpty { it.availableModels },
+                            availableModels = settings.models,
+                            modelNames = settings.modelInfos.filter { info -> info.displayName.isNotBlank() }.associate { info -> info.name to info.displayName },
                             defaultChatModel = choice,
                             selectedChatModelId = choice?.id.orEmpty(),
                             selectedThinkingLevel = choice?.thinkingLevel?.takeIf { level -> level.isNotBlank() } ?: "high",
+                            modelCatalog = null,
                             modelLoading = false,
+                            modelError = if (settings.models.isEmpty()) "请在桌面端配置模型连接" else null,
                         )
                     }
                     loadModelCatalog(settings.defaultModel, target)
@@ -340,7 +345,8 @@ class SettingsViewModel(
                     _uiState.update {
                         it.copy(
                             defaultModel = settings.defaultModel,
-                            availableModels = settings.models.ifEmpty { it.availableModels },
+                            availableModels = settings.models,
+                            modelNames = settings.modelInfos.filter { info -> info.displayName.isNotBlank() }.associate { info -> info.name to info.displayName },
                             defaultChatModel = choice,
                             selectedChatModelId = choice?.id.orEmpty(),
                             selectedThinkingLevel = choice?.thinkingLevel?.takeIf { level -> level.isNotBlank() } ?: "high",
@@ -380,8 +386,9 @@ class SettingsViewModel(
                     }
                 }
                 .onFailure { error ->
-                    if (lastTargetSignature != expectedSig) return@onFailure
+                    if (lastTargetSignature != expectedSig || error is CancellationException) return@onFailure
                     _uiState.update {
+                        if (it.defaultModel != provider) return@update it
                         it.copy(
                             modelCatalog = null,
                             catalogLoading = false,
@@ -397,7 +404,7 @@ class SettingsViewModel(
         if (state.modelSaving || modelId.isBlank()) return
         val option = state.modelCatalog?.models?.firstOrNull { it.id == modelId }
         val level = option?.defaultThinking?.takeIf { it.isNotBlank() }
-            ?: state.selectedThinkingLevel
+            ?: if (state.defaultModel.startsWith("responses-")) "auto" else state.selectedThinkingLevel
         persistModelChoice(modelId, level)
     }
 
@@ -424,6 +431,7 @@ class SettingsViewModel(
                     val choice = settings.chatModelFor(settings.defaultModel)
                     _uiState.update {
                         it.copy(
+                            modelNames = settings.modelInfos.filter { info -> info.displayName.isNotBlank() }.associate { info -> info.name to info.displayName },
                             defaultChatModel = choice,
                             selectedChatModelId = choice?.id ?: modelId,
                             selectedThinkingLevel = choice?.thinkingLevel ?: thinkingLevel,

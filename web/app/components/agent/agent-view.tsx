@@ -105,10 +105,11 @@ export function modelLabel(model: AgentModel): string {
   if (model === "opencode-go") return "OpenCode Go";
   if (model === "deepseek") return "DeepSeek";
   if (model === "gemini") return "Gemini";
-  return model;
+  return model.startsWith("responses-") ? "三方 Responses API（不可用）" : model;
 }
 
 export function modelDescription(model: AgentModel): string {
+  if (model.startsWith("responses-")) return "三方 Responses API";
   if (model === "openai") return "通用对话，支持图片与文档附件";
   if (model === "grok") return "联网搜索与图像理解";
   if (model === "opencode-go") return "订阅模型，默认使用 DeepSeek V4.1 Flash";
@@ -118,6 +119,7 @@ export function modelDescription(model: AgentModel): string {
 }
 
 export function AgentModelLogo({ model }: { model: AgentModel }) {
+  if (model.startsWith("responses-")) return <span aria-hidden="true">✦</span>;
   if (model === "openai") return <OpenAILogo />;
   if (model === "grok") return <GrokLogo />;
   if (model === "gemini") return <GeminiLogo />;

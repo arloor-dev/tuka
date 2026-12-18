@@ -31,14 +31,15 @@ import (
 )
 
 type catalogOption struct {
-	SupportsImages *bool                 `json:"supportsImages,omitempty"`
-	Aliases        []string              `json:"aliases,omitempty"`
-	ID             string                `json:"id"`
-	Name           string                `json:"name,omitempty"`
-	Levels         []model.ThinkingLevel `json:"thinkingLevels,omitempty"`
-	Default        model.ThinkingLevel   `json:"defaultThinking"`
-	Inferred       bool                  `json:"inferred"`
-	Limits         model.TokenLimits     `json:"tokenLimits,omitzero"`
+	AdvertisedDefaultThinking model.ThinkingLevel   `json:"advertisedDefaultThinking,omitempty"`
+	SupportsImages            *bool                 `json:"supportsImages,omitempty"`
+	Aliases                   []string              `json:"aliases,omitempty"`
+	ID                        string                `json:"id"`
+	Name                      string                `json:"name,omitempty"`
+	Levels                    []model.ThinkingLevel `json:"thinkingLevels,omitempty"`
+	Default                   model.ThinkingLevel   `json:"defaultThinking"`
+	Inferred                  bool                  `json:"inferred"`
+	Limits                    model.TokenLimits     `json:"tokenLimits,omitzero"`
 }
 
 type modelCatalog struct {
@@ -94,7 +95,9 @@ func NewCatalogProfile(source, credential, baseURL, project, location, credentia
 	case "deepseek":
 		baseURL = cmp.Or(baseURL, deepseek.DefaultBaseURL)
 	default:
-		return CatalogProfile{} // Unknown sources must never become cache paths.
+		if !model.IsResponsesConnection(source) {
+			return CatalogProfile{}
+		} // Never turn arbitrary strings into cache paths.
 	}
 	var credentialVersion string
 	if credentialsFile != "" {
@@ -136,6 +139,7 @@ func OAuthCatalogProfile(status openaioauth.Status) CatalogProfile {
 // ModelCatalogs shares validated catalog snapshots between settings, chat and
 // background runs. At most one persisted entry per provider profile is kept.
 type ModelCatalogs struct {
+	active   map[string]string
 	dir      string
 	mu       sync.Mutex
 	entries  map[any]cachedCatalog
@@ -160,7 +164,37 @@ func NewModelCatalogs(configPath string) *ModelCatalogs {
 	return &ModelCatalogs{dir: dir, pending: make(map[probeKey]chan struct{}), entries: make(map[any]cachedCatalog), failures: make(map[weak.Pointer[adkbridge.Bridge]]catalogFailure)}
 }
 
+// Activate retires credentials at publication, not preparation. A late probe
+// from an old runner can finish its turn but cannot repopulate shared storage.
+func (c *ModelCatalogs) Activate(runtimes map[string]ModelRuntime) {
+	if c == nil {
+		return
+	}
+	next := map[string]string{}
+	for id, rt := range runtimes {
+		if model.IsResponsesConnection(id) && rt.CatalogProfile != nil {
+			next[id] = rt.CatalogProfile().identity
+		}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for id, identity := range c.active {
+		if next[id] != identity {
+			delete(c.entries, id)
+			if c.dir != "" {
+				_ = os.Remove(filepath.Join(c.dir, id+".json"))
+			}
+		}
+	}
+	c.active = next
+}
+func (c *ModelCatalogs) retired(p CatalogProfile) bool {
+	return c.active != nil && model.IsResponsesConnection(p.source) && c.active[p.source] != p.identity
+}
 func (c *ModelCatalogs) loadLocked(key any, profile CatalogProfile) (cachedCatalog, bool) {
+	if c.retired(profile) {
+		return cachedCatalog{}, false
+	}
 	if entry, ok := c.entries[key]; ok && entry.Identity == profile.identity {
 		return entry, true
 	}
@@ -177,6 +211,9 @@ func (c *ModelCatalogs) loadLocked(key any, profile CatalogProfile) (cachedCatal
 }
 
 func (c *ModelCatalogs) storeLocked(key any, profile CatalogProfile, entry cachedCatalog) {
+	if c.retired(profile) {
+		return
+	}
 	c.entries[key] = entry
 	if c.dir != "" && !profile.private && profile.source != "" {
 		saveCatalog(filepath.Join(c.dir, profile.source+".json"), entry)
@@ -195,7 +232,7 @@ func projectCatalog(source, defaultID string, models []model.ModelDescriptor) mo
 	for _, m := range models {
 		options = append(options, catalogOption{
 			ID: m.ID, Aliases: m.Aliases, Name: m.DisplayName, Levels: m.Capabilities.ThinkingLevels,
-			Default: cmp.Or(m.DefaultThinking, model.ThinkingHigh), Inferred: m.InferredLevels,
+			AdvertisedDefaultThinking: m.AdvertisedDefaultThinking, Default: cmp.Or(m.DefaultThinking, model.ThinkingHigh), Inferred: m.InferredLevels,
 			Limits: m.TokenLimits, SupportsImages: m.SupportsImages,
 		})
 	}
@@ -211,6 +248,15 @@ func (c *ModelCatalogs) RuntimeBudget(ctx context.Context, runtime ModelRuntime,
 
 func (catalog modelCatalog) budgetFor(runtime ModelRuntime, id string) adkbridge.TurnBudget {
 	budget := adkbridge.TurnBudget{Limits: catalog.limitsFor(runtime, id)}
+	if llm := runtime.MainLLM; llm != nil && llm.Backend != nil && model.IsResponsesConnection(llm.Backend.ID()) {
+		budget.TextOnly = true
+		budget.ThinkingLevels = []model.ThinkingLevel{}
+		if opt := catalog.lookup(id); opt != nil {
+			budget.TextOnly = opt.SupportsImages == nil || !*opt.SupportsImages
+			budget.ThinkingLevels = append(budget.ThinkingLevels, opt.Levels...)
+		}
+		return budget
+	}
 	if llm := runtime.MainLLM; llm != nil && llm.Backend != nil && llm.Backend.ID() == "opencode-go" {
 		budget.TextOnly = !catalog.openCodeImages(id)
 		budget.ThinkingLevels = catalog.openCodeLevels(id)
@@ -630,10 +676,18 @@ func (s *Server) discoverModels(w http.ResponseWriter, r *http.Request) {
 	var backend model.BackendDescriptor
 	var models []model.ModelDescriptor
 	var baseURL, project, location, credentialsFile string
-	var oauthProfile CatalogProfile
+	var profile CatalogProfile
 	var grokBaseURL string
 	var defaultID string
 	switch req.Provider {
+	case model.ProviderThirdPartyResponses:
+		if _, e := model.ResponsesBaseURL(draftBase); e != nil || draftKey == "" {
+			writeError(w, 400, "invalid_argument", "请填写有效 API 根地址和新密钥")
+			return
+		}
+		// Only the explicit draft type accepts a destination. No cache profile.
+		p := openairesponses.ThirdPartyResponsesProfile("responses-00000000000000000000000000000000")
+		backend, err = openairesponses.New(openairesponses.Config{Profile: &p, BaseURL: draftBase, APIKey: resolve, Model: "discovery", HTTPClient: client})
 	case "deepseek":
 		defaultID = deepseek.DefaultModel
 		key = cmp.Or(key, env("DEEPSEEK_API_KEY"), cfg.DeepSeek.APIKey)
@@ -669,7 +723,7 @@ func (s *Server) discoverModels(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			oa.APIKey = s.cfg.OpenAIOAuth.Token
-			oauthProfile = OAuthCatalogProfile(s.cfg.OpenAIOAuth.Status())
+			profile = OAuthCatalogProfile(s.cfg.OpenAIOAuth.Status())
 			oa.BaseURL = openairesponses.DefaultBaseURL
 			defaultID = openaioauth.DefaultModel
 		} else {
@@ -695,11 +749,16 @@ func (s *Server) discoverModels(w http.ResponseWriter, r *http.Request) {
 		baseURL, project, location, credentialsFile = g.BaseURL, g.Project, g.Location, g.CredentialsFile
 		backend, err = gemini.New(g)
 	default:
-		writeError(w, http.StatusBadRequest, "invalid_argument", "不支持的模型提供商")
-		return
+		rt, ok := s.runtime().Runtimes[req.Provider]
+		if !model.IsResponsesConnection(req.Provider) || !ok || rt.MainLLM == nil || rt.CatalogProfile == nil || draftKey != "" || draftBase != "" {
+			writeError(w, http.StatusBadRequest, "invalid_argument", "连接不可用；使用新密钥拉取时请使用草稿类型")
+			return
+		}
+		backend = rt.MainLLM.Backend
+		defaultID = bridgeChatDefaults(rt.MainLLM).ID
+		profile = rt.CatalogProfile()
 	}
-	profile := oauthProfile
-	if req.Provider != "openaiOAuth" {
+	if req.Provider != "openaiOAuth" && !model.IsResponsesConnection(req.Provider) {
 		profile = NewCatalogProfile(req.Provider, key, baseURL, project, location, credentialsFile)
 	}
 	cacheable := draftKey == "" && draftBase == "" && profile.identity != ""
@@ -720,7 +779,7 @@ func (s *Server) discoverModels(w http.ResponseWriter, r *http.Request) {
 	} else if err == nil && backend != nil {
 		models, err = backend.DiscoverModels(ctx)
 	}
-	if req.Provider == "openaiOAuth" && OAuthCatalogProfile(s.cfg.OpenAIOAuth.Status()) != oauthProfile {
+	if req.Provider == "openaiOAuth" && OAuthCatalogProfile(s.cfg.OpenAIOAuth.Status()) != profile {
 		writeError(w, http.StatusConflict, "conflict", "ChatGPT 账号已切换，请重新拉取模型")
 		return
 	}
@@ -733,6 +792,11 @@ func (s *Server) discoverModels(w http.ResponseWriter, r *http.Request) {
 	if cacheable {
 		catalogs := s.cfg.ModelCatalogs
 		catalogs.mu.Lock()
+		if catalogs.retired(profile) {
+			catalogs.mu.Unlock()
+			writeError(w, http.StatusConflict, "conflict", "连接已变更，请重新拉取模型")
+			return
+		}
 		catalogs.storeLocked(profile.source, profile, cachedCatalog{catalogVersion, profile.identity, time.Now(), catalog})
 		catalogs.mu.Unlock()
 	}
@@ -774,6 +838,22 @@ func (s *Server) configuredModelCatalog(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, "invalid_argument", "不支持的模型提供商")
 		return
 	}
+	if model.IsResponsesConnection(logical) {
+		rt := live.Runtimes[logical]
+		catalog := s.cfg.ModelCatalogs.runtimeCatalog(ctx, rt)
+		if len(catalog.Models) == 0 || rt.CatalogProfile == nil {
+			writeError(w, 502, "unavailable", "连接目录不可用，请检查地址、密钥或手动设置默认模型")
+			return
+		}
+		current := s.runtime().Runtimes[logical]
+		if current.CatalogProfile == nil || current.CatalogProfile() != rt.CatalogProfile() {
+			writeError(w, http.StatusConflict, "conflict", "连接已变更，请重新拉取模型")
+			return
+		}
+		catalog.Default = bridgeChatDefaults(rt.MainLLM).ID
+		writeJSON(w, 200, catalog.forPicker(rt.CatalogProfile()))
+		return
+	}
 	source := logical
 	if logical == "openai" && (provider == "openaioauth" || live.OpenAIOAuthActive) {
 		source = "openaiOAuth"
@@ -800,7 +880,7 @@ func (s *Server) configuredModelCatalog(w http.ResponseWriter, r *http.Request) 
 	var backend model.BackendDescriptor
 	var models []model.ModelDescriptor
 	var baseURL, project, location, credentialsFile string
-	var oauthProfile CatalogProfile
+	var profile CatalogProfile
 	var grokBaseURL string
 	var defaultID string
 	switch source {
@@ -830,7 +910,7 @@ func (s *Server) configuredModelCatalog(w http.ResponseWriter, r *http.Request) 
 				return
 			}
 			oa.APIKey = s.cfg.OpenAIOAuth.Token
-			oauthProfile = OAuthCatalogProfile(s.cfg.OpenAIOAuth.Status())
+			profile = OAuthCatalogProfile(s.cfg.OpenAIOAuth.Status())
 			oa.BaseURL = openairesponses.DefaultBaseURL
 			defaultID = openaioauth.DefaultModel
 		} else {
@@ -864,7 +944,6 @@ func (s *Server) configuredModelCatalog(w http.ResponseWriter, r *http.Request) 
 			defaultID = effective
 		}
 	}
-	profile := oauthProfile
 	if source != "openaiOAuth" {
 		profile = NewCatalogProfile(source, key, baseURL, project, location, credentialsFile)
 	}
@@ -888,7 +967,7 @@ func (s *Server) configuredModelCatalog(w http.ResponseWriter, r *http.Request) 
 	} else if err == nil && backend != nil {
 		models, err = backend.DiscoverModels(ctx)
 	}
-	if source == "openaiOAuth" && OAuthCatalogProfile(s.cfg.OpenAIOAuth.Status()) != oauthProfile {
+	if source == "openaiOAuth" && OAuthCatalogProfile(s.cfg.OpenAIOAuth.Status()) != profile {
 		writeError(w, http.StatusConflict, "conflict", "ChatGPT 账号已切换，请重新拉取模型")
 		return
 	}

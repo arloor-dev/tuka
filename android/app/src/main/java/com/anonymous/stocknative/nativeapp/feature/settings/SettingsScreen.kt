@@ -440,7 +440,7 @@ fun SettingsScreen(
                                     modifier = Modifier.size(18.dp),
                                 )
                                 Text(
-                                    text = agentModelLabel(uiState.defaultModel),
+                                    text = uiState.modelNames[uiState.defaultModel] ?: agentModelLabel(uiState.defaultModel),
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = TextMuted,
                                     maxLines = 1,
@@ -756,6 +756,7 @@ fun SettingsScreen(
         DefaultModelSheet(
             selectedModel = uiState.defaultModel,
             models = uiState.availableModels,
+            modelNames = uiState.modelNames,
             onSelectModel = viewModel::setDefaultModel,
             onDismiss = { modelPickerOpen = false },
         )
@@ -774,7 +775,7 @@ fun SettingsScreen(
                         if (hasDistinctName) add(option.id)
                         if (option.defaultThinking.isNotBlank()) {
                             val inferredSuffix = if (option.inferred) "（推断）" else ""
-                            add("默认 ${agentThinkingLevelLabel(option.defaultThinking)}$inferredSuffix")
+                            add("${agentThinkingLevelLabel(option.defaultThinking, option)}$inferredSuffix")
                         }
                     }.joinToString(" · ")
                     add(
@@ -808,7 +809,7 @@ fun SettingsScreen(
         val selectedOption = uiState.modelCatalog?.models?.firstOrNull { it.id == uiState.selectedChatModelId }
         val levels = buildList {
             addAll(
-                selectedOption?.thinkingLevels?.takeIf { it.isNotEmpty() }
+                selectedOption?.thinkingLevels
                     ?: uiState.defaultChatModel?.thinkingLevels.orEmpty(),
             )
             if (uiState.defaultModel != "deepseek") add("auto")
@@ -817,7 +818,7 @@ fun SettingsScreen(
         OptionPickerSheet(
             title = "选择思考强度",
             subtitle = "写入当前 Tuka 实例全局配置，仅对新对话及未覆盖会话生效",
-            options = levels.map { level -> PickerOption(level, agentThinkingLevelLabel(level)) },
+            options = levels.map { level -> PickerOption(level, agentThinkingLevelLabel(level, selectedOption) + if (level != "auto" && selectedOption?.inferred == true) "（推断）" else "") },
             selectedKey = uiState.selectedThinkingLevel,
             testTag = "settings.thinkingSheet",
             onSelect = { level ->
@@ -1170,6 +1171,7 @@ private fun OptionPickerSheet(
 private fun DefaultModelSheet(
     selectedModel: String,
     models: List<String>,
+    modelNames: Map<String, String>,
     onSelectModel: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -1227,7 +1229,7 @@ private fun DefaultModelSheet(
                     Spacer(modifier = Modifier.width(SpacingMd))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = agentModelLabel(model),
+                            text = modelNames[model] ?: agentModelLabel(model),
                             style = MaterialTheme.typography.bodyLarge,
                             color = if (selected) Primary else TextPrimary,
                             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,

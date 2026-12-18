@@ -80,12 +80,13 @@ const val AGENT_MODEL_GROK = "grok"
 const val AGENT_MODEL_GEMINI = "gemini"
 
 fun agentModelLabel(model: String): String = when (model.lowercase()) {
+    "" -> "未配置模型"
     AGENT_MODEL_OPENAI -> "OpenAI"
     AGENT_MODEL_GROK -> "Grok"
     AGENT_MODEL_OPENCODE_GO -> "OpenCode Go"
     AGENT_MODEL_DEEPSEEK -> "DeepSeek"
     AGENT_MODEL_GEMINI -> "Gemini"
-    else -> model
+    else -> if (model.startsWith("responses-")) "三方 Responses API（不可用）" else model
 }
 
 /** 模型选择面板中的简介文案；未知模型不展示简介。 */
@@ -95,7 +96,7 @@ fun agentModelSubtitle(model: String): String = when (model.lowercase()) {
     AGENT_MODEL_OPENCODE_GO -> "订阅模型，默认使用 DeepSeek V4.1 Flash"
     AGENT_MODEL_DEEPSEEK -> "深度推理，支持图像理解"
     AGENT_MODEL_GEMINI -> "Google Gemini 多模态与推理"
-    else -> ""
+    else -> if (model.startsWith("responses-")) "三方 Responses API" else ""
 }
 
 /** 模型品牌 Logo 资源。 */
@@ -104,7 +105,7 @@ fun agentModelIcon(model: String): Int = when (model.lowercase()) {
     AGENT_MODEL_GROK -> R.drawable.ic_model_grok
     AGENT_MODEL_GEMINI -> R.drawable.ic_model_gemini
     AGENT_MODEL_OPENCODE_GO -> R.drawable.ic_model_opencode_go
-    else -> R.drawable.ic_model_deepseek
+    else -> if (model.startsWith("responses-")) R.drawable.ic_model_responses else R.drawable.ic_model_deepseek
 }
 
 @Serializable
@@ -121,6 +122,8 @@ data class AgentModelInfo(
     val supportsImages: Boolean = true,
     val supportsFiles: Boolean = false,
     val chatModel: AgentChatModel? = null,
+    val displayName: String = "",
+    val providerType: String = "",
 )
 
 @Serializable
@@ -131,6 +134,7 @@ data class AgentModelOption(
     val defaultThinking: String = "",
     val inferred: Boolean = false,
     val supportsImages: Boolean? = null,
+    val advertisedDefaultThinking: String = "",
 )
 
 @Serializable
@@ -141,8 +145,8 @@ data class AgentProviderCatalogResponse(
     val refreshAfterSeconds: Long = 0L,
 )
 
-fun agentThinkingLevelLabel(level: String): String = when (level) {
-    "auto" -> "模型默认"
+fun agentThinkingLevelLabel(level: String, option: AgentModelOption? = null): String = when (level) {
+    "auto" -> option?.advertisedDefaultThinking?.takeIf { it.isNotBlank() }?.let { "自动（服务端默认 $it）" } ?: "自动"
     "off" -> "关闭"
     "minimal" -> "极低"
     "low" -> "低"

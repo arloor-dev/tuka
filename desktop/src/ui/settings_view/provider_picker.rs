@@ -14,15 +14,13 @@ pub struct ProviderPicker {
     pub preview: Option<(u64, Arc<ProviderCatalog>)>,
     pub pending: Option<u64>,
     pub error: Option<String>,
-    pub search_mode: Option<String>,
-    pub search_priority: Option<Vec<String>>,
 
     // Bind the choice to the model input, including a blank (default) model.
     draft: Option<(String, String)>,
 }
 
 impl ProviderPicker {
-    fn catalog(&self, connection: Option<u64>) -> Option<&Arc<ProviderCatalog>> {
+    pub(super) fn catalog(&self, connection: Option<u64>) -> Option<&Arc<ProviderCatalog>> {
         match connection {
             None => self.catalog.as_ref(),
             Some(id) => self
@@ -213,14 +211,6 @@ impl SettingsInputs {
     ) -> Map<String, Value> {
         let (saved, input) = self.model_fields(source, settings);
         let mut patch = Map::new();
-        if let Some(picker) = self.pickers.get(source) {
-            if let Some(mode) = &picker.search_mode {
-                patch.insert("webSearchMode".into(), json!(mode));
-            }
-            if let Some(priority) = &picker.search_priority {
-                patch.insert("webSearchPriority".into(), json!(priority));
-            }
-        }
         let key = self.provider_key(source, cx);
         if !key.trim().is_empty() {
             patch.insert("apiKey".into(), json!(key.trim()));
@@ -280,10 +270,7 @@ impl SettingsInputs {
         cx: &App,
     ) -> bool {
         let (saved, input) = self.model_fields(source, settings);
-        self.pickers
-            .get(source)
-            .is_some_and(|p| p.search_mode.is_some() || p.search_priority.is_some())
-            || self.provider_connection_dirty(source, settings, cx)
+        self.provider_connection_dirty(source, settings, cx)
             || (saved.has_api_key && keys_to_clear.contains(source))
             || input.is_some_and(|input| input.read(cx).value().trim() != saved.model(source))
     }
@@ -375,7 +362,7 @@ impl SettingsInputs {
             || saved.model(provider).to_owned(),
             |i| i.read(cx).value().trim().to_owned(),
         );
-        self.pickers.entry(provider).or_default().draft =
+        self.pickers.entry(provider.to_owned()).or_default().draft =
             (!level.is_empty()).then_some((id, level));
     }
 
@@ -419,7 +406,7 @@ fn is_same_model_label(name: &str, id: &str) -> bool {
     normalize(name).eq(normalize(id))
 }
 
-fn model_menu_label(model: &ProviderModel) -> String {
+pub(super) fn model_menu_label(model: &ProviderModel) -> String {
     let name = model.name.trim();
     let mut label = if name.is_empty() || is_same_model_label(name, &model.id) {
         model.id.clone()
@@ -651,7 +638,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn opencode_go_keeps_its_own_model_and_search_settings() {
+    fn legacy_search_fields_still_decode_alongside_opencode_model() {
         let settings: PublicSettings = serde_json::from_str(r#"{
             "deepseek":{"webSearchMode":"deepseek_native"},
             "opencode-go":{"hasApiKey":true,"webSearchMode":"hosted_model",

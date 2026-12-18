@@ -403,6 +403,71 @@ mod tests {
         sidecar::SidecarManager,
         targets::{Profile, Transport, id},
     };
+    #[tokio::test]
+    async fn remote_projects_retry_transient_error_only() -> Result<()> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let profile = Profile {
+            id: id(),
+            name: "test".into(),
+            transport: Transport::Direct(format!("http://{}", listener.local_addr()?)),
+            expected: "test-instance".into(),
+        };
+        let server = tokio::spawn(async move {
+            for (path, status, body) in [
+                (
+                    "capabilities",
+                    "200 OK",
+                    r#"{"mode":"desktop","instanceId":"test-instance"}"#,
+                ),
+                ("models", "200 OK", "{}"),
+                ("projects", "503 Unavailable", "{}"),
+                (
+                    "projects",
+                    "200 OK",
+                    r#"{"projects":[{"id":"a","name":"A","roots":["/a"],"updatedAt":""},{"id":"b","name":"B","roots":["/b"],"updatedAt":""}]}"#,
+                ),
+                ("projects", "403 Forbidden", "{}"),
+                ("projects", "200 OK", r#"{"projects":[]}"#),
+            ] {
+                let (socket, _) = listener.accept().await?;
+                let mut conn = BufReader::new(socket);
+                let mut line = String::new();
+                conn.read_line(&mut line).await?;
+                assert_eq!(line, format!("GET /api/chat/{path} HTTP/1.1\r\n"));
+                loop {
+                    line.clear();
+                    if conn.read_line(&mut line).await? == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                conn.get_mut().write_all(response.as_bytes()).await?;
+            }
+            Ok::<_, std::io::Error>(())
+        });
+        let api = profile.connect(id()).await?;
+        let projects = api.list_projects().await?;
+        assert_eq!(
+            projects.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+        assert!(
+            api.list_projects()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("403")
+        );
+        assert!(api.list_projects().await?.is_empty());
+        server.await??;
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn managed_instance_round_trip() -> Result<()> {
         if crate::sidecar::resolve_daemon_binary().is_err() {
@@ -456,6 +521,19 @@ mod tests {
             .save_project("", "测试", &[workspace.to_string_lossy().into_owned()])
             .await?;
         assert_eq!(project.name, "测试");
+        let second = root.join("项目 B");
+        std::fs::create_dir_all(&second)?;
+        let other = local
+            .save_project("", "本机创建", &[second.to_string_lossy().into_owned()])
+            .await?;
+        let projects = api.list_projects().await?;
+        assert_eq!(projects.len(), 2);
+        assert!(projects.iter().any(|p| p.id == project.id));
+        assert!(
+            projects
+                .iter()
+                .any(|p| p.id == other.id && p.roots == other.roots)
+        );
         let attachment = workspace.join("small.png");
         let mut blob = std::io::Cursor::new(vec![]);
         image::RgbaImage::new(2, 2).write_to(&mut blob, image::ImageFormat::Png)?;
@@ -501,6 +579,7 @@ mod tests {
         api.restart_engine().await?;
         assert_ne!(api.caps().boot_id, c.boot_id);
         assert_eq!(api.caps().instance_id, c.instance_id);
+        assert_eq!(api.list_projects().await?.len(), 2);
         assert_eq!(
             api.get_settings().await?.memory.enabled,
             updated.memory.enabled

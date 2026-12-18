@@ -362,6 +362,7 @@ export default function AgentPage() {
       if (typeof images === "boolean") return images;
     }
     const info = modelInfosRef.current.find((item) => item.name === model);
+    if (model.startsWith("responses-") && choice?.id && choice.id !== info?.chatModel?.id) return false;
     return info ? info.supportsImages : modelSupportsImages(model);
   }, []);
 
@@ -614,6 +615,7 @@ export default function AgentPage() {
   const applyComposerModel = useCallback(
     (model: AgentModel) => {
       setSelectedModel(model);
+      setModelCatalog(null);
       setSessionChatModel(null);
       setChatModelResetPending(false);
       if (!checkModelSupportsImages(model, null)) {
@@ -731,6 +733,8 @@ export default function AgentPage() {
               return [
                 {
                   name,
+                  displayName: typeof rec.displayName === "string" ? rec.displayName : undefined,
+                  providerType: typeof rec.providerType === "string" ? rec.providerType : undefined,
                   supportsImages: rec.supportsImages === true,
                   supportsFiles: rec.supportsFiles === true,
                   ...(chatModel ? { chatModel } : {}),
@@ -741,8 +745,17 @@ export default function AgentPage() {
         if (
           controller.signal.aborted ||
           targetEpochRef.current !== epoch ||
-          infos.length === 0
+          !Array.isArray(modelsPayload?.models)
         ) {
+          return;
+        }
+        if (infos.length === 0) {
+          setModelInfos([]);
+          setAvailableModels([]);
+          setDefaultChatModels({});
+          setModelCatalog(null);
+          setDefaultModel("");
+          if (modelEditableRef.current) applyComposerModel("");
           return;
         }
         const names = infos.map((item) => item.name);
@@ -786,7 +799,7 @@ export default function AgentPage() {
         }
       }
     },
-    [applyDefaultModelSync],
+    [applyDefaultModelSync, applyComposerModel],
   );
 
   const loadModelCatalog = useCallback(async (provider: AgentModel) => {
@@ -794,7 +807,7 @@ export default function AgentPage() {
     if (!target.baseUrl) return;
     const cacheKey = `${target.id}:${provider}`;
     const cached = modelCatalogCacheRef.current.get(cacheKey);
-    if (cached && cached.expiresAt > Date.now()) {
+    if (!provider.startsWith("responses-") && cached && cached.expiresAt > Date.now()) {
       setModelCatalog(cached.catalog);
       setModelCatalogError(null);
       setModelCatalogLoading(false);
@@ -865,6 +878,7 @@ export default function AgentPage() {
                   typeof rec.defaultThinking === "string"
                     ? rec.defaultThinking
                     : undefined,
+                advertisedDefaultThinking: typeof rec.advertisedDefaultThinking === "string" ? rec.advertisedDefaultThinking : undefined,
                 inferred: rec.inferred === true,
               },
             ];
@@ -983,7 +997,7 @@ export default function AgentPage() {
   }, [chatModelEditable, modelMenuOpen]);
 
   useEffect(() => {
-    if (!modelMenuOpen) return;
+    if (!modelMenuOpen || !composerModel) return;
     void loadModelCatalog(composerModel);
   }, [loadModelCatalog, modelMenuOpen, composerModel, activeTarget.id]);
 
@@ -2156,6 +2170,11 @@ export default function AgentPage() {
                     forceFollow: next !== defaultModelRef.current,
                   });
                 }
+              } else if (event.type === "instance_settings_changed") {
+                modelCatalogAbortRef.current?.abort();
+                modelCatalogCacheRef.current.clear();
+                setModelCatalog(null);
+                void refreshModels(activeTargetRef.current, expectedEpoch);
               } else if (event.type === "chat_model_updated") {
                 const rec = asRecord(event.payload);
                 const provider = (firstString(rec, ["provider"]) || "").toLowerCase();
@@ -2175,7 +2194,7 @@ export default function AgentPage() {
                           : previous?.catalogProvider
                             ? { catalogProvider: previous.catalogProvider }
                             : {}),
-                        ...(previous?.thinkingLevels?.length
+                        ...(previous?.thinkingLevels?.length && previous.id === modelId
                           ? { thinkingLevels: previous.thinkingLevels }
                           : {}),
                       },
@@ -2184,6 +2203,9 @@ export default function AgentPage() {
                     return next;
                   });
                   modelCatalogCacheRef.current.clear();
+                  if (provider.startsWith("responses-")) {
+                    void refreshModels(activeTargetRef.current, expectedEpoch);
+                  }
                 }
               } else if (event.type === "run_started") {
                 void loadSessions(true);
@@ -4092,6 +4114,7 @@ export default function AgentPage() {
         return;
       }
       const catalog = modelCatalogRef.current;
+      if (composerModelRef.current.startsWith("responses-") && catalog && catalog.source !== composerModelRef.current) return;
       if (
         catalog &&
         catalog.models.length > 0 &&
@@ -4105,13 +4128,13 @@ export default function AgentPage() {
         null;
       const option = catalog?.models.find((item) => item.id === optionId);
       const level =
-        option?.defaultThinking || base?.thinkingLevel || "high";
+        option?.defaultThinking || (composerModelRef.current.startsWith("responses-") ? "auto" : base?.thinkingLevel || "high");
       updateActiveChatModelView(
         {
           id: optionId,
           thinkingLevel: level,
-          ...(option?.thinkingLevels?.length
-            ? { thinkingLevels: option.thinkingLevels }
+          ...(option
+            ? { thinkingLevels: option.thinkingLevels ?? [] }
             : base?.thinkingLevels?.length
               ? { thinkingLevels: base.thinkingLevels }
               : {}),
@@ -4637,7 +4660,12 @@ export default function AgentPage() {
     [activeTarget, activeSessionId, imageDimensions]
   );
 
-  const catalogModels = modelCatalog?.models ?? [];
+  const providerLabel = (id: string) =>
+    modelInfos.find((m) => m.name === id)?.displayName || modelLabel(id) || "未配置模型";
+  const thirdParty = composerModel.startsWith("responses-");
+  const catalogModels = (thirdParty || modelCatalog?.source?.startsWith("responses-")) && modelCatalog?.source !== composerModel
+    ? []
+    : modelCatalog?.models ?? [];
   const currentCatalogOption = catalogModels.find(
     (item) => item.id === effectiveChatModel?.id
   );
@@ -4652,7 +4680,8 @@ export default function AgentPage() {
           }]
         : [];
   const rawThinkingLevels =
-    currentCatalogOption?.thinkingLevels?.length
+    thirdParty ? (catalogModels.length ? currentCatalogOption?.thinkingLevels ?? [] : effectiveChatModel?.thinkingLevels ?? [])
+    : currentCatalogOption?.thinkingLevels?.length
       ? currentCatalogOption.thinkingLevels
       : effectiveChatModel?.thinkingLevels?.length
         ? effectiveChatModel.thinkingLevels
@@ -5605,7 +5634,7 @@ export default function AgentPage() {
                                 {queuedMessage.message || "仅发送附件"}
                               </span>
                               <small>
-                                {modelLabel(queuedMessage.model)}
+                                {providerLabel(queuedMessage.model)}
                                 {attachmentCount > 0
                                   ? ` · ${attachmentCount} 个附件`
                                   : ""}
@@ -5713,7 +5742,7 @@ export default function AgentPage() {
                   title={
                     effectiveChatModel?.id
                       ? `${effectiveChatModel.id} · ${thinkingLevelLabel(effectiveChatModel.thinkingLevel)}`
-                      : modelLabel(composerModel)
+                      : providerLabel(composerModel)
                   }
                 >
                   <span className="agent-model-logo">
@@ -5731,7 +5760,7 @@ export default function AgentPage() {
                       </>
                     ) : (
                       <span className="agent-model-current-id">
-                        {modelLabel(composerModel)}
+                        {providerLabel(composerModel)}
                       </span>
                     )}
                   </span>
@@ -5772,7 +5801,7 @@ export default function AgentPage() {
                                 <span className="agent-model-logo agent-model-logo-chip">
                                   <AgentModelLogo model={model} />
                                 </span>
-                                <span>{modelLabel(model)}</span>
+                                <span>{providerLabel(model)}{model.startsWith("responses-") && <small className="block">{modelDescription(model)}</small>}</span>
                               </button>
                             );
                           })}
@@ -5784,7 +5813,7 @@ export default function AgentPage() {
                           <AgentModelLogo model={composerModel} />
                         </span>
                         <span className="agent-model-locked-name">
-                          {modelLabel(composerModel)}
+                          {providerLabel(composerModel)}
                         </span>
                         <span className="agent-model-locked-hint">
                           已有对话不可更换提供商
@@ -5831,7 +5860,7 @@ export default function AgentPage() {
                           const descParts = [
                             hasDistinctName ? option.id : "",
                             option.defaultThinking
-                              ? `默认 ${thinkingLevelLabel(option.defaultThinking)}${option.inferred ? "（推断）" : ""}`
+                              ? `${thinkingLevelLabel(option.defaultThinking, option)}${option.inferred ? "（推断）" : ""}`
                               : "",
                           ].filter(Boolean);
                           return (
@@ -5879,7 +5908,7 @@ export default function AgentPage() {
                               className={`agent-thinking-pill ${selected ? "is-selected" : ""}`}
                               onClick={() => selectThinkingLevel(level)}
                             >
-                              {thinkingLevelLabel(level)}
+                              {thinkingLevelLabel(level, currentCatalogOption)}{currentCatalogOption?.inferred && level !== "auto" && "（推断）"}
                             </button>
                           );
                         })}

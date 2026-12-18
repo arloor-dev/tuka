@@ -174,6 +174,7 @@ data class AgentUiState(
             val id = effectiveChatModel?.id
             modelCatalog.models.firstOrNull { it.id == id }?.supportsImages?.let { return it }
         }
+        if (model.startsWith("responses-") && model == selectedModel && effectiveChatModel?.id != defaultChatModels[model]?.id) return false
         return modelInfos.firstOrNull { it.name == model }?.supportsImages ?: agentModelSupportsImages(model)
     }
 
@@ -990,18 +991,24 @@ class AgentViewModel(
                                     }
                                 }
                             }
+                            "instance_settings_changed" -> {
+                                modelCatalogJob?.cancel()
+                                _uiState.update { it.copy(modelCatalog = null, modelCatalogLoading = false) }
+                                loadModelSettings(quiet = true)
+                            }
                             "chat_model_updated" -> {
                                 val provider = payloadObj?.get("provider")?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
                                 val modelId = payloadObj?.get("model")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
                                 val level = payloadObj?.get("thinkingLevel")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
                                 val catalogProvider = payloadObj?.get("catalogProvider")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
                                 if (provider.isNotEmpty() && modelId.isNotEmpty() && level.isNotEmpty()) {
+                                    if (provider.startsWith("responses-")) loadModelSettings(quiet = true)
                                     _uiState.update { state ->
                                         val previous = state.defaultChatModels[provider]
                                         val updated = AgentChatModel(
                                             id = modelId,
                                             thinkingLevel = level,
-                                            thinkingLevels = previous?.thinkingLevels.orEmpty(),
+                                            thinkingLevels = previous?.takeIf { it.id == modelId }?.thinkingLevels.orEmpty(),
                                             catalogProvider = catalogProvider.ifBlank { previous?.catalogProvider.orEmpty() },
                                         )
                                         state.copy(
@@ -1288,9 +1295,9 @@ class AgentViewModel(
         forceFollowDefault: Boolean,
     ) {
         val current = _uiState.value
-        val resolvedModels = settings.models.ifEmpty { current.availableModels }
-        val resolvedInfos = settings.modelInfos.ifEmpty { current.modelInfos }
-        val resolvedDefault = settings.defaultModel.takeIf { it.isNotBlank() } ?: current.defaultModel
+        val resolvedModels = settings.models
+        val resolvedInfos = settings.modelInfos.ifEmpty { current.modelInfos.filter { it.name in resolvedModels } }
+        val resolvedDefault = settings.defaultModel
         val defaultChanged = resolvedDefault != current.defaultModel
         val shouldFollowDefault = current.modelEditable && (
             forceFollowDefault ||
@@ -1300,6 +1307,7 @@ class AgentViewModel(
                 (resolvedModels.isNotEmpty() && current.selectedModel !in resolvedModels)
         )
         val nextSelected = when {
+            !current.modelEditable && current.selectedModel.startsWith("responses-") -> current.selectedModel
             shouldFollowDefault -> resolvedDefault
             resolvedModels.isEmpty() || current.selectedModel in resolvedModels -> current.selectedModel
             else -> resolvedDefault
@@ -1426,9 +1434,9 @@ class AgentViewModel(
         val base = state.effectiveChatModel
         val option = state.modelCatalog?.models?.firstOrNull { it.id == optionId }
         val level = option?.defaultThinking?.takeIf { it.isNotBlank() }
-            ?: base?.thinkingLevel?.takeIf { it.isNotBlank() }
-            ?: "high"
-        val levels = option?.thinkingLevels?.takeIf { it.isNotEmpty() } ?: base?.thinkingLevels.orEmpty()
+            ?: base?.thinkingLevel?.takeIf { it.isNotBlank() && !state.selectedModel.startsWith("responses-") }
+            ?: if (state.selectedModel.startsWith("responses-")) "auto" else "high"
+        val levels = option?.thinkingLevels ?: base?.thinkingLevels.orEmpty()
         val nextChoice = AgentChatModel(
             id = optionId,
             thinkingLevel = level,

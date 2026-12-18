@@ -297,6 +297,42 @@ mod tests {
     }
 
     #[test]
+    fn remote_sidebar_survives_reopen_and_global_updates_per_profile() {
+        let dir = std::env::temp_dir().join(format!("tuka-sidebar-{}", crate::targets::id()));
+        let local = dir.join("desktop-ui.json");
+        let first = dir.join("instances/first/ui.json");
+        let second = dir.join("instances/second/ui.json");
+        let mut shared = DesktopPreferences::default();
+        shared.sidebar_group_by = SidebarGroupBy::Status;
+        shared.save(&local).unwrap();
+
+        let mut remote = DesktopPreferences::load(&first);
+        remote.merge_global(&shared);
+        assert_eq!(remote.sidebar_group_by, SidebarGroupBy::Project);
+        remote.sidebar_group_by = SidebarGroupBy::Time;
+        remote.sidebar_project_sort = ProjectSortOrder::NameAsc;
+        remote.sidebar_show_pinned_section = false;
+        remote.sidebar_float_active_tasks = false;
+        remote.sidebar_hide_empty_projects = false;
+        remote.save(&first).unwrap();
+        let mut other = DesktopPreferences::load(&second);
+        other.sidebar_group_by = SidebarGroupBy::Flat;
+        other.save(&second).unwrap();
+
+        shared.dark = true;
+        let mut reopened = DesktopPreferences::load(&first);
+        assert!(reopened.merge_global(&shared));
+        remote.dark = true;
+        assert_eq!(reopened, remote);
+        assert_eq!(DesktopPreferences::load(&second), other);
+        assert_eq!(
+            DesktopPreferences::load(&local).sidebar_group_by,
+            SidebarGroupBy::Status
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn preferences_round_trip_and_bad_data_falls_back() {
         let dir = std::env::temp_dir().join(format!("tuka-ui-prefs-{}", std::process::id()));
         let path = dir.join("desktop-ui.json");

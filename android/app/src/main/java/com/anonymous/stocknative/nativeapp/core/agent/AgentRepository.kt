@@ -309,9 +309,9 @@ class AgentRepository(
             .get()
             .build()
         val catalog = json.decodeFromString<AgentModelCatalogResponse>(execute(request))
-        val names = catalog.models.map { it.name }.ifEmpty { listOf(AGENT_MODEL_DEEPSEEK) }
+        val names = catalog.models.map { it.name }
         val defaultModel = catalog.defaultModel.takeIf { it.isNotBlank() && it in names }
-            ?: names.first()
+            ?: names.firstOrNull().orEmpty()
         AgentSettings(
             defaultModel = defaultModel,
             models = names,
@@ -348,7 +348,9 @@ class AgentRepository(
             .withTukaAuth(target)
             .get()
             .build()
-        json.decodeFromString<AgentProviderCatalogResponse>(execute(request))
+        json.decodeFromString<AgentProviderCatalogResponse>(execute(request)).also { catalog ->
+            require(!provider.startsWith("responses-") || catalog.source == provider) { "模型目录连接已变更，请重新加载" }
+        }
     }
 
     suspend fun updateModelChoice(

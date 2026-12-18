@@ -423,7 +423,7 @@ func TestDeepSeekWebSearchSettingsPersistenceAndValidation(t *testing.T) {
 	if view.DeepSeek.WebSearchMode != DeepSeekWebSearchModeNative {
 		t.Fatalf("default webSearchMode = %q, want %q", view.DeepSeek.WebSearchMode, DeepSeekWebSearchModeNative)
 	}
-	wantDefault := []string{"grok", "openai", "gemini"}
+	wantDefault := []string{"openai", "gemini", "grok"}
 	if strings.Join(view.DeepSeek.WebSearchPriority, ",") != strings.Join(wantDefault, ",") {
 		t.Fatalf("default webSearchPriority = %v, want %v", view.DeepSeek.WebSearchPriority, wantDefault)
 	}
@@ -446,7 +446,7 @@ func TestDeepSeekWebSearchSettingsPersistenceAndValidation(t *testing.T) {
 
 	// No-op update matching defaults should not require restart.
 	var noop UpdateRequest
-	if err := json.Unmarshal([]byte(`{"deepseek":{"webSearchMode":"deepseek_native","webSearchPriority":["grok","openai","gemini"]}}`), &noop); err != nil {
+	if err := json.Unmarshal([]byte(`{"deepseek":{"webSearchMode":"deepseek_native","webSearchPriority":["openai","gemini","grok"]}}`), &noop); err != nil {
 		t.Fatal(err)
 	}
 	restart, err := store.Update(ctx, noop)
@@ -512,7 +512,7 @@ func TestOpenCodeGoSettings(t *testing.T) {
 	if view.DefaultModel != "opencode-go" || view.OpenCodeGo.Model != "other" || view.OpenCodeGo.DefaultModel != "deepseek-v4.1-flash" || view.OpenCodeGo.ThinkingLevel != "low" || view.OpenAI.Model != "" {
 		t.Fatal("model selection was not isolated")
 	}
-	if view.DeepSeek.WebSearchMode != "deepseek_native" || view.OpenCodeGo.WebSearchMode != "hosted_model" || strings.Join(view.OpenCodeGo.WebSearchPriority, ",") != "openai,grok,gemini" {
+	if view.DeepSeek.WebSearchMode != "deepseek_native" || view.OpenCodeGo.WebSearchMode != "hosted_model" || strings.Join(view.OpenCodeGo.WebSearchPriority, ",") != "openai,gemini,grok" {
 		t.Fatal("search preferences were not isolated")
 	}
 	invalid := "wrong"
@@ -553,5 +553,98 @@ func TestSelectRollsBackBothPreferencesOnFileFailure(t *testing.T) {
 	}
 	if _, ok, err := store.ModelChoice(ctx, "openai"); err != nil || ok {
 		t.Fatal("model preference was not rolled back")
+	}
+}
+
+func TestResponsesEditsAndSearchMigration(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	store, err := New(ctx, dir, path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req UpdateRequest
+	if err = json.Unmarshal([]byte(`{"thirdPartyResponses":{"create":[{"name":"Alpha","model":"a/b:free","apiKey":"test-only-a","baseUrl":"http://127.0.0.1:12345/v1/"},{"name":"Beta","model":"a/b:free","apiKey":"test-only-b","baseUrl":"https://gateway.invalid/api/v1"}]}}`), &req); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = store.Update(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	v, err := store.Public(ctx, dir, "")
+	if err != nil || len(v.ThirdPartyResponses) != 2 {
+		t.Fatal(err)
+	}
+	a, b := v.ThirdPartyResponses[0], v.ThirdPartyResponses[1]
+	raw, _ := json.Marshal(v)
+	if a.ID == b.ID || a.ThinkingLevel != "auto" || strings.Contains(string(raw), "test-only") {
+		t.Fatal("invalid public view")
+	}
+	endpoint := "https://different.invalid/v1"
+	remote := UpdateRequest{RemoteEdit: true, ExpectedRevision: v.Revision, ThirdPartyResponses: &ConnectionEdits{Update: []ConnectionPatch{{ID: a.ID, BaseURL: &endpoint}}}}
+	if _, err = store.Update(ctx, remote); err != ErrRemoteSecret {
+		t.Fatalf("remote destination change: %v", err)
+	}
+	if err = store.SetModelChoice(ctx, a.ID, ModelChoice{Model: "changed", ThinkingLevel: "low"}); err != nil {
+		t.Fatal(err)
+	}
+	remote.ThirdPartyResponses = &ConnectionEdits{Remove: []string{a.ID}}
+	if _, err = store.Update(ctx, remote); err != ErrSettingsConflict {
+		t.Fatalf("stale revision: %v", err)
+	}
+	for _, bad := range []string{"https://different.invalid", "https://user@example.org/v1", "http://example.org/v1", "https://example.org/responses"} {
+		if _, err = store.Update(ctx, UpdateRequest{ThirdPartyResponses: &ConnectionEdits{Update: []ConnectionPatch{{ID: a.ID, BaseURL: &bad}}}}); err == nil {
+			t.Fatal("accepted address change")
+		}
+	}
+	if err = store.SetDefaultModel(ctx, a.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = store.Update(ctx, UpdateRequest{ThirdPartyResponses: &ConnectionEdits{Remove: []string{a.ID}}}); err != ErrInvalidDefaultModel {
+		t.Fatal("removed default without replacement")
+	}
+	for _, invalid := range []ConnectionEdits{
+		{Update: []ConnectionPatch{{ID: a.ID}, {ID: a.ID}}},
+		{Update: []ConnectionPatch{{ID: a.ID, ClearAPIKey: true}}, Remove: []string{a.ID}},
+		{Remove: []string{"responses-../invalid"}},
+	} {
+		if _, err = store.Update(ctx, UpdateRequest{ThirdPartyResponses: &invalid}); err != ErrConnection {
+			t.Fatal("accepted bad edits")
+		}
+	}
+	name, key := "renamed", "test-only-c"
+	if _, err = store.Update(ctx, UpdateRequest{ThirdPartyResponses: &ConnectionEdits{Update: []ConnectionPatch{{ID: a.ID, Name: &name}, {ID: b.ID, APIKey: &key}}}}); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _ := store.Load(ctx)
+	file, _ := LoadFile(path)
+	if cfg.Connection(a.ID).Model != "changed" || file.Connection(a.ID).Model != "a/b:free" || file.Connection(b.ID).APIKey != key || cfg.Connection(a.ID).Name != name {
+		t.Fatal("overrides leaked")
+	}
+	cfg.DeepSeek.WebSearchMode = "hosted_model"
+	cfg.OpenCodeGo.WebSearchMode = "deepseek_native"
+	vSearch := cfg.SearchSettings(func(string) string { return "" })
+	if len(vSearch.Legacy) != 2 || vSearch.For("deepseek").First([]string{"deepseek_native", "grok"}) != "grok" || vSearch.For(a.ID).First([]string{"deepseek_native", "grok"}) != "deepseek_native" {
+		t.Fatal("legacy conflict")
+	}
+	if _, err = store.Update(ctx, UpdateRequest{WebSearch: &SearchPolicy{}}); err != ErrInvalidWebSearch {
+		t.Fatal(err)
+	}
+	for i := range vSearch.Sources {
+		vSearch.Sources[i].Enabled = false
+	}
+	if _, err = store.Update(ctx, UpdateRequest{WebSearch: &vSearch.SearchPolicy, ThirdPartyResponses: &ConnectionEdits{Remove: []string{a.ID}, Update: []ConnectionPatch{{ID: b.ID, ClearAPIKey: true}}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, _ := store.ModelChoice(ctx, a.ID); ok {
+		t.Fatal("choice not removed")
+	}
+	mode := "hosted_model"
+	if _, err = store.Update(ctx, UpdateRequest{DeepSeek: &ProviderUpdateRequest{WebSearchMode: &mode}}); err != ErrSearchConflict {
+		t.Fatal(err)
+	}
+	cfg, _ = store.Load(ctx)
+	if cfg.Connection(b.ID).APIKey != "" || cfg.SearchSettings(func(string) string { return mode }).First([]string{"grok"}) != "" {
+		t.Fatal("disabled settings ignored")
 	}
 }

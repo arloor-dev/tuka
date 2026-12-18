@@ -1,4 +1,6 @@
 mod provider_picker;
+mod responses;
+pub use responses::*;
 use crate::api::client::OpenCodeUsageSnapshot;
 use crate::api::types::*;
 use crate::autostart::AutostartStatus;
@@ -622,7 +624,8 @@ pub struct SettingsInputs {
     pub category_focus: gpui::FocusHandle,
     pub studio_key_required: bool,
     pub idle_validation: std::cell::Cell<bool>,
-    pub pickers: std::collections::HashMap<&'static str, ProviderPicker>,
+    pub pickers: std::collections::HashMap<String, ProviderPicker>,
+    pub connections: ConnectionsEditor,
     pub catalog_generation: u64,
     pub deepseek_key: Entity<InputState>,
     pub deepseek_base: Entity<InputState>,
@@ -679,6 +682,7 @@ impl SettingsInputs {
             studio_key_required: false,
             idle_validation: Default::default(),
             pickers: Default::default(),
+            connections: Default::default(),
             catalog_generation: 0,
             deepseek_key: cx.new(|cx| {
                 InputState::new(window, cx)
@@ -944,9 +948,10 @@ impl SettingsInputs {
         keys_to_clear: &std::collections::HashSet<String>,
         cx: &App,
     ) -> bool {
-        MODEL_SOURCES
-            .into_iter()
-            .any(|source| self.provider_fields_dirty(source, settings, keys_to_clear, cx))
+        self.connections.dirty(cx)
+            || MODEL_SOURCES
+                .into_iter()
+                .any(|source| self.provider_fields_dirty(source, settings, keys_to_clear, cx))
             || active_model_sources(use_openai_oauth, use_google_ai_studio)
                 .into_iter()
                 .any(|source| self.provider_level_dirty(source, settings, cx))
@@ -1089,56 +1094,9 @@ pub(super) const MODEL_SOURCES: [&str; 7] = [
 ];
 
 pub const DEEPSEEK_API_KEYS_URL: &str = "https://platform.deepseek.com/api_keys";
-pub const DEEPSEEK_WEB_SEARCH_MODE_NATIVE: &str = "deepseek_native";
-pub const DEEPSEEK_WEB_SEARCH_MODE_HOSTED: &str = "hosted_model";
-pub const DEEPSEEK_WEB_SEARCH_PROVIDERS: [&str; 3] = ["grok", "openai", "gemini"];
-
-pub fn normalize_deepseek_web_search_mode(mode: &str) -> &'static str {
-    if mode
-        .trim()
-        .eq_ignore_ascii_case(DEEPSEEK_WEB_SEARCH_MODE_HOSTED)
-    {
-        DEEPSEEK_WEB_SEARCH_MODE_HOSTED
-    } else {
-        DEEPSEEK_WEB_SEARCH_MODE_NATIVE
-    }
-}
-
-pub fn normalize_deepseek_web_search_priority(priority: &[String]) -> Vec<String> {
-    let mut out = Vec::with_capacity(DEEPSEEK_WEB_SEARCH_PROVIDERS.len());
-    for raw in priority {
-        let normalized = raw.trim().to_ascii_lowercase();
-        if let Some(&canonical) = DEEPSEEK_WEB_SEARCH_PROVIDERS
-            .iter()
-            .find(|&&candidate| candidate == normalized)
-            && !out.iter().any(|existing| existing == canonical)
-        {
-            out.push(canonical.to_owned());
-        }
-    }
-    for &fallback in &DEEPSEEK_WEB_SEARCH_PROVIDERS {
-        if !out.iter().any(|existing| existing == fallback) {
-            out.push(fallback.to_owned());
-        }
-    }
-    out
-}
-
-pub fn move_deepseek_web_search_priority(
-    priority: &[String],
-    index: usize,
-    delta: isize,
-) -> Vec<String> {
-    let mut list = normalize_deepseek_web_search_priority(priority);
-    let target = index as isize + delta;
-    if index < list.len() && target >= 0 && (target as usize) < list.len() {
-        list.swap(index, target as usize);
-    }
-    list
-}
-
 fn deepseek_web_search_provider_label(provider: &str) -> &'static str {
     match provider {
+        "deepseek_native" => "DeepSeek 独立搜索",
         "grok" => "Grok",
         "gemini" => "Gemini",
         "openai" => "OpenAI",
@@ -1526,12 +1484,7 @@ pub fn render_models_panel<T: 'static>(
     refresh: impl Fn(&mut T, &'static str, &mut Context<T>) + Copy + 'static,
     choose: impl Fn(&mut T, &'static str, String, &mut Context<T>) + Copy + 'static,
     on_select_default: impl Fn(&mut T, String, &mut Window, &mut Context<T>) + Copy + 'static,
-    on_select_search_mode: impl Fn(&mut T, &'static str, String, &mut Window, &mut Context<T>)
-    + Copy
-    + 'static,
-    on_move_search_priority: impl Fn(&mut T, &'static str, usize, isize, &mut Window, &mut Context<T>)
-    + Copy
-    + 'static,
+    on_connection: impl Fn(&mut T, ConnectionAction, &mut Window, &mut Context<T>) + Copy + 'static,
     on_query_usage: impl Fn(&mut T, &mut Context<T>) + 'static,
     on_query_codex_usage: impl Fn(&mut T, &mut Context<T>) + 'static,
     on_select_gemini_mode: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
@@ -1597,9 +1550,7 @@ pub fn render_models_panel<T: 'static>(
                     .zip(configured_flags)
                     .find_map(|((_, label), ok)| ok.then_some(label));
                 default_summary = match fallback_name {
-                    Some(next) => format!(
-                        "{name} 凭据已移除，保存后将自动切换默认模型为 {next}"
-                    ),
+                    Some(next) => format!("{name} 凭据已移除，保存后将自动切换默认模型为 {next}"),
                     None => format!("{name} 凭据尚未配置，请在下方完成配置后保存"),
                 };
                 break;
@@ -1626,19 +1577,62 @@ pub fn render_models_panel<T: 'static>(
         }
     }
 
-    let mut default_bar = h_flex()
-        .id("default-model-group")
-        .accessibility_id("tuka.settings.models.default-group")
-        .role(Role::Group)
-        .aria_label("默认对话模型选择")
-        .w_full()
-        .p_1()
-        .gap_1()
-        .rounded(px(11.))
-        .bg(theme.muted)
-        .border_1()
-        .border_color(card_border)
-        .items_center();
+    if let Some(c) = settings
+        .third_party_responses
+        .iter()
+        .find(|c| c.id == selected_default_model)
+    {
+        let draft = inputs.connections.draft(&c.id);
+        let removed = draft.is_some_and(|d| d.remove);
+        let cleared = draft.is_some_and(|d| d.clear);
+        let new_key = draft.is_some_and(|d| d.has_new_key(cx));
+        let will_be_available = !removed && !cleared && (c.has_api_key || new_key);
+        let display_name = draft
+            .map(|d| d.display_name(cx))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| c.name.clone());
+        let display_name = if display_name.is_empty() {
+            "未命名连接".to_string()
+        } else {
+            display_name
+        };
+        if !will_be_available {
+            let fallback_name = providers
+                .into_iter()
+                .zip(configured_flags)
+                .find_map(|((_, label), ok)| ok.then(|| label.to_owned()))
+                .or_else(|| {
+                    settings.third_party_responses.iter().find_map(|other| {
+                        if other.id == c.id {
+                            return None;
+                        }
+                        let d = inputs.connections.draft(&other.id);
+                        let ok = !d.is_some_and(|d| d.remove || d.clear)
+                            && (other.has_api_key || d.is_some_and(|d| d.has_new_key(cx)));
+                        ok.then(|| other.name.clone())
+                    })
+                });
+            default_summary = match fallback_name {
+                Some(next) => format!("{display_name} 凭据已移除，保存后将自动切换默认模型为 {next}"),
+                None => format!("{display_name} 凭据尚未配置，请在下方完成配置后保存"),
+            };
+        } else {
+            let model_name = draft
+                .map(|d| d.current_model(cx))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| c.model.clone());
+            let level = draft
+                .map(|d| d.current_effort(cx))
+                .unwrap_or_else(|| c.thinking_level.clone());
+            let pending = default_is_draft || draft.is_some_and(|d| d.is_dirty(cx));
+            let status = if pending { " · 待保存生效" } else { "" };
+            default_summary = format!(
+                "{display_name}（三方 Responses API） · {model_name} · {}{status}",
+                thinking_level_label(&level)
+            );
+        }
+    }
+    let mut builtin_row = h_flex().w_full().gap_1().items_center();
     for (index, (prov, display_name)) in providers.into_iter().enumerate() {
         let configured = configured_flags[index];
         let active = selected_default_model == prov;
@@ -1709,7 +1703,148 @@ pub fn render_models_panel<T: 'static>(
         if active {
             seg = seg.shadow_xs();
         }
-        default_bar = default_bar.child(seg.a11y_disabled(!configured));
+        builtin_row = builtin_row.child(seg.a11y_disabled(!configured));
+    }
+
+    let mut default_bar = v_flex()
+        .id("default-model-group")
+        .accessibility_id("tuka.settings.models.default-group")
+        .role(Role::Group)
+        .aria_label("默认对话模型选择")
+        .w_full()
+        .p_1()
+        .gap_1()
+        .rounded(px(11.))
+        .bg(theme.muted)
+        .border_1()
+        .border_color(card_border)
+        .child(builtin_row);
+
+    if !settings.third_party_responses.is_empty() {
+        let mut third_party_row = h_flex()
+            .id("default-model-third-party-group")
+            .accessibility_id("tuka.settings.models.default-third-party-group")
+            .w_full()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .pt_1()
+            .border_t_1()
+            .border_color(theme.border.opacity(0.55))
+            .child(
+                div()
+                    .px_2p5()
+                    .text_xs()
+                    .font_medium()
+                    .text_color(theme.muted_foreground)
+                    .child("三方 Responses API"),
+            );
+        for c in &settings.third_party_responses {
+            let draft = inputs.connections.draft(&c.id);
+            let removed = draft.is_some_and(|d| d.remove);
+            let cleared = draft.is_some_and(|d| d.clear);
+            let configured = c.has_api_key && !removed && !cleared;
+            let active = selected_default_model == c.id;
+            let name = draft
+                .map(|d| d.display_name(cx))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| c.name.clone());
+            let name = if name.is_empty() {
+                "未命名连接".to_string()
+            } else {
+                name
+            };
+            let id = c.id.clone();
+            let id_key = c.id.clone();
+            let dot_color = if configured {
+                theme.success
+            } else {
+                quiet.opacity(0.55)
+            };
+            let disabled_reason = if removed {
+                "待删除，保存后将失效"
+            } else if cleared {
+                "待停用，保存后将失效"
+            } else {
+                "请先在下方配置 API Key"
+            };
+            let icon = if active {
+                Icon::new(IconName::Sparkles)
+                    .size(px(15.))
+                    .text_color(theme.foreground)
+                    .flex_shrink_0()
+            } else {
+                model_logo_icon(&c.id, cx).size(px(15.)).flex_shrink_0()
+            };
+            let mut seg = h_flex()
+                .id(named_id(SharedString::from(format!("dm:{}", c.id))))
+                .accessibility_id(format!("tuka.settings.models.default.{}", c.id))
+                .role(Role::Button)
+                .aria_label(format!("默认模型 {name}"))
+                .aria_selected(active)
+                .h(px(34.))
+                .max_w(px(260.))
+                .justify_center()
+                .items_center()
+                .gap_1p5()
+                .px_3()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(if active {
+                    card_border
+                } else {
+                    theme.transparent
+                })
+                .bg(if active {
+                    theme.popover
+                } else {
+                    theme.transparent
+                })
+                .text_size(typography::SETTINGS_TAB)
+                .font_weight(if active {
+                    gpui::FontWeight::SEMIBOLD
+                } else {
+                    gpui::FontWeight::MEDIUM
+                })
+                .text_color(if active {
+                    theme.foreground
+                } else {
+                    theme.muted_foreground
+                })
+                .when(configured, |el| {
+                    el.focusable()
+                        .tab_stop(true)
+                        .focus_visible(move |s| s.border_color(ring))
+                        .hover(move |s| {
+                            s.bg(theme.popover.opacity(if active { 1.0 } else { 0.55 }))
+                        })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            on_select_default(this, id.clone(), window, cx);
+                        }))
+                        .on_key_down(cx.listener(move |this, event, window, cx| {
+                            if is_activation_key(event) {
+                                cx.stop_propagation();
+                                on_select_default(this, id_key.clone(), window, cx);
+                            }
+                        }))
+                })
+                .when(!configured, |el| {
+                    el.aria_description(disabled_reason)
+                        .opacity(0.55)
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(disabled_reason).build(window, cx)
+                        })
+                })
+                .child(icon)
+                .child(div().min_w_0().truncate().child(name))
+                .child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(dot_color));
+            if active {
+                seg = seg.shadow_xs();
+            }
+            third_party_row = third_party_row.child(seg.a11y_disabled(!configured));
+        }
+        default_bar = default_bar.child(third_party_row);
     }
 
     let clear_key = |provider: &'static str, configured: bool| {
@@ -1813,266 +1948,30 @@ pub fn render_models_panel<T: 'static>(
         "填写 Vertex AI API Key，或填写 GCP Project ID 配合本机 gcloud ADC / 服务账号 JSON".into()
     };
 
-    let search_settings = |source: &'static str| {
-        let (saved, _) = inputs.model_fields(source, settings);
-        let picker = inputs.pickers.get(source);
-        let use_deepseek_native_search = normalize_deepseek_web_search_mode(
-            picker
-                .and_then(|p| p.search_mode.as_deref())
-                .unwrap_or(&saved.web_search_mode),
-        ) == DEEPSEEK_WEB_SEARCH_MODE_NATIVE;
-        let normalized_priority = normalize_deepseek_web_search_priority(
-            picker
-                .and_then(|p| p.search_priority.as_deref())
-                .unwrap_or(&saved.web_search_priority),
-        );
-        let provider_configured = |prov: &str| match prov {
-            "openai" => configured_flags[1],
-            "gemini" => configured_flags[3],
-            "grok" => configured_flags[4],
-            _ => false,
-        };
-        let effective_search_provider = normalized_priority
-            .iter()
-            .find(|prov| provider_configured(prov.as_str()))
-            .cloned();
-
-        v_flex()
-            .pt_3()
-            .border_t_1()
-            .border_color(theme.border.opacity(0.6))
-            .gap_2p5()
-            .child(
-                a11y_label(named_id(format!("settings-field:models.{source}.web-search:label")), "网络搜索")
-                    .text_size(typography::SETTINGS_LABEL)
-                    .font_medium()
-                    .text_color(theme.muted_foreground),
-            )
-            .child(render_radio_group(
-                if source == "deepseek" {
-                    "tuka.settings.models.deepseek.web-search-mode"
-                } else {
-                    "tuka.settings.models.opencode-go.web-search-mode"
-                },
-                &["DeepSeek 原生（产生 DeepSeek 费用）", "其他模型内置搜索能力"],
-                usize::from(!use_deepseek_native_search),
-                move |this, index, window, cx| {
-                    let mode = if index == 0 {
-                        DEEPSEEK_WEB_SEARCH_MODE_NATIVE
-                    } else {
-                        DEEPSEEK_WEB_SEARCH_MODE_HOSTED
-                    };
-                    on_select_search_mode(this, source, mode.to_owned(), window, cx);
-                },
-                cx,
-            ))
-            .when(use_deepseek_native_search, |section| {
-                section.child(
-                    div()
-                        .p_3()
-                        .rounded(px(10.))
-                        .bg(theme.muted.opacity(if is_dark { 0.45 } else { 0.65 }))
-                        .border_1()
-                        .border_color(card_border)
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(if source == "opencode-go" && !configured_flags[2] {
-                            "请先在 DeepSeek 设置中填写 API Key，或选择其他模型内置搜索。未配置不影响普通对话。"
-                        } else {
-                            "使用 DeepSeek 设置中的 API Key 和 Base URL 调用独立搜索接口，费用由 DeepSeek 账户承担。"
-                        }),
-                )
-            })
-            .when(!use_deepseek_native_search, |section| {
-                let total = normalized_priority.len();
-                let mut list = v_flex()
-                    .id(named_id(format!("{source}-web-search-priority-list")))
-                    .accessibility_id(format!("tuka.settings.models.{source}.web-search-priority"))
-                    .role(Role::List)
-                    .aria_label("联网搜索模型提供商优先级")
-                    .gap_1p5();
-                for (idx, prov) in normalized_priority.iter().enumerate() {
-                    let label = deepseek_web_search_provider_label(prov);
-                    let is_configured = provider_configured(prov);
-                    let is_effective =
-                        effective_search_provider.as_deref() == Some(prov.as_str());
-                    let row_bg = if is_effective {
-                        theme.background.opacity(if is_dark { 0.85 } else { 0.96 })
-                    } else {
-                        theme.background.opacity(if is_dark { 0.45 } else { 0.7 })
-                    };
-                    let row_border = if is_effective {
-                        ring.opacity(0.65)
-                    } else {
-                        card_border
-                    };
-                    list = list.child(
-                        h_flex()
-                            .id(named_id(format!("{source}-search-priority:{prov}")))
-                            .accessibility_id(format!(
-                                "tuka.settings.models.{source}.web-search-priority.{prov}"
-                            ))
-                            .role(Role::ListItem)
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .px_2p5()
-                            .py_1p5()
-                            .rounded(px(8.))
-                            .bg(row_bg)
-                            .border_1()
-                            .border_color(row_border)
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .size(px(18.))
-                                            .rounded_full()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .bg(if is_effective {
-                                                theme.primary.opacity(0.14)
-                                            } else {
-                                                theme.muted
-                                            })
-                                            .text_xs()
-                                            .font_semibold()
-                                            .text_color(if is_effective {
-                                                theme.primary
-                                            } else {
-                                                theme.muted_foreground
-                                            })
-                                            .child(format!("{}", idx + 1)),
-                                    )
-                                    .child(model_logo_icon(prov, cx).size(px(15.)))
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .when(is_effective, |d| d.font_medium())
-                                            .text_color(if is_configured {
-                                                theme.foreground
-                                            } else {
-                                                theme.muted_foreground
-                                            })
-                                            .child(label),
-                                    )
-                                    .when(is_effective, |r| {
-                                        r.child(
-                                            div()
-                                                .px_1p5()
-                                                .py_0p5()
-                                                .rounded_full()
-                                                .bg(theme.primary.opacity(0.14))
-                                                .text_xs()
-                                                .font_medium()
-                                                .text_color(theme.primary)
-                                                .child("当前生效"),
-                                        )
-                                    })
-                                    .when(!is_effective && is_configured, |r| {
-                                        r.child(
-                                            div()
-                                                .px_1p5()
-                                                .py_0p5()
-                                                .rounded_full()
-                                                .bg(theme.success.opacity(if is_dark {
-                                                    0.16
-                                                } else {
-                                                    0.10
-                                                }))
-                                                .text_xs()
-                                                .text_color(theme.success)
-                                                .child("已配置"),
-                                        )
-                                    })
-                                    .when(!is_configured, |r| {
-                                        r.child(
-                                            div()
-                                                .px_1p5()
-                                                .py_0p5()
-                                                .rounded_full()
-                                                .bg(theme.muted)
-                                                .text_xs()
-                                                .text_color(theme.muted_foreground)
-                                                .child("未配置"),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(
-                                        Button::new(named_id(format!(
-                                            "{source}-search-priority-up:{prov}"
-                                        )))
-                                        .accessibility_id(format!(
-                                            "tuka.settings.models.{source}.web-search-priority.{prov}.up"
-                                        ))
-                                        .accessibility_label(format!("提高 {label} 搜索优先级"))
-                                        .tooltip("上移")
-                                        .secondary()
-                                        .xsmall()
-                                        .icon(Icon::new(IconName::ArrowUp).xsmall())
-                                        .disabled(idx == 0)
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            on_move_search_priority(
-                                                this, source, idx, -1, window, cx,
-                                            );
-                                        })),
-                                    )
-                                    .child(
-                                        Button::new(named_id(format!(
-                                            "{source}-search-priority-down:{prov}"
-                                        )))
-                                        .accessibility_id(format!(
-                                            "tuka.settings.models.{source}.web-search-priority.{prov}.down"
-                                        ))
-                                        .accessibility_label(format!("降低 {label} 搜索优先级"))
-                                        .tooltip("下移")
-                                        .secondary()
-                                        .xsmall()
-                                        .icon(Icon::new(IconName::ArrowDown).xsmall())
-                                        .disabled(idx + 1 >= total)
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            on_move_search_priority(
-                                                this, source, idx, 1, window, cx,
-                                            );
-                                        })),
-                                    ),
-                            ),
-                    );
-                }
-                section.child(
-                    v_flex()
-                        .gap_2()
-                        .p_3()
-                        .rounded(px(10.))
-                        .bg(theme.muted.opacity(if is_dark { 0.45 } else { 0.65 }))
-                        .border_1()
-                        .border_color(card_border)
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child("按优先级顺序自动选用首个已配置模型的内置联网搜索能力："),
-                        )
-                        .child(list)
-                        .when(effective_search_provider.is_none(), |box_el| {
-                            box_el.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.warning)
-                                    .child("未配置可用的搜索模型，请先配置任一候选模型或切换为「DeepSeek 原生」。"),
-                            )
-                        }),
-                )
-            })
-    };
+    let search_configured = [
+        (
+            "deepseek_native",
+            configured_flags[2],
+            inputs.provider_fields_dirty("deepseek", settings, keys_to_clear, cx),
+        ),
+        (
+            "openai",
+            configured_flags[1],
+            inputs.provider_fields_dirty(sources[1], settings, keys_to_clear, cx)
+                || (settings.openai.auth_mode == "chatgpt_oauth") != use_openai_oauth,
+        ),
+        (
+            "gemini",
+            configured_flags[3],
+            inputs.provider_fields_dirty(sources[3], settings, keys_to_clear, cx)
+                || settings.use_google_ai_studio != use_google_ai_studio,
+        ),
+        (
+            "grok",
+            configured_flags[4],
+            inputs.provider_fields_dirty("grok", settings, keys_to_clear, cx),
+        ),
+    ];
 
     v_flex()
         .w_full()
@@ -2132,8 +2031,7 @@ pub fn render_models_panel<T: 'static>(
                         on_query_usage,
                     ))
                 },
-            )
-            .child(search_settings("opencode-go")),
+            ),
         )
         .child(
             render_section_card_with_header(
@@ -3145,8 +3043,7 @@ pub fn render_models_panel<T: 'static>(
                 Some(InputContentType::Url),
                 cx,
             ))
-            .child(render_picker("deepseek", settings, inputs, cx, refresh, choose))
-            .child(search_settings("deepseek")),
+            .child(render_picker("deepseek", settings, inputs, cx, refresh, choose)),
         )
         .child(
             render_section_card_with_header(
@@ -3329,14 +3226,36 @@ pub fn render_models_panel<T: 'static>(
             ))
             .child(render_picker("grok", settings, inputs, cx, refresh, choose)),
         )
+        .when(!settings.web_search.sources.is_empty(), |parent| {
+            parent.child(responses::connections_panel(
+                settings,
+                inputs,
+                selected_default_model,
+                on_connection,
+                cx,
+            ))
+        })
         .child(
             div()
                 .pt_2()
                 .text_xs()
                 .font_semibold()
                 .text_color(theme.muted_foreground)
-                .child("上下文策略"),
+                .child(if settings.web_search.sources.is_empty() {
+                    "上下文策略"
+                } else {
+                    "联网与上下文策略"
+                }),
         )
+        .when(!settings.web_search.sources.is_empty(), |parent| {
+            parent.child(responses::search_panel(
+                settings,
+                inputs,
+                &search_configured,
+                on_connection,
+                cx,
+            ))
+        })
         .child(
             render_section_card_with_header(
                 "models.cache-safe-fork-compaction",
@@ -7763,12 +7682,11 @@ pub fn render_macos_permissions_content<T: 'static>(
 #[cfg(test)]
 mod tests {
     use super::{
-        CodexUsage, DEEPSEEK_WEB_SEARCH_MODE_HOSTED, DEEPSEEK_WEB_SEARCH_MODE_NATIVE,
+        CodexUsage,
         OpenCodeUsage, SettingsTab, UsageLevel, UsageRefresh, accept_remote_sensitive_response,
         build_remote_access_payload, format_openai_plan_label, format_wrapped_mono_display,
         format_tukad_pair_command, installed_tukad_pair_command, mask_remote_secret,
-        move_deepseek_web_search_priority, normalize_deepseek_web_search_mode,
-        normalize_deepseek_web_search_priority, resolve_remote_pairing_targets,
+        resolve_remote_pairing_targets,
         usage_level,
     };
     use crate::api::client::OpenCodeUsageSnapshot;
@@ -7979,51 +7897,20 @@ mod tests {
         );
         assert_eq!(meters[1].title, "7 天");
         assert_eq!(meters[1].percent, 25);
-        assert_eq!(
-            meters[1].reset_text.as_deref(),
-            Some("5 天 21 小时后重置")
-        );
+        assert_eq!(meters[1].reset_text.as_deref(), Some("5 天 21 小时后重置"));
     }
 
     #[test]
-    fn deepseek_web_search_mode_and_priority_normalize_and_reorder() {
-        assert_eq!(
-            normalize_deepseek_web_search_mode(""),
-            DEEPSEEK_WEB_SEARCH_MODE_NATIVE
-        );
-        assert_eq!(
-            normalize_deepseek_web_search_mode("HOSTED_MODEL"),
-            DEEPSEEK_WEB_SEARCH_MODE_HOSTED
-        );
-        assert_eq!(
-            normalize_deepseek_web_search_mode("DEEPSEEK_NATIVE"),
-            DEEPSEEK_WEB_SEARCH_MODE_NATIVE
-        );
-        assert_eq!(
-            normalize_deepseek_web_search_priority(&[]),
-            vec!["grok", "openai", "gemini"]
-        );
-        assert_eq!(
-            normalize_deepseek_web_search_priority(&[
-                "Gemini".into(),
-                "invalid".into(),
-                "gemini".into(),
-            ]),
-            vec!["gemini", "grok", "openai"]
-        );
-        let initial: Vec<String> = vec!["grok".into(), "openai".into(), "gemini".into()];
-        assert_eq!(
-            move_deepseek_web_search_priority(&initial, 2, -1),
-            vec!["grok", "gemini", "openai"]
-        );
-        assert_eq!(
-            move_deepseek_web_search_priority(&initial, 0, -1),
-            vec!["grok", "openai", "gemini"]
-        );
-        assert_eq!(
-            move_deepseek_web_search_priority(&initial, 0, 1),
-            vec!["openai", "grok", "gemini"]
-        );
+    fn unified_search_keeps_disabled_sources_in_place() {
+        let mut settings: crate::api::types::PublicSettings = serde_json::from_str(r#"{
+          "webSearch":{"sources":[{"id":"openai","enabled":false},{"id":"grok","enabled":true},{"id":"gemini","enabled":true},{"id":"deepseek_native","enabled":true}],"available":null}
+        }"#).unwrap();
+        let mut editor = super::ConnectionsEditor::default();
+        settings.web_search.sources.swap(1, 2);
+        editor.search = Some(settings.web_search.sources);
+        let sources = editor.search.unwrap();
+        assert_eq!(sources[1].id, "gemini");
+        assert!(!sources[0].enabled);
     }
 
     #[test]

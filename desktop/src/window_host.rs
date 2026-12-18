@@ -154,11 +154,28 @@ pub fn local(cx: &mut gpui::App) {
         open_main_window(false, true, cx)
     }
 }
-pub fn open(api: ApiClient, cx: &mut gpui::App) {
+// Only the originating picker owns the result. The active window can change
+// while dialing, and tray/notification opens have no picker at all.
+pub(super) fn finish_picker(
+    picker: Option<gpui::WeakEntity<TukaApp>>,
+    error: Option<String>,
+    cx: &mut gpui::App,
+) {
+    if let Some(picker) = picker {
+        let _ = picker.update(cx, |app, cx| app.finish_instance_connection(error, cx));
+    }
+}
+
+pub fn open(api: ApiClient, picker: Option<gpui::WeakEntity<TukaApp>>, cx: &mut gpui::App) {
     let id = api.identity();
     let h = cx.global::<MainWindowHost>();
     if !id.is_empty() && id == h.windows.local_id {
-        return local(cx);
+        if focus("local", cx) {
+            finish_picker(picker, None, cx);
+        } else {
+            open_target_window(false, true, None, picker, cx);
+        }
+        return;
     }
     if let Some(key) = h
         .windows
@@ -168,6 +185,7 @@ pub fn open(api: ApiClient, cx: &mut gpui::App) {
         .map(|s| s.key.clone())
         && focus(&key, cx)
     {
+        finish_picker(picker, None, cx);
         return;
     }
     let api = cx
@@ -178,8 +196,10 @@ pub fn open(api: ApiClient, cx: &mut gpui::App) {
         .find(|connected| !id.is_empty() && connected.identity() == id)
         .cloned()
         .unwrap_or(api);
-    if !focus(api.remote_id(), cx) {
-        open_target_window(false, true, Some(api), cx)
+    if focus(api.remote_id(), cx) {
+        finish_picker(picker, None, cx);
+    } else {
+        open_target_window(false, true, Some(api), picker, cx)
     }
 }
 pub fn disconnect(key: &str, cx: &mut gpui::App) {
@@ -200,8 +220,12 @@ pub fn forget(key: &str, cx: &mut gpui::App) {
         }
     })
 }
-pub fn connect(profile: Profile, cx: &mut gpui::App) {
-    if focus(&profile.id, cx) || is_open(&profile.id, cx) {
+pub fn connect(profile: Profile, picker: Option<gpui::WeakEntity<TukaApp>>, cx: &mut gpui::App) {
+    if focus(&profile.id, cx) {
+        finish_picker(picker, None, cx);
+        return;
+    }
+    if is_open(&profile.id, cx) {
         return;
     }
     if let Some(api) = cx
@@ -216,7 +240,7 @@ pub fn connect(profile: Profile, cx: &mut gpui::App) {
         {
             remote.retry.notify_one();
         }
-        open(api, cx);
+        open(api, picker, cx);
         return;
     }
     let key = profile.id.clone();
@@ -225,9 +249,10 @@ pub fn connect(profile: Profile, cx: &mut gpui::App) {
         h.windows.dialing.insert(key.clone());
         h.rt.spawn(async move { profile.connect(String::new()).await })
     });
-    if let Some(v) = cx
-        .try_global::<MainWindowHost>()
-        .and_then(|h| h.app_entity.clone())
+    if picker.is_none()
+        && let Some(v) = cx
+            .try_global::<MainWindowHost>()
+            .and_then(|h| h.app_entity.clone())
     {
         v.update(cx, |a, cx| {
             a.set_banner(format!("正在连接「{name}」…"), false, cx);
@@ -242,15 +267,7 @@ pub fn connect(profile: Profile, cx: &mut gpui::App) {
             });
             notify_all_views(cx);
             match result {
-                Ok(Ok(api)) => {
-                    if let Some(v) = cx
-                        .try_global::<MainWindowHost>()
-                        .and_then(|h| h.app_entity.clone())
-                    {
-                        v.update(cx, |a, cx| a.close_instances_after_connect(cx));
-                    }
-                    open(api, cx)
-                }
+                Ok(Ok(api)) => open(api, picker, cx),
                 err => {
                     #[cfg(target_os = "macos")]
                     cx.update_global::<MainWindowHost, _>(|host, _| {
@@ -260,8 +277,9 @@ pub fn connect(profile: Profile, cx: &mut gpui::App) {
                         Ok(Err(e)) => e.to_string(),
                         _ => "连接失败".to_string(),
                     };
-                    let view = cx.global::<MainWindowHost>().app_entity.clone();
-                    if let Some(v) = view {
+                    if picker.is_some() {
+                        finish_picker(picker, Some(msg), cx);
+                    } else if let Some(v) = cx.global::<MainWindowHost>().app_entity.clone() {
                         v.update(cx, |a, cx| a.show_instances(Some(msg), cx))
                     } else {
                         cx.update_global::<MainWindowHost, _>(|h, _| h.windows.error = Some(msg));

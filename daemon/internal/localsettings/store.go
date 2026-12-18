@@ -43,7 +43,7 @@ const (
 	DeepSeekWebSearchModeHosted = "hosted_model"
 )
 
-var defaultDeepSeekWebSearchPriority = []string{"grok", "openai", "gemini"}
+var defaultDeepSeekWebSearchPriority = []string{"openai", "gemini", "grok"}
 
 // DefaultDeepSeekWebSearchPriority returns a fresh copy of the default hosted
 // web search provider priority order for DeepSeek.
@@ -300,18 +300,20 @@ const DefaultRemoteAddr = "127.0.0.1:18789"
 
 // FileConfig is the full local configuration stored in <data_dir>/config.json.
 type FileConfig struct {
-	DefaultModel string             `json:"defaultModel,omitempty"`
-	WorkspaceDir string             `json:"workspaceDir,omitempty"`
-	DeepSeek     ProviderConfig     `json:"deepseek,omitempty"`
-	OpenAI       ProviderConfig     `json:"openai,omitempty"`
-	OpenCodeGo   ProviderConfig     `json:"opencode-go,omitempty"`
-	Grok         ProviderConfig     `json:"grok,omitempty"`
-	Gemini       ProviderConfig     `json:"gemini,omitempty"`
-	Feishu       FeishuConfig       `json:"feishu,omitempty"`
-	Memory       MemoryConfig       `json:"memory,omitempty"`
-	Context      ContextConfig      `json:"context,omitempty"`
-	Telemetry    TelemetryConfig    `json:"telemetry,omitempty"`
-	RemoteAccess RemoteAccessConfig `json:"remoteAccess,omitempty"`
+	ThirdPartyResponses []ResponsesConnection `json:"thirdPartyResponses,omitempty"`
+	WebSearch           *SearchPolicy         `json:"webSearch,omitempty"`
+	DefaultModel        string                `json:"defaultModel,omitempty"`
+	WorkspaceDir        string                `json:"workspaceDir,omitempty"`
+	DeepSeek            ProviderConfig        `json:"deepseek,omitempty"`
+	OpenAI              ProviderConfig        `json:"openai,omitempty"`
+	OpenCodeGo          ProviderConfig        `json:"opencode-go,omitempty"`
+	Grok                ProviderConfig        `json:"grok,omitempty"`
+	Gemini              ProviderConfig        `json:"gemini,omitempty"`
+	Feishu              FeishuConfig          `json:"feishu,omitempty"`
+	Memory              MemoryConfig          `json:"memory,omitempty"`
+	Context             ContextConfig         `json:"context,omitempty"`
+	Telemetry           TelemetryConfig       `json:"telemetry,omitempty"`
+	RemoteAccess        RemoteAccessConfig    `json:"remoteAccess,omitempty"`
 
 	GoogleAIStudio    ProviderConfig `json:"googleAiStudio,omitempty"`
 	UseGoogleAIStudio bool           `json:"useGoogleAiStudio,omitempty"`
@@ -353,6 +355,8 @@ type FeishuView struct {
 
 // PublicView is the secret-redacted settings snapshot served by GET /api/chat/settings.
 type PublicView struct {
+	ThirdPartyResponses  []ConnectionView `json:"thirdPartyResponses,omitempty"`
+	WebSearch            SearchView       `json:"webSearch,omitempty"`
 	EnvironmentOverrides []string         `json:"environmentOverrides,omitempty"`
 	Revision             string           `json:"revision,omitempty"`
 	DefaultModel         string           `json:"defaultModel"`
@@ -378,19 +382,21 @@ type PublicView struct {
 // Empty secret strings keep the existing stored value; set ClearAPIKey/ClearAppSecret
 // to explicitly erase a stored credential.
 type UpdateRequest struct {
-	ExpectedRevision string                     `json:"-"`
-	RemoteEdit       bool                       `json:"-"`
-	DefaultModel     *string                    `json:"defaultModel,omitempty"`
-	WorkspaceDir     *string                    `json:"workspaceDir,omitempty"`
-	DeepSeek         *ProviderUpdateRequest     `json:"deepseek,omitempty"`
-	OpenAI           *ProviderUpdateRequest     `json:"openai,omitempty"`
-	OpenCodeGo       *ProviderUpdateRequest     `json:"opencode-go,omitempty"`
-	Grok             *ProviderUpdateRequest     `json:"grok,omitempty"`
-	Gemini           *ProviderUpdateRequest     `json:"gemini,omitempty"`
-	Feishu           *FeishuUpdateRequest       `json:"feishu,omitempty"`
-	Memory           *MemoryUpdateRequest       `json:"memory,omitempty"`
-	Context          *ContextUpdateRequest      `json:"context,omitempty"`
-	RemoteAccess     *RemoteAccessUpdateRequest `json:"remoteAccess,omitempty"`
+	ThirdPartyResponses *ConnectionEdits           `json:"thirdPartyResponses,omitempty"`
+	WebSearch           *SearchPolicy              `json:"webSearch,omitempty"`
+	ExpectedRevision    string                     `json:"-"`
+	RemoteEdit          bool                       `json:"-"`
+	DefaultModel        *string                    `json:"defaultModel,omitempty"`
+	WorkspaceDir        *string                    `json:"workspaceDir,omitempty"`
+	DeepSeek            *ProviderUpdateRequest     `json:"deepseek,omitempty"`
+	OpenAI              *ProviderUpdateRequest     `json:"openai,omitempty"`
+	OpenCodeGo          *ProviderUpdateRequest     `json:"opencode-go,omitempty"`
+	Grok                *ProviderUpdateRequest     `json:"grok,omitempty"`
+	Gemini              *ProviderUpdateRequest     `json:"gemini,omitempty"`
+	Feishu              *FeishuUpdateRequest       `json:"feishu,omitempty"`
+	Memory              *MemoryUpdateRequest       `json:"memory,omitempty"`
+	Context             *ContextUpdateRequest      `json:"context,omitempty"`
+	RemoteAccess        *RemoteAccessUpdateRequest `json:"remoteAccess,omitempty"`
 
 	GoogleAIStudio    *ProviderUpdateRequest `json:"googleAiStudio,omitempty"`
 	UseGoogleAIStudio *bool                  `json:"useGoogleAiStudio,omitempty"`
@@ -402,7 +408,7 @@ func (r UpdateRequest) HasNonDefaultModelFields() bool {
 	return r.WorkspaceDir != nil ||
 		r.DeepSeek != nil ||
 		r.OpenAI != nil ||
-		r.OpenCodeGo != nil ||
+		r.OpenCodeGo != nil || r.ThirdPartyResponses != nil || r.WebSearch != nil ||
 		r.Grok != nil ||
 		r.Gemini != nil ||
 		r.Feishu != nil ||
@@ -508,6 +514,12 @@ func LoadFile(configPath string) (FileConfig, error) {
 	var cfg FileConfig
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		return FileConfig{}, fmt.Errorf("parse config %q: %w", configPath, err)
+	}
+	if cfg.WebSearch != nil && !cfg.WebSearch.valid() {
+		return FileConfig{}, ErrInvalidWebSearch
+	}
+	if err := cfg.validateConnections(); err != nil {
+		return FileConfig{}, err
 	}
 	return cfg, nil
 }
@@ -623,6 +635,16 @@ func applyModelChoices(cfg *FileConfig, choices map[string]ModelChoice) {
 	if len(choices) == 0 {
 		return
 	}
+	cfg.ThirdPartyResponses = slices.Clone(cfg.ThirdPartyResponses)
+	for i, c := range cfg.ThirdPartyResponses {
+		if choice, ok := choices[c.ID]; ok {
+			if choice.Model != "" {
+				c.Model = choice.Model
+			}
+			c.ThinkingLevel = cmp.Or(choice.ThinkingLevel, model.ThinkingAuto)
+			cfg.ThirdPartyResponses[i] = c
+		}
+	}
 	if choice, ok := choices["deepseek"]; ok {
 		cfg.DeepSeek.ThinkingLevel = choice.ThinkingLevel
 	}
@@ -717,6 +739,15 @@ func updateLegacyModelOverrides(choices map[string]ModelChoice, req UpdateReques
 	if p := req.OpenAI; p != nil {
 		patch("openai", p.Model, p.ThinkingLevel)
 		patch("openaiOAuth", p.OAuthModel, p.OAuthThinkingLevel)
+	}
+	if edits := req.ThirdPartyResponses; edits != nil {
+		for _, id := range edits.Remove {
+			delete(choices, id)
+			changed = true
+		}
+		for _, p := range edits.Update {
+			patch(p.ID, p.Model, p.ThinkingLevel)
+		}
 	}
 	if p := req.OpenCodeGo; p != nil {
 		patch("opencode-go", p.Model, p.ThinkingLevel)
@@ -813,15 +844,17 @@ func (s *Store) Public(ctx context.Context, effectiveWorkspace, effectiveDefault
 	contextView.IdleCompactionMinutes = NormalizeIdleCompactionMinutes(contextView.IdleCompactionMinutes)
 	contextView.IdleCompactionMinTokens = NormalizeIdleCompactionMinTokens(contextView.IdleCompactionMinTokens)
 	return PublicView{
-		Revision:     configRevision(cfg),
-		DefaultModel: defaultModel,
-		WorkspaceDir: workspace,
-		DataDir:      s.dataDir,
-		DeepSeek:     deepSeek,
-		OpenAI:       openAI,
-		Grok:         grokView,
-		OpenCodeGo:   oc,
-		Gemini:       geminiView,
+		Revision:            configRevision(cfg),
+		DefaultModel:        defaultModel,
+		WorkspaceDir:        workspace,
+		DataDir:             s.dataDir,
+		DeepSeek:            deepSeek,
+		OpenAI:              openAI,
+		Grok:                grokView,
+		OpenCodeGo:          oc,
+		ThirdPartyResponses: cfg.connectionViews(),
+		WebSearch:           cfg.SearchSettings(os.Getenv),
+		Gemini:              geminiView,
 		Feishu: FeishuView{
 			AppID:               cfg.Feishu.AppID,
 			HasAppSecret:        strings.TrimSpace(cfg.Feishu.AppSecret) != "",
@@ -928,6 +961,31 @@ func (s *Store) UpdatePrepared(ctx context.Context, req UpdateRequest, available
 		}
 	}
 	original := cfg
+	if req.WebSearch != nil {
+		if !req.WebSearch.valid() {
+			return false, ErrInvalidWebSearch
+		}
+		cfg.WebSearch = req.WebSearch
+		restartRequired = true
+	}
+	if cfg.WebSearch != nil {
+		for _, p := range []*ProviderUpdateRequest{req.DeepSeek, req.OpenCodeGo} {
+			if p != nil && (p.WebSearchMode != nil || p.WebSearchPriority != nil) {
+				return false, ErrSearchConflict
+			}
+		}
+	}
+	if req.ThirdPartyResponses != nil {
+		if err := cfg.editConnections(*req.ThirdPartyResponses); err != nil {
+			return false, err
+		}
+		restartRequired = true
+		current := cmp.Or(next.Default, cfg.DefaultModel)
+		if model.IsResponsesConnection(current) && cfg.Connection(current).APIKey == "" && req.DefaultModel == nil {
+			empty := ""
+			req.DefaultModel = &empty
+		}
+	}
 	if req.WorkspaceDir != nil {
 		next := strings.TrimSpace(*req.WorkspaceDir)
 		if next != cfg.WorkspaceDir {
@@ -1005,7 +1063,26 @@ func (s *Store) UpdatePrepared(ctx context.Context, req UpdateRequest, available
 	}
 	if req.DefaultModel != nil {
 		dm := strings.ToLower(strings.TrimSpace(*req.DefaultModel))
-		if prepare == nil && available != nil && (dm == "" || (!available(dm) && !providerConnectionChanged(dm, original, cfg))) {
+		if model.IsResponsesConnection(dm) && cfg.Connection(dm).APIKey == "" {
+			return false, ErrInvalidDefaultModel
+		}
+		if prepare == nil && dm == "" && req.ThirdPartyResponses != nil {
+			// Without a live builder the file and optional availability check
+			// are the only evidence of a remaining usable connection.
+			for _, c := range cfg.ThirdPartyResponses {
+				if c.APIKey != "" {
+					return false, ErrInvalidDefaultModel
+				}
+			}
+			for id, key := range map[string]string{"deepseek": cfg.DeepSeek.APIKey, "opencode-go": cfg.OpenCodeGo.APIKey, "grok": cfg.Grok.APIKey, "openai": cfg.OpenAI.APIKey, "gemini": cfg.Gemini.APIKey} {
+				if key != "" || available != nil && available(id) {
+					return false, ErrInvalidDefaultModel
+				}
+			}
+			if cfg.UseGoogleAIStudio && cfg.GoogleAIStudio.APIKey != "" {
+				return false, ErrInvalidDefaultModel
+			}
+		} else if prepare == nil && available != nil && (dm == "" || (!available(dm) && !providerConnectionChanged(dm, original, cfg))) {
 			return false, ErrInvalidDefaultModel
 		}
 		cfg.DefaultModel = dm
@@ -1033,6 +1110,9 @@ func (s *Store) UpdatePrepared(ctx context.Context, req UpdateRequest, available
 }
 
 func providerConnectionChanged(provider string, before, after FileConfig) bool {
+	if model.IsResponsesConnection(provider) {
+		return before.Connection(provider) != after.Connection(provider)
+	}
 	type providerConnection struct {
 		AuthMode        string
 		APIKey          string
@@ -1428,6 +1508,15 @@ func configRevision(c FileConfig) string {
 	return fmt.Sprintf("%x", sha256.Sum256(append(revisionSalt[:], b...)))
 }
 func validateRemoteSecrets(c FileConfig, r UpdateRequest) error {
+	if r.ThirdPartyResponses != nil {
+		for _, p := range r.ThirdPartyResponses.Update {
+			if p.BaseURL != nil {
+				if base, err := model.ResponsesBaseURL(*p.BaseURL); err != nil || base != c.Connection(p.ID).BaseURL {
+					return ErrRemoteSecret
+				}
+			}
+		}
+	}
 	for _, item := range []struct {
 		patch *ProviderUpdateRequest
 		old   ProviderConfig

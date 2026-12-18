@@ -13,6 +13,8 @@ export interface AgentChatModel {
 }
 
 export interface TukaModelInfo {
+  displayName?: string;
+  providerType?: string;
   name: string;
   supportsImages: boolean;
   supportsFiles: boolean;
@@ -26,6 +28,7 @@ export interface TukaModelOption {
   aliases?: string[];
   thinkingLevels?: string[];
   defaultThinking?: string;
+  advertisedDefaultThinking?: string;
   inferred?: boolean;
 }
 
@@ -51,15 +54,17 @@ export function parseAgentChatModel(value: unknown): AgentChatModel | null {
   return {
     id,
     thinkingLevel,
-    ...(levels && levels.length > 0 ? { thinkingLevels: levels } : {}),
+    ...(levels ? { thinkingLevels: levels } : {}),
     ...(catalogProvider ? { catalogProvider } : {}),
   };
 }
 
-export function thinkingLevelLabel(level: string): string {
+export function thinkingLevelLabel(level: string, option?: TukaModelOption): string {
   switch (level) {
     case "auto":
-      return "模型默认";
+      return option?.advertisedDefaultThinking
+        ? `自动（服务端默认 ${option.advertisedDefaultThinking}）`
+        : "自动";
     case "off":
       return "关闭";
     case "minimal":

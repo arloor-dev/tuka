@@ -89,6 +89,9 @@ func (b *Backend) listModels(ctx context.Context) ([]model.ModelDescriptor, erro
 	if b.profile.ID == "opencode-go" {
 		return b.openCodeModels(raw)
 	}
+	if b.profile.ThirdParty {
+		return thirdPartyModels(raw)
+	}
 	var catalog struct {
 		Models []catalogEntry `json:"models"`
 		Data   []catalogEntry `json:"data"`

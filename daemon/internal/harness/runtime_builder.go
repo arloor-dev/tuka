@@ -22,6 +22,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/hitl"
 	"github.com/arloor/tuka/daemon/internal/localmedia"
 	"github.com/arloor/tuka/daemon/internal/localsettings"
+	"github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
 	"github.com/arloor/tuka/daemon/internal/model/provider/openairesponses"
 	"github.com/arloor/tuka/daemon/internal/openaioauth"
@@ -93,10 +94,14 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 	modelClient, catalogs, openAIOAuthMgr := b.modelClient, b.catalogs, b.oauth
 	next := &generation{specs: make(map[string]ModelConfig), channel: options.Feishu, idle: options.IdleCompaction}
 	next.WorkspaceDir = workspaceDir
+	next.WebSearch = options.WebSearch
 	next.DefaultModel = options.HTTP.DefaultModel
 	next.Models = make([]string, 0, len(options.Models))
 	for _, modelCfg := range options.Models {
 		choiceSource := modelCfg.Provider
+		if choiceSource == ProviderThirdPartyResponses {
+			choiceSource = modelCfg.ID
+		}
 		if modelCfg.Provider == ProviderOpenAI && modelCfg.OpenAIOAuth {
 			choiceSource = "openaiOAuth"
 			if openAIOAuthMgr != nil {
@@ -111,6 +116,8 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 			}
 			if choice.ThinkingLevel != "" {
 				modelCfg.Thinking.Level = choice.ThinkingLevel
+			} else if modelCfg.Provider == ProviderThirdPartyResponses {
+				modelCfg.Thinking.Level = model.ThinkingAuto
 			}
 		}
 
@@ -121,8 +128,13 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 	}
 	if _, ok := next.specs[candidate.Default]; ok {
 		next.DefaultModel = candidate.Default
-	} else if candidate.RequireDefault {
+	} else if candidate.RequireDefault && (candidate.Default != "" || len(next.Models) > 0) {
 		return nil, localsettings.ErrInvalidDefaultModel
+	}
+	if old != nil && model.IsResponsesConnection(old.DefaultModel) && !candidate.RequireDefault && len(next.Models) > 0 {
+		if _, ok := next.specs[old.DefaultModel]; !ok {
+			return nil, localsettings.ErrInvalidDefaultModel
+		}
 	}
 	if next.DefaultModel == "" && len(next.Models) > 0 {
 		next.DefaultModel = next.Models[0]
@@ -130,10 +142,11 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 	sameWorkspace := old != nil && old.WorkspaceDir == workspaceDir
 	if sameWorkspace && old.oauthAccount == next.oauthAccount && reflect.DeepEqual(old.specs, next.specs) && slices.Equal(old.Models, next.Models) {
 		// Preference, idle scheduling and ACL-only edits leave every runner intact.
-		if old.DefaultModel == next.DefaultModel && reflect.DeepEqual(old.channel, next.channel) && old.idle == next.idle {
+		if old.DefaultModel == next.DefaultModel && reflect.DeepEqual(old.channel, next.channel) && old.idle == next.idle && reflect.DeepEqual(old.WebSearch, next.WebSearch) {
 			return old, nil
 		}
 		reused := *old
+		reused.WebSearch = next.WebSearch
 		reused.DefaultModel, reused.channel, reused.idle = next.DefaultModel, next.channel, next.idle
 		return &reused, nil
 	}
@@ -171,6 +184,9 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 		}
 		modelStacks[id] = stack
 		source := modelCfg.Provider
+		if source == ProviderThirdPartyResponses {
+			source = id
+		}
 		if modelCfg.GeminiAIStudio && source == ProviderGemini {
 			source = "googleAiStudio"
 		}
@@ -188,7 +204,7 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 		} else if source == ProviderOpenAI && modelCfg.APIKeyResolver != nil {
 			resolveProfile = nil // An embedding-supplied resolver has no comparable static credential.
 		}
-		modelRuntimes[id] = api.ModelRuntime{MainLLM: stack.LLM, ModelSystem: id, CatalogProfile: resolveProfile}
+		modelRuntimes[id] = api.ModelRuntime{DisplayName: modelCfg.DisplayName, MainLLM: stack.LLM, ModelSystem: id, CatalogProfile: resolveProfile}
 		rt := modelRuntimes[id]
 		stack.LLM.ResolveBudget = func(ctx context.Context, name string) adkbridge.TurnBudget {
 			return catalogs.RuntimeBudget(ctx, rt, name)
@@ -288,7 +304,7 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 		} else if searchStack, ok := modelStacks[stack.WebSearchModel]; stack.WebSearchModel != "" && ok {
 			searchTool, searchErr = webtools.NewModelSearchTool(searchStack.SearchLLM)
 		}
-		if searchErr == nil && searchTool == nil && (provider == ProviderOpenCodeGo || provider == ProviderDeepSeek) {
+		if searchErr == nil && searchTool == nil && (provider == ProviderOpenCodeGo || provider == ProviderDeepSeek || model.IsResponsesConnection(provider)) {
 			searchTool, searchErr = webtools.NewUnavailableSearchTool()
 		}
 		if searchErr != nil {
@@ -605,6 +621,7 @@ func (b *runtimeBuilder) prepare(ctx context.Context, candidate localsettings.Ca
 	if candidate.PreferenceOnly {
 		options.Isolation.WorkspaceDir = old.WorkspaceDir
 		options.HTTP.DefaultModel = old.DefaultModel
+		options.WebSearch = old.WebSearch
 		options.Feishu, options.IdleCompaction = old.channel, old.idle
 		for _, id := range old.Models {
 			options.Models = append(options.Models, old.specs[id])
@@ -633,6 +650,7 @@ func (b *runtimeBuilder) prepare(ctx context.Context, candidate localsettings.Ca
 	invalidate := old.DefaultModel != next.DefaultModel || old.oauthAccount != next.oauthAccount ||
 		old.WorkspaceDir != next.WorkspaceDir || !reflect.DeepEqual(old.specs, next.specs)
 	return func() {
+		b.catalogs.Activate(next.Runtimes)
 		b.app.live.Store(next)
 		if old.feishu != next.feishu {
 			b.app.feishu.changed()

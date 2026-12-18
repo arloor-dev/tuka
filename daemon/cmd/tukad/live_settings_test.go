@@ -235,3 +235,217 @@ data: {"type":"response.completed","response":{"id":"resp","model":%q,"status":"
 		t.Fatal("old turn did not complete")
 	}
 }
+
+func TestLiveResponsesConnections(t *testing.T) {
+	f := newSettingsFixture(t)
+	endpoint := func(key, level string) string {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			auth := r.Header.Get("Authorization")
+			if auth != "Bearer fixture-"+key && !(key == "a" && auth == "Bearer fixture-rotated") {
+				t.Error("connection credential crossed endpoints")
+				w.WriteHeader(401)
+				return
+			}
+			switch r.URL.Path {
+			case "/v1/models":
+				effort := level
+				if auth == "Bearer fixture-rotated" {
+					effort = "max"
+				}
+				fmt.Fprintf(w, `{"data":[
+					{"id":"org/X:free","asi_request_policy":{"reasoning_efforts":[%[1]q],"default_reasoning_effort":%[1]q}},
+					{"id":"alternate","reasoning":{"supported_efforts":["minimal"]}},
+					{"id":"plain"}
+				]}`, effort)
+			case "/v1/responses":
+				if key != "a" {
+					t.Error("unexpected inference on second connection")
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprint(w, `event: response.completed
+data: {"type":"response.completed","response":{"id":"resp","model":"org/X:free","status":"completed","output":[{"type":"message","id":"item","role":"assistant","status":"completed","content":[{"type":"output_text","text":"reply-a"}]}]}}
+
+`)
+			default:
+				t.Errorf("unexpected path %q", r.URL.Path)
+				w.WriteHeader(404)
+			}
+		}))
+		t.Cleanup(srv.Close)
+		return srv.URL + "/v1"
+	}
+	aURL, bURL := endpoint("a", "high"), endpoint("b", "low")
+	f.start(nil, nil)
+	checkCatalog := func(body, effort string) {
+		t.Helper()
+		for _, field := range []string{"asi_request_policy", "reasoning_efforts", "default_reasoning_effort", "reasoning", "supported_efforts"} {
+			if strings.Contains(body, `"`+field+`"`) {
+				t.Fatalf("upstream field %s leaked into the client catalog", field)
+			}
+		}
+		if !strings.Contains(body, `"thinkingLevels":["`+effort+`"]`) ||
+			!strings.Contains(body, `"advertisedDefaultThinking":"`+effort+`"`) ||
+			!strings.Contains(body, `"thinkingLevels":["minimal"]`) {
+			t.Fatal("mixed catalog capabilities were not normalized")
+		}
+	}
+	draft := f.request("POST", "settings/models", fmt.Sprintf(`{"provider":"third-party-responses","apiKey":"fixture-a","baseUrl":%q}`, aURL))
+	if draft.Code != 200 {
+		t.Fatalf("draft %d", draft.Code)
+	}
+	checkCatalog(draft.Body.String(), "high")
+	if files, _ := filepath.Glob(filepath.Join(f.dir, "model-catalogs", "responses-*.json")); len(files) != 0 {
+		t.Fatal("draft cached on disk")
+	}
+	f.save(fmt.Sprintf(`{"thirdPartyResponses":{"create":[{"name":"Alpha","model":"org/X:free","baseUrl":%q,"apiKey":"fixture-a"},{"name":"Beta","model":"org/X:free","baseUrl":%q,"apiKey":"fixture-b"}]}}`, aURL, bURL), false)
+	var v struct{ Settings localsettings.PublicView }
+	w := f.request("GET", "settings", "")
+	if json.Unmarshal(w.Body.Bytes(), &v) != nil || len(v.Settings.ThirdPartyResponses) != 2 || strings.Contains(w.Body.String(), "fixture-") {
+		t.Fatal("invalid management view")
+	}
+	a, b := v.Settings.ThirdPartyResponses[0].ID, v.Settings.ThirdPartyResponses[1].ID
+	f.models(a, `"displayName":"Alpha"`, `"displayName":"Beta"`)
+	for id, effort := range map[string]string{a: "high", b: "low"} {
+		w = f.request("GET", "model-catalog?provider="+id, "")
+		if w.Code != 200 {
+			t.Fatalf("wrong catalog %d", w.Code)
+		}
+		checkCatalog(w.Body.String(), effort)
+	}
+	if w = f.request("PUT", "settings", fmt.Sprintf(`{"thirdPartyResponses":{"update":[{"id":%q,"thinkingLevel":"low"}]}}`, a)); w.Code != 400 {
+		t.Fatalf("invalid admin effort: %d", w.Code)
+	}
+	if w = f.request("POST", "run_sse", fmt.Sprintf(`{"message":"invalid","model":%q,"chatModel":{"id":"missing","thinkingLevel":"auto"}}`, a)); w.Code != 400 {
+		t.Fatalf("invalid chat choice: %d", w.Code)
+	}
+	for _, body := range []string{fmt.Sprintf(`{"provider":%q,"thinkingLevel":"low"}`, a), fmt.Sprintf(`{"provider":%q,"model":"missing"}`, b)} {
+		if w = f.request("PUT", "settings/model-choice", body); w.Code != 400 {
+			t.Fatalf("invalid choice %d", w.Code)
+		}
+	}
+	if w = f.request("PUT", "settings/model-choice", fmt.Sprintf(`{"provider":%q,"thinkingLevel":"high","defaultProvider":%q}`, a, a)); w.Code != 200 {
+		t.Fatalf("choice %d", w.Code)
+	}
+	f.save(fmt.Sprintf(`{"thirdPartyResponses":{"update":[{"id":%q,"name":"Renamed"}]}}`, a), false)
+	f.app.Close(nil)
+	f.start(nil, nil)
+	f.models(a, `"thinkingLevel":"high"`, `"displayName":"Renamed"`)
+	w = f.request("GET", "models", "")
+	if strings.Contains(w.Body.String(), "fixture-") || strings.Contains(w.Body.String(), "127.0.0.1") {
+		t.Fatal("connection secret or URL in chat view")
+	}
+	w = f.request("POST", "run_sse", `{"message":"first"}`)
+	var session struct{ SessionID string }
+	for _, line := range strings.Split(w.Body.String(), "\n") {
+		if strings.HasPrefix(line, "data:") && json.Unmarshal([]byte(strings.TrimPrefix(line, "data:")), &session) == nil && session.SessionID != "" {
+			break
+		}
+	}
+	if session.SessionID == "" || !strings.Contains(w.Body.String(), "reply-a") {
+		t.Fatalf("inference %d, missing session or reply", w.Code)
+	}
+	f.save(fmt.Sprintf(`{"thirdPartyResponses":{"update":[{"id":%q,"apiKey":"fixture-rotated"}]}}`, a), false)
+	if w = f.request("GET", "model-catalog?provider="+a, ""); w.Code != 200 || !strings.Contains(w.Body.String(), `"max"`) {
+		t.Fatal("retired key reused")
+	}
+	f.models(a, `"thinkingLevel":"auto"`, `"displayName":"Beta"`)
+	if w = f.request("PUT", "settings", fmt.Sprintf(`{"thirdPartyResponses":{"remove":[%q]}}`, a)); w.Code != 400 {
+		t.Fatalf("removed default without replacement: %d", w.Code)
+	}
+	f.save(fmt.Sprintf(`{"defaultModel":%q,"thirdPartyResponses":{"remove":[%q]}}`, b, a), false)
+	f.models(b, "Beta")
+	if w = f.request("GET", "sessions/"+session.SessionID, ""); w.Code != 200 {
+		t.Fatalf("lost history %d", w.Code)
+	}
+	w = f.request("POST", "run_sse", fmt.Sprintf(`{"sessionId":%q,"message":"second"}`, session.SessionID))
+	if w.Code != 409 || !strings.Contains(w.Body.String(), "model_unavailable") {
+		t.Fatalf("deleted binding: %d", w.Code)
+	}
+	f.save(fmt.Sprintf(`{"thirdPartyResponses":{"update":[{"id":%q,"clearApiKey":true}]}}`, b), false)
+	f.models("")
+}
+
+func TestLiveResponsesSearchRebind(t *testing.T) {
+	f := newSettingsFixture(t)
+	var mu sync.Mutex
+	var firstTools string
+	var rejected, rotated, hosted int
+	f.start(nil, liveTransport(func(r *http.Request) (*http.Response, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		w := httptest.NewRecorder()
+		auth := r.Header.Get("Authorization")
+		var raw []byte
+		if r.Body != nil {
+			raw, _ = io.ReadAll(r.Body)
+		}
+		switch r.URL.Host {
+		case "search.test":
+			if r.URL.Path != "/v1/tools/search" || strings.Contains(string(raw), "private-history") || !strings.Contains(string(raw), "public-query") {
+				t.Error("search endpoint or isolation")
+			}
+			switch auth {
+			case "Bearer fixture-old":
+				rejected++
+				w.WriteHeader(http.StatusUnauthorized)
+			case "Bearer fixture-new":
+				rotated++
+				fmt.Fprint(w, `{"results":[{"url":"https://example.invalid","title":"fixture-result"}]}`)
+			default:
+				t.Error("wrong search credential")
+			}
+		case "hosted.test":
+			hosted++
+			w.WriteHeader(http.StatusUnauthorized)
+		case "gateway.test":
+			if auth != "Bearer fixture-chat" {
+				t.Error("wrong chat credential")
+			}
+			if r.URL.Path == "/v1/models" {
+				fmt.Fprint(w, `{"data":[{"id":"plain"}]}`)
+				break
+			}
+			var input struct{ Tools, Input json.RawMessage }
+			if err := json.Unmarshal(raw, &input); err != nil {
+				return nil, err
+			}
+			out := `[{"type":"message","id":"reply","role":"assistant","status":"completed","content":[{"type":"output_text","text":"finished"}]}]`
+			if len(input.Tools) > 2 {
+				if firstTools == "" {
+					firstTools = string(input.Tools)
+				}
+				if string(input.Tools) != firstTools || !strings.Contains(firstTools, `"web_search"`) {
+					t.Error("tool declaration or order changed")
+				}
+				if !strings.Contains(string(input.Input), `"function_call_output"`) {
+					out = `[{"type":"function_call","call_id":"call_search","name":"web_search","arguments":"{\"query\":\"public-query\"}"}]`
+				}
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprintf(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp\",\"model\":\"plain\",\"status\":\"completed\",\"output\":%s}}\n\n", out)
+		default:
+			return nil, fmt.Errorf("unexpected HTTP destination")
+		}
+		resp := w.Result()
+		resp.Request = r
+		return resp, nil
+	}))
+	f.save(`{"deepseek":{"apiKey":"fixture-old","baseUrl":"https://search.test"},"openai":{"apiKey":"fixture-hosted","baseUrl":"https://hosted.test/v1"},"thirdPartyResponses":{"create":[{"name":"chat","model":"plain","baseUrl":"https://gateway.test/v1","apiKey":"fixture-chat"}]}}`, false)
+	var v struct{ Settings localsettings.PublicView }
+	if err := json.Unmarshal(f.request("GET", "settings", "").Body.Bytes(), &v); err != nil || len(v.Settings.ThirdPartyResponses) != 1 {
+		t.Fatal("missing connection")
+	}
+	id := v.Settings.ThirdPartyResponses[0].ID
+	for i, patch := range []string{"", `{"deepseek":{"apiKey":"fixture-new"}}`, `{"webSearch":{"sources":[{"id":"grok","enabled":true},{"id":"openai","enabled":true},{"id":"deepseek_native","enabled":true},{"id":"gemini","enabled":true}]}}`, `{"webSearch":{"sources":[{"id":"grok","enabled":false},{"id":"openai","enabled":false},{"id":"deepseek_native","enabled":false},{"id":"gemini","enabled":false}]}}`} {
+		if patch != "" {
+			f.save(patch, false)
+		}
+		w := f.request("POST", "run_sse", fmt.Sprintf(`{"model":%q,"message":"private-history"}`, id))
+		mu.Lock()
+		counts := [3]int{rejected, rotated, hosted}
+		mu.Unlock()
+		if want := [...][3]int{{1, 0, 0}, {1, 1, 0}, {1, 1, 1}, {1, 1, 1}}[i]; counts != want || w.Code != 200 || !strings.Contains(w.Body.String(), "finished") {
+			t.Fatalf("stage %d: HTTP %d; requests %v want %v", i, w.Code, counts, want)
+		}
+	}
+}

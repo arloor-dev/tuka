@@ -87,6 +87,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod chat_models;
+mod connections;
 mod directory_picker;
 #[cfg(all(debug_assertions, feature = "ui-driver"))]
 mod driver;
@@ -419,6 +420,8 @@ pub struct TukaApp {
     // Projects, Workspace & Git inspector state
     projects: Vec<Project>,
     projects_loaded: bool,
+    projects_error: Option<String>,
+    projects_generation: u64,
     projects_request: u64,
     pending_restore_project: Option<String>,
     selected_project: String,
@@ -909,6 +912,8 @@ impl TukaApp {
             hidden_refresh_mgmt: false,
             projects: Vec::new(),
             projects_loaded: false,
+            projects_error: None,
+            projects_generation: 0,
             projects_request: 0,
             pending_restore_project,
             selected_project: String::new(),
@@ -2197,6 +2202,12 @@ impl TukaApp {
                 this.models_loading = false;
                 match result {
                     Ok(Ok(resp)) => {
+                        this.chat_models.names = resp
+                            .models
+                            .iter()
+                            .filter(|m| !m.display_name.is_empty())
+                            .map(|m| (m.name.clone(), m.display_name.clone()))
+                            .collect();
                         this.chat_models.defaults = resp
                             .models
                             .iter()
@@ -2780,6 +2791,11 @@ impl TukaApp {
                         );
                         return;
                     }
+                    if this.settings.revision != settings.revision
+                        && !this.settings_inputs.connections.dirty(cx)
+                    {
+                        this.reset_connections();
+                    }
                     let clean_sources: Vec<_> = MODEL_SOURCES
                         .into_iter()
                         .filter(|source| {
@@ -3137,7 +3153,9 @@ impl TukaApp {
                         this.set_banner(evt.payload.as_str().unwrap_or("连接失败").to_string(), true, cx);
                         return;
                     }
-                    let reconnected = (this.global_reconnecting && evt.event_type == "global_connected")
+                    // A parked window can miss the disconnect before it subscribes.
+                    let reconnected = (evt.event_type == "global_connected"
+                        && (this.global_reconnecting || this.projects_generation != this.api.generation()))
                         || evt.event_type == "global_events_lagged";
                     if evt.event_type == "instance_settings_changed"
                         || (this.api.remote.is_some() && (reconnected
@@ -3742,6 +3760,7 @@ impl TukaApp {
                 self.openai_oauth_mode_draft = None;
                 self.keys_to_clear.clear();
                 self.settings_inputs.pickers.clear();
+                self.settings_inputs.connections = Default::default();
                 self.settings_inputs
                     .hydrate_models(&self.settings, window, cx);
                 self.settings_inputs
@@ -7640,7 +7659,7 @@ impl TukaApp {
             .get("baseUrl")
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned);
-        let picker = inputs.pickers.entry(provider).or_default();
+        let picker = inputs.pickers.entry(provider.to_owned()).or_default();
         if picker.pending.is_some() {
             return;
         }
@@ -7765,6 +7784,10 @@ impl TukaApp {
             }
         }
         let mut payload = serde_json::Value::Object(provider_changes);
+        if let Err(error) = inputs.connections.apply(&mut payload, cx) {
+            self.set_banner(error, true, cx);
+            return;
+        }
         if let Some(use_oauth) = self.openai_oauth_mode_draft {
             if payload.get("openai").is_none() {
                 payload["openai"] = json!({});
@@ -7783,27 +7806,53 @@ impl TukaApp {
         }) {
             payload["useGoogleAiStudio"] = json!(use_studio);
         }
+        let third_party_will_be_available = |c: &ResponsesConnection| {
+            let draft = inputs.connections.draft(&c.id);
+            let removed = draft.is_some_and(|d| d.remove);
+            let cleared = draft.is_some_and(|d| d.clear);
+            let new_key = draft.is_some_and(|d| d.has_new_key(cx));
+            !removed && !cleared && (c.has_api_key || new_key)
+        };
         let wanted = self
             .default_model_draft
             .as_deref()
             .unwrap_or(&self.default_model);
-        let fallback = providers
+        let first_available_fallback = || {
+            providers
+                .into_iter()
+                .zip(available)
+                .find_map(|(provider, configured)| configured.then(|| provider.to_owned()))
+                .or_else(|| {
+                    self.settings
+                        .third_party_responses
+                        .iter()
+                        .find(|c| third_party_will_be_available(c))
+                        .map(|c| c.id.clone())
+                })
+        };
+        let builtin_lost = providers
             .iter()
             .position(|provider| *provider == wanted)
-            .filter(|index| !available[*index])
-            .and_then(|_| {
-                providers
-                    .into_iter()
-                    .zip(available)
-                    .find_map(|(provider, configured)| configured.then_some(provider))
-            });
+            .is_some_and(|index| !available[index]);
+        let third_party_lost = self
+            .settings
+            .third_party_responses
+            .iter()
+            .find(|c| c.id == wanted)
+            .is_some_and(|c| !third_party_will_be_available(c));
+        let fallback = (builtin_lost || third_party_lost).then(first_available_fallback).flatten();
         if let Some(default) = fallback {
             payload["defaultModel"] = json!(default);
         } else if let Some(default) = &self.default_model_draft {
-            if !providers
-                .into_iter()
-                .zip(available)
-                .any(|(provider, configured)| provider == default && configured)
+            if !self
+                .settings
+                .third_party_responses
+                .iter()
+                .any(|c| &c.id == default && third_party_will_be_available(c))
+                && !providers
+                    .into_iter()
+                    .zip(available)
+                    .any(|(provider, configured)| provider == default && configured)
             {
                 self.set_banner("请先配置默认模型凭据", true, cx);
                 return;
@@ -8451,7 +8500,13 @@ impl TukaApp {
         .into_iter()
         .filter_map(|(source, saved)| saved.then_some(source))
         .collect();
-        let saved_models = !saved_sources.is_empty() || openai_mode_changed || gemini_mode_changed;
+        let saved_connections = payload.get("thirdPartyResponses").is_some();
+        let saved_search = payload.get("webSearch").is_some();
+        let saved_models = saved_connections
+            || saved_search
+            || !saved_sources.is_empty()
+            || openai_mode_changed
+            || gemini_mode_changed;
         let default_only =
             default_changed && payload.as_object().is_some_and(|fields| fields.len() == 1);
         let fallback_default = default_changed
@@ -8525,10 +8580,16 @@ impl TukaApp {
                         if saved_sources.contains(&"opencode-go") {
                             this.settings_inputs.opencode_usage = OpenCodeUsage::default();
                         }
+                        if saved_search {
+                            this.settings_inputs.connections.search = None;
+                        }
+                        if saved_connections {
+                            this.reset_connections();
+                        }
                         if saved_models {
                             for source in &saved_sources {
                                 this.keys_to_clear.remove(*source);
-                                this.settings_inputs.pickers.remove(source);
+                                this.settings_inputs.pickers.remove(*source);
                                 this.chat_models.invalidate(source);
                             }
                             this.settings_inputs.hydrate_model_sources(
@@ -8989,17 +9050,38 @@ impl TukaApp {
     fn refresh_projects(&mut self, cx: &mut Context<Self>) {
         let generation = self.api.generation();
         let api = self.api.clone();
-        let rt = self.rt.clone();
+        self.projects_generation = generation;
+        if let Some(previous) = self.projects_error.take()
+            && self.banner_message.as_ref() == Some(&previous)
+        {
+            self.banner_message = None;
+        }
         self.projects_request += 1;
         let request = self.projects_request;
+        let window_id = self.window_handle.window_id();
+        let start = Instant::now();
+        let task = self.rt.spawn(async move { api.list_projects().await });
+        cx.notify();
         cx.spawn(async move |this, cx| {
-            let result = rt.spawn(async move { api.list_projects().await }).await;
+            let result = task.await.map_err(anyhow::Error::from).and_then(|r| r);
             let _ = this.update(cx, |this, cx| {
-                if this.api.generation() != generation || this.projects_request != request {
+                let current =
+                    this.api.generation() == generation && this.projects_request == request;
+                let count = result.as_ref().ok().map(Vec::len);
+                let total_ms = start.elapsed().as_millis();
+                this.rt.spawn_blocking(move || {
+                    tracing::info!(
+                        target: "tuka::bootstrap",
+                        operation = "project_list", ?window_id, generation, request,
+                        applied = current, ok = count.is_some(), ?count, total_ms,
+                        "desktop_bootstrap"
+                    );
+                });
+                if !current {
                     return;
                 }
                 match result {
-                    Ok(Ok(projects)) => {
+                    Ok(projects) => {
                         this.projects_loaded = true;
                         let selected_removed = !this.selected_project.is_empty()
                             && !projects.iter().any(|p| p.id == this.selected_project);
@@ -9043,22 +9125,20 @@ impl TukaApp {
                                 this.refresh_workspace(cx);
                             }
                         }
-                    if this.sidebar_group_by == SidebarGroupBy::Project
-                        && this.search.server_query(cx).is_empty()
-                    {
-                        this.refresh_sessions(cx);
-                    } else {
-                        cx.notify();
+                        if this.sidebar_group_by == SidebarGroupBy::Project
+                            && this.search.server_query(cx).is_empty()
+                        {
+                            this.refresh_sessions(cx);
+                        } else {
+                            cx.notify();
+                        }
                     }
-                }
-                Ok(Err(err)) => {
-                    this.projects_loaded = true;
-                    this.set_banner(format!("加载项目失败：{err}"), true, cx);
-                }
-                Err(err) => {
-                    this.projects_loaded = true;
-                    this.set_banner(format!("加载项目失败：{err}"), true, cx);
-                }
+                    Err(err) => {
+                        // Keep the previous snapshot and pending restore until a successful GET.
+                        let message = format!("加载项目失败：{err}");
+                        this.projects_error = Some(message.clone());
+                        this.set_banner(message, true, cx);
+                    }
                 }
             });
         })
@@ -9505,6 +9585,9 @@ impl TukaApp {
 
     fn active_project_name(&self) -> String {
         if !self.projects_loaded && self.pending_restore_project.is_some() {
+            if self.projects_error.is_some() {
+                return "工作区加载失败".into();
+            }
             return "正在加载工作区…".into();
         }
         self.projects
@@ -9696,6 +9779,23 @@ impl TukaApp {
             .px_2()
             .pb_2()
             .gap_0p5();
+        if self.projects_error.is_some() {
+            tree = tree.child(
+                Button::new("retry-projects")
+                    .ghost()
+                    .small()
+                    .icon(IconName::RefreshCw)
+                    .label("项目加载失败，点击重试")
+                    .on_click(cx.listener(|this, _, _, cx| this.refresh_projects(cx))),
+            );
+        } else if !self.projects_loaded && self.api.remote.is_some() {
+            tree = tree.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("正在加载工作区…"),
+            );
+        }
         if !top_sections.active_items.is_empty() {
             tree = tree.child(self.render_collapsible_section_header(
                 sidebar_model::SECTION_ACTIVE,
@@ -12232,7 +12332,7 @@ impl TukaApp {
                 meta_parts.push(format!("来源：{b}"));
             }
             if !item.model.is_empty() {
-                meta_parts.push(format!("模型：{}", model_display_name(&item.model)));
+                meta_parts.push(format!("模型：{}", self.chat_models.label(&item.model)));
             }
             let project_name = show_project_subtitle.then(|| {
                 self.projects
@@ -13796,10 +13896,14 @@ impl TukaApp {
         let provider_selector = (!provider_locked).then(|| {
             let models = self.models.clone();
             let selected = self.selected_model.clone();
+            let names = self.chat_models.names.clone();
             let label = if selected.trim().is_empty() {
                 "选择提供商".to_string()
             } else {
-                model_display_name(&selected)
+                names
+                    .get(&selected)
+                    .cloned()
+                    .unwrap_or_else(|| model_display_name(&selected))
             };
             let app = cx.weak_entity();
             Button::new("chat-model-selector")
@@ -13826,7 +13930,10 @@ impl TukaApp {
                         .max_h(px(300.));
                     for model in &models {
                         let value = model.clone();
-                        let display = model_display_name(model);
+                        let display = names
+                            .get(model)
+                            .cloned()
+                            .unwrap_or_else(|| model_display_name(model));
                         let app = app.clone();
                         menu = menu.item(
                             PopupMenuItem::new(display)
@@ -13950,6 +14057,7 @@ impl TukaApp {
                 .into_any_element()
         } else {
             let projects_list = self.projects.clone();
+            let offer_refresh = self.api.remote.is_some() || self.projects_error.is_some();
             let current_pid = self.selected_project.clone();
             let app_proj = cx.weak_entity();
             Button::new("composer-project-picker")
@@ -13992,6 +14100,17 @@ impl TukaApp {
                                         this.collapsed_projects.remove(&pid);
                                         this.refresh_workspace(cx);
                                     });
+                                }),
+                        );
+                    }
+                    if offer_refresh {
+                        let refresh = app_proj.clone();
+                        menu = menu.separator().item(
+                            PopupMenuItem::new("刷新项目列表")
+                                .icon(IconName::RefreshCw)
+                                .on_click(move |_, _, cx| {
+                                    let _ =
+                                        refresh.update(cx, |this, cx| this.refresh_projects(cx));
                                 }),
                         );
                     }
@@ -18069,36 +18188,7 @@ impl TukaApp {
                     cx.notify();
                 },
                 |this, dm, window, cx| this.save_default_model_fast(dm, window, cx),
-                |this, provider, mode, _, cx| {
-                    if !this.settings_saving {
-                        let (saved, _) =
-                            this.settings_inputs.model_fields(provider, &this.settings);
-                        let default_mode =
-                            normalize_deepseek_web_search_mode(&saved.web_search_mode);
-                        this.settings_inputs
-                            .pickers
-                            .entry(provider)
-                            .or_default()
-                            .search_mode = (mode != default_mode).then_some(mode);
-                        cx.notify();
-                    }
-                },
-                |this, provider, index, delta, _, cx| {
-                    if !this.settings_saving {
-                        let (saved, _) =
-                            this.settings_inputs.model_fields(provider, &this.settings);
-                        let default_priority =
-                            normalize_deepseek_web_search_priority(&saved.web_search_priority);
-                        let picker = this.settings_inputs.pickers.entry(provider).or_default();
-                        let next = move_deepseek_web_search_priority(
-                            picker.search_priority.as_ref().unwrap_or(&default_priority),
-                            index,
-                            delta,
-                        );
-                        picker.search_priority = (next != default_priority).then_some(next);
-                        cx.notify();
-                    }
-                },
+                |this, event, window, cx| this.connection_event(event,window,cx),
                 |this, cx| this.refresh_opencode_usage(UsageRefresh::Manual, cx),
                 |this, cx| this.refresh_codex_usage(UsageRefresh::Manual, cx),
                 |this, use_google_ai_studio, _, cx| {
@@ -19154,6 +19244,40 @@ impl TukaApp {
         settings_root = settings_root.child(panel_host);
 
         if show_models_sticky_bar {
+            let models_dirty = self.model_settings_dirty(cx);
+            let save_hint: gpui::AnyElement = if models_dirty {
+                h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        Icon::new(IconName::TriangleAlert)
+                            .xsmall()
+                            .flex_shrink_0()
+                            .text_color(cx.theme().warning),
+                    )
+                    .child(
+                        a11y_label(
+                            "models-save-hint",
+                            "有未保存修改，请点击右侧「保存并生效」",
+                        )
+                        .text_xs()
+                        .font_medium()
+                        .text_color(cx.theme().warning),
+                    )
+                    .into_any_element()
+            } else {
+                a11y_label(
+                    "models-save-hint",
+                    if self.api.remote.is_some() {
+                        "密钥保存在目标实例；需重启时将另行提示"
+                    } else {
+                        "保存后自动重载模型配置，密钥仅保存在本机"
+                    },
+                )
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .into_any_element()
+            };
             settings_root = settings_root.child(
                 h_flex()
                     .id("settings-models-sticky-footer")
@@ -19161,7 +19285,11 @@ impl TukaApp {
                     .flex_shrink_0()
                     .bg(header_bg)
                     .border_t_1()
-                    .border_color(border.opacity(0.75))
+                    .border_color(if models_dirty {
+                        cx.theme().warning.opacity(0.45)
+                    } else {
+                        border.opacity(0.75)
+                    })
                     .px_6()
                     .py_3()
                     .child(
@@ -19172,18 +19300,7 @@ impl TukaApp {
                             .justify_between()
                             .items_center()
                             .gap_3()
-                            .child(
-                                a11y_label(
-                                    "models-save-hint",
-                                    if self.api.remote.is_some() {
-                                        "密钥保存在目标实例；需重启时将另行提示"
-                                    } else {
-                                        "保存后自动重载模型配置，密钥仅保存在本机"
-                                    },
-                                )
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground),
-                            )
+                            .child(save_hint)
                             .child(
                                 Button::new("save-models-btn")
                                     .accessibility_id("tuka.settings.models.save")
@@ -20570,12 +20687,20 @@ fn populate_sidebar_view_menu(
         menu = menu.item(
             PopupMenuItem::new(label)
                 .checked(group_by == group)
-                .on_click(move |_, _, cx| {
+                .on_click(move |_, window, cx| {
                     let _ = target.update(cx, |this, cx| {
                         if this.sidebar_group_by != group {
                             this.sidebar_group_by = group;
+                            this.save_window_preferences(window, false, cx);
                             this.task_lists.clear();
                             this.refresh_sessions(cx);
+                            if group == SidebarGroupBy::Project
+                                && this.api.remote.is_some()
+                                && (this.projects_error.is_some()
+                                    || (this.projects_loaded && this.projects.is_empty()))
+                            {
+                                this.refresh_projects(cx);
+                            }
                         }
                     });
                 }),
@@ -20591,9 +20716,10 @@ fn populate_sidebar_view_menu(
             menu = menu.item(
                 PopupMenuItem::new(label)
                     .checked(project_sort == order)
-                    .on_click(move |_, _, cx| {
+                    .on_click(move |_, window, cx| {
                         let _ = target.update(cx, |this, cx| {
                             this.sidebar_project_sort = order;
+                            this.save_window_preferences(window, false, cx);
                             cx.notify();
                         });
                     }),
@@ -20621,15 +20747,17 @@ fn populate_sidebar_view_menu(
     let pinned_app = app.clone();
     let float_app = app.clone();
     let empty_app = app.clone();
+    let refresh_app = app.clone();
     let project_app = app;
     menu.separator()
         .label("显示选项")
         .item(
             PopupMenuItem::new("置顶会话独立显示")
                 .checked(show_pinned)
-                .on_click(move |_, _, cx| {
+                .on_click(move |_, window, cx| {
                     let _ = pinned_app.update(cx, |this, cx| {
                         this.sidebar_show_pinned_section = !this.sidebar_show_pinned_section;
+                        this.save_window_preferences(window, false, cx);
                         this.task_lists.clear();
                         this.refresh_sessions(cx);
                     });
@@ -20638,9 +20766,10 @@ fn populate_sidebar_view_menu(
         .item(
             PopupMenuItem::new("活跃任务自动浮顶")
                 .checked(float_active)
-                .on_click(move |_, _, cx| {
+                .on_click(move |_, window, cx| {
                     let _ = float_app.update(cx, |this, cx| {
                         this.sidebar_float_active_tasks = !this.sidebar_float_active_tasks;
+                        this.save_window_preferences(window, false, cx);
                         cx.notify();
                     });
                 }),
@@ -20648,14 +20777,22 @@ fn populate_sidebar_view_menu(
         .item(
             PopupMenuItem::new("筛选时隐藏空项目")
                 .checked(hide_empty)
-                .on_click(move |_, _, cx| {
+                .on_click(move |_, window, cx| {
                     let _ = empty_app.update(cx, |this, cx| {
                         this.sidebar_hide_empty_projects = !this.sidebar_hide_empty_projects;
+                        this.save_window_preferences(window, false, cx);
                         cx.notify();
                     });
                 }),
         )
         .separator()
+        .item(
+            PopupMenuItem::new("刷新项目列表")
+                .icon(IconName::RefreshCw)
+                .on_click(move |_, _, cx| {
+                    let _ = refresh_app.update(cx, |this, cx| this.refresh_projects(cx));
+                }),
+        )
         .item(
             PopupMenuItem::new("新建多目录项目…")
                 .icon(IconName::FolderPlus)

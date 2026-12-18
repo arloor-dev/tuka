@@ -132,21 +132,26 @@ func resolveConfig(opts launchOptions, getenv func(string) string, logger *slog.
 		gmBaseURL, gmProject, gmLocation, gmCredsFile = "", "", "", ""
 	}
 
-	configureSearch := func(cfg *harness.ModelConfig, mode string, priority []string) {
-		if localsettings.NormalizeDeepSeekWebSearchMode(mode) == localsettings.DeepSeekWebSearchModeNative {
+	search := fileCfg.SearchSettings(getenv)
+	var available []string
+	if dsKey != "" {
+		available = append(available, localsettings.DeepSeekWebSearchModeNative)
+	}
+	if oaOAuthEnabled || oaKey != "" {
+		available = append(available, harness.ProviderOpenAI)
+	}
+	if gmEnabled {
+		available = append(available, harness.ProviderGemini)
+	}
+	if grKey != "" {
+		available = append(available, harness.ProviderGrok)
+	}
+	configureSearch := func(cfg *harness.ModelConfig) {
+		source := search.For(cfg.ID).First(available)
+		if source == localsettings.DeepSeekWebSearchModeNative {
 			cfg.DeepSeekNativeSearch = true
-			return
-		}
-		available := map[string]bool{
-			harness.ProviderGrok:   grKey != "",
-			harness.ProviderOpenAI: oaOAuthEnabled || oaKey != "",
-			harness.ProviderGemini: gmEnabled,
-		}
-		for _, candidate := range localsettings.NormalizeDeepSeekWebSearchPriority(priority) {
-			if available[candidate] {
-				cfg.WebSearchModel = candidate
-				return
-			}
+		} else {
+			cfg.WebSearchModel = source
 		}
 	}
 	var models []harness.ModelConfig
@@ -170,25 +175,7 @@ func resolveConfig(opts launchOptions, getenv func(string) string, logger *slog.
 			EnableLocalCompaction: true,
 			Thinking:              tukamodel.ThinkingRequest{Level: fileCfg.DeepSeek.MainThinking(), PreserveItems: true},
 		}
-		dsSearchMode := fileCfg.DeepSeek.WebSearchMode
-		if rawMode := strings.TrimSpace(getenv("DEEPSEEK_WEB_SEARCH_MODE")); rawMode != "" {
-			if validated, modeErr := localsettings.ValidateDeepSeekWebSearchMode(rawMode); modeErr == nil {
-				dsSearchMode = validated
-			}
-		}
-		dsSearchPriority := fileCfg.DeepSeek.WebSearchPriority
-		if rawPriority := strings.TrimSpace(getenv("DEEPSEEK_WEB_SEARCH_PRIORITY")); rawPriority != "" {
-			var parts []string
-			for _, item := range strings.Split(rawPriority, ",") {
-				if cleaned := strings.TrimSpace(item); cleaned != "" {
-					parts = append(parts, cleaned)
-				}
-			}
-			if len(parts) > 0 {
-				dsSearchPriority = parts
-			}
-		}
-		configureSearch(&dsCfg, dsSearchMode, dsSearchPriority)
+		configureSearch(&dsCfg)
 		models = append(models, dsCfg)
 	}
 	if oaOAuthEnabled || oaKey != "" {
@@ -304,10 +291,33 @@ func resolveConfig(opts launchOptions, getenv func(string) string, logger *slog.
 			EnableLocalCompaction: true,
 			Thinking:              tukamodel.ThinkingRequest{Level: oc.MainThinking(), PreserveItems: true},
 		}
-		configureSearch(&cfg, oc.WebSearchMode, oc.WebSearchPriority)
+		configureSearch(&cfg)
 		models = append(models, cfg)
 	}
 
+	for _, c := range fileCfg.ThirdPartyResponses {
+		if c.APIKey == "" {
+			continue
+		}
+		maxInput := c.MaxInputTokens
+		if maxInput <= 0 {
+			maxInput = openairesponses.DefaultMaxContextTokens
+		}
+		cfg := harness.ModelConfig{
+			ID: c.ID, Provider: harness.ProviderThirdPartyResponses, DisplayName: c.Name,
+			BaseURL: c.BaseURL, Model: c.Model, APIKey: c.APIKey,
+			MaxOutputTokens: positiveOrDefault32(c.MaxOutputTokens, agentapp.DefaultMaxOutputTokens),
+			MaxInputTokens:  maxInput, InputLimitOverride: c.MaxInputTokens,
+			TriggerRatio: triggerRatio, CompactionMode: compactionMode,
+			EventRetentionSize: retentionOverride, EnableLocalCompaction: true,
+			Thinking: tukamodel.ThinkingRequest{Level: c.ThinkingLevel, PreserveItems: true},
+		}
+		if cfg.Thinking.Level == "" {
+			cfg.Thinking.Level = tukamodel.ThinkingAuto
+		}
+		configureSearch(&cfg)
+		models = append(models, cfg)
+	}
 	models = presentationModels(models)
 
 	// Persisted config.json defaultModel takes precedence over TUKA_DEFAULT_MODEL,
@@ -432,17 +442,19 @@ func resolveConfig(opts launchOptions, getenv func(string) string, logger *slog.
 			overridden = append(overridden, name)
 		}
 	}
-	cfg := harness.Config{EnvironmentOverrides: overridden,
-		AppName:             appName,
-		AgentName:           "tuka_general_agent",
-		Description:         description,
-		Instruction:         instruction,
-		Logger:              logger,
-		DataDir:             absDataDir,
-		ConfigPath:          configPath,
-		Version:             "0.2.0",
-		Headless:            headless,
-		PauseArtifactWrites: pauseWrites,
+	cfg := harness.Config{
+		EnvironmentOverrides: overridden,
+		WebSearch:            search,
+		AppName:              appName,
+		AgentName:            "tuka_general_agent",
+		Description:          description,
+		Instruction:          instruction,
+		Logger:               logger,
+		DataDir:              absDataDir,
+		ConfigPath:           configPath,
+		Version:              "0.2.0",
+		Headless:             headless,
+		PauseArtifactWrites:  pauseWrites,
 		Isolation: harness.IsolationConfig{
 			DatabasePath:   filepath.Join(absDataDir, "sessions", "tuka.db"),
 			WorkspaceDir:   absWorkspaceDir,

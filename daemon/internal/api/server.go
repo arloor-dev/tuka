@@ -79,6 +79,7 @@ const MinimumInternalAPIKeyBytes = 32
 // RuntimeSnapshot is immutable after publication. A turn takes one snapshot
 // before selecting a provider and keeps its runner through the entire stream.
 type RuntimeSnapshot struct {
+	WebSearch         localsettings.SearchView
 	Runtimes          map[string]ModelRuntime
 	Models            []string
 	DefaultModel      string
@@ -184,6 +185,7 @@ type scheduleAPI interface {
 }
 
 type ModelRuntime struct {
+	DisplayName    string
 	Runner         *runner.Runner
 	MainLLM        *adkbridge.Bridge
 	TitleGenerator *TitleGenerator
@@ -1737,7 +1739,7 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 		}
 	}
 	if len(live.Runtimes) == 0 {
-		writeError(w, http.StatusBadRequest, "no_models_configured", "尚未配置模型凭据，请先在设置中配置 DeepSeek、OpenCode Go、OpenAI、Grok 或 GCP Gemini")
+		writeError(w, http.StatusBadRequest, "no_models_configured", "尚未配置模型凭据，请先在设置中配置 DeepSeek、OpenCode Go、OpenAI、Grok、GCP Gemini 或三方 Responses API")
 		return
 	}
 	modelRuntime := live.Runtimes[selectedModel]
@@ -1746,7 +1748,8 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 	if input.ChatModel != nil {
 		choice = *input.ChatModel
 	}
-	if selectedModel == "opencode-go" && choice.ID != "" && choice.ThinkingLevel == "" {
+	dynamic := model.IsResponsesConnection(selectedModel)
+	if (selectedModel == "opencode-go" || dynamic) && choice.ID != "" && choice.ThinkingLevel == "" {
 		choice.ThinkingLevel = model.ThinkingAuto
 	}
 	if !choice.valid(runContext, modelRuntime.MainLLM) {
@@ -1759,9 +1762,13 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 	}
 	var catalog modelCatalog
 	var budget adkbridge.TurnBudget
-	if selectedModel == "opencode-go" {
+	if selectedModel == "opencode-go" || dynamic {
 		catalog = s.cfg.ModelCatalogs.runtimeCatalog(runContext, modelRuntime)
 		budget = catalog.budgetFor(modelRuntime, turnChoice.ID)
+		if dynamic && input.ChatModel != nil && choice.ID != "" && choice.ID != bridgeChatDefaults(modelRuntime.MainLLM).ID && catalog.lookup(choice.ID) == nil {
+			writeError(w, 400, "invalid_argument", "当前连接的目录中不存在该模型")
+			return
+		}
 		if input.ChatModel != nil && !budget.SupportsThinking(choice.ThinkingLevel) {
 			writeError(w, http.StatusBadRequest, "invalid_argument", "该模型不支持所选思考强度，请重新选择或使用模型默认")
 			return
@@ -1777,7 +1784,7 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 	imageParts := make([]*genai.Part, 0, len(input.Images))
 	if len(input.Images) > 0 {
 		if budget.TextOnly {
-			writeError(w, http.StatusBadRequest, "unsupported_capability", "该 OpenCode Go 模型未声明图片支持，请切换至支持图片的模型")
+			writeError(w, http.StatusBadRequest, "unsupported_capability", "该模型未声明图片支持，请切换至支持图片的模型")
 			return
 		}
 		var totalBytes int64
@@ -2008,7 +2015,7 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 			last, _ = v.(string)
 		}
 		old := cmp.Or(previous.ID, last, defaults.ID)
-		if selectedModel != "opencode-go" {
+		if selectedModel != "opencode-go" && !dynamic {
 			catalog = s.cfg.ModelCatalogs.runtimeCatalog(runContext, modelRuntime)
 			budget.Limits = catalog.limitsFor(modelRuntime, target)
 		}
@@ -2261,7 +2268,13 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 		}
 		if rt := live.Runtimes[name]; rt.MainLLM != nil {
 			defaults := bridgeChatDefaults(rt.MainLLM)
-			entry["chatModel"] = s.chatModelView(r.Context(), live, rt.MainLLM, defaults)
+			chat := s.chatModelView(r.Context(), live, rt.MainLLM, defaults)
+			entry["chatModel"] = chat
+			if model.IsResponsesConnection(name) {
+				entry["displayName"] = rt.DisplayName
+				entry["providerType"] = model.ProviderThirdPartyResponses
+				entry["supportsImages"] = chat["supportsImages"]
+			}
 			if name == "opencode-go" {
 				entry["supportsImages"] = s.cfg.ModelCatalogs.cachedCatalog(rt).openCodeImages(defaults.ID)
 			}
@@ -2274,8 +2287,11 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func modelSupportsImages(model string) bool {
-	switch model {
+func modelSupportsImages(id string) bool {
+	if model.IsResponsesConnection(id) {
+		return true
+	}
+	switch id {
 	case "openai", "grok", "deepseek", "gemini", "opencode-go":
 		return true
 	default:

@@ -67,7 +67,7 @@ func buildModelStack(
 	hardInputTokens := modelCfg.MaxInputTokens
 
 	switch modelCfg.Provider {
-	case ProviderOpenAI, ProviderOpenCodeGo:
+	case ProviderOpenAI, ProviderOpenCodeGo, ProviderThirdPartyResponses:
 		if modelCfg.Provider == ProviderOpenCodeGo {
 			modelCfg.BaseURL = openairesponses.OpenCodeGoBaseURL
 			if modelName == "" {
@@ -91,6 +91,15 @@ func buildModelStack(
 		}
 		if modelCfg.Provider == ProviderOpenCodeGo {
 			profile := openairesponses.OpenCodeGoProfile()
+			openAICfg.Profile = &profile
+		} else if modelCfg.Provider == ProviderThirdPartyResponses {
+			if modelCfg.APIKey == "" || modelCfg.APIKeyResolver != nil || modelCfg.OpenAIOAuth {
+				return configuredModelStack{}, fmt.Errorf("third party connection requires its own API key")
+			}
+			if mainThinking.Level == "" {
+				mainThinking.Level = tukamodel.ThinkingAuto
+			}
+			profile := openairesponses.ThirdPartyResponsesProfile(modelCfg.ID)
 			openAICfg.Profile = &profile
 		} else if modelCfg.OpenAIOAuth {
 			profile := openairesponses.OpenAIOAuthProfile()
@@ -258,7 +267,10 @@ func buildModelStack(
 		// Multi-step workers need the same provider continuation state as the main agent.
 		Thinking: tukamodel.ThinkingRequest{Level: tukamodel.ThinkingLow, PreserveItems: true},
 	}
-	if providerID == ProviderOpenCodeGo {
+	if modelCfg.Provider == ProviderThirdPartyResponses {
+		compactionLLM.Thinking.Level = tukamodel.ThinkingAuto
+	}
+	if providerID == ProviderOpenCodeGo || modelCfg.Provider == ProviderThirdPartyResponses {
 		// Omit effort by default. The worker's catalog snapshot can opt it into low.
 		auxiliaryLLM.Thinking.Level = tukamodel.ThinkingAuto
 		subagentLLM.Thinking.Level = tukamodel.ThinkingAuto

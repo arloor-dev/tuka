@@ -19,11 +19,12 @@ import (
 )
 
 const (
-	ProviderOpenCodeGo = "opencode-go"
-	ProviderOpenAI     = "openai"
-	ProviderDeepSeek   = "deepseek"
-	ProviderGrok       = "grok"
-	ProviderGemini     = "gemini"
+	ProviderThirdPartyResponses = tukamodel.ProviderThirdPartyResponses
+	ProviderOpenCodeGo          = "opencode-go"
+	ProviderOpenAI              = "openai"
+	ProviderDeepSeek            = "deepseek"
+	ProviderGrok                = "grok"
+	ProviderGemini              = "gemini"
 
 	defaultAddr            = "127.0.0.1:18789"
 	defaultSSEWriteTimeout = 30 * time.Second
@@ -38,6 +39,7 @@ type Config struct {
 	// ResolveSettings maps a proposed file to effective options. Nil for static embedders.
 	ResolveSettings      func(localsettings.FileConfig) (Config, error)
 	EnvironmentOverrides []string
+	WebSearch            localsettings.SearchView
 	AppName              string
 	AgentName            string
 	Description          string
@@ -75,6 +77,7 @@ type IsolationConfig struct {
 
 // ModelConfig describes one locked conversation provider.
 type ModelConfig struct {
+	DisplayName            string
 	ID                     string
 	Provider               string
 	Model                  string

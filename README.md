@@ -63,7 +63,7 @@
 - **自选行情与无感应用更新**：底部四栏导航（人气榜、实时行情、AI 助手、设置）；实时行情内置在客户端直连东方财富/腾讯/新浪公开接口，不经过后端，自选股支持拖拽排序；配套 Rust Axum 实现的 `android-bff` 提供登录鉴权（30 天滑动续期）、自选同步、人气榜以及基于 GitHub Releases 的应用内 APK 自动检查与覆盖安装。
 
 ### 4. 多模型引擎与规则/技能体系（`daemon/`）
-- **多模型提供商**：支持 **DeepSeek**（文字与图片统一使用 `deepseek-flash`）、**[OpenCode Go](docs/local-development.md#opencode-go)**（默认 `deepseek-v4.1-flash`）、**OpenAI（Responses API）**、**Grok（xAI）** 与 **Google Gemini（Vertex AI / Google AI Studio）**；内置瞬态故障与限流自动指数退避重试、上下文自动压缩、联网搜索及新建任务级模型切换。
+- **多模型提供商**：支持 **DeepSeek**（文字与图片统一使用 `deepseek-flash`）、**[OpenCode Go](docs/local-development.md#opencode-go)**（默认 `deepseek-v4.1-flash`）、**OpenAI（Responses API）**、**Grok（xAI）** 与 **Google Gemini（Vertex AI / Google AI Studio）**。也可同时保存多套[三方 Responses API 连接](docs/local-development.md#三方-responses-api)，按连接独立选择模型与思考强度，和 DeepSeek、OpenCode Go 共用可排序的联网搜索来源。内置瞬态故障与限流自动指数退避重试、上下文自动压缩、联网搜索及新建任务级模型切换。
 - **工作区规则快照**：首轮加载用户级和项目祖先目录的指导文件与本地 Skill 元数据。后续运行复用快照，检测到绑定目录或上下文压缩标记变化时才重新扫描。修改规则后，可新建会话或让 Agent 按需读取文件。
 - **渐进式本地与内置 Skills**：自动发现用户与工作区下的 `.tuka/skills`、`.agents/skills`、`.codex/skills`（支持符号链接，遵循「项目 > 用户、`.tuka` > `.agents` > `.codex`」覆盖），仅注入名称与描述，按需加载正文与辅助资源。
 
@@ -408,6 +408,7 @@ Windows 下将 `command` 替换为本机 `tukad.exe` 的绝对路径，或运行
 | [部署、发版与运维指南](docs/deployment.md) | 生产路由拓扑、WSL Buildx 规范、Web / Android BFF 部署、Android APK 发版与 Argo CD 同步 |
 | [工作台、规则体系与技能指南](docs/workbench-and-context.md) | 三栏工作台操作、Project 快照、排队与实时引导、`ask_user`、`AGENTS.md`/`TUKA.md` 与 Skills 覆盖规则、托盘与自启 |
 | [会话工作产物](docs/work-artifacts.md) | Plan 模式、方案修订与跨会话复用、Todo 进度条 |
+| [三方模型 Provider 多厂商回放指南与接入规范](docs/model-provider-replay.md) | Responses 网关和原生 Gemini 的推理项、工具签名、参数兼容与回归验证 |
 | [上下文压缩机制与配置](docs/context-compaction.md) | 压缩触发条件、缓存前缀、前台与闲时压缩 |
 | [桌面时间线性能](docs/desktop-timeline-performance.md) | 长会话渲染、滚动行为与性能验证 |
 | [后台桌面自动化](docs/background-automation.md) | macOS 后台操作的能力边界、回读与失败处理 |

@@ -13,6 +13,10 @@ pub struct ModelsResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelInfo {
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub provider_type: String,
     pub name: String,
     #[serde(default)]
     pub chat_model: Option<ChatModel>,
@@ -462,6 +466,8 @@ pub struct ProviderCatalog {
 #[serde(rename_all = "camelCase")]
 pub struct ProviderModel {
     #[serde(default)]
+    pub advertised_default_thinking: String,
+    #[serde(default)]
     pub supports_images: Option<bool>,
     #[serde(default)]
     pub aliases: Vec<String>,
@@ -861,6 +867,10 @@ pub struct CodexUsageSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct PublicSettings {
+    #[serde(default)]
+    pub third_party_responses: Vec<ResponsesConnection>,
+    #[serde(default)]
+    pub web_search: SearchView,
     #[serde(default)]
     pub environment_overrides: Vec<String>,
     #[serde(default)]
@@ -1472,5 +1482,38 @@ pub struct TokenLimits {
     #[serde(default)]
     pub input_token_limit: u64,
     #[serde(default)]
+    pub output_token_limit: u64,
+    #[serde(default)]
     pub context_window: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ResponsesConnection {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    pub model: String,
+    pub thinking_level: String,
+    pub has_api_key: bool,
+    pub max_input_tokens: u64,
+    pub max_output_tokens: u64,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SearchSource {
+    pub id: String,
+    pub enabled: bool,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SearchPolicy {
+    pub sources: Vec<SearchSource>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct SearchView {
+    pub sources: Vec<SearchSource>,
+    pub active: String,
+    pub unified: bool,
+    pub available: Option<Vec<String>>,
+    pub legacy: std::collections::HashMap<String, SearchPolicy>,
 }

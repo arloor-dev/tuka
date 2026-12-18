@@ -51,6 +51,8 @@ func TestLocalModelCatalog(t *testing.T) {
 	}{
 		{`{"provider":"deepseek"}`, local, 200, `"thinkingLevels":["off","low","high","max"]`},
 		{`{"provider":"openai"}`, remote, 403, ""},
+		{`{"provider":"third-party-responses","apiKey":"draft-key","baseUrl":"https://gateway.invalid/v1"}`, remote, 403, ""},
+		{`{"provider":"responses-00000000000000000000000000000000","baseUrl":"https://gateway.invalid/v1","apiKey":"draft-key"}`, local, 400, ""},
 		{`{"provider":"invalid"}`, local, 400, ""},
 		{`{"provider":"openai","apiKey":"draft-key"}`, local, 502, ""},
 		{`{"provider":"openai"}`, local, 200, `"thinkingLevels":["off","minimal","high"]`},
@@ -578,5 +580,45 @@ func TestOpenCodeGoCatalogAndLocalUsage(t *testing.T) {
 	}
 	if !strings.Contains(selected, `"catalogProvider":"opencode-go"`) || !strings.Contains(selected, `"thinkingLevels":["high","max"]`) || catalogCalls.Load() != 1 || usageCalls.Load() != 3 {
 		t.Fatalf("switch/cache mismatch: catalogs=%d usage=%d", catalogCalls.Load(), usageCalls.Load())
+	}
+}
+
+func TestResponsesConnectionCatalogIsolation(t *testing.T) {
+	cache := NewModelCatalogs(filepath.Join(t.TempDir(), "config.json"))
+	runtimes := map[string]ModelRuntime{}
+	for i, effort := range []string{"high", "minimal"} {
+		id := "responses-" + strings.Repeat(fmt.Sprint(i), 32)
+		credential := "fixture-" + effort
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") != "Bearer "+credential || r.URL.Path != "/v1/models" {
+				t.Error("bad credentials or URL")
+			}
+			fmt.Fprintf(w, `{"data":[{"id":"org/same:model","context_length":77777,"reasoning":{"supported_efforts":[%q]}}]}`, effort)
+		}))
+		defer srv.Close()
+		profile := openairesponses.ThirdPartyResponsesProfile(id)
+		base := srv.URL + "/v1"
+		backend, err := openairesponses.New(openairesponses.Config{Profile: &profile, BaseURL: base, Model: "org/same:model", APIKey: func(context.Context) (string, error) { return credential, nil }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		runtimes[id] = ModelRuntime{MainLLM: &adkbridge.Bridge{Backend: backend, DefaultModel: "org/same:model"}, CatalogProfile: func() CatalogProfile { return NewCatalogProfile(id, credential, base, "", "", "") }}
+	}
+	cache.Activate(runtimes)
+	for id, rt := range runtimes {
+		b := cache.RuntimeBudget(t.Context(), rt, "org/same:model")
+		if b.Limits.Context != 77777 || !b.TextOnly || b.SupportsThinking("high") != strings.HasSuffix(id, "0") || b.SupportsThinking("minimal") != strings.HasSuffix(id, "1") || cache.RuntimeBudget(t.Context(), rt, "missing").SupportsThinking("low") {
+			t.Fatal("catalogs mixed")
+		}
+	}
+	cache.Activate(nil)
+	for id, rt := range runtimes {
+		p := rt.CatalogProfile()
+		cache.mu.Lock()
+		cache.storeLocked(id, p, cachedCatalog{Identity: p.identity})
+		cache.mu.Unlock()
+		if _, err := os.Stat(filepath.Join(cache.dir, id+".json")); !os.IsNotExist(err) {
+			t.Fatal("retired identity repopulated disk cache")
+		}
 	}
 }

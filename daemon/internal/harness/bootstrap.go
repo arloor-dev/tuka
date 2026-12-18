@@ -27,6 +27,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/hitl"
 	"github.com/arloor/tuka/daemon/internal/localmedia"
 	"github.com/arloor/tuka/daemon/internal/localsettings"
+	"github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/openaioauth"
 	"github.com/arloor/tuka/daemon/internal/processsandbox"
 	tukaruntime "github.com/arloor/tuka/daemon/internal/runtime"
@@ -449,6 +450,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 	if err := app.feishu.prepare(nil, first); err != nil {
 		return app, err
 	}
+	catalogs.Activate(first.Runtimes)
 	app.live.Store(first)
 	questionBroker.AddHooks(hitl.Hooks{OnRequested: func(q hitl.PendingQuestion) {
 		if ch := app.live.Load().feishu; ch != nil {
@@ -873,6 +875,9 @@ func validateConfig(cfg Config) error {
 			return fmt.Errorf("duplicate model id %q", id)
 		}
 		seen[id] = struct{}{}
+		if modelCfg.Provider == ProviderThirdPartyResponses && (!model.IsResponsesConnection(id) || !model.ValidResponsesModel(modelCfg.Model) || modelCfg.BaseURL == "" || strings.TrimSpace(modelCfg.DisplayName) == "") {
+			return fmt.Errorf("invalid third-party Responses connection")
+		}
 		if modelCfg.Provider == ProviderOpenAI && modelCfg.OpenAIOAuth {
 			if cfg.Headless {
 				return fmt.Errorf("model %q ChatGPT OAuth is forbidden in headless mode", id)

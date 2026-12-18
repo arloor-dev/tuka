@@ -11,6 +11,23 @@ class AgentModelsTest {
     private val json = Json { ignoreUnknownKeys = true }
 
     @Test
+    fun `responses connections preserve identity and model hints`() {
+        val id = "responses-" + "a".repeat(32)
+        val info = json.decodeFromString<AgentModelInfo>(
+            """{"name":"$id","displayName":"Router","providerType":"third-party-responses","supportsImages":false}""",
+        )
+        assertEquals("Router", info.displayName)
+        assertEquals(id, info.name)
+        assertEquals("三方 Responses API", agentModelSubtitle(id))
+        assertTrue(agentModelIcon(id) != agentModelIcon(AGENT_MODEL_DEEPSEEK))
+        val option = json.decodeFromString<AgentModelOption>(
+            """{"id":"org/a:free","advertisedDefaultThinking":"high","defaultThinking":"auto"}""",
+        )
+        assertTrue(option.thinkingLevels.isEmpty())
+        assertEquals("自动（服务端默认 high）", agentThinkingLevelLabel(option.defaultThinking, option))
+    }
+
+    @Test
     fun `grok model exposes label icon and image capability`() {
         assertEquals("Grok", agentModelLabel(AGENT_MODEL_GROK))
         assertTrue(agentModelSupportsImages(AGENT_MODEL_GROK))

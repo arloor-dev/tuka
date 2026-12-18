@@ -259,12 +259,38 @@ impl ApiClient {
         struct Wrap {
             projects: Vec<Project>,
         }
-        let resp = self
-            .request(Method::GET, "/api/chat/projects")
-            .await?
-            .send()
-            .await?;
-        Ok(Self::check_json::<Wrap>(resp, None).await?.projects)
+        // A single failed bootstrap GET otherwise leaves only the synthetic default workspace.
+        let generation = self.generation();
+        let mut retry = self.remote.is_some();
+        loop {
+            let response = self
+                .request(Method::GET, "/api/chat/projects")
+                .await?
+                .timeout(SESSION_RPC_TIMEOUT)
+                .send()
+                .await;
+            let server_error = response
+                .as_ref()
+                .is_ok_and(|r| r.status().is_server_error());
+            let result = match response {
+                Ok(resp) => Self::check_json::<Wrap>(resp, None).await,
+                Err(err) => Err(err.into()),
+            };
+            let err = match result {
+                Ok(body) => return Ok(body.projects),
+                Err(err) => err,
+            };
+            if !retry
+                || !(server_error || err.is::<reqwest::Error>())
+                || !self.online()
+                || generation != self.generation()
+            {
+                return Err(err);
+            }
+            retry = false;
+            tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+            anyhow::ensure!(generation == self.generation(), "连接已变更，请刷新");
+        }
     }
 
     pub async fn save_project(&self, id: &str, name: &str, roots: &[String]) -> Result<Project> {

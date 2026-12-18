@@ -260,96 +260,103 @@ func TestChatModelValidation(t *testing.T) {
 	}
 }
 
-func TestOpenCodeGoSwitchChecksReplayedImagesBeforeCommit(t *testing.T) {
-	var calls atomic.Int32
-	transport := goGatewayTransport(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/inference/go/v1/models" {
-			fmt.Fprint(w, `{"data":[
+func TestResponsesSwitchChecksReplayedImagesBeforeCommit(t *testing.T) {
+	for _, profile := range []openairesponses.ProviderProfile{openairesponses.OpenCodeGoProfile(), openairesponses.ThirdPartyResponsesProfile("responses-" + strings.Repeat("a", 32))} {
+		t.Run(profile.ID, func(t *testing.T) {
+			var calls atomic.Int32
+			transport := goGatewayTransport(func(w http.ResponseWriter, r *http.Request) {
+				if profile.ThirdParty && r.URL.Path == "/v1/models" {
+					fmt.Fprint(w, `{"data":[{"id":"vision","input_modalities":["image","text"],"context_length":1000000},{"id":"text","reasoning_efforts":["high"],"context_length":1000000}]}`)
+					return
+				}
+				if r.URL.Path == "/inference/go/v1/models" {
+					fmt.Fprint(w, `{"data":[
 				{"id":"vision","type":"chat","modalities":{"input":["text","image/png"]},"go":{"monthly_usage":{"go":10}},"capabilities":{"tools":{"supported":true},"reasoning":{"supported":true}},"limit":{"context":1000000}},
 				{"id":"text","type":"chat","modalities":{"input":["text"]},"go":{"monthly_usage":{"go":10}},"capabilities":{"tools":{"supported":true},"reasoning":{"effort":["high","max"]}},"limit":{"context":1000000}}
 			]}`)
-			return
-		}
-		calls.Add(1)
-		var wire struct {
-			Model     string
-			Reasoning struct{ Effort string }
-			Input     json.RawMessage
-		}
-		if err := json.NewDecoder(r.Body).Decode(&wire); err != nil {
-			t.Error(err)
-			return
-		}
-		if wire.Model != "vision" || wire.Reasoning.Effort != "" || !strings.Contains(string(wire.Input), "input_image") || strings.Contains(string(wire.Input), "rejected-turn") {
-			t.Errorf("invalid request after switch: model=%s effort=%s", wire.Model, wire.Reasoning.Effort)
-		}
-		w.Header().Set("Content-Type", "text/event-stream")
-		emitResponsesEvent(t, w, "response.output_text.delta", map[string]any{"item_id": "msg", "output_index": 0, "delta": "ok"})
-		emitResponsesEvent(t, w, "response.completed", map[string]any{"response": map[string]any{"id": "resp", "model": wire.Model, "status": "completed", "output": []any{}}})
-	})
-	profile := openairesponses.OpenCodeGoProfile()
-	backend, err := openairesponses.New(openairesponses.Config{
-		Profile: &profile, Model: "vision", HTTPClient: &http.Client{Transport: transport},
-		APIKey: func(context.Context) (string, error) { return "fixture", nil },
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	// A legacy default may specify high even though this model has no selectable effort.
-	bridge := &adkbridge.Bridge{Backend: backend, DefaultModel: "vision", Thinking: model.ThinkingRequest{Level: model.ThinkingHigh}, ContextEstimator: &contextusage.Estimator{}}
-	root, err := llmagent.New(llmagent.Config{Name: "test_agent", Model: bridge})
-	if err != nil {
-		t.Fatal(err)
-	}
-	services, err := runtime.NewPersistentServices(t.Context(), filepath.Join(t.TempDir(), "chat.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer services.Close()
-	run, err := runner.New(runner.Config{AppName: "tuke", Agent: root, SessionService: services.Sessions})
-	if err != nil {
-		t.Fatal(err)
-	}
-	server, err := NewServer(Config{AppName: "tuke", Sessions: services.Sessions, InternalAPIKey: testInternalAPIKey, DefaultModel: "opencode-go",
-		Runtimes: map[string]ModelRuntime{"opencode-go": {Runner: run, MainLLM: bridge}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	send := func(body string) string {
-		t.Helper()
-		req := httptest.NewRequest(http.MethodPost, "/api/chat/run_sse", strings.NewReader(body))
-		setTestIdentity(req, "user")
-		rec := httptest.NewRecorder()
-		server.ServeHTTP(rec, req)
-		if rec.Code != 200 {
-			t.Fatal(rec.Body.String())
-		}
-		return rec.Body.String()
-	}
-	image := base64.StdEncoding.EncodeToString(testPNG(t, 2, 2))
-	first := send(fmt.Sprintf(`{"message":"image","images":[{"name":"a.png","mimeType":"image/png","data":%q}]}`, image))
-	var started struct{ SessionID string }
-	if err := json.Unmarshal(parseSSE(t, []byte(first))[0].Data, &started); err != nil || started.SessionID == "" || strings.Contains(first, "event: error") {
-		t.Fatal(first)
-	}
-	for _, explicit := range []bool{true, false} {
-		selection := `,"chatModel":{"id":"text","thinkingLevel":"high"}`
-		if !explicit {
-			// A conversation following settings must also validate an implicit switch.
-			bridge.SetDefaults("text", model.ThinkingHigh)
-			selection = ""
-		}
-		text := send(fmt.Sprintf(`{"sessionId":%q,"message":"rejected-turn"%s}`, started.SessionID, selection))
-		if calls.Load() != 1 || !strings.Contains(text, `"code":"model_switch_context_exceeded"`) ||
-			!strings.Contains(text, "包含图片") || !strings.Contains(text, `"previousModel":"vision"`) || strings.Contains(text, "rejected-turn") {
-			t.Fatal(text)
-		}
-	}
-	last := send(fmt.Sprintf(`{"sessionId":%q,"message":"continue","chatModel":{"id":"vision"}}`, started.SessionID))
-	if strings.Contains(last, "event: error") {
-		t.Fatal(last)
-	}
-	if calls.Load() != 2 {
-		t.Fatalf("got %d upstream calls", calls.Load())
+					return
+				}
+				calls.Add(1)
+				var wire struct {
+					Model     string
+					Reasoning struct{ Effort string }
+					Input     json.RawMessage
+				}
+				if err := json.NewDecoder(r.Body).Decode(&wire); err != nil {
+					t.Error(err)
+					return
+				}
+				if wire.Model != "vision" || wire.Reasoning.Effort != "" || !strings.Contains(string(wire.Input), "input_image") || strings.Contains(string(wire.Input), "rejected-turn") {
+					t.Errorf("invalid request after switch: model=%s effort=%s", wire.Model, wire.Reasoning.Effort)
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				emitResponsesEvent(t, w, "response.output_text.delta", map[string]any{"item_id": "msg", "output_index": 0, "delta": "ok"})
+				emitResponsesEvent(t, w, "response.completed", map[string]any{"response": map[string]any{"id": "resp", "model": wire.Model, "status": "completed", "output": []any{}}})
+			})
+			backend, err := openairesponses.New(openairesponses.Config{
+				BaseURL: "https://gateway.invalid/v1", Profile: &profile, Model: "vision", HTTPClient: &http.Client{Transport: transport},
+				APIKey: func(context.Context) (string, error) { return "fixture", nil },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// A legacy default may specify high even though this model has no selectable effort.
+			bridge := &adkbridge.Bridge{Backend: backend, DefaultModel: "vision", Thinking: model.ThinkingRequest{Level: model.ThinkingHigh}, ContextEstimator: &contextusage.Estimator{}}
+			root, err := llmagent.New(llmagent.Config{Name: "test_agent", Model: bridge})
+			if err != nil {
+				t.Fatal(err)
+			}
+			services, err := runtime.NewPersistentServices(t.Context(), filepath.Join(t.TempDir(), "chat.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer services.Close()
+			run, err := runner.New(runner.Config{AppName: "tuke", Agent: root, SessionService: services.Sessions})
+			if err != nil {
+				t.Fatal(err)
+			}
+			server, err := NewServer(Config{AppName: "tuke", Sessions: services.Sessions, InternalAPIKey: testInternalAPIKey, DefaultModel: profile.ID,
+				Runtimes: map[string]ModelRuntime{profile.ID: {Runner: run, MainLLM: bridge}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			send := func(body string) string {
+				t.Helper()
+				req := httptest.NewRequest(http.MethodPost, "/api/chat/run_sse", strings.NewReader(body))
+				setTestIdentity(req, "user")
+				rec := httptest.NewRecorder()
+				server.ServeHTTP(rec, req)
+				if rec.Code != 200 {
+					t.Fatal(rec.Body.String())
+				}
+				return rec.Body.String()
+			}
+			image := base64.StdEncoding.EncodeToString(testPNG(t, 2, 2))
+			first := send(fmt.Sprintf(`{"message":"image","images":[{"name":"a.png","mimeType":"image/png","data":%q}]}`, image))
+			var started struct{ SessionID string }
+			if err := json.Unmarshal(parseSSE(t, []byte(first))[0].Data, &started); err != nil || started.SessionID == "" || strings.Contains(first, "event: error") {
+				t.Fatal(first)
+			}
+			for _, explicit := range []bool{true, false} {
+				selection := `,"chatModel":{"id":"text","thinkingLevel":"high"}`
+				if !explicit {
+					// A conversation following settings must also validate an implicit switch.
+					bridge.SetDefaults("text", model.ThinkingHigh)
+					selection = ""
+				}
+				text := send(fmt.Sprintf(`{"sessionId":%q,"message":"rejected-turn"%s}`, started.SessionID, selection))
+				if calls.Load() != 1 || !strings.Contains(text, `"code":"model_switch_context_exceeded"`) ||
+					!strings.Contains(text, "包含图片") || !strings.Contains(text, `"previousModel":"vision"`) || strings.Contains(text, "rejected-turn") {
+					t.Fatal(text)
+				}
+			}
+			last := send(fmt.Sprintf(`{"sessionId":%q,"message":"continue","chatModel":{"id":"vision"}}`, started.SessionID))
+			if strings.Contains(last, "event: error") {
+				t.Fatal(last)
+			}
+			if calls.Load() != 2 {
+				t.Fatalf("got %d upstream calls", calls.Load())
+			}
+		})
 	}
 }

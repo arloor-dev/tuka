@@ -1,8 +1,79 @@
 use super::*;
 use crate::ui::settings_view::thinking_level_label;
 
+// Keep the large-directory filter local to the dialog; typing should not
+// rebuild the workspace or clone the provider's catalog.
+struct ModelSearch {
+    query: Entity<InputState>,
+    _change: Subscription,
+    catalog: Arc<ProviderCatalog>,
+    provider: String,
+    choose: Rc<dyn Fn(ChatModel, &mut App)>,
+}
+
+impl Render for ModelSearch {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let query = self.query.read(cx).value().trim().to_lowercase();
+        let hover = cx.theme().secondary;
+        let mut rows = v_flex()
+            .id("model-results")
+            .max_h(px(320.))
+            .overflow_y_scroll()
+            .gap_1();
+        let mut count = 0;
+        for (i, m) in self.catalog.models.iter().enumerate() {
+            if !query.is_empty()
+                && !m.id.to_lowercase().contains(&query)
+                && !m.name.to_lowercase().contains(&query)
+            {
+                continue;
+            }
+            count += 1;
+            if count > 60 {
+                rows = rows.child("请缩小筛选范围查看更多模型");
+                break;
+            }
+            let choose = self.choose.clone();
+            let choice = ChatModel {
+                id: m.id.clone(),
+                catalog_provider: self.provider.clone(),
+                thinking_level: "auto".into(),
+                thinking_levels: m.thinking_levels.clone(),
+            };
+            let label = if m.name.is_empty() || m.name == m.id {
+                m.id.clone()
+            } else {
+                format!("{} · {}", m.id, m.name)
+            };
+            rows = rows.child(
+                div()
+                    .id(("result", i))
+                    .px_2()
+                    .py_1()
+                    .cursor_pointer()
+                    .truncate()
+                    .hover(move |el| el.bg(hover))
+                    .child(label)
+                    .on_click(move |_, window, cx| {
+                        window.close_dialog(cx);
+                        choose(choice.clone(), cx);
+                    }),
+            );
+        }
+        if count == 0 {
+            rows = rows.child("没有匹配的模型")
+        }
+        v_flex()
+            .gap_2()
+            .text_sm()
+            .child(Input::new(&self.query))
+            .child(rows)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ChatModels {
+    pub names: HashMap<String, String>,
     pub defaults: HashMap<String, ChatModel>,
     pub selection: Option<ChatModel>,
     pub dirty: bool,
@@ -15,6 +86,15 @@ pub(super) struct ChatModels {
 }
 
 impl ChatModels {
+    pub fn label(&self, provider: &str) -> String {
+        self.names.get(provider).cloned().unwrap_or_else(|| {
+            if provider.starts_with("responses-") {
+                "三方 Responses API（不可用）".into()
+            } else {
+                model_display_name(provider)
+            }
+        })
+    }
     pub fn invalidate(&mut self, provider: &str) {
         self.catalogs.remove(provider);
         self.workers.remove(provider);
@@ -42,8 +122,14 @@ impl ChatModels {
     pub(super) fn supports_images(&self, provider: &str) -> Option<bool> {
         let default = self.defaults.get(provider)?;
         let current = self.effective(default);
-        self.catalogs.get(&default.catalog_provider)?
-            .model(&current.id)?.supports_images
+        let images = self
+            .catalogs
+            .get(&default.catalog_provider)
+            .and_then(|cat| cat.model(&current.id))
+            .and_then(|m| m.supports_images);
+        images.or_else(|| {
+            (provider.starts_with("responses-") && current.id != default.id).then_some(false)
+        })
     }
 
     fn effective<'a>(&'a self, default: &'a ChatModel) -> &'a ChatModel {
@@ -59,33 +145,29 @@ impl TukaApp {
     // account change also prevents late responses from updating the new menu.
     pub(super) fn sync_chat_catalogs(&mut self, cx: &mut Context<Self>) {
         let models = &mut self.chat_models;
-        let sources: Vec<_> = [
-            "openai",
-            "openaiOAuth",
-            "grok",
-            "opencode-go",
-            "gemini",
-            "googleAiStudio",
-            "deepseek",
-        ]
-        .into_iter()
-        .filter(|source| {
-            models
-                .defaults
-                .values()
-                .any(|m| m.catalog_provider == *source)
-        })
-        .collect();
-        models.workers.retain(|s, _| sources.contains(&s.as_str()));
-        models.failed.retain(|s| sources.contains(&s.as_str()));
-        for source in sources {
+        let sources: std::collections::HashSet<_> = models
+            .defaults
+            .values()
+            .map(|m| m.catalog_provider.clone())
+            .filter(|s| !s.is_empty())
+            .collect();
+        models.workers.retain(|s, _| sources.contains(s));
+        models.failed.retain(|s| sources.contains(s));
+        models.catalogs.retain(|s, _| sources.contains(s));
+        for id in sources {
+            let source = id.as_str();
             if let Some(catalog) = models.catalogs.get(source)
                 && !self.keys_to_clear.contains(source)
-                && !self
-                    .settings_inputs
-                    .provider_connection_dirty(source, &self.settings, cx)
+                && (!MODEL_SOURCES.contains(&source)
+                    || !self
+                        .settings_inputs
+                        .provider_connection_dirty(source, &self.settings, cx))
             {
-                let picker = self.settings_inputs.pickers.entry(source).or_default();
+                let picker = self
+                    .settings_inputs
+                    .pickers
+                    .entry(source.to_owned())
+                    .or_default();
                 picker.catalog.get_or_insert_with(|| catalog.clone());
             }
             if models.workers.contains_key(source) {
@@ -93,12 +175,16 @@ impl TukaApp {
             }
             let api = self.api.clone();
             let rt = self.rt.clone();
+            let key = id.clone();
             let fetch = move |prefer_cache| {
+                let source = key.clone();
                 let api = api.clone();
-                rt.spawn(async move { api.discover_models(source, "", None, prefer_cache).await })
+                rt.spawn(async move { api.discover_models(&source, "", None, prefer_cache).await })
             };
             let mut request = fetch(true);
+            let key = id.clone();
             let worker = cx.spawn(async move |this, cx| {
+                let source = key.as_str();
                 loop {
                     let catalog = request.await.ok().and_then(Result::ok);
                     let delay = catalog
@@ -111,14 +197,18 @@ impl TukaApp {
                                 models.failed.remove(source);
                                 let catalog = Arc::new(catalog);
                                 if !this.keys_to_clear.contains(source)
-                                    && !this.settings_inputs.provider_connection_dirty(
-                                        source,
-                                        &this.settings,
-                                        cx,
-                                    )
+                                    && (!MODEL_SOURCES.contains(&source)
+                                        || !this.settings_inputs.provider_connection_dirty(
+                                            source,
+                                            &this.settings,
+                                            cx,
+                                        ))
                                 {
-                                    let picker =
-                                        this.settings_inputs.pickers.entry(source).or_default();
+                                    let picker = this
+                                        .settings_inputs
+                                        .pickers
+                                        .entry(source.to_owned())
+                                        .or_default();
                                     if picker.pending.is_none() {
                                         picker.catalog = Some(catalog.clone());
                                         picker.error = None;
@@ -162,7 +252,7 @@ impl TukaApp {
                         .gap_1()
                         .text_xs()
                         .child(model_logo_icon(provider, cx).size(px(13.)))
-                        .child(model_display_name(provider))
+                        .child(models.label(provider))
                         .into_any_element(),
                 ]
             } else {
@@ -175,10 +265,19 @@ impl TukaApp {
         let failed = models.failed.contains(&source);
         let catalog = models.catalogs.get(&source).cloned();
         let option = catalog.as_ref().and_then(|c| c.model(&current.id));
-        let inferred = option.map_or(!fixed, |m| m.inferred);
-        let levels = option
-            .map_or(&current.thinking_levels, |m| &m.thinking_levels)
-            .clone();
+        let hint = option
+            .map(|m| m.advertised_default_thinking.clone())
+            .unwrap_or_default();
+        let inferred = option.map_or(!fixed && !source.starts_with("responses-"), |m| m.inferred);
+        let levels = match option {
+            Some(m) => m.thinking_levels.clone(),
+            None if source.starts_with("responses-")
+                && (catalog.is_some() || current.id != default.id) =>
+            {
+                vec![]
+            }
+            None => current.thinking_levels.clone(),
+        };
         let disabled = self.session_loading
             || self.models_loading
             || self.models_error.is_some()
@@ -186,10 +285,18 @@ impl TukaApp {
         let app = cx.weak_entity();
         let sid = self.current_vm.session_id.clone();
         let selected_provider = provider.to_owned();
+        let snapshot = catalog.clone();
         let choose = move |choice: ChatModel, cx: &mut App| {
             let _ = app.update(cx, |this, cx| {
                 if this.current_vm.session_id == sid
                     && this.selected_model == selected_provider
+                    && (!selected_provider.starts_with("responses-")
+                        || snapshot.as_ref().is_none_or(|old| {
+                            this.chat_models
+                                .catalogs
+                                .get(&selected_provider)
+                                .is_some_and(|current| Arc::ptr_eq(old, current))
+                        }))
                     && !this.session_loading
                 {
                     this.chat_models.select(choice);
@@ -210,11 +317,19 @@ impl TukaApp {
             default.id,
             thinking_level_label(&default.thinking_level)
         );
-        let provider_name = model_display_name(provider);
+        let provider_name = models.label(provider);
         let short_id = if id.chars().count() > 24 {
             format!("{}…", id.chars().take(23).collect::<String>())
         } else {
             id.clone()
+        };
+        let short_id = if locked && provider.starts_with("responses-") {
+            format!(
+                "{short_id} · {}",
+                provider_name.split(" · ").next().unwrap_or_default()
+            )
+        } else {
+            short_id
         };
         let model = Button::new("chat-model-id")
             .accessibility_id("tuka.chat.model-id")
@@ -293,7 +408,46 @@ impl TukaApp {
                 }
                 if let Some(catalog) = &catalog {
                     menu = menu.separator();
-                    for m in &catalog.models {
+                    if source.starts_with("responses-") && catalog.models.len() > 20 {
+                        let provider = source.clone();
+                        let options = catalog.clone();
+                        let on_select = choose_model.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(format!(
+                                "搜索全部 {} 个模型…",
+                                options.models.len()
+                            ))
+                            .on_click(move |_, window, cx| {
+                                let query = cx.new(|cx| {
+                                    InputState::new(window, cx).placeholder("按 ID 或名称筛选")
+                                });
+                                let view = cx.new(|cx| ModelSearch {
+                                    _change: cx.subscribe(
+                                        &query,
+                                        |_, _, event: &InputEvent, cx| {
+                                            if matches!(event, InputEvent::Change) {
+                                                cx.notify()
+                                            }
+                                        },
+                                    ),
+                                    query: query.clone(),
+                                    catalog: options.clone(),
+                                    provider: provider.clone(),
+                                    choose: Rc::new(on_select.clone()),
+                                });
+                                window.open_dialog(cx, move |dialog, _, _| {
+                                    dialog.title("选择模型").w(px(520.)).child(view.clone())
+                                });
+                                query.focus_handle(cx).focus(window, cx);
+                            }),
+                        );
+                    }
+                    let limit = if source.starts_with("responses-") {
+                        20
+                    } else {
+                        usize::MAX
+                    };
+                    for m in catalog.models.iter().take(limit) {
                         let choose = choose_model.clone();
                         let choice = ChatModel {
                             id: m.id.clone(),
@@ -315,7 +469,10 @@ impl TukaApp {
                 }
                 menu
             });
-        let current = current.clone();
+        let mut current = current.clone();
+        if provider.starts_with("responses-") && !levels.contains(&current.thinking_level) {
+            current.thinking_level = "auto".into();
+        }
         let effort = Button::new("chat-thinking-level")
             .accessibility_id("tuka.chat.thinking-level")
             .accessibility_label(format!(
@@ -333,7 +490,7 @@ impl TukaApp {
             .disabled(disabled)
             .dropdown_menu(move |mut menu, _, _| {
                 menu = menu.check_side(Side::Right).label(if inferred {
-                    "思考强度（推断）"
+                    "思考强度（推断，部分模型可能不支持）"
                 } else {
                     "思考强度"
                 });
@@ -346,7 +503,11 @@ impl TukaApp {
                     let mut choice = current.clone();
                     choice.thinking_level = level.to_string();
                     let label = if level == "auto" {
-                        thinking_level_label(level).to_string()
+                        if hint.is_empty() {
+                            "自动".to_owned()
+                        } else {
+                            format!("自动 · 服务端默认 {hint}")
+                        }
                     } else {
                         format!("{} · {level}", thinking_level_label(level))
                     };
@@ -367,20 +528,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn same_model_uses_each_connections_own_image_capability() {
+        let mut models = ChatModels::default();
+        for (id, images) in [("responses-a", true), ("responses-b", false)] {
+            models.defaults.insert(
+                id.into(),
+                ChatModel {
+                    id: "same".into(),
+                    catalog_provider: id.into(),
+                    ..Default::default()
+                },
+            );
+            let catalog=serde_json::from_value(json!({"defaultModel":"same","models":[{"id":"same","supportsImages":images,"defaultThinking":"auto","inferred":false}]})).unwrap();
+            models.catalogs.insert(id.into(), Arc::new(catalog));
+        }
+        assert_eq!(models.supports_images("responses-a"), Some(true));
+        assert_eq!(models.supports_images("responses-b"), Some(false));
+        models.select(ChatModel {
+            id: "unknown".into(),
+            ..Default::default()
+        });
+        assert_eq!(models.supports_images("responses-a"), Some(false));
+        models.invalidate("responses-a");
+        assert_eq!(models.supports_images("responses-b"), Some(false));
+    }
+
+    #[test]
     fn image_support_follows_the_selected_go_model() {
         let mut models = ChatModels::default();
-        models.defaults.insert("opencode-go".into(), ChatModel {
-            id: "flash".into(), catalog_provider: "opencode-go".into(), ..Default::default()
-        });
+        models.defaults.insert(
+            "opencode-go".into(),
+            ChatModel {
+                id: "flash".into(),
+                catalog_provider: "opencode-go".into(),
+                ..Default::default()
+            },
+        );
         let catalog = serde_json::from_value(json!({
             "defaultModel":"flash", "models":[
                 {"id":"flash","supportsImages":true,"defaultThinking":"high","inferred":false},
                 {"id":"text","supportsImages":false,"defaultThinking":"auto","inferred":false}
             ]
-        })).unwrap();
-        models.catalogs.insert("opencode-go".into(), Arc::new(catalog));
+        }))
+        .unwrap();
+        models
+            .catalogs
+            .insert("opencode-go".into(), Arc::new(catalog));
         assert_eq!(models.supports_images("opencode-go"), Some(true));
-        models.select(ChatModel { id: "text".into(), ..Default::default() });
+        models.select(ChatModel {
+            id: "text".into(),
+            ..Default::default()
+        });
         assert_eq!(models.supports_images("opencode-go"), Some(false));
     }
 

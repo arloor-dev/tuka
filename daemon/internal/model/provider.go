@@ -69,14 +69,15 @@ type Capabilities struct {
 }
 
 type ModelDescriptor struct {
-	SupportsImages  *bool         `json:"supports_images,omitempty"` // nil if the directory does not specify input modalities.
-	Aliases         []string      `json:"aliases,omitempty"`
-	DefaultThinking ThinkingLevel `json:"default_thinking,omitempty"`
-	InferredLevels  bool          `json:"inferred_levels,omitempty"`
-	ID              string        `json:"id"`
-	DisplayName     string        `json:"display_name,omitempty"`
-	Capabilities    Capabilities  `json:"capabilities"`
-	TokenLimits     TokenLimits   `json:"token_limits,omitzero"` // Advertised limits only, not local defaults.
+	AdvertisedDefaultThinking ThinkingLevel `json:"advertised_default_thinking,omitempty"`
+	SupportsImages            *bool         `json:"supports_images,omitempty"` // nil if the directory does not specify input modalities.
+	Aliases                   []string      `json:"aliases,omitempty"`
+	DefaultThinking           ThinkingLevel `json:"default_thinking,omitempty"`
+	InferredLevels            bool          `json:"inferred_levels,omitempty"`
+	ID                        string        `json:"id"`
+	DisplayName               string        `json:"display_name,omitempty"`
+	Capabilities              Capabilities  `json:"capabilities"`
+	TokenLimits               TokenLimits   `json:"token_limits,omitzero"` // Advertised limits only, not local defaults.
 }
 
 type TokenLimits struct {
@@ -148,6 +149,7 @@ type PromptInputNormalizer interface {
 }
 
 type Message struct {
+	ReplayProvider  string          `json:"-"`
 	Role            string          `json:"role"`
 	Content         string          `json:"content,omitempty"`
 	Thinking        string          `json:"reasoning_content,omitempty"`

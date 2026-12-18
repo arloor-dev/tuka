@@ -513,12 +513,16 @@ impl TukaApp {
         cx.notify()
     }
 
-    pub fn close_instances_after_connect(&mut self, cx: &mut Context<Self>) {
-        self.banner_message = None;
-        if self.instances.visible && self.instances.form.is_none() {
-            self.close_instances(cx);
-        } else {
+    pub fn finish_instance_connection(&mut self, error: Option<String>, cx: &mut Context<Self>) {
+        // The user may have dismissed the picker or started editing while dialing.
+        if !self.instances.visible || self.instances.form.is_some() {
+            return;
+        }
+        if let Some(message) = error {
+            self.instances.notice = Some((NoticeTone::Danger, message));
             cx.notify();
+        } else {
+            self.close_instances(cx);
         }
     }
 
@@ -950,7 +954,7 @@ impl TukaApp {
                                             ));
                                             cx.notify()
                                         }
-                                        window_host::open(api, cx)
+                                        window_host::open(api, None, cx)
                                     });
                                 }
                             })
@@ -2270,13 +2274,11 @@ impl TukaApp {
                             .small()
                             .secondary()
                             .label(if is_window_open { "切换窗口" } else { "连接" })
-                            .on_click(cx.listener(move |a, _, _, cx| {
-                                if is_window_open {
-                                    a.close_instances(cx);
-                                }
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                let picker = cx.weak_entity();
                                 let profile = q.clone();
                                 // The connection updates this view, so wait for the listener to release it.
-                                cx.defer(move |cx| window_host::connect(profile, cx));
+                                cx.defer(move |cx| window_host::connect(profile, Some(picker), cx));
                             }))
                             .into_any_element()
                     };

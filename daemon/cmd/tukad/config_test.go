@@ -546,14 +546,14 @@ func TestLoadConfigDeepSeekWebSearchModesAndPriority(t *testing.T) {
 		}
 	})
 
-	t.Run("hosted mode follows default grok > openai > gemini priority", func(t *testing.T) {
+	t.Run("hosted mode follows default openai > gemini > grok priority", func(t *testing.T) {
 		dir := t.TempDir()
 		if err := localsettings.SaveFile(filepath.Join(dir, "config.json"), localsettings.FileConfig{
 			DeepSeek: localsettings.ProviderConfig{
 				APIKey:        "ds-key",
 				WebSearchMode: localsettings.DeepSeekWebSearchModeHosted,
 			},
-			OpenAI: localsettings.ProviderConfig{APIKey: "oa-key"},
+			Grok:   localsettings.ProviderConfig{APIKey: "gr-key"},
 			Gemini: localsettings.ProviderConfig{APIKey: "gm-key"},
 		}); err != nil {
 			t.Fatal(err)
@@ -563,8 +563,68 @@ func TestLoadConfigDeepSeekWebSearchModesAndPriority(t *testing.T) {
 			t.Fatal(err)
 		}
 		ds := findDeepSeek(t, cfg.Models)
-		if ds.DeepSeekNativeSearch || ds.WebSearchModel != harness.ProviderOpenAI {
-			t.Fatalf("expected openai ahead of gemini by default priority, got native=%v model=%q", ds.DeepSeekNativeSearch, ds.WebSearchModel)
+		if ds.DeepSeekNativeSearch || ds.WebSearchModel != harness.ProviderGemini {
+			t.Fatalf("expected gemini ahead of grok by default priority, got native=%v model=%q", ds.DeepSeekNativeSearch, ds.WebSearchModel)
+		}
+	})
+
+	t.Run("default unified order falls through deepseek_native > openai > gemini > grok", func(t *testing.T) {
+		const id = "responses-1234567890abcdef1234567890abcdef"
+		cases := []struct {
+			name   string
+			env    map[string]string
+			native bool
+			model  string
+		}{
+			{
+				name:   "all configured picks deepseek native",
+				env:    map[string]string{"DEEPSEEK_API_KEY": "ds", "OPENAI_API_KEY": "oa", "VERTEX_API_KEY": "gm", "GROK_API_KEY": "gr"},
+				native: true,
+			},
+			{
+				name:  "missing deepseek falls through to openai",
+				env:   map[string]string{"OPENAI_API_KEY": "oa", "VERTEX_API_KEY": "gm", "GROK_API_KEY": "gr"},
+				model: harness.ProviderOpenAI,
+			},
+			{
+				name:  "missing deepseek and openai falls through to gemini",
+				env:   map[string]string{"VERTEX_API_KEY": "gm", "GROK_API_KEY": "gr"},
+				model: harness.ProviderGemini,
+			},
+			{
+				name:  "only grok available falls through to grok",
+				env:   map[string]string{"GROK_API_KEY": "gr"},
+				model: harness.ProviderGrok,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				c := localsettings.ResponsesConnection{
+					ConnectionFields: localsettings.ConnectionFields{ID: id, Name: "router", Model: "org/X", BaseURL: "https://example.invalid/v1"},
+					APIKey:           "third-fixture",
+				}
+				if err := localsettings.SaveFile(filepath.Join(dir, "config.json"), localsettings.FileConfig{ThirdPartyResponses: []localsettings.ResponsesConnection{c}}); err != nil {
+					t.Fatal(err)
+				}
+				cfg, _, err := loadConfig(launchOptions{DataDir: dir, WorkspaceDir: ws, Token: "tok"}, func(k string) string { return tc.env[k] }, slog.Default())
+				if err != nil {
+					t.Fatal(err)
+				}
+				var found bool
+				for _, m := range cfg.Models {
+					if m.ID != id {
+						continue
+					}
+					found = true
+					if m.DeepSeekNativeSearch != tc.native || m.WebSearchModel != tc.model {
+						t.Fatalf("got native=%v model=%q, want native=%v model=%q", m.DeepSeekNativeSearch, m.WebSearchModel, tc.native, tc.model)
+					}
+				}
+				if !found {
+					t.Fatal("third-party connection not loaded")
+				}
+			})
 		}
 	})
 
@@ -640,7 +700,7 @@ func TestLoadConfigDeepSeekWebSearchModesAndPriority(t *testing.T) {
 	})
 }
 
-func TestOpenCodeGoIndependentSearchAndDefaults(t *testing.T) {
+func TestOpenCodeGoConflictingLegacySearchAndDefaults(t *testing.T) {
 	dir := t.TempDir()
 	env := map[string]string{"OPENCODE_API_KEY": "go-fixture", "DEEPSEEK_API_KEY": "ds-fixture", "OPENAI_API_KEY": "oa-fixture", "GROK_API_KEY": "grok-fixture", "TUKA_DEFAULT_MODEL": "opencode-go"}
 	for _, tc := range []struct{ mode, want string }{{"", ""}, {"hosted_model", "openai"}} {
@@ -661,7 +721,7 @@ func TestOpenCodeGoIndependentSearchAndDefaults(t *testing.T) {
 		for _, m := range cfg.Models {
 			switch m.Provider {
 			case harness.ProviderDeepSeek:
-				if m.WebSearchModel != "grok" || m.DeepSeekNativeSearch {
+				if m.WebSearchModel != "openai" || m.DeepSeekNativeSearch {
 					t.Error("DeepSeek search preference changed")
 				}
 			case harness.ProviderOpenCodeGo:
@@ -713,5 +773,55 @@ func TestPauseArtifactWritesConfig(t *testing.T) {
 	env["TUKA_PAUSE_ARTIFACT_WRITES"] = "typo"
 	if _, _, err = loadConfig(opts, func(k string) string { return env[k] }, slog.Default()); err == nil {
 		t.Fatal("invalid write pause accepted")
+	}
+}
+
+func TestUnifiedSearchBorrowers(t *testing.T) {
+	const id = "responses-1234567890abcdef1234567890abcdef"
+	env := map[string]string{"DEEPSEEK_API_KEY": "ds-fixture", "OPENCODE_API_KEY": "go-fixture", "GROK_API_KEY": "grok-fixture", "OPENAI_API_KEY": "oa-fixture", "VERTEX_API_KEY": "gm-fixture", "DEEPSEEK_WEB_SEARCH_MODE": "hosted_model", "DEEPSEEK_WEB_SEARCH_PRIORITY": "gemini,grok,openai"}
+	for _, want := range []string{"deepseek_native", "openai", "grok", "gemini", ""} {
+		t.Run("source="+want, func(t *testing.T) {
+			dir := t.TempDir()
+			policy := &localsettings.SearchPolicy{}
+			for _, src := range []string{"deepseek_native", "openai", "grok", "gemini"} {
+				policy.Sources = append(policy.Sources, localsettings.SearchSource{ID: src, Enabled: src == want || (src == "gemini" && want != "")})
+			}
+			c := localsettings.ResponsesConnection{ConnectionFields: localsettings.ConnectionFields{ID: id, Name: "router", Model: "org/X", BaseURL: "https://example.invalid/v1"}, APIKey: "third-fixture"}
+			if err := localsettings.SaveFile(filepath.Join(dir, "config.json"), localsettings.FileConfig{WebSearch: policy, ThirdPartyResponses: []localsettings.ResponsesConnection{c}}); err != nil {
+				t.Fatal(err)
+			}
+			cfg, _, err := loadConfig(launchOptions{DataDir: dir, WorkspaceDir: dir, Token: "fixture"}, func(k string) string { return env[k] }, slog.Default())
+			if err != nil {
+				t.Fatal(err)
+			}
+			count := 0
+			for _, m := range cfg.Models {
+				got := m.WebSearchModel
+				if m.DeepSeekNativeSearch {
+					if got != "" {
+						t.Fatal("multiple search sources")
+					}
+					got = "deepseek_native"
+				}
+				switch m.ID {
+				case id, "deepseek", "opencode-go":
+					count++
+					if got != want {
+						t.Errorf("%s: got %s, want %s", m.ID, got, want)
+					}
+				case harness.ProviderGemini:
+					if got != harness.ProviderGemini {
+						t.Error("Gemini lost its own search")
+					}
+				default:
+					if got != "" {
+						t.Errorf("hosted provider %s borrowing search", m.ID)
+					}
+				}
+			}
+			if count != 3 {
+				t.Fatalf("only %d borrowers", count)
+			}
+		})
 	}
 }

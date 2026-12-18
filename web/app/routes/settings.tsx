@@ -77,10 +77,11 @@ function modelLabel(model: AgentModel): string {
   if (model === "opencode-go") return "OpenCode Go";
   if (model === "deepseek") return "DeepSeek";
   if (model === "gemini") return "Gemini";
-  return model;
+  return model.startsWith("responses-") ? "三方 Responses API（不可用）" : model;
 }
 
 function modelDescription(model: AgentModel): string {
+  if (model.startsWith("responses-")) return "三方 Responses API";
   if (model === "openai") return "通用对话，支持图片与文档附件";
   if (model === "grok") return "联网搜索与图像理解";
   if (model === "opencode-go") return "订阅模型，默认使用 DeepSeek V4.1 Flash";
@@ -90,6 +91,7 @@ function modelDescription(model: AgentModel): string {
 }
 
 function ModelLogo({ model }: { model: AgentModel }) {
+  if (model.startsWith("responses-")) return <span aria-hidden="true">✦</span>;
   if (model === "openai") return <OpenAILogo className="h-6 w-6" />;
   if (model === "grok") return <GrokLogo className="h-6 w-6" />;
   if (model === "gemini") return <GeminiLogo className="h-6 w-6" />;
@@ -132,6 +134,7 @@ export default function SettingsPage() {
   const targetStatusRef = useRef(targetStatus);
   targetStatusRef.current = targetStatus;
   const [targetStatusDetail, setTargetStatusDetail] = useState<string>("");
+  const [displayNames, setDisplayNames] = useState<Record<string, string>>({});
   const [models, setModels] = useState<AgentModel[]>(["deepseek"]);
   const [currentDefault, setCurrentDefault] = useState<AgentModel>("deepseek");
   const [savingModel, setSavingModel] = useState<AgentModel | null>(null);
@@ -301,6 +304,7 @@ export default function SettingsPage() {
     setModels(["deepseek"]);
     setCurrentDefault("deepseek");
     setChatModelDefaults({});
+    setDisplayNames({});
     setSelectedChatModelId("");
     setSelectedThinkingLevel("high");
     setModelCatalog(null);
@@ -428,14 +432,14 @@ export default function SettingsPage() {
         if (modelsRes?.ok) {
           const payload = (await modelsRes.json().catch(() => null)) as {
             defaultModel?: unknown;
-            models?: Array<{ name?: unknown; chatModel?: unknown }>;
+            models?: Array<{ name?: unknown; displayName?: unknown; chatModel?: unknown }>;
           } | null;
           const entries = Array.isArray(payload?.models)
             ? payload.models.flatMap((m) => {
                 const name =
                   typeof m?.name === "string" ? m.name.trim() : "";
                 if (!name) return [];
-                return [{ name, chatModel: parseAgentChatModel(m?.chatModel) }];
+                return [{ name, displayName: typeof m.displayName === "string" ? m.displayName : "", chatModel: parseAgentChatModel(m?.chatModel) }];
               })
             : [];
           const names = entries.map((entry) => entry.name);
@@ -445,6 +449,7 @@ export default function SettingsPage() {
               if (entry.chatModel) nextDefaults[entry.name] = entry.chatModel;
             }
             setChatModelDefaults(nextDefaults);
+            setDisplayNames(Object.fromEntries(entries.map((m) => [m.name, m.displayName])));
             setModels(names);
             const def = parseAgentModel(payload?.defaultModel);
             const resolved = def && names.includes(def) ? def : names[0];
@@ -453,6 +458,14 @@ export default function SettingsPage() {
             setSelectedChatModelId(activeChoice?.id || "");
             setSelectedThinkingLevel(activeChoice?.thinkingLevel || "high");
             recordTargetDefaultModel(activeTarget, resolved, { notify: false });
+          } else if (Array.isArray(payload?.models)) {
+            setModels([]);
+            setDisplayNames({});
+            setCurrentDefault("");
+            setChatModelDefaults({});
+            setSelectedChatModelId("");
+            setModelCatalog(null);
+            setModelError("当前实例尚未配置可用模型，请在桌面端设置连接。");
           }
         } else {
           setModelError("无法从当前 Tuka 目标加载模型列表。");
@@ -856,6 +869,7 @@ export default function SettingsPage() {
                   typeof rec.defaultThinking === "string"
                     ? rec.defaultThinking
                     : undefined,
+                advertisedDefaultThinking: typeof rec.advertisedDefaultThinking === "string" ? rec.advertisedDefaultThinking : undefined,
                 inferred: rec.inferred === true,
               }];
             })
@@ -969,7 +983,9 @@ export default function SettingsPage() {
 
   const effectiveMode = effectiveConnectionMode(activeTarget);
   const selectedDefaultChatModel = chatModelDefaults[currentDefault] ?? null;
-  const catalogOptions = modelCatalog?.models ?? [];
+  const catalogOptions = currentDefault.startsWith("responses-") && modelCatalog?.source !== currentDefault
+    ? []
+    : modelCatalog?.models ?? [];
   const chatModelOptions: TukaModelOption[] =
     catalogOptions.length > 0
       ? catalogOptions
@@ -987,7 +1003,8 @@ export default function SettingsPage() {
   );
   const thinkingLevels = Array.from(
     new Set([
-      ...(selectedCatalogOption?.thinkingLevels?.length
+      ...(currentDefault.startsWith("responses-") ? selectedCatalogOption?.thinkingLevels ?? []
+        : selectedCatalogOption?.thinkingLevels?.length
         ? selectedCatalogOption.thinkingLevels
         : selectedDefaultChatModel?.thinkingLevels?.length
           ? selectedDefaultChatModel.thinkingLevels
@@ -1267,7 +1284,7 @@ export default function SettingsPage() {
                             selected ? "text-[#5b49ce]" : "text-slate-900"
                           }`}
                         >
-                          {modelLabel(model)}
+                          {displayNames[model] || modelLabel(model)}
                         </span>
                         {modelDescription(model) && (
                           <span className="mt-0.5 block text-xs leading-5 text-slate-500">
@@ -1297,7 +1314,7 @@ export default function SettingsPage() {
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <h3 className="text-sm font-semibold text-slate-900">
-                      {modelLabel(currentDefault)} 具体模型与思考强度
+                      {displayNames[currentDefault] || modelLabel(currentDefault)} 具体模型与思考强度
                     </h3>
                     {catalogLoading && (
                       <span className="text-xs text-slate-400">加载目录中…</span>
@@ -1376,7 +1393,7 @@ export default function SettingsPage() {
                                 : "border-slate-200 bg-white text-slate-600 hover:border-[#cfc8f4] hover:bg-[#fbfaff] hover:text-slate-900"
                             }`}
                           >
-                            {thinkingLevelLabel(level)}
+                            {thinkingLevelLabel(level, selectedCatalogOption)}{selectedCatalogOption?.inferred && level !== "auto" && "（推断）"}
                           </button>
                         );
                       })}

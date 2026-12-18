@@ -2081,6 +2081,7 @@ internal fun AgentChatContent(
                 AgentModelSelector(
                     selectedModel = uiState.selectedModel,
                     models = uiState.availableModels,
+                    modelNames = uiState.modelInfos.filter { it.displayName.isNotBlank() }.associate { it.name to it.displayName },
                     initialized = uiState.modelSettingsInitialized,
                     enabled = uiState.chatModelSelectorEnabled,
                     compact = !composerExpanded,
@@ -2559,6 +2560,7 @@ private fun compactThinkingLevelLabel(level: String): String =
 private fun AgentModelSelector(
     selectedModel: String,
     models: List<String>,
+    modelNames: Map<String, String>,
     initialized: Boolean,
     enabled: Boolean,
     compact: Boolean,
@@ -2602,7 +2604,7 @@ private fun AgentModelSelector(
         if (initialized) {
             Icon(
                 painter = painterResource(agentModelIcon(selectedModel)),
-                contentDescription = agentModelLabel(selectedModel),
+                contentDescription = modelNames[selectedModel] ?: agentModelLabel(selectedModel),
                 tint = agentModelIconTint(selectedModel),
                 modifier = Modifier.size(if (compact) 20.dp else 17.dp),
             )
@@ -2625,7 +2627,7 @@ private fun AgentModelSelector(
                     )
                 } else {
                     Text(
-                        text = agentModelLabel(selectedModel),
+                        text = modelNames[selectedModel] ?: agentModelLabel(selectedModel),
                         style = MaterialTheme.typography.labelLarge,
                         color = TextPrimary,
                         fontWeight = FontWeight.SemiBold,
@@ -2708,7 +2710,7 @@ private fun AgentModelSelector(
                             modifier = Modifier.size(18.dp),
                         )
                         Text(
-                            text = agentModelLabel(selectedModel),
+                            text = modelNames[selectedModel] ?: agentModelLabel(selectedModel),
                             style = MaterialTheme.typography.bodyMedium,
                             color = TextPrimary,
                             fontWeight = FontWeight.SemiBold,
@@ -2765,7 +2767,7 @@ private fun AgentModelSelector(
                                             modifier = Modifier.size(18.dp),
                                         )
                                         Text(
-                                            text = agentModelLabel(model),
+                                            text = modelNames[model] ?: agentModelLabel(model),
                                             style = MaterialTheme.typography.bodyMedium,
                                             color = if (selected) Primary else TextPrimary,
                                             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
@@ -2785,7 +2787,7 @@ private fun AgentModelSelector(
                 val selectedOption = modelCatalog?.models?.firstOrNull { it.id == effectiveChatModel?.id }
                 val levels = buildList {
                     addAll(
-                        selectedOption?.thinkingLevels?.takeIf { it.isNotEmpty() }
+                        selectedOption?.thinkingLevels
                             ?: effectiveChatModel?.thinkingLevels.orEmpty()
                     )
                     if (selectedModel != "deepseek") add("auto")
@@ -2826,7 +2828,7 @@ private fun AgentModelSelector(
                                 .padding(horizontal = 14.dp, vertical = 8.dp),
                         ) {
                             Text(
-                                text = agentThinkingLevelLabel(level),
+                                text = agentThinkingLevelLabel(level, selectedOption) + if (level != "auto" && selectedOption?.inferred == true) "（推断）" else "",
                                 style = MaterialTheme.typography.labelLarge,
                                 color = if (selected) Primary else TextPrimary,
                                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
@@ -2919,7 +2921,7 @@ private fun AgentModelSelector(
                             if (hasDistinctName) add(option.id)
                             if (option.defaultThinking.isNotBlank()) {
                                 val inferredSuffix = if (option.inferred) "（推断）" else ""
-                                add("默认 ${agentThinkingLevelLabel(option.defaultThinking)}$inferredSuffix")
+                                add("${agentThinkingLevelLabel(option.defaultThinking, option)}$inferredSuffix")
                             }
                         }.joinToString(" · ")
                         Row(

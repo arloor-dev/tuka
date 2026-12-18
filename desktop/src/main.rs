@@ -567,13 +567,14 @@ fn finish_hide_to_tray(
 }
 
 fn open_main_window(start_hidden: bool, activate_after_open: bool, cx: &mut gpui::App) {
-    open_target_window(start_hidden, activate_after_open, None, cx)
+    open_target_window(start_hidden, activate_after_open, None, None, cx)
 }
 
 fn open_target_window(
     start_hidden: bool,
     activate_after_open: bool,
     target: Option<ApiClient>,
+    picker: Option<gpui::WeakEntity<TukaApp>>,
     cx: &mut gpui::App,
 ) {
     let Some(host) = cx.try_global::<MainWindowHost>() else {
@@ -764,6 +765,7 @@ fn open_target_window(
                         }
                         open_updates = std::mem::take(&mut host.pending_open_updates);
                     });
+                    window_host::finish_picker(picker, None, cx);
                     window_host::notify_all_views(cx);
                 }
                 #[cfg(target_os = "macos")]
@@ -791,6 +793,7 @@ fn open_target_window(
             }
             Err(err) => {
                 tracing::warn!(error = %err, "failed to open main window");
+                window_host::finish_picker(picker, Some("无法打开实例窗口，请重试".into()), cx);
                 if cx.has_global::<MainWindowHost>() {
                     cx.update_global::<MainWindowHost, _>(|host, _| {
                         host.opening_window = false;
@@ -871,7 +874,7 @@ fn open_or_activate_main_window(cx: &mut gpui::App) {
         .into_iter()
         .find(|p| p.id == *last)
     {
-        window_host::connect(p, cx)
+        window_host::connect(p, None, cx)
     } else {
         open_main_window(false, true, cx)
     }
@@ -937,7 +940,7 @@ fn open_session_from_notification(tag: String, cx: &mut gpui::App) {
             .insert(target.key.clone(), target);
     });
     if let Some(profile) = profile {
-        window_host::connect(profile, cx);
+        window_host::connect(profile, None, cx);
     } else {
         window_host::local(cx);
     }
@@ -1515,7 +1518,7 @@ fn main() {
                     TrayCommand::Instance(id) => {
                         cx.update(|cx| {
                             if let Some(p) = targets::read().unwrap_or_default().into_iter().find(|p| p.id == id) {
-                                window_host::connect(p, cx);
+                                window_host::connect(p, None, cx);
                             }
                         });
                     }

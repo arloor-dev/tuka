@@ -94,14 +94,14 @@ mkdir -p desktop/target/debug
 
 ### 桌面端模型列表与思考等级
 
-桌面端启动或保存模型配置后，自动加载已启用的 OpenAI、Grok、DeepSeek、OpenCode Go 和 Gemini 模型目录。「设置 → 模型」仍可手动刷新或使用临时 Key 测试。拉取不修改配置，也可以继续手填模型名。修改 OpenAI、Grok Base URL 或 Vertex AI 连接参数时先保存，再拉取。旧配置未指定 `thinkingLevel` 时，OpenCode Go 使用模型默认，其他提供商沿用 `high`；“模型默认”表示不指定思考等级。
+桌面端启动或保存模型配置后，自动加载已启用的 OpenAI、Grok、DeepSeek、OpenCode Go、Gemini 和三方 Responses API 模型目录。「设置 → 模型」仍可手动刷新或使用临时 Key 测试。拉取不修改配置，也可以继续手填模型名。修改 OpenAI、Grok Base URL 或 Vertex AI 连接参数时先保存，再拉取。旧配置未指定 `thinkingLevel` 时，OpenCode Go 和三方连接使用模型默认，其他内置提供商沿用 `high`；“模型默认”表示不指定思考等级。
 
 - DeepSeek 固定 `deepseek-flash`，使用已配置的连接读取 `/models` 的 `context_window`、`max_output_tokens` 和 `effort`。没有配置密钥时只提供本地思考等级。
 - OpenAI API Key 使用配置的 Base URL；ChatGPT 登录模式只请求 OpenAI 官方接口。Gemini 按当前选择的 Google AI Studio 或 Vertex AI 身份分页查询。
 - **Grok 密钥去向**：只请求当前生效的 Base URL 下的 `/models`（`GROK_BASE_URL` 优先于保存的设置，均为空时默认 `https://api.x.ai/v1`）。不跟随重定向，不跨地址回退。
-- 优先使用上游声明的思考等级。Grok 优先读取 xAI 的 `capabilities.reasoning_effort` 和 `capabilities.default_reasoning_effort`，兼容旧网关的 `reasoning_efforts`。只提供模型 ID 或思考能力标记的接口按模型系列推断，界面标注“推断”；Gemini 2.5 的低、中、高分别对应 1024、4096、16384 个思考 token 的预算。
+- 优先使用上游声明的思考等级。Grok 优先读取 xAI 的 `capabilities.reasoning_effort` 和 `capabilities.default_reasoning_effort`，兼容旧网关的 `reasoning_efforts`。部分内置接口只提供模型 ID 或思考能力标记时按模型系列推断，界面标注“推断”；Gemini 2.5 的低、中、高分别对应 1024、4096、16384 个思考 token 的预算。
 
-管理接口 `POST /api/chat/settings/models` 接收 `provider`（`deepseek`、`opencode-go`、`openai`、`openaiOAuth`、`grok`、`gemini`、`googleAiStudio`）和可选的临时 `apiKey`。本机管理员和直接持有实例 Token 的管理请求可调用；普通远程 Bearer 不能提交临时凭据。`GET /api/chat/models` 仍返回已配置的运行时列表。
+管理接口 `POST /api/chat/settings/models` 接收 `provider`（`deepseek`、`opencode-go`、`openai`、`openaiOAuth`、`grok`、`gemini`、`googleAiStudio`、已保存的连接 ID 或草稿类型 `third-party-responses`）和可选的临时 `apiKey`。本机管理员和直接持有实例 Token 的管理请求可调用；普通远程 Bearer 不能提交临时凭据。`GET /api/chat/models` 仍返回已配置的运行时列表。
 
 桌面端自动请求带 `preferCache: true`，优先读取 `config.json` 同级 `model-catalogs/` 中的目录。每个认证来源保留一份，按连接和凭据指纹校验，不保存密钥或上游原始响应。缓存 6 小时后先展示旧目录，再后台刷新（`refreshAfterSeconds` 为剩余秒数）。失败保留上次成功结果，60 秒后重试。临时 Key 不读写缓存。运行时同连接的并发查询合并，冷启动最多等待 5 秒，过期时先用旧数据并异步刷新，失败后 30 秒内不重复探测。
 
@@ -116,9 +116,25 @@ mkdir -p desktop/target/debug
 1. 在桌面端「设置 → 模型 → OpenCode Go」填写已开通 Go 的工作区 API Key，保存后在新对话选择 OpenCode Go。无需修改 OpenAI 或 DeepSeek 的模型配置。使用 DeepSeek 时，在 [OpenCode 工作区隐私设置](https://opencode.ai/docs/console/go/) 的「地区」中开启 **允许使用托管在中国的模型**（该页面没有单独的 Global 选项）。
 2. 模型留空默认使用 `deepseek-v4.1-flash`，也可从目录选择其他支持工具的 Go 对话模型。图片支持以具体模型的目录声明为准；未取得目录时仅默认 Flash 可用图片。切换模型时也会检查实际回放的历史图片，目标模型不支持时保留原模型和对话记录。目录不代表当前工作区一定有权调用。命令行可通过 `OPENCODE_API_KEY`、`OPENCODE_MODEL` 配置；提供商 ID 和 `config.json` 配置节均为 `opencode-go`，网关地址固定。
 3. 思考强度按目录声明校验。目录提供默认等级时，选择该模型会使用该等级。未指定等级或旧配置的等级不再受支持时，由模型自行决定。
-4. 联网搜索与 DeepSeek 各自保存偏好。默认 `webSearchMode: "deepseek_native"` 直接读取已有 DeepSeek 的 API Key 和 Base URL，查询发往该地址的 `/v1/tools/search`，费用由 DeepSeek 账户承担。没有 DeepSeek Key 仍可对话，但不能使用该搜索方式。
-5. 切换到「其他模型内置搜索能力」（`hosted_model`）时，按 `webSearchPriority` 选首个已配置项，默认 Grok → OpenAI（包括 ChatGPT 登录）→ Gemini。查询由对应账户处理，失败不会自动转给下一家。
-6. 配置密钥后，打开「设置 → 模型」或恢复窗口时自动查询套餐用量（30 秒内重复打开不重复查询）。模型页可见时约每 5 分钟更新一次，离开页面或隐藏窗口后暂停。点击「刷新套餐用量」可立即查询；刷新失败时保留上次成功的数值并标注失败。模型页同时以相对倒计时显示 5 小时、周、月三个时间段距重置还需等待的时间（如「2 小时 15 分钟后」「3 天 4 小时后」，不足 1 分钟显示「即将重置」）。管理接口 `GET /api/chat/settings/opencode-go/usage` 只返回 5 小时、周、月三个已用百分比和上游的 `resetsAt` 重置时间，不转发现有其他上游响应字段，仅限本机管理员和已授权的实例管理请求。是否允许额度用尽后使用余额，取决于 OpenCode 工作区设置。
+4. 与 DeepSeek、三方连接共用[联网搜索设置](#统一联网搜索)。
+5. 配置密钥后，打开「设置 → 模型」或恢复窗口时自动查询套餐用量（30 秒内重复打开不重复查询）。模型页可见时约每 5 分钟更新一次，离开页面或隐藏窗口后暂停。点击「刷新套餐用量」可立即查询；刷新失败时保留上次成功的数值并标注失败。模型页同时以相对倒计时显示 5 小时、周、月三个时间段距重置还需等待的时间（如「2 小时 15 分钟后」「3 天 4 小时后」，不足 1 分钟显示「即将重置」）。管理接口 `GET /api/chat/settings/opencode-go/usage` 只返回 5 小时、周、月三个已用百分比和上游的 `resetsAt` 重置时间，不转发现有其他上游响应字段，仅限本机管理员和已授权的实例管理请求。是否允许额度用尽后使用余额，取决于 OpenCode 工作区设置。
+
+### 三方 Responses API
+
+在桌面端「设置 → 模型 → 三方 Responses API」点击「＋ 添加连接」，无需选择供应商类型。填写含版本路径的 HTTPS 根地址（仅回环允许 HTTP），不要附加 `/models`、`/responses`、查询参数、片段或账号信息。**回环地址指运行 `tukad` 的主机**，不是打开设置的设备。
+
+1. 填写唯一名称和该端点自己的 Bearer API Key。点击「拉取模型」只请求 `GET {根地址}/models`，不会保存草稿或测试推理。按名称或 ID 筛选模型；目录不可用时可手填完整 ID，按纯文本、自动强度和配置预算使用。目录可见不代表账户有权限调用流式 `POST {根地址}/responses` 或工具；不降级为 Chat Completions。
+   选中模型后自动显示目录声明的共享上下文、最大输入和最大输出。共享上下文由输入与输出共用，不等同于独立输入上限。显示值不会写入连接配置，也不代表单次请求的实际预算。如需限制该连接的用量，点击「设置本地上限」；本地限制不能放宽模型上限，点击「恢复自动」并保存即可清除。
+2. 「自动」不发送 `reasoning`，服务端默认提示不是显式选择。「关闭」发送 `none`。只有目录声明了推理参数但缺少档位枚举时才推断低、中、高；部分模型可能不支持，遇参数错误可改回自动。显式空枚举、无声明时只提供自动；仅明确声明 `image` 才允许图片。
+3. 保存后可设为默认，桌面、Web 和 Android 按连接名称选择。管理界面只显示是否有密钥，留空保留原值；Web 和 Android 不管理密钥。改名或同地址换钥保留会话绑定。更换地址须新建并重新填密钥，旧会话不会迁移。停用或删除后旧会话可查看、不能续聊；若还有其他可用连接，请先或同时指定另一默认。删除最后一个连接后仍可打开设置。
+
+联调 OpenCode Go 或三方连接时，若首轮能回答、执行工具后却报缺少签名，可按[多厂商回放指南](model-provider-replay.md)对照第二轮请求和回归用例。
+
+### 统一联网搜索
+
+DeepSeek、OpenCode Go 和所有三方连接共用「设置 → 模型 → 联网搜索」。新配置按 **DeepSeek 独立搜索 → Grok → OpenAI → Gemini** 依次选择首个启用且已配置的来源。可调整顺序或逐项禁用；全部禁用或未配置时仍能聊天。查询由选中服务处理，可能消耗该账户额度；单次调用失败不会把查询再发给下一家。DeepSeek 独立搜索用 DeepSeek 自己的地址和密钥请求 `/v1/tools/search`，其余使用对应内置连接（包括当前 OpenAI 登录或 Gemini 模式）。内置 Grok、OpenAI、Gemini 对话自己的搜索不受此顺序影响。
+
+`config.json` 的 `webSearch.sources` 按优先级包含 `deepseek_native`、`openai`、`gemini`、`grok` 各一次，每项为 `{"id":"openai","enabled":true}` 这样的对象。未保存统一设置时，单份或一致的旧偏好会沿用：`deepseek_native` 仅启用独立搜索，`hosted_model` 仅启用原顺序的三项托管搜索。若两份偏好冲突，原连接各自沿用旧策略，三方连接用新默认；可在设置中采用任一旧方案或新顺序。首次显式保存统一策略后，旧 `webSearchMode`、`webSearchPriority` 及 `DEEPSEEK_WEB_SEARCH_MODE`、`DEEPSEEK_WEB_SEARCH_PRIORITY` 环境变量不再生效，旧客户端写旧策略会收到冲突提示。
 
 ### 已修复问题与诊断：macOS 外接屏唤醒后界面不重绘 / 会话加载排查
 

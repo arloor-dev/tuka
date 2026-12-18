@@ -77,6 +77,7 @@ type Config struct {
 // between native OpenAI Responses and Responses-compatible providers.
 // A nil profile keeps the native OpenAI behavior.
 type ProviderProfile struct {
+	ThirdParty                     bool
 	ID                             string
 	DisplayName                    string
 	FixedModel                     string
@@ -92,6 +93,7 @@ type ProviderProfile struct {
 	SupportsEncryptedItems         bool
 	SupportsReasoningSummary       bool
 	ReasoningSummary               shared.ReasoningSummary
+	ReplayReasoningText            bool
 	ExposeReasoningText            bool
 	SupportsStore                  bool
 	ForceStoreFalse                bool
@@ -104,6 +106,19 @@ type ProviderProfile struct {
 	SupportsCodeInterpreter        bool
 	SupportsCodexApplyPatch        bool
 	OrderedReplay                  bool
+}
+
+func (p ProviderProfile) isGateway() bool {
+	return p.ThirdParty || p.ID == "opencode-go"
+}
+
+func ThirdPartyResponsesProfile(connectionID string) ProviderProfile {
+	return ProviderProfile{
+		ID: connectionID, ThirdParty: true, DisplayName: "三方 Responses API",
+		ThinkingProvider: "openai", ThinkingReplay: "mixed_items", StrictToolSchema: tukamodel.Conditional,
+		SupportsEncryptedItems: true, ReplayReasoningText: true, OrderedReplay: true, OmitReasoningStatusReplay: true,
+		OmitTemperature: true, SupportsStore: true, ForceStoreFalse: true, SystemAsDeveloper: true,
+	}
 }
 
 func openAIProfile() ProviderProfile {
@@ -147,7 +162,8 @@ func OpenCodeGoProfile() ProviderProfile {
 		ThinkingReplay: "mixed_items", StrictToolSchema: tukamodel.Conditional,
 		// Go translates both plaintext reasoning and opaque signatures, including
 		// signatures with an empty summary. Neither representation replaces the other.
-		SupportsEncryptedItems: true, ExposeReasoningText: true, OmitReasoningStatusReplay: true,
+		SupportsEncryptedItems: true, ReplayReasoningText: true, ExposeReasoningText: true,
+		OrderedReplay: true, OmitReasoningStatusReplay: true,
 		OmitTemperature: true, // Auxiliary requests can target models without sampling controls.
 		SupportsStore:   true, ForceStoreFalse: true, SupportsJSONObjectFormat: true,
 	}
@@ -164,7 +180,7 @@ func DeepSeekProfile() ProviderProfile {
 			tukamodel.ThinkingOff, tukamodel.ThinkingLow, tukamodel.ThinkingHigh, tukamodel.ThinkingMax,
 		},
 		ThinkingReplay: "plain_text_items", StrictToolSchema: tukamodel.Conditional,
-		CacheWriteUsage: false, ExposeReasoningText: true,
+		CacheWriteUsage: false, ReplayReasoningText: true, ExposeReasoningText: true,
 	}
 }
 
@@ -182,7 +198,7 @@ func GrokProfile() ProviderProfile {
 			tukamodel.ThinkingHigh, tukamodel.ThinkingXHigh,
 		},
 		ThinkingReplay: "encrypted_items", StrictToolSchema: tukamodel.Conditional,
-		CacheWriteUsage: false, SupportsReasoningSummary: true, ExposeReasoningText: true,
+		CacheWriteUsage: false, SupportsReasoningSummary: true, ReplayReasoningText: true, ExposeReasoningText: true,
 		ReasoningSummary:          shared.ReasoningSummaryConcise,
 		SupportsPromptCacheKey:    true,
 		SupportsEncryptedItems:    true,
@@ -198,7 +214,8 @@ type Backend struct {
 	profile ProviderProfile
 	models  []tukamodel.ModelDescriptor
 	// Learned only from explicit provider rejection; scoped to this endpoint.
-	minimumThinking sync.Map // model ID -> tukamodel.ThinkingLevel
+	minimumThinking      sync.Map // model ID -> tukamodel.ThinkingLevel
+	omitEncryptedInclude sync.Map // model ID -> struct{}
 
 	cacheDiagMu         sync.Mutex
 	lastResponseByCache map[string]string
@@ -214,6 +231,17 @@ func New(cfg Config) (*Backend, error) {
 	}
 	if strings.TrimSpace(profile.ID) == "" || strings.TrimSpace(profile.DisplayName) == "" || strings.TrimSpace(profile.ThinkingProvider) == "" {
 		return nil, contracts.E(contracts.ErrInvalidArgument, "Responses provider profile is incomplete", nil)
+	}
+	if profile.ThirdParty {
+		if !tukamodel.IsResponsesConnection(profile.ID) || !tukamodel.ValidResponsesModel(cfg.Model) {
+			return nil, contracts.E(contracts.ErrInvalidArgument, "三方 Responses API 或模型 ID 无效", nil)
+		}
+		base, err := tukamodel.ResponsesBaseURL(cfg.BaseURL)
+		if err != nil {
+			return nil, err
+		}
+		cfg.BaseURL = base
+		cfg.OnAuthRejected = nil
 	}
 	if cfg.APIKey == nil {
 		return nil, contracts.E(contracts.ErrInvalidArgument, profile.DisplayName+" API key resolver is required", nil)
@@ -390,7 +418,7 @@ func (b *Backend) Stream(ctx context.Context, req tukamodel.Request) (tukamodel.
 		httpRequest.Header.Set("Authorization", "Bearer "+key)
 		httpRequest.Header.Set("Content-Type", "application/json")
 		httpRequest.Header.Set("Accept", "text/event-stream")
-		if req.RequestID != "" {
+		if !b.profile.ThirdParty && req.RequestID != "" {
 			httpRequest.Header.Set("X-Client-Request-Id", req.RequestID)
 		}
 		if b.profile.PromptCacheSessionHeader && req.PromptCacheKey != "" {
@@ -435,7 +463,15 @@ func (b *Backend) Stream(ctx context.Context, req tukamodel.Request) (tukamodel.
 					return nil, contracts.E(contracts.ErrAuthRequired, "ChatGPT 登录授权刷新失败，请在设置中重新登录", refreshErr)
 				}
 			}
-			if response.StatusCode == http.StatusBadRequest && b.profile.ThinkingProvider == "openai" &&
+			// Only negotiate before the stream starts, on an explicit rejection
+			// of our sole include. The next attempt cannot enter this branch.
+			if b.profile.isGateway() && len(wire.Include) == 1 && wire.Include[0] == responses.ResponseIncludableReasoningEncryptedContent &&
+				(response.StatusCode == http.StatusBadRequest || response.StatusCode == http.StatusUnprocessableEntity) && rejectsEncryptedInclude(raw) {
+				b.omitEncryptedInclude.Store(req.Model, struct{}{})
+				touch()
+				continue
+			}
+			if !b.profile.ThirdParty && response.StatusCode == http.StatusBadRequest && b.profile.ThinkingProvider == "openai" &&
 				req.Thinking.Level == tukamodel.ThinkingOff && req.Thinking.AllowEnable {
 				if level := minimumEffortFromRejection(raw); level != "" {
 					b.minimumThinking.Store(req.Model, level)
@@ -458,6 +494,19 @@ func (b *Backend) Stream(ctx context.Context, req tukamodel.Request) (tukamodel.
 				retryable = siwcRetryable
 				message = siwcMsg
 			}
+			if b.profile.ThirdParty {
+				message = "请求失败，请检查凭据、额度和 Responses API 兼容性"
+				switch {
+				case code == contracts.ErrBudgetExceeded:
+					message = "上下文超出模型限制，请缩短输入或调整上下文预算"
+				case response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden:
+					message = "鉴权失败，请检查此连接的密钥和模型权限"
+				case response.StatusCode == http.StatusTooManyRequests || response.StatusCode == http.StatusPaymentRequired:
+					message = "请求受限，请检查此连接的额度和速率限制"
+				case response.StatusCode == http.StatusBadRequest && req.Thinking.Level != "" && req.Thinking.Level != tukamodel.ThinkingAuto:
+					message = "请求参数被拒绝，请尝试将思考强度改回自动"
+				}
+			}
 			return nil, &contracts.Error{
 				Code:       code,
 				Message:    fmt.Sprintf("%s status %d: %s", provider, response.StatusCode, message),
@@ -471,6 +520,9 @@ func (b *Backend) Stream(ctx context.Context, req tukamodel.Request) (tukamodel.
 				raw, _ := io.ReadAll(io.LimitReader(response.Body, errorBodyBytes+1))
 				_ = response.Body.Close()
 				stop()
+				if b.profile.ThirdParty {
+					return nil, contracts.E(contracts.ErrProviderProtocol, provider+" did not return an event stream", nil)
+				}
 				b.cfg.Logger.ErrorContext(requestCtx, provider+" did not return an event stream",
 					"status", response.StatusCode,
 					"content_type", contentType,
@@ -581,6 +633,9 @@ func (b *Backend) toWireRequestContext(ctx context.Context, req tukamodel.Reques
 		patchCallIDs = make(map[string]bool)
 	}
 	for _, message := range req.Messages {
+		if len(message.RawItems) > 0 && message.ReplayProvider != b.profile.ID && (b.profile.ThirdParty || tukamodel.IsResponsesConnection(message.ReplayProvider)) {
+			return wire, contracts.E(contracts.ErrInvalidArgument, "无法跨连接回放模型历史", nil)
+		}
 		items, err := b.responseInputItems(ctx, message)
 		if err != nil {
 			return responses.ResponseNewParams{}, err
@@ -599,6 +654,9 @@ func (b *Backend) toWireRequestContext(ctx context.Context, req tukamodel.Reques
 	}
 	if len(wire.Input.OfInputItemList) == 0 {
 		return responses.ResponseNewParams{}, contracts.E(contracts.ErrInvalidArgument, b.profile.DisplayName+" input is empty", nil)
+	}
+	if b.profile.ThirdParty && len(req.HostedTools) > 0 {
+		return wire, contracts.E(contracts.ErrUnsupportedCapability, "三方 Responses API 不支持托管工具", nil)
 	}
 	for _, tool := range req.HostedTools {
 		switch tool.Type {
@@ -693,7 +751,9 @@ func (b *Backend) toWireRequestContext(ctx context.Context, req tukamodel.Reques
 		wire.Tools = append(wire.Tools, function)
 	}
 	if len(wire.Tools) > 0 {
-		wire.ParallelToolCalls = openai.Bool(true)
+		if !b.profile.ThirdParty {
+			wire.ParallelToolCalls = openai.Bool(true)
+		}
 		if req.ToolChoice == tukamodel.ToolChoiceNone {
 			wire.ToolChoice = responses.ResponseNewParamsToolChoiceUnion{
 				OfToolChoiceMode: param.NewOpt(responses.ToolChoiceOptionsNone),
@@ -723,7 +783,7 @@ func (b *Backend) toWireRequestContext(ctx context.Context, req tukamodel.Reques
 	if req.Temperature != nil && temperatureAllowed && !b.profile.OmitTemperature {
 		wire.Temperature = openai.Float(float64(*req.Temperature))
 	}
-	if b.profile.SupportsEncryptedItems && !effectiveStore && req.Thinking.PreserveItems {
+	if _, omit := b.omitEncryptedInclude.Load(req.Model); !omit && b.profile.SupportsEncryptedItems && !effectiveStore && req.Thinking.PreserveItems {
 		wire.Include = []responses.ResponseIncludable{responses.ResponseIncludableReasoningEncryptedContent}
 	}
 	if b.profile.ID == "openai" {
@@ -795,7 +855,13 @@ func (b *Backend) normalizedReplay(rawItems json.RawMessage) ([]responses.Respon
 		case "reasoning":
 			if b.profile.SupportsEncryptedItems && item.EncryptedContent != "" {
 				payloadKey = item.Type + "\x00" + item.EncryptedContent
-			} else if b.profile.ExposeReasoningText && item.ID != "" && rawItemHasReplayPayload(raw) {
+			} else if b.profile.ReplayReasoningText && rawItemHasReplayPayload(raw) && (item.ID != "" || b.profile.isGateway()) {
+				if item.ID == "" {
+					// Separate ID-less plaintext steps can have identical text.
+					normalized = append(normalized, item)
+					normalizedPayloadKeys = append(normalizedPayloadKeys, "")
+					continue
+				}
 				payloadKey = item.Type + "\x00" + item.ID
 			} else {
 				return nil, contracts.E(contracts.ErrInvalidArgument, "invalid "+b.profile.DisplayName+" continuation item", nil)
@@ -890,6 +956,9 @@ func (b *Backend) responseInputItems(ctx context.Context, message tukamodel.Mess
 		switch item.Type {
 		case "function_call":
 			if call, ok := calls[item.CallID]; ok {
+				if b.profile.isGateway() && call.OfFunctionCall != nil {
+					call.OfFunctionCall.SetExtraFields(gatewaySignatures(item.RawJSON()))
+				}
 				items = append(items, call)
 				delete(calls, item.CallID)
 			}
@@ -1063,7 +1132,13 @@ func (b *Backend) PromptInput(req tukamodel.Request) (tukamodel.Request, error) 
 		msg.RawItems = nil
 		for _, item := range replay {
 			if item.Type == "message" || item.Type == "function_call" {
-				continue // Already counted in the ADK message text and tool calls.
+				// ADK already accounts for text and arguments. Reserve only
+				// opaque signatures that will survive tool filtering.
+				if item.Type == "function_call" && b.profile.isGateway() && len(gatewaySignatures(item.RawJSON())) > 0 &&
+					slices.ContainsFunc(msg.ToolCalls, func(call tukamodel.ToolCall) bool { return call.ID == item.CallID }) {
+					msg.OpaqueReplay++
+				}
+				continue
 			}
 			if item.EncryptedContent != "" || item.Type != "reasoning" {
 				// Hosted replay may also contain provider-side state we cannot count.
@@ -1209,6 +1284,7 @@ func codexApplyPatchResultText(content string) string {
 }
 
 type toolAccumulator struct {
+	signatures  map[string]any
 	customPatch bool
 	id          string
 	name        string
@@ -1392,7 +1468,7 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 		outputIndexes := make(map[string]int)
 		tools := make(map[int]*toolAccumulator)
 		hostedCustomItems := make(map[int]hostedCustomTool)
-		completedTools := make(map[string]bool)
+		completedTools := make(map[string]int) // call_id -> original output index
 		messages := make(map[int]*streamedMessage)
 		opaqueItems := make(map[int]json.RawMessage)
 		citations := newResponseCitationCollector()
@@ -1497,7 +1573,7 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 				return item, fmt.Errorf("unsupported %s output item type %q", provider, item.Type)
 			}
 			captureReasoning := item.Type == "reasoning" && ((b.profile.SupportsEncryptedItems && item.EncryptedContent != "") ||
-				(b.profile.ExposeReasoningText && item.ID != "" && rawItemHasReplayPayload(raw)))
+				(b.profile.ReplayReasoningText && (item.ID != "" || b.profile.isGateway()) && rawItemHasReplayPayload(raw)))
 			if captureReasoning ||
 				((item.Type == "web_search_call" || item.Type == "x_search_call" ||
 					item.Type == "code_interpreter_call" || isHostedCustomCall) && item.ID != "") {
@@ -1506,6 +1582,10 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 				// that terminal copy is otherwise identical, retain the earlier ID-bearing
 				// representation so stateless replay remains maximally compatible.
 				if previous, exists := opaqueItems[index]; exists {
+					if captureReasoning && b.profile.isGateway() {
+						opaqueItems[index] = mergeGatewayReasoning(previous, raw)
+						return item, nil
+					}
 					var previousIdentity, currentIdentity struct {
 						ID               string `json:"id"`
 						Type             string `json:"type"`
@@ -1624,6 +1704,10 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 			if !ok {
 				return false
 			}
+			// The terminal snapshot may add a signature after item.done.
+			if b.profile.isGateway() {
+				acc.observeSignatures(item)
+			}
 			if acc.ended {
 				return true
 			}
@@ -1650,7 +1734,7 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 				return false
 			}
 			acc.ended = true
-			if completedTools[acc.id] {
+			if _, duplicate := completedTools[acc.id]; duplicate {
 				// Some compatible endpoints report the same completed call under a
 				// different output index, occasionally with inconsistent duplicate
 				// content. Keep the first usable call and never execute an ID twice.
@@ -1662,10 +1746,7 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 					RawType: rawType,
 				}, nil)
 			}
-			completedTools[acc.id] = true
-			if b.profile.OrderedReplay {
-				opaqueItems[index], _ = json.Marshal(map[string]string{"type": "function_call", "call_id": acc.id})
-			}
+			completedTools[acc.id] = index
 			return yield(tukamodel.StreamEvent{
 				Type: tukamodel.EventToolCallEnd, Index: index, ItemID: item.ID,
 				ToolCall: &tukamodel.ToolCall{ID: acc.id, Name: acc.name, Arguments: arguments},
@@ -1681,6 +1762,10 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 				// positions relative to the streamed output_index values.
 				if original, ok := outputIndexes[output.ID]; ok {
 					index = original
+				} else if b.profile.isGateway() && output.Type == "function_call" && output.ID == "" {
+					if original, ok := completedTools[output.CallID]; ok {
+						index = original
+					}
 				}
 				resolvedIndex, resolvedID := resolveOutputItem(index, output.ID)
 				if resolvedID != "" {
@@ -1767,6 +1852,13 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 				reason = "other"
 			}
 			terminal = true
+			if b.profile.OrderedReplay {
+				for callID, index := range completedTools {
+					marker := map[string]any{"type": "function_call", "call_id": callID}
+					maps.Copy(marker, tools[index].signatures)
+					opaqueItems[index], _ = json.Marshal(marker)
+				}
+			}
 			for index, msg := range messages {
 				if msg.text.Len() == 0 {
 					continue
@@ -1855,6 +1947,10 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 			}
 			var payload responses.ResponseStreamEventUnion
 			if err := json.Unmarshal(event.Data, &payload); err != nil {
+				if b.profile.ThirdParty {
+					fail(contracts.ErrProviderProtocol, "invalid Responses stream event", nil)
+					return
+				}
 				b.cfg.Logger.ErrorContext(ctx, "decode "+provider+" stream event failed",
 					"sse_event", logField(event.Type),
 					"payload_snippet", logField(sanitize(event.Data, secret)),
@@ -2042,6 +2138,9 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 					if !ok {
 						return
 					}
+					if b.profile.isGateway() {
+						acc.observeSignatures(item)
+					}
 					if item.CallID != "" {
 						acc.id = item.CallID
 					}
@@ -2178,6 +2277,10 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 				}
 				return
 			case "response.failed":
+				if b.profile.ThirdParty {
+					failProvider(classifyEventCode(payload.Response.Error), provider+" response failed")
+					return
+				}
 				errorCode := sanitize([]byte(string(payload.Response.Error.Code)), secret)
 				errorMessage := sanitize([]byte(payload.Response.Error.Message), secret)
 				message := provider + " response failed"
@@ -2195,6 +2298,10 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 				return
 			case "error":
 				code, detail := streamErrorDetails(event.Data, payload.Code, payload.Message)
+				if b.profile.ThirdParty {
+					failProvider(classifyErrorCode(code), provider+" stream error")
+					return
+				}
 				safeCode := sanitize([]byte(code), secret)
 				safeDetail := sanitize([]byte(detail), secret)
 				message := provider + " stream error"

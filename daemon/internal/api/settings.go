@@ -75,12 +75,34 @@ func (s *Server) settingsView(request *http.Request) (localsettings.PublicView, 
 		view.DefaultModel, view.WorkspaceDir = live.DefaultModel, live.WorkspaceDir
 	}
 	if manage(request) {
-		view.EnvironmentOverrides = s.cfg.EnvironmentOverrides
+		// Display the exact policy that was resolved for this generation,
+		// including injected legacy environment overrides.
+		if len(live.WebSearch.Sources) != 0 {
+			view.WebSearch = live.WebSearch
+		}
+		for _, id := range []string{"deepseek", "openai", "gemini", "grok"} {
+			if _, ok := live.Runtimes[id]; ok {
+				if id == "deepseek" {
+					id = localsettings.DeepSeekWebSearchModeNative
+				}
+				view.WebSearch.Available = append(view.WebSearch.Available, id)
+			}
+		}
+		view.WebSearch.Active = view.WebSearch.First(view.WebSearch.Available)
+		for _, key := range s.cfg.EnvironmentOverrides {
+			if view.WebSearch.Unified && (key == "DEEPSEEK_WEB_SEARCH_MODE" || key == "DEEPSEEK_WEB_SEARCH_PRIORITY") {
+				continue
+			}
+			view.EnvironmentOverrides = append(view.EnvironmentOverrides, key)
+		}
 		if !s.cfg.Headless && s.cfg.OpenAIOAuth != nil {
 			st := s.cfg.OpenAIOAuth.Status()
 			st.RestartRequired = s.cfg.PrepareSettings == nil && !live.OpenAIOAuthActive && st.Connected && st.PlanUsageGranted && !st.NeedsReauth
 			view.OpenAIOAuth = &st
 		}
+	}
+	if !manage(request) {
+		view.ThirdPartyResponses = nil
 	}
 	s.populateTunnelView(request, &view)
 	return view, nil
@@ -171,6 +193,28 @@ func (s *Server) updateSettings(w http.ResponseWriter, request *http.Request) {
 		s.modelChoiceMu.Lock()
 		defer s.modelChoiceMu.Unlock()
 		prevDefault := s.defaultModel()
+		// Validate explicit changes against the active connection only. Never
+		// probe while saving, or validate a replacement key with the old catalog.
+		if edits := req.ThirdPartyResponses; edits != nil {
+			for _, patch := range edits.Update {
+				if patch.ThinkingLevel == nil || patch.ClearAPIKey || (patch.APIKey != nil && strings.TrimSpace(*patch.APIKey) != "") {
+					continue
+				}
+				rt := s.runtime().Runtimes[patch.ID]
+				if !model.IsResponsesConnection(patch.ID) || rt.MainLLM == nil {
+					continue
+				}
+				id := bridgeChatDefaults(rt.MainLLM).ID
+				if patch.Model != nil {
+					id = strings.TrimSpace(*patch.Model)
+				}
+				catalog := s.cfg.ModelCatalogs.cachedCatalog(rt)
+				if len(catalog.Models) > 0 && !catalog.budgetFor(rt, id).SupportsThinking(*patch.ThinkingLevel) {
+					writeError(w, http.StatusBadRequest, "invalid_argument", "该连接的模型不支持所选思考强度，请改为自动")
+					return
+				}
+			}
+		}
 		if patch := req.OpenCodeGo; patch != nil && patch.ThinkingLevel != nil && *patch.ThinkingLevel != "" && *patch.ThinkingLevel != model.ThinkingAuto {
 			rt := s.runtime().Runtimes["opencode-go"]
 			id := bridgeChatDefaults(rt.MainLLM).ID
@@ -195,11 +239,11 @@ func (s *Server) updateSettings(w http.ResponseWriter, request *http.Request) {
 			_, ok := s.runtime().Runtimes[candidate]
 			return ok
 		}, s.cfg.PrepareSettings)
-		if err == localsettings.ErrSettingsConflict {
+		if err == localsettings.ErrSettingsConflict || err == localsettings.ErrSearchConflict {
 			writeError(w, 409, "settings_conflict", err.Error())
 			return
 		}
-		if err == localsettings.ErrRemoteSecret {
+		if err == localsettings.ErrRemoteSecret || err == localsettings.ErrConnection {
 			writeError(w, 400, "invalid_argument", err.Error())
 			return
 		}
@@ -385,7 +429,8 @@ func (s *Server) updateModelChoice(w http.ResponseWriter, request *http.Request)
 	}
 	requestedLevel := model.ThinkingLevel(strings.TrimSpace(req.ThinkingLevel))
 	level := cmp.Or(requestedLevel, defaults.ThinkingLevel, model.ThinkingHigh)
-	if runtimeProvider == "opencode-go" && requestedLevel == "" && (modelID != defaults.ID || defaults.ThinkingLevel == "") {
+	dynamic := model.IsResponsesConnection(runtimeProvider)
+	if (runtimeProvider == "opencode-go" || dynamic) && requestedLevel == "" && (modelID != defaults.ID || defaults.ThinkingLevel == "") {
 		level = model.ThinkingAuto
 	}
 	choice := ChatModel{ID: modelID, ThinkingLevel: level}
@@ -393,7 +438,7 @@ func (s *Server) updateModelChoice(w http.ResponseWriter, request *http.Request)
 		writeError(w, http.StatusBadRequest, "invalid_argument", "当前提供商不支持该模型或思考强度")
 		return
 	}
-	if choice.ID != defaults.ID || runtimeProvider == "opencode-go" {
+	if choice.ID != defaults.ID || runtimeProvider == "opencode-go" || dynamic {
 		catalog := s.cfg.ModelCatalogs.runtimeCatalog(request.Context(), modelRuntime)
 		matched := catalog.lookup(choice.ID)
 		if matched == nil && choice.ID != defaults.ID {
@@ -401,13 +446,15 @@ func (s *Server) updateModelChoice(w http.ResponseWriter, request *http.Request)
 			return
 		}
 		var levels []model.ThinkingLevel
-		if runtimeProvider == "opencode-go" {
+		if dynamic {
+			levels = catalog.budgetFor(modelRuntime, choice.ID).ThinkingLevels
+		} else if runtimeProvider == "opencode-go" {
 			levels = catalog.openCodeLevels(choice.ID)
 		} else if matched != nil && len(matched.Levels) > 0 {
 			levels = matched.Levels
 		}
 		if levels != nil && choice.ThinkingLevel != model.ThinkingAuto && !slices.Contains(levels, choice.ThinkingLevel) {
-			if runtimeProvider != "opencode-go" || requestedLevel != "" {
+			if runtimeProvider != "opencode-go" && !dynamic || requestedLevel != "" {
 				writeError(w, http.StatusBadRequest, "invalid_argument", "该模型不支持所选思考强度，请重新选择或使用模型默认")
 				return
 			}

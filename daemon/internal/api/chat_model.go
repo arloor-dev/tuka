@@ -53,6 +53,12 @@ func (m ChatModel) valid(ctx context.Context, llm *adkbridge.Bridge) bool {
 	}
 	defaults := bridgeChatDefaults(llm)
 	provider := llm.Backend.ID()
+	if model.IsResponsesConnection(provider) {
+		if !model.ValidResponsesModel(m.ID) {
+			return false
+		}
+		provider = "openai"
+	}
 	switch provider {
 	case "deepseek":
 		return m.ID == defaults.ID && slices.Contains(openairesponses.DeepSeekProfile().ThinkingLevels, m.ThinkingLevel)
@@ -99,6 +105,20 @@ func (live RuntimeSnapshot) catalogProviderName(ctx context.Context, llm *adkbri
 
 func (s *Server) chatModelView(ctx context.Context, live RuntimeSnapshot, llm *adkbridge.Bridge, m ChatModel) map[string]any {
 	provider := llm.Backend.ID()
+	if model.IsResponsesConnection(provider) {
+		rt := live.Runtimes[provider]
+		catalog := s.cfg.ModelCatalogs.cachedCatalog(rt)
+		budget := catalog.budgetFor(rt, m.ID)
+		if !budget.SupportsThinking(m.ThinkingLevel) {
+			m.ThinkingLevel = model.ThinkingAuto
+		}
+		view := map[string]any{"id": m.ID, "thinkingLevel": m.ThinkingLevel, "thinkingLevels": budget.ThinkingLevels, "catalogProvider": provider, "supportsImages": !budget.TextOnly}
+		if opt := catalog.lookup(m.ID); opt != nil {
+			view["inferred"] = opt.Inferred
+			view["advertisedDefaultThinking"] = opt.AdvertisedDefaultThinking
+		}
+		return view
+	}
 	var levels []model.ThinkingLevel
 	switch provider {
 	case "opencode-go":
