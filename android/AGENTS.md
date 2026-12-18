@@ -6,7 +6,7 @@
 
 同仓核心模块：
 
-- `daemon/`：Go Google ADK v2 本地/云端无头引擎（`tukad`）
+- `daemon/`：Go Google ADK v2 引擎（`tukad`）
 - `desktop/`：Rust + GPUI 原生桌面客户端
 - `web/`：React Router 7 Web 端
 - `android-bff/`：Rust 移动端 BFF 后端（登录、自选股、人气榜、版本检查）
@@ -15,8 +15,7 @@
 
 ```
 Android App（android/app/）
-  ├─ 默认云端 AI    ──> 经 android-bff /api/agent/tuka/* 登录态代理访问云端无头 tukad（APK 不含静态密钥）
-  ├─ 自定义 Tuka    ──> 直连用户手动/扫码配对的桌面端或局域网 tukad
+  ├─ Tuka 连接目标  ──> 直连用户手动/扫码配对的桌面端、局域网或公网中继 tukad（APK 不含静态密钥）
   ├─ /api/mobile/*  ──> android-bff（登录、自选股、人气榜、版本检查）
   └─ 实时行情        ──> 客户端直连东方财富/新浪/腾讯，不经过任何后端
 ```

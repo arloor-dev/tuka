@@ -22,7 +22,6 @@ import {
   shouldRefreshOnlineHealth,
 } from "~/lib/tuka-health";
 import {
-  BUILTIN_DEFAULT_TUKA_TARGET,
   displayTargetEndpoint,
   parseRelayEndpointInfo,
   parseTukaConnectUri,
@@ -30,16 +29,26 @@ import {
 } from "~/lib/tuka-targets";
 import { stripInternalProxyParams } from "~/routes/api/agent/tuka-proxy";
 
+const sampleProxyTarget: TukaTarget = {
+  id: "test-proxy-1",
+  name: "Remote Tuka",
+  baseUrl: "https://tuka.arloor.com",
+  token: "b".repeat(64),
+  connectionMode: "proxy",
+  createdAt: 1,
+};
+
 describe("remote image assets", () => {
   it("uses distinct thumbnail and original paths and keys", () => {
     const source = "https://images.example/chart.png?a=1&b=2";
-    const target = BUILTIN_DEFAULT_TUKA_TARGET;
+    const target = sampleProxyTarget;
     const original = resolveTukaAsset(source, target);
     const thumbnail = resolveTukaAsset(source, target, { thumbnailWidth: 960 });
-    const path = `/api/agent/tuka/image_proxy?url=${encodeURIComponent(source)}`;
-    assert.equal(original?.directUrl, path);
-    assert.equal(thumbnail?.originalDirectUrl, path);
-    assert.equal(thumbnail?.directUrl, `${path}&w=960`);
+    const path = `image_proxy?url=${encodeURIComponent(source)}`;
+    assert.equal(original?.needsAuthFetch, true);
+    assert.equal(original?.proxyPath, path);
+    assert.equal(thumbnail?.originalProxyPath, path);
+    assert.equal(thumbnail?.proxyPath, `${path}&w=960`);
     assert.equal(original?.cacheKey, `${target.id}:proxy:${source}:w0`);
     assert.equal(thumbnail?.cacheKey, `${target.id}:proxy:${source}:w960`);
   });
@@ -65,7 +74,6 @@ const sampleDirectTarget: TukaTarget = {
   name: "Local Tuka",
   baseUrl: "http://127.0.0.1:18789",
   token: "a".repeat(64),
-  isDefault: false,
   connectionMode: "direct",
   createdAt: 1,
 };
@@ -168,13 +176,13 @@ describe("tukaFetch & probeTukaTarget timeouts and classification", () => {
 
     globalThis.fetch = (async () =>
       new Response(
-        JSON.stringify({ code: "auth_required", error: "请先登录" }),
+        JSON.stringify({ code: "unauthorized", error: "实例 Token 无效" }),
         { status: 401, headers: { "Content-Type": "application/json" } },
       )) as typeof fetch;
 
     const authRes = await probeTukaTarget(sampleDirectTarget);
     assert.equal(authRes.status, "auth_error");
-    assert.equal(authRes.requiresLogin, true);
+    assert.equal(authRes.error, "实例 Token 无效");
 
     globalThis.fetch = (async () =>
       new Response(
@@ -239,7 +247,6 @@ describe("tukaFetch & probeTukaTarget timeouts and classification", () => {
       name: "K2DL2LJX3X",
       baseUrl: "https://tuka-mac.arloor.com",
       token: "mac-token",
-      isDefault: false,
       connectionMode: "proxy",
       createdAt: 2,
     };
@@ -248,7 +255,6 @@ describe("tukaFetch & probeTukaTarget timeouts and classification", () => {
       name: "ganghuan-windows",
       baseUrl: "https://tuka.arloor.com",
       token: "win-token",
-      isDefault: false,
       connectionMode: "proxy",
       createdAt: 3,
     };
@@ -277,13 +283,19 @@ describe("tukaFetch & probeTukaTarget timeouts and classification", () => {
       );
     }) as typeof fetch;
 
-    const [defaultEntry, macEntry, winEntry] = await Promise.all([
-      probeAndCacheTargetHealth(BUILTIN_DEFAULT_TUKA_TARGET, { timeoutMs: 60 }),
+    const otherProxyTarget: TukaTarget = {
+      ...sampleProxyTarget,
+      id: "tuka-other-1",
+      baseUrl: "https://other-tuka.arloor.com",
+      token: "other-token",
+    };
+    const [otherEntry, macEntry, winEntry] = await Promise.all([
+      probeAndCacheTargetHealth(otherProxyTarget, { timeoutMs: 60 }),
       probeAndCacheTargetHealth(macTarget, { timeoutMs: 60 }),
       probeAndCacheTargetHealth(winTarget, { timeoutMs: 60 }),
     ]);
 
-    assert.equal(defaultEntry?.status, "online");
+    assert.equal(otherEntry?.status, "online");
     assert.equal(macEntry?.status, "online");
     assert.equal(winEntry?.status, "offline");
     assert.equal(seen.length, 3);
@@ -301,14 +313,14 @@ describe("tukaFetch & probeTukaTarget timeouts and classification", () => {
       return new Response("{}", { status: 200 });
     }) as typeof fetch;
 
-    await tukaFetch(BUILTIN_DEFAULT_TUKA_TARGET, "sessions?limit=30&archived=false");
+    await tukaFetch(sampleProxyTarget, "sessions?limit=30&archived=false");
     assert.equal(
       capturedUrl,
-      `/api/agent/tuka/sessions?limit=30&archived=false&${TUKA_PROXY_TARGET_QUERY_PARAM}=${encodeURIComponent(BUILTIN_DEFAULT_TUKA_TARGET.id)}`,
+      `/api/agent/tuka/sessions?limit=30&archived=false&${TUKA_PROXY_TARGET_QUERY_PARAM}=${encodeURIComponent(sampleProxyTarget.id)}`,
     );
 
     assert.equal(
-      stripInternalProxyParams(`?${TUKA_PROXY_TARGET_QUERY_PARAM}=default-cloud-tuka`),
+      stripInternalProxyParams(`?${TUKA_PROXY_TARGET_QUERY_PARAM}=tuka-123`),
       "",
     );
     assert.equal(
@@ -366,7 +378,6 @@ describe("direct target base path prefixes", () => {
     name: "Home PC",
     baseUrl: "https://proxy.example.com/workspaces/home-pc",
     token: "b".repeat(64),
-    isDefault: false,
     connectionMode: "direct",
     createdAt: 2,
   };
@@ -453,7 +464,14 @@ describe("v2 relay pairing", () => {
     const parsed = parseTukaConnectUri(link)!;
     assert.ok(parsed.token.startsWith(`t2.${pin}.`));
     assert.notEqual(parsed.token, parseTukaConnectUri(link)?.token);
-    const target = { ...BUILTIN_DEFAULT_TUKA_TARGET, ...parsed, isDefault: false, connectionMode: "direct" as const };
+    const target: TukaTarget = {
+      id: "relay-1",
+      name: parsed.name,
+      baseUrl: parsed.baseUrl,
+      token: parsed.token,
+      connectionMode: "direct",
+      createdAt: 1,
+    };
     const asset = resolveTukaAsset("tuka-media://abc", target)!;
     assert.equal(asset.needsAuthFetch, true);
     assert.ok(!JSON.stringify(asset).includes(parsed.token));
@@ -470,10 +488,12 @@ describe("v2 relay pairing", () => {
       fingerprint: pin,
     });
     const target: TukaTarget = {
-      ...BUILTIN_DEFAULT_TUKA_TARGET,
-      ...parsed,
-      isDefault: false,
+      id: "relay-1",
+      name: parsed.name,
+      baseUrl: parsed.baseUrl,
+      token: parsed.token,
       connectionMode: "direct",
+      createdAt: 1,
     };
     assert.equal(
       displayTargetEndpoint(target),
@@ -494,7 +514,14 @@ describe("v2 relay pairing", () => {
   });
 
   it("fails closed on a mismatched target even when proxy mode was saved", async () => {
-    const target = { ...BUILTIN_DEFAULT_TUKA_TARGET, ...parseTukaConnectUri(link)!, isDefault: false, baseUrl: "https://wrong.example/i/bad" };
+    const target: TukaTarget = {
+      id: "relay-1",
+      name: "relay",
+      baseUrl: "https://wrong.example/i/bad",
+      token: parseTukaConnectUri(link)!.token,
+      connectionMode: "direct",
+      createdAt: 1,
+    };
     await assert.rejects(tukaFetch(target, "models"), /设备身份不匹配/);
   });
 });

@@ -18,7 +18,6 @@ import com.anonymous.stocknative.nativeapp.core.agent.AgentRepository
 import com.anonymous.stocknative.nativeapp.core.agent.AgentSettings
 import com.anonymous.stocknative.nativeapp.core.agent.AgentStreamKeepAlive
 import com.anonymous.stocknative.nativeapp.core.agent.AgentStreamPacket
-import com.anonymous.stocknative.nativeapp.core.agent.BUILTIN_TUKA_TARGET_ID
 import com.anonymous.stocknative.nativeapp.core.agent.ChatSession
 import com.anonymous.stocknative.nativeapp.core.agent.FOREGROUND_HEALTH_RECHECK_MIN_AGE_MS
 import com.anonymous.stocknative.nativeapp.core.agent.MAX_AUTO_SESSION_RETRIES
@@ -31,6 +30,7 @@ import com.anonymous.stocknative.nativeapp.core.agent.TukaConnectionState as Cor
 import com.anonymous.stocknative.nativeapp.core.agent.TukaTarget
 import com.anonymous.stocknative.nativeapp.core.agent.TukaTargetHealth
 import com.anonymous.stocknative.nativeapp.core.agent.TukaTargetStore
+import com.anonymous.stocknative.nativeapp.core.agent.unconfiguredTukaTarget
 import com.anonymous.stocknative.nativeapp.core.agent.agentDocumentMimeType
 import com.anonymous.stocknative.nativeapp.core.agent.agentModelSupportsFiles
 import com.anonymous.stocknative.nativeapp.core.agent.agentModelSupportsImages
@@ -40,8 +40,6 @@ import com.anonymous.stocknative.nativeapp.core.agent.isConnectivityApiError
 import com.anonymous.stocknative.nativeapp.core.agent.nextOnlineHealthCheckDelayMs
 import com.anonymous.stocknative.nativeapp.core.agent.shouldRefreshOnlineHealth
 import com.anonymous.stocknative.nativeapp.core.agent.tukaTargetHealthKey
-import com.anonymous.stocknative.nativeapp.core.data.AuthManager
-import com.anonymous.stocknative.nativeapp.core.data.AuthState
 import com.anonymous.stocknative.nativeapp.core.data.AppPreferences
 import com.anonymous.stocknative.nativeapp.core.network.ApiException
 import java.text.SimpleDateFormat
@@ -58,7 +56,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
-import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
@@ -75,20 +72,12 @@ const val EMPTY_SESSION_TITLE = "新对话"
 typealias TukaConnectionState = CoreTukaConnectionState
 
 data class AgentUiState(
-    val activeTarget: TukaTarget = TukaTarget(
-        id = BUILTIN_TUKA_TARGET_ID,
-        name = "云端 Tuka（默认）",
-        baseUrl = "",
-        token = "",
-        isBuiltIn = true,
-    ),
+    val activeTarget: TukaTarget = unconfiguredTukaTarget(),
     val targets: List<TukaTarget> = emptyList(),
     val targetHealthById: Map<String, TukaTargetHealth> = emptyMap(),
     val connectionState: TukaConnectionState = TukaConnectionState.CHECKING,
     val connectionMessage: String? = null,
     val connectionReconnecting: Boolean = false,
-    val authRestoring: Boolean = false,
-    val requiresLogin: Boolean = false,
     val capabilities: TukaCapabilitiesResponse? = null,
     val sessions: List<ChatSession> = emptyList(),
     val sessionsLoading: Boolean = true,
@@ -292,14 +281,13 @@ private fun sessionIdFromKey(key: String): String? =
     key.takeIf { it.startsWith(SESSION_KEY_PREFIX) }?.removePrefix(SESSION_KEY_PREFIX)
 
 /**
- * AI 助手单页 ViewModel：直连当前选中的 Tuka 目标（默认 k3s 无头 Tuka），支持：
+ * AI 助手单页 ViewModel：直连当前选中的 Tuka 目标，支持：
  * - 多 Tuka 目标动态切换与连通性探测
  * - SSE 流式生成 + 断线后 `run_events` fallback 恢复 + 持久 Session 对账
  * - 附件上传（本地内容寻址媒体）与认证图片展示
  * - `ask_user` 人机协同提问（全局 SSE + 工具触发 + `run_events`/`getSession` 三通道同步）
  */
 class AgentViewModel(
-    private val authManager: AuthManager,
     private val targetStore: TukaTargetStore,
     private val agentRepository: AgentRepository,
     private val keepAlive: AgentStreamKeepAlive,
@@ -375,7 +363,6 @@ class AgentViewModel(
                 val active = targetStore.currentTarget()
                 val expectedSig = lastTargetSignature
                 if (expectedSig.isEmpty()) return@collect
-                if (active.usesMobileSessionAuth && authManager.state.value.loading) return@collect
                 val activeHealth = healthMap[active.id]
                     ?.takeIf { it.targetKey == tukaTargetHealthKey(active) }
                     ?: return@collect
@@ -410,9 +397,7 @@ class AgentViewModel(
             }
         }
         viewModelScope.launch {
-            combine(targetStore.state, authManager.state) { targetState, authState ->
-                targetState to authState
-            }.collect { (targetState, authState) ->
+            targetStore.state.collect { targetState ->
                 val active = targetState.activeTarget
                 _uiState.update {
                     it.copy(
@@ -420,36 +405,23 @@ class AgentViewModel(
                         targets = targetState.targets,
                     )
                 }
-                val signature = targetSignature(active, authState)
+                val signature = targetSignature(active)
                 if (signature != lastTargetSignature) {
                     lastTargetSignature = signature
-                    connectToTarget(active, authState, signature)
+                    connectToTarget(active, signature)
                 }
             }
         }
     }
 
-    private fun isLoggedIn(authState: AuthState = authManager.state.value): Boolean =
-        !authState.token.isNullOrBlank() && authState.user != null
-
-    private fun targetSignature(target: TukaTarget, authState: AuthState): String =
-        if (target.usesMobileSessionAuth) {
-            val authPart = when {
-                authState.loading -> "loading"
-                isLoggedIn(authState) -> "user:${authState.user?.id}"
-                else -> "anonymous"
-            }
-            "${target.id}|${target.baseUrl}|$authPart"
-        } else {
-            "${target.id}|${target.baseUrl}|${target.token}"
-        }
+    private fun targetSignature(target: TukaTarget): String =
+        "${target.id}|${target.baseUrl}|${target.token}"
 
     fun retryConnection() {
         val target = targetStore.currentTarget()
-        val authState = authManager.state.value
-        val signature = targetSignature(target, authState)
+        val signature = targetSignature(target)
         lastTargetSignature = signature
-        connectToTarget(target, authState, signature)
+        connectToTarget(target, signature)
     }
 
     fun probeAllTargets() {
@@ -471,7 +443,6 @@ class AgentViewModel(
         val target = targetStore.currentTarget()
         val expectedSig = lastTargetSignature
         if (expectedSig.isEmpty() || !target.isConfigured) return
-        if (target.usesMobileSessionAuth && (authManager.state.value.loading || !isLoggedIn())) return
         when (state.connectionState) {
             TukaConnectionState.OFFLINE, TukaConnectionState.ONLINE -> {
                 verifyTargetHealth(
@@ -619,24 +590,19 @@ class AgentViewModel(
 
     private fun connectToTarget(
         target: TukaTarget,
-        authState: AuthState,
         expectedSig: String,
     ) {
         resetForTargetSwitch()
-        val awaitingAuthRestore = target.usesMobileSessionAuth && authState.loading
-        val needsLogin = target.usesMobileSessionAuth && !authState.loading && !isLoggedIn(authState)
-        val canConnect = target.isConfigured && !awaitingAuthRestore && !needsLogin
-        val initialConnectionState = when {
-            awaitingAuthRestore -> TukaConnectionState.CHECKING
-            needsLogin -> TukaConnectionState.AUTH_ERROR
-            !target.isConfigured -> TukaConnectionState.OFFLINE
-            else -> TukaConnectionState.CHECKING
+        val canConnect = target.isConfigured
+        val initialConnectionState = if (canConnect) {
+            TukaConnectionState.CHECKING
+        } else {
+            TukaConnectionState.OFFLINE
         }
-        val initialMessage = when {
-            awaitingAuthRestore -> null
-            needsLogin -> "请先登录账号后再使用云端默认 Tuka"
-            !target.isConfigured -> "尚未配置有效的 Tuka 地址或 Token"
-            else -> null
+        val initialMessage = if (!canConnect) {
+            if (target.baseUrl.isBlank()) "尚未配置 Tuka 目标，请添加连接目标" else "尚未配置有效的 Tuka 地址或 Token"
+        } else {
+            null
         }
         val cachedProjectId = appPreferences.selectedProjectId(target.id)
         val cachedProjectName = if (cachedProjectId.isNotBlank()) {
@@ -650,14 +616,12 @@ class AgentViewModel(
                 connectionState = initialConnectionState,
                 connectionMessage = initialMessage,
                 connectionReconnecting = false,
-                authRestoring = awaitingAuthRestore,
-                requiresLogin = needsLogin,
                 capabilities = null,
                 projects = emptyList(),
                 selectedProjectId = cachedProjectId,
                 selectedProjectName = cachedProjectName,
                 sessions = emptyList(),
-                sessionsLoading = canConnect || awaitingAuthRestore,
+                sessionsLoading = canConnect,
                 sessionsLoadingMore = false,
                 sessionsHasMore = false,
                 sidebarError = null,
@@ -688,7 +652,7 @@ class AgentViewModel(
                 modelCatalogLoading = false,
                 modelCatalogError = null,
                 modelSettingsLoading = false,
-                modelSettingsInitialized = !canConnect && !awaitingAuthRestore,
+                modelSettingsInitialized = !canConnect,
                 modelSettingsError = null,
                 pendingImages = emptyList(),
                 pendingFiles = emptyList(),
@@ -824,8 +788,6 @@ class AgentViewModel(
                         connectionState = TukaConnectionState.ONLINE,
                         connectionMessage = null,
                         connectionReconnecting = false,
-                        authRestoring = false,
-                        requiresLogin = false,
                         capabilities = health.capabilities ?: it.capabilities,
                     )
                 }
@@ -852,7 +814,6 @@ class AgentViewModel(
                 }
             }
             TukaConnectionState.AUTH_ERROR -> {
-                val wasAuthError = _uiState.value.connectionState == TukaConnectionState.AUTH_ERROR
                 healthRecoveryJob?.cancel()
                 healthRecoveryJob = null
                 onlineHeartbeatJob?.cancel()
@@ -860,20 +821,11 @@ class AgentViewModel(
                 sessionListJob?.cancel()
                 sessionRetryJob?.cancel()
                 globalEventsJob?.cancel()
-                if (health.requiresLogin && !wasAuthError) {
-                    authManager.restoreSession()
-                }
                 _uiState.update {
                     it.copy(
                         connectionState = TukaConnectionState.AUTH_ERROR,
-                        connectionMessage = health.message ?: if (health.requiresLogin) {
-                            "登录状态已失效，请重新登录后使用云端默认 Tuka"
-                        } else {
-                            "目标 Tuka 鉴权失败，请检查 Token"
-                        },
+                        connectionMessage = health.message ?: "目标 Tuka 鉴权失败，请检查 Token",
                         connectionReconnecting = false,
-                        authRestoring = false,
-                        requiresLogin = health.requiresLogin,
                         sessionsLoading = false,
                         sessionsLoadingMore = false,
                         sidebarError = null,
@@ -892,8 +844,6 @@ class AgentViewModel(
                         connectionState = TukaConnectionState.OFFLINE,
                         connectionMessage = health.message ?: "无法连接到 Tuka",
                         connectionReconnecting = false,
-                        authRestoring = false,
-                        requiresLogin = false,
                         sessionsLoading = false,
                         sessionsLoadingMore = false,
                         sidebarError = null,
@@ -2930,15 +2880,8 @@ class AgentViewModel(
         syncJobs.remove(key)?.cancel()
     }
 
-    private fun hasTargetConfigured(): Boolean {
-        val target = targetStore.currentTarget()
-        if (!target.isConfigured) return false
-        if (target.usesMobileSessionAuth) {
-            val auth = authManager.state.value
-            return !auth.loading && isLoggedIn(auth)
-        }
-        return true
-    }
+    private fun hasTargetConfigured(): Boolean =
+        targetStore.currentTarget().isConfigured
 
     private fun newLocalId(): String = "local-${++localEventSeq}"
 

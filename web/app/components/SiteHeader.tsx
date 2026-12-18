@@ -41,25 +41,23 @@ export function SiteHeader({
           <TopNavigation variant="pill" />
         </div>
         <div className="flex shrink-0 items-center gap-2 justify-self-end">
+          <NavLink
+            to="/settings"
+            prefetch="intent"
+            aria-label="设置"
+            title="设置"
+            className={({ isActive }) =>
+              `grid h-9 w-9 place-items-center rounded-xl border transition-all ${
+                isActive
+                  ? "border-[#5b49ce] bg-[#5b49ce] text-white shadow-xs"
+                  : "border-slate-200/90 bg-white text-slate-600 shadow-2xs hover:border-[#cfc8f4] hover:bg-[#f5f3ff] hover:text-[#5b49ce]"
+              }`
+            }
+          >
+            <Cog6ToothIcon className="h-[18px] w-[18px]" aria-hidden="true" />
+          </NavLink>
           {loggedIn ? (
-            <>
-              <NavLink
-                to="/settings"
-                prefetch="intent"
-                aria-label="设置"
-                title="设置"
-                className={({ isActive }) =>
-                  `grid h-9 w-9 place-items-center rounded-xl border transition-all ${
-                    isActive
-                      ? "border-[#5b49ce] bg-[#5b49ce] text-white shadow-xs"
-                      : "border-slate-200/90 bg-white text-slate-600 shadow-2xs hover:border-[#cfc8f4] hover:bg-[#f5f3ff] hover:text-[#5b49ce]"
-                  }`
-                }
-              >
-                <Cog6ToothIcon className="h-[18px] w-[18px]" aria-hidden="true" />
-              </NavLink>
-              <LogoutLink />
-            </>
+            <LogoutLink />
           ) : (
             <Link
               to="/login"

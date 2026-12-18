@@ -1,27 +1,35 @@
 import { useCallback, useEffect, useState } from "react";
 
-export const DEFAULT_CLOUD_TUKA_TARGET_ID = "default-cloud-tuka";
 const STORAGE_KEY = "tuka_web_targets_v1";
 const CHANGE_EVENT = "tuka-targets-changed";
+const LEGACY_DEFAULT_CLOUD_TARGET_ID = "default-cloud-tuka";
 
 export type TukaConnectionMode = "auto" | "proxy" | "direct";
 
 export interface TukaTarget {
   id: string;
   name: string;
-  /** Empty for the built-in server-configured default cloud target. */
   baseUrl: string;
-  /** Empty for the built-in server-configured default cloud target. */
   token: string;
-  isDefault: boolean;
   connectionMode: TukaConnectionMode;
   createdAt: number;
 }
 
+export const NO_TUKA_TARGET: TukaTarget = {
+  id: "",
+  name: "尚未配置 Tuka 目标",
+  baseUrl: "",
+  token: "",
+  connectionMode: "auto",
+  createdAt: 0,
+};
+
 export interface TukaTargetStoreState {
   targets: TukaTarget[];
   activeTargetId: string;
-  activeTarget: TukaTarget;
+  activeTarget: TukaTarget | null;
+  /** The saved selection no longer exists; old session URLs belong to another instance. */
+  replacedActiveTarget?: boolean;
 }
 
 export interface ParsedTukaConnectUri {
@@ -60,16 +68,6 @@ export function isRelayV2Target(target: Pick<TukaTarget, "baseUrl" | "token">): 
   return target.token.startsWith("t2.") || parseRelayEndpointInfo(target.baseUrl) !== null;
 }
 
-export const BUILTIN_DEFAULT_TUKA_TARGET: TukaTarget = {
-  id: DEFAULT_CLOUD_TUKA_TARGET_ID,
-  name: "云端 Tuka（默认）",
-  baseUrl: "",
-  token: "",
-  isDefault: true,
-  connectionMode: "proxy",
-  createdAt: 0,
-};
-
 export function normalizeTukaBaseUrl(raw: string): string {
   let trimmed = raw.trim();
   if (!trimmed) return "";
@@ -104,8 +102,9 @@ export function isLoopbackTukaUrl(baseUrl: string): boolean {
   }
 }
 
-export function effectiveConnectionMode(target: TukaTarget): "proxy" | "direct" {
-  if (target.isDefault) return "proxy";
+export function effectiveConnectionMode(
+  target: Pick<TukaTarget, "baseUrl" | "token" | "connectionMode">,
+): "proxy" | "direct" {
   if (target.token.startsWith("t2.")) return "direct";
   if (target.connectionMode === "direct") return "direct";
   if (target.connectionMode === "proxy") return "proxy";
@@ -113,16 +112,13 @@ export function effectiveConnectionMode(target: TukaTarget): "proxy" | "direct" 
 }
 
 export function displayTargetEndpoint(target: TukaTarget): string {
-  if (target.isDefault) {
-    return "云端无头 Tuka（服务端代理，需登录）";
-  }
   if (isRelayV2Target(target)) {
     const info = parseRelayEndpointInfo(target.baseUrl);
     if (info) {
       return `${info.host} · 指纹 ${shortRelayFingerprint(info.fingerprint)}`;
     }
   }
-  return target.baseUrl || "未配置地址";
+  return target.baseUrl || "尚未配置地址";
 }
 
 export function parseTukaConnectUri(raw: string): ParsedTukaConnectUri | null {
@@ -179,33 +175,35 @@ interface PersistedTargets {
   customTargets?: Array<Partial<TukaTarget>>;
 }
 
+const EMPTY_STATE: TukaTargetStoreState = {
+  targets: [],
+  activeTargetId: "",
+  activeTarget: null,
+};
+
 function readPersistedState(): TukaTargetStoreState {
   if (typeof window === "undefined") {
-    return {
-      targets: [BUILTIN_DEFAULT_TUKA_TARGET],
-      activeTargetId: DEFAULT_CLOUD_TUKA_TARGET_ID,
-      activeTarget: BUILTIN_DEFAULT_TUKA_TARGET,
-    };
+    return EMPTY_STATE;
   }
   let persisted: PersistedTargets = {};
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (raw) {
-      persisted = JSON.parse(raw) as PersistedTargets;
+      persisted = JSON.parse(raw) ?? {};
     }
   } catch {
     persisted = {};
   }
 
   const customs: TukaTarget[] = [];
-  const seen = new Set<string>([DEFAULT_CLOUD_TUKA_TARGET_ID]);
+  const seen = new Set<string>();
   if (Array.isArray(persisted.customTargets)) {
     for (const item of persisted.customTargets) {
       if (!item || typeof item !== "object") continue;
       const id = typeof item.id === "string" ? item.id.trim() : "";
       const baseUrl =
         typeof item.baseUrl === "string" ? normalizeTukaBaseUrl(item.baseUrl) : "";
-      if (!id || !baseUrl || seen.has(id)) continue;
+      if (!id || !baseUrl || id === LEGACY_DEFAULT_CLOUD_TARGET_ID || seen.has(id)) continue;
       seen.add(id);
       const mode: TukaConnectionMode =
         item.connectionMode === "direct" ||
@@ -220,24 +218,23 @@ function readPersistedState(): TukaTargetStoreState {
           deriveTargetName(baseUrl),
         baseUrl,
         token: typeof item.token === "string" ? item.token.trim() : "",
-        isDefault: false,
         connectionMode: mode,
         createdAt: typeof item.createdAt === "number" ? item.createdAt : Date.now(),
       });
     }
   }
 
-  const targets = [BUILTIN_DEFAULT_TUKA_TARGET, ...customs];
   const requestedActiveId =
     typeof persisted.activeTargetId === "string"
       ? persisted.activeTargetId.trim()
-      : DEFAULT_CLOUD_TUKA_TARGET_ID;
+      : "";
   const activeTarget =
-    targets.find((item) => item.id === requestedActiveId) ?? BUILTIN_DEFAULT_TUKA_TARGET;
+    customs.find((item) => item.id === requestedActiveId) ?? customs[0] ?? null;
 
   return {
-    targets,
-    activeTargetId: activeTarget.id,
+    targets: customs,
+    replacedActiveTarget: requestedActiveId !== (activeTarget?.id ?? ""),
+    activeTargetId: activeTarget?.id ?? "",
     activeTarget,
   };
 }
@@ -246,7 +243,7 @@ function writePersistedState(state: TukaTargetStoreState): void {
   if (typeof window === "undefined") return;
   const payload: PersistedTargets = {
     activeTargetId: state.activeTargetId,
-    customTargets: state.targets.filter((t) => !t.isDefault),
+    customTargets: state.targets,
   };
   try {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
@@ -272,7 +269,7 @@ export function selectTukaTarget(targetId: string): TukaTargetStoreState {
   const matched = current.targets.find((item) => item.id === targetId);
   if (!matched) return current;
   const next: TukaTargetStoreState = {
-    ...current,
+    targets: current.targets,
     activeTargetId: matched.id,
     activeTarget: matched,
   };
@@ -293,7 +290,7 @@ export function upsertCustomTukaTarget(input: {
     throw new Error("请输入有效的 http(s):// 地址");
   }
   const current = readPersistedState();
-  const customs = current.targets.filter((t) => !t.isDefault);
+  const customs = current.targets;
   const existingById = input.id
     ? customs.find((t) => t.id === input.id)
     : undefined;
@@ -308,7 +305,6 @@ export function upsertCustomTukaTarget(input: {
     name: input.name.trim() || deriveTargetName(normalizedUrl),
     baseUrl: normalizedUrl,
     token: input.token.trim(),
-    isDefault: false,
     connectionMode: input.connectionMode ?? existing?.connectionMode ?? "auto",
     createdAt: existing?.createdAt ?? Date.now(),
   };
@@ -316,15 +312,15 @@ export function upsertCustomTukaTarget(input: {
   const nextCustoms = existing
     ? customs.map((item) => (item.id === existing.id ? target : item))
     : [...customs, target];
-  const targets = [BUILTIN_DEFAULT_TUKA_TARGET, ...nextCustoms];
   const activeTarget =
     input.activate !== false
       ? target
-      : targets.find((t) => t.id === current.activeTargetId) ??
-        BUILTIN_DEFAULT_TUKA_TARGET;
+      : current.activeTarget
+        ? nextCustoms.find((t) => t.id === current.activeTarget?.id) ?? target
+        : target;
 
   const nextState: TukaTargetStoreState = {
-    targets,
+    targets: nextCustoms,
     activeTargetId: activeTarget.id,
     activeTarget,
   };
@@ -333,15 +329,14 @@ export function upsertCustomTukaTarget(input: {
 }
 
 export function deleteCustomTukaTarget(targetId: string): TukaTargetStoreState {
-  if (targetId === DEFAULT_CLOUD_TUKA_TARGET_ID) return readPersistedState();
   const current = readPersistedState();
   const targets = current.targets.filter((item) => item.id !== targetId);
+  if (targets.length === current.targets.length) return current;
   const activeTarget =
-    targets.find((item) => item.id === current.activeTargetId) ??
-    BUILTIN_DEFAULT_TUKA_TARGET;
+    targets.find((item) => item.id === current.activeTargetId) ?? targets[0] ?? null;
   const next: TukaTargetStoreState = {
     targets,
-    activeTargetId: activeTarget.id,
+    activeTargetId: activeTarget?.id ?? "",
     activeTarget,
   };
   writePersistedState(next);
@@ -362,18 +357,17 @@ export function useTukaTargets(): {
   }) => TukaTarget;
   deleteTarget: (id: string) => void;
 } {
-  // Initial SSR state always matches built-in default to avoid hydration mismatch.
-  const [state, setState] = useState<TukaTargetStoreState>({
-    targets: [BUILTIN_DEFAULT_TUKA_TARGET],
-    activeTargetId: DEFAULT_CLOUD_TUKA_TARGET_ID,
-    activeTarget: BUILTIN_DEFAULT_TUKA_TARGET,
-  });
+  // Initial SSR state stays empty; persisted targets load after hydration.
+  const [state, setState] = useState<TukaTargetStoreState>(EMPTY_STATE);
   const [hydrated, setHydrated] = useState(false);
 
   useEffect(() => {
     setState(readPersistedState());
     setHydrated(true);
-    const sync = () => setState(readPersistedState());
+    const sync = (event: Event) => {
+      if (event instanceof StorageEvent && event.key !== null && event.key !== STORAGE_KEY) return;
+      setState(readPersistedState());
+    };
     window.addEventListener(CHANGE_EVENT, sync);
     window.addEventListener("storage", sync);
     return () => {
@@ -381,6 +375,11 @@ export function useTukaTargets(): {
       window.removeEventListener("storage", sync);
     };
   }, []);
+
+  // Persist the fallback after consumers have received the migration marker.
+  useEffect(() => {
+    if (state.replacedActiveTarget) writePersistedState(state);
+  }, [state.replacedActiveTarget]);
 
   const selectTarget = useCallback((id: string) => {
     setState(selectTukaTarget(id));

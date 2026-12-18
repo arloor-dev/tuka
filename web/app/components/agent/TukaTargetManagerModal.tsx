@@ -74,7 +74,7 @@ function targetHealthBadge(entry?: TukaTargetHealthEntry): {
     return {
       dotClass: "bg-rose-500",
       pillClass: "bg-rose-50 text-rose-700 ring-1 ring-inset ring-rose-200/80",
-      label: entry.requiresLogin ? "需登录" : "鉴权失败",
+      label: "鉴权失败",
     };
   }
   if (entry.status === "offline") {
@@ -375,11 +375,18 @@ export function TukaTargetManagerModal({
     }
   };
 
+  const needsProxyToken = editing?.mode === "manual" && !editing.token.trim() &&
+    effectiveConnectionMode({ ...editing, baseUrl: normalizeTukaBaseUrl(editing.baseUrl) }) === "proxy";
+
   const runTest = async () => {
     if (!editing || testing || editing.mode === "pair") return;
     const normalizedUrl = normalizeTukaBaseUrl(editing.baseUrl);
     if (!normalizedUrl) {
       setFormError("请先输入有效的 http(s):// 地址");
+      return;
+    }
+    if (needsProxyToken) {
+      setFormError("使用服务端代理时，请填写目标实例的访问 Token。");
       return;
     }
     if (parseRelayEndpointInfo(normalizedUrl)) {
@@ -395,7 +402,6 @@ export function TukaTargetManagerModal({
         name: editing.name.trim() || deriveTargetName(normalizedUrl),
         baseUrl: normalizedUrl,
         token: editing.token.trim(),
-        isDefault: false,
         connectionMode: editing.connectionMode,
         createdAt: Date.now(),
       };
@@ -448,7 +454,6 @@ export function TukaTargetManagerModal({
           name: resolvedName,
           baseUrl: pair.baseUrl,
           token: pair.token,
-          isDefault: false,
           connectionMode: "direct",
           createdAt: Date.now(),
         };
@@ -481,6 +486,10 @@ export function TukaTargetManagerModal({
     const normalizedUrl = normalizeTukaBaseUrl(editing.baseUrl);
     if (!normalizedUrl) {
       setFormError("请输入有效的 http(s):// 地址，例如 https://tuka.arloor.com");
+      return;
+    }
+    if (needsProxyToken) {
+      setFormError("使用服务端代理时，请填写目标实例的访问 Token。");
       return;
     }
     if (parseRelayEndpointInfo(normalizedUrl)) {
@@ -570,6 +579,11 @@ export function TukaTargetManagerModal({
         <div className="flex-1 overflow-y-auto px-5 py-4">
           {!editing ? (
             <div className="space-y-2.5">
+              {targets.length === 0 && (
+                <div className="rounded-xl border border-dashed border-slate-300 px-4 py-6 text-center text-xs text-slate-500">
+                  尚未添加 Tuka 目标。点击右上角「添加」，粘贴配对链接或手动填写地址与 Token。
+                </div>
+              )}
               {targets.map((target) => {
                 const selected = target.id === activeTargetId;
                 const relayV2 = isRelayV2Target(target);
@@ -615,11 +629,6 @@ export function TukaTargetManagerModal({
                               当前
                             </span>
                           )}
-                          {target.isDefault && (
-                            <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-600">
-                              默认
-                            </span>
-                          )}
                           <span className="inline-flex items-center gap-1 rounded-full bg-[#f3f1ff] px-2 py-0.5 text-[10px] font-medium text-[#5b49ce]">
                             {relayV2 && (
                               <ShieldCheckIcon
@@ -657,28 +666,26 @@ export function TukaTargetManagerModal({
                         )}
                       </span>
                     </button>
-                    {!target.isDefault && (
-                      <div className="flex shrink-0 items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => openEdit(target)}
-                          aria-label={`编辑 ${target.name}`}
-                          title="编辑"
-                          className="rounded-lg p-1.5 text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700"
-                        >
-                          <PencilSquareIcon className="h-4 w-4" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onDeleteTarget(target.id)}
-                          aria-label={`删除 ${target.name}`}
-                          title="移除"
-                          className="rounded-lg p-1.5 text-slate-400 transition-colors hover:bg-rose-50 hover:text-rose-600"
-                        >
-                          <TrashIcon className="h-4 w-4" />
-                        </button>
-                      </div>
-                    )}
+                    <div className="flex shrink-0 items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => openEdit(target)}
+                        aria-label={`编辑 ${target.name}`}
+                        title="编辑"
+                        className="rounded-lg p-1.5 text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700"
+                      >
+                        <PencilSquareIcon className="h-4 w-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onDeleteTarget(target.id)}
+                        aria-label={`删除 ${target.name}`}
+                        title="移除"
+                        className="rounded-lg p-1.5 text-slate-400 transition-colors hover:bg-rose-50 hover:text-rose-600"
+                      >
+                        <TrashIcon className="h-4 w-4" />
+                      </button>
+                    </div>
                   </div>
                 );
               })}
@@ -1007,7 +1014,7 @@ export function TukaTargetManagerModal({
                       ))}
                     </div>
                     <p className="mt-1 text-[11px] text-slate-500">
-                      自动判断：公网/内网穿透地址走 Web 服务端代理（免 CORS 配置），本机 localhost/127.0.0.1 走浏览器直连。
+                      自动模式下本机地址直连，其他地址走服务端代理。代理仅支持公网地址，需经网站转发实例 Token。局域网请选择浏览器直连。
                     </p>
                   </div>
                 </>

@@ -13,51 +13,52 @@ class TukaTargetAndMediaTest {
     private val json = Json { ignoreUnknownKeys = true }
     private val token64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
     private val target = TukaTarget(
-        id = "cloud-default",
-        name = "云端 Tuka",
+        id = "desktop-custom",
+        name = "桌面 Tuka",
         baseUrl = "https://tuke.arloor.com/tuka",
         token = token64,
-        isBuiltIn = true,
     )
 
-    private val proxyBuiltInTarget = TukaTarget(
-        id = BUILTIN_TUKA_TARGET_ID,
-        name = "云端 Tuka（默认）",
-        baseUrl = "https://tuke.arloor.com/mobile-api/api/agent/tuka",
-        token = "",
-        isBuiltIn = true,
-    )
     private val customTarget = TukaTarget(
         id = "desktop-custom",
         name = "桌面 Tuka",
         baseUrl = "https://tuka.arloor.com",
         token = token64,
-        isBuiltIn = false,
     )
 
     @Test
-    fun `built-in target uses mobile session auth and never requires static token`() {
-        assertTrue(proxyBuiltInTarget.usesMobileSessionAuth)
-        assertTrue(proxyBuiltInTarget.isConfigured)
-        assertNull(proxyBuiltInTarget.resolveBearerToken(null))
-        assertNull(proxyBuiltInTarget.resolveBearerToken("   "))
-        assertEquals("v1.payload.sig", proxyBuiltInTarget.resolveBearerToken("v1.payload.sig"))
+    fun `empty selection cannot connect and retired selection falls back to a custom target`() {
+        val empty = TukaTargetState()
+        assertEquals("", empty.activeTargetId)
+        assertEquals(unconfiguredTukaTarget(), empty.activeTarget)
+        assertFalse(empty.activeTarget.isConfigured)
+        assertNull(empty.activeTarget.resolveBearerToken())
 
-        assertFalse(customTarget.usesMobileSessionAuth)
+        val saved = json.decodeFromString<List<TukaTarget>>(
+            """[{"id":"desktop-custom","name":"桌面 Tuka","baseUrl":"https://tuka.arloor.com","token":"$token64","isBuiltIn":false}]""",
+        )
+        val restored = TukaTargetState(targets = saved, activeTargetId = "default-cloud-tuka")
+        assertEquals(customTarget, restored.activeTarget)
+        assertEquals(token64, restored.activeTarget.resolveBearerToken())
+    }
+
+    @Test
+    fun `custom target requires static token`() {
         assertTrue(customTarget.isConfigured)
-        assertEquals(token64, customTarget.resolveBearerToken(null))
-        assertEquals(token64, customTarget.resolveBearerToken("v1.ignored.sig"))
+        assertEquals(token64, customTarget.resolveBearerToken())
+        assertNull(customTarget.copy(token = "short").resolveBearerToken())
+        assertFalse(customTarget.copy(token = "short").isConfigured)
 
         assertTrue(
             AgentImageProxy.matchesTukaApiUrl(
-                "https://tuke.arloor.com/mobile-api/api/agent/tuka/api/chat/media/abc".toHttpUrl(),
-                proxyBuiltInTarget,
+                "https://tuka.arloor.com/api/chat/media/abc".toHttpUrl(),
+                customTarget,
             ),
         )
         assertFalse(
             AgentImageProxy.matchesTukaApiUrl(
-                "https://tuke.arloor.com/mobile-api/api/mobile/me".toHttpUrl(),
-                proxyBuiltInTarget,
+                "https://tuka.arloor.com/api/mobile/me".toHttpUrl(),
+                customTarget,
             ),
         )
     }
@@ -108,8 +109,8 @@ class TukaTargetAndMediaTest {
         assertTrue(relayTarget.isRelayV2)
         assertEquals("relay.arloor.com · 指纹 aaaaaaaa…aaaa", displayTukaTargetEndpoint(relayTarget))
         assertEquals("端到端加密 · 公网中继", displayTukaTargetConnectionSummary(relayTarget))
-        assertEquals("云端服务端代理", displayTukaTargetConnectionSummary(proxyBuiltInTarget))
         assertEquals("自定义直连", displayTukaTargetConnectionSummary(customTarget))
+        assertEquals("尚未配置", displayTukaTargetConnectionSummary(unconfiguredTukaTarget()))
     }
 
     @Test

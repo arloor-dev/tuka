@@ -41,7 +41,6 @@ class AppContainer(context: Context) {
     val tukaTargetStore = TukaTargetStore(
         context = appContext,
         json = json,
-        defaultProxyBaseUrl = "${BuildConfig.API_BASE_URL}/api/agent/tuka",
     )
 
     private val apiHttpClient: OkHttpClient = OkHttpClient.Builder()
@@ -109,14 +108,12 @@ class AppContainer(context: Context) {
         httpClient = agentHttpClient,
         json = json,
         targetStore = tukaTargetStore,
-        sessionStore = sessionStore,
     )
 
     val agentAttachmentDownloader = AgentAttachmentDownloader(
         context = appContext,
         baseHttpClient = agentHttpClient,
         targetStore = tukaTargetStore,
-        sessionStore = sessionStore,
     )
 
     /** AI 助手流式生成保活:前台服务 + wake lock。 */

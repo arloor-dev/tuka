@@ -28,10 +28,7 @@ class StockNativeApplication : Application(), ImageLoaderFactory {
             .okHttpClient {
                 OkHttpClient.Builder()
                     .addInterceptor(
-                        AgentImageAuthInterceptor(
-                            appContainer.tukaTargetStore,
-                            appContainer.sessionStore,
-                        ),
+                        AgentImageAuthInterceptor(appContainer.tukaTargetStore),
                     )
                     .build()
             }

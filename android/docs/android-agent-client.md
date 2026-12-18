@@ -4,14 +4,13 @@ Android 先将附件上传到选中的 Tuka 目标，再用 SSE 发送消息并�
 
 ## 目标与接口路径
 
-`AgentScreen` → `AgentViewModel` → `AgentRepository`（OkHttp）。[AppContainer](../app/src/main/java/com/anonymous/stocknative/nativeapp/di/AppContainer.kt) 配置内置目标，[TukaTargetStore](../app/src/main/java/com/anonymous/stocknative/nativeapp/core/agent/TukaTargetStore.kt) 管理目标选择。下文的路径均相对于当前 `TukaTarget.baseUrl`。
+`AgentScreen` → `AgentViewModel` → `AgentRepository`（OkHttp）。[TukaTargetStore](../app/src/main/java/com/anonymous/stocknative/nativeapp/core/agent/TukaTargetStore.kt) 管理用户配置的目标与当前选择。下文的路径均相对于当前 `TukaTarget.baseUrl`。
 
 | 目标 | `baseUrl` | 请求如何到达 `tukad` |
 | --- | --- | --- |
-| 默认云端 | `${BuildConfig.API_BASE_URL}/api/agent/tuka` | App 携带移动账号登录凭据；[Android BFF](../../android-bff/README.md) 校验登录态并使用服务端配置转发。APK 不内置云端 `tukad` 密钥。 |
 | 自定义 | 手动配置或 `tuka://connect` 导入的目标根地址 | App 使用该目标的凭据直连，不经移动 BFF。 |
 
-例如发送消息时，默认目标访问 `${BuildConfig.API_BASE_URL}/api/agent/tuka/api/chat/run_sse`，经 [BFF 转发](../../android-bff/src/service/tuka_proxy_service.rs)到 `tukad` 的 `/api/chat/run_sse`。自定义目标直接访问 `${target.baseUrl}/api/chat/run_sse`。不带 `tuka` 的 `/api/agent/run_sse` 是旧 `tuke` 兼容接口。
+例如发送消息时，App 直接访问 `${target.baseUrl}/api/chat/run_sse`。
 
 实现入口：
 
@@ -93,7 +92,7 @@ Android 先将附件上传到选中的 Tuka 目标，再用 SSE 发送消息并�
    - 相机、系统文件选择器。
 2. 图片支持 JPEG、PNG、WebP、GIF；文档类型按 `agentDocumentMimeType` 判断。客户端每轮最多 **4 个附件**（图片与文件合计），单个不超过 **10 MiB**，合计不超过 **20 MiB**，计入上传中的预留字节。
 3. `POST /api/chat/media` 使用 multipart 字段 `file`，从响应的 `media` 对象读取 `id`、`name`、`mimeType`、`size`、`uri`、`url`。目标 `tukad` 的[本地媒体存储](../../daemon/internal/localmedia/store.go)按 SHA-256 寻址，持久化引用为 `tuka-media://<sha256>`，展示路径为 `/api/chat/media/<sha256>`。
-4. `run_sse` 的 `images` / `files` 各项传 `{name, mimeType, url}`，`url` 优先填上传结果中的 `uri`，为空才使用 `url`。不要重复发送文件字节，也不需要旧 `media-gateway` 的 HTTPS 地址。
+4. `run_sse` 的 `images` / `files` 各项传 `{name, mimeType, url}`，`url` 优先填上传结果中的 `uri`，为空才使用 `url`。不要重复发送文件字节。
 
 ## 设置与会话管理
 

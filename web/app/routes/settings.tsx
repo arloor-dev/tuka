@@ -1,5 +1,4 @@
-import { redirect } from "react-router";
-import type { LoaderFunctionArgs, MetaFunction } from "react-router";
+import type { MetaFunction } from "react-router";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowPathIcon,
@@ -49,11 +48,11 @@ import {
   subscribeTargetHealthChange,
 } from "~/lib/tuka-health";
 import {
+  NO_TUKA_TARGET,
   displayTargetEndpoint,
   effectiveConnectionMode,
   useTukaTargets,
 } from "~/lib/tuka-targets";
-import { getAuthenticatedAgentUserId } from "~/lib/tuka-agent.server";
 import "./agent.css";
 
 export const meta: MetaFunction = () => [
@@ -98,16 +97,6 @@ function ModelLogo({ model }: { model: AgentModel }) {
   return <DeepSeekLogo className="h-6 w-6" />;
 }
 
-export async function loader({ request }: LoaderFunctionArgs) {
-  const userId = await getAuthenticatedAgentUserId(request);
-  if (!userId) {
-    const url = new URL(request.url);
-    const callback = `${url.pathname}${url.search}`;
-    return redirect(`/login?callback=${encodeURIComponent(callback)}`);
-  }
-  return { ready: true };
-}
-
 const SECTION_IDS = [
   "section-target",
   "section-model",
@@ -126,7 +115,9 @@ export default function SettingsPage() {
     upsertTarget,
     deleteTarget,
   } = useTukaTargets();
-  const activeTarget = targetState.activeTarget;
+  const storedActiveTarget = targetState.activeTarget;
+  const activeTarget = storedActiveTarget ?? NO_TUKA_TARGET;
+  const hasActiveTarget = storedActiveTarget !== null;
   const activeTargetRef = useRef(activeTarget);
   activeTargetRef.current = activeTarget;
   const targetLoadStartedAtRef = useRef(0);
@@ -257,7 +248,31 @@ export default function SettingsPage() {
   const activeTargetKey = getTukaTargetKey(activeTarget);
 
   useEffect(() => {
-    if (!targetsHydrated) return;
+    if (!targetsHydrated || hasActiveTarget) return;
+    quietProbeAbortRef.current?.abort();
+    quietProbeAbortRef.current = null;
+    memoriesAbortRef.current?.abort();
+    memoriesAbortRef.current = null;
+    catalogAbortRef.current?.abort();
+    catalogAbortRef.current = null;
+    setTargetStatus("offline");
+    setTargetStatusDetail("");
+    setActiveSection("section-target");
+    setUnbindConfirmOpen(false);
+    setFeishuActionError(null);
+    setModels(["deepseek"]);
+    setCurrentDefault("deepseek");
+    setSchedules([]);
+    setSchedulesError(null);
+    setMemories([]);
+    setMemoriesLoading(false);
+    setMemoriesError(null);
+    setFeishuBound(false);
+    setFeishuError(null);
+  }, [hasActiveTarget, targetsHydrated]);
+
+  useEffect(() => {
+    if (!targetsHydrated || !hasActiveTarget) return;
     targetLoadStartedAtRef.current = Date.now();
     quietProbeAbortRef.current?.abort();
     quietProbeAbortRef.current = null;
@@ -308,11 +323,6 @@ export default function SettingsPage() {
         if (!entry || controller.signal.aborted) return;
 
         if (entry.status === "auth_error") {
-          if (entry.requiresLogin) {
-            const callback = `${window.location.pathname}${window.location.search}`;
-            window.location.assign(`/login?callback=${encodeURIComponent(callback)}`);
-            return;
-          }
           setTargetStatus("auth_error");
           setTargetStatusDetail(entry.error || "鉴权失败，请检查 Token");
           setModelError(entry.error || "目标鉴权失败，无法加载模型列表。");
@@ -393,11 +403,6 @@ export default function SettingsPage() {
             });
             if (!fresh || controller.signal.aborted) return;
             if (fresh.status === "auth_error") {
-              if (fresh.requiresLogin) {
-                const callback = `${window.location.pathname}${window.location.search}`;
-                window.location.assign(`/login?callback=${encodeURIComponent(callback)}`);
-                return;
-              }
               setTargetStatus("auth_error");
               setTargetStatusDetail(fresh.error || "鉴权失败，请检查 Token");
               setModelError(fresh.error || "目标鉴权失败，无法加载模型列表。");
@@ -558,7 +563,7 @@ export default function SettingsPage() {
 
   // Sync shared target health cache updates (e.g., Target Manager modal or quiet heartbeat).
   useEffect(() => {
-    if (!targetsHydrated) return;
+    if (!targetsHydrated || !hasActiveTarget) return;
     return subscribeTargetHealthChange(() => {
       const target = activeTargetRef.current;
       const entry = getCachedTargetHealth(target);
@@ -594,11 +599,11 @@ export default function SettingsPage() {
         setTargetStatusDetail(entry.error || "无法连接到目标 Tuka 服务");
       }
     });
-  }, [reloadAll, targetsHydrated]);
+  }, [hasActiveTarget, reloadAll, targetsHydrated]);
 
   // Periodic quiet heartbeat while active target is online and Settings tab is visible.
   useEffect(() => {
-    if (!targetsHydrated || targetStatus !== "online") return;
+    if (!targetsHydrated || !hasActiveTarget || targetStatus !== "online") return;
     let timerId: number | null = null;
     let cancelled = false;
 
@@ -655,7 +660,7 @@ export default function SettingsPage() {
   }, [activeTargetKey, runQuietHealthCheck, targetStatus, targetsHydrated]);
 
   useEffect(() => {
-    if (!targetsHydrated) return;
+    if (!targetsHydrated || !hasActiveTarget) return;
     const onRecover = () => {
       if (typeof document !== "undefined" && document.hidden) return;
       if (targetStatusRef.current === "offline") {
@@ -683,7 +688,7 @@ export default function SettingsPage() {
       window.removeEventListener("pageshow", onRecover);
       document.removeEventListener("visibilitychange", onRecover);
     };
-  }, [reloadAll, runQuietHealthCheck, targetsHydrated]);
+  }, [hasActiveTarget, reloadAll, runQuietHealthCheck, targetsHydrated]);
 
   useEffect(() => {
     if (!unbindConfirmOpen) return;
@@ -719,7 +724,7 @@ export default function SettingsPage() {
 
     elements.forEach((el) => observer.observe(el));
     return () => observer.disconnect();
-  }, []);
+  }, [hasActiveTarget]);
 
   const navItems: {
     id: SectionId;
@@ -803,7 +808,7 @@ export default function SettingsPage() {
   }, []);
 
   useEffect(() => {
-    if (!targetsHydrated || targetStatus !== "online" || !models.includes(currentDefault)) {
+    if (!targetsHydrated || !hasActiveTarget || targetStatus !== "online" || !models.includes(currentDefault)) {
       return;
     }
     catalogAbortRef.current?.abort();
@@ -997,6 +1002,42 @@ export default function SettingsPage() {
     Boolean(selectedChatModelId && selectedThinkingLevel) &&
     (selectedChatModelId !== (selectedDefaultChatModel?.id || "") ||
       selectedThinkingLevel !== (selectedDefaultChatModel?.thinkingLevel || ""));
+
+  const targetManager = (
+    <TukaTargetManagerModal
+      open={targetModalOpen}
+      onClose={() => setTargetModalOpen(false)}
+      targets={targetState.targets}
+      activeTargetId={targetState.activeTargetId}
+      onSelectTarget={handleSelectTarget}
+      onSaveTarget={upsertTarget}
+      onDeleteTarget={deleteTarget}
+    />
+  );
+  if (!hasActiveTarget) {
+    return (
+      <div className="min-h-screen bg-[#f7f8fb]">
+        <SiteHeader />
+        <main className="mx-auto max-w-2xl px-5 py-12">
+          {targetsHydrated && (
+            <section data-testid="settings.tukaTarget" className="rounded-2xl bg-white p-6 shadow-xs">
+              <h1 className="text-lg font-semibold text-slate-900">尚未配置 Tuka 目标</h1>
+              <p className="my-4 text-sm text-slate-500">连接实例后，即可设置模型、绑定飞书、管理长期记忆和定时任务。</p>
+              <button
+                type="button"
+                onClick={() => setTargetModalOpen(true)}
+                data-testid="settings.manageTargets"
+                className="rounded-xl bg-[#5b49ce] px-4 py-2 text-sm font-semibold text-white hover:bg-[#4c3bb8]"
+              >
+                添加连接目标
+              </button>
+            </section>
+          )}
+          {targetManager}
+        </main>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-[#f7f8fb]">
@@ -1452,6 +1493,7 @@ export default function SettingsPage() {
             {/* 长期记忆 */}
             <div id="section-memories" className="scroll-mt-32 lg:scroll-mt-24">
               <MemoriesManager
+                key={activeTarget.id}
                 notes={memories}
                 enabled={memoriesEnabled}
                 loading={memoriesLoading}
@@ -1532,15 +1574,7 @@ export default function SettingsPage() {
           </div>
         )}
 
-        <TukaTargetManagerModal
-          open={targetModalOpen}
-          onClose={() => setTargetModalOpen(false)}
-          targets={targetState.targets}
-          activeTargetId={targetState.activeTargetId}
-          onSelectTarget={handleSelectTarget}
-          onSaveTarget={upsertTarget}
-          onDeleteTarget={deleteTarget}
-        />
+        {targetManager}
       </main>
     </div>
   );

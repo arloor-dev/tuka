@@ -1,8 +1,4 @@
-// Shared read-only view layer of the agent conversation: event/part types,
-// upstream payload normalization, the markdown render pipeline, and the
-// EventMessage renderer. Extracted from routes/agent.tsx so the public
-// /share/:token landing page can reuse the exact same rendering. Route files
-// import the pieces they need; agent.css stays imported at the route level.
+// Conversation normalization, Markdown rendering and event views.
 import { createContext, Fragment, isValidElement, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ComponentPropsWithoutRef, ReactNode, WheelEvent as ReactWheelEvent, PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
@@ -77,8 +73,6 @@ import {
   type SelectedSubagentRef,
   type SubagentStep,
 } from "~/components/agent/subagent-utils";
-import { agentImageProxyUrl } from "~/lib/agent-image-proxy";
-import type { ImageProxyUrlBuilder } from "~/lib/agent-image-proxy";
 import {
   downloadTukaAttachment,
   isImageUrlDecoded,
@@ -426,15 +420,9 @@ export interface SessionDetail {
   hasMoreEvents?: boolean;
   imageDimensions?: ImageDimensionsMap;
   running: boolean;
-  share: SessionShare | null;
+  shareUrl: string | null;
   pendingQuestion: TukaPendingQuestion | null;
   earlyToolResults: EarlyToolResult[];
-}
-
-export interface SessionShare {
-  token: string;
-  url?: string;
-  createdAt?: string;
 }
 
 export interface RunEventsDetail {
@@ -875,7 +863,6 @@ export function extractSessionDetail(payload: unknown): SessionDetail {
     (Array.isArray(sessionRecord?.events) && sessionRecord?.events) ||
     [];
   const shareRecord = asRecord(root?.share ?? data?.share);
-  const shareToken = firstString(shareRecord, ["token"]);
   const rawDimensions = asRecord(root?.imageDimensions ?? data?.imageDimensions);
   const imageDimensions = rawDimensions
     ? Object.fromEntries(Object.entries(rawDimensions).flatMap(([url, value]) => {
@@ -919,13 +906,7 @@ export function extractSessionDetail(payload: unknown): SessionDetail {
     canCompact: typeof canCompact === "boolean" ? canCompact : undefined,
     imageDimensions,
     running: root?.running === true || data?.running === true,
-    share: shareToken
-      ? {
-          token: shareToken,
-          url: firstString(shareRecord, ["url"]),
-          createdAt: firstString(shareRecord, ["createdAt", "created_at"]),
-        }
-      : null,
+    shareUrl: firstString(shareRecord, ["url"]) || null,
     earlyToolResults: normalizeEarlyToolResults(
       root?.earlyToolResults ?? data?.earlyToolResults
     ),
@@ -2126,12 +2107,6 @@ export function splitMarkdownBlocks(text: string): MarkdownRenderBlock[] {
   return blocks;
 }
 
-// Pages choose how external answer images reach tuka's proxy: the chat page
-// uses TukaAssetContext (target-aware Tuka media/proxy/workspace resolution),
-// while the public share page falls back to ImageProxyContext.
-export const ImageProxyContext =
-  createContext<ImageProxyUrlBuilder>(agentImageProxyUrl);
-
 export const TukaAssetContext = createContext<{
   target: TukaTarget | null;
   sessionId: string | null;
@@ -2139,7 +2114,6 @@ export const TukaAssetContext = createContext<{
 }>({ target: null, sessionId: null });
 
 function MarkdownImage({ src, alt }: { src?: string; alt?: string }) {
-  const proxyUrl = useContext(ImageProxyContext);
   const { target, sessionId, imageDimensions } = useContext(TukaAssetContext);
   const [failed, setFailed] = useState(false);
   const [viewing, setViewing] = useState(false);
@@ -2160,19 +2134,16 @@ function MarkdownImage({ src, alt }: { src?: string; alt?: string }) {
     setFailed(false);
   }, [rawSrc, target?.id, sessionId]);
 
-  const displaySrc = target ? tukaResolved.src : proxyUrl(rawSrc);
-  const cannotResolve = target
-    ? !tukaResolved.loading && !tukaResolved.src && tukaResolved.error
-    : !displaySrc;
+  const displaySrc = tukaResolved.src;
 
-  if (cannotResolve) {
+  if (!target || (!tukaResolved.loading && !displaySrc && tukaResolved.error)) {
     return (
       <span className="agent-markdown-image-note" role="note">
         [图片无法显示：{label}]
       </span>
     );
   }
-  if (failed || (target && tukaResolved.error)) {
+  if (failed || tukaResolved.error) {
     return (
       <a
         className="agent-markdown-image-note"

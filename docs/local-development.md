@@ -101,7 +101,7 @@ mkdir -p desktop/target/debug
 - **Grok 密钥去向**：只请求当前生效的 Base URL 下的 `/models`（`GROK_BASE_URL` 优先于保存的设置，均为空时默认 `https://api.x.ai/v1`）。不跟随重定向，不跨地址回退。
 - 优先使用上游声明的思考等级。Grok 优先读取 xAI 的 `capabilities.reasoning_effort` 和 `capabilities.default_reasoning_effort`，兼容旧网关的 `reasoning_efforts`。只提供模型 ID 或思考能力标记的接口按模型系列推断，界面标注“推断”；Gemini 2.5 的低、中、高分别对应 1024、4096、16384 个思考 token 的预算。
 
-管理接口 `POST /api/chat/settings/models` 接收 `provider`（`deepseek`、`opencode-go`、`openai`、`openaiOAuth`、`grok`、`gemini`、`googleAiStudio`）和可选的临时 `apiKey`。本机管理员和直接持有实例 Token 的管理请求可调用；普通远程 Bearer 和默认云端代理不能提交临时凭据。`GET /api/chat/models` 仍返回已配置的运行时列表。
+管理接口 `POST /api/chat/settings/models` 接收 `provider`（`deepseek`、`opencode-go`、`openai`、`openaiOAuth`、`grok`、`gemini`、`googleAiStudio`）和可选的临时 `apiKey`。本机管理员和直接持有实例 Token 的管理请求可调用；普通远程 Bearer 不能提交临时凭据。`GET /api/chat/models` 仍返回已配置的运行时列表。
 
 桌面端自动请求带 `preferCache: true`，优先读取 `config.json` 同级 `model-catalogs/` 中的目录。每个认证来源保留一份，按连接和凭据指纹校验，不保存密钥或上游原始响应。缓存 6 小时后先展示旧目录，再后台刷新（`refreshAfterSeconds` 为剩余秒数）。失败保留上次成功结果，60 秒后重试。临时 Key 不读写缓存。运行时同连接的并发查询合并，冷启动最多等待 5 秒，过期时先用旧数据并异步刷新，失败后 30 秒内不重复探测。
 
@@ -140,36 +140,12 @@ mkdir -p desktop/target/debug
 
 ---
 
-## 3. 云端无头 `tukad` 本地调试
-
-测试无头模式（Web / Android 默认连接的云端形态）：
-
-```powershell
-$env:TUKA_HEADLESS = "true"
-$env:TUKA_ADDR = "127.0.0.1:18789"
-$env:TUKA_DAEMON_TOKEN = "replace-with-64-char-hex-token"
-$env:DEEPSEEK_API_KEY = "sk-..."
-cd daemon
-go run ./cmd/tukad
-```
-
-或使用 Docker Compose 模板：
-
-```bash
-cd deploy/tukad-cloud
-TUKA_DAEMON_TOKEN=$(openssl rand -hex 32) DEEPSEEK_API_KEY=sk-... docker compose up --build
-```
-
-探活：`GET http://127.0.0.1:18789/healthz`。
-
----
-
-## 4. Web 端本地开发（`web/`）
+## 3. Web 端本地开发（`web/`）
 
 ```bash
 cd web
 cp .env.example .env
-# 编辑 .env，填入 DB_*（MySQL 连接）以及 TUKA_DEFAULT_URL / TUKA_DEFAULT_TOKEN
+# 编辑 .env，填入 DB_*（MySQL 连接）
 npm ci
 ```
 
@@ -188,14 +164,14 @@ npm run web:build
 
 ---
 
-## 5. Android BFF 本地开发（`android-bff/`）
+## 4. Android BFF 本地开发（`android-bff/`）
 
 `android-bff` 不会自动读取 `.env` 文件，需先导入到当前 Shell：
 
 ```powershell
 cd android-bff
 Copy-Item .env.example .env
-# 编辑 .env：至少配置 TUKE_INTERNAL_API_KEY（>=32字节）和合法 HTTPS 格式的 MEDIA_GATEWAY_URL + MEDIA_GATEWAY_SECRET
+# 编辑 .env：设置独立的 MOBILE_API_SECRET；使用内存仓库时按需配置 MOBILE_API_SEED_USERS
 Get-Content .env | ForEach-Object {
   if ($_ -match '^\s*#' -or $_ -notmatch '=') { return }
   $k, $v = $_.Split('=', 2)
@@ -204,14 +180,14 @@ Get-Content .env | ForEach-Object {
 cargo run
 ```
 
-- 不设 `DATABASE_URL` 时使用内存仓库（运行时不内置默认 `demo` 账号，需通过 `MOBILE_API_SEED_USERS` 配置本地账号，且禁止启用云端 Tuka 代理）。
+- 不设 `DATABASE_URL` 时使用内存仓库（运行时不内置默认 `demo` 账号，需通过 `MOBILE_API_SEED_USERS` 配置本地账号）。
 - 设了 `DATABASE_URL` 时连接 MySQL，与 Web 端共用 `users` / `user_stock` 表。
 - 默认监听 `HOST=0.0.0.0`、`PORT=4560`（`.env.example`），方便 Android 模拟器经 `http://10.0.2.2:4560` 访问；探活：`GET http://127.0.0.1:4560/healthz`。
 - 修改 SQLx 编译期校验查询后，需连真库执行 `SQLX_OFFLINE=false cargo sqlx prepare -- --all-targets` 刷新 `.sqlx/` 缓存。
 
 ---
 
-## 6. Android 端本地开发（`android/`）
+## 5. Android 端本地开发（`android/`）
 
 ### 配置本地 SDK
 
@@ -221,7 +197,7 @@ cargo run
 sdk.dir=C\:\\Users\\<user>\\AppData\\Local\\Android\\Sdk
 ```
 
-> 默认云端 Tuka 目标经 `android-bff` 的 `/api/agent/tuka/*` 登录态代理访问，切勿在 `local.properties` 或 `gradle.properties` 中注入任何 `TUKA_DEFAULT_TOKEN`。
+> Tuka AI 连接目标在 App 内手动添加或通过 `tuka://connect` 配对后直连，切勿在 `local.properties` 或 `gradle.properties` 中注入任何 `tukad` Token。
 
 ### 构建与安装调试
 
@@ -248,7 +224,7 @@ npm run android:debug:device
 
 ---
 
-## 7. 全仓测试与校验矩阵
+## 6. 全仓测试与校验矩阵
 
 ```powershell
 # 1. Go 守护进程
@@ -320,7 +296,7 @@ go tool pprof -top -cum "$out/api.test" "$out/cpu"
 
 ---
 
-## 8. 品牌图标更新
+## 7. 品牌图标更新
 
 所有端（Desktop / Web / Android）的品牌图标均源自 [`desktop/assets/tuka.svg`](../desktop/assets/tuka.svg)。修改 SVG 后执行：
 

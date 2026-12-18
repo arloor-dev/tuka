@@ -18,7 +18,6 @@ stringData:
   mobile_api_secret: "replace-with-a-long-random-secret"
   database_url: "mysql://user:replace-with-password@mysql.default:3306/db"
   github_releases_pat: "replace-with-github-token"
-  tuke_internal_api_key: "replace-with-at-least-32-random-bytes"
 ---
 apiVersion: v1
 kind: Secret
@@ -111,11 +110,6 @@ spec:
                   name: android-bff-secrets
                   key: github_releases_pat
                   optional: true
-            - name: TUKE_INTERNAL_API_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: android-bff-secrets
-                  key: tuke_internal_api_key
           volumeMounts:
             - name: tls-secret
               mountPath: /var/run/tls

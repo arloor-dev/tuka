@@ -11,7 +11,6 @@ import com.anonymous.stocknative.nativeapp.core.agent.agentMemoryPathForName
 import com.anonymous.stocknative.nativeapp.core.agent.buildAgentMemoryContent
 import com.anonymous.stocknative.nativeapp.core.agent.validateAgentMemoryDraft
 import com.anonymous.stocknative.nativeapp.core.agent.TukaTargetStore
-import com.anonymous.stocknative.nativeapp.core.data.AuthManager
 import com.anonymous.stocknative.nativeapp.core.network.ApiException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -76,7 +75,6 @@ internal fun emptyMemoryDraft() = AgentMemoryDraft(
 )
 
 class MemoryListViewModel(
-    private val authManager: AuthManager,
     private val targetStore: TukaTargetStore,
     private val agentRepository: AgentRepository,
 ) : ViewModel() {
@@ -114,11 +112,6 @@ class MemoryListViewModel(
         val expectedKey = "${target.id}|${target.baseUrl}|${target.token}"
         if (!target.isConfigured) {
             _uiState.update { it.copy(loading = false, error = "尚未配置有效的 Tuka 连接目标") }
-            return
-        }
-        val auth = authManager.state.value
-        if (target.usesMobileSessionAuth && (auth.loading || auth.token.isNullOrBlank() || auth.user == null)) {
-            _uiState.update { it.copy(loading = false, error = "请先登录账号后再使用云端默认 Tuka") }
             return
         }
         loadJob?.cancel()

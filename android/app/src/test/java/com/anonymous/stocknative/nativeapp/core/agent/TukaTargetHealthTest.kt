@@ -19,7 +19,6 @@ class TukaTargetHealthTest {
         name = "桌面 A",
         baseUrl = "https://a.example.com",
         token = token,
-        isBuiltIn = false,
     )
 
     @Test

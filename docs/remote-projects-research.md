@@ -21,7 +21,7 @@
 ## 现有代码能复用到哪里
 
 - [桌面端外部连接](../desktop/src/sidecar.rs#L54)已支持 `TUKA_DAEMON_URL` 和 `TUKA_DAEMON_TOKEN`，启动时跳过本地 sidecar。[单实例锁](../desktop/src/instance.rs#L26)也会跳过。可用独立进程做早期验证，并为该进程设置独立的本机 `TUKA_DATA_DIR`。当前[偏好和更新器](../desktop/src/main.rs#L975)依赖 endpoint 的 data_dir，正式实现应固定在本机。
-- [Web 目标管理](../web/app/lib/tuka-targets.ts)、[Web 请求路由](../web/app/lib/tuka-client.ts)和 [Android 目标管理](../android/app/src/main/java/com/anonymous/stocknative/nativeapp/core/agent/TukaTargetStore.kt)可参考目标 ID、配对链接、选中状态和健康探测。首版支持粘贴 `tuka://connect`、手填 URL 与 Token、SSH 主机。内置云端另有 BFF 登录态，需单独接入。直连不能假定等同于登录后的云端用户。
+- [Web 目标管理](../web/app/lib/tuka-targets.ts)、[Web 请求路由](../web/app/lib/tuka-client.ts)和 [Android 目标管理](../android/app/src/main/java/com/anonymous/stocknative/nativeapp/core/agent/TukaTargetStore.kt)可参考目标 ID、配对链接、选中状态和健康探测。首版支持粘贴 `tuka://connect`、手填 URL 与 Token、SSH 主机。默认云端目标已移除，客户端均使用用户配置的连接目标；直连鉴权仅以目标实例 Token 或中继配对为准。
 - [项目接口](../daemon/internal/api/projects.go)支持创建、列表、修改和删除，工作区和 Git 按 sessionId 优先、projectId 其次解析。[目录校验](../daemon/internal/workspace/store.go#L50)在服务端进行，支持 1 到 32 个已有绝对目录。桌面端当前的[本机目录选择器](../desktop/src/ui/app_shell.rs#L8759)不能浏览远端目录，首版可用路径输入，后续按需增加目录浏览接口。
 - [会话创建](../daemon/internal/api/server.go#L1620)会保存项目及根目录快照。继续已有会话时切换项目返回 409。项目改路径后旧会话仍沿用快照。会话列表支持 `?projectId=`，全局事件和待回答问题仍需客户端按归属筛选。
 - [连接中断](../daemon/internal/api/server.go#L1574)后，运行可在存活的 daemon 上继续。按原目标和会话用 `run_events?cursor=` 补流，结束后重新拉会话。首次发送未拿到 sessionId 就断开时先对账，不自动重发。daemon 重启后不能假定内存事件和执行仍存在。

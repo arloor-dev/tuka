@@ -18,6 +18,12 @@ import {
   type AgentPart,
 } from "~/components/agent/agent-view";
 
+it("uses only the instance-provided share URL, never a token-only website link", () => {
+  const url = "https://instance.example/public/demo";
+  assert.equal(extractSessionDetail({ share: { url } }).shareUrl, url);
+  assert.equal(extractSessionDetail({ share: { token: "demo" } }).shareUrl, null);
+});
+
 describe("completeResponseEvent", () => {
   it("keeps canonical failures and only completes missing search calls", () => {
     const failed: AgentPart = {

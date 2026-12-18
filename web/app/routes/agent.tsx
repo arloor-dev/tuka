@@ -25,7 +25,6 @@ import type {
   MetaFunction,
 } from "react-router";
 import {
-  redirect,
   useNavigate,
   useParams,
   useSearchParams,
@@ -43,7 +42,6 @@ import {
   ChevronDownIcon,
   ChevronUpDownIcon,
   ClipboardDocumentIcon,
-  CloudIcon,
   CodeBracketIcon,
   CommandLineIcon,
   ComputerDesktopIcon,
@@ -130,6 +128,7 @@ import {
   type TukaTargetHealthEntry,
 } from "~/lib/tuka-health";
 import {
+  NO_TUKA_TARGET,
   effectiveConnectionMode,
   parseTukaConnectUri,
   useTukaTargets,
@@ -140,7 +139,6 @@ import {
   readStoredProjectName,
   writeStoredProjectId,
 } from "~/lib/tuka-projects";
-import { getAuthenticatedAgentUserId } from "~/lib/tuka-agent.server";
 import "./agent.css";
 
 export const meta: MetaFunction = () => [
@@ -158,20 +156,13 @@ const MAX_SESSION_ID_LENGTH = 200;
 const STREAM_UI_FLUSH_INTERVAL_MS = 50;
 const MAX_IMAGE_TOTAL_BYTES = 20 * 1024 * 1024;
 
-export async function loader({ request, params }: LoaderFunctionArgs) {
+export async function loader({ params }: LoaderFunctionArgs) {
   const sessionId = params.sessionId?.trim();
   if (
     params.sessionId !== undefined &&
     (!sessionId || sessionId.length > MAX_SESSION_ID_LENGTH)
   ) {
     throw new Response("Invalid session ID", { status: 400 });
-  }
-
-  const userId = await getAuthenticatedAgentUserId(request);
-  if (!userId) {
-    const url = new URL(request.url);
-    const callback = `${url.pathname}${url.search}`;
-    return redirect(`/login?callback=${encodeURIComponent(callback)}`);
   }
 
   return Response.json(
@@ -251,7 +242,9 @@ export default function AgentPage() {
     upsertTarget,
     deleteTarget: deleteTukaTarget,
   } = useTukaTargets();
-  const activeTarget = targetState.activeTarget;
+  const storedActiveTarget = targetState.activeTarget;
+  const activeTarget = storedActiveTarget ?? NO_TUKA_TARGET;
+  const hasActiveTarget = storedActiveTarget !== null;
   const activeTargetRef = useRef(activeTarget);
   activeTargetRef.current = activeTarget;
 
@@ -410,10 +403,10 @@ export default function AgentPage() {
   const projectsRef = useRef(projects);
   projectsRef.current = projects;
   const [selectedProjectId, setSelectedProjectId] = useState(() =>
-    readStoredProjectId(targetState.activeTarget.id),
+    readStoredProjectId(activeTarget.id),
   );
   const [selectedProjectName, setSelectedProjectName] = useState(() =>
-    readStoredProjectName(targetState.activeTarget.id),
+    readStoredProjectName(activeTarget.id),
   );
   const selectedProjectIdRef = useRef(selectedProjectId);
   selectedProjectIdRef.current = selectedProjectId;
@@ -539,7 +532,7 @@ export default function AgentPage() {
   const sessionListElementRef = useRef<HTMLDivElement | null>(null);
   const messageListRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const imageUploadInFlightRef = useRef(false);
+  const uploadAbortRef = useRef<AbortController | null>(null);
   const modelMenuRef = useRef<HTMLDivElement | null>(null);
   const followOutputRef = useRef(true);
   const scrollFrameRef = useRef<number | null>(null);
@@ -693,6 +686,7 @@ export default function AgentPage() {
       epoch: number,
       options?: { forceFollow?: boolean },
     ) => {
+      if (!target.baseUrl) return;
       modelsAbortRef.current?.abort();
       const controller = new AbortController();
       modelsAbortRef.current = controller;
@@ -797,6 +791,7 @@ export default function AgentPage() {
 
   const loadModelCatalog = useCallback(async (provider: AgentModel) => {
     const target = activeTargetRef.current;
+    if (!target.baseUrl) return;
     const cacheKey = `${target.id}:${provider}`;
     const cached = modelCatalogCacheRef.current.get(cacheKey);
     if (cached && cached.expiresAt > Date.now()) {
@@ -924,6 +919,7 @@ export default function AgentPage() {
 
   const refreshProjects = useCallback(
     async (target: TukaTarget, epoch: number) => {
+      if (!target.baseUrl) return;
       projectsAbortRef.current?.abort();
       const controller = new AbortController();
       projectsAbortRef.current = controller;
@@ -1150,6 +1146,7 @@ export default function AgentPage() {
       },
     ) => {
       const target = options?.targetOverride ?? activeTargetRef.current;
+      if (!target.baseUrl) return;
       const epoch = options?.expectedEpoch ?? targetEpochRef.current;
       const retryAttempt = options?.retryAttempt ?? 0;
 
@@ -1280,6 +1277,7 @@ export default function AgentPage() {
     if (sessionsLoading || sessionsLoadingMore || !sessionsHasMore || !cursor)
       return;
     const target = activeTargetRef.current;
+    if (!target.baseUrl) return;
     const epoch = targetEpochRef.current;
     const controller = new AbortController();
     sessionListAbortRef.current?.abort();
@@ -1548,11 +1546,6 @@ export default function AgentPage() {
 
       if (entry.status === "auth_error") {
         clearHealthRetryTimer();
-        if (entry.requiresLogin) {
-          const callback = `${window.location.pathname}${window.location.search}`;
-          window.location.assign(`/login?callback=${encodeURIComponent(callback)}`);
-          return;
-        }
         sessionListAbortRef.current?.abort();
         modelsAbortRef.current?.abort();
         projectsAbortRef.current?.abort();
@@ -1560,12 +1553,7 @@ export default function AgentPage() {
         setSessionsLoading(false);
         setSidebarError(null);
         setTargetStatus("auth_error");
-        setTargetError(
-          entry.error ||
-            (target.isDefault
-              ? "云端默认 Tuka 鉴权失败，请重新登录或检查服务端配置。"
-              : "目标 Tuka 鉴权失败，请检查 Token。"),
-        );
+        setTargetError(entry.error || "目标 Tuka 鉴权失败，请检查 Token。");
         return;
       }
 
@@ -1651,6 +1639,7 @@ export default function AgentPage() {
       epoch: number,
       options?: { quiet?: boolean; forceReloadSessions?: boolean },
     ) => {
+      if (!target.baseUrl) return;
       clearHealthRetryTimer();
       targetProbeAbortRef.current?.abort();
       const abortController = new AbortController();
@@ -1699,6 +1688,7 @@ export default function AgentPage() {
 
   const retryActiveTargetConnection = useCallback(() => {
     const target = activeTargetRef.current;
+    if (!target.baseUrl) return;
     const epoch = targetEpochRef.current;
     clearSessionRetryTimer();
     clearHealthRetryTimer();
@@ -1729,8 +1719,9 @@ export default function AgentPage() {
     [retryActiveTargetConnection, selectTarget],
   );
 
-  // Reload models, capabilities, and session list whenever the active Tuka target changes.
+  // A switch to no target must tear down the previous instance just like A → B.
   const prevTargetKeyRef = useRef<string | null>(null);
+  const discardedSessionRouteRef = useRef<string | null>(null);
   useEffect(() => {
     if (!targetsHydrated) return;
     const targetKey = getTukaTargetKey(activeTarget);
@@ -1773,7 +1764,8 @@ export default function AgentPage() {
       }
     }
 
-    if (isTargetSwitch) {
+    if (isTargetSwitch || targetState.replacedActiveTarget || !hasActiveTarget) {
+      discardedSessionRouteRef.current = routeSessionId;
       sessionListRequestRef.current += 1;
       sessionListCursorRef.current = null;
       for (const run of runsRef.current.values()) run.controller.abort();
@@ -1787,6 +1779,13 @@ export default function AgentPage() {
       for (const controller of compactAbortRefs.current.values()) controller.abort();
       compactAbortRefs.current.clear();
       pendingExternalRunSessionIdRef.current = null;
+      pendingEventsRef.current.clear();
+      if (flushTimerRef.current !== null) window.clearTimeout(flushTimerRef.current);
+      flushTimerRef.current = null;
+      uploadAbortRef.current?.abort();
+      uploadAbortRef.current = null;
+      setReadingImages(false);
+      setReadingFiles(false);
       conversationViewsRef.current.clear();
       const draftKey = makeDraftKey();
       const emptyView = emptyConversationView();
@@ -1794,6 +1793,7 @@ export default function AgentPage() {
       activeConversationKeyRef.current = draftKey;
       activeSessionIdRef.current = null;
       setActiveSessionId(null);
+      composerHistoryRef.current = null;
       setPlanMode(false);
       setSessions([]);
       setSessionsHasMore(false);
@@ -1816,19 +1816,29 @@ export default function AgentPage() {
       setPendingFiles([]);
       setImageError(null);
       setSidebarError(null);
-      setEvents([]);
-      setCanCompact(undefined);
-      setCompacting(false);
-      setImageDimensions(undefined);
-      setRunning(false);
-      setStreamError(null);
-      setQueuedMessages([]);
-      setShareLinkUrl(null);
+      applyActiveView(emptyView);
+      setConversationLoading(false);
+      setShowScrollBottom(false);
+      setModelMenuOpen(false);
+      setSubmittingQuestion(false);
+      setEditingQueuedMessageId(null);
+      setQueuedMessageDraft("");
+      setViewedImages(null);
+      setSelectedSubagent(null);
+      setSubagentSteps(new Map());
+      setRenamingId(null);
+      setDeleteTarget(null);
+      setUnstarTarget(null);
       setShareLinkOpen(false);
       setTargetReconnecting(false);
-      if (routeSessionId) {
-        navigate("/agent", { replace: true });
-      }
+    }
+
+    if (!hasActiveTarget) {
+      sessionSearchInitializedRef.current = false;
+      setTargetStatus("offline");
+      setTargetError(null);
+      setSessionsLoading(false);
+      return;
     }
 
     const knownOffline = getCachedTargetHealth(activeTarget)?.status === "offline";
@@ -1861,10 +1871,12 @@ export default function AgentPage() {
     activeTarget.token,
     activeTarget.connectionMode,
     targetsHydrated,
+    hasActiveTarget,
     clearHealthRetryTimer,
     clearSessionRetryTimer,
+    applyActiveView,
+    applySelectedProject,
     loadSessions,
-    navigate,
     refreshModels,
     runTargetBootstrap,
   ]);
@@ -1882,7 +1894,7 @@ export default function AgentPage() {
 
   // Sync shared target health cache updates (e.g., from Target Manager modal refresh).
   useEffect(() => {
-    if (!targetsHydrated) return;
+    if (!targetsHydrated || !hasActiveTarget) return;
     return subscribeTargetHealthChange(() => {
       const target = activeTargetRef.current;
       const entry = getCachedTargetHealth(target);
@@ -1899,11 +1911,11 @@ export default function AgentPage() {
         forceReloadSessions: true,
       });
     });
-  }, [applyTargetHealthEntry, targetsHydrated]);
+  }, [applyTargetHealthEntry, hasActiveTarget, targetsHydrated]);
 
   // Periodic quiet heartbeat while active target is online and page is visible.
   useEffect(() => {
-    if (!targetsHydrated || targetStatus !== "online") return;
+    if (!targetsHydrated || !hasActiveTarget || targetStatus !== "online") return;
     let timerId: number | null = null;
     let cancelled = false;
 
@@ -1978,7 +1990,7 @@ export default function AgentPage() {
 
   // Immediately probe recovery and verify online health when browser regains network or tab returns to foreground.
   useEffect(() => {
-    if (!targetsHydrated) return;
+    if (!targetsHydrated || !hasActiveTarget) return;
     const triggerRecoveryIfNeeded = () => {
       if (typeof document !== "undefined" && document.hidden) return;
       const target = activeTargetRef.current;
@@ -2026,12 +2038,12 @@ export default function AgentPage() {
       window.removeEventListener("pageshow", triggerRecoveryIfNeeded);
       document.removeEventListener("visibilitychange", triggerRecoveryIfNeeded);
     };
-  }, [targetsHydrated, loadSessions, refreshModels, runTargetBootstrap]);
+  }, [hasActiveTarget, targetsHydrated, loadSessions, refreshModels, runTargetBootstrap]);
 
   // Global SSE subscription for live ask_user prompts and session events.
   // Only stays active while target is online; repeated disconnects trigger a fast health re-probe.
   useEffect(() => {
-    if (!targetsHydrated || targetStatus !== "online") return;
+    if (!targetsHydrated || !hasActiveTarget || targetStatus !== "online") return;
     setSubagentSteps(new Map());
     setSelectedSubagent(null);
     const controller = new AbortController();
@@ -2328,7 +2340,7 @@ export default function AgentPage() {
   ]);
 
   useEffect(() => {
-    if (!targetsHydrated) return;
+    if (!targetsHydrated || !hasActiveTarget) return;
     const firstLoad = !sessionSearchInitializedRef.current;
     sessionSearchInitializedRef.current = true;
     if (firstLoad) return;
@@ -2353,7 +2365,7 @@ export default function AgentPage() {
       SESSION_SEARCH_DEBOUNCE_MS
     );
     return () => window.clearTimeout(timer);
-  }, [clearSessionRetryTimer, loadSessions, sessionQuery, starredOnly, targetsHydrated]);
+  }, [clearSessionRetryTimer, loadSessions, sessionQuery, starredOnly, targetsHydrated, hasActiveTarget]);
 
   useEffect(() => {
     return () => {
@@ -2371,6 +2383,7 @@ export default function AgentPage() {
       recoveryAbortRefs.current.clear();
       for (const controller of compactAbortRefs.current.values()) controller.abort();
       compactAbortRefs.current.clear();
+      uploadAbortRef.current?.abort();
       if (scrollFrameRef.current !== null) {
         cancelAnimationFrame(scrollFrameRef.current);
       }
@@ -2711,7 +2724,7 @@ export default function AgentPage() {
 
   const recoverConversation = useCallback(
     async (sessionId: string, key = sessionKey(sessionId)) => {
-      if (runsRef.current.has(key) || rollbackKeyRef.current === key) return;
+      if (!activeTargetRef.current.baseUrl || runsRef.current.has(key) || rollbackKeyRef.current === key) return;
       recoveryAbortRefs.current.get(key)?.abort();
       const controller = new AbortController();
       recoveryAbortRefs.current.set(key, controller);
@@ -2778,10 +2791,7 @@ export default function AgentPage() {
                 etag: finalETag,
                 imageDimensions: finalDetail.imageDimensions,
                 running: finalDetail.running,
-                shareUrl: finalDetail.share
-                  ? finalDetail.share.url ||
-                    `${window.location.origin}/share/${encodeURIComponent(finalDetail.share.token)}`
-                  : null,
+                shareUrl: finalDetail.shareUrl,
                 error: !finalDetail.running && detail.error ? detail.error : null,
                 announcement: finalDetail.running ? "AI 仍在后台生成回答" : "",
               }));
@@ -2874,6 +2884,7 @@ export default function AgentPage() {
       setSessionRunning(activeId, false);
 
       if (activeId) {
+        const epoch = targetEpochRef.current;
         // 只有显式点击停止才取消服务端 run。切换会话和新建对话不会走这里。
         void tukaFetch(
           activeTargetRef.current,
@@ -2881,8 +2892,10 @@ export default function AgentPage() {
           {
             method: "POST",
           }
-        ).finally(() => {
-          window.setTimeout(() => void recoverConversation(activeId, key), 120);
+        ).catch(() => null).finally(() => {
+          window.setTimeout(() => {
+            if (targetEpochRef.current === epoch) void recoverConversation(activeId, key);
+          }, 120);
         });
       } else {
         window.setTimeout(() => drainQueuedMessagesRef.current(key), 0);
@@ -3007,6 +3020,7 @@ export default function AgentPage() {
       announcement: "正在停止生成并回滚…", error: null,
     }));
     let failed = false;
+    const epoch = targetEpochRef.current;
     try {
       const response = await tukaFetch(
         activeTargetRef.current,
@@ -3019,6 +3033,7 @@ export default function AgentPage() {
       );
       if (!response.ok) throw new Error(await responseError(response));
       const detail = extractSessionDetail(await response.json());
+      if (epoch !== targetEpochRef.current) return;
       if (activeSessionIdRef.current === id) syncSessionChatModelFromDetail(key, detail);
       setSessionRunning(id, false);
       updateConversationView(key, (current) => ({
@@ -3043,6 +3058,7 @@ export default function AgentPage() {
       }
       void loadSessions(true);
     } catch (error) {
+      if (epoch !== targetEpochRef.current) return;
       failed = true;
       updateConversationView(key, current => ({ ...current, announcement: "", error: error instanceof Error ? error.message : "回滚失败" }));
     } finally {
@@ -3204,10 +3220,7 @@ export default function AgentPage() {
           etag: nextETag,
           imageDimensions: detail.imageDimensions,
           running: detail.running,
-          shareUrl: detail.share
-            ? detail.share.url ||
-              `${window.location.origin}/share/${encodeURIComponent(detail.share.token)}`
-            : null,
+          shareUrl: detail.shareUrl,
           error: null,
           announcement: detail.running ? "AI 仍在后台生成回答" : "",
         }));
@@ -3265,12 +3278,29 @@ export default function AgentPage() {
 
   useEffect(() => {
     if (!targetsHydrated) return;
+    // navigate() is asynchronous: never start a detail request for the stale ID.
+    if (routeSessionId && (!hasActiveTarget || discardedSessionRouteRef.current === routeSessionId)) {
+      navigate("/agent", { replace: true });
+      return;
+    }
+    discardedSessionRouteRef.current = null;
     if (routeSessionId) {
       void selectSession(routeSessionId);
     } else if (activeSessionIdRef.current) {
       resetConversation();
     }
-  }, [resetConversation, routeSessionId, selectSession, targetsHydrated]);
+  }, [
+    activeTarget.id,
+    activeTarget.baseUrl,
+    activeTarget.token,
+    activeTarget.connectionMode,
+    hasActiveTarget,
+    navigate,
+    resetConversation,
+    routeSessionId,
+    selectSession,
+    targetsHydrated,
+  ]);
 
   const handleStreamPacket = useCallback(
     (run: SessionRun, packet: StreamPacket) => {
@@ -3403,8 +3433,9 @@ export default function AgentPage() {
 
   const addAttachmentFiles = useCallback(
     async (files: File[]) => {
-      if (files.length === 0) return;
-      if (imageUploadInFlightRef.current) {
+      const target = activeTargetRef.current;
+      if (!target.baseUrl || files.length === 0) return;
+      if (uploadAbortRef.current) {
         setImageError("附件正在上传，请稍候。");
         return;
       }
@@ -3420,7 +3451,8 @@ export default function AgentPage() {
         return;
       }
 
-      imageUploadInFlightRef.current = true;
+      const controller = new AbortController();
+      uploadAbortRef.current = controller;
       setReadingImages(files.some((file) => imageMimeType(file.name, file.type) !== null));
       setReadingFiles(files.some((file) => imageMimeType(file.name, file.type) === null));
       setImageError(null);
@@ -3434,6 +3466,7 @@ export default function AgentPage() {
         files.length > availableSlots ? "每条消息最多上传 4 个附件。" : null;
       try {
         for (const file of files.slice(0, availableSlots)) {
+          if (controller.signal.aborted) return;
           const resolvedImageType = imageMimeType(file.name, file.type);
           const isImage = resolvedImageType !== null;
           const documentType = isImage ? null : documentMimeType(file.name);
@@ -3456,7 +3489,8 @@ export default function AgentPage() {
           try {
             const body = new FormData();
             body.append("file", file, file.name || "image");
-            const response = await tukaFetch(activeTargetRef.current, "media", {
+            const response = await tukaFetch(target, "media", {
+              signal: controller.signal,
               method: "POST",
               body,
             });
@@ -3506,6 +3540,7 @@ export default function AgentPage() {
               error instanceof Error ? error.message : "读取附件失败。";
           }
         }
+        if (controller.signal.aborted) return;
         if (imageAdditions.length > 0) {
           setPendingImages((current) =>
             [...current, ...imageAdditions].slice(0, MAX_ATTACHMENTS_PER_TURN)
@@ -3520,9 +3555,11 @@ export default function AgentPage() {
         }
         setImageError(nextError);
       } finally {
-        imageUploadInFlightRef.current = false;
-        setReadingImages(false);
-        setReadingFiles(false);
+        if (uploadAbortRef.current === controller) {
+          uploadAbortRef.current = null;
+          setReadingImages(false);
+          setReadingFiles(false);
+        }
       }
     },
     [checkModelSupportsFiles, checkModelSupportsImages, composerModel, pendingFiles, pendingImages]
@@ -4101,6 +4138,7 @@ export default function AgentPage() {
     (rawMessage: string, preserveDraft = false, modeOverride?: "auto" | "plan") => {
       const message = rawMessage.trim();
       if (rollbackBusyRef.current) return;
+      if (!activeTargetRef.current.baseUrl) return;
       const images = pendingImages;
       const files = pendingFiles;
       const key = activeConversationKeyRef.current;
@@ -4537,17 +4575,8 @@ export default function AgentPage() {
           { method: "POST" }
         );
         if (!response.ok) throw new Error(await responseError(response));
-        const payload = (await response.json()) as {
-          url?: unknown;
-          token?: unknown;
-        };
-        const token = typeof payload.token === "string" ? payload.token : "";
-        url =
-          typeof payload.url === "string" && payload.url
-            ? payload.url
-            : token
-              ? `${window.location.origin}/share/${token}`
-              : "";
+        const payload = (await response.json()) as { url?: unknown };
+        url = typeof payload.url === "string" ? payload.url.trim() : "";
       }
       if (url) {
         nextState = (await copyTextToClipboard(url)) ? "copied" : "idle";
@@ -4701,7 +4730,7 @@ export default function AgentPage() {
               title="切换或管理 Tuka 连接目标"
             >
               <span className="agent-target-switcher-icon" aria-hidden="true">
-                {activeTarget.isDefault ? <CloudIcon /> : <ComputerDesktopIcon />}
+                <ComputerDesktopIcon />
               </span>
               <span className="agent-target-switcher-copy">
                 <span className="agent-target-switcher-name">
@@ -4719,7 +4748,7 @@ export default function AgentPage() {
                     aria-hidden="true"
                   />
                   <span>
-                    {targetStatus === "auth_error"
+                    {!hasActiveTarget ? "添加连接目标" : targetStatus === "auth_error"
                       ? "鉴权失败"
                       : targetStatus === "offline"
                         ? targetReconnecting
@@ -4727,11 +4756,9 @@ export default function AgentPage() {
                           : "连接异常"
                         : targetStatus === "checking"
                           ? "正在连接…"
-                          : activeTarget.isDefault
-                            ? "在线 · 云端实例"
-                            : effectiveConnectionMode(activeTarget) === "direct"
-                              ? "在线 · 本地直连"
-                              : "在线 · 远程代理"}
+                          : effectiveConnectionMode(activeTarget) === "direct"
+                            ? "在线 · 本地直连"
+                            : "在线 · 远程代理"}
                   </span>
                 </span>
               </span>
@@ -4783,6 +4810,7 @@ export default function AgentPage() {
                     });
                   }
                 }}
+                disabled={!hasActiveTarget}
                 aria-label="刷新会话列表"
                 title="刷新会话列表"
               >
@@ -4834,7 +4862,11 @@ export default function AgentPage() {
               }
             }}
           >
-            {sessionsLoading ? (
+            {!hasActiveTarget && targetsHydrated ? (
+              <div className="agent-no-sessions">
+                <p>连接 Tuka 后，在这里查看对话。</p>
+              </div>
+            ) : sessionsLoading ? (
               <div
                 className="agent-session-skeletons"
                 aria-label="正在加载会话"
@@ -5129,7 +5161,7 @@ export default function AgentPage() {
                   }`}
                   aria-hidden="true"
                 />
-                {targetStatus === "auth_error"
+                {!hasActiveTarget ? "尚未配置目标" : targetStatus === "auth_error"
                   ? "鉴权失败"
                   : targetStatus === "offline"
                     ? targetReconnecting
@@ -5242,7 +5274,7 @@ export default function AgentPage() {
             )}
           </header>
 
-          {targetError && (
+          {hasActiveTarget && targetError && (
             <div className="agent-target-banner" role="alert">
               <ExclamationTriangleIcon aria-hidden="true" />
               <span>
@@ -5290,7 +5322,27 @@ export default function AgentPage() {
               persistActiveConversationScroll(element);
             }}
           >
-            {conversationLoading ? (
+            {!hasActiveTarget ? (
+              <section className="agent-empty-state">
+                <div className="agent-empty-orb" aria-hidden="true">
+                  <span />
+                  <ComputerDesktopIcon />
+                </div>
+                {targetsHydrated && (
+                  <>
+                    <h1>连接你的 <span>Tuka</span></h1>
+                    <p className="agent-empty-lead">粘贴桌面端的配对链接，或手动填写实例地址和 Token。</p>
+                    <button
+                      type="button"
+                      className="rounded-xl bg-[#5b49ce] px-4 py-2 text-sm font-semibold text-white hover:bg-[#4c3bb8]"
+                      onClick={() => setTargetModalOpen(true)}
+                    >
+                      添加连接目标
+                    </button>
+                  </>
+                )}
+              </section>
+            ) : conversationLoading ? (
               <div className="agent-conversation-loading">
                 <span className="agent-loader-orbit">
                   <SparklesIcon />
@@ -5368,7 +5420,7 @@ export default function AgentPage() {
             {runAnnouncement}
           </div>
 
-          <footer
+          {hasActiveTarget && <footer
             className="agent-composer-area"
             onClick={(event) => {
               const target = event.target;
@@ -5868,7 +5920,7 @@ export default function AgentPage() {
               <kbd>Enter</kbd> 发送 · <kbd>Shift + Enter</kbd> 换行 · 空输入时按
               <kbd> ↑ </kbd>恢复上一条消息
             </p>
-          </footer>
+          </footer>}
         </main>
         {activeSubagentExecution && (
           <SubagentDetailSidebar

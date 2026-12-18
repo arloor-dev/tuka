@@ -174,7 +174,6 @@ export interface TukaHealthProbeResult {
   version?: string;
   latencyMs: number;
   httpStatus?: number;
-  requiresLogin?: boolean;
   timedOut?: boolean;
   error: string | null;
 }
@@ -225,6 +224,9 @@ export async function tukaFetch(
   init: TukaFetchInit = {},
 ): Promise<Response> {
   const { timeoutMs, signal: externalSignal, cache, ...restInit } = init;
+  if (!target.baseUrl) {
+    throw new Error("尚未配置 Tuka 目标");
+  }
   const cleaned = cleanTukaPath(path);
   const mode = effectiveConnectionMode(target);
   const headers = new Headers(restInit.headers);
@@ -247,11 +249,9 @@ export async function tukaFetch(
     }
   } else {
     // Server-side proxy mode via /api/agent/tuka/*
-    if (!target.isDefault) {
-      headers.set("X-Tuka-Target-URL", normalizeTukaBaseUrl(target.baseUrl));
-      if (target.token) {
-        headers.set("X-Tuka-Target-Token", target.token);
-      }
+    headers.set("X-Tuka-Target-URL", normalizeTukaBaseUrl(target.baseUrl));
+    if (target.token) {
+      headers.set("X-Tuka-Target-Token", target.token);
     }
     // Include target id in the proxy URL (stripped by tuka-proxy.ts before upstream forwarding)
     // so browsers/proxies never coalesce or lock requests belonging to different Tuka targets.
@@ -330,7 +330,6 @@ export async function probeTukaTarget(
         error?: unknown;
         message?: unknown;
       } | null;
-      const requiresLogin = errPayload?.code === "auth_required";
       const serverErr =
         (typeof errPayload?.error === "string" && errPayload.error.trim()) ||
         (typeof errPayload?.message === "string" && errPayload.message.trim()) ||
@@ -339,14 +338,9 @@ export async function probeTukaTarget(
         status: "auth_error",
         latencyMs,
         httpStatus: capResp.status,
-        requiresLogin,
-        error: requiresLogin
-          ? serverErr || "请先登录后再使用默认云端 Tuka。"
-          : target.isDefault
-            ? serverErr || "云端默认 Tuka 鉴权失败，请重新登录或检查服务端配置。"
-            : target.token.startsWith("t2.")
-              ? serverErr || "本设备授权已被目标端撤销，请编辑该目标并粘贴新配对码重新配对。"
-              : serverErr || "目标 Tuka 鉴权失败，请检查 Token。",
+        error: target.token.startsWith("t2.")
+          ? serverErr || "本设备授权已被目标端撤销，请编辑该目标并粘贴新配对码重新配对。"
+          : serverErr || "目标 Tuka 鉴权失败，请检查 Token。",
       };
     }
     if (!capResp.ok) {
@@ -534,18 +528,6 @@ export function resolveTukaAsset(
     scaledRelPath: string,
     cacheKey: string,
   ): ResolvedTukaAsset => {
-    if (target.isDefault) {
-      return {
-        kind,
-        directUrl: `/api/agent/tuka/${scaledRelPath}`,
-        originalDirectUrl: `/api/agent/tuka/${originalRelPath}`,
-        proxyPath: scaledRelPath,
-        originalProxyPath: originalRelPath,
-        needsAuthFetch: false,
-        cacheKey,
-        originalRaw: trimmed,
-      };
-    }
     if (mode === "direct" && !target.token.startsWith("t2.")) {
       const base = normalizeTukaBaseUrl(target.baseUrl);
       const appendToken = (rel: string) => {

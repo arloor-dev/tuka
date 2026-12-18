@@ -13,7 +13,7 @@ import { getSession } from "./lib/sessions.server";
 import { ToasterProvider } from "./components/ui/toaster";
 import "./app.css";
 
-/** 全站共享的登录态，供 SiteHeader 决定是否展示设置/退出按钮。 */
+/** 全站共享的登录态，供 SiteHeader 决定展示登录或退出按钮。 */
 export async function loader({ request }: Route.LoaderArgs) {
   const session = await getSession(request.headers.get("Cookie"));
   return { loggedIn: session.has("userId") };

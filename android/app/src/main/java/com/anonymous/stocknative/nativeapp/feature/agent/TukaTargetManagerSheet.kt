@@ -216,13 +216,23 @@ fun TukaTargetManagerSheet(
                     }
                 }
                 Text(
-                    text = "支持云端代理、公网中继加密配对或局域网直连",
+                    text = "支持公网中继加密配对或局域网直连",
                     style = MaterialTheme.typography.bodySmall,
                     color = TextMuted,
                 )
             }
 
             Column(verticalArrangement = Arrangement.spacedBy(SpacingSm)) {
+                if (targets.isEmpty()) {
+                    Text(
+                        text = "尚未添加 Tuka 目标。点击右上角「添加」，粘贴配对链接或手动填写地址与 Token。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextMuted,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = SpacingMd),
+                    )
+                }
                 targets.forEach { target ->
                     val selected = target.id == activeTargetId
                     val health = healthByTargetId[target.id]?.takeIf { it.targetKey == tukaTargetHealthKey(target) }
@@ -246,7 +256,7 @@ fun TukaTargetManagerSheet(
                             if (ms != null && ms > 0L) "在线 · ${ms}ms" else "在线"
                         }
                         TukaConnectionState.CHECKING -> "检测中…"
-                        TukaConnectionState.AUTH_ERROR -> if (health.requiresLogin) "需登录" else "鉴权失败"
+                        TukaConnectionState.AUTH_ERROR -> "鉴权失败"
                         TukaConnectionState.OFFLINE -> "离线"
                         null -> "未检测"
                     }
@@ -324,13 +334,7 @@ fun TukaTargetManagerSheet(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
-                                if (target.isBuiltIn) {
-                                    TargetBadgePill(
-                                        text = "云端代理",
-                                        color = Primary,
-                                        background = PrimaryContainer,
-                                    )
-                                } else if (target.isRelayV2) {
+                                if (target.isRelayV2) {
                                     TargetBadgePill(
                                         text = "端到端加密",
                                         color = Primary,
@@ -364,36 +368,34 @@ fun TukaTargetManagerSheet(
                                 )
                             }
                         }
-                        if (!target.isBuiltIn) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            IconButton(
+                                onClick = {
+                                    editingTarget = target
+                                    editorOpen = true
+                                },
+                                modifier = Modifier.size(34.dp),
                             ) {
-                                IconButton(
-                                    onClick = {
-                                        editingTarget = target
-                                        editorOpen = true
-                                    },
-                                    modifier = Modifier.size(34.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Edit,
-                                        contentDescription = "编辑目标",
-                                        tint = TextMuted,
-                                        modifier = Modifier.size(18.dp),
-                                    )
-                                }
-                                IconButton(
-                                    onClick = { deleteConfirmTarget = target },
-                                    modifier = Modifier.size(34.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Delete,
-                                        contentDescription = "移除目标",
-                                        tint = Danger,
-                                        modifier = Modifier.size(18.dp),
-                                    )
-                                }
+                                Icon(
+                                    imageVector = Icons.Default.Edit,
+                                    contentDescription = "编辑目标",
+                                    tint = TextMuted,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                            IconButton(
+                                onClick = { deleteConfirmTarget = target },
+                                modifier = Modifier.size(34.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Delete,
+                                    contentDescription = "移除目标",
+                                    tint = Danger,
+                                    modifier = Modifier.size(18.dp),
+                                )
                             }
                         }
                     }
@@ -963,7 +965,7 @@ private fun TukaTargetEditorDialog(
                                     testing = false
                                     res.onSuccess { caps ->
                                         statusIsError = false
-                                        val modeLabel = if (caps.mode == "headless") "无头云端模式" else "桌面模式"
+                                        val modeLabel = if (caps.mode == "headless") "无头模式" else "桌面模式"
                                         statusMessage = "连接成功 · ${caps.app} ${caps.version}（$modeLabel）"
                                     }.onFailure { err ->
                                         statusIsError = true

@@ -1,37 +1,15 @@
 import assert from "node:assert/strict";
+import dns from "node:dns";
 import { afterEach, describe, it } from "node:test";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 
-import { commitSession, getSession } from "~/lib/sessions.server";
 import { action, loader } from "~/routes/api/agent/tuka-proxy";
 
 const originalFetch = globalThis.fetch;
-const originalDefaultUrl = process.env.TUKA_DEFAULT_URL;
-const originalDefaultToken = process.env.TUKA_DEFAULT_TOKEN;
 
 afterEach(() => {
   globalThis.fetch = originalFetch;
-  if (originalDefaultUrl === undefined) {
-    delete process.env.TUKA_DEFAULT_URL;
-  } else {
-    process.env.TUKA_DEFAULT_URL = originalDefaultUrl;
-  }
-  if (originalDefaultToken === undefined) {
-    delete process.env.TUKA_DEFAULT_TOKEN;
-  } else {
-    process.env.TUKA_DEFAULT_TOKEN = originalDefaultToken;
-  }
 });
-
-async function makeSessionCookie(userId: string): Promise<string> {
-  const session = await getSession();
-  session.set("userId", userId);
-  session.set("email", userId);
-  session.set("username", userId.split("@")[0] || "user");
-  session.set("id", "42");
-  const setCookie = await commitSession(session);
-  return setCookie.split(";")[0];
-}
 
 function makeLoaderArgs(request: Request, splat: string): LoaderFunctionArgs {
   return {
@@ -53,69 +31,23 @@ function makeActionArgs(request: Request, splat: string): ActionFunctionArgs {
   };
 }
 
-describe("tuka-proxy user identity forwarding", () => {
-  it("passes authenticated X-Tuke-User-ID to default cloud Tuka and ignores spoofed header", async () => {
-    process.env.TUKA_DEFAULT_URL = "http://cloud-tuka.internal:18789";
-    process.env.TUKA_DEFAULT_TOKEN = "cloud-secret-token";
-
-    const calls: Array<{ url: string; headers: Headers; method: string }> = [];
-    globalThis.fetch = (async (input, init) => {
-      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      calls.push({
-        url,
-        headers: new Headers(init?.headers),
-        method: init?.method ?? "GET",
-      });
-      return new Response(JSON.stringify({ index: "MEMORY.md", notes: [] }), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      });
+describe("tuka-proxy target routing", () => {
+  it("rejects requests without an explicit target URL", async () => {
+    let fetchCalled = false;
+    globalThis.fetch = (async () => {
+      fetchCalled = true;
+      return new Response("unexpected", { status: 500 });
     }) as typeof fetch;
 
-    const cookie = await makeSessionCookie("alice@example.com");
-    const getReq = new Request("https://tuke.arloor.com/api/agent/tuka/memories?_tuka_target=default-cloud-tuka", {
+    const req = new Request("https://tuke.arloor.com/api/agent/tuka/memories", {
       method: "GET",
-      headers: {
-        Cookie: cookie,
-        Authorization: "Tuka-Instance spoofed",
-        "X-Tuke-User-ID": "spoofed@example.com",
-      },
     });
-    const getResp = await loader(makeLoaderArgs(getReq, "memories"));
-    assert.equal(getResp.status, 200);
-    assert.equal(getResp.headers.get("Vary"), "Cookie, X-Tuka-Target-URL");
-    assert.equal(calls.length, 1);
-    assert.equal(calls[0].url, "http://cloud-tuka.internal:18789/api/chat/memories");
-    assert.equal(calls[0].headers.get("Authorization"), "Bearer cloud-secret-token");
-    assert.equal(calls[0].headers.get("X-Tuke-User-ID"), "alice@example.com");
-
-    const catalog = new Request("https://tuke.arloor.com/api/agent/tuka/model-catalog?provider=opencode-go&_tuka_target=default-cloud-tuka", {
-      headers: { Cookie: cookie },
-    });
-    assert.equal((await loader(makeLoaderArgs(catalog, "model-catalog"))).status, 200);
-    assert.equal(calls[1].url, "http://cloud-tuka.internal:18789/api/chat/model-catalog?provider=opencode-go");
-
-    const postReq = new Request("https://tuke.arloor.com/api/agent/tuka/run_sse", {
-      method: "POST",
-      headers: {
-        Cookie: cookie,
-        "Content-Type": "application/json",
-        "X-Tuke-User-ID": "spoofed@example.com",
-      },
-      body: JSON.stringify({ message: "记住我喜欢红茶" }),
-    });
-    const postResp = await action(makeActionArgs(postReq, "run_sse"));
-    assert.equal(postResp.status, 200);
-    assert.equal(calls.length, 3);
-    assert.equal(calls[2].url, "http://cloud-tuka.internal:18789/api/chat/run_sse");
-    assert.equal(calls[2].headers.get("Authorization"), "Bearer cloud-secret-token");
-    assert.equal(calls[2].headers.get("X-Tuke-User-ID"), "alice@example.com");
+    const resp = await loader(makeLoaderArgs(req, "memories"));
+    assert.equal(resp.status, 400);
+    assert.equal(fetchCalled, false);
   });
 
   it("does not forward X-Tuke-User-ID when proxying a custom Tuka target", async () => {
-    process.env.TUKA_DEFAULT_URL = "http://cloud-tuka.internal:18789";
-    process.env.TUKA_DEFAULT_TOKEN = "cloud-secret-token";
-
     const calls: Array<{ url: string; headers: Headers }> = [];
     globalThis.fetch = (async (input, init) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
@@ -126,11 +58,10 @@ describe("tuka-proxy user identity forwarding", () => {
       });
     }) as typeof fetch;
 
-    const cookie = await makeSessionCookie("alice@example.com");
     const req = new Request("https://tuke.arloor.com/api/agent/tuka/memories", {
       method: "GET",
       headers: {
-        Cookie: cookie,
+        Cookie: "website=ignored",
         "X-Tuka-Target-URL": "https://93.184.216.34:18789",
         "X-Tuka-Target-Token": "custom-target-token",
         "X-Tuke-User-ID": "spoofed@example.com",
@@ -142,24 +73,101 @@ describe("tuka-proxy user identity forwarding", () => {
     assert.equal(calls[0].url, "https://93.184.216.34:18789/api/chat/memories");
     assert.equal(calls[0].headers.get("Authorization"), "Bearer custom-target-token");
     assert.equal(calls[0].headers.get("X-Tuke-User-ID"), null);
+    assert.equal(calls[0].headers.get("Cookie"), null);
   });
 
-  it("rejects unauthenticated requests before touching upstream", async () => {
-    process.env.TUKA_DEFAULT_URL = "http://cloud-tuka.internal:18789";
-    process.env.TUKA_DEFAULT_TOKEN = "cloud-secret-token";
-
-    let fetchCalled = false;
-    globalThis.fetch = (async () => {
-      fetchCalled = true;
-      return new Response("unexpected", { status: 500 });
-    }) as typeof fetch;
-
-    const req = new Request("https://tuke.arloor.com/api/agent/tuka/memories", {
-      method: "GET",
+  it("forwards anonymous requests with instance credentials and preserves target 401", async () => {
+    let forwarded = false;
+    globalThis.fetch = async (_, init) => {
+      forwarded = true;
+      assert.equal(new Headers(init?.headers).get("Authorization"), "Bearer instance-token");
+      assert.equal(init?.redirect, "manual");
+      assert.ok(init && "dispatcher" in init);
+      return Response.json({ error: "invalid instance token" }, { status: 401 });
+    };
+    const req = new Request("https://web.example.com/api/agent/tuka/capabilities", {
+      headers: { "X-Tuka-Target-URL": "https://93.184.216.34", "X-Tuka-Target-Token": "instance-token" },
     });
-    const resp = await loader(makeLoaderArgs(req, "memories"));
+    const resp = await loader(makeLoaderArgs(req, "capabilities"));
+    assert.equal(forwarded, true);
     assert.equal(resp.status, 401);
-    assert.equal(fetchCalled, false);
+    assert.deepEqual(await resp.json(), { error: "invalid instance token" });
+  });
+
+  it("rejects unsafe destinations, missing credentials and unsupported routes before forwarding", async () => {
+    let calls = 0;
+    globalThis.fetch = async () => { calls++; return new Response(); };
+    const check = async (url: string, path = "sessions", method = "GET", token = "instance-token") => {
+      const req = new Request(`https://web.example.com/api/agent/tuka/${path}`, {
+        method, headers: { "X-Tuka-Target-URL": url, "X-Tuka-Target-Token": token },
+      });
+      const response = await action(makeActionArgs(req, path));
+      assert.equal(response.status, token ? 400 : 401);
+    };
+    for (const url of ["http://localhost", "http://127.0.0.1", "http://[::1]", "http://[::ffff:127.0.0.1]",
+      "https://10.1.1.2", "http://169.254.169.254", "https://server.internal", "file:///tmp", "https://example.org/?q=1"]) {
+      await check(url);
+    }
+    const base = "https://93.184.216.34";
+    await check(base, "sessions", "GET", "");
+    await check(base, "sessions", "GET", "t2.invalid");
+    await check(base, "sessions/%2e%2e");
+    await check(base, "sessions/..");
+    await check(base, "instance/restart", "POST");
+    await check(base, "models", "DELETE");
+    assert.equal(calls, 0);
+  });
+
+  it("checks DNS answers at socket creation and rejects mixed public/private records", async (t) => {
+    const resolve = t.mock.method(dns, "lookup", (_host: string, _options: unknown, done: (err: null, answers: dns.LookupAddress[]) => void) => {
+      queueMicrotask(() => done(null, [
+        { address: "127.0.0.1", family: 4 },
+        { address: "93.184.216.34", family: 4 },
+      ]));
+    });
+    const req = new Request("https://web.example.com/api/agent/tuka/models", {
+      headers: { "X-Tuka-Target-URL": "https://fixture.invalid", "X-Tuka-Target-Token": "instance-token" },
+    });
+    const response = await loader(makeLoaderArgs(req, "models"));
+    assert.equal(response.status, 502);
+    assert.equal(resolve.mock.callCount(), 1);
+  });
+
+  it("preserves allowed workbench actions and conditional session reads", async () => {
+    globalThis.fetch = async () => Response.json({ session: { id: "demo" }, events: [] });
+    const headers = { "X-Tuka-Target-URL": "https://93.184.216.34", "X-Tuka-Target-Token": "instance-token" };
+    for (const [method, path] of [
+      ["PATCH", "sessions/demo/navigation"],
+      ["POST", "sessions/demo/questions/question-1/answer"],
+      ["POST", "sessions/demo/compact"],
+      ["POST", "sessions/demo/rollback"],
+      ["PUT", "settings/model-choice"],
+      ["PUT", "memories/files/notes/我的笔记.md"],
+      ["DELETE", "feishu/bind"],
+      ["POST", "schedules/123/run"],
+    ]) {
+      const req = new Request(`https://web.example.com/api/agent/tuka/${path}`, { method, headers });
+      const response = await action(makeActionArgs(req, path));
+      assert.equal(response.status, 200, path);
+    }
+    const req = new Request("https://web.example.com/api/agent/tuka/sessions/demo", { headers });
+    const first = await loader(makeLoaderArgs(req, "sessions/demo"));
+    assert.equal(first.status, 200);
+    const etag = first.headers.get("ETag");
+    assert.ok(etag);
+    req.headers.set("If-None-Match", etag);
+    const second = await loader(makeLoaderArgs(req, "sessions/demo"));
+    assert.equal(second.status, 304);
+  });
+
+  it("does not follow or expose upstream redirects", async () => {
+    globalThis.fetch = async () => Response.redirect("https://other.example.com");
+    const req = new Request("https://web.example.com/api/agent/tuka/models", {
+      headers: { "X-Tuka-Target-URL": "https://93.184.216.34", "X-Tuka-Target-Token": "instance-token" },
+    });
+    const resp = await loader(makeLoaderArgs(req, "models"));
+    assert.equal(resp.status, 502);
+    assert.equal(resp.headers.get("Location"), null);
   });
 });
 
@@ -216,9 +224,7 @@ describe("tuka-proxy with reverse proxy prefix", () => {
       });
     }) as typeof fetch;
 
-    const cookie = await makeSessionCookie("alice@example.com");
     const targetHeaders = {
-      Cookie: cookie,
       "X-Tuka-Target-URL": "https://93.184.216.34/workspaces/home-pc",
       "X-Tuka-Target-Token": "instance-token",
     };

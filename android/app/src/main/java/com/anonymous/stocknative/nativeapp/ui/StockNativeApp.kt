@@ -151,7 +151,6 @@ fun StockNativeApp(container: AppContainer) {
     val owner = LocalContext.current as ViewModelStoreOwner
     val agentViewModel = rememberViewModel(viewModelStoreOwner = owner) {
         AgentViewModel(
-            authManager = container.authManager,
             targetStore = container.tukaTargetStore,
             agentRepository = container.agentRepository,
             keepAlive = container.agentStreamKeepAlive,
@@ -338,7 +337,6 @@ fun StockNativeApp(container: AppContainer) {
                 composable("agent") {
                     AgentScreen(
                         viewModel = agentViewModel,
-                        authManager = container.authManager,
                         attachmentDownloader = container.agentAttachmentDownloader,
                         onOpenDrawer = { scope.launch { drawerState.open() } },
                     )
@@ -366,7 +364,6 @@ fun StockNativeApp(container: AppContainer) {
                 composable("memories") {
                     val viewModel = rememberViewModel {
                         MemoryListViewModel(
-                            authManager = container.authManager,
                             targetStore = container.tukaTargetStore,
                             agentRepository = container.agentRepository,
                         )
@@ -381,7 +378,6 @@ fun StockNativeApp(container: AppContainer) {
                 composable("schedules") {
                     val viewModel = rememberViewModel {
                         ScheduleListViewModel(
-                            authManager = container.authManager,
                             targetStore = container.tukaTargetStore,
                             agentRepository = container.agentRepository,
                         )

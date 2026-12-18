@@ -224,11 +224,6 @@ export class MemoryFileCache {
   }
 }
 
-export function memoryFileUrl(path: string): string {
-  const name = path.startsWith("notes/") ? path.slice("notes/".length) : path;
-  return `/api/agent/memories/files/notes/${encodeURIComponent(name)}`;
-}
-
 // The server rewrites revision, updated_at and sources; clients only send the
 // editable fields. JSON strings are valid YAML double-quoted scalars.
 export function buildMemoryContent(fields: {

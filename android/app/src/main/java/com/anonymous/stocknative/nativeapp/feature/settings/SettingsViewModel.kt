@@ -6,18 +6,17 @@ import com.anonymous.stocknative.nativeapp.core.agent.AGENT_MODEL_DEEPSEEK
 import com.anonymous.stocknative.nativeapp.core.agent.AgentChatModel
 import com.anonymous.stocknative.nativeapp.core.agent.AgentProviderCatalogResponse
 import com.anonymous.stocknative.nativeapp.core.agent.AgentRepository
-import com.anonymous.stocknative.nativeapp.core.agent.BUILTIN_TUKA_TARGET_ID
 import com.anonymous.stocknative.nativeapp.core.agent.FOREGROUND_HEALTH_RECHECK_MIN_AGE_MS
 import com.anonymous.stocknative.nativeapp.core.agent.TukaCapabilitiesResponse
 import com.anonymous.stocknative.nativeapp.core.agent.TukaConnectionState
 import com.anonymous.stocknative.nativeapp.core.agent.TukaTarget
 import com.anonymous.stocknative.nativeapp.core.agent.TukaTargetHealth
 import com.anonymous.stocknative.nativeapp.core.agent.TukaTargetStore
+import com.anonymous.stocknative.nativeapp.core.agent.unconfiguredTukaTarget
 import com.anonymous.stocknative.nativeapp.core.agent.shouldRefreshOnlineHealth
 import com.anonymous.stocknative.nativeapp.core.agent.tukaTargetHealthKey
 import com.anonymous.stocknative.nativeapp.core.data.AppPreferences
 import com.anonymous.stocknative.nativeapp.core.data.AuthManager
-import com.anonymous.stocknative.nativeapp.core.data.AuthState
 import com.anonymous.stocknative.nativeapp.core.data.HomeTab
 import com.anonymous.stocknative.nativeapp.core.model.AppReleaseCheckResult
 import com.anonymous.stocknative.nativeapp.core.update.AppUpdateChecker
@@ -26,19 +25,12 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 data class SettingsUiState(
     val homeTab: HomeTab = HomeTab.Realtime,
-    val activeTarget: TukaTarget = TukaTarget(
-        id = BUILTIN_TUKA_TARGET_ID,
-        name = "云端 Tuka（默认）",
-        baseUrl = "",
-        token = "",
-        isBuiltIn = true,
-    ),
+    val activeTarget: TukaTarget = unconfiguredTukaTarget(),
     val targets: List<TukaTarget> = emptyList(),
     val targetHealthById: Map<String, TukaTargetHealth> = emptyMap(),
     val targetConnectionState: TukaConnectionState = TukaConnectionState.CHECKING,
@@ -99,7 +91,6 @@ class SettingsViewModel(
                 val active = targetStore.currentTarget()
                 val expectedSig = lastTargetSignature
                 if (expectedSig.isEmpty()) return@collect
-                if (active.usesMobileSessionAuth && authManager.state.value.loading) return@collect
                 val activeHealth = healthMap[active.id]
                     ?.takeIf { it.targetKey == tukaTargetHealthKey(active) }
                     ?: return@collect
@@ -121,9 +112,7 @@ class SettingsViewModel(
             }
         }
         viewModelScope.launch {
-            combine(targetStore.state, authManager.state) { targetState, authState ->
-                targetState to authState
-            }.collect { (targetState, authState) ->
+            targetStore.state.collect { targetState ->
                 val active = targetState.activeTarget
                 _uiState.update {
                     it.copy(
@@ -131,10 +120,10 @@ class SettingsViewModel(
                         targets = targetState.targets,
                     )
                 }
-                val sig = targetSignature(active, authState)
+                val sig = targetSignature(active)
                 if (sig != lastTargetSignature) {
                     lastTargetSignature = sig
-                    refreshActiveTarget(active, authState, sig)
+                    refreshActiveTarget(active, sig)
                 }
             }
         }
@@ -157,7 +146,6 @@ class SettingsViewModel(
 
     private fun refreshActiveTarget(
         target: TukaTarget,
-        authState: AuthState,
         expectedSig: String,
     ) {
         targetHealthJob?.cancel()
@@ -168,19 +156,12 @@ class SettingsViewModel(
         probeAllTargetsJob?.cancel()
         probeAllTargetsJob = null
         targetRefreshStartedAtMs = System.currentTimeMillis()
-        val awaitingAuth = target.usesMobileSessionAuth && authState.loading
-        val needsLogin = target.usesMobileSessionAuth && !authState.loading && !isLoggedIn(authState)
-        val accessible = target.isConfigured && !awaitingAuth && !needsLogin
+        val accessible = target.isConfigured
         _uiState.update {
             it.copy(
-                targetConnectionState = when {
-                    awaitingAuth -> TukaConnectionState.CHECKING
-                    needsLogin -> TukaConnectionState.AUTH_ERROR
-                    !target.isConfigured -> TukaConnectionState.OFFLINE
-                    else -> TukaConnectionState.CHECKING
-                },
+                targetConnectionState = if (accessible) TukaConnectionState.CHECKING else TukaConnectionState.OFFLINE,
                 targetConnectionMessage = when {
-                    needsLogin -> "请先登录账号后再使用云端默认 Tuka"
+                    !target.isConfigured && target.baseUrl.isBlank() -> "尚未配置 Tuka 目标，请添加连接目标"
                     !target.isConfigured -> "尚未配置有效的 Tuka 地址或 Token"
                     else -> null
                 },
@@ -247,10 +228,9 @@ class SettingsViewModel(
 
     fun retryActiveTarget() {
         val target = targetStore.currentTarget()
-        val authState = authManager.state.value
-        val sig = targetSignature(target, authState)
+        val sig = targetSignature(target)
         lastTargetSignature = sig
-        refreshActiveTarget(target, authState, sig)
+        refreshActiveTarget(target, sig)
     }
 
     fun probeAllTargets() {
@@ -267,25 +247,12 @@ class SettingsViewModel(
         probeAllTargetsJob = null
     }
 
-    private fun isLoggedIn(authState: AuthState = authManager.state.value): Boolean =
-        !authState.token.isNullOrBlank() && authState.user != null
-
     private fun canAccessCurrentTarget(
         target: TukaTarget = targetStore.currentTarget(),
-        authState: AuthState = authManager.state.value,
-    ): Boolean = target.isConfigured && (!target.usesMobileSessionAuth || (!authState.loading && isLoggedIn(authState)))
+    ): Boolean = target.isConfigured
 
-    private fun targetSignature(target: TukaTarget, authState: AuthState): String =
-        if (target.usesMobileSessionAuth) {
-            val authPart = when {
-                authState.loading -> "loading"
-                isLoggedIn(authState) -> "user:${authState.user?.id}"
-                else -> "anonymous"
-            }
-            "${target.id}|${target.baseUrl}|$authPart"
-        } else {
-            "${target.id}|${target.baseUrl}|${target.token}"
-        }
+    private fun targetSignature(target: TukaTarget): String =
+        "${target.id}|${target.baseUrl}|${target.token}"
 
     fun selectTarget(targetId: String) {
         if (targetId == targetStore.currentTarget().id) {

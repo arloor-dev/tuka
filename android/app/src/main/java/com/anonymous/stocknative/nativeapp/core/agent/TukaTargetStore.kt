@@ -11,8 +11,9 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
-const val BUILTIN_TUKA_TARGET_ID = "default-cloud-tuka"
+private const val LEGACY_DEFAULT_CLOUD_TARGET_ID = "default-cloud-tuka"
 const val MIN_TUKA_TOKEN_LENGTH = 32
+const val UNCONFIGURED_TUKA_TARGET_NAME = "尚未配置 Tuka 目标"
 
 @Serializable
 data class TukaTarget(
@@ -20,26 +21,24 @@ data class TukaTarget(
     val name: String,
     val baseUrl: String,
     val token: String,
-    val isBuiltIn: Boolean = false,
 ) {
-    /** 内置云端默认目标由 android-bff 服务端代理，复用意图登录态鉴权，客户端不保存静态 daemon Token。 */
-    val usesMobileSessionAuth: Boolean
-        get() = isBuiltIn
-
     val isRelayV2: Boolean
         get() = token.startsWith("t2.") || parseRelayEndpointInfo(baseUrl) != null
 
     val isConfigured: Boolean
         get() = normalizeTukaBaseUrl(baseUrl).isNotEmpty() &&
-            (usesMobileSessionAuth || token.trim().length >= MIN_TUKA_TOKEN_LENGTH)
+            token.trim().length >= MIN_TUKA_TOKEN_LENGTH
 
-    fun resolveBearerToken(sessionToken: String?): String? =
-        if (usesMobileSessionAuth) {
-            sessionToken?.trim()?.takeIf { it.isNotEmpty() }
-        } else {
-            token.trim().takeIf { it.length >= MIN_TUKA_TOKEN_LENGTH }
-        }
+    fun resolveBearerToken(): String? =
+        token.trim().takeIf { it.length >= MIN_TUKA_TOKEN_LENGTH }
 }
+
+fun unconfiguredTukaTarget(): TukaTarget = TukaTarget(
+    id = "",
+    name = UNCONFIGURED_TUKA_TARGET_NAME,
+    baseUrl = "",
+    token = "",
+)
 
 data class RelayEndpointInfo(
     val host: String,
@@ -62,37 +61,38 @@ fun parseRelayEndpointInfo(baseUrl: String): RelayEndpointInfo? {
 
 fun shortRelayFingerprint(fingerprint: String): String =
     if (fingerprint.length >= 12) {
-        "${fingerprint.take(8)}…${fingerprint.takeLast(4)}"
+        "${fingerprint.substring(0, 8)}…${fingerprint.takeLast(4)}"
     } else {
         fingerprint
     }
 
 fun displayTukaTargetEndpoint(target: TukaTarget): String =
-    if (target.usesMobileSessionAuth) {
-        "云端无头 Tuka（服务端代理，需登录）"
-    } else if (target.isRelayV2) {
-        parseRelayEndpointInfo(target.baseUrl)?.let { info ->
-            "${info.host} · 指纹 ${shortRelayFingerprint(info.fingerprint)}"
-        } ?: target.baseUrl.ifBlank { "未配置地址" }
-    } else {
-        target.baseUrl.ifBlank { "未配置地址" }
+    when {
+        target.baseUrl.isBlank() -> "尚未配置地址"
+        target.isRelayV2 -> {
+            parseRelayEndpointInfo(target.baseUrl)?.let { info ->
+                "${info.host} · 指纹 ${shortRelayFingerprint(info.fingerprint)}"
+            } ?: target.baseUrl
+        }
+        else -> target.baseUrl
     }
 
 /** 面向列表与设置摘要的连接方式文案（不暴露中继或服务域名）。 */
 fun displayTukaTargetConnectionSummary(target: TukaTarget): String =
     when {
-        target.usesMobileSessionAuth -> "云端服务端代理"
+        !target.isConfigured -> "尚未配置"
         target.isRelayV2 -> "端到端加密 · 公网中继"
         else -> "自定义直连"
     }
 
 data class TukaTargetState(
     val targets: List<TukaTarget> = emptyList(),
-    val activeTargetId: String = BUILTIN_TUKA_TARGET_ID,
+    val activeTargetId: String = "",
 ) {
     val activeTarget: TukaTarget
         get() = targets.firstOrNull { it.id == activeTargetId }
-            ?: targets.first()
+            ?: targets.firstOrNull()
+            ?: unconfiguredTukaTarget()
 }
 
 data class ParsedTukaConnectUri(
@@ -177,24 +177,14 @@ fun parseTukaConnectUri(raw: String): ParsedTukaConnectUri? {
 }
 
 /**
- * 持久化管理多个 Tuka 连接目标，内置云端无头 Tuka 作为默认目标（经 android-bff 登录态代理，不保存静态 Token）。
+ * 持久化管理多个 Tuka 连接目标；未配置任何目标时 activeTarget 返回未配置占位对象供 UI 展示。
  */
 class TukaTargetStore(
     context: Context,
     private val json: Json,
-    defaultProxyBaseUrl: String,
 ) {
     private val prefs = context.applicationContext
         .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-
-    private val builtInDefault = TukaTarget(
-        id = BUILTIN_TUKA_TARGET_ID,
-        name = "云端 Tuka（默认）",
-        baseUrl = normalizeTukaBaseUrl(defaultProxyBaseUrl)
-            .ifEmpty { "https://tuke.arloor.com/mobile-api/api/agent/tuka" },
-        token = "",
-        isBuiltIn = true,
-    )
 
     private val _state = MutableStateFlow(loadInitialState())
     val state: StateFlow<TukaTargetState> = _state.asStateFlow()
@@ -203,8 +193,9 @@ class TukaTargetStore(
 
     fun selectTarget(targetId: String) {
         val current = _state.value
-        if (current.targets.none { it.id == targetId } || current.activeTargetId == targetId) return
-        val next = current.copy(activeTargetId = targetId)
+        val matched = current.targets.firstOrNull { it.id == targetId } ?: return
+        if (current.activeTargetId == matched.id) return
+        val next = current.copy(activeTargetId = matched.id)
         persist(next)
         _state.value = next
     }
@@ -216,7 +207,6 @@ class TukaTargetStore(
         id: String? = null,
         makeActive: Boolean = true,
     ): TukaTarget {
-        require(id != BUILTIN_TUKA_TARGET_ID) { "内置云端默认目标由服务端代理托管，不可修改" }
         val normalizedUrl = normalizeTukaBaseUrl(baseUrl)
         require(normalizedUrl.isNotEmpty()) { "请输入有效的 http:// 或 https:// 地址" }
         val trimmedToken = token.trim()
@@ -226,27 +216,30 @@ class TukaTargetStore(
         val current = _state.value
         val existingById = id?.let { targetId -> current.targets.firstOrNull { it.id == targetId } }
         val existingByUrl = if (existingById == null) {
-            current.targets.firstOrNull { !it.isBuiltIn && it.baseUrl == normalizedUrl }
+            current.targets.firstOrNull { it.baseUrl == normalizedUrl }
         } else {
             null
         }
         val targetId = existingById?.id ?: existingByUrl?.id ?: UUID.randomUUID().toString()
-        val isBuiltIn = existingById?.isBuiltIn == true
         val saved = TukaTarget(
             id = targetId,
             name = resolvedName,
             baseUrl = normalizedUrl,
             token = trimmedToken,
-            isBuiltIn = isBuiltIn,
         )
         val updatedList = if (current.targets.any { it.id == targetId }) {
             current.targets.map { if (it.id == targetId) saved else it }
         } else {
             current.targets + saved
         }
+        val nextActiveId = when {
+            makeActive -> saved.id
+            current.activeTargetId in updatedList.map { it.id } -> current.activeTargetId
+            else -> saved.id
+        }
         val next = TukaTargetState(
             targets = updatedList,
-            activeTargetId = if (makeActive) saved.id else current.activeTargetId,
+            activeTargetId = nextActiveId,
         )
         persist(next)
         _state.value = next
@@ -273,29 +266,18 @@ class TukaTargetStore(
     }
 
     fun deleteTarget(targetId: String) {
-        if (targetId == BUILTIN_TUKA_TARGET_ID) return
         val current = _state.value
         val remaining = current.targets.filterNot { it.id == targetId }
         if (remaining.size == current.targets.size) return
         val activeId = if (current.activeTargetId == targetId) {
-            remaining.firstOrNull()?.id ?: BUILTIN_TUKA_TARGET_ID
+            remaining.firstOrNull()?.id.orEmpty()
         } else {
             current.activeTargetId
         }
         val next = TukaTargetState(
-            targets = ensureBuiltIn(remaining),
+            targets = remaining,
             activeTargetId = activeId,
         )
-        persist(next)
-        _state.value = next
-    }
-
-    fun resetBuiltInDefault() {
-        val current = _state.value
-        val updated = current.targets.map {
-            if (it.id == BUILTIN_TUKA_TARGET_ID) builtInDefault else it
-        }
-        val next = current.copy(targets = ensureBuiltIn(updated))
         persist(next)
         _state.value = next
     }
@@ -307,21 +289,17 @@ class TukaTargetStore(
         } else {
             emptyList()
         }
-        val targets = ensureBuiltIn(storedTargets)
+        // 旧版本内置云端默认目标已被移除，启动时清理该条目。
+        val targets = storedTargets.filterNot { it.id == LEGACY_DEFAULT_CLOUD_TARGET_ID }
         val storedActive = prefs.getString(KEY_ACTIVE_TARGET_ID, null)
-        val activeId = targets.firstOrNull { it.id == storedActive }?.id ?: BUILTIN_TUKA_TARGET_ID
+        val activeId = targets.firstOrNull { it.id == storedActive }?.id
+            ?: targets.firstOrNull()?.id
+            ?: ""
         val initial = TukaTargetState(targets = targets, activeTargetId = activeId)
-        // 若旧版本在本地持久化过内置默认目标的静态 Token 或直连地址，启动时立即覆写清理。
         if (storedTargets != targets) {
             persist(initial)
         }
         return initial
-    }
-
-    private fun ensureBuiltIn(list: List<TukaTarget>): List<TukaTarget> {
-        val customs = list.filterNot { it.id == BUILTIN_TUKA_TARGET_ID }
-            .map { it.copy(isBuiltIn = false) }
-        return listOf(builtInDefault) + customs
     }
 
     private fun persist(state: TukaTargetState) {

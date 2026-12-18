@@ -40,20 +40,17 @@ import { isAbortError, tukaFetch } from "~/lib/tuka-client";
 import { getTukaTargetKey } from "~/lib/tuka-health";
 import type { TukaTarget } from "~/lib/tuka-targets";
 
-let markdownBlockModulePromise: Promise<{
-  default: typeof import("~/components/agent/agent-view").MarkdownBlock;
-}> | null = null;
-
-function preloadMarkdownBlock() {
-  if (!markdownBlockModulePromise) {
-    markdownBlockModulePromise = import("~/components/agent/agent-view").then((mod) => ({
-      default: mod.MarkdownBlock,
-    }));
-  }
-  return markdownBlockModulePromise;
-}
-
-const LazyMarkdownBlock = lazy(preloadMarkdownBlock);
+const preloadMarkdownBlock = () => import("~/components/agent/agent-view");
+const MemoryMarkdown = lazy(async () => {
+  const { MarkdownBlock, TukaAssetContext } = await preloadMarkdownBlock();
+  return {
+    default: ({ content, target }: { content: string; target: TukaTarget }) => (
+      <TukaAssetContext.Provider value={{ target, sessionId: null }}>
+        <MarkdownBlock content={content} streaming={false} />
+      </TukaAssetContext.Provider>
+    ),
+  };
+});
 
 function tukaMemoryFilePath(path: string): string {
   const name = path.startsWith("notes/") ? path.slice("notes/".length) : path;
@@ -180,11 +177,13 @@ const MemoryNoteCard = memo(function MemoryNoteCard({
 });
 
 const MemoryViewModal = memo(function MemoryViewModal({
+  activeTarget,
   note,
   body,
   onClose,
   onEdit,
 }: {
+  activeTarget: TukaTarget;
   note: MemoryNote;
   body: string | null;
   onClose: () => void;
@@ -228,7 +227,7 @@ const MemoryViewModal = memo(function MemoryViewModal({
           ) : (
             <div className="agent-markdown" data-testid="memories.viewBody">
               <Suspense fallback={<p className="text-slate-400">渲染中…</p>}>
-                <LazyMarkdownBlock content={body} streaming={false} />
+                <MemoryMarkdown content={body} target={activeTarget} />
               </Suspense>
             </div>
           )}
@@ -909,6 +908,7 @@ export const MemoriesManager = memo(function MemoriesManager({
 
       {viewing && (
         <MemoryViewModal
+          activeTarget={activeTarget}
           note={viewing.note}
           body={viewing.body}
           onClose={closeView}

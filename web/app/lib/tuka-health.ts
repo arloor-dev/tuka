@@ -22,7 +22,6 @@ export interface TukaTargetHealthEntry {
   targetKey: string;
   status: TukaTargetHealthStatus;
   error: string | null;
-  requiresLogin?: boolean;
   capabilities?: TukaCapabilities | null;
   mode?: string;
   version?: string;
@@ -216,18 +215,16 @@ export function formatTargetOnlineMeta(
     return "正在检测…";
   }
   if (entry.status === "auth_error") {
-    return entry.requiresLogin ? "需要登录" : "鉴权失败";
+    return "鉴权失败";
   }
   if (entry.status === "offline") {
     return "连接异常";
   }
-  const base = target.isDefault
-    ? "在线 · 云端实例"
-    : target.token.startsWith("t2.")
-      ? "在线 · 端到端加密"
-      : effectiveConnectionMode(target) === "direct"
-        ? "在线 · 本地直连"
-        : "在线 · 远程代理";
+  const base = target.token.startsWith("t2.")
+    ? "在线 · 端到端加密"
+    : effectiveConnectionMode(target) === "direct"
+      ? "在线 · 本地直连"
+      : "在线 · 远程代理";
   if (typeof entry.latencyMs === "number" && entry.latencyMs > 0) {
     return `${base} (${entry.latencyMs}ms)`;
   }
@@ -275,10 +272,6 @@ export function recordTargetHealth(
     targetKey: key,
     status: update.status,
     error: update.error !== undefined ? update.error : (prev?.error ?? null),
-    requiresLogin:
-      update.requiresLogin !== undefined
-        ? update.requiresLogin
-        : prev?.requiresLogin,
     capabilities:
       update.capabilities !== undefined
         ? update.capabilities
@@ -310,7 +303,6 @@ export function applyProbeResultToCache(
   return recordTargetHealth(target, {
     status: probe.status,
     error: probe.error,
-    requiresLogin: probe.requiresLogin,
     capabilities: probe.capabilities ?? null,
     mode: probe.mode,
     version: probe.version,

@@ -15,16 +15,11 @@ pub trait UserRepository: Send + Sync {
         username: &str,
         password: &str,
     ) -> AppResult<Option<MobileUser>>;
-
-    async fn get_default_model(&self, user_id: &str) -> AppResult<String>;
-
-    async fn set_default_model(&self, user_id: &str, model: &str) -> AppResult<()>;
 }
 
 #[derive(Debug, Clone)]
 pub struct InMemoryUserRepository {
     users: Arc<RwLock<HashMap<String, (MobileUser, String)>>>,
-    default_models: Arc<RwLock<HashMap<String, String>>>,
 }
 
 impl InMemoryUserRepository {
@@ -46,7 +41,6 @@ impl InMemoryUserRepository {
         Self::append_env_seed_users(&mut users);
         Self {
             users: Arc::new(RwLock::new(users)),
-            default_models: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -58,7 +52,6 @@ impl InMemoryUserRepository {
         Self::append_env_seed_users(&mut users);
         Self {
             users: Arc::new(RwLock::new(users)),
-            default_models: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -108,28 +101,6 @@ impl UserRepository for InMemoryUserRepository {
         }
         Ok(None)
     }
-
-    async fn get_default_model(&self, user_id: &str) -> AppResult<String> {
-        Ok(self
-            .default_models
-            .read()
-            .await
-            .get(&user_id.trim().to_lowercase())
-            .cloned()
-            .unwrap_or_else(|| "deepseek".to_string()))
-    }
-
-    async fn set_default_model(&self, user_id: &str, model: &str) -> AppResult<()> {
-        let key = user_id.trim().to_lowercase();
-        if !self.users.read().await.contains_key(&key) {
-            return Err(ApiError::not_found("User not found"));
-        }
-        self.default_models
-            .write()
-            .await
-            .insert(key, model.to_string());
-        Ok(())
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -176,31 +147,6 @@ impl UserRepository for MySqlUserRepository {
             username: row.username,
             email,
         }))
-    }
-
-    async fn get_default_model(&self, user_id: &str) -> AppResult<String> {
-        let model = sqlx::query_scalar::<_, String>(
-            "SELECT default_model FROM users WHERE email = ? AND deleted = 0",
-        )
-        .bind(user_id.trim())
-        .fetch_optional(&self.pool)
-        .await?
-        .ok_or_else(|| ApiError::not_found("User not found"))?;
-        // Raw stored value; callers clamp it onto Tuka's live model catalog.
-        Ok(model.trim().to_ascii_lowercase())
-    }
-
-    async fn set_default_model(&self, user_id: &str, model: &str) -> AppResult<()> {
-        let result =
-            sqlx::query("UPDATE users SET default_model = ? WHERE email = ? AND deleted = 0")
-                .bind(model)
-                .bind(user_id.trim())
-                .execute(&self.pool)
-                .await?;
-        if result.rows_affected() == 0 {
-            return Err(ApiError::not_found("User not found"));
-        }
-        Ok(())
     }
 }
 

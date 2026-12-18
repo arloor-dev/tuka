@@ -1,6 +1,5 @@
 package com.anonymous.stocknative.nativeapp.core.agent
 
-import com.anonymous.stocknative.nativeapp.core.data.SessionStore
 import com.anonymous.stocknative.nativeapp.core.network.ApiException
 import java.io.EOFException
 import java.io.IOException
@@ -47,15 +46,12 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 
 /**
- * AI 助手接口仓库：
- * - 内置默认云端目标走 android-bff `/api/agent/tuka/...` 代理并校验移动账号登录态；
- * - 自定义目标直连对应 Tuka 守护进程（`/api/chat/` 与 `/healthz`）。
+ * AI 助手接口仓库：直连当前选中的 Tuka 目标（`/api/chat/` 与 `/healthz`）。
  */
 class AgentRepository(
     httpClient: OkHttpClient,
     private val json: Json,
     private val targetStore: TukaTargetStore,
-    private val sessionStore: SessionStore,
 ) {
     private val httpClient = httpClient.newBuilder()
         .connectTimeout(10, TimeUnit.SECONDS)
@@ -121,6 +117,13 @@ class AgentRepository(
                 message = "尚未配置有效的 Tuka 连接地址",
             )
         }
+        if (!target.isConfigured) {
+            return@withContext healthRegistry.recordFailure(
+                target = target,
+                state = TukaConnectionState.OFFLINE,
+                message = "尚未配置有效的 Tuka 地址或 Token",
+            )
+        }
         val bearer = try {
             resolveBearerToken(target)
         } catch (err: ApiException) {
@@ -129,7 +132,6 @@ class AgentRepository(
                 target = target,
                 state = if (isAuth) TukaConnectionState.AUTH_ERROR else TukaConnectionState.OFFLINE,
                 message = err.message,
-                requiresLogin = isAuth && target.usesMobileSessionAuth,
             )
         }
         if (markChecking) {
@@ -152,9 +154,7 @@ class AgentRepository(
             val latencyMs = ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(1L)
             val statusCode = (err as? ApiException)?.statusCode
             val isAuth = statusCode == 401 || statusCode == 403
-            val requiresLogin = isAuth && target.usesMobileSessionAuth
             val msg = when {
-                requiresLogin -> err.message ?: "登录状态已失效，请重新登录后使用云端默认 Tuka"
                 isAuth -> err.message ?: "目标 Tuka 鉴权失败，请检查 Token"
                 err is ApiException -> err.message ?: "无法连接到目标 Tuka"
                 else -> "无法连接到目标 Tuka"
@@ -163,7 +163,6 @@ class AgentRepository(
                 target = target,
                 state = if (isAuth) TukaConnectionState.AUTH_ERROR else TukaConnectionState.OFFLINE,
                 message = msg,
-                requiresLogin = requiresLogin,
                 latencyMs = latencyMs,
             )
         }
@@ -180,11 +179,7 @@ class AgentRepository(
     }
 
     private fun resolveBearerToken(target: TukaTarget): String {
-        if (target.usesMobileSessionAuth) {
-            return target.resolveBearerToken(sessionStore.getToken())
-                ?: throw ApiException("请先登录账号后再使用默认云端 Tuka", statusCode = 401)
-        }
-        return target.resolveBearerToken(null)
+        return target.resolveBearerToken()
             ?: throw ApiException("尚未配置有效的 Tuka 连接目标，请先设置地址与 Token。")
     }
 

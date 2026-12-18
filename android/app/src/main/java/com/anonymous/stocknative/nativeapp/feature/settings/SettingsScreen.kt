@@ -221,7 +221,7 @@ fun SettingsScreen(
     }
     val displayName = user?.username?.ifBlank { null } ?: user?.email?.ifBlank { null } ?: "当前未登录"
     val displayEmail = when {
-        user == null -> "登录后可使用云端默认 Tuka 并同步自选股"
+        user == null -> "登录后可同步自选股"
         user.email.isNotBlank() && user.email != displayName -> user.email
         else -> user.email.ifBlank { "已登录" }
     }
@@ -378,6 +378,16 @@ fun SettingsScreen(
             Column(verticalArrangement = Arrangement.spacedBy(SpacingSm)) {
                 SettingsSectionLabel("AI 助手")
                 SettingsGroupCard {
+                    if (uiState.targets.isEmpty()) {
+                        SettingsRow(
+                            title = "添加 Tuka 连接目标",
+                            subtitle = "连接实例后可配置模型、记忆和定时任务",
+                            modifier = Modifier.testTag("settings.tukaTarget"),
+                            showChevron = true,
+                            onClick = { targetManagerOpen = true },
+                        )
+                        return@SettingsGroupCard
+                    }
                     val targetDotColor = when (uiState.targetConnectionState) {
                         TukaConnectionState.ONLINE -> Success
                         TukaConnectionState.CHECKING -> Color(0xFFD97706)
@@ -532,12 +542,13 @@ fun SettingsScreen(
                     )
                 }
                 Text(
-                    text = "默认云端 Tuka 经服务端代理访问（需登录账号），也可随时切换到桌面端或其他直连 Tuka 实例。",
+                    text = "可随时切换或添加桌面端、局域网直连或公网中继配对的 Tuka 实例。",
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSubtle,
                     modifier = Modifier.padding(horizontal = SpacingXs),
                 )
-                if ((uiState.targetConnectionState == TukaConnectionState.OFFLINE ||
+                if (uiState.targets.isNotEmpty() &&
+                    (uiState.targetConnectionState == TukaConnectionState.OFFLINE ||
                         uiState.targetConnectionState == TukaConnectionState.AUTH_ERROR) &&
                     !uiState.targetConnectionMessage.isNullOrBlank()
                 ) {

@@ -1,6 +1,0 @@
-# Only the staged Linux binary and the two bundled skill directories.
-*
-!daemon/
-daemon/*
-!daemon/tukad
-!builtin-skills/

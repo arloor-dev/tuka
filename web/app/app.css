@@ -132,29 +132,6 @@ html {
   color: #ffffff;
 }
 
-@keyframes skill-upload-indeterminate {
-  0% {
-    background-position: 200% 0;
-  }
-  100% {
-    background-position: -200% 0;
-  }
-}
-
-.skill-upload-indeterminate {
-  width: 100%;
-  background-color: rgb(91 73 206 / 0.22);
-  background-image: linear-gradient(
-    90deg,
-    rgb(91 73 206 / 0) 0%,
-    rgb(91 73 206) 50%,
-    rgb(91 73 206 / 0) 100%
-  );
-  background-size: 45% 100%;
-  background-repeat: no-repeat;
-  animation: skill-upload-indeterminate 1.2s linear infinite;
-}
-
 @keyframes toast-slide-in {
   from {
     opacity: 0;
@@ -173,12 +150,6 @@ html {
 @media (prefers-reduced-motion: reduce) {
   html {
     scroll-behavior: auto;
-  }
-
-  .skill-upload-indeterminate {
-    animation: none;
-    background-image: none;
-    background-color: rgb(91 73 206 / 0.7);
   }
 
   .animate-toast-in {

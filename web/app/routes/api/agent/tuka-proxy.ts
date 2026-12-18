@@ -1,5 +1,6 @@
-import { lookup } from "node:dns/promises";
+import dns from "node:dns";
 import { isIP } from "node:net";
+import { Agent } from "undici";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 
 import {
@@ -8,37 +9,27 @@ import {
   isSingleSessionDetailPath,
   maybeSliceSessionPayload,
 } from "~/lib/session-window.server";
-import {
-  agentUnauthorizedResponse,
-  getAuthenticatedAgentUserId,
-  makeAbortSafeStream,
-  tukaUnavailableResponse,
-} from "~/lib/tuka-agent.server";
 
-const DNS_VALIDATION_CACHE_TTL_MS = 60_000;
-const DNS_VALIDATION_CACHE_MAX = 256;
 const MAX_BUFFERED_JSON_BYTES = 32 * 1024 * 1024;
-const dnsValidationCache = new Map<string, { error: string | null; expiresAt: number }>();
 
-function getDefaultTukaTarget(): { baseUrl: string; token: string } | null {
-  const baseUrl = (process.env.TUKA_DEFAULT_URL?.trim() || "").replace(/\/+$/, "");
-  const token = (process.env.TUKA_DEFAULT_TOKEN?.trim() || "").trim();
-  if (!baseUrl || !token) {
-    return null;
-  }
-  try {
-    const parsed = new URL(baseUrl);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      return null;
-    }
-    return {
-      baseUrl: `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, ""),
-      token,
-    };
-  } catch {
-    return null;
-  }
-}
+// Validate the actual socket addresses, not a preliminary DNS result that fetch
+// would resolve again. Keep the original hostname for Host and TLS verification.
+const proxyAgent = new Agent({
+  maxOrigins: 128,
+  connections: 16,
+  connect: {
+    lookup(hostname, options, callback) {
+      dns.lookup(hostname, { ...options, all: true }, (error, addresses) => {
+        if (error) return callback(error, "");
+        if (!addresses.length || addresses.some(({ address }) => isBlockedIp(address))) {
+          return callback(new Error("非公网目标地址"), "");
+        }
+        if (options.all) return callback(null, addresses);
+        callback(null, addresses[0].address, addresses[0].family);
+      });
+    },
+  },
+});
 
 function isBlockedIpv4(ip: string): boolean {
   const parts = ip.split(".");
@@ -53,6 +44,7 @@ function isBlockedIpv4(ip: string): boolean {
   if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local & cloud metadata
   if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 private
   if (a === 192 && b === 0 && (c === 0 || c === 2)) return true; // IETF / TEST-NET-1
+  if (a === 192 && b === 88 && c === 99) return true; // deprecated 6to4 relay
   if (a === 192 && b === 168) return true; // 192.168.0.0/16 private
   if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 benchmark
   if (a === 198 && b === 51 && c === 100) return true; // TEST-NET-2
@@ -97,36 +89,10 @@ function isBlockedIp(rawIp: string): boolean {
   if (kind === 6) {
     const groups = expandIpv6(ip);
     if (!groups) return true;
-    // Unspecified :: or loopback ::1
-    const firstSevenZero = groups.slice(0, 7).every((g) => g === 0);
-    if (firstSevenZero && (groups[7] === 0 || groups[7] === 1)) return true;
-    // IPv4-mapped ::ffff:0:0/96 or IPv4-compatible ::/96
-    const firstFiveZero = groups.slice(0, 5).every((g) => g === 0);
-    if (firstFiveZero && (groups[5] === 0xffff || groups[5] === 0)) {
-      const a = (groups[6] >> 8) & 0xff;
-      const b = groups[6] & 0xff;
-      const c = (groups[7] >> 8) & 0xff;
-      const d = groups[7] & 0xff;
-      return isBlockedIpv4(`${a}.${b}.${c}.${d}`);
-    }
-    // NAT64 well-known prefix 64:ff9b::/96 (embedded IPv4)
-    if (
-      groups[0] === 0x0064 &&
-      groups[1] === 0xff9b &&
-      groups[2] === 0 &&
-      groups[3] === 0 &&
-      groups[4] === 0 &&
-      groups[5] === 0
-    ) {
-      return true;
-    }
-    if ((groups[0] & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
-    if ((groups[0] & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
-    if ((groups[0] & 0xffc0) === 0xfec0) return true; // fec0::/10 site-local
-    if ((groups[0] & 0xff00) === 0xff00) return true; // ff00::/8 multicast
-    if (groups[0] === 0x0100 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0) return true; // 100::/64 discard
-    if (groups[0] === 0x2001 && groups[1] === 0x0db8) return true; // 2001:db8::/32 docs
-    return false;
+    // Only global unicast, excluding transition and documentation prefixes.
+    if ((groups[0] & 0xe000) !== 0x2000) return true;
+    if (groups[0] === 0x2002 || (groups[0] === 0x3fff && groups[1] < 0x1000)) return true;
+    return groups[0] === 0x2001 && (groups[1] < 0x200 || groups[1] === 0x0db8);
   }
   return true;
 }
@@ -146,12 +112,15 @@ function isBlockedHostname(rawHost: string): boolean {
   return false;
 }
 
-async function validateCustomProxyTarget(parsed: URL): Promise<string | null> {
+function validateCustomProxyTarget(parsed: URL): string | null {
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     return "Tuka 目标地址仅支持 http 或 https 协议。";
   }
   if (parsed.username || parsed.password) {
     return "Tuka 目标地址不允许包含用户名或密码。";
+  }
+  if (parsed.search || parsed.hash || /%(?:00|25|2f|5c|3f|23)/i.test(parsed.pathname)) {
+    return "Tuka 目标地址只能包含主机、端口和路径前缀。";
   }
   const hostname = parsed.hostname.replace(/^\[|\]$/g, "");
   if (isBlockedHostname(hostname)) {
@@ -166,65 +135,27 @@ async function validateCustomProxyTarget(parsed: URL): Promise<string | null> {
   if (!hostname.includes(".")) {
     return "出于安全限制，服务端代理不允许访问内网短主机名。";
   }
-  const cacheKey = hostname.toLowerCase();
-  const now = Date.now();
-  const cached = dnsValidationCache.get(cacheKey);
-  if (cached && cached.expiresAt > now) {
-    return cached.error;
-  }
-  let resolved: Array<{ address: string }>;
-  try {
-    resolved = await lookup(hostname, { all: true, verbatim: true });
-  } catch {
-    return "无法解析目标 Tuka 域名。";
-  }
-  if (!resolved.length) {
-    return "无法解析目标 Tuka 域名。";
-  }
-  for (const entry of resolved) {
-    if (isBlockedIp(entry.address)) {
-      const blockedErr = "出于安全限制，服务端代理不允许访问解析到内网或保留地址的目标。";
-      if (dnsValidationCache.size >= DNS_VALIDATION_CACHE_MAX) {
-        const oldest = dnsValidationCache.keys().next().value;
-        if (oldest) dnsValidationCache.delete(oldest);
-      }
-      dnsValidationCache.set(cacheKey, { error: blockedErr, expiresAt: now + DNS_VALIDATION_CACHE_TTL_MS });
-      return blockedErr;
-    }
-  }
-  if (dnsValidationCache.size >= DNS_VALIDATION_CACHE_MAX) {
-    const oldest = dnsValidationCache.keys().next().value;
-    if (oldest) dnsValidationCache.delete(oldest);
-  }
-  dnsValidationCache.set(cacheKey, { error: null, expiresAt: now + DNS_VALIDATION_CACHE_TTL_MS });
   return null;
 }
 
-async function resolveUpstreamTarget(
+function resolveUpstreamTarget(
   request: Request,
-): Promise<
-  | { ok: true; baseUrl: string; token: string; isDefault: boolean }
-  | { ok: false; response: Response }
-> {
-  if (request.headers.get("X-Tuka-Target-Token")?.trim().startsWith("t2.")) {
+):
+  | { ok: true; baseUrl: string; token: string }
+  | { ok: false; response: Response } {
+  const token = request.headers.get("X-Tuka-Target-Token")?.trim() || "";
+  if (token.startsWith("t2.")) {
     return { ok: false, response: Response.json({ error: "加密目标仅支持端到端连接" }, { status: 400 }) };
   }
   const headerUrl = request.headers.get("X-Tuka-Target-URL")?.trim();
   if (!headerUrl) {
-    const def = getDefaultTukaTarget();
-    if (!def) {
-      console.error(
-        "[tuka-proxy] Default cloud Tuka is misconfigured: both TUKA_DEFAULT_URL and TUKA_DEFAULT_TOKEN are required.",
-      );
-      return {
-        ok: false,
-        response: Response.json(
-          { ok: false, error: "云端默认 Tuka 未配置（缺少 TUKA_DEFAULT_URL 或 TUKA_DEFAULT_TOKEN）。" },
-          { status: 503, headers: { "Cache-Control": "no-store" } },
-        ),
-      };
-    }
-    return { ok: true, baseUrl: def.baseUrl, token: def.token, isDefault: true };
+    return {
+      ok: false,
+      response: Response.json(
+        { ok: false, error: "缺少 Tuka 目标地址。" },
+        { status: 400, headers: { "Cache-Control": "no-store" } },
+      ),
+    };
   }
   let parsed: URL;
   try {
@@ -238,7 +169,7 @@ async function resolveUpstreamTarget(
       ),
     };
   }
-  const ssrfError = await validateCustomProxyTarget(parsed);
+  const ssrfError = validateCustomProxyTarget(parsed);
   if (ssrfError) {
     return {
       ok: false,
@@ -249,8 +180,10 @@ async function resolveUpstreamTarget(
     };
   }
   const normalizedBase = `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, "");
-  const token = request.headers.get("X-Tuka-Target-Token")?.trim() || "";
-  return { ok: true, baseUrl: normalizedBase, token, isDefault: false };
+  if (!token) {
+    return { ok: false, response: Response.json({ error: "请填写目标实例的访问 Token。" }, { status: 401 }) };
+  }
+  return { ok: true, baseUrl: normalizedBase, token };
 }
 
 const INTERNAL_PROXY_QUERY_PARAM = "_tuka_target";
@@ -273,10 +206,28 @@ export function stripInternalProxyParams(search: string): string {
   return kept.length > 0 ? `?${kept.join("&")}` : "";
 }
 
-function buildUpstreamUrl(baseUrl: string, splat: string, search: string): string | null {
-  const cleaned = splat.replace(/^\/+/, "");
+// Only forward the routes used by the Web workbench, never a generic HTTP path.
+const allowedRoutes: Record<string, RegExp[]> = {
+  GET: [
+    /^(healthz|capabilities|events|models|model-catalog|projects|questions|memories)$/,
+    /^sessions(\/[^/]+(\/(run_events|export))?)?$/,
+    /^(media\/[^/]+|image_proxy|workspace\/file|feishu\/bind)$/,
+    /^memories\/files\/notes\/[^/]+\.md$/,
+    /^schedules(\/[^/]+)?$/,
+  ],
+  POST: [
+    /^(media|run_sse|schedules|schedules\/[^/]+\/run)$/,
+    /^sessions\/[^/]+\/(cancel|compact|rollback|share|questions\/[^/]+\/answer)$/,
+  ],
+  PUT: [/^settings(\/model-choice)?$/, /^memories\/files\/notes\/[^/]+\.md$/, /^schedules\/[^/]+$/],
+  PATCH: [/^sessions\/[^/]+(\/navigation)?$/],
+  DELETE: [/^sessions\/[^/]+(\/share)?$/, /^feishu\/bind$/, /^memories\/files\/notes\/[^/]+\.md$/, /^schedules\/[^/]+$/],
+};
+
+function buildUpstreamUrl(baseUrl: string, cleaned: string, search: string): string | null {
   if (
     !cleaned ||
+    /%[0-9a-f]{2}/i.test(cleaned) ||
     cleaned.includes("\\") ||
     cleaned.includes("?") ||
     cleaned.includes("#") ||
@@ -326,11 +277,52 @@ function upstreamHeaderTimeoutMs(splat: string): number {
   return DEFAULT_HEADER_TIMEOUT_MS;
 }
 
-async function handleTukaProxy(request: Request, splat: string): Promise<Response> {
-  const userId = await getAuthenticatedAgentUserId(request);
-  if (!userId) return agentUnauthorizedResponse();
+function makeAbortSafeStream(
+  body: ReadableStream<Uint8Array>,
+  signal: AbortSignal,
+): ReadableStream<Uint8Array> {
+  const reader = body.getReader();
+  let closed = false;
 
-  const resolved = await resolveUpstreamTarget(request);
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (closed) return;
+        if (done) {
+          closed = true;
+          controller.close();
+        } else {
+          controller.enqueue(value);
+        }
+      } catch (error) {
+        if (closed) return;
+        closed = true;
+        if (signal.aborted || (error as { name?: string }).name === "AbortError") {
+          controller.close();
+        } else {
+          controller.error(error);
+        }
+      }
+    },
+    async cancel(reason) {
+      if (closed) return;
+      closed = true;
+      try {
+        await reader.cancel(reason);
+      } catch {
+        // A disconnect commonly races the upstream AbortSignal.
+      }
+    },
+  });
+}
+
+async function handleTukaProxy(request: Request, splat: string): Promise<Response> {
+  const method = request.method.toUpperCase();
+  if (!allowedRoutes[method === "HEAD" ? "GET" : method]?.some((path) => path.test(splat))) {
+    return Response.json({ error: "不支持的 Tuka 接口或请求方法。" }, { status: 400 });
+  }
+  const resolved = resolveUpstreamTarget(request);
   if (!resolved.ok) return resolved.response;
 
   const incomingUrl = new URL(request.url);
@@ -343,8 +335,8 @@ async function handleTukaProxy(request: Request, splat: string): Promise<Respons
     );
   }
 
-  const method = request.method.toUpperCase();
   const headers = new Headers();
+  headers.set("Accept-Encoding", "identity");
   const accept = request.headers.get("Accept");
   if (accept) headers.set("Accept", accept);
   const contentType = request.headers.get("Content-Type");
@@ -353,13 +345,7 @@ async function handleTukaProxy(request: Request, splat: string): Promise<Respons
   if (ifNoneMatch) headers.set("If-None-Match", ifNoneMatch);
   const lastEventId = request.headers.get("Last-Event-ID");
   if (lastEventId) headers.set("Last-Event-ID", lastEventId);
-  if (resolved.token) {
-    headers.set("Authorization", `Bearer ${resolved.token}`);
-  }
-  if (resolved.isDefault) {
-    headers.set("X-Tuke-User-ID", userId);
-  }
-
+  headers.set("Authorization", `Bearer ${resolved.token}`);
   const hasBody = method !== "GET" && method !== "HEAD" && request.body !== null;
   const upstreamController = new AbortController();
   let timedOut = false;
@@ -378,7 +364,8 @@ async function handleTukaProxy(request: Request, splat: string): Promise<Respons
   }, timeoutMs);
 
   try {
-    const fetchInit: RequestInit & { duplex?: "half" } = {
+    const fetchInit: RequestInit & { duplex?: "half"; dispatcher: Agent } = {
+      dispatcher: proxyAgent,
       method,
       headers,
       redirect: "manual",
@@ -391,6 +378,10 @@ async function handleTukaProxy(request: Request, splat: string): Promise<Respons
 
     const upstream = await fetch(upstreamUrl, fetchInit);
     clearTimeout(headerTimer);
+    if (upstream.status >= 300 && upstream.status < 400 && upstream.status !== 304) {
+      await upstream.body?.cancel();
+      return Response.json({ error: "目标返回重定向，请填写最终地址。" }, { status: 502 });
+    }
     const upstreamContentType = upstream.headers.get("Content-Type") || "";
     const isEventStream = upstreamContentType.toLowerCase().includes("text/event-stream");
     const isMediaPath =
@@ -399,7 +390,9 @@ async function handleTukaProxy(request: Request, splat: string): Promise<Respons
       splat === "workspace/file";
 
     const responseHeaders = new Headers();
-    responseHeaders.set("Vary", "Cookie, X-Tuka-Target-URL");
+    responseHeaders.set("Vary", "X-Tuka-Target-URL, X-Tuka-Target-Token");
+    responseHeaders.set("X-Content-Type-Options", "nosniff");
+    responseHeaders.set("Content-Security-Policy", "default-src 'none'; sandbox");
     if (upstreamContentType) {
       responseHeaders.set("Content-Type", upstreamContentType);
     }
@@ -418,12 +411,10 @@ async function handleTukaProxy(request: Request, splat: string): Promise<Respons
     }
 
     if (isMediaPath) {
-      responseHeaders.set("Vary", "Cookie, X-Tuka-Target-URL, X-Tuka-Target-Token");
       for (const name of [
         "Cache-Control",
         "Content-Disposition",
         "Content-Length",
-        "Content-Security-Policy",
         "ETag",
       ]) {
         const val = upstream.headers.get(name);
@@ -431,7 +422,6 @@ async function handleTukaProxy(request: Request, splat: string): Promise<Respons
           responseHeaders.set(name, val);
         }
       }
-      responseHeaders.set("X-Content-Type-Options", "nosniff");
       if (!responseHeaders.has("Cache-Control")) {
         responseHeaders.set("Cache-Control", "private, no-store");
       }
@@ -461,26 +451,24 @@ async function handleTukaProxy(request: Request, splat: string): Promise<Respons
     }
 
     const isJsonResponse = upstreamContentType.toLowerCase().includes("json");
-    const rawContentLength = Number(upstream.headers.get("Content-Length") || "");
-    const withinBufferLimit =
-      !Number.isFinite(rawContentLength) || rawContentLength <= MAX_BUFFERED_JSON_BYTES;
-    if (method === "GET" && upstream.status === 200 && isJsonResponse && withinBufferLimit) {
-      const rawBytes = new Uint8Array(await upstream.arrayBuffer());
-      const isSessionDetail = isSingleSessionDetailPath(splat);
-      const finalBytes = isSessionDetail
-        ? maybeSliceSessionPayload(rawBytes, incomingUrl.searchParams)
-        : rawBytes;
-      if (isSessionDetail) {
-        const slicedByProxy = finalBytes !== rawBytes;
-        const effectiveETag =
-          !slicedByProxy && upstreamETag ? upstreamETag : formatWeakETag(finalBytes);
-        responseHeaders.set("ETag", effectiveETag);
-        if (etagMatches(ifNoneMatch, effectiveETag)) {
-          return new Response(null, {
-            status: 304,
-            headers: responseHeaders,
-          });
-        }
+    const rawContentLength = Number(upstream.headers.get("Content-Length"));
+    if (method === "GET" && upstream.status === 200 && isJsonResponse && upstream.body &&
+        isSingleSessionDetailPath(splat) && rawContentLength <= MAX_BUFFERED_JSON_BYTES) {
+      // Chunked and compressed responses can exceed their declared size.
+      let size = 0;
+      const limited = upstream.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+        transform(chunk, controller) {
+          size += chunk.byteLength;
+          if (size > MAX_BUFFERED_JSON_BYTES) throw new Error("Session response too large");
+          controller.enqueue(chunk);
+        },
+      }));
+      const rawBytes = new Uint8Array(await new Response(limited).arrayBuffer());
+      const finalBytes = maybeSliceSessionPayload(rawBytes, incomingUrl.searchParams);
+      const effectiveETag = finalBytes === rawBytes && upstreamETag ? upstreamETag : formatWeakETag(finalBytes);
+      responseHeaders.set("ETag", effectiveETag);
+      if (etagMatches(ifNoneMatch, effectiveETag)) {
+        return new Response(null, { status: 304, headers: responseHeaders });
       }
       return new Response(finalBytes, {
         status: upstream.status,
@@ -494,7 +482,7 @@ async function handleTukaProxy(request: Request, splat: string): Promise<Respons
       statusText: upstream.statusText,
       headers: responseHeaders,
     });
-  } catch (error) {
+  } catch {
     clearTimeout(headerTimer);
     request.signal.removeEventListener("abort", onClientAbort);
     if (timedOut) {
@@ -510,7 +498,7 @@ async function handleTukaProxy(request: Request, splat: string): Promise<Respons
     if (request.signal.aborted) {
       return new Response(null, { status: 499 });
     }
-    return tukaUnavailableResponse(error);
+    return Response.json({ error: "无法连接到目标 Tuka，请检查公网地址与网络。" }, { status: 502 });
   }
 }
 

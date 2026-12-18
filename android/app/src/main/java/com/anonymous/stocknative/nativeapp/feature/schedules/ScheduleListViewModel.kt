@@ -6,7 +6,6 @@ import com.anonymous.stocknative.nativeapp.core.agent.AgentRepository
 import com.anonymous.stocknative.nativeapp.core.agent.AgentSchedule
 import com.anonymous.stocknative.nativeapp.core.agent.AgentScheduleDraft
 import com.anonymous.stocknative.nativeapp.core.agent.TukaTargetStore
-import com.anonymous.stocknative.nativeapp.core.data.AuthManager
 import com.anonymous.stocknative.nativeapp.core.util.nextMinuteTimeOfDay
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -50,7 +49,6 @@ data class ScheduleListUiState(
 )
 
 class ScheduleListViewModel(
-    private val authManager: AuthManager,
     private val targetStore: TukaTargetStore,
     private val agentRepository: AgentRepository,
 ) : ViewModel() {
@@ -83,11 +81,6 @@ class ScheduleListViewModel(
         val expectedKey = "${target.id}|${target.baseUrl}|${target.token}"
         if (!target.isConfigured) {
             _uiState.update { it.copy(loading = false, feishuLoading = false, error = "尚未配置有效的 Tuka 连接目标") }
-            return
-        }
-        val auth = authManager.state.value
-        if (target.usesMobileSessionAuth && (auth.loading || auth.token.isNullOrBlank() || auth.user == null)) {
-            _uiState.update { it.copy(loading = false, feishuLoading = false, error = "请先登录账号后再使用云端默认 Tuka") }
             return
         }
         loadJob?.cancel()

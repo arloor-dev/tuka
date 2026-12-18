@@ -20,7 +20,6 @@ data class TukaTargetHealth(
     val targetKey: String,
     val state: TukaConnectionState,
     val message: String? = null,
-    val requiresLogin: Boolean = false,
     val capabilities: TukaCapabilitiesResponse? = null,
     val latencyMs: Long? = null,
     val checkedAtMs: Long? = null,
@@ -28,7 +27,7 @@ data class TukaTargetHealth(
 )
 
 fun tukaTargetHealthKey(target: TukaTarget): String =
-    "${target.id}|${target.baseUrl}|${target.token}|${target.isBuiltIn}"
+    "${target.id}|${target.baseUrl}|${target.token}"
 
 const val MAX_AUTO_SESSION_RETRIES = 2
 const val ONLINE_HEALTH_CHECK_INTERVAL_MS = 20_000L
@@ -105,7 +104,6 @@ class TukaTargetHealthRegistry {
             targetKey = key,
             state = TukaConnectionState.CHECKING,
             message = prev?.message,
-            requiresLogin = false,
             capabilities = prev?.capabilities,
             latencyMs = prev?.latencyMs,
             checkedAtMs = prev?.checkedAtMs,
@@ -128,7 +126,6 @@ class TukaTargetHealthRegistry {
             targetKey = key,
             state = TukaConnectionState.ONLINE,
             message = null,
-            requiresLogin = false,
             capabilities = capabilities ?: prev?.capabilities,
             latencyMs = latencyMs ?: prev?.latencyMs,
             checkedAtMs = nowMs,
@@ -142,7 +139,6 @@ class TukaTargetHealthRegistry {
         target: TukaTarget,
         state: TukaConnectionState,
         message: String?,
-        requiresLogin: Boolean = false,
         latencyMs: Long? = null,
         nowMs: Long = System.currentTimeMillis(),
     ): TukaTargetHealth {
@@ -158,7 +154,6 @@ class TukaTargetHealthRegistry {
             targetKey = key,
             state = state,
             message = message,
-            requiresLogin = requiresLogin,
             capabilities = null,
             latencyMs = latencyMs,
             checkedAtMs = nowMs,

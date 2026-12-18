@@ -12,14 +12,12 @@ services:
     environment:
       HOST: 127.0.0.1
       PORT: "7780"
-      TUKE_AGENT_URL: http://192.168.5.16:8080
-      TUKA_DEFAULT_URL: http://192.168.5.16:18790
       HTTP_PROXY: http://127.0.0.1:3128
       HTTPS_PROXY: http://127.0.0.1:3128
       http_proxy: http://127.0.0.1:3128
       https_proxy: http://127.0.0.1:3128
-      NO_PROXY: localhost,127.0.0.1,192.168.5.16,tuke.arloor.com,stock.arloor.com,.myqcloud.com
-      no_proxy: localhost,127.0.0.1,192.168.5.16,tuke.arloor.com,stock.arloor.com,.myqcloud.com
+      NO_PROXY: localhost,127.0.0.1,tuke.arloor.com,stock.arloor.com,.myqcloud.com
+      no_proxy: localhost,127.0.0.1,tuke.arloor.com,stock.arloor.com,.myqcloud.com
     healthcheck:
       test:
         [
@@ -73,16 +71,14 @@ services:
       HOST: 127.0.0.1
       PORT: "4560"
       TLS_ENABLED: "false"
-      TUKE_AGENT_URL: http://192.168.5.16:8080
-      TUKA_DEFAULT_URL: http://192.168.5.16:18790
       RN_RELEASE_REPO_OWNER: arloor-dev
       RN_RELEASE_REPO_NAME: tuka
       HTTP_PROXY: http://127.0.0.1:3128
       HTTPS_PROXY: http://127.0.0.1:3128
       http_proxy: http://127.0.0.1:3128
       https_proxy: http://127.0.0.1:3128
-      NO_PROXY: localhost,127.0.0.1,192.168.5.16,tuke.arloor.com,stock.arloor.com,.myqcloud.com
-      no_proxy: localhost,127.0.0.1,192.168.5.16,tuke.arloor.com,stock.arloor.com,.myqcloud.com
+      NO_PROXY: localhost,127.0.0.1,tuke.arloor.com,stock.arloor.com,.myqcloud.com
+      no_proxy: localhost,127.0.0.1,tuke.arloor.com,stock.arloor.com,.myqcloud.com
     security_opt:
       - no-new-privileges:true
     mem_limit: 128m

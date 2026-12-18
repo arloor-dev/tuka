@@ -10,7 +10,6 @@ import coil.imageLoader
 import coil.memory.MemoryCache
 import coil.request.ImageRequest
 import coil.size.Size
-import com.anonymous.stocknative.nativeapp.core.data.SessionStore
 import java.io.File
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
@@ -313,21 +312,19 @@ object AgentImageProxy {
 
 /**
  * 为发往 Tuka 后端的 Coil 图片请求（/api/chat/media、/api/chat/image_proxy、/api/chat/workspace/file）
- * 动态注入对应 TukaTarget 的 Bearer Token（内置云端目标使用登录态 Token，自定义目标使用目标 Token）。
+ * 动态注入对应 TukaTarget 的 Bearer Token。
  */
 class AgentImageAuthInterceptor(
     private val targetStore: TukaTargetStore,
-    private val sessionStore: SessionStore,
 ) : Interceptor {
     private val imageClient = OkHttpClient()
     override fun intercept(chain: Interceptor.Chain): Response {
         val request = chain.request()
         val state = targetStore.state.value
-        val sessionToken = sessionStore.getToken()
         val matched = listOf(state.activeTarget) + state.targets.filterNot { it.id == state.activeTarget.id }
         val bearer = matched.firstNotNullOfOrNull { candidate ->
             if (!AgentImageProxy.matchesTukaApiUrl(request.url, candidate)) return@firstNotNullOfOrNull null
-            candidate.resolveBearerToken(sessionToken)
+            candidate.resolveBearerToken()
         }
         if (bearer.isNullOrBlank()) {
             return chain.proceed(request)
@@ -351,7 +348,6 @@ class AgentAttachmentDownloader(
     private val context: Context,
     baseHttpClient: OkHttpClient,
     private val targetStore: TukaTargetStore,
-    private val sessionStore: SessionStore,
 ) {
     private val downloadClient = baseHttpClient.newBuilder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -365,14 +361,7 @@ class AgentAttachmentDownloader(
         sessionId: String? = null,
     ): Result<Unit> = runCatching {
         val target = targetStore.currentTarget()
-        val bearer = target.resolveBearerToken(sessionStore.getToken())
-            ?: error(
-                if (target.usesMobileSessionAuth) {
-                    "请先登录账号后再下载云端附件"
-                } else {
-                    "Tuka 连接凭据无效"
-                },
-            )
+        val bearer = target.resolveBearerToken() ?: error("Tuka 连接凭据无效")
         val resolved = AgentImageProxy.resolve(
             rawSource = rawUrl,
             target = target,
