@@ -1,3 +1,4 @@
+pub(crate) mod mcp;
 mod provider_picker;
 mod responses;
 pub use responses::*;
@@ -35,6 +36,7 @@ use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
+    Mcp,
     Models,
     Browser,
     RemoteAccess,
@@ -49,6 +51,7 @@ impl SettingsTab {
         &[
             SettingsTab::Models,
             SettingsTab::Browser,
+            SettingsTab::Mcp,
             SettingsTab::RemoteAccess,
             SettingsTab::Channels,
             SettingsTab::Schedules,
@@ -61,6 +64,7 @@ impl SettingsTab {
         &[
             SettingsTab::Models,
             SettingsTab::Browser,
+            SettingsTab::Mcp,
             SettingsTab::RemoteAccess,
             SettingsTab::Channels,
             SettingsTab::Workspace,
@@ -75,6 +79,7 @@ impl SettingsTab {
         match self {
             SettingsTab::Models => "模型与密钥",
             SettingsTab::Browser => "浏览器插件",
+            SettingsTab::Mcp => "MCP 服务",
             SettingsTab::RemoteAccess => "远程访问",
             SettingsTab::Channels => "消息渠道",
             SettingsTab::Schedules => "定时任务",
@@ -87,6 +92,7 @@ impl SettingsTab {
         match self {
             SettingsTab::Models => "models",
             SettingsTab::Browser => "browser",
+            SettingsTab::Mcp => "mcp",
             SettingsTab::RemoteAccess => "remote",
             SettingsTab::Channels => "channels",
             SettingsTab::Schedules => "schedules",
@@ -99,6 +105,7 @@ impl SettingsTab {
         match self {
             SettingsTab::Models => IconName::Cpu,
             SettingsTab::Browser => IconName::Layers,
+            SettingsTab::Mcp => IconName::Wrench,
             SettingsTab::RemoteAccess => IconName::Globe,
             SettingsTab::Channels => IconName::MessageSquare,
             SettingsTab::Schedules => IconName::Clock,
@@ -7819,6 +7826,7 @@ mod tests {
         assert!(keys.iter().all(|k| !k.is_empty()));
         assert!(labels.iter().all(|l| !l.is_empty()));
         assert!(tabs.contains(&SettingsTab::Browser));
+        assert!(SettingsTab::preference_tabs().contains(&SettingsTab::Mcp));
         assert!(tabs.contains(&SettingsTab::Channels));
     }
 

@@ -58,6 +58,7 @@ type Config struct {
 	DataDir             string
 	Version             string
 	Headless            bool
+	DesktopManaged      bool
 	PauseArtifactWrites bool
 
 	Telemetry  *telemetry.Telemetry

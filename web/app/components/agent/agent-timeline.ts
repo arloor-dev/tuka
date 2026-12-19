@@ -155,8 +155,12 @@ export function resolveActivitySegmentRunningState(
   };
 }
 
-export function activityToolLabel(name?: string): string {
+export function activityToolLabel(name?: string, execution?: ToolExecution): string {
   switch (name?.trim()) {
+    case "mcp_search":
+      return execution && !toolCallPreview(execution) ? "查看 MCP 服务" : "搜索 MCP 工具";
+    case "mcp_call":
+      return "调用 MCP";
     case "read_artifact":
       return "读取工作产物";
     case "update_todos":
@@ -252,6 +256,20 @@ export function toolExecutionIsInterrupted(execution: ToolExecution): boolean {
   return false;
 }
 
+export function toolExecutionOutcomeUnknown(execution: ToolExecution): boolean {
+  if (toolExecutionIsInterrupted(execution)) return false;
+  const name = execution.call?.name || execution.result?.name;
+  if (name !== "mcp_call" && name !== "mcp_search") return false;
+  return asRecord(execution.result?.result)?.error_code === "outcome_unknown";
+}
+
+export function toolExecutionHasWarnings(execution: ToolExecution): boolean {
+  const name = execution.call?.name || execution.result?.name;
+  if (name !== "mcp_search") return false;
+  const warnings = asRecord(execution.result?.result)?.warnings;
+  return Array.isArray(warnings) && warnings.length > 0;
+}
+
 export function toolExecutionHasError(execution: ToolExecution): boolean {
   if (toolExecutionIsInterrupted(execution)) return false;
   const resObj = asRecord(execution.result?.result);
@@ -311,7 +329,16 @@ export function toolCallPreview(
   maxChars = 72
 ): string {
   const argsObj = asRecord(execution.call?.args);
-  if ((execution.call?.name || execution.result?.name) === "read_artifact") {
+  const name = execution.call?.name || execution.result?.name;
+  if (name === "mcp_call" || name === "mcp_search") {
+    const result = asRecord(execution.result?.result);
+    const values = (name === "mcp_call" ? ["server", "name"] : ["server", "query", "name"])
+      .map(key => argsObj?.[key] ?? result?.[key])
+      .filter((value): value is string => typeof value === "string" && !!value.trim());
+    const parts = result?.error_code === "outcome_unknown" ? ["结果未知", ...values] : values;
+    return parts.join(" · ").replace(/\s+/g, " ").trim().slice(0, maxChars);
+  }
+  if (name === "read_artifact") {
     return typeof argsObj?.type === "string" && argsObj.type.trim() === "walkthrough" ? "完工说明" : "实施方案";
   }
   if (!argsObj) return "";
@@ -365,7 +392,7 @@ export function summarizeActivity(
     if (step.kind === "tool_call") {
       toolCallCount += 1;
       const toolName = step.execution.call?.name || step.execution.result?.name;
-      const label = activityToolLabel(toolName);
+      const label = activityToolLabel(toolName, step.execution);
       countsMap.set(label, (countsMap.get(label) || 0) + 1);
       const completed = step.execution.result !== null;
       if (

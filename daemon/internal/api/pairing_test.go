@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/localsettings"
+	"github.com/arloor/tuka/daemon/internal/mcpclient"
 	"github.com/arloor/tuka/daemon/internal/tunnel"
 )
 
@@ -79,6 +80,8 @@ func TestPairingIsolationAndRevocation(t *testing.T) {
 func TestRelayPairedManagement(t *testing.T) {
 	s, _, _, _ := newTestPhase1Server(t, false)
 	s.cfg.WorkDataDir = t.TempDir()
+	s.cfg.MCP = mcpclient.New(t.TempDir() + "/data")
+	defer s.cfg.MCP.Close(context.Background())
 	s.cfg.UserHeader = "X-Custom-User"
 	s.cfg.Runtimes = map[string]ModelRuntime{"deepseek": {}}
 	s.SetRemoteController(&fakeRemoteController{status: RemoteStatus{State: "disabled"}})
@@ -123,7 +126,7 @@ func TestRelayPairedManagement(t *testing.T) {
 			if client != "" {
 				h.Set("X-Tuka-Client", client)
 			}
-			var caps struct{ Permissions map[string]bool }
+			var caps struct{ Permissions, Features map[string]bool }
 			if err := json.Unmarshal(send("GET", "capabilities", "", h, 200), &caps); err != nil {
 				t.Fatal(err)
 			}
@@ -132,6 +135,11 @@ func TestRelayPairedManagement(t *testing.T) {
 					t.Fatalf("missing permission %q", key)
 				}
 			}
+			if caps.Permissions["manageMcp"] || !caps.Features["mcpTools"] {
+				t.Fatal("paired clients may use MCP but cannot manage it")
+			}
+			send("GET", "mcp/servers", "", nil, 403)
+			send("POST", "mcp/servers/import", "invalid", nil, 403)
 			// Reload persisted grants without a client label, as after an upgrade.
 			s.paired.grants = nil
 			send("GET", "workspace/directories", "", nil, 200)

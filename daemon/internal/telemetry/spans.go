@@ -168,7 +168,10 @@ type metadataSpan struct{ sdktrace.ReadOnlySpan }
 func (e metadataExporter) ExportSpans(ctx context.Context, spans []sdktrace.ReadOnlySpan) error {
 	safe := make([]sdktrace.ReadOnlySpan, len(spans))
 	for i, s := range spans {
-		safe[i] = metadataSpan{s}
+		safe[i] = s
+		if !traceContent() || containsMCP(s) {
+			safe[i] = metadataSpan{s}
+		}
 	}
 	return e.SpanExporter.ExportSpans(ctx, safe)
 }
@@ -193,4 +196,28 @@ func (s metadataSpan) Attributes() []attribute.KeyValue {
 		attrs = append(attrs, a)
 	}
 	return attrs
+}
+
+// ADK and provider spans can include serialized tool calls in message events.
+func containsMCP(s sdktrace.ReadOnlySpan) bool {
+	matches := func(v string) bool {
+		return strings.Contains(v, "mcp_call") || strings.Contains(v, "mcp_search") || strings.Contains(v, "[MCP server catalog")
+	}
+	check := func(attrs []attribute.KeyValue) bool {
+		for _, a := range attrs {
+			if matches(a.Value.Emit()) {
+				return true
+			}
+		}
+		return false
+	}
+	if matches(s.Name()) || check(s.Attributes()) {
+		return true
+	}
+	for _, event := range s.Events() {
+		if matches(event.Name) || check(event.Attributes) {
+			return true
+		}
+	}
+	return false
 }

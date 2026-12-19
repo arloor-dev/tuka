@@ -90,7 +90,7 @@ func (t *ToolTracker) BeforeTool(ctx agent.Context, toolTool tool.Tool, args map
 	if t == nil || t.metrics == nil {
 		return nil, nil
 	}
-	if traceContent() {
+	if traceContent() && toolTool.Name() != "mcp_search" && toolTool.Name() != "mcp_call" {
 		if span := trace.SpanFromContext(ctx); span.IsRecording() {
 			input := jsonString(args)
 			span.SetAttributes(
@@ -112,7 +112,7 @@ func (t *ToolTracker) AfterTool(ctx agent.Context, toolTool tool.Tool, args, res
 	if t == nil || t.metrics == nil {
 		return nil, nil
 	}
-	if traceContent() {
+	if traceContent() && toolTool.Name() != "mcp_search" && toolTool.Name() != "mcp_call" {
 		if span := trace.SpanFromContext(ctx); span.IsRecording() {
 			output := jsonString(result)
 			span.SetAttributes(

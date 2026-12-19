@@ -1702,7 +1702,8 @@
   color: #c93b4b;
 }
 
-.agent-activity-step-icon.is-stopped {
+.agent-activity-step-icon.is-stopped,
+.agent-activity-step-icon.is-warning {
   color: #b45309;
 }
 
@@ -1726,6 +1727,22 @@
   font-size: 10.5px;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.agent-activity-step-preview.is-warning {
+  color: #b45309;
+  font-weight: 550;
+}
+
+.agent-activity-step-badge.is-warning {
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(180, 83, 9, 0.12);
+  color: #b45309;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.4;
 }
 
 .agent-activity-step-chevron {

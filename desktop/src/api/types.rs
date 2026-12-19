@@ -1517,3 +1517,78 @@ pub struct SearchView {
     pub available: Option<Vec<String>>,
     pub legacy: std::collections::HashMap<String, SearchPolicy>,
 }
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+#[derive(Default, Clone, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct McpConfig {
+    #[serde(rename = "type", skip_serializing_if = "String::is_empty")]
+    pub transport: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub command: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub url: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub cwd: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub keep_args: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub keep_env: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub keep_headers: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub disabled_tools: Vec<String>,
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    pub startup_timeout_seconds: u32,
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    pub timeout_seconds: u32,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpServer {
+    pub id: String,
+    pub title: String,
+    pub summary: String,
+    pub revision: String,
+    pub state: String,
+    #[serde(default)]
+    pub enabled: bool,
+    pub trusted: bool,
+    pub tool_count: usize,
+    pub arg_count: usize,
+    #[serde(default)]
+    pub arg_preview: Vec<String>,
+    #[serde(default)]
+    pub last_error: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub last_discovered_at: String,
+    #[serde(default)]
+    pub references: Vec<String>,
+    #[serde(flatten)]
+    pub config: McpConfig,
+}
+
+#[derive(Deserialize, Default)]
+pub struct McpList {
+    pub servers: Vec<McpServer>,
+}
+#[derive(Deserialize, Default)]
+pub struct McpPage {
+    pub total: usize,
+    pub tools: Vec<McpTool>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpTool {
+    pub name: String,
+    pub description: String,
+    #[serde(default)]
+    pub disabled: bool,
+    pub input_schema: Option<Value>,
+}

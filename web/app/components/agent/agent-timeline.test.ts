@@ -9,7 +9,9 @@ import {
   resolveActivitySegmentRunningState,
   summarizeActivity,
   toolExecutionHasError,
+  toolExecutionHasWarnings,
   toolExecutionIsInterrupted,
+  toolExecutionOutcomeUnknown,
 } from "~/components/agent/agent-timeline";
 import {
   buildToolExecutionIndex,
@@ -524,4 +526,61 @@ describe("early tool results", () => {
     ] } }).earlyToolResults, early);
     assert.deepEqual(extractRunEventsDetail({}).earlyToolResults, []);
   });
+});
+
+it("labels MCP calls with early results without previewing arguments", () => {
+  const execution = {
+    call: null,
+    result: {
+      type: "tool_result" as const,
+      name: "mcp_call",
+      result: {
+        server: "github",
+        name: "list_issues",
+        error_code: "outcome_unknown",
+      },
+    },
+    callLocation: null,
+    resultLocation: null,
+  };
+  assert.equal(toolCallPreview(execution), "结果未知 · github · list_issues");
+  assert.equal(toolExecutionOutcomeUnknown(execution), true);
+  assert.ok(
+    toolCallPreview(
+      {
+        ...execution,
+        result: {
+          type: "tool_result",
+          name: "mcp_call",
+          result: {
+            server: "very-long-enterprise-mcp-server",
+            name: "create_or_update_production_issue_comment",
+            error_code: "outcome_unknown",
+          },
+        },
+      },
+      24
+    ).startsWith("结果未知 · ")
+  );
+  assert.equal(
+    toolExecutionHasWarnings({
+      call: { type: "tool_call", name: "mcp_search", args: {} },
+      result: {
+        type: "tool_result",
+        name: "mcp_search",
+        result: { tools: [], warnings: ["docs 连接失败"] },
+      },
+      callLocation: null,
+      resultLocation: null,
+    }),
+    true
+  );
+  assert.equal(
+    activityToolLabel("mcp_search", {
+      ...execution,
+      result: null,
+      call: { type: "tool_call", name: "mcp_search", args: {} },
+    }),
+    "查看 MCP 服务"
+  );
 });

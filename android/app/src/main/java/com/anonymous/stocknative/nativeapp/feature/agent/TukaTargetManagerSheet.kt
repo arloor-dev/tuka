@@ -355,6 +355,15 @@ fun TukaTargetManagerSheet(
                                     background = badgeBg,
                                     modifier = Modifier.testTag("tuka.target.status.${target.id}"),
                                 )
+                                if (health?.state == TukaConnectionState.ONLINE &&
+                                    health.capabilities?.features?.mcpTools == true
+                                ) {
+                                    TargetBadgePill(
+                                        text = "MCP（本机桌面管理）",
+                                        color = TextMuted,
+                                        background = Border.copy(alpha = 0.35f),
+                                    )
+                                }
                             }
                             val showMessageLine = (isUnhealthy || health?.state == TukaConnectionState.CHECKING) &&
                                 !health?.message.isNullOrBlank()

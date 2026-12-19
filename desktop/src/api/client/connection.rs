@@ -117,7 +117,11 @@ impl ApiClient {
             if !ep.token.is_empty() {
                 req = req.bearer_auth(ep.token)
             }
-            return Ok(req.header("X-Tuke-User-ID", "local"));
+            return Ok(if ep.managed {
+                req
+            } else {
+                req.header("X-Tuke-User-ID", "local")
+            });
         };
         anyhow::ensure!(!remote.closed.load(SeqCst), "实例已关闭");
         anyhow::ensure!(

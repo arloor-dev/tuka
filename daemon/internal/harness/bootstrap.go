@@ -27,6 +27,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/hitl"
 	"github.com/arloor/tuka/daemon/internal/localmedia"
 	"github.com/arloor/tuka/daemon/internal/localsettings"
+	"github.com/arloor/tuka/daemon/internal/mcpclient"
 	"github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/openaioauth"
 	"github.com/arloor/tuka/daemon/internal/processsandbox"
@@ -58,6 +59,7 @@ type App struct {
 	live            atomic.Pointer[generation]
 	weixin          *weixin.Plugin
 	scheduler       *scheduletask.Scheduler
+	mcp             *mcpclient.Manager
 	memories        *usermemory.Service
 	idleCompactor   *contextcompact.IdleWorker
 	httpServer      *http.Server
@@ -378,6 +380,10 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		return app, fmt.Errorf("configure image proxy: %w", err)
 	}
 
+	if cfg.DesktopManaged && !cfg.Headless {
+		app.mcp = mcpclient.New(workDataDir)
+		app.addCloser(app.mcp.Close)
+	}
 	builder := &runtimeBuilder{
 		app: app, cfg: cfg, services: services, media: mediaStore, modelClient: modelClient,
 		catalogs: catalogs, oauth: openAIOAuthMgr, questions: questionBroker, steer: steerBroker,
@@ -545,7 +551,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 			Sessions:     services.Sessions,
 			ResolveModel: resolveCompactionTarget,
 			ShouldSkipEvent: func(ev *session.Event) bool {
-				return usermemory.IsSnapshot(ev) || workspace.IsSnapshot(ev)
+				return mcpclient.IsSnapshot(ev) || usermemory.IsSnapshot(ev) || workspace.IsSnapshot(ev)
 			},
 			Logger: logger,
 		})
@@ -584,7 +590,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 				return guard.TryAcquireBackgroundCommit(cfg.AppName, userID, sessionID)
 			},
 			ResolveModel:    resolveCompactionTarget,
-			ShouldSkipEvent: usermemory.IsSnapshot,
+			ShouldSkipEvent: func(ev *session.Event) bool { return mcpclient.IsSnapshot(ev) || usermemory.IsSnapshot(ev) },
 			OnCompacted: func(evt contextcompact.IdleCompactedEvent) {
 				eventHub.PublishForUser(evt.UserID, "session_updated", map[string]any{
 					"sessionId":    evt.SessionID,
@@ -614,6 +620,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		AppName:  cfg.AppName,
 		Sessions: services.Sessions,
 
+		MCP:                app.mcp,
 		DefaultModel:       app.DefaultModel,
 		SessionCatalog:     services.Catalog,
 		SessionLookup:      services.Catalog,
@@ -1038,7 +1045,7 @@ func buildIdleEstimateRequest(modelName, instruction string, toolDecls []*genai.
 	}
 	contents := make([]*genai.Content, 0, len(events))
 	for _, ev := range events {
-		if ev == nil || ev.Partial || ev.Content == nil || usermemory.IsSnapshot(ev) {
+		if ev == nil || ev.Partial || ev.Content == nil || mcpclient.IsSnapshot(ev) || usermemory.IsSnapshot(ev) {
 			continue
 		}
 		contents = append(contents, ev.Content)

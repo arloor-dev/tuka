@@ -32,6 +32,17 @@ function makeActionArgs(request: Request, splat: string): ActionFunctionArgs {
 }
 
 describe("tuka-proxy target routing", () => {
+  it("keeps MCP administration local to the desktop", async () => {
+    for (const [method, path] of [["GET", "mcp/servers"], ["POST", "mcp/servers/import"], ["POST", "mcp/servers/docs/enable"]]) {
+      const req = new Request("https://example.com/api/agent/tuka/" + path, { method });
+      const response = method === "GET"
+        ? await loader(makeLoaderArgs(req, path))
+        : await action(makeActionArgs(req, path));
+      assert.equal(response.status, 400);
+      assert.match(await response.text(), /不支持的 Tuka 接口/);
+    }
+  });
+
   it("rejects requests without an explicit target URL", async () => {
     let fetchCalled = false;
     globalThis.fetch = (async () => {

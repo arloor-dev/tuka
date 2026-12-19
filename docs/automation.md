@@ -89,6 +89,10 @@ Windows 同样零 mode 自动路由，保留 UIA、PostMessageW、宿主许可�
 - **敏感凭证应用默认拦截**：`System Settings`、`Keychain Access`、`Passwords`、`1Password`、`Bitwarden`、`KeePassXC`、`SecurityAgent`、`CoreAuthUI` 等敏感应用默认拒绝操控。
 - **密码字段脱敏**：`AXSecureTextField` 等密码输入框的值始终以 `<redacted>` 脱敏返回。
 
+### Tuka 作为 MCP 客户端
+
+在本机桌面设置中添加外部 stdio 或 Streamable HTTP 服务后，主 Agent 可用 `mcp_search` 发现工具，用 `mcp_call` 调用。工具描述来自服务握手或工具列表，无须编写 Skill。详见[配置示例与排障](local-development.md#在本机设置-mcp-服务)。下节的 `tukad computer-use mcp` 则由 Tuka 提供服务，供外部 Agent 使用。
+
 ### 3.3 外部 Agent 复用（CLI 与 MCP Server）
 
 `computer-use/` 提供一键构建安装脚本（`install.ps1` / `install.sh`），同时构建 `tukad` 与对应平台原生控制器：

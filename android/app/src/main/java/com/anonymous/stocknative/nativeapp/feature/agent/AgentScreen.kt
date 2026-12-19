@@ -4599,18 +4599,20 @@ private fun CompactThinkingStepRow(
 private const val TOOL_DETAIL_MAX_LINES = 8
 
 @Composable
-private fun CompactToolCallStepRow(
+internal fun CompactToolCallStepRow(
     execution: ToolExecution,
     running: Boolean,
     expanded: Boolean,
     onToggle: () -> Unit,
 ) {
     val rawName = execution.call?.name ?: execution.result?.name ?: "工具"
-    val label = activityToolLabel(rawName)
-    val preview = remember(execution.call?.args) { toolCallPreview(execution, maxChars = 64) }
+    val label = activityToolLabel(rawName, execution)
+    val preview = remember(execution.call?.args, execution.result) { toolCallPreview(execution, maxChars = 64) }
     val completed = execution.result != null
     val interrupted = remember(execution.result) { toolExecutionIsInterrupted(execution) }
     val hasError = remember(execution.result) { toolExecutionHasError(execution) }
+    val outcomeUnknown = remember(execution.result) { toolExecutionOutcomeUnknown(execution) }
+    val hasWarnings = remember(execution.result, hasError) { !hasError && toolExecutionHasWarnings(execution) }
     val inProgress = !completed && running
 
     Column(modifier = Modifier.fillMaxWidth()) {
@@ -4629,10 +4631,22 @@ private fun CompactToolCallStepRow(
                     color = Primary,
                     strokeWidth = 1.5.dp,
                 )
+                outcomeUnknown -> Icon(
+                    imageVector = Icons.Default.WarningAmber,
+                    contentDescription = "结果未知",
+                    tint = Color(0xFFB45309),
+                    modifier = Modifier.size(13.dp),
+                )
                 hasError -> Icon(
                     imageVector = Icons.Default.Close,
                     contentDescription = "执行失败",
                     tint = Danger,
+                    modifier = Modifier.size(13.dp),
+                )
+                hasWarnings -> Icon(
+                    imageVector = Icons.Default.WarningAmber,
+                    contentDescription = "部分告警",
+                    tint = Color(0xFFB45309),
                     modifier = Modifier.size(13.dp),
                 )
                 interrupted || !completed -> Icon(
@@ -4657,14 +4671,25 @@ private fun CompactToolCallStepRow(
             if (preview.isNotEmpty()) {
                 Text(
                     text = preview,
-                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                    color = TextSubtle,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = if (outcomeUnknown) FontWeight.Medium else FontWeight.Normal,
+                    ),
+                    color = if (outcomeUnknown) Color(0xFFB45309) else TextSubtle,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
             } else {
                 Spacer(modifier = Modifier.weight(1f))
+            }
+            if (hasWarnings) {
+                Text(
+                    text = "部分告警",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color(0xFFB45309),
+                    maxLines = 1,
+                )
             }
             Icon(
                 imageVector = if (expanded) Icons.Default.KeyboardArrowDown else Icons.AutoMirrored.Filled.KeyboardArrowRight,
