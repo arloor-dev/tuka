@@ -1,6 +1,6 @@
 # 桌面端测试规范
 
-从仓库根目录运行 [`scripts/test-desktop.py`](../../scripts/test-desktop.py)。控制端只打包、编排、收报告，不启动桌面程序。默认同时发给 `ssh macmini` 和 `ssh windows`，**同一台测试机内串行**。任何 macOS UI、桌面回归或性能测试都只在 macmini 运行。不得为通过测试而改断言、降门槛、混入失焦样本或连接真实用户工作台。
+从仓库根目录运行 [`scripts/test-desktop.py`](../../scripts/test-desktop.py)。默认控制端只打包、编排、收报告，不启动桌面程序，同时发给 `ssh macmini` 和 `ssh windows`，**同一台测试机内串行**。任何 macOS UI、桌面回归或性能测试都只在 macmini 运行。不得为通过测试而改断言、降门槛、混入失焦样本或连接真实用户工作台。
 
 ## 先选测试范围
 
@@ -28,6 +28,18 @@ python3 scripts/test-desktop.py full --platform all --baseline HEAD
 - GPUI、Kit、字体、布局或渲染器升级至少跑 `regression`；涉及滚动、输入延迟或重绘再跑 `performance`，涉及图片缓存、窗口生命周期再跑 `soak`。`full` 包含全部回归、正式性能和两版长稳，不允许缩时或裁剪。为完整双端矩阵预留约两小时，首次编译和环境重试另计。
 - `performance`、`full` 默认基线为 `HEAD`。如果桌面构建输入没有未提交变化，这相当于 **A/A 自检**，不是升级前后比较；验证已提交改动须显式指定旧提交。`soak` 默认只测工作区，加 `--baseline REF` 测两版。
 
+### Mac mini 本机直跑与真实终端
+
+仅在已获准使用前台和测试剪贴板、控制端本身就是测试用 Mac mini 时，显式指定 `--platform macos --local-macmini` 跳过 SSH。实际执行会检查机型，仍走独立的归档、工作目录、测试锁和 `caffeinate -diu` worker。以下命令串行执行：
+
+```sh
+python3 scripts/test-desktop.py regression --platform macos --local-macmini --suite unit terminal terminal-pty --dry-run
+python3 scripts/test-desktop.py regression --platform macos --local-macmini --suite unit terminal terminal-pty
+python3 scripts/test-desktop.py regression --platform macos --local-macmini --suite accessibility --baseline defb10b
+```
+
+`terminal-pty` 是 macOS 候选版显式选跑项，不改变默认回归或 `full`。`pty-input` 在离线工作台用 GPUI 事件和固定原始字节记录器检查真实 PTY；`pty-window`、`pty-tray` 分别从有窗口和零窗口状态退出。夹具使用临时 HOME、独立数据目录和状态栏项，覆盖测试剪贴板，不加载用户 Shell 配置。多行粘贴和退出确认结果受控注入，不代替原生弹窗、托盘菜单、系统拼音候选窗和人工视觉检查。`terminal` 的双渲染器模拟回放、终端 AX、独立 `accessibility` 的全局 AX 分开判定；后者可单独指定基线。以上均不测终端长稳或端到端显示延迟。
+
 ## 环境与隔离
 
 1. 控制端需要 Python 3.9+、Git 和可免交互连接指定测试机的 OpenSSH（含 SCP）。远端需有 `tar`、原生 Rust/Cargo、平台编译工具链和已缓存的依赖。在测试机可信的 `desktop/` 目录预先执行 `cargo fetch --locked`，基线也必须可离线构建。脚本不自动安装软件、改系统设置、切 Git 分支或发布构建。
@@ -54,6 +66,7 @@ python3 scripts/test-desktop.py full --platform all --baseline HEAD
 | `table` / `highlight` | S11 表格命中、换行、选择、复制、引用；S7 两千行异步高亮、锚点及原文复制。 |
 | `quote` / `stream` | S6 工作台：引用、草稿、焦点、撤销；离屏追加、历史锚点、尾部跟随。 |
 | `workspace` | S6 滚动、滚动条、跳转、输入框、缩放、会话，必须同时验证 `follow=true` 和 `follow=false`。 |
+| `terminal` | 仅候选版。S6 工作台的 `TUKA_BENCH_VERIFY=terminal` 分别覆盖 virtual 和 legacy，校验预览、目标切换拒绝、焦点与控制键、引用、粘入字节和清理。macOS 另断言面板、网格与按钮 AX 节点，Windows 在夹具 PID 下通过 UIA 检查网格焦点和控件。回放还向可见模拟器注入分批彩色输出，记录三层实际渲染计数。Release `terminal_native_stress` 用固定测试子进程运行 30 轮，首轮额外输出 10 万行；统计为程序应答进入网格的轮询耗时，不是输入到屏幕延迟。见[本机终端](native-terminal.md)。 |
 | `gallery` | Debug 合成小图开关、翻页、关闭 30 次，在 0/5/15/30 次及静置后抓取进程内存。不是大图下载或解码压力测试。 |
 | `accessibility` | macOS：S6 Release 工作台自身 AX 树、挂载节点和三类复制回调，不能降为“能开窗”。Windows：仅在夹具 PID 的两个窗口内用 UIA 聚焦“提问”、Invoke，验证 Alpha、Beta 两个选项。两端覆盖不同。 |
 | `isolation` | 三次在独立临时目录预置同 PID 的 `tuka-replay-<PID>/settings.json`，验证工作台通过、标记未被改写且未创建额外回放目录。 |

@@ -130,6 +130,7 @@ pub enum MdBlock {
         spans: Vec<InlineSpan>,
     },
     CodeBlock {
+        closed: bool,
         language: String,
         code: CodeText,
         line_count: usize,
@@ -1114,7 +1115,8 @@ pub fn parse_blocks(markdown: &str) -> Vec<MdBlock> {
     let mut link: Option<(String, String)> = None;
     let mut image: Option<(String, String)> = None;
 
-    for event in parser(markdown) {
+    let mut closed = false;
+    for (event, span) in parser(markdown).into_offset_iter() {
         match event {
             Event::Start(tag) => match tag {
                 Tag::Heading { level, .. } => heading = heading_level_u8(level),
@@ -1134,6 +1136,26 @@ pub fn parse_blocks(markdown: &str) -> Vec<MdBlock> {
                         }
                         CodeBlockKind::Indented => String::new(),
                     };
+                    // pulldown emits End even at EOF. Only a real closing line in this
+                    // exact source span (not text in the body) authorizes a shell preview.
+                    closed = parents.is_empty()
+                        && !language.is_empty()
+                        && markdown[span]
+                            .split_once('\n')
+                            .is_some_and(|(first, rest)| {
+                                let Some((marker, width)) = parse_opening_fence(first.trim_start())
+                                else {
+                                    return false;
+                                };
+                                let last = rest.lines().next_back().unwrap_or("");
+                                let tail = last.trim_start_matches(' ');
+                                last.len() - tail.len() <= 3
+                                    && is_closing_fence(
+                                        tail.trim_end_matches([' ', '\t', '\r']),
+                                        marker,
+                                        width,
+                                    )
+                            });
                     code_block = Some((language, String::new()));
                 }
                 Tag::Table(alignments) => {
@@ -1189,6 +1211,7 @@ pub fn parse_blocks(markdown: &str) -> Vec<MdBlock> {
                             .eq_ignore_ascii_case("mermaid")
                             .then(|| SharedString::from(format!("{:x}", Sha256::digest(&code))));
                         blocks.push(MdBlock::CodeBlock {
+                            closed,
                             language,
                             code: CodeText::Frozen(
                                 SharedString::from(code),
@@ -1806,4 +1829,47 @@ https://codeblock.example.com/ignored
         doc.finalize();
         assert_eq!(doc.all_blocks().cloned().collect::<Vec<_>>(), blocks);
     }
+}
+
+#[test]
+fn closed_shell_fence_evidence_survives_finalize() {
+    for (text, want) in [
+        ("```sh\nx\n```", true),
+        ("~~~~bash\r\nx\r\n~~~~\r\n", true),
+        ("```sh\nx\n", false),
+        ("````sh\nx\n```", false),
+        ("~~~sh\nx\n    ~~~", false),
+        ("```sh\nx\n``` trailing", false),
+    ] {
+        let mut doc = IncrementalMarkdownDoc::from_complete(text);
+        assert_eq!(
+            matches!(
+                doc.committed_blocks().first(),
+                Some(MdBlock::CodeBlock { closed: true, .. })
+            ),
+            want,
+            "{text}"
+        );
+        doc.replace_all("```zsh\ny");
+        doc.finalize();
+        assert!(matches!(
+            doc.committed_blocks().first(),
+            Some(MdBlock::CodeBlock { closed: false, .. })
+        ));
+    }
+}
+
+#[test]
+fn partial_shell_fence_needs_last_marker() {
+    let mut doc = IncrementalMarkdownDoc::new();
+    doc.push_delta("```shell\nls\n``");
+    assert!(matches!(
+        doc.tail_blocks().first(),
+        Some(MdBlock::CodeBlock { closed: false, .. })
+    ));
+    doc.push_delta("`\n");
+    doc.finalize();
+    assert!(
+        matches!(doc.committed_blocks().first(),Some(MdBlock::CodeBlock{closed:true,code,..}) if &**code=="ls\n")
+    );
 }

@@ -1,5 +1,6 @@
 """Version gates, separate from the legacy-vs-virtual renderer report."""
 import json
+import hashlib
 import math
 from statistics import median
 
@@ -7,6 +8,13 @@ from suites import EnvironmentMismatch
 
 TIMINGS = ('cpu', 'first_ms', 'draw95', 'draw99', 'latency95')
 IDLE = ('idle', 'cpu_5_15', 'paints_5_15')
+
+
+def verify_binary(path, expected):
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    if digest != expected:
+        raise ValueError('replay executable changed after build')
+    return digest
 
 
 def conditions(row):
@@ -132,6 +140,8 @@ def markdown(report):
              'See `report.json` for build hashes and `worker.log` for exceptions.', '']
     if cfg['baseline'] == cfg['head'] and not cfg['dirty']:
         lines.extend(['**A/A check**: same desktop sources on both sides.', ''])
+    if cfg.get('archive_sha256'):
+        lines.extend([f"Input archive SHA-256: `{cfg['archive_sha256']}`", ''])
     if cfg['quick']:
         lines.extend(['**Diagnostic only. Not a performance acceptance run.**', ''])
     for case in report['cases']:
@@ -141,6 +151,8 @@ def markdown(report):
             detail = f" — `{result['sha256'][:12]}`"
         elif isinstance(result, dict) and 'passed' in result:
             detail = f" — {result['passed']} passed, {result['ignored']} ignored"
+            if 'grid_p50_us' in result:
+                detail += f"; grid echo P50/P95 {result['grid_p50_us']}/{result['grid_p95_us']} µs (not display latency)"
         elif case.get('error'):
             detail = ' — ' + case['error'].splitlines()[0][:200]
         lines.append(f"- {case['name']}: {case['status']} ({case['seconds']}s){detail}")

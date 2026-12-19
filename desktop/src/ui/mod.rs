@@ -27,3 +27,6 @@ type AppCallback<T> = Rc<dyn Fn(T, &mut App)>;
 type AppCallback2<T, U> = Rc<dyn Fn(T, U, &mut App)>;
 type WindowAction = Rc<dyn Fn(&mut Window, &mut App)>;
 type WindowCallback<T> = Rc<dyn Fn(T, &mut Window, &mut App)>;
+mod terminal;
+#[cfg(all(target_os = "macos", feature = "timeline-bench"))]
+pub(crate) use terminal::STAGE_POSITION;

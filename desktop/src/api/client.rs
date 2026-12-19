@@ -61,6 +61,10 @@ impl ApiClient {
         *self.endpoint.write().unwrap() = endpoint;
     }
 
+    pub fn is_managed_local(&self) -> bool {
+        self.remote.is_none() && self.endpoint.read().unwrap().managed
+    }
+
     pub fn endpoint(&self) -> DaemonEndpoint {
         self.endpoint.read().unwrap().clone()
     }
@@ -1535,6 +1539,22 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
+
+    #[test]
+    fn external_loopback_is_not_a_managed_terminal_target() {
+        let client = ApiClient::new(DaemonEndpoint {
+            base_url: "http://127.0.0.1:1".into(),
+            token: String::new(),
+            data_dir: String::new(),
+            managed: false,
+        });
+        assert!(!client.is_managed_local());
+        client.update_endpoint(DaemonEndpoint {
+            managed: true,
+            ..client.endpoint()
+        });
+        assert!(client.is_managed_local());
+    }
 
     #[test]
     fn memory_list_accepts_current_and_legacy_notes() {

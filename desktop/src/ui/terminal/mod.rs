@@ -1,0 +1,551 @@
+use gpui::prelude::FluentBuilder as _;
+use gpui_component::{
+    Icon, Sizable as _,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    menu::PopupMenuItem,
+};
+use gpui_kit_assets::IconName;
+mod input;
+mod paint;
+use crate::terminal::Session;
+use alacritty_terminal::{
+    grid::Scroll,
+    index::{Column, Line, Point as Pos, Side},
+    selection::{Selection, SelectionType},
+    term::TermMode as Mode,
+};
+use gpui::*;
+use gpui_component::{ActiveTheme, WindowExt as _, menu::ContextMenuExt as _};
+use std::{
+    ops::Range,
+    rc::Rc,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
+
+pub enum Command {
+    Close,
+    NewTab,
+    Clear,
+    SelectTab(usize),
+    SwitchTab(isize),
+    Quote,
+    Paste(String),
+    Changed,
+}
+
+fn terminal_font_fallbacks(window: &Window) -> Option<FontFallbacks> {
+    static FALLBACKS: OnceLock<Option<FontFallbacks>> = OnceLock::new();
+    FALLBACKS
+        .get_or_init(|| {
+            const CANDIDATES: &[&str] = &[
+                "Symbols Nerd Font Mono",
+                "Symbols Nerd Font",
+                "MesloLGS NF",
+                "JetBrainsMono Nerd Font Mono",
+                "JetBrainsMono Nerd Font",
+                "Hack Nerd Font Mono",
+                "Hack Nerd Font",
+                "FiraCode Nerd Font Mono",
+                "FiraCode Nerd Font",
+                "CaskaydiaCove Nerd Font Mono",
+                "CaskaydiaCove Nerd Font",
+                "Cascadia Mono NF",
+                "Cascadia Code NF",
+                "Iosevka Nerd Font Mono",
+                "SFMono Nerd Font",
+            ];
+            let installed = window.text_system().all_font_names();
+            let found: Vec<String> = CANDIDATES
+                .iter()
+                .filter(|name| installed.iter().any(|f| f.eq_ignore_ascii_case(name)))
+                .map(|name| (*name).to_owned())
+                .collect();
+            if found.is_empty() {
+                None
+            } else {
+                Some(FontFallbacks::from_fonts(found))
+            }
+        })
+        .clone()
+}
+type Dispatch = Rc<dyn Fn(Command, &mut Window, &mut App)>;
+pub struct View {
+    pub session: Arc<Session>,
+    pub focus: FocusHandle,
+    dispatch: Dispatch,
+    bounds: Bounds<Pixels>,
+    cell: Size<Pixels>,
+    cursor: Bounds<Pixels>,
+    marked: String,
+    selection: Range<usize>,
+    drag: bool,
+    remainder: f32,
+    pub watch: Option<Task<()>>,
+    valid: Rc<dyn Fn(&App) -> bool>,
+    frame: Option<Rc<paint::Frame>>,
+}
+impl View {
+    #[cfg(all(target_os = "macos", feature = "timeline-bench"))]
+    pub(crate) fn lab_cell(&self, col: f32, row: f32) -> Point<Pixels> {
+        self.bounds.origin + point(self.cell.width * col, self.cell.height * row)
+    }
+    pub fn new(
+        session: Arc<Session>,
+        dispatch: Dispatch,
+        valid: Rc<dyn Fn(&App) -> bool>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let rx = session.subscribe();
+        let mut status = session.status();
+        let mut selection = session.has_selection();
+        let watch = cx.spawn_in(window, async move |view, cx| {
+            while rx.recv().await.is_ok() {
+                if view
+                    .update_in(cx, |this, window, cx| {
+                        let current = this.session.status();
+                        let selected = this.session.has_selection();
+                        if current != status || selection != selected {
+                            selection = selected;
+                            status = current;
+                            let dispatch = this.dispatch.clone();
+                            window.defer(cx, move |w, cx| dispatch(Command::Changed, w, cx));
+                        }
+                        cx.notify()
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+            }
+        });
+        Self {
+            session,
+            focus: cx.focus_handle(),
+            dispatch,
+            bounds: Bounds::default(),
+            cell: size(px(8.), px(16.)),
+            cursor: Bounds::default(),
+            marked: String::new(),
+            selection: 0..0,
+            drag: false,
+            remainder: 0.,
+            watch: Some(watch),
+            valid,
+            frame: None,
+        }
+    }
+    pub fn composing(&self) -> bool {
+        !self.marked.is_empty()
+    }
+    fn copy(&self, cx: &mut App) {
+        if let Some(s) = self.session.selection().filter(|s| !s.is_empty()) {
+            cx.write_to_clipboard(ClipboardItem::new_string(s))
+        }
+    }
+    fn mouse(
+        &mut self,
+        p: Point<Pixels>,
+        shift: bool,
+        code: u8,
+        click_count: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if !(self.valid)(cx) {
+            return;
+        }
+        let mut lock = self.session.grid.lock().unwrap();
+        let Some(e) = lock.as_mut() else { return };
+        let m = *e.term.mode();
+        let col =
+            ((p.x - self.bounds.left()) / self.cell.width).clamp(0., e.size.cols as f32 - 0.01);
+        let row = ((p.y - self.bounds.top()) / self.cell.height).clamp(0., e.size.rows as f32 - 1.);
+        if !shift && m.intersects(Mode::MOUSE_MODE) {
+            drop(lock);
+            if code == 32 && !m.intersects(Mode::MOUSE_DRAG | Mode::MOUSE_MOTION) {
+                return;
+            }
+            let (x, y) = (col as u16 + 1, row as u16 + 1);
+            if m.contains(Mode::SGR_MOUSE) {
+                let (c, end) = if code == 3 { (0, 'm') } else { (code, 'M') };
+                self.session
+                    .input(format!("\x1b[<{c};{x};{y}{end}").into_bytes())
+            } else if x <= 223 && y <= 223 {
+                self.session
+                    .input(vec![27, 91, 77, 32 + code, 32 + x as u8, 32 + y as u8])
+            }
+            return;
+        }
+        if code >= 64 {
+            let delta = if code == 64 { 1 } else { -1 };
+            if m.contains(Mode::ALT_SCREEN) {
+                drop(lock);
+                self.session
+                    .input(input::arrow(if delta > 0 { 'A' } else { 'B' }, m, 1))
+            } else {
+                e.term.scroll_display(Scroll::Delta(delta));
+                cx.notify()
+            }
+            return;
+        }
+        if code == 32 && (p.y < self.bounds.top() || p.y > self.bounds.bottom()) {
+            e.term
+                .scroll_display(Scroll::Delta(if p.y < self.bounds.top() { 1 } else { -1 }))
+        }
+        let point = Pos::new(
+            Line(row as i32 - e.term.grid().display_offset() as i32),
+            Column(col as usize),
+        );
+        let side = if col.fract() < 0.5 {
+            Side::Left
+        } else {
+            Side::Right
+        };
+        if code == 0 {
+            let kind = match click_count {
+                2 => SelectionType::Semantic,
+                3.. => SelectionType::Lines,
+                _ => SelectionType::Simple,
+            };
+            e.term.selection = Some(Selection::new(kind, point, side))
+        } else if let Some(s) = &mut e.term.selection {
+            s.update(point, side)
+        }
+        cx.notify()
+    }
+}
+impl Render for View {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(feature = "timeline-bench")]
+        super::chat_view::bench::TERMINAL_RENDERS.with(|n| n.set(n.get() + 1));
+        let entity = cx.entity();
+        let focus = self.focus.clone();
+        let dispatch = self.dispatch.clone();
+        let session = self.session.clone();
+        let is_dark = cx.theme().mode.is_dark();
+        session.set_dark(is_dark);
+        if let Ok(g) = session.grid.try_lock() {
+            if let Some(e) = g.as_ref() {
+                self.frame = Some(Rc::new(paint::Frame::snapshot(e)))
+            }
+        } else {
+            window.request_animation_frame()
+        }
+        let frame = self.frame.clone();
+        let scrolled = frame.as_ref().is_some_and(|f| f.offset() > 0);
+        let has_selection = session.has_selection();
+        let label = if window.is_a11y_active() {
+            frame.as_ref().map(|f| f.label()).unwrap_or_default()
+        } else {
+            "本机终端".into()
+        };
+        let mut font = font(cx.theme().mono_font_family.clone());
+        font.features = FontFeatures::disable_ligatures();
+        font.fallbacks = terminal_font_fallbacks(window);
+        let fs = cx.theme().mono_font_size;
+        let fg = cx.theme().foreground;
+        let bg = cx.theme().background;
+        let border = cx.theme().border;
+        let popover = cx.theme().popover;
+        let muted_fg = cx.theme().muted_foreground;
+        let warning = cx.theme().warning;
+        let advance = window
+            .text_system()
+            .advance(window.text_system().resolve_font(&font), fs, 'M')
+            .map(|a| a.width)
+            .unwrap_or(fs * 0.62);
+        let scale = window.scale_factor();
+        let cell = size(advance, px((f32::from(fs) * 1.4 * scale).ceil() / scale));
+        let ime = self.marked.clone();
+        let weak = cx.weak_entity();
+        let menu_view = weak.clone();
+        let scroll_session = session.clone();
+        let scroll_focus = focus.clone();
+        let notice_session = session.clone();
+        div()
+            .id("terminal-grid")
+            .accessibility_id("tuka.terminal.grid")
+            .aria_label(label)
+            .role(Role::Terminal)
+            .key_context("Terminal")
+            .track_focus(&focus)
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .bg(bg)
+            .cursor_text()
+            .on_key_down(cx.listener(Self::key))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, e: &MouseDownEvent, w, cx| {
+                    this.focus.focus(w, cx);
+                    this.drag = true;
+                    this.mouse(e.position, e.modifiers.shift, 0, e.click_count, cx);
+                    cx.stop_propagation()
+                }),
+            )
+            .on_scroll(cx.listener(|this, e: &ScrollEvent, _, cx| {
+                cx.stop_propagation();
+                this.remainder += e.delta.pixel_delta(this.cell.height * 3.).y / this.cell.height;
+                let lines = this.remainder.trunc() as i32;
+                this.remainder -= lines as f32;
+                for _ in 0..lines.unsigned_abs().min(64) {
+                    this.mouse(
+                        e.position,
+                        e.modifiers.shift,
+                        if lines > 0 { 64 } else { 65 },
+                        1,
+                        cx,
+                    )
+                }
+            }))
+            .child(
+                canvas(
+                    move |b, w, cx| {
+                        let _ = weak.update(cx, |v, _| {
+                            v.bounds = b;
+                            v.cell = cell;
+                        });
+                        if w.is_visible()
+                            && b.size.width >= cell.width * 2.
+                            && b.size.height >= cell.height
+                        {
+                            session.resize(crate::terminal::Size {
+                                cols: (b.size.width / cell.width).clamp(2., 400.) as u16,
+                                rows: (b.size.height / cell.height).clamp(1., 200.) as u16,
+                                width: f32::from(cell.width).round().clamp(1., 128.) as u16,
+                                height: f32::from(cell.height).round().clamp(1., 128.) as u16,
+                            })
+                        }
+                    },
+                    move |b, _, w, cx| {
+                        let drag = entity.downgrade();
+                        w.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
+                            if phase.capture() {
+                                let _ = drag.update(cx, |v, cx| {
+                                    if v.drag {
+                                        if e.pressed_button == Some(MouseButton::Left) {
+                                            v.mouse(e.position, e.modifiers.shift, 32, 1, cx)
+                                        } else {
+                                            v.drag = false
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                        let up = entity.downgrade();
+                        w.on_mouse_event(move |e: &MouseUpEvent, phase, window, cx| {
+                            if phase.capture() && e.button == MouseButton::Left {
+                                let _ = up.update(cx, |v, cx| {
+                                    if v.drag {
+                                        v.drag = false;
+                                        v.mouse(e.position, e.modifiers.shift, 3, 1, cx);
+                                        let dispatch = v.dispatch.clone();
+                                        window.defer(cx, move |w, cx| {
+                                            dispatch(Command::Changed, w, cx)
+                                        });
+                                        cx.stop_propagation()
+                                    }
+                                });
+                            }
+                        });
+                        if let Some(frame) = frame {
+                            let cursor = frame.paint(
+                                b,
+                                cell,
+                                font,
+                                fs,
+                                fg,
+                                bg,
+                                is_dark,
+                                &ime,
+                                focus.is_focused(w),
+                                w,
+                                cx,
+                            );
+                            entity.update(cx, |v, _| v.cursor = cursor)
+                        }
+                        w.handle_input(&focus, ElementInputHandler::new(b, entity), cx);
+                    },
+                )
+                .size_full(),
+            )
+            .when(scrolled, |el| {
+                el.child(
+                    div().absolute().bottom_2().right_3().child(
+                        Button::new("terminal-scroll-bottom")
+                            .accessibility_id("tuka.terminal.scroll-bottom")
+                            .tooltip("回到底部 (Shift+End)")
+                            .outline()
+                            .xsmall()
+                            .icon(Icon::new(IconName::ArrowDown).xsmall())
+                            .label("回到底部")
+                            .on_click(move |_, w, cx| {
+                                scroll_session.scroll_display(Scroll::Bottom);
+                                scroll_focus.focus(w, cx);
+                                cx.stop_propagation();
+                            }),
+                    ),
+                )
+            })
+            .when_some(self.session.notice(), |el, n| {
+                el.child(
+                    h_flex()
+                        .absolute()
+                        .top_1()
+                        .right_2()
+                        .items_center()
+                        .gap_1p5()
+                        .px_2p5()
+                        .py_1()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(border)
+                        .bg(popover)
+                        .shadow_sm()
+                        .text_xs()
+                        .text_color(fg)
+                        .child(Icon::new(IconName::CircleAlert).xsmall().text_color(warning))
+                        .child(n)
+                        .child(
+                            Button::new("terminal-notice-dismiss")
+                                .accessibility_label("关闭提示")
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(IconName::X).xsmall().text_color(muted_fg))
+                                .on_click(move |_, _, cx| {
+                                    notice_session.clear_notice();
+                                    cx.stop_propagation();
+                                }),
+                        ),
+                )
+            })
+            .context_menu(move |m, _, _| {
+                let dispatch_paste = dispatch.clone();
+                let dispatch_quote = dispatch.clone();
+                let dispatch_clear = dispatch.clone();
+                let dispatch_sel = dispatch.clone();
+                let view_copy = menu_view.clone();
+                let view_sel = menu_view.clone();
+                m.item(
+                    PopupMenuItem::new("复制")
+                        .disabled(!has_selection)
+                        .on_click(move |_, _, cx| {
+                            let _ = view_copy.update(cx, |v, cx| v.copy(cx));
+                        }),
+                )
+                .item(PopupMenuItem::new("粘贴").on_click(move |_, w, cx| {
+                    if let Some(s) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                        dispatch_paste(Command::Paste(s), w, cx);
+                    }
+                }))
+                .item(
+                    PopupMenuItem::new("引用到对话")
+                        .disabled(!has_selection)
+                        .on_click(move |_, w, cx| dispatch_quote(Command::Quote, w, cx)),
+                )
+                .separator()
+                .item(PopupMenuItem::new("全选").on_click(move |_, w, cx| {
+                    let _ = view_sel.update(cx, |v, cx| {
+                        v.session.select_all();
+                        cx.notify();
+                    });
+                    dispatch_sel(Command::Changed, w, cx);
+                }))
+                .item(
+                    PopupMenuItem::new("清屏")
+                        .on_click(move |_, w, cx| dispatch_clear(Command::Clear, w, cx)),
+                )
+            })
+    }
+}
+
+#[derive(Clone)]
+pub enum Stage {
+    Tool(String, String, SharedString),
+    Code(String, usize, u64, String, SharedString),
+}
+pub type StageCallback = super::WindowCallback<Stage>;
+#[derive(Clone, Copy)]
+pub struct Reply<'a> {
+    cb: &'a StageCallback,
+    turn: &'a str,
+    segment: usize,
+    revision: u64,
+}
+impl<'a> Reply<'a> {
+    pub fn new(
+        t: &'a crate::state::session_vm::DisplayTurn,
+        segment: usize,
+        callbacks: &'a super::chat_view::ChatTimelineCallbacks,
+    ) -> Option<Self> {
+        if t.partial {
+            return None;
+        }
+        Some(Self {
+            cb: callbacks.on_stage_terminal.as_ref()?,
+            turn: &t.key,
+            segment,
+            revision: t.activity_revision,
+        })
+    }
+    pub fn payload(
+        self,
+        lang: &str,
+        code: &crate::markdown::incremental::CodeText,
+    ) -> (StageCallback, Stage) {
+        (
+            self.cb.clone(),
+            Stage::Code(
+                self.turn.into(),
+                self.segment,
+                self.revision,
+                lang.into(),
+                code.shared(),
+            ),
+        )
+    }
+}
+#[cfg(feature = "timeline-bench")]
+thread_local! {
+    pub(crate) static STAGE_POSITION: std::cell::Cell<Option<Point<Pixels>>> = const {std::cell::Cell::new(None)};
+    pub(crate) static STAGE_TOOL: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+}
+
+pub fn stage_button(key: &str, cb: StageCallback, stage: Stage) -> impl IntoElement {
+    let id = format!("tuka.terminal.stage.{key}");
+    #[cfg(feature = "timeline-bench")]
+    let tool = matches!(stage, Stage::Tool(..));
+    let button = Button::new(super::a11y::named_id(id.clone()))
+        .accessibility_id(id)
+        .accessibility_label("发送到终端")
+        .tooltip("发送到终端 · 仅预览，不执行")
+        .ghost()
+        .xsmall()
+        .icon(Icon::new(IconName::Terminal).xsmall())
+        .label("发送到终端")
+        .on_click(move |_, w, cx| {
+            cx.stop_propagation();
+            cb(stage.clone(), w, cx)
+        });
+    #[cfg(feature = "timeline-bench")]
+    if matches!(
+        std::env::var("TUKA_BENCH_VERIFY").as_deref(),
+        Ok("terminal" | "pty-input")
+    ) {
+        return div()
+            .child(button)
+            .on_children_prepainted(move |bounds, _, _| {
+                if tool == STAGE_TOOL.get() {
+                    STAGE_POSITION.set(bounds.first().map(|b| b.center()));
+                }
+            })
+            .into_any_element();
+    }
+    button.into_any_element()
+}

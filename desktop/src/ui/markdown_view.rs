@@ -202,6 +202,28 @@ pub fn render_markdown_doc(
     cx: &App,
 ) -> AnyElement {
     render_markdown_doc_styled(
+        None,
+        turn_key,
+        doc,
+        workspace_root,
+        api,
+        false,
+        on_preview_image,
+        cx,
+    )
+}
+
+pub(super) fn render_reply_doc(
+    stage: Option<super::terminal::Reply<'_>>,
+    turn_key: &str,
+    doc: &IncrementalMarkdownDoc,
+    workspace_root: &str,
+    api: &ApiClient,
+    on_preview_image: Option<&OnPreviewImage>,
+    cx: &App,
+) -> AnyElement {
+    render_markdown_doc_styled(
+        stage,
         turn_key,
         doc,
         workspace_root,
@@ -223,6 +245,7 @@ pub fn render_compact_markdown_doc(
     cx: &App,
 ) -> AnyElement {
     render_markdown_doc_styled(
+        None,
         turn_key,
         doc,
         workspace_root,
@@ -234,6 +257,7 @@ pub fn render_compact_markdown_doc(
 }
 
 fn render_markdown_doc_styled(
+    stage: Option<super::terminal::Reply<'_>>,
     turn_key: &str,
     doc: &IncrementalMarkdownDoc,
     workspace_root: &str,
@@ -255,6 +279,7 @@ fn render_markdown_doc_styled(
         .w_full()
         .min_w_0();
     let context = BlockContext {
+        stage,
         workspace_root,
         api,
         compact,
@@ -310,6 +335,7 @@ pub(crate) fn inline_spans_plain_text(spans: &[InlineSpan]) -> String {
 
 #[derive(Clone, Copy)]
 struct BlockContext<'a> {
+    stage: Option<super::terminal::Reply<'a>>,
     workspace_root: &'a str,
     api: &'a ApiClient,
     compact: bool,
@@ -325,6 +351,7 @@ pub(crate) struct BlockSlice {
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_document_block(
+    stage: Option<super::terminal::Reply<'_>>,
     turn: &str,
     doc: &IncrementalMarkdownDoc,
     index: usize,
@@ -353,6 +380,7 @@ pub(crate) fn render_document_block(
         id.into(),
         block,
         BlockContext {
+            stage,
             workspace_root,
             api,
             compact: false,
@@ -387,6 +415,7 @@ fn render_piece(
         BLOCKS.set(BLOCKS.get() + 1);
     }
     let BlockContext {
+        stage,
         workspace_root,
         api,
         compact,
@@ -500,7 +529,19 @@ fn render_piece(
             line_count,
             tokens,
             source_hash,
+            closed,
         } => CodeBlockCard {
+            stage: stage
+                .filter(|_| {
+                    *closed
+                        && !open_fence
+                        && matches!(
+                            language.to_ascii_lowercase().as_str(),
+                            "sh" | "bash" | "shell" | "zsh" | "pwsh" | "powershell"
+                        )
+                        && slice.as_ref().is_none_or(|s| s.index == 0)
+                })
+                .map(|r| r.payload(language, code)),
             order: crate::ui::selectable_text::DeferredOrder::reserve(),
             slice,
             id,
@@ -1008,6 +1049,7 @@ fn render_native_table(
 
 #[derive(IntoElement)]
 struct CodeBlockCard {
+    stage: Option<(super::terminal::StageCallback, super::terminal::Stage)>,
     order: crate::ui::selectable_text::DeferredOrder,
     slice: Option<BlockSlice>,
     id: SharedString,
@@ -1093,6 +1135,9 @@ impl RenderOnce for CodeBlockCard {
                 open_target: None,
             });
         let mut actions = h_flex().items_center().gap_1();
+        if let Some((cb, payload)) = self.stage {
+            actions = actions.child(super::terminal::stage_button(&id, cb, payload));
+        }
         if let Some(mode) = mode.filter(|_| compile_error.is_none()) {
             actions = actions.child(
                 div()

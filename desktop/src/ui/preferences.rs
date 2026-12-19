@@ -117,6 +117,7 @@ fn default_true() -> bool {
 #[serde(default)]
 pub struct DesktopPreferences {
     pub dark: bool,
+    pub terminal_height_ratio: f32,
     pub ui_scale_pct: u16,
     pub ui_text_smoothing: UiTextSmoothing,
     pub conversation_steps_mode: ConversationStepsMode,
@@ -157,6 +158,7 @@ impl Default for DesktopPreferences {
     fn default() -> Self {
         Self {
             dark: false,
+            terminal_height_ratio: 1. / 3.,
             ui_scale_pct: DEFAULT_UI_SCALE_PCT,
             ui_text_smoothing: DEFAULT_UI_TEXT_SMOOTHING,
             conversation_steps_mode: ConversationStepsMode::default(),
@@ -212,6 +214,9 @@ impl DesktopPreferences {
             .ok()
             .and_then(|data| serde_json::from_slice(&data).ok())
             .unwrap_or_default();
+        if !(0.1..=0.9).contains(&prefs.terminal_height_ratio) {
+            prefs.terminal_height_ratio = 1. / 3.;
+        }
         prefs.ui_scale_pct = normalize_ui_scale_pct(prefs.ui_scale_pct);
         prefs
     }
@@ -289,10 +294,12 @@ mod tests {
         a.last_project_id = "local".into();
         b.last_project_id = "remote".into();
         b.dark = !a.dark;
+        b.terminal_height_ratio = 0.75;
         b.tray_hint_shown = true;
         assert!(a.merge_global(&b));
         assert_eq!(a.last_project_id, "local");
         assert_eq!(a.dark, b.dark);
+        assert_eq!(a.terminal_height_ratio, 1. / 3.);
         assert!(!a.merge_global(&b));
     }
 
@@ -367,6 +374,13 @@ mod tests {
         std::fs::write(&path, br#"{"auto_download_updates":false}"#).unwrap();
         let legacy = DesktopPreferences::load(&path);
         assert!(!legacy.auto_download_updates);
+        assert_eq!(legacy.terminal_height_ratio, 1. / 3.);
+        std::fs::write(&path, br#"{"terminal_height_ratio":-1}"#).unwrap();
+        assert_eq!(
+            DesktopPreferences::load(&path).terminal_height_ratio,
+            1. / 3.
+        );
+        prefs.terminal_height_ratio = 0.6;
         assert_eq!(legacy.update_download_source, crate::updater::DownloadSource::Auto);
         prefs.sidebar_visible = false;
         prefs.save(&path).unwrap();

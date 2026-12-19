@@ -1,11 +1,14 @@
-"""Run isolated desktop tests over SSH, never on the controller's desktop."""
+"""Run isolated desktop tests over SSH, or explicitly on the Mac mini itself."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
+import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -35,7 +38,8 @@ def git(*args):
 
 
 def source(path):
-    return (path in INPUTS[:4] or path.startswith('desktop/src/') and path.endswith('.rs')
+    return (path in INPUTS[:4] or path == 'desktop/src/terminal/LICENSES.txt'
+            or path.startswith('desktop/src/') and path.endswith('.rs')
             or path.startswith('desktop/assets/') and Path(path).suffix in
             {'.svg', '.icns', '.ico', '.rgba', '.png'})
 
@@ -71,6 +75,37 @@ def package(archive, config):
                      'desktop_tests/uia.ps1', 'desktop_tests/memory.ps1', 'desktop_tests/activate.swift'):
             add('scripts/' + name, local('scripts/' + name))
         add('config.json', json.dumps(config).encode())
+
+
+def local_mac(platform, archive, out, run_id, cancel):
+    if platform != 'macos' or sys.platform != 'darwin' or json.loads(subprocess.check_output(
+            ['system_profiler', 'SPHardwareDataType', '-json'], timeout=15)
+            )['SPHardwareDataType'][0]['machine_name'] != 'Mac mini':
+        raise RuntimeError('local worker requires the Mac mini test host')
+    folder = Path.home() / 'tuka-desktop-tests' / run_id
+    folder.mkdir(mode=0o700, parents=True)
+    dest = out / platform
+    dest.mkdir()
+    env = {k: v for k, v in os.environ.items() if k in (
+        'HOME', 'USER', 'LOGNAME', 'PATH', 'LANG', 'TMPDIR', 'LC_ALL', 'SHELL', 'DEVELOPER_DIR')}
+    with (dest / 'transport.log').open('wb') as log:
+        subprocess.run(['tar', '-xzf', archive], cwd=folder, check=True, env=env)
+        shutil.copyfile(out / 'config.json', folder / 'config.json')
+        with subprocess.Popen(shlex.split(WORKERS[platform]), cwd=folder, env=env,
+                              start_new_session=True, stdin=subprocess.DEVNULL,
+                              stdout=log, stderr=subprocess.STDOUT) as proc:
+            while proc.poll() is None:
+                if cancel.wait(1):
+                    (folder / 'cancel').touch()
+                    break
+            proc.wait()
+    shutil.copytree(folder / 'results', dest / 'results')
+    report = json.loads((dest / 'results/report.json').read_text(encoding='utf8'))
+    if not report['complete'] or proc.returncode != report['exit_code']:
+        raise RuntimeError(f'incomplete local worker: {folder}')
+    shutil.rmtree(folder)
+    print((dest / 'results/summary.md').read_text(encoding='utf8'), flush=True)
+    return dict(host='macmini-local', status=report['status'], failed=report['failed'])
 
 
 def remote(platform, archive, out, run_id, cancel):
@@ -127,18 +162,24 @@ def parse(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('level', choices=['smoke', 'regression', 'performance', 'soak', 'full'])
     parser.add_argument('--platform', choices=['all', *HOSTS], default='all')
-    parser.add_argument('--suite', nargs='+', choices=SUITES, help='Select regression modules')
+    parser.add_argument('--local-macmini', action='store_true', help='Run directly on the Mac mini without SSH')
+    parser.add_argument('--suite', nargs='+', choices=(*SUITES, 'terminal-pty'), help='Select regression modules')
     parser.add_argument('--baseline', help='Trusted local Git revision (default HEAD for performance/full)')
     parser.add_argument('--scenes', nargs='+', choices=SCENES)
     parser.add_argument('--quick', action='store_true', help='One short diagnostic pair; never an acceptance run')
     parser.add_argument('--dry-run', action='store_true', help='Print the matrix without connecting or building')
     args = parser.parse_args(argv)
+    if args.local_macmini and args.platform != 'macos':
+        parser.error('--local-macmini requires --platform macos')
     if args.suite and args.level != 'regression':
         parser.error('--suite requires regression')
+    if 'terminal-pty' in (args.suite or []) and args.platform != 'macos':
+        parser.error('terminal-pty requires --platform macos')
     if args.level != 'performance' and (args.quick or args.scenes):
         parser.error('--quick / --scenes require performance; full cannot be shortened')
-    if args.baseline and args.level not in ('performance', 'full', 'soak'):
-        parser.error('--baseline requires performance, soak or full')
+    if args.baseline and args.level not in ('performance', 'full', 'soak') and not (
+            args.platform == 'macos' and args.suite == ['accessibility']):
+        parser.error('--baseline requires performance, soak, full or isolated macOS accessibility')
     if args.level in ('performance', 'full') and not args.baseline:
         args.baseline = 'HEAD'
     if args.baseline:
@@ -171,7 +212,8 @@ def main():
         previous = signal.signal(signal.SIGINT, lambda *_: cancel.set())
         try:
             with ThreadPoolExecutor(max_workers=len(platforms)) as pool:
-                jobs = {p: pool.submit(remote, p, archive, out, run_id, cancel) for p in platforms}
+                worker = local_mac if args.local_macmini else remote
+                jobs = {p: pool.submit(worker, p, archive, out, run_id, cancel) for p in platforms}
                 results = {p: job.result() for p, job in jobs.items()}
         finally:
             signal.signal(signal.SIGINT, previous)

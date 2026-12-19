@@ -32,6 +32,8 @@ thread_local! {
     pub static BLOCKS:Cell<usize>=const{Cell::new(0)};
     pub static PLAN_BUILDS: Cell<usize> = const { Cell::new(0) };
     pub static PLANNED_ROWS: Cell<usize> = const { Cell::new(0) };
+    pub static TERMINAL_RENDERS: Cell<usize> = const { Cell::new(0) };
+    pub static WORKSPACE_RENDERS: Cell<usize> = const { Cell::new(0) };
     pub static TIMELINE_RENDERS: Cell<usize> = const { Cell::new(0) };
     pub static INVALIDATED:Cell<usize>=const{Cell::new(0)};
     pub(crate) static TABLE_CELLS: std::cell::RefCell<Option<Vec<TableCellSample>>> = const { std::cell::RefCell::new(None) };
@@ -150,6 +152,7 @@ fn fixture(s: &str) -> SessionViewModel {
 
 fn callbacks() -> ChatTimelineCallbacks {
     ChatTimelineCallbacks {
+        on_stage_terminal: None,
         on_work_action: Rc::new(|_, _, _, _| {}),
         latest_steps: Default::default(),
         subagent_live_stats: Default::default(),
@@ -1695,6 +1698,106 @@ async fn drive(
             return;
         }
         if std::env::var_os("TUKA_BENCH_WORKSPACE").is_some() {
+            if std::env::var("TUKA_BENCH_VERIFY").as_deref() == Ok("terminal") {
+                assert_eq!(scene, "S6");
+                cx.update(|_, cx| cx.bind_keys(crate::app_key_bindings()))
+                    .unwrap();
+                for phase in 0..=8 {
+                    executor.timer(Duration::from_millis(180)).await;
+                    if phase == 2 && cfg!(windows) {
+                        // Keep the synthetic, focused grid mounted for the PID-scoped UIA probe.
+                        executor.timer(Duration::from_secs(5)).await;
+                    }
+                    if phase == 8 {
+                        let session = cx
+                            .update(|_, cx| {
+                                let app = view.read(cx).workspace.as_ref().unwrap().read(cx);
+                                app.replay_terminal_view().read(cx).session.clone()
+                            })
+                            .unwrap();
+                        TERMINAL_RENDERS.set(0);
+                        TIMELINE_RENDERS.set(0);
+                        WORKSPACE_RENDERS.set(0);
+                        let start = Instant::now();
+                        executor.spawn(async move { session.fixture_burst() }).await;
+                        let elapsed = start.elapsed();
+                        executor.timer(Duration::from_millis(150)).await;
+                        let frames = TERMINAL_RENDERS.get();
+                        println!(
+                            "terminal: 100000 lines in {elapsed:?}, grid renders={frames}, workspace renders={}, timeline renders={}",
+                            WORKSPACE_RENDERS.get(),
+                            TIMELINE_RENDERS.get()
+                        );
+                        assert!((1..1000).contains(&frames));
+                        assert!(WORKSPACE_RENDERS.get() < 100 && TIMELINE_RENDERS.get() < 100);
+                    }
+                    cx.update(|w, cx| {
+                        w.refresh();
+                        w.draw(cx).clear(cx);
+                    })
+                    .unwrap();
+                    cx.update(|w, cx| {
+                        let workspace = view.read(cx).workspace.clone().unwrap();
+                        if phase == 1 {
+                            #[cfg(windows)]
+                            w.activate_window();
+                            let position = crate::ui::terminal::STAGE_POSITION
+                                .take()
+                                .expect("missing stage button");
+                            w.dispatch_event(
+                                PlatformInput::MouseDown(gpui::MouseDownEvent {
+                                    position,
+                                    button: MouseButton::Left,
+                                    click_count: 1,
+                                    ..Default::default()
+                                }),
+                                cx,
+                            );
+                            w.dispatch_event(
+                                PlatformInput::MouseUp(gpui::MouseUpEvent {
+                                    position,
+                                    button: MouseButton::Left,
+                                    click_count: 1,
+                                    ..Default::default()
+                                }),
+                                cx,
+                            );
+                        }
+                        #[cfg(target_os = "macos")]
+                        if phase == 2 && std::env::var_os("TUKA_BENCH_AX").is_some() {
+                            let ids = replay_accessibility_ids(|_, _| {});
+                            for name in
+                                ["panel", "grid", "new", "paste", "quote", "tab.1", "close.1"]
+                            {
+                                assert!(
+                                    ids.contains(&format!("tuka.terminal.{name}")),
+                                    "missing terminal AX {name}"
+                                );
+                            }
+                            println!("PASS: terminal AX grid, panel and controls");
+                        }
+                        if phase == 2 {
+                            use gpui::EntityInputHandler;
+                            let grid = workspace.read(cx).replay_terminal_view();
+                            grid.update(cx, |v, cx| {
+                                v.replace_and_mark_text_in_range(None, "拼🦀", Some(3..3), w, cx);
+                                assert_eq!(v.marked_text_range(w, cx), Some(0..3));
+                                v.unmark_text(w, cx);
+                                v.replace_and_mark_text_in_range(None, "zhong", None, w, cx);
+                                v.replace_text_in_range(None, "中文", w, cx);
+                            });
+                            for key in ["ctrl-b", "ctrl-c", "escape"] {
+                                w.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx);
+                            }
+                        }
+                        workspace.update(cx, |app, cx| app.verify_terminal(phase, w, cx));
+                    })
+                    .unwrap();
+                }
+                println!("PASS: terminal, focus, workspace, staging, quote, cleanup");
+                cx.update(|_, cx| cx.quit()).unwrap();
+                return;
+            }
             if std::env::var("TUKA_BENCH_VERIFY").as_deref() == Ok("quote") {
                 assert_eq!(scene, "S6");
                 verify_quote(cx, &view).await;

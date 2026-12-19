@@ -17,7 +17,7 @@ import threading
 import time
 import traceback
 
-from suites import EnvironmentMismatch, SCENES, replay_env, validate
+from suites import EnvironmentMismatch, PTY_CASES, SCENES, replay_env, validate
 import metrics
 from mac_replay import MacReplay
 
@@ -72,7 +72,20 @@ def cargo(name, *args, version='candidate', dest=None, test_args=()):
         result = re.search(r'test result: ok\. ([1-9]\d*) passed; 0 failed; (\d+) ignored;', text)
         if not result:
             raise AssertionError('missing nonempty passing test result')
-        return dict(passed=int(result[1]), ignored=int(result[2]))
+        summary = dict(passed=int(result[1]), ignored=int(result[2]))
+        if name == 'terminal-native':
+            match = re.search(r'terminal: 30 sessions, echo p50=(\d+)us p95=(\d+)us', text)
+            if not match or not re.search(r'terminal: 100000 lines .+, history=5000', text):
+                raise AssertionError('missing native stress evidence')
+            summary.update(grid_p50_us=int(match[1]), grid_p95_us=int(match[2]))
+        if not WIN and name in ('default', 'timeline', 'minimal'):
+            for test in ('native_round_trip', 'profile_free_platform_shell', 'macos_system_tui_and_repl',
+                         'close_reaps_hup_ignoring_foreground_job', 'paste_bytes',
+                         'bounded_writes_late_resize_and_final_wake', 'blocked_writer_exit_and_reopen',
+                         'paste_utf8_boundaries_and_normalization'):
+                if not re.search(r'^test terminal::.*::' + test + r' \.\.\. ok$', text, re.M):
+                    raise AssertionError('missing terminal test: ' + test)
+        return summary
     if dest:
         built = TARGET / ('release' if '--release' in args else 'debug') / ('tuka' + EXT)
         shutil.copy2(built, dest)
@@ -85,10 +98,23 @@ def unlocked():
         raise EnvironmentMismatch('macOS session locked')
 
 
-def replay(binary, case, name):
+def replay(binary, case, name, renderer=None):
     unlocked()
+    if case in ('terminal', 'ax', *PTY_CASES):
+        build = 'build-baseline' if binary == BASE else 'build-candidate'
+        digest = next(c['result']['sha256'] for c in report['cases'] if c['name'] == build)
+        metrics.verify_binary(binary, digest)
     with isolated() as tmp, (OUT / (name + '.log')).open('wb') as log:
-        proc = subprocess.Popen([binary, '--timeline-bench'], env=dict(os.environ, **replay_env(case)),
+        env = dict(os.environ, **replay_env(case))
+        if renderer:
+            env['TUKA_TIMELINE_RENDERER'] = renderer
+        if case == 'terminal' and not WIN:
+            env['TUKA_BENCH_AX'] = '1'
+        if case in PTY_CASES:
+            env = {k: env[k] for k in ('TMPDIR', 'TEMP', 'TMP', 'TUKA_TIMELINE_RENDERER')}
+            env.update(HOME=str(tmp), TUKA_DATA_DIR=str(tmp / 'data'), PATH='/usr/bin:/bin',
+                       LANG='en_US.UTF-8', TUKA_BENCH_SCENE='S6', TUKA_BENCH_VERIFY=case)
+        proc = subprocess.Popen([binary, '--timeline-bench'], env=env,
                                 stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
         try:
             if case == 'isolation':
@@ -96,23 +122,51 @@ def replay(binary, case, name):
                 stale.mkdir()
                 marker = stale / 'settings.json'
                 marker.write_bytes(b'test marker')
-            if case == 'ax':
+            if case == 'ax' or (case == 'terminal' and not WIN):
                 subprocess.run([ROOT / 'activate', str(proc.pid)], timeout=4, check=True)
+            if WIN and case == 'terminal':
+                try:
+                    result = powershell('uia.ps1', proc.pid, '-Terminal')
+                except Exception:
+                    proc.wait(timeout=40)  # Keep the independent grid/assertion log.
+                    raise
+                if 'PASS: terminal UIA' not in result:
+                    raise AssertionError(result)
+                print(result, flush=True)
             proc.wait(timeout=40)
         finally:
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
+            if case in PTY_CASES:
+                log.flush()
+                raw = Path(log.name).read_text(encoding='utf8', errors='replace')
+                pids = set(map(int, re.findall(r'^recorder tab=\d+ pid=(\d+) ', raw, re.M)))
+                deadline = time.monotonic() + 3
+                for pid in sorted(pids):
+                    if pid <= 1:
+                        raise AssertionError('invalid recorder PID')
+                    while True:
+                        try:
+                            os.kill(pid, 0)
+                        except ProcessLookupError:
+                            break
+                        if time.monotonic() >= deadline:
+                            raise AssertionError(f'fixture PID {pid} still present')
+                        time.sleep(.025)
+                if not proc.returncode and len(pids) != (9 if case == 'pty-input' else 2):
+                    raise AssertionError('missing or changed fixture PID')
+                print(f'{case}: recorder PIDs {sorted(pids)} gone', flush=True)
         text = Path(log.name).read_text(encoding='utf8', errors='replace')
-        validate(case, proc.returncode, text)
+        validate(case, proc.returncode, text, macos=not WIN)
         if case == 'isolation' and (marker.read_bytes() != b'test marker' or
                                     list(tmp.glob('tuka-replay-*')) != [stale]):
             raise AssertionError('replay touched isolated preferences')
         return [line for line in text.splitlines() if line.startswith('PASS:')]
 
 
-def powershell(script, pid):
-    cmd = ['powershell.exe', '-NoProfile', '-File', HERE / script, str(pid)]
+def powershell(script, pid, *flags):
+    cmd = ['powershell.exe', '-NoProfile', '-File', HERE / script, str(pid), *flags]
     p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=18)
     text = p.stdout.decode('utf-8-sig', errors='replace').strip()
     if p.returncode:
@@ -173,13 +227,15 @@ def functional(case):
     elif case in ('uia', 'gallery'):
         with isolated():
             return fixture(case)
-    elif case == 'ax':
+    elif case in ('ax', 'baseline-ax'):
         for i in range(3):
             try:
-                return replay(RELEASE, case, f'ax-{i+1}')
+                return replay(BASE if case == 'baseline-ax' else RELEASE, 'ax', f'{case}-{i+1}')
             except EnvironmentMismatch:
                 if i == 2:
                     raise
+    elif case == 'terminal':
+        return [replay(RELEASE, case, 'terminal-' + renderer, renderer) for renderer in ('virtual', 'legacy')]
     elif case == 'isolation':
         return [replay(RELEASE, case, f'isolation-{i+1}') for i in range(3)]
     else:
@@ -263,11 +319,17 @@ def exercise():
         for name, flags in [('default', []), ('timeline', ['--features', 'timeline-bench']),
                             ('minimal', ['--no-default-features'])]:
             run_case(name, cargo, name, 'test', *flags)
-    if not WIN and 'ax' in cases:
+    if 'terminal' in cases:
+        run_case('terminal-native', cargo, 'terminal-native', 'test', '--release',
+                 '--features', 'timeline-bench', 'terminal_native_stress',
+                 test_args=('--', '--ignored', '--nocapture'))
+    if not WIN and {'ax', 'terminal'}.intersection(cases):
         command(['swiftc', HERE / 'activate.swift', '-o', ROOT / 'activate'], 'activate', 120)
-    if probes and config['baseline']:
+    if (probes or cases == ['ax']) and config['baseline']:
         run_case('build-baseline', cargo, 'build-baseline', 'build', '--release', '--features',
                  'timeline-bench', version='baseline', dest=BASE)
+        if cases == ['ax'] and BASE.exists():
+            run_case('baseline-ax', functional, 'baseline-ax')
     if debug.intersection(cases):
         run_case('build-driver', cargo, 'build-driver', 'build', '--features', 'ui-driver', dest=DRIVER)
     if set(cases) - debug - {'unit', 'build'}:
@@ -277,6 +339,11 @@ def exercise():
             run_case('bench-denies-driver', deny_driver, RELEASE)
     for case in cases:
         if case in ('unit', 'build'):
+            continue
+        if case == 'terminal-pty':
+            if RELEASE.exists():
+                for stage in PTY_CASES:
+                    run_case(stage, replay, RELEASE, stage, stage)
             continue
         if case in probes:
             run_case(case, metrics.compare, case, config, measure, OUT)

@@ -54,7 +54,7 @@ impl TukaApp {
         (input.value(), input.cursor())
     }
 
-    fn quote_enabled(&self) -> bool {
+    pub(super) fn quote_enabled(&self) -> bool {
         self.active_page == ActivePage::Chat
             && !self.session_loading
             && !self.search_visible
@@ -64,7 +64,7 @@ impl TukaApp {
             && !self
                 .pending_questions
                 .contains_key(&self.current_vm.session_id)
-            && self.composer_session == self.current_vm.session_id
+            && self.composer_session == self.current_composer_key()
     }
 
     pub(super) fn can_quote_selection(&self, cx: &App) -> bool {
@@ -76,7 +76,7 @@ impl TukaApp {
     pub(super) fn quote_selection(owner: &WeakEntity<Self>, window: &mut Window, cx: &mut App) {
         let Some(owner) = owner.upgrade() else { return };
         let app = owner.read(cx);
-        if !app.can_quote_selection(cx) {
+        if app.terminal_focused(window, cx) || !app.can_quote_selection(cx) {
             return;
         }
         let input = app.composer_input.clone();
@@ -84,11 +84,22 @@ impl TukaApp {
             return;
         }
         let selected = TextSelection::selected_text(window, cx);
+        Self::append_quote(input, &selected, true, window, cx);
+    }
+    pub(super) fn append_quote(
+        input: Entity<TextareaState>,
+        selected: &str,
+        timeline: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         let draft = input.read(cx).value();
-        let Some(block) = quote_block(&draft, &selected) else {
+        let Some(block) = quote_block(&draft, selected) else {
             return;
         };
-        TextSelection::clear(window, cx);
+        if timeline {
+            TextSelection::clear(window, cx);
+        }
         input.update(cx, |state, cx| {
             state.set_selected_range(draft.len()..draft.len(), cx);
             state.insert(block, window, cx);

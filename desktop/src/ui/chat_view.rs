@@ -1,3 +1,4 @@
+use gpui::prelude::FluentBuilder as _;
 use crate::api::client::ApiClient;
 use crate::api::types::{CacheAnomalyView, UsageView};
 use crate::markdown::diff::InlineDiff;
@@ -11,9 +12,7 @@ use crate::ui::a11y::{a11y_heading, a11y_label, a11y_label_with, is_activation_k
 use crate::ui::app_shell::{copy_button, work_panel::OnWorkAction};
 use crate::ui::image_cache::{fit_inline_box, lookup_image_dimensions};
 use crate::ui::image_viewer::{ImagePreviewItem, OnPreviewImage};
-use crate::ui::markdown_view::{
-    patch_diff_lines, render_compact_markdown_doc, render_diff_lines, render_markdown_doc,
-};
+use crate::ui::markdown_view::{patch_diff_lines, render_compact_markdown_doc, render_diff_lines};
 use crate::ui::preferences::ConversationStepsMode;
 use crate::ui::selectable_text::selectable_text;
 use crate::ui::spinner::Spinner;
@@ -126,6 +125,7 @@ impl SubagentCompactionStatus {
 }
 
 pub struct ChatTimelineCallbacks {
+    pub on_stage_terminal: Option<super::terminal::StageCallback>,
     pub(crate) on_work_action: OnWorkAction,
     pub latest_steps: std::collections::HashMap<(String, String), String>,
     pub subagent_live_stats: std::collections::HashMap<(String, String), SubagentLiveStats>,
@@ -2748,14 +2748,17 @@ fn render_turn(
 
     // 4. Incremental Markdown formal output
     if !footer_only && let Some(doc) = body_doc {
-        card = card.child(div().w_full().min_w_0().py_0p5().child(render_markdown_doc(
-            &turn_id,
-            doc,
-            workspace_root,
-            api,
-            Some(&callbacks.on_preview_image),
-            cx,
-        )));
+        card = card.child(div().w_full().min_w_0().py_0p5().child(
+            super::markdown_view::render_reply_doc(
+                super::terminal::Reply::new(turn, body_seg_idx.unwrap(), callbacks),
+                &turn_id,
+                doc,
+                workspace_root,
+                api,
+                Some(&callbacks.on_preview_image),
+                cx,
+            ),
+        ));
     }
 
     // 5. Error banner
@@ -5597,7 +5600,7 @@ fn render_shell_tool_card(
     let toggle_key = tool_key.to_string();
     let cb_click = callbacks.on_toggle_tool.clone();
     let cb_key = callbacks.on_toggle_tool.clone();
-    let cmd_for_copy = cmd.to_string();
+    let cmd_for_copy = SharedString::new(cmd);
 
     let exit_spoken = if !tc.completed && running {
         "运行中".to_string()
@@ -5716,16 +5719,36 @@ fn render_shell_tool_card(
                         .child(div().text_xs().font_medium().child("终端命令")),
                 )
                 .child(
-                    h_flex().items_center().gap_1p5().child(exit_pill).child(
-                        copy_button(
-                            format!("cp-cmd:{a11y_key}"),
-                            cmd_for_copy,
-                            "复制终端命令",
-                            None,
-                            cx,
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(exit_pill)
+                        .when_some(
+                            callbacks.on_stage_terminal.clone().filter(|_| {
+                                tc.completed && !tc.is_interrupted_result() && !cmd.is_empty()
+                            }),
+                            |row, cb| {
+                                row.child(super::terminal::stage_button(
+                                    a11y_key,
+                                    cb,
+                                    super::terminal::Stage::Tool(
+                                        tc.invocation_id.clone(),
+                                        tc.call_id.clone(),
+                                        cmd_for_copy.clone(),
+                                    ),
+                                ))
+                            },
                         )
-                        .accessibility_id(format!("tuka.tool.{a11y_key}.copy-cmd")),
-                    ),
+                        .child(
+                            copy_button(
+                                format!("cp-cmd:{a11y_key}"),
+                                cmd_for_copy,
+                                "复制终端命令",
+                                None,
+                                cx,
+                            )
+                            .accessibility_id(format!("tuka.tool.{a11y_key}.copy-cmd")),
+                        ),
                 ),
         );
 

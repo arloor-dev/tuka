@@ -94,6 +94,7 @@ mod driver;
 mod instances;
 mod quick_search;
 mod quote;
+mod terminals;
 use quick_search::QuickSearch;
 pub(crate) mod work_panel;
 use work_panel::OnWorkAction;
@@ -251,6 +252,7 @@ type QuestionSnapshot = (usize, HashMap<String, Vec<String>>, HashMap<String, St
 /// Lightweight UI state preserved across window close-to-tray destruction and reopen.
 #[derive(Clone, Default)]
 pub struct WindowReopenState {
+    terminal_drafts: terminals::Drafts,
     queue: MessageQueue,
     questions: HashMap<String, QuestionSnapshot>,
     restart: bool,
@@ -288,6 +290,7 @@ struct TaskList {
 }
 
 pub struct TukaApp {
+    terminal: terminals::Panel,
     #[cfg(all(debug_assertions, feature = "ui-driver"))]
     driver: Option<driver::Fixture>,
     picker: Option<directory_picker::Picker>,
@@ -925,6 +928,7 @@ impl TukaApp {
             selected_agent: None,
             workspace_context: WorkspaceContext::default(),
             workspace_loading: false,
+            terminal: terminals::Panel::default(),
             context_request: 0,
             git_status: WorkspaceGitStatus::default(),
             git_loading: false,
@@ -1139,6 +1143,11 @@ impl TukaApp {
             return;
         }
         self.window_visible = visible;
+        if !visible {
+            self.terminal.detach(cx);
+        } else {
+            cx.notify();
+        }
         self.window_visible_flag.store(visible, Ordering::Relaxed);
         if visible {
             self.window_visible_notify.notify_waiters();
@@ -1214,8 +1223,7 @@ impl TukaApp {
         }
         self.save_window_preferences(window, false, cx);
         self.clear_remote_sensitive();
-        crate::mark_host_quitting(cx);
-        cx.quit();
+        crate::quit_with_terminals(cx, false);
     }
 
     pub fn confirm_close(&mut self, cx: &mut Context<Self>) -> bool {
@@ -1300,6 +1308,7 @@ impl TukaApp {
     /// Releases decoded image caches and raw URI bytes when the window is hidden or dismissed to
     /// the system tray/menu bar so background memory stays minimal.
     pub fn release_background_caches(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.terminal.detach(cx);
         self.cancel_pending_viewer_open();
         self.image_viewer = None;
         self.image_viewer_focus_pending = false;
@@ -1356,6 +1365,7 @@ impl TukaApp {
             );
         }
         WindowReopenState {
+            terminal_drafts: self.terminal.park(cx),
             queue: self.message_queue.parked(),
             questions,
             restart: self.instances.restart,
@@ -1380,6 +1390,7 @@ impl TukaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.terminal.restore(state.terminal_drafts, window, cx);
         self.message_queue = state.queue;
         self.restored_questions = state.questions;
         self.instances.restart = state.restart;
@@ -1396,6 +1407,10 @@ impl TukaApp {
                 .update(cx, |s, cx| s.set_value(state.composer_text, window, cx));
         }
         // Preserve the previous composer's ownership, but only replay the target.
+        #[cfg(all(target_os = "macos", feature = "timeline-bench"))]
+        if crate::terminal_lab::active() {
+            return; // The isolated window already has its offline transcript.
+        }
         if let Some(session_id) = notification_session {
             self.open_session_from_notification(session_id, cx);
         } else if !state.session_id.is_empty() {
@@ -4124,10 +4139,28 @@ impl TukaApp {
         if self.confirm_discard(Self::relaunch_macos_app, cx) {
             return;
         }
+        if Self::live_terminals(cx) {
+            let owner = cx.weak_entity();
+            window.open_alert_dialog(cx, move |a, _, _| {
+                let owner = owner.clone();
+                a.title("重启将结束所有本机终端及其中的程序")
+                    .confirm()
+                    .cancel_text("取消")
+                    .ok_text("重启")
+                    .on_ok(move |_, w, cx| {
+                        let _ = owner.update(cx, |t, cx| t.relaunch_after_confirmation(w, cx));
+                        true
+                    })
+            });
+            return;
+        }
+        self.relaunch_after_confirmation(window, cx);
+    }
+    fn relaunch_after_confirmation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_floating_drag_bar();
         if macos_permissions::relaunch_app(self.macos_permissions.app_bundle_path.as_deref()) {
             self.save_window_preferences(window, false, cx);
-            cx.quit();
+            crate::quit_with_terminals(cx, true);
         } else {
             self.set_banner("无法重启 Tuka", true, cx);
         }
@@ -4412,7 +4445,7 @@ impl TukaApp {
             return;
         }
 
-        if !self.running_sessions.is_empty() {
+        if !self.running_sessions.is_empty() || Self::live_terminals(cx) {
             let entity = cx.entity().downgrade();
             let ver = release.version.clone();
             if window.has_active_dialog(cx) {
@@ -4424,7 +4457,9 @@ impl TukaApp {
                 let downloaded_path = downloaded_path.clone();
                 alert
                     .title(format!("确认重启并安装 Tuka v{ver}？"))
-                    .description("当前仍有正在执行的对话任务，立即安装更新将退出并重启 Tuka。")
+                    .description(
+                        "安装将重启 Tuka，中断运行中的任务并结束所有本机终端及其中的程序。",
+                    )
                     .confirm()
                     .ok_text("重启并安装")
                     .ok_variant(ButtonVariant::Primary)
@@ -4455,6 +4490,11 @@ impl TukaApp {
         cx: &mut Context<Self>,
     ) {
         self.save_window_preferences(window, false, cx);
+        let terminals = cx.global::<crate::MainWindowHost>().terminals.clone();
+        if terminals.borrow().installing {
+            return;
+        }
+        terminals.borrow_mut().installing = true;
         let updater = self.updater.clone();
         let task = self.rt.spawn(async move {
             match downloaded_path {
@@ -4464,10 +4504,13 @@ impl TukaApp {
         });
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
+            if matches!(outcome, Ok(Ok(()))) {
+                cx.update(|cx| crate::quit_with_terminals(cx, true));
+                return;
+            }
+            terminals.borrow_mut().installing = false;
             let _ = this.update(cx, |this, cx| match outcome {
-                Ok(Ok(())) => {
-                    cx.quit();
-                }
+                Ok(Ok(())) => unreachable!(),
                 Ok(Err(err)) => {
                     this.set_banner(format!("安装更新失败：{err}"), true, cx);
                 }
@@ -6722,7 +6765,7 @@ impl TukaApp {
         if let Some(NavEntry::Home { project_id }) = self.nav_history.get_mut(self.nav_index) {
             *project_id = self.selected_project.clone();
         }
-        cx.notify();
+        self.refresh_workspace(cx);
     }
 
     fn push_attachment_for_key(&mut self, target_key: &str, media: MediaObject) {
@@ -9150,8 +9193,11 @@ impl TukaApp {
         let rt = self.rt.clone();
         let project = self.selected_project.clone();
         let session = self.current_vm.session_id.clone();
+        self.terminal.route = None;
+        self.terminal.detach(cx);
         self.context_request += 1;
         let request = self.context_request;
+        let source = self.terminal_source();
         self.workspace_loading = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -9163,9 +9209,14 @@ impl TukaApp {
                     return;
                 }
                 this.workspace_loading = false;
+                if this.terminal_source() != source {
+                    cx.notify();
+                    return;
+                }
                 match result {
                     Ok(Ok(context)) => {
                         this.workspace_context = context;
+                        this.resolve_terminal_roots(cx);
                         cx.notify();
                     }
                     Ok(Err(err)) => this.set_banner(format!("加载工作区失败：{err}"), true, cx),
@@ -11660,6 +11711,7 @@ impl TukaApp {
                                 .child(
                                     h_flex()
                                         .gap_0p5()
+                                        .child(self.terminal_directory(index, path.clone(), cx))
                                         .child(
                                             Button::new(named_id(SharedString::from(format!(
                                                 "root-term:{index}"
@@ -11668,9 +11720,9 @@ impl TukaApp {
                                                 "tuka.inspector.context.root.{index}.terminal"
                                             ))
                                             .accessibility_label(format!(
-                                                "在终端中打开 {short_path}"
+                                                "在外部终端打开 {short_path}"
                                             ))
-                                            .tooltip("在终端中打开")
+                                            .tooltip("在外部终端打开")
                                             .ghost()
                                             .xsmall()
                                             .icon(
@@ -13417,6 +13469,7 @@ impl TukaApp {
             .map(|(_, inv, call)| (inv.clone(), call.clone()));
         let copy_entity = entity.clone();
         Rc::new(ChatTimelineCallbacks {
+            on_stage_terminal: self.stage_callback(cx),
             on_work_action: self.work_handler(cx),
             latest_steps: latest_agent_steps(
                 &self.agent_steps,
@@ -15682,7 +15735,7 @@ impl TukaApp {
                 workspace_row = workspace_row.child(self.chat_pane(ChatPane::Inspector, window, cx));
             }
         }
-        workspace_row
+        self.with_terminal(workspace_row.into_any_element(), window, cx)
     }
 
     fn render_subagent_detail_panel(
@@ -16987,6 +17040,9 @@ impl TukaApp {
         );
 
         let mut right_cluster = h_flex().items_center().gap_1().flex_shrink_0();
+        if self.active_page == ActivePage::Chat {
+            right_cluster = right_cluster.child(self.terminal_toggle(cx));
+        }
         if let Some(chatgpt_account) = chatgpt_account_badge {
             right_cluster = right_cluster.child(
                 div()
@@ -19978,6 +20034,8 @@ impl Focusable for TukaApp {
 
 impl Render for TukaApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(feature = "timeline-bench")]
+        super::chat_view::bench::WORKSPACE_RENDERS.with(|n| n.set(n.get() + 1));
         #[cfg(feature = "code-highlighting")]
         super::code_highlight::scope(&self.current_vm.session_id, window, cx);
         #[cfg(all(debug_assertions, feature = "ui-driver"))]
@@ -20261,6 +20319,9 @@ impl Render for TukaApp {
                     .child(toast.clone()),
             );
         }
+        if self.active_page != ActivePage::Chat {
+            self.terminal.detach(cx);
+        }
         content = content.child(match self.active_page {
             ActivePage::Chat => self.render_chat_workspace(window, cx).into_any_element(),
             ActivePage::Settings => self.render_settings_workspace(cx).into_any_element(),
@@ -20292,6 +20353,8 @@ impl Render for TukaApp {
 
         let mut shell = v_flex()
             .id("tuka-app")
+            .key_context("Tuka")
+            .on_key_down(cx.listener(Self::terminal_shortcut))
             .accessibility_id("tuka.app")
             .role(Role::Group)
             .aria_label("Tuka Coding Agent 工作台")
@@ -20350,6 +20413,10 @@ impl Render for TukaApp {
                 this.handle_escape(window, cx);
             }))
             .on_action(cx.listener(|this, _: &InputEscape, window, cx| {
+                if this.terminal_focused(window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 this.handle_escape(window, cx);
             }))
             .on_key_down(quote::shortcut(cx.weak_entity()))

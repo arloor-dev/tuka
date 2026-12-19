@@ -1,5 +1,5 @@
 #![cfg_attr(
-    not(any(debug_assertions, feature = "timeline-bench")),
+    not(any(test, debug_assertions, feature = "timeline-bench")),
     windows_subsystem = "windows"
 )]
 
@@ -18,6 +18,9 @@ mod state;
 mod system_proxy;
 mod target_secrets;
 mod targets;
+mod terminal;
+#[cfg(all(target_os = "macos", feature = "timeline-bench"))]
+mod terminal_lab;
 mod tray;
 mod ui;
 mod updater;
@@ -303,6 +306,8 @@ mod win_window {
 }
 
 struct MainWindowHost {
+    terminals: Rc<std::cell::RefCell<terminal::Manager>>,
+    terminal_quit_pending: bool,
     rt: tokio::runtime::Handle,
     sidecar: SidecarManager,
     api: ApiClient,
@@ -347,6 +352,59 @@ fn should_reopen_on_os_activation(
     quitting: bool,
 ) -> bool {
     !has_main_window && !opening_window && !hiding_to_tray && !showing_tray_hint && !quitting
+}
+
+fn quit_with_terminals(cx: &mut gpui::App, confirmed: bool) {
+    let Some(host) = cx.try_global::<MainWindowHost>() else {
+        cx.quit();
+        return;
+    };
+    if host.terminal_quit_pending {
+        return;
+    }
+    let terminals = host.terminals.clone();
+    if !terminals.borrow().live() {
+        mark_host_quitting(cx);
+        cx.quit();
+        return;
+    }
+    cx.update_global::<MainWindowHost, _>(|h, _| h.terminal_quit_pending = true);
+    cx.spawn(async move |cx| {
+        if !confirmed
+            && !terminal::confirm(
+                "完全退出 Tuka？",
+                "这将结束所有工作区的本机终端及其中运行的程序。",
+            )
+            .await
+        {
+            cx.update(|cx| {
+                cx.update_global::<MainWindowHost, _>(|h, _| h.terminal_quit_pending = false)
+            });
+            return;
+        }
+        let sessions = terminals.borrow_mut().shutdown();
+        let start = std::time::Instant::now();
+        while sessions.iter().any(|s| !s.finished_closing())
+            && start.elapsed() < Duration::from_millis(1500)
+        {
+            cx.background_executor()
+                .timer(Duration::from_millis(20))
+                .await;
+        }
+        if sessions.iter().any(|s| !s.finished_closing()) {
+            tracing::warn!("terminal shutdown deadline exceeded");
+        }
+        #[cfg(all(target_os = "macos", feature = "timeline-bench"))]
+        if terminal_lab::active() {
+            assert!(sessions.iter().all(|s| s.finished_closing()), "terminal shutdown deadline exceeded");
+            println!("PASS: PTY reaped");
+        }
+        cx.update(|cx| {
+            mark_host_quitting(cx);
+            cx.quit()
+        });
+    })
+    .detach();
 }
 
 fn mark_host_quitting(cx: &mut gpui::App) {
@@ -711,9 +769,8 @@ fn open_target_window(
             match disposition {
                 WindowCloseDisposition::Cancel => false,
                 WindowCloseDisposition::Quit => {
-                    mark_host_quitting(cx);
-                    cx.quit();
-                    true
+                    quit_with_terminals(cx, false);
+                    false
                 }
                 WindowCloseDisposition::Hide { show_hint } => {
                     finish_hide_to_tray(window, upgraded.as_ref(), show_hint, cx)
@@ -968,7 +1025,7 @@ fn hide_or_quit_main_window(cx: &mut gpui::App) {
         .try_global::<MainWindowHost>()
         .map(|host| (host.main_window, host.app_entity.clone(), host.has_tray))
     else {
-        cx.quit();
+        quit_with_terminals(cx, false);
         return;
     };
 
@@ -978,8 +1035,7 @@ fn hide_or_quit_main_window(cx: &mut gpui::App) {
             match disposition {
                 WindowCloseDisposition::Cancel => {}
                 WindowCloseDisposition::Quit => {
-                    mark_host_quitting(cx);
-                    cx.quit();
+                    quit_with_terminals(cx, false);
                 }
                 WindowCloseDisposition::Hide { show_hint } => {
                     if finish_hide_to_tray(window, Some(&view), show_hint, cx) {
@@ -999,13 +1055,13 @@ fn hide_or_quit_main_window(cx: &mut gpui::App) {
             if has_tray {
                 cx.hide();
             } else {
-                cx.quit();
+                quit_with_terminals(cx, false);
             }
         }
     } else if has_tray {
         cx.hide();
     } else {
-        cx.quit();
+        quit_with_terminals(cx, false);
     }
 }
 
@@ -1083,6 +1139,10 @@ fn spawn_sidecar_watchdog(
 }
 
 fn main() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--terminal-licenses")) {
+        print!("{}", include_str!("terminal/LICENSES.txt"));
+        return;
+    }
     if std::env::args_os().any(|arg| arg == "--ui-driver") {
         #[cfg(all(debug_assertions, feature = "ui-driver"))]
         if std::env::var("GPUI_KIT_DRIVER").as_deref() == Ok("stdin") {
@@ -1094,6 +1154,10 @@ fn main() {
         std::process::exit(2);
     }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--timeline-bench")) {
+        #[cfg(all(target_os = "macos", feature = "timeline-bench"))]
+        if terminal_lab::dispatch() {
+            return;
+        }
         #[cfg(feature = "timeline-bench")]
         return ui::chat_view::bench::run(std::env::var("TUKA_BENCH_SCENE").expect("scene"));
         #[cfg(not(feature = "timeline-bench"))]
@@ -1107,7 +1171,10 @@ fn main() {
 
     let console = tracing_subscriber::fmt::layer().with_filter(
         tracing_subscriber::EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"))
+            .add_directive("vte=off".parse().unwrap())
+            .add_directive("alacritty_terminal=off".parse().unwrap())
+            .add_directive("portable_pty=off".parse().unwrap()),
     );
     let tracing = tracing_subscriber::registry().with(console);
     #[cfg(target_os = "macos")]
@@ -1275,6 +1342,8 @@ fn main() {
         open_or_activate_main_window(cx);
     });
 
+    let terminals = Rc::new(std::cell::RefCell::new(terminal::Manager::default()));
+    let terminal_guard = terminals.clone();
     app.run(move |cx| {
         #[cfg(target_os = "macos")]
         mac_icon::apply_dock_icon();
@@ -1323,6 +1392,7 @@ fn main() {
         {
             let sidecar = sidecar_for_run.clone();
             cx.on_app_quit(move |cx| {
+                if let Some(host)=cx.try_global::<MainWindowHost>() {host.terminals.borrow_mut().shutdown();}
                 mark_host_quitting(cx);
                 let runtime = tokio_for_native_quit.take();
                 let sidecar = sidecar.clone();
@@ -1349,6 +1419,7 @@ fn main() {
         #[cfg(target_os = "macos")]
         let (notification_tx, notification_rx) = async_channel::bounded(64);
         cx.set_global(MainWindowHost {
+            terminals, terminal_quit_pending: false,
             rt: rt_handle.clone(),
             sidecar: sidecar_for_run.clone(),
             api: api.clone(),
@@ -1500,13 +1571,11 @@ fn main() {
                         }) {
                             tracing::warn!(error = %err, "main window unavailable during quit");
                             if !view.update(cx, |app, cx| app.confirm_close(cx)) {
-                                mark_host_quitting(cx);
-                                cx.quit();
+                                quit_with_terminals(cx, false);
                             }
                         }
                     } else {
-                        mark_host_quitting(cx);
-                        cx.quit();
+                        quit_with_terminals(cx, false);
                     }
                 });
             });
@@ -1576,12 +1645,10 @@ fn main() {
                                     })
                                     .is_err()
                                 {
-                                    mark_host_quitting(cx);
-                                    cx.quit();
+                                    quit_with_terminals(cx, false);
                                 }
                             } else {
-                                mark_host_quitting(cx);
-                                cx.quit();
+                                quit_with_terminals(cx, false);
                             }
                         });
                     }
@@ -1600,6 +1667,7 @@ fn main() {
         }
     });
 
+    terminal_guard.borrow_mut().shutdown();
     if let Some(handle) = update_loop.take() {
         handle.abort();
     }
@@ -1612,51 +1680,56 @@ fn main() {
     sidecar.shutdown();
 }
 
-#[cfg(target_os = "macos")]
 fn app_key_bindings() -> Vec<KeyBinding> {
-    macos_key_bindings()
-}
-
-#[cfg(not(target_os = "macos"))]
-fn app_key_bindings() -> Vec<KeyBinding> {
-    non_macos_key_bindings()
+    #[cfg(target_os = "macos")]
+    let mut bindings = macos_key_bindings();
+    #[cfg(not(target_os = "macos"))]
+    let mut bindings = non_macos_key_bindings();
+    // Base Root consumes Tab before on_key_down. Only the focused grid owns
+    // completion, back-tab and Ctrl+Tab switching; leave focus traversal intact in other controls.
+    for key in ["tab", "shift-tab", "ctrl-tab", "ctrl-shift-tab"] {
+        bindings.push(KeyBinding::new(key, gpui::NoAction {}, Some("Terminal")));
+    }
+    bindings
 }
 
 #[allow(dead_code)]
 fn macos_key_bindings() -> Vec<KeyBinding> {
+    const NON_TERMINAL: &str = "!Terminal && !TerminalEditor && !TerminalPanel";
     vec![
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-q", HideToTray, None),
         #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-w", CloseToTray, None),
+        KeyBinding::new("cmd-w", CloseToTray, Some(NON_TERMINAL)),
         #[cfg(target_os = "macos")]
         KeyBinding::new("ctrl-cmd-f", ToggleFullscreen, None),
-        KeyBinding::new("cmd-n", NewTask, None),
-        KeyBinding::new("cmd-b", ToggleSidebar, None),
-        KeyBinding::new("cmd-k", FocusTaskSearch, None),
-        KeyBinding::new("cmd-alt-b", ToggleInspector, None),
-        KeyBinding::new("cmd-shift-b", CloseInspector, None),
-        KeyBinding::new("cmd-,", OpenSettings, None),
-        KeyBinding::new("cmd-left", NavigateBack, None),
-        KeyBinding::new("cmd-right", NavigateForward, None),
-        KeyBinding::new("cmd-s", SaveDocument, None),
-        KeyBinding::new("escape", CancelRun, None),
+        KeyBinding::new("cmd-n", NewTask, Some(NON_TERMINAL)),
+        KeyBinding::new("cmd-b", ToggleSidebar, Some(NON_TERMINAL)),
+        KeyBinding::new("cmd-k", FocusTaskSearch, Some(NON_TERMINAL)),
+        KeyBinding::new("cmd-alt-b", ToggleInspector, Some(NON_TERMINAL)),
+        KeyBinding::new("cmd-shift-b", CloseInspector, Some(NON_TERMINAL)),
+        KeyBinding::new("cmd-,", OpenSettings, Some(NON_TERMINAL)),
+        KeyBinding::new("cmd-left", NavigateBack, Some(NON_TERMINAL)),
+        KeyBinding::new("cmd-right", NavigateForward, Some(NON_TERMINAL)),
+        KeyBinding::new("cmd-s", SaveDocument, Some(NON_TERMINAL)),
+        KeyBinding::new("escape", CancelRun, Some(NON_TERMINAL)),
     ]
 }
 
 #[allow(dead_code)]
 fn non_macos_key_bindings() -> Vec<KeyBinding> {
+    const NON_TERMINAL: &str = "!Terminal && !TerminalEditor && !TerminalPanel";
     vec![
-        KeyBinding::new("ctrl-n", NewTask, None),
-        KeyBinding::new("ctrl-b", ToggleSidebar, None),
-        KeyBinding::new("ctrl-k", FocusTaskSearch, None),
-        KeyBinding::new("ctrl-alt-b", ToggleInspector, None),
-        KeyBinding::new("ctrl-shift-b", CloseInspector, None),
-        KeyBinding::new("ctrl-,", OpenSettings, None),
-        KeyBinding::new("alt-left", NavigateBack, None),
-        KeyBinding::new("alt-right", NavigateForward, None),
-        KeyBinding::new("ctrl-s", SaveDocument, None),
-        KeyBinding::new("escape", CancelRun, None),
+        KeyBinding::new("ctrl-n", NewTask, Some(NON_TERMINAL)),
+        KeyBinding::new("ctrl-b", ToggleSidebar, Some(NON_TERMINAL)),
+        KeyBinding::new("ctrl-k", FocusTaskSearch, Some(NON_TERMINAL)),
+        KeyBinding::new("ctrl-alt-b", ToggleInspector, Some(NON_TERMINAL)),
+        KeyBinding::new("ctrl-shift-b", CloseInspector, Some(NON_TERMINAL)),
+        KeyBinding::new("ctrl-,", OpenSettings, Some(NON_TERMINAL)),
+        KeyBinding::new("alt-left", NavigateBack, Some(NON_TERMINAL)),
+        KeyBinding::new("alt-right", NavigateForward, Some(NON_TERMINAL)),
+        KeyBinding::new("ctrl-s", SaveDocument, Some(NON_TERMINAL)),
+        KeyBinding::new("escape", CancelRun, Some(NON_TERMINAL)),
     ]
 }
 

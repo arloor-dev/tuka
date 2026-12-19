@@ -844,6 +844,7 @@ impl TimelinePlanCache {
                                 .aria_label("回复内容")
                                 .w_full()
                                 .child(markdown_view::render_document_block(
+                                    crate::ui::terminal::Reply::new(turn, seg, callbacks),
                                     &id,
                                     doc,
                                     b,

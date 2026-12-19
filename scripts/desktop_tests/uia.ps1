@@ -1,4 +1,4 @@
-﻿param([int]$TestProcess)
+﻿param([int]$TestProcess, [switch]$Terminal)
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 Add-Type -AssemblyName UIAutomationClient
@@ -7,6 +7,29 @@ $element = [System.Windows.Automation.AutomationElement]
 $scope = [System.Windows.Automation.TreeScope]::Descendants
 $owner = New-Object System.Windows.Automation.PropertyCondition($element::ProcessIdProperty, $TestProcess)
 $windows = $element::RootElement.FindAll([System.Windows.Automation.TreeScope]::Children, $owner)
+if ($Terminal) {
+    # Inspect only the single isolated S6 process, never an existing user's Tuka window.
+    for ($i = 0; $i -lt 32; $i++) {
+        $windows = $element::RootElement.FindAll([System.Windows.Automation.TreeScope]::Children, $owner)
+        if ($windows.Count -eq 1) {
+            $missing = @()
+            foreach ($name in @('grid', 'panel', 'paste', 'quote', 'new', 'tab.1', 'close.1')) {
+                $byId = New-Object System.Windows.Automation.PropertyCondition($element::AutomationIdProperty, "tuka.terminal.$name")
+                $node = $windows[0].FindFirst($scope, $byId)
+                if (!$node) { $missing += $name }
+                elseif ($name -eq 'grid' -and !$node.Current.HasKeyboardFocus) {
+                    $missing += 'grid focus'
+                }
+            }
+            if ($missing.Count -eq 0) {
+                Write-Output 'PASS: terminal UIA grid focus, panel and controls'
+                exit 0
+            }
+        }
+        Start-Sleep -Milliseconds 125
+    }
+    throw "Terminal fixture UIA verification failed: $missing"
+}
 if ($windows.Count -ne 2) { throw "Expected 2 fixture windows; got $($windows.Count)" }
 $buttons = New-Object System.Windows.Automation.PropertyCondition($element::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)
 $radio = New-Object System.Windows.Automation.PropertyCondition($element::ControlTypeProperty, [System.Windows.Automation.ControlType]::RadioButton)

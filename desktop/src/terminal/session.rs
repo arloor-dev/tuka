@@ -1,0 +1,824 @@
+use super::{
+    Error, Group, Size,
+    emulator::Emulator,
+    pty::{Pipes, Process},
+};
+use alacritty_terminal::{
+    grid::{Dimensions, Scroll},
+    index::{Column, Line, Point as GridPoint, Side},
+    selection::{Selection, SelectionType},
+    term::TermMode,
+    vte::ansi::{ClearMode, Handler},
+};
+use async_channel::{Receiver, Sender, bounded};
+use std::{
+    io::{Read, Write},
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering::*},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    Starting,
+    Running,
+    Closing,
+    Exited(u32),
+    Failed,
+    Closed,
+}
+impl Status {
+    pub fn live(self) -> bool {
+        matches!(self, Self::Starting | Self::Running | Self::Closing)
+    }
+    pub fn label(self) -> String {
+        match self {
+            Self::Starting => "启动中".into(),
+            Self::Running => "运行中".into(),
+            Self::Closing => "关闭中".into(),
+            Self::Exited(code) => format!("退出 {code}"),
+            Self::Failed => "启动或连接失败".into(),
+            Self::Closed => "已关闭".into(),
+        }
+    }
+}
+struct Batch {
+    bytes: Vec<u8>,
+    epoch: Option<u64>,
+    ack: Option<Sender<Result<(), Error>>>,
+}
+struct State {
+    status: Status,
+    size: Option<Size>,
+    shell: String,
+    notice: Option<Error>,
+    worker: Option<thread::Thread>,
+}
+pub struct Session {
+    pub id: u64,
+    pub group: Group,
+    pub dir: PathBuf,
+    pub grid: Mutex<Option<Emulator>>,
+    state: Mutex<State>,
+    writes: Sender<Batch>,
+    rx: Mutex<Option<Receiver<Batch>>>,
+    stop: AtomicBool,
+    dark: AtomicBool,
+    busy: AtomicBool,
+    watchers: Mutex<Vec<Sender<()>>>,
+}
+impl Session {
+    pub(super) fn new(id: u64, group: Group, dir: PathBuf) -> Arc<Self> {
+        // A slot includes the entire paste (including both markers); at most 32 * 65548 bytes.
+        let (writes, rx) = bounded(32);
+        Arc::new(Self {
+            id,
+            group,
+            dir,
+            grid: Mutex::new(None),
+            state: Mutex::new(State {
+                status: Status::Starting,
+                size: None,
+                shell: "Shell".into(),
+                notice: None,
+                worker: None,
+            }),
+            writes,
+            rx: Mutex::new(Some(rx)),
+            stop: AtomicBool::new(false),
+            dark: AtomicBool::new(true),
+            busy: AtomicBool::new(false),
+            watchers: Mutex::new(vec![]),
+        })
+    }
+    pub fn subscribe(&self) -> Receiver<()> {
+        let (tx, rx) = bounded(1);
+        let mut w = self.watchers.lock().unwrap();
+        w.retain(|s| !s.is_closed());
+        w.push(tx);
+        rx
+    }
+    fn dirty(&self) {
+        self.watchers
+            .lock()
+            .unwrap()
+            .retain(|s| !matches!(s.try_send(()), Err(async_channel::TrySendError::Closed(_))))
+    }
+    pub fn status(&self) -> Status {
+        self.state.lock().unwrap().status
+    }
+    pub fn name(&self) -> String {
+        format!("{} {}", self.state.lock().unwrap().shell, self.id)
+    }
+    pub fn notice(&self) -> Option<Error> {
+        self.state.lock().unwrap().notice
+    }
+    pub fn warn(&self, e: Error) {
+        self.state.lock().unwrap().notice = Some(e);
+        self.dirty()
+    }
+    #[cfg(test)]
+    pub(super) fn mark_exited_for_test(&self, code: u32) {
+        self.state.lock().unwrap().status = Status::Exited(code);
+    }
+    pub fn clear_notice(&self) {
+        if self.state.lock().unwrap().notice.take().is_some() {
+            self.dirty()
+        }
+    }
+    pub fn set_dark(&self, dark: bool) {
+        if self.dark.swap(dark, AcqRel) != dark
+            && let Ok(mut guard) = self.grid.try_lock()
+            && let Some(e) = guard.as_mut()
+        {
+            e.dark = dark;
+        }
+    }
+    pub fn has_foreground_job(&self) -> bool {
+        if !self.status().live() {
+            return false;
+        }
+        self.status() == Status::Starting
+            || self.busy.load(Acquire)
+            || self
+                .mode()
+                .is_ok_and(|(m, _)| m.contains(TermMode::ALT_SCREEN))
+    }
+    pub fn scroll_display(&self, scroll: Scroll) {
+        if let Some(e) = self.grid.lock().unwrap().as_mut() {
+            e.term.scroll_display(scroll);
+            self.dirty()
+        }
+    }
+    pub fn select_all(&self) {
+        if let Some(e) = self.grid.lock().unwrap().as_mut() {
+            let history = e.term.grid().history_size() as i32;
+            let last_line = e.term.grid().screen_lines().saturating_sub(1) as i32;
+            let last_col = e.term.grid().columns().saturating_sub(1);
+            let mut sel = Selection::new(
+                SelectionType::Lines,
+                GridPoint::new(Line(-history), Column(0)),
+                Side::Left,
+            );
+            sel.update(GridPoint::new(Line(last_line), Column(last_col)), Side::Right);
+            e.term.selection = Some(sel);
+            self.dirty()
+        }
+    }
+    pub fn clear_screen_and_history(&self) {
+        let send_ctrl_l = {
+            let mut guard = self.grid.lock().unwrap();
+            let Some(e) = guard.as_mut() else {
+                return;
+            };
+            let alt = e.term.mode().contains(TermMode::ALT_SCREEN);
+            e.term.selection = None;
+            e.term.scroll_display(Scroll::Bottom);
+            if !alt {
+                e.term.clear_screen(ClearMode::Saved);
+                e.term.clear_screen(ClearMode::All);
+            }
+            !alt
+        };
+        self.dirty();
+        if send_ctrl_l && self.status() == Status::Running {
+            let _ = self.enqueue(Batch {
+                bytes: vec![0x0c],
+                epoch: None,
+                ack: None,
+            });
+        }
+    }
+    pub fn closed(&self) -> bool {
+        self.stop.load(Acquire)
+    }
+    pub fn finished_closing(&self) -> bool {
+        self.status() == Status::Closed
+    }
+    pub fn close(&self) {
+        self.stop.store(true, Release);
+        self.writes.close();
+        let mut st = self.state.lock().unwrap();
+        st.status = if st.worker.is_some() && st.status.live() {
+            Status::Closing
+        } else {
+            Status::Closed
+        };
+        if let Some(w) = &st.worker {
+            w.unpark()
+        }
+        drop(st);
+        self.dirty()
+    }
+    // Only explicit open registers a session. The first nonempty layout releases its launch latch.
+    pub fn resize(self: &Arc<Self>, s: Size) {
+        let mut st = self.state.lock().unwrap();
+        if st.size == Some(s) || self.closed() || !st.status.live() {
+            return;
+        }
+        let first = st.size.replace(s).is_none();
+        if first {
+            let session = self.clone();
+            match thread::Builder::new()
+                .name("terminal-control".into())
+                .spawn(move || session.run(s))
+            {
+                Ok(h) => st.worker = Some(h.thread().clone()),
+                Err(_) => {
+                    st.status = Status::Failed;
+                    self.dirty()
+                }
+            }
+        } else if let Some(w) = &st.worker {
+            w.unpark()
+        }
+    }
+    pub fn mode(&self) -> Result<(TermMode, u64), Error> {
+        let guard = self.grid.lock().unwrap();
+        let e = guard.as_ref().ok_or("终端未就绪")?;
+        Ok((*e.term.mode(), e.epoch))
+    }
+    pub fn title(&self) -> String {
+        self.grid
+            .try_lock()
+            .ok()
+            .and_then(|grid| grid.as_ref().map(|e| e.title.clone()))
+            .unwrap_or_default()
+    }
+    pub fn has_selection(&self) -> bool {
+        self.grid.try_lock().ok().is_some_and(|g| {
+            g.as_ref()
+                .is_some_and(|e| e.term.selection.as_ref().is_some_and(|s| !s.is_empty()))
+        })
+    }
+    pub fn selection(&self) -> Option<String> {
+        self.grid
+            .lock()
+            .unwrap()
+            .as_ref()?
+            .term
+            .selection_to_string()
+    }
+    fn enqueue(&self, b: Batch) -> Result<(), Error> {
+        if b.bytes.len() > 65548 {
+            return Err("单次输入过大");
+        }
+        if self.status() != Status::Running {
+            return Err("终端未运行");
+        }
+        self.writes.try_send(b).map_err(|_| "终端输入忙，未写入")
+    }
+    pub fn input(&self, bytes: Vec<u8>) {
+        if let Err(e) = self.enqueue(Batch {
+            bytes,
+            epoch: None,
+            ack: None,
+        }) {
+            self.warn(e)
+        } else {
+            self.bottom()
+        }
+    }
+    fn bottom(&self) {
+        if let Some(e) = self.grid.lock().unwrap().as_mut() {
+            e.term.selection = None;
+            e.term.scroll_display(Scroll::Bottom)
+        }
+        self.dirty()
+    }
+    pub fn submit(&self, bytes: Vec<u8>, epoch: u64) -> Result<Receiver<Result<(), Error>>, Error> {
+        let (tx, rx) = bounded(1);
+        self.enqueue(Batch {
+            bytes,
+            epoch: Some(epoch),
+            ack: Some(tx),
+        })?;
+        self.bottom();
+        Ok(rx)
+    }
+    fn parse(&self, bytes: &[u8]) {
+        let reply = {
+            let mut guard = self.grid.lock().unwrap();
+            let Some(e) = guard.as_mut() else { return };
+            if bytes.is_empty() && !e.sync_due() {
+                return;
+            }
+            e.feed(bytes)
+        };
+        if !reply.is_empty()
+            && self
+                .enqueue(Batch {
+                    bytes: reply,
+                    epoch: None,
+                    ack: None,
+                })
+                .is_err()
+            && !self.closed()
+        {
+            self.warn("终端忙，协议应答未送达")
+        }
+        self.dirty()
+    }
+    fn run(self: Arc<Self>, s: Size) {
+        let result = self.drive(s);
+        self.writes.close();
+        let mut st = self.state.lock().unwrap();
+        st.worker = None;
+        st.status = if self.closed() {
+            Status::Closed
+        } else {
+            match result {
+                Ok(code) => Status::Exited(code),
+                Err(_) => Status::Failed,
+            }
+        };
+        drop(st);
+        if self.closed() {
+            self.grid.lock().unwrap().take();
+        }
+        self.dirty()
+    }
+    fn drive(self: &Arc<Self>, s: Size) -> anyhow::Result<u32> {
+        #[cfg(test)]
+        let exe = std::env::current_exe()?;
+        #[cfg(test)]
+        let args: &[&str] = &[
+            "--exact",
+            "terminal::pty::tests::fixture",
+            "--ignored",
+            "--nocapture",
+        ];
+        #[cfg(all(not(test), not(all(target_os = "macos", feature = "timeline-bench"))))]
+        let exe = super::shell::executable()?;
+        #[cfg(not(test))]
+        let args: &[&str] = if cfg!(windows) {
+            &["-NoLogo"]
+        } else {
+            &["-il"]
+        };
+        #[cfg(all(not(test), target_os = "macos", feature = "timeline-bench"))]
+        let id = self.id.to_string();
+        #[cfg(all(not(test), target_os = "macos", feature = "timeline-bench"))]
+        let (exe, args): (_, &[&str]) = if crate::terminal_lab::active() {
+            anyhow::ensure!(self.dir.starts_with(crate::terminal_lab::home()));
+            (
+                std::env::current_exe()?,
+                &["--timeline-bench", "--pty-child", &id],
+            )
+        } else {
+            (super::shell::executable()?, args)
+        };
+        anyhow::ensure!(!self.closed());
+        let Pipes {
+            mut process,
+            mut reader,
+            mut writer,
+        } = Process::spawn(&self.dir, &exe, args, s)?;
+        let mut em = Emulator::new(s);
+        em.dark = self.dark.load(Acquire);
+        *self.grid.lock().unwrap() = Some(em);
+        {
+            let mut st = self.state.lock().unwrap();
+            anyhow::ensure!(!self.closed());
+            st.status = Status::Running;
+            st.shell = exe
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+        }
+        self.dirty();
+        let rx = self.rx.lock().unwrap().take().unwrap();
+        let this = self.clone();
+        let read = thread::Builder::new()
+            .name("terminal-read".into())
+            .spawn(move || {
+                let mut bytes = [0; 8192];
+                loop {
+                    match reader.read(&mut bytes) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            this.parse(&bytes[..n]);
+                            if cfg!(unix) && this.closed() {
+                                break;
+                            }
+                        }
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                            ) =>
+                        {
+                            continue;
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })?;
+        let this = self.clone();
+        let write = thread::Builder::new()
+            .name("terminal-write".into())
+            .spawn(move || {
+                while let Ok(b) = rx.recv_blocking() {
+                    let res = if this.closed()
+                        || this.writes.is_closed()
+                        || this.status() != Status::Running
+                    {
+                        Err("终端已关闭")
+                    } else if b.epoch.is_some_and(|v| this.mode().map(|m| m.1) != Ok(v)) {
+                        Err("终端模式已变化，未粘入")
+                    } else {
+                        writer
+                            .write_all(&b.bytes)
+                            .map_err(|_| "写入失败，可能已输入部分内容，请检查终端")
+                    };
+                    if let Some(tx) = b.ack {
+                        let _ = tx.try_send(res);
+                    }
+                    if let Err(e) = res {
+                        this.warn(e);
+                        if this.closed() {
+                            break;
+                        }
+                    }
+                }
+            })?;
+        let mut last = s;
+        let mut closing = None;
+        let code = loop {
+            if self.closed() {
+                let since = closing.get_or_insert_with(Instant::now);
+                process.terminate(since.elapsed() > Duration::from_millis(700));
+            }
+            if let Some(code) = process.poll()? {
+                self.busy.store(false, Release);
+                break code;
+            }
+            self.busy.store(process.has_foreground_job(), Release);
+            let size = self.state.lock().unwrap().size.unwrap();
+            if size != last {
+                last = size;
+                if process.resize(size).is_ok() {
+                    self.grid.lock().unwrap().as_mut().unwrap().resize(size);
+                    self.dirty()
+                } else {
+                    self.warn("终端调整大小失败")
+                }
+            }
+            self.parse(&[]);
+            thread::park_timeout(Duration::from_millis(if self.closed() { 20 } else { 100 }));
+        };
+        self.writes.close();
+        drop(process);
+        let start = Instant::now();
+        while !(read.is_finished() && write.is_finished())
+            && start.elapsed() < Duration::from_millis(500)
+        {
+            thread::sleep(Duration::from_millis(5))
+        }
+        if !read.is_finished() || !write.is_finished() {
+            self.warn("终端流尚未完全关闭");
+            anyhow::bail!("PTY stream shutdown timed out")
+        }
+        anyhow::ensure!(read.join().is_ok() && write.join().is_ok());
+        Ok(code)
+    }
+}
+
+#[cfg(feature = "timeline-bench")]
+impl Session {
+    pub fn fixture_burst(&self) {
+        use alacritty_terminal::grid::Dimensions;
+        assert!(self.rx.lock().unwrap().is_some());
+        let block = "\x1b[36m可见输出\x1b[0m\r\n".repeat(100);
+        for i in 0..1000 {
+            self.parse(block.as_bytes());
+            if i % 20 == 0 {
+                thread::sleep(Duration::from_millis(3));
+            }
+        }
+        self.parse(b"END-OF-BURST");
+        let grid = self.grid.lock().unwrap();
+        let term = &grid.as_ref().unwrap().term;
+        assert_eq!(term.grid().history_size(), 5000);
+        assert!(
+            term.renderable_content()
+                .display_iter
+                .map(|c| c.c)
+                .collect::<String>()
+                .contains("END-OF-BURST")
+        );
+    }
+    pub fn fixture(&self) {
+        let size = Size {
+            cols: 96,
+            rows: 20,
+            width: 8,
+            height: 16,
+        };
+        let mut e = Emulator::new(size);
+        e.feed(b"READY\x1b[?2004h");
+        *self.grid.lock().unwrap() = Some(e);
+        let mut st = self.state.lock().unwrap();
+        assert!(st.worker.is_none());
+        st.size = Some(size);
+        st.status = Status::Running;
+    }
+    pub fn take_fixture_input(&self) -> Option<Vec<u8>> {
+        let b = self.rx.lock().unwrap().as_ref()?.try_recv().ok()?;
+        if let Some(ack) = b.ack {
+            ack.try_send(Ok(())).unwrap()
+        }
+        Some(b.bytes)
+    }
+}
+
+#[cfg(test)]
+fn wait_for_grid(s: &Session, marker: &str) -> String {
+    let start = Instant::now();
+    loop {
+        if let Some(e) = s.grid.lock().unwrap().as_ref() {
+            let text = e
+                .term
+                .renderable_content()
+                .display_iter
+                .map(|c| c.c)
+                .collect::<String>();
+            if text.contains(marker) {
+                return text;
+            }
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(40) && s.status().live(),
+            "missing {marker} ({})",
+            s.status().label()
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_system_tui_and_repl() {
+    let dir = std::env::temp_dir().join(format!("tuka 终端 tui {}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    let file = dir.join("sample.txt");
+    std::fs::write(
+        &file,
+        format!("FIRST-ROW\n{}LAST-ROW\n", "body\n".repeat(80)),
+    )
+    .unwrap();
+    let mut manager = super::Manager::default();
+    for name in ["vim", "less", "bc"] {
+        let group = Group("fixture".into(), name.into());
+        let s = manager.open(group, dir.clone()).unwrap();
+        s.resize(super::emulator::TEST_SIZE);
+        wait_for_grid(&s, "READY");
+        s.input(format!("{name}\r").into_bytes());
+        if name == "bc" {
+            s.input(b"123*456\r".to_vec());
+            wait_for_grid(&s, "56088");
+            s.input(b"quit\r".to_vec());
+        } else {
+            wait_for_grid(&s, "FIRST-ROW");
+            assert!(s.mode().unwrap().0.contains(TermMode::ALT_SCREEN), "{name}");
+            s.input(b"G".to_vec());
+            wait_for_grid(&s, "LAST-ROW");
+            s.input(if name == "vim" {
+                b":q!\r".to_vec()
+            } else {
+                b"q".to_vec()
+            });
+        }
+        let start = Instant::now();
+        while s.status().live() {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "{name} did not exit"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            s.status() == Status::Exited(0),
+            "{name}: {}",
+            s.status().label()
+        );
+        assert!(!s.mode().unwrap().0.contains(TermMode::ALT_SCREEN));
+        manager.close(s.id);
+    }
+    std::fs::remove_file(file).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn close_reaps_hup_ignoring_foreground_job() {
+    let dir = std::env::temp_dir().join(format!("tuka 终端 fg {}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut manager = super::Manager::default();
+    let group = Group("fixture".into(), "foreground".into());
+    let s = manager.open(group, dir.canonicalize().unwrap()).unwrap();
+    s.resize(super::emulator::TEST_SIZE);
+    wait_for_grid(&s, "READY");
+    s.input(b"foreground\r".to_vec());
+    let text = wait_for_grid(&s, "END");
+    let (pid, _) = text.split_once("FG").unwrap().1.split_once("END").unwrap();
+    let pid: i32 = pid.parse().unwrap();
+    assert!(pid > 1);
+    assert_eq!(unsafe { libc::getpgid(pid) }, pid);
+    let start = Instant::now();
+    manager.close(s.id);
+    loop {
+        if s.finished_closing() && unsafe { libc::kill(pid, 0) } == -1 {
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ESRCH)
+            );
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "foreground job survived close"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    manager.reap();
+    assert!(manager.tabs.is_empty());
+    assert_eq!(s.notice(), None);
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+#[ignore]
+fn terminal_native_stress() {
+    use alacritty_terminal::grid::Dimensions;
+    let dir = std::env::temp_dir().join(format!("tuka 终端 stress {}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    let mut manager = super::Manager::default();
+    let group = Group("fixture".into(), "stress".into());
+    let mut us = Vec::new();
+    for i in 0..30 {
+        let s = manager.open(group.clone(), dir.clone()).unwrap();
+        let rx = s.subscribe();
+        s.resize(super::emulator::TEST_SIZE);
+        wait_for_grid(&s, "READY");
+        drop(rx);
+        if i == 0 {
+            let start = Instant::now();
+            s.input(b"stress\r".to_vec());
+            wait_for_grid(&s, "STRESS-END");
+            let e = s.grid.lock().unwrap();
+            let history = e.as_ref().unwrap().term.grid().history_size();
+            assert_eq!(history, 5000);
+            println!(
+                "terminal: 100000 lines {:?}, history={history}",
+                start.elapsed()
+            );
+        }
+        assert!(s.watchers.lock().unwrap().iter().all(|w| w.is_closed()));
+        let rx = s.subscribe();
+        let start = Instant::now();
+        s.input(b"ping\r".to_vec());
+        wait_for_grid(&s, "ACK");
+        us.push(start.elapsed().as_micros());
+        assert_eq!(rx.len(), 1);
+        drop(rx);
+        if i % 2 == 0 {
+            s.input(b"exit\r".to_vec());
+            wait_for_grid(&s, "TAIL");
+        } else {
+            s.input(vec![3]);
+        }
+        manager.close(s.id);
+        let start = Instant::now();
+        while !s.finished_closing() {
+            assert!(
+                start.elapsed() < Duration::from_secs(3),
+                "close exceeded 3s"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        manager.reap();
+        assert!(manager.tabs.is_empty());
+    }
+    us.sort();
+    println!(
+        "terminal: 30 sessions, echo p50={}us p95={}us",
+        us[14], us[28]
+    );
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn bounded_writes_late_resize_and_final_wake() {
+    let s = Session::new(
+        1,
+        Group("instance".into(), "group".into()),
+        "fixture".into(),
+    );
+    let wakes = s.subscribe();
+    assert!(s.submit(vec![0], 0).is_err());
+    s.state.lock().unwrap().status = Status::Running;
+    for _ in 0..32 {
+        assert!(s.submit(vec![0; 65548], 0).is_ok());
+    }
+    assert!(s.submit(vec![1], 0).is_err());
+    assert_eq!(wakes.len(), 1);
+    wakes.try_recv().unwrap();
+    s.close();
+    s.close();
+    s.resize(super::emulator::TEST_SIZE);
+    assert!(s.finished_closing());
+    assert!(s.state.lock().unwrap().worker.is_none());
+    assert!(s.grid.lock().unwrap().is_none());
+    assert_eq!(wakes.len(), 1);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn blocked_writer_exit_and_reopen() {
+    let dir = std::env::temp_dir().join(format!("tuka 终端 blocked {}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    let mut m = super::Manager::default();
+    let group = Group("A".into(), dir.to_str().unwrap().into());
+    let s = m.open(group.clone(), dir.clone()).unwrap();
+    s.resize(super::emulator::TEST_SIZE);
+    wait_for_grid(&s, "READY");
+    let (mode, old) = s.mode().unwrap();
+    s.input(b"toggle\r".to_vec());
+    wait_for_grid(&s, "TOGGLED");
+    let (new, epoch) = s.mode().unwrap();
+    assert_eq!(mode, new);
+    assert_ne!(epoch, old);
+    let ack = s.submit(b"stale".to_vec(), old).unwrap();
+    assert_eq!(ack.recv_blocking().unwrap(), Err("终端模式已变化，未粘入"));
+    s.input(b"block\r".to_vec());
+    wait_for_grid(&s, "BLOCKED");
+    let mut pending = vec![];
+    for _ in 0..40 {
+        match s.submit(vec![b'x'; 65536], epoch) {
+            Ok(rx) => pending.push(rx),
+            Err(e) => {
+                assert_eq!(e, "终端输入忙，未写入");
+                break;
+            }
+        }
+    }
+    assert!((32..=33).contains(&pending.len()));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while s.status().live() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(s.status() == Status::Exited(0));
+    assert!(
+        pending
+            .iter()
+            .all(|rx| !matches!(rx.try_recv(), Ok(Ok(()))))
+    );
+    assert!(s.notice().is_some());
+    // Exited tab s does not consume a live slot: other groups can still open MAX_LIVE_TABS live tabs.
+    for i in 0..super::MAX_LIVE_TABS {
+        let g = Group(format!("C{}", i / super::MAX_TABS_PER_GROUP), group.1.clone());
+        m.open(g, dir.clone()).unwrap();
+    }
+    assert!(m.open(group.clone(), dir.clone()).is_err());
+    // Closing one live tab frees a live slot for reopening in `group`.
+    let live_id = m.tabs.iter().find(|t| t.id != s.id && t.status().live()).unwrap().id;
+    m.close(live_id);
+    m.close(s.id);
+    let fresh = m.open(group, dir.clone()).unwrap();
+    fresh.resize(super::emulator::TEST_SIZE);
+    wait_for_grid(&fresh, "READY");
+    fresh.input(b"ping\r".to_vec());
+    wait_for_grid(&fresh, "ACK");
+    assert_ne!(fresh.id, s.id);
+    // Positive control: the fixture really observes terminated lines. Leave the
+    // second copy in the line discipline, where a spurious CR would release it.
+    fresh.input(b"sentinel\r".to_vec());
+    wait_for_grid(&fresh, "FIRED");
+    let marker = dir.join("sentinel-fired");
+    std::fs::remove_file(&marker).unwrap();
+    let (_, epoch) = fresh.mode().unwrap();
+    fresh
+        .submit(b"sentinel".to_vec(), epoch)
+        .unwrap()
+        .recv_blocking()
+        .unwrap()
+        .unwrap();
+    m.shutdown();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !fresh.finished_closing() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!marker.exists(), "close delivered an unfinished line");
+    std::fs::remove_dir(dir).unwrap();
+}

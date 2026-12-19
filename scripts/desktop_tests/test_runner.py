@@ -31,6 +31,14 @@ class Matrix(unittest.TestCase):
         self.assertEqual('all', args.platform)
         self.assertEqual(['driver', 'workspace'], plan(args, 'macos'))
 
+    def test_local_pty_is_opt_in(self):
+        args = parse('regression --platform macos --local-macmini --suite terminal-pty'.split())
+        self.assertEqual(['terminal-pty'], plan(args, 'macos'))
+        self.assertNotIn('terminal-pty', plan(parse(['full']), 'macos'))
+        for flags in ('--local-macmini', '--suite terminal-pty', '--platform windows --suite terminal-pty'):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                parse(['regression', *flags.split()])
+
     def test_select(self):
         args = parse(['regression', '--suite', 'selection', 'accessibility', 'selection'])
         for platform, last in [('macos', 'ax'), ('windows', 'uia')]:
@@ -65,6 +73,45 @@ class Matrix(unittest.TestCase):
 
 
 class Replay(unittest.TestCase):
+    def test_build_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'candidate-bin'
+            path.write_bytes(b'abc')
+            digest = 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'
+            self.assertEqual(digest, metrics.verify_binary(path, digest))
+            path.write_bytes(b'abd')
+            with self.assertRaises(ValueError):
+                metrics.verify_binary(path, digest)
+
+    def test_terminal(self):
+        self.assertEqual(['terminal'], plan(parse(['regression', '--suite', 'terminal']), 'windows'))
+        env = replay_env('terminal')
+        self.assertEqual(('S6', '1', 'terminal'), tuple(env['TUKA_BENCH_' + k] for k in ('SCENE', 'WORKSPACE', 'VERIFY')))
+        marker = 'PASS: terminal, focus, workspace, staging, quote, cleanup'
+        counts = '\nterminal: 100000 lines in 232ms, grid renders=11, workspace renders=9, timeline renders=0'
+        validate('terminal', 0, marker + counts)
+        with self.assertRaises(AssertionError):
+            validate('terminal', 0, marker + counts, macos=True)
+        validate('terminal', 0, marker + counts + '\nPASS: terminal AX grid, panel and controls', macos=True)
+        with self.assertRaises(AssertionError):
+            validate('terminal', 0, marker + counts.replace('renders=11', 'renders=0'))
+        with self.assertRaises(RuntimeError):
+            validate('terminal', 1, marker)
+        with self.assertRaises(AssertionError):
+            validate('terminal', 0, 'PASS: wheel, stream anchor, scrollbar, jump')
+
+    def test_real_pty_needs_every_stage(self):
+        for case, stages in [('pty-input', 'routing preview keys paste quote clipboard quote-limits '
+                              'divider-true divider-false sources replaced groups cmd-w closed'),
+                             ('pty-window', 'restored cancelled reaped pty-window'),
+                             ('pty-tray', 'restored cancelled reaped pty-tray')]:
+            log = '\n'.join('PASS: PTY ' + s for s in stages.split())
+            validate(case, 0, log)
+            for bad in [log.replace(line, '') for line in log.splitlines()] + [
+                    log + '\nterminal shutdown deadline exceeded']:
+                with self.assertRaises(AssertionError):
+                    validate(case, 0, bad)
+
     def test_presence_flags(self):
         self.assertNotIn('TUKA_BENCH_WORKSPACE', replay_env('panes'))
         self.assertNotIn('TUKA_BENCH_AX', replay_env('workspace'))
