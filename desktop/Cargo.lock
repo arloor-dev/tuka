@@ -8302,6 +8302,7 @@ dependencies = [
  "tracing-subscriber",
  "tray-icon",
  "unicode-segmentation",
+ "unicode-width",
  "usvg",
  "windows-registry 0.101.0",
  "windows-sys 0.61.2",

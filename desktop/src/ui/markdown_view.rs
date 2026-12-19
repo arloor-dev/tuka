@@ -1253,11 +1253,12 @@ impl RenderOnce for CodeBlockCard {
                         .text_size(typography::CODE)
                         .line_height(typography::CODE_LINE_HEIGHT)
                         .font_family(theme.mono_font_family.clone())
+                        .font_features(gpui::FontFeatures::disable_ligatures())
                         .text_color(theme.foreground)
                         .whitespace_nowrap()
                         .child(
                             SelectableRichText::new(named_id(code_sel_id), code.clone())
-                                .with_highlights(highlights),
+                                .with_code_highlights(highlights),
                         )
                         .into_any_element(),
                 }

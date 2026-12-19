@@ -29,7 +29,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -58,6 +57,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -528,25 +528,19 @@ internal fun NativeMarkdownCodeBlock(
             thickness = 1.dp,
             color = CODE_BLOCK_BORDER,
         )
-        SelectionContainer {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(horizontalScrollState),
-            ) {
-                Text(
-                    text = codeBlock.code,
-                    color = CODE_BLOCK_TEXT,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = MaterialTheme.typography.bodySmall.fontSize,
-                    lineHeight = MaterialTheme.typography.bodySmall.lineHeight,
-                    softWrap = false,
-                    modifier = Modifier.padding(
-                        horizontal = 14.dp,
-                        vertical = 12.dp,
-                    ),
-                )
-            }
+        val style = MaterialTheme.typography.bodySmall
+        val fontPx = with(LocalDensity.current) { style.fontSize.toPx() }
+        val linePx = with(LocalDensity.current) { style.lineHeight.toPx() }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(horizontalScrollState),
+        ) {
+            AndroidView(
+                factory = { CodeGridView(it).apply { setTextColor(CODE_BLOCK_TEXT.toArgb()) } },
+                update = { it.bind(codeBlock.code, fontPx, linePx) },
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+            )
         }
     }
 }

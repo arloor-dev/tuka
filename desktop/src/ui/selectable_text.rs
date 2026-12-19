@@ -18,6 +18,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
 
+mod code_grid;
+use code_grid::CodeGrid;
+
 #[derive(Default)]
 struct LinkState {
     pressed: RefCell<Option<(Point<Pixels>, String)>>,
@@ -612,6 +615,8 @@ pub struct SelectableRichText {
     id: ElementId,
     text: SharedString,
     styled_text: StyledText,
+    code_highlights: Option<Vec<(Range<usize>, HighlightStyle)>>,
+    grid: Option<Rc<CodeGrid>>,
     links: Vec<(Range<usize>, String)>,
     workspace_root: String,
     document_order: u64,
@@ -632,6 +637,8 @@ impl SelectableRichText {
         Self {
             id: id.into(),
             styled_text: StyledText::new(text.clone()),
+            code_highlights: None,
+            grid: None,
             text,
             links: Vec::new(),
             workspace_root: String::new(),
@@ -652,6 +659,18 @@ impl SelectableRichText {
         highlights: impl IntoIterator<Item = (Range<usize>, HighlightStyle)>,
     ) -> Self {
         self.styled_text = self.styled_text.with_highlights(highlights);
+        self
+    }
+
+    pub(super) fn with_code_highlights(
+        mut self,
+        highlights: impl IntoIterator<Item = (Range<usize>, HighlightStyle)>,
+    ) -> Self {
+        // Ordinary ASCII already fits the mono face. Keep GPUI's native fast path.
+        if self.text.is_ascii() && !self.text.contains('\t') {
+            return self.with_highlights(highlights);
+        }
+        self.code_highlights = Some(highlights.into_iter().collect());
         self
     }
 
@@ -721,10 +740,14 @@ pub(super) struct TableClicks(Rc<RefCell<Vec<AlignedTarget>>>);
 
 struct AlignedTarget {
     hitbox: HitboxId,
-    layout: TextLayout,
-    align: TextAlign,
+    layout: ClickLayout,
     text: SharedString,
     state: Rc<SelectableRichLayoutState>,
+}
+
+enum ClickLayout {
+    Text(TextLayout, TextAlign),
+    Grid(Rc<CodeGrid>, Bounds<Pixels>),
 }
 
 impl TableClicks {
@@ -753,7 +776,10 @@ impl TableClicks {
                 return;
             }
             gpui_base::GlobalState::suppress_text_selection(cx);
-            let lines = layout_lines(&target.layout, target.align);
+            let lines = match &target.layout {
+                ClickLayout::Text(layout, align) => layout_lines(layout, *align),
+                ClickLayout::Grid(grid, bounds) => grid.visual_lines(*bounds),
+            };
             if let Some(range) =
                 click_range(&target.text, &lines, event.position, event.click_count)
                 && let Some(slice) = target.text.get(range.clone())
@@ -1066,6 +1092,24 @@ impl Element for SelectableRichText {
         } else {
             window.with_element_state(global_id.expect("stable text id"), build)
         };
+        if let Some(highlights) = self.code_highlights.take() {
+            let grid = CodeGrid::layout(
+                global_id.expect("stable code id"),
+                &self.text,
+                highlights,
+                window,
+            );
+            let size = grid.size;
+            self.grid = Some(grid);
+            return (
+                window.request_keyed_measured_layout(
+                    Default::default(),
+                    size,
+                    move |_, _, _, _| size,
+                ),
+                state,
+            );
+        }
         let (layout_id, ()) = self
             .styled_text
             .request_layout(global_id, inspector_id, window, cx);
@@ -1081,8 +1125,10 @@ impl Element for SelectableRichText {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        self.styled_text
-            .prepaint(global_id, inspector_id, bounds, &mut (), window, cx);
+        if self.grid.is_none() {
+            self.styled_text
+                .prepaint(global_id, inspector_id, bounds, &mut (), window, cx);
+        }
         let layout = self.styled_text.layout();
         let align = window.text_style().text_align;
         // The table cell's overflow mask includes its padding and is clipped by
@@ -1123,11 +1169,17 @@ impl Element for SelectableRichText {
             .has_local_selection(cx)
             .then(|| state.local.get())
             .flatten();
-        let height = layout.line_height();
+        let height = self
+            .grid
+            .as_ref()
+            .map_or_else(|| layout.line_height(), |grid| grid.height);
         // Selection needs geometry immediately. Pointer-only interactions use
         // the same shaped layout lazily, not a visual row array on every draw.
         let mut lines = if snapshot.is_some() || select_all || local.is_some() {
-            layout_lines(layout, align)
+            self.grid.as_ref().map_or_else(
+                || layout_lines(layout, align),
+                |grid| grid.visual_lines(bounds),
+            )
         } else {
             VisualLines::new()
         };
@@ -1178,7 +1230,7 @@ impl Element for SelectableRichText {
         }
         // GPUI Base uses these runs for native multi-click gestures. Its hit
         // testing assumes left alignment; other alignments are handled below.
-        if align == TextAlign::Left {
+        if align == TextAlign::Left && self.grid.is_none() {
             state.handle.update_runs(
                 &[
                     TextSelectionRun::new(self.text.clone(), layout.clone(), bounds)
@@ -1193,7 +1245,7 @@ impl Element for SelectableRichText {
             Some(local.start..local.end)
         } else if let Some(snapshot) = snapshot
             && let Some(points) = snapshot.window_points()
-            && layout.len() == self.text.len()
+            && (self.grid.is_some() || layout.len() == self.text.len())
         {
             selection_range(
                 &lines,
@@ -1233,7 +1285,7 @@ impl Element for SelectableRichText {
         &mut self,
         _global_id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
-        _bounds: Bounds<Pixels>,
+        bounds: Bounds<Pixels>,
         state: &mut Self::RequestLayoutState,
         prepaint: &mut Self::PrepaintState,
         window: &mut Window,
@@ -1241,6 +1293,22 @@ impl Element for SelectableRichText {
     ) {
         let layout = self.styled_text.layout();
         let color = self.selection_color.unwrap_or_else(|| cx.theme().selection);
+        let hitbox = &prepaint.hitbox;
+        if let Some(grid) = &self.grid {
+            Self::paint_selection(&prepaint.quads, color, window);
+            grid.paint(bounds, window, cx);
+            TableClicks::default().register(
+                AlignedTarget {
+                    hitbox: hitbox.id,
+                    layout: ClickLayout::Grid(grid.clone(), bounds),
+                    text: self.text.clone(),
+                    state: state.clone(),
+                },
+                window,
+            );
+            window.set_cursor_style(CursorStyle::IBeam, hitbox);
+            return;
+        }
         // Keep inline code backgrounds beneath the selection and glyphs above it.
         layout
             .paint_background(window, cx)
@@ -1250,13 +1318,11 @@ impl Element for SelectableRichText {
             .paint_foreground(window, cx)
             .expect("text layout has been prepainted");
 
-        let hitbox = &prepaint.hitbox;
         let align = window.text_style().text_align;
         if align != TextAlign::Left && self.text.len() == layout.len() {
             let target = AlignedTarget {
                 hitbox: hitbox.id,
-                layout: layout.clone(),
-                align,
+                layout: ClickLayout::Text(layout.clone(), align),
                 text: self.text.clone(),
                 state: state.clone(),
             };
@@ -1437,6 +1503,39 @@ mod tests {
             });
         }
         Arc::new(line)
+    }
+
+    #[test]
+    fn code_grid_keeps_borders_and_selection_on_display_columns() {
+        let cell = px(8.25);
+        for row in [
+            "┌────────────┐",
+            "│宿舍（8床） │",
+            "│公共厕所    │",
+            "│A\t餐厅     │",
+            "│e\u{301} 👨‍💻        │",
+            "│↑ 向上探索  │",
+        ] {
+            let source = wrapped(row, 100);
+            let snapped = code_grid::snap_line(row, &source.unwrapped_layout, cell);
+            assert_eq!(snapped.width, cell * 14., "{row}");
+            assert_eq!(snapped.x_for_index(row.len() - 3), cell * 13., "{row}");
+            assert_eq!(
+                source.unwrapped_layout.width,
+                px(row.chars().count() as f32 * 10.)
+            );
+            let lines = visual_lines(
+                &[Arc::new(gpui::WrappedLineLayout {
+                    unwrapped_layout: snapped,
+                    ..Default::default()
+                })],
+                Bounds::default(),
+                px(20.),
+                TextAlign::Left,
+            );
+            let range = click_range(row, &lines, point(cell * 13.5, px(10.)), 2).unwrap();
+            assert_eq!(&row[range], &row[row.len() - 3..]);
+        }
     }
 
     #[test]
