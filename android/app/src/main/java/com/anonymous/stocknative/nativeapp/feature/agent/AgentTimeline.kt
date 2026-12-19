@@ -107,7 +107,9 @@ internal data class ActivitySummary(
         }
 }
 
-internal fun activityToolLabel(name: String?): String = when (name?.trim()) {
+internal fun activityToolLabel(name: String?, execution: ToolExecution? = null): String = when (name?.trim()) {
+    "mcp_search" -> if (execution != null && toolCallPreview(execution).isEmpty()) "查看 MCP 服务" else "搜索 MCP 工具"
+    "mcp_call" -> "调用 MCP"
     "read_artifact" -> "读取工作产物"
     "update_todos" -> "更新任务清单"
     "Read" -> "读取文件"
@@ -162,6 +164,20 @@ internal fun toolExecutionIsInterrupted(execution: ToolExecution): Boolean {
     return err.startsWith("interrupted:")
 }
 
+internal fun toolExecutionOutcomeUnknown(execution: ToolExecution): Boolean {
+    if (toolExecutionIsInterrupted(execution)) return false
+    val name = execution.call?.name ?: execution.result?.name
+    if (name != "mcp_call" && name != "mcp_search") return false
+    return execution.result?.result.asObject()?.stringField("error_code") == "outcome_unknown"
+}
+
+internal fun toolExecutionHasWarnings(execution: ToolExecution): Boolean {
+    val name = execution.call?.name ?: execution.result?.name
+    if (name != "mcp_search") return false
+    val warnings = execution.result?.result.asObject()?.get("warnings") as? JsonArray
+    return warnings != null && warnings.isNotEmpty()
+}
+
 internal fun toolExecutionHasError(execution: ToolExecution): Boolean {
     if (toolExecutionIsInterrupted(execution)) return false
     val resObj = execution.result?.result.asObject() ?: return false
@@ -212,7 +228,20 @@ internal fun cleanShellPreview(raw: String): String {
 
 internal fun toolCallPreview(execution: ToolExecution, maxChars: Int = 64): String {
     val argsObj = execution.call?.args.asObject()
-    if ((execution.call?.name ?: execution.result?.name) == "read_artifact") {
+    val name = execution.call?.name ?: execution.result?.name
+    if (name == "mcp_call" || name == "mcp_search") {
+        val result = execution.result?.result.asObject()
+        val keys = if (name == "mcp_call") listOf("server", "name") else listOf("server", "query", "name")
+        val values = keys.mapNotNull { argsObj?.stringField(it) ?: result?.stringField(it) }
+            .filter { it.isNotBlank() }
+        val parts = if (result?.stringField("error_code") == "outcome_unknown") {
+            listOf("结果未知") + values
+        } else {
+            values
+        }
+        return parts.joinToString(" · ").replace(Regex("\\s+"), " ").trim().take(maxChars)
+    }
+    if (name == "read_artifact") {
         return if (argsObj?.stringField("type")?.trim() == "walkthrough") "完工说明" else "实施方案"
     }
     if (argsObj == null) return ""
@@ -251,7 +280,7 @@ internal fun summarizeActivity(steps: List<ActivityStep>, running: Boolean): Act
             is ActivityStep.ToolCall -> {
                 toolCallCount += 1
                 val toolName = step.execution.call?.name ?: step.execution.result?.name
-                val label = activityToolLabel(toolName)
+                val label = activityToolLabel(toolName, step.execution)
                 counts[label] = (counts[label] ?: 0) + 1
                 val completed = step.execution.result != null
                 if (toolExecutionIsInterrupted(step.execution) || (!completed && !running)) {

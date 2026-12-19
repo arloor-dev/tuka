@@ -32,7 +32,7 @@ class ComposerMenuTest {
         rule.setContent {
             StockNativeTheme {
                 AgentChatContent(
-                    uiState = state(), authenticating = false, onLogin = { _, _ -> },
+                    uiState = state(),
                     onOpenDrawer = {}, onOpenTargetManager = {}, onRetryConnection = {},
                     onNewChat = {}, onConsumePendingPrompt = {}, onSend = { _, _ -> error("unexpected send") },
                     onStop = {},

@@ -92,6 +92,7 @@ mod directory_picker;
 #[cfg(all(debug_assertions, feature = "ui-driver"))]
 mod driver;
 mod instances;
+mod mcp;
 mod quick_search;
 mod quote;
 mod terminals;
@@ -316,6 +317,7 @@ pub struct TukaApp {
     preferences_save: Option<gpui::Task<()>>,
 
     active_page: ActivePage,
+    mcp_panel: mcp::Panel,
     settings_tab: SettingsTab,
     macos_permissions: MacOsPermissionStatus,
     floating_bar_generation: u64,
@@ -807,6 +809,7 @@ impl TukaApp {
             window_handle: window.window_handle(),
             opened_at: Instant::now(),
             active_page: ActivePage::Chat,
+            mcp_panel: Default::default(),
             settings_tab: SettingsTab::Models,
             macos_permissions: macos_permissions::check_permissions(),
             floating_bar_generation: 0,
@@ -1344,6 +1347,7 @@ impl TukaApp {
     }
 
     fn clear_remote_sensitive(&mut self) {
+        self.mcp_panel.clear();
         self.remote_sensitive_generation = self.remote_sensitive_generation.wrapping_add(1);
         self.invalidate_pairing();
     }
@@ -3721,6 +3725,7 @@ impl TukaApp {
                     || self.settings_inputs.sched_time.read(cx).value().as_str() != "09:00"
                     || self.schedule_draft_kind != "daily"
             }
+            SettingsTab::Mcp => self.mcp_panel.has_unsaved_edit(cx),
             SettingsTab::Browser | SettingsTab::Workspace => false,
         }
     }
@@ -3798,6 +3803,7 @@ impl TukaApp {
                 self.discard_memory_edit(window, cx);
             }
             SettingsTab::Schedules => self.reset_schedule_form(window, cx),
+            SettingsTab::Mcp => self.mcp_panel.clear(),
             SettingsTab::Browser | SettingsTab::Workspace => {}
         }
     }
@@ -3869,6 +3875,7 @@ impl TukaApp {
         if self.confirm_discard(|this, window, cx| this.return_to_chat(window, cx), cx) {
             return;
         }
+        self.mcp_panel.clear();
         self.active_page = ActivePage::Chat;
         let entry = if self.current_vm.session_id.is_empty() {
             NavEntry::Home {
@@ -4316,7 +4323,9 @@ impl TukaApp {
             self.prefill_provider_models(cx);
             self.refresh_models(cx);
         }
-        if tab == SettingsTab::Memory {
+        if tab == SettingsTab::Mcp {
+            self.mcp_request("list", "", "", String::new(), String::new(), 0, cx);
+        } else if tab == SettingsTab::Memory {
             self.memory_workspace
                 .list_scroll
                 .set_offset(gpui::point(px(0.), px(0.)));
@@ -4878,6 +4887,7 @@ impl TukaApp {
         self.activity_overrides.clear();
         self.timeline_plan_cache = Default::default();
         self.follow_output = true;
+        self.mcp_panel.clear();
         self.active_page = ActivePage::Chat;
         self.current_vm = SessionViewModel::default();
         self.chat_models.restore(None);
@@ -4918,6 +4928,7 @@ impl TukaApp {
         if self.confirm_discard(move |this, _, cx| this.load_session(target.clone(), cx), cx) {
             return;
         }
+        self.mcp_panel.clear();
         self.active_page = ActivePage::Chat;
         self.diff_fullscreen = false;
         self.cancel_pending_viewer_open();
@@ -9359,6 +9370,7 @@ impl TukaApp {
         self.project_edit_id = id;
         self.project_roots = roots;
         self.pending_project_name = Some(name);
+        self.mcp_panel.clear();
         self.active_page = ActivePage::Projects;
         cx.notify();
     }
@@ -18329,6 +18341,7 @@ impl TukaApp {
                     .detach();
                 },
             ),
+            SettingsTab::Mcp => self.render_mcp(cx),
             SettingsTab::Browser => {
                 let data_dir = self.api.endpoint().data_dir;
                 render_browser_panel(

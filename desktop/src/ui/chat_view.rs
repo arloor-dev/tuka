@@ -695,8 +695,60 @@ fn activity_group_key(session_id: &str, first: ActivitySegmentRef, turn: &Displa
     }
 }
 
+fn is_mcp_outcome_unknown(tc: &ToolCallItem) -> bool {
+    matches!(tc.name.as_str(), "mcp_call" | "mcp_search")
+        && res_str(tc, "error_code") == "outcome_unknown"
+}
+
+fn mcp_has_warnings(tc: &ToolCallItem) -> bool {
+    tc.name == "mcp_search"
+        && tc
+            .result
+            .as_ref()
+            .and_then(|r| r.get("warnings"))
+            .and_then(|w| w.as_array())
+            .is_some_and(|arr| !arr.is_empty())
+}
+
+fn mcp_preview(tc: &ToolCallItem) -> Option<String> {
+    let keys: &[&str] = match tc.name.as_str() {
+        "mcp_search" => &["server", "query", "name"],
+        "mcp_call" => &["server", "name"],
+        _ => return None,
+    };
+    let mut fields: Vec<_> = keys
+        .iter()
+        .map(|k| {
+            let arg = arg_str(tc, k);
+            if arg.is_empty() { res_str(tc, k) } else { arg }
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+    if res_str(tc, "error_code") == "outcome_unknown" {
+        fields.insert(0, "结果未知");
+    }
+    Some(
+        fields
+            .join(" · ")
+            .replace(['\r', '\n'], " ")
+            .chars()
+            .take(96)
+            .collect(),
+    )
+}
+
+fn tool_label(tc: &ToolCallItem) -> &str {
+    if tc.name == "mcp_search" && mcp_preview(tc).is_some_and(|p| p.is_empty()) {
+        "查看 MCP 服务"
+    } else {
+        activity_tool_label(&tc.name)
+    }
+}
+
 fn activity_tool_label(name: &str) -> &str {
     match name {
+        "mcp_search" => "搜索 MCP 工具",
+        "mcp_call" => "调用 MCP",
         "Read" => "读取文件",
         "Write" => "写入文件",
         "Edit" => "编辑文件",
@@ -774,6 +826,7 @@ fn format_patch_files_summary(patch_files: &[PatchFile]) -> String {
 fn activity_live_tool_line(tc: &ToolCallItem, active: bool) -> ActivityLiveLine {
     let is_err = !active && tool_result_has_error(tc);
     let (verb, default_icon, is_mono) = match tc.name.as_str() {
+        "mcp_search" | "mcp_call" => (tool_label(tc), IconName::Wrench, false),
         "Read" => ("读取", IconName::FileText, true),
         "Write" => ("写入", IconName::FilePlus, true),
         "Edit" => ("编辑", IconName::FilePen, true),
@@ -790,7 +843,9 @@ fn activity_live_tool_line(tc: &ToolCallItem, active: bool) -> ActivityLiveLine 
         "read_artifact" => ("读取产物", IconName::FileText, false),
         other => (other, IconName::Wrench, true),
     };
-    let detail = if !tc.patch_files.is_empty() {
+    let detail = if let Some(preview) = mcp_preview(tc) {
+        preview
+    } else if !tc.patch_files.is_empty() {
         format_patch_files_summary(&tc.patch_files)
     } else if tc.name == "read_artifact" {
         if arg_str(tc, "type").trim() == "walkthrough" {
@@ -884,8 +939,10 @@ impl ActivityStep<'_> {
             Self::Hosted(ht) => format!("正在{}", activity_tool_label(&ht.name)),
             Self::Tool(_) if self.waiting_for_user() => "等待你的回复".into(),
             Self::Tool(tc) => {
-                let label = activity_tool_label(&tc.name);
-                let preview = if tc.name == "update_todos" {
+                let label = tool_label(tc);
+                let preview = if let Some(preview) = mcp_preview(tc) {
+                    preview
+                } else if tc.name == "update_todos" {
                     todo_tool_progress(tc)
                 } else {
                     let target = ["command", "path", "pattern", "name", "query"]
@@ -1024,7 +1081,7 @@ impl<'a> ActivitySummary<'a> {
                             continue;
                         }
                         visible = true;
-                        summary.count(activity_tool_label(&tc.name));
+                        summary.count(tool_label(tc));
                         summary.stopped +=
                             usize::from(tc.is_interrupted_result() || (!tc.completed && !running));
                         if running {
@@ -3860,8 +3917,12 @@ fn tool_status_spoken(tc: &ToolCallItem, is_error: bool) -> &'static str {
         "运行中"
     } else if tc.is_interrupted_result() {
         "已停止"
+    } else if is_mcp_outcome_unknown(tc) {
+        "结果未知"
     } else if is_error {
         "执行失败"
+    } else if mcp_has_warnings(tc) {
+        "部分告警"
     } else {
         "已完成"
     }
@@ -4527,6 +4588,7 @@ fn render_semantic_tool_card(
     if !is_open && (tc.name != "Edit" || is_err) {
         let theme = cx.theme();
         let (action, icon_name, icon_color, is_mono) = match tc.name.as_str() {
+            "mcp_search" | "mcp_call" => (tool_label(tc), IconName::Wrench, theme.info, false),
             "Read" => ("读取", IconName::FileText, theme.info, true),
             "Write" => ("写入", IconName::FilePlus, theme.success, true),
             "Edit" => ("编辑", IconName::FilePen, theme.warning, true),
@@ -4549,7 +4611,9 @@ fn render_semantic_tool_card(
             .map(|k| arg_str(tc, k))
             .find(|v| !v.is_empty())
             .unwrap_or("");
-        let target: std::borrow::Cow<'_, str> = if tc.name == "update_todos" {
+        let target: std::borrow::Cow<'_, str> = if let Some(preview) = mcp_preview(tc) {
+            preview.into()
+        } else if tc.name == "update_todos" {
             todo_tool_progress(tc).into()
         } else if tc.name == "read_artifact" {
             if arg_str(tc, "type").trim() == "walkthrough" {
@@ -4581,7 +4645,11 @@ fn render_semantic_tool_card(
         let activate = move |cx: &mut App| toggle(key.clone(), cx);
         let key_activate = activate.clone();
         let ring = theme.ring;
-        let hover = if is_err {
+        let outcome_unknown = is_mcp_outcome_unknown(tc);
+        let has_warnings = !is_err && mcp_has_warnings(tc);
+        let hover = if outcome_unknown {
+            theme.warning.opacity(0.14)
+        } else if is_err {
             theme.danger.opacity(0.12)
         } else {
             theme.secondary.opacity(0.75)
@@ -4591,7 +4659,9 @@ fn render_semantic_tool_card(
             .min_w_0()
             .truncate()
             .text_xs()
-            .text_color(if is_err {
+            .text_color(if outcome_unknown {
+                theme.warning
+            } else if is_err {
                 theme.danger.opacity(0.9)
             } else {
                 theme.muted_foreground
@@ -4615,7 +4685,9 @@ fn render_semantic_tool_card(
             .rounded_md()
             .border_1()
             .border_color(theme.transparent)
-            .bg(if is_err {
+            .bg(if outcome_unknown {
+                theme.warning.opacity(0.08)
+            } else if is_err {
                 theme.danger.opacity(0.06)
             } else {
                 theme.transparent
@@ -4635,7 +4707,9 @@ fn render_semantic_tool_card(
                     .xsmall()
                     .text_color(theme.muted_foreground),
             )
-            .child(Icon::new(icon_name).xsmall().text_color(if is_err {
+            .child(Icon::new(icon_name).xsmall().text_color(if outcome_unknown {
+                theme.warning
+            } else if is_err {
                 theme.danger
             } else {
                 icon_color
@@ -4660,6 +4734,20 @@ fn render_semantic_tool_card(
                     .text_color(theme.muted_foreground)
                     .child(status)
                     .into_any_element()
+            } else if outcome_unknown {
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_1()
+                    .px_1p5()
+                    .py_px()
+                    .rounded_sm()
+                    .bg(theme.warning.opacity(0.16))
+                    .text_xs()
+                    .text_color(theme.warning)
+                    .child(Icon::new(IconName::TriangleAlert).xsmall())
+                    .child("结果未知")
+                    .into_any_element()
             } else if is_err {
                 h_flex()
                     .flex_shrink_0()
@@ -4673,6 +4761,20 @@ fn render_semantic_tool_card(
                     .text_color(theme.danger)
                     .child(Icon::new(IconName::CircleAlert).xsmall())
                     .child("失败")
+                    .into_any_element()
+            } else if has_warnings {
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_1()
+                    .px_1p5()
+                    .py_px()
+                    .rounded_sm()
+                    .bg(theme.warning.opacity(0.14))
+                    .text_xs()
+                    .text_color(theme.warning)
+                    .child(Icon::new(IconName::TriangleAlert).xsmall())
+                    .child("部分告警")
                     .into_any_element()
             } else {
                 render_tool_status_badge(tc, false, running, cx)
@@ -4723,10 +4825,38 @@ fn render_tool_status_badge(
             .child("已停止")
             .into_any_element();
     }
+    if is_mcp_outcome_unknown(tc) {
+        return h_flex()
+            .items_center()
+            .gap_1()
+            .px_1p5()
+            .py_px()
+            .rounded_full()
+            .bg(theme.warning.opacity(0.16))
+            .text_xs()
+            .text_color(theme.warning)
+            .child(Icon::new(IconName::TriangleAlert).xsmall())
+            .child("结果未知")
+            .into_any_element();
+    }
     if is_error {
         return Icon::new(IconName::CircleAlert)
             .xsmall()
             .text_color(theme.danger)
+            .into_any_element();
+    }
+    if mcp_has_warnings(tc) {
+        return h_flex()
+            .items_center()
+            .gap_1()
+            .px_1p5()
+            .py_px()
+            .rounded_full()
+            .bg(theme.warning.opacity(0.14))
+            .text_xs()
+            .text_color(theme.warning)
+            .child(Icon::new(IconName::TriangleAlert).xsmall())
+            .child("部分告警")
             .into_any_element();
     }
     Icon::new(IconName::CircleCheck)
@@ -6293,7 +6423,9 @@ fn render_generic_tool_card(
     let cb_key = callbacks.on_toggle_tool.clone();
 
     let tool_name = match tc.name.as_str() {
-        "update_todos" | "write_artifact" | "read_artifact" => activity_tool_label(&tc.name),
+        "update_todos" | "write_artifact" | "read_artifact" | "mcp_search" | "mcp_call" => {
+            tool_label(tc)
+        }
         other => other,
     }
     .to_owned();
@@ -6310,7 +6442,10 @@ fn render_generic_tool_card(
                 .and_then(|v| v.as_str())
         })
         .unwrap_or("");
-    let summary = if tc.name == "update_todos" {
+    let mcp = mcp_preview(tc);
+    let summary = if let Some(ref preview) = mcp {
+        preview.as_str()
+    } else if tc.name == "update_todos" {
         &todo_summary
     } else {
         summary
@@ -6512,6 +6647,35 @@ fn truncate_text(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_preview_recovers_early_result_without_showing_arguments() {
+        let mut item = ToolCallItem {
+            invocation_id: "i".into(),
+            call_id: "c".into(),
+            name: "mcp_call".into(),
+            args: None,
+            patch_files: vec![],
+            edit_preview: Default::default(),
+            result: Some(
+                serde_json::json!({"server":"github","name":"list_issues","error_code":"outcome_unknown","error":"unknown"}),
+            ),
+            completed: true,
+        };
+        assert_eq!(
+            mcp_preview(&item).unwrap(),
+            "结果未知 · github · list_issues"
+        );
+        assert!(tool_result_has_error(&item));
+        assert!(is_mcp_outcome_unknown(&item));
+        assert_eq!(tool_status_spoken(&item, true), "结果未知");
+        item.result = Some(serde_json::json!({"tools":[],"warnings":["docs 无法连接"]}));
+        item.name = "mcp_search".into();
+        assert!(mcp_has_warnings(&item));
+        assert_eq!(tool_status_spoken(&item, false), "部分告警");
+        item.result = None;
+        assert_eq!(tool_label(&item), "查看 MCP 服务");
+    }
 
     #[test]
     fn work_messages_format_plan_prefix_and_leave_other_text_untouched() {

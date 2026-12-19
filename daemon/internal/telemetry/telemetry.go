@@ -120,10 +120,7 @@ func Setup(ctx context.Context, cfg Config, logger *slog.Logger) (*Telemetry, er
 	if err != nil {
 		return nil, fmt.Errorf("create apmplus trace exporter: %w", err)
 	}
-	var exporter sdktrace.SpanExporter = traceExporter
-	if !traceContent() {
-		exporter = metadataExporter{traceExporter}
-	}
+	exporter := metadataExporter{traceExporter}
 	tracerProvider := sdktrace.NewTracerProvider(
 		sdktrace.WithSpanProcessor(newSpanKindProcessor()),
 		sdktrace.WithBatcher(exporter),

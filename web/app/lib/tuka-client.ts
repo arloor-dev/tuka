@@ -107,6 +107,11 @@ export interface TukaCapabilities {
     feishu?: boolean;
     mediaThumbnails?: boolean;
     share?: boolean;
+    mcpTools?: boolean;
+  };
+  permissions?: {
+    manageMcp?: boolean;
+    [key: string]: boolean | undefined;
   };
 }
 

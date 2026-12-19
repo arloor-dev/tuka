@@ -178,6 +178,7 @@ data class TukaCapabilitiesFeatures(
     val feishu: Boolean = false,
     val mediaThumbnails: Boolean = false,
     val mediaTickets: Boolean = false,
+    val mcpTools: Boolean = false,
 )
 
 @Serializable

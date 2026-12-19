@@ -216,7 +216,8 @@ func main() {
 		}
 	}
 
-	if watchParentStdin && tokenStdin && !cfg.Headless && os.Getenv("TUKA_MANAGED_RESTART_V1") == "1" {
+	cfg.DesktopManaged = watchParentStdin && tokenStdin && !cfg.Headless
+	if cfg.DesktopManaged && os.Getenv("TUKA_MANAGED_RESTART_V1") == "1" {
 		cfg.RestartEngine = stop
 	}
 	app, err := harness.Bootstrap(ctx, cfg)

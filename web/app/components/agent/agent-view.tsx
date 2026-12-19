@@ -55,7 +55,9 @@ import {
   summarizeActivity,
   toolCallPreview,
   toolExecutionHasError,
+  toolExecutionHasWarnings,
   toolExecutionIsInterrupted,
+  toolExecutionOutcomeUnknown,
   type ActivityStep,
   type AssistantSegment,
   type CacheAnomaly,
@@ -3048,6 +3050,8 @@ export const ToolExecutionItem = memo(function ToolExecutionItem({
   const args = formatStructured(call?.args);
   const output = formatStructured(result?.result);
   const name = call?.name || result?.name || "工具";
+  const label = activityToolLabel(name, execution);
+  const preview = toolCallPreview(execution, 72);
   return (
     <details
       className="agent-execution-tool"
@@ -3056,8 +3060,8 @@ export const ToolExecutionItem = memo(function ToolExecutionItem({
     >
       <summary>
         <WrenchScrewdriverIcon aria-hidden="true" />
-        <span>调用工具</span>
-        <strong>{name}</strong>
+        <span>{label}</span>
+        {preview ? <strong>{preview}</strong> : name !== label ? <strong>{name}</strong> : null}
         <ChevronDownIcon aria-hidden="true" />
       </summary>
       <div className="agent-execution-tool-body">
@@ -4055,7 +4059,7 @@ const CompactToolCallStep = memo(function CompactToolCallStep({
   running: boolean;
 }) {
   const rawName = execution.call?.name || execution.result?.name || "工具";
-  const label = activityToolLabel(rawName);
+  const label = activityToolLabel(rawName, execution);
   const preview = useMemo(() => toolCallPreview(execution, 72), [execution]);
   const completed = execution.result !== null;
   const interrupted = useMemo(
@@ -4063,6 +4067,14 @@ const CompactToolCallStep = memo(function CompactToolCallStep({
     [execution]
   );
   const hasError = useMemo(() => toolExecutionHasError(execution), [execution]);
+  const outcomeUnknown = useMemo(
+    () => toolExecutionOutcomeUnknown(execution),
+    [execution]
+  );
+  const hasWarnings = useMemo(
+    () => !hasError && toolExecutionHasWarnings(execution),
+    [execution, hasError]
+  );
   const inProgress = !completed && running;
   const args = useMemo(
     () => formatStructured(execution.call?.args),
@@ -4080,15 +4092,26 @@ const CompactToolCallStep = memo(function CompactToolCallStep({
           className={`agent-activity-step-icon ${
             inProgress
               ? "is-running"
+              : outcomeUnknown || hasWarnings
+              ? "is-warning"
               : hasError
               ? "is-error"
               : interrupted || !completed
               ? "is-stopped"
               : "is-done"
           }`}
+          title={
+            outcomeUnknown
+              ? "结果未知，请先向目标服务核实后再决定是否重试"
+              : hasWarnings
+              ? "部分 MCP 服务连接告警"
+              : undefined
+          }
         >
           {inProgress ? (
             <WrenchScrewdriverIcon aria-hidden="true" />
+          ) : outcomeUnknown || hasWarnings ? (
+            <ExclamationTriangleIcon aria-hidden="true" />
           ) : hasError ? (
             <XMarkIcon aria-hidden="true" />
           ) : interrupted || !completed ? (
@@ -4099,7 +4122,16 @@ const CompactToolCallStep = memo(function CompactToolCallStep({
         </span>
         <span className="agent-activity-step-label">{label}</span>
         {preview && (
-          <code className="agent-activity-step-preview">{preview}</code>
+          <code
+            className={`agent-activity-step-preview ${
+              outcomeUnknown ? "is-warning" : ""
+            }`}
+          >
+            {preview}
+          </code>
+        )}
+        {hasWarnings && (
+          <span className="agent-activity-step-badge is-warning">部分告警</span>
         )}
         {inProgress && <span className="agent-live-dot" aria-hidden="true" />}
         <ChevronRightIcon

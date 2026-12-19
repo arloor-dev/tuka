@@ -40,8 +40,13 @@ func TestBootstrapSearchToolsAreProviderIsolated(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer app.Close(context.Background())
-	if len(configs) != 2 || len(configs[0].Tools) != 2 || configs[0].Tools[1].Name() != "web_search" || len(configs[1].Tools) != 1 {
+	if len(configs) != 2 || len(configs[0].Tools) != 4 || configs[0].Tools[3].Name() != "web_search" || len(configs[1].Tools) != 3 {
 		t.Fatalf("search tool leaked between providers: %+v", configs)
+	}
+	for _, cfg := range configs {
+		if cfg.Tools[1].Name() != "mcp_search" || cfg.Tools[2].Name() != "mcp_call" {
+			t.Fatal("MCP declarations must be shared in fixed order")
+		}
 	}
 	if len(configs[0].Model.(*adkbridge.Bridge).HostedTools) != 0 {
 		t.Fatal("local search changed borrower hosted tools")
@@ -75,13 +80,13 @@ func TestBootstrapDeepSeekNativeSearchUsesStandaloneToolNotHostedTool(t *testing
 	if len(configs) != 2 {
 		t.Fatalf("configs = %d, want 2", len(configs))
 	}
-	if len(configs[0].Tools) != 2 || configs[0].Tools[1].Name() != "web_search" {
+	if len(configs[0].Tools) != 4 || configs[0].Tools[3].Name() != "web_search" {
 		t.Fatalf("expected standalone web_search tool on DeepSeek, got %+v", configs[0].Tools)
 	}
 	if len(configs[0].Model.(*adkbridge.Bridge).HostedTools) != 0 {
 		t.Fatalf("expected no hosted tools on DeepSeek main LLM, got %+v", configs[0].Model.(*adkbridge.Bridge).HostedTools)
 	}
-	if len(configs[1].Tools) != 1 {
+	if len(configs[1].Tools) != 3 {
 		t.Fatalf("DeepSeek native search tool leaked to Grok: %+v", configs[1].Tools)
 	}
 }

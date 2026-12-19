@@ -252,6 +252,16 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 		agentTools = append(agentTools, memoryTools...)
 	}
 
+	mcpTools, err := app.mcp.Tools()
+	if err != nil {
+		return nil, err
+	}
+	agentTools = append(agentTools, mcpTools...)
+	mcpPlugin, err := app.mcp.Plugin(services.Sessions)
+	if err != nil {
+		return nil, err
+	}
+	runnerPlugins = append(runnerPlugins, mcpPlugin)
 	remoteImageFetcher, runScreenshotDirs := b.images, b.screenshots
 	workerExecutable, controlRuns, eventHub, steerBroker, dataDir := b.workerExecutable, app.controlRuns, app.eventHub, b.steer, b.dataDir
 	browserTasks := make(map[string]*browseragent.TaskRunner)

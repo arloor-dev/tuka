@@ -30,6 +30,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/hitl"
 	"github.com/arloor/tuka/daemon/internal/localmedia"
 	"github.com/arloor/tuka/daemon/internal/localsettings"
+	"github.com/arloor/tuka/daemon/internal/mcpclient"
 	"github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
 	"github.com/arloor/tuka/daemon/internal/model/resilience"
@@ -152,6 +153,7 @@ type Config struct {
 	AgentName       string
 	ModelSystem     string
 	TitleGenerator  *TitleGenerator
+	MCP             *mcpclient.Manager
 	Memories        *usermemory.Service
 	BrowserSessions interface {
 		CloseSession(userID, sessionID string)
@@ -608,6 +610,18 @@ func NewServer(cfg Config) (*Server, error) {
 	mux.HandleFunc("HEAD /api/chat/workspace/file", server.serveWorkspaceFile)
 	mux.HandleFunc("GET /api/chat/workspace/git", server.workspaceGitStatus)
 	mux.HandleFunc("GET /api/chat/workspace/diff", server.workspaceGitDiff)
+	for _, pattern := range []string{
+		"GET /api/chat/mcp/servers",
+		"POST /api/chat/mcp/servers/import",
+		"GET /api/chat/mcp/servers/{id}",
+		"PUT /api/chat/mcp/servers/{id}",
+		"DELETE /api/chat/mcp/servers/{id}",
+		"GET /api/chat/mcp/servers/{id}/{op}",
+		"POST /api/chat/mcp/servers/{id}/{op}",
+		"PUT /api/chat/mcp/servers/{id}/{op}",
+	} {
+		mux.HandleFunc(pattern, server.mcp)
+	}
 	mux.HandleFunc("GET /api/chat/settings", server.getSettings)
 	mux.HandleFunc("POST /api/chat/settings/models", server.discoverModels)
 	mux.HandleFunc("GET /api/chat/settings/opencode-go/usage", server.openCodeUsage)
@@ -1687,6 +1701,9 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 		existingSession = stored
 	}
 	reducedSource := sessioncatalog.ReducedToolSource(existingSession)
+	if reducedSource == "" && s.canUseMCP(request, userID) {
+		runContext = mcpclient.WithChat(runContext, userID, sessionID)
+	}
 	if reducedSource != "" && planMode {
 		writeError(w, http.StatusBadRequest, "invalid_argument", "飞书、微信和定时任务会话不支持 Plan 模式，请切回 Auto 或新建普通会话。")
 		return

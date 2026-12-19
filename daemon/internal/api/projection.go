@@ -18,6 +18,7 @@ import (
 
 	"github.com/arloor/tuka/daemon/internal/contracts"
 	"github.com/arloor/tuka/daemon/internal/localmedia"
+	"github.com/arloor/tuka/daemon/internal/mcpclient"
 	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
 	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
 	"github.com/arloor/tuka/daemon/internal/usermemory"
@@ -171,7 +172,7 @@ func isCompactionEvent(event *session.Event) bool {
 }
 
 func isInternalEvent(event *session.Event) bool {
-	return usermemory.IsSnapshot(event) || workspace.IsSnapshot(event)
+	return mcpclient.IsSnapshot(event) || usermemory.IsSnapshot(event) || workspace.IsSnapshot(event)
 }
 
 func compactionStatusMetadata(event *session.Event) (map[string]any, bool) {
@@ -419,7 +420,7 @@ func (p *projector) project(event *session.Event) EventView {
 				hasResponsePart = true
 				view.Parts = append(view.Parts, EventPart{
 					Type: "tool_call", Name: part.FunctionCall.Name,
-					CallID: part.FunctionCall.ID, Args: part.FunctionCall.Args,
+					CallID: part.FunctionCall.ID, Args: mcpclient.DisplayArgs(part.FunctionCall.Name, part.FunctionCall.Args),
 				})
 			case part.FunctionResponse != nil:
 				view.Parts = append(view.Parts, EventPart{

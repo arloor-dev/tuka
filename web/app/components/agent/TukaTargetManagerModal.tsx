@@ -648,6 +648,15 @@ export function TukaTargetManagerModal({
                           >
                             {badge.label}
                           </span>
+                          {health?.status === "online" &&
+                            health.capabilities?.features?.mcpTools && (
+                              <span
+                                className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-600 ring-1 ring-inset ring-slate-200/80"
+                                title="此实例支持 MCP 工具；MCP 服务配置需在托管该实例的本机桌面端管理"
+                              >
+                                MCP（本机桌面管理）
+                              </span>
+                            )}
                         </span>
                         <span
                           className="mt-0.5 block truncate font-mono text-xs text-slate-500"

@@ -1,3 +1,4 @@
+mod mcp;
 mod callback;
 pub mod connection;
 use crate::api::types::*;

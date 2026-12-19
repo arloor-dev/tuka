@@ -218,7 +218,8 @@ func isReadOnlyMediaRequest(r *http.Request) bool {
 }
 
 func (s *Server) getCapabilities(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.userID(w, r); !ok {
+	user, ok := s.userID(w, r)
+	if !ok {
 		return
 	}
 	mode := "desktop"
@@ -238,6 +239,7 @@ func (s *Server) getCapabilities(w http.ResponseWriter, r *http.Request) {
 		"bootId":     s.bootID,
 		"platform":   runtime.GOOS,
 		"permissions": map[string]bool{
+			"manageMcp":          s.canUseMCP(r, user) && AuthScopeFromContext(r.Context()) == ScopeLocalAdmin,
 			"editSettings":       manager && s.cfg.Settings != nil,
 			"browseDirectories":  manager,
 			"manageRemoteAccess": desktop && s.cfg.Remote != nil,
@@ -248,6 +250,7 @@ func (s *Server) getCapabilities(w http.ResponseWriter, r *http.Request) {
 		"version": version,
 		"mode":    mode,
 		"features": map[string]bool{
+			"mcpTools":             s.canUseMCP(r, user),
 			"instanceManagementV1": true,
 			"directoryBrowser":     true,
 			"projects":             s.cfg.Projects != nil,

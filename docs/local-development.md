@@ -140,6 +140,37 @@ DeepSeek、OpenCode Go 和所有三方连接共用「设置 → 模型 → 联�
 
 `config.json` 的 `webSearch.sources` 按优先级包含 `deepseek_native`、`openai`、`gemini`、`grok` 各一次，每项为 `{"id":"openai","enabled":true}` 这样的对象。未保存统一设置时，单份或一致的旧偏好会沿用：`deepseek_native` 仅启用独立搜索，`hosted_model` 仅启用原顺序的三项托管搜索。若两份偏好冲突，原连接各自沿用旧策略，三方连接用新默认；可在设置中采用任一旧方案或新顺序。首次显式保存统一策略后，旧 `webSearchMode`、`webSearchPriority` 及 `DEEPSEEK_WEB_SEARCH_MODE`、`DEEPSEEK_WEB_SEARCH_PRIORITY` 环境变量不再生效，旧客户端写旧策略会收到冲突提示。
 
+### 在本机设置 MCP 服务
+
+打开托管本机守护进程的桌面端，进入「设置 → MCP 服务」。可以用「添加服务」输入 ID 和启动命令或地址，也可以选择「导入 JSON」。下面的路径和地址都是示例，使用前换成已核实的服务。
+
+```json
+{
+  "mcpServers": {
+    "docs": {
+      "command": "/absolute/path/to/docs-server",
+      "args": ["--stdio"],
+      "env": {"DOCS_KEY": "${env:DOCS_KEY}"}
+    },
+    "issues": {
+      "type": "streamable-http",
+      "url": "https://mcp.example.com/mcp",
+      "headers": {"Authorization": "Bearer ${env:ISSUES_TOKEN}"},
+      "disabledTools": ["delete_issue"]
+    }
+  }
+}
+```
+
+1. 预览、保存。新配置默认禁用。ID 是固定路由键，同名服务要单独编辑或更换 ID。编辑时保留 `keepArgs` 和 `keepEnv`、`keepHeaders` 中的键可沿用已存值。替换参数时设置 `keepArgs: false` 并完整填写 `args`，更换凭据时从保留清单移除该键并在对应对象中赋值。
+2. 选择「管理」，核对命令、参数、目录和目标地址。不确定被隐藏的参数时先完整重填。**仅测试一次也会运行程序或连接目标**，测试完成即断开。只有信任来源后才点击「信任并启用」。该服务已有和以后新增的工具默认都可被普通会话使用，列表中可以逐项禁用。
+3. 在连接同一实例的桌面、Web 或 Android 会话询问「列出 issues 服务的工具」。展开执行记录查看详情。若显示「结果未知」，先向目标服务核实执行状态，避免重复写入。禁用无法撤销已派发的操作，也不会清除历史。
+4. 启动失败时优先使用可执行文件绝对路径，Windows 可显式指定 node.exe 和脚本参数。HTTP 仅允许 HTTPS 或回环 HTTP，不能包含用户信息、查询参数或重定向。暂不提供 OAuth 登录和独立 SSE 传输。初始化默认 15 秒，调用默认 60 秒，可用 `startupTimeoutSeconds` 和 `timeoutSeconds` 调整。
+5. 变量引用仅支持在 env 和 headers 值内使用。GUI 进程不一定能读取登录 shell 的变量，守护进程和模型的内部凭据不可引用。认证失败时检查启动环境及授权范围。静态值会写入本机受限文件，避免在命令、参数、URL、会话或仓库里填写密钥。
+6. 若配置损坏，请先停止桌面守护进程并备份 `<data_dir>/mcp.json`，修复后重启。Unix 数据目录应为 0700，文件为 0600。目录缓存 `mcp-catalog.json` 可丢弃。
+
+新会话首次加载 MCP 目录时会看到已发现服务的完整描述、指导和所有未禁用工具的说明。工具参数定义在查询时提供。长说明会增加上下文用量。升级前的截断缓存无法恢复原文，使用环境变量引用的服务也不会把目录写入磁盘。如果没有完整缓存，在「管理」中点击「刷新工具」后新建会话即可。普通续聊保留原目录，压缩后会重新注入。
+
 ### 已修复问题与诊断：macOS 外接屏唤醒后界面不重绘 / 会话加载排查
 
 **已确认根因与修复（2026-12-08）**

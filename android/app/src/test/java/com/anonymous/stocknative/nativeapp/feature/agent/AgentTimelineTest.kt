@@ -17,6 +17,25 @@ import org.junit.Test
 
 class AgentTimelineTest {
     @Test
+    fun mcpPreviewUsesResultBeforeCall() {
+        val result = AgentPart(type = "tool_result", name = "mcp_call", result = buildJsonObject {
+            put("server", JsonPrimitive("github"))
+            put("name", JsonPrimitive("list_issues\r\n"))
+            put("error_code", JsonPrimitive("outcome_unknown"))
+        })
+        val execution = ToolExecution(null, result, null, null)
+        assertEquals("结果未知 · github · list_issues", toolCallPreview(execution))
+        assertTrue(toolCallPreview(execution, maxChars = 20).startsWith("结果未知 · "))
+        assertTrue(toolExecutionOutcomeUnknown(execution))
+
+        val warnResult = AgentPart(type = "tool_result", name = "mcp_search", result = buildJsonObject {
+            put("warnings", kotlinx.serialization.json.buildJsonArray { add(JsonPrimitive("docs 连接失败")) })
+        })
+        assertTrue(toolExecutionHasWarnings(ToolExecution(null, warnResult, null, null)))
+        assertEquals("查看 MCP 服务", activityToolLabel("mcp_search", ToolExecution(AgentPart(type = "tool_call", name = "mcp_search"), null, null, null)))
+    }
+
+    @Test
     fun workCardsTrackPlanVersionsAndIndependentTodos() {
         fun plan(id: String, revision: Int?) = AgentEvent(invocationId = "turn", parts = listOf(
                 AgentPart(type = "tool_call", name = "write_artifact", callId = "$id-$revision", args = buildJsonObject {
