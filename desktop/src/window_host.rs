@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 pub(super) struct Windows {
     pub prefs: ui::preferences::DesktopPreferences,
     pub slots: Vec<Slot>,
-    // macOS keeps these connections while their windows are parked in the menu bar.
+    // Remote UI and notifications share one stream, including while parked.
     pub connected: HashMap<String, ApiClient>,
     pub pending: HashSet<String>,
     pub dialing: HashSet<String>,
@@ -35,23 +35,74 @@ impl MainWindowHost {
             .insert(api.remote_id().to_owned(), api.clone());
         self.rt.spawn(watch_remote_events(
             api.clone(),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             self.notifications.clone(),
         ));
+    }
+
+    #[cfg(windows)]
+    pub fn sync_notification_connections(&mut self, cx: &mut gpui::App) {
+        if self.quitting {
+            return;
+        }
+        if self.windows.prefs.notifications.enabled() {
+            self.notification_watcher.get_or_insert_with(|| {
+                notifications::spawn_event_watcher(
+                    self.rt.clone(),
+                    self.api.clone(),
+                    self.notifications.clone(),
+                )
+            });
+        } else {
+            if let Some(watcher) = self.notification_watcher.take() {
+                watcher.abort();
+            }
+            for key in self.windows.idle_connections() {
+                self.disconnect_remote(&key, cx);
+            }
+        }
+    }
+
+    fn disconnect_remote(&mut self, key: &str, _cx: &mut gpui::App) {
+        if let Some(api) = self.windows.connected.remove(key) {
+            api.close_remote();
+        }
+        #[cfg(any(target_os = "macos", windows))]
+        self.pending_notification_sessions.remove(key);
+        #[cfg(windows)]
+        _cx.global_mut::<notifications::windows::Bridge>()
+            .clear_source(key);
+    }
+}
+
+impl Windows {
+    #[cfg(windows)]
+    fn idle_connections(&self) -> Vec<String> {
+        self.connected
+            .keys()
+            .filter(|key| !self.in_use(key))
+            .cloned()
+            .collect()
+    }
+
+    fn in_use(&self, key: &str) -> bool {
+        self.slots.iter().any(|s| s.key == key)
+            || self.pending.contains(key)
+            || self.dialing.contains(key)
     }
 }
 
 async fn watch_remote_events(
     api: ApiClient,
-    #[cfg(target_os = "macos")] notifications: notifications::NotificationSender,
+    #[cfg(any(target_os = "macos", windows))] notifications: notifications::NotificationSender,
 ) {
     let Some(remote) = &api.remote else { return };
     let (tx, rx) = async_channel::bounded::<crate::api::types::GlobalEvent>(64);
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     let (notification_tx, notification_rx) = async_channel::bounded(64);
     let forward = async {
         while let Ok(event) = rx.recv().await {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             if matches!(
                 event.event_type.as_str(),
                 "global_connected"
@@ -60,20 +111,27 @@ async fn watch_remote_events(
                     | "session_deleted"
                     | "user_question_requested"
                     | "user_question_resolved"
-            ) {
+            ) || (cfg!(windows)
+                && (event.event_type == "global_disconnected"
+                    || (event.event_type == "connection_error"
+                        && event
+                            .payload
+                            .as_str()
+                            .is_some_and(ApiClient::requires_explicit_retry))))
+            {
                 let _ = notification_tx.send(event.clone()).await;
             }
             let _ = remote.events.send(event);
         }
     };
     let stream = api.watch_remote_events(remote, tx);
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     tokio::select! {
         _ = stream => {},
         _ = forward => {},
         _ = notifications::forward_events(api.clone(), notification_rx, notifications) => {},
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     tokio::select! {
         _ = stream => {},
         _ = forward => {},
@@ -92,11 +150,8 @@ pub fn activated(key: &str, cx: &mut gpui::App) {
     }
 }
 pub fn is_open(key: &str, cx: &gpui::App) -> bool {
-    cx.try_global::<MainWindowHost>().is_some_and(|h| {
-        h.windows.slots.iter().any(|s| s.key == key)
-            || h.windows.pending.contains(key)
-            || h.windows.dialing.contains(key)
-    })
+    cx.try_global::<MainWindowHost>()
+        .is_some_and(|h| h.windows.in_use(key))
 }
 pub fn is_window_open(key: &str, cx: &gpui::App) -> bool {
     cx.try_global::<MainWindowHost>()
@@ -203,13 +258,7 @@ pub fn open(api: ApiClient, picker: Option<gpui::WeakEntity<TukaApp>>, cx: &mut 
     }
 }
 pub fn disconnect(key: &str, cx: &mut gpui::App) {
-    cx.update_global::<MainWindowHost, _>(|h, _| {
-        if let Some(api) = h.windows.connected.remove(key) {
-            api.close_remote();
-        }
-        #[cfg(target_os = "macos")]
-        h.pending_notification_sessions.remove(key);
-    });
+    cx.update_global::<MainWindowHost, _>(|h, cx| h.disconnect_remote(key, cx));
 }
 pub fn forget(key: &str, cx: &mut gpui::App) {
     disconnect(key, cx);
@@ -269,7 +318,7 @@ pub fn connect(profile: Profile, picker: Option<gpui::WeakEntity<TukaApp>>, cx: 
             match result {
                 Ok(Ok(api)) => open(api, picker, cx),
                 err => {
-                    #[cfg(target_os = "macos")]
+                    #[cfg(any(target_os = "macos", windows))]
                     cx.update_global::<MainWindowHost, _>(|host, _| {
                         host.pending_notification_sessions.remove(&key);
                     });
@@ -292,11 +341,29 @@ pub fn connect(profile: Profile, picker: Option<gpui::WeakEntity<TukaApp>>, cx: 
     .detach()
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", windows)))]
 mod tests {
     use super::*;
     use crate::notifications::{NotificationCommand, NotificationTarget};
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    #[cfg(windows)]
+    #[test]
+    fn only_idle_connections_are_released_when_notifications_stop() {
+        let mut windows = Windows::default();
+        let sidecar = SidecarManager::new_unmanaged_for_test("http://127.0.0.1:1");
+        for key in ["parked", "opening", "dialing"] {
+            windows
+                .connected
+                .insert(key.into(), ApiClient::new(sidecar.endpoint()));
+        }
+        windows.pending.insert("opening".into());
+        windows.dialing.insert("dialing".into());
+        assert_eq!(windows.idle_connections(), ["parked"]);
+        windows.pending.clear();
+        windows.dialing.clear();
+        assert_eq!(windows.idle_connections().len(), 3);
+    }
 
     #[tokio::test]
     async fn remote_completion_reaches_notifications_after_window_listener_drops()
@@ -324,6 +391,7 @@ mod tests {
                 conn.read_line(&mut line).await?;
                 assert_eq!(line, format!("GET /api/chat/{path} HTTP/1.1\r\n"));
                 let mut authenticated = false;
+                let mut titles = false;
                 loop {
                     line.clear();
                     assert_ne!(conn.read_line(&mut line).await?, 0);
@@ -331,12 +399,21 @@ mod tests {
                         break;
                     }
                     authenticated |= line.trim_end() == "authorization: Bearer test-token";
+                    titles |= line
+                        .trim_end()
+                        .eq_ignore_ascii_case("x-tuka-notification-titles: 1");
                 }
                 assert!(authenticated);
                 if path == "events" {
+                    assert!(titles);
                     conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").await?;
                     finished.await?;
                     conn.write_all(concat!(
+                        "data: ",
+                        r#"{"type":"user_question_requested","payload":{"question":{"requestId":"q","sessionId":"shared","questions":[]}}}"#,
+                        "\n\ndata: ",
+                        r#"{"type":"user_question_resolved","payload":{"sessionId":"shared","requestId":"q"}}"#,
+                        "\n\n",
                         "data: ",
                         r#"{"type":"run_finished","payload":{"sessionId":"shared","status":"completed"}}"#,
                         "\n\n"
@@ -367,9 +444,29 @@ mod tests {
             "global_connected"
         );
         drop(window_events);
+        #[cfg(windows)]
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await??
+                .1,
+            NotificationCommand::ConnectionChanged
+        );
+        for _ in 0..20 {
+            let remote = api.remote.as_ref().unwrap();
+            let window = remote.events.subscribe();
+            assert_eq!(remote.events.receiver_count(), 1);
+            drop(window);
+            assert_eq!(remote.events.receiver_count(), 0);
+        }
         finish.send(()).unwrap();
 
-        let (source, command) = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await??;
+        let (_, question, _) = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await??;
+        assert!(matches!(question, NotificationCommand::Show(n)
+            if n.kind == notifications::NotificationKind::Question && n.session_id == "shared"));
+        let (_, resolved, _) = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await??;
+        assert_eq!(resolved, NotificationCommand::Dismiss("shared".into()));
+        let (source, command, _) =
+            tokio::time::timeout(Duration::from_secs(3), rx.recv()).await??;
         let NotificationCommand::Show(notification) = command else {
             panic!("expected a completion notification");
         };

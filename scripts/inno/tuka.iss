@@ -64,9 +64,15 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 [Files]
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
+#define ToastAppId "Arloor.Tuka"
+
+[Registry]
+Root: HKCU; Subkey: "Software\Classes\AppUserModelId\{#ToastAppId}"; ValueType: string; ValueName: "DisplayName"; ValueData: "Tuka"; Flags: uninsdeletevalue uninsdeletekeyifempty
+Root: HKCU; Subkey: "Software\Classes\AppUserModelId\{#ToastAppId}"; ValueType: string; ValueName: "IconUri"; ValueData: "{app}\notification.png"; Flags: uninsdeletevalue uninsdeletekeyifempty
+
 [Icons]
-Name: "{group}\Tuka"; Filename: "{app}\tuka.exe"; WorkingDir: "{app}"
-Name: "{autodesktop}\Tuka"; Filename: "{app}\tuka.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{group}\Tuka"; Filename: "{app}\tuka.exe"; WorkingDir: "{app}"; AppUserModelID: "{#ToastAppId}"
+Name: "{autodesktop}\Tuka"; Filename: "{app}\tuka.exe"; WorkingDir: "{app}"; AppUserModelID: "{#ToastAppId}"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\tuka.exe"; Description: "{cm:LaunchProgram,Tuka}"; Flags: nowait postinstall skipifsilent

@@ -8,6 +8,37 @@ pub const MIN_UI_SCALE_PCT: u16 = 85;
 pub const MAX_UI_SCALE_PCT: u16 = 130;
 pub const UI_SCALE_PRESETS: &[u16] = &[95, 100, 105, 110, 115];
 
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotificationPreferences {
+    pub run_finished: bool,
+    pub question: bool,
+    pub suppress_visible_completion: bool,
+    pub sound: bool,
+    pub preview: bool,
+}
+
+#[cfg(windows)]
+impl Default for NotificationPreferences {
+    fn default() -> Self {
+        Self {
+            run_finished: true,
+            question: true,
+            suppress_visible_completion: true,
+            sound: true,
+            preview: true,
+        }
+    }
+}
+
+#[cfg(windows)]
+impl NotificationPreferences {
+    pub fn enabled(self) -> bool {
+        self.run_finished || self.question
+    }
+}
+
 pub const DEFAULT_UI_TEXT_SMOOTHING: UiTextSmoothing = if cfg!(target_os = "windows") {
     UiTextSmoothing::Grayscale
 } else {
@@ -116,6 +147,8 @@ fn default_true() -> bool {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DesktopPreferences {
+    #[cfg(windows)]
+    pub notifications: NotificationPreferences,
     pub dark: bool,
     pub terminal_height_ratio: f32,
     pub ui_scale_pct: u16,
@@ -157,6 +190,8 @@ struct WindowGeometry {
 impl Default for DesktopPreferences {
     fn default() -> Self {
         Self {
+            #[cfg(windows)]
+            notifications: Default::default(),
             dark: false,
             terminal_height_ratio: 1. / 3.,
             ui_scale_pct: DEFAULT_UI_SCALE_PCT,
@@ -187,7 +222,12 @@ impl Default for DesktopPreferences {
 impl DesktopPreferences {
     /// Copy only process-wide controls; never propagate navigation or bounds.
     pub(crate) fn merge_global(&mut self, other: &Self) -> bool {
+        #[cfg(windows)]
+        let notifications_changed = self.notifications != other.notifications;
+        #[cfg(not(windows))]
+        let notifications_changed = false;
         if self.dark == other.dark
+            && !notifications_changed
             && self.ui_scale_pct == other.ui_scale_pct
             && self.ui_text_smoothing == other.ui_text_smoothing
             && self.auto_check_updates == other.auto_check_updates
@@ -206,6 +246,10 @@ impl DesktopPreferences {
         self.update_download_source = other.update_download_source;
         self.skipped_update_version = other.skipped_update_version.clone();
         self.tray_hint_shown = other.tray_hint_shown;
+        #[cfg(windows)]
+        {
+            self.notifications = other.notifications;
+        }
         true
     }
 
@@ -286,6 +330,29 @@ impl DesktopPreferences {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn notification_preferences_are_global_and_compatible_with_existing_files() {
+        let mut local: DesktopPreferences = serde_json::from_str("{}").unwrap();
+        let mut remote: DesktopPreferences = serde_json::from_str(
+            r#"{"notifications":{"preview":false},"last_project_id":"remote"}"#,
+        )
+        .unwrap();
+        assert_eq!(local.notifications, NotificationPreferences::default());
+        assert!(remote.notifications.sound && remote.notifications.enabled());
+        assert!(local.merge_global(&remote));
+        assert!(!local.notifications.preview);
+        assert!(local.last_project_id.is_empty());
+        remote.notifications.run_finished = false;
+        assert!(remote.notifications.enabled());
+        remote.notifications.question = false;
+        assert!(local.merge_global(&remote));
+        let json = serde_json::to_string(&local).unwrap();
+        let loaded: DesktopPreferences = serde_json::from_str(&json).unwrap();
+        assert!(!loaded.notifications.enabled());
+        assert!(!local.merge_global(&loaded));
+    }
 
     #[test]
     fn global_sync_preserves_navigation() {

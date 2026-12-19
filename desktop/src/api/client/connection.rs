@@ -231,6 +231,12 @@ impl ApiClient {
         }
     }
 
+    pub(crate) fn requires_explicit_retry(message: &str) -> bool {
+        ["401", "403", "身份已变化", "主机密钥", "证书校验", "不兼容"]
+            .iter()
+            .any(|reason| message.contains(reason))
+    }
+
     pub async fn watch_remote_events(
         &self,
         remote: &Remote,
@@ -239,7 +245,7 @@ impl ApiClient {
         let stream = async {
             loop {
                 let _ = self
-                    .subscribe_global_events(tx.clone(), cfg!(target_os = "macos"))
+                    .subscribe_global_events(tx.clone(), cfg!(any(target_os = "macos", windows)))
                     .await;
                 remote.online.store(false, SeqCst);
                 let _ = tx
@@ -247,6 +253,7 @@ impl ApiClient {
                         event_type: "global_disconnected".into(),
                         payload: Value::Null,
                         timestamp: String::new(),
+                        received_at: std::time::Instant::now(),
                     })
                     .await;
                 let mut delay = 1;
@@ -265,14 +272,13 @@ impl ApiClient {
                         break;
                     };
                     let msg = error.to_string();
-                    blocked = ["401", "403", "身份已变化", "主机密钥", "证书校验", "不兼容"]
-                        .iter()
-                        .any(|reason| msg.contains(reason));
+                    blocked = Self::requires_explicit_retry(&msg);
                     let _ = tx
                         .send(GlobalEvent {
                             event_type: "connection_error".into(),
                             payload: json!(msg),
                             timestamp: String::new(),
+                            received_at: std::time::Instant::now(),
                         })
                         .await;
                     delay = (delay * 2).min(30);

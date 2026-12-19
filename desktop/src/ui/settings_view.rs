@@ -7351,6 +7351,95 @@ pub(crate) fn format_openai_plan_label(raw: &str) -> String {
     }
 }
 
+#[cfg(windows)]
+pub fn render_windows_notification_card<T: 'static>(
+    prefs: crate::ui::preferences::NotificationPreferences,
+    cx: &mut Context<T>,
+    save: fn(&mut T, crate::ui::preferences::NotificationPreferences, &mut Window, &mut Context<T>),
+) -> impl IntoElement + use<T> {
+    use crate::notifications::windows::{self, Status};
+    let status = cx.try_global::<Status>().copied().unwrap_or_default();
+    let muted = cx.theme().muted_foreground;
+    let mut card = render_section_card(
+        "workspace.notifications",
+        "系统通知",
+        "开启任一提醒后，已连接的远程实例在关窗后仍会联网。关闭两类提醒或在实例管理中断开可释放后台连接。",
+        cx,
+    ).gap_2p5();
+    for (id, label, checked) in [
+        ("finished", "对话完成和失败时通知", prefs.run_finished),
+        ("question", "需要我回复时通知", prefs.question),
+        (
+            "reading",
+            "正在查看当前会话时不提醒完成",
+            prefs.suppress_visible_completion,
+        ),
+        ("sound", "通知声音", prefs.sound),
+        ("preview", "显示通知内容", prefs.preview),
+    ] {
+        card = card.child(
+            h_flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .text_sm()
+                .child(label)
+                .child(
+                    Switch::new(format!("tuka.settings.notifications.{id}"))
+                        .accessibility_label(label)
+                        .checked(checked)
+                        .on_click(cx.listener(move |this, checked: &bool, window, cx| {
+                            let mut next = prefs;
+                            match id {
+                                "finished" => next.run_finished = *checked,
+                                "question" => next.question = *checked,
+                                "reading" => next.suppress_visible_completion = *checked,
+                                "sound" => next.sound = *checked,
+                                "preview" => next.preview = *checked,
+                                _ => return,
+                            }
+                            save(this, next, window, cx);
+                        })),
+                ),
+        );
+    }
+    card.child(
+        h_flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .id("windows-notification-status")
+                    .role(Role::Status)
+                    .text_xs()
+                    .text_color(muted)
+                    .child(status.label()),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("windows-notification-test")
+                            .accessibility_id("tuka.settings.notifications.test")
+                            .small()
+                            .secondary()
+                            .label("发送测试通知")
+                            .on_click(move |_, _, cx| windows::test_notification(prefs.sound, cx)),
+                    )
+                    .child(
+                        Button::new("windows-notification-settings")
+                            .accessibility_id("tuka.settings.notifications.open")
+                            .small()
+                            .secondary()
+                            .label("打开系统通知设置")
+                            .on_click(|_, _, cx| cx.open_url("ms-settings:notifications")),
+                    ),
+            ),
+    )
+}
+
 #[cfg(target_os = "macos")]
 pub fn render_notification_card<T: 'static>(
     cx: &mut Context<T>,

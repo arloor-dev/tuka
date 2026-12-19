@@ -5,6 +5,8 @@ use crate::macos_permissions::{self, MacOsPermissionStatus};
 use crate::markdown::incremental::IncrementalMarkdownDoc;
 #[cfg(target_os = "macos")]
 use crate::notifications::permission as notification_permission;
+#[cfg(windows)]
+use crate::notifications::windows as win_notifications;
 use crate::sidecar::SidecarManager;
 use crate::state::message_queue::MessageQueue;
 use crate::state::session_vm::{DisplayTurn, SessionViewModel, ToolCallItem, WorkCommand};
@@ -626,9 +628,23 @@ impl TukaApp {
                 }
             }),
         );
+        #[cfg(windows)]
+        subs.push(cx.observe_global::<win_notifications::Status>(|this, cx| {
+            if this.active_page == ActivePage::Settings
+                && this.settings_tab == SettingsTab::Workspace
+            {
+                this.notify_if_visible(cx);
+            }
+        }));
         subs.push(cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
-                crate::window_host::activated(this.api.remote_id(), cx)
+                crate::window_host::activated(this.api.remote_id(), cx);
+                #[cfg(windows)]
+                if this.active_page == ActivePage::Settings
+                    && this.settings_tab == SettingsTab::Workspace
+                {
+                    win_notifications::refresh(cx);
+                }
             }
             if window.is_window_active() && this.macos_permissions.supported {
                 this.cancel_floating_drag_bar();
@@ -1244,8 +1260,22 @@ impl TukaApp {
         }
         let current = cx.entity().entity_id();
         cx.update_global::<crate::MainWindowHost, _>(|host, cx| {
+            #[cfg(windows)]
+            let previous = host.windows.prefs.notifications;
             if !host.windows.prefs.merge_global(next) {
                 return;
+            }
+            #[cfg(windows)]
+            if previous != next.notifications {
+                host.notification_policy
+                    .changed(previous, next.notifications);
+                cx.global_mut::<win_notifications::Bridge>()
+                    .apply_preferences(previous, next.notifications);
+                cx.defer(|cx| {
+                    cx.update_global::<crate::MainWindowHost, _>(|host, cx| {
+                        host.sync_notification_connections(cx);
+                    });
+                });
             }
             // GPUI serializes writers. Preserve the local window's independent state on disk.
             let mut local = DesktopPreferences::load(&host.preferences_path);
@@ -1424,7 +1454,20 @@ impl TukaApp {
         }
     }
 
-    /// Opens the conversation targeted by a clicked macOS notification.
+    #[cfg(windows)]
+    pub fn is_reading_session(&self, session: &str) -> bool {
+        self.active_page == ActivePage::Chat
+            && self.current_vm.session_id == session
+            && !self.session_loading
+            && !self.diff_fullscreen
+            && self.picker.is_none()
+            && !self.work_reader_open()
+            && self.image_viewer.is_none()
+            && !self.search_visible
+            && !self.instances.visible
+    }
+
+    /// Opens the conversation targeted by a clicked desktop notification.
     pub fn open_session_from_notification(&mut self, session_id: String, cx: &mut Context<Self>) {
         self.load_session(session_id, cx);
     }
@@ -3075,6 +3118,7 @@ impl TukaApp {
                         event_type: "global_disconnected".into(),
                         payload: json!(null),
                         timestamp: String::new(),
+                        received_at: std::time::Instant::now(),
                     }).await.is_err()
                 {
                     return;
@@ -3087,6 +3131,7 @@ impl TukaApp {
                                 event_type: "global_events_lagged".into(),
                                 payload: json!(null),
                                 timestamp: String::new(),
+                                received_at: std::time::Instant::now(),
                             },
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         },
@@ -3094,6 +3139,7 @@ impl TukaApp {
                             event_type: "oauth_callback".into(),
                             payload: json!(null),
                             timestamp: String::new(),
+                            received_at: std::time::Instant::now(),
                         },
                     };
                     if control_tx.send(event).await.is_err() {
@@ -3121,6 +3167,7 @@ impl TukaApp {
                         event_type: kind.to_string(),
                         payload,
                         timestamp: String::new(),
+                        received_at: std::time::Instant::now(),
                     };
                     if control_tx.send(event).await.is_err() {
                         break;
@@ -3139,6 +3186,7 @@ impl TukaApp {
                             event_type: "global_disconnected".into(),
                             payload: json!(null),
                             timestamp: String::new(),
+                            received_at: std::time::Instant::now(),
                         })
                         .await
                         .is_err()
@@ -4300,6 +4348,10 @@ impl TukaApp {
     }
 
     fn open_settings_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        if tab == SettingsTab::Workspace {
+            win_notifications::refresh(cx);
+        }
         if self.active_page == ActivePage::Settings && self.settings_tab == tab {
             if tab == SettingsTab::Workspace && self.macos_permissions.supported {
                 self.refresh_macos_permissions(cx);
@@ -18861,6 +18913,16 @@ impl TukaApp {
                         false,
                         cx,
                     );
+                },
+            ));
+            #[cfg(windows)]
+            let workspace_cards = workspace_cards.child(render_windows_notification_card(
+                self.preferences.notifications,
+                cx,
+                |this, prefs, window, cx| {
+                    this.preferences.notifications = prefs;
+                    this.save_window_preferences(window, false, cx);
+                    cx.notify();
                 },
             ));
             workspace_cards

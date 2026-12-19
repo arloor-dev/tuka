@@ -495,6 +495,11 @@ impl TukaApp {
         )
     }
 
+    #[cfg(windows)]
+    pub fn instance_manager_visible(&self) -> bool {
+        self.instances.visible
+    }
+
     pub fn show_instances(&mut self, message: Option<String>, cx: &mut Context<Self>) {
         if let Some(t) = self.instances.task.take() {
             t.abort()
@@ -2236,6 +2241,44 @@ impl TukaApp {
                     let addr = format_transport_address(&p.transport);
                     let badge = transport_badge_label(&p.transport);
                     let icon = transport_icon(&p.transport);
+                    #[cfg(windows)]
+                    let background = if open_or_dialing {
+                        None
+                    } else {
+                        cx.try_global::<crate::MainWindowHost>()
+                            .and_then(|h| h.windows.connected.get(&p.id))
+                            .map(|api| {
+                                let remembered = api.remote.as_ref().is_some_and(|r| {
+                                    r.remembered.load(std::sync::atomic::Ordering::Acquire)
+                                });
+                                let status = if api.online() {
+                                    "后台连接"
+                                } else {
+                                    "后台离线"
+                                };
+                                let hint = if remembered {
+                                    "断开后台连接，不删除配置或草稿"
+                                } else {
+                                    "后台连接仍在使用本次凭据，断开后需要重新输入或配对"
+                                };
+                                let key = p.id.clone();
+                                Button::new(("disconnect-instance", i))
+                                    .accessibility_id(format!("tuka.instances.item.{i}.disconnect"))
+                                    .accessibility_label(format!("断开 {} 的后台连接", p.name))
+                                    .small()
+                                    .ghost()
+                                    .label(format!("{status} · 断开"))
+                                    .tooltip(hint)
+                                    .on_click(move |_, _, cx| {
+                                        if !window_host::is_open(&key, cx) {
+                                            window_host::disconnect(&key, cx);
+                                            window_host::notify_all_views(cx);
+                                        }
+                                    })
+                            })
+                    };
+                    #[cfg(not(windows))]
+                    let background: Option<Button> = None;
 
                     let action_btn = if is_current {
                         div()
@@ -2366,6 +2409,7 @@ impl TukaApp {
                                 .flex_shrink_0()
                                 .items_center()
                                 .gap_1()
+                                .children(background)
                                 .child(action_btn)
                                 .child(
                                     Button::new(("edit-instance", i))

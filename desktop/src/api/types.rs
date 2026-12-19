@@ -444,6 +444,10 @@ pub enum RunStreamMessage {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GlobalEvent {
+    // Stamp before the first queue. Reconciliation can delay delivery, and
+    // the daemon's wall clock cannot be compared with local policy changes.
+    #[serde(skip, default = "std::time::Instant::now")]
+    pub received_at: std::time::Instant,
     #[serde(rename = "type")]
     pub event_type: String,
     #[serde(default)]

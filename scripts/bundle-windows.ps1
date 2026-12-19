@@ -13,6 +13,10 @@ $DesktopDir = Join-Path $RootDir "desktop"
 $ComputerWinDir = Join-Path $RootDir "computer-use\windows"
 $DistDir = Join-Path $RootDir "dist\Tuka"
 $ToolsDir = Join-Path $DesktopDir "target\bundle-tools"
+$ToastIdentity = Select-String -Path (Join-Path $DesktopDir "src\notifications\windows.rs") -Pattern '^const APP_ID: &str = "([^"]+)";$'
+if (!$ToastIdentity -or !(Select-String -Path (Join-Path $PSScriptRoot "inno\tuka.iss") -SimpleMatch ('#define ToastAppId "' + $ToastIdentity.Matches.Groups[1].Value + '"'))) {
+    throw "Windows toast identity mismatch between desktop and installer"
+}
 $AgentBrowserVersion = "0.45.0"
 $AgentBrowserAsset = "agent-browser-win32-x64.exe"
 $AgentBrowserSha256 = "191a4a04bed6fbecc0260eb0fe73f1ab3779a9595bb74e414606b4f57a0ff120"
@@ -208,6 +212,8 @@ if (Test-Path $DistDir) {
 New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 
 Copy-Item (Join-Path $DesktopDir "target\release\tuka.exe") (Join-Path $DistDir "tuka.exe")
+# 192px rendition of desktop/assets/tuka.svg from scripts/generate-icons.py.
+Copy-Item (Join-Path $RootDir "web\public\logo.png") (Join-Path $DistDir "notification.png")
 Copy-Item (Join-Path $DaemonDir "tukad.exe") (Join-Path $DistDir "tukad.exe")
 Copy-Item (Join-Path $ToolsDir "bin\rg.exe") (Join-Path $DistDir "rg.exe")
 Copy-Item $BundledAgentBrowser (Join-Path $DistDir "agent-browser.exe")

@@ -881,6 +881,7 @@ impl ApiClient {
                 event_type: "global_connected".into(),
                 payload: serde_json::Value::Null,
                 timestamp: String::new(),
+                received_at: std::time::Instant::now(),
             })
             .await
             .is_err()

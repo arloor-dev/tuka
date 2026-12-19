@@ -9,7 +9,7 @@ mod http;
 mod instance;
 mod macos_permissions;
 mod markdown;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 mod notifications;
 mod relay_transport;
 mod sidecar;
@@ -319,11 +319,15 @@ struct MainWindowHost {
     showing_tray_hint: bool,
     quitting: bool,
     pending_open_updates: bool,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     pending_notification_sessions:
         std::collections::HashMap<String, notifications::NotificationTarget>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     notifications: notifications::NotificationSender,
+    #[cfg(windows)]
+    notification_watcher: Option<tokio::task::AbortHandle>,
+    #[cfg(windows)]
+    notification_policy: notifications::windows::Policy,
     main_window: Option<gpui::WindowHandle<Root>>,
     app_entity: Option<Entity<TukaApp>>,
     windows: window_host::Windows,
@@ -331,7 +335,7 @@ struct MainWindowHost {
 
 impl gpui::Global for MainWindowHost {}
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 impl MainWindowHost {
     fn take_notification_session(&mut self, key: &str, instance: &str) -> Option<String> {
         let target = self.pending_notification_sessions.remove(key)?;
@@ -411,6 +415,10 @@ fn mark_host_quitting(cx: &mut gpui::App) {
     if cx.has_global::<MainWindowHost>() {
         cx.update_global::<MainWindowHost, _>(|host, _| {
             host.quitting = true;
+            #[cfg(windows)]
+            if let Some(watcher) = host.notification_watcher.take() {
+                watcher.abort();
+            }
             for api in host.windows.connected.values() {
                 api.close_remote();
             }
@@ -558,7 +566,7 @@ fn finish_hide_to_tray(
             view.update(cx, |app, cx| app.release_background_caches(window, cx));
         }
         if cx.has_global::<MainWindowHost>() {
-            cx.update_global::<MainWindowHost, _>(|host, _| {
+            cx.update_global::<MainWindowHost, _>(|host, _cx| {
                 if let Some(i) = host
                     .windows
                     .slots
@@ -566,7 +574,9 @@ fn finish_hide_to_tray(
                     .position(|s| Some(&s.view) == app_view)
                 {
                     let slot = host.windows.slots.remove(i);
-                    #[cfg(not(target_os = "macos"))]
+                    #[cfg(windows)]
+                    host.sync_notification_connections(_cx);
+                    #[cfg(not(any(target_os = "macos", windows)))]
                     if let Some(api) = host.windows.connected.remove(&slot.key) {
                         api.close_remote();
                     }
@@ -713,7 +723,7 @@ fn open_target_window(
         Rc::new(std::cell::RefCell::new(None));
     let app_entity_for_build = app_entity.clone();
     let slot_api = api.clone();
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     let (notification_key, notification_instance) = (key.clone(), instance.clone());
     let open_task = cx.open_window(window_opts, move |window, cx| {
         ui::theme::apply(
@@ -740,11 +750,11 @@ fn open_target_window(
             )
         });
 
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         let target = cx.update_global::<MainWindowHost, _>(|host, _| {
             host.take_notification_session(&notification_key, &notification_instance)
         });
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", windows)))]
         let target = None;
         if let Some(state) = reopen_state {
             view.update(cx, |app, cx| {
@@ -794,12 +804,12 @@ fn open_target_window(
             Ok(main_window) => {
                 let entity = app_entity.borrow_mut().take();
                 let mut open_updates = false;
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", windows))]
                 let mut pending_notification_session = None;
                 if cx.has_global::<MainWindowHost>() {
                     cx.update_global::<MainWindowHost, _>(|host, _cx| {
                         if let Some(view) = entity.clone() {
-                            #[cfg(target_os = "macos")]
+                            #[cfg(any(target_os = "macos", windows))]
                             {
                                 pending_notification_session =
                                     host.take_notification_session(&key, &instance);
@@ -825,7 +835,7 @@ fn open_target_window(
                     window_host::finish_picker(picker, None, cx);
                     window_host::notify_all_views(cx);
                 }
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", windows))]
                 if let Some(session_id) = pending_notification_session
                     && let Some(view) = &entity
                 {
@@ -852,10 +862,12 @@ fn open_target_window(
                 tracing::warn!(error = %err, "failed to open main window");
                 window_host::finish_picker(picker, Some("无法打开实例窗口，请重试".into()), cx);
                 if cx.has_global::<MainWindowHost>() {
-                    cx.update_global::<MainWindowHost, _>(|host, _| {
+                    cx.update_global::<MainWindowHost, _>(|host, _cx| {
                         host.opening_window = false;
-                        #[cfg(target_os = "macos")]
+                        #[cfg(any(target_os = "macos", windows))]
                         host.pending_notification_sessions.remove(&key);
+                        #[cfg(windows)]
+                        host.sync_notification_connections(_cx);
                     });
                 }
             }
@@ -937,7 +949,74 @@ fn open_or_activate_main_window(cx: &mut gpui::App) {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(windows)]
+fn deliver_windows_notification(
+    api: ApiClient,
+    command: notifications::NotificationCommand,
+    received: std::time::Instant,
+    cx: &mut gpui::App,
+) {
+    use gpui_component::WindowExt as _;
+    use notifications::{NotificationCommand, NotificationKind, windows::Bridge};
+    let host = cx.global::<MainWindowHost>();
+    if host.quitting {
+        return;
+    }
+    let prefs = host.windows.prefs.notifications;
+    if matches!(command, NotificationCommand::ConnectionChanged) {
+        let views: Vec<_> = host
+            .windows
+            .slots
+            .iter()
+            .filter(|slot| slot.view.read(cx).instance_manager_visible())
+            .map(|slot| slot.view.entity_id())
+            .collect();
+        for view in views {
+            cx.notify(view);
+        }
+        return;
+    }
+    if matches!(command, NotificationCommand::ClearSource) {
+        cx.global_mut::<MainWindowHost>()
+            .pending_notification_sessions
+            .remove(api.remote_id());
+        return cx
+            .global_mut::<Bridge>()
+            .deliver(&api, command, prefs, false);
+    }
+    let mut reading = false;
+    if let NotificationCommand::Show(n) = &command {
+        if host.notification_policy.stale(n.kind, received) {
+            // Discard old content, but still retract any question it superseded.
+            return cx.global_mut::<Bridge>().deliver(
+                &api,
+                NotificationCommand::Dismiss(n.session_id.clone()),
+                prefs,
+                false,
+            );
+        }
+        if prefs.suppress_visible_completion
+            && prefs.run_finished
+            && matches!(n.kind, NotificationKind::RunFinished { failed: false })
+            && let Some(slot) = host.windows.slots.iter().find(|slot| {
+                slot.key == api.remote_id()
+                    && (api.remote.is_none() || slot.instance == api.identity())
+            })
+            && slot.view.read(cx).is_reading_session(&n.session_id)
+        {
+            let window = slot.window;
+            reading = window
+                .update(cx, |_, w, cx| {
+                    w.is_window_active() && w.is_visible() && !w.has_active_dialog(cx)
+                })
+                .unwrap_or(false);
+        }
+    }
+    cx.global_mut::<Bridge>()
+        .deliver(&api, command, prefs, reading);
+}
+
+#[cfg(any(target_os = "macos", windows))]
 fn open_session_from_notification(tag: String, cx: &mut gpui::App) {
     let Some(mut target) = notifications::NotificationTarget::from_tag(&tag) else {
         return;
@@ -946,6 +1025,20 @@ fn open_session_from_notification(tag: String, cx: &mut gpui::App) {
         return;
     };
     if host.quitting {
+        return;
+    }
+    // In-process clicks may only target the still-connected source. Never
+    // silently dial a saved profile after an explicit disconnect or edit.
+    #[cfg(windows)]
+    if let Some(instance) = &target.instance
+        && !host.windows.connected.get(&target.key).is_some_and(|api| {
+            api.identity() == *instance
+                && api
+                    .remote
+                    .as_ref()
+                    .is_some_and(|r| !r.closed.load(std::sync::atomic::Ordering::SeqCst))
+        })
+    {
         return;
     }
     if let Some(slot) = host.windows.slots.iter().find(|slot| {
@@ -1345,6 +1438,8 @@ fn main() {
     let terminals = Rc::new(std::cell::RefCell::new(terminal::Manager::default()));
     let terminal_guard = terminals.clone();
     app.run(move |cx| {
+        #[cfg(windows)]
+        cx.set_app_identity(notifications::windows::app_id(), "Tuka");
         #[cfg(target_os = "macos")]
         mac_icon::apply_dock_icon();
 
@@ -1416,7 +1511,7 @@ fn main() {
             cx.set_quit_mode(QuitMode::Explicit);
         }
         let start_hidden = start_hidden && has_tray;
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         let (notification_tx, notification_rx) = async_channel::bounded(64);
         cx.set_global(MainWindowHost {
             terminals, terminal_quit_pending: false,
@@ -1431,10 +1526,14 @@ fn main() {
             showing_tray_hint: false,
             quitting: false,
             pending_open_updates: false,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             pending_notification_sessions: Default::default(),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             notifications: notification_tx.clone(),
+            #[cfg(windows)]
+            notification_watcher: None,
+            #[cfg(windows)]
+            notification_policy: Default::default(),
             main_window: None,
             app_entity: None,
             windows: window_host::Windows {
@@ -1444,18 +1543,29 @@ fn main() {
             },
         });
 
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         {
+            #[cfg(target_os = "macos")]
             use notifications::{NotificationCommand, NotificationTarget, permission};
+            #[cfg(target_os = "macos")]
             permission::install_response_handler(cx, open_session_from_notification);
+            #[cfg(target_os = "macos")]
             notifications::spawn_event_watcher(rt_handle.clone(), api.clone(), notification_tx);
+            #[cfg(windows)]
+            {
+                notifications::windows::install(cx, rt_handle.clone(), open_session_from_notification);
+                cx.update_global::<MainWindowHost, _>(|host, cx| host.sync_notification_connections(cx));
+            }
             cx.spawn(async move |cx| {
-                while let Ok((api, command)) = notification_rx.recv().await {
+                while let Ok((api, command, _received)) = notification_rx.recv().await {
                     if api.remote.as_ref().is_some_and(|remote| {
                         remote.closed.load(std::sync::atomic::Ordering::SeqCst)
                     }) {
                         continue;
                     }
+                    #[cfg(windows)]
+                    cx.update(|cx| deliver_windows_notification(api, command, _received, cx));
+                    #[cfg(target_os = "macos")]
                     cx.update(|cx| match command {
                         NotificationCommand::Show(notification) => {
                             tracing::info!(
@@ -1736,6 +1846,63 @@ fn non_macos_key_bindings() -> Vec<KeyBinding> {
 #[cfg(test)]
 mod keybinding_tests {
     use super::*;
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[tokio::test]
+    async fn notification_targets_are_consumed_once_and_only_by_the_right_instance() {
+        let rt = tokio::runtime::Handle::current();
+        let dir = std::env::temp_dir().join(format!("tuka-target-{}", targets::id()));
+        let sidecar = SidecarManager::new_unmanaged_for_test("http://127.0.0.1:1");
+        let mut host = MainWindowHost {
+            terminals: Default::default(),
+            terminal_quit_pending: false,
+            updater: UpdateManager::new(rt.clone(), dir.clone(), Default::default()),
+            api: ApiClient::new(sidecar.endpoint()),
+            sidecar,
+            rt,
+            preferences_path: dir.join("ui.json"),
+            has_tray: true,
+            opening_window: false,
+            hiding_to_tray: false,
+            showing_tray_hint: false,
+            quitting: false,
+            pending_open_updates: false,
+            pending_notification_sessions: Default::default(),
+            notifications: async_channel::bounded(1).0,
+            #[cfg(windows)]
+            notification_watcher: None,
+            #[cfg(windows)]
+            notification_policy: Default::default(),
+            main_window: None,
+            app_entity: None,
+            windows: Default::default(),
+        };
+        let queue = |host: &mut MainWindowHost, tag: &str| {
+            let target = notifications::NotificationTarget::from_tag(tag).unwrap();
+            host.pending_notification_sessions
+                .insert(target.key.clone(), target);
+        };
+        queue(&mut host, "shared");
+        queue(&mut host, r#"remote:["a","A","shared"]"#);
+        queue(&mut host, r#"remote:["a","A","latest"]"#);
+        assert_eq!(
+            host.take_notification_session("a", "A").as_deref(),
+            Some("latest")
+        );
+        assert!(host.take_notification_session("a", "A").is_none());
+        queue(&mut host, r#"remote:["a","A","during-build"]"#);
+        assert_eq!(
+            host.take_notification_session("a", "A").as_deref(),
+            Some("during-build")
+        );
+        queue(&mut host, r#"remote:["a","A","stale"]"#);
+        assert!(host.take_notification_session("a", "B").is_none());
+        assert!(host.take_notification_session("a", "A").is_none());
+        assert_eq!(
+            host.take_notification_session("local", "L").as_deref(),
+            Some("shared")
+        );
+    }
 
     #[test]
     fn macos_and_non_macos_key_bindings_parse_cleanly_including_right_sidebar_shortcuts() {
