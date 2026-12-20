@@ -2282,6 +2282,9 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 				index, payload.ItemID = resolveOutputItem(index, payload.ItemID)
 				if acc := tools[index]; acc != nil && acc.customPatch {
 					acc.args.WriteString(payload.Delta)
+					if payload.Delta != "" && !yield(tukamodel.StreamEvent{Type: tukamodel.EventToolCallDelta, ItemID: payload.ItemID, Index: index, Delta: payload.Delta, RawType: payload.Type}, nil) {
+						return
+					}
 					continue
 				}
 				if _, exists := hostedCustomItems[index]; !exists {

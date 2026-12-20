@@ -317,6 +317,7 @@ type EarlyToolResult struct {
 
 type activeRun struct {
 	earlyToolResults []EarlyToolResult
+	liveMetrics      *contracts.LiveLLMMetrics
 	cancel           context.CancelFunc
 	turnCancel       context.CancelCauseFunc
 	events           []EventView
@@ -465,6 +466,25 @@ func (r *runRegistry) earlyToolResultsSnapshot(userID, sessionID string) []Early
 	defer r.mu.Unlock()
 	if run := r.runs[userID+"\x00"+sessionID]; run != nil && len(run.earlyToolResults) > 0 {
 		return slices.Clone(run.earlyToolResults)
+	}
+	return nil
+}
+
+func (r *runRegistry) setLiveMetrics(userID, sessionID string, metrics contracts.LiveLLMMetrics) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if run := r.runs[userID+"\x00"+sessionID]; run != nil {
+		cp := metrics
+		run.liveMetrics = &cp
+	}
+}
+
+func (r *runRegistry) liveMetricsSnapshot(userID, sessionID string) *contracts.LiveLLMMetrics {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if run := r.runs[userID+"\x00"+sessionID]; run != nil && run.liveMetrics != nil {
+		cp := *run.liveMetrics
+		return &cp
 	}
 	return nil
 }
@@ -1217,7 +1237,11 @@ func (s *Server) getRunEvents(w http.ResponseWriter, request *http.Request) {
 	payload := map[string]any{
 		"events": events, "nextCursor": nextCursor, "running": running,
 	}
-	if !running {
+	if running {
+		if live := s.runs.liveMetricsSnapshot(userID, sessionID); live != nil {
+			payload["liveMetrics"] = live
+		}
+	} else {
 		if lastErr := s.runs.lastError(userID, sessionID); lastErr != nil {
 			payload["error"] = lastErr
 		}
@@ -1355,6 +1379,11 @@ func (s *Server) sessionRunning(userID, sessionID string) bool {
 func (s *Server) ObserveChannelRun(userID, source string, turn *tukaruntime.ChannelRun) (func(*session.Event), func(error)) {
 	sessionID := turn.SessionID
 	appendEvent, unregister := s.ObserveExternalRun(userID, sessionID, turn.Cancel)
+	if turn.Context != nil {
+		turn.Context = adkbridge.WithLiveMetricsObserver(turn.Context, func(metrics contracts.LiveLLMMetrics) {
+			s.runs.setLiveMetrics(userID, sessionID, metrics)
+		})
+	}
 	if s.cfg.Events != nil {
 		s.cfg.Events.PublishForUser(userID, "run_started", map[string]any{"sessionId": sessionID, "source": source})
 	}
@@ -1999,6 +2028,12 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 		UserID: userID, SessionID: sessionID, System: modelRuntime.ModelSystem,
 	}
 	runContext, runSpans := telemetry.StartRunSpans(telemetry.ContextWithRunInfo(runContext, runInfo), runInfo, message)
+	runContext = adkbridge.WithLiveMetricsObserver(runContext, func(metrics contracts.LiveLLMMetrics) {
+		s.runs.setLiveMetrics(userID, sessionID, metrics)
+		if !stream.isGone() {
+			_ = stream.writeEvent("llm_metrics", metrics)
+		}
+	})
 	var runTokens int64
 	var runOutput string
 	var runErr error

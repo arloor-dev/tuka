@@ -12,6 +12,9 @@ import (
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/api"
+	"github.com/arloor/tuka/daemon/internal/contracts"
+	tukamodel "github.com/arloor/tuka/daemon/internal/model"
+	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
 	tukaruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/model"
@@ -173,5 +176,141 @@ func TestHybridScheduleRunnerLocalMirrorsEventsToRunEventsEndpoint(t *testing.T)
 	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &detail) != nil ||
 		detail.Running || detail.LastRunError == nil || detail.LastRunError.Code != "timeout" {
 		t.Fatalf("failed schedule recovery: %d %s", rec.Code, rec.Body)
+	}
+}
+
+type scheduleMetricsBackend struct {
+	deltaSent  chan struct{}
+	releaseRun chan struct{}
+}
+
+func (b *scheduleMetricsBackend) ID() string                  { return "schedule-test" }
+func (b *scheduleMetricsBackend) Kind() tukamodel.BackendKind { return tukamodel.BackendLLM }
+func (b *scheduleMetricsBackend) DiscoverModels(context.Context) ([]tukamodel.ModelDescriptor, error) {
+	return nil, nil
+}
+func (b *scheduleMetricsBackend) Capabilities(context.Context, string) (tukamodel.Capabilities, error) {
+	return tukamodel.Capabilities{Streaming: true}, nil
+}
+func (b *scheduleMetricsBackend) Stream(context.Context, tukamodel.Request) (tukamodel.EventStream, error) {
+	return func(yield func(tukamodel.StreamEvent, error) bool) {
+		if !yield(tukamodel.StreamEvent{Type: tukamodel.EventTextDelta, Delta: "scheduled streaming output"}, nil) {
+			return
+		}
+		close(b.deltaSent)
+		<-b.releaseRun
+		usage := contracts.TokenUsage{InputTokens: 10, OutputTokens: 20, TotalTokens: 30}
+		if !yield(tukamodel.StreamEvent{Type: tukamodel.EventUsage, Usage: &usage}, nil) {
+			return
+		}
+		yield(tukamodel.StreamEvent{Type: tukamodel.EventResponseDone, Finish: &tukamodel.Finish{Reason: "stop"}}, nil)
+	}, nil
+}
+
+func TestHybridScheduleRunnerPropagatesLiveMetricsToRunEvents(t *testing.T) {
+	services, err := tukaruntime.NewPersistentServices(t.Context(), filepath.Join(t.TempDir(), "sessions.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer services.Close()
+	service := services.Sessions
+
+	deltaSent := make(chan struct{})
+	releaseRun := make(chan struct{})
+	bridge := &adkbridge.Bridge{
+		Backend:      &scheduleMetricsBackend{deltaSent: deltaSent, releaseRun: releaseRun},
+		DefaultModel: "sched-model",
+		Role:         "main",
+	}
+	fakeAgent, err := agent.New(agent.Config{
+		Name: "schedule_metrics_agent",
+		Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+			return func(yield func(*session.Event, error) bool) {
+				req := &model.LLMRequest{Contents: []*genai.Content{genai.NewContentFromText("ping", genai.RoleUser)}}
+				for resp, err := range bridge.GenerateContent(ctx, req, true) {
+					if err != nil {
+						yield(nil, err)
+						return
+					}
+					ev := session.NewEvent(ctx, ctx.InvocationID())
+					ev.Author = "schedule_metrics_agent"
+					ev.LLMResponse = *resp
+					if !yield(ev, nil) {
+						return
+					}
+				}
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	adkRunner, err := runner.New(runner.Config{
+		AppName: "tuka", Agent: fakeAgent, SessionService: service, AutoCreateSession: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	internalKey := strings.Repeat("m", api.MinimumInternalAPIKeyBytes)
+	server, err := api.NewServer(api.Config{
+		AppName:        "tuka",
+		Sessions:       service,
+		Runtimes:       map[string]api.ModelRuntime{"grok": {Runner: adkRunner, MainLLM: bridge}},
+		DefaultModel:   "grok",
+		InternalAPIKey: internalKey,
+		DefaultUserID:  "local",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	schedRunner := &hybridScheduleRunner{
+		appName:      "tuka",
+		sessions:     service,
+		runtimes:     map[string]api.ModelRuntime{"grok": {Runner: adkRunner, MainLLM: bridge}},
+		defaultModel: "grok",
+	}
+	schedRunner.SetRunObserver(server.ObserveChannelRun)
+
+	done := make(chan error, 1)
+	go func() {
+		_, runErr := schedRunner.RunScheduled(context.Background(), "local", "", "早报", "早报", "总结")
+		done <- runErr
+	}()
+
+	select {
+	case <-deltaSent:
+	case <-time.After(3 * time.Second):
+		t.Fatal("scheduled bridge did not emit delta")
+	}
+
+	listResp, err := service.List(context.Background(), &session.ListRequest{AppName: "tuka", UserID: "local"})
+	if err != nil || len(listResp.Sessions) != 1 {
+		t.Fatalf("sessions = %v err = %v", listResp, err)
+	}
+	sid := listResp.Sessions[0].ID()
+
+	req := httptest.NewRequest(http.MethodGet, "/api/chat/sessions/"+sid+"/run_events", nil)
+	req.Header.Set("Authorization", "Bearer "+internalKey)
+	rec := httptest.NewRecorder()
+	server.ServeHTTP(rec, req)
+	var snapshot struct {
+		Running     bool                      `json:"running"`
+		LiveMetrics *contracts.LiveLLMMetrics `json:"liveMetrics"`
+	}
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &snapshot) != nil {
+		t.Fatalf("run_events failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if !snapshot.Running || snapshot.LiveMetrics == nil || snapshot.LiveMetrics.Phase != "text" {
+		t.Fatalf("expected liveMetrics phase=text via ObserveChannelRun, got %+v", snapshot)
+	}
+
+	close(releaseRun)
+	select {
+	case runErr := <-done:
+		if runErr != nil {
+			t.Fatalf("RunScheduled: %v", runErr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("scheduled run did not finish")
 	}
 }

@@ -1,10 +1,15 @@
 package api
 
 import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/contracts"
+	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/genai"
@@ -163,5 +168,73 @@ func TestProjectLiveCompactionLifecycle(t *testing.T) {
 	answerView := p.project(answer)
 	if answerView.ResponseID != "inv-1|||tuka:0" {
 		t.Fatalf("expected unaffected assistant responseId sequence, got %q", answerView.ResponseID)
+	}
+}
+
+func TestProjectTimingUsageMetadata(t *testing.T) {
+	p := newProjector()
+	ev := session.NewEvent(context.Background(), "inv-timing")
+	ev.Author = "tuka"
+	ev.LLMResponse = model.LLMResponse{
+		Content: genai.NewContentFromText("done", genai.RoleModel),
+		UsageMetadata: &genai.GenerateContentResponseUsageMetadata{
+			PromptTokenCount:        100,
+			CandidatesTokenCount:    20,
+			ThoughtsTokenCount:      60,
+			CachedContentTokenCount: 80,
+			TotalTokenCount:         180,
+		},
+		CustomMetadata: map[string]any{
+			contracts.UsageDurationMsMetadataKey:      int64(1900),
+			contracts.UsageTTFTMsMetadataKey:          int64(900),
+			contracts.UsageDecodeMsMetadataKey:        int64(1000),
+			contracts.UsageDecodeTokensMetadataKey:    int64(80),
+			contracts.UsageDecodeEstimatedMetadataKey: true,
+		},
+	}
+
+	view := p.project(ev)
+	if view.Usage == nil {
+		t.Fatal("expected projected usage")
+	}
+	if view.Usage.DurationMs != 1900 || view.Usage.TTFTMs != 900 || view.Usage.DecodeMs != 1000 || view.Usage.DecodeTokens != 80 || !view.Usage.DecodeEstimated {
+		t.Fatalf("unexpected projected timing usage: %+v", view.Usage)
+	}
+}
+
+func TestRunEventsIncludesLiveMetricsWhileRunning(t *testing.T) {
+	service := session.InMemoryService()
+	if _, err := service.Create(context.Background(), &session.CreateRequest{
+		AppName: "tuke", UserID: "owner", SessionID: "live-tps-sess",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	server := serverWithAgent(t, blockingAgent(t, "tuka", nil, nil, func(func(*session.Event, error) bool, agent.InvocationContext) {}), service)
+	_, release := server.ObserveExternalRun("owner", "live-tps-sess", func() {})
+	defer release()
+
+	server.runs.setLiveMetrics("owner", "live-tps-sess", contracts.LiveLLMMetrics{
+		Phase: "text", Estimated: true, OutputTokens: 84, DecodeTPS: 84, TTFTMs: 900, DecodeMs: 1000,
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/api/chat/sessions/live-tps-sess/run_events", nil)
+	setTestIdentity(req, "owner")
+	rec := httptest.NewRecorder()
+	server.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var payload struct {
+		Running     bool                      `json:"running"`
+		LiveMetrics *contracts.LiveLLMMetrics `json:"liveMetrics"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if !payload.Running || payload.LiveMetrics == nil {
+		t.Fatalf("expected running=true and liveMetrics, got %+v", payload)
+	}
+	if payload.LiveMetrics.DecodeTPS != 84.0 || payload.LiveMetrics.TTFTMs != 900 || payload.LiveMetrics.Phase != "text" {
+		t.Fatalf("unexpected liveMetrics: %+v", payload.LiveMetrics)
 	}
 }

@@ -139,8 +139,9 @@ func IsRepetitionLoopError(err error) bool {
 	return reason == RepetitionLoopReason
 }
 
-func (b *RepetitionGuardBackend) ID() string                  { return b.backend.ID() }
-func (b *RepetitionGuardBackend) Kind() tukamodel.BackendKind { return b.backend.Kind() }
+func (b *RepetitionGuardBackend) ID() string                   { return b.backend.ID() }
+func (b *RepetitionGuardBackend) Kind() tukamodel.BackendKind  { return b.backend.Kind() }
+func (b *RepetitionGuardBackend) Unwrap() tukamodel.LLMBackend { return b.backend }
 
 func (b *RepetitionGuardBackend) DiscoverModels(ctx context.Context) ([]tukamodel.ModelDescriptor, error) {
 	return b.backend.DiscoverModels(ctx)

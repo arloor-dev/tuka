@@ -143,8 +143,15 @@ func (b *Bridge) Name() string {
 }
 
 func (b *Bridge) GetGoogleLLMVariant() genai.Backend {
-	if backend, ok := b.Backend.(interface{ GetGoogleLLMVariant() genai.Backend }); ok {
-		return backend.GetGoogleLLMVariant()
+	for backend := b.Backend; backend != nil; {
+		if variant, ok := backend.(interface{ GetGoogleLLMVariant() genai.Backend }); ok {
+			return variant.GetGoogleLLMVariant()
+		}
+		unwrapper, ok := backend.(interface{ Unwrap() tukamodel.LLMBackend })
+		if !ok {
+			break
+		}
+		backend = unwrapper.Unwrap()
 	}
 	return genai.BackendUnspecified
 }
@@ -409,7 +416,7 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 		if canonical.PromptCacheKey == "" && b.Backend.ID() == "opencode-go" {
 			canonical.PromptCacheKey = "tuka-" + rand.Text()
 		}
-		callStart := time.Now()
+		callStart := b.now()
 		trackCacheGuard := b.Role != "summary"
 		var cacheCheck cacheGuardCheck
 		if trackCacheGuard {
@@ -442,7 +449,7 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 				}
 			}
 			if b.Observer != nil {
-				b.Observer.ObserveLLMCall(observedModel, stream, usage, diagnostics, time.Since(callStart), callErr)
+				b.Observer.ObserveLLMCall(observedModel, stream, usage, diagnostics, b.now().Sub(callStart), callErr)
 			}
 		}()
 		innerYield := yield
@@ -457,6 +464,11 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 			activeSpan = trace.SpanFromContext(ctx)
 			b.Enricher.EnrichLLMRequestSpan(ctx, activeSpan, normalized, canonical.Model, stream)
 		}
+		tracker := streamThroughputTracker{start: callStart}
+		if stream && b.Role != "summary" && b.Role != "worker" {
+			tracker.observe, _ = ctx.Value(liveMetricsObserverKey{}).(func(contracts.LiveLLMMetrics))
+		}
+
 		events, err := b.Backend.Stream(ctx, canonical)
 		if err != nil {
 			yield(nil, err)
@@ -499,6 +511,10 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 				_, thinking := b.Defaults()
 				displaySafe := thinkingDeltaDisplaySafe(event, thinking)
 				content.append(responsePartThinking, event.Delta, displaySafe)
+				if event.Delta != "" && !strings.Contains(strings.ToLower(event.RawType), "summary") {
+					tracker.rawThinking = true
+				}
+				tracker.delta(b.now(), "thinking", event.Delta)
 				if stream && event.Delta != "" {
 					partialEmitted = true
 					part := &genai.Part{Text: event.Delta, Thought: true}
@@ -517,6 +533,7 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 				content.start(responsePartText, false)
 			case tukamodel.EventTextDelta:
 				content.append(responsePartText, event.Delta, false)
+				tracker.delta(b.now(), "text", event.Delta)
 				if stream && event.Delta != "" {
 					partialEmitted = true
 					if !yield(&model.LLMResponse{
@@ -538,11 +555,13 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 				// The canonical provider validates and emits the complete call at
 				// tool_call_end. Partial arguments are intentionally not exposed
 				// as an executable ADK FunctionCall.
+				tracker.toolDelta(b.now(), event.ItemID, event.Delta)
 			case tukamodel.EventToolCallEnd:
 				if event.ToolCall == nil {
 					yield(nil, contracts.E(contracts.ErrProviderProtocol, "tool_call_end omitted its tool call", nil))
 					return
 				}
+				tracker.toolEnd(b.now(), event.ItemID, *event.ToolCall)
 				if err := content.addToolCall(*event.ToolCall); err != nil {
 					yield(nil, contracts.E(contracts.ErrProviderProtocol, "decode tool arguments for ADK", err))
 					return
@@ -552,6 +571,7 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 					yield(nil, contracts.E(contracts.ErrProviderProtocol, "hosted_tool_status omitted required fields", nil))
 					return
 				}
+				tracker.hostedTool(b.now(), event.HostedTool.Status)
 				content.addHostedTool(*event.HostedTool)
 				if stream {
 					partialEmitted = true
@@ -603,6 +623,7 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 				initialInputTokens, contextWindowTokens = 0, 0
 				started = false
 				partialEmitted = false
+				tracker.reset(b.now())
 				if shouldNotify && !yield(&model.LLMResponse{
 					Content:        &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{}},
 					Partial:        true,
@@ -655,6 +676,10 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 						cacheAnomalyRecords = append(cacheAnomalyRecords, anomaly.Record())
 					}
 				}
+				isGemini := b.GetGoogleLLMVariant() != genai.BackendUnspecified
+				now := b.now()
+				timing := tracker.finish(now, usage, isGemini)
+				durationMs := now.Sub(tracker.start).Milliseconds()
 				metadata := responseMetadata(stableResponseID, responseModel)
 				if usageSeen {
 					if metadata == nil {
@@ -662,6 +687,26 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 					}
 					metadata[contracts.UsageInputUncachedTokensMetadataKey] = usage.InputUncachedTokens
 					metadata[contracts.UsageCacheWriteTokensMetadataKey] = usage.CacheWriteTokens
+				}
+				if durationMs > 0 || timing.TTFTMs > 0 || timing.DecodeMs > 0 || timing.OutputTokens > 0 {
+					if metadata == nil {
+						metadata = make(map[string]any, 5)
+					}
+					if durationMs > 0 {
+						metadata[contracts.UsageDurationMsMetadataKey] = durationMs
+					}
+					if timing.TTFTMs > 0 {
+						metadata[contracts.UsageTTFTMsMetadataKey] = timing.TTFTMs
+					}
+					if timing.DecodeMs > 0 {
+						metadata[contracts.UsageDecodeMsMetadataKey] = timing.DecodeMs
+					}
+					if timing.OutputTokens > 0 {
+						metadata[contracts.UsageDecodeTokensMetadataKey] = timing.OutputTokens
+					}
+					if timing.Estimated && timing.OutputTokens > 0 {
+						metadata[contracts.UsageDecodeEstimatedMetadataKey] = true
+					}
 				}
 				if len(diagnostics.ProtocolAnomalies) > 0 {
 					if metadata == nil {

@@ -229,6 +229,14 @@ pub struct SessionDetailResponse {
     pub pending_steers: Vec<SteerMessage>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct LiveLlmMetrics {
+    pub phase: String,
+    pub decode_tps: f64,
+    pub ttft_ms: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunEventsResponse {
@@ -238,6 +246,8 @@ pub struct RunEventsResponse {
     pub next_cursor: u64,
     #[serde(default)]
     pub running: bool,
+    #[serde(default)]
+    pub live_metrics: Option<LiveLlmMetrics>,
     #[serde(default)]
     pub pending_question: Option<PendingQuestion>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -305,6 +315,16 @@ pub struct UsageView {
     pub estimated_input_tokens: i32,
     #[serde(default)]
     pub provider_window_tokens: i32,
+    #[serde(default)]
+    pub duration_ms: i64,
+    #[serde(default)]
+    pub ttft_ms: i64,
+    #[serde(default)]
+    pub decode_ms: i64,
+    #[serde(default)]
+    pub decode_tokens: i64,
+    #[serde(default)]
+    pub decode_estimated: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cache_anomalies: Vec<CacheAnomalyView>,
 }
@@ -312,6 +332,8 @@ pub struct UsageView {
 impl UsageView {
     pub fn has_tokens(&self) -> bool {
         self.total_tokens > 0
+            || self.decode_tokens > 0
+            || self.ttft_ms > 0
             || self.estimated_input_tokens > 0
             || self.provider_window_tokens > 0
             || !self.cache_anomalies.is_empty()
@@ -437,6 +459,7 @@ pub struct CompactSessionResponse {
 pub enum RunStreamMessage {
     Session(SessionSSEEvent),
     Event(Box<EventView>),
+    Metrics(LiveLlmMetrics),
     Done,
     Error(ErrorView),
 }

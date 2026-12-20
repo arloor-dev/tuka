@@ -1,6 +1,6 @@
 use gpui::prelude::FluentBuilder as _;
 use crate::api::client::ApiClient;
-use crate::api::types::{CacheAnomalyView, UsageView};
+use crate::api::types::{CacheAnomalyView, LiveLlmMetrics, UsageView};
 use crate::markdown::diff::InlineDiff;
 use crate::markdown::incremental::IncrementalMarkdownDoc;
 use crate::state::patch::{FileOp, PatchFile};
@@ -1133,6 +1133,8 @@ pub struct ReplyUsage {
     cache_hit_input: i64,
     cache_hit_cached: i64,
     cache_hit_estimated: bool,
+    ttft_ms_sum: i64,
+    ttft_count: u32,
 }
 
 fn merge_cache_anomalies(target: &mut Vec<CacheAnomalyView>, incoming: &[CacheAnomalyView]) {
@@ -1186,11 +1188,14 @@ impl ReplyUsage {
         } else {
             (usage.input_tokens, usage.cached_tokens)
         };
+        let ttft_ms = usage.ttft_ms.max(0);
         Self {
             reported: usage.clone(),
             cache_hit_input: i64::from(input),
             cache_hit_cached: i64::from(cached),
             cache_hit_estimated: estimated,
+            ttft_ms_sum: ttft_ms,
+            ttft_count: u32::from(ttft_ms > 0),
         }
     }
 
@@ -1236,6 +1241,12 @@ impl ReplyUsage {
             .get("cacheHitEstimated")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        let ttft_ms = read_i64("ttftMs").unwrap_or(0);
+        let ttft_count = if ttft_ms > 0 {
+            read_i64("ttftCount").unwrap_or(1).clamp(1, i64::from(u32::MAX)) as u32
+        } else {
+            0
+        };
         let clamp_i32 = |n: i64| n.clamp(0, i64::from(i32::MAX)) as i32;
         Some(Self {
             reported: UsageView {
@@ -1244,11 +1255,18 @@ impl ReplyUsage {
                 thinking_tokens: clamp_i32(thinking),
                 cached_tokens: clamp_i32(cached),
                 total_tokens: clamp_i32(total),
+                duration_ms: read_i64("durationMs").unwrap_or(0),
+                ttft_ms,
+                decode_ms: read_i64("decodeMs").unwrap_or(0),
+                decode_tokens: read_i64("decodeTokens").unwrap_or(0),
+                decode_estimated: obj.get("decodeEstimated").and_then(|v| v.as_bool()).unwrap_or(false),
                 ..UsageView::default()
             },
             cache_hit_input,
             cache_hit_cached,
             cache_hit_estimated,
+            ttft_ms_sum: ttft_ms.saturating_mul(i64::from(ttft_count)),
+            ttft_count,
         })
     }
 
@@ -1280,6 +1298,16 @@ impl ReplyUsage {
         self.cache_hit_input = self.cache_hit_input.saturating_add(other.cache_hit_input);
         self.cache_hit_cached = self.cache_hit_cached.saturating_add(other.cache_hit_cached);
         self.cache_hit_estimated |= other.cache_hit_estimated;
+        let usage = &other.reported;
+        // Only include matched token/time pairs in the session's weighted rate.
+        if usage.decode_ms > 0 && usage.decode_tokens > 0 {
+            self.reported.decode_ms = self.reported.decode_ms.saturating_add(usage.decode_ms);
+            self.reported.decode_tokens = self.reported.decode_tokens.saturating_add(usage.decode_tokens);
+            self.reported.decode_estimated |= usage.decode_estimated;
+        }
+        self.reported.duration_ms = self.reported.duration_ms.saturating_add(usage.duration_ms);
+        self.ttft_ms_sum = self.ttft_ms_sum.saturating_add(other.ttft_ms_sum);
+        self.ttft_count = self.ttft_count.saturating_add(other.ttft_count);
         merge_cache_anomalies(
             &mut self.reported.cache_anomalies,
             &other.reported.cache_anomalies,
@@ -1347,6 +1375,59 @@ impl ReplyUsage {
         };
         Some((badge_text, pct >= 50))
     }
+
+    fn decode_tps(&self) -> Option<f64> {
+        let usage = &self.reported;
+        (usage.decode_ms >= 100 && usage.decode_tokens >= 4)
+            .then(|| usage.decode_tokens as f64 * 1000.0 / usage.decode_ms as f64)
+    }
+
+    fn avg_ttft_ms(&self) -> Option<i64> {
+        if self.ttft_count == 0 || self.ttft_ms_sum <= 0 {
+            return None;
+        }
+        Some(self.ttft_ms_sum / i64::from(self.ttft_count))
+    }
+}
+
+fn format_duration_compact_ms(ms: i64) -> String {
+    let ms = ms.max(0);
+    if ms < 100 {
+        format!("{ms}ms")
+    } else if ms < 59_950 {
+        let tenths = (ms + 50) / 100;
+        format!("{}.{}s", tenths / 10, tenths % 10)
+    } else {
+        let total_secs = ms.saturating_add(500) / 1000;
+        format!("{}m{:02}s", total_secs / 60, total_secs % 60)
+    }
+}
+
+fn format_decode_tps(tps: f64, estimated: bool) -> String {
+    let prefix = if estimated { "~" } else { "" };
+    if (estimated && tps >= 10.0) || (!estimated && tps >= 100.0) {
+        format!("{prefix}{} tok/s", tps.round() as i64)
+    } else {
+        format!("{prefix}{tps:.1} tok/s")
+    }
+}
+
+pub(super) fn format_live_llm_metrics(metrics: &LiveLlmMetrics) -> Option<String> {
+    if matches!(metrics.phase.as_str(), "prefill" | "done") {
+        return None;
+    }
+    format_timing(metrics.ttft_ms, metrics.decode_tps, true)
+}
+
+fn format_timing(ttft_ms: i64, tps: f64, estimated: bool) -> Option<String> {
+    let mut parts = Vec::with_capacity(2);
+    if ttft_ms > 0 {
+        parts.push(format!("TTFT {}", format_duration_compact_ms(ttft_ms)));
+    }
+    if tps > 0.0 && tps.is_finite() {
+        parts.push(format_decode_tps(tps, estimated));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 fn resolve_subagent_usage(
@@ -2198,6 +2279,7 @@ struct UsageInlineDisplay {
     output: String,
     thinking: Option<String>,
     cached: String,
+    timing: Option<(String, String)>,
     cache_hit_badge: Option<(String, bool)>,
     cache_anomaly_badge: Option<(String, String)>,
     aria_label: String,
@@ -2211,7 +2293,32 @@ impl UsageInlineDisplay {
     ) -> Self {
         let usage = &reply_usage.reported;
         let total_tokens = reply_usage.effective_total_tokens();
-        let details = usage_details(reply_usage);
+        use std::fmt::Write as _;
+        let mut details = usage_details(reply_usage);
+        let tps = reply_usage.decode_tps();
+        let timing = format_timing(
+            reply_usage.avg_ttft_ms().unwrap_or_default(),
+            tps.unwrap_or_default(),
+            usage.decode_estimated,
+        )
+        .map(|label| {
+            let mut tip = if reply_usage.ttft_count > 1 {
+                format!("平均 {label}")
+            } else {
+                label.clone()
+            };
+            if usage.decode_estimated && tps.is_some() {
+                tip.push_str("（本地估算）");
+            }
+            write!(details, " · {tip}").unwrap();
+            if usage.decode_ms > 0 {
+                write!(tip, " · 解码 {}", format_duration_compact_ms(usage.decode_ms)).unwrap();
+            }
+            if usage.duration_ms > 0 {
+                write!(tip, " · 模型调用耗时 {}", format_duration_compact_ms(usage.duration_ms)).unwrap();
+            }
+            (label, tip)
+        });
         let aria_label = if show_total {
             format!(
                 "总计 {} tok · {details}",
@@ -2231,6 +2338,7 @@ impl UsageInlineDisplay {
             thinking: (usage.thinking_tokens > 0)
                 .then(|| format!("思考 {}", format_compact_tokens(usage.thinking_tokens))),
             cached: format!("缓存 {}", format_compact_tokens(usage.cached_tokens)),
+            timing,
             cache_hit_badge: reply_usage.cache_hit_badge(),
             cache_anomaly_badge,
             aria_label,
@@ -2328,6 +2436,16 @@ fn render_usage_inline_inner(
         );
     }
     row = row.child(sep()).child(cache_group);
+    if let Some((label, tip)) = display.timing {
+        row = row.child(sep()).child(
+            div()
+                .id(named_id(format!("{id_shared}:timing")))
+                .whitespace_nowrap()
+                .flex_shrink_0()
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .child(label),
+        );
+    }
     row.into_any_element()
 }
 
@@ -2383,6 +2501,9 @@ pub fn render_usage_compact_pill(
         Some((pct, _)) => format!("{} ({pct})", display.cached),
         None => display.cached.clone(),
     });
+    if let Some((_, tip)) = display.timing {
+        detail_parts.push(tip);
+    }
     let mut tooltip_text = detail_parts.join(" · ");
     if let Some((_, anomaly_tip)) = &display.cache_anomaly_badge {
         tooltip_text.push_str("\n\n");
@@ -8453,5 +8574,106 @@ mod tests {
         assert_eq!(shell_stderr_tone(&calls[3]), ShellStderrTone::Danger);
         assert_eq!(shell_stderr_tone(&calls[4]), ShellStderrTone::Neutral);
         assert_eq!(shell_stderr_tone(&calls[5]), ShellStderrTone::Neutral);
+    }
+
+    #[test]
+    fn reply_usage_computes_decode_tps_and_aggregates_session_timing() {
+        use serde_json::json;
+
+        let vm = replay(json!([
+            {"id":"u1","author":"user","parts":[{"type":"text","text":"first"}]},
+            {"id":"a1","invocationId":"r1","author":"assistant","parts":[{"type":"text","text":"one"}],
+             "usage":{"inputTokens":1000,"outputTokens":160,"thinkingTokens":40,"cachedTokens":800,"totalTokens":1160,"durationMs":2900,"ttftMs":900,"decodeMs":2000,"decodeTokens":160}},
+            {"id":"u2","author":"user","parts":[{"type":"text","text":"second"}]},
+            {"id":"a2","invocationId":"r2","author":"assistant","parts":[{"type":"text","text":"two"}],
+             "usage":{"inputTokens":1200,"outputTokens":20,"thinkingTokens":60,"cachedTokens":1000,"totalTokens":1280,"durationMs":4500,"ttftMs":500,"decodeMs":4000,"decodeTokens":80}}
+        ]));
+
+        let first = ReplyUsage::for_request(&vm.turns[1]).expect("first request usage");
+        assert!((first.decode_tps().unwrap() - 80.0).abs() < 0.01);
+        assert_eq!(first.avg_ttft_ms(), Some(900));
+        let inline = UsageInlineDisplay::from_usage(&first, false, Some(1));
+        let (label, tooltip) = inline.timing.unwrap();
+        assert_eq!(label, "TTFT 0.9s · 80.0 tok/s");
+        assert!(tooltip.contains("TTFT 0.9s"));
+
+        // Session aggregation combines authoritative decode tokens and decode ms across turns.
+        let session = ReplyUsage::for_session(&vm.turns, &HashMap::new()).expect("session usage");
+        assert!((session.decode_tps().unwrap() - 40.0).abs() < 0.01);
+        assert_eq!(session.avg_ttft_ms(), Some(700));
+        assert!(!session.reported.decode_estimated);
+
+        // Untimed calls (decodeTokens > 0, decodeMs == 0) must not inflate session throughput,
+        // and persisted decodeEstimated must preserve '~' formatting in history & session summary.
+        let mixed_vm = replay(json!([
+            {"id":"u1","author":"user","parts":[{"type":"text","text":"untimed"}]},
+            {"id":"a1","invocationId":"r1","author":"assistant","parts":[{"type":"text","text":"tool"}],
+             "usage":{"inputTokens":500,"outputTokens":100,"totalTokens":600,"decodeMs":0,"decodeTokens":100}},
+            {"id":"u2","author":"user","parts":[{"type":"text","text":"timed"}]},
+            {"id":"a2","invocationId":"r2","author":"assistant","parts":[{"type":"text","text":"ans"}],
+             "usage":{"inputTokens":500,"outputTokens":100,"totalTokens":600,"decodeMs":1000,"decodeTokens":100,"decodeEstimated":true}}
+        ]));
+        let untimed = ReplyUsage::for_request(&mixed_vm.turns[1]).expect("untimed usage");
+        assert!(untimed.decode_tps().is_none());
+
+        let timed_est = ReplyUsage::for_request(&mixed_vm.turns[3]).expect("timed estimated usage");
+        let inline_est = UsageInlineDisplay::from_usage(&timed_est, false, Some(2));
+        let (label, tooltip) = inline_est.timing.unwrap();
+        assert_eq!(label, "~100 tok/s");
+        assert!(tooltip.contains("本地估算"));
+
+        let mixed_session =
+            ReplyUsage::for_session(&mixed_vm.turns, &HashMap::new()).expect("mixed session");
+        assert!((mixed_session.decode_tps().unwrap() - 100.0).abs() < 0.01);
+        assert!(mixed_session.reported.decode_estimated);
+
+        let fallback = replay(json!([
+            {"id":"a","author":"assistant","parts":[{"type":"text","text":"fallback"}],
+             "usage":{"ttftMs":400,"decodeTokens":20,"decodeMs":500,"decodeEstimated":true}}
+        ]));
+        let fallback = ReplyUsage::for_request(&fallback.turns[0]).unwrap();
+        assert_eq!(fallback.decode_tps(), Some(40.0));
+        assert_eq!(fallback.avg_ttft_ms(), Some(400));
+
+        // Subagent usage JSON carries decode timing and TTFT for subagent cards.
+        let sub = ReplyUsage::from_subagent_usage_json(&json!({
+            "inputTokens": 50900,
+            "outputTokens": 933,
+            "thinkingTokens": 164,
+            "cachedTokens": 45300,
+            "totalTokens": 51833,
+            "durationMs": 5200,
+            "ttftMs": 600,
+            "ttftCount": 3,
+            "decodeMs": 3500,
+            "decodeTokens": 933
+        }))
+        .expect("subagent usage");
+        assert_eq!(sub.avg_ttft_ms(), Some(600));
+        assert!((sub.decode_tps().unwrap() - (933.0 / 3.5)).abs() < 0.1);
+        let sub_inline = UsageInlineDisplay::from_usage(&sub, false, None);
+        let (label, tooltip) = sub_inline.timing.unwrap();
+        assert_eq!(label, "TTFT 0.6s · 267 tok/s");
+        assert!(tooltip.contains("平均 TTFT 0.6s"));
+    }
+
+    #[test]
+    fn live_metrics_show_ttft_then_cumulative_speed_and_clear_on_reset_or_done() {
+        let mut m = LiveLlmMetrics {
+            phase: "thinking".into(),
+            ttft_ms: 900,
+            ..Default::default()
+        };
+        assert_eq!(format_live_llm_metrics(&m).as_deref(), Some("TTFT 0.9s"));
+        m.phase = "text".into();
+        m.decode_tps = 84.2;
+        assert_eq!(format_live_llm_metrics(&m).as_deref(), Some("TTFT 0.9s · ~84 tok/s"));
+        m.phase = "tool_call".into();
+        m.ttft_ms = 0;
+        assert_eq!(format_live_llm_metrics(&m).as_deref(), Some("~84 tok/s"));
+        for phase in ["prefill", "done"] {
+            m.phase = phase.into();
+            assert_eq!(format_live_llm_metrics(&m), None);
+        }
     }
 }

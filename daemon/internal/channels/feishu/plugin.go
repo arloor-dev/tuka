@@ -1159,7 +1159,6 @@ func (p *Plugin) closeInterruptedToolCalls(ctx context.Context, userID, sessionI
 
 func (p *Plugin) streamAgent(turn *tukaruntime.ChannelRun, runtime ModelRuntime, modelName, userID, source, prompt string, imageParts []*genai.Part, responses *responseCardSet, options ...runner.RunOption) (runErr error) {
 	sessionID := turn.SessionID
-	ctx := turn.Context
 	var appendLive func(*session.Event)
 	if observer := p.runObserver(); observer != nil {
 		var finish func(error)
@@ -1168,6 +1167,7 @@ func (p *Plugin) streamAgent(turn *tukaruntime.ChannelRun, runtime ModelRuntime,
 	} else {
 		defer turn.Close()
 	}
+	ctx := turn.Context
 	p.closeInterruptedToolCalls(ctx, userID, sessionID)
 	defer func() {
 		if ctx.Err() != nil {

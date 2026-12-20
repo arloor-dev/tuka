@@ -236,3 +236,49 @@ func TestOAuthMixedToolResultReplay(t *testing.T) {
 		t.Fatalf("mixed call outputs: %+v", items)
 	}
 }
+
+func TestOAuthApplyPatchEmitsToolCallDelta(t *testing.T) {
+	first := "*** Begin Patch\n*** Add File: a.txt\n"
+	second := "+hello\n*** End Patch"
+	patch := first + second
+	item := map[string]any{"type": "custom_tool_call", "name": codexApplyPatchName, "id": "ctc_1", "call_id": "call_1", "input": ""}
+	var body strings.Builder
+	emit := func(typ string, fields map[string]any) {
+		fields["type"] = typ
+		data, err := json.Marshal(fields)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = fmt.Fprintf(&body, "data: %s\n\n", data)
+	}
+	emit("response.output_item.added", map[string]any{"output_index": 0, "item": item})
+	emit("response.custom_tool_call_input.delta", map[string]any{"output_index": 0, "item_id": "ctc_1", "delta": first})
+	emit("response.custom_tool_call_input.delta", map[string]any{"output_index": 0, "item_id": "ctc_1", "delta": second})
+	emit("response.custom_tool_call_input.done", map[string]any{"output_index": 0, "item_id": "ctc_1", "input": patch})
+	emit("response.output_item.done", map[string]any{"output_index": 0, "item": item})
+	item["input"] = patch
+	emit("response.completed", map[string]any{"response": map[string]any{"id": "resp_1", "status": "completed", "output": []any{item}}})
+
+	backend := &Backend{profile: OpenAIOAuthProfile()}
+	resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body.String()))}
+	var deltas []string
+	var deltaItemID, endItemID string
+	for event, err := range backend.decode(t.Context(), func() {}, resp, "", "", "", false, true) {
+		if err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		switch event.Type {
+		case tukamodel.EventToolCallDelta:
+			deltas = append(deltas, event.Delta)
+			deltaItemID = event.ItemID
+		case tukamodel.EventToolCallEnd:
+			endItemID = event.ItemID
+		}
+	}
+	if strings.Join(deltas, "") != patch {
+		t.Fatalf("deltas = %q, want %q", strings.Join(deltas, ""), patch)
+	}
+	if deltaItemID != "ctc_1" || endItemID != "ctc_1" {
+		t.Fatalf("item IDs = (%q, %q), want (ctc_1, ctc_1)", deltaItemID, endItemID)
+	}
+}

@@ -83,6 +83,11 @@ type UsageView struct {
 	TotalTokens          int32                                `json:"totalTokens,omitempty"`
 	EstimatedInputTokens int32                                `json:"estimatedInputTokens,omitempty"`
 	ProviderWindowTokens int32                                `json:"providerWindowTokens,omitempty"`
+	DurationMs           int64                                `json:"durationMs,omitempty"`
+	TTFTMs               int64                                `json:"ttftMs,omitempty"`
+	DecodeMs             int64                                `json:"decodeMs,omitempty"`
+	DecodeTokens         int64                                `json:"decodeTokens,omitempty"`
+	DecodeEstimated      bool                                 `json:"decodeEstimated,omitempty"`
 	CacheAnomalies       []contracts.PromptCacheAnomalyRecord `json:"cacheAnomalies,omitempty"`
 }
 
@@ -469,6 +474,21 @@ func (p *projector) project(event *session.Event) EventView {
 		}
 		view.Usage.EstimatedInputTokens = int32(min(estimated, math.MaxInt32))
 		view.Usage.ProviderWindowTokens = int32(min(window, math.MaxInt32))
+	}
+	durationMs, _ := contracts.MetadataTokenCount(event.CustomMetadata, contracts.UsageDurationMsMetadataKey)
+	ttftMs, _ := contracts.MetadataTokenCount(event.CustomMetadata, contracts.UsageTTFTMsMetadataKey)
+	decodeMs, _ := contracts.MetadataTokenCount(event.CustomMetadata, contracts.UsageDecodeMsMetadataKey)
+	decodeTokens, _ := contracts.MetadataTokenCount(event.CustomMetadata, contracts.UsageDecodeTokensMetadataKey)
+	decodeEstimated, _ := event.CustomMetadata[contracts.UsageDecodeEstimatedMetadataKey].(bool)
+	if durationMs > 0 || ttftMs > 0 || decodeMs > 0 || decodeTokens > 0 || decodeEstimated {
+		if view.Usage == nil {
+			view.Usage = &UsageView{}
+		}
+		view.Usage.DurationMs = durationMs
+		view.Usage.TTFTMs = ttftMs
+		view.Usage.DecodeMs = decodeMs
+		view.Usage.DecodeTokens = decodeTokens
+		view.Usage.DecodeEstimated = decodeEstimated
 	}
 	if anomalies := extractPromptCacheAnomalies(event.CustomMetadata); len(anomalies) > 0 {
 		if view.Usage == nil {

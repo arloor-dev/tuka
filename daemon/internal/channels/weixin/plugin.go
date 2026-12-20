@@ -1032,7 +1032,6 @@ func (p *Plugin) runAgent(ctx context.Context, acct weixinstate.Account, prompt 
 
 func (p *Plugin) executeRunner(turn *tukaruntime.ChannelRun, rt ModelRuntime, modelName, userID, prompt string, imageParts []*genai.Part, options ...runner.RunOption) (answer string, runErr error) {
 	sessionID := turn.SessionID
-	ctx := turn.Context
 	var appendLive func(*session.Event)
 	if observer := p.runObserver(); observer != nil {
 		var finish func(error)
@@ -1041,6 +1040,7 @@ func (p *Plugin) executeRunner(turn *tukaruntime.ChannelRun, rt ModelRuntime, mo
 	} else {
 		defer turn.Close()
 	}
+	ctx := turn.Context
 	modelSystem := strings.TrimSpace(rt.ModelSystem)
 	if modelSystem == "" {
 		modelSystem = modelName

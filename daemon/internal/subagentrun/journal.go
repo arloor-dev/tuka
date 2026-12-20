@@ -34,6 +34,12 @@ type UsageSummary struct {
 	CacheHitInputTokens  int64 `json:"cacheHitInputTokens,omitempty"`
 	CacheHitCachedTokens int64 `json:"cacheHitCachedTokens,omitempty"`
 	CacheHitEstimated    bool  `json:"cacheHitEstimated,omitempty"`
+	DurationMs           int64 `json:"durationMs,omitempty"`
+	TTFTMs               int64 `json:"ttftMs,omitempty"`
+	TTFTCount            int   `json:"ttftCount,omitempty"`
+	DecodeMs             int64 `json:"decodeMs,omitempty"`
+	DecodeTokens         int64 `json:"decodeTokens,omitempty"`
+	DecodeEstimated      bool  `json:"decodeEstimated,omitempty"`
 }
 
 type CompactionSummary struct {
@@ -87,6 +93,7 @@ type Run struct {
 	toolCalls, modelCalls   int
 	usage                   UsageSummary
 	usageCount              int
+	ttftMsSum               int64
 	onUsage                 func(UsageSummary)
 	compactions             int
 	compaction              *CompactionSummary
@@ -418,6 +425,11 @@ func (r *Run) RecordUsage(meta *genai.GenerateContentResponseUsageMetadata, cust
 		return
 	}
 	estimatedInput, _ := contracts.MetadataTokenCount(customMetadata, contracts.EstimatedInputTokensMetadataKey)
+	durationMs, _ := contracts.MetadataTokenCount(customMetadata, contracts.UsageDurationMsMetadataKey)
+	ttftMs, _ := contracts.MetadataTokenCount(customMetadata, contracts.UsageTTFTMsMetadataKey)
+	decodeMs, _ := contracts.MetadataTokenCount(customMetadata, contracts.UsageDecodeMsMetadataKey)
+	decodeTokens, _ := contracts.MetadataTokenCount(customMetadata, contracts.UsageDecodeTokensMetadataKey)
+	decodeEstimated, _ := customMetadata[contracts.UsageDecodeEstimatedMetadataKey].(bool)
 	hasHostedTool := hasHostedToolStatuses(customMetadata)
 	estimated := hasHostedTool && estimatedInput > 0
 	cacheInput := input
@@ -438,6 +450,17 @@ func (r *Run) RecordUsage(meta *genai.GenerateContentResponseUsageMetadata, cust
 	r.usage.CacheHitInputTokens += cacheInput
 	r.usage.CacheHitCachedTokens += cacheCached
 	r.usage.CacheHitEstimated = r.usage.CacheHitEstimated || estimated
+	r.usage.DurationMs += durationMs
+	if ttftMs > 0 {
+		r.ttftMsSum += ttftMs
+		r.usage.TTFTCount++
+		r.usage.TTFTMs = r.ttftMsSum / int64(r.usage.TTFTCount)
+	}
+	if decodeMs > 0 && decodeTokens > 0 {
+		r.usage.DecodeMs += decodeMs
+		r.usage.DecodeTokens += decodeTokens
+		r.usage.DecodeEstimated = r.usage.DecodeEstimated || decodeEstimated
+	}
 	r.usageCount++
 	snapshot := r.usage
 	cb := r.onUsage

@@ -46,6 +46,12 @@ var codec = sync.OnceValue(func() tokenizer.Codec {
 	return c
 })
 
+// CountTokens approximates token counts using the compiled-in o200k_base
+// vocabulary. Large strings are chunked to bound regex/BPE work.
+func CountTokens(text string) int {
+	return count(text)
+}
+
 // count uses a shared offline vocabulary as an approximation, not a claim
 // that Gemini or Grok use that vocabulary. Large individual strings are
 // chunked to bound regex/BPE work on long, unbroken tool output.

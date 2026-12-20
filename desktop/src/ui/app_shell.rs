@@ -18,8 +18,8 @@ use crate::ui::a11y::{
 use crate::ui::chat_view::{
     ChatEmptyStateContext, ChatTimelineCallbacks, ChatTimelineView, ReplyUsage,
     SubagentCompactionStatus, SubagentLiveStats, TimelinePlanCache, abbreviate_home,
-    chat_content_column, format_short_url, normalize_screenshot_path_key, render_chat_timeline,
-    render_empty_workbench, render_usage_compact_pill, split_filename_dir,
+    chat_content_column, format_live_llm_metrics, format_short_url, normalize_screenshot_path_key,
+    render_chat_timeline, render_empty_workbench, render_usage_compact_pill, split_filename_dir,
     toggle_activity_override, virtual_enabled,
 };
 use crate::ui::clipboard_image::{
@@ -437,6 +437,7 @@ pub struct TukaApp {
     agent_status: AgentStatus,
     agent_usage: HashMap<(String, String, String), ReplyUsage>,
     agent_compaction: HashMap<(String, String, String), SubagentCompactionStatus>,
+    live_metrics_label: Option<String>,
     selected_agent: Option<(String, String, String)>,
     workspace_context: WorkspaceContext,
     workspace_loading: bool,
@@ -944,6 +945,7 @@ impl TukaApp {
             agent_status: HashMap::new(),
             agent_usage: HashMap::new(),
             agent_compaction: HashMap::new(),
+            live_metrics_label: None,
             selected_agent: None,
             workspace_context: WorkspaceContext::default(),
             workspace_loading: false,
@@ -5253,6 +5255,7 @@ impl TukaApp {
         let rt = self.rt.clone();
         let visible_flag = self.window_visible_flag.clone();
         let visible_wake = self.window_visible_notify.clone();
+        self.live_metrics_label = None;
         self.current_vm.running = true;
         self.current_vm.drop_partial_previews();
         let epoch = self.view_epoch;
@@ -5337,6 +5340,7 @@ impl TukaApp {
                 let reset_preview = page.next_cursor < cursor && !page.events.is_empty();
                 cursor = page.next_cursor;
                 let still_running = page.running;
+                let live_metrics = page.live_metrics;
                 let terminal_error = page.error;
                 let pending_steers = page.pending_steers;
                 let keep_going = this
@@ -5388,6 +5392,11 @@ impl TukaApp {
                         } else if this.pending_steers.get(&session_id) != Some(&pending_steers) {
                             this.pending_steers
                                 .insert(session_id.clone(), pending_steers);
+                            changed = true;
+                        }
+                        let label = live_metrics.as_ref().and_then(format_live_llm_metrics);
+                        if this.live_metrics_label != label {
+                            this.live_metrics_label = label;
                             changed = true;
                         }
                         if !changed && !page.events.is_empty() && this.window_visible {
@@ -5890,6 +5899,7 @@ impl TukaApp {
             .switch_back
             .remove(&self.current_vm.session_id);
         let mut restore = Some(req.clone());
+        self.live_metrics_label = None;
         self.current_vm.running = true;
         self.follow_output = true;
         let epoch = self.view_epoch;
@@ -6056,7 +6066,10 @@ impl TukaApp {
                 let batch = std::mem::take(&mut pending);
                 last_flush = Some(Instant::now());
                 let _ = this.update(cx, |this, cx| {
-                    if batch.iter().any(|msg| matches!(msg, RunStreamMessage::Session(_) | RunStreamMessage::Error(_) | RunStreamMessage::Done)) {
+                    let has_control = batch.iter().any(|msg| matches!(msg,
+                        RunStreamMessage::Session(_) | RunStreamMessage::Error(_) | RunStreamMessage::Done
+                    ));
+                    if has_control {
                         this.instances.awaiting_receipt.remove(&stream_gen);
                     }
                     for msg in &batch {
@@ -6087,7 +6100,7 @@ impl TukaApp {
                     // Group adjacent events without moving them into a second buffer.
                     // Session and terminal messages remain strict ordering barriers.
                     let is_event = |m: &RunStreamMessage| matches!(m, RunStreamMessage::Event(_));
-                    let events_only = batch.iter().all(is_event);
+                    let mut metrics_changed = false;
                     for group in batch.chunk_by(|a, b| is_event(a) && is_event(b)) {
                         match &group[0] {
                             RunStreamMessage::Session(ev) => {
@@ -6139,6 +6152,13 @@ impl TukaApp {
                                 }
                                 this.current_vm.apply_events(events);
                             }
+                            RunStreamMessage::Metrics(metrics) => {
+                                let label = format_live_llm_metrics(metrics);
+                                if this.live_metrics_label != label {
+                                    this.live_metrics_label = label;
+                                    metrics_changed = true;
+                                }
+                            }
                             RunStreamMessage::Done => {
                                 this.current_vm.running = false;
                                 let sid = this.current_vm.session_id.clone();
@@ -6184,10 +6204,10 @@ impl TukaApp {
                             }
                         }
                     }
-                    if events_only && this.window_visible {
-                        this.notify_stream(before, cx);
-                    } else {
+                    if has_control || metrics_changed || !this.window_visible {
                         this.notify_if_visible(cx);
+                    } else if this.current_vm.revision() != before {
+                        this.notify_stream(before, cx);
                     }
                 });
             }
@@ -15362,7 +15382,16 @@ impl TukaApp {
                     .child(status_text.clone())
                     .into_any_element()
             };
-            let aria_label = if banner.show_running_controls {
+            let detail = if !banner.show_running_controls {
+                None
+            } else if self.cancelling_sessions.contains(&self.current_vm.session_id) {
+                Some("正在停止当前任务…")
+            } else {
+                self.live_metrics_label.as_deref()
+            };
+            let aria_label = if let Some(detail) = detail {
+                format!("{status_text}，{detail}，按 Esc 可随时停止")
+            } else if banner.show_running_controls {
                 format!("{status_text}，按 Esc 可随时停止")
             } else {
                 status_text.clone()
@@ -15387,24 +15416,13 @@ impl TukaApp {
                         .child(Spinner::new().xsmall().color(theme.primary))
                         .child(activity),
                 );
-            if banner.show_running_controls {
+            if let Some(detail) = detail {
                 status_row = status_row.child(
                     div()
                         .min_w_0()
                         .text_xs()
                         .text_color(crate::ui::theme::quiet_text(self.is_dark))
-                        .child(
-                            if self
-                                .cancelling_sessions
-                                .contains(&self.current_vm.session_id)
-                            {
-                                "正在停止当前任务…"
-                            } else if cfg!(target_os = "macos") {
-                                "Enter 排队 · ⌘Enter 实时引导 · Shift+Enter 换行"
-                            } else {
-                                "Enter 排队 · Ctrl+Enter 实时引导 · Shift+Enter 换行"
-                            },
-                        ),
+                        .child(detail.to_owned()),
                 );
             }
             root = root.child(status_row);
@@ -19757,7 +19775,8 @@ fn default_use_google_ai_studio(settings: &PublicSettings) -> bool {
 }
 
 fn is_coalesceable_stream_msg(msg: &RunStreamMessage) -> bool {
-    matches!(msg, RunStreamMessage::Event(ev) if ev.partial)
+    matches!(msg, RunStreamMessage::Metrics(_))
+        || matches!(msg, RunStreamMessage::Event(ev) if ev.partial)
 }
 
 pub(crate) fn copy_button(
@@ -21621,7 +21640,7 @@ mod tests {
     }
 
     #[test]
-    fn only_partial_stream_events_are_coalesced() {
+    fn only_partial_events_and_live_metrics_are_coalesced() {
         let partial = RunStreamMessage::Event(Box::new(EventView {
             partial: true,
             ..Default::default()
@@ -21637,6 +21656,11 @@ mod tests {
             is_new: false,
         });
         let done = RunStreamMessage::Done;
+        let metrics = RunStreamMessage::Metrics(LiveLlmMetrics {
+            phase: "text".into(),
+            decode_tps: 84.0,
+            ttft_ms: 900,
+        });
         let err = RunStreamMessage::Error(ErrorView {
             previous_model: String::new(),
             previous_thinking_level: String::new(),
@@ -21645,6 +21669,7 @@ mod tests {
             retryable: false,
         });
         assert!(is_coalesceable_stream_msg(&partial));
+        assert!(is_coalesceable_stream_msg(&metrics));
         assert!(!is_coalesceable_stream_msg(&canonical));
         assert!(!is_coalesceable_stream_msg(&session));
         assert!(!is_coalesceable_stream_msg(&done));

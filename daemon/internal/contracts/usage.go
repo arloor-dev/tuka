@@ -8,10 +8,26 @@ import (
 const (
 	UsageInputUncachedTokensMetadataKey  = "tuka.usage.input_uncached_tokens"
 	UsageCacheWriteTokensMetadataKey     = "tuka.usage.cache_write_tokens"
+	UsageDurationMsMetadataKey           = "tuka.usage.duration_ms"
+	UsageTTFTMsMetadataKey               = "tuka.usage.ttft_ms"
+	UsageDecodeMsMetadataKey             = "tuka.usage.decode_ms"
+	UsageDecodeTokensMetadataKey         = "tuka.usage.decode_tokens"
+	UsageDecodeEstimatedMetadataKey      = "tuka.usage.decode_estimated"
 	EstimatedInputTokensMetadataKey      = "tuka.context.estimated_input_tokens"
 	ContextBudgetMarginTokensMetadataKey = "tuka.context.budget_margin_tokens"
 	ContextWindowTokensMetadataKey       = "tuka.context.provider_window_tokens"
 )
+
+// LiveLLMMetrics carries ephemeral per-call streaming throughput and latency
+// snapshots emitted during an active main-agent run.
+type LiveLLMMetrics struct {
+	Phase        string  `json:"phase"`
+	Estimated    bool    `json:"estimated"`
+	OutputTokens int64   `json:"outputTokens,omitempty"`
+	DecodeTPS    float64 `json:"decodeTps,omitempty"`
+	TTFTMs       int64   `json:"ttftMs,omitempty"`
+	DecodeMs     int64   `json:"decodeMs,omitempty"`
+}
 
 // TokenUsage is the canonical token accounting reported by a provider.
 // InputUncachedTokens is intentionally distinct from CacheWriteTokens: a

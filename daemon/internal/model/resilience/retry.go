@@ -100,8 +100,9 @@ func NewRetryBackend(backend tukamodel.LLMBackend, cfg RetryConfig) (*RetryBacke
 	return &RetryBackend{backend: backend, cfg: cfg, sleep: sleepContext}, nil
 }
 
-func (b *RetryBackend) ID() string                  { return b.backend.ID() }
-func (b *RetryBackend) Kind() tukamodel.BackendKind { return b.backend.Kind() }
+func (b *RetryBackend) ID() string                   { return b.backend.ID() }
+func (b *RetryBackend) Kind() tukamodel.BackendKind  { return b.backend.Kind() }
+func (b *RetryBackend) Unwrap() tukamodel.LLMBackend { return b.backend }
 
 func (b *RetryBackend) DiscoverModels(ctx context.Context) ([]tukamodel.ModelDescriptor, error) {
 	return b.backend.DiscoverModels(ctx)

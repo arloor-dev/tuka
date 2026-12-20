@@ -1499,6 +1499,11 @@ async fn dispatch_run_sse(
                 let _ = tx.send(RunStreamMessage::Event(Box::new(ev))).await;
             }
         }
+        "llm_metrics" => {
+            if let Ok(metrics) = serde_json::from_str::<LiveLlmMetrics>(data) {
+                let _ = tx.send(RunStreamMessage::Metrics(metrics)).await;
+            }
+        }
         "done" => {
             let _ = tx.send(RunStreamMessage::Done).await;
         }
