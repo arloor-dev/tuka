@@ -8258,7 +8258,7 @@ dependencies = [
 
 [[package]]
 name = "tuka-desktop"
-version = "0.1.35"
+version = "0.1.36"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
