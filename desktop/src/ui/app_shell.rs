@@ -395,7 +395,7 @@ pub struct TukaApp {
     current_vm: SessionViewModel,
     compacting_sessions: HashSet<String>,
     rolling_back_sessions: HashSet<String>,
-    run_notices: HashMap<String, (String, bool)>,
+    run_notices: HashMap<String, String>,
     expanded_thinking: HashSet<String>,
     work: work_panel::WorkPanel,
     expanded_tools: HashSet<String>,
@@ -3567,7 +3567,7 @@ impl TukaApp {
                                     if let Some(error) = error.filter(|e| failed && !e.message.trim().is_empty()) {
                                         this.run_notices
                                             .entry(sid.to_string())
-                                            .or_insert((error.message, false));
+                                            .or_insert(error.message);
                                     }
                                     if this.current_vm.session_id == sid && !this.session_loading {
                                         this.current_vm.running = false;
@@ -5149,7 +5149,7 @@ impl TukaApp {
                                 if error.code != "cancelled" && !error.message.trim().is_empty() {
                                     this.run_notices
                                         .entry(sid.clone())
-                                        .or_insert((error.message, false));
+                                        .or_insert(error.message);
                                 }
                             } else {
                                 this.send_next_queued_message(sid.clone(), cx);
@@ -5412,7 +5412,7 @@ impl TukaApp {
                         if let Some(error) = terminal_error.filter(|e| e.code != "cancelled") {
                             this.current_vm.running = false;
                             this.run_notices
-                                .insert(session_id.clone(), (error.message, false));
+                                .insert(session_id.clone(), error.message);
                             if this.current_vm.turns.last().and_then(|turn| turn.compaction.as_ref())
                                 .is_some_and(|item| item.trigger.as_deref() == Some("manual"))
                             {
@@ -5881,62 +5881,6 @@ impl TukaApp {
         self.start_run_request(req, cx);
     }
 
-    fn retry_turn(&mut self, index: usize, cx: &mut Context<Self>) {
-        let sid = self.current_vm.session_id.clone();
-        if self.current_vm.running
-            || self.session_loading
-            || sid.is_empty()
-            || self.compacting_sessions.contains(&sid)
-            || self.pending_questions.contains_key(&sid)
-            || self.running_sessions.contains(&sid)
-        {
-            return;
-        }
-        let Some(turn) = self
-            .current_vm
-            .turns
-            .iter()
-            .take(index.saturating_add(1))
-            .rev()
-            .find(|turn| turn.is_user())
-        else {
-            return;
-        };
-        let images = turn
-            .images
-            .iter()
-            .filter(|image| !image.url.is_empty())
-            .map(|image| AttachmentRef {
-                name: image.name.clone(),
-                mime_type: image.mime_type.clone(),
-                url: image.url.clone(),
-            })
-            .collect();
-        let files = turn
-            .files
-            .iter()
-            .map(|file| AttachmentRef {
-                name: file.name.clone(),
-                mime_type: file.mime_type.clone(),
-                url: file.url.clone(),
-            })
-            .collect();
-        let request = RunSSERequest {
-            project_id: None,
-            session_id: Some(sid),
-            mode: turn
-                .mode
-                .clone()
-                .or_else(|| WorkCommand::parse(&turn.user_text).map(|_| "plan".to_owned())),
-            model: None,
-            chat_model: self.chat_models.selection.clone(),
-            message: turn.user_text.clone(),
-            images,
-            files,
-        };
-        self.start_run_request(request, cx);
-    }
-
     fn start_run_request(&mut self, req: RunSSERequest, cx: &mut Context<Self>) {
         #[cfg(target_os = "macos")]
         notification_permission::on_message(cx);
@@ -6014,12 +5958,12 @@ impl TukaApp {
                         );
                         api.update_endpoint(new_ep);
                         format!(
-                            "本地引擎意外退出并已自动重启，请重新发送或继续当前会话（底层错误：{err_detail}）"
+                            "本地引擎意外退出并已自动重启，可继续当前会话（底层错误：{err_detail}）"
                         )
                     }
                     Ok(Ok(None)) => {
                         tracing::warn!(error = %err_detail, "run_sse stream failed");
-                        format!("与本地引擎的流式连接中断（{err_detail}），请重试或刷新会话查看最新状态。")
+                        format!("与本地引擎的流式连接中断（{err_detail}），请刷新会话查看最新状态。")
                     }
                     Ok(Err(recover_err)) => {
                         tracing::error!(
@@ -6133,7 +6077,7 @@ impl TukaApp {
                                     ..Default::default()
                                 },
                             );
-                            this.run_notices.insert(sid, (e.message.clone(), false));
+                            this.run_notices.insert(sid, e.message.clone());
                         }
                     }
                     if this.view_epoch != epoch || this.run_stream_gen != stream_gen {
@@ -6225,6 +6169,9 @@ impl TukaApp {
                                     this.question_drafts.remove(&old.request_id);
                                 }
                                 clear_reply_banner(&mut this.action_banners, &sid);
+                                if !was_cancelled {
+                                    this.run_notices.insert(sid.clone(), err.message.clone());
+                                }
                                 if (was_cancelled
                                     || err.code == "transport_error" && this.api.remote.is_some())
                                     && !sid.is_empty()
@@ -6232,17 +6179,6 @@ impl TukaApp {
                                 {
                                     this.reload_session(sid, None, cx);
                                 }
-                                this.run_notices.insert(
-                                    this.current_vm.session_id.clone(),
-                                    (
-                                        if was_cancelled {
-                                            "任务已停止".into()
-                                        } else {
-                                            err.message.clone()
-                                        },
-                                        was_cancelled,
-                                    ),
-                                );
                                 this.refresh_sessions_if_visible(cx);
                                 this.refresh_git_status_if_visible(cx);
                             }
@@ -6405,9 +6341,7 @@ impl TukaApp {
                                     this.running_sessions.remove(&sid);
                                     this.cancelling_sessions.remove(&sid);
                                     this.pending_steers.remove(&sid);
-                                    this.reload_session(sid.clone(), None, cx);
-                                    this.run_notices
-                                        .insert(sid.clone(), ("任务已停止".into(), true));
+                                    this.reload_session(sid, None, cx);
                                     cx.notify();
                                 }
                             });
@@ -7075,7 +7009,7 @@ impl TukaApp {
                     return;
                 }
                 if let Err(err) = result {
-                    this.run_notices.insert(sid.clone(), (err.to_string(), false));
+                    this.run_notices.insert(sid.clone(), err.to_string());
                     this.send_next_queued_message(sid, cx);
                 } else {
                     this.running_sessions.insert(sid.clone());
@@ -13402,23 +13336,19 @@ impl TukaApp {
         let theme = cx.theme();
         self.run_notices
             .get(&self.current_vm.session_id)
-            .map(|(message, stopped)| {
+            .map(|message| {
                 chat_content_column()
                     .pb_4()
                     .child(
                         h_flex()
                             .id("run-termination")
-                            .role(if *stopped { Role::Status } else { Role::Alert })
+                            .role(Role::Alert)
                             .w_full()
                             .px_3()
                             .py_2()
                             .gap_2()
                             .rounded_md()
-                            .bg(if *stopped {
-                                theme.warning.opacity(0.12)
-                            } else {
-                                theme.danger.opacity(0.12)
-                            })
+                            .bg(theme.danger.opacity(0.12))
                             .child(div().flex_1().min_w_0().text_sm().child(message.clone()))
                             .when_some(
                                 self.chat_models
@@ -13457,23 +13387,6 @@ impl TukaApp {
                                             })),
                                     )
                                 },
-                            )
-                            .children(
-                                (!self
-                                    .chat_models
-                                    .switch_back
-                                    .contains_key(&self.current_vm.session_id)
-                                    && self.current_vm.turns.iter().any(|turn| turn.is_user()))
-                                .then(|| {
-                                    Button::new("retry-run-notice")
-                                        .secondary()
-                                        .xsmall()
-                                        .label("重试")
-                                        .disabled(self.current_vm.running || self.session_loading)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.retry_turn(this.current_vm.turns.len(), cx)
-                                        }))
-                                }),
                             ),
                     )
                     .into_any_element()
@@ -13643,10 +13556,6 @@ impl TukaApp {
                 })
             },
             expanded_tools: self.expanded_tools.clone(),
-            on_retry: {
-                let view = entity.clone();
-                Rc::new(move |idx, cx| view.update(cx, |this, cx| this.retry_turn(idx, cx)))
-            },
             pending_call_id: self.pending_questions.get(&self.current_vm.session_id).map(
                 |question| {
                     if question.call_id.is_empty() {

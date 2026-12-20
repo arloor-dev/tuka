@@ -169,7 +169,6 @@ fn callbacks() -> ChatTimelineCallbacks {
         on_toggle_activity: Rc::new(|_, _, _, _, _| {}),
         on_rollback: Rc::new(|_, _, _| {}),
         expanded_tools: Default::default(),
-        on_retry: Rc::new(|_, _| {}),
         pending_call_id: None,
         on_focus_question: Rc::new(|_, _| {}),
         on_open_settings: Rc::new(|_| {}),

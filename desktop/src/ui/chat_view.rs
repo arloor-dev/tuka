@@ -142,7 +142,6 @@ pub struct ChatTimelineCallbacks {
     pub on_toggle_activity: OnToggleActivity,
     pub on_rollback: crate::ui::WindowCallback<String>,
     pub expanded_tools: HashSet<String>,
-    pub on_retry: crate::ui::AppCallback<usize>,
     pub pending_call_id: Option<String>,
     pub on_focus_question: crate::ui::WindowAction,
     pub on_open_settings: crate::ui::AppAction,
@@ -2820,39 +2819,30 @@ fn render_turn(
 
     // 5. Error banner
     if show_error && let Some(err) = &turn.error {
-        let retry = callbacks.on_retry.clone();
         let err_msg = format!("错误 [{}]: {}", err.code, err.message);
-        card =
-            card.child(
-                h_flex()
-                    .id(named_id(format!("{turn_id}:error")))
-                    .role(Role::Alert)
-                    .aria_label(err_msg.clone())
-                    .w_full()
-                    .items_start()
-                    .gap_2()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(theme.danger.opacity(0.6))
-                    .bg(theme.danger.opacity(0.1))
-                    .px_3()
-                    .py_2()
-                    .child(
-                        Icon::new(IconName::CircleAlert)
-                            .small()
-                            .text_color(theme.danger),
-                    )
-                    .child(div().flex_1().text_xs().text_color(theme.danger).child(
-                        selectable_text(named_id(format!("{turn_id}:error:sel")), err_msg),
-                    ))
-                    .children((err.retryable && !callbacks.running).then(|| {
-                        Button::new(named_id(format!("{turn_id}:retry-error")))
-                            .secondary()
-                            .xsmall()
-                            .label("重试")
-                            .on_click(move |_, _, cx| retry(turn_idx, cx))
-                    })),
-            );
+        card = card.child(
+            h_flex()
+                .id(named_id(format!("{turn_id}:error")))
+                .role(Role::Alert)
+                .aria_label(err_msg.clone())
+                .w_full()
+                .items_start()
+                .gap_2()
+                .rounded_lg()
+                .border_1()
+                .border_color(theme.danger.opacity(0.6))
+                .bg(theme.danger.opacity(0.1))
+                .px_3()
+                .py_2()
+                .child(
+                    Icon::new(IconName::CircleAlert)
+                        .small()
+                        .text_color(theme.danger),
+                )
+                .child(div().flex_1().text_xs().text_color(theme.danger).child(
+                    selectable_text(named_id(format!("{turn_id}:error:sel")), err_msg),
+                )),
+        );
     }
 
     // 6. Footer: response-level actions on the left, unified usage summary on the right
