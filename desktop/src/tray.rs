@@ -2,9 +2,12 @@ use tray_icon::menu::accelerator::Accelerator;
 #[cfg(target_os = "macos")]
 use tray_icon::menu::accelerator::{Code, Modifiers};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 #[cfg(not(target_os = "macos"))]
 use tray_icon::{MouseButton, MouseButtonState};
-use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
+
+#[cfg(target_os = "macos")]
+mod macos;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayCommand {
@@ -19,6 +22,8 @@ pub enum TrayCommand {
 }
 
 pub struct TrayHandle {
+    #[cfg(target_os = "macos")]
+    _menu_space: Option<macos::MenuSpace>,
     pub _tray: TrayIcon,
     autostart_item: CheckMenuItem,
     update_item: MenuItem,
@@ -130,6 +135,8 @@ pub fn setup_tray(
     // 32x32 RGBA at 2x scale draws as a crisp 16x16pt full-color Retina icon in
     // the macOS menu bar; Windows/Linux ignore scale_factor and use 32x32 pixels.
     let icon = Icon::from_rgba_with_scale(pixels.to_vec(), 32, 32, 2.0).ok()?;
+    #[cfg(target_os = "macos")]
+    let menu_space = macos::MenuSpace::observe(&menu);
     let builder = TrayIconBuilder::new()
         .with_id("com.arloor.tuka.tray")
         .with_tooltip("Tuka Desktop · 本地 Agent & 飞书通道运行中")
@@ -190,6 +197,8 @@ pub fn setup_tray(
     });
 
     Some(TrayHandle {
+        #[cfg(target_os = "macos")]
+        _menu_space: menu_space,
         _tray: tray,
         instances,
         autostart_item,
