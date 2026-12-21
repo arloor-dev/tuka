@@ -90,6 +90,20 @@ func (s *serializedSessionService) RunActive(app, user, id string) bool {
 	return s.runs[app+"\x00"+user+"\x00"+id] != nil
 }
 
+// RunningSessionIDs snapshots all channels without scanning saved sessions.
+func (s *serializedSessionService) RunningSessionIDs(app, user string) []string {
+	prefix := app + "\x00" + user + "\x00"
+	s.registryMu.RLock()
+	defer s.registryMu.RUnlock()
+	ids := []string{}
+	for key := range s.runs {
+		if id, ok := strings.CutPrefix(key, prefix); ok {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
 // CancelRun requests cancellation without releasing the reservation before cleanup.
 func (s *serializedSessionService) CancelRun(app, user, id string) bool {
 	s.registryMu.RLock()

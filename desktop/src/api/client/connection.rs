@@ -541,6 +541,7 @@ mod tests {
             id: id(),
             name: "test".into(),
             transport: Transport::Direct(format!("http://{}", listener.local_addr()?)),
+            background: Default::default(),
             expected: "test-instance".into(),
         };
         let server = tokio::spawn(async move {
@@ -651,6 +652,7 @@ mod tests {
             id: id(),
             name: "lab".into(),
             transport: Transport::Direct(base_url.clone()),
+            background: Default::default(),
             expected: "inst-1".into(),
         };
         let token = id();
@@ -721,6 +723,7 @@ mod tests {
                 port: None,
                 service: 18789,
             },
+            background: Default::default(),
             expected: String::new(),
         };
         let ssh_res = ssh_profile
@@ -773,6 +776,7 @@ mod tests {
             id: id(),
             name: "测试".into(),
             transport: Transport::Direct(format!("http://{addr}")),
+            background: Default::default(),
             expected: String::new(),
         };
         let api = p.connect(key.clone()).await?;
@@ -929,6 +933,7 @@ mod isolation {
             id: id(),
             name: name.into(),
             transport: Transport::Direct(base),
+            background: Default::default(),
             expected: String::new(),
         };
         Ok((profile.connect(key).await?, server))
@@ -1021,6 +1026,7 @@ mod isolation {
             id: id(),
             name: "headless".into(),
             transport: Transport::Direct(format!("http://{addr}")),
+            background: Default::default(),
             expected: String::new(),
         };
         let api = p.connect(token.clone()).await?;

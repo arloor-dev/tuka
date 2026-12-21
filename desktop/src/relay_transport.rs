@@ -275,6 +275,7 @@ mod tests {
             id: crate::targets::id(),
             name: "MacMini".into(),
             transport: Transport::Direct(base),
+            background: Default::default(),
             expected: String::new(),
         };
         assert!(p.transport.is_relay());
@@ -290,6 +291,7 @@ mod tests {
             id: crate::targets::id(),
             name: "test".into(),
             transport: Transport::Direct(url),
+            background: Default::default(),
             expected: String::new(),
         };
         let api = profile.connect(token).await?;

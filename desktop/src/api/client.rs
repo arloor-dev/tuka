@@ -486,6 +486,53 @@ impl ApiClient {
         Self::check_json(resp, None).await
     }
 
+    pub(crate) async fn remote_activity(
+        &self,
+        known: &std::collections::HashSet<String>,
+    ) -> Result<(std::collections::HashSet<String>, Vec<PendingQuestion>)> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Snapshot {
+            running_session_ids: Option<std::collections::HashSet<String>>,
+            questions: Vec<PendingQuestion>,
+        }
+        let response = self
+            .request(Method::GET, "/api/chat/questions?includeRunning=1")
+            .await?
+            .send()
+            .await?;
+        let snapshot: Snapshot = Self::check_json(response, None).await?;
+        if let Some(ids) = snapshot.running_session_ids {
+            return Ok((ids, snapshot.questions));
+        }
+
+        // Older daemons expose running flags only on session summaries. Don't
+        // download histories or paginate the entire archive on window close.
+        #[derive(Deserialize)]
+        struct Page {
+            sessions: Vec<Item>,
+        }
+        #[derive(Deserialize)]
+        struct Item {
+            id: String,
+            running: bool,
+        }
+        let response = self
+            .request(Method::GET, "/api/chat/sessions?limit=100")
+            .await?
+            .send()
+            .await?;
+        let mut page: Page = Self::check_json(response, None).await?;
+        if known.iter().any(|id| !page.sessions.iter().any(|s| &s.id == id)) {
+            // A known long-running session may be older than the first page.
+            // Only in this case use the legacy all-session summary endpoint.
+            let response = self.request(Method::GET, "/api/chat/sessions").await?.send().await?;
+            page = Self::check_json(response, None).await?;
+        }
+        let ids = page.sessions.into_iter().filter(|s| s.running).map(|s| s.id).collect();
+        Ok((ids, snapshot.questions))
+    }
+
     pub async fn list_pending_questions(&self) -> Result<Vec<PendingQuestion>> {
         #[derive(Deserialize)]
         struct Wrap {

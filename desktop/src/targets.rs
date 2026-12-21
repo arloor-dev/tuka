@@ -47,11 +47,22 @@ impl Transport {
         matches!(self, Transport::Direct(url) if crate::relay_transport::pin(url).is_ok())
     }
 }
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundPolicy {
+    Disconnect,
+    #[default]
+    Smart,
+    Always,
+}
+
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct Profile {
     pub id: String,
     pub name: String,
     pub transport: Transport,
+    #[serde(default)]
+    pub background: BackgroundPolicy,
     #[serde(default)]
     pub expected: String,
 }
@@ -602,6 +613,27 @@ pub struct Remote {
 mod tests {
     use super::*;
     #[test]
+    fn legacy_profile_is_smart_and_policy_does_not_change_credentials() {
+        let mut profile: Profile = serde_json::from_str(
+            r#"{"id":"abc","name":"test","transport":{"Direct":"https://example.org"}}"#,
+        )
+        .unwrap();
+        assert_eq!(profile.background, BackgroundPolicy::Smart);
+        let key = profile.credential_key();
+        for policy in [
+            BackgroundPolicy::Always,
+            BackgroundPolicy::Disconnect,
+            BackgroundPolicy::Smart,
+        ] {
+            profile.background = policy;
+            let saved = serde_json::to_vec(&profile).unwrap();
+            let restored: Profile = serde_json::from_slice(&saved).unwrap();
+            assert_eq!(restored.background, policy);
+            assert_eq!(restored.credential_key(), key);
+        }
+    }
+
+    #[test]
     fn parse_routes() {
         assert_eq!(
             normalize("host/workspaces/example/api/chat/").unwrap(),
@@ -645,6 +677,7 @@ fn reject_ambiguous_targets() {
         id: id(),
         name: "lab".into(),
         transport: Transport::Direct("https://site".into()),
+        background: Default::default(),
         expected: String::new(),
     };
     let key = a.credential_key();

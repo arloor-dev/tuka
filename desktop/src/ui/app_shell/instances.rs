@@ -2,13 +2,13 @@ use super::*;
 use crate::{
     target_secrets,
     targets::{
-        self, COLD_RELAY_PROBE_TIMEOUT, DEFAULT_PROBE_TIMEOUT, Profile, TargetHealth,
+        self, BackgroundPolicy, COLD_RELAY_PROBE_TIMEOUT, DEFAULT_PROBE_TIMEOUT, Profile, TargetHealth,
         TargetHealthStatus, Transport, local_health_key,
     },
     window_host,
 };
 use anyhow::{Result, ensure};
-use gpui::Hsla;
+use gpui::{BorrowAppContext, Hsla};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum NoticeTone {
@@ -113,6 +113,7 @@ struct Form {
     auto_filled_name: Option<String>,
     _changes: Vec<Subscription>,
     original: Option<Profile>,
+    background: BackgroundPolicy,
     plain: bool,
     save_token: bool,
     name: Entity<InputState>,
@@ -172,6 +173,7 @@ impl Form {
             if let Some(old) = &self.original {
                 let mut p = old.clone();
                 p.name = name;
+                p.background = self.background;
                 if let Some(parsed) = &self.parsed_pair {
                     p.transport = Transport::Direct(parsed.base_url.clone());
                     return Ok((p, parsed.token.clone()));
@@ -186,6 +188,7 @@ impl Form {
                 id: targets::id(),
                 name,
                 transport: Transport::Direct(parsed.base_url.clone()),
+                background: self.background,
                 expected: String::new(),
             };
             return Ok((p, parsed.token.clone()));
@@ -242,6 +245,7 @@ impl Form {
             id: targets::id(),
             name,
             transport,
+            background: self.background,
             expected: String::new(),
         };
         if let Some(old) = &self.original {
@@ -636,7 +640,7 @@ impl TukaApp {
         )
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub fn instance_manager_visible(&self) -> bool {
         self.instances.visible
     }
@@ -721,7 +725,7 @@ impl TukaApp {
             Some(self.api.clone())
         } else {
             cx.try_global::<crate::MainWindowHost>()
-                .and_then(|h| h.windows.connected.get(id).cloned())
+                .and_then(|h| h.windows.connected.get(id).map(|c| c.api.clone()))
         }
     }
 
@@ -1006,6 +1010,7 @@ impl TukaApp {
             service: input("默认 18789", service, false),
             token: input(token_placeholder, String::new(), true),
             pair: input(pair_placeholder, String::new(), false),
+            background: p.as_ref().map(|p| p.background).unwrap_or_default(),
             original: p,
         };
         for watched in [&form.address, &form.ssh_host, &form.port, &form.service] {
@@ -1219,8 +1224,9 @@ impl TukaApp {
             && old.as_ref().is_some_and(|o| o.transport == p.transport)
             && !supplied
         {
-            if old.as_ref().is_some_and(|o| o.name != p.name) {
-                self.persist_profile(p, cx);
+            if old.as_ref() != Some(&p) {
+                let mode_only = old.as_ref().is_some_and(|o| o.name == p.name);
+                self.persist_profile(p, mode_only, cx);
             } else {
                 self.return_to_instances_list(cx);
             }
@@ -1273,7 +1279,7 @@ impl TukaApp {
                             let key = p.credential_key();
                             let replace = old.as_ref().is_some_and(|o| o.credential_key() == key);
                             let prev = old.map(|o| o.credential_key()).filter(|o| o != &key);
-                            if !this.persist_profile(p, cx) {
+                            if !this.persist_profile(p, false, cx) {
                                 return;
                             }
                             let job = this.rt.spawn_blocking(move || {
@@ -1340,12 +1346,13 @@ impl TukaApp {
         .detach()
     }
 
-    fn persist_profile(&mut self, p: Profile, cx: &mut Context<Self>) -> bool {
+    fn persist_profile(&mut self, p: Profile, mode_only: bool, cx: &mut Context<Self>) -> bool {
         let original = self
             .instances
             .form
             .as_ref()
             .and_then(|f| f.original.clone());
+        let background = p.background;
         let result = targets::read().and_then(|mut profiles| {
             ensure!(
                 profiles.iter().find(|q| q.id == p.id) == original.as_ref()
@@ -1368,7 +1375,13 @@ impl TukaApp {
             return false;
         }
         if let Some(original) = original {
-            window_host::disconnect(&original.id, cx);
+            if mode_only {
+                cx.update_global::<crate::MainWindowHost, _>(|host, cx| {
+                    host.change_background(&original.id, background, cx);
+                });
+            } else {
+                window_host::disconnect(&original.id, cx);
+            }
         }
         self.show_instances(None, cx);
         window_host::refresh_tray(cx);
@@ -2302,6 +2315,35 @@ impl TukaApp {
                     ));
             }
 
+            let mut modes = h_flex().items_center().gap_1p5().child(render_field_label("关窗后", cx));
+            for (mode, id, label) in [
+                (BackgroundPolicy::Disconnect, "disconnect", "立即断开"),
+                (BackgroundPolicy::Smart, "smart", "智能保持"),
+                (BackgroundPolicy::Always, "always", "始终保持"),
+            ] {
+                modes = modes.child(
+                    Button::new(id)
+                        .accessibility_id(format!("tuka.instances.background.{id}"))
+                        .small()
+                        .label(label)
+                        .disabled(busy)
+                        .when(f.background == mode, |b| b.primary())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(form) = &mut this.instances.form {
+                                form.background = mode;
+                                cx.notify();
+                            }
+                        })),
+                );
+            }
+            form_body = form_body.child(v_flex().gap_1().child(modes).child(
+                div().text_xs().text_color(theme.muted_foreground).child(match f.background {
+                    BackgroundPolicy::Disconnect => "关窗即断开，不取消远端任务，也不再接收该实例的通知。",
+                    BackgroundPolicy::Smart => "空闲时关窗即断开。有任务在运行或等待回复时，全部结束 60 秒后断开。",
+                    BackgroundPolicy::Always => "关窗后继续联网并自动重连，直到手动断开或退出 Tuka。",
+                }),
+            ));
+
             if let Some((tone, msg)) = &panel.notice {
                 form_body = form_body.child(render_notice_bar(*tone, msg, cx));
             }
@@ -2316,13 +2358,15 @@ impl TukaApp {
                     if pair_ready {
                         "重新配对并打开"
                     } else {
-                        "保存名称"
+                        "保存修改"
                     }
                 } else {
                     "配对并打开"
                 }
             } else if busy {
                 "验证中…"
+            } else if is_edit && f.token.read(cx).value().trim().is_empty() {
+                "保存修改"
             } else {
                 "保存并打开"
             };
@@ -2917,13 +2961,13 @@ impl TukaApp {
                     let addr = format_transport_address(&p.transport);
                     let badge = transport_badge_label(&p.transport);
                     let icon = transport_icon(&p.transport);
-                    #[cfg(windows)]
                     let background = if open_or_dialing {
                         None
                     } else {
                         cx.try_global::<crate::MainWindowHost>()
                             .and_then(|h| h.windows.connected.get(&p.id))
-                            .map(|api| {
+                            .map(|connection| {
+                                let api = &connection.api;
                                 let remembered = api.remote.as_ref().is_some_and(|r| {
                                     r.remembered.load(std::sync::atomic::Ordering::Acquire)
                                 });
@@ -2954,8 +2998,6 @@ impl TukaApp {
                                     })
                             })
                     };
-                    #[cfg(not(windows))]
-                    let background: Option<Button> = None;
 
                     let status_hint = if is_dialing {
                         Some(
@@ -3436,6 +3478,7 @@ mod health_ui_tests {
             id: id.into(),
             name: name.into(),
             transport: Transport::Direct(format!("https://{id}.example.com")),
+            background: Default::default(),
             expected: String::new(),
         };
         let profiles = vec![mk("macmini", "MacMini"), mk("macbook", "MacBook")];

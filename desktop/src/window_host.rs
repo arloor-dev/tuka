@@ -1,12 +1,14 @@
 use super::*;
-use crate::targets::Profile;
+use crate::targets::{BackgroundPolicy, Profile};
+mod background;
+use background::Connection;
 use std::collections::{HashMap, HashSet};
 #[derive(Default)]
 pub(super) struct Windows {
     pub prefs: ui::preferences::DesktopPreferences,
     pub slots: Vec<Slot>,
     // Remote UI and notifications share one stream, including while parked.
-    pub connected: HashMap<String, ApiClient>,
+    pub connected: HashMap<String, Connection>,
     pub pending: HashSet<String>,
     pub dialing: HashSet<String>,
     pub parked: HashMap<String, WindowReopenState>,
@@ -27,12 +29,19 @@ impl MainWindowHost {
     }
 
     pub fn watch_remote(&mut self, api: &ApiClient) {
-        if api.remote.is_none() || self.windows.connected.contains_key(api.remote_id()) {
+        let Some(remote) = &api.remote else { return };
+        if let Some(connection) = self.windows.connected.get_mut(api.remote_id()) {
+            connection.cancel_monitor();
             return;
         }
-        self.windows
-            .connected
-            .insert(api.remote_id().to_owned(), api.clone());
+        self.windows.connected.insert(
+            api.remote_id().to_owned(),
+            Connection {
+                api: api.clone(),
+                policy: remote.profile.background,
+                monitor: None,
+            },
+        );
         self.rt.spawn(watch_remote_events(
             api.clone(),
             #[cfg(any(target_os = "macos", windows))]
@@ -41,7 +50,7 @@ impl MainWindowHost {
     }
 
     #[cfg(windows)]
-    pub fn sync_notification_connections(&mut self, cx: &mut gpui::App) {
+    pub fn sync_local_notifications(&mut self) {
         if self.quitting {
             return;
         }
@@ -53,19 +62,15 @@ impl MainWindowHost {
                     self.notifications.clone(),
                 )
             });
-        } else {
-            if let Some(watcher) = self.notification_watcher.take() {
-                watcher.abort();
-            }
-            for key in self.windows.idle_connections() {
-                self.disconnect_remote(&key, cx);
-            }
+        } else if let Some(watcher) = self.notification_watcher.take() {
+            watcher.abort();
         }
     }
 
     fn disconnect_remote(&mut self, key: &str, _cx: &mut gpui::App) {
-        if let Some(api) = self.windows.connected.remove(key) {
-            api.close_remote();
+        if let Some(mut connection) = self.windows.connected.remove(key) {
+            connection.cancel_monitor();
+            connection.api.close_remote();
         }
         #[cfg(any(target_os = "macos", windows))]
         self.pending_notification_sessions.remove(key);
@@ -76,15 +81,6 @@ impl MainWindowHost {
 }
 
 impl Windows {
-    #[cfg(windows)]
-    fn idle_connections(&self) -> Vec<String> {
-        self.connected
-            .keys()
-            .filter(|key| !self.in_use(key))
-            .cloned()
-            .collect()
-    }
-
     fn in_use(&self, key: &str) -> bool {
         self.slots.iter().any(|s| s.key == key)
             || self.pending.contains(key)
@@ -106,18 +102,18 @@ async fn watch_remote_events(
             if matches!(
                 event.event_type.as_str(),
                 "global_connected"
+                    | "global_disconnected"
                     | "run_started"
                     | "run_finished"
                     | "session_deleted"
                     | "user_question_requested"
                     | "user_question_resolved"
             ) || (cfg!(windows)
-                && (event.event_type == "global_disconnected"
-                    || (event.event_type == "connection_error"
-                        && event
-                            .payload
-                            .as_str()
-                            .is_some_and(ApiClient::requires_explicit_retry))))
+                && event.event_type == "connection_error"
+                && event
+                    .payload
+                    .as_str()
+                    .is_some_and(ApiClient::requires_explicit_retry))
             {
                 let _ = notification_tx.send(event.clone()).await;
             }
@@ -248,6 +244,7 @@ pub fn open(api: ApiClient, picker: Option<gpui::WeakEntity<TukaApp>>, cx: &mut 
         .windows
         .connected
         .values()
+        .map(|c| &c.api)
         .find(|connected| !id.is_empty() && connected.identity() == id)
         .cloned()
         .unwrap_or(api);
@@ -282,7 +279,7 @@ pub fn connect(profile: Profile, picker: Option<gpui::WeakEntity<TukaApp>>, cx: 
         .windows
         .connected
         .get(&profile.id)
-        .cloned()
+        .map(|c| c.api.clone())
     {
         if !api.online()
             && let Some(remote) = &api.remote
@@ -347,24 +344,6 @@ mod tests {
     use crate::notifications::{NotificationCommand, NotificationTarget};
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-    #[cfg(windows)]
-    #[test]
-    fn only_idle_connections_are_released_when_notifications_stop() {
-        let mut windows = Windows::default();
-        let sidecar = SidecarManager::new_unmanaged_for_test("http://127.0.0.1:1");
-        for key in ["parked", "opening", "dialing"] {
-            windows
-                .connected
-                .insert(key.into(), ApiClient::new(sidecar.endpoint()));
-        }
-        windows.pending.insert("opening".into());
-        windows.dialing.insert("dialing".into());
-        assert_eq!(windows.idle_connections(), ["parked"]);
-        windows.pending.clear();
-        windows.dialing.clear();
-        assert_eq!(windows.idle_connections().len(), 3);
-    }
-
     #[tokio::test]
     async fn remote_completion_reaches_notifications_after_window_listener_drops()
     -> anyhow::Result<()> {
@@ -373,6 +352,7 @@ mod tests {
             id: "remote-profile".into(),
             name: "Lab".into(),
             transport: targets::Transport::Direct(format!("http://{}", listener.local_addr()?)),
+            background: Default::default(),
             expected: "daemon-lab".into(),
         };
         let (finish, finished) = tokio::sync::oneshot::channel();
@@ -444,7 +424,6 @@ mod tests {
             "global_connected"
         );
         drop(window_events);
-        #[cfg(windows)]
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(3), rx.recv())
                 .await??

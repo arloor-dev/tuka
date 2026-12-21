@@ -1245,6 +1245,10 @@ impl TukaApp {
         crate::quit_with_terminals(cx, false);
     }
 
+    pub(crate) fn active_remote_sessions(&self) -> HashSet<String> {
+        self.running_sessions.iter().chain(self.pending_questions.keys()).cloned().collect()
+    }
+
     pub fn confirm_close(&mut self, cx: &mut Context<Self>) -> bool {
         if self.busy_for_close() {
             self.set_banner("请等待保存、上传、重启或消息提交确认完成后再退出", true, cx);
@@ -1271,11 +1275,7 @@ impl TukaApp {
                     .changed(previous, next.notifications);
                 cx.global_mut::<win_notifications::Bridge>()
                     .apply_preferences(previous, next.notifications);
-                cx.defer(|cx| {
-                    cx.update_global::<crate::MainWindowHost, _>(|host, cx| {
-                        host.sync_notification_connections(cx);
-                    });
-                });
+                host.sync_local_notifications();
             }
             // GPUI serializes writers. Preserve the local window's independent state on disk.
             let mut local = DesktopPreferences::load(&host.preferences_path);

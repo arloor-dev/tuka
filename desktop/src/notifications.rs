@@ -29,7 +29,6 @@ pub enum NotificationCommand {
     Dismiss(String),
     #[cfg(windows)]
     ClearSource,
-    #[cfg(windows)]
     ConnectionChanged,
 }
 
@@ -267,7 +266,6 @@ pub async fn forward_events(
     let mut state = NotificationState::default();
     while let Ok(event) = events.recv().await {
         let received = event.received_at;
-        #[cfg(windows)]
         if api.remote.is_some()
             && matches!(
                 event.event_type.as_str(),

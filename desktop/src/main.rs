@@ -419,8 +419,8 @@ fn mark_host_quitting(cx: &mut gpui::App) {
             if let Some(watcher) = host.notification_watcher.take() {
                 watcher.abort();
             }
-            for api in host.windows.connected.values() {
-                api.close_remote();
+            for connection in host.windows.connected.values() {
+                connection.api.close_remote();
             }
             host.hiding_to_tray = false;
         });
@@ -574,12 +574,7 @@ fn finish_hide_to_tray(
                     .position(|s| Some(&s.view) == app_view)
                 {
                     let slot = host.windows.slots.remove(i);
-                    #[cfg(windows)]
-                    host.sync_notification_connections(_cx);
-                    #[cfg(not(any(target_os = "macos", windows)))]
-                    if let Some(api) = host.windows.connected.remove(&slot.key) {
-                        api.close_remote();
-                    }
+                    host.park_remote(&slot.key, slot.view.read(_cx).active_remote_sessions(), _cx);
                     host.windows.last = slot.key.clone();
                     if let Some(state) = reopen_state {
                         host.windows.parked.insert(slot.key, state);
@@ -866,8 +861,7 @@ fn open_target_window(
                         host.opening_window = false;
                         #[cfg(any(target_os = "macos", windows))]
                         host.pending_notification_sessions.remove(&key);
-                        #[cfg(windows)]
-                        host.sync_notification_connections(_cx);
+                        host.park_remote(&key, Default::default(), _cx);
                     });
                 }
             }
@@ -949,6 +943,21 @@ fn open_or_activate_main_window(cx: &mut gpui::App) {
     }
 }
 
+#[cfg(any(windows, target_os = "macos"))]
+fn refresh_instance_managers(cx: &mut gpui::App) {
+    let host = cx.global::<MainWindowHost>();
+    let views: Vec<_> = host
+        .windows
+        .slots
+        .iter()
+        .filter(|slot| slot.view.read(cx).instance_manager_visible())
+        .map(|slot| slot.view.entity_id())
+        .collect();
+    for view in views {
+        cx.notify(view);
+    }
+}
+
 #[cfg(windows)]
 fn deliver_windows_notification(
     api: ApiClient,
@@ -964,16 +973,7 @@ fn deliver_windows_notification(
     }
     let prefs = host.windows.prefs.notifications;
     if matches!(command, NotificationCommand::ConnectionChanged) {
-        let views: Vec<_> = host
-            .windows
-            .slots
-            .iter()
-            .filter(|slot| slot.view.read(cx).instance_manager_visible())
-            .map(|slot| slot.view.entity_id())
-            .collect();
-        for view in views {
-            cx.notify(view);
-        }
+        refresh_instance_managers(cx);
         return;
     }
     if matches!(command, NotificationCommand::ClearSource) {
@@ -1029,9 +1029,9 @@ fn open_session_from_notification(tag: String, cx: &mut gpui::App) {
     }
     // In-process clicks may only target the still-connected source. Never
     // silently dial a saved profile after an explicit disconnect or edit.
-    #[cfg(windows)]
     if let Some(instance) = &target.instance
-        && !host.windows.connected.get(&target.key).is_some_and(|api| {
+        && !host.windows.connected.get(&target.key).is_some_and(|connection| {
+            let api = &connection.api;
             api.identity() == *instance
                 && api
                     .remote
@@ -1059,6 +1059,7 @@ fn open_session_from_notification(tag: String, cx: &mut gpui::App) {
             .windows
             .connected
             .values()
+            .map(|connection| &connection.api)
             .find(|api| api.identity() == *instance)
         {
             target.key = api.remote_id().to_owned();
@@ -1075,7 +1076,7 @@ fn open_session_from_notification(tag: String, cx: &mut gpui::App) {
                 .windows
                 .connected
                 .get(&profile.id)
-                .is_some_and(|api| api.identity() != *instance)
+                .is_some_and(|c| c.api.identity() != *instance)
         {
             return;
         }
@@ -1554,7 +1555,7 @@ fn main() {
             #[cfg(windows)]
             {
                 notifications::windows::install(cx, rt_handle.clone(), open_session_from_notification);
-                cx.update_global::<MainWindowHost, _>(|host, cx| host.sync_notification_connections(cx));
+                cx.update_global::<MainWindowHost, _>(|host, _| host.sync_local_notifications());
             }
             cx.spawn(async move |cx| {
                 while let Ok((api, command, _received)) = notification_rx.recv().await {
@@ -1567,6 +1568,7 @@ fn main() {
                     cx.update(|cx| deliver_windows_notification(api, command, _received, cx));
                     #[cfg(target_os = "macos")]
                     cx.update(|cx| match command {
+                        NotificationCommand::ConnectionChanged => refresh_instance_managers(cx),
                         NotificationCommand::Show(notification) => {
                             tracing::info!(
                                 kind = ?notification.kind,

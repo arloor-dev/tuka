@@ -11,6 +11,22 @@ import (
 	"google.golang.org/genai"
 )
 
+func TestRunningSessionIDsScopedSnapshot(t *testing.T) {
+	s := &serializedSessionService{}
+	release, _ := s.AcquireRun("app", "alice", "chat", func() {})
+	other, _ := s.AcquireRun("app", "alice2", "private", func() {})
+	defer other()
+	otherApp, _ := s.AcquireRun("other", "alice", "private", func() {})
+	defer otherApp()
+	if ids := s.RunningSessionIDs("app", "alice"); len(ids) != 1 || ids[0] != "chat" {
+		t.Fatalf("wrong running sessions: %v", ids)
+	}
+	release()
+	if ids := s.RunningSessionIDs("app", "alice"); ids == nil || len(ids) != 0 {
+		t.Fatalf("expected a non-nil empty snapshot: %v", ids)
+	}
+}
+
 func TestBackgroundCommitWaitsForNoRunAndDoesNotReportRunning(t *testing.T) {
 	svc := &serializedSessionService{}
 	releaseBackground, ok := svc.TryAcquireBackgroundCommit("app", "alice", "chat")

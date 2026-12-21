@@ -19,9 +19,25 @@ func (s *Server) listPendingQuestions(w http.ResponseWriter, request *http.Reque
 			questions = list
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"questions": questions,
-	})
+	result := map[string]any{"questions": questions}
+	if request.URL.Query().Get("includeRunning") == "1" {
+		if registry, ok := s.cfg.Sessions.(interface {
+			RunningSessionIDs(string, string) []string
+		}); ok {
+			result["runningSessionIds"] = registry.RunningSessionIDs(s.cfg.AppName, userID)
+		} else {
+			ids := []string{}
+			s.runs.mu.Lock()
+			for key := range s.runs.runs {
+				if id, ok := strings.CutPrefix(key, userID+"\x00"); ok {
+					ids = append(ids, id)
+				}
+			}
+			s.runs.mu.Unlock()
+			result["runningSessionIds"] = ids
+		}
+	}
+	writeJSON(w, http.StatusOK, result)
 }
 
 func (s *Server) answerQuestion(w http.ResponseWriter, request *http.Request) {

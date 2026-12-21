@@ -7363,7 +7363,7 @@ pub fn render_windows_notification_card<T: 'static>(
     let mut card = render_section_card(
         "workspace.notifications",
         "系统通知",
-        "开启任一提醒后，已连接的远程实例在关窗后仍会联网。关闭两类提醒或在实例管理中断开可释放后台连接。",
+        "远端提醒需要保持连接。关窗后的连接策略可在「实例管理 → 编辑」中单独设置。",
         cx,
     ).gap_2p5();
     for (id, label, checked) in [
@@ -7635,7 +7635,7 @@ pub fn render_notification_card<T: 'static>(
     render_section_card_with_header(
         "workspace.notifications",
         "系统通知",
-        "对话完成、失败或需要你回复时通过 macOS 通知中心提醒。",
+        "对话完成、失败或需要你回复时通知。远端关窗后的连接策略可在「实例管理 → 编辑」中设置。",
         Some(leading_icon),
         Some(status_badge),
         cx,

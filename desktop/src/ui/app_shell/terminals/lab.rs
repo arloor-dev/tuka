@@ -86,6 +86,7 @@ impl TukaApp {
                             id: "remote".into(),
                             name: "offline".into(),
                             transport,
+                            background: Default::default(),
                             expected: String::new(),
                         },
                         relay: None,

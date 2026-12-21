@@ -230,6 +230,18 @@ func testAskUserEndToEndOverAPI(t *testing.T, parallel bool) {
 	if len(listBody.Questions) != 1 || listBody.Questions[0].RequestID != pending.RequestID {
 		t.Fatalf("unexpected pending list: %+v", listBody.Questions)
 	}
+	if strings.Contains(listResp.Body.String(), `"runningSessionIds"`) {
+		t.Fatal("default response must stay unchanged")
+	}
+	listReq.URL.RawQuery = "includeRunning=1"
+	snapshot := httptest.NewRecorder()
+	srv.ServeHTTP(snapshot, listReq)
+	var activity struct {
+		Running []string `json:"runningSessionIds"`
+	}
+	if err := json.Unmarshal(snapshot.Body.Bytes(), &activity); err != nil || len(activity.Running) != 1 || activity.Running[0] != pending.SessionID {
+		t.Fatalf("missing running session: %v, %v", activity, err)
+	}
 
 	// Verify GET /api/chat/sessions/{id} includes pendingQuestion while blocked.
 	sessReq := httptest.NewRequest(http.MethodGet, "/api/chat/sessions/"+pending.SessionID, nil)
