@@ -16,8 +16,9 @@ use crate::ui::a11y::{
     is_activation_key, named_id,
 };
 use crate::ui::chat_view::{
-    ChatEmptyStateContext, ChatTimelineCallbacks, ChatTimelineView, ReplyUsage,
-    SubagentCompactionStatus, SubagentLiveStats, TimelinePlanCache, abbreviate_home,
+    ActivityOverrides, ChatEmptyStateContext, ChatTimelineCallbacks, ChatTimelineView,
+    RECENT_ACTIVITY_LIMIT, ReplyUsage, SubagentCompactionStatus, SubagentLiveStats,
+    TimelinePlanCache, abbreviate_home,
     chat_content_column, format_short_url, normalize_screenshot_path_key, render_chat_timeline,
     render_empty_workbench, render_usage_compact_pill, split_filename_dir,
     toggle_activity_override, virtual_enabled,
@@ -255,6 +256,8 @@ type QuestionSnapshot = (usize, HashMap<String, Vec<String>>, HashMap<String, St
 /// Lightweight UI state preserved across window close-to-tray destruction and reopen.
 #[derive(Clone, Default)]
 pub struct WindowReopenState {
+    sidebar_visible: bool,
+    inspector_visible: bool,
     terminal_drafts: terminals::Drafts,
     queue: MessageQueue,
     questions: HashMap<String, QuestionSnapshot>,
@@ -399,7 +402,7 @@ pub struct TukaApp {
     expanded_thinking: HashSet<String>,
     work: work_panel::WorkPanel,
     expanded_tools: HashSet<String>,
-    activity_overrides: HashMap<String, bool>,
+    activity_overrides: ActivityOverrides,
     expanded_skills: HashSet<String>,
     pending_attachments: Vec<PendingAttachment>,
     uploading_attachments: usize,
@@ -844,9 +847,9 @@ impl TukaApp {
             ui_scale_pct: normalize_ui_scale_pct(preferences.ui_scale_pct),
             ui_text_smoothing: preferences.ui_text_smoothing,
             conversation_steps_mode: preferences.conversation_steps_mode,
-            sidebar_visible: preferences.sidebar_visible,
+            sidebar_visible: true,
             search_visible: false,
-            inspector_visible: preferences.inspector_visible,
+            inspector_visible: false,
             inspector_tab: InspectorTab::Changes,
             inspector_tab_focus: InspectorTab::ALL.map(|_| cx.focus_handle()),
             last_viewport_width: 1360.0,
@@ -1193,8 +1196,6 @@ impl TukaApp {
         next.ui_scale_pct = self.ui_scale_pct;
         next.ui_text_smoothing = self.ui_text_smoothing;
         next.conversation_steps_mode = self.conversation_steps_mode;
-        next.sidebar_visible = self.sidebar_visible;
-        next.inspector_visible = self.inspector_visible;
         next.auto_check_updates = self.auto_check_updates;
         next.auto_download_updates = self.auto_download_updates;
         next.update_download_source = self.update_download_source;
@@ -1399,6 +1400,8 @@ impl TukaApp {
             );
         }
         WindowReopenState {
+            sidebar_visible: self.sidebar_visible,
+            inspector_visible: self.inspector_visible,
             terminal_drafts: self.terminal.park(cx),
             queue: self.message_queue.parked(),
             questions,
@@ -1424,6 +1427,8 @@ impl TukaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.sidebar_visible = state.sidebar_visible;
+        self.inspector_visible = state.inspector_visible;
         self.terminal.restore(state.terminal_drafts, window, cx);
         self.message_queue = state.queue;
         self.restored_questions = state.questions;
@@ -13435,8 +13440,6 @@ impl TukaApp {
         let e2 = entity.clone();
         let e3 = entity.clone();
         let e5 = entity.clone();
-        let e_browser = entity.clone();
-        let e_dismiss_browser = entity.clone();
         let e7 = entity.clone();
 
         let agent_entity = entity.clone();
@@ -13750,18 +13753,6 @@ impl TukaApp {
             on_open_settings: Rc::new(move |cx| {
                 e5.update(cx, |this, cx| {
                     this.open_settings_tab(SettingsTab::Models, cx);
-                });
-            }),
-            on_open_browser_guide: Rc::new(move |cx| {
-                e_browser.update(cx, |this, cx| {
-                    this.open_settings_tab(SettingsTab::Browser, cx);
-                });
-            }),
-            on_dismiss_browser_hint: Rc::new(move |cx| {
-                e_dismiss_browser.update(cx, |this, cx| {
-                    this.preferences.browser_bridge_hint_dismissed = true;
-                    this.persist_preferences();
-                    cx.notify();
                 });
             }),
             on_inspect_file: Rc::new(move |path, cx| {
@@ -14815,11 +14806,9 @@ impl TukaApp {
             .unwrap_or_default();
         let empty_ctx = ChatEmptyStateContext {
             primary_root: primary_root.clone(),
-            has_models: !self.models.is_empty(),
-            models_loading: self.models_loading,
-            show_browser_bridge_hint: !self.browser_bridge_status_unavailable
-                && self.browser_bridge_connected == Some(false)
-                && !self.preferences.browser_bridge_hint_dismissed,
+            show_model_setup_hint: !self.models_loading
+                && self.models_error.is_none()
+                && self.models.is_empty(),
         };
 
         let mut root = v_flex()
@@ -15347,17 +15336,21 @@ impl TukaApp {
                 let step = callbacks
                     .latest_steps
                     .get(&(inv.clone(), call.clone()))
-                    .map(String::as_str)
+                    .map(|step| status_first_line(step))
                     .unwrap_or("正在准备");
                 Button::new("active-agent-details")
                     .ghost()
                     .xsmall()
+                    .min_w_0()
+                    .truncate()
                     .label(format!("{agent_label} · {step}"))
                     .icon(Icon::new(IconName::ChevronRight).xsmall())
                     .on_click(move |_, _, cx| open(inv.clone(), call.clone(), cx))
                     .into_any_element()
             } else {
                 div()
+                    .min_w_0()
+                    .truncate()
                     .text_xs()
                     .text_color(theme.foreground)
                     .child(status_text.clone())
@@ -15375,14 +15368,14 @@ impl TukaApp {
                 .role(Role::Status)
                 .aria_label(aria_label)
                 .py_1p5()
-                .flex_wrap()
                 .justify_between()
                 .items_center()
                 .gap_x_3()
-                .gap_y_1()
                 .child(
                     h_flex()
+                        .flex_1()
                         .min_w_0()
+                        .overflow_hidden()
                         .items_center()
                         .gap_2()
                         .child(Spinner::new().xsmall().color(theme.primary))
@@ -15392,6 +15385,8 @@ impl TukaApp {
                 status_row = status_row.child(
                     div()
                         .min_w_0()
+                        .max_w(gpui::relative(0.6))
+                        .truncate()
                         .text_xs()
                         .text_color(crate::ui::theme::quiet_text(self.is_dark))
                         .child(
@@ -18890,7 +18885,9 @@ impl TukaApp {
                                                 div()
                                                     .text_xs()
                                                     .text_color(theme.muted_foreground)
-                                                    .child("简约模式默认收起任务清单，运行中只展开最近一次模型调用；详细模式默认展开清单和全部运行步骤。"),
+                                                    .child(format!(
+                                                        "简约模式默认收起任务清单和执行过程，展开最新一组时先显示最近 {RECENT_ACTIVITY_LIMIT} 次模型调用；详细模式默认展开清单和全部运行步骤。"
+                                                    )),
                                             ),
                                     )
                                     .child(
@@ -21584,6 +21581,18 @@ mod tests {
     }
 
     #[test]
+    fn chat_status_banner_only_shows_the_first_line_of_a_script() {
+        for newline in ["\n", "\r\n", "\r", "\u{2028}", "\u{2029}"] {
+            let label = format!("正在执行命令: python - <<'PY'{newline}print(42){newline}PY");
+            let banner = resolve_chat_status_banner(
+                false, None, "s-run", true, &HashSet::new(), &label,
+            )
+            .unwrap();
+            assert_eq!(banner.status_text, "正在执行命令: python - <<'PY'");
+        }
+    }
+
+    #[test]
     fn chat_status_banner_distinguishes_idle_and_running_session_loads() {
         let mut running = HashSet::new();
         running.insert("s-run".to_string());
@@ -22308,6 +22317,13 @@ fn should_skip_redundant_session_load(
     session_loading && loading_session_id == Some(target_session_id)
 }
 
+fn status_first_line(text: &str) -> &str {
+    text.split(['\r', '\n', '\u{2028}', '\u{2029}'])
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+}
+
 fn resolve_chat_status_banner(
     session_loading: bool,
     loading_session_id: Option<&str>,
@@ -22335,7 +22351,7 @@ fn resolve_chat_status_banner(
     }
     if current_running {
         return Some(ChatStatusBanner {
-            status_text: active_status_label.to_string(),
+            status_text: status_first_line(active_status_label).to_string(),
             show_running_controls: true,
         });
     }

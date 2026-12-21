@@ -38,9 +38,12 @@ pub enum ActivityExpansion {
     Expanded,
 }
 
+pub type ActivityOverrides = HashMap<String, ActivityExpansion>;
+pub const RECENT_ACTIVITY_LIMIT: usize = 3;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActivityToggleAction {
-    Toggle,
+    Toggle { last_activity: bool },
     ExpandAll,
 }
 
@@ -54,9 +57,7 @@ pub(super) fn chat_content_column() -> gpui::Div {
 
 pub struct ChatEmptyStateContext {
     pub primary_root: String,
-    pub has_models: bool,
-    pub models_loading: bool,
-    pub show_browser_bridge_hint: bool,
+    pub show_model_setup_hint: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -145,8 +146,6 @@ pub struct ChatTimelineCallbacks {
     pub pending_call_id: Option<String>,
     pub on_focus_question: crate::ui::WindowAction,
     pub on_open_settings: crate::ui::AppAction,
-    pub on_open_browser_guide: crate::ui::AppAction,
-    pub on_dismiss_browser_hint: crate::ui::AppAction,
     pub on_inspect_file: crate::ui::AppCallback<String>,
     pub on_preview_image: OnPreviewImage,
 }
@@ -338,13 +337,12 @@ fn visible_activity_request_ranges<'a>(
 
 struct RecentActivity {
     hidden_count: usize,
-    ranges: smallvec::SmallVec<[(usize, usize); 1]>,
+    ranges: smallvec::SmallVec<[(usize, usize); RECENT_ACTIVITY_LIMIT]>,
 }
 
 fn activity_recent_window(
     turns: &[DisplayTurn],
     segments: &[ActivitySegmentRef],
-    keep: usize,
 ) -> RecentActivity {
     // Walk backwards so even a long tool loop only stores the visible suffix.
     let mut start = segments.len();
@@ -354,7 +352,7 @@ fn activity_recent_window(
         slice_has_visible_activity(turns, slice).then_some((start, end))
     });
     let mut ranges = smallvec::SmallVec::new();
-    ranges.extend(visible.by_ref().take(keep));
+    ranges.extend(visible.by_ref().take(RECENT_ACTIVITY_LIMIT));
     ranges.reverse();
     RecentActivity {
         hidden_count: visible.count(),
@@ -623,58 +621,49 @@ pub fn default_activity_expansion(
     is_tail_range: bool,
     steps_mode: ConversationStepsMode,
 ) -> ActivityExpansion {
-    if !is_tail_range {
-        ActivityExpansion::Collapsed
-    } else if steps_mode.running_recent_request_limit().is_some() {
-        ActivityExpansion::Recent
-    } else {
+    if is_tail_range && steps_mode == ConversationStepsMode::Verbose {
         ActivityExpansion::Expanded
+    } else {
+        ActivityExpansion::Collapsed
     }
 }
 
 pub fn resolve_activity_expansion(
-    activity_overrides: &HashMap<String, bool>,
+    activity_overrides: &ActivityOverrides,
     key: &str,
     is_tail_range: bool,
     steps_mode: ConversationStepsMode,
 ) -> ActivityExpansion {
-    match activity_overrides.get(key).copied() {
-        Some(true) => ActivityExpansion::Expanded,
-        Some(false) => ActivityExpansion::Collapsed,
-        None => default_activity_expansion(is_tail_range, steps_mode),
-    }
+    activity_overrides
+        .get(key)
+        .copied()
+        .unwrap_or_else(|| default_activity_expansion(is_tail_range, steps_mode))
 }
 
 pub fn toggle_activity_override(
-    activity_overrides: &mut HashMap<String, bool>,
+    activity_overrides: &mut ActivityOverrides,
     key: String,
     current_expansion: ActivityExpansion,
     is_tail_range: bool,
     steps_mode: ConversationStepsMode,
     action: ActivityToggleAction,
 ) {
-    let default_expansion = default_activity_expansion(is_tail_range, steps_mode);
-    match action {
-        ActivityToggleAction::ExpandAll => {
-            if default_expansion == ActivityExpansion::Expanded {
-                activity_overrides.remove(&key);
+    // The latest group can still be opened after prose arrives or the run ends.
+    let next = match (action, current_expansion) {
+        (ActivityToggleAction::ExpandAll, _) => ActivityExpansion::Expanded,
+        (ActivityToggleAction::Toggle { last_activity }, ActivityExpansion::Collapsed) => {
+            if last_activity && steps_mode == ConversationStepsMode::Default {
+                ActivityExpansion::Recent
             } else {
-                activity_overrides.insert(key, true);
+                ActivityExpansion::Expanded
             }
         }
-        ActivityToggleAction::Toggle => {
-            if current_expansion != ActivityExpansion::Collapsed {
-                if default_expansion == ActivityExpansion::Collapsed {
-                    activity_overrides.remove(&key);
-                } else {
-                    activity_overrides.insert(key, false);
-                }
-            } else if default_expansion != ActivityExpansion::Collapsed {
-                activity_overrides.remove(&key);
-            } else {
-                activity_overrides.insert(key, true);
-            }
-        }
+        _ => ActivityExpansion::Collapsed,
+    };
+    if next == default_activity_expansion(is_tail_range, steps_mode) {
+        activity_overrides.remove(&key);
+    } else {
+        activity_overrides.insert(key, next);
     }
 }
 
@@ -1448,7 +1437,7 @@ pub fn render_chat_timeline(
     empty_ctx: &ChatEmptyStateContext,
     expanded_thinking: &HashSet<String>,
     expanded_tools: &HashSet<String>,
-    activity_overrides: &HashMap<String, bool>,
+    activity_overrides: &ActivityOverrides,
     callbacks: &ChatTimelineCallbacks,
     inline_artifacts: &mut HashMap<String, AnyElement>,
     cx: &App,
@@ -1490,7 +1479,7 @@ fn render_items(
     empty_ctx: &ChatEmptyStateContext,
     expanded_thinking: &HashSet<String>,
     expanded_tools: &HashSet<String>,
-    activity_overrides: &HashMap<String, bool>,
+    activity_overrides: &ActivityOverrides,
     callbacks: &ChatTimelineCallbacks,
     inline_artifacts: &mut HashMap<String, AnyElement>,
     mut list: gpui::Stateful<gpui::Div>,
@@ -1949,7 +1938,6 @@ pub fn render_empty_workbench(
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
-    let is_dark = theme.mode.is_dark();
 
     let empty_subtitle = ctx.primary_root.trim().is_empty().then(|| {
         div()
@@ -1987,7 +1975,7 @@ pub fn render_empty_workbench(
         )
         .child(div().w_full().child(composer));
 
-    if !ctx.models_loading && !ctx.has_models {
+    if ctx.show_model_setup_hint {
         let on_settings = callbacks.on_open_settings.clone();
         inner = inner.child(
             h_flex()
@@ -2044,84 +2032,6 @@ pub fn render_empty_workbench(
                         .icon(Icon::new(IconName::Settings).xsmall())
                         .label("配置模型")
                         .on_click(move |_, _, cx| on_settings(cx)),
-                ),
-        );
-    }
-
-    if ctx.show_browser_bridge_hint {
-        let on_open_guide = callbacks.on_open_browser_guide.clone();
-        let on_dismiss_hint = callbacks.on_dismiss_browser_hint.clone();
-        inner = inner.child(
-            h_flex()
-                .id("empty-browser-bridge-hint")
-                .accessibility_id("tuka.chat.empty.browser-bridge-hint")
-                .role(Role::Status)
-                .aria_label("浏览器扩展尚未安装或未连接")
-                .w_full()
-                .justify_between()
-                .items_center()
-                .gap_3()
-                .px_4()
-                .py_3()
-                .rounded_xl()
-                .bg(theme.info.opacity(if is_dark { 0.12 } else { 0.07 }))
-                .border_1()
-                .border_color(theme.info.opacity(0.30))
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_2p5()
-                        .flex_1()
-                        .min_w_0()
-                        .child(
-                            Icon::new(IconName::Layers)
-                                .small()
-                                .text_color(theme.info),
-                        )
-                        .child(
-                            v_flex()
-                                .gap_0p5()
-                                .min_w_0()
-                                .child(
-                                    a11y_label("empty-browser-bridge-title", "尚未连接浏览器扩展")
-                                        .text_xs()
-                                        .font_semibold(),
-                                )
-                                .child(
-                                    a11y_label(
-                                        "empty-browser-bridge-desc",
-                                        "按指引加载 Tuka Browser Bridge 后，可免弹窗直连已登录的 Edge / Chrome 执行网页任务。",
-                                    )
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground),
-                                ),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_1p5()
-                        .flex_shrink_0()
-                        .child(
-                            Button::new("empty-goto-browser-guide")
-                                .accessibility_id("tuka.chat.empty.goto-browser-guide")
-                                .accessibility_label("查看浏览器插件安装指引")
-                                .secondary()
-                                .xsmall()
-                                .icon(Icon::new(IconName::BookOpen).xsmall())
-                                .label("安装指引")
-                                .on_click(move |_, _, cx| on_open_guide(cx)),
-                        )
-                        .child(
-                            Button::new("empty-dismiss-browser-hint")
-                                .accessibility_id("tuka.chat.empty.dismiss-browser-hint")
-                                .accessibility_label("暂不提示浏览器插件安装")
-                                .ghost()
-                                .xsmall()
-                                .icon(Icon::new(IconName::X).xsmall())
-                                .tooltip("暂不提示（随时可在左下角「插件」查看）")
-                                .on_click(move |_, _, cx| on_dismiss_hint(cx)),
-                        ),
                 ),
         );
     }
@@ -2983,7 +2893,7 @@ fn render_activity_group(
     api: &ApiClient,
     expanded_thinking: &HashSet<String>,
     expanded_tools: &HashSet<String>,
-    activity_overrides: &HashMap<String, bool>,
+    activity_overrides: &ActivityOverrides,
     callbacks: &ChatTimelineCallbacks,
     cx: &App,
 ) -> AnyElement {
@@ -3231,6 +3141,7 @@ fn render_activity_group(
     let key_toggle = toggle.clone();
     let keyboard_key = key.clone();
     let a11y_toggle_id = format!("{a11y_prefix}.toggle");
+    let toggle_action = ActivityToggleAction::Toggle { last_activity };
     let compact_live_bar = is_tail_range && !expanded;
     let aria_label = if summary.stopped > 0 {
         format!("{title}，{description}，{} 项已停止", summary.stopped)
@@ -3443,7 +3354,7 @@ fn render_activity_group(
                     click_key.clone(),
                     expansion,
                     is_tail_range,
-                    ActivityToggleAction::Toggle,
+                    toggle_action,
                     cx,
                 )
             })
@@ -3454,7 +3365,7 @@ fn render_activity_group(
                         keyboard_key.clone(),
                         expansion,
                         is_tail_range,
-                        ActivityToggleAction::Toggle,
+                        toggle_action,
                         cx,
                     );
                 }
@@ -3494,7 +3405,7 @@ fn render_activity_group(
                     click_key.clone(),
                     expansion,
                     is_tail_range,
-                    ActivityToggleAction::Toggle,
+                    toggle_action,
                     cx,
                 )
             })
@@ -3505,7 +3416,7 @@ fn render_activity_group(
                         keyboard_key.clone(),
                         expansion,
                         is_tail_range,
-                        ActivityToggleAction::Toggle,
+                        toggle_action,
                         cx,
                     );
                 }
@@ -3587,14 +3498,10 @@ fn render_activity_group(
             group = group.child(render_requests(segments, false));
         }
         ActivityExpansion::Recent => {
-            let keep = callbacks
-                .steps_mode
-                .running_recent_request_limit()
-                .unwrap_or(usize::MAX);
             let RecentActivity {
                 hidden_count,
                 ranges,
-            } = activity_recent_window(turns, segments, keep);
+            } = activity_recent_window(turns, segments);
             let mut recent_details = details();
             if hidden_count > 0 {
                 let hidden_segment_end = ranges.first().map_or(segments.len(), |r| r.0);
@@ -7903,83 +7810,49 @@ mod tests {
     }
 
     #[test]
-    fn tail_activity_respects_steps_mode_and_manual_override() {
-        let mut overrides = HashMap::new();
-        let key = "activity:s1:run:1".to_string();
-
-        // Default compact mode: running tail defaults to Recent (latest LLM call),
-        // and auto-collapses once prose arrives or the run finishes (is_tail_range -> false).
-        assert_eq!(
-            resolve_activity_expansion(&overrides, &key, true, ConversationStepsMode::Default),
-            ActivityExpansion::Recent
-        );
-        assert_eq!(
-            resolve_activity_expansion(&overrides, &key, false, ConversationStepsMode::Default),
-            ActivityExpansion::Collapsed
-        );
-
-        // Clicking "展开全部" while in Recent mode expands all requests and persists until collapsed.
+    fn compact_activity_opens_only_the_latest_group_in_recent_mode() {
+        use ActivityExpansion::{Collapsed, Expanded, Recent};
+        let mode = ConversationStepsMode::Default;
+        let key = "activity:s1:run:1";
+        let toggle = ActivityToggleAction::Toggle { last_activity: true };
+        for running_tail in [true, false] {
+            let mut overrides = ActivityOverrides::new();
+            let resolve = |map: &ActivityOverrides| {
+                resolve_activity_expansion(map, key, running_tail, mode)
+            };
+            assert_eq!(resolve(&overrides), Collapsed);
+            for (action, expected) in [
+                (toggle, Recent),
+                (ActivityToggleAction::ExpandAll, Expanded),
+                (toggle, Collapsed),
+                (toggle, Recent),
+                (toggle, Collapsed),
+            ] {
+                let current = resolve(&overrides);
+                toggle_activity_override(
+                    &mut overrides, key.into(), current, running_tail, mode, action,
+                );
+                assert_eq!(resolve(&overrides), expected);
+            }
+            assert!(overrides.is_empty());
+        }
+        let mut overrides = ActivityOverrides::new();
         toggle_activity_override(
             &mut overrides,
-            key.clone(),
-            ActivityExpansion::Recent,
-            true,
-            ConversationStepsMode::Default,
-            ActivityToggleAction::ExpandAll,
-        );
-        assert_eq!(
-            resolve_activity_expansion(&overrides, &key, true, ConversationStepsMode::Default),
-            ActivityExpansion::Expanded
-        );
-        assert_eq!(
-            resolve_activity_expansion(&overrides, &key, false, ConversationStepsMode::Default),
-            ActivityExpansion::Expanded
-        );
-        toggle_activity_override(
-            &mut overrides,
-            key.clone(),
-            ActivityExpansion::Expanded,
+            key.into(),
+            Collapsed,
             false,
-            ConversationStepsMode::Default,
-            ActivityToggleAction::Toggle,
+            mode,
+            ActivityToggleAction::Toggle { last_activity: false },
         );
-        assert_eq!(
-            resolve_activity_expansion(&overrides, &key, false, ConversationStepsMode::Default),
-            ActivityExpansion::Collapsed
-        );
-        assert!(overrides.is_empty());
+        assert_eq!(resolve_activity_expansion(&overrides, key, false, mode), Expanded);
+    }
 
-        // Manually collapsing while running in Default mode keeps it collapsed both during and
-        // after the run; re-toggling while still running returns to Recent auto-follow.
-        toggle_activity_override(
-            &mut overrides,
-            key.clone(),
-            ActivityExpansion::Recent,
-            true,
-            ConversationStepsMode::Default,
-            ActivityToggleAction::Toggle,
-        );
-        assert_eq!(
-            resolve_activity_expansion(&overrides, &key, true, ConversationStepsMode::Default),
-            ActivityExpansion::Collapsed
-        );
-        assert_eq!(
-            resolve_activity_expansion(&overrides, &key, false, ConversationStepsMode::Default),
-            ActivityExpansion::Collapsed
-        );
-        toggle_activity_override(
-            &mut overrides,
-            key.clone(),
-            ActivityExpansion::Collapsed,
-            true,
-            ConversationStepsMode::Default,
-            ActivityToggleAction::Toggle,
-        );
-        assert_eq!(
-            resolve_activity_expansion(&overrides, &key, true, ConversationStepsMode::Default),
-            ActivityExpansion::Recent
-        );
-        assert!(overrides.is_empty());
+    #[test]
+    fn verbose_activity_respects_manual_override() {
+        let mut overrides = ActivityOverrides::new();
+        let key = "activity:s1:run:1".to_string();
+        let toggle = ActivityToggleAction::Toggle { last_activity: true };
 
         // Verbose mode: running tail defaults to expanded, and collapses automatically
         // once prose arrives or the run finishes (is_tail_range -> false).
@@ -8000,7 +7873,7 @@ mod tests {
             ActivityExpansion::Expanded,
             true,
             ConversationStepsMode::Verbose,
-            ActivityToggleAction::Toggle,
+            toggle,
         );
         assert_eq!(
             resolve_activity_expansion(&overrides, &key, true, ConversationStepsMode::Verbose),
@@ -8016,7 +7889,7 @@ mod tests {
             ActivityExpansion::Collapsed,
             false,
             ConversationStepsMode::Verbose,
-            ActivityToggleAction::Toggle,
+            toggle,
         );
         assert_eq!(
             resolve_activity_expansion(&overrides, &key, false, ConversationStepsMode::Verbose),
@@ -8028,7 +7901,7 @@ mod tests {
             ActivityExpansion::Expanded,
             false,
             ConversationStepsMode::Verbose,
-            ActivityToggleAction::Toggle,
+            toggle,
         );
         assert_eq!(
             resolve_activity_expansion(&overrides, &key, false, ConversationStepsMode::Verbose),
@@ -8044,7 +7917,7 @@ mod tests {
             ActivityExpansion::Expanded,
             true,
             ConversationStepsMode::Verbose,
-            ActivityToggleAction::Toggle,
+            toggle,
         );
         assert_eq!(
             resolve_activity_expansion(&overrides, &key, true, ConversationStepsMode::Verbose),
@@ -8056,7 +7929,7 @@ mod tests {
             ActivityExpansion::Collapsed,
             true,
             ConversationStepsMode::Verbose,
-            ActivityToggleAction::Toggle,
+            toggle,
         );
         assert_eq!(
             resolve_activity_expansion(&overrides, &key, true, ConversationStepsMode::Verbose),

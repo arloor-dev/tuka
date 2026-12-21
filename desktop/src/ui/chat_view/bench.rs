@@ -172,8 +172,6 @@ fn callbacks() -> ChatTimelineCallbacks {
         pending_call_id: None,
         on_focus_question: Rc::new(|_, _| {}),
         on_open_settings: Rc::new(|_| {}),
-        on_open_browser_guide: Rc::new(|_| {}),
-        on_dismiss_browser_hint: Rc::new(|_| {}),
         on_inspect_file: Rc::new(|_, _| {}),
         on_preview_image: OnPreviewImage::new(|_, _, _| {}, |_, _| {}),
     }
@@ -229,9 +227,7 @@ impl Render for Replay {
         ui::selectable_text::begin_render_frame();
         let empty = ChatEmptyStateContext {
             primary_root: String::new(),
-            has_models: true,
-            models_loading: false,
-            show_browser_bridge_hint: false,
+            show_model_setup_hint: false,
         };
         let body = if let Some(app) = &self.workspace {
             app.clone().into_any_element()

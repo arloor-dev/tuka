@@ -111,15 +111,6 @@ impl ConversationStepsMode {
             Self::Verbose => "verbose",
         }
     }
-
-    /// Maximum number of recent LLM request slices expanded while running.
-    /// `None` expands every request slice in the active activity group.
-    pub fn running_recent_request_limit(self) -> Option<usize> {
-        match self {
-            Self::Default => Some(1),
-            Self::Verbose => None,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,10 +145,7 @@ pub struct DesktopPreferences {
     pub ui_scale_pct: u16,
     pub ui_text_smoothing: UiTextSmoothing,
     pub conversation_steps_mode: ConversationStepsMode,
-    pub sidebar_visible: bool,
-    pub inspector_visible: bool,
     pub tray_hint_shown: bool,
-    pub browser_bridge_hint_dismissed: bool,
     pub auto_check_updates: bool,
     pub auto_download_updates: bool,
     pub update_download_source: crate::updater::DownloadSource,
@@ -197,10 +185,7 @@ impl Default for DesktopPreferences {
             ui_scale_pct: DEFAULT_UI_SCALE_PCT,
             ui_text_smoothing: DEFAULT_UI_TEXT_SMOOTHING,
             conversation_steps_mode: ConversationStepsMode::default(),
-            sidebar_visible: true,
-            inspector_visible: false,
             tray_hint_shown: false,
-            browser_bridge_hint_dismissed: false,
             auto_check_updates: true,
             auto_download_updates: true,
             update_download_source: Default::default(),
@@ -415,8 +400,6 @@ mod tests {
             ui_scale_pct: 110,
             ui_text_smoothing: UiTextSmoothing::Grayscale,
             conversation_steps_mode: ConversationStepsMode::Verbose,
-            inspector_visible: true,
-            browser_bridge_hint_dismissed: true,
             auto_check_updates: false,
             auto_download_updates: false,
             update_download_source: crate::updater::DownloadSource::Direct,
@@ -449,7 +432,6 @@ mod tests {
         );
         prefs.terminal_height_ratio = 0.6;
         assert_eq!(legacy.update_download_source, crate::updater::DownloadSource::Auto);
-        prefs.sidebar_visible = false;
         prefs.save(&path).unwrap();
         assert_eq!(DesktopPreferences::load(&path), prefs);
         std::fs::write(&path, b"{invalid").unwrap();
@@ -464,10 +446,14 @@ mod tests {
 
         std::fs::write(
             &path,
-            br#"{"dark":true,"sidebar_visible":false,"ui_scale_pct":100}"#,
+            br#"{"dark":true,"sidebar_visible":false,"inspector_visible":true,"ui_scale_pct":100}"#,
         )
         .unwrap();
         let upgraded = DesktopPreferences::load(&path);
+        assert!(upgraded.dark);
+        let saved = serde_json::to_value(&upgraded).unwrap();
+        assert!(saved.get("sidebar_visible").is_none());
+        assert!(saved.get("inspector_visible").is_none());
         assert!(upgraded.sidebar_show_pinned_section);
         assert!(upgraded.sidebar_float_active_tasks);
         assert!(upgraded.sidebar_hide_empty_projects);

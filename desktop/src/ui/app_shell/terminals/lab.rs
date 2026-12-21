@@ -1,6 +1,7 @@
 //! Assertions on the offline workbench. The recorder is the only possible PTY child.
 use super::*;
 use crate::terminal_lab::home;
+use crate::ui::chat_view::ActivityExpansion;
 thread_local! {pub(super) static PASTE_DECISION: Cell<Option<bool>> = const {Cell::new(None)};}
 
 fn long_script() -> String {
@@ -186,7 +187,7 @@ impl TukaApp {
                     {"type":"tool_result","name":"shell","callId":"cmd","result":{"stdout":"not a command","exit_code":0}}]})).unwrap());
                 self.expanded_tools.insert("tool:tool:cmd".into());
                 self.activity_overrides
-                    .insert("activity:A1:tool:1".into(), true);
+                    .insert("activity:A1:tool:1".into(), ActivityExpansion::Expanded);
             }
             "preview" => {
                 let (d, e) = &self.terminal.drafts[&key];
@@ -297,7 +298,7 @@ impl TukaApp {
                     }
                     self.expanded_tools.insert(format!("tool:{stage}:cmd"));
                     self.activity_overrides
-                        .insert(format!("activity:A1:{stage}:0"), true);
+                        .insert(format!("activity:A1:{stage}:0"), ActivityExpansion::Expanded);
                 } else {
                     let body = match stage {
                         "other-language" => "```rust\nfn main() {}\n```\n".to_owned(),

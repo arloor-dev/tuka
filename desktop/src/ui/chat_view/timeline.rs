@@ -251,7 +251,7 @@ fn build_rows(
     plan: &TimelinePlanCache,
     vm: &SessionViewModel,
     running: bool,
-    overrides: &HashMap<String, bool>,
+    overrides: &ActivityOverrides,
     steps_mode: ConversationStepsMode,
     resume: Option<TailCursor>,
 ) -> Vec<TimelineRow> {
@@ -381,13 +381,10 @@ fn build_rows(
                     }
                 }
                 ActivityExpansion::Recent => {
-                    let keep = steps_mode
-                        .running_recent_request_limit()
-                        .unwrap_or(usize::MAX);
                     let RecentActivity {
                         hidden_count,
                         ranges,
-                    } = activity_recent_window(&vm.turns, segments, keep);
+                    } = activity_recent_window(&vm.turns, segments);
                     if hidden_count > 0 {
                         let hidden_segment_end = ranges.first().map_or(segments.len(), |r| r.0);
                         add(Part::FoldedPrefix, None, hidden_count as u64);
@@ -538,7 +535,7 @@ impl TimelinePlanCache {
         vm: &SessionViewModel,
         running: bool,
         notice: bool,
-        overrides: &HashMap<String, bool>,
+        overrides: &ActivityOverrides,
         steps_mode: ConversationStepsMode,
         window: &Window,
     ) -> ListState {
@@ -566,7 +563,7 @@ impl TimelinePlanCache {
         vm: &SessionViewModel,
         running: bool,
         notice: bool,
-        overrides: &HashMap<String, bool>,
+        overrides: &ActivityOverrides,
         steps_mode: ConversationStepsMode,
         height: Pixels,
     ) -> ListState {
@@ -765,7 +762,7 @@ impl TimelinePlanCache {
         empty: &ChatEmptyStateContext,
         thinking: &HashSet<String>,
         tools: &HashSet<String>,
-        overrides: &HashMap<String, bool>,
+        overrides: &ActivityOverrides,
         callbacks: &ChatTimelineCallbacks,
         artifacts: &mut HashMap<String, AnyElement>,
         cx: &App,
@@ -1375,7 +1372,7 @@ mod tests {
             &vm,
             false,
             false,
-            &HashMap::from([(key, true)]),
+            &ActivityOverrides::from([(key, ActivityExpansion::Expanded)]),
             ConversationStepsMode::Default,
             px(800.),
         );
@@ -1429,7 +1426,7 @@ mod tests {
             &vm,
             false,
             false,
-            &HashMap::from([(key, true)]),
+            &ActivityOverrides::from([(key, ActivityExpansion::Expanded)]),
             ConversationStepsMode::Default,
             px(800.),
         );
@@ -1489,10 +1486,10 @@ mod tests {
             },
             &vm.turns[0],
         );
-        let collapsed_override = HashMap::from([(key, false)]);
+        let collapsed_override = ActivityOverrides::from([(key, ActivityExpansion::Collapsed)]);
         let update = |plan: &mut TimelinePlanCache,
                       vm: &SessionViewModel,
-                      overrides: &HashMap<String, bool>,
+                      overrides: &ActivityOverrides,
                       mode| {
             plan.invalidate_activity_rows();
             plan.update_rows(vm, true, false, overrides, mode, px(800.))
@@ -1631,7 +1628,10 @@ mod tests {
                 return None;
             };
             let turn = &vm.turns[identity(item).0];
-            Some((activity_group_key(&vm.session_id, segments[0], turn), true))
+            Some((
+                activity_group_key(&vm.session_id, segments[0], turn),
+                ActivityExpansion::Expanded,
+            ))
         }).collect();
         plan.invalidate_activity_rows();
         plan.update_rows(
@@ -1752,7 +1752,35 @@ mod tests {
             ConversationStepsMode::Default,
             px(800.),
         );
-        // Fold the first four calls but keep the browser card and the entire latest call.
+        // Even the running tail is collapsed. The interactive card stays reachable.
+        assert_eq!(
+            parts(&plan),
+            vec![
+                Part::Item,
+                Part::Activity(ActivityPart::Collapsed),
+                Part::Activity(ActivityPart::Interactive {
+                    turn_idx: 1,
+                    tool_idx: 0,
+                }),
+            ]
+        );
+        assert_eq!(state.item_count(), 3);
+
+        let key = activity_group_key(
+            &vm.session_id,
+            ActivitySegmentRef { turn_idx: 1, seg_idx: 0 },
+            &vm.turns[1],
+        );
+        plan.invalidate_activity_rows();
+        plan.update_rows(
+            &vm,
+            true,
+            false,
+            &ActivityOverrides::from([(key, ActivityExpansion::Recent)]),
+            ConversationStepsMode::Default,
+            px(800.),
+        );
+        // The final event's thinking and tool call occupy a single request row.
         assert_eq!(
             parts(&plan),
             vec![
@@ -1763,11 +1791,13 @@ mod tests {
                     turn_idx: 1,
                     tool_idx: 0,
                 }),
+                Part::Activity(ActivityPart::Request(2, 3)),
+                Part::Activity(ActivityPart::Request(3, 4)),
                 Part::Activity(ActivityPart::Request(4, 6)),
             ]
         );
-        assert_eq!(plan.rows.rows[2].version, 4);
-        assert_eq!(state.item_count(), 5);
+        assert_eq!(plan.rows.rows[2].version, 2);
+        assert_eq!(state.item_count(), 7);
 
         let state = plan.update_rows(
             &vm,
@@ -1816,7 +1846,7 @@ mod tests {
     }
 
     #[test]
-    fn running_tail_default_mode_folds_first_request_when_second_arrives() {
+    fn compact_activity_keeps_three_recent_events_as_new_events_arrive() {
         let mut vm = model(json!([
             {"id":"u","author":"user","parts":[{"type":"text","text":"查一下"}]},
             {"id":"a1","invocationId":"i","responseId":"r1","author":"assistant","parts":[
@@ -1825,12 +1855,18 @@ mod tests {
             {"id":"r1","invocationId":"i","parts":[{"type":"tool_result","callId":"c1","result":{"ok":true}}]}
         ]));
         let mut plan = TimelinePlanCache::default();
+        let key = activity_group_key(
+            &vm.session_id,
+            ActivitySegmentRef { turn_idx: 1, seg_idx: 0 },
+            &vm.turns[1],
+        );
+        let overrides = ActivityOverrides::from([(key, ActivityExpansion::Recent)]);
         let mut parts = |vm: &SessionViewModel| {
             plan.update_rows(
                 vm,
                 true,
                 false,
-                &Default::default(),
+                &overrides,
                 ConversationStepsMode::Default,
                 px(800.),
             );
@@ -1848,14 +1884,22 @@ mod tests {
                 Part::Activity(ActivityPart::Request(0, 1)),
             ]
         );
-        vm.apply_event(
-            &serde_json::from_value(json!({
-                "id":"a2","invocationId":"i","responseId":"r2","author":"assistant","parts":[
-                    {"type":"tool_call","callId":"c2","name":"shell","args":{"command":"cargo test"}}
-                ]
-            }))
-            .unwrap(),
-        );
+        for n in 2..=4 {
+            vm.apply_event(
+                &serde_json::from_value(json!({
+                    "id":format!("a{n}"),"invocationId":"i","responseId":format!("r{n}"),
+                    "author":"assistant","parts":[
+                        {"type":"tool_call","callId":format!("c{n}"),"name":"shell"}
+                    ]
+                }))
+                .unwrap(),
+            );
+            if n == 3 {
+                let rows = parts(&vm);
+                assert_eq!(rows.len(), 5);
+                assert!(!rows.contains(&Part::FoldedPrefix));
+            }
+        }
         assert_eq!(
             parts(&vm),
             vec![
@@ -1863,6 +1907,8 @@ mod tests {
                 Part::Activity(ActivityPart::Header),
                 Part::FoldedPrefix,
                 Part::Activity(ActivityPart::Request(1, 2)),
+                Part::Activity(ActivityPart::Request(2, 3)),
+                Part::Activity(ActivityPart::Request(3, 4)),
             ]
         );
     }
