@@ -8790,6 +8790,7 @@ impl TukaApp {
         }
         self.conversation_steps_mode = mode;
         self.activity_overrides.clear();
+        self.expanded_tools.retain(|key| !key.starts_with("todos:"));
         self.timeline_plan_cache.invalidate_activity_rows();
         self.save_window_preferences(window, false, cx);
         cx.notify();
@@ -18889,7 +18890,7 @@ impl TukaApp {
                                                 div()
                                                     .text_xs()
                                                     .text_color(theme.muted_foreground)
-                                                    .child("控制运行中执行步骤的详略；简约模式默认展开最近 3 次模型调用并折叠更早步骤，详细模式展开全部。"),
+                                                    .child("简约模式默认收起任务清单，运行中只展开最近一次模型调用；详细模式默认展开清单和全部运行步骤。"),
                                             ),
                                     )
                                     .child(

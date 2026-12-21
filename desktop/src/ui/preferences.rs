@@ -116,7 +116,7 @@ impl ConversationStepsMode {
     /// `None` expands every request slice in the active activity group.
     pub fn running_recent_request_limit(self) -> Option<usize> {
         match self {
-            Self::Default => Some(3),
+            Self::Default => Some(1),
             Self::Verbose => None,
         }
     }

@@ -338,7 +338,7 @@ fn visible_activity_request_ranges<'a>(
 
 struct RecentActivity {
     hidden_count: usize,
-    ranges: smallvec::SmallVec<[(usize, usize); 3]>,
+    ranges: smallvec::SmallVec<[(usize, usize); 1]>,
 }
 
 fn activity_recent_window(
@@ -2955,8 +2955,16 @@ enum ActivityPart {
     Todos,
 }
 
-fn todo_is_expanded(toggle_overrides: &HashSet<String>, todo_key: &str) -> bool {
-    !toggle_overrides.contains(todo_key)
+fn todo_is_expanded(
+    mode: ConversationStepsMode,
+    toggle_overrides: &HashSet<String>,
+    todo_key: &str,
+) -> bool {
+    let toggled = toggle_overrides.contains(todo_key);
+    match mode {
+        ConversationStepsMode::Default => toggled,
+        ConversationStepsMode::Verbose => !toggled,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3184,7 +3192,7 @@ fn render_activity_group(
         super::app_shell::work_panel::progress_event(
             &todo_key,
             todos,
-            todo_is_expanded(expanded_tools, &todo_key),
+            todo_is_expanded(callbacks.steps_mode, expanded_tools, &todo_key),
             callbacks.on_toggle_tool.clone(),
             cx,
         )
@@ -6987,14 +6995,23 @@ mod tests {
             [Some("pending"), Some("pending"), Some("completed"), Some("completed"), None]
                 .map(|status| status.map(str::to_owned))
         );
+    }
 
-        let todo_key = "todos:group:w";
-        let mut overrides = HashSet::new();
-        assert!(todo_is_expanded(&overrides, todo_key));
-        overrides.insert(todo_key.to_owned());
-        assert!(!todo_is_expanded(&overrides, todo_key));
-        overrides.remove(todo_key);
-        assert!(todo_is_expanded(&overrides, todo_key));
+    #[test]
+    fn todo_disclosure_follows_steps_mode_until_manually_toggled() {
+        let key = "todos:group:w";
+        for (mode, expanded) in [
+            (ConversationStepsMode::Default, false),
+            (ConversationStepsMode::Verbose, true),
+        ] {
+            let mut overrides = HashSet::new();
+            assert_eq!(todo_is_expanded(mode, &overrides, key), expanded);
+            overrides.insert(key.to_owned());
+            assert_eq!(todo_is_expanded(mode, &overrides, key), !expanded);
+            assert_eq!(todo_is_expanded(mode, &overrides, "todos:other"), expanded);
+            overrides.remove(key);
+            assert_eq!(todo_is_expanded(mode, &overrides, key), expanded);
+        }
     }
 
     #[test]
@@ -7890,7 +7907,7 @@ mod tests {
         let mut overrides = HashMap::new();
         let key = "activity:s1:run:1".to_string();
 
-        // Default compact mode: running tail defaults to Recent (latest few LLM calls),
+        // Default compact mode: running tail defaults to Recent (latest LLM call),
         // and auto-collapses once prose arrives or the run finishes (is_tail_range -> false).
         assert_eq!(
             resolve_activity_expansion(&overrides, &key, true, ConversationStepsMode::Default),

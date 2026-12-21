@@ -1661,7 +1661,7 @@ mod tests {
                 true,
                 false,
                 &Default::default(),
-                ConversationStepsMode::Default,
+                ConversationStepsMode::Verbose,
                 px(800.),
             );
             let requests: Vec<_> = plan
@@ -1752,8 +1752,7 @@ mod tests {
             ConversationStepsMode::Default,
             px(800.),
         );
-        // Default mode while running: UserTurn + Header + FoldedPrefix(2 earlier calls) +
-        // hidden interactive browser_agent + latest 3 Request slices.
+        // Fold the first four calls but keep the browser card and the entire latest call.
         assert_eq!(
             parts(&plan),
             vec![
@@ -1764,13 +1763,11 @@ mod tests {
                     turn_idx: 1,
                     tool_idx: 0,
                 }),
-                Part::Activity(ActivityPart::Request(2, 3)),
-                Part::Activity(ActivityPart::Request(3, 4)),
                 Part::Activity(ActivityPart::Request(4, 6)),
             ]
         );
-        assert_eq!(plan.rows.rows[2].version, 2);
-        assert_eq!(state.item_count(), 7);
+        assert_eq!(plan.rows.rows[2].version, 4);
+        assert_eq!(state.item_count(), 5);
 
         let state = plan.update_rows(
             &vm,
@@ -1819,33 +1816,52 @@ mod tests {
     }
 
     #[test]
-    fn running_tail_default_mode_omits_folded_prefix_within_recent_limit() {
-        let vm = model(json!([
+    fn running_tail_default_mode_folds_first_request_when_second_arrives() {
+        let mut vm = model(json!([
             {"id":"u","author":"user","parts":[{"type":"text","text":"查一下"}]},
             {"id":"a1","invocationId":"i","responseId":"r1","author":"assistant","parts":[
                 {"type":"tool_call","callId":"c1","name":"Read","args":{"path":"a.rs"}}
             ]},
-            {"id":"r1","invocationId":"i","parts":[{"type":"tool_result","callId":"c1","result":{"ok":true}}]},
-            {"id":"a2","invocationId":"i","responseId":"r2","author":"assistant","parts":[
-                {"type":"tool_call","callId":"c2","name":"shell","args":{"command":"cargo test"}}
-            ]}
+            {"id":"r1","invocationId":"i","parts":[{"type":"tool_result","callId":"c1","result":{"ok":true}}]}
         ]));
         let mut plan = TimelinePlanCache::default();
-        plan.update_rows(
-            &vm,
-            true,
-            false,
-            &Default::default(),
-            ConversationStepsMode::Default,
-            px(800.),
-        );
-        let parts: Vec<_> = plan.rows.rows.iter().map(|r| r.key.part.clone()).collect();
+        let mut parts = |vm: &SessionViewModel| {
+            plan.update_rows(
+                vm,
+                true,
+                false,
+                &Default::default(),
+                ConversationStepsMode::Default,
+                px(800.),
+            );
+            plan.rows
+                .rows
+                .iter()
+                .map(|r| r.key.part.clone())
+                .collect::<Vec<_>>()
+        };
         assert_eq!(
-            parts,
+            parts(&vm),
             vec![
                 Part::Item,
                 Part::Activity(ActivityPart::Header),
                 Part::Activity(ActivityPart::Request(0, 1)),
+            ]
+        );
+        vm.apply_event(
+            &serde_json::from_value(json!({
+                "id":"a2","invocationId":"i","responseId":"r2","author":"assistant","parts":[
+                    {"type":"tool_call","callId":"c2","name":"shell","args":{"command":"cargo test"}}
+                ]
+            }))
+            .unwrap(),
+        );
+        assert_eq!(
+            parts(&vm),
+            vec![
+                Part::Item,
+                Part::Activity(ActivityPart::Header),
+                Part::FoldedPrefix,
                 Part::Activity(ActivityPart::Request(1, 2)),
             ]
         );
