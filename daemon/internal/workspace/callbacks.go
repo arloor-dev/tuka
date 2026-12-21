@@ -1,8 +1,8 @@
 package workspace
 
 import (
+	"encoding/json"
 	"path/filepath"
-	"slices"
 	"strings"
 
 	"google.golang.org/adk/v2/agent"
@@ -12,16 +12,27 @@ import (
 )
 
 func (l Loader) BeforeModel(ctx agent.Context, req *model.LLMRequest) (*model.LLMResponse, error) {
-	roots := SessionRoots(ctx.ReadonlyState(), l.Fallback)
-	// Never silently fall back when a bound directory is moved or deleted.
-	if _, err := NormalizeRoots(roots, l.Denied); err != nil {
+	roots, err := ResolveRoots(SessionRoots(ctx.ReadonlyState(), l.Fallback), l.Denied)
+	if err != nil {
 		return nil, err
 	}
 	var prompt string
-	if snap, ok := loadSessionSnapshot(ctx.ReadonlyState()); ok && slices.Equal(snap.Roots, roots) {
+	if snap, ok := loadSessionSnapshot(ctx.ReadonlyState()); ok {
+		// A tool may have moved a root since BeforeRun. Freeze the new view
+		// once instead of rediscovering instructions and skills on every step.
+		if !snap.matches(roots) {
+			snap = l.makeContextSnapshot(roots, snap.CompactionMark)
+			raw, err := json.Marshal(snap)
+			if err != nil {
+				return nil, err
+			}
+			if err := ctx.State().Set(contextSnapshotKey, string(raw)); err != nil {
+				return nil, err
+			}
+		}
 		prompt = snap.Prompt
 	} else {
-		prompt = l.Load(roots).Prompt()
+		prompt = l.LoadResolved(roots).Prompt()
 	}
 	if req.Config == nil {
 		req.Config = &genai.GenerateContentConfig{}
@@ -36,20 +47,27 @@ func (l Loader) BeforeModel(ctx agent.Context, req *model.LLMRequest) (*model.LL
 
 // Resolve invocation arguments without changing process cwd or shared services.
 func (l Loader) BeforeTool(ctx agent.Context, t tool.Tool, args map[string]any) (map[string]any, error) {
-	roots := SessionRoots(ctx.ReadonlyState(), l.Fallback)
-	if args == nil || len(roots) == 0 {
+	if args == nil {
 		return nil, nil
 	}
 	key := ""
 	switch t.Name() {
 	case "shell":
 		key = "working_directory"
-	case "Read", "Write", "Edit", "Grep", "Glob":
+	case "Read", "Write", "Edit", "Grep", "Glob", "inspect_image":
 		key = "path"
-	case "inspect_image":
+	default:
+		return nil, nil
+	}
+	roots, err := l.sessionRoots(ctx.ReadonlyState())
+	if err != nil || len(roots.Active) == 0 {
+		return nil, err
+	}
+	cwd := roots.Active[0]
+	if t.Name() == "inspect_image" {
 		resolve := func(item map[string]any) {
 			if value, _ := item["path"].(string); strings.TrimSpace(value) != "" {
-				l.resolvePath(item, "path", roots[0])
+				l.resolvePath(item, "path", cwd)
 			}
 		}
 		resolve(args)
@@ -65,14 +83,12 @@ func (l Loader) BeforeTool(ctx agent.Context, t tool.Tool, args map[string]any) 
 			}
 		}
 		return nil, nil
-	default:
-		return nil, nil
 	}
 	value, _ := args[key].(string)
 	if value == "" && (t.Name() == "Read" || t.Name() == "Write" || t.Name() == "Edit") {
 		return nil, nil
 	}
-	l.resolvePath(args, key, roots[0])
+	l.resolvePath(args, key, cwd)
 	return nil, nil
 }
 

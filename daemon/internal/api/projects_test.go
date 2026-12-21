@@ -39,6 +39,10 @@ func TestProjectRunSnapshotAndOwnership(t *testing.T) {
 		t.Fatal(err)
 	}
 	server, sessions := testServer(t, func(c *Config) { c.Projects = store; c.WorkspaceDir = root })
+	// A directory can disappear after saving a project but before its first run.
+	if err := os.Remove(second); err != nil {
+		t.Fatal(err)
+	}
 	request := httptest.NewRequest(http.MethodPost, "/api/chat/run_sse", strings.NewReader(`{"message":"implement","projectId":"`+p.ID+`"}`))
 	setTestIdentity(request, "test-user")
 	response := httptest.NewRecorder()
@@ -51,6 +55,18 @@ func TestProjectRunSnapshotAndOwnership(t *testing.T) {
 		t.Fatalf("sessions: %v %v", list, err)
 	}
 	sid := list.Sessions[0].ID()
+	request = httptest.NewRequest(http.MethodGet, "/api/chat/workspace?sessionId="+sid, nil)
+	setTestIdentity(request, "test-user")
+	response = httptest.NewRecorder()
+	server.ServeHTTP(response, request)
+	var degraded workspace.Context
+	if err := json.Unmarshal(response.Body.Bytes(), &degraded); err != nil || len(degraded.Roots) != 1 ||
+		!strings.Contains(strings.Join(degraded.Warnings, "\n"), "已跳过") {
+		t.Fatalf("missing runtime warning: %d %s", response.Code, response.Body.String())
+	}
+	if err := os.Mkdir(second, 0700); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := store.Save(ctx, "test-user", p.ID, "renamed", []string{second}); err != nil {
 		t.Fatal(err)
 	}

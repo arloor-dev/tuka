@@ -7,11 +7,11 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strings"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool/skilltoolset/skill"
 	"gopkg.in/yaml.v3"
 )
@@ -28,23 +28,20 @@ type localSkillSource struct {
 }
 
 func (s *localSkillSource) catalog(ctx context.Context, useFrozen bool) ([]Skill, error) {
-	roots := SessionRoots(nil, s.loader.Fallback)
-	var state agent.ReadonlyContext
+	var state session.ReadonlyState
 	if rc, ok := ctx.(agent.ReadonlyContext); ok {
-		state = rc
-		roots = SessionRoots(rc.ReadonlyState(), s.loader.Fallback)
+		state = rc.ReadonlyState()
 	}
-	if len(roots) > 0 {
-		if _, err := NormalizeRoots(roots, s.loader.Denied); err != nil {
-			return nil, err
-		}
+	roots, err := s.loader.sessionRoots(state)
+	if err != nil {
+		return nil, err
 	}
 	if useFrozen && state != nil {
-		if snap, ok := loadSessionSnapshot(state.ReadonlyState()); ok && slices.Equal(snap.Roots, roots) {
+		if snap, ok := loadSessionSnapshot(state); ok && snap.matches(roots) {
 			return snap.toSkills(), nil
 		}
 	}
-	return s.loader.Load(roots).Skills, nil
+	return s.loader.Load(roots.Active).Skills, nil
 }
 
 func (s *localSkillSource) find(ctx context.Context, name string, useFrozen bool) (*Skill, error) {

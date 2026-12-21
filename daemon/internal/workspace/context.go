@@ -71,6 +71,14 @@ func (l Loader) read(path string, metadataOnly bool) ([]byte, string, error) {
 	return data, resolved, err
 }
 
+func (l Loader) LoadResolved(roots RuntimeRoots) Context {
+	c := l.Load(roots.Active)
+	for _, path := range roots.Missing {
+		c.Warnings = append(c.Warnings, fmt.Sprintf("工作区目录不存在，已跳过：%q", path))
+	}
+	return c
+}
+
 func (l Loader) Load(roots []string) Context {
 	c := Context{Roots: roots, Instructions: []Instruction{}, Skills: []Skill{}, Warnings: []string{}}
 	seen := map[string]bool{}

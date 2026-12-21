@@ -115,7 +115,12 @@ func (s *Server) workspaceContext(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	writeJSON(w, http.StatusOK, s.cfg.WorkspaceLoader.Load(roots))
+	resolved, err := workspace.ResolveRoots(roots, s.cfg.WorkspaceLoader.Denied)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_workspace", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, s.cfg.WorkspaceLoader.LoadResolved(resolved))
 }
 
 func (s *Server) workspaceGitStatus(w http.ResponseWriter, r *http.Request) {

@@ -6,12 +6,39 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/arloor/tuka/daemon/internal/workspace"
 	"github.com/glebarez/sqlite"
 )
+
+func TestResolveRootsSkipsOnlyMissingBindings(t *testing.T) {
+	root, denied := t.TempDir(), t.TempDir()
+	missing := filepath.Join(root, "missing")
+	file := filepath.Join(root, "file")
+	if err := os.WriteFile(file, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	bound := []string{missing, root, root}
+	if _, err := workspace.NormalizeRoots(bound, nil); err == nil {
+		t.Fatal("saving a missing root must still fail")
+	}
+	canonical, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := workspace.ResolveRoots(bound, nil)
+	if err != nil || !slices.Equal(resolved.Active, []string{canonical}) || !slices.Equal(resolved.Missing, []string{missing}) {
+		t.Fatalf("resolved: %+v, %v", resolved, err)
+	}
+	for _, bad := range [][]string{nil, {missing}, {root, denied}, {root, "relative"}, {root, file}, slices.Repeat([]string{root}, 33)} {
+		if _, err := workspace.ResolveRoots(bad, []string{denied}); err == nil {
+			t.Errorf("invalid workspace accepted: %v", bad)
+		}
+	}
+}
 
 func TestContextScopePrecedenceAndProgressiveSkills(t *testing.T) {
 	base := t.TempDir()

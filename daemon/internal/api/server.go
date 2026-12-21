@@ -1722,7 +1722,7 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 			return
 		}
 		roots = p.Roots
-		if _, err := workspace.NormalizeRoots(roots, s.cfg.WorkspaceLoader.Denied); err != nil {
+		if _, err := workspace.ResolveRoots(roots, s.cfg.WorkspaceLoader.Denied); err != nil {
 			writeError(w, 400, "invalid_workspace", err.Error())
 			return
 		}

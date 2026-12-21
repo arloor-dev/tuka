@@ -18,6 +18,16 @@ pub(super) enum NoticeTone {
     Danger,
 }
 
+fn visible_remote_profiles<'a>(
+    profiles: &'a [Profile],
+    current_remote_id: Option<&str>,
+) -> Vec<&'a Profile> {
+    profiles
+        .iter()
+        .filter(|p| current_remote_id != Some(p.id.as_str()))
+        .collect()
+}
+
 #[derive(Default)]
 pub(super) struct Instances {
     pub visible: bool,
@@ -1530,48 +1540,59 @@ impl TukaApp {
         let target_key = target_id;
         let ring = theme.ring;
 
-        h_flex()
-            .id(element_id)
-            .accessibility_id(a11y_id)
-            .role(if clickable {
-                Role::Button
-            } else {
-                Role::Status
-            })
-            .aria_label(aria_label)
-            .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
+        div()
             .flex_shrink_0()
-            .items_center()
-            .gap_1()
-            .px_1p5()
-            .py(px(1.))
-            .rounded_full()
-            .border_1()
-            .border_color(border_color)
-            .bg(bg_color)
-            .when(clickable, |el| {
-                el.focusable()
-                    .tab_stop(true)
-                    .cursor_pointer()
-                    .focus_visible(move |s| s.border_color(ring))
-                    .hover(move |s| s.bg(hover_bg).border_color(hover_border))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.probe_single_instance(target_click.clone(), true, cx);
-                    }))
-                    .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
-                        if is_activation_key(event) {
-                            cx.stop_propagation();
-                            this.probe_single_instance(target_key.clone(), true, cx);
-                        }
-                    }))
-            })
-            .child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(dot_color))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
-                div()
-                    .text_xs()
-                    .font_medium()
-                    .text_color(text_color)
-                    .child(label),
+                h_flex()
+                    .id(element_id)
+                    .accessibility_id(a11y_id)
+                    .role(if clickable {
+                        Role::Button
+                    } else {
+                        Role::Status
+                    })
+                    .aria_label(aria_label)
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(tooltip_text.clone()).build(window, cx)
+                    })
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_1()
+                    .px_1p5()
+                    .py(px(1.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(border_color)
+                    .bg(bg_color)
+                    .when(clickable, |el| {
+                        el.focusable()
+                            .tab_stop(true)
+                            .cursor_pointer()
+                            .focus_visible(move |s| s.border_color(ring))
+                            .hover(move |s| s.bg(hover_bg).border_color(hover_border))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.probe_single_instance(target_click.clone(), true, cx);
+                            }))
+                            .on_key_down(cx.listener(
+                                move |this, event: &gpui::KeyDownEvent, _, cx| {
+                                    if is_activation_key(event) {
+                                        cx.stop_propagation();
+                                        this.probe_single_instance(target_key.clone(), true, cx);
+                                    }
+                                },
+                            ))
+                    })
+                    .child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(dot_color))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(text_color)
+                            .child(label),
+                    ),
             )
     }
 
@@ -2629,6 +2650,8 @@ impl TukaApp {
             }
 
             // 2. Local instance card (unified row layout)
+            let hover_border = crate::ui::theme::focused_card_border(is_dark);
+            let ring = theme.ring;
             let local_current = self.api.remote.is_none();
             let local_open = window_host::is_window_open("local", cx);
             let local_key = self
@@ -2651,168 +2674,204 @@ impl TukaApp {
                 })
                 .and_then(|h| h.error.clone())
                 .filter(|s| !s.is_empty());
+            let local_row = h_flex()
+                .id("local-instance-row")
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .px_3()
+                .py_2p5()
+                .rounded_lg()
+                .border_1()
+                .border_color(if local_current && local_unhealthy {
+                    theme.danger.opacity(0.38)
+                } else if local_current {
+                    theme.primary.opacity(0.32)
+                } else {
+                    card_border
+                })
+                .bg(if local_current && local_unhealthy {
+                    theme.danger.opacity(0.06)
+                } else if local_current {
+                    theme.primary.opacity(0.05)
+                } else {
+                    theme.sidebar
+                })
+                .when(!local_current, |r| {
+                    r.accessibility_id("tuka.instances.local.open")
+                        .role(Role::Button)
+                        .aria_label(if local_open {
+                            "切换到本机窗口"
+                        } else {
+                            "打开本机窗口"
+                        })
+                        .focusable()
+                        .tab_stop(true)
+                        .cursor_pointer()
+                        .focus_visible(move |s| s.border_color(ring))
+                        .hover(move |s| {
+                            s.bg(theme.secondary.opacity(0.45))
+                                .border_color(hover_border)
+                        })
+                        .on_click(cx.listener(|a, _, _, cx| {
+                            a.close_instances(cx);
+                            window_host::local(cx)
+                        }))
+                        .on_key_down(cx.listener(|a, event: &gpui::KeyDownEvent, _, cx| {
+                            if is_activation_key(event) {
+                                cx.stop_propagation();
+                                a.close_instances(cx);
+                                window_host::local(cx);
+                            }
+                        }))
+                })
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap_2p5()
+                        .child(
+                            Icon::new(IconName::Laptop)
+                                .small()
+                                .text_color(if local_unhealthy {
+                                    theme.danger
+                                } else if local_current {
+                                    theme.primary
+                                } else {
+                                    theme.muted_foreground
+                                }),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_medium()
+                                                .text_color(theme.foreground)
+                                                .child("本机"),
+                                        )
+                                        .child(self.render_health_pill(
+                                            "local-instance-health",
+                                            "tuka.instances.local.status",
+                                            "local".to_string(),
+                                            local_health,
+                                            false,
+                                            cx,
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("本地内置引擎 · 自动托管"),
+                                )
+                                .when_some(local_error, |col, err| {
+                                    col.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.danger)
+                                            .truncate()
+                                            .child(err),
+                                    )
+                                }),
+                        ),
+                )
+                .child(if local_current {
+                    div()
+                        .flex_shrink_0()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_full()
+                        .bg(theme.primary.opacity(0.12))
+                        .text_xs()
+                        .font_medium()
+                        .text_color(theme.primary)
+                        .child("当前窗口")
+                        .into_any_element()
+                } else {
+                    h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_1()
+                        .text_xs()
+                        .font_medium()
+                        .text_color(theme.muted_foreground)
+                        .child(if local_open { "切换窗口" } else { "打开本机" })
+                        .child(
+                            Icon::new(IconName::ChevronRight)
+                                .xsmall()
+                                .text_color(theme.muted_foreground),
+                        )
+                        .into_any_element()
+                });
             list_body = list_body.child(
                 v_flex()
                     .w_full()
                     .gap_1p5()
                     .child(render_field_label("本机实例", cx))
-                    .child(
-                        h_flex()
-                            .id("local-instance-row")
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .px_3()
-                            .py_2p5()
-                            .rounded_lg()
-                            .border_1()
-                            .border_color(if local_current && local_unhealthy {
-                                theme.danger.opacity(0.38)
-                            } else if local_current {
-                                theme.primary.opacity(0.32)
-                            } else {
-                                card_border
-                            })
-                            .bg(if local_current && local_unhealthy {
-                                theme.danger.opacity(0.06)
-                            } else if local_current {
-                                theme.primary.opacity(0.05)
-                            } else {
-                                theme.sidebar
-                            })
-                            .child(
-                                h_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .items_center()
-                                    .gap_2p5()
-                                    .child(
-                                        Icon::new(IconName::Laptop)
-                                            .small()
-                                            .text_color(if local_unhealthy {
-                                                theme.danger
-                                            } else if local_current {
-                                                theme.primary
-                                            } else {
-                                                theme.muted_foreground
-                                            }),
-                                    )
-                                    .child(
-                                        v_flex()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .gap_0p5()
-                                            .child(
-                                                h_flex()
-                                                    .items_center()
-                                                    .gap_1p5()
-                                                    .min_w_0()
-                                                    .child(
-                                                        div()
-                                                            .text_sm()
-                                                            .font_medium()
-                                                            .text_color(theme.foreground)
-                                                            .child("本机"),
-                                                    )
-                                                    .child(self.render_health_pill(
-                                                        "local-instance-health",
-                                                        "tuka.instances.local.status",
-                                                        "local".to_string(),
-                                                        local_health,
-                                                        false,
-                                                        cx,
-                                                    )),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(theme.muted_foreground)
-                                                    .child("本地内置引擎 · 自动托管"),
-                                            )
-                                            .when_some(local_error, |col, err| {
-                                                col.child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(theme.danger)
-                                                        .truncate()
-                                                        .child(err),
-                                                )
-                                            }),
-                                    ),
-                            )
-                            .child(if local_current {
-                                div()
-                                    .flex_shrink_0()
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded_full()
-                                    .bg(theme.primary.opacity(0.12))
-                                    .text_xs()
-                                    .font_medium()
-                                    .text_color(theme.primary)
-                                    .child("当前窗口")
-                                    .into_any_element()
-                            } else {
-                                Button::new("local-instance")
-                                    .accessibility_id("tuka.instances.local.open")
-                                    .accessibility_label(if local_open {
-                                        "切换到本机窗口"
-                                    } else {
-                                        "打开本机窗口"
-                                    })
-                                    .small()
-                                    .secondary()
-                                    .label(if local_open { "切换窗口" } else { "打开本机" })
-                                    .on_click(cx.listener(|a, _, _, cx| {
-                                        a.close_instances(cx);
-                                        window_host::local(cx)
-                                    }))
-                                    .into_any_element()
-                            }),
-                    ),
+                    .child(local_row),
             );
 
-            // 3. Remote instances list
-            let mut remote_section = v_flex().w_full().gap_1p5().child(render_field_label(
-                if panel.profiles.is_empty() {
-                    "远端实例"
+            // 3. Remote instances list (exclude currently connected remote instance)
+            let current_remote_id = self.api.remote.as_ref().map(|r| r.profile.id.as_str());
+            let visible_profiles = visible_remote_profiles(&panel.profiles, current_remote_id);
+
+            if current_remote_id.is_none() && visible_profiles.is_empty() {
+                let remote_section = v_flex()
+                    .w_full()
+                    .gap_1p5()
+                    .child(render_field_label("远端实例", cx))
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_center()
+                            .gap_1()
+                            .py_6()
+                            .px_4()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(card_border)
+                            .bg(theme.sidebar.opacity(0.6))
+                            .child(
+                                Icon::new(IconName::Globe)
+                                    .small()
+                                    .text_color(theme.muted_foreground),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(
+                                        "尚未添加远端实例，可通过公网中继配对、HTTP(S) 直连或 SSH 接入。",
+                                    ),
+                            ),
+                    );
+                list_body = list_body.child(remote_section);
+            } else if !visible_profiles.is_empty() {
+                let section_title = if current_remote_id.is_some() {
+                    "其他远端实例"
                 } else {
                     "已保存的远端实例"
-                },
-                cx,
-            ));
-
-            if panel.profiles.is_empty() {
-                remote_section = remote_section.child(
-                    v_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_center()
-                        .gap_1()
-                        .py_6()
-                        .px_4()
-                        .rounded_lg()
-                        .border_1()
-                        .border_color(card_border)
-                        .bg(theme.sidebar.opacity(0.6))
-                        .child(
-                            Icon::new(IconName::Globe)
-                                .small()
-                                .text_color(theme.muted_foreground),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child("尚未添加远端实例，可通过公网中继配对、HTTP(S) 直连或 SSH 接入。"),
-                        ),
-                );
-            } else {
+                };
                 let mut rows = v_flex()
                     .id("remote-instances-list")
                     .role(Role::List)
-                    .aria_label("已保存的远端实例列表")
+                    .aria_label(if current_remote_id.is_some() {
+                        "其他远端实例列表"
+                    } else {
+                        "已保存的远端实例列表"
+                    })
                     .w_full()
                     .rounded_lg()
                     .border_1()
@@ -2820,15 +2879,16 @@ impl TukaApp {
                     .bg(theme.sidebar)
                     .overflow_hidden();
 
-                let total = panel.profiles.len();
-                for (i, p) in panel.profiles.iter().enumerate() {
-                    let q = p.clone();
+                let total = visible_profiles.len();
+                for (i, p) in visible_profiles.into_iter().enumerate() {
+                    let q_click = p.clone();
+                    let q_key = p.clone();
                     let edit = p.clone();
                     let del = p.clone();
-                    let is_current = self.api.remote_id() == p.id;
                     let is_window_open = window_host::is_window_open(&p.id, cx);
                     let is_dialing = window_host::is_dialing(&p.id, cx);
                     let open_or_dialing = window_host::is_open(&p.id, cx);
+                    let row_clickable = !is_dialing;
                     let is_relay = p.transport.is_relay();
                     let is_ssh = matches!(p.transport, Transport::Ssh { .. });
                     let health_key = p.health_key();
@@ -2886,6 +2946,7 @@ impl TukaApp {
                                     .label(format!("{status} · 断开"))
                                     .tooltip(hint)
                                     .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
                                         if !window_host::is_open(&key, cx) {
                                             window_host::disconnect(&key, cx);
                                             window_host::notify_all_views(cx);
@@ -2896,57 +2957,114 @@ impl TukaApp {
                     #[cfg(not(windows))]
                     let background: Option<Button> = None;
 
-                    let action_btn = if is_current {
-                        div()
-                            .flex_shrink_0()
-                            .px_2()
-                            .py_0p5()
-                            .rounded_full()
-                            .bg(theme.primary.opacity(0.12))
-                            .text_xs()
-                            .font_medium()
-                            .text_color(theme.primary)
-                            .child("当前窗口")
-                            .into_any_element()
-                    } else if is_dialing {
-                        h_flex()
-                            .flex_shrink_0()
-                            .items_center()
-                            .gap_1p5()
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .bg(theme.secondary)
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(Spinner::new().xsmall())
-                            .child("连接中…")
-                            .into_any_element()
+                    let status_hint = if is_dialing {
+                        Some(
+                            h_flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap_1p5()
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .bg(theme.secondary)
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(Spinner::new().xsmall())
+                                .child("连接中…")
+                                .into_any_element(),
+                        )
+                    } else if is_window_open {
+                        Some(
+                            div()
+                                .flex_shrink_0()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_full()
+                                .bg(theme.primary.opacity(0.10))
+                                .text_xs()
+                                .font_medium()
+                                .text_color(theme.primary)
+                                .child("已打开")
+                                .into_any_element(),
+                        )
                     } else {
-                        Button::new(("open-instance", i))
-                            .accessibility_id(format!("tuka.instances.item.{i}.open"))
-                            .accessibility_label(if is_window_open {
-                                format!("切换到 {} 窗口", p.name)
-                            } else {
-                                format!("连接 {}", p.name)
-                            })
-                            .small()
-                            .secondary()
-                            .label(if is_window_open { "切换窗口" } else { "连接" })
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                let picker = cx.weak_entity();
-                                let profile = q.clone();
-                                // The connection updates this view, so wait for the listener to release it.
-                                cx.defer(move |cx| window_host::connect(profile, Some(picker), cx));
-                            }))
-                            .into_any_element()
+                        None
                     };
+
+                    let secondary_actions = h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_1()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_key_down(|event: &gpui::KeyDownEvent, _, cx| {
+                            if is_activation_key(event) {
+                                cx.stop_propagation();
+                            }
+                        })
+                        .children(background)
+                        .child(
+                            Button::new(("edit-instance", i))
+                                .accessibility_id(format!("tuka.instances.item.{i}.edit"))
+                                .accessibility_label(format!("编辑 {}", p.name))
+                                .ghost()
+                                .xsmall()
+                                .disabled(open_or_dialing)
+                                .icon(Icon::new(IconName::Pencil).xsmall())
+                                .tooltip(if open_or_dialing {
+                                    "请先关闭对应窗口"
+                                } else {
+                                    "编辑连接配置"
+                                })
+                                .on_click(cx.listener(move |a, _, w, cx| {
+                                    cx.stop_propagation();
+                                    let mode = match &edit.transport {
+                                        Transport::Ssh { .. } => FormMode::Ssh,
+                                        t if t.is_relay() => FormMode::Pair,
+                                        Transport::Direct(_) => FormMode::Direct,
+                                    };
+                                    a.edit_instance(Some(edit.clone()), mode, w, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new(("delete-instance", i))
+                                .accessibility_id(format!("tuka.instances.item.{i}.delete"))
+                                .accessibility_label(format!("移除 {}", p.name))
+                                .ghost()
+                                .xsmall()
+                                .disabled(open_or_dialing)
+                                .icon(
+                                    Icon::new(IconName::Trash).xsmall().text_color(
+                                        if open_or_dialing {
+                                            theme.muted_foreground
+                                        } else {
+                                            theme.danger
+                                        },
+                                    ),
+                                )
+                                .tooltip(if open_or_dialing {
+                                    "请先关闭对应窗口"
+                                } else {
+                                    "移除此远端实例"
+                                })
+                                .on_click(cx.listener(move |a, _, w, cx| {
+                                    cx.stop_propagation();
+                                    a.confirm_delete_instance(del.clone(), w, cx)
+                                })),
+                        );
 
                     let row = h_flex()
                         .id(("instance-row", i))
                         .role(Role::ListItem)
                         .aria_position_in_set(i)
                         .aria_size_of_set(total)
+                        .aria_label(if is_dialing {
+                            format!("正在连接 {}", p.name)
+                        } else if is_window_open {
+                            format!("切换到 {} 窗口", p.name)
+                        } else {
+                            format!("连接 {}", p.name)
+                        })
                         .w_full()
                         .items_center()
                         .justify_between()
@@ -2956,14 +3074,33 @@ impl TukaApp {
                         .when(i > 0, |r| {
                             r.border_t_1().border_color(theme.border.opacity(0.65))
                         })
-                        .when(is_current && is_unhealthy, |r| {
-                            r.bg(theme.danger.opacity(0.06))
-                        })
-                        .when(is_current && !is_unhealthy, |r| {
-                            r.bg(theme.primary.opacity(0.05))
-                        })
-                        .when(!is_current, |r| {
-                            r.hover(|s| s.bg(theme.secondary.opacity(0.45)))
+                        .when(row_clickable, |r| {
+                            r.accessibility_id(format!("tuka.instances.item.{i}.open"))
+                                .focusable()
+                                .tab_stop(true)
+                                .cursor_pointer()
+                                .focus_visible(move |s| s.border_color(ring))
+                                .hover(|s| s.bg(theme.secondary.opacity(0.45)))
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    let picker = cx.weak_entity();
+                                    let profile = q_click.clone();
+                                    // The connection updates this view, so wait for the listener to release it.
+                                    cx.defer(move |cx| {
+                                        window_host::connect(profile, Some(picker), cx)
+                                    });
+                                }))
+                                .on_key_down(cx.listener(
+                                    move |_, event: &gpui::KeyDownEvent, _, cx| {
+                                        if is_activation_key(event) {
+                                            cx.stop_propagation();
+                                            let picker = cx.weak_entity();
+                                            let profile = q_key.clone();
+                                            cx.defer(move |cx| {
+                                                window_host::connect(profile, Some(picker), cx)
+                                            });
+                                        }
+                                    },
+                                ))
                         })
                         .child(
                             h_flex()
@@ -2973,7 +3110,7 @@ impl TukaApp {
                                 .gap_2p5()
                                 .child(Icon::new(icon).small().text_color(if is_unhealthy {
                                     theme.danger
-                                } else if is_current || is_relay {
+                                } else if is_relay {
                                     theme.primary
                                 } else {
                                     theme.muted_foreground
@@ -3053,63 +3190,19 @@ impl TukaApp {
                             h_flex()
                                 .flex_shrink_0()
                                 .items_center()
-                                .gap_1()
-                                .children(background)
-                                .child(action_btn)
-                                .child(
-                                    Button::new(("edit-instance", i))
-                                        .accessibility_id(format!("tuka.instances.item.{i}.edit"))
-                                        .accessibility_label(format!("编辑 {}", p.name))
-                                        .ghost()
-                                        .xsmall()
-                                        .disabled(open_or_dialing)
-                                        .icon(Icon::new(IconName::Pencil).xsmall())
-                                        .tooltip(if open_or_dialing {
-                                            "请先关闭对应窗口"
-                                        } else {
-                                            "编辑连接配置"
-                                        })
-                                        .on_click(cx.listener(move |a, _, w, cx| {
-                                            let mode = match &edit.transport {
-                                                Transport::Ssh { .. } => FormMode::Ssh,
-                                                t if t.is_relay() => FormMode::Pair,
-                                                Transport::Direct(_) => FormMode::Direct,
-                                            };
-                                            a.edit_instance(Some(edit.clone()), mode, w, cx)
-                                        })),
-                                )
-                                .child(
-                                    Button::new(("delete-instance", i))
-                                        .accessibility_id(format!("tuka.instances.item.{i}.delete"))
-                                        .accessibility_label(format!("移除 {}", p.name))
-                                        .ghost()
-                                        .xsmall()
-                                        .disabled(open_or_dialing)
-                                        .icon(
-                                            Icon::new(IconName::Trash).xsmall().text_color(
-                                                if open_or_dialing {
-                                                    theme.muted_foreground
-                                                } else {
-                                                    theme.danger
-                                                },
-                                            ),
-                                        )
-                                        .tooltip(if open_or_dialing {
-                                            "请先关闭对应窗口"
-                                        } else {
-                                            "移除此远端实例"
-                                        })
-                                        .on_click(cx.listener(move |a, _, w, cx| {
-                                            a.confirm_delete_instance(del.clone(), w, cx)
-                                        })),
-                                ),
+                                .gap_1p5()
+                                .children(status_hint)
+                                .child(secondary_actions),
                         );
                     rows = rows.child(row);
                 }
-                remote_section = remote_section.child(rows);
+                let remote_section = v_flex()
+                    .w_full()
+                    .gap_1p5()
+                    .child(render_field_label(section_title, cx))
+                    .child(rows);
+                list_body = list_body.child(remote_section);
             }
-
-            list_body = list_body.child(remote_section);
             if let Some((tone, msg)) = &panel.notice {
                 list_body = list_body.child(render_notice_bar(*tone, msg, cx));
             }
@@ -3335,5 +3428,31 @@ mod health_ui_tests {
         instances.cancel_probes();
         assert!(instances.health_for("a", "key-v1").is_some());
         assert!(instances.health_for("b", "key-b").is_none());
+    }
+
+    #[test]
+    fn visible_remote_profiles_excludes_currently_connected_remote() {
+        let mk = |id: &str, name: &str| Profile {
+            id: id.into(),
+            name: name.into(),
+            transport: Transport::Direct(format!("https://{id}.example.com")),
+            expected: String::new(),
+        };
+        let profiles = vec![mk("macmini", "MacMini"), mk("macbook", "MacBook")];
+
+        let local_view: Vec<&str> = visible_remote_profiles(&profiles, None)
+            .into_iter()
+            .map(|p| p.id.as_str())
+            .collect();
+        assert_eq!(local_view, vec!["macmini", "macbook"]);
+
+        let remote_view: Vec<&str> = visible_remote_profiles(&profiles, Some("macmini"))
+            .into_iter()
+            .map(|p| p.id.as_str())
+            .collect();
+        assert_eq!(remote_view, vec!["macbook"]);
+
+        let only_current = vec![mk("macmini", "MacMini")];
+        assert!(visible_remote_profiles(&only_current, Some("macmini")).is_empty());
     }
 }

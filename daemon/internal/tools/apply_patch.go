@@ -52,8 +52,11 @@ func newApplyPatchTool(service *FileService) (adktool.Tool, error) {
 		Description: "Apply a Codex patch to UTF-8 text files. Relative paths resolve against the active workspace. " +
 			"Sensitive files and protected directories cannot be patched.",
 	}, func(ctx agent.Context, input ApplyPatchInput) (ApplyPatchOutput, error) {
-		roots := workspace.SessionRoots(ctx.ReadonlyState(), service.workingDirectory)
-		return service.applyPatch(ctx, roots[0], input.Patch)
+		roots, err := workspace.ResolveRoots(workspace.SessionRoots(ctx.ReadonlyState(), service.workingDirectory), service.deniedDirectories)
+		if err != nil {
+			return ApplyPatchOutput{}, filesystemToolError(ApplyPatchToolName, "workspace is unavailable", err)
+		}
+		return service.applyPatch(ctx, roots.Active[0], input.Patch)
 	})
 }
 

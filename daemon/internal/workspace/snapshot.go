@@ -21,9 +21,14 @@ const (
 
 type contextSnapshot struct {
 	Roots          []string        `json:"roots"`
+	Missing        []string        `json:"missing,omitempty"`
 	CompactionMark string          `json:"compactionMark,omitempty"`
 	Prompt         string          `json:"prompt"`
 	Skills         []snapshotSkill `json:"skills"`
+}
+
+func (s contextSnapshot) matches(roots RuntimeRoots) bool {
+	return slices.Equal(s.Roots, roots.Active) && slices.Equal(s.Missing, roots.Missing)
 }
 
 type snapshotSkill struct {
@@ -71,20 +76,16 @@ func (l Loader) EnsureSessionSnapshot(ctx agent.InvocationContext, sessions sess
 	if sess == nil {
 		return "", "", nil
 	}
-	roots := SessionRoots(sess.State(), l.Fallback)
-	if len(roots) > 0 {
-		// Never silently fall back when a bound directory is moved or deleted.
-		if _, err := NormalizeRoots(roots, l.Denied); err != nil {
-			return "", "", err
-		}
+	roots, err := l.sessionRoots(sess.State())
+	if err != nil {
+		return "", "", err
 	}
 	mark := compactionMark(sess.Events())
 	existing, ok := loadSessionSnapshot(sess.State())
-	if ok && slices.Equal(existing.Roots, roots) && existing.CompactionMark == mark {
+	if ok && existing.matches(roots) && existing.CompactionMark == mark {
 		return existing.Prompt, existing.Prompt, nil
 	}
-	loaded := l.Load(roots)
-	snap := makeContextSnapshot(roots, mark, loaded)
+	snap := l.makeContextSnapshot(roots, mark)
 	raw, err := json.Marshal(snap)
 	if err != nil {
 		return "", "", err
@@ -120,7 +121,8 @@ func compactionMark(events session.Events) string {
 	return fmt.Sprintf("%d:%s", count, lastID)
 }
 
-func makeContextSnapshot(roots []string, mark string, loaded Context) contextSnapshot {
+func (l Loader) makeContextSnapshot(roots RuntimeRoots, mark string) contextSnapshot {
+	loaded := l.LoadResolved(roots)
 	skills := make([]snapshotSkill, 0, len(loaded.Skills))
 	for _, sk := range loaded.Skills {
 		item := snapshotSkill{
@@ -139,7 +141,8 @@ func makeContextSnapshot(roots []string, mark string, loaded Context) contextSna
 		skills = append(skills, item)
 	}
 	return contextSnapshot{
-		Roots:          slices.Clone(roots),
+		Roots:          roots.Active,
+		Missing:        roots.Missing,
 		CompactionMark: mark,
 		Prompt:         loaded.Prompt(),
 		Skills:         skills,

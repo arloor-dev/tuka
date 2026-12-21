@@ -114,7 +114,11 @@ func TestConcurrentTasksUseOwnWorkspaceForPromptFilesAndShell(t *testing.T) {
 		wg.Add(1)
 		go func(i int, root string) {
 			defer wg.Done()
-			for _, err := range r.Run(context.Background(), "user", fmt.Sprint(i), genai.NewContentFromText(root, genai.RoleUser), agent.RunConfig{}, runner.WithStateDelta(map[string]any{workspace.RootsKey: []string{root}})) {
+			roots := []string{root}
+			if i == 1 {
+				roots = []string{filepath.Join(root, "missing"), root}
+			}
+			for _, err := range r.Run(context.Background(), "user", fmt.Sprint(i), genai.NewContentFromText(root, genai.RoleUser), agent.RunConfig{}, runner.WithStateDelta(map[string]any{workspace.RootsKey: roots})) {
 				if err != nil {
 					t.Error(err)
 				}
@@ -127,6 +131,7 @@ func TestConcurrentTasksUseOwnWorkspaceForPromptFilesAndShell(t *testing.T) {
 type recordingSystemModel struct {
 	mu           sync.Mutex
 	instructions []string
+	nextTool     *genai.FunctionCall
 }
 
 func (*recordingSystemModel) Capabilities() model.Capabilities { return model.Capabilities{} }
@@ -144,8 +149,89 @@ func (m *recordingSystemModel) GenerateContent(_ context.Context, req *model.LLM
 		}
 		m.mu.Lock()
 		m.instructions = append(m.instructions, sb.String())
+		call := m.nextTool
+		m.nextTool = nil
 		m.mu.Unlock()
+		if call != nil {
+			yield(&model.LLMResponse{Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{FunctionCall: call}}}}, nil)
+			return
+		}
 		yield(&model.LLMResponse{Content: genai.NewContentFromText("ok", genai.RoleModel), TurnComplete: true}, nil)
+	}
+}
+
+func TestWorkspaceRootMovedByToolAndRestored(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	extra := filepath.Join(root, "extra")
+	if err := os.Mkdir(extra, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(extra, "AGENTS.md"), []byte("extra-rule"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	sessions := session.InMemoryService()
+	loader := workspace.Loader{Fallback: t.TempDir()}
+	ws, err := loader.Plugin(sessions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	skills, err := skilltoolset.New(t.Context(), skilltoolset.Config{Source: loader.SkillSource(nil)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	shell, err := webtools.NewShellTool(webtools.ShellServiceConfig{WorkingDirectory: loader.Fallback})
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, err := webtools.NewFileTools(webtools.FileServiceConfig{WorkingDirectory: loader.Fallback, EnableApplyPatch: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := &recordingSystemModel{nextTool: &genai.FunctionCall{ID: "move", Name: "shell", Args: map[string]any{"command": "mv extra moved"}}}
+	a, err := llmagent.New(llmagent.Config{
+		Name: "move_test", Model: rec, Tools: append(files, shell), Toolsets: []tool.Toolset{skills},
+		BeforeModelCallbacks: []llmagent.BeforeModelCallback{loader.BeforeModel},
+		BeforeToolCallbacks:  []llmagent.BeforeToolCallback{loader.BeforeTool},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := runner.New(runner.Config{AppName: "move_test", Agent: a, SessionService: sessions,
+		AutoCreateSession: true, PluginConfig: runner.PluginConfig{Plugins: []*plugin.Plugin{ws}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := func(opts ...runner.RunOption) {
+		t.Helper()
+		for _, err := range r.Run(t.Context(), "u", "s", genai.NewContentFromText("continue", genai.RoleUser), agent.RunConfig{}, opts...) {
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	run(runner.WithStateDelta(map[string]any{workspace.RootsKey: []any{root, extra}}))
+	if len(rec.instructions) != 2 || !strings.Contains(rec.instructions[0], "extra-rule") ||
+		strings.Contains(rec.instructions[1], "extra-rule") || !strings.Contains(rec.instructions[1], "已跳过") {
+		t.Fatalf("unexpected instructions after move: %q", rec.instructions)
+	}
+	run()
+	if rec.instructions[2] != rec.instructions[1] {
+		t.Fatal("retry changed the degraded snapshot")
+	}
+	if err := os.Rename(filepath.Join(root, "moved"), extra); err != nil {
+		t.Fatal(err)
+	}
+	run()
+	if rec.instructions[3] != rec.instructions[0] {
+		t.Fatal("restored binding not picked up")
+	}
+	rec.nextTool = &genai.FunctionCall{ID: "patch", Name: "apply_patch", Args: map[string]any{"patch": "*** Begin Patch\n*** Add File: marker.txt\n+ok\n*** End Patch"}}
+	run(runner.WithStateDelta(map[string]any{workspace.RootsKey: []string{filepath.Join(root, "missing"), root}}))
+	if b, err := os.ReadFile(filepath.Join(root, "marker.txt")); err != nil || string(b) != "ok\n" {
+		t.Fatalf("patch did not use first available root: %q, %v", b, err)
 	}
 }
 

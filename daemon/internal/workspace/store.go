@@ -48,33 +48,68 @@ func NewStoreWithReader(ctx context.Context, db, reader *sql.DB, denied []string
 }
 
 func NormalizeRoots(roots []string, denied []string) ([]string, error) {
-	if len(roots) == 0 || len(roots) > 32 {
-		return nil, fmt.Errorf("工作区需要 1 到 32 个文件夹")
+	r, err := normalizeRoots(roots, denied, false)
+	return r.Active, err
+}
+
+// RuntimeRoots is a transient view. Never replace a project's or session's
+// bindings with Active: a moved directory may come back on the next turn.
+type RuntimeRoots struct {
+	Active  []string
+	Missing []string
+}
+
+func ResolveRoots(roots, denied []string) (RuntimeRoots, error) {
+	return normalizeRoots(roots, denied, true)
+}
+
+func (l Loader) sessionRoots(state session.ReadonlyState) (RuntimeRoots, error) {
+	roots := SessionRoots(state, l.Fallback)
+	if len(roots) == 0 {
+		// A standalone skill catalog can have only user skills and no cwd.
+		return RuntimeRoots{}, nil
 	}
-	result := []string{}
+	return ResolveRoots(roots, l.Denied)
+}
+
+func normalizeRoots(roots, denied []string, allowMissing bool) (RuntimeRoots, error) {
+	if len(roots) == 0 || len(roots) > 32 {
+		return RuntimeRoots{}, fmt.Errorf("工作区需要 1 到 32 个文件夹")
+	}
+	var result RuntimeRoots
 	seen := map[string]bool{}
 	for _, root := range roots {
 		root = strings.TrimSpace(root)
 		if !filepath.IsAbs(root) {
-			return nil, fmt.Errorf("工作区必须使用绝对路径：%s", root)
+			return RuntimeRoots{}, fmt.Errorf("工作区必须使用绝对路径：%s", root)
 		}
 		resolved, err := filepath.EvalSymlinks(filepath.Clean(root))
-		if err != nil {
-			return nil, fmt.Errorf("工作区不可用 %s: %w", root, err)
+		var info os.FileInfo
+		if err == nil {
+			info, err = os.Stat(resolved)
 		}
-		info, err := os.Stat(resolved)
-		if err != nil || !info.IsDir() {
-			return nil, fmt.Errorf("工作区不是文件夹：%s", root)
+		if allowMissing && os.IsNotExist(err) {
+			result.Missing = append(result.Missing, root)
+			continue
+		}
+		if err != nil {
+			return RuntimeRoots{}, fmt.Errorf("工作区不可用 %s: %w", root, err)
+		}
+		if !info.IsDir() {
+			return RuntimeRoots{}, fmt.Errorf("工作区不是文件夹：%s", root)
 		}
 		for _, dir := range denied {
 			if Within(dir, resolved) {
-				return nil, fmt.Errorf("不能使用应用数据目录作为工作区")
+				return RuntimeRoots{}, fmt.Errorf("不能使用应用数据目录作为工作区")
 			}
 		}
 		if !seen[resolved] {
-			result = append(result, resolved)
+			result.Active = append(result.Active, resolved)
 			seen[resolved] = true
 		}
+	}
+	if len(result.Active) == 0 {
+		return RuntimeRoots{}, fmt.Errorf("工作区不可用，绑定的目录均不存在：%s", strings.Join(result.Missing, "、"))
 	}
 	return result, nil
 }
