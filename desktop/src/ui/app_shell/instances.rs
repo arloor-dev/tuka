@@ -1,10 +1,14 @@
 use super::*;
 use crate::{
     target_secrets,
-    targets::{self, Profile, Transport},
+    targets::{
+        self, COLD_RELAY_PROBE_TIMEOUT, DEFAULT_PROBE_TIMEOUT, Profile, TargetHealth,
+        TargetHealthStatus, Transport, local_health_key,
+    },
     window_host,
 };
 use anyhow::{Result, ensure};
+use gpui::Hsla;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum NoticeTone {
@@ -21,6 +25,9 @@ pub(super) struct Instances {
     form: Option<Form>,
     notice: Option<(NoticeTone, String)>,
     task: Option<tokio::task::AbortHandle>,
+    probe_epoch: u64,
+    probe_tasks: HashMap<String, (u64, tokio::task::AbortHandle)>,
+    health: HashMap<String, TargetHealth>,
     pub restart: bool,
     pub restarting: bool,
     pub refresh: bool,
@@ -29,10 +36,34 @@ pub(super) struct Instances {
     pub awaiting_receipt: HashSet<u64>,
 }
 
+impl Instances {
+    fn health_for(&self, id: &str, target_key: &str) -> Option<&TargetHealth> {
+        self.health
+            .get(id)
+            .filter(|entry| entry.target_key == target_key)
+    }
+
+    fn is_probing(&self) -> bool {
+        !self.probe_tasks.is_empty()
+    }
+
+    fn cancel_probes(&mut self) {
+        self.probe_epoch = self.probe_epoch.wrapping_add(1);
+        for (_, (_, handle)) in self.probe_tasks.drain() {
+            handle.abort();
+        }
+        self.health
+            .retain(|_, entry| entry.status != TargetHealthStatus::Checking);
+    }
+}
+
 impl Drop for Instances {
     fn drop(&mut self) {
         if let Some(t) = self.task.take() {
             t.abort()
+        }
+        for (_, (_, handle)) in self.probe_tasks.drain() {
+            handle.abort();
         }
     }
 }
@@ -297,6 +328,106 @@ fn transport_icon(transport: &Transport) -> IconName {
     }
 }
 
+fn format_health_badge_label(
+    health: Option<&TargetHealth>,
+    is_ssh: bool,
+) -> String {
+    match health.map(|h| h.status) {
+        Some(TargetHealthStatus::Checking) => "检测中…".into(),
+        Some(TargetHealthStatus::Online) => match health.and_then(|h| h.latency_ms) {
+            Some(ms) => format!("在线 · {ms}ms"),
+            None => "在线".into(),
+        },
+        Some(TargetHealthStatus::Offline) => "离线".into(),
+        Some(TargetHealthStatus::AuthError) => "鉴权失败".into(),
+        Some(TargetHealthStatus::NeedsAuth) => "需凭据".into(),
+        Some(TargetHealthStatus::Disconnected) => "未连接".into(),
+        None if is_ssh => "未连接".into(),
+        None => "未检测".into(),
+    }
+}
+
+fn format_health_tooltip(health: Option<&TargetHealth>, is_ssh: bool) -> String {
+    match health {
+        Some(h) => match h.status {
+            TargetHealthStatus::Checking => "正在检测连接状态与延时".into(),
+            TargetHealthStatus::Online => match h.latency_ms {
+                Some(ms) => format!("连接正常（响应耗时 {ms}ms），点击重新检测"),
+                None => "连接正常，点击重新检测".into(),
+            },
+            TargetHealthStatus::Offline => match h.error.as_deref() {
+                Some(err) if !err.is_empty() => format!("{err}\n点击重新检测"),
+                _ => "当前无法连接，点击重新检测".into(),
+            },
+            TargetHealthStatus::AuthError => match h.error.as_deref() {
+                Some(err) if !err.is_empty() => format!("{err}\n点击重新检测"),
+                _ => "凭据无效或已撤销，点击重新检测".into(),
+            },
+            TargetHealthStatus::NeedsAuth => match h.error.as_deref() {
+                Some(err) if !err.is_empty() => format!("{err}\n点击重新检测"),
+                _ => "未保存凭据，请编辑实例填写 Token 或重新配对".into(),
+            },
+            TargetHealthStatus::Disconnected => {
+                "SSH 隧道未建立，点击可临时建连检测状态与延时".into()
+            }
+        },
+        None if is_ssh => "SSH 隧道未建立，点击可临时建连检测状态与延时".into(),
+        None => "点击检测连接状态与延时".into(),
+    }
+}
+
+fn health_badge_colors(
+    status: Option<TargetHealthStatus>,
+    is_dark: bool,
+    theme: &gpui_component::Theme,
+) -> (Hsla, Hsla, Hsla, Hsla) {
+    // Returns (dot_color, text_color, bg_color, border_color)
+    let card_border = crate::ui::theme::subtle_card_border(is_dark);
+    let bg_alpha = if is_dark { 0.14 } else { 0.10 };
+    let border_alpha = if is_dark { 0.32 } else { 0.26 };
+    match status {
+        Some(TargetHealthStatus::Online) => {
+            if is_dark {
+                let text: Hsla = gpui::rgb(0x4ade80).into();
+                let accent: Hsla = gpui::rgb(0x22c55e).into();
+                (
+                    text,
+                    text,
+                    accent.opacity(bg_alpha),
+                    accent.opacity(border_alpha),
+                )
+            } else {
+                let dot: Hsla = gpui::rgb(0x16a34a).into();
+                let text: Hsla = gpui::rgb(0x15803d).into();
+                (
+                    dot,
+                    text,
+                    dot.opacity(bg_alpha),
+                    dot.opacity(border_alpha),
+                )
+            }
+        }
+        Some(TargetHealthStatus::Checking | TargetHealthStatus::NeedsAuth) => (
+            theme.warning,
+            theme.warning,
+            theme.warning.opacity(bg_alpha),
+            theme.warning.opacity(border_alpha),
+        ),
+        Some(TargetHealthStatus::Offline | TargetHealthStatus::AuthError) => (
+            theme.danger,
+            theme.danger,
+            theme.danger.opacity(bg_alpha),
+            theme.danger.opacity(border_alpha),
+        ),
+        Some(TargetHealthStatus::Disconnected) | None => (
+            theme.muted_foreground.opacity(0.65),
+            theme.muted_foreground,
+            theme.secondary,
+            card_border,
+        ),
+    }
+}
+
 fn rewrite_form_error(raw: String, is_relay: bool, is_pairing: bool) -> String {
     if is_relay && raw.contains("401") {
         return if is_pairing {
@@ -504,6 +635,7 @@ impl TukaApp {
         if let Some(t) = self.instances.task.take() {
             t.abort()
         }
+        self.instances.cancel_probes();
         self.instances.visible = true;
         self.instances.notice = message
             .filter(|m| !m.trim().is_empty())
@@ -515,7 +647,7 @@ impl TukaApp {
                 self.instances.notice = Some((NoticeTone::Danger, "无法读取实例配置文件".into()))
             }
         };
-        cx.notify()
+        self.probe_all_instances(cx);
     }
 
     pub fn finish_instance_connection(&mut self, error: Option<String>, cx: &mut Context<Self>) {
@@ -548,6 +680,7 @@ impl TukaApp {
         if let Some(t) = self.instances.task.take() {
             t.abort()
         }
+        self.instances.cancel_probes();
         cx.notify()
     }
 
@@ -555,12 +688,223 @@ impl TukaApp {
         if let Some(t) = self.instances.task.take() {
             t.abort()
         }
+        self.instances.cancel_probes();
         self.instances.form = None;
         self.instances.notice = None;
         if let Ok(v) = targets::read() {
             self.instances.profiles = v;
         }
+        self.probe_all_instances(cx);
+    }
+
+    fn local_api_client(&self, cx: &App) -> Option<ApiClient> {
+        if self.api.remote.is_none() {
+            Some(self.api.clone())
+        } else {
+            cx.try_global::<crate::MainWindowHost>()
+                .map(|h| h.api.clone())
+        }
+    }
+
+    fn connected_remote_api(&self, id: &str, cx: &App) -> Option<ApiClient> {
+        if self.api.remote_id() == id {
+            Some(self.api.clone())
+        } else {
+            cx.try_global::<crate::MainWindowHost>()
+                .and_then(|h| h.windows.connected.get(id).cloned())
+        }
+    }
+
+    fn probe_all_instances(&mut self, cx: &mut Context<Self>) {
+        if !self.instances.visible || self.instances.form.is_some() {
+            return;
+        }
+        self.instances.cancel_probes();
+        let valid_keys: HashMap<String, String> = self
+            .instances
+            .profiles
+            .iter()
+            .map(|p| (p.id.clone(), p.health_key()))
+            .collect();
+        let local_key = self
+            .local_api_client(cx)
+            .map(|api| local_health_key(&api.endpoint().base_url));
+        self.instances.health.retain(|id, entry| {
+            if id == "local" {
+                local_key.as_deref() == Some(entry.target_key.as_str())
+            } else {
+                valid_keys.get(id).map(String::as_str) == Some(entry.target_key.as_str())
+            }
+        });
+
+        self.start_local_probe(cx);
+        let profiles = self.instances.profiles.clone();
+        for profile in profiles {
+            self.start_profile_probe(profile, false, cx);
+        }
         cx.notify();
+    }
+
+    fn probe_single_instance(
+        &mut self,
+        target_id: String,
+        allow_ssh_dial: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.instances.visible || self.instances.form.is_some() {
+            return;
+        }
+        if target_id == "local" {
+            self.start_local_probe(cx);
+            cx.notify();
+            return;
+        }
+        if let Some(profile) = self
+            .instances
+            .profiles
+            .iter()
+            .find(|p| p.id == target_id)
+            .cloned()
+        {
+            self.start_profile_probe(profile, allow_ssh_dial, cx);
+            cx.notify();
+        }
+    }
+
+    fn start_local_probe(&mut self, cx: &mut Context<Self>) {
+        let Some(api) = self.local_api_client(cx) else {
+            return;
+        };
+        let target_id = "local".to_string();
+        let target_key = local_health_key(&api.endpoint().base_url);
+        self.spawn_health_probe(target_id, target_key.clone(), cx, move || {
+            async move { api.probe_health(target_key, Duration::from_secs(4)).await }
+        });
+    }
+
+    fn start_profile_probe(
+        &mut self,
+        profile: Profile,
+        allow_ssh_dial: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let target_id = profile.id.clone();
+        let target_key = profile.health_key();
+        if let Some(api) = self.connected_remote_api(&profile.id, cx) {
+            self.spawn_health_probe(target_id, target_key.clone(), cx, move || async move {
+                api.probe_health(target_key, DEFAULT_PROBE_TIMEOUT).await
+            });
+            return;
+        }
+        if matches!(profile.transport, Transport::Ssh { .. }) && !allow_ssh_dial {
+            if let Some((_, old)) = self.instances.probe_tasks.remove(&target_id) {
+                old.abort();
+            }
+            let keep_existing = self
+                .instances
+                .health
+                .get(&target_id)
+                .is_some_and(|h| {
+                    h.target_key == target_key && h.status != TargetHealthStatus::Checking
+                });
+            if !keep_existing {
+                self.instances.health.insert(
+                    target_id,
+                    TargetHealth {
+                        target_key,
+                        status: TargetHealthStatus::Disconnected,
+                        latency_ms: None,
+                        error: None,
+                    },
+                );
+            }
+            return;
+        }
+        let timeout = if profile.transport.is_relay() {
+            COLD_RELAY_PROBE_TIMEOUT
+        } else {
+            DEFAULT_PROBE_TIMEOUT
+        };
+        self.spawn_health_probe(target_id, target_key, cx, move || async move {
+            profile.probe_health(timeout, allow_ssh_dial).await
+        });
+    }
+
+    fn spawn_health_probe<F, Fut>(
+        &mut self,
+        target_id: String,
+        target_key: String,
+        cx: &mut Context<Self>,
+        make_future: F,
+    ) where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = TargetHealth> + Send + 'static,
+    {
+        if let Some((_, old)) = self.instances.probe_tasks.remove(&target_id) {
+            old.abort();
+        }
+        self.instances.probe_epoch = self.instances.probe_epoch.wrapping_add(1);
+        let epoch = self.instances.probe_epoch;
+        let prev_latency = self
+            .instances
+            .health_for(&target_id, &target_key)
+            .and_then(|h| h.latency_ms);
+        self.instances.health.insert(
+            target_id.clone(),
+            TargetHealth {
+                target_key: target_key.clone(),
+                status: TargetHealthStatus::Checking,
+                latency_ms: prev_latency,
+                error: None,
+            },
+        );
+        // Dispatch immediately on Tokio runtime before scheduling the UI completion task.
+        let job = self.rt.spawn(make_future());
+        self.instances
+            .probe_tasks
+            .insert(target_id.clone(), (epoch, job.abort_handle()));
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |this, cx| {
+                let is_current_probe = this
+                    .instances
+                    .probe_tasks
+                    .get(&target_id)
+                    .is_some_and(|(ep, _)| *ep == epoch);
+                if !is_current_probe {
+                    return;
+                }
+                this.instances.probe_tasks.remove(&target_id);
+                if !this.instances.visible || this.instances.form.is_some() {
+                    return;
+                }
+                let still_matches = if target_id == "local" {
+                    this.local_api_client(cx)
+                        .map(|api| local_health_key(&api.endpoint().base_url))
+                        .as_deref()
+                        == Some(target_key.as_str())
+                } else {
+                    this.instances
+                        .profiles
+                        .iter()
+                        .find(|p| p.id == target_id)
+                        .is_some_and(|p| p.health_key() == target_key)
+                };
+                if !still_matches {
+                    return;
+                }
+                if let Ok(entry) = result {
+                    let changed = this.instances.health.get(&target_id) != Some(&entry);
+                    this.instances.health.insert(target_id, entry);
+                    if changed || !this.instances.is_probing() {
+                        cx.notify();
+                    }
+                } else {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn handle_instances_escape(&mut self, cx: &mut Context<Self>) -> bool {
@@ -716,6 +1060,7 @@ impl TukaApp {
                 _ => {}
             },
         ));
+        self.instances.cancel_probes();
         self.instances.form = Some(form);
         self.instances.notice = None;
         cx.notify()
@@ -1139,6 +1484,95 @@ impl TukaApp {
             Some(r) => transport_icon(&r.profile.transport),
             None => IconName::Laptop,
         }
+    }
+
+    fn render_health_pill(
+        &self,
+        element_id: impl Into<gpui::ElementId>,
+        a11y_id: impl Into<SharedString>,
+        target_id: String,
+        health: Option<&TargetHealth>,
+        is_ssh: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        let is_dark = self.is_dark;
+        let status = health.map(|h| h.status);
+        let label = format_health_badge_label(health, is_ssh);
+        let tooltip_text = format_health_tooltip(health, is_ssh);
+        let (dot_color, text_color, bg_color, border_color) =
+            health_badge_colors(status, is_dark, theme);
+        let clickable = status != Some(TargetHealthStatus::Checking);
+        let (hover_bg, hover_border) = match status {
+            Some(TargetHealthStatus::Online) => (
+                theme.success.opacity(if is_dark { 0.22 } else { 0.16 }),
+                theme.success.opacity(if is_dark { 0.48 } else { 0.38 }),
+            ),
+            Some(TargetHealthStatus::Checking | TargetHealthStatus::NeedsAuth) => (
+                theme.warning.opacity(if is_dark { 0.22 } else { 0.16 }),
+                theme.warning.opacity(if is_dark { 0.48 } else { 0.38 }),
+            ),
+            Some(TargetHealthStatus::Offline | TargetHealthStatus::AuthError) => (
+                theme.danger.opacity(if is_dark { 0.22 } else { 0.16 }),
+                theme.danger.opacity(if is_dark { 0.48 } else { 0.38 }),
+            ),
+            Some(TargetHealthStatus::Disconnected) | None => (
+                theme.popover,
+                crate::ui::theme::focused_card_border(is_dark),
+            ),
+        };
+        let aria_label = if clickable {
+            format!("连接状态：{label}，点击重新检测")
+        } else {
+            format!("连接状态：{label}")
+        };
+        let target_click = target_id.clone();
+        let target_key = target_id;
+        let ring = theme.ring;
+
+        h_flex()
+            .id(element_id)
+            .accessibility_id(a11y_id)
+            .role(if clickable {
+                Role::Button
+            } else {
+                Role::Status
+            })
+            .aria_label(aria_label)
+            .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
+            .flex_shrink_0()
+            .items_center()
+            .gap_1()
+            .px_1p5()
+            .py(px(1.))
+            .rounded_full()
+            .border_1()
+            .border_color(border_color)
+            .bg(bg_color)
+            .when(clickable, |el| {
+                el.focusable()
+                    .tab_stop(true)
+                    .cursor_pointer()
+                    .focus_visible(move |s| s.border_color(ring))
+                    .hover(move |s| s.bg(hover_bg).border_color(hover_border))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.probe_single_instance(target_click.clone(), true, cx);
+                    }))
+                    .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
+                        if is_activation_key(event) {
+                            cx.stop_propagation();
+                            this.probe_single_instance(target_key.clone(), true, cx);
+                        }
+                    }))
+            })
+            .child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(dot_color))
+            .child(
+                div()
+                    .text_xs()
+                    .font_medium()
+                    .text_color(text_color)
+                    .child(label),
+            )
     }
 
     pub(super) fn render_instance_pill(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -1921,6 +2355,15 @@ impl TukaApp {
             if let Some(r) = &self.api.remote {
                 let c = self.api.caps();
                 let online = self.api.online() && !self.global_reconnecting;
+                let current_health = panel.health_for(&r.profile.id, &r.profile.health_key());
+                let current_is_ssh = matches!(r.profile.transport, Transport::Ssh { .. });
+                let current_unhealthy = !online
+                    || current_health.is_some_and(|h| {
+                        matches!(
+                            h.status,
+                            TargetHealthStatus::Offline | TargetHealthStatus::AuthError
+                        )
+                    });
                 let ver = format_version(&c.version);
                 let cap_badge = if c.instance_id.is_empty() {
                     ("旧版兼容", theme.warning)
@@ -1938,20 +2381,101 @@ impl TukaApp {
                 }
                 meta_parts.push(format_transport_address(&r.profile.transport));
 
+                let summary_status_pill = if panel.restarting {
+                    h_flex()
+                        .id("current-instance-health")
+                        .accessibility_id("tuka.instances.current.status")
+                        .role(Role::Status)
+                        .aria_label("连接状态：重启中")
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_1()
+                        .px_1p5()
+                        .py(px(1.))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(theme.warning.opacity(if is_dark { 0.32 } else { 0.24 }))
+                        .bg(theme.warning.opacity(if is_dark { 0.14 } else { 0.10 }))
+                        .child(Spinner::new().xsmall().color(theme.warning))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .text_color(theme.warning)
+                                .child("重启中…"),
+                        )
+                        .into_any_element()
+                } else if !online
+                    && current_health.is_some_and(|h| h.status == TargetHealthStatus::Online)
+                {
+                    let ms = current_health.and_then(|h| h.latency_ms);
+                    let label = match ms {
+                        Some(ms) => format!("重连中 · {ms}ms"),
+                        None => "重连中".into(),
+                    };
+                    let target_click = r.profile.id.clone();
+                    let warn = theme.warning;
+                    h_flex()
+                        .id("current-instance-health")
+                        .accessibility_id("tuka.instances.current.status")
+                        .role(Role::Button)
+                        .aria_label(format!("连接状态：{label}，点击重新检测"))
+                        .tooltip(|window, cx| {
+                            Tooltip::new("服务已可访问，正在恢复实时事件连接；点击重新检测")
+                                .build(window, cx)
+                        })
+                        .cursor_pointer()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_1()
+                        .px_1p5()
+                        .py(px(1.))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(warn.opacity(if is_dark { 0.32 } else { 0.24 }))
+                        .bg(warn.opacity(if is_dark { 0.14 } else { 0.10 }))
+                        .hover(move |s| {
+                            s.bg(warn.opacity(if is_dark { 0.22 } else { 0.16 }))
+                                .border_color(warn.opacity(if is_dark { 0.48 } else { 0.38 }))
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.probe_single_instance(target_click.clone(), true, cx);
+                        }))
+                        .child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(warn))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .text_color(warn)
+                                .child(label),
+                        )
+                        .into_any_element()
+                } else {
+                    self.render_health_pill(
+                        "current-instance-health",
+                        "tuka.instances.current.status",
+                        r.profile.id.clone(),
+                        current_health,
+                        current_is_ssh,
+                        cx,
+                    )
+                    .into_any_element()
+                };
+
                 let mut summary_card = v_flex()
                     .w_full()
                     .gap_2()
                     .p_3()
                     .rounded_lg()
                     .border_1()
-                    .border_color(if !online {
+                    .border_color(if current_unhealthy {
                         theme.danger.opacity(0.32)
                     } else if panel.restart {
                         theme.warning.opacity(0.35)
                     } else {
                         theme.primary.opacity(0.28)
                     })
-                    .bg(if !online {
+                    .bg(if current_unhealthy {
                         theme.danger.opacity(0.06)
                     } else if panel.restart {
                         theme.warning.opacity(0.06)
@@ -1969,22 +2493,21 @@ impl TukaApp {
                                     .flex_1()
                                     .min_w_0()
                                     .items_center()
-                                    .gap_2()
+                                    .gap_1p5()
                                     .child(
-                                        div()
-                                            .size(px(8.))
-                                            .flex_shrink_0()
-                                            .rounded_full()
-                                            .bg(if !online {
+                                        Icon::new(transport_icon(&r.profile.transport))
+                                            .small()
+                                            .text_color(if current_unhealthy {
                                                 theme.danger
                                             } else if panel.restart || panel.restarting {
                                                 theme.warning
                                             } else {
-                                                theme.success
+                                                theme.primary
                                             }),
                                     )
                                     .child(
                                         div()
+                                            .min_w_0()
                                             .text_sm()
                                             .font_semibold()
                                             .text_color(theme.foreground)
@@ -2016,7 +2539,8 @@ impl TukaApp {
                                             .font_medium()
                                             .text_color(cap_badge.1)
                                             .child(cap_badge.0),
-                                    ),
+                                    )
+                                    .child(summary_status_pill),
                             )
                             .child(
                                 h_flex()
@@ -2074,6 +2598,25 @@ impl TukaApp {
                             .child(meta_parts.join(" · ")),
                     );
 
+                if let Some(err) = current_health
+                    .filter(|h| {
+                        matches!(
+                            h.status,
+                            TargetHealthStatus::Offline | TargetHealthStatus::AuthError
+                        )
+                    })
+                    .and_then(|h| h.error.as_deref())
+                    .filter(|s| !s.is_empty())
+                {
+                    summary_card = summary_card.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.danger)
+                            .truncate()
+                            .child(err.to_owned()),
+                    );
+                }
+
                 if panel.restart && !c.can("restartEngine") {
                     summary_card = summary_card.child(
                         div()
@@ -2088,6 +2631,26 @@ impl TukaApp {
             // 2. Local instance card (unified row layout)
             let local_current = self.api.remote.is_none();
             let local_open = window_host::is_window_open("local", cx);
+            let local_key = self
+                .local_api_client(cx)
+                .map(|api| local_health_key(&api.endpoint().base_url))
+                .unwrap_or_else(|| local_health_key(""));
+            let local_health = panel.health_for("local", &local_key);
+            let local_unhealthy = local_health.is_some_and(|h| {
+                matches!(
+                    h.status,
+                    TargetHealthStatus::Offline | TargetHealthStatus::AuthError
+                )
+            });
+            let local_error = local_health
+                .filter(|h| {
+                    matches!(
+                        h.status,
+                        TargetHealthStatus::Offline | TargetHealthStatus::AuthError
+                    )
+                })
+                .and_then(|h| h.error.clone())
+                .filter(|s| !s.is_empty());
             list_body = list_body.child(
                 v_flex()
                     .w_full()
@@ -2104,12 +2667,16 @@ impl TukaApp {
                             .py_2p5()
                             .rounded_lg()
                             .border_1()
-                            .border_color(if local_current {
+                            .border_color(if local_current && local_unhealthy {
+                                theme.danger.opacity(0.38)
+                            } else if local_current {
                                 theme.primary.opacity(0.32)
                             } else {
                                 card_border
                             })
-                            .bg(if local_current {
+                            .bg(if local_current && local_unhealthy {
+                                theme.danger.opacity(0.06)
+                            } else if local_current {
                                 theme.primary.opacity(0.05)
                             } else {
                                 theme.sidebar
@@ -2123,7 +2690,9 @@ impl TukaApp {
                                     .child(
                                         Icon::new(IconName::Laptop)
                                             .small()
-                                            .text_color(if local_current {
+                                            .text_color(if local_unhealthy {
+                                                theme.danger
+                                            } else if local_current {
                                                 theme.primary
                                             } else {
                                                 theme.muted_foreground
@@ -2135,18 +2704,41 @@ impl TukaApp {
                                             .min_w_0()
                                             .gap_0p5()
                                             .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_medium()
-                                                    .text_color(theme.foreground)
-                                                    .child("本机"),
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .min_w_0()
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .font_medium()
+                                                            .text_color(theme.foreground)
+                                                            .child("本机"),
+                                                    )
+                                                    .child(self.render_health_pill(
+                                                        "local-instance-health",
+                                                        "tuka.instances.local.status",
+                                                        "local".to_string(),
+                                                        local_health,
+                                                        false,
+                                                        cx,
+                                                    )),
                                             )
                                             .child(
                                                 div()
                                                     .text_xs()
                                                     .text_color(theme.muted_foreground)
                                                     .child("本地内置引擎 · 自动托管"),
-                                            ),
+                                            )
+                                            .when_some(local_error, |col, err| {
+                                                col.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.danger)
+                                                        .truncate()
+                                                        .child(err),
+                                                )
+                                            }),
                                     ),
                             )
                             .child(if local_current {
@@ -2238,6 +2830,30 @@ impl TukaApp {
                     let is_dialing = window_host::is_dialing(&p.id, cx);
                     let open_or_dialing = window_host::is_open(&p.id, cx);
                     let is_relay = p.transport.is_relay();
+                    let is_ssh = matches!(p.transport, Transport::Ssh { .. });
+                    let health_key = p.health_key();
+                    let health = panel.health_for(&p.id, &health_key);
+                    let is_unhealthy = health.is_some_and(|h| {
+                        matches!(
+                            h.status,
+                            TargetHealthStatus::Offline | TargetHealthStatus::AuthError
+                        )
+                    });
+                    let error_hint = health
+                        .filter(|h| {
+                            matches!(
+                                h.status,
+                                TargetHealthStatus::Offline
+                                    | TargetHealthStatus::AuthError
+                                    | TargetHealthStatus::NeedsAuth
+                            )
+                        })
+                        .and_then(|h| {
+                            h.error
+                                .as_deref()
+                                .filter(|s| !s.is_empty())
+                                .map(|s| (h.status == TargetHealthStatus::NeedsAuth, s.to_owned()))
+                        });
                     let addr = format_transport_address(&p.transport);
                     let badge = transport_badge_label(&p.transport);
                     let icon = transport_icon(&p.transport);
@@ -2340,7 +2956,12 @@ impl TukaApp {
                         .when(i > 0, |r| {
                             r.border_t_1().border_color(theme.border.opacity(0.65))
                         })
-                        .when(is_current, |r| r.bg(theme.primary.opacity(0.05)))
+                        .when(is_current && is_unhealthy, |r| {
+                            r.bg(theme.danger.opacity(0.06))
+                        })
+                        .when(is_current && !is_unhealthy, |r| {
+                            r.bg(theme.primary.opacity(0.05))
+                        })
                         .when(!is_current, |r| {
                             r.hover(|s| s.bg(theme.secondary.opacity(0.45)))
                         })
@@ -2350,7 +2971,9 @@ impl TukaApp {
                                 .min_w_0()
                                 .items_center()
                                 .gap_2p5()
-                                .child(Icon::new(icon).small().text_color(if is_current || is_relay {
+                                .child(Icon::new(icon).small().text_color(if is_unhealthy {
+                                    theme.danger
+                                } else if is_current || is_relay {
                                     theme.primary
                                 } else {
                                     theme.muted_foreground
@@ -2367,6 +2990,7 @@ impl TukaApp {
                                                 .min_w_0()
                                                 .child(
                                                     div()
+                                                        .min_w_0()
                                                         .text_sm()
                                                         .font_medium()
                                                         .text_color(theme.foreground)
@@ -2392,7 +3016,15 @@ impl TukaApp {
                                                             theme.muted_foreground
                                                         })
                                                         .child(badge),
-                                                ),
+                                                )
+                                                .child(self.render_health_pill(
+                                                    ("instance-health", i),
+                                                    format!("tuka.instances.item.{i}.status"),
+                                                    p.id.clone(),
+                                                    health,
+                                                    is_ssh,
+                                                    cx,
+                                                )),
                                         )
                                         .child(
                                             div()
@@ -2401,7 +3033,20 @@ impl TukaApp {
                                                 .text_color(theme.muted_foreground)
                                                 .truncate()
                                                 .child(addr),
-                                        ),
+                                        )
+                                        .when_some(error_hint, |col, (is_warn, err)| {
+                                            col.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(if is_warn {
+                                                        theme.warning
+                                                    } else {
+                                                        theme.danger
+                                                    })
+                                                    .truncate()
+                                                    .child(err),
+                                            )
+                                        }),
                                 ),
                         )
                         .child(
@@ -2469,11 +3114,30 @@ impl TukaApp {
                 list_body = list_body.child(render_notice_bar(*tone, msg, cx));
             }
 
+            let any_probing = panel.is_probing();
+            let mut refresh_btn = Button::new("refresh-instances-health")
+                .accessibility_id("tuka.instances.refresh")
+                .accessibility_label("刷新实例连接状态与延时")
+                .secondary()
+                .disabled(any_probing)
+                .tooltip("重新检测本机与远端实例的连通性与延时")
+                .on_click(cx.listener(|a, _, _, cx| a.probe_all_instances(cx)));
+            if any_probing {
+                refresh_btn = refresh_btn
+                    .child(Spinner::new().xsmall())
+                    .label("检测中…");
+            } else {
+                refresh_btn = refresh_btn
+                    .icon(Icon::new(IconName::RefreshCw).xsmall())
+                    .label("刷新状态");
+            }
+
             let list_footer = h_flex()
                 .w_full()
                 .items_center()
-                .justify_end()
+                .justify_between()
                 .gap_2()
+                .child(refresh_btn)
                 .child(
                     Button::new("add-direct")
                         .accessibility_id("tuka.instances.add-direct")
@@ -2493,7 +3157,7 @@ impl TukaApp {
             "tuka.instances.dialog",
             header_title,
             &self.instances_focus,
-            560.,
+            620.,
             header,
             body,
             footer,
@@ -2575,4 +3239,101 @@ pub(super) fn overlay_dialog(
                         .child(footer),
                 ),
         )
+}
+
+#[cfg(test)]
+mod health_ui_tests {
+    use super::*;
+
+    #[test]
+    fn health_badge_labels_and_tooltips_cover_all_states() {
+        let mk = |status, latency_ms, error: Option<&str>| TargetHealth {
+            target_key: "k".into(),
+            status,
+            latency_ms,
+            error: error.map(str::to_owned),
+        };
+        assert_eq!(
+            format_health_badge_label(Some(&mk(TargetHealthStatus::Checking, None, None)), false),
+            "检测中…"
+        );
+        assert_eq!(
+            format_health_badge_label(Some(&mk(TargetHealthStatus::Online, Some(42), None)), false),
+            "在线 · 42ms"
+        );
+        assert_eq!(
+            format_health_badge_label(Some(&mk(TargetHealthStatus::Online, None, None)), false),
+            "在线"
+        );
+        assert_eq!(
+            format_health_badge_label(
+                Some(&mk(TargetHealthStatus::Offline, None, Some("连接超时"))),
+                false
+            ),
+            "离线"
+        );
+        assert_eq!(
+            format_health_badge_label(
+                Some(&mk(TargetHealthStatus::AuthError, Some(12), Some("401"))),
+                false
+            ),
+            "鉴权失败"
+        );
+        assert_eq!(
+            format_health_badge_label(
+                Some(&mk(TargetHealthStatus::NeedsAuth, None, Some("缺凭据"))),
+                false
+            ),
+            "需凭据"
+        );
+        assert_eq!(
+            format_health_badge_label(
+                Some(&mk(TargetHealthStatus::Disconnected, None, None)),
+                true
+            ),
+            "未连接"
+        );
+        assert_eq!(format_health_badge_label(None, true), "未连接");
+        assert_eq!(format_health_badge_label(None, false), "未检测");
+
+        let online_tip =
+            format_health_tooltip(Some(&mk(TargetHealthStatus::Online, Some(19), None)), false);
+        assert!(online_tip.contains("19ms"));
+        let offline_tip = format_health_tooltip(
+            Some(&mk(TargetHealthStatus::Offline, None, Some("实例响应超时"))),
+            false,
+        );
+        assert!(offline_tip.contains("实例响应超时"));
+        let ssh_tip = format_health_tooltip(None, true);
+        assert!(ssh_tip.contains("SSH"));
+    }
+
+    #[test]
+    fn instances_health_cache_invalidates_key_mismatch_and_clears_checking_on_cancel() {
+        let mut instances = Instances::default();
+        instances.health.insert(
+            "a".into(),
+            TargetHealth {
+                target_key: "key-v1".into(),
+                status: TargetHealthStatus::Online,
+                latency_ms: Some(15),
+                error: None,
+            },
+        );
+        instances.health.insert(
+            "b".into(),
+            TargetHealth {
+                target_key: "key-b".into(),
+                status: TargetHealthStatus::Checking,
+                latency_ms: None,
+                error: None,
+            },
+        );
+        assert!(instances.health_for("a", "key-v1").is_some());
+        assert!(instances.health_for("a", "key-v2").is_none());
+
+        instances.cancel_probes();
+        assert!(instances.health_for("a", "key-v1").is_some());
+        assert!(instances.health_for("b", "key-b").is_none());
+    }
 }

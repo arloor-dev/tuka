@@ -1,8 +1,38 @@
 use crate::{api::client::ApiClient, sidecar::DaemonEndpoint, ssh_tunnel::Tunnel, target_secrets};
 use anyhow::{Context, Result, ensure};
-use reqwest::Url;
+use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::PathBuf,
+    sync::{Arc, LazyLock},
+    time::{Duration, Instant},
+};
+
+pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(6);
+pub const COLD_RELAY_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+const SSH_PROBE_TUNNEL_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetHealthStatus {
+    Checking,
+    Online,
+    Offline,
+    AuthError,
+    NeedsAuth,
+    Disconnected,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetHealth {
+    pub target_key: String,
+    pub status: TargetHealthStatus,
+    pub latency_ms: Option<u64>,
+    pub error: Option<String>,
+}
+
+pub fn local_health_key(base_url: &str) -> String {
+    format!("local|{base_url}")
+}
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub enum Transport {
     Direct(String),
@@ -214,6 +244,9 @@ impl Profile {
             Sha256::digest(serde_json::to_vec(&self.transport).expect("serializable transport"))
         )
     }
+    pub fn health_key(&self) -> String {
+        format!("{}|{}", self.credential_key(), self.expected)
+    }
     pub fn label(&self) -> String {
         format!(
             "{} · {}",
@@ -297,6 +330,254 @@ impl Profile {
         }));
         api.validate_target().await?;
         Ok(api)
+    }
+
+    /// Lightweight read-only probe against `/api/chat/capabilities` for disconnected profiles.
+    /// When `allow_ssh_dial` is false, SSH profiles return `Disconnected` without spawning `ssh`.
+    pub async fn probe_health(&self, timeout: Duration, allow_ssh_dial: bool) -> TargetHealth {
+        let target_key = self.health_key();
+        if matches!(self.transport, Transport::Ssh { .. }) && !allow_ssh_dial {
+            return TargetHealth {
+                target_key,
+                status: TargetHealthStatus::Disconnected,
+                latency_ms: None,
+                error: None,
+            };
+        }
+        let is_relay = self.transport.is_relay();
+        let key = self.credential_key();
+        let token = match tokio::task::spawn_blocking(move || target_secrets::load(&key)).await {
+            Ok(Ok(token))
+                if !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic()) =>
+            {
+                token
+            }
+            _ => {
+                return TargetHealth {
+                    target_key,
+                    status: TargetHealthStatus::NeedsAuth,
+                    latency_ms: None,
+                    error: Some(if is_relay {
+                        "未找到已保存的配对凭据，请编辑实例并重新配对".into()
+                    } else {
+                        "未保存凭据，请编辑实例重新填写 Token".into()
+                    }),
+                };
+            }
+        };
+        self.probe_health_with_token(token, timeout, allow_ssh_dial)
+            .await
+    }
+
+    pub async fn probe_health_with_token(
+        &self,
+        token: String,
+        timeout: Duration,
+        allow_ssh_dial: bool,
+    ) -> TargetHealth {
+        let target_key = self.health_key();
+        if matches!(self.transport, Transport::Ssh { .. }) && !allow_ssh_dial {
+            return TargetHealth {
+                target_key,
+                status: TargetHealthStatus::Disconnected,
+                latency_ms: None,
+                error: None,
+            };
+        }
+        if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
+            return TargetHealth {
+                target_key,
+                status: TargetHealthStatus::NeedsAuth,
+                latency_ms: None,
+                error: Some("实例 Token 无效".into()),
+            };
+        }
+
+        match &self.transport {
+            Transport::Direct(raw_base) => {
+                let base_url = match normalize(raw_base) {
+                    Ok(url) => url,
+                    Err(err) => {
+                        return TargetHealth {
+                            target_key,
+                            status: TargetHealthStatus::Offline,
+                            latency_ms: None,
+                            error: Some(err.to_string()),
+                        };
+                    }
+                };
+                if token.starts_with("t2.") {
+                    let relay = match crate::relay_transport::Relay::open(&base_url, &token).await {
+                        Ok(relay) => relay,
+                        Err(err) => {
+                            return TargetHealth {
+                                target_key,
+                                status: TargetHealthStatus::Offline,
+                                latency_ms: None,
+                                error: Some(err.to_string()),
+                            };
+                        }
+                    };
+                    let url = format!("{}/api/chat/capabilities", relay.origin);
+                    let started = Instant::now();
+                    let send = relay
+                        .http
+                        .get(url)
+                        .header("X-Tuka-Client", "Desktop")
+                        .bearer_auth(&token)
+                        .timeout(timeout)
+                        .send();
+                    match tokio::time::timeout(timeout, send).await {
+                        Ok(Ok(resp)) => {
+                            crate::api::client::connection::parse_probe_response(
+                                target_key,
+                                resp,
+                                started,
+                                true,
+                                &self.expected,
+                            )
+                            .await
+                        }
+                        Ok(Err(err)) => TargetHealth {
+                            target_key,
+                            status: TargetHealthStatus::Offline,
+                            latency_ms: None,
+                            error: Some(
+                                crate::api::client::connection::format_probe_transport_error(
+                                    &err, true, false,
+                                ),
+                            ),
+                        },
+                        Err(_) => TargetHealth {
+                            target_key,
+                            status: TargetHealthStatus::Offline,
+                            latency_ms: None,
+                            error: Some("实例响应超时".into()),
+                        },
+                    }
+                } else {
+                    static PROBE_POOL: LazyLock<crate::system_proxy::DynamicClient> =
+                        LazyLock::new(Default::default);
+                    let url = format!("{base_url}/api/chat/capabilities");
+                    let http = match PROBE_POOL
+                        .get(&url, || {
+                            Client::builder()
+                                .redirect(reqwest::redirect::Policy::none())
+                                .connect_timeout(Duration::from_secs(5))
+                                .read_timeout(Duration::from_secs(10))
+                        })
+                        .await
+                    {
+                        Ok(http) => http,
+                        Err(err) => {
+                            return TargetHealth {
+                                target_key,
+                                status: TargetHealthStatus::Offline,
+                                latency_ms: None,
+                                error: Some(err.to_string()),
+                            };
+                        }
+                    };
+                    let started = Instant::now();
+                    match http
+                        .get(&url)
+                        .bearer_auth(&token)
+                        .timeout(timeout)
+                        .send()
+                        .await
+                    {
+                        Ok(resp) => {
+                            crate::api::client::connection::parse_probe_response(
+                                target_key,
+                                resp,
+                                started,
+                                false,
+                                &self.expected,
+                            )
+                            .await
+                        }
+                        Err(err) => TargetHealth {
+                            target_key,
+                            status: TargetHealthStatus::Offline,
+                            latency_ms: None,
+                            error: Some(
+                                crate::api::client::connection::format_probe_transport_error(
+                                    &err, false, false,
+                                ),
+                            ),
+                        },
+                    }
+                }
+            }
+            Transport::Ssh {
+                host,
+                port,
+                service,
+            } => {
+                let (_tunnel, local_url) = match tokio::time::timeout(
+                    SSH_PROBE_TUNNEL_TIMEOUT,
+                    Tunnel::start(host, *port, *service),
+                )
+                .await
+                {
+                    Ok(Ok(pair)) => pair,
+                    Ok(Err(err)) => {
+                        return TargetHealth {
+                            target_key,
+                            status: TargetHealthStatus::Offline,
+                            latency_ms: None,
+                            error: Some(err.to_string()),
+                        };
+                    }
+                    Err(_) => {
+                        return TargetHealth {
+                            target_key,
+                            status: TargetHealthStatus::Offline,
+                            latency_ms: None,
+                            error: Some("SSH 转发建立超时".into()),
+                        };
+                    }
+                };
+                static LOOPBACK_PROBE: LazyLock<Client> = LazyLock::new(|| {
+                    Client::builder()
+                        .no_proxy()
+                        .redirect(reqwest::redirect::Policy::none())
+                        .connect_timeout(Duration::from_secs(5))
+                        .build()
+                        .unwrap()
+                });
+                let url = format!("{local_url}/api/chat/capabilities");
+                let started = Instant::now();
+                match LOOPBACK_PROBE
+                    .get(&url)
+                    .bearer_auth(&token)
+                    .timeout(timeout)
+                    .send()
+                    .await
+                {
+                    Ok(resp) => {
+                        crate::api::client::connection::parse_probe_response(
+                            target_key,
+                            resp,
+                            started,
+                            false,
+                            &self.expected,
+                        )
+                        .await
+                    }
+                    Err(err) => TargetHealth {
+                        target_key,
+                        status: TargetHealthStatus::Offline,
+                        latency_ms: None,
+                        error: Some(
+                            crate::api::client::connection::format_probe_transport_error(
+                                &err, false, true,
+                            ),
+                        ),
+                    },
+                }
+            }
+        }
     }
 }
 pub struct Remote {

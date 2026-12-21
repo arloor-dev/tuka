@@ -1,10 +1,93 @@
 use super::*;
-use crate::targets::{Capabilities, DirectoryPage, Remote};
+use crate::targets::{Capabilities, DirectoryPage, Remote, TargetHealth, TargetHealthStatus};
 use std::{
     collections::HashMap,
     sync::{LazyLock, Mutex, Weak, atomic::Ordering::SeqCst},
-    time::Duration,
+    time::{Duration, Instant},
 };
+
+pub(crate) fn format_probe_transport_error(
+    e: &reqwest::Error,
+    is_relay: bool,
+    is_ssh: bool,
+) -> String {
+    if e.is_timeout() {
+        "实例响应超时".into()
+    } else if format!("{e:?}").to_lowercase().contains("certificate") {
+        "TLS 证书校验失败，请检查证书和域名".into()
+    } else if is_relay {
+        "目标实例离线或中继隧道未连接".into()
+    } else if is_ssh {
+        "SSH 已连接，但无法访问远端 tukad，请检查监听端口".into()
+    } else {
+        "无法连接实例，请检查服务端口、代理和 TLS 证书".into()
+    }
+}
+
+pub(crate) async fn parse_probe_response(
+    target_key: String,
+    resp: reqwest::Response,
+    started: Instant,
+    is_relay: bool,
+    expected_instance_id: &str,
+) -> TargetHealth {
+    let status_code = resp.status().as_u16();
+    let latency_ms = started.elapsed().as_millis().max(1) as u64;
+    match status_code {
+        401 => TargetHealth {
+            target_key,
+            status: TargetHealthStatus::AuthError,
+            latency_ms: Some(latency_ms),
+            error: Some(if is_relay {
+                "401：设备授权已撤销或配对码已过期，请编辑实例并重新配对".into()
+            } else {
+                "401：Token 无效或已过期，请编辑实例重新填写".into()
+            }),
+        },
+        403 => TargetHealth {
+            target_key,
+            status: TargetHealthStatus::AuthError,
+            latency_ms: Some(latency_ms),
+            error: Some("403：实例拒绝访问".into()),
+        },
+        200 => match ApiClient::check_json::<Capabilities>(resp, None).await {
+            Ok(caps) if caps.mode.is_empty() => TargetHealth {
+                target_key,
+                status: TargetHealthStatus::Offline,
+                latency_ms: Some(latency_ms),
+                error: Some("服务不兼容".into()),
+            },
+            Ok(caps)
+                if !expected_instance_id.is_empty() && caps.instance_id != expected_instance_id =>
+            {
+                TargetHealth {
+                    target_key,
+                    status: TargetHealthStatus::Offline,
+                    latency_ms: Some(latency_ms),
+                    error: Some("实例身份已变化，请添加为新实例".into()),
+                }
+            }
+            Ok(_) => TargetHealth {
+                target_key,
+                status: TargetHealthStatus::Online,
+                latency_ms: Some(latency_ms),
+                error: None,
+            },
+            Err(err) => TargetHealth {
+                target_key,
+                status: TargetHealthStatus::Offline,
+                latency_ms: Some(latency_ms),
+                error: Some(err.to_string()),
+            },
+        },
+        s => TargetHealth {
+            target_key,
+            status: TargetHealthStatus::Offline,
+            latency_ms: Some(latency_ms),
+            error: Some(format!("能力探测失败 HTTP {s}")),
+        },
+    }
+}
 
 // Logical resources never carry credentials or SSH ports. Only the image cache
 // accepts this scheme; ordinary GPUI HTTP requests cannot inherit instance auth.
@@ -184,29 +267,20 @@ impl ApiClient {
         self.build_request(method, path, admin, false).await
     }
     pub async fn capabilities(&self, admin: bool) -> Result<Capabilities> {
+        let is_relay = self.remote.as_ref().is_some_and(|r| r.relay.is_some());
+        let is_ssh = self
+            .remote
+            .as_ref()
+            .is_some_and(|r| matches!(r.profile.transport, crate::targets::Transport::Ssh { .. }));
         let resp = self
             .build_request(Method::GET, "/api/chat/capabilities", admin, true)
             .await?
             .send()
             .await
-            .map_err(|e| {
-                if e.is_timeout() {
-                    anyhow!("实例响应超时")
-                } else if format!("{e:?}").to_lowercase().contains("certificate") {
-                    anyhow!("TLS 证书校验失败，请检查证书和域名")
-                } else if self.remote.as_ref().is_some_and(|r| r.relay.is_some()) {
-                    anyhow!("目标实例离线或中继隧道未连接")
-                } else if self.remote.as_ref().is_some_and(|r| {
-                    matches!(r.profile.transport, crate::targets::Transport::Ssh { .. })
-                }) {
-                    anyhow!("SSH 已连接，但无法访问远端 tukad，请检查监听端口")
-                } else {
-                    anyhow!("无法连接实例，请检查服务端口、代理和 TLS 证书")
-                }
-            })?;
+            .map_err(|e| anyhow!(format_probe_transport_error(&e, is_relay, is_ssh)))?;
         match resp.status().as_u16() {
             401 => {
-                if self.remote.as_ref().is_some_and(|r| r.relay.is_some()) {
+                if is_relay {
                     anyhow::bail!("401：设备授权已撤销或配对码已过期，请编辑实例并重新配对")
                 }
                 anyhow::bail!("401：请编辑实例并重新输入 Token")
@@ -218,6 +292,51 @@ impl ApiClient {
         let caps: Capabilities = Self::check_json(resp, None).await?;
         anyhow::ensure!(!caps.mode.is_empty(), "服务不兼容");
         Ok(caps)
+    }
+
+    pub async fn probe_health(&self, target_key: String, timeout: Duration) -> TargetHealth {
+        let is_relay = self.remote.as_ref().is_some_and(|r| r.relay.is_some());
+        let is_ssh = self
+            .remote
+            .as_ref()
+            .is_some_and(|r| matches!(r.profile.transport, crate::targets::Transport::Ssh { .. }));
+        let expected = self
+            .remote
+            .as_ref()
+            .map(|r| r.profile.expected.clone())
+            .unwrap_or_default();
+        let req = match self
+            .build_request(Method::GET, "/api/chat/capabilities", false, true)
+            .await
+        {
+            Ok(req) => req.timeout(timeout),
+            Err(err) => {
+                return TargetHealth {
+                    target_key,
+                    status: TargetHealthStatus::Offline,
+                    latency_ms: None,
+                    error: Some(err.to_string()),
+                };
+            }
+        };
+        let started = Instant::now();
+        match tokio::time::timeout(timeout, req.send()).await {
+            Ok(Ok(resp)) => {
+                parse_probe_response(target_key, resp, started, is_relay, &expected).await
+            }
+            Ok(Err(err)) => TargetHealth {
+                target_key,
+                status: TargetHealthStatus::Offline,
+                latency_ms: None,
+                error: Some(format_probe_transport_error(&err, is_relay, is_ssh)),
+            },
+            Err(_) => TargetHealth {
+                target_key,
+                status: TargetHealthStatus::Offline,
+                latency_ms: None,
+                error: Some("实例响应超时".into()),
+            },
+        }
     }
     pub fn close_remote(&self) {
         self.cancel_callback();
@@ -474,6 +593,148 @@ mod tests {
                 .contains("403")
         );
         assert!(api.list_projects().await?.is_empty());
+        server.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn probe_health_reports_online_latency_auth_mismatch_and_offline() -> Result<()> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base_url = format!("http://{}", listener.local_addr()?);
+        let server = tokio::spawn(async move {
+            for (delay_ms, status, body) in [
+                (
+                    15u64,
+                    "200 OK",
+                    r#"{"mode":"desktop","instanceId":"inst-1"}"#,
+                ),
+                (0, "401 Unauthorized", r#"{"error":"unauthorized"}"#),
+                (0, "403 Forbidden", r#"{"error":"forbidden"}"#),
+                (
+                    0,
+                    "200 OK",
+                    r#"{"mode":"desktop","instanceId":"inst-wrong"}"#,
+                ),
+                (0, "503 Service Unavailable", r#"{}"#),
+                (
+                    5,
+                    "200 OK",
+                    r#"{"mode":"desktop","instanceId":"inst-1"}"#,
+                ),
+            ] {
+                let (socket, _) = listener.accept().await?;
+                let mut conn = BufReader::new(socket);
+                let mut line = String::new();
+                conn.read_line(&mut line).await?;
+                assert_eq!(line, "GET /api/chat/capabilities HTTP/1.1\r\n");
+                loop {
+                    line.clear();
+                    if conn.read_line(&mut line).await? == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                if delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                conn.get_mut().write_all(response.as_bytes()).await?;
+            }
+            Ok::<_, std::io::Error>(())
+        });
+
+        let profile = Profile {
+            id: id(),
+            name: "lab".into(),
+            transport: Transport::Direct(base_url.clone()),
+            expected: "inst-1".into(),
+        };
+        let token = id();
+
+        // 1. Disconnected direct probe -> Online with measured latency >= 10ms
+        let online = profile
+            .probe_health_with_token(token.clone(), Duration::from_secs(4), false)
+            .await;
+        assert_eq!(online.status, TargetHealthStatus::Online);
+        assert!(online.latency_ms.is_some_and(|ms| ms >= 10));
+        assert!(online.error.is_none());
+
+        // 2. 401 -> AuthError
+        let auth401 = profile
+            .probe_health_with_token(token.clone(), Duration::from_secs(4), false)
+            .await;
+        assert_eq!(auth401.status, TargetHealthStatus::AuthError);
+        assert!(auth401.error.as_deref().is_some_and(|e| e.contains("401")));
+
+        // 3. 403 -> AuthError
+        let auth403 = profile
+            .probe_health_with_token(token.clone(), Duration::from_secs(4), false)
+            .await;
+        assert_eq!(auth403.status, TargetHealthStatus::AuthError);
+        assert!(auth403.error.as_deref().is_some_and(|e| e.contains("403")));
+
+        // 4. Instance ID mismatch -> Offline with identity warning
+        let mismatch = profile
+            .probe_health_with_token(token.clone(), Duration::from_secs(4), false)
+            .await;
+        assert_eq!(mismatch.status, TargetHealthStatus::Offline);
+        assert!(
+            mismatch
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("实例身份已变化"))
+        );
+
+        // 5. 503 -> Offline with HTTP status
+        let http503 = profile
+            .probe_health_with_token(token.clone(), Duration::from_secs(4), false)
+            .await;
+        assert_eq!(http503.status, TargetHealthStatus::Offline);
+        assert!(http503.error.as_deref().is_some_and(|e| e.contains("503")));
+
+        // 6. Local ApiClient::probe_health -> Online with latency
+        let local_api = ApiClient::new(DaemonEndpoint {
+            base_url: base_url.clone(),
+            token: token.clone(),
+            data_dir: String::new(),
+            managed: true,
+        });
+        let local_res = local_api
+            .probe_health(
+                crate::targets::local_health_key(&base_url),
+                Duration::from_secs(4),
+            )
+            .await;
+        assert_eq!(local_res.status, TargetHealthStatus::Online);
+        assert!(local_res.latency_ms.is_some_and(|ms| ms >= 1));
+
+        // 7. Disconnected SSH without allow_ssh_dial -> Disconnected immediately
+        let ssh_profile = Profile {
+            id: id(),
+            name: "ssh-box".into(),
+            transport: Transport::Ssh {
+                host: "example.invalid".into(),
+                port: None,
+                service: 18789,
+            },
+            expected: String::new(),
+        };
+        let ssh_res = ssh_profile
+            .probe_health_with_token(token, Duration::from_secs(4), false)
+            .await;
+        assert_eq!(ssh_res.status, TargetHealthStatus::Disconnected);
+        assert!(ssh_res.latency_ms.is_none());
+
+        // 8. Empty token -> NeedsAuth
+        let empty_tok = profile
+            .probe_health_with_token(String::new(), Duration::from_secs(4), false)
+            .await;
+        assert_eq!(empty_tok.status, TargetHealthStatus::NeedsAuth);
+
         server.await??;
         Ok(())
     }
