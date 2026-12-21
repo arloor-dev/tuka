@@ -675,7 +675,7 @@ private fun receivePastedImages(
 
 @OptIn(ExperimentalMaterialApi::class)
 @Composable
-private fun AgentSessionDrawer(
+internal fun AgentSessionDrawer(
     uiState: AgentUiState,
     drawerVisible: Boolean,
     onNewChat: () -> Unit,
@@ -838,7 +838,7 @@ private fun AgentSessionDrawer(
                             SessionRow(
                                 session = session,
                                 active = session.id == uiState.activeSessionId,
-                                running = session.id in uiState.runningSessionIds,
+                                running = uiState.isSessionRunning(session.id),
                                 animateSpinner = drawerVisible,
                                 onClick = { onSelect(session.id) },
                                 onRename = { onRename(session) },
@@ -1042,7 +1042,7 @@ private fun SessionRow(
     ) {
         if (running) {
             LoadingSpinner(
-                modifier = Modifier.size(16.dp),
+                modifier = Modifier.size(16.dp).testTag("agent.session.running.${session.id}"),
                 color = Primary,
                 strokeWidth = 2.dp,
                 animating = animateSpinner,

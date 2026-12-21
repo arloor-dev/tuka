@@ -740,6 +740,8 @@ class AgentRepository(
                         close(ApiException("事件流为空"))
                         return@Thread
                     }
+                    // 本地连接信号：重连后即使没有新事件，也能补齐断线期间的状态变化。
+                    trySend(AgentGlobalEvent(type = "stream_connected"))
                     readRawSseFrames(source) { _, data ->
                         val evt = runCatching { json.decodeFromString<AgentGlobalEvent>(data) }.getOrNull()
                         if (evt != null && evt.type.isNotBlank()) {

@@ -8,15 +8,45 @@ import {
   extractProjects,
   extractRunEventsDetail,
   extractSessionDetail,
+  extractSessionPage,
   hasCompactableHistory,
   lightboxNeighborIndices,
   mergeIncomingEvent,
+  mergeSessionRunStates,
   normalizeSession,
   projectDisplayName,
   projectRootHint,
   type AgentEvent,
   type AgentPart,
 } from "~/components/agent/agent-view";
+
+describe("session list run state", () => {
+  it("shows unopened runs across pages and reconciles completion on reconnect", () => {
+    const first = extractSessionPage({
+      sessions: [{ id: "a", running: true }, { id: "b", running: false }],
+      hasMore: true,
+    });
+    const initial = mergeSessionRunStates(new Set(), first.sessions);
+    assert.deepEqual(initial, new Set(["a"]));
+    const more = extractSessionPage({ sessions: [{ id: "c", running: true }] });
+    const paged = mergeSessionRunStates(initial, more.sessions);
+    assert.deepEqual(paged, new Set(["a", "c"]));
+    const refreshed = extractSessionPage({
+      sessions: [{ id: "a", running: false }, { id: "b", running: true }],
+    });
+    assert.deepEqual(mergeSessionRunStates(paged, refreshed.sessions), new Set(["b", "c"]));
+    assert.deepEqual(paged, new Set(["a", "c"]));
+  });
+
+  it("preserves live events when the daemon omits running", () => {
+    const started = mergeSessionRunStates(new Set(), [{ id: "remote", running: true }]);
+    const legacy = extractSessionPage({ sessions: [{ id: "remote" }] });
+    assert.equal(mergeSessionRunStates(started, legacy.sessions), started);
+    const finished = mergeSessionRunStates(started, [{ id: "remote", running: false }]);
+    assert.equal(finished.has("remote"), false);
+    assert.equal(started.has("remote"), true);
+  });
+});
 
 it("uses only the instance-provided share URL, never a token-only website link", () => {
   const url = "https://instance.example/public/demo";

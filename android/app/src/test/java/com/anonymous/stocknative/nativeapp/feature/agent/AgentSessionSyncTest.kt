@@ -1,17 +1,54 @@
 package com.anonymous.stocknative.nativeapp.feature.agent
 
+import com.anonymous.stocknative.nativeapp.core.agent.ChatSession
 import com.anonymous.stocknative.nativeapp.core.agent.RunEventsResponse
 import com.anonymous.stocknative.nativeapp.core.agent.SessionDetailResponse
+import com.anonymous.stocknative.nativeapp.core.agent.SessionListResponse
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class AgentSessionSyncTest {
+    @Test
+    fun listSnapshotsReconcileEachPageWithoutOverwritingLocalStreams() {
+        val first = AgentUiState(runningSessionIds = setOf("local")).withSessionPage(
+            SessionListResponse(
+                sessions = listOf(ChatSession("remote", running = true), ChatSession("local", running = false)),
+                hasMore = true,
+            ),
+        )
+        assertTrue(first.isSessionRunning("remote"))
+        assertTrue(first.isSessionRunning("local"))
+        assertFalse(first.running)
+        val more = first.withSessionPage(
+            SessionListResponse(sessions = listOf(ChatSession("page2", running = true))),
+            append = true,
+        )
+        assertEquals(listOf("remote", "local", "page2"), more.sessions.map { it.id })
+        assertTrue(more.isSessionRunning("remote"))
+        assertTrue(more.isSessionRunning("page2"))
+        val refreshed = more.withSessionPage(
+            SessionListResponse(sessions = listOf(ChatSession("remote", running = false))),
+        )
+        assertFalse(refreshed.isSessionRunning("remote"))
+        assertTrue(refreshed.isSessionRunning("local"))
+    }
+
+    @Test
+    fun legacyListRefreshDoesNotEraseRunEvents() {
+        val started = AgentUiState().withRemoteRun("unopened", true)
+        val legacy = started.withSessionPage(SessionListResponse(sessions = listOf(ChatSession("unopened"))))
+        assertTrue(legacy.isSessionRunning("unopened"))
+        assertFalse(legacy.withRemoteRun("unopened", false).isSessionRunning("unopened"))
+    }
+
     @Test
     fun immediateFailureKeepsRetryingUntilSessionSettles() = runTest {
         var fetchCount = 0

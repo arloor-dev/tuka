@@ -45,8 +45,8 @@ type SessionSummary struct {
 	Preview        string   `json:"preview,omitempty"`
 }
 
-// SessionListItem is deliberately independent from event history. The list
-// endpoint returns id/title/updatedAt, plus optional model, source, and navigation flags.
+// SessionListItem is independent from event history. Running is sampled from
+// the live run registry, not persisted in the session catalog.
 type SessionListItem struct {
 	ProjectID string `json:"projectId,omitempty"`
 	ID        string `json:"id"`
@@ -54,6 +54,7 @@ type SessionListItem struct {
 	Source    string `json:"source,omitempty"`
 	Model     string `json:"model,omitempty"`
 	UpdatedAt string `json:"updatedAt"`
+	Running   bool   `json:"running"`
 	Pinned    bool   `json:"pinned,omitempty"`
 	Archived  bool   `json:"archived,omitempty"`
 	Unread    bool   `json:"unread,omitempty"`

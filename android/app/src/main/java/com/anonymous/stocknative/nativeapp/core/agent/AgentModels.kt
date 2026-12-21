@@ -20,6 +20,8 @@ data class ChatSession(
     val archived: Boolean = false,
     val unread: Boolean = false,
     val projectId: String? = null,
+    /** 列表快照；旧版服务端及详情里的 session 摘要不含此字段。 */
+    val running: Boolean? = null,
 ) {
     val isPinned: Boolean get() = pinned || starred
 }

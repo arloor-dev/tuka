@@ -208,6 +208,7 @@ import {
   makeDraftKey,
   makeLocalId,
   mergeIncomingEvent,
+  mergeSessionRunStates,
   modelDescription,
   modelLabel,
   normalizeEvent,
@@ -466,8 +467,16 @@ export default function AgentPage() {
   const [sessionQuery, setSessionQuery] = useState("");
   const [starredOnly, setStarredOnly] = useState(false);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
-  const [runningSessionIds, setRunningSessionIds] = useState<Set<string>>(
+  // A list response can predate a local POST or arrive during stream recovery.
+  const [localRunningSessionIds, setLocalRunningSessionIds] = useState<Set<string>>(
     () => new Set()
+  );
+  const [remoteRunningSessionIds, setRemoteRunningSessionIds] = useState<Set<string>>(
+    () => new Set()
+  );
+  const runningSessionIds = useMemo(
+    () => new Set([...localRunningSessionIds, ...remoteRunningSessionIds]),
+    [localRunningSessionIds, remoteRunningSessionIds],
   );
   const [planMode, setPlanMode] = useState(false);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
@@ -1031,14 +1040,12 @@ export default function AgentPage() {
   const setSessionRunning = useCallback(
     (sessionId: string | null, isRunning: boolean) => {
       if (!sessionId) return;
-      if (!isRunning) updateEarlyToolResults(sessionId, null);
-      setRunningSessionIds((current) => {
-        if (current.has(sessionId) === isRunning) return current;
-        const next = new Set(current);
-        if (isRunning) next.add(sessionId);
-        else next.delete(sessionId);
-        return next;
-      });
+      const update = [{ id: sessionId, running: isRunning }];
+      if (!isRunning) {
+        updateEarlyToolResults(sessionId, null);
+        setRemoteRunningSessionIds((current) => mergeSessionRunStates(current, update));
+      }
+      setLocalRunningSessionIds((current) => mergeSessionRunStates(current, update));
     },
     [updateEarlyToolResults]
   );
@@ -1201,6 +1208,7 @@ export default function AgentPage() {
         }
         const page = extractSessionPage(payload);
         setSessions(page.sessions);
+        setRemoteRunningSessionIds((current) => mergeSessionRunStates(current, page.sessions));
         sessionListCursorRef.current = page.nextCursor;
         setSessionsHasMore(page.hasMore);
         setSidebarError(null);
@@ -1280,6 +1288,7 @@ export default function AgentPage() {
           // Unconditionally clear foreground skeleton when the latest request settles so a
           // quiet refresh can never leave sessionsLoading stuck at true.
           setSessionsLoading(false);
+          setSessionsLoadingMore(false);
         }
       }
     },
@@ -1321,6 +1330,7 @@ export default function AgentPage() {
       ) {
         return;
       }
+      setRemoteRunningSessionIds((current) => mergeSessionRunStates(current, page.sessions));
       setSessions((current) => {
         const ids = new Set(current.map((session) => session.id));
         return [
@@ -1812,7 +1822,8 @@ export default function AgentPage() {
       setSessions([]);
       setSessionsHasMore(false);
       setSessionsLoadingMore(false);
-      setRunningSessionIds(new Set());
+      setLocalRunningSessionIds(new Set());
+      setRemoteRunningSessionIds(new Set());
       setEarlyToolResultsBySession(new Map());
       setCapabilities(null);
       projectsRef.current = [];
@@ -2207,11 +2218,17 @@ export default function AgentPage() {
                     void refreshModels(activeTargetRef.current, expectedEpoch);
                   }
                 }
-              } else if (event.type === "run_started") {
+              } else if (event.type === "run_started" || event.type === "run_finished") {
+                const sid = firstString(asRecord(event.payload), ["sessionId", "session_id"]);
+                const started = event.type === "run_started";
+                if (sid) {
+                  setRemoteRunningSessionIds((current) =>
+                    mergeSessionRunStates(current, [{ id: sid, running: started }])
+                  );
+                  if (!started) updateEarlyToolResults(sid, null);
+                }
                 void loadSessions(true);
-                const rec = asRecord(event.payload);
-                const sid = firstString(rec, ["sessionId"]);
-                if (sid && activeSessionIdRef.current === sid) {
+                if (started && sid && activeSessionIdRef.current === sid) {
                   const key = sessionKey(sid);
                   // Local compaction starts recovery after the POST. Do not race it
                   // with a second poller or let a late 202 restart a finished run.
@@ -2229,10 +2246,6 @@ export default function AgentPage() {
                     }
                   }
                 }
-              } else if (event.type === "run_finished") {
-                const sid = firstString(asRecord(event.payload), ["sessionId", "session_id"]);
-                if (sid) updateEarlyToolResults(sid, null);
-                void loadSessions(true);
               } else if (event.type === "session_updated") {
                 void loadSessions(true);
                 const rec = asRecord(event.payload);
@@ -2300,9 +2313,11 @@ export default function AgentPage() {
             {
               idleTimeoutMs: GLOBAL_SSE_IDLE_TIMEOUT_MS,
               onOpen: () => {
+                if (controller.signal.aborted || targetEpochRef.current !== expectedEpoch) return;
+                const reconnecting = hadConnectedOnce || consecutiveErrors > 0;
                 consecutiveErrors = 0;
                 backoffMs = 1000;
-                if (hadConnectedOnce && targetEpochRef.current === expectedEpoch) {
+                if (reconnecting) {
                   void loadSessions(true);
                   void refreshModels(activeTargetRef.current, expectedEpoch);
                   if (activeSessionIdRef.current) {
@@ -4415,7 +4430,7 @@ export default function AgentPage() {
   const saveRename = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const title = renameValue.trim();
-    if (!renamingId || !title || savingTitle) return;
+    if (!renamingId || !title || savingTitle || runningSessionIds.has(renamingId)) return;
     setSavingTitle(true);
     try {
       const response = await tukaFetch(
@@ -4520,7 +4535,7 @@ export default function AgentPage() {
   };
 
   const confirmDelete = async () => {
-    if (!deleteTarget || deleting) return;
+    if (!deleteTarget || deleting || runningSessionIds.has(deleteTarget.id)) return;
     setDeleting(true);
     try {
       const response = await tukaFetch(
@@ -5004,7 +5019,7 @@ export default function AgentPage() {
                         />
                         <button
                           type="submit"
-                          disabled={!renameValue.trim() || savingTitle}
+                          disabled={!renameValue.trim() || savingTitle || runningSessionIds.has(session.id)}
                           aria-label="保存名称"
                         >
                           <CheckIcon />
@@ -6010,7 +6025,7 @@ export default function AgentPage() {
                 type="button"
                 className="is-danger"
                 onClick={() => void confirmDelete()}
-                disabled={deleting}
+                disabled={deleting || runningSessionIds.has(deleteTarget.id)}
               >
                 {deleting ? "正在删除…" : "删除对话"}
               </button>

@@ -98,7 +98,7 @@ Android 先将附件上传到选中的 Tuka 目标，再用 SSE 发送消息并�
 
 | 功能 | 当前 Android 行为 |
 | --- | --- |
-| 会话列表、搜索、改标题、删除 | 使用 `/api/chat/sessions` 及其子资源；收藏通过 `PATCH /api/chat/sessions/{id}/navigation` 更新 `pinned` |
+| 会话列表、搜索、改标题、删除 | 使用 `/api/chat/sessions` 及其子资源；各页 `sessions[].running` 与全局 `run_started` / `run_finished` 事件共同更新列表转圈状态，不预加载详情。旧版服务端缺少该字段时仅依赖实时事件和本端同步状态。收藏通过 `PATCH /api/chat/sessions/{id}/navigation` 更新 `pinned` |
 | 默认模型 | `GET /api/chat/models` 读取，`PUT /api/chat/settings` 提交 `defaultModel` |
 | 自定义技能 | `listSkills()` 返回空列表，`getSkill()` 返回空详情，未接入远端技能管理 |
 | 定时任务 | `/api/chat/schedules` 支持增删改查和立即执行。无需绑定飞书；绑定后额外推送私聊 |

@@ -25,6 +25,7 @@ import com.anonymous.stocknative.nativeapp.core.agent.ONLINE_HEALTH_CHECK_INTERV
 import com.anonymous.stocknative.nativeapp.core.agent.RunEventsResponse
 import com.anonymous.stocknative.nativeapp.core.agent.ImageDimension
 import com.anonymous.stocknative.nativeapp.core.agent.SessionDetailResponse
+import com.anonymous.stocknative.nativeapp.core.agent.SessionListResponse
 import com.anonymous.stocknative.nativeapp.core.agent.TukaCapabilitiesResponse
 import com.anonymous.stocknative.nativeapp.core.agent.TukaConnectionState as CoreTukaConnectionState
 import com.anonymous.stocknative.nativeapp.core.agent.TukaTarget
@@ -106,8 +107,10 @@ data class AgentUiState(
     val streamError: String? = null,
     val sessionQuery: String = "",
     val starredOnly: Boolean = false,
-    /** 当前仍在流式生成或后台恢复的会话，用于抽屉状态提示。 */
+    /** 本端流式生成或后台恢复的会话，不受列表快照覆盖。 */
     val runningSessionIds: Set<String> = emptySet(),
+    /** 列表和全局 SSE 提供的运行状态，不为未打开的会话创建详情或同步任务。 */
+    val remoteRunningSessionIds: Set<String> = emptySet(),
     val defaultModel: String = AGENT_MODEL_DEEPSEEK,
     val selectedModel: String = AGENT_MODEL_DEEPSEEK,
     /** 模型目录来自 Tuka `/api/chat/models`；加载前只兜底 DeepSeek。 */
@@ -166,6 +169,30 @@ data class AgentUiState(
             connectionState == TukaConnectionState.AUTH_ERROR
 
     val filteredSessions: List<ChatSession> get() = sessions
+
+    fun isSessionRunning(id: String): Boolean = id in runningSessionIds || id in remoteRunningSessionIds
+
+    internal fun withRemoteRun(id: String, running: Boolean): AgentUiState {
+        if (id.isBlank() || running == (id in remoteRunningSessionIds)) return this
+        return copy(remoteRunningSessionIds = if (running) remoteRunningSessionIds + id else remoteRunningSessionIds - id)
+    }
+
+    internal fun withSessionPage(page: SessionListResponse, append: Boolean = false): AgentUiState {
+        // 只对账本页明确给出状态的会话。旧版服务端缺少 running 时保留 SSE 标记。
+        val remote = remoteRunningSessionIds.toMutableSet()
+        for (item in page.sessions) {
+            val running = item.running ?: continue
+            if (running) remote.add(item.id) else remote.remove(item.id)
+        }
+        return copy(
+            sessions = if (append) (sessions + page.sessions).distinctBy { it.id } else page.sessions,
+            remoteRunningSessionIds = remote,
+            sessionsLoading = false,
+            sessionsLoadingMore = false,
+            sessionsHasMore = page.hasMore,
+            sidebarError = null,
+        )
+    }
 
     val queuedMessageCount: Int get() = queuedMessages.size
 
@@ -642,6 +669,7 @@ class AgentViewModel(
                 backgroundSyncing = false,
                 streamError = null,
                 runningSessionIds = emptySet(),
+                remoteRunningSessionIds = emptySet(),
                 defaultModel = AGENT_MODEL_DEEPSEEK,
                 selectedModel = AGENT_MODEL_DEEPSEEK,
                 availableModels = listOf(AGENT_MODEL_DEEPSEEK),
@@ -888,6 +916,7 @@ class AgentViewModel(
         globalEventsJob = viewModelScope.launch {
             var consecutiveErrors = 0
             var backoffMs = 2_000L
+            var reconnecting = sessionsLoadedSignature == expectedSig
             while (isActive && lastTargetSignature == expectedSig) {
                 var failed = false
                 agentRepository.subscribeGlobalEvents(target)
@@ -906,6 +935,10 @@ class AgentViewModel(
                     }
                     .collect { evt ->
                         if (lastTargetSignature != expectedSig) return@collect
+                        if (evt.type == "stream_connected") {
+                            if (reconnecting) loadSessions(quiet = true)
+                            return@collect
+                        }
                         consecutiveErrors = 0
                         backoffMs = 2_000L
                         val payloadObj = evt.payload as? JsonObject
@@ -1040,17 +1073,18 @@ class AgentViewModel(
                                     }
                                 }
                             }
-                            "run_started" -> {
-                                loadSessions(quiet = true)
+                            "run_started", "run_finished" -> {
                                 val sid = payloadObj?.get("sessionId")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                                // The local POST owns recovery, even if the start event arrives first.
-                                if (!compactJobs.containsKey(sessionKey(sid))) followExternalRun(sid)
-                            }
-                            "run_finished" -> {
+                                val started = evt.type == "run_started"
+                                _uiState.update { it.withRemoteRun(sid, started) }
                                 loadSessions(quiet = true)
-                                val sid = payloadObj?.get("sessionId")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                                val source = payloadObj?.get("source")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                                refreshSettledExternalRun(sid, source)
+                                if (started) {
+                                    // The local POST owns recovery, even if the start event arrives first.
+                                    if (!compactJobs.containsKey(sessionKey(sid))) followExternalRun(sid)
+                                } else {
+                                    val source = payloadObj?.get("source")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                                    refreshSettledExternalRun(sid, source)
+                                }
                             }
                             "session_updated" -> {
                                 loadSessions(quiet = true)
@@ -1060,6 +1094,7 @@ class AgentViewModel(
                         }
                     }
                 if (!isActive || lastTargetSignature != expectedSig) break
+                reconnecting = true
                 delay(if (failed) backoffMs else 1_500L)
                 if (failed) {
                     backoffMs = (backoffMs * 2).coerceAtMost(15_000L)
@@ -1177,16 +1212,10 @@ class AgentViewModel(
                     sessionsLoadedSignature = expectedSig
                     agentRepository.recordTargetOnline(target)
                     _uiState.update {
-                        it.copy(
+                        it.withSessionPage(response).copy(
                             connectionState = TukaConnectionState.ONLINE,
                             connectionMessage = null,
                             connectionReconnecting = false,
-                            sessions = response.sessions,
-                            // 无论是否 quiet，只要最新会话请求落地即结束骨架屏，避免并发静默刷新导致永久 loading。
-                            sessionsLoading = false,
-                            sessionsLoadingMore = false,
-                            sessionsHasMore = response.hasMore,
-                            sidebarError = null,
                         )
                     }
                 }
@@ -1538,14 +1567,7 @@ class AgentViewModel(
                 .onSuccess { response ->
                     if (generation != sessionListGeneration || lastTargetSignature != expectedSig) return@onSuccess
                     sessionListCursor = response.nextCursor
-                    _uiState.update { current ->
-                        current.copy(
-                            sessions = (current.sessions + response.sessions).distinctBy { it.id },
-                            sessionsLoadingMore = false,
-                            sessionsHasMore = response.hasMore,
-                            sidebarError = null,
-                        )
-                    }
+                    _uiState.update { it.withSessionPage(response, append = true) }
                 }
                 .onFailure { error ->
                     if (generation != sessionListGeneration || lastTargetSignature != expectedSig) return@onFailure
@@ -1614,7 +1636,11 @@ class AgentViewModel(
     ): ConversationView {
         val next = conversationStore.update(key, transform)
         val sessionId = sessionIdFromKey(key)
-        _uiState.update { state ->
+        _uiState.update { current ->
+            // 仅本端运行结束时清除对应快照；未打开会话收到提问或工具结果时不能误清。
+            val state = if (!next.running && sessionId != null && sessionId in current.runningSessionIds) {
+                current.withRemoteRun(sessionId, false)
+            } else current
             val runningIds = when {
                 sessionId == null -> state.runningSessionIds
                 next.running -> state.runningSessionIds + sessionId
@@ -2567,6 +2593,7 @@ class AgentViewModel(
                         state.copy(
                             sidebarError = null,
                             sessions = state.sessions.filterNot { it.id == sessionId },
+                            remoteRunningSessionIds = state.remoteRunningSessionIds - sessionId,
                         )
                     }
                     if (_uiState.value.activeSessionId == sessionId) {
@@ -2661,7 +2688,7 @@ class AgentViewModel(
             )
         }
         _uiState.update { state ->
-            val updated = state.copy(
+            val updated = state.withRemoteRun(sessionId, detail.running).copy(
                 sessions = detail.session?.let { session ->
                     state.sessions.map {
                         if (it.id == session.id) {

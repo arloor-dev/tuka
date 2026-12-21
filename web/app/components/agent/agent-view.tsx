@@ -186,6 +186,8 @@ export function extractProjects(payload: unknown): TukaProject[] {
 export interface ChatSession {
   id: string;
   title: string;
+  /** List snapshot only. Older daemons and detail summaries omit it. */
+  running?: boolean;
   source?: string;
   updatedAt?: string;
   model?: AgentModel;
@@ -671,6 +673,7 @@ export function normalizeSession(value: unknown): ChatSession | null {
   return {
     id,
     title,
+    running: typeof record.running === "boolean" ? record.running : undefined,
     source:
       source === "schedule" || source === "feishu" || source === "weixin"
         ? source
@@ -685,6 +688,22 @@ export function normalizeSession(value: unknown): ChatSession | null {
       firstBoolean(state, ["pinned", "starred"]),
     projectId: projectId || undefined,
   };
+}
+
+// Only reconcile explicit updates: other pages and legacy responses must not
+// clear run_started events for sessions we haven't opened.
+export function mergeSessionRunStates(
+  current: Set<string>,
+  updates: readonly Pick<ChatSession, "id" | "running">[],
+): Set<string> {
+  let next = current;
+  for (const { id, running } of updates) {
+    if (running === undefined || next.has(id) === running) continue;
+    if (next === current) next = new Set(current);
+    if (running) next.add(id);
+    else next.delete(id);
+  }
+  return next;
 }
 
 export function extractSessionPage(payload: unknown): SessionListPage {

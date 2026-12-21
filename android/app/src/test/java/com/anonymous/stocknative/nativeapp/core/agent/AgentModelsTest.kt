@@ -65,6 +65,7 @@ class AgentModelsTest {
                 "id": "session-schedule",
                 "title": "早报",
                 "source": "schedule",
+                "running": true,
                 "updatedAt": "2026-08-08T00:01:00Z",
                 "starred": true
               }],
@@ -77,6 +78,8 @@ class AgentModelsTest {
         assertEquals(listOf("session-1", "session-schedule"), response.sessions.map { it.id })
         assertEquals("第一段对话", response.sessions[0].title)
         assertNull(response.sessions[0].source)
+        assertNull(response.sessions[0].running)
+        assertEquals(true, response.sessions[1].running)
         assertEquals(false, response.sessions[0].starred)
         assertEquals("schedule", response.sessions[1].source)
         assertTrue(response.sessions[1].isScheduled())

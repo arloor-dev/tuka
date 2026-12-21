@@ -206,6 +206,8 @@ func TestListSessionsUsesCursorPaginationAndTitleSearch(t *testing.T) {
 		})
 	})
 
+	defer server.runs.register("test-user", "session-2", nil)()
+	defer server.runs.register("other-user", "session-1", nil)()
 	first := httptest.NewRequest(http.MethodGet, "/api/chat/sessions?limit=2&q=%E8%8A%AF%E7%89%87", nil)
 	setTestIdentity(first, "test-user")
 	firstRecorder := httptest.NewRecorder()
@@ -225,8 +227,9 @@ func TestListSessionsUsesCursorPaginationAndTitleSearch(t *testing.T) {
 		t.Fatalf("page = %#v", firstPage)
 	}
 	for _, item := range firstPage.Sessions {
-		if len(item) != 3 || item["id"] == nil || item["title"] == nil || item["updatedAt"] == nil {
-			t.Fatalf("list item must contain exactly id/title/updatedAt: %#v", item)
+		if len(item) != 4 || item["id"] == nil || item["title"] == nil || item["updatedAt"] == nil ||
+			item["running"] != (item["id"] == "session-2") {
+			t.Fatalf("unexpected session list item: %#v", item)
 		}
 	}
 
@@ -351,6 +354,7 @@ func TestLegacySessionListDoesNotLoadSessionDetails(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	defer server.runs.register("test-user", "session-1", nil)()
 	request := httptest.NewRequest(http.MethodGet, "/api/chat/sessions", nil)
 	setTestIdentity(request, "test-user")
 	recorder := httptest.NewRecorder()
@@ -364,7 +368,7 @@ func TestLegacySessionListDoesNotLoadSessionDetails(t *testing.T) {
 	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
 		t.Fatal(err)
 	}
-	if len(response.Sessions) != 1 || len(response.Sessions[0]) != 3 {
+	if len(response.Sessions) != 1 || len(response.Sessions[0]) != 4 || response.Sessions[0]["running"] != true {
 		t.Fatalf("sessions = %#v", response.Sessions)
 	}
 }

@@ -867,6 +867,7 @@ func (s *Server) listSessions(w http.ResponseWriter, request *http.Request) {
 			Source:    source,
 			Model:     item.Model,
 			UpdatedAt: formatSessionActivityTime(item.UpdatedAt),
+			Running:   s.sessionRunning(userID, item.ID),
 			Pinned:    item.Pinned, Archived: item.Archived, Unread: item.Unread,
 		})
 	}
@@ -890,7 +891,9 @@ func (s *Server) listAllSessions(w http.ResponseWriter, request *http.Request, u
 	}
 	items := make([]SessionListItem, 0, len(response.Sessions))
 	for _, value := range response.Sessions {
-		items = append(items, sessionListItem(value))
+		item := sessionListItem(value)
+		item.Running = s.sessionRunning(userID, item.ID)
+		items = append(items, item)
 	}
 	sort.SliceStable(items, func(i, j int) bool {
 		if items[i].UpdatedAt == items[j].UpdatedAt {
