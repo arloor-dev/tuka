@@ -2,6 +2,7 @@ package workspace_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"iter"
 	"os"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/arloor/tuka/daemon/internal/agentapp"
 	webtools "github.com/arloor/tuka/daemon/internal/tools"
+	"github.com/arloor/tuka/daemon/internal/turncontext"
 	"github.com/arloor/tuka/daemon/internal/workspace"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
@@ -131,6 +133,7 @@ func TestConcurrentTasksUseOwnWorkspaceForPromptFilesAndShell(t *testing.T) {
 type recordingSystemModel struct {
 	mu           sync.Mutex
 	instructions []string
+	contents     [][]*genai.Content
 	nextTool     *genai.FunctionCall
 }
 
@@ -149,6 +152,7 @@ func (m *recordingSystemModel) GenerateContent(_ context.Context, req *model.LLM
 		}
 		m.mu.Lock()
 		m.instructions = append(m.instructions, sb.String())
+		m.contents = append(m.contents, req.Contents)
 		call := m.nextTool
 		m.nextTool = nil
 		m.mu.Unlock()
@@ -170,6 +174,17 @@ func TestWorkspaceRootMovedByToolAndRestored(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(extra, "AGENTS.md"), []byte("extra-rule"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	skillDir := filepath.Join(extra, ".agents", "skills", "fixture")
+	if err := os.MkdirAll(skillDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("---\nname: fixture\ndescription: extra-skill\n---\nbody"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	input, err := plugin.New(plugin.Config{Name: "input", OnUserMessageCallback: turncontext.MarkInput})
+	if err != nil {
 		t.Fatal(err)
 	}
 	sessions := session.InMemoryService()
@@ -200,7 +215,7 @@ func TestWorkspaceRootMovedByToolAndRestored(t *testing.T) {
 		t.Fatal(err)
 	}
 	r, err := runner.New(runner.Config{AppName: "move_test", Agent: a, SessionService: sessions,
-		AutoCreateSession: true, PluginConfig: runner.PluginConfig{Plugins: []*plugin.Plugin{ws}}})
+		AutoCreateSession: true, PluginConfig: runner.PluginConfig{Plugins: []*plugin.Plugin{input, ws}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -214,24 +229,49 @@ func TestWorkspaceRootMovedByToolAndRestored(t *testing.T) {
 	}
 	run(runner.WithStateDelta(map[string]any{workspace.RootsKey: []any{root, extra}}))
 	if len(rec.instructions) != 2 || !strings.Contains(rec.instructions[0], "extra-rule") ||
-		strings.Contains(rec.instructions[1], "extra-rule") || !strings.Contains(rec.instructions[1], "已跳过") {
-		t.Fatalf("unexpected instructions after move: %q", rec.instructions)
+		!strings.Contains(rec.instructions[0], "extra-skill") || rec.instructions[1] != rec.instructions[0] {
+		t.Fatal("moving an extra root changed the frozen instructions or skill catalog")
+	}
+	moved := rec.contents[1]
+	last := moved[len(moved)-1]
+	if len(moved) < 3 || moved[len(moved)-2].Parts[0].FunctionResponse == nil || last.Role != genai.RoleUser ||
+		!strings.Contains(last.Parts[0].Text, fmt.Sprintf("unavailable=[%q]", extra)) ||
+		!strings.Contains(last.Parts[0].Text, "not a user request") {
+		t.Fatal("missing workspace notice immediately after tool result")
 	}
 	run()
-	if rec.instructions[2] != rec.instructions[1] {
-		t.Fatal("retry changed the degraded snapshot")
+	if rec.instructions[2] != rec.instructions[0] || len(rec.contents[2]) != len(moved)+2 ||
+		rec.contents[2][len(moved)-1].Parts[0].Text != last.Parts[0].Text {
+		t.Fatal("unchanged availability duplicated or lost the notice on replay")
 	}
 	if err := os.Rename(filepath.Join(root, "moved"), extra); err != nil {
 		t.Fatal(err)
 	}
 	run()
-	if rec.instructions[3] != rec.instructions[0] {
-		t.Fatal("restored binding not picked up")
+	raw := rec.contents[3]
+	ordered := turncontext.ForModel(raw)
+	n := len(raw)
+	if rec.instructions[3] != rec.instructions[0] || raw[n-2].Parts[0].Text != "continue" ||
+		!strings.Contains(ordered[n-2].Parts[0].Text, fmt.Sprintf("Restored: %q", extra)) || ordered[n-1].Parts[0].Text != "continue" {
+		t.Fatal("restoration should only precede the new input in the model view")
 	}
 	rec.nextTool = &genai.FunctionCall{ID: "patch", Name: "apply_patch", Args: map[string]any{"patch": "*** Begin Patch\n*** Add File: marker.txt\n+ok\n*** End Patch"}}
-	run(runner.WithStateDelta(map[string]any{workspace.RootsKey: []string{filepath.Join(root, "missing"), root}}))
+	primary := filepath.Join(root, "missing")
+	run(runner.WithStateDelta(map[string]any{workspace.RootsKey: []string{primary, root}}))
 	if b, err := os.ReadFile(filepath.Join(root, "marker.txt")); err != nil || string(b) != "ok\n" {
 		t.Fatalf("patch did not use first available root: %q, %v", b, err)
+	}
+	initial := turncontext.ForModel(rec.contents[4])
+	if !strings.Contains(initial[len(initial)-2].Parts[0].Text, fmt.Sprintf("cwd=%q", root)) || strings.Contains(rec.instructions[4], primary) {
+		t.Fatal("initial missing root should be reported separately from the frozen prompt")
+	}
+	if err := os.Mkdir(primary, 0700); err != nil {
+		t.Fatal(err)
+	}
+	run()
+	restored := turncontext.ForModel(rec.contents[6])
+	if !strings.Contains(restored[len(restored)-2].Parts[0].Text, fmt.Sprintf("cwd=%q", primary)) || rec.instructions[6] != rec.instructions[4] {
+		t.Fatal("primary root restoration should update the cwd without rewriting the prompt")
 	}
 }
 
@@ -344,5 +384,43 @@ func TestWorkspaceSnapshotFreezesPromptAndSkillsUntilCompactionOrRootChange(t *t
 	runTurn("turn4", runner.WithStateDelta(map[string]any{workspace.RootsKey: []string{root2}}))
 	if !strings.Contains(rec.instructions[3], "rule-root2") || strings.Contains(rec.instructions[3], "rule-v2") {
 		t.Fatalf("turn 4 after root change did not refresh snapshot: %q", rec.instructions[3])
+	}
+}
+
+func TestLegacySnapshotKeepsPrefixWhenAdditionalRootDisappears(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bound := []string{root, filepath.Join(root, "missing")}
+	legacy, err := json.Marshal(map[string]any{"roots": bound, "prompt": "frozen legacy instructions"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessions := session.InMemoryService()
+	loader := workspace.Loader{Fallback: root}
+	ws, err := loader.Plugin(sessions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := &recordingSystemModel{}
+	a, err := llmagent.New(llmagent.Config{Name: "legacy", Model: rec, BeforeModelCallbacks: []llmagent.BeforeModelCallback{loader.BeforeModel}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := runner.New(runner.Config{AppName: "legacy", Agent: a, SessionService: sessions,
+		AutoCreateSession: true, PluginConfig: runner.PluginConfig{Plugins: []*plugin.Plugin{ws}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := map[string]any{workspace.RootsKey: bound, "_tukeWorkspaceContextV1": string(legacy)}
+	for _, err := range r.Run(t.Context(), "u", "s", genai.NewContentFromText("continue", genai.RoleUser), agent.RunConfig{}, runner.WithStateDelta(state)) {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(rec.instructions) != 1 || !strings.Contains(rec.instructions[0], "frozen legacy instructions") || len(rec.contents[0]) != 2 ||
+		!strings.Contains(rec.contents[0][1].Parts[0].Text, "[Tuka workspace update") {
+		t.Fatal("upgrading the snapshot rewrote the system prompt or missed a root transition")
 	}
 }

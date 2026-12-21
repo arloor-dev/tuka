@@ -589,8 +589,10 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 				}
 				return guard.TryAcquireBackgroundCommit(cfg.AppName, userID, sessionID)
 			},
-			ResolveModel:    resolveCompactionTarget,
-			ShouldSkipEvent: func(ev *session.Event) bool { return mcpclient.IsSnapshot(ev) || usermemory.IsSnapshot(ev) },
+			ResolveModel: resolveCompactionTarget,
+			ShouldSkipEvent: func(ev *session.Event) bool {
+				return mcpclient.IsSnapshot(ev) || usermemory.IsSnapshot(ev) || workspace.IsSnapshot(ev)
+			},
 			OnCompacted: func(evt contextcompact.IdleCompactedEvent) {
 				eventHub.PublishForUser(evt.UserID, "session_updated", map[string]any{
 					"sessionId":    evt.SessionID,
@@ -1045,7 +1047,7 @@ func buildIdleEstimateRequest(modelName, instruction string, toolDecls []*genai.
 	}
 	contents := make([]*genai.Content, 0, len(events))
 	for _, ev := range events {
-		if ev == nil || ev.Partial || ev.Content == nil || mcpclient.IsSnapshot(ev) || usermemory.IsSnapshot(ev) {
+		if ev == nil || ev.Partial || ev.Content == nil || mcpclient.IsSnapshot(ev) || usermemory.IsSnapshot(ev) || workspace.IsSnapshot(ev) {
 			continue
 		}
 		contents = append(contents, ev.Content)

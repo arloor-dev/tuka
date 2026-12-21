@@ -22,7 +22,7 @@ func AfterCompaction(loader workspace.Loader, sessions session.Service, skills *
 		if err != nil {
 			return err
 		}
-		old, current, err := loader.EnsureSessionSnapshot(ic, sessions)
+		old, current, err := loader.EnsureSessionSnapshot(ic, sessions, req)
 		if err != nil {
 			return err
 		}

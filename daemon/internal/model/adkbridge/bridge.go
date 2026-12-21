@@ -31,6 +31,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/hitl"
 	tukamodel "github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/model/contextusage"
+	"github.com/arloor/tuka/daemon/internal/turncontext"
 )
 
 const DisplaySafeThinkingSummaryMetadataKey = "eventview.display_safe_thinking_summary"
@@ -1309,7 +1310,8 @@ func (b *Bridge) prepare(ctx context.Context, request *model.LLMRequest) (*model
 	} else if normalized.Model == "" || normalized.Model == b.Name() {
 		normalized.Model = defaultModel
 	}
-	normalized.Contents = normalizeToolHistory(request.Contents, b.Backend != nil && b.Backend.ID() == "gemini")
+	// Keep request in ADK storage order for compaction's append-only check.
+	normalized.Contents = normalizeToolHistory(turncontext.ForModel(request.Contents), b.Backend != nil && b.Backend.ID() == "gemini")
 	// ADK 2.10 delegates continuation to providers. Never modify shared history.
 	for _, tail := range slices.Backward(normalized.Contents) {
 		if tail == nil || len(tail.Parts) == 0 {

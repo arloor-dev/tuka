@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -43,7 +44,7 @@ func TestMCPChatRoundTrip(t *testing.T) {
 		handler.ServeHTTP(w, r)
 	}))
 	defer ts.Close()
-	var declarations string
+	var declarations, firstPrefix string
 	transport := idleModelTransport(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/models") {
 			fmt.Fprint(w, `{"data":[{"id":"fixture"}]}`)
@@ -67,6 +68,24 @@ func TestMCPChatRoundTrip(t *testing.T) {
 				t.Error("unstable tool declarations")
 			}
 			raw := string(req.Input)
+			memory, first := strings.Index(raw, "[Tuka memory snapshot"), strings.Index(raw, "first-input-fixture")
+			if memory < 0 || first <= memory || strings.Count(raw, "[Tuka memory snapshot") != 1 || strings.Contains(raw, "tuka.turn.") {
+				t.Errorf("step %d: memory=%d first=%d or leaked markers", step, memory, first)
+			}
+			if step == 1 {
+				firstPrefix = strings.TrimSuffix(raw, "]")
+			} else {
+				catalog, status, next := strings.Index(raw, "[MCP server catalog"), strings.Index(raw, "[Tuka workspace update"), strings.Index(raw, "next-input-fixture")
+				if !strings.HasPrefix(raw, firstPrefix) || catalog <= first || status <= catalog || next <= status {
+					t.Errorf("step %d: prefix stable=%v first=%d catalog=%d status=%d next=%d", step, strings.HasPrefix(raw, firstPrefix), first, catalog, status, next)
+				}
+				if step <= 4 && strings.Count(raw, "[Tuka workspace update") != 1 {
+					t.Errorf("step %d: workspace update missing or duplicated", step)
+				}
+				if step == 5 && (strings.Count(raw, "[Tuka workspace update") != 2 || strings.Index(raw, "Restored:") <= next || strings.Index(raw, "Restored:") >= strings.LastIndex(raw, "next-input-fixture")) {
+					t.Error("restoration did not precede the new input on replay")
+				}
+			}
 			if strings.Contains(raw, secret) {
 				t.Error("auth material reached model")
 			}
@@ -102,6 +121,7 @@ func TestMCPChatRoundTrip(t *testing.T) {
 	data := filepath.Join(root, "data")
 	id := "responses-" + strings.Repeat("a", 32)
 	app, e := Bootstrap(t.Context(), Config{DesktopManaged: true, AppName: "mcp-test", DataDir: data, ConfigPath: filepath.Join(data, "config.json"), Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Memory:     MemoryConfig{Enabled: true},
 		Isolation:  IsolationConfig{DatabasePath: filepath.Join(data, "test.db"), WorkspaceDir: filepath.Join(root, "workspace")},
 		HTTPClient: &http.Client{Transport: transport}, HTTP: HTTPConfig{InternalAPIKey: token, DefaultUserID: "local", DefaultModel: id},
 		Models: []ModelConfig{{ID: id, Provider: ProviderThirdPartyResponses, DisplayName: "fixture", Model: "fixture", BaseURL: "https://fixture.invalid/v1", APIKey: "fixture"}}})
@@ -116,7 +136,7 @@ func TestMCPChatRoundTrip(t *testing.T) {
 		rec := httptest.NewRecorder()
 		app.Handler.ServeHTTP(rec, r)
 		raw := rec.Body.String()
-		if strings.Contains(raw, secret) || strings.Contains(raw, "[MCP server catalog") {
+		if strings.Contains(raw, secret) || strings.Contains(raw, "[MCP server catalog") || strings.Contains(raw, "[Tuka workspace update") || strings.Contains(raw, "[Tuka memory snapshot") {
 			t.Fatal("private data in " + path)
 		}
 		if rec.Code != 200 {
@@ -124,7 +144,16 @@ func TestMCPChatRoundTrip(t *testing.T) {
 		}
 		return raw
 	}
-	first := do("POST", "run_sse", `{"message":"first"}`, "")
+	extra := t.TempDir()
+	var project struct{ Project struct{ ID string } }
+	body, _ := json.Marshal(map[string]any{"roots": []string{t.TempDir(), extra}})
+	if err := json.Unmarshal([]byte(do("POST", "projects", string(body), "")), &project); err != nil || project.Project.ID == "" {
+		t.Fatal("create test project", err)
+	}
+	first := do("POST", "run_sse", fmt.Sprintf(`{"message":"first-input-fixture","projectId":%q}`, project.Project.ID), "")
+	if err := os.Remove(extra); err != nil {
+		t.Fatal(err)
+	}
 	var info struct {
 		SessionID string `json:"sessionId"`
 	}
@@ -146,7 +175,7 @@ func TestMCPChatRoundTrip(t *testing.T) {
 	if json.Unmarshal([]byte(raw), &v) != nil || !v.Enabled || v.Count != 1 {
 		t.Fatal(raw)
 	}
-	msg := fmt.Sprintf(`{"message":"next","sessionId":%q}`, info.SessionID)
+	msg := fmt.Sprintf(`{"message":"next-input-fixture","sessionId":%q}`, info.SessionID)
 	result := do("POST", "run_sse", msg, "")
 	if !strings.Contains(result, "issue-42") || business.Load() != 1 || steps.Load() != 4 {
 		t.Fatalf("business=%d steps=%d %s", business.Load(), steps.Load(), result)
@@ -156,9 +185,12 @@ func TestMCPChatRoundTrip(t *testing.T) {
 		t.Fatal("invalid replay")
 	}
 	do("POST", "mcp/servers/github/disable", "", v.Revision)
+	if err := os.Mkdir(extra, 0700); err != nil {
+		t.Fatal(err)
+	}
 	before := requests.Load()
 	do("POST", "run_sse", msg, "")
-	if requests.Load() != before {
+	if steps.Load() != 5 || requests.Load() != before {
 		t.Error("ordinary continuation contacted service")
 	}
 }

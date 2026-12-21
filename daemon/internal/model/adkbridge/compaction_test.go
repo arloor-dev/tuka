@@ -20,6 +20,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/hitl"
 	tukamodel "github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/model/contextusage"
+	"github.com/arloor/tuka/daemon/internal/turncontext"
 	"github.com/arloor/tuka/daemon/internal/work"
 	"github.com/arloor/tuka/daemon/internal/workspace"
 	"github.com/glebarez/sqlite"
@@ -594,7 +595,7 @@ func TestFirstTurnFullRewriteResumesAfterToolWithoutSuffix(t *testing.T) {
 	if err := database.AutoMigrate(store); err != nil {
 		t.Fatal(err)
 	}
-	dir := t.TempDir()
+	dir, extra := t.TempDir(), t.TempDir()
 	loader := workspace.Loader{Fallback: dir}
 	wsPlugin, err := loader.Plugin(store)
 	if err != nil {
@@ -634,6 +635,9 @@ func TestFirstTurnFullRewriteResumesAfterToolWithoutSuffix(t *testing.T) {
 			}
 			return map[string]any{"content": strings.Repeat(payload, 2000)}, nil
 		}
+		if err := os.Remove(extra); err != nil {
+			return nil, err
+		}
 		if err := editWorkspace("v3"); err != nil {
 			return nil, err
 		}
@@ -671,9 +675,23 @@ func TestFirstTurnFullRewriteResumesAfterToolWithoutSuffix(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	input, err := plugin.New(plugin.Config{Name: "input", OnUserMessageCallback: turncontext.MarkInput,
+		BeforeRunCallback: func(ctx agent.InvocationContext) (*genai.Content, error) {
+			if ctx.UserContent().Parts[0].Text != task {
+				return nil, nil
+			}
+			e := session.NewEvent(ctx, "metadata-memory-"+ctx.InvocationID())
+			e.Author = ctx.Agent().Name()
+			e.Content = turncontext.BeforeInput(ctx.InvocationID(), "memory fixture")
+			return nil, store.AppendEvent(ctx, ctx.Session(), e)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	run, err := runner.New(runner.Config{
 		AppName: "testapp", Agent: root, SessionService: store, AutoCreateSession: true,
-		PluginConfig: runner.PluginConfig{Plugins: []*plugin.Plugin{wsPlugin}},
+		PluginConfig: runner.PluginConfig{Plugins: []*plugin.Plugin{input, wsPlugin}},
 		Compaction: compactionbridge.RunnerConfig(&compaction.Config{
 			TokenThreshold: main.CompactionThreshold, EventRetentionSize: 0, Summarizer: summarizer,
 		}),
@@ -681,13 +699,19 @@ func TestFirstTurnFullRewriteResumesAfterToolWithoutSuffix(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, err := range run.Run(work.Begin(t.Context(), nil), "user", "session", genai.NewContentFromText(task, genai.RoleUser), agent.RunConfig{MaxLLMCalls: 3}) {
+	for _, err := range run.Run(work.Begin(t.Context(), nil), "user", "session", genai.NewContentFromText(task, genai.RoleUser), agent.RunConfig{MaxLLMCalls: 3},
+		runner.WithStateDelta(map[string]any{workspace.RootsKey: []string{dir, extra}})) {
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
 	if reads != 2 || len(backend.requests) != 3 || len(summaryBackend.requests) != 1 {
 		t.Fatalf("main calls=%d, summary calls=%d; want 3 and 1", len(backend.requests), len(summaryBackend.requests))
+	}
+	for _, messages := range [][]tukamodel.Message{backend.requests[0].Messages, summaryBackend.request.Messages} {
+		if len(messages) < 3 || messages[1].Content != "memory fixture" || messages[2].Content != task {
+			t.Fatal("main and summary fork must share the same context-before-input prefix")
+		}
 	}
 	if !slices.ContainsFunc(summaryBackend.request.Messages, func(m tukamodel.Message) bool {
 		return m.Role == "tool" && strings.Contains(m.Content, payload)
@@ -746,6 +770,12 @@ func TestFirstTurnFullRewriteResumesAfterToolWithoutSuffix(t *testing.T) {
 			t.Errorf("resumed call %d has a stale or unstable workspace prefix", i+1)
 		}
 	}
+	// After the second tool moves a root, only the dynamic tail changes.
+	n := len(next.Messages)
+	if next.Messages[n-2].Role != "tool" || next.Messages[n-1].Role != "user" || !strings.Contains(next.Messages[n-1].Content, "[Tuka workspace update") ||
+		len(backend.requests[3].Messages) != n+2 || !reflect.DeepEqual(backend.requests[3].Messages[:n], next.Messages) {
+		t.Fatal("the post-tool notice was misplaced, duplicated or lost during SQLite replay")
+	}
 	if len(anomalies) != 0 {
 		t.Errorf("unexpected cache anomaly after foreground compaction: %s", anomalies[0].Code)
 	}
@@ -759,8 +789,8 @@ func TestFirstTurnFullRewriteResumesAfterToolWithoutSuffix(t *testing.T) {
 			snapshots++
 		}
 	}
-	if snapshots != 2 || len(summaryBackend.requests) != 1 {
-		t.Fatalf("got %d snapshots and %d summaries, want 2 and 1", snapshots, len(summaryBackend.requests))
+	if snapshots != 3 || len(summaryBackend.requests) != 1 {
+		t.Fatalf("got %d snapshots and %d summaries, want 3 and 1", snapshots, len(summaryBackend.requests))
 	}
 }
 

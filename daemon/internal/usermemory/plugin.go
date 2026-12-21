@@ -3,6 +3,7 @@ package usermemory
 import (
 	"strings"
 
+	"github.com/arloor/tuka/daemon/internal/turncontext"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/plugin"
 	"google.golang.org/adk/v2/session"
@@ -63,7 +64,7 @@ func (s *Service) beforeRun(ctx agent.InvocationContext) (*genai.Content, error)
 	}
 	event := session.NewEvent(ctx, "metadata-memory-"+ctx.InvocationID())
 	event.Author = ctx.Agent().Name()
-	event.Content = genai.NewContentFromText(snapshot, genai.RoleUser)
+	event.Content = turncontext.BeforeInput(ctx.InvocationID(), snapshot)
 	event.CustomMetadata = map[string]any{snapshotKey: ctx.InvocationID()}
 	if err := s.cfg.Sessions.AppendEvent(ctx, sess, event); err != nil {
 		s.cfg.Logger.Warn("memory snapshot append failed", "error", err)

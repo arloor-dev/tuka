@@ -1,7 +1,6 @@
 package workspace
 
 import (
-	"encoding/json"
 	"path/filepath"
 	"strings"
 
@@ -12,26 +11,14 @@ import (
 )
 
 func (l Loader) BeforeModel(ctx agent.Context, req *model.LLMRequest) (*model.LLMResponse, error) {
-	roots, err := ResolveRoots(SessionRoots(ctx.ReadonlyState(), l.Fallback), l.Denied)
-	if err != nil {
-		return nil, err
-	}
 	var prompt string
 	if snap, ok := loadSessionSnapshot(ctx.ReadonlyState()); ok {
-		// A tool may have moved a root since BeforeRun. Freeze the new view
-		// once instead of rediscovering instructions and skills on every step.
-		if !snap.matches(roots) {
-			snap = l.makeContextSnapshot(roots, snap.CompactionMark)
-			raw, err := json.Marshal(snap)
-			if err != nil {
-				return nil, err
-			}
-			if err := ctx.State().Set(contextSnapshotKey, string(raw)); err != nil {
-				return nil, err
-			}
-		}
 		prompt = snap.Prompt
 	} else {
+		roots, err := ResolveRoots(SessionRoots(ctx.ReadonlyState(), l.Fallback), l.Denied)
+		if err != nil {
+			return nil, err
+		}
 		prompt = l.LoadResolved(roots).Prompt()
 	}
 	if req.Config == nil {

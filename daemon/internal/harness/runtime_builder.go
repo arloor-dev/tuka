@@ -31,6 +31,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/subagentvision"
 	"github.com/arloor/tuka/daemon/internal/telemetry"
 	webtools "github.com/arloor/tuka/daemon/internal/tools"
+	"github.com/arloor/tuka/daemon/internal/turncontext"
 	"github.com/arloor/tuka/daemon/internal/work"
 	"github.com/arloor/tuka/daemon/internal/workspace"
 	"google.golang.org/adk/v2/agent"
@@ -218,11 +219,15 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 	if wsPluginErr != nil {
 		return nil, fmt.Errorf("configure workspace snapshot plugin: %w", wsPluginErr)
 	}
-	workPlugin, err := plugin.New(plugin.Config{Name: "tuka_work_restore", BeforeRunCallback: work.BeforeRun})
+	workPlugin, err := plugin.New(plugin.Config{
+		Name:                  "tuka_work_restore",
+		OnUserMessageCallback: turncontext.MarkInput,
+		BeforeRunCallback:     work.BeforeRun,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("configure work restore plugin: %w", err)
 	}
-	runnerPlugins = append(runnerPlugins, workPlugin, workspacePlugin)
+	runnerPlugins = append(runnerPlugins, workPlugin)
 	if app.memories != nil {
 		memoryPlugin, err := app.memories.Plugin()
 		if err != nil {
@@ -261,7 +266,7 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 	if err != nil {
 		return nil, err
 	}
-	runnerPlugins = append(runnerPlugins, mcpPlugin)
+	runnerPlugins = append(runnerPlugins, mcpPlugin, workspacePlugin)
 	remoteImageFetcher, runScreenshotDirs := b.images, b.screenshots
 	workerExecutable, controlRuns, eventHub, steerBroker, dataDir := b.workerExecutable, app.controlRuns, app.eventHub, b.steer, b.dataDir
 	browserTasks := make(map[string]*browseragent.TaskRunner)

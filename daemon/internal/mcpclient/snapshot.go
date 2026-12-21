@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/arloor/tuka/daemon/internal/turncontext"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/plugin"
 	"google.golang.org/adk/v2/session"
@@ -98,7 +99,7 @@ func (m *Manager) Plugin(sessions session.Service) (*plugin.Plugin, error) {
 		}
 		ev := session.NewEvent(ctx, "metadata-mcp-"+ctx.InvocationID())
 		ev.Author = ctx.Agent().Name()
-		ev.Content = genai.NewContentFromText(text, genai.RoleUser)
+		ev.Content = turncontext.BeforeInput(ctx.InvocationID(), text)
 		ev.CustomMetadata = map[string]any{snapshotKey: ctx.InvocationID()}
 		_ = sessions.AppendEvent(ctx, sess, ev)
 		return nil, nil

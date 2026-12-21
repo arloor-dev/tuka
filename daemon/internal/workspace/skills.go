@@ -37,7 +37,7 @@ func (s *localSkillSource) catalog(ctx context.Context, useFrozen bool) ([]Skill
 		return nil, err
 	}
 	if useFrozen && state != nil {
-		if snap, ok := loadSessionSnapshot(state); ok && snap.matches(roots) {
+		if snap, ok := loadSessionSnapshot(state); ok && snap.boundTo(SessionRoots(state, s.loader.Fallback)) {
 			return snap.toSkills(), nil
 		}
 	}
