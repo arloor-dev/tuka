@@ -1,6 +1,6 @@
 # 桌面端本机终端
 
-在聊天工作台的顶部选择 **终端**，或按 `Cmd + J`（Windows `Ctrl + J`）展开/收起。按 `Ctrl + Shift + 反引号`、终端内 `Cmd + T`（Windows `Ctrl + Shift + T`）或点 `＋` 新建标签。工作区目录旁的「内置」会在该目录新建标签，原外部终端按钮仍然可用。仅支持 Tuka 自管的 macOS / Windows 本机实例；外部 daemon（包括回环地址）、Direct、SSH 和 Relay 不能启动内置终端。加载失败时先刷新工作区。
+在聊天工作台的顶部选择 **终端**，或按 `Cmd + J`（Windows `Ctrl + J`）展开/收起。按 `Ctrl + Shift + 反引号` 或在新标签页点击「终端」新建终端标签（`Cmd + T` / Windows `Ctrl + T`、`Ctrl + Shift + T` 打开新的右侧边栏标签页）。工作区目录旁的「内置」会在该目录新建标签，原外部终端按钮仍然可用。仅支持 Tuka 自管的 macOS / Windows 本机实例；外部 daemon（包括回环地址）、Direct、SSH 和 Relay 不能启动内置终端。加载失败时先刷新工作区。
 
 **终端以当前用户身份运行，工作区只是启动目录，不是沙箱。** macOS 启动用户的登录交互 Shell，默认回退 `/bin/zsh`；Windows 从绝对 PATH 条目查找 `pwsh.exe`，否则使用系统 Windows PowerShell。启动时仅传递白名单环境；Shell 自己的配置和账户权限仍然生效。终端与 Agent 的一次性 `shell` 工具没有共享进程、环境或输入输出。
 
@@ -13,7 +13,7 @@
 
 ## 输入与联动
 
-网格聚焦时，`Esc`、`Ctrl+C`、`Ctrl+B`、`Tab` 交给终端；`Shift+PageUp/PageDown/Home/End` 或滚轮查看历史，输入回到底部。双击选词、三击选行，应用接管鼠标时按住 Shift 拖选。macOS 支持 `Cmd+C/V/W/T/K/A`（复制、粘贴、关闭、新建、清屏、全选）、`Cmd+1..8` / `Cmd+9`（末标签） / `Cmd+Shift+[/]` / `Ctrl+Tab` 切换标签、`Cmd+Shift+L` 引用选区、`Option+Left/Right/Backspace` 按词移动/删除与 `Cmd+Left/Right/Backspace` 行编辑；Windows 支持 `Ctrl+Shift+C/V/W/T/K/A/L` 与 `Ctrl+Tab` 切换标签。空闲 Shell 关闭时直接关闭，仅在存在活跃前台子进程或备用屏幕时二次确认。
+网格聚焦时，`Esc`、`Ctrl+C`、`Ctrl+B`、`Tab` 交给终端；`Shift+PageUp/PageDown/Home/End` 或滚轮查看历史，输入回到底部。双击选词、三击选行，应用接管鼠标时按住 Shift 拖选。macOS 支持 `Cmd+C/V/W/K/A`（复制、粘贴、关闭、清屏、全选）、`Cmd+1..8` / `Cmd+9`（末标签） / `Cmd+Shift+[/]` / `Ctrl+Tab` 切换标签、`Cmd+Shift+L` 引用选区、`Option+Left/Right/Backspace` 按词移动/删除与 `Cmd+Left/Right/Backspace` 行编辑；Windows 支持 `Ctrl+Shift+C/V/W/K/A/L` 与 `Ctrl+Tab` 切换标签；`Cmd+T`（Windows `Ctrl+T` / 终端内 `Ctrl+Shift+T`）打开新的右侧边栏标签页。空闲 Shell 关闭时直接关闭，仅在存在活跃前台子进程或备用屏幕时二次确认。
 
 - 选中文本后点「引用到对话」、使用右键菜单或按 `Cmd+Shift+L`（Windows `Ctrl+Shift+L`）。最多 32 KiB，只追加到当前草稿，不提交。发送前请检查敏感信息。
 - 已结束的 Shell 工具卡片和已闭合的 Shell 代码块可以「发送到终端」。仅打开可编辑预览，不启动 Shell，也不写入。工具的工作目录是提示，不会自动 `cd`。在标签条选择目标；没有标签时先新建。检查目标程序后再按「粘入当前终端」或 `Cmd+Enter`（Windows `Ctrl+Enter`），按 `Esc` 丢弃。编辑器里的 Enter 只是换行。

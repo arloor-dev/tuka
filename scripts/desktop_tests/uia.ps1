@@ -13,7 +13,7 @@ if ($Terminal) {
         $windows = $element::RootElement.FindAll([System.Windows.Automation.TreeScope]::Children, $owner)
         if ($windows.Count -eq 1) {
             $missing = @()
-            foreach ($name in @('grid', 'panel', 'paste', 'quote', 'new', 'tab.1', 'close.1')) {
+            foreach ($name in @('grid', 'panel', 'paste')) {
                 $byId = New-Object System.Windows.Automation.PropertyCondition($element::AutomationIdProperty, "tuka.terminal.$name")
                 $node = $windows[0].FindFirst($scope, $byId)
                 if (!$node) { $missing += $name }

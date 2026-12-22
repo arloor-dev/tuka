@@ -26,7 +26,6 @@ use std::{
 
 pub enum Command {
     Close,
-    NewTab,
     Clear,
     SelectTab(usize),
     SwitchTab(isize),

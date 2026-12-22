@@ -31,8 +31,8 @@ use crate::sidecar::SidecarManager;
 use crate::tray::{TrayCommand, TrayHandle, setup_tray};
 use crate::ui::app_shell::{
     CancelRun, CloseInspector, CloseWorkbenchTab, FocusTaskSearch, NavigateBack, NavigateForward,
-    NewSideChat, NewTask, OpenSettings, SaveDocument, ToggleInspector, ToggleOverview,
-    ToggleSidebar, TukaApp, WindowReopenState,
+    NewSideChat, NewTask, NewWorkbenchTab, OpenSettings, SaveDocument, ToggleInspector,
+    ToggleOverview, ToggleSidebar, TukaApp, WindowReopenState,
 };
 use crate::updater::{UpdateManager, UpdatePhase, UpdateSettings};
 use gpui::{
@@ -1819,6 +1819,7 @@ fn macos_key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-w", CloseToTray, Some(CLOSE_WINDOW_CONTEXT)),
         KeyBinding::new("cmd-w", CloseWorkbenchTab, Some(WORKBENCH_NON_TERMINAL)),
         KeyBinding::new("ctrl-w", CloseWorkbenchTab, Some(WORKBENCH_NON_TERMINAL)),
+        KeyBinding::new("cmd-t", NewWorkbenchTab, Some("Tuka")),
         #[cfg(target_os = "macos")]
         KeyBinding::new("ctrl-cmd-f", ToggleFullscreen, None),
         KeyBinding::new("cmd-n", NewTask, Some(NON_TERMINAL)),
@@ -1842,6 +1843,8 @@ fn non_macos_key_bindings() -> Vec<KeyBinding> {
     const WORKBENCH_NON_TERMINAL: &str = "RightWorkbench && !Terminal";
     vec![
         KeyBinding::new("ctrl-w", CloseWorkbenchTab, Some(WORKBENCH_NON_TERMINAL)),
+        KeyBinding::new("ctrl-t", NewWorkbenchTab, Some("Tuka && !Terminal")),
+        KeyBinding::new("ctrl-shift-t", NewWorkbenchTab, Some("Tuka")),
         KeyBinding::new("ctrl-n", NewTask, Some(NON_TERMINAL)),
         KeyBinding::new("ctrl-b", ToggleSidebar, Some(NON_TERMINAL)),
         KeyBinding::new("ctrl-k", FocusTaskSearch, Some(NON_TERMINAL)),
@@ -1922,8 +1925,8 @@ mod keybinding_tests {
     fn macos_and_non_macos_key_bindings_parse_cleanly_including_right_sidebar_shortcuts() {
         let mac = macos_key_bindings();
         let win = non_macos_key_bindings();
-        assert_eq!(mac.len(), if cfg!(target_os = "macos") { 17 } else { 14 });
-        assert_eq!(win.len(), 13);
+        assert_eq!(mac.len(), if cfg!(target_os = "macos") { 18 } else { 15 });
+        assert_eq!(win.len(), 15);
         {
             use gpui::Action as _;
             assert!(mac.iter().any(|b| {
@@ -2049,6 +2052,7 @@ mod keybinding_tests {
         let terminal_pty = ctx(&["Tuka", "RightWorkbench", "TerminalPanel", "Terminal"]);
 
         let close_tab = Some(CloseWorkbenchTab.name().to_string());
+        let new_tab = Some(NewWorkbenchTab.name().to_string());
 
         #[cfg(target_os = "macos")]
         assert_eq!(
@@ -2064,6 +2068,18 @@ mod keybinding_tests {
         assert_eq!(resolved_action(&mac_map, "cmd-w", &terminal_pty), None);
         assert_eq!(resolved_action(&mac_map, "ctrl-w", &terminal_pty), None);
 
+        // macOS Cmd+T opens a new right-sidebar tab from anywhere in Tuka, including inside Terminal.
+        for stack in [
+            &main_chat,
+            &workbench,
+            &workbench_input,
+            &terminal_panel,
+            &terminal_editor,
+            &terminal_pty,
+        ] {
+            assert_eq!(resolved_action(&mac_map, "cmd-t", stack), new_tab);
+        }
+
         let mut win_map = Keymap::default();
         win_map.add_bindings(non_macos_key_bindings());
 
@@ -2072,6 +2088,21 @@ mod keybinding_tests {
             assert_eq!(resolved_action(&win_map, "ctrl-w", stack), close_tab);
         }
         assert_eq!(resolved_action(&win_map, "ctrl-w", &terminal_pty), None);
+
+        // Windows/Linux Ctrl+T opens a new right-sidebar tab outside PTY (^T stays intact in PTY);
+        // Ctrl+Shift+T opens a new right-sidebar tab from anywhere, including inside PTY.
+        for stack in [
+            &main_chat,
+            &workbench,
+            &workbench_input,
+            &terminal_panel,
+            &terminal_editor,
+        ] {
+            assert_eq!(resolved_action(&win_map, "ctrl-t", stack), new_tab);
+            assert_eq!(resolved_action(&win_map, "ctrl-shift-t", stack), new_tab);
+        }
+        assert_eq!(resolved_action(&win_map, "ctrl-t", &terminal_pty), None);
+        assert_eq!(resolved_action(&win_map, "ctrl-shift-t", &terminal_pty), new_tab);
     }
 
     #[test]

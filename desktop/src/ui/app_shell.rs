@@ -123,6 +123,7 @@ actions!(
         ToggleOverview,
         NewSideChat,
         CloseInspector,
+        NewWorkbenchTab,
         CloseWorkbenchTab,
         OpenSettings,
         NavigateBack,
@@ -20477,6 +20478,9 @@ impl Render for TukaApp {
             }))
             .on_action(cx.listener(|this, _: &ToggleInspector, window, cx| {
                 this.toggle_workbench(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NewWorkbenchTab, window, cx| {
+                this.open_new_workbench_tab(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleOverview, window, cx| {
                 this.toggle_overview(window, cx);

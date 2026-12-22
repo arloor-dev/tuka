@@ -29,6 +29,7 @@ pub(super) enum WorkbenchTabKind {
         call_id: String,
         is_browser: bool,
     },
+    GitChanges,
     GitDiff {
         repo_root: String,
         path: String,
@@ -580,7 +581,12 @@ impl TukaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.active_page != ActivePage::Chat || window.has_active_dialog(cx) {
+            return;
+        }
         self.ensure_workbench_responsive();
+        self.terminal.detach(cx);
+        self.terminal.focus = None;
         if let Some(existing) = self
             .right_wb
             .tabs
@@ -597,6 +603,7 @@ impl TukaApp {
             });
             self.right_wb.active_tab_id = Some(id);
         }
+        self.scroll_active_workbench_tab_into_view();
         self.refresh_quick_files("", cx);
         self.right_wb
             .new_tab_search
@@ -651,6 +658,11 @@ impl TukaApp {
                     .new_tab_search
                     .focus_handle(cx)
                     .focus(window, cx);
+            }
+            WorkbenchTabKind::GitChanges => {
+                self.terminal.detach(cx);
+                self.refresh_git_status(cx);
+                self.right_wb.focus_handle.focus(window, cx);
             }
             _ => {
                 self.terminal.detach(cx);
@@ -1111,7 +1123,130 @@ impl TukaApp {
         }
     }
 
-    // ==================== Git Diff Tab ====================
+    // ==================== Git Changes & Diff Tab ====================
+
+    fn git_diff_tab_title(&self, repo: &str, rel: &str) -> String {
+        let is_submodule_pointer = normalized_git_repos(&self.git_status).iter().any(|r| {
+            r.is_submodule && r.parent_root == repo && r.submodule_rel_path == rel
+        });
+        if is_submodule_pointer {
+            format!("子模块 · {}", short_file_name(rel))
+        } else {
+            format!("变更 · {}", short_file_name(rel))
+        }
+    }
+
+    pub(super) fn open_git_changes_tab(&mut self, cx: &mut Context<Self>) {
+        if let Some(existing) = self
+            .right_wb
+            .tabs
+            .iter()
+            .find(|t| matches!(t.kind, WorkbenchTabKind::GitChanges))
+        {
+            let id = existing.id.clone();
+            self.ensure_workbench_responsive();
+            self.right_wb.active_tab_id = Some(id);
+            self.scroll_active_workbench_tab_into_view();
+            self.refresh_git_status(cx);
+            cx.notify();
+            return;
+        }
+        let tab_id = self.right_wb.alloc_tab_id("changes");
+        self.insert_or_replace_new_tab(WorkbenchTab {
+            id: tab_id,
+            title: "变更".to_string(),
+            kind: WorkbenchTabKind::GitChanges,
+        });
+        self.refresh_git_status(cx);
+        cx.notify();
+    }
+
+    pub(super) fn open_git_diff_from_changes_tab(
+        &mut self,
+        tab_id: &str,
+        repo_root: String,
+        rel_path: String,
+        cx: &mut Context<Self>,
+    ) {
+        let rel = rel_path.trim().replace('\\', "/");
+        if rel.is_empty() {
+            return;
+        }
+        let repo = repo_root.trim().to_string();
+        let title = self.git_diff_tab_title(&repo, &rel);
+
+        // Reuse an already-open tab for the exact same file.
+        if let Some(existing) = self.right_wb.tabs.iter().find(|t| {
+            matches!(
+                &t.kind,
+                WorkbenchTabKind::GitDiff { repo_root: r, path: p, .. }
+                    if r == &repo && p == &rel
+            )
+        }) {
+            let id = existing.id.clone();
+            self.ensure_workbench_responsive();
+            self.right_wb.active_tab_id = Some(id);
+            self.scroll_active_workbench_tab_into_view();
+            self.fetch_git_diff_for_tab(repo, rel, cx);
+            cx.notify();
+            return;
+        }
+
+        // Drill down in-place inside the Changes tab.
+        if let Some(tab) = self.right_wb.tabs.iter_mut().find(|t| {
+            t.id == tab_id && matches!(t.kind, WorkbenchTabKind::GitChanges)
+        }) {
+            tab.title = title;
+            tab.kind = WorkbenchTabKind::GitDiff {
+                repo_root: repo.clone(),
+                path: rel.clone(),
+                preview: true,
+            };
+            let id = tab.id.clone();
+            self.ensure_workbench_responsive();
+            self.right_wb.active_tab_id = Some(id);
+            self.scroll_active_workbench_tab_into_view();
+            self.fetch_git_diff_for_tab(repo, rel, cx);
+            cx.notify();
+            return;
+        }
+
+        self.open_git_diff_tab(repo, rel, false, cx);
+    }
+
+    pub(super) fn return_to_git_changes_list(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        let is_preview = self.right_wb.tabs.iter().any(|t| {
+            t.id == tab_id && matches!(t.kind, WorkbenchTabKind::GitDiff { preview: true, .. })
+        });
+        if is_preview {
+            if let Some(existing) = self
+                .right_wb
+                .tabs
+                .iter()
+                .find(|t| t.id != tab_id && matches!(t.kind, WorkbenchTabKind::GitChanges))
+            {
+                let existing_id = existing.id.clone();
+                self.ensure_workbench_responsive();
+                self.right_wb.active_tab_id = Some(existing_id);
+                self.scroll_active_workbench_tab_into_view();
+                self.refresh_git_status(cx);
+                cx.notify();
+                return;
+            }
+            if let Some(tab) = self.right_wb.tabs.iter_mut().find(|t| t.id == tab_id) {
+                tab.title = "变更".to_string();
+                tab.kind = WorkbenchTabKind::GitChanges;
+                let id = tab.id.clone();
+                self.ensure_workbench_responsive();
+                self.right_wb.active_tab_id = Some(id);
+                self.scroll_active_workbench_tab_into_view();
+                self.refresh_git_status(cx);
+                cx.notify();
+                return;
+            }
+        }
+        self.open_git_changes_tab(cx);
+    }
 
     pub(super) fn open_git_diff_tab(
         &mut self,
@@ -1125,16 +1260,7 @@ impl TukaApp {
             return;
         }
         let repo = repo_root.trim().to_string();
-        let is_submodule_pointer = normalized_git_repos(&self.git_status).iter().any(|r| {
-            r.is_submodule
-                && r.parent_root == repo
-                && r.submodule_rel_path == rel
-        });
-        let title = if is_submodule_pointer {
-            format!("子模块 · {}", short_file_name(&rel))
-        } else {
-            format!("变更 · {}", short_file_name(&rel))
-        };
+        let title = self.git_diff_tab_title(&repo, &rel);
 
         // Reuse already pinned exact match first
         if let Some(existing) = self.right_wb.tabs.iter().find(|t| {
@@ -2415,7 +2541,39 @@ impl TukaApp {
     pub(super) fn render_overview_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let card_border = crate::ui::theme::subtle_card_border(self.is_dark);
-        div()
+        let (_, _, wb_width) = self.right_pane_widths();
+        let expanded = self.right_wb.workbench_expanded;
+
+        let popover = v_flex()
+            .id("overview-popover")
+            .accessibility_id("tuka.overview.popover")
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .absolute()
+            .top(if expanded { px(48.) } else { px(12.) })
+            .right(px(12.))
+            .w(px(330.))
+            .max_w(gpui::relative(0.95))
+            .max_h(px(560.))
+            .rounded(px(14.))
+            .border_1()
+            .border_color(card_border)
+            .bg(theme.popover)
+            .shadow_lg()
+            .overflow_hidden()
+            .child(
+                div()
+                    .id("overview-popover-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .p_3()
+                    .child(self.render_overview_sections(cx)),
+            );
+
+        let backdrop = h_flex()
             .id("overview-popover-backdrop")
             .absolute()
             .inset_0()
@@ -2426,36 +2584,22 @@ impl TukaApp {
                     this.sync_inspector_visible_compat();
                     cx.notify();
                 }),
-            )
-            .child(
-                v_flex()
-                    .id("overview-popover")
-                    .accessibility_id("tuka.overview.popover")
-                    .occlude()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .absolute()
-                    .top(px(48.))
-                    .right(px(12.))
-                    .w(px(330.))
-                    .max_h(px(560.))
-                    .rounded(px(14.))
-                    .border_1()
-                    .border_color(card_border)
-                    .bg(theme.popover)
-                    .shadow_lg()
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .id("overview-popover-scroll")
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scrollbar()
-                            .p_3()
-                            .child(self.render_overview_sections(cx)),
-                    ),
-            )
+            );
+
+        if expanded {
+            backdrop.child(popover)
+        } else {
+            backdrop
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .child(popover),
+                )
+                .child(div().flex_shrink_0().w(px(wb_width)).h_full())
+        }
     }
 
     fn render_overview_sections(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3177,7 +3321,9 @@ impl TukaApp {
                         IconName::Laptop
                     }
                 }
-                WorkbenchTabKind::GitDiff { .. } => IconName::FileDiff,
+                WorkbenchTabKind::GitChanges | WorkbenchTabKind::GitDiff { .. } => {
+                    IconName::FileDiff
+                }
                 WorkbenchTabKind::Context => IconName::Layers,
             };
             let is_preview = matches!(
@@ -3200,11 +3346,28 @@ impl TukaApp {
                 WorkbenchTabKind::Terminal { session_id } => self
                     .terminal_session_display_title(*session_id, cx)
                     .unwrap_or_else(|| tab.title.clone()),
+                WorkbenchTabKind::GitChanges => {
+                    let count = total_git_change_count(&self.git_status);
+                    if count > 0 {
+                        format!("变更 ({count})")
+                    } else {
+                        "变更".to_string()
+                    }
+                }
                 _ => tab.title.clone(),
+            };
+            let tab_tooltip = match &tab.kind {
+                WorkbenchTabKind::Terminal { session_id } => {
+                    self.terminal_session_tooltip(*session_id, cx)
+                }
+                _ => None,
             };
 
             let mut pill = h_flex()
                 .id(named_id(format!("wb-tab:{}", tab.id)))
+                .when_some(tab_tooltip, |el, tip| {
+                    el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                })
                 .flex_shrink_0()
                 .h(px(30.))
                 .pl_2()
@@ -3279,7 +3442,11 @@ impl TukaApp {
                     .accessibility_id("tuka.workbench.new-tab")
                     .ghost()
                     .xsmall()
-                    .tooltip("新标签页")
+                    .tooltip(if cfg!(target_os = "macos") {
+                        "新标签页 (⌘T)"
+                    } else {
+                        "新标签页 (Ctrl+T)"
+                    })
                     .icon(Icon::new(IconName::Plus).xsmall())
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.open_new_workbench_tab(window, cx);
@@ -3527,12 +3694,13 @@ impl TukaApp {
             } => self
                 .render_subagent_tab_body(&session_id, &invocation_id, &call_id, cx)
                 .into_any_element(),
+            WorkbenchTabKind::GitChanges => self
+                .render_workbench_git_changes_tab(&active.id, cx)
+                .into_any_element(),
             WorkbenchTabKind::GitDiff {
-                repo_root,
-                path,
-                preview,
+                repo_root, path, ..
             } => self
-                .render_git_diff_tab(&active.id, &repo_root, &path, preview, cx)
+                .render_git_diff_tab(&active.id, &repo_root, &path, cx)
                 .into_any_element(),
             WorkbenchTabKind::Context => self.render_context_tab(cx).into_any_element(),
         }
@@ -3552,18 +3720,6 @@ impl TukaApp {
         let hover_bg = theme.accent.opacity(0.75);
         let repos = normalized_git_repos(&self.git_status);
         let dirty_count: usize = repos.iter().map(repo_change_count).sum();
-        let first_dirty: Option<(String, String)> = repos.iter().find_map(|r| {
-            if let Some(f) = r.files.first() {
-                Some((r.root.clone(), f.path.clone()))
-            } else if r.pointer_change.is_some()
-                && !r.parent_root.is_empty()
-                && !r.submodule_rel_path.is_empty()
-            {
-                Some((r.parent_root.clone(), r.submodule_rel_path.clone()))
-            } else {
-                None
-            }
-        });
 
         let quick_card = |id: &'static str,
                           icon: IconName,
@@ -3735,7 +3891,7 @@ impl TukaApp {
                                     .child(
                                         quick_card("wb-quick-term", IconName::Terminal, "终端", term_hint)
                                             .on_click(cx.listener(|this, _, window, cx| {
-                                                this.show_terminal(None, false, window, cx);
+                                                this.show_terminal(None, true, window, cx);
                                             })),
                                     )
                                     .child(
@@ -3760,12 +3916,8 @@ impl TukaApp {
                                                 "工作区干净".to_string()
                                             },
                                         )
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            if let Some((repo, path)) = first_dirty.clone() {
-                                                this.open_git_diff_tab(repo, path, false, cx);
-                                            } else {
-                                                this.toggle_overview(window, cx);
-                                            }
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.open_git_changes_tab(cx);
                                         })),
                                     )
                                     .child(
@@ -4410,6 +4562,567 @@ impl TukaApp {
             .into_any_element()
     }
 
+    // ==================== Tab Body: Git Changes List ====================
+
+    fn render_workbench_git_changes_tab(
+        &self,
+        tab_id: &str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        let card_border = crate::ui::theme::subtle_card_border(self.is_dark);
+        let hover_bg = theme.accent.opacity(0.65);
+        let repos = normalized_git_repos(&self.git_status);
+        let dirty_count: usize = repos.iter().map(repo_change_count).sum();
+        let total_added: i32 = repos.iter().map(|r| r.total_added).sum();
+        let total_removed: i32 = repos.iter().map(|r| r.total_removed).sum();
+        let multi_repo = repos.len() > 1;
+        let review_disabled = self.current_vm.running || self.models.is_empty();
+
+        let toolbar = h_flex()
+            .h(px(36.))
+            .px_3()
+            .flex_shrink_0()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .border_b_1()
+            .border_color(theme.border.opacity(0.75))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(theme.foreground)
+                            .truncate()
+                            .child(if multi_repo && dirty_count > 0 {
+                                format!("变更文件（{dirty_count} · {} 个仓库）", repos.len())
+                            } else if dirty_count > 0 {
+                                format!("变更文件（{dirty_count}）")
+                            } else if multi_repo {
+                                format!("变更文件（{} 个仓库）", repos.len())
+                            } else {
+                                "变更文件".to_string()
+                            }),
+                    )
+                    .when(total_added > 0 || total_removed > 0, |el| {
+                        el.child(
+                            h_flex()
+                                .gap_1()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .font_family(theme.mono_font_family.clone())
+                                .when(total_added > 0, |s| {
+                                    s.child(
+                                        div()
+                                            .text_color(theme.success)
+                                            .child(format!("+{total_added}")),
+                                    )
+                                })
+                                .when(total_removed > 0, |s| {
+                                    s.child(
+                                        div()
+                                            .text_color(theme.danger)
+                                            .child(format!("-{total_removed}")),
+                                    )
+                                }),
+                        )
+                    })
+                    .when(self.git_loading, |el| el.child(Spinner::new().xsmall())),
+            )
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_1()
+                    .when(dirty_count > 0, |el| {
+                        el.child(
+                            Button::new(named_id(format!("wb-changes-review:{tab_id}")))
+                                .secondary()
+                                .xsmall()
+                                .disabled(review_disabled)
+                                .tooltip("让 Agent 审查当前 Git 变更")
+                                .icon(Icon::new(IconName::Sparkles).xsmall())
+                                .label("审查")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.dispatch_message(
+                                        "请检查当前工作区的 git status 和 git diff，逐文件做一次代码审查，指出潜在缺陷、边界问题和改进建议。".into(),
+                                        cx,
+                                    );
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new(named_id(format!("wb-changes-refresh:{tab_id}")))
+                            .ghost()
+                            .xsmall()
+                            .disabled(self.git_loading)
+                            .tooltip("刷新 Git 变更")
+                            .icon(Icon::new(IconName::RefreshCw).xsmall())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh_git_status(cx);
+                            })),
+                    ),
+            );
+
+        let mut list_content = v_flex().w_full().gap_2p5();
+        if repos.is_empty() {
+            list_content = list_content.child(
+                v_flex()
+                    .p_4()
+                    .gap_2p5()
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(card_border)
+                    .bg(theme.popover)
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                Icon::new(IconName::GitBranch)
+                                    .xsmall()
+                                    .text_color(theme.muted_foreground),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(theme.foreground)
+                                    .child("未检测到 Git 仓库"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("选择一个 Git 仓库目录，即可查看分支、变更文件和逐行差异。"),
+                    )
+                    .child(
+                        h_flex().child(
+                            Button::new(named_id(format!("wb-changes-open-folder:{tab_id}")))
+                                .secondary()
+                                .xsmall()
+                                .icon(Icon::new(IconName::FolderPlus).xsmall())
+                                .label("打开本地项目文件夹…")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.quick_add_project(window, cx);
+                                })),
+                        ),
+                    ),
+            );
+        } else {
+            for (r_idx, repo) in repos.iter().enumerate() {
+                let repo_root = repo.root.clone();
+                let expanded = !self.right_wb.collapsed_git_repos.contains(&repo_root);
+                let repo_toggle_key = repo_root.clone();
+                let branch_label = if repo.branch.is_empty() {
+                    "HEAD".to_string()
+                } else {
+                    repo.branch.clone()
+                };
+                let pointer_badge = repo.pointer_change.as_ref().map(|ptr| {
+                    let badge_text = format_submodule_pointer_badge(ptr);
+                    let tip = if !ptr.worktree_sha.is_empty() {
+                        format!("HEAD → 暂存区 → 工作树：{badge_text}，点击查看两段差异")
+                    } else if ptr.staged {
+                        format!("子模块指针已变更（已暂存）：{badge_text}，点击查看提交摘要")
+                    } else {
+                        format!("子模块指针已变更：{badge_text}，点击查看提交摘要")
+                    };
+                    let parent_root = if !repo.parent_root.is_empty() {
+                        repo.parent_root.clone()
+                    } else {
+                        self.git_status.root.clone()
+                    };
+                    let sub_rel = if !repo.submodule_rel_path.is_empty() {
+                        repo.submodule_rel_path.clone()
+                    } else {
+                        repo.name.clone()
+                    };
+                    let tab_id_ptr = tab_id.to_string();
+                    let staged = ptr.staged;
+                    let badge_border = theme.border;
+                    let badge_hover_border = theme.info.opacity(0.6);
+                    let badge_bg = theme.secondary;
+                    let badge_hover_bg = theme.accent;
+                    h_flex()
+                        .id(named_id(format!("wb-changes-repo-ptr:{tab_id}:{r_idx}")))
+                        .cursor_pointer()
+                        .items_center()
+                        .gap_1()
+                        .px_1p5()
+                        .py_px()
+                        .rounded(px(5.))
+                        .border_1()
+                        .border_color(badge_border)
+                        .bg(badge_bg)
+                        .hover(move |s| s.bg(badge_hover_bg).border_color(badge_hover_border))
+                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.open_git_diff_from_changes_tab(
+                                &tab_id_ptr,
+                                parent_root.clone(),
+                                sub_rel.clone(),
+                                cx,
+                            );
+                        }))
+                        .when(staged, |el| {
+                            el.child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_semibold()
+                                    .font_family(theme.mono_font_family.clone())
+                                    .text_color(theme.info)
+                                    .child("S"),
+                            )
+                        })
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_family(theme.mono_font_family.clone())
+                                .text_color(theme.muted_foreground)
+                                .child(badge_text),
+                        )
+                });
+
+                let mut repo_block = v_flex()
+                    .w_full()
+                    .gap_1()
+                    .when(repo.is_submodule, |el| el.pl_2());
+
+                repo_block = repo_block.child(
+                    h_flex()
+                        .id(named_id(format!("wb-changes-repo:{tab_id}:{r_idx}")))
+                        .cursor_pointer()
+                        .px_2()
+                        .py_1p5()
+                        .rounded(px(8.))
+                        .hover(move |s| s.bg(hover_bg))
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !this.right_wb.collapsed_git_repos.remove(&repo_toggle_key) {
+                                this.right_wb
+                                    .collapsed_git_repos
+                                    .insert(repo_toggle_key.clone());
+                            }
+                            cx.notify();
+                        }))
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    Icon::new(if expanded {
+                                        IconName::ChevronDown
+                                    } else {
+                                        IconName::ChevronRight
+                                    })
+                                    .xsmall()
+                                    .text_color(theme.muted_foreground),
+                                )
+                                .child(
+                                    Icon::new(if repo.is_submodule {
+                                        IconName::FolderGit2
+                                    } else {
+                                        IconName::GitBranch
+                                    })
+                                    .xsmall()
+                                    .text_color(theme.muted_foreground),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(theme.foreground)
+                                        .truncate()
+                                        .child(if multi_repo || repo.is_submodule {
+                                            format!("{} · {}", repo.name, branch_label)
+                                        } else {
+                                            branch_label
+                                        }),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .flex_shrink_0()
+                                .when_some(pointer_badge, |el, badge| el.child(badge))
+                                .when(repo.total_added > 0 || repo.total_removed > 0, |el| {
+                                    el.child(
+                                        h_flex()
+                                            .gap_1()
+                                            .text_xs()
+                                            .font_family(theme.mono_font_family.clone())
+                                            .when(repo.total_added > 0, |s| {
+                                                s.child(
+                                                    div()
+                                                        .text_color(theme.success)
+                                                        .child(format!("+{}", repo.total_added)),
+                                                )
+                                            })
+                                            .when(repo.total_removed > 0, |s| {
+                                                s.child(
+                                                    div()
+                                                        .text_color(theme.danger)
+                                                        .child(format!("-{}", repo.total_removed)),
+                                                )
+                                            }),
+                                    )
+                                }),
+                        ),
+                );
+
+                if expanded {
+                    if !repo.error.is_empty() {
+                        repo_block = repo_block.child(
+                            div()
+                                .pl_6()
+                                .py_1()
+                                .text_xs()
+                                .text_color(theme.danger)
+                                .child(format!("读取失败：{}", repo.error)),
+                        );
+                    } else if repo.files.is_empty() {
+                        if repo.pointer_change.is_some()
+                            && !repo.parent_root.is_empty()
+                            && !repo.submodule_rel_path.is_empty()
+                        {
+                            let parent_root = repo.parent_root.clone();
+                            let sub_rel = repo.submodule_rel_path.clone();
+                            let tab_id_row = tab_id.to_string();
+                            repo_block = repo_block.child(
+                                h_flex()
+                                    .id(named_id(format!(
+                                        "wb-changes-repo-ptr-row:{tab_id}:{r_idx}"
+                                    )))
+                                    .cursor_pointer()
+                                    .pl_6()
+                                    .pr_2()
+                                    .py_1p5()
+                                    .rounded(px(8.))
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_git_diff_from_changes_tab(
+                                            &tab_id_row,
+                                            parent_root.clone(),
+                                            sub_rel.clone(),
+                                            cx,
+                                        );
+                                    }))
+                                    .child(
+                                        h_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                Icon::new(IconName::FileDiff)
+                                                    .xsmall()
+                                                    .text_color(theme.muted_foreground),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .truncate()
+                                                    .child("仅指针变更 · 点击查看提交差异"),
+                                            ),
+                                    )
+                                    .child(
+                                        Icon::new(IconName::ChevronRight)
+                                            .xsmall()
+                                            .text_color(theme.muted_foreground.opacity(0.7)),
+                                    ),
+                            );
+                        } else {
+                            repo_block = repo_block.child(
+                                h_flex()
+                                    .mx_2()
+                                    .p_3()
+                                    .gap_2()
+                                    .items_center()
+                                    .rounded(px(10.))
+                                    .bg(theme.success.opacity(0.08))
+                                    .border_1()
+                                    .border_color(theme.success.opacity(0.28))
+                                    .child(
+                                        Icon::new(IconName::CircleCheck)
+                                            .xsmall()
+                                            .text_color(theme.success),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("工作区干净，暂无未提交改动"),
+                                    ),
+                            );
+                        }
+                    } else {
+                        for (f_idx, file) in repo.files.iter().enumerate() {
+                            let (fname, fdir) = git_change_labels(file);
+                            let repo_for_click = repo.root.clone();
+                            let path_for_click = file.path.clone();
+                            let tab_id_click = tab_id.to_string();
+                            let status_color = match file.status.as_str() {
+                                "A" | "?" => theme.success,
+                                "D" => theme.danger,
+                                "R" => theme.info,
+                                _ => theme.warning,
+                            };
+                            repo_block = repo_block.child(
+                                h_flex()
+                                    .id(named_id(format!(
+                                        "wb-changes-file:{tab_id}:{r_idx}:{f_idx}"
+                                    )))
+                                    .cursor_pointer()
+                                    .pl(if multi_repo { px(24.) } else { px(12.) })
+                                    .pr_2()
+                                    .py_1p5()
+                                    .rounded(px(8.))
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_git_diff_from_changes_tab(
+                                            &tab_id_click,
+                                            repo_for_click.clone(),
+                                            path_for_click.clone(),
+                                            cx,
+                                        );
+                                    }))
+                                    .child(
+                                        h_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .w(px(16.))
+                                                    .flex_shrink_0()
+                                                    .text_center()
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .font_family(theme.mono_font_family.clone())
+                                                    .text_color(status_color)
+                                                    .child(file.status.clone()),
+                                            )
+                                            .child(
+                                                v_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_medium()
+                                                            .text_color(theme.foreground)
+                                                            .truncate()
+                                                            .child(fname.to_string()),
+                                                    )
+                                                    .when(!fdir.is_empty(), |col| {
+                                                        col.child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(
+                                                                    theme
+                                                                        .muted_foreground
+                                                                        .opacity(0.8),
+                                                                )
+                                                                .truncate()
+                                                                .child(fdir),
+                                                        )
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .flex_shrink_0()
+                                            .items_center()
+                                            .child(
+                                                h_flex()
+                                                    .gap_1()
+                                                    .text_xs()
+                                                    .font_family(theme.mono_font_family.clone())
+                                                    .when(file.staged, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .text_color(theme.info)
+                                                                .child("S"),
+                                                        )
+                                                    })
+                                                    .when(file.added > 0, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .text_color(theme.success)
+                                                                .child(format!("+{}", file.added)),
+                                                        )
+                                                    })
+                                                    .when(file.removed > 0, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .text_color(theme.danger)
+                                                                .child(format!(
+                                                                    "-{}",
+                                                                    file.removed
+                                                                )),
+                                                        )
+                                                    }),
+                                            )
+                                            .child(
+                                                Icon::new(IconName::ChevronRight)
+                                                    .xsmall()
+                                                    .text_color(
+                                                        theme.muted_foreground.opacity(0.65),
+                                                    ),
+                                            ),
+                                    ),
+                            );
+                        }
+                    }
+                }
+                list_content = list_content.child(repo_block);
+            }
+        }
+
+        v_flex()
+            .id(named_id(format!("wb-changes-panel:{tab_id}")))
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(toolbar)
+            .child(
+                div()
+                    .id(named_id(format!("wb-changes-scroll:{tab_id}")))
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scrollbar()
+                    .p_3()
+                    .child(list_content),
+            )
+    }
+
     // ==================== Tab Body: Git Diff Detail ====================
 
     fn render_git_diff_tab(
@@ -4417,7 +5130,6 @@ impl TukaApp {
         tab_id: &str,
         repo_root: &str,
         rel_path: &str,
-        preview: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme();
@@ -4468,7 +5180,11 @@ impl TukaApp {
             }
         });
 
-        let tab_id_pin = tab_id.to_string();
+        let tab_id_back = tab_id.to_string();
+        let compact = !self.right_wb.workbench_expanded && self.right_pane_widths().2 < 480.;
+        let file_counter = cur_idx.and_then(|i| {
+            (all_files.len() > 1).then(|| format!("{}/{}", i + 1, all_files.len()))
+        });
         let full_md_path = if is_markdown_file_path(rel_path) {
             if repo_root.is_empty() {
                 Some(rel_path.to_string())
@@ -4502,30 +5218,24 @@ impl TukaApp {
                     .min_w_0()
                     .items_center()
                     .gap_1()
-                    .when_some(prev_target, |el, (r, p)| {
-                        el.child(
-                            Button::new("wb-diff-prev")
-                                .ghost()
-                                .xsmall()
-                                .tooltip("上一个变更文件")
-                                .icon(Icon::new(IconName::ArrowLeft).xsmall())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.open_git_diff_tab(r.clone(), p.clone(), false, cx);
-                                })),
-                        )
-                    })
-                    .when_some(next_target, |el, (r, p)| {
-                        el.child(
-                            Button::new("wb-diff-next")
-                                .ghost()
-                                .xsmall()
-                                .tooltip("下一个变更文件")
-                                .icon(Icon::new(IconName::ArrowRight).xsmall())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.open_git_diff_tab(r.clone(), p.clone(), false, cx);
-                                })),
-                        )
-                    })
+                    .child(
+                        Button::new(named_id(format!("wb-diff-back:{tab_id}")))
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(IconName::ArrowLeft).xsmall())
+                            .label("返回变更列表")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.return_to_git_changes_list(&tab_id_back, cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .h(px(14.))
+                            .w(px(1.))
+                            .flex_shrink_0()
+                            .bg(theme.border.opacity(0.75))
+                            .mx_0p5(),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -4543,33 +5253,53 @@ impl TukaApp {
                     .flex_shrink_0()
                     .items_center()
                     .gap_1()
-                    .when(preview, |el| {
-                        el.child(
-                            Button::new(named_id(format!("wb-diff-pin:{tab_id}")))
-                                .secondary()
-                                .xsmall()
-                                .icon(Icon::new(IconName::Pin).xsmall())
-                                .label("固定")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(t) =
-                                        this.right_wb.tabs.iter_mut().find(|t| t.id == tab_id_pin)
-                                        && let WorkbenchTabKind::GitDiff { preview, .. } =
-                                            &mut t.kind
-                                    {
-                                        *preview = false;
-                                        cx.notify();
-                                    }
-                                })),
-                        )
-                    })
+                    // Keep file-specific actions left of the pager so its arrows stay put.
                     .when_some(full_md_path, |el, md_path| {
                         el.child(
                             Button::new(named_id(format!("wb-diff-md:{tab_id}")))
                                 .secondary()
                                 .xsmall()
-                                .label("预览 Markdown")
+                                .when(compact, |b| {
+                                    b.icon(Icon::new(IconName::Eye).xsmall())
+                                        .tooltip("预览 Markdown")
+                                })
+                                .when(!compact, |b| b.label("预览 Markdown"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.open_markdown_preview_tab(md_path.clone(), cx);
+                                })),
+                        )
+                    })
+                    .when_some(file_counter, |el, label| {
+                        el.child(
+                            div()
+                                .px_1()
+                                .text_xs()
+                                .font_family(theme.mono_font_family.clone())
+                                .text_color(theme.muted_foreground)
+                                .child(label),
+                        )
+                    })
+                    .when_some(prev_target, |el, (r, p)| {
+                        el.child(
+                            Button::new("wb-diff-prev")
+                                .ghost()
+                                .xsmall()
+                                .tooltip("上一个变更文件")
+                                .icon(Icon::new(IconName::ChevronLeft).xsmall())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_git_diff_tab(r.clone(), p.clone(), false, cx);
+                                })),
+                        )
+                    })
+                    .when_some(next_target, |el, (r, p)| {
+                        el.child(
+                            Button::new("wb-diff-next")
+                                .ghost()
+                                .xsmall()
+                                .tooltip("下一个变更文件")
+                                .icon(Icon::new(IconName::ChevronRight).xsmall())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_git_diff_tab(r.clone(), p.clone(), false, cx);
                                 })),
                         )
                     })

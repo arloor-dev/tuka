@@ -158,7 +158,6 @@ impl View {
                     }
                 }
                 "w" => (self.dispatch)(Command::Close, w, cx),
-                "t" => (self.dispatch)(Command::NewTab, w, cx),
                 "k" => (self.dispatch)(Command::Clear, w, cx),
                 "a" => {
                     self.session.select_all();
@@ -187,7 +186,6 @@ impl View {
                     }
                 }
                 "w" => (self.dispatch)(Command::Close, w, cx),
-                "t" => (self.dispatch)(Command::NewTab, w, cx),
                 "k" => (self.dispatch)(Command::Clear, w, cx),
                 "a" => {
                     self.session.select_all();

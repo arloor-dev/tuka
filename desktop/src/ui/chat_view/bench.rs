@@ -1761,9 +1761,7 @@ async fn drive(
                         #[cfg(target_os = "macos")]
                         if phase == 2 && std::env::var_os("TUKA_BENCH_AX").is_some() {
                             let ids = replay_accessibility_ids(|_, _| {});
-                            for name in
-                                ["panel", "grid", "new", "paste", "quote", "tab.1", "close.1"]
-                            {
+                            for name in ["panel", "grid", "paste"] {
                                 assert!(
                                     ids.contains(&format!("tuka.terminal.{name}")),
                                     "missing terminal AX {name}"

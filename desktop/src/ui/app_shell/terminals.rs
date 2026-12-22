@@ -174,6 +174,21 @@ impl TukaApp {
         let s = m.borrow().get(id)?;
         Some(tab_display_label(&s))
     }
+    pub(super) fn terminal_session_tooltip(&self, id: u64, cx: &App) -> Option<String> {
+        let m = Self::manager(cx)?;
+        let s = m.borrow().get(id)?;
+        let cwd = s.display_cwd();
+        if s.is_remote() {
+            let platform = s.remote_platform().unwrap_or_default();
+            if platform.is_empty() {
+                Some(format!("远程 · {} · {cwd}", s.instance_label()))
+            } else {
+                Some(format!("远程 · {} · {platform} · {cwd}", s.instance_label()))
+            }
+        } else {
+            Some(cwd)
+        }
+    }
     pub(super) fn close_terminal_tab_from_workbench(
         &mut self,
         id: u64,
@@ -418,10 +433,6 @@ impl TukaApp {
                         }
                         true
                     }
-                    "t" => {
-                        self.show_terminal(None, true, w, cx);
-                        true
-                    }
                     "k" => {
                         if let Some(s) = self.active_terminal_session(cx) {
                             s.clear_screen_and_history();
@@ -446,10 +457,6 @@ impl TukaApp {
                     if let Some(id) = self.active_terminal_id(cx) {
                         self.close_terminal(id, w, cx);
                     }
-                    true
-                }
-                "t" => {
-                    self.show_terminal(None, true, w, cx);
                     true
                 }
                 "k" => {
@@ -911,11 +918,6 @@ impl TukaApp {
                     let _ = owner.update(cx, |t, cx| t.close_terminal(id, w, cx));
                 });
             }
-            Command::NewTab => {
-                w.defer(cx, move |w, cx| {
-                    let _ = owner.update(cx, |t, cx| t.show_terminal(None, true, w, cx));
-                });
-            }
             Command::Clear => {
                 if let Some(s) = m.borrow().get(id) {
                     s.clear_screen_and_history();
@@ -1276,56 +1278,18 @@ impl TukaApp {
                 && s.is_remote() == self.api.remote.is_some()
                 && route_group.as_ref().is_some_and(|g| &s.group == g)
         });
-        let (total_tabs, live_tabs) = {
-            let mgr = m.borrow();
-            let total = mgr.tabs.iter().filter(|s| !s.closed()).count();
-            let live = mgr
-                .tabs
-                .iter()
-                .filter(|s| !s.closed() && s.status().live())
-                .count();
-            (total, live)
-        };
         let staged_key = route_group.as_ref().map(|g| self.draft_key(g));
         let staged = staged_key
             .as_ref()
             .is_some_and(|k| self.terminal.drafts.contains_key(k));
-        let source = self.terminal_source();
-        let source_clear = source.clone();
-        let selected_text = session.as_ref().is_some_and(|s| s.has_selection());
-        let dir_label = session
-            .as_ref()
-            .map(|s| s.display_cwd())
-            .unwrap_or_default();
-        let dot_color = session
-            .as_ref()
-            .map(|s| status_dot(s.status(), cx))
-            .unwrap_or(muted_fg);
-
-        let clear_tip = if cfg!(target_os = "macos") {
-            "清屏 (⌘K)"
-        } else {
-            "清屏 (Ctrl+Shift+K)"
-        };
-        let quote_tip = if cfg!(target_os = "macos") {
-            "将选中终端文本引用到对话 (⌘⇧L)"
-        } else {
-            "将选中终端文本引用到对话 (Ctrl+Shift+L)"
-        };
         let label = self.terminal_label();
-        let shortcut = if cfg!(target_os = "macos") {
-            "⌘T"
-        } else {
-            "Ctrl+Shift+T"
-        };
-        let new_tip = format!("新建{label} ({shortcut} / Ctrl+Shift+`)");
 
         let area = self.terminal.area.clone();
         let mut panel = v_flex()
             .id("terminal-panel")
             .accessibility_id("tuka.terminal.panel")
             .role(Role::Group)
-            .aria_label(label.clone())
+            .aria_label(label)
             .key_context("TerminalPanel")
             .on_key_down(cx.listener(Self::terminal_panel_shortcut))
             .relative()
@@ -1344,106 +1308,6 @@ impl TukaApp {
                 .absolute()
                 .inset_0()
                 .size_full(),
-            )
-            .child(
-                h_flex()
-                    .h(px(36.))
-                    .flex_shrink_0()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .px_3()
-                    .bg(bg)
-                    .border_b_1()
-                    .border_color(border.opacity(0.75))
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .items_center()
-                            .gap_1p5()
-                            .child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(dot_color))
-                            .when_some(session.as_ref().filter(|s| s.is_remote()), |el, s| {
-                                el.child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .max_w(px(160.))
-                                        .truncate()
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded(px(4.))
-                                        .text_xs()
-                                        .font_medium()
-                                        .bg(theme.warning.opacity(0.18))
-                                        .text_color(fg)
-                                        .child(format!(
-                                            "远程 · {} · {}",
-                                            s.instance_label(),
-                                            s.remote_platform().unwrap_or_default()
-                                        )),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_xs()
-                                    .font_family(theme.mono_font_family.clone())
-                                    .text_color(muted_fg)
-                                    .truncate()
-                                    .child(dir_label),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_shrink_0()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                button("clear", "清屏")
-                                    .tooltip(clear_tip)
-                                    .on_click(cx.listener(move |t, _, w, cx| {
-                                        if source_clear == t.terminal_source() {
-                                            t.terminal_command(session_id, Command::Clear, w, cx);
-                                        }
-                                    })),
-                            )
-                            .child(
-                                button("quote", "引用到对话")
-                                    .tooltip(quote_tip)
-                                    .icon(
-                                        Icon::new(IconName::TextQuote).xsmall().text_color(
-                                            if selected_text && self.quote_enabled() {
-                                                fg
-                                            } else {
-                                                muted_fg.opacity(0.5)
-                                            },
-                                        ),
-                                    )
-                                    .disabled(!selected_text || !self.quote_enabled())
-                                    .on_click(cx.listener(move |t, _, w, cx| {
-                                        if source == t.terminal_source() {
-                                            t.terminal_command(session_id, Command::Quote, w, cx);
-                                        }
-                                    })),
-                            )
-                            .child(
-                                icon_button("new", &new_tip, IconName::Plus, muted_fg)
-                                    .accessibility_label(format!("新建{label}"))
-                                    .on_click(cx.listener(|t, _, w, cx| {
-                                        t.show_terminal(None, true, w, cx);
-                                    })),
-                            )
-                            .when(total_tabs > 0, |el| {
-                                el.child(
-                                    button("manage", &format!("全部({live_tabs}/{total_tabs})"))
-                                        .on_click(cx.listener(|t, _, _, cx| {
-                                            t.terminal.manage = !t.terminal.manage;
-                                            cx.notify();
-                                        })),
-                                )
-                            }),
-                    ),
             );
 
         if let Some(s) = session {
