@@ -24,6 +24,14 @@ pub(super) fn quote_shortcut_label() -> &'static str {
     }
 }
 
+pub(super) fn side_chat_shortcut_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "⌘⌥S"
+    } else {
+        "Ctrl+Alt+S"
+    }
+}
+
 fn quote_block(draft: &str, selected: &str) -> Option<String> {
     if selected.trim().is_empty() {
         return None;
@@ -71,21 +79,74 @@ impl TukaApp {
         self.quote_enabled() && self.timeline_plan_cache.rows.selection.can_quote(cx)
     }
 
+    pub(super) fn can_quote_workbench_selection(&self, cx: &App) -> bool {
+        self.quote_enabled()
+            && self.right_wb.workbench_open
+            && self.active_workbench_supports_quote()
+            && self.right_wb.selection.can_quote(cx)
+    }
+
+    pub(super) fn can_quote_any_selection(&self, cx: &App) -> bool {
+        self.can_quote_selection(cx) || self.can_quote_workbench_selection(cx)
+    }
+
     // Gap copy callbacks in the virtual list read the app entity. Do not hold
     // an update lease on it while resolving the selected text.
     pub(super) fn quote_selection(owner: &WeakEntity<Self>, window: &mut Window, cx: &mut App) {
         let Some(owner) = owner.upgrade() else { return };
-        let app = owner.read(cx);
-        if app.terminal_focused(window, cx) || !app.can_quote_selection(cx) {
-            return;
-        }
-        let input = app.composer_input.clone();
+        let (from_workbench, input) = {
+            let app = owner.read(cx);
+            if app.terminal_focused(window, cx) || !app.can_quote_any_selection(cx) {
+                return;
+            }
+            (
+                app.can_quote_workbench_selection(cx),
+                app.composer_input.clone(),
+            )
+        };
         if window.has_active_dialog(cx) {
             return;
         }
         let selected = TextSelection::selected_text(window, cx);
+        if selected.trim().is_empty() {
+            return;
+        }
+        if from_workbench {
+            owner.update(cx, |this, cx| {
+                if this.right_wb.workbench_expanded {
+                    this.right_wb.workbench_expanded = false;
+                    cx.notify();
+                }
+            });
+        }
         Self::append_quote(input, &selected, true, window, cx);
     }
+    pub(super) fn quote_workbench_text(
+        owner: &WeakEntity<Self>,
+        selected: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if selected.trim().is_empty() || window.has_active_dialog(cx) {
+            return;
+        }
+        let Some(owner) = owner.upgrade() else { return };
+        let input = {
+            let app = owner.read(cx);
+            if app.terminal_focused(window, cx) || !app.quote_enabled() {
+                return;
+            }
+            app.composer_input.clone()
+        };
+        owner.update(cx, |this, cx| {
+            if this.right_wb.workbench_expanded {
+                this.right_wb.workbench_expanded = false;
+                cx.notify();
+            }
+        });
+        Self::append_quote(input, selected, true, window, cx);
+    }
+
     pub(super) fn append_quote(
         input: Entity<TextareaState>,
         selected: &str,
@@ -112,13 +173,54 @@ impl TukaApp {
         if !self.quote_enabled() {
             return div().into_any_element();
         }
-        let selection = self.timeline_plan_cache.rows.selection.clone();
-        let menu_open = self.timeline_context_menu_open.clone();
+        self.render_quote_overlay_for(
+            self.timeline_plan_cache.rows.selection.clone(),
+            self.timeline_context_menu_open.clone(),
+            false,
+            "chat",
+            "引用",
+            "侧边会话",
+            false,
+            cx,
+        )
+    }
+
+    pub(super) fn workbench_quote_overlay(&self, cx: &Context<Self>) -> gpui::AnyElement {
+        if !self.quote_enabled() || !self.active_workbench_supports_quote() {
+            return div().into_any_element();
+        }
+        self.render_quote_overlay_for(
+            self.right_wb.selection.clone(),
+            self.right_wb.context_menu_open.clone(),
+            true,
+            "workbench",
+            "引用到主对话",
+            "开启侧边对话",
+            true,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_quote_overlay_for(
+        &self,
+        selection: crate::ui::selectable_text::TimelineSelection,
+        menu_open: Rc<std::cell::Cell<bool>>,
+        finish_surface: bool,
+        scope: &'static str,
+        quote_label: &'static str,
+        side_label: &'static str,
+        always_new_side_chat: bool,
+        cx: &Context<Self>,
+    ) -> gpui::AnyElement {
         let owner = cx.weak_entity();
-        // After list prepaint the selection points reflect this frame's scroll
+        // After list/surface prepaint the selection points reflect this frame's scroll
         // offset. Do not materialize a long selection just to display the bar.
         gpui::canvas(
             move |bounds, window, cx| {
+                if finish_surface {
+                    selection.finish_surface();
+                }
                 if menu_open.get() || window.has_active_dialog(cx) {
                     return None;
                 }
@@ -127,15 +229,31 @@ impl TukaApp {
                     return None;
                 }
                 let shortcut = quote_shortcut_label();
+                let side_shortcut = side_chat_shortcut_label();
                 let theme = cx.theme();
                 let is_dark = theme.mode.is_dark();
                 let border = crate::ui::theme::subtle_card_border(is_dark);
                 let quote_owner = owner.clone();
                 let side_quote_owner = owner.clone();
-                let side_shortcut = if cfg!(target_os = "macos") {
-                    "⌘⌥S"
+                let quote_btn_id: SharedString = if scope == "chat" {
+                    "quote-selection".into()
                 } else {
-                    "Ctrl+Alt+S"
+                    format!("{scope}-quote-selection").into()
+                };
+                let quote_a11y_id = if scope == "chat" {
+                    "tuka.chat.quote-selection".to_string()
+                } else {
+                    format!("tuka.{scope}.quote-selection")
+                };
+                let side_btn_id: SharedString = if scope == "chat" {
+                    "quote-to-side-chat".into()
+                } else {
+                    format!("{scope}-quote-to-side-chat").into()
+                };
+                let side_a11y_id = if scope == "chat" {
+                    "tuka.chat.quote-side-chat".to_string()
+                } else {
+                    format!("tuka.{scope}.quote-side-chat")
                 };
                 let mut bar = h_flex()
                     .occlude()
@@ -147,16 +265,18 @@ impl TukaApp {
                     .border_1()
                     .border_color(border)
                     .shadow_lg()
-                    .keep_text_selection("quote-selection-region")
+                    .keep_text_selection(format!("{scope}-quote-selection-region"))
                     .child(
-                        Button::new("quote-selection")
-                            .accessibility_id("tuka.chat.quote-selection")
-                            .accessibility_label(format!("引用选中内容到输入框，快捷键 {shortcut}"))
+                        Button::new(quote_btn_id)
+                            .accessibility_id(quote_a11y_id)
+                            .accessibility_label(format!(
+                                "引用选中内容到主对话输入框，快捷键 {shortcut}"
+                            ))
                             .ghost()
                             .small()
                             .rounded_full()
                             .icon(quote_icon())
-                            .label("引用")
+                            .label(quote_label)
                             .child(
                                 div()
                                     .text_xs()
@@ -172,16 +292,16 @@ impl TukaApp {
                     )
                     .child(div().h(px(14.)).w(px(1.)).bg(border))
                     .child(
-                        Button::new("quote-to-side-chat")
-                            .accessibility_id("tuka.chat.quote-side-chat")
+                        Button::new(side_btn_id)
+                            .accessibility_id(side_a11y_id)
                             .accessibility_label(format!(
-                                "引用选中内容到侧边会话，快捷键 {side_shortcut}"
+                                "{side_label}并引用选中内容，快捷键 {side_shortcut}"
                             ))
                             .ghost()
                             .small()
                             .rounded_full()
                             .icon(Icon::new(IconName::MessageSquare).xsmall())
-                            .label("侧边会话")
+                            .label(side_label)
                             .child(
                                 div()
                                     .text_xs()
@@ -195,7 +315,15 @@ impl TukaApp {
                                 let selected = TextSelection::selected_text(window, cx);
                                 if let Some(entity) = side_quote_owner.upgrade() {
                                     entity.update(cx, |this, cx| {
-                                        this.quote_selection_to_side_chat(selected, window, cx);
+                                        if always_new_side_chat {
+                                            this.start_side_chat_with_selection(
+                                                selected, window, cx,
+                                            );
+                                        } else {
+                                            this.quote_selection_to_side_chat(
+                                                selected, window, cx,
+                                            );
+                                        }
                                     });
                                 }
                             }),
@@ -223,6 +351,100 @@ impl TukaApp {
         .inset_0()
         .size_full()
         .into_any_element()
+    }
+
+    pub(super) fn populate_workbench_context_menu(
+        owner: &WeakEntity<Self>,
+        menu_open: Rc<std::cell::Cell<bool>>,
+        include_links: bool,
+        mut menu: PopupMenu,
+        window: &mut Window,
+        cx: &mut Context<PopupMenu>,
+    ) -> PopupMenu {
+        menu_open.set(true);
+        let close_on_dismiss = menu_open.clone();
+        cx.subscribe_self(move |_, _: &gpui::DismissEvent, _| {
+            close_on_dismiss.set(false);
+        })
+        .detach();
+        let close_on_release = menu_open;
+        cx.on_release(move |_, _| {
+            close_on_release.set(false);
+        })
+        .detach();
+
+        let selected = TextSelection::selected_text(window, cx);
+        let has_selection = !selected.is_empty();
+        if include_links
+            && let Some(target) = crate::ui::selectable_text::take_pending_context_link()
+        {
+            let banner_owner = owner.clone();
+            menu = crate::ui::markdown_view::prepend_link_context_menu_items(
+                menu,
+                target,
+                Some(Arc::new(move |msg, cx| {
+                    let _ = banner_owner.update(cx, |this, cx| {
+                        this.set_banner(msg, false, cx);
+                    });
+                })),
+                has_selection,
+            );
+        }
+        if has_selection {
+            let copy_text = selected.clone();
+            menu = menu.item(
+                PopupMenuItem::new("复制选中内容")
+                    .icon(IconName::Copy)
+                    .on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                    }),
+            );
+            let can_quote = !selected.trim().is_empty()
+                && owner
+                    .upgrade()
+                    .is_some_and(|e| e.read(cx).can_quote_workbench_selection(cx));
+            if can_quote {
+                let quote_owner = owner.clone();
+                let quote_selected = selected.clone();
+                let side_owner = owner.clone();
+                let side_selected = selected.clone();
+                let shortcut = quote_shortcut_label();
+                let side_shortcut = side_chat_shortcut_label();
+                menu = menu
+                    .item(
+                        PopupMenuItem::new(format!("引用到主对话 ({shortcut})"))
+                            .icon(quote_menu_icon())
+                            .on_click(move |_, window, cx| {
+                                Self::quote_workbench_text(
+                                    &quote_owner,
+                                    &quote_selected,
+                                    window,
+                                    cx,
+                                );
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new(format!("开启侧边对话 ({side_shortcut})"))
+                            .icon(IconName::MessageSquare)
+                            .on_click(move |_, window, cx| {
+                                if let Some(entity) = side_owner.upgrade() {
+                                    let text = side_selected.clone();
+                                    entity.update(cx, |this, cx| {
+                                        this.start_side_chat_with_selection(text, window, cx);
+                                    });
+                                }
+                            }),
+                    );
+            }
+            menu = menu.item(
+                PopupMenuItem::new("清除选区")
+                    .icon(IconName::X)
+                    .on_click(|_, window, cx| {
+                        TextSelection::clear(window, cx);
+                    }),
+            );
+        }
+        menu
     }
 }
 

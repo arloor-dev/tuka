@@ -527,6 +527,30 @@ impl TimelineSelection {
         painted.clear();
         gaps.truncate(count);
     }
+
+    /// Prunes selection runs that were not painted in this frame for non-virtualized surfaces.
+    pub fn finish_surface(&self) {
+        let mut state = self.0.borrow_mut();
+        let SelectionState { runs, painted, .. } = &mut *state;
+        runs.retain(|order, _| painted.contains(order));
+        painted.clear();
+    }
+}
+
+const SURFACE_SELECTION_ORDER_BASE: u64 = 1u64 << 60;
+
+/// Associates selectable text runs constructed inside `render` with a non-virtualized
+/// surface selection tracker using deterministic reading order.
+pub fn with_surface_selection<R>(
+    selection: &TimelineSelection,
+    render: impl FnOnce() -> R,
+) -> R {
+    let old = FRAME_SELECTION_ORDER.replace(SURFACE_SELECTION_ORDER_BASE);
+    let previous = CURRENT.replace(Some(selection.clone()));
+    let result = render();
+    CURRENT.replace(previous);
+    FRAME_SELECTION_ORDER.set(old);
+    result
 }
 
 // RenderOnce elements (code cards and unified diffs) construct their text
@@ -619,6 +643,7 @@ pub struct SelectableRichText {
     grid: Option<Rc<CodeGrid>>,
     links: Vec<(Range<usize>, String)>,
     workspace_root: String,
+    link_base_dir: Option<String>,
     document_order: u64,
     timeline: Option<TimelineSelection>,
     selection_color: Option<Hsla>,
@@ -642,6 +667,7 @@ impl SelectableRichText {
             text,
             links: Vec::new(),
             workspace_root: String::new(),
+            link_base_dir: None,
             document_order: next_document_order(),
             timeline: CURRENT.with_borrow(Clone::clone),
             selection_color: None,
@@ -674,6 +700,7 @@ impl SelectableRichText {
         self
     }
 
+    #[allow(dead_code)]
     pub fn with_links(
         mut self,
         links: Vec<(Range<usize>, String)>,
@@ -681,6 +708,19 @@ impl SelectableRichText {
     ) -> Self {
         self.links = links;
         self.workspace_root = workspace_root;
+        self.link_base_dir = None;
+        self
+    }
+
+    pub fn with_links_in_dir(
+        mut self,
+        links: Vec<(Range<usize>, String)>,
+        workspace_root: String,
+        link_base_dir: Option<String>,
+    ) -> Self {
+        self.links = links;
+        self.workspace_root = workspace_root;
+        self.link_base_dir = link_base_dir;
         self
     }
 
@@ -1200,13 +1240,13 @@ impl Element for SelectableRichText {
             }
             let mouse_position = window.mouse_position();
             if let Some(url) = link_at_position(&lines, &self.links, mouse_position)
-                && let Some(target) =
-                    crate::ui::markdown_view::resolve_markdown_link(&self.workspace_root, &url)
+                && let Some(target) = crate::ui::markdown_view::resolve_markdown_link_with_base(
+                    &self.workspace_root,
+                    self.link_base_dir.as_deref(),
+                    &url,
+                )
             {
-                let clickable = target.open_url.is_some()
-                    || (self.workspace_root == "\0remote"
-                        && target.kind == crate::ui::markdown_view::MarkdownLinkKind::File
-                        && crate::ui::markdown_view::is_markdown_file_path(&target.copy_text));
+                let clickable = target.open_url.is_some() || target.can_preview_markdown;
                 hovered_link = Some((url, clickable));
                 let view = cx.new(|_| gpui_component::tooltip::Tooltip::new(target.copy_text));
                 let current = hitbox.id;
@@ -1362,8 +1402,12 @@ impl Element for SelectableRichText {
         } else {
             let url = link_at(window.mouse_position());
             let can_open = url.as_deref().is_some_and(|url| {
-                crate::ui::markdown_view::resolve_markdown_link(&self.workspace_root, url)
-                    .is_some_and(|target| target.open_url.is_some())
+                crate::ui::markdown_view::resolve_markdown_link_with_base(
+                    &self.workspace_root,
+                    self.link_base_dir.as_deref(),
+                    url,
+                )
+                .is_some_and(|target| target.open_url.is_some() || target.can_preview_markdown)
             });
             (url, can_open)
         };
@@ -1395,6 +1439,7 @@ impl Element for SelectableRichText {
         let down_link = link_at.clone();
         let down_state = state.clone();
         let down_workspace_root = self.workspace_root.clone();
+        let down_link_base_dir = self.link_base_dir.clone();
         window.on_mouse_event(move |event: &MouseDownEvent, phase, window, _| {
             if event.button == MouseButton::Right {
                 if phase == DispatchPhase::Capture {
@@ -1402,10 +1447,12 @@ impl Element for SelectableRichText {
                 } else if phase == DispatchPhase::Bubble
                     && down_hitbox.is_hovered(window)
                     && let Some(raw) = down_link(event.position)
-                    && let Some(target) = crate::ui::markdown_view::resolve_markdown_link_for_menu(
-                        &down_workspace_root,
-                        &raw,
-                    )
+                    && let Some(target) =
+                        crate::ui::markdown_view::resolve_markdown_link_for_menu_with_base(
+                            &down_workspace_root,
+                            down_link_base_dir.as_deref(),
+                            &raw,
+                        )
                 {
                     set_pending_context_link(target);
                 }
@@ -1427,6 +1474,7 @@ impl Element for SelectableRichText {
         let up_link = link_at;
         let up_state = state.clone();
         let workspace_root = self.workspace_root.clone();
+        let up_link_base_dir = self.link_base_dir.clone();
         window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
             if !phase.bubble() || event.button != MouseButton::Left {
                 return;
@@ -1442,15 +1490,16 @@ impl Element for SelectableRichText {
                 return;
             }
             if up_link(event.position).as_deref() == Some(press_url.as_str())
-                && let Some(target) =
-                    crate::ui::markdown_view::resolve_markdown_link(&workspace_root, &press_url)
+                && let Some(target) = crate::ui::markdown_view::resolve_markdown_link_with_base(
+                    &workspace_root,
+                    up_link_base_dir.as_deref(),
+                    &press_url,
+                )
             {
-                let md_allowed = target.open_url.is_some() || workspace_root == "\0remote";
-                if md_allowed
-                    && target.kind == crate::ui::markdown_view::MarkdownLinkKind::File
-                    && crate::ui::markdown_view::is_markdown_file_path(&target.copy_text)
+                if target.can_preview_markdown
                     && crate::ui::markdown_view::MarkdownLinkHandlers::dispatch(
                         target.copy_text.clone(),
+                        target.fallback_preview_path.clone(),
                         window,
                         cx,
                     )
@@ -1684,6 +1733,8 @@ mod tests {
             copy_text: "/tmp/Tuka.dmg".into(),
             open_url: None,
             reveal_path: None,
+            can_preview_markdown: false,
+            fallback_preview_path: None,
         };
         set_pending_context_link(target.clone());
         assert_eq!(take_pending_context_link(), Some(target.clone()));
@@ -1740,5 +1791,22 @@ mod tests {
             (above_first_bounds.origin + above_first_off).y
                 < (above_second_bounds.origin + above_second_off).y
         );
+    }
+
+    #[test]
+    fn surface_selection_uses_deterministic_high_orders_and_restores_frame_counter() {
+        begin_render_frame();
+        assert_eq!(next_document_order(), 1);
+        let selection = TimelineSelection::default();
+        let (a, b) = with_surface_selection(&selection, || {
+            (next_document_order(), next_document_order())
+        });
+        let (a2, b2) = with_surface_selection(&selection, || {
+            (next_document_order(), next_document_order())
+        });
+        assert_eq!((a, b), (a2, b2));
+        assert!(a > SURFACE_SELECTION_ORDER_BASE);
+        assert_eq!(b, a + 1);
+        assert_eq!(next_document_order(), 2);
     }
 }

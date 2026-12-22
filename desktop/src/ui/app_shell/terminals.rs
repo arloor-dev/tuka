@@ -160,6 +160,10 @@ impl TukaApp {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if Self::manager(cx).is_none_or(|m| m.borrow().get(id).is_none()) {
+            self.remove_terminal_workbench_tab(id, w, cx);
+            return;
+        }
         self.close_terminal(id, w, cx);
     }
     fn manager(cx: &App) -> Option<Rc<RefCell<Manager>>> {
@@ -706,6 +710,7 @@ impl TukaApp {
             }
             self.right_wb.workbench_open = false;
             self.right_wb.workbench_expanded = false;
+            self.right_wb.clear_selection_tracker();
             self.sync_inspector_visible_compat();
             self.terminal.detach(cx);
             self.terminal.focus = None;

@@ -1,7 +1,8 @@
 use super::*;
 use crate::markdown::incremental::IncrementalMarkdownDoc;
 use crate::state::session_vm::{ArtifactStatus, TodoSnapshot, WorkDocument, todo_progress};
-use crate::ui::markdown_view::render_markdown_doc;
+use crate::ui::markdown_view::render_markdown_doc_with_base;
+use crate::ui::selectable_text::{selectable_text, with_surface_selection};
 use gpui_base::FocusTrapElement as _;
 
 #[derive(Default)]
@@ -521,63 +522,77 @@ impl TukaApp {
             .next()
             .and_then(|s| s.strip_prefix("# "))
             .map(str::trim);
-        let root = self
-            .current_vm
-            .workspace_roots
-            .first()
-            .unwrap_or(&self.settings.workspace_dir);
-        let body = v_flex()
-            .w_full()
-            .max_w(px(760.))
-            .min_w_0()
-            .mx_auto()
-            .py_5()
-            .gap_3()
-            .when(heading != Some(doc.title.trim()), |b| {
-                b.child(div().text_xl().font_semibold().child(doc.title.to_owned()))
-            })
-            .children(doc.source.map(|s| {
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(format!("导入自 {s}"))
-            }))
-            .when(doc.unavailable, |b| {
-                b.child(div().text_sm().child("文件不可用 · 可从更多菜单恢复副本"))
-            })
-            .child(
-                gpui::image_cache(self.session_image_cache.clone()).child(render_markdown_doc(
-                    &format!("reader:{}", doc.key),
-                    &plan.markdown,
-                    root,
-                    &self.api,
-                    Some(&Self::work_preview(cx)),
-                    cx,
-                )),
-            );
-        let reader_banner_owner = cx.weak_entity();
+        let root = self.workspace_root_for_path(doc.file_path);
+        let doc_dir = doc
+            .file_path
+            .and_then(super::right_workbench::markdown_parent_dir);
+        let body = with_surface_selection(&self.right_wb.selection, || {
+            v_flex()
+                .w_full()
+                .max_w(px(760.))
+                .min_w_0()
+                .mx_auto()
+                .py_5()
+                .gap_3()
+                .when(heading != Some(doc.title.trim()), |b| {
+                    b.child(div().text_xl().font_semibold().child(selectable_text(
+                        named_id(format!("reader-title:{}", doc.key)),
+                        doc.title.to_owned(),
+                    )))
+                })
+                .children(doc.source.map(|s| {
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(format!("导入自 {s}"))
+                }))
+                .when(doc.unavailable, |b| {
+                    b.child(div().text_sm().child("文件不可用 · 可从更多菜单恢复副本"))
+                })
+                .child(
+                    gpui::image_cache(self.session_image_cache.clone()).child(
+                        render_markdown_doc_with_base(
+                            &format!("reader:{}", doc.key),
+                            &plan.markdown,
+                            &root,
+                            doc_dir.as_deref(),
+                            &self.api,
+                            Some(&Self::work_preview(cx)),
+                            cx,
+                        ),
+                    ),
+                )
+        });
+        let owner = cx.weak_entity();
+        let menu_open = self.right_wb.context_menu_open.clone();
+        let quote_overlay = self.workbench_quote_overlay(cx);
         panel = panel.child(
             div()
+                .relative()
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .px_5()
-                .child(body)
-                .overflow_y_scrollbar()
-                .id(named_id(format!("reader-body:{}", doc.key)))
-                .context_menu(move |menu, window, cx| {
-                    let banner_owner = reader_banner_owner.clone();
-                    crate::ui::markdown_view::populate_markdown_context_menu(
-                        menu,
-                        window,
-                        cx,
-                        Some(Arc::new(move |msg, cx| {
-                            let _ = banner_owner.update(cx, |this, cx| {
-                                this.set_banner(msg, false, cx);
-                            });
-                        })),
-                    )
-                }),
+                .overflow_hidden()
+                .child(
+                    div()
+                        .size_full()
+                        .px_5()
+                        .child(body)
+                        .overflow_y_scrollbar()
+                        .id(named_id(format!("reader-body:{}", doc.key)))
+                        .context_menu(move |menu, window, cx| {
+                            Self::populate_workbench_context_menu(
+                                &owner,
+                                menu_open.clone(),
+                                true,
+                                menu,
+                                window,
+                                cx,
+                            )
+                        })
+                        .contain_text_selection("wb-plan-selection"),
+                )
+                .child(quote_overlay),
         );
         if doc.is_plan() {
             let draft = self.composer_input.read(cx).value();
@@ -693,7 +708,7 @@ impl TukaApp {
                 ),
             );
         }
-        panel.contain_text_selection("wb-plan-selection")
+        panel
     }
 
     pub(super) fn work_reader(
@@ -767,11 +782,10 @@ impl TukaApp {
             .next()
             .and_then(|s| s.strip_prefix("# "))
             .map(str::trim);
-        let root = self
-            .current_vm
-            .workspace_roots
-            .first()
-            .unwrap_or(&self.settings.workspace_dir);
+        let root = self.workspace_root_for_path(doc.file_path);
+        let doc_dir = doc
+            .file_path
+            .and_then(super::right_workbench::markdown_parent_dir);
         let body = v_flex()
             .w_full()
             .max_w(px(820.))
@@ -792,14 +806,17 @@ impl TukaApp {
                 b.child(div().text_sm().child("文件不可用 · 可从更多菜单恢复副本"))
             })
             .child(
-                gpui::image_cache(self.session_image_cache.clone()).child(render_markdown_doc(
-                    &format!("reader:{}", doc.key),
-                    &reader.markdown,
-                    root,
-                    &self.api,
-                    Some(&Self::work_preview(cx)),
-                    cx,
-                )),
+                gpui::image_cache(self.session_image_cache.clone()).child(
+                    render_markdown_doc_with_base(
+                        &format!("reader:{}", doc.key),
+                        &reader.markdown,
+                        &root,
+                        doc_dir.as_deref(),
+                        &self.api,
+                        Some(&Self::work_preview(cx)),
+                        cx,
+                    ),
+                ),
             );
         let reader_banner_owner = cx.weak_entity();
         panel = panel.child(

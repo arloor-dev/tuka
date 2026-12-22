@@ -30,9 +30,9 @@ use crate::api::client::ApiClient;
 use crate::sidecar::SidecarManager;
 use crate::tray::{TrayCommand, TrayHandle, setup_tray};
 use crate::ui::app_shell::{
-    CancelRun, CloseInspector, FocusTaskSearch, NavigateBack, NavigateForward, NewSideChat,
-    NewTask, OpenSettings, SaveDocument, ToggleInspector, ToggleOverview, ToggleSidebar, TukaApp,
-    WindowReopenState,
+    CancelRun, CloseInspector, CloseWorkbenchTab, FocusTaskSearch, NavigateBack, NavigateForward,
+    NewSideChat, NewTask, OpenSettings, SaveDocument, ToggleInspector, ToggleOverview,
+    ToggleSidebar, TukaApp, WindowReopenState,
 };
 use crate::updater::{UpdateManager, UpdatePhase, UpdateSettings};
 use gpui::{
@@ -1811,11 +1811,16 @@ fn app_key_bindings() -> Vec<KeyBinding> {
 #[allow(dead_code)]
 fn macos_key_bindings() -> Vec<KeyBinding> {
     const NON_TERMINAL: &str = "!Terminal && !TerminalEditor && !TerminalPanel";
+    const CLOSE_WINDOW_CONTEXT: &str =
+        "!RightWorkbench && !Terminal && !TerminalEditor && !TerminalPanel";
+    const WORKBENCH_NON_TERMINAL: &str = "RightWorkbench && !Terminal";
     vec![
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-q", HideToTray, None),
         #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-w", CloseToTray, Some(NON_TERMINAL)),
+        KeyBinding::new("cmd-w", CloseToTray, Some(CLOSE_WINDOW_CONTEXT)),
+        KeyBinding::new("cmd-w", CloseWorkbenchTab, Some(WORKBENCH_NON_TERMINAL)),
+        KeyBinding::new("ctrl-w", CloseWorkbenchTab, Some(WORKBENCH_NON_TERMINAL)),
         #[cfg(target_os = "macos")]
         KeyBinding::new("ctrl-cmd-f", ToggleFullscreen, None),
         KeyBinding::new("cmd-n", NewTask, Some(NON_TERMINAL)),
@@ -1836,7 +1841,9 @@ fn macos_key_bindings() -> Vec<KeyBinding> {
 #[allow(dead_code)]
 fn non_macos_key_bindings() -> Vec<KeyBinding> {
     const NON_TERMINAL: &str = "!Terminal && !TerminalEditor && !TerminalPanel";
+    const WORKBENCH_NON_TERMINAL: &str = "RightWorkbench && !Terminal";
     vec![
+        KeyBinding::new("ctrl-w", CloseWorkbenchTab, Some(WORKBENCH_NON_TERMINAL)),
         KeyBinding::new("ctrl-n", NewTask, Some(NON_TERMINAL)),
         KeyBinding::new("ctrl-b", ToggleSidebar, Some(NON_TERMINAL)),
         KeyBinding::new("ctrl-k", FocusTaskSearch, Some(NON_TERMINAL)),
@@ -1917,8 +1924,8 @@ mod keybinding_tests {
     fn macos_and_non_macos_key_bindings_parse_cleanly_including_right_sidebar_shortcuts() {
         let mac = macos_key_bindings();
         let win = non_macos_key_bindings();
-        assert_eq!(mac.len(), if cfg!(target_os = "macos") { 15 } else { 12 });
-        assert_eq!(win.len(), 12);
+        assert_eq!(mac.len(), if cfg!(target_os = "macos") { 17 } else { 14 });
+        assert_eq!(win.len(), 13);
         {
             use gpui::Action as _;
             assert!(mac.iter().any(|b| {
@@ -2014,6 +2021,59 @@ mod keybinding_tests {
             }));
             assert!(!mac.iter().any(|b| b.action().name() == QuitTuka.name()));
         }
+    }
+
+    #[test]
+    fn sidebar_close_tab_shortcuts_resolve_only_when_right_workbench_focused() {
+        use gpui::{Action as _, KeyContext, Keymap, Keystroke};
+
+        let ctx = |names: &[&str]| -> Vec<KeyContext> {
+            names
+                .iter()
+                .map(|n| KeyContext::parse(n).expect("valid key context"))
+                .collect()
+        };
+        let resolved_action =
+            |keymap: &Keymap, key: &'static str, stack: &[KeyContext]| -> Option<String> {
+            let ks = Keystroke::parse(key).expect("valid keystroke");
+            let (bindings, _) = keymap.bindings_for_input(&[ks], stack);
+            bindings.first().map(|b| b.action().name().to_string())
+        };
+
+        let mut mac_map = Keymap::default();
+        mac_map.add_bindings(macos_key_bindings());
+
+        let main_chat = ctx(&["Tuka"]);
+        let workbench = ctx(&["Tuka", "RightWorkbench"]);
+        let workbench_input = ctx(&["Tuka", "RightWorkbench", "Input"]);
+        let terminal_panel = ctx(&["Tuka", "RightWorkbench", "TerminalPanel"]);
+        let terminal_editor = ctx(&["Tuka", "RightWorkbench", "TerminalPanel", "TerminalEditor"]);
+        let terminal_pty = ctx(&["Tuka", "RightWorkbench", "TerminalPanel", "Terminal"]);
+
+        let close_tab = Some(CloseWorkbenchTab.name().to_string());
+
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            resolved_action(&mac_map, "cmd-w", &main_chat),
+            Some(CloseToTray.name().to_string())
+        );
+        assert_eq!(resolved_action(&mac_map, "ctrl-w", &main_chat), None);
+        for stack in [&workbench, &workbench_input, &terminal_panel, &terminal_editor] {
+            assert_eq!(resolved_action(&mac_map, "cmd-w", stack), close_tab);
+            assert_eq!(resolved_action(&mac_map, "ctrl-w", stack), close_tab);
+        }
+        // Active PTY terminal retains its own Cmd+W (Command::Close) and Ctrl+W (^W) handling.
+        assert_eq!(resolved_action(&mac_map, "cmd-w", &terminal_pty), None);
+        assert_eq!(resolved_action(&mac_map, "ctrl-w", &terminal_pty), None);
+
+        let mut win_map = Keymap::default();
+        win_map.add_bindings(non_macos_key_bindings());
+
+        assert_eq!(resolved_action(&win_map, "ctrl-w", &main_chat), None);
+        for stack in [&workbench, &workbench_input, &terminal_panel, &terminal_editor] {
+            assert_eq!(resolved_action(&win_map, "ctrl-w", stack), close_tab);
+        }
+        assert_eq!(resolved_action(&win_map, "ctrl-w", &terminal_pty), None);
     }
 
     #[test]

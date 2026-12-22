@@ -206,6 +206,32 @@ pub fn render_markdown_doc(
         turn_key,
         doc,
         workspace_root,
+        None,
+        api,
+        false,
+        on_preview_image,
+        cx,
+    )
+}
+
+/// Renders an `IncrementalMarkdownDoc` with an optional document directory used to
+/// resolve relative Markdown links (such as `./sibling.md` or `../README.md`)
+/// before falling back to `workspace_root`.
+pub fn render_markdown_doc_with_base(
+    turn_key: &str,
+    doc: &IncrementalMarkdownDoc,
+    workspace_root: &str,
+    base_dir: Option<&str>,
+    api: &ApiClient,
+    on_preview_image: Option<&OnPreviewImage>,
+    cx: &App,
+) -> AnyElement {
+    render_markdown_doc_styled(
+        None,
+        turn_key,
+        doc,
+        workspace_root,
+        base_dir,
         api,
         false,
         on_preview_image,
@@ -227,6 +253,7 @@ pub(super) fn render_reply_doc(
         turn_key,
         doc,
         workspace_root,
+        None,
         api,
         false,
         on_preview_image,
@@ -249,6 +276,7 @@ pub fn render_compact_markdown_doc(
         turn_key,
         doc,
         workspace_root,
+        None,
         api,
         true,
         on_preview_image,
@@ -256,11 +284,13 @@ pub fn render_compact_markdown_doc(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_markdown_doc_styled(
     stage: Option<super::terminal::Reply<'_>>,
     turn_key: &str,
     doc: &IncrementalMarkdownDoc,
     workspace_root: &str,
+    base_dir: Option<&str>,
     api: &ApiClient,
     compact: bool,
     on_preview_image: Option<&OnPreviewImage>,
@@ -281,6 +311,7 @@ fn render_markdown_doc_styled(
     let context = BlockContext {
         stage,
         workspace_root,
+        base_dir,
         api,
         compact,
         on_preview_image,
@@ -337,6 +368,7 @@ pub(crate) fn inline_spans_plain_text(spans: &[InlineSpan]) -> String {
 struct BlockContext<'a> {
     stage: Option<super::terminal::Reply<'a>>,
     workspace_root: &'a str,
+    base_dir: Option<&'a str>,
     api: &'a ApiClient,
     compact: bool,
     on_preview_image: Option<&'a OnPreviewImage>,
@@ -382,6 +414,7 @@ pub(crate) fn render_document_block(
         BlockContext {
             stage,
             workspace_root,
+            base_dir: None,
             api,
             compact: false,
             on_preview_image: Some(preview),
@@ -417,6 +450,7 @@ fn render_piece(
     let BlockContext {
         stage,
         workspace_root,
+        base_dir,
         api,
         compact,
         on_preview_image,
@@ -474,6 +508,7 @@ fn render_piece(
                     has_interactive_or_media,
                     None,
                     workspace_root,
+                    base_dir,
                     api,
                     on_preview_image,
                     cx,
@@ -494,6 +529,7 @@ fn render_piece(
                 true,
                 None,
                 workspace_root,
+                base_dir,
                 api,
                 on_preview_image,
                 cx,
@@ -620,6 +656,7 @@ fn render_piece(
             rows,
             col_weights,
             workspace_root,
+            base_dir,
             api,
             compact,
             on_preview_image,
@@ -809,6 +846,7 @@ fn render_native_table(
     rows: &Arc<[Vec<Vec<InlineSpan>>]>,
     col_weights: &Arc<[f32]>,
     workspace_root: &str,
+    base_dir: Option<&str>,
     api: &ApiClient,
     compact: bool,
     on_preview_image: Option<&OnPreviewImage>,
@@ -911,6 +949,7 @@ fn render_native_table(
                     true,
                     Some((col_align, &clicks)),
                     workspace_root,
+                    base_dir,
                     api,
                     on_preview_image,
                     cx,
@@ -981,6 +1020,7 @@ fn render_native_table(
                     true,
                     Some((col_align, &clicks)),
                     workspace_root,
+                    base_dir,
                     api,
                     on_preview_image,
                     cx,
@@ -1395,7 +1435,7 @@ fn aligned_cell(align: CellAlign) -> gpui::Div {
 const WORKSPACE_URL_CACHE_MAX: usize = 512;
 const WORKSPACE_URL_MISS_TTL: Duration = Duration::from_secs(3);
 
-type WorkspaceFileUrlCache = HashMap<(String, String), (Option<Url>, Instant)>;
+type WorkspaceFileUrlCache = HashMap<(String, Option<String>, String), (Option<Url>, Instant)>;
 
 thread_local! {
     static WORKSPACE_FILE_URL_CACHE: RefCell<WorkspaceFileUrlCache> =
@@ -1403,11 +1443,26 @@ thread_local! {
 }
 
 pub(crate) fn workspace_file_url(root: &str, reference: &str) -> Option<Url> {
+    workspace_file_url_with_base(root, None, reference)
+}
+
+pub(crate) fn workspace_file_url_with_base(
+    root: &str,
+    base_dir: Option<&str>,
+    reference: &str,
+) -> Option<Url> {
     if root.is_empty() || reference.is_empty() || reference.starts_with(['#', '?']) {
         return None;
     }
+    let normalized_base = base_dir
+        .map(str::trim)
+        .filter(|d| !d.is_empty() && *d != root);
     let now = Instant::now();
-    let cache_key = (root.to_string(), reference.to_string());
+    let cache_key = (
+        root.to_string(),
+        normalized_base.map(str::to_owned),
+        reference.to_string(),
+    );
     let cached = WORKSPACE_FILE_URL_CACHE.with(|cache| {
         let map = cache.borrow();
         map.get(&cache_key).and_then(|(url, ts)| {
@@ -1422,7 +1477,7 @@ pub(crate) fn workspace_file_url(root: &str, reference: &str) -> Option<Url> {
         return hit;
     }
 
-    let resolved = resolve_workspace_file_url(root, reference);
+    let resolved = resolve_workspace_file_url_with_base(root, normalized_base, reference);
     WORKSPACE_FILE_URL_CACHE.with(|cache| {
         let mut map = cache.borrow_mut();
         if map.len() >= WORKSPACE_URL_CACHE_MAX {
@@ -1455,24 +1510,157 @@ fn markdown_file_url(root: &str, reference: &str) -> Option<Url> {
     (url.scheme() == "file" && url.host_str().is_none() && url.query().is_none()).then_some(url)
 }
 
-fn resolve_workspace_file_url(root: &str, reference: &str) -> Option<Url> {
-    let url = markdown_file_url(root, reference)?;
-    let path = url.to_file_path().ok()?;
+fn resolve_workspace_file_url_with_base(
+    root: &str,
+    base_dir: Option<&str>,
+    reference: &str,
+) -> Option<Url> {
     let canonical_root = std::fs::canonicalize(root).ok()?;
-    let canonical_file = std::fs::canonicalize(path).ok()?;
-    (canonical_file.is_file() && canonical_file.starts_with(canonical_root)).then_some(url)
+    let try_dir = |dir: &str| -> Option<Url> {
+        let url = markdown_file_url(dir, reference)?;
+        let path = url.to_file_path().ok()?;
+        let canonical_file = std::fs::canonicalize(path).ok()?;
+        (canonical_file.is_file() && canonical_file.starts_with(&canonical_root)).then_some(url)
+    };
+    let is_abs_or_file_url = Path::new(reference).is_absolute()
+        || Url::parse(reference).is_ok_and(|u| u.scheme() == "file");
+    if is_abs_or_file_url {
+        return try_dir(root);
+    }
+    if let Some(dir) = base_dir
+        && let Some(url) = try_dir(dir)
+    {
+        return Some(url);
+    }
+    try_dir(root)
+}
+
+fn percent_decode_path(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn is_windows_drive_prefix(path: &str) -> bool {
+    let b = path.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+fn normalize_lexical_path(raw: &str) -> String {
+    let normalized = raw.replace('\\', "/");
+    let (prefix, rest, absolute) = if is_windows_drive_prefix(&normalized) {
+        let drive = &normalized[..2];
+        let after = &normalized[2..];
+        let abs = after.starts_with('/');
+        (drive, after.trim_start_matches('/'), abs)
+    } else if let Some(after) = normalized.strip_prefix('/') {
+        ("", after, true)
+    } else {
+        ("", normalized.as_str(), false)
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in rest.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if let Some(last) = parts.last()
+                    && *last != ".."
+                {
+                    parts.pop();
+                } else if !absolute {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    let joined = parts.join("/");
+    if !prefix.is_empty() {
+        if absolute {
+            format!("{prefix}/{joined}")
+        } else {
+            format!("{prefix}{joined}")
+        }
+    } else if absolute {
+        format!("/{joined}")
+    } else {
+        joined
+    }
+}
+
+pub(crate) fn resolve_remote_markdown_path(base_dir: Option<&str>, reference: &str) -> String {
+    let stripped = reference
+        .split('#')
+        .next()
+        .unwrap_or(reference)
+        .split('?')
+        .next()
+        .unwrap_or(reference)
+        .trim();
+    if let Ok(url) = Url::parse(reference)
+        && url.scheme() == "file"
+    {
+        let mut p = percent_decode_path(url.path());
+        if p.starts_with('/') && is_windows_drive_prefix(&p[1..]) {
+            p.remove(0);
+        }
+        return normalize_lexical_path(&p);
+    }
+    let decoded = percent_decode_path(stripped);
+    let is_abs = decoded.starts_with('/')
+        || decoded.starts_with('\\')
+        || is_windows_drive_prefix(&decoded);
+    if is_abs {
+        return normalize_lexical_path(&decoded);
+    }
+    if let Some(dir) = base_dir.map(str::trim).filter(|d| !d.is_empty()) {
+        let dir_clean = dir.replace('\\', "/");
+        let combined = format!("{}/{}", dir_clean.trim_end_matches('/'), decoded);
+        return normalize_lexical_path(&combined);
+    }
+    normalize_lexical_path(&decoded)
 }
 
 pub(crate) fn safe_markdown_url(root: &str, reference: &str) -> Option<Url> {
+    safe_markdown_url_with_base(root, None, reference)
+}
+
+pub(crate) fn safe_markdown_url_with_base(
+    root: &str,
+    base_dir: Option<&str>,
+    reference: &str,
+) -> Option<Url> {
     if reference.trim() != reference || reference.chars().any(char::is_control) {
         return None;
     }
     match Url::parse(reference) {
         Ok(url) if matches!(url.scheme(), "http" | "https") && url.has_host() => Some(url),
         Ok(url) if url.scheme() == "mailto" && !url.path().is_empty() => Some(url),
-        Ok(url) if url.scheme() == "file" => workspace_file_url(root, reference),
+        Ok(url) if url.scheme() == "file" => workspace_file_url_with_base(root, base_dir, reference),
         Ok(_) if !Path::new(reference).is_absolute() => None,
-        _ => workspace_file_url(root, reference),
+        _ => workspace_file_url_with_base(root, base_dir, reference),
     }
 }
 
@@ -1491,6 +1679,11 @@ pub struct MarkdownLinkTarget {
     pub open_url: Option<String>,
     /// Verified existing workspace path safe to reveal via `cx.reveal_path(...)`.
     pub reveal_path: Option<PathBuf>,
+    /// Whether this target can be opened directly in the right-sidebar Markdown preview.
+    pub can_preview_markdown: bool,
+    /// Optional workspace-root-relative fallback path for remote Markdown links when
+    /// document-relative resolution misses on the daemon.
+    pub fallback_preview_path: Option<String>,
 }
 
 fn is_unc_or_protocol_relative(reference: &str) -> bool {
@@ -1543,12 +1736,12 @@ pub(crate) fn is_markdown_file_path(path: &str) -> bool {
     lower.ends_with(".md") || lower.ends_with(".markdown") || lower.ends_with(".mdx")
 }
 
+type MarkdownPreviewHandler =
+    std::rc::Rc<dyn Fn(String, Option<String>, &mut gpui::Window, &mut gpui::App)>;
+
 #[derive(Default)]
 pub(crate) struct MarkdownLinkHandlers {
-    handlers: std::collections::HashMap<
-        gpui::WindowId,
-        std::rc::Rc<dyn Fn(String, &mut gpui::Window, &mut gpui::App)>,
-    >,
+    handlers: std::collections::HashMap<gpui::WindowId, MarkdownPreviewHandler>,
 }
 
 impl gpui::Global for MarkdownLinkHandlers {}
@@ -1556,7 +1749,7 @@ impl gpui::Global for MarkdownLinkHandlers {}
 impl MarkdownLinkHandlers {
     pub(crate) fn register(
         window_id: gpui::WindowId,
-        handler: std::rc::Rc<dyn Fn(String, &mut gpui::Window, &mut gpui::App)>,
+        handler: MarkdownPreviewHandler,
         cx: &mut gpui::App,
     ) {
         if !cx.has_global::<Self>() {
@@ -1572,14 +1765,19 @@ impl MarkdownLinkHandlers {
         }
     }
 
-    pub(crate) fn dispatch(path: String, window: &mut gpui::Window, cx: &mut gpui::App) -> bool {
+    pub(crate) fn dispatch(
+        path: String,
+        fallback_path: Option<String>,
+        window: &mut gpui::Window,
+        cx: &mut gpui::App,
+    ) -> bool {
         let handler = cx.try_global::<Self>().and_then(|g| {
             g.handlers
                 .get(&window.window_handle().window_id())
                 .cloned()
         });
         if let Some(handler) = handler {
-            handler(path, window, cx);
+            handler(path, fallback_path, window, cx);
             true
         } else {
             false
@@ -1589,7 +1787,16 @@ impl MarkdownLinkHandlers {
 
 /// Resolves a Markdown link for hover tooltips and left-click activation without
 /// extra uncached filesystem I/O.
+#[allow(dead_code)]
 pub(crate) fn resolve_markdown_link(root: &str, reference: &str) -> Option<MarkdownLinkTarget> {
+    resolve_markdown_link_with_base(root, None, reference)
+}
+
+pub(crate) fn resolve_markdown_link_with_base(
+    root: &str,
+    base_dir: Option<&str>,
+    reference: &str,
+) -> Option<MarkdownLinkTarget> {
     if !is_supported_markdown_link(reference) {
         return None;
     }
@@ -1597,21 +1804,44 @@ pub(crate) fn resolve_markdown_link(root: &str, reference: &str) -> Option<Markd
         && !Url::parse(reference)
             .is_ok_and(|url| matches!(url.scheme(), "http" | "https" | "mailto"))
     {
+        let resolved_path = resolve_remote_markdown_path(base_dir, reference);
+        let can_preview_markdown = is_markdown_file_path(&resolved_path);
+        let fallback_preview_path = if can_preview_markdown
+            && base_dir.map(str::trim).is_some_and(|d| !d.is_empty())
+        {
+            let root_candidate = resolve_remote_markdown_path(None, reference);
+            let is_relative_root_candidate = !root_candidate.is_empty()
+                && root_candidate != resolved_path
+                && !root_candidate.starts_with('/')
+                && !root_candidate.starts_with('\\')
+                && !is_windows_drive_prefix(&root_candidate)
+                && !root_candidate.starts_with("..")
+                && is_markdown_file_path(&root_candidate);
+            is_relative_root_candidate.then_some(root_candidate)
+        } else {
+            None
+        };
         return Some(MarkdownLinkTarget {
             kind: MarkdownLinkKind::File,
-            copy_text: reference.to_string(),
+            copy_text: resolved_path,
             open_url: None,
             reveal_path: None,
+            can_preview_markdown,
+            fallback_preview_path,
         });
     }
-    if let Some(url) = safe_markdown_url(root, reference) {
+    if let Some(url) = safe_markdown_url_with_base(root, base_dir, reference) {
         if url.scheme() == "file" {
             let path = url.to_file_path().ok()?;
+            let copy_text = path.to_string_lossy().into_owned();
+            let can_preview_markdown = is_markdown_file_path(&copy_text);
             return Some(MarkdownLinkTarget {
                 kind: MarkdownLinkKind::File,
-                copy_text: path.to_string_lossy().into_owned(),
+                copy_text,
                 open_url: Some(url.to_string()),
                 reveal_path: Some(path),
+                can_preview_markdown,
+                fallback_preview_path: None,
             });
         }
         return Some(MarkdownLinkTarget {
@@ -1619,6 +1849,8 @@ pub(crate) fn resolve_markdown_link(root: &str, reference: &str) -> Option<Markd
             copy_text: url.to_string(),
             open_url: Some(url.to_string()),
             reveal_path: None,
+            can_preview_markdown: false,
+            fallback_preview_path: None,
         });
     }
     let path =
@@ -1627,23 +1859,37 @@ pub(crate) fn resolve_markdown_link(root: &str, reference: &str) -> Option<Markd
             // No workspace to resolve a relative path against: allow copying only.
             PathBuf::from(reference)
         } else {
-            markdown_file_url(root, reference)?.to_file_path().ok()?
+            let resolve_root = base_dir.filter(|d| !d.is_empty()).unwrap_or(root);
+            markdown_file_url(resolve_root, reference)?
+                .to_file_path()
+                .ok()?
         };
     Some(MarkdownLinkTarget {
         kind: MarkdownLinkKind::File,
         copy_text: path.to_string_lossy().into_owned(),
         open_url: None,
         reveal_path: None,
+        can_preview_markdown: false,
+        fallback_preview_path: None,
     })
 }
 
 /// Resolves a Markdown link for right-click context menus, additionally checking
 /// whether a non-file workspace path (such as a directory) can be revealed.
+#[allow(dead_code)]
 pub(crate) fn resolve_markdown_link_for_menu(
     root: &str,
     reference: &str,
 ) -> Option<MarkdownLinkTarget> {
-    let mut target = resolve_markdown_link(root, reference)?;
+    resolve_markdown_link_for_menu_with_base(root, None, reference)
+}
+
+pub(crate) fn resolve_markdown_link_for_menu_with_base(
+    root: &str,
+    base_dir: Option<&str>,
+    reference: &str,
+) -> Option<MarkdownLinkTarget> {
+    let mut target = resolve_markdown_link_with_base(root, base_dir, reference)?;
     if root != "\0remote" && target.kind == MarkdownLinkKind::File && target.reveal_path.is_none() {
         target.reveal_path = workspace_reveal_path(root, Path::new(&target.copy_text));
     }
@@ -1680,6 +1926,22 @@ pub(crate) fn prepend_link_context_menu_items(
         MarkdownLinkKind::File => ("复制路径", "已复制文件路径", "打开文件"),
     };
     let copy_text = target.copy_text;
+    let preview_path = target.can_preview_markdown.then(|| copy_text.clone());
+    let fallback_preview_path = target.fallback_preview_path;
+    if let Some(md_path) = preview_path {
+        menu = menu.item(
+            PopupMenuItem::new("预览 Markdown")
+                .icon(IconName::FileText)
+                .on_click(move |_, window, cx| {
+                    MarkdownLinkHandlers::dispatch(
+                        md_path.clone(),
+                        fallback_preview_path.clone(),
+                        window,
+                        cx,
+                    );
+                }),
+        );
+    }
     menu = menu.item(
         PopupMenuItem::new(copy_label)
             .icon(IconName::Copy)
@@ -1891,6 +2153,7 @@ fn render_inline_text_segment(
     expose_text_nodes: bool,
     cell: Option<(CellSurface, &TableClicks)>,
     workspace_root: &str,
+    base_dir: Option<&str>,
     cx: &App,
 ) -> AnyElement {
     let run = build_rich_inline_run(spans, cx);
@@ -1903,7 +2166,11 @@ fn render_inline_text_segment(
         selectable = selectable.with_highlights(run.highlights);
     }
     if !run.links.is_empty() {
-        selectable = selectable.with_links(run.links, workspace_root.to_owned());
+        selectable = selectable.with_links_in_dir(
+            run.links,
+            workspace_root.to_owned(),
+            base_dir.map(str::to_owned),
+        );
     }
     let content = selectable.into_any_element();
     // Keep the selection surface full width even when the glyphs are centered or right-aligned.
@@ -2062,12 +2329,14 @@ fn render_image_frame(
     frame.child(preview_el).into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_inline_spans(
     block_id: &str,
     spans: &[InlineSpan],
     expose_text_nodes: bool,
     cell: Option<(CellAlign, &TableClicks)>,
     workspace_root: &str,
+    base_dir: Option<&str>,
     api: &ApiClient,
     on_preview_image: Option<&OnPreviewImage>,
     cx: &App,
@@ -2086,6 +2355,7 @@ fn render_inline_spans(
             expose_text_nodes,
             cell.map(|(_, clicks)| (CellSurface::Whole, clicks)),
             workspace_root,
+            base_dir,
             cx,
         );
     }
@@ -2108,6 +2378,7 @@ fn render_inline_spans(
                     expose_text_nodes,
                     cell.map(|(_, clicks)| (CellSurface::TextSegment, clicks)),
                     workspace_root,
+                    base_dir,
                     cx,
                 ));
             }
@@ -2131,6 +2402,7 @@ fn render_inline_spans(
             expose_text_nodes,
             cell.map(|(_, clicks)| (CellSurface::TextSegment, clicks)),
             workspace_root,
+            base_dir,
             cx,
         ));
     }
@@ -2459,6 +2731,149 @@ mod tests {
             );
         }
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolves_nested_document_relative_and_remote_markdown_links() {
+        let root = std::env::temp_dir().join(format!(
+            "tuka-md-relative-links-{}",
+            std::process::id()
+        ));
+        let docs_dir = root.join("docs");
+        let refs_dir = root.join("desktop").join("references");
+        std::fs::create_dir_all(&docs_dir).unwrap();
+        std::fs::create_dir_all(&refs_dir).unwrap();
+        let readme = root.join("README.md");
+        let guide = docs_dir.join("local-development.md");
+        let perf = docs_dir.join("perf guide.md");
+        let asset = docs_dir.join("diagram.png");
+        let outside = root.parent().unwrap().join(format!(
+            "tuka-outside-{}.md",
+            std::process::id()
+        ));
+        std::fs::write(&readme, "# README").unwrap();
+        std::fs::write(&guide, "# Guide").unwrap();
+        std::fs::write(&perf, "# Perf").unwrap();
+        std::fs::write(&asset, []).unwrap();
+        std::fs::write(&outside, "# Outside").unwrap();
+
+        let root_str = root.to_str().unwrap();
+        let docs_str = docs_dir.to_str().unwrap();
+        let refs_str = refs_dir.to_str().unwrap();
+
+        // Sibling relative link with fragment resolves against document directory.
+        let sibling = resolve_markdown_link_with_base(
+            root_str,
+            Some(docs_str),
+            "local-development.md#mcp-setup",
+        )
+        .expect("sibling markdown");
+        assert_eq!(sibling.kind, MarkdownLinkKind::File);
+        assert_eq!(PathBuf::from(&sibling.copy_text), guide);
+        assert!(sibling.open_url.is_some());
+        assert!(sibling.can_preview_markdown);
+
+        // Parent traversal stays inside workspace root.
+        let parent_readme = resolve_markdown_link_with_base(
+            root_str,
+            Some(docs_str),
+            "../README.md",
+        )
+        .expect("parent readme");
+        assert_eq!(PathBuf::from(&parent_readme.copy_text), readme);
+        assert!(parent_readme.can_preview_markdown);
+
+        // Multi-level parent traversal with URL-encoded space.
+        let cross_dir = resolve_markdown_link_with_base(
+            root_str,
+            Some(refs_str),
+            "../../docs/perf%20guide.md#L12",
+        )
+        .expect("cross-dir markdown");
+        assert_eq!(PathBuf::from(&cross_dir.copy_text), perf);
+        assert!(cross_dir.can_preview_markdown);
+
+        // Workspace-root-relative link inside nested document falls back to workspace root.
+        let root_rel = resolve_markdown_link_with_base(
+            root_str,
+            Some(docs_str),
+            "docs/local-development.md",
+        )
+        .expect("root-relative fallback");
+        assert_eq!(PathBuf::from(&root_rel.copy_text), guide);
+        assert!(root_rel.can_preview_markdown);
+
+        // Non-markdown workspace file is openable, but not marked as markdown preview.
+        let png = resolve_markdown_link_with_base(root_str, Some(docs_str), "./diagram.png")
+            .expect("sibling png");
+        assert!(png.open_url.is_some());
+        assert!(!png.can_preview_markdown);
+
+        // Escaping workspace root via `../` is blocked.
+        let escaped_ref = format!("../../tuka-outside-{}.md", std::process::id());
+        let escaped = resolve_markdown_link_with_base(root_str, Some(docs_str), &escaped_ref)
+            .expect("escaped target stays copy-only");
+        assert!(escaped.open_url.is_none());
+        assert!(!escaped.can_preview_markdown);
+
+        // Remote mode resolves relative paths lexically against document directory,
+        // while keeping a workspace-root-relative fallback for non-escaping relative links.
+        let remote_sibling = resolve_markdown_link_with_base(
+            "\0remote",
+            Some("/srv/tuka/docs"),
+            "./local-development.md#section",
+        )
+        .expect("remote sibling");
+        assert_eq!(remote_sibling.copy_text, "/srv/tuka/docs/local-development.md");
+        assert!(remote_sibling.can_preview_markdown);
+        assert_eq!(
+            remote_sibling.fallback_preview_path.as_deref(),
+            Some("local-development.md")
+        );
+
+        let remote_root_rel = resolve_markdown_link_with_base(
+            "\0remote",
+            Some("/srv/tuka/docs"),
+            "docs/guide.md",
+        )
+        .expect("remote root-relative candidate");
+        assert_eq!(remote_root_rel.copy_text, "/srv/tuka/docs/docs/guide.md");
+        assert_eq!(
+            remote_root_rel.fallback_preview_path.as_deref(),
+            Some("docs/guide.md")
+        );
+
+        let remote_parent = resolve_markdown_link_with_base(
+            "\0remote",
+            Some("/srv/tuka/desktop/references"),
+            "../../docs/perf%20guide.md",
+        )
+        .expect("remote parent");
+        assert_eq!(remote_parent.copy_text, "/srv/tuka/docs/perf guide.md");
+        assert!(remote_parent.can_preview_markdown);
+        assert_eq!(remote_parent.fallback_preview_path, None);
+
+        let remote_win = resolve_markdown_link_with_base(
+            "\0remote",
+            Some(r"C:\repo\docs"),
+            "../README.md",
+        )
+        .expect("remote windows");
+        assert_eq!(remote_win.copy_text, "C:/repo/README.md");
+        assert!(remote_win.can_preview_markdown);
+        assert_eq!(remote_win.fallback_preview_path, None);
+
+        let remote_web = resolve_markdown_link_with_base(
+            "\0remote",
+            Some("/srv/tuka/docs"),
+            "https://example.org/README.md",
+        )
+        .expect("remote web url");
+        assert_eq!(remote_web.kind, MarkdownLinkKind::Url);
+        assert!(!remote_web.can_preview_markdown);
+
+        let _ = std::fs::remove_file(outside);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

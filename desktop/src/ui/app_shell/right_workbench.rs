@@ -1,9 +1,12 @@
 use super::*;
 use crate::markdown::incremental::IncrementalMarkdownDoc;
 use crate::state::session_vm::SessionViewModel;
-use crate::ui::markdown_view::{is_markdown_file_path, render_markdown_doc};
+use crate::ui::markdown_view::{
+    is_markdown_file_path, render_markdown_doc, render_markdown_doc_with_base,
+};
+use crate::ui::selectable_text::{TimelineSelection, selectable_text, with_surface_selection};
 use gpui::{Bounds, MouseMoveEvent, MouseUpEvent, Pixels, canvas};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum WorkbenchTabKind {
@@ -43,6 +46,7 @@ pub(super) struct WorkbenchTab {
 
 pub(super) struct MarkdownTabState {
     pub(super) path: String,
+    pub(super) fallback_path: Option<String>,
     pub(super) raw_text: String,
     pub(super) markdown: IncrementalMarkdownDoc,
     pub(super) source_mode: bool,
@@ -82,6 +86,70 @@ pub(super) struct DiffTabCache {
     pub(super) request_gen: u64,
 }
 
+#[derive(Default)]
+pub(super) struct WorkspaceRootCache {
+    is_local: bool,
+    roots: Vec<String>,
+    canonical_roots: Vec<(String, Option<PathBuf>)>,
+    resolved: HashMap<String, String>,
+}
+
+impl WorkspaceRootCache {
+    const MAX_ENTRIES: usize = 256;
+
+    pub(super) fn resolve(&mut self, is_local: bool, roots: &[String], target: &str) -> Option<String> {
+        if self.is_local != is_local || self.roots.as_slice() != roots {
+            self.is_local = is_local;
+            self.roots = roots.to_vec();
+            self.canonical_roots = roots
+                .iter()
+                .filter(|r| !r.is_empty())
+                .map(|r| {
+                    let canonical = if is_local {
+                        std::fs::canonicalize(r).ok()
+                    } else {
+                        None
+                    };
+                    (r.clone(), canonical)
+                })
+                .collect();
+            self.resolved.clear();
+        }
+        if let Some(hit) = self.resolved.get(target) {
+            return (!hit.is_empty()).then(|| hit.clone());
+        }
+        let canonical_target = if is_local {
+            std::fs::canonicalize(target).ok()
+        } else {
+            None
+        };
+        let target_norm = target.replace('\\', "/");
+        let mut best: Option<(usize, &str)> = None;
+        for (root, canonical_root) in &self.canonical_roots {
+            let matched = if let (Some(ct), Some(cr)) = (&canonical_target, canonical_root) {
+                ct.starts_with(cr)
+            } else {
+                let root_norm = root.replace('\\', "/");
+                let root_trimmed = root_norm.trim_end_matches('/');
+                target_norm == root_trimmed
+                    || target_norm
+                        .strip_prefix(root_trimmed)
+                        .is_some_and(|rest| rest.starts_with('/'))
+            };
+            if matched && best.is_none_or(|(len, _)| root.len() > len) {
+                best = Some((root.len(), root.as_str()));
+            }
+        }
+        let matched = best.map(|(_, root)| root.to_string());
+        if self.resolved.len() >= Self::MAX_ENTRIES {
+            self.resolved.clear();
+        }
+        self.resolved
+            .insert(target.to_string(), matched.clone().unwrap_or_default());
+        matched
+    }
+}
+
 pub(super) struct RightWorkbench {
     pub(super) overview_open: bool,
     pub(super) workbench_open: bool,
@@ -108,6 +176,12 @@ pub(super) struct RightWorkbench {
     pub(super) quick_files_query: String,
     pub(super) quick_files_loading: bool,
     pub(super) quick_files_request: u64,
+    pub(super) selection: TimelineSelection,
+    pub(super) selection_surface: Option<String>,
+    pub(super) context_menu_open: Rc<Cell<bool>>,
+    pub(super) focus_handle: FocusHandle,
+    pub(super) focus_pending: bool,
+    pub(super) workspace_root_cache: RefCell<WorkspaceRootCache>,
 }
 
 impl RightWorkbench {
@@ -144,7 +218,19 @@ impl RightWorkbench {
             quick_files_query: String::new(),
             quick_files_loading: false,
             quick_files_request: 0,
+            selection: TimelineSelection::default(),
+            selection_surface: None,
+            context_menu_open: Rc::new(Cell::new(false)),
+            focus_handle: cx.focus_handle(),
+            focus_pending: false,
+            workspace_root_cache: RefCell::new(WorkspaceRootCache::default()),
         }
+    }
+
+    pub(super) fn clear_selection_tracker(&mut self) {
+        self.selection_surface = None;
+        self.selection = TimelineSelection::default();
+        self.context_menu_open.set(false);
     }
 
     fn alloc_tab_id(&mut self, prefix: &str) -> String {
@@ -210,6 +296,33 @@ fn short_file_name(path: &str) -> String {
         .to_string()
 }
 
+pub(super) fn markdown_parent_dir(path: &str) -> Option<String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let idx = trimmed.rfind(['/', '\\'])?;
+    if idx == 0 {
+        return Some("/".to_string());
+    }
+    let parent = &trimmed[..idx];
+    if parent.len() == 2 && parent.as_bytes()[1] == b':' {
+        Some(format!("{parent}/"))
+    } else {
+        Some(parent.to_string())
+    }
+}
+
+fn paths_refer_to_same_file(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        return ca == cb;
+    }
+    false
+}
+
 fn format_blockquote(selected: &str) -> String {
     let mut out = String::new();
     for line in selected.trim_matches(['\r', '\n']).lines() {
@@ -225,6 +338,38 @@ fn format_blockquote(selected: &str) -> String {
 }
 
 impl TukaApp {
+    pub(super) fn active_workbench_supports_quote(&self) -> bool {
+        matches!(
+            self.right_wb.active_tab().map(|t| &t.kind),
+            Some(
+                WorkbenchTabKind::GitDiff { .. }
+                    | WorkbenchTabKind::Markdown { .. }
+                    | WorkbenchTabKind::PlanArtifact { .. }
+            )
+        )
+    }
+
+    pub(super) fn workspace_root_for_path(&self, path: Option<&str>) -> String {
+        let roots: &[String] = if !self.current_vm.workspace_roots.is_empty() {
+            &self.current_vm.workspace_roots
+        } else {
+            &self.workspace_context.roots
+        };
+        if let Some(target) = path.map(str::trim).filter(|p| !p.is_empty())
+            && let Some(matched) = self.right_wb.workspace_root_cache.borrow_mut().resolve(
+                self.api.remote.is_none(),
+                roots,
+                target,
+            )
+        {
+            return matched;
+        }
+        roots
+            .first()
+            .cloned()
+            .unwrap_or_else(|| self.settings.workspace_dir.clone())
+    }
+
     pub(super) fn effective_workbench_ratio(&self) -> f32 {
         self.right_wb
             .width_ratio
@@ -273,6 +418,7 @@ impl TukaApp {
     pub(super) fn ensure_workbench_responsive(&mut self) {
         self.right_wb.workbench_open = true;
         self.right_wb.overview_open = false;
+        self.right_wb.focus_pending = true;
         let vw = self.last_viewport_width;
         if vw > 0.0 && vw < 1260.0 {
             self.sidebar_visible = false;
@@ -280,17 +426,23 @@ impl TukaApp {
         self.sync_inspector_visible_compat();
     }
 
-    pub(super) fn toggle_overview(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn toggle_overview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_page != ActivePage::Chat {
             return;
         }
         self.right_wb.overview_open = !self.right_wb.overview_open;
         if self.right_wb.overview_open {
-            if !self.right_wb.workbench_open && self.is_compact_viewport() {
-                self.sidebar_visible = false;
+            if !self.right_wb.workbench_open {
+                self.right_wb.focus_pending = true;
+                if self.is_compact_viewport() {
+                    self.sidebar_visible = false;
+                }
             }
             self.refresh_git_status(cx);
             self.refresh_side_chats(cx);
+        } else if !self.right_wb.workbench_open {
+            self.right_wb.focus_pending = false;
+            self.restore_focus_after_inspector_hide(window, cx);
         }
         self.sync_inspector_visible_compat();
         cx.notify();
@@ -304,6 +456,7 @@ impl TukaApp {
             self.right_wb.workbench_open = false;
             self.right_wb.workbench_expanded = false;
             self.right_wb.overview_open = false;
+            self.right_wb.clear_selection_tracker();
             self.terminal.detach(cx);
             self.sync_inspector_visible_compat();
             self.restore_focus_after_inspector_hide(window, cx);
@@ -341,6 +494,7 @@ impl TukaApp {
         self.right_wb.workbench_open = false;
         self.right_wb.overview_open = false;
         self.right_wb.workbench_expanded = false;
+        self.right_wb.clear_selection_tracker();
         self.selected_agent = None;
         self.diff_fullscreen = false;
         self.terminal.detach(cx);
@@ -433,22 +587,58 @@ impl TukaApp {
                     }
                 }
                 self.terminal.focus = Some(session_id);
+                self.right_wb.focus_handle.focus(window, cx);
             }
             WorkbenchTabKind::SideChat { key } => {
                 self.terminal.detach(cx);
                 if let Some(st) = self.right_wb.side_chat_tabs.get(&key) {
                     st.composer.focus_handle(cx).focus(window, cx);
+                } else {
+                    self.right_wb.focus_handle.focus(window, cx);
                 }
             }
             WorkbenchTabKind::NewTab => {
                 self.terminal.detach(cx);
                 self.refresh_quick_files(&self.right_wb.quick_files_query.clone(), cx);
+                self.right_wb
+                    .new_tab_search
+                    .focus_handle(cx)
+                    .focus(window, cx);
             }
             _ => {
                 self.terminal.detach(cx);
+                self.right_wb.focus_handle.focus(window, cx);
             }
         }
         cx.notify();
+    }
+
+    pub(super) fn close_active_workbench_tab(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.has_active_dialog(cx) || self.active_page != ActivePage::Chat {
+            return;
+        }
+        if self.right_wb.workbench_open {
+            if let Some(active_id) = self
+                .right_wb
+                .active_tab_id
+                .clone()
+                .or_else(|| self.right_wb.tabs.last().map(|t| t.id.clone()))
+            {
+                self.close_workbench_tab(&active_id, window, cx);
+            } else if self.close_right_panes(cx) {
+                self.restore_focus_after_inspector_hide(window, cx);
+                cx.notify();
+            }
+            return;
+        }
+        if self.right_wb.overview_open && self.close_right_panes(cx) {
+            self.restore_focus_after_inspector_hide(window, cx);
+            cx.notify();
+        }
     }
 
     pub(super) fn close_workbench_tab(
@@ -519,6 +709,8 @@ impl TukaApp {
             self.right_wb.active_tab_id = None;
             self.right_wb.workbench_open = false;
             self.right_wb.workbench_expanded = false;
+            self.right_wb.overview_open = false;
+            self.right_wb.clear_selection_tracker();
             self.terminal.detach(cx);
             self.sync_inspector_visible_compat();
             self.restore_focus_after_inspector_hide(window, cx);
@@ -609,26 +801,68 @@ impl TukaApp {
         raw_path: String,
         cx: &mut Context<Self>,
     ) {
-        let path = raw_path
-            .split('#')
-            .next()
-            .unwrap_or(&raw_path)
-            .split('?')
-            .next()
-            .unwrap_or(&raw_path)
-            .trim()
-            .to_string();
+        self.open_markdown_preview_tab_with_fallback(raw_path, None, cx);
+    }
+
+    pub(super) fn open_markdown_preview_tab_with_fallback(
+        &mut self,
+        raw_path: String,
+        fallback_path: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let strip_query = |raw: &str| -> String {
+            raw.split('#')
+                .next()
+                .unwrap_or(raw)
+                .split('?')
+                .next()
+                .unwrap_or(raw)
+                .trim()
+                .to_string()
+        };
+        let mut path = strip_query(&raw_path);
         if path.is_empty() {
             return;
         }
+        let fallback_path = fallback_path
+            .map(|p| strip_query(&p))
+            .filter(|p| !p.is_empty() && p != &path);
+        if self.api.remote.is_none() && Path::new(&path).is_relative() {
+            let roots: &[String] = if !self.current_vm.workspace_roots.is_empty() {
+                &self.current_vm.workspace_roots
+            } else {
+                &self.workspace_context.roots
+            };
+            if let Some(resolved) = roots
+                .iter()
+                .filter(|r| !r.is_empty())
+                .map(|r| Path::new(r).join(&path))
+                .find(|candidate| candidate.is_file())
+            {
+                path = resolved.to_string_lossy().into_owned();
+            }
+        }
+        let is_local = self.api.remote.is_none();
         let title = short_file_name(&path);
-        if let Some(existing) = self.right_wb.tabs.iter().find(|t| {
-            matches!(&t.kind, WorkbenchTabKind::Markdown { path: p } if p == &path)
+        if let Some((existing_id, existing_path)) = self.right_wb.tabs.iter().find_map(|t| {
+            if let WorkbenchTabKind::Markdown { path: p } = &t.kind
+                && (p == &path || (is_local && paths_refer_to_same_file(p, &path)))
+            {
+                Some((t.id.clone(), p.clone()))
+            } else {
+                None
+            }
         }) {
-            let id = existing.id.clone();
+            if let Some(entry) = self.right_wb.markdown_tabs.get_mut(&existing_path)
+                && entry.fallback_path.is_none()
+                && fallback_path.as_deref() != Some(existing_path.as_str())
+            {
+                entry.fallback_path = fallback_path;
+            }
             self.ensure_workbench_responsive();
-            self.right_wb.active_tab_id = Some(id);
-            self.reload_markdown_tab(&path, cx);
+            self.right_wb.active_tab_id = Some(existing_id);
+            self.scroll_active_workbench_tab_into_view();
+            self.reload_markdown_tab(&existing_path, cx);
             cx.notify();
             return;
         }
@@ -637,6 +871,7 @@ impl TukaApp {
             path.clone(),
             MarkdownTabState {
                 path: path.clone(),
+                fallback_path,
                 raw_text: String::new(),
                 markdown: IncrementalMarkdownDoc::from_complete(""),
                 source_mode: false,
@@ -663,6 +898,7 @@ impl TukaApp {
         entry.request_gen += 1;
         let req_gen = entry.request_gen;
         let path_owned = path.to_string();
+        let fallback_for_fetch = entry.fallback_path.clone();
         let api = self.api.clone();
         let rt = self.rt.clone();
         let project = self.selected_project.clone();
@@ -675,8 +911,24 @@ impl TukaApp {
             let path_for_fetch = path_owned.clone();
             let result = rt
                 .spawn(async move {
-                    api.read_workspace_file_text(&project, &session, &path_for_fetch)
+                    match api
+                        .read_workspace_file_text(&project, &session, &path_for_fetch)
                         .await
+                    {
+                        Ok(text) => Ok((text, None)),
+                        Err(primary_err) => {
+                            if let Some(fallback) = fallback_for_fetch
+                                && fallback != path_for_fetch
+                                && let Ok(text) = api
+                                    .read_workspace_file_text(&project, &session, &fallback)
+                                    .await
+                            {
+                                Ok((text, Some(fallback)))
+                            } else {
+                                Err(primary_err)
+                            }
+                        }
+                    }
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -688,7 +940,62 @@ impl TukaApp {
                 }
                 entry.loading = false;
                 match result {
-                    Ok(Ok(text)) => {
+                    Ok(Ok((text, Some(resolved_fallback)))) => {
+                        let source_mode = entry.source_mode;
+                        let markdown = IncrementalMarkdownDoc::from_complete(&text);
+                        if let Some(existing_tab_id) = this.right_wb.tabs.iter().find_map(|t| {
+                            matches!(&t.kind, WorkbenchTabKind::Markdown { path: p } if p == &resolved_fallback)
+                                .then(|| t.id.clone())
+                        }) {
+                            // Deduplicate into the existing tab for the resolved fallback path.
+                            this.right_wb.markdown_tabs.remove(&path_owned);
+                            if let Some(existing) =
+                                this.right_wb.markdown_tabs.get_mut(&resolved_fallback)
+                            {
+                                existing.loading = false;
+                                existing.error = None;
+                                existing.markdown = markdown;
+                                existing.raw_text = text;
+                            }
+                            let was_active = this.right_wb.active_tab_id.as_deref().is_some_and(|aid| {
+                                this.right_wb.tabs.iter().any(|t| {
+                                    t.id == aid
+                                        && matches!(&t.kind, WorkbenchTabKind::Markdown { path: p } if p == &path_owned)
+                                })
+                            });
+                            this.right_wb.tabs.retain(|t| {
+                                !matches!(&t.kind, WorkbenchTabKind::Markdown { path: p } if p == &path_owned)
+                            });
+                            if was_active {
+                                this.right_wb.active_tab_id = Some(existing_tab_id);
+                                this.scroll_active_workbench_tab_into_view();
+                            }
+                        } else if let Some(mut moved) =
+                            this.right_wb.markdown_tabs.remove(&path_owned)
+                        {
+                            moved.path = resolved_fallback.clone();
+                            moved.fallback_path = None;
+                            moved.source_mode = source_mode;
+                            moved.loading = false;
+                            moved.error = None;
+                            moved.markdown = markdown;
+                            moved.raw_text = text;
+                            this.right_wb
+                                .markdown_tabs
+                                .insert(resolved_fallback.clone(), moved);
+                            let new_title = short_file_name(&resolved_fallback);
+                            for tab in &mut this.right_wb.tabs {
+                                if matches!(&tab.kind, WorkbenchTabKind::Markdown { path: p } if p == &path_owned)
+                                {
+                                    tab.title = new_title.clone();
+                                    tab.kind = WorkbenchTabKind::Markdown {
+                                        path: resolved_fallback.clone(),
+                                    };
+                                }
+                            }
+                        }
+                    }
+                    Ok(Ok((text, None))) => {
                         entry.markdown = IncrementalMarkdownDoc::from_complete(&text);
                         entry.raw_text = text;
                         entry.error = None;
@@ -1059,7 +1366,7 @@ impl TukaApp {
         let composer = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder(placeholder)
-                .auto_grow(2, 6)
+                .auto_grow(1, 7)
                 .submit_on_enter(true)
         });
         let composer_for_sub = composer.clone();
@@ -1067,7 +1374,14 @@ impl TukaApp {
             &composer,
             window,
             move |this, _, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::PressEnter { secondary: false, .. }) {
+                cx.notify();
+                if matches!(
+                    event,
+                    InputEvent::PressEnter {
+                        shift: false,
+                        secondary: false,
+                    }
+                ) {
                     let eid = composer_for_sub.entity_id();
                     if let Some(key) = this
                         .right_wb
@@ -1101,7 +1415,7 @@ impl TukaApp {
         let selected = initial_quote.unwrap_or_default();
         let draft_key = format!("draft-{}", self.right_wb.next_tab_seq);
         let (composer, sub) = self.make_side_chat_composer(
-            "基于当前主会话上下文提问（Enter 发送，Shift+Enter 换行）…",
+            "基于当前主会话上下文提问…",
             window,
             cx,
         );
@@ -1149,6 +1463,23 @@ impl TukaApp {
         cx.notify();
     }
 
+    pub(super) fn start_side_chat_with_selection(
+        &mut self,
+        selected: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if selected.trim().is_empty() {
+            return;
+        }
+        if self.current_vm.session_id.is_empty() {
+            self.set_banner("请先在主会话发送至少一条消息后再新建侧边会话", true, cx);
+            return;
+        }
+        TextSelection::clear(window, cx);
+        self.open_new_side_chat(Some(selected), window, cx);
+    }
+
     pub(super) fn quote_selection_to_side_chat(
         &mut self,
         selected: String,
@@ -1182,7 +1513,7 @@ impl TukaApp {
             cx.notify();
             return;
         }
-        self.open_new_side_chat(Some(selected), window, cx);
+        self.start_side_chat_with_selection(selected, window, cx);
     }
 
     pub(super) fn open_existing_side_chat(
@@ -1207,7 +1538,7 @@ impl TukaApp {
         }
         if !self.right_wb.side_chat_tabs.contains_key(&key) {
             let (composer, sub) = self.make_side_chat_composer(
-                "继续在侧边会话提问（Enter 发送，Shift+Enter 换行）…",
+                "继续在侧边会话提问…",
                 window,
                 cx,
             );
@@ -1314,6 +1645,15 @@ impl TukaApp {
         .detach();
     }
 
+    pub(super) fn can_send_side_chat(&self, st: &SideChatTabState, cx: &App) -> bool {
+        !self.models.is_empty()
+            && !self.models_loading
+            && self.models_error.is_none()
+            && !st.loading
+            && !st.running
+            && !st.composer.read(cx).value().trim().is_empty()
+    }
+
     pub(super) fn send_side_chat_message(
         &mut self,
         key: String,
@@ -1324,14 +1664,11 @@ impl TukaApp {
             let Some(st) = self.right_wb.side_chat_tabs.get(&key) else {
                 return;
             };
-            if st.running {
+            if !self.can_send_side_chat(st, cx) {
                 return;
             }
             let raw = st.composer.read(cx).value().to_string();
             let trimmed = raw.trim().to_string();
-            if trimmed.is_empty() {
-                return;
-            }
             (
                 trimmed,
                 st.session_id.clone(),
@@ -1731,6 +2068,7 @@ impl TukaApp {
         if let Some(active_id) = &self.right_wb.active_tab_id
             && !self.right_wb.tabs.iter().any(|t| &t.id == active_id)
         {
+            self.right_wb.clear_selection_tracker();
             let next_tab = self.right_wb.tabs.first().cloned();
             self.right_wb.active_tab_id = next_tab.as_ref().map(|t| t.id.clone());
             if let Some(tab) = next_tab {
@@ -1817,8 +2155,8 @@ impl TukaApp {
             } else {
                 theme.muted_foreground
             })
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.toggle_overview(cx);
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_overview(window, cx);
             }))
             .child(
                 Icon::new(IconName::ListFilter)
@@ -1925,14 +2263,38 @@ impl TukaApp {
 
     // ==================== Rendering: Dual-Mode Overview ====================
 
-    pub(super) fn render_overview_drawer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_overview_drawer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        if std::mem::take(&mut self.right_wb.focus_pending)
+            && !window.has_active_dialog(cx)
+            && !self.right_wb.focus_handle.contains_focused(window, cx)
+        {
+            self.right_wb.focus_handle.focus(window, cx);
+        }
         let theme = cx.theme();
         let (_, drawer_w, _) = self.right_pane_widths();
         v_flex()
             .id("overview-drawer")
+            .key_context("RightWorkbench")
+            .track_focus(&self.right_wb.focus_handle)
             .accessibility_id("tuka.overview.drawer")
             .role(Role::Complementary)
             .aria_label("工作区概览")
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    if !this.right_wb.focus_handle.contains_focused(window, cx) {
+                        this.right_wb.focus_handle.focus(window, cx);
+                    }
+                }),
+            )
+            .on_action(cx.listener(|this, _: &CloseWorkbenchTab, window, cx| {
+                this.close_active_workbench_tab(window, cx);
+                cx.stop_propagation();
+            }))
             .w(px(drawer_w))
             .flex_shrink_0()
             .h_full()
@@ -1977,8 +2339,8 @@ impl TukaApp {
                                     .xsmall()
                                     .tooltip("关闭概览")
                                     .icon(Icon::new(IconName::X).xsmall())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_overview(cx);
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_overview(window, cx);
                                     })),
                             ),
                     ),
@@ -2567,6 +2929,28 @@ impl TukaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        if std::mem::take(&mut self.right_wb.focus_pending)
+            && self.terminal.focus.is_none()
+            && !window.has_active_dialog(cx)
+        {
+            let child_focused = match self.right_wb.active_tab().map(|t| &t.kind) {
+                Some(WorkbenchTabKind::NewTab) => self
+                    .right_wb
+                    .new_tab_search
+                    .focus_handle(cx)
+                    .is_focused(window),
+                Some(WorkbenchTabKind::SideChat { key }) => self
+                    .right_wb
+                    .side_chat_tabs
+                    .get(key)
+                    .is_some_and(|st| st.composer.focus_handle(cx).is_focused(window)),
+                Some(WorkbenchTabKind::Terminal { .. }) => self.terminal_focused(window, cx),
+                _ => false,
+            };
+            if !child_focused {
+                self.right_wb.focus_handle.focus(window, cx);
+            }
+        }
         let theme = cx.theme();
         let border_color = theme.border;
         let sidebar_bg = theme.sidebar;
@@ -2763,9 +3147,23 @@ impl TukaApp {
 
         let panel = v_flex()
             .id("right-workbench-panel")
+            .key_context("RightWorkbench")
+            .track_focus(&self.right_wb.focus_handle)
             .accessibility_id("tuka.inspector")
             .role(Role::Complementary)
             .aria_label("右侧工作区边栏")
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    if !this.right_wb.focus_handle.contains_focused(window, cx) {
+                        this.right_wb.focus_handle.focus(window, cx);
+                    }
+                }),
+            )
+            .on_action(cx.listener(|this, _: &CloseWorkbenchTab, window, cx| {
+                this.close_active_workbench_tab(window, cx);
+                cx.stop_propagation();
+            }))
             .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
                 let k = &ev.keystroke;
                 let mods = k.modifiers;
@@ -2900,7 +3298,28 @@ impl TukaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let Some(active) = self.right_wb.active_tab().cloned() else {
+        let active = self.right_wb.active_tab().cloned();
+        let next_surface = active.as_ref().and_then(|tab| match &tab.kind {
+            WorkbenchTabKind::Markdown { path } => {
+                let source_mode = self
+                    .right_wb
+                    .markdown_tabs
+                    .get(path)
+                    .is_some_and(|m| m.source_mode);
+                Some(format!("md:{}:{path}:{source_mode}", tab.id))
+            }
+            WorkbenchTabKind::PlanArtifact { key } => Some(format!("plan:{}:{key}", tab.id)),
+            WorkbenchTabKind::GitDiff {
+                repo_root, path, ..
+            } => Some(format!("diff:{}:{repo_root}:{path}", tab.id)),
+            _ => None,
+        });
+        if self.right_wb.selection_surface != next_surface {
+            self.right_wb.selection_surface = next_surface;
+            self.right_wb.selection = TimelineSelection::default();
+            self.right_wb.context_menu_open.set(false);
+        }
+        let Some(active) = active else {
             return self.render_new_tab_launcher(cx).into_any_element();
         };
         match active.kind {
@@ -2912,7 +3331,7 @@ impl TukaApp {
                 .render_plan_artifact_tab(&key, window, cx)
                 .into_any_element(),
             WorkbenchTabKind::SideChat { key } => {
-                self.render_side_chat_tab(&key, cx).into_any_element()
+                self.render_side_chat_tab(&key, window, cx).into_any_element()
             }
             WorkbenchTabKind::Terminal { session_id } => self
                 .render_terminal_tab_body(session_id, window, cx)
@@ -3149,11 +3568,11 @@ impl TukaApp {
                                                 "工作区干净".to_string()
                                             },
                                         )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                        .on_click(cx.listener(move |this, _, window, cx| {
                                             if let Some((repo, path)) = first_dirty.clone() {
                                                 this.open_git_diff_tab(repo, path, false, cx);
                                             } else {
-                                                this.toggle_overview(cx);
+                                                this.toggle_overview(window, cx);
                                             }
                                         })),
                                     )
@@ -3282,14 +3701,6 @@ impl TukaApp {
                     }),
             );
 
-        let root_dir = self
-            .current_vm
-            .workspace_roots
-            .first()
-            .or_else(|| self.workspace_context.roots.first())
-            .cloned()
-            .unwrap_or_else(|| self.settings.workspace_dir.clone());
-
         let content: gpui::AnyElement = if entry.loading {
             h_flex()
                 .p_6()
@@ -3308,42 +3719,54 @@ impl TukaApp {
                 .child(format!("无法读取文件：{err}"))
                 .into_any_element()
         } else if source_mode {
-            div()
-                .w_full()
-                .max_w(px(780.))
-                .mx_auto()
-                .p_4()
-                .rounded(px(10.))
-                .bg(theme.secondary)
-                .border_1()
-                .border_color(theme.border)
-                .text_size(typography::CODE)
-                .font_family(theme.mono_font_family.clone())
-                .child(entry.raw_text.clone())
-                .into_any_element()
+            with_surface_selection(&self.right_wb.selection, || {
+                div()
+                    .w_full()
+                    .max_w(px(780.))
+                    .mx_auto()
+                    .p_4()
+                    .rounded(px(10.))
+                    .bg(theme.secondary)
+                    .border_1()
+                    .border_color(theme.border)
+                    .text_size(typography::CODE)
+                    .font_family(theme.mono_font_family.clone())
+                    .child(selectable_text(
+                        named_id(format!("wb-md-src:{path}")),
+                        entry.raw_text.clone(),
+                    ))
+                    .into_any_element()
+            })
         } else {
-            div()
-                .w_full()
-                .max_w(px(760.))
-                .mx_auto()
-                .py_5()
-                .px_5()
-                .child(
-                    gpui::image_cache(self.session_image_cache.clone()).child(
-                        render_markdown_doc(
-                            &format!("wb-md:{}", entry.path),
-                            &entry.markdown,
-                            &root_dir,
-                            &self.api,
-                            Some(&Self::work_preview(cx)),
-                            cx,
+            let root_dir = self.workspace_root_for_path(Some(&entry.path));
+            let doc_dir = markdown_parent_dir(&entry.path);
+            with_surface_selection(&self.right_wb.selection, || {
+                div()
+                    .w_full()
+                    .max_w(px(760.))
+                    .mx_auto()
+                    .py_5()
+                    .px_5()
+                    .child(
+                        gpui::image_cache(self.session_image_cache.clone()).child(
+                            render_markdown_doc_with_base(
+                                &format!("wb-md:{}", entry.path),
+                                &entry.markdown,
+                                &root_dir,
+                                doc_dir.as_deref(),
+                                &self.api,
+                                Some(&Self::work_preview(cx)),
+                                cx,
+                            ),
                         ),
-                    ),
-                )
-                .into_any_element()
+                    )
+                    .into_any_element()
+            })
         };
 
-        let banner_owner = cx.weak_entity();
+        let owner = cx.weak_entity();
+        let menu_open = self.right_wb.context_menu_open.clone();
+        let quote_overlay = self.workbench_quote_overlay(cx);
         v_flex()
             .id(named_id(format!("wb-md-panel:{path}")))
             .flex_1()
@@ -3352,27 +3775,31 @@ impl TukaApp {
             .child(toolbar)
             .child(
                 div()
-                    .id(named_id(format!("wb-md-scroll:{path}")))
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .overflow_y_scrollbar()
-                    .child(content)
-                    .context_menu(move |menu, window, cx| {
-                        let banner_owner = banner_owner.clone();
-                        crate::ui::markdown_view::populate_markdown_context_menu(
-                            menu,
-                            window,
-                            cx,
-                            Some(Arc::new(move |msg, cx| {
-                                let _ = banner_owner.update(cx, |this, cx| {
-                                    this.set_banner(msg, false, cx);
-                                });
-                            })),
-                        )
-                    }),
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id(named_id(format!("wb-md-scroll:{path}")))
+                            .size_full()
+                            .overflow_y_scrollbar()
+                            .child(content)
+                            .context_menu(move |menu, window, cx| {
+                                Self::populate_workbench_context_menu(
+                                    &owner,
+                                    menu_open.clone(),
+                                    true,
+                                    menu,
+                                    window,
+                                    cx,
+                                )
+                            })
+                            .contain_text_selection("wb-markdown-selection"),
+                    )
+                    .child(quote_overlay),
             )
-            .contain_text_selection("wb-markdown-selection")
             .into_any_element()
     }
 
@@ -3403,7 +3830,12 @@ impl TukaApp {
 
     // ==================== Tab Body: Side Chat (Post-Fork Only) ====================
 
-    fn render_side_chat_tab(&self, key: &str, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_side_chat_tab(
+        &self,
+        key: &str,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let theme = cx.theme();
         let Some(st) = self.right_wb.side_chat_tabs.get(key) else {
             return v_flex().flex_1().into_any_element();
@@ -3486,7 +3918,7 @@ impl TukaApp {
                     }),
             );
 
-        let mut msgs = v_flex().w_full().p_4().gap_3();
+        let mut msgs = v_flex().w_full().px_4().pt_4().pb_6().gap_3();
         if st.loading && st.vm.turns.is_empty() {
             msgs = msgs.child(
                 h_flex()
@@ -3636,55 +4068,115 @@ impl TukaApp {
             );
         }
 
+        let composer_focused = st.composer.focus_handle(cx).is_focused(window);
         let card_border = crate::ui::theme::subtle_card_border(self.is_dark);
-        let composer_box = div()
-            .flex_shrink_0()
-            .p_2p5()
-            .border_t_1()
-            .border_color(theme.border)
-            .bg(theme.sidebar)
+        let focused_border = crate::ui::theme::focused_card_border(self.is_dark);
+        let send_disabled = !self.can_send_side_chat(st, cx);
+
+        let bottom_right = h_flex().items_center().gap_1p5().flex_shrink_0().child(
+            if running {
+                Button::new(named_id(format!("sc-stop:{key}")))
+                    .accessibility_label("停止侧边会话回复")
+                    .primary()
+                    .small()
+                    .icon(Icon::new(IconName::Square).xsmall())
+                    .rounded_full()
+                    .tooltip(if st.cancelling {
+                        "正在停止…"
+                    } else {
+                        "停止"
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.cancel_side_chat_run(&key_stop, cx);
+                    }))
+            } else {
+                Button::new(named_id(format!("sc-send:{key}")))
+                    .accessibility_label("发送侧边会话消息")
+                    .primary()
+                    .small()
+                    .icon(Icon::new(IconName::ArrowUp).small())
+                    .rounded_full()
+                    .tooltip("发送（Enter）")
+                    .disabled(send_disabled)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.send_side_chat_message(key_send.clone(), window, cx);
+                    }))
+            },
+        );
+
+        let inner_card = v_flex()
+            .w_full()
+            .px_3p5()
+            .pt_2p5()
+            .pb_2p5()
+            .gap_2()
             .child(
-                v_flex()
-                    .rounded(px(12.))
-                    .border_1()
-                    .border_color(card_border)
-                    .bg(theme.popover)
-                    .p_2()
-                    .gap_1p5()
-                    .child(Textarea::new(&st.composer).appearance(false))
+                div().w_full().child(
+                    Textarea::new(&st.composer)
+                        .appearance(false)
+                        .text_size(typography::COMPOSER)
+                        .aria_label("侧边会话输入"),
+                ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .pt_1()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
                     .child(
                         h_flex()
+                            .min_w_0()
                             .items_center()
-                            .justify_between()
-                            .pt_1()
-                            .border_t_1()
-                            .border_color(theme.border.opacity(0.65))
+                            .gap_1p5()
                             .child(
-                                div()
+                                h_flex()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap_1()
+                                    .h(px(28.))
+                                    .px_2p5()
+                                    .rounded_full()
+                                    .bg(theme.secondary)
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
-                                    .child("独立演化 · 不污染主会话"),
-                            )
-                            .child(if running {
-                                Button::new(named_id(format!("sc-stop:{key}")))
-                                    .secondary()
-                                    .xsmall()
-                                    .icon(Icon::new(IconName::Square).xsmall())
-                                    .label("停止")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.cancel_side_chat_run(&key_stop, cx);
-                                    }))
-                            } else {
-                                Button::new(named_id(format!("sc-send:{key}")))
-                                    .primary()
-                                    .xsmall()
-                                    .label("发送")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.send_side_chat_message(key_send.clone(), window, cx);
-                                    }))
-                            }),
-                    ),
+                                    .child(Icon::new(IconName::GitBranch).xsmall().flex_shrink_0())
+                                    .child(div().truncate().child("独立演化 · 不污染主会话")),
+                            ),
+                    )
+                    .child(bottom_right),
             );
+
+        let mut composer_card = v_flex()
+            .id(named_id(format!("sc-composer:{key}")))
+            .role(Role::Region)
+            .aria_label("侧边会话输入区")
+            .w_full()
+            .overflow_hidden()
+            .rounded(px(16.))
+            .bg(crate::ui::theme::composer_card_bg(self.is_dark))
+            .border_1()
+            .border_color(if composer_focused {
+                focused_border
+            } else {
+                card_border
+            });
+        composer_card = if composer_focused {
+            composer_card.shadow_md()
+        } else {
+            composer_card.shadow_sm()
+        };
+
+        let composer_box = div()
+            .flex_shrink_0()
+            .w_full()
+            .max_w(px(780.))
+            .mx_auto()
+            .px_4()
+            .pt_1p5()
+            .pb_4()
+            .child(composer_card.child(inner_card));
 
         v_flex()
             .id(named_id(format!("wb-side-chat:{key}")))
@@ -3694,11 +4186,30 @@ impl TukaApp {
             .child(toolbar)
             .child(
                 div()
-                    .id(named_id(format!("wb-side-chat-scroll:{key}")))
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scrollbar()
-                    .child(msgs),
+                    .w_full()
+                    .child(
+                        div()
+                            .id(named_id(format!("wb-side-chat-scroll:{key}")))
+                            .size_full()
+                            .overflow_y_scrollbar()
+                            .child(msgs),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .bottom_0()
+                            .left_0()
+                            .right_0()
+                            .h(px(22.))
+                            .bg(gpui::linear_gradient(
+                                180.,
+                                gpui::linear_color_stop(theme.background.opacity(0.0), 0.0),
+                                gpui::linear_color_stop(theme.background, 1.0),
+                            )),
+                    ),
             )
             .child(composer_box)
             .contain_text_selection("wb-sidechat-selection")
@@ -3898,30 +4409,35 @@ impl TukaApp {
                     .child("（无文本差异内容）")
                     .into_any_element()
             } else {
-                v_flex()
-                    .w_full()
-                    .child(render_unified_diff_view(
-                        SharedString::from(format!("wb-diff:{repo_root}:{rel_path}")),
-                        &diff.diff,
-                        None,
-                        cx,
-                    ))
-                    .when(diff.truncated, |col| {
-                        col.child(
-                            div()
-                                .px_3()
-                                .py_1p5()
-                                .text_xs()
-                                .text_color(theme.warning)
-                                .child("Diff 内容较长，已截断至 128 KiB"),
-                        )
-                    })
-                    .into_any_element()
+                with_surface_selection(&self.right_wb.selection, || {
+                    v_flex()
+                        .w_full()
+                        .child(render_unified_diff_view(
+                            SharedString::from(format!("wb-diff:{repo_root}:{rel_path}")),
+                            &diff.diff,
+                            None,
+                            cx,
+                        ))
+                        .when(diff.truncated, |col| {
+                            col.child(
+                                div()
+                                    .px_3()
+                                    .py_1p5()
+                                    .text_xs()
+                                    .text_color(theme.warning)
+                                    .child("Diff 内容较长，已截断至 128 KiB"),
+                            )
+                        })
+                        .into_any_element()
+                })
             }
         } else {
             div().into_any_element()
         };
 
+        let owner = cx.weak_entity();
+        let menu_open = self.right_wb.context_menu_open.clone();
+        let quote_overlay = self.workbench_quote_overlay(cx);
         v_flex()
             .id(named_id(format!("wb-diff-panel:{tab_id}")))
             .flex_1()
@@ -3930,12 +4446,31 @@ impl TukaApp {
             .child(toolbar)
             .child(
                 div()
-                    .id(named_id(format!("wb-diff-scroll:{tab_id}")))
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scrollbar()
-                    .py_2()
-                    .child(body),
+                    .w_full()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id(named_id(format!("wb-diff-scroll:{tab_id}")))
+                            .size_full()
+                            .overflow_y_scrollbar()
+                            .py_2()
+                            .child(body)
+                            .context_menu(move |menu, window, cx| {
+                                Self::populate_workbench_context_menu(
+                                    &owner,
+                                    menu_open.clone(),
+                                    false,
+                                    menu,
+                                    window,
+                                    cx,
+                                )
+                            })
+                            .contain_text_selection("wb-diff-selection"),
+                    )
+                    .child(quote_overlay),
             )
     }
 
@@ -3967,5 +4502,57 @@ impl TukaApp {
             .text_color(theme.muted_foreground)
             .child("未找到对应的子代理执行记录")
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{WorkspaceRootCache, markdown_parent_dir};
+
+    #[test]
+    fn extracts_markdown_parent_directory_across_posix_and_windows_paths() {
+        assert_eq!(
+            markdown_parent_dir("/Users/dev/tuka/docs/architecture.md").as_deref(),
+            Some("/Users/dev/tuka/docs")
+        );
+        assert_eq!(
+            markdown_parent_dir("docs/architecture.md").as_deref(),
+            Some("docs")
+        );
+        assert_eq!(markdown_parent_dir("README.md"), None);
+        assert_eq!(markdown_parent_dir("/README.md").as_deref(), Some("/"));
+        assert_eq!(
+            markdown_parent_dir(r"C:\repo\docs\guide.md").as_deref(),
+            Some(r"C:\repo\docs")
+        );
+        assert_eq!(markdown_parent_dir(r"C:\README.md").as_deref(), Some("C:/"));
+    }
+
+    #[test]
+    fn workspace_root_cache_matches_most_specific_root_and_invalidates_on_root_change() {
+        let mut cache = WorkspaceRootCache::default();
+        let roots = vec!["/srv/repo".to_string(), "/srv/repo/sub".to_string()];
+        assert_eq!(
+            cache
+                .resolve(false, &roots, "/srv/repo/sub/docs/guide.md")
+                .as_deref(),
+            Some("/srv/repo/sub")
+        );
+        // Repeated lookup hits cache without changing result.
+        assert_eq!(
+            cache
+                .resolve(false, &roots, "/srv/repo/sub/docs/guide.md")
+                .as_deref(),
+            Some("/srv/repo/sub")
+        );
+        assert_eq!(cache.resolve(false, &roots, "/other/file.md"), None);
+        // Root change invalidates cached entries.
+        let new_roots = vec!["/srv/repo".to_string()];
+        assert_eq!(
+            cache
+                .resolve(false, &new_roots, "/srv/repo/sub/docs/guide.md")
+                .as_deref(),
+            Some("/srv/repo")
+        );
     }
 }

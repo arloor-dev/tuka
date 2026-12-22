@@ -99,8 +99,10 @@ mod mcp;
 mod quick_search;
 mod quote;
 mod right_workbench;
+mod slash_commands;
 mod terminals;
 use quick_search::QuickSearch;
+use slash_commands::SlashCommandMenu;
 pub(crate) mod work_panel;
 use work_panel::OnWorkAction;
 
@@ -121,6 +123,7 @@ actions!(
         ToggleOverview,
         NewSideChat,
         CloseInspector,
+        CloseWorkbenchTab,
         OpenSettings,
         NavigateBack,
         NavigateForward,
@@ -500,6 +503,7 @@ pub struct TukaApp {
     search: QuickSearch,
     list_generation: u64,
     composer_input: Entity<TextareaState>,
+    slash_menu: SlashCommandMenu,
     settings_inputs: SettingsInputs,
 
     // Feedback banner & image lightbox
@@ -678,12 +682,18 @@ impl TukaApp {
             &composer_input,
             window,
             |this, _, event: &InputEvent, window, cx| {
-                cx.notify();
-                if let InputEvent::PressEnter { shift, secondary } = event
-                    && !shift
-                {
-                    this.submit_current_message(*secondary, window, cx);
+                match event {
+                    InputEvent::Change => this.on_composer_input_changed(cx),
+                    InputEvent::Blur => this.slash_menu.reset(),
+                    InputEvent::PressEnter { shift, secondary } if !shift => {
+                        if !*secondary && this.execute_selected_slash_command(window, cx) {
+                            return;
+                        }
+                        this.submit_current_message(*secondary, window, cx);
+                    }
+                    _ => {}
                 }
+                cx.notify();
             },
         ));
 
@@ -1006,6 +1016,7 @@ impl TukaApp {
             search,
             list_generation: 0,
             composer_input,
+            slash_menu: SlashCommandMenu::default(),
             settings_inputs,
             banner_message: None,
             action_banners: Vec::new(),
@@ -1039,9 +1050,9 @@ impl TukaApp {
         let md_owner = cx.entity().downgrade();
         crate::ui::markdown_view::MarkdownLinkHandlers::register(
             window_id,
-            Rc::new(move |path, _window, cx| {
+            Rc::new(move |path, fallback_path, _window, cx| {
                 let _ = md_owner.update(cx, |this, cx| {
-                    this.open_markdown_preview_tab(path, cx);
+                    this.open_markdown_preview_tab_with_fallback(path, fallback_path, cx);
                 });
             }),
             cx,
@@ -2520,6 +2531,7 @@ impl TukaApp {
             self.session_loading = false;
             self.loading_session_id = None;
             self.work = Default::default();
+            self.slash_menu.reset();
             self.current_vm = SessionViewModel::default();
             self.chat_models.restore(None);
             self.pending_read = None;
@@ -5054,6 +5066,7 @@ impl TukaApp {
         self.expanded_thinking.clear();
         self.expanded_tools.clear();
         self.work = Default::default();
+        self.slash_menu.reset();
         self.activity_overrides.clear();
         self.timeline_plan_cache = Default::default();
         self.follow_output = true;
@@ -6492,6 +6505,10 @@ impl TukaApp {
     }
 
     fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dismiss_slash_menu_if_open(window, cx) {
+            cx.stop_propagation();
+            return;
+        }
         if self.picker.take().is_some() {
             return cx.notify();
         }
@@ -12907,6 +12924,14 @@ impl TukaApp {
         let mut sidebar = v_flex()
             .id("sidebar")
             .accessibility_id("tuka.sidebar")
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    if this.right_wb.focus_handle.contains_focused(window, cx) {
+                        this.focus_handle.focus(window, cx);
+                    }
+                }),
+            )
             .role(Role::Navigation)
             .aria_label("侧边栏导航")
             .w(px(sidebar_w))
@@ -13935,8 +13960,8 @@ impl TukaApp {
                     } else {
                         self.git_status.branch.clone()
                     })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_overview(cx);
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_overview(window, cx);
                     })),
             );
         }
@@ -13949,8 +13974,8 @@ impl TukaApp {
                     .xsmall()
                     .icon(Icon::new(IconName::FilePen).xsmall())
                     .label(format!("{touched_count} 个文件"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_overview(cx);
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_overview(window, cx);
                     })),
             );
         }
@@ -14725,22 +14750,62 @@ impl TukaApp {
         let paste_entity = cx.entity().clone();
         inner_card = inner_card
             .child(
-                div().w_full().child(
-                    Textarea::new(&self.composer_input)
-                        .accessibility_id("tuka.chat.composer.input")
-                        .appearance(false)
-                        .text_size(typography::COMPOSER)
-                        .aria_label(if self.work.plan_mode {
-                            "计划模式输入"
-                        } else {
-                            "任务指令"
-                        })
-                        .on_paste(move |clipboard, _window, cx| {
-                            paste_entity.update(cx, |this, cx| {
-                                this.handle_clipboard_paste(Some(clipboard), cx)
+                div()
+                    .w_full()
+                    .capture_action(cx.listener(
+                        |this, _: &gpui_component::input::MoveDown, window, cx| {
+                            if this.move_slash_selection(1, window, cx) {
+                                cx.stop_propagation();
+                            }
+                        },
+                    ))
+                    .capture_action(cx.listener(
+                        |this, _: &gpui_component::input::MoveUp, window, cx| {
+                            if this.move_slash_selection(-1, window, cx) {
+                                cx.stop_propagation();
+                            }
+                        },
+                    ))
+                    .capture_action(cx.listener(
+                        |this, _: &gpui_component::input::Escape, window, cx| {
+                            if this.dismiss_slash_menu_if_open(window, cx) {
+                                cx.stop_propagation();
+                            }
+                        },
+                    ))
+                    .capture_action(cx.listener(
+                        |this, _: &gpui_component::input::IndentInline, window, cx| {
+                            if this.execute_selected_slash_command(window, cx) {
+                                cx.stop_propagation();
+                            }
+                        },
+                    ))
+                    .capture_action(cx.listener(
+                        |this, event: &gpui_component::input::Enter, window, cx| {
+                            if !event.shift
+                                && !event.secondary
+                                && this.execute_selected_slash_command(window, cx)
+                            {
+                                cx.stop_propagation();
+                            }
+                        },
+                    ))
+                    .child(
+                        Textarea::new(&self.composer_input)
+                            .accessibility_id("tuka.chat.composer.input")
+                            .appearance(false)
+                            .text_size(typography::COMPOSER)
+                            .aria_label(if self.work.plan_mode {
+                                "计划模式输入"
+                            } else {
+                                "任务指令"
                             })
-                        }),
-                ),
+                            .on_paste(move |clipboard, _window, cx| {
+                                paste_entity.update(cx, |this, cx| {
+                                    this.handle_clipboard_paste(Some(clipboard), cx)
+                                })
+                            }),
+                    ),
             )
             .child(
                 h_flex()
@@ -14783,6 +14848,10 @@ impl TukaApp {
         } else {
             composer_box.shadow_sm()
         };
+        let composer_bounds = self.slash_menu.composer_bounds.clone();
+        let app_for_bounds = cx.weak_entity();
+        let strip_border = theme.border.opacity(0.65);
+        let slash_open = self.slash_menu_is_open(window, cx);
         let composer_box = composer_box
             .when(self.current_vm.session_id.is_empty(), |composer| {
                 composer.child(
@@ -14795,11 +14864,20 @@ impl TukaApp {
                         .gap_2()
                         .bg(crate::ui::theme::composer_shell_bg(self.is_dark))
                         .border_b_1()
-                        .border_color(theme.border.opacity(0.65))
+                        .border_color(strip_border)
                         .child(context_strip_left),
                 )
             })
-            .child(inner_card);
+            .child(inner_card)
+            .on_prepaint(move |bounds, _, cx| {
+                let prev = composer_bounds.replace(bounds);
+                if prev != bounds && slash_open {
+                    let owner = app_for_bounds.clone();
+                    cx.defer(move |cx| {
+                        let _ = owner.update(cx, |_, cx| cx.notify());
+                    });
+                }
+            });
 
         composer_box.into_any_element()
     }
@@ -14910,6 +14988,14 @@ impl TukaApp {
             .accessibility_id("tuka.chat.main")
             .role(Role::Main)
             .aria_label("任务工作区")
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    if this.right_wb.focus_handle.contains_focused(window, cx) {
+                        this.focus_handle.focus(window, cx);
+                    }
+                }),
+            )
             .flex_1()
             .h_full()
             .min_h_0()
@@ -15795,7 +15881,7 @@ impl TukaApp {
                 workspace_row = workspace_row.child(self.render_overview_popover(cx));
             }
         } else if self.right_wb.overview_open {
-            workspace_row = workspace_row.child(self.render_overview_drawer(cx));
+            workspace_row = workspace_row.child(self.render_overview_drawer(window, cx));
         }
         let workspace_row = self.attach_workbench_resize_tracker(workspace_row, cx);
         self.with_terminal(workspace_row.into_any_element(), window, cx)
@@ -16339,6 +16425,8 @@ impl TukaApp {
                                     )
                                     .map(|u| u.to_string()),
                                     reveal_path: None,
+                                    can_preview_markdown: false,
+                                    fallback_preview_path: None,
                                 };
                                 crate::ui::markdown_view::prepend_link_context_menu_items(
                                     menu,
@@ -20345,21 +20433,30 @@ impl Render for TukaApp {
             .on_action(cx.listener(|this, _: &ToggleInspector, window, cx| {
                 this.toggle_workbench(window, cx);
             }))
-            .on_action(cx.listener(|this, _: &ToggleOverview, _, cx| {
-                this.toggle_overview(cx);
+            .on_action(cx.listener(|this, _: &ToggleOverview, window, cx| {
+                this.toggle_overview(window, cx);
             }))
             .on_action({
                 let side_owner = cx.weak_entity();
                 move |_: &NewSideChat, window, cx| {
                     // Read selection BEFORE acquiring &mut TukaApp update lease so virtual-list
                     // gap copy callbacks never re-enter TukaApp.
-                    let can_quote = side_owner
+                    let (can_quote, has_session) = side_owner
                         .upgrade()
-                        .is_some_and(|e| e.read(cx).can_quote_selection(cx));
+                        .map(|e| {
+                            let app = e.read(cx);
+                            (
+                                app.can_quote_any_selection(cx),
+                                !app.current_vm.session_id.is_empty(),
+                            )
+                        })
+                        .unwrap_or((false, false));
                     let selected = if can_quote {
                         let text = TextSelection::selected_text(window, cx);
                         if !text.trim().is_empty() {
-                            TextSelection::clear(window, cx);
+                            if has_session {
+                                TextSelection::clear(window, cx);
+                            }
                             Some(text)
                         } else {
                             None
@@ -20484,6 +20581,9 @@ impl Render for TukaApp {
         }
         if self.instances.visible {
             shell = shell.child(self.render_instances(window, cx));
+        }
+        if let Some(slash_menu) = self.render_slash_command_menu(window, cx) {
+            shell = shell.child(slash_menu);
         }
         shell
     }
