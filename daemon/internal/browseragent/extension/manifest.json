@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Tuka Browser Bridge",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Connect Microsoft Edge / Chrome to local Tuka agent via chrome.debugger with intent-based tab groups, live takeover favicon, virtual cursor overlay, and zero approval dialogs.",
   "permissions": [
     "debugger",

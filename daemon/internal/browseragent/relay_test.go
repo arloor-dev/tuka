@@ -47,8 +47,8 @@ func TestCDPRelayAuthAndExtensionSync(t *testing.T) {
 	if err := json.Unmarshal(rawManifest, &manifest); err != nil {
 		t.Fatalf("unmarshal manifest.json: %v", err)
 	}
-	if manifest.Version != "0.4.0" {
-		t.Fatalf("manifest version = %q, want 0.4.0", manifest.Version)
+	if manifest.Version != "0.5.0" {
+		t.Fatalf("manifest version = %q, want 0.5.0", manifest.Version)
 	}
 	hasTabGroups := false
 	for _, perm := range manifest.Permissions {

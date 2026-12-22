@@ -405,7 +405,7 @@ func (m *Manager) executeCLI(ctx context.Context, sess *ManagedSession, abBin st
 	}
 	fullArgs = append(fullArgs, cleaned...)
 
-	env := cleanBrowserEnv(m.cfg.getenv)
+	env := m.sessionEnv(sess)
 	if screenshotDir != "" {
 		env = append(env, "AGENT_BROWSER_SCREENSHOT_DIR="+screenshotDir)
 	}
@@ -473,7 +473,7 @@ func (m *Manager) executeCLI(ctx context.Context, sess *ManagedSession, abBin st
 	// agent-browser's background daemon blocks subsequent commands while waiting on
 	// a hung CDP call. Resetting the relay's CDP socket immediately unblocks the
 	// daemon so it reconnects cleanly without requiring a manual extension reconnect.
-	if sess.Mode == ModeExtension && m.relay != nil && ctx.Err() == nil {
+	if sess.Mode == ModeExtension && m.sessionRelay(sess) != nil && ctx.Err() == nil {
 		switch {
 		case res.TimedOut:
 			recovered := m.recoverExtensionConnection(ctx, sess, "cli_timeout")
@@ -821,20 +821,21 @@ func fallbackActionNote(args []string) string {
 }
 
 func (m *Manager) recoverExtensionConnection(ctx context.Context, sess *ManagedSession, reason string) bool {
-	if m == nil || m.relay == nil || sess == nil || sess.Mode != ModeExtension {
+	if m == nil || sess == nil || sess.Mode != ModeExtension || m.sessionRelay(sess) == nil {
 		return false
 	}
-	m.relay.ResetCDPClient(reason)
+	relay := m.sessionRelay(sess)
+	relay.ResetCDPClient(reason)
 
 	probeCtx, probeCancel := context.WithTimeout(ctx, defaultRelayProbeTimeout)
-	probeErr := m.relay.PingExtension(probeCtx)
+	probeErr := relay.PingExtension(probeCtx)
 	probeCancel()
-	connected := probeErr == nil && m.relay.Connected()
+	connected := probeErr == nil && relay.Connected()
 	if !connected {
 		m.cfg.Logger.Warn("browser extension unhealthy after CLI failure; waiting for auto-reconnect",
 			"reason", reason, "error", probeErr)
 		waitCtx, waitCancel := context.WithTimeout(ctx, defaultRelayReconnectGrace)
-		connected = m.relay.WaitConnected(waitCtx)
+		connected = relay.WaitConnected(waitCtx)
 		waitCancel()
 	}
 	if !connected {
@@ -845,7 +846,7 @@ func (m *Manager) recoverExtensionConnection(ctx context.Context, sess *ManagedS
 	// Allow up to 10s (bounded by ctx) because the extension can spend up to 8s
 	// draining in-flight debugger operations during cleanup.
 	grantCtx, grantCancel := context.WithTimeout(ctx, 10*time.Second)
-	grantErr := m.relay.EnsureControlLease(grantCtx)
+	grantErr := relay.EnsureControlLease(grantCtx)
 	grantCancel()
 	if grantErr != nil {
 		m.cfg.Logger.Warn("browser extension control re-grant failed after reconnect",

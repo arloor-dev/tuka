@@ -3,7 +3,10 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const path = require('node:path');
-const source = fs.readFileSync(path.join(__dirname, '../extension/background.js'), 'utf8').split('// Connect immediately when service worker wakes.')[0];
+const background = fs.readFileSync(path.join(__dirname, '../extension/background.js'), 'utf8');
+// Expose the legacy bridge's lexical scope to the existing command fixtures.
+const source = background.split('// Root-only listeners and startup.')[0]
+  .replace('function createBridge(runID, initialGroup, relayURL) {', 'const runID = "", initialGroup = null;');
 function bridge(command = async () => ({})) {
   const event = () => ({
     addListener(listener) { this.listener = listener; },
@@ -12,7 +15,7 @@ function bridge(command = async () => ({})) {
   const chrome = {
     debugger:{sendCommand:command,detach:async()=>{},getTargets:async()=>[],onEvent:event(),onDetach:event()},
     tabs:{get:async()=>({}),update:async()=>({}),onCreated:event(),onUpdated:event(),onRemoved:event()},
-    alarms:{onAlarm:event()},runtime:{onInstalled:event(),onStartup:event(),onMessage:event()},
+    alarms:{onAlarm:event()},runtime:{getManifest:()=>({version:"0.5.0"}),onInstalled:event(),onStartup:event(),onMessage:event()},
   };
   const context=vm.createContext({chrome,setTimeout,clearTimeout,console});
   vm.runInContext(source,context);
@@ -893,3 +896,197 @@ test('client_disconnected cancels queued CDP commands behind lifecycleChain with
   const respNew = sent.find(m => m.id === 102);
   assert.ok(respNew && respNew.result && Array.isArray(respNew.result.targetInfos), 'next client command after client_disconnected must succeed');
 });
+
+test('a stale CDP session cannot operate a tab reserved by another run', async () => {
+  let operations = 0;
+  const run = bridge(async () => { operations++; });
+  const chrome = run('chrome');
+  chrome.tabs.query = async () => [{id: 7, url: 'https://example.com/'}];
+  chrome.tabs.update = chrome.tabs.remove = chrome.debugger.attach = async () => { operations++; };
+  run('sessionToTab.set("stale", 7); tabOwners.set(7, "sibling");');
+  assert.equal((await run('handleBrowserLevelCommand("Target.getTargets", {})')).targetInfos.length, 0);
+  for (const method of ['getTargetInfo', 'activateTarget', 'attachToTarget', 'closeTarget']) {
+    await assert.rejects(run(`handleBrowserLevelCommand("Target.${method}", {targetId:"tab-7"})`), /其他浏览器任务/);
+  }
+  await assert.rejects(run('handleSessionCommand("stale", "Input.insertText", {text:"blocked"})'), /detached/);
+  assert.equal(operations, 0);
+});
+
+// Test multiple closures in one worker, with the same chrome.debugger and
+// ownership maps. Advance timers explicitly to exercise cleanup races.
+function parallelBridges() {
+  const timers = new Map();
+  const chrome = bridge()('chrome');
+  for (const event of [chrome.debugger.onEvent, chrome.debugger.onDetach,
+      chrome.tabs.onCreated, chrome.tabs.onUpdated, chrome.tabs.onRemoved]) {
+    const handlers = new Set();
+    event.addListener = fn => handlers.add(fn);
+    event.removeListener = fn => handlers.delete(fn);
+    event.fire = (...args) => handlers.forEach(fn => fn(...args));
+  }
+  const attached = new Set();
+  const tab = { id: 7, url: 'https://example.com/' };
+  chrome.tabs.get = async () => tab;
+  chrome.tabs.query = async () => [tab];
+  chrome.debugger.attach = async ({tabId}) => {
+    if (attached.has(tabId)) throw new Error('Another debugger is already attached');
+    attached.add(tabId);
+  };
+  chrome.debugger.detach = async ({tabId}) => { attached.delete(tabId); };
+  chrome.debugger.getTargets = async () => [...attached].map(tabId => ({tabId, attached: true}));
+  chrome.debugger.sendCommand = async (_, method) => {
+    if (method === 'Page.getFrameTree') return {frameTree:{frame:{id:'main'}}};
+    if (method === 'Page.createIsolatedWorld') return {executionContextId:42};
+    return {result:{value:true}};
+  };
+  const context = vm.createContext({
+    chrome, TextEncoder, console: { warn() {} },
+    setTimeout(fn, delay) { timers.set(fn, delay); return fn; },
+    clearTimeout(fn) { timers.delete(fn); },
+  });
+  const build = vm.runInContext(background.split('// Root-only listeners and startup.')[0] + `
+    return { changeControlLease, ensureDebuggerAttached, handoverFromPage, forgetTarget,
+      runVisualPreviewOnActiveTab, dispose, available, handleBrowserLevelCommand, handleSessionCommand,
+      handleRelayMessage };
+  }
+  cachedOverlayScript = 'true';
+  (id, title) => {
+    const b = createBridge(id, {title, color:'blue'}, null);
+    if (id) bridges.set(id, b);
+    return b;
+  }`, context);
+  function timer(delay) {
+    const entry = [...timers].find(([, ms]) => ms === delay);
+    assert.ok(entry, 'missing timer for ' + delay);
+    return entry[0];
+  }
+  return { chrome, attached, timer, build };
+}
+
+for (const otherPage of [false, true]) {
+  test('the resumed page is registered only once during pinning, other page = ' + otherPage, async () => {
+    const { build, chrome } = parallelBridges();
+    const tabs = [{id:7, windowId:1, groupId:1, url:'https://example.com/'}];
+    if (otherPage) tabs.push({id:8, windowId:1, groupId:-1, url:'https://example.org/'});
+    chrome.tabGroups = { query: async () => [{id:1, windowId:1, title:'alpha'}] };
+    chrome.tabs.group = async () => { throw Error('should reuse the existing group'); };
+    chrome.tabs.query = async ({groupId}) => tabs.filter(t => groupId == null || t.groupId === groupId);
+    chrome.tabs.get = async id => tabs.find(t => t.id === id);
+    chrome.tabs.create = async ({url}) => {
+      const tab = {id:9, windowId:1, groupId:-1, url, active:false};
+      tabs.push(tab);
+      return tab;
+    };
+    chrome.tabs.remove = async id => {
+      assert.equal(id, 9);
+      tabs.splice(tabs.findIndex(t => t.id === id), 1);
+      chrome.tabs.onRemoved.fire(id);
+    };
+    const task = build('a', 'alpha');
+    await task.changeControlLease(true, 'lease-a');
+    const { targetInfos } = await task.handleBrowserLevelCommand('Target.getTargets', {});
+    assert.deepEqual(Array.from(targetInfos, t => t.targetId), otherPage ? ['tab-8'] : []);
+    // agent-browser creates an initial page only for an empty target list.
+    if (!otherPage) {
+      const initial = await task.handleBrowserLevelCommand('Target.createTarget', {url:'about:blank'});
+      assert.equal(initial.targetId, 'tab-9');
+    }
+    const pin = await task.handleBrowserLevelCommand('Target.createTarget', {url:'about:blank'});
+    assert.equal(pin.targetId, 'tab-7');
+    await task.handleRelayMessage(JSON.stringify({type:'prepare_tab_group', title:'alpha'}));
+    assert.deepEqual(tabs.map(t => t.id), otherPage ? [7, 8] : [7]);
+  });
+}
+
+test('handover invalidates existing sessions and reserves the page for a later same-group run', async () => {
+  const { build, chrome } = parallelBridges();
+  const a = build('a', 'alpha'), b = build('b', 'beta');
+  await a.changeControlLease(true, 'lease-a');
+  await b.changeControlLease(true, 'lease-b');
+  const { sessionId } = await b.handleBrowserLevelCommand('Target.attachToTarget', {targetId:'tab-7'});
+  await a.ensureDebuggerAttached(7);
+  await a.handoverFromPage(7);
+  await a.dispose();
+  await assert.rejects(b.handleSessionCommand(sessionId, 'Runtime.evaluate', {expression:'2'}), /detached/);
+  await assert.rejects(b.handleBrowserLevelCommand('Target.closeTarget', {targetId:'tab-7'}), /其他浏览器任务/);
+  assert.equal(build('c', 'other').available(7), false);
+  const followUp = build('d', 'alpha');
+  await followUp.changeControlLease(true, 'next');
+  await followUp.ensureDebuggerAttached(7);
+  await followUp.dispose();
+  assert.equal(b.available(7), false);
+  chrome.tabs.onRemoved.fire(7);
+  assert.equal(b.available(7), true);
+});
+
+test('a late attach after timeout must drain before another run can claim the tab', async () => {
+  const { build, chrome, attached, timer } = parallelBridges();
+  const owner = build('a', 'alpha'), next = build('b', 'beta');
+  await owner.changeControlLease(true, 'lease-a');
+  let finish;
+  chrome.debugger.attach = () => new Promise(resolve => {
+    finish = () => { attached.add(7); resolve(); };
+  });
+  const start = owner.ensureDebuggerAttached(7);
+  timer(10000)();
+  await assert.rejects(start, /timeout|timed out/i);
+  const releasing = owner.dispose();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(next.available(7), false);
+  finish();
+  await releasing;
+  assert.equal(attached.has(7), false);
+  assert.equal(next.available(7), true);
+});
+
+test('failed target detach keeps the tab reserved until a confirmed cleanup retry', async () => {
+  const { build, chrome, attached, timer } = parallelBridges();
+  const owner = build('a', 'alpha'), next = build('b', 'beta');
+  await owner.changeControlLease(true, 'lease-a');
+  await next.changeControlLease(true, 'lease-b');
+  const { sessionId } = await owner.handleBrowserLevelCommand('Target.attachToTarget', {targetId:'tab-7'});
+  await owner.ensureDebuggerAttached(7);
+  const detach = chrome.debugger.detach;
+  chrome.debugger.detach = async () => { throw Error('busy'); };
+  await owner.handleBrowserLevelCommand('Target.detachFromTarget', {sessionId});
+  await assert.rejects(owner.changeControlLease(false), /尚未释放/);
+  await owner.dispose();
+  assert.equal(attached.has(7), true);
+  await assert.rejects(next.ensureDebuggerAttached(7), /其他浏览器任务/);
+  chrome.debugger.detach = detach;
+  await timer(5000)();
+  assert.equal(attached.has(7), false);
+  await next.ensureDebuggerAttached(7);
+  assert.equal(attached.has(7), true);
+});
+
+for (const cleanupStarted of [false, true]) {
+  test('preview cleanup cannot detach a new run, cleanup already started = ' + cleanupStarted, async () => {
+    const { build, chrome, attached, timer } = parallelBridges();
+    const root = build('', 'root'), task = build('a', 'alpha');
+    await task.changeControlLease(true, 'lease-a');
+    assert.equal((await root.runVisualPreviewOnActiveTab()).ok, true);
+    const expire = timer(2600);
+    let release, detaches = 0;
+    const detach = chrome.debugger.detach;
+    chrome.debugger.detach = async target => {
+      detaches++;
+      await new Promise(resolve => { release = resolve; });
+      await detach(target);
+    };
+    if (cleanupStarted) {
+      expire();
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    let ready = false;
+    const start = task.ensureDebuggerAttached(7).then(() => { ready = true; });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(ready, false);
+    release();
+    await start;
+    expire(); // simulate a callback already queued before cancellation
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(detaches, 1);
+    assert.equal(attached.has(7), true);
+  });
+}

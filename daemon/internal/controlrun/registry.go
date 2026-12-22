@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"regexp"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -37,26 +38,52 @@ type Snapshot struct {
 	Runs       []View `json:"runs"`
 }
 type Registry struct {
-	mu           sync.Mutex
-	runs         map[string]*Lease
-	browserSlot  chan struct{}
-	computerSlot chan struct{}
-	closed       bool
+	mu      sync.Mutex
+	runs    map[string]*Lease
+	active  []*Lease
+	recent  []string
+	waiting []*Lease
+	changed chan struct{}
+	closed  bool
 }
+
 type Lease struct {
-	registry                                    *Registry
-	view                                        View
-	ctx                                         context.Context
-	cancel                                      context.CancelCauseFunc
-	acquiredBrowser, acquiredComputer, finished bool
+	registry     *Registry
+	view         View
+	ctx          context.Context
+	cancel       context.CancelCauseFunc
+	browserGroup string // Empty means exclusive access for legacy browser connections.
+	usesBrowser  bool
+	finished     bool
 }
 
 func New() *Registry {
-	return &Registry{
-		runs:         map[string]*Lease{},
-		browserSlot:  make(chan struct{}, 1),
-		computerSlot: make(chan struct{}, 1),
+	return &Registry{runs: map[string]*Lease{}, changed: make(chan struct{})}
+}
+
+func (l *Lease) conflicts(other *Lease) bool {
+	if l.view.Kind != "browser_agent" && other.view.Kind != "browser_agent" {
+		return true
 	}
+	return l.usesBrowser && other.usesBrowser && (l.browserGroup == "" || other.browserGroup == "" || l.browserGroup == other.browserGroup)
+}
+
+func (r *Registry) blocker(l *Lease) *Lease {
+	for _, other := range r.active {
+		if l.conflicts(other) {
+			return other
+		}
+	}
+	// Don't let new groups starve a waiting exclusive desktop operation.
+	for _, other := range r.waiting {
+		if other == l {
+			break
+		}
+		if l.conflicts(other) {
+			return other
+		}
+	}
+	return nil
 }
 
 var browserTarget = regexp.MustCompile(`(?i)(^|[^a-z0-9])(msedge|edge|chrome|chromium)($|[^a-z0-9])`)
@@ -66,14 +93,16 @@ func (r *Registry) Begin(ctx context.Context, user, sessionID, kind, target stri
 }
 
 func (r *Registry) BeginWithObserver(ctx context.Context, user, sessionID, kind, target string, onQueued func(blocker View)) (*Lease, error) {
-	// Only desktop runs can need both slots, always in computer → browser order.
-	slots := []chan struct{}{r.computerSlot}
-	if kind == "browser_agent" {
-		slots = []chan struct{}{r.browserSlot}
-	} else if browserTarget.MatchString(target) {
-		slots = append(slots, r.browserSlot)
-	}
+	return r.begin(ctx, user, sessionID, kind, target, "", onQueued)
+}
 
+// BeginBrowser allows distinct non-empty groups to run together. The display
+// target can change during execution and must not be used as a scheduling key.
+func (r *Registry) BeginBrowser(ctx context.Context, user, sessionID, target, group string, onQueued func(View)) (*Lease, error) {
+	return r.begin(ctx, user, sessionID, "browser_agent", target, group, onQueued)
+}
+
+func (r *Registry) begin(ctx context.Context, user, sessionID, kind, target, group string, onQueued func(View)) (*Lease, error) {
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
@@ -82,64 +111,35 @@ func (r *Registry) BeginWithObserver(ctx context.Context, user, sessionID, kind,
 	ctx, cancel := context.WithCancelCause(ctx)
 	now := time.Now().UTC()
 	l := &Lease{registry: r, ctx: ctx, cancel: cancel, view: View{ID: uuid.NewString(), UserID: user, SessionID: sessionID, Kind: kind, Target: target, Status: "queued", StartedAt: now, UpdatedAt: now}}
+	l.usesBrowser = kind == "browser_agent" || browserTarget.MatchString(target)
+	l.browserGroup = group
 	r.runs[l.view.ID] = l
-	// Keep recent terminal entries bounded without losing active or stopping runs.
-	if len(r.runs) > 100 {
-		var oldest *Lease
-		for _, v := range r.runs {
-			if v.finished && (oldest == nil || v.view.UpdatedAt.Before(oldest.view.UpdatedAt)) {
-				oldest = v
-			}
-		}
-		if oldest != nil {
-			delete(r.runs, oldest.view.ID)
-		}
-	}
-	r.mu.Unlock()
-	for _, slot := range slots {
+	r.waiting = append(r.waiting, l)
+	for {
 		if err := ctx.Err(); err != nil {
+			r.mu.Unlock()
 			l.Finish(err)
 			return nil, err
 		}
-		r.mu.Lock()
+		blocker := r.blocker(l)
+		if blocker == nil {
+			break
+		}
+		view, changed := blocker.view, r.changed
+		r.mu.Unlock()
+		if onQueued != nil {
+			onQueued(view)
+			onQueued = nil
+		}
 		select {
-		case slot <- struct{}{}:
-		default:
-			var blocker View
-			if onQueued != nil {
-				for _, active := range r.runs {
-					if !active.finished && ((slot == r.browserSlot && active.acquiredBrowser) ||
-						(slot == r.computerSlot && active.acquiredComputer)) {
-						blocker = active.view
-						break
-					}
-				}
-			}
-			r.mu.Unlock()
-			if onQueued != nil {
-				onQueued(blocker)
-			}
-			select {
-			case slot <- struct{}{}:
-			case <-ctx.Done():
-				l.Finish(ctx.Err())
-				return nil, ctx.Err()
-			}
-			r.mu.Lock()
+		case <-ctx.Done():
+		case <-changed:
 		}
-		if slot == r.browserSlot {
-			l.acquiredBrowser = true
-		} else {
-			l.acquiredComputer = true
-		}
-		r.mu.Unlock()
+		r.mu.Lock()
 	}
-	r.mu.Lock()
-	if err := ctx.Err(); err != nil {
-		r.mu.Unlock()
-		l.Finish(err)
-		return nil, err
-	}
+	i := slices.Index(r.waiting, l)
+	r.waiting = slices.Delete(r.waiting, i, i+1)
+	r.active = append(r.active, l)
 	l.view.Status = "preparing"
 	l.view.UpdatedAt = time.Now().UTC()
 	r.mu.Unlock()
@@ -199,12 +199,19 @@ func (l *Lease) Finish(err error) {
 	}
 	l.view.UpdatedAt = time.Now().UTC()
 	l.cancel(nil)
-	if l.acquiredBrowser {
-		<-r.browserSlot
+	if i := slices.Index(r.active, l); i >= 0 {
+		r.active = slices.Delete(r.active, i, i+1)
+	} else if i := slices.Index(r.waiting, l); i >= 0 {
+		r.waiting = slices.Delete(r.waiting, i, i+1)
 	}
-	if l.acquiredComputer {
-		<-r.computerSlot
+	// Bound terminal history independently of the number of active runs.
+	r.recent = append(r.recent, l.view.ID)
+	if len(r.recent) > 100 {
+		delete(r.runs, r.recent[0])
+		r.recent = r.recent[1:]
 	}
+	close(r.changed)
+	r.changed = make(chan struct{})
 }
 
 func (r *Registry) Snapshot(user string) Snapshot {
@@ -228,16 +235,28 @@ func (r *Registry) Close() {
 	}
 }
 
-// HandoverBrowser cancels only the browser run that owns the browser slot.
+// HandoverBrowser handles the legacy bridge, which owns the browser exclusively.
 func (r *Registry) HandoverBrowser() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for _, l := range r.runs {
-		if l.acquiredBrowser && !l.finished && l.view.Kind == "browser_agent" && l.ctx.Err() == nil {
-			l.view.Status = "handed_over"
-			l.view.UpdatedAt = time.Now().UTC()
-			l.cancel(ErrBrowserHandedOver)
+	for _, l := range r.active {
+		if l.browserGroup == "" && l.view.Kind == "browser_agent" {
+			l.handoverLocked()
 		}
+	}
+}
+
+func (l *Lease) HandoverBrowser() {
+	l.registry.mu.Lock()
+	defer l.registry.mu.Unlock()
+	l.handoverLocked()
+}
+
+func (l *Lease) handoverLocked() {
+	if !l.finished && l.ctx.Err() == nil {
+		l.view.Status = "handed_over"
+		l.view.UpdatedAt = time.Now().UTC()
+		l.cancel(ErrBrowserHandedOver)
 	}
 }
 

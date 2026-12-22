@@ -279,10 +279,15 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 		parentSessionID = "default"
 	}
 
+	relay := s.manager.relay
+	var parallelGroup string
 	var lease *controlrun.Lease
 	if s.controlRuns != nil {
 		wasQueued := false
-		lease, err = s.controlRuns.BeginWithObserver(toolCtx, toolCtx.UserID(), toolCtx.SessionID(), ToolName, "浏览器 · "+groupSpec.Title, func(blocker controlrun.View) {
+		if strings.TrimSpace(input.Profile) == "" && relay.supportsParallelRuns(input.Browser) {
+			parallelGroup = groupSpec.Title
+		}
+		lease, err = s.controlRuns.BeginBrowser(toolCtx, toolCtx.UserID(), toolCtx.SessionID(), "浏览器 · "+groupSpec.Title, parallelGroup, func(blocker controlrun.View) {
 			wasQueued = true
 			if s.onProgress == nil {
 				return
@@ -335,6 +340,24 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 		userID = "local"
 	}
 
+	var sess *ManagedSession
+	var abBin string
+	if parallelGroup != "" {
+		root := relay
+		openCtx, stop := context.WithTimeout(runCtx, 8*time.Second)
+		relay, err = root.openRun(openCtx, input.Browser, groupSpec, lease.HandoverBrowser)
+		stop()
+		if err != nil {
+			return output, err
+		}
+		defer root.closeRun(relay)
+		// Revoke control before closing this run's agent-browser process.
+		defer func() {
+			if sess != nil {
+				err = errors.Join(err, s.manager.closeRunSession(abBin, sess))
+			}
+		}()
+	}
 	extensionControlled := false
 	var releaseExtension func() error
 	finishHandover := func() bool {
@@ -355,14 +378,14 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 	}
 	// Lease control before session setup so a previously revoked relay cannot
 	// reconnect silently, and all exit paths confirm cleanup before Finish.
-	if lease != nil && s.manager.relay != nil && s.manager.relay.Connected() {
+	if lease != nil && (parallelGroup != "" || relay.Connected()) {
 		var revokeOnce sync.Once
 		var revokeErr error
 		releaseExtension = func() error {
 			revokeOnce.Do(func() {
 				cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cleanupCancel()
-				revokeErr = s.manager.relay.SetControl(cleanupCtx, false)
+				revokeErr = relay.SetControl(cleanupCtx, false)
 			})
 			return revokeErr
 		}
@@ -376,7 +399,7 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 			}
 		}()
 		grantCtx, grantCancel := context.WithTimeout(runCtx, 8*time.Second)
-		grantErr := s.manager.relay.SetControl(grantCtx, true)
+		grantErr := relay.SetControl(grantCtx, true)
 		grantCancel()
 		if grantErr != nil {
 			return output, grantErr
@@ -384,19 +407,24 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 		extensionControlled = true
 	}
 	headless := input.Headed != nil && !*input.Headed
-	sess, abBin, err := s.manager.EnsureSession(runCtx, userID, parentSessionID, SessionRequest{
+	req := SessionRequest{
 		Browser:     input.Browser,
 		Profile:     input.Profile,
 		Headless:    headless,
 		RequireLive: input.RequireLive,
-	})
+	}
+	if parallelGroup != "" {
+		sess, abBin, err = s.manager.openRunSession(runCtx, relay, req)
+	} else {
+		sess, abBin, err = s.manager.EnsureSession(runCtx, userID, parentSessionID, req)
+	}
 	if err != nil {
 		return output, err
 	}
 
 	if lease != nil && sess.Mode == ModeExtension && !extensionControlled {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
-		cleanupErr := s.manager.relay.SetControl(cleanupCtx, false)
+		cleanupErr := relay.SetControl(cleanupCtx, false)
 		cleanupCancel()
 		if cleanupErr != nil {
 			return output, cleanupErr
@@ -420,11 +448,13 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 			}()
 		}
 	}
-	releaseRunSlot, lockErr := s.manager.acquireRunSlot(runCtx, sess.ABSession)
-	if lockErr != nil {
-		return output, contextErr(ToolName, lockErr)
+	if sess.runRelay == nil {
+		releaseRunSlot, lockErr := s.manager.acquireRunSlot(runCtx, sess.ABSession)
+		if lockErr != nil {
+			return output, contextErr(ToolName, lockErr)
+		}
+		defer releaseRunSlot()
 	}
-	defer releaseRunSlot()
 	var (
 		stepMu            sync.Mutex
 		steps             int
@@ -509,10 +539,15 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 		return output, bindErr
 	}
 
-	if sess.Mode == ModeExtension && s.manager.relay != nil {
-		endTakeover := s.manager.relay.BeginTakeover()
+	if sess.Mode == ModeExtension && relay != nil {
+		endTakeover := relay.BeginTakeover()
 		defer endTakeover()
-		s.prepareTabGroup(runCtx, sess, abBin, groupSpec)
+		if prepErr := s.prepareTabGroup(runCtx, sess, abBin, groupSpec); prepErr != nil {
+			if sess.runRelay != nil {
+				return output, prepErr
+			}
+			s.logger.Warn("prepare browser tab group failed; continuing with active tab", "tab_group", groupSpec.Title, "error", prepErr)
+		}
 	}
 
 	span.SetAttributes(
@@ -563,8 +598,8 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 		if overlayNote == "" {
 			overlayNote = "执行浏览器操作"
 		}
-		if sess.Mode == ModeExtension && s.manager.relay != nil {
-			s.manager.relay.SetActionNoteContext(ctx, overlayNote)
+		if sess.Mode == ModeExtension && relay != nil {
+			relay.SetActionNoteContext(ctx, overlayNote)
 		}
 		if lease != nil && actLabel != "" {
 			target := ""
@@ -886,7 +921,9 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 
 	closed := false
 	if input.CloseAfter && !partial {
-		s.manager.CloseSession(userID, parentSessionID)
+		if sess.runRelay == nil {
+			s.manager.CloseSession(userID, parentSessionID)
+		}
 		closed = true
 	}
 
@@ -913,20 +950,18 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 	}, nil
 }
 
-func (s *subagentService) prepareTabGroup(ctx context.Context, sess *ManagedSession, abBin string, spec TabGroupSpec) {
-	if ctx.Err() != nil || sess == nil || sess.Mode != ModeExtension || s.manager == nil || s.manager.relay == nil {
-		return
+func (s *subagentService) prepareTabGroup(ctx context.Context, sess *ManagedSession, abBin string, spec TabGroupSpec) error {
+	if ctx.Err() != nil || sess == nil || sess.Mode != ModeExtension || s.manager == nil || s.manager.sessionRelay(sess) == nil {
+		return nil
 	}
 	prepCtx, cancel := context.WithTimeout(ctx, defaultTabGroupPrepareTimeout)
-	res, err := s.manager.relay.PrepareTabGroup(prepCtx, spec)
+	res, err := s.manager.sessionRelay(sess).PrepareTabGroup(prepCtx, spec)
 	cancel()
 	if err != nil {
-		s.logger.Warn("prepare browser tab group failed; continuing with active tab",
-			"tab_group", spec.Title, "error", err)
-		return
+		return fmt.Errorf("prepare browser tab group: %w", err)
 	}
 	if !res.Supported {
-		return
+		return errors.New("browser extension does not support tab groups")
 	}
 
 	tabTimeout := 10
@@ -935,7 +970,7 @@ func (s *subagentService) prepareTabGroup(ctx context.Context, sess *ManagedSess
 		if ok && alreadyActive {
 			s.logger.Debug("active browser tab already belongs to intent tab group",
 				"tab_group", spec.Title, "target_id", res.TargetID, "adopted", res.Adopted)
-			return
+			return nil
 		}
 		if !ok || tabRef == "" {
 			tabRef = res.TargetID
@@ -947,7 +982,7 @@ func (s *subagentService) prepareTabGroup(ctx context.Context, sess *ManagedSess
 		if cliErr == nil && out.ExitCode == 0 && !out.TimedOut {
 			s.logger.Debug("switched browser tab to intent tab group",
 				"tab_group", spec.Title, "target_id", res.TargetID, "tab_ref", tabRef, "adopted", res.Adopted)
-			return
+			return nil
 		}
 		s.logger.Warn("switching to existing intent tab failed; opening fresh tab in group",
 			"tab_group", spec.Title, "target_id", res.TargetID, "tab_ref", tabRef, "error", cliErr, "exit", out.ExitCode, "stderr", out.Stderr)
@@ -958,12 +993,11 @@ func (s *subagentService) prepareTabGroup(ctx context.Context, sess *ManagedSess
 		TimeoutSeconds: &tabTimeout,
 	}, 0)
 	if cliErr != nil || out.ExitCode != 0 || out.TimedOut {
-		s.logger.Warn("opening fresh tab for intent tab group failed; continuing with active tab",
-			"tab_group", spec.Title, "error", cliErr, "exit", out.ExitCode, "stderr", out.Stderr)
-		return
+		return fmt.Errorf("open tab for group %q: %v (exit=%d, timeout=%v)", spec.Title, cliErr, out.ExitCode, out.TimedOut)
 	}
 	s.logger.Debug("opened fresh browser tab in intent tab group",
 		"tab_group", spec.Title, "color", spec.Color)
+	return nil
 }
 
 func (s *subagentService) resolveTabRefByTargetID(ctx context.Context, sess *ManagedSession, abBin, targetID string) (tabRef string, alreadyActive bool, ok bool) {

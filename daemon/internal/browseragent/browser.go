@@ -156,6 +156,8 @@ type ManagedSession struct {
 	Headed        bool
 	ScreenshotDir string
 
+	socketDir string
+	runRelay  *CDPRelay // non-nil for a task-scoped extension connection
 	cdpPort   string
 	cdpURL    string
 	pinTab    bool
@@ -339,6 +341,65 @@ func makeLiveABSessionName(kind, userDataDir string) string {
 func makeExtensionABSessionName(kind, relayAddr string) string {
 	sum := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(kind)) + "\x00" + strings.TrimSpace(relayAddr)))
 	return fmt.Sprintf("tuka-ext-%x", sum[:6])
+}
+
+// openRunSession never enters the shared conversation cache or falls back to
+// another browser. A failed isolated connection must not inherit a sibling's tab.
+func (m *Manager) openRunSession(ctx context.Context, relay *CDPRelay, req SessionRequest) (*ManagedSession, string, error) {
+	bin, err := m.ResolveAgentBrowserBin()
+	if err != nil {
+		return nil, "", err
+	}
+	spec, err := m.DetectBrowser(req)
+	if err != nil {
+		return nil, "", err
+	}
+	spec.Kind = relay.BrowserKind()
+	if spec.Kind == "" {
+		return nil, "", errors.New("浏览器任务连接已断开")
+	}
+	// A private socket directory also contains the CLI's pin and lock files.
+	dir, err := os.MkdirTemp("", "tuka-ab-")
+	if err != nil {
+		return nil, "", err
+	}
+	sess := &ManagedSession{
+		ABSession: makeExtensionABSessionName(spec.Kind, relay.Token()),
+		Spec:      spec,
+		Mode:      ModeExtension,
+		socketDir: dir,
+		Headed:    true,
+		runRelay:  relay,
+		cdpURL:    relay.CDPWebSocketURL(),
+		pinTab:    true,
+	}
+	env := m.sessionEnv(sess)
+	err = m.cfg.connectSession(ctx, bin, sess.ABSession, sess.cdpURL, true, env)
+	return sess, bin, err
+}
+
+func (m *Manager) sessionEnv(sess *ManagedSession) []string {
+	env := cleanBrowserEnv(m.cfg.getenv)
+	if sess.socketDir != "" {
+		env = append(env, "AGENT_BROWSER_SOCKET_DIR="+sess.socketDir)
+	}
+	return env
+}
+
+func (m *Manager) closeRunSession(bin string, sess *ManagedSession) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := m.cfg.closeABSession(ctx, bin, sess.ABSession, m.sessionEnv(sess)); err != nil {
+		return err
+	}
+	return os.RemoveAll(sess.socketDir)
+}
+
+func (m *Manager) sessionRelay(sess *ManagedSession) *CDPRelay {
+	if sess.runRelay != nil {
+		return sess.runRelay
+	}
+	return m.relay
 }
 
 // ResolveAgentBrowserBin locates the agent-browser executable.

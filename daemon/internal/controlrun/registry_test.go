@@ -3,6 +3,7 @@ package controlrun
 import (
 	"context"
 	"errors"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -177,7 +178,7 @@ func TestCloseReleasesPartiallyAcquiredSlots(t *testing.T) {
 	if lease != nil || !errors.Is(err, context.Canceled) {
 		t.Fatalf("begin after close: lease=%v, err=%v", lease, err)
 	}
-	if len(r.computerSlot) != 0 || len(r.browserSlot) != 1 {
+	if len(r.waiting) != 0 || len(r.active) != 1 || r.active[0] != browser {
 		t.Fatal("close must release the partially acquired computer slot")
 	}
 }
@@ -194,5 +195,95 @@ func TestFreezeForRestart(t *testing.T) {
 	}
 	if _, err = r.Begin(t.Context(), "u", "s", "computer_agent", "test"); err == nil {
 		t.Fatal("control admitted")
+	}
+}
+
+func TestParallelBrowserGroups(t *testing.T) {
+	r := New()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	var leases []*Lease
+	for i := 0; i < 128; i++ {
+		group := strconv.Itoa(i)
+		l, err := r.BeginBrowser(ctx, "u", "same-session", group, group, func(View) { t.Error("unrelated group blocked") })
+		if err != nil {
+			t.Fatal(err)
+		}
+		l.Progress(1, "", "changed display label")
+		leases = append(leases, l)
+	}
+	if got := len(r.Snapshot("u").Runs); got != 128 {
+		t.Fatalf("active runs = %d", got)
+	}
+	leases[0].HandoverBrowser()
+	for _, l := range leases[1:] {
+		if l.Context().Err() != nil {
+			t.Fatal("handover cancelled another group")
+		}
+	}
+	queued := false
+	next, err := r.BeginBrowser(ctx, "u", "other-session", "same group", "0", func(blocker View) {
+		queued = true
+		if blocker.Status != "handed_over" {
+			t.Errorf("wrong blocker: %+v", blocker)
+		}
+		leases[0].Finish(nil)
+	})
+	if err != nil || !queued {
+		t.Fatal("same group must wait for cleanup", err)
+	}
+	next.Finish(nil)
+	for _, l := range leases[1:] {
+		l.Finish(nil)
+	}
+	if got := len(r.Snapshot("u").Runs); got != 100 {
+		t.Fatalf("terminal history = %d", got)
+	}
+}
+
+func TestDesktopWaitsForAllGroupsAndBlocksNewGroups(t *testing.T) {
+	r := New()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	a, err := r.BeginBrowser(ctx, "u", "s", "a", "a", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := r.BeginBrowser(ctx, "u", "s", "b", "b", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waiting := make(chan struct{})
+	done := make(chan *Lease, 1)
+	go func() {
+		l, _ := r.BeginWithObserver(ctx, "u", "s", "computer_agent", "msedge.exe", func(View) { close(waiting) })
+		done <- l
+	}()
+	select {
+	case <-waiting:
+	case <-ctx.Done():
+		t.Fatal("desktop did not queue")
+	}
+	a.Finish(nil)
+	other, stop := context.WithCancel(ctx)
+	defer stop()
+	_, err = r.BeginBrowser(other, "u", "s", "c", "c", func(blocker View) {
+		if blocker.Kind != "computer_agent" || blocker.Status != "queued" {
+			t.Error("desktop should still be waiting", blocker)
+		}
+		stop()
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatal("new group overtook desktop", err)
+	}
+	b.Finish(nil)
+	select {
+	case l := <-done:
+		if l == nil {
+			t.Fatal("desktop failed")
+		}
+		l.Finish(nil)
+	case <-ctx.Done():
+		t.Fatal("desktop still waiting")
 	}
 }

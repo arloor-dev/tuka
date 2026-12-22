@@ -1,3 +1,5 @@
+document.querySelector(".ver").textContent = "v" + chrome.runtime.getManifest().version;
+
 async function refresh() {
   try {
     const res = await chrome.runtime.sendMessage({ type: "getStatus" });

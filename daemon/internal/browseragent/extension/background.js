@@ -5,7 +5,7 @@
 // Also renders an isolated virtual mouse cursor & visual control overlay on
 // attached tabs so users can watch every agent action in real time.
 
-const EXTENSION_VERSION = "0.4.0";
+const EXTENSION_VERSION = chrome.runtime.getManifest().version;
 const DEFAULT_RELAY_URL = "ws://127.0.0.1:19222/extension";
 const KEEPALIVE_ALARM = "tuka-relay-keepalive";
 const DEFAULT_TAB_GROUP_TITLE = "Tuka";
@@ -54,6 +54,51 @@ const SAFE_KEY_LABELS = Object.freeze({
   End: "End",
 });
 
+// The main socket handles discovery and legacy daemons. Each run has a
+// separate CDP namespace, debugger lifecycle, overlay and control lease.
+const bridges = new Map();
+const tabOwners = new Map();
+// Keep a handover fence until the page closes. Only a later run of the same
+// group may resume it, even after the owner and its CDP client disappear.
+const handedOverTabs = new Map();
+let runSequence = 0;
+const previews = new Map();
+let virtualCursorEnabled = true;
+let cachedOverlayScript = null;
+
+function createBridge(runID, initialGroup, relayURL) {
+const started = ++runSequence;
+let disposed = false;
+let disconnectedSince = 0;
+let pendingPin = Boolean(runID);
+let reservedTab = null;
+let needsBootstrap = false;
+let bootstrapTab = null;
+const listeners = [];
+function listen(event, handler) {
+  event.addListener(handler);
+  listeners.push([event, handler]);
+}
+
+function available(tabId) {
+  const owner = tabOwners.get(tabId);
+  if (owner !== undefined) return owner === runID;
+  const fence = handedOverTabs.get(tabId);
+  return !fence || (runID && started > fence.sequence && initialGroup?.title === fence.group);
+}
+
+function claim(tabId) {
+  if (disposed || !controlAllowed) throw new Error("浏览器控制权限已撤销");
+  if (!available(tabId)) throw new Error("标签页正在由其他浏览器任务使用");
+  if (runID) tabOwners.set(tabId, runID);
+}
+
+function releaseTabs() {
+  for (const [id, owner] of tabOwners) {
+    if (owner === runID) tabOwners.delete(id);
+  }
+}
+
 let ws = null;
 let wsConnectingSince = 0;
 let connected = false;
@@ -67,12 +112,10 @@ let reconnectDelayMs = RECONNECT_MIN_MS;
 let discoverTargets = false;
 let sessionSeq = 0;
 let clientGeneration = 0;
-let virtualCursorEnabled = true;
-let cachedOverlayScript = null;
 let takeoverActive = false;
 let activeTakeoverTabId = null;
 let activeActionNote = "";
-let controlAllowed = true;
+let controlAllowed = !runID;
 let activeControlLease = "";
 let controlLeaseSeq = 0;
 let controlRevocation = null;
@@ -115,7 +158,11 @@ async function changeControlLease(allow, leaseId = "", opts = {}) {
   if (!internalCleanup) {
     workerLastLeaseId = "";
   }
-  if (controlRevocation) return controlRevocation;
+  if (controlRevocation) {
+    await controlRevocation;
+    if (runID && !internalCleanup) releaseTabs();
+    return;
+  }
   controlAllowed = false;
   activeControlLease = "";
   takeoverActive = false;
@@ -127,6 +174,7 @@ async function changeControlLease(allow, leaseId = "", opts = {}) {
     await withTimeout(Promise.allSettled([...controlOperations, ...debuggerOperations, ...tabInputQueues.values(), ...pendingAttaches.values()]), 8000, "停止浏览器操作");
     await enqueueLifecycle(async () => {
       await detachAllTabsLocked(unconfirmedDetachTabs);
+      if (debuggerOperations.size) throw new Error("浏览器调试操作尚未完成");
       if (unconfirmedDetachTabs.size === 0) return;
       const targets = await chrome.debugger.getTargets();
       const stillAttached = new Set(targets.filter(target => target.attached).map(target => target.tabId));
@@ -138,12 +186,21 @@ async function changeControlLease(allow, leaseId = "", opts = {}) {
   })();
   try {
     await controlRevocation;
+    // Release before acknowledging a terminal revoke. The next same-group
+    // task may start on another socket before close_run arrives.
+    if (runID && !internalCleanup) releaseTabs();
   } finally {
     controlRevocation = null;
   }
 }
 
-async function handoverFromPage() {
+async function handoverFromPage(tabId) {
+  if (runID && tabOwners.get(tabId) === runID) {
+    handedOverTabs.set(tabId, { sequence: runSequence, group: initialGroup.title });
+    for (const [id, bridge] of bridges) {
+      if (id !== runID) bridge.forgetTarget(tabId);
+    }
+  }
   const socket = ws;
   const leaseId = activeControlLease || workerLastLeaseId;
   workerLastLeaseId = "";
@@ -180,7 +237,7 @@ const pendingTabEnables = new Map();
 // tabId -> Promise tail for flushing deferred *.enable commands after debugger attaches
 const pendingTabEnableFlushes = new Map();
 // Active intent tab group spec ({ title, color }) pushed by Tuka relay.
-let activeTabGroup = null;
+let activeTabGroup = initialGroup ? normalizeTabGroupSpec(initialGroup) : null;
 
 // Tabs created by Target.createTarget recently so tabs.onCreated does not emit duplicates
 const recentlyCreatedTabs = new Set();
@@ -196,8 +253,6 @@ const tabOverlayState = new Map();
 const tabOverlayInjectPending = new Map();
 // tabId -> Promise tail for strict FIFO ordering of Input.* and screenshot commands
 const tabInputQueues = new Map();
-// tabId -> timeout id for cleaning up temporary demo preview
-const demoCleanupTimers = new Map();
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -297,6 +352,7 @@ function tabToTargetInfo(tab) {
 }
 
 function updateBadge() {
+  if (runID) return;
   try {
     if (connected) {
       chrome.action.setBadgeText({ text: "ON" });
@@ -566,7 +622,7 @@ async function handlePrepareTabGroup(msg) {
           }
           const groupTabs = await chrome.tabs.query({ groupId: group.id });
           const usable = (groupTabs || []).filter((t) => {
-            if (!t || typeof t.id !== "number") {
+            if (!t || typeof t.id !== "number" || !available(t.id)) {
               return false;
             }
             const url = t.url || t.pendingUrl || "";
@@ -581,6 +637,9 @@ async function handlePrepareTabGroup(msg) {
             usable.find((t) => attachedTabs.has(t.id)) ||
             usable.find((t) => t.active) ||
             usable[usable.length - 1];
+          if (runID) {
+            for (const t of usable) claim(t.id);
+          }
           if (typeof chosen.windowId === "number") {
             namedTabGroups.set(tabGroupCacheKey(chosen.windowId, spec.title), group.id);
           }
@@ -706,6 +765,11 @@ async function setVirtualCursorPreference(enabled) {
     await chrome.storage.local.set({ [VIRTUAL_CURSOR_STORAGE_KEY]: virtualCursorEnabled });
   } catch (_) {}
 
+  await Promise.all([refreshCursor(), ...[...bridges.values()].map(b => b.refreshCursor())]);
+  return virtualCursorEnabled;
+}
+
+async function refreshCursor() {
   const tabs = Array.from(attachedTabs);
   await Promise.all(
     tabs.map(async (tabId) => {
@@ -722,7 +786,6 @@ async function setVirtualCursorPreference(enabled) {
       }
     })
   );
-  return virtualCursorEnabled;
 }
 
 function getTabOverlayState(tabId) {
@@ -756,11 +819,6 @@ function clearTabOverlayTracking(tabId) {
   tabInputQueues.delete(tabId);
   pendingTabEnables.delete(tabId);
   pendingTabEnableFlushes.delete(tabId);
-  const timer = demoCleanupTimers.get(tabId);
-  if (timer) {
-    clearTimeout(timer);
-    demoCleanupTimers.delete(tabId);
-  }
 }
 
 function enqueueTabInput(tabId, fn) {
@@ -1277,6 +1335,17 @@ function startHeartbeat(socket) {
 }
 
 function scheduleReconnect() {
+  if (disposed) return;
+  // Discovery reconnects independently. Only retire a child after its own
+  // connection has been unavailable beyond the relay's recovery window.
+  if (runID) {
+    if (!disconnectedSince) disconnectedSince = Date.now();
+    if (Date.now() - disconnectedSince >= 45000) {
+      bridges.delete(runID);
+      void dispose();
+      return;
+    }
+  }
   if (reconnectTimer !== null) {
     return;
   }
@@ -1370,91 +1439,63 @@ async function detachAllTabsLocked(retryTabs = [], opts = {}) {
   recentTabSnapshots.clear();
   pendingTabEnables.clear();
   pendingTabEnableFlushes.clear();
-  await Promise.all(Array.from(tabs, async (tabId) => {
-    await destroyOverlayOnTab(tabId, true);
-    attachedTabs.delete(tabId);
-    clearTabOverlayTracking(tabId);
-    unconfirmedDetachTabs.add(tabId);
-    try {
-      const detach = Promise.resolve(chrome.debugger.detach({ tabId }));
-      debuggerOperations.add(detach);
-      const dropPending = () => debuggerOperations.delete(detach);
-      detach.then(dropPending, dropPending);
-      await withTimeout(
-        detach,
-        DEBUGGER_DETACH_TIMEOUT_MS,
-        `chrome.debugger.detach(${tabId})`
-      );
-      unconfirmedDetachTabs.delete(tabId);
-    } catch (_) {
-      // Keep the tab until a revocation attempt can verify whether it detached.
-    }
-  }));
+  await Promise.all(Array.from(tabs, tabId => detachDebugger(tabId, true)));
+}
+
+// Individual target closes and whole-run revocation must both track a detach
+// that times out. Only confirmation (or a later getTargets check) clears it.
+async function detachDebugger(tabId, immediate) {
+  await destroyOverlayOnTab(tabId, immediate);
+  attachedTabs.delete(tabId);
+  clearTabOverlayTracking(tabId);
+  unconfirmedDetachTabs.add(tabId);
+  try {
+    const detach = Promise.resolve(chrome.debugger.detach({ tabId }));
+    debuggerOperations.add(detach);
+    const dropPending = () => debuggerOperations.delete(detach);
+    detach.then(dropPending, dropPending);
+    await withTimeout(detach, DEBUGGER_DETACH_TIMEOUT_MS, `chrome.debugger.detach(${tabId})`);
+    unconfirmedDetachTabs.delete(tabId);
+  } catch (_) {
+    // Keep the tab until a revocation attempt can verify whether it detached.
+  }
 }
 
 async function ensureDebuggerAttached(tabId) {
-  if (!controlAllowed) throw new Error("浏览器控制权限已撤销");
-  // If this tab was only attached for demo preview, promote it to a real Tuka session.
-  if (demoAttachedTabs.has(tabId)) {
-    const timer = demoCleanupTimers.get(tabId);
-    if (timer) {
-      clearTimeout(timer);
-      demoCleanupTimers.delete(tabId);
-    }
-    await tabOverlayInjectPending.get(tabId);
-    await destroyOverlayOnTab(tabId, true);
-    demoAttachedTabs.delete(tabId);
-    attachedTabs.add(tabId);
-    if (isPageHandoverActive(tabId)) ensureOverlayInjected(tabId);
-    return;
+  claim(tabId);
+  // Wait through an in-progress preview attach or cleanup before attaching.
+  // A preview belongs to the discovery bridge, not to this task's closure.
+  const preview = previews.get(tabId);
+  if (preview) {
+    await preview.stop();
+    claim(tabId);
   }
   if (attachedTabs.has(tabId)) {
     return;
   }
-  if (pendingAttaches.has(tabId)) {
-    await pendingAttaches.get(tabId);
-    return;
-  }
-  const promise = (async () => {
-    try {
-      await withTimeout(
-        chrome.debugger.attach({ tabId }, "1.3"),
-        DEBUGGER_ATTACH_TIMEOUT_MS,
-        `chrome.debugger.attach(${tabId})`
-      );
-      attachedTabs.add(tabId);
-    } catch (err) {
-      const msg = String(err && err.message ? err.message : err);
-      if (msg.includes("Another debugger is already attached")) {
-        // Recover from stale debugger attachment left behind by a previous
-        // service worker instance by detaching and re-attaching once.
-        try {
-          await withTimeout(
-            chrome.debugger.detach({ tabId }),
-            DEBUGGER_DETACH_TIMEOUT_MS,
-            `chrome.debugger.detach(${tabId})`
-          );
-          await withTimeout(
-            chrome.debugger.attach({ tabId }, "1.3"),
-            DEBUGGER_ATTACH_TIMEOUT_MS,
-            `chrome.debugger.attach(${tabId})`
-          );
-          attachedTabs.add(tabId);
-          return;
-        } catch (retryErr) {
-          const retryMsg = String(retryErr && retryErr.message ? retryErr.message : retryErr);
-          throw new Error(
-            `Another debugger (e.g. DevTools) is already attached to tab ${tabId}: ${retryMsg}`
-          );
-        }
+  // Keep the raw operation in the drain barrier, even when the caller times
+  // out. A late successful attach must still be detached before releasing.
+  let pending = pendingAttaches.get(tabId);
+  if (!pending) {
+    pending = (async () => {
+      try {
+        await chrome.debugger.attach({ tabId }, "1.3");
+      } catch (err) {
+        if (!String(err?.message || err).includes("Another debugger is already attached")) throw err;
+        // Recover a stale attachment left by a previous service worker.
+        claim(tabId);
+        await chrome.debugger.detach({ tabId });
+        claim(tabId);
+        await chrome.debugger.attach({ tabId }, "1.3");
       }
-      throw err;
-    } finally {
-      pendingAttaches.delete(tabId);
-    }
-  })();
-  pendingAttaches.set(tabId, promise);
-  await promise;
+      attachedTabs.add(tabId);
+    })();
+    pendingAttaches.set(tabId, pending);
+    const done = () => pendingAttaches.delete(tabId);
+    pending.then(done, done);
+  }
+  await withTimeout(pending, DEBUGGER_ATTACH_TIMEOUT_MS, `chrome.debugger.attach(${tabId})`);
+  claim(tabId);
 
   if (isTakeoverVisualActive(tabId)) {
     ensureOverlayInjected(tabId);
@@ -1608,42 +1649,64 @@ async function runVisualPreviewOnActiveTab() {
 
   const tabId = tab.id;
   const alreadyManagedByTuka = attachedTabs.has(tabId);
-  if (isPageHandoverActive(tabId) || unconfirmedDetachTabs.has(tabId)) {
+  if (!available(tabId) || isPageHandoverActive(tabId) || unconfirmedDetachTabs.has(tabId)) {
     return { ok: false, error: "当前标签页正在由 Agent 使用，请切换到其他标签页预览" };
   }
 
-  if (!alreadyManagedByTuka && !demoAttachedTabs.has(tabId)) {
-    try {
-      await chrome.debugger.attach({ tabId }, "1.3");
-      demoAttachedTabs.add(tabId);
-    } catch (err) {
-      return { ok: false, error: String(err && err.message ? err.message : err) };
-    }
+  if (previews.has(tabId)) return { ok: false, error: "当前标签页正在预览" };
+  if (alreadyManagedByTuka) {
+    const ok = await callOverlay(tabId, "runDemo", [], { allowWhenDisabled: true, preview: true });
+    return ok ? { ok: true } : { ok: false, error: "无法在当前页面注入虚拟鼠标覆盖层" };
   }
 
-  const ok = await callOverlay(tabId, "runDemo", [], { allowWhenDisabled: true, preview: true });
-
-  if (!alreadyManagedByTuka) {
-    const existingTimer = demoCleanupTimers.get(tabId);
-    if (existingTimer) {
-      clearTimeout(existingTimer);
-    }
-    const timer = setTimeout(async () => {
-      demoCleanupTimers.delete(tabId);
-      if (attachedTabs.has(tabId)) {
-        // Tab was promoted to a real Tuka session while demo ran; keep attached.
-        return;
+  // Publish the reservation before the first await. Both the timer and the
+  // next real owner join the same cleanup, even while detach is awaiting confirmation.
+  let timer, stopping;
+  const preview = {
+    stop() {
+      if (!stopping) {
+        stopping = stopPreview().catch(err => {
+          stopping = null;
+          timer = setTimeout(cleanup, RECONNECT_MAX_MS);
+          throw err;
+        });
       }
-      await destroyOverlayOnTab(tabId, false);
-      await sleep(240);
-      demoAttachedTabs.delete(tabId);
-      clearTabOverlayTracking(tabId);
+      return stopping;
+    },
+  };
+  previews.set(tabId, preview);
+  const ready = (async () => {
+    await chrome.debugger.attach({ tabId }, "1.3");
+    demoAttachedTabs.add(tabId);
+    return callOverlay(tabId, "runDemo", [], { allowWhenDisabled: true, preview: true });
+  })();
+  async function stopPreview() {
+    clearTimeout(timer);
+    await ready.catch(() => {});
+    if (demoAttachedTabs.has(tabId)) {
+      await destroyOverlayOnTab(tabId, true);
       try {
         await chrome.debugger.detach({ tabId });
-      } catch (_) {}
-    }, DEMO_DURATION_MS);
-    demoCleanupTimers.set(tabId, timer);
+      } catch (err) {
+        const targets = await chrome.debugger.getTargets();
+        if (targets.some(t => t.tabId === tabId && t.attached)) throw err;
+      }
+      demoAttachedTabs.delete(tabId);
+      clearTabOverlayTracking(tabId);
+    }
+    previews.delete(tabId);
   }
+  function cleanup() {
+    void preview.stop().catch(() => {});
+  }
+  let ok;
+  try {
+    ok = await ready;
+  } catch (err) {
+    cleanup();
+    return { ok: false, error: String(err && err.message ? err.message : err) };
+  }
+  if (!stopping) timer = setTimeout(cleanup, DEMO_DURATION_MS);
 
   return ok ? { ok: true } : { ok: false, error: "无法在当前页面注入虚拟鼠标覆盖层" };
 }
@@ -1670,6 +1733,8 @@ async function createTargetTab(url) {
 }
 
 async function handleBrowserLevelCommand(method, params) {
+  const target = parseTabId(params?.targetId);
+  if (target !== null && !available(target)) throw new Error("标签页正在由其他浏览器任务使用");
   switch (method) {
     case "Browser.getVersion":
       return {
@@ -1688,11 +1753,17 @@ async function handleBrowserLevelCommand(method, params) {
 
     case "Target.getTargets": {
       await lifecycleChain;
+      // The CLI registers every discovered target, then registers the pin
+      // returned by createTarget. Never advertise the pin twice.
+      if (pendingPin && reservedTab === null) {
+        const previous = await handlePrepareTabGroup(activeTabGroup);
+        if (previous.found) reservedTab = parseTabId(previous.targetId);
+      }
       const tabs = await chrome.tabs.query({});
       recentTabSnapshots.clear();
       const targetInfos = [];
       for (const tab of tabs) {
-        if (typeof tab.id !== "number") {
+        if (typeof tab.id !== "number" || tab.id === reservedTab || !available(tab.id)) {
           continue;
         }
         const url = tab.url || tab.pendingUrl || "";
@@ -1702,6 +1773,8 @@ async function handleBrowserLevelCommand(method, params) {
         cacheTabSnapshot(tab);
         targetInfos.push(tabToTargetInfo(tab));
       }
+      // With no visible pages the CLI requests a startup page before the pin.
+      needsBootstrap = pendingPin && !targetInfos.length && bootstrapTab === null;
       return { targetInfos };
     }
 
@@ -1711,19 +1784,32 @@ async function handleBrowserLevelCommand(method, params) {
         throw new Error(`Unknown targetId: ${params && params.targetId}`);
       }
       const tab = await chrome.tabs.get(tabId);
+      if (!available(tabId)) throw new Error("标签页控制权已变更");
       return { targetInfo: tabToTargetInfo(tab) };
     }
 
     case "Target.createTarget": {
       const rawUrl = params && typeof params.url === "string" ? params.url.trim() : "";
       const url = rawUrl && !isRestrictedUrl(rawUrl) ? rawUrl : "about:blank";
+      const bootstrap = needsBootstrap && isBlankUrl(url);
+      needsBootstrap = false;
+      if (pendingPin && !bootstrap) {
+        pendingPin = false;
+        const pin = reservedTab;
+        reservedTab = null;
+        if (pin !== null && isBlankUrl(url) && tabOwners.get(pin) === runID) {
+          return { targetId: targetIdForTab(pin) };
+        }
+      }
       const tab = await createTargetTab(url);
       if (typeof tab.id === "number") {
+        claim(tab.id);
         recentlyCreatedTabs.add(tab.id);
         bridgeCreatedTabs.add(tab.id);
         cacheTabSnapshot(tab);
         setTimeout(() => recentlyCreatedTabs.delete(tab.id), 2000);
-        await ensureTabInGroup(tab);
+        if (bootstrap) bootstrapTab = tab.id;
+        else await ensureTabInGroup(tab);
       }
       const info = tabToTargetInfo(tab);
       if (discoverTargets) {
@@ -1738,6 +1824,7 @@ async function handleBrowserLevelCommand(method, params) {
         return { success: false };
       }
       return enqueueLifecycle(async () => {
+        claim(tabId);
         const sessions = tabToSessions.get(tabId);
         if (sessions) {
           for (const sid of sessions) {
@@ -1752,16 +1839,7 @@ async function handleBrowserLevelCommand(method, params) {
         pendingTabEnables.delete(tabId);
         pendingTabEnableFlushes.delete(tabId);
         if (attachedTabs.has(tabId)) {
-          await destroyOverlayOnTab(tabId, true);
-          attachedTabs.delete(tabId);
-          clearTabOverlayTracking(tabId);
-          try {
-            await withTimeout(
-              chrome.debugger.detach({ tabId }),
-              DEBUGGER_DETACH_TIMEOUT_MS,
-              `chrome.debugger.detach(${tabId})`
-            );
-          } catch (_) {}
+          await detachDebugger(tabId, true);
         }
         try {
           await chrome.tabs.remove(tabId);
@@ -1777,6 +1855,7 @@ async function handleBrowserLevelCommand(method, params) {
       if (tabId === null) {
         throw new Error(`Unknown targetId: ${params && params.targetId}`);
       }
+      claim(tabId);
       await chrome.tabs.update(tabId, { active: true });
       if (attachedTabs.has(tabId)) {
         setActiveTakeoverTab(tabId);
@@ -1798,6 +1877,7 @@ async function handleBrowserLevelCommand(method, params) {
         if (isRestrictedUrl(tab.url || tab.pendingUrl || "")) {
           throw new Error(`Cannot attach to restricted browser URL: ${tab.url}`);
         }
+        if (!available(tabId)) throw new Error("标签页控制权已变更");
         if (gen !== clientGeneration) {
           throw new Error("Client session reset during Target.attachToTarget");
         }
@@ -1851,16 +1931,7 @@ async function handleBrowserLevelCommand(method, params) {
                 activeTakeoverTabId = null;
               }
               if (attachedTabs.has(tabId)) {
-                await destroyOverlayOnTab(tabId, false);
-                attachedTabs.delete(tabId);
-                clearTabOverlayTracking(tabId);
-                try {
-                  await withTimeout(
-                    chrome.debugger.detach({ tabId }),
-                    DEBUGGER_DETACH_TIMEOUT_MS,
-                    `chrome.debugger.detach(${tabId})`
-                  );
-                } catch (_) {}
+                await detachDebugger(tabId, false);
               }
             }
           }
@@ -1881,7 +1952,7 @@ async function handleBrowserLevelCommand(method, params) {
 async function handleSessionCommand(sessionId, method, params) {
   await lifecycleChain;
   const tabId = sessionToTab.get(sessionId);
-  if (typeof tabId !== "number") {
+  if (typeof tabId !== "number" || !available(tabId)) {
     throw new Error(`Unknown or detached sessionId: ${sessionId}`);
   }
 
@@ -1997,6 +2068,20 @@ async function dispatchRelayMessage(raw) {
     return;
   }
 
+  if (!runID && msg.type === "open_run" && /^[0-9a-f]{48}$/.test(msg.id)) {
+    if (!bridges.has(msg.id)) {
+      const bridge = createBridge(msg.id, msg.group, ws.url);
+      bridges.set(msg.id, bridge);
+      await bridge.connectRelay();
+    }
+    return;
+  }
+  if (msg.type === "close_run" && (!runID || msg.id === runID)) {
+    const bridge = bridges.get(msg.id);
+    bridges.delete(msg.id);
+    if (bridge) await bridge.dispose();
+    return;
+  }
   if (msg.type === "pong") {
     return;
   }
@@ -2044,8 +2129,22 @@ async function dispatchRelayMessage(raw) {
     return;
   }
   if (msg.type === "prepare_tab_group") {
+    pendingPin = false;
+    reservedTab = null;
+    needsBootstrap = false;
     const reqId = typeof msg.id === "string" ? msg.id : "";
     try {
+      if (bootstrapTab !== null) {
+        const id = bootstrapTab;
+        bootstrapTab = null;
+        const tab = await chrome.tabs.get(id).catch(() => null);
+        // Never close a user tab or a startup page that has since been used.
+        if (tab && !tab.active && !tab.pinned && tab.url === "about:blank" &&
+            isBlankUrl(tab.pendingUrl) && bridgeCreatedTabs.has(id) && tabOwners.get(id) === runID &&
+            controlAllowed && !disposed && !attachedTabs.has(id)) {
+          await chrome.tabs.remove(id);
+        }
+      }
       const res = await handlePrepareTabGroup(msg);
       if (reqId) {
         sendJSON({ type: "tab_group_result", id: reqId, ...res });
@@ -2161,6 +2260,7 @@ async function handleRelayMessage(raw) {
 }
 
 async function connectRelay() {
+  if (disposed) return;
   if (ws) {
     if (ws.readyState === WebSocket.OPEN) {
       if (lastInboundAt > 0 && Date.now() - lastInboundAt > HEARTBEAT_INTERVAL_MS + HEARTBEAT_TIMEOUT_MS) {
@@ -2176,7 +2276,8 @@ async function connectRelay() {
       }
     }
   }
-  const cfg = await loadRelayConfig();
+  const cfg = runID ? { relayUrl: relayURL, token: runID } : await loadRelayConfig();
+  if (disposed) return;
   if (!cfg.token) {
     connected = false;
     lastError = "Missing relay token (ensure Tuka has started at least once)";
@@ -2219,6 +2320,7 @@ async function connectRelay() {
       clearConnectTimer();
       wsConnectingSince = 0;
       connected = true;
+      disconnectedSince = 0;
       lastError = "";
       reconnectDelayMs = RECONNECT_MIN_MS;
       markInboundActivity();
@@ -2229,7 +2331,7 @@ async function connectRelay() {
         browser: detectBrowserKind(),
         userAgent: navigator.userAgent || "",
         version: EXTENSION_VERSION,
-        capabilities: ["server_ping", "takeover_state", "tab_groups", "named_tab_groups", "reload_extension", "control_leases", "control_lease_recovery", "action_note"],
+        capabilities: ["server_ping", "takeover_state", "tab_groups", "named_tab_groups", "reload_extension", "control_leases", "control_lease_recovery", "action_note", "parallel_runs"],
       });
     });
 
@@ -2307,7 +2409,7 @@ async function forceReconnect() {
   await connectRelay();
 }
 
-chrome.debugger.onEvent.addListener((source, method, params) => {
+listen(chrome.debugger.onEvent, (source, method, params) => {
   if (!source || typeof source.tabId !== "number") {
     return;
   }
@@ -2316,6 +2418,7 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
     return;
   }
   const tabId = source.tabId;
+  if (!available(tabId)) return;
   if (method === "Runtime.bindingCalled" && params?.name === HANDOVER_BINDING) {
     const activeLease = activeControlLease || workerLastLeaseId;
     const activeMatch =
@@ -2323,7 +2426,7 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
       (isPageHandoverActive(tabId) || Boolean(workerLastLeaseId && attachedTabs.has(tabId))) &&
       params.executionContextId === tabOverlayState.get(tabId)?.handoverContextId;
     if (!source.sessionId && params.payload === "takeover" && activeMatch) {
-      void handoverFromPage();
+      void handoverFromPage(tabId);
     }
     return;
   }
@@ -2353,11 +2456,12 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   }
 });
 
-chrome.debugger.onDetach.addListener((source) => {
+listen(chrome.debugger.onDetach, (source) => {
   if (!source || typeof source.tabId !== "number") {
     return;
   }
   const tabId = source.tabId;
+  if (!available(tabId)) return;
   if (activeTakeoverTabId === tabId) {
     activeTakeoverTabId = null;
   }
@@ -2377,10 +2481,14 @@ chrome.debugger.onDetach.addListener((source) => {
   }
 });
 
-chrome.tabs.onCreated.addListener((tab) => {
+listen(chrome.tabs.onCreated, (tab) => {
   if (!tab || typeof tab.id !== "number") {
     return;
   }
+  if (runID && tab.openerTabId != null && tabOwners.get(tab.openerTabId) === runID && controlAllowed) {
+    claim(tab.id);
+  }
+  if (runID && tabOwners.get(tab.id) !== runID) return;
   const createdByBridge = recentlyCreatedTabs.has(tab.id);
   if (!createdByBridge && typeof tab.openerTabId === "number" && isPageHandoverActive(tab.openerTabId)) {
     ensureChildTabInOpenerOrActiveGroup(tab);
@@ -2402,10 +2510,11 @@ chrome.tabs.onCreated.addListener((tab) => {
   });
 });
 
-chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+listen(chrome.tabs.onUpdated, (tabId, changeInfo, tab) => {
   if (!tab || typeof tab.id !== "number") {
     return;
   }
+  if (!available(tabId) || reservedTab === tabId) return;
   recentTabSnapshots.delete(tabId);
   const url = tab.url || tab.pendingUrl || "";
   if (attachedTabs.has(tabId) && !isRestrictedUrl(url)) {
@@ -2432,7 +2541,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 });
 
 if (chrome.tabGroups && chrome.tabGroups.onRemoved) {
-  chrome.tabGroups.onRemoved.addListener((group) => {
+  listen(chrome.tabGroups.onRemoved, (group) => {
     if (!group || typeof group.id !== "number") {
       return;
     }
@@ -2441,7 +2550,7 @@ if (chrome.tabGroups && chrome.tabGroups.onRemoved) {
 }
 
 if (chrome.tabGroups && chrome.tabGroups.onUpdated) {
-  chrome.tabGroups.onUpdated.addListener((group) => {
+  listen(chrome.tabGroups.onUpdated, (group) => {
     if (!group || typeof group.id !== "number") {
       return;
     }
@@ -2462,7 +2571,17 @@ if (chrome.tabGroups && chrome.tabGroups.onUpdated) {
   });
 }
 
-chrome.tabs.onRemoved.addListener((tabId) => {
+listen(chrome.tabs.onRemoved, (tabId) => {
+  handedOverTabs.delete(tabId);
+  if (tabOwners.get(tabId) === runID) tabOwners.delete(tabId);
+  forgetTarget(tabId);
+});
+
+function forgetTarget(tabId) {
+  if (reservedTab === tabId) reservedTab = null;
+  if (bootstrapTab === tabId) bootstrapTab = null;
+  pendingTabEnables.delete(tabId);
+  pendingTabEnableFlushes.delete(tabId);
   bridgeCreatedTabs.delete(tabId);
   recentTabSnapshots.delete(tabId);
   if (activeTakeoverTabId === tabId) {
@@ -2488,7 +2607,36 @@ chrome.tabs.onRemoved.addListener((tabId) => {
       params: { targetId: targetIdForTab(tabId) },
     });
   }
-});
+}
+
+async function dispose() {
+  if (disposed) return;
+  disposed = true;
+  clearReconnectTimer();
+  clearConnectTimer();
+  stopHeartbeat();
+  for (const [event, handler] of listeners) event.removeListener(handler);
+  const socket = ws;
+  ws = null;
+  if (socket) socket.close();
+  await retryRelease();
+}
+
+async function retryRelease() {
+  try {
+    await changeControlLease(false);
+  } catch (err) {
+    // Retain the original bridge and ownership while inputs or debugger
+    // detaches are unconfirmed. A new owner must not race a late detach.
+    console.warn("Failed to detach browser run, retrying", err);
+    setTimeout(retryRelease, RECONNECT_MAX_MS);
+  }
+}
+
+// Root-only listeners and startup.
+if (runID) {
+  return { connectRelay, dispose, forgetTarget, attachedTabs, group: activeTabGroup, refreshCursor };
+}
 
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm && alarm.name === KEEPALIVE_ALARM) {
@@ -2523,9 +2671,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         lastError,
         relayUrl: cfg.relayUrl,
         hasToken: Boolean(cfg.token),
-        attachedTabs: attachedTabs.size,
+        attachedTabs: attachedTabs.size + [...bridges.values()].reduce((n, b) => n + b.attachedTabs.size, 0),
         virtualCursorEnabled: cursorEnabled,
-        activeTabGroup: activeTabGroup ? activeTabGroup.title : "",
+        activeTabGroup: bridges.size ? [...bridges.values()].map(b => b.group.title).join("、") : activeTabGroup?.title || "",
       });
     });
     return true;
@@ -2555,3 +2703,7 @@ updateBadge();
 loadVirtualCursorPreference().finally(() => {
   connectRelay();
 });
+
+}
+
+createBridge("", null, null);

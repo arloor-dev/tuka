@@ -249,6 +249,8 @@ type CDPRelay struct {
 	extTakeoverState   bool
 	extNamedTabGroups  bool
 	extActionNotes     bool
+	extParallelRuns    bool
+	runs               map[string]*CDPRelay
 	activeTabGroup     TabGroupSpec
 	activeActionNote   string
 	takeoverCount      int
@@ -332,21 +334,10 @@ func startCDPRelay(cfg relayConfig) (*CDPRelay, error) {
 		}
 	}
 
-	r := &CDPRelay{
-		extStateWriteSem:    make(chan struct{}, 1),
-		onTakeover:          cfg.OnTakeover,
-		addr:                boundAddr,
-		token:               token,
-		extDir:              extDir,
-		logger:              logger,
-		allowEmptyExtOrigin: cfg.AllowEmptyExtOrigin,
-		extPingInterval:     pingInterval,
-		extReadTimeout:      readTimeout,
-		ln:                  ln,
-		connCh:              make(chan struct{}),
-		pendingPings:        make(map[string]chan struct{}),
-		pendingTabGroups:    make(map[string]chan TabGroupPrepareResult),
-	}
+	cfg.Logger, cfg.ExtPingInterval, cfg.ExtReadTimeout = logger, pingInterval, readTimeout
+	r := newRelayState(boundAddr, token, cfg)
+	r.ln, r.extDir = ln, extDir
+	r.runs = make(map[string]*CDPRelay)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/extension", r.handleExtensionWS)
@@ -366,6 +357,103 @@ func startCDPRelay(cfg relayConfig) (*CDPRelay, error) {
 		"addr", boundAddr,
 		"extension_dir", extDir)
 	return r, nil
+}
+
+func newRelayState(boundAddr, token string, cfg relayConfig) *CDPRelay {
+	return &CDPRelay{
+		extStateWriteSem:    make(chan struct{}, 1),
+		onTakeover:          cfg.OnTakeover,
+		addr:                boundAddr,
+		token:               token,
+		logger:              cfg.Logger,
+		allowEmptyExtOrigin: cfg.AllowEmptyExtOrigin,
+		extPingInterval:     cfg.ExtPingInterval,
+		extReadTimeout:      cfg.ExtReadTimeout,
+		connCh:              make(chan struct{}),
+		pendingPings:        make(map[string]chan struct{}),
+		pendingTabGroups:    make(map[string]chan TabGroupPrepareResult),
+	}
+}
+
+// Each run gets its own authenticated WebSocket pair on the same listener.
+// Keep the control handshake, request IDs, recovery and takeover scoped to that pair.
+func (r *CDPRelay) runRelay(token string) *CDPRelay {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.runs[token]
+}
+
+func (r *CDPRelay) supportsParallelRuns(browser string) bool {
+	if r == nil {
+		return false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return !r.closed && r.extConn != nil && r.extHelloDone && r.extParallelRuns && browserRequestMatches(strings.ToLower(strings.TrimSpace(browser)), r.extBrowser)
+}
+
+func (r *CDPRelay) openRun(ctx context.Context, browser string, group TabGroupSpec, takeover func()) (*CDPRelay, error) {
+	token, err := generateRelayToken()
+	if err != nil {
+		return nil, err
+	}
+	r.mu.Lock()
+	if r.closed || r.extConn == nil || !r.extHelloDone || !r.extParallelRuns || !browserRequestMatches(strings.ToLower(strings.TrimSpace(browser)), r.extBrowser) {
+		r.mu.Unlock()
+		return nil, errors.New("浏览器扩展连接已变化，请重试")
+	}
+	conn, kind := r.extConn, r.extBrowser
+	child := newRelayState(r.addr, token, relayConfig{
+		Logger: r.logger, OnTakeover: takeover, AllowEmptyExtOrigin: r.allowEmptyExtOrigin,
+		ExtPingInterval: r.extPingInterval, ExtReadTimeout: r.extReadTimeout,
+	})
+	child.controlRevoked = true
+	r.runs[token] = child
+	r.mu.Unlock()
+
+	raw, _ := json.Marshal(map[string]any{"type": "open_run", "id": token, "group": group})
+	if err = conn.writeTextContext(ctx, raw); err == nil {
+		if !child.WaitConnected(ctx) {
+			err = errors.Join(errors.New("浏览器扩展未建立任务连接"), ctx.Err())
+		} else {
+			child.mu.Lock()
+			err = child.waitExtensionHelloLocked(ctx, false)
+			if err == nil && (!child.extHelloDone || child.extBrowser != kind || !child.extControlLeases || !child.extNamedTabGroups) {
+				err = errors.New("浏览器任务连接握手失败")
+			}
+			child.mu.Unlock()
+		}
+	}
+	if err != nil {
+		r.closeRun(child)
+		return nil, err
+	}
+	return child, nil
+}
+
+func (r *CDPRelay) closeRun(child *CDPRelay) {
+	r.mu.Lock()
+	delete(r.runs, child.token)
+	conn := r.extConn
+	r.mu.Unlock()
+	// A healthy task socket can outlive a discovery socket reconnect. Retire
+	// the worker directly, with discovery as a fallback if the child is down.
+	child.mu.RLock()
+	taskConn := child.extConn
+	child.mu.RUnlock()
+	raw, _ := json.Marshal(map[string]string{"type": "close_run", "id": child.token})
+	for _, socket := range []*relayConn{taskConn, conn} {
+		if socket == nil {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		err := socket.writeTextContext(ctx, raw)
+		cancel()
+		if err == nil {
+			break
+		}
+	}
+	child.Close()
 }
 
 // notifyConnStateLocked wakes any goroutine waiting in WaitConnected.
@@ -833,6 +921,7 @@ func (r *CDPRelay) dropExtensionConn(target *relayConn, reason string) {
 		r.extControlLeases = false
 		r.extLeaseRecovery = false
 		r.extActionNotes = false
+		r.extParallelRuns = false
 		r.controlLeaseID = ""
 		activeCDP = r.cdpConn
 		r.cdpConn = nil
@@ -911,6 +1000,8 @@ func (r *CDPRelay) Close() {
 		return
 	}
 	r.closed = true
+	runs := r.runs
+	r.runs = nil
 	ext := r.extConn
 	cdp := r.cdpConn
 	r.extConn = nil
@@ -918,6 +1009,9 @@ func (r *CDPRelay) Close() {
 	r.notifyConnStateLocked()
 	r.mu.Unlock()
 
+	for _, child := range runs {
+		child.Close()
+	}
 	r.cancelPendingPings()
 	r.cancelPendingTabGroups()
 	if cdp != nil {
@@ -949,7 +1043,12 @@ func (r *CDPRelay) handleExtensionWS(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "forbidden origin", http.StatusForbidden)
 		return
 	}
-	if !r.validToken(strings.TrimSpace(req.URL.Query().Get("token"))) {
+	token := strings.TrimSpace(req.URL.Query().Get("token"))
+	if !r.validToken(token) {
+		if child := r.runRelay(token); child != nil {
+			child.handleExtensionWS(w, req)
+			return
+		}
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -1000,6 +1099,7 @@ func (r *CDPRelay) handleExtensionWS(w http.ResponseWriter, req *http.Request) {
 	r.extControlLeases = false
 	r.extLeaseRecovery = false
 	r.extActionNotes = false
+	r.extParallelRuns = false
 	r.controlLeaseID = ""
 	r.extLastSeen = now
 	r.everConnected = true
@@ -1061,6 +1161,7 @@ func (r *CDPRelay) handleExtensionWS(w http.ResponseWriter, req *http.Request) {
 			r.extControlLeases = false
 			r.extLeaseRecovery = false
 			r.extActionNotes = false
+			r.extParallelRuns = false
 			r.controlLeaseID = ""
 			activeCDP = r.cdpConn
 			r.cdpConn = nil
@@ -1187,6 +1288,7 @@ func (r *CDPRelay) handleExtensionWS(w http.ResponseWriter, req *http.Request) {
 				supportsControlLeases := false
 				supportsLeaseRecovery := false
 				supportsActionNotes := false
+				supportsRuns := false
 				for _, capName := range ctrl.Capabilities {
 					switch strings.ToLower(strings.TrimSpace(capName)) {
 					case "server_ping":
@@ -1199,6 +1301,8 @@ func (r *CDPRelay) handleExtensionWS(w http.ResponseWriter, req *http.Request) {
 						supportsLeaseRecovery = true
 					case "named_tab_groups":
 						supportsNamedTabGroups = true
+					case "parallel_runs":
+						supportsRuns = true
 					case "action_note":
 						supportsActionNotes = true
 					}
@@ -1217,6 +1321,11 @@ func (r *CDPRelay) handleExtensionWS(w http.ResponseWriter, req *http.Request) {
 					r.extControlLeases = supportsControlLeases
 					r.extLeaseRecovery = supportsLeaseRecovery
 					r.extActionNotes = supportsActionNotes
+					r.extParallelRuns = r.runs != nil && supportsRuns && supportsControlLeases && supportsNamedTabGroups
+					if r.extParallelRuns && !r.leaseRequired {
+						// A discovery socket must not allow unleased access to active runs.
+						r.controlRevoked = true
+					}
 					if supportsTakeoverState {
 						active := r.takeoverCount > 0 && !r.controlRevoked
 						// Extensions with control_leases reject active takeover_state until
@@ -1312,6 +1421,10 @@ func (r *CDPRelay) handleCDPClientWS(w http.ResponseWriter, req *http.Request) {
 	}
 	pathToken := strings.TrimPrefix(req.URL.Path, "/devtools/browser/")
 	if !r.validToken(strings.TrimSpace(pathToken)) {
+		if child := r.runRelay(pathToken); child != nil {
+			child.handleCDPClientWS(w, req)
+			return
+		}
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
