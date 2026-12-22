@@ -203,9 +203,7 @@ func (s *Store) Save(ctx context.Context, data []byte, mimeType, originalName st
 
 	width, height := 0, 0
 	if strings.HasPrefix(strings.ToLower(mimeType), "image/") {
-		if cfg, _, err := image.DecodeConfig(bytes.NewReader(data)); err == nil && cfg.Width > 0 && cfg.Height > 0 {
-			width, height = cfg.Width, cfg.Height
-		}
+		width, height = ProbeImageDimensions(data, mimeType)
 	}
 
 	blobPath := s.blobPath(id)
@@ -332,9 +330,14 @@ func (s *Store) probeDimensions(ctx context.Context, id string) (int, int, bool)
 		return 0, 0, false
 	}
 	defer func() { _ = f.Close() }()
-	cfg, _, err := image.DecodeConfig(f)
+	// Keep only the bounded header for EXIF; never read full image payloads on replay.
+	var header bytes.Buffer
+	cfg, format, err := image.DecodeConfig(io.TeeReader(io.LimitReader(f, 1<<20), &header))
 	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
 		return 0, 0, false
+	}
+	if format == "jpeg" && jpegOrientation(header.Bytes()) >= 5 {
+		cfg.Width, cfg.Height = cfg.Height, cfg.Width
 	}
 	_, _ = s.db.ExecContext(ctx, `
 		UPDATE tuka_media_objects
@@ -351,14 +354,19 @@ func (s *Store) Open(ctx context.Context, ref string) (io.ReadCloser, Object, er
 	if err != nil {
 		return nil, Object{}, err
 	}
-	file, err := os.Open(s.blobPath(obj.ID))
+	file, err := s.openBlob(obj.ID)
+	return file, obj, err
+}
+
+func (s *Store) openBlob(id string) (io.ReadCloser, error) {
+	file, err := os.Open(s.blobPath(id))
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, Object{}, ErrNotFound
+		return nil, ErrNotFound
 	}
 	if err != nil {
-		return nil, Object{}, fmt.Errorf("open local media blob: %w", err)
+		return nil, fmt.Errorf("open local media blob: %w", err)
 	}
-	return file, obj, nil
+	return file, nil
 }
 
 // ReadBytes loads a stored media blob into memory.

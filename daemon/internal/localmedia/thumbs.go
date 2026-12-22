@@ -129,7 +129,7 @@ func ResizeImageBytesContext(ctx context.Context, raw []byte, mimeType string, r
 
 func resizeImageBytesWithLimiter(ctx context.Context, limiter *thumbnailMemoryLimiter, raw []byte, mimeType string, requestedWidth int) (data []byte, outMIME string, bucket int, resized bool) {
 	bucket = NormalizeThumbnailWidth(requestedWidth)
-	if bucket <= 0 || !isThumbnailableMIME(mimeType) {
+	if bucket <= 0 || !isThumbnailableMIME(mimeType) || (ctx != nil && ctx.Err() != nil) {
 		return raw, mimeType, 0, false
 	}
 	// Animated WebP has a VP8X animation flag. Serve all its frames unchanged.
@@ -152,14 +152,18 @@ func resizeImageBytesWithLimiter(ctx context.Context, limiter *thumbnailMemoryLi
 	if !fits {
 		return raw, mimeType, 0, false
 	}
-	release, acqErr := limiter.acquire(ctx, cost)
+	// A finished scaler releases its permit before the GC reclaims its scratch
+	// buffer. Reserve one generation of headroom plus the encoded source during
+	// bursts, without rejecting a single image that fits the pixel budget.
+	reservation := min(limiter.budget, 2*cost+int64(len(raw)))
+	release, acqErr := limiter.acquire(ctx, reservation)
 	if acqErr != nil {
 		return raw, mimeType, 0, false
 	}
 	defer release()
 
 	src, _, decErr := image.Decode(bytes.NewReader(raw))
-	if decErr != nil {
+	if decErr != nil || (ctx != nil && ctx.Err() != nil) {
 		return raw, mimeType, 0, false
 	}
 	bounds := src.Bounds()
@@ -172,6 +176,9 @@ func resizeImageBytesWithLimiter(ctx context.Context, limiter *thumbnailMemoryLi
 	dstH = max(1, (srcH*bucket+edge/2)/edge)
 	dst := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
 	scaler.Scale(dst, dst.Bounds(), src, bounds, draw.Over, nil)
+	if ctx != nil && ctx.Err() != nil {
+		return raw, mimeType, 0, false
+	}
 	if mimeType == "image/jpeg" {
 		dst = orientThumbnail(dst, jpegOrientation(raw))
 	}
@@ -225,130 +232,79 @@ func orientThumbnail(src *image.RGBA, orientation uint16) *image.RGBA {
 	return dst
 }
 
-// OpenThumbnail returns a downscaled cached image for supported raster media.
-// If the object is not an image or is already smaller than the target width,
-// it falls back to opening the original blob.
-func (s *Store) OpenThumbnail(ctx context.Context, ref string, requestedWidth int) (io.ReadCloser, Object, string, error) {
+// MediaVariant describes the bytes served, retaining the original display dimensions.
+type MediaVariant struct {
+	Object
+	ETagKey   string
+	Thumbnail bool
+}
+
+// OpenThumbnail shares the long-edge and EXIF rules used for proxy and workspace images.
+func (s *Store) OpenThumbnail(ctx context.Context, ref string, requestedWidth int) (io.ReadCloser, MediaVariant, error) {
 	bucket := NormalizeThumbnailWidth(requestedWidth)
-	if bucket <= 0 {
-		rc, obj, err := s.Open(ctx, ref)
-		return rc, obj, obj.ID, err
-	}
 	obj, err := s.Stat(ctx, ref)
 	if err != nil {
-		return nil, Object{}, "", err
+		return nil, MediaVariant{}, err
 	}
-	if !isThumbnailableMIME(obj.MIMEType) || (obj.Width > 0 && obj.Width <= bucket) {
-		rc, orig, openErr := s.Open(ctx, obj.ID)
-		return rc, orig, orig.ID, openErr
+	if bucket == 0 || !isThumbnailableMIME(obj.MIMEType) ||
+		(obj.Width > 0 && obj.Height > 0 && max(obj.Width, obj.Height) <= bucket) {
+		rc, err := s.openBlob(obj.ID)
+		return rc, MediaVariant{Object: obj, ETagKey: obj.ID}, err
 	}
 
-	// Check cached thumbnail files before reading the original blob.
-	// Static WebP thumbnails may be stored as PNG (when alpha is present) or JPEG.
-	candidateFormats := thumbCandidateFormats(obj.MIMEType)
-	for _, cand := range candidateFormats {
-		thumbFile := s.thumbPath(obj.ID, bucket, cand.ext)
-		if f, openErr := os.Open(thumbFile); openErr == nil {
-			if info, statErr := f.Stat(); statErr == nil && info.Mode().IsRegular() {
-				thumbObj := obj
-				thumbObj.MIMEType = cand.mimeType
-				thumbObj.Size = info.Size()
-				return f, thumbObj, fmt.Sprintf("%s-w%d", obj.ID, bucket), nil
+	// Version both keys: v1 used width instead of long edge and ignored JPEG orientation.
+	tag := fmt.Sprintf("%s-v2-w%d", obj.ID, bucket)
+	for _, cand := range thumbCandidateFormats(obj.MIMEType) {
+		if f, err := os.Open(s.thumbPath(obj.ID, bucket, cand.ext)); err == nil {
+			if info, err := f.Stat(); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
+				obj.MIMEType, obj.Size = cand.mimeType, info.Size()
+				return f, MediaVariant{Object: obj, ETagKey: tag, Thumbnail: true}, nil
 			}
 			_ = f.Close()
 		}
 	}
-
-	raw, _, readErr := s.ReadBytes(ctx, obj.ID)
-	if readErr != nil {
-		return nil, Object{}, "", readErr
+	// Blobs are immutable. Reuse the indexed size instead of querying the row
+	// again and growing a succession of large buffers on every cold request.
+	if obj.Size <= 0 || obj.Size > MaxMediaBytes {
+		return nil, MediaVariant{}, errors.New("invalid local media size")
 	}
-	if isAnimatedWebP(raw) {
-		rc, orig, openErr := s.Open(ctx, obj.ID)
-		return rc, orig, orig.ID, openErr
+	rc, err := s.openBlob(obj.ID)
+	if err != nil {
+		return nil, MediaVariant{}, err
 	}
-	cfg, _, cfgErr := image.DecodeConfig(bytes.NewReader(raw))
-	if cfgErr != nil || cfg.Width <= bucket || cfg.Width <= 0 || cfg.Height <= 0 ||
-		int64(cfg.Width)*int64(cfg.Height) > maxThumbnailSourcePixels {
-		rc, orig, openErr := s.Open(ctx, obj.ID)
-		return rc, orig, orig.ID, openErr
+	raw := make([]byte, obj.Size)
+	_, err = io.ReadFull(rc, raw)
+	_ = rc.Close()
+	if err != nil {
+		return nil, MediaVariant{}, fmt.Errorf("read local media blob: %w", err)
 	}
-	dstW := bucket
-	dstH := int(float64(cfg.Height) * float64(dstW) / float64(cfg.Width))
-	if dstH < 1 {
-		dstH = 1
-	}
-	cost, scaler, fits := defaultThumbnailLimiter.plan(cfg.Width, cfg.Height, dstW, dstH, cfg.ColorModel)
-	if !fits {
-		rc, orig, openErr := s.Open(ctx, obj.ID)
-		return rc, orig, orig.ID, openErr
-	}
-	release, acqErr := defaultThumbnailLimiter.acquire(ctx, cost)
-	if acqErr != nil {
-		rc, orig, openErr := s.Open(ctx, obj.ID)
-		return rc, orig, orig.ID, openErr
-	}
-	defer release()
-
-	src, _, decErr := image.Decode(bytes.NewReader(raw))
-	if decErr != nil {
-		rc, orig, openErr := s.Open(ctx, obj.ID)
-		return rc, orig, orig.ID, openErr
-	}
-	bounds := src.Bounds()
-	srcW, srcH := bounds.Dx(), bounds.Dy()
-	if srcW <= bucket || srcW <= 0 || srcH <= 0 {
-		rc, orig, openErr := s.Open(ctx, obj.ID)
-		return rc, orig, orig.ID, openErr
-	}
-	dstW = bucket
-	dstH = int(float64(srcH) * float64(dstW) / float64(srcW))
-	if dstH < 1 {
-		dstH = 1
-	}
-
-	dst := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
-	scaler.Scale(dst, dst.Bounds(), src, bounds, draw.Over, nil)
-
-	ext, outMIME := thumbFormatForImage(obj.MIMEType, raw, src)
-	thumbFile := s.thumbPath(obj.ID, bucket, ext)
-	var buf bytes.Buffer
-	if ext == "png" {
-		if err := png.Encode(&buf, dst); err != nil {
-			rc, orig, openErr := s.Open(ctx, obj.ID)
-			return rc, orig, orig.ID, openErr
-		}
-	} else {
-		if err := jpeg.Encode(&buf, dst, &jpeg.Options{Quality: 82}); err != nil {
-			rc, orig, openErr := s.Open(ctx, obj.ID)
-			return rc, orig, orig.ID, openErr
+	// Legacy JPEG rows contain encoded rather than displayed dimensions. Repair
+	// them on a cache miss using the bytes already in memory, not a startup scan.
+	if obj.MIMEType == "image/jpeg" || obj.Width == 0 || obj.Height == 0 {
+		if w, h := ProbeImageDimensions(raw, obj.MIMEType); w > 0 && h > 0 && (w != obj.Width || h != obj.Height) {
+			obj.Width, obj.Height = w, h
+			_, _ = s.db.ExecContext(ctx, `UPDATE tuka_media_objects SET width=?, height=? WHERE sha256=?`, w, h, obj.ID)
 		}
 	}
-
-	data := buf.Bytes()
-	if err := writeAtomic(thumbFile, data); err != nil && !errors.Is(err, os.ErrExist) {
-		// Serve in-memory thumbnail even if caching failed.
-		thumbObj := obj
-		thumbObj.MIMEType = outMIME
-		thumbObj.Size = int64(len(data))
-		return io.NopCloser(bytes.NewReader(data)), thumbObj, fmt.Sprintf("%s-w%d", obj.ID, bucket), nil
+	data, mime, _, resized := ResizeImageBytesContext(ctx, raw, obj.MIMEType, bucket)
+	if err := ctx.Err(); err != nil {
+		return nil, MediaVariant{}, err
 	}
-
-	f, openErr := os.Open(thumbFile)
-	if openErr != nil {
-		thumbObj := obj
-		thumbObj.MIMEType = outMIME
-		thumbObj.Size = int64(len(data))
-		return io.NopCloser(bytes.NewReader(data)), thumbObj, fmt.Sprintf("%s-w%d", obj.ID, bucket), nil
+	if !resized {
+		return io.NopCloser(bytes.NewReader(raw)), MediaVariant{Object: obj, ETagKey: obj.ID}, nil
 	}
-	thumbObj := obj
-	thumbObj.MIMEType = outMIME
-	thumbObj.Size = int64(len(data))
-	return f, thumbObj, fmt.Sprintf("%s-w%d", obj.ID, bucket), nil
+	ext := "jpg"
+	if mime == "image/png" {
+		ext = "png"
+	}
+	// A cache write failure should not prevent serving the freshly encoded bytes.
+	_ = writeAtomic(s.thumbPath(obj.ID, bucket, ext), data)
+	obj.MIMEType, obj.Size = mime, int64(len(data))
+	return io.NopCloser(bytes.NewReader(data)), MediaVariant{Object: obj, ETagKey: tag, Thumbnail: true}, nil
 }
 
 func (s *Store) thumbPath(id string, width int, ext string) string {
-	return filepath.Join(s.root, "thumbs", id[:2], fmt.Sprintf("%s_w%d.%s", id, width, ext))
+	return filepath.Join(s.root, "thumbs", id[:2], fmt.Sprintf("%s_v2_w%d.%s", id, width, ext))
 }
 
 func isThumbnailableMIME(mimeType string) bool {

@@ -147,6 +147,11 @@ func (s *Server) serveWorkspaceFile(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		resizedBytes, outMIME, _, resized := localmedia.ResizeImageBytesContext(r.Context(), raw, mimeType, requestedWidth)
+		if r.Context().Err() != nil {
+			return
+		}
+		width, height := localmedia.ProbeImageDimensions(raw, mimeType)
+		setImageVariant(w.Header(), resized, width, height)
 		if resized {
 			mimeType = outMIME
 			bodyReader = bytes.NewReader(resizedBytes)

@@ -132,6 +132,20 @@ func (s *Server) uploadMedia(w http.ResponseWriter, request *http.Request) {
 	writeJSON(w, http.StatusCreated, map[string]any{"media": obj})
 }
 
+// A width request can still return the original (small images, animation,
+// memory limits). Clients must not promote a downscaled response to an original.
+func setImageVariant(header http.Header, thumbnail bool, width, height int) {
+	if thumbnail {
+		header.Set("X-Image-Variant", "thumbnail")
+	} else {
+		header.Set("X-Image-Variant", "original")
+	}
+	if width > 0 && height > 0 {
+		header.Set("X-Image-Width", strconv.Itoa(width))
+		header.Set("X-Image-Height", strconv.Itoa(height))
+	}
+}
+
 func (s *Server) serveMedia(w http.ResponseWriter, request *http.Request) {
 	if _, ok := s.userID(w, request); !ok {
 		return
@@ -147,8 +161,11 @@ func (s *Server) serveMedia(w http.ResponseWriter, request *http.Request) {
 			requestedWidth = parsed
 		}
 	}
-	rc, obj, etagKey, err := s.cfg.Media.OpenThumbnail(request.Context(), id, requestedWidth)
+	rc, obj, err := s.cfg.Media.OpenThumbnail(request.Context(), id, requestedWidth)
 	if err != nil {
+		if request.Context().Err() != nil {
+			return
+		}
 		if errors.Is(err, localmedia.ErrNotFound) || errors.Is(err, localmedia.ErrInvalidID) {
 			writeError(w, http.StatusNotFound, "not_found", "媒体文件不存在")
 			return
@@ -158,7 +175,7 @@ func (s *Server) serveMedia(w http.ResponseWriter, request *http.Request) {
 	}
 	defer func() { _ = rc.Close() }()
 
-	etag := `"` + etagKey + `"`
+	etag := `"` + obj.ETagKey + `"`
 	if request.Header.Get("If-None-Match") == etag {
 		w.Header().Set("ETag", etag)
 		w.WriteHeader(http.StatusNotModified)
@@ -166,6 +183,15 @@ func (s *Server) serveMedia(w http.ResponseWriter, request *http.Request) {
 	}
 
 	header := w.Header()
+	if requestedWidth > 0 {
+		// Old, unresized JPEG rows can predate EXIF-aware indexing. Clients
+		// have the actual original in this case and can read its orientation.
+		if !obj.Thumbnail && obj.MIMEType == "image/jpeg" {
+			setImageVariant(header, false, 0, 0)
+		} else {
+			setImageVariant(header, obj.Thumbnail, obj.Width, obj.Height)
+		}
+	}
 	header.Set("Content-Type", obj.MIMEType)
 	header.Set("Content-Length", strconv.FormatInt(obj.Size, 10))
 	header.Set("ETag", etag)

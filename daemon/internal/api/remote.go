@@ -281,6 +281,7 @@ func (s *Server) getCapabilities(w http.ResponseWriter, r *http.Request) {
 			"feishu":               s.cfg.FeishuBind != nil,
 			"weixin":               !s.cfg.Headless && s.cfg.Weixin != nil,
 			"mediaThumbnails":      s.cfg.Media != nil,
+			"imageThumbnailsV2":    true,
 			"mediaTickets":         true,
 			"manualCompaction":     s.cfg.ManualCompaction != nil,
 		},

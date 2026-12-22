@@ -13,10 +13,8 @@
 //!   by ~8–16x.
 //! - Concurrency limits wrap both byte reads and decoding (with separate permits for remote HTTP
 //!   vs local/loopback sources) so opening screenshot-heavy sessions cannot spike raw byte buffers.
-//! - A bounded compressed-byte LRU cache (`RawBytesCache`, capped at 24 MiB and cleared on session
-//!   switch) for remote (non-loopback) URIs lets the full-resolution lightbox reuse bytes already
-//!   fetched for thumbnails without re-downloading, while local loopback URIs are read on demand
-//!   like disk files without duplicating ~20–24 MiB of raw PNG bytes in RAM.
+//! - Inline loads never retain compressed response bytes. Only the lightbox caches remote
+//!   originals (up to 8 MiB per window, discarded on session switch).
 //! - Unmounted entries (e.g. collapsed thinking/tool blocks or removed attachments) are evicted
 //!   automatically via per-frame generation tracking without thrashing mounted timeline images.
 //! - Evicting or clearing entries always invokes `cx.drop_image` so both CPU buffers and GPU
@@ -78,15 +76,8 @@ const MAX_REMEMBERED_IMAGE_DIMENSIONS: usize = 2048;
 /// consume the entire session budget.
 const MAX_ANIMATED_THUMBNAIL_BYTES: usize = 16 * 1024 * 1024;
 
-/// Bounded compressed-byte cache for remote (non-loopback) URIs, shared between thumbnail caches
-/// and the full-resolution lightbox so opening or flipping back to a remote image avoids redundant
-/// network downloads. All local loopback URIs (including `/api/chat/image_proxy`, which is backed
-/// by `tukad`'s local disk cache) bypass this cache to avoid duplicating raw bytes in desktop RAM.
-pub const RAW_URI_BYTES_BUDGET: usize = 24 * 1024 * 1024;
-
-/// Skip caching individual compressed URI payloads larger than 8 MiB to keep the raw cache
-/// effective for many screenshots instead of a single oversized file.
-const MAX_SINGLE_RAW_URI_BYTES: usize = 8 * 1024 * 1024;
+/// Lightbox-only budget for remote originals, including prewarmed and neighboring images.
+const RAW_URI_BYTES_BUDGET: usize = 8 * 1024 * 1024;
 
 /// Maximum concurrent local/loopback read + decode tasks. Kept at 2 so opening a session with
 /// multiple 4K screenshots (~26 MiB full RGBA intermediate each) caps transient decode spikes
@@ -273,10 +264,9 @@ pub fn fit_inline_box(dims: (u32, u32), max_w: Pixels, max_h: Pixels) -> Size<Pi
     )
 }
 
-/// Bounded LRU store of compressed image bytes keyed by URI, shared between inline thumbnail
-/// caches and the full-resolution lightbox.
+/// Session-scoped LRU store of compressed originals owned only by the lightbox.
 #[derive(Clone)]
-pub struct RawBytesCache {
+struct RawBytesCache {
     inner: Arc<Mutex<RawBytesCacheInner>>,
 }
 
@@ -288,10 +278,10 @@ struct RawBytesCacheInner {
 }
 
 impl RawBytesCache {
-    pub fn new(max_bytes: usize) -> Self {
+    fn new(max_bytes: usize) -> Self {
         Self {
             inner: Arc::new(Mutex::new(RawBytesCacheInner {
-                max_bytes,
+                max_bytes: max_bytes.min(RAW_URI_BYTES_BUDGET),
                 total_bytes: 0,
                 entries: HashMap::new(),
                 order: VecDeque::new(),
@@ -299,7 +289,7 @@ impl RawBytesCache {
         }
     }
 
-    pub fn get(&self, uri: &SharedUri) -> Option<Arc<[u8]>> {
+    fn get(&self, uri: &SharedUri) -> Option<Arc<[u8]>> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let bytes = inner.entries.get(uri)?.clone();
         if let Some(pos) = inner.order.iter().position(|u| u == uri) {
@@ -309,13 +299,10 @@ impl RawBytesCache {
         Some(bytes)
     }
 
-    pub fn insert(&self, uri: SharedUri, bytes: Arc<[u8]>) {
+    fn insert(&self, uri: SharedUri, bytes: Arc<[u8]>) {
         let len = bytes.len();
-        if len == 0 || len > MAX_SINGLE_RAW_URI_BYTES {
-            return;
-        }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if len > inner.max_bytes {
+        if len == 0 || len > inner.max_bytes {
             return;
         }
         if let Some(old) = inner.entries.insert(uri.clone(), bytes) {
@@ -336,11 +323,14 @@ impl RawBytesCache {
         }
     }
 
-    pub fn clear(&self) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.entries.clear();
-        inner.order.clear();
-        inner.total_bytes = 0;
+    // Tasks holding the old map cannot repopulate the new session after a clear.
+    fn clear(&mut self) {
+        let budget = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .max_bytes;
+        *self = Self::new(budget);
     }
 
     #[cfg(test)]
@@ -447,14 +437,14 @@ impl CacheEntry {
 }
 
 /// Scoped GPUI [`ImageCache`] with optional downscaling, byte-budgeted stale eviction, optional
-/// single-entry retention, shared URI raw-byte reuse, and explicit GPU texture reclamation via
+/// single-entry retention, lightbox-only raw-byte reuse, and explicit GPU texture reclamation via
 /// `cx.drop_image`.
 pub struct TukaImageCache {
     max_edge: Option<u32>,
     max_bytes: Option<usize>,
     max_entries: Option<usize>,
     frame_gen: u64,
-    raw_bytes: RawBytesCache,
+    raw_bytes: Option<RawBytesCache>,
     entries: HashMap<Resource, CacheEntry>,
     pending_drops: Vec<Arc<RenderImage>>,
     pinned_full_res: Option<Resource>,
@@ -463,31 +453,25 @@ pub struct TukaImageCache {
 impl TukaImageCache {
     /// Creates an inline thumbnail cache that downscales images to [`INLINE_THUMBNAIL_MAX_EDGE`]
     /// and enforces [`THUMBNAIL_BUDGET_BYTES`].
-    pub fn new_thumbnail(raw_bytes: RawBytesCache, cx: &mut App) -> Entity<Self> {
+    pub fn new_thumbnail(cx: &mut App) -> Entity<Self> {
         Self::new_with_options(
             Some(INLINE_THUMBNAIL_MAX_EDGE),
             Some(THUMBNAIL_BUDGET_BYTES),
             None,
-            raw_bytes,
             cx,
         )
     }
 
     /// Creates a full-resolution cache retaining at most `max_entries` active images
     /// (e.g. a 3-slot `[prev, current, next]` sliding window for the lightbox).
-    pub fn new_windowed_full_res(
-        max_entries: usize,
-        raw_bytes: RawBytesCache,
-        cx: &mut App,
-    ) -> Entity<Self> {
-        Self::new_with_options(None, None, Some(max_entries.max(1)), raw_bytes, cx)
+    pub fn new_windowed_full_res(max_entries: usize, cx: &mut App) -> Entity<Self> {
+        Self::new_with_options(None, None, Some(max_entries.max(1)), cx)
     }
 
     fn new_with_options(
         max_edge: Option<u32>,
         max_bytes: Option<usize>,
         max_entries: Option<usize>,
-        raw_bytes: RawBytesCache,
         cx: &mut App,
     ) -> Entity<Self> {
         let entity = cx.new(|_| Self {
@@ -495,7 +479,9 @@ impl TukaImageCache {
             max_bytes,
             max_entries,
             frame_gen: 0,
-            raw_bytes,
+            raw_bytes: max_edge
+                .is_none()
+                .then(|| RawBytesCache::new(RAW_URI_BYTES_BUDGET)),
             entries: HashMap::new(),
             pending_drops: Vec::new(),
             pinned_full_res: None,
@@ -512,6 +498,12 @@ impl TukaImageCache {
         })
         .detach();
         entity
+    }
+
+    pub fn reset_raw_bytes(&mut self) {
+        if let Some(cache) = &mut self.raw_bytes {
+            cache.clear();
+        }
     }
 
     /// Whether the cache currently has no entries and no pending GPU drops.
@@ -981,9 +973,7 @@ fn render_image_decoded_bytes(image: &RenderImage) -> usize {
     total
 }
 
-/// Returns whether compressed response bytes for `uri` should be retained in [`RawBytesCache`].
-/// Local loopback URIs (including `/api/chat/image_proxy`, now backed by `tukad`'s local disk
-/// cache) skip in-memory raw byte duplication; only non-loopback remote URIs use `RawBytesCache`.
+/// Loopback proxies need network permits, not a second copy of the server's disk cache.
 fn should_cache_raw_uri(uri: &str) -> bool {
     !is_loopback_uri(uri)
 }
@@ -1027,7 +1017,7 @@ thread_local! {
 fn spawn_cache_entry(
     resource: Resource,
     max_edge: Option<u32>,
-    raw_bytes: RawBytesCache,
+    raw_bytes: Option<RawBytesCache>,
     frame_gen: u64,
     initial_view: Option<EntityId>,
     cx: &mut App,
@@ -1064,13 +1054,13 @@ fn spawn_cache_entry(
         let state = Rc::downgrade(&state);
         async move |cx| {
             let result = bg_task.await;
-            if let Ok(decoded) = &result {
-                record_image_dimensions(&resource_for_dims, decoded.natural_dims);
-            }
             let Some(state) = state.upgrade() else {
                 // Entry was cleared/evicted before completion; drop decoded buffer directly.
                 return;
             };
+            if let Ok(decoded) = &result {
+                record_image_dimensions(&resource_for_dims, decoded.natural_dims);
+            }
             let is_full_res = result.as_ref().is_ok_and(|decoded| decoded.is_full_res);
             let decoded_bytes = result
                 .as_ref()
@@ -1120,7 +1110,7 @@ async fn load_and_decode_resource(
     resource: Resource,
     http_client: Arc<dyn HttpClient>,
     svg_renderer: SvgRenderer,
-    raw_bytes: RawBytesCache,
+    raw_bytes: Option<RawBytesCache>,
     max_edge: Option<u32>,
 ) -> Result<DecodedRenderImage, ImageCacheError> {
     match resource {
@@ -1145,9 +1135,6 @@ async fn load_and_decode_resource(
                 return decode_svg_with_limit(&svg, &svg_renderer, mermaid_max_edge(max_edge));
             }
             if !uses_remote_fetch_semaphore(uri.as_ref()) {
-                // Local daemon loopback reads are fast and backed by local disk; skip RawBytesCache
-                // to avoid duplicating ~20–24 MiB of raw PNG bytes in RAM while bounding read +
-                // decode together so opening a screenshot-heavy session cannot spike memory.
                 let _permit = local_load_semaphore()
                     .clone()
                     .acquire_owned()
@@ -1156,40 +1143,47 @@ async fn load_and_decode_resource(
                 let bytes = fetch_uri_bytes(&http_client, &uri).await?;
                 decode_bytes_to_render_image(&bytes, &svg_renderer, max_edge)
             } else {
-                let cache_raw = should_cache_raw_uri(uri.as_ref());
-                if cache_raw && let Some(cached) = raw_bytes.get(&uri) {
+                let cache =
+                    raw_bytes.filter(|_| max_edge.is_none() && should_cache_raw_uri(uri.as_ref()));
+                if let Some(cached) = cache.as_ref().and_then(|c| c.get(&uri)) {
                     let _permit = local_load_semaphore()
-                        .clone()
-                        .acquire_owned()
+                        .acquire()
                         .await
-                        .map_err(|err| anyhow::anyhow!("image decode semaphore closed: {err}"))?;
+                        .map_err(anyhow::Error::from)?;
                     return decode_bytes_to_render_image(&cached, &svg_renderer, max_edge);
                 }
 
-                // Hold the remote permit from HTTP download all the way through decode completion
-                // so responses cannot pile up in memory waiting for the decode semaphore, while
-                // keeping local/loopback loads unblocked during slow remote network I/O.
-                // Lock order is strictly remote -> local, never reversed.
-                let _fetch_permit = remote_fetch_semaphore()
-                    .clone()
-                    .acquire_owned()
+                // Hold the network permit until decoding finishes, including while waiting
+                // for a decoder. Never take the two permits in reverse order.
+                let _fetch = remote_fetch_semaphore()
+                    .acquire()
                     .await
-                    .map_err(|err| anyhow::anyhow!("remote fetch semaphore closed: {err}"))?;
-                let shared: Arc<[u8]> = if cache_raw && let Some(bytes) = raw_bytes.get(&uri) {
-                    bytes
+                    .map_err(anyhow::Error::from)?;
+                let (bytes, original, source_dims) = if uri.as_ref().starts_with("tuka-image://") {
+                    let response =
+                        crate::api::client::connection::image_bytes(uri.as_ref(), max_edge).await?;
+                    (response.bytes, response.original, response.source_dims)
                 } else {
-                    let bytes: Arc<[u8]> = Arc::from(fetch_uri_bytes(&http_client, &uri).await?);
-                    if cache_raw {
-                        raw_bytes.insert(uri, bytes.clone());
-                    }
-                    bytes
+                    (fetch_uri_bytes(&http_client, &uri).await?, true, None)
                 };
-                let _decode_permit = local_load_semaphore()
-                    .clone()
-                    .acquire_owned()
+                let _decode = local_load_semaphore()
+                    .acquire()
                     .await
-                    .map_err(|err| anyhow::anyhow!("image decode semaphore closed: {err}"))?;
-                decode_bytes_to_render_image(&shared, &svg_renderer, max_edge)
+                    .map_err(anyhow::Error::from)?;
+                let mut decoded = decode_bytes_to_render_image(&bytes, &svg_renderer, max_edge)?;
+                // A server thumbnail can fit without further downscaling, especially at 320px.
+                // Never loan it to the viewer as an original, even if an old daemon omitted headers.
+                if !original {
+                    decoded.is_full_res = false;
+                    if let Some(dims) = source_dims {
+                        decoded.natural_dims = dims;
+                    }
+                } else if let Some(cache) = cache
+                    && bytes.len() <= RAW_URI_BYTES_BUDGET
+                {
+                    cache.insert(uri, bytes.into());
+                }
+                Ok(decoded)
             }
         }
         Resource::Embedded(path) => Err(ImageCacheError::Asset(
@@ -1202,9 +1196,6 @@ async fn fetch_uri_bytes(
     http_client: &Arc<dyn HttpClient>,
     uri: &SharedUri,
 ) -> Result<Vec<u8>, ImageCacheError> {
-    if uri.as_ref().starts_with("tuka-image://") {
-        return Ok(crate::api::client::connection::image_bytes(uri.as_ref()).await?);
-    }
     let mut response = http_client
         .get(uri.as_ref(), ().into(), true)
         .await
@@ -1451,11 +1442,14 @@ fn rgba_to_bgra_in_place(buf: &mut image::RgbaImage) {
 }
 
 #[cfg(test)]
+mod remote_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use image::Delay;
 
-    fn encode_solid_png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
+    pub(super) fn encode_solid_png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
         let img = ImageBuffer::from_pixel(width, height, Rgba(rgba));
         let mut out = Cursor::new(Vec::new());
         DynamicImage::ImageRgba8(img)
@@ -1488,7 +1482,7 @@ mod tests {
                 diagram.resource.clone(),
                 client.clone(),
                 renderer.clone(),
-                cache.clone(),
+                Some(cache.clone()),
                 limit,
             )
             .await
@@ -1564,7 +1558,7 @@ mod tests {
 
     #[test]
     fn raw_bytes_cache_evicts_lru_within_budget() {
-        let cache = RawBytesCache::new(10);
+        let mut cache = RawBytesCache::new(10);
         let a: SharedUri = "http://127.0.0.1/a.png".into();
         let b: SharedUri = "http://127.0.0.1/b.png".into();
         let c: SharedUri = "http://127.0.0.1/c.png".into();
@@ -1581,7 +1575,9 @@ mod tests {
         assert!(cache.get(&c).is_some());
         assert_eq!(cache.total_bytes(), 10);
 
+        let stale_task = cache.clone();
         cache.clear();
+        stale_task.insert(a.clone(), Arc::from([1u8; 6]));
         assert_eq!(cache.total_bytes(), 0);
         assert!(cache.get(&a).is_none());
     }

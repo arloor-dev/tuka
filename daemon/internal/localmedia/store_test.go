@@ -7,12 +7,87 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"image/gif"
 	"image/png"
+	"io"
+	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/glebarez/sqlite"
 )
+
+func TestStoredThumbnailLongEdgeAndCacheIsolation(t *testing.T) {
+	ctx := t.Context()
+	store, err := New(ctx, t.TempDir(), openTestDB(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := samplePNG(t, 128, 1024)
+	obj, err := store.Save(ctx, raw, "image/png", "portrait.png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := filepath.Join(store.root, "thumbs", obj.ID[:2], obj.ID+"_w320.png")
+	if err := writeAtomic(old, []byte("legacy")); err != nil {
+		t.Fatal(err)
+	}
+	for _, edge := range []int{320, 320, 640, 1024, 0} {
+		rc, variant, err := store.OpenThumbnail(ctx, obj.ID, edge)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := io.ReadAll(rc)
+		rc.Close()
+		if err != nil || variant.Width != 128 || variant.Height != 1024 || variant.Size != int64(len(data)) {
+			t.Fatalf("unexpected variant: %+v %v", variant, err)
+		}
+		if edge == 0 || edge == 1024 {
+			if variant.Thumbnail || variant.ETagKey != obj.ID || !bytes.Equal(data, raw) {
+				t.Fatal("original changed")
+			}
+			continue
+		}
+		w, h := ProbeImageDimensions(data, variant.MIMEType)
+		if !variant.Thumbnail || w != edge/8 || h != edge || variant.ETagKey == fmt.Sprintf("%s-w%d", obj.ID, edge) {
+			t.Fatalf("w=%d got %dx%d, tag %q", edge, w, h, variant.ETagKey)
+		}
+		if disk, err := os.ReadFile(store.thumbPath(obj.ID, edge, "png")); err != nil || !bytes.Equal(disk, data) {
+			t.Fatalf("bad cached portrait: %v", err)
+		}
+	}
+}
+
+func TestStoredThumbnailPreservesAnimation(t *testing.T) {
+	ctx := t.Context()
+	store, err := New(ctx, t.TempDir(), openTestDB(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame := image.NewPaletted(image.Rect(0, 0, 640, 32), color.Palette{color.Black, color.White})
+	var buf bytes.Buffer
+	if err := gif.EncodeAll(&buf, &gif.GIF{Image: []*image.Paletted{frame, frame}, Delay: []int{1, 2}}); err != nil {
+		t.Fatal(err)
+	}
+	// Only the animated VP8X header is needed for the WebP passthrough decision.
+	webp := []byte("RIFF\x16\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x02\x00\x00\x00\x7f\x02\x00\x1f\x00\x00")
+	for mime, raw := range map[string][]byte{"image/gif": buf.Bytes(), "image/webp": webp} {
+		obj, err := store.Save(ctx, raw, mime, "animation")
+		if err != nil {
+			t.Fatal(err)
+		}
+		rc, variant, err := store.OpenThumbnail(ctx, obj.ID, 320)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(rc)
+		rc.Close()
+		if err != nil || variant.Thumbnail || variant.Width != 640 || variant.Height != 32 ||
+			variant.ETagKey != obj.ID || !bytes.Equal(got, raw) {
+			t.Fatalf("%s did not return the original animation: %+v, %v", mime, variant, err)
+		}
+	}
+}
 
 func openTestDB(t *testing.T) *sql.DB {
 	t.Helper()

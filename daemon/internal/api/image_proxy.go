@@ -68,10 +68,7 @@ func (s *Server) proxyImage(w http.ResponseWriter, request *http.Request) {
 	header.Set("Cache-Control", "private, max-age=604800")
 	header.Set("ETag", result.ETag)
 	header.Set("Content-Security-Policy", "default-src 'none'; sandbox")
-	if result.Width > 0 && result.Height > 0 {
-		header.Set("X-Image-Width", strconv.Itoa(result.Width))
-		header.Set("X-Image-Height", strconv.Itoa(result.Height))
-	}
+	setImageVariant(header, result.Thumbnail, result.Width, result.Height)
 	for tag := range strings.SplitSeq(request.Header.Get("If-None-Match"), ",") {
 		tag = strings.TrimSpace(tag)
 		if tag == "*" || strings.TrimPrefix(tag, "W/") == result.ETag {

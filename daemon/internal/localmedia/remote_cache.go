@@ -45,11 +45,12 @@ type ImageDimension struct {
 }
 
 type CachedRemoteImage struct {
-	Data     []byte
-	MIMEType string
-	ETag     string
-	Width    int
-	Height   int
+	Thumbnail bool
+	Data      []byte
+	MIMEType  string
+	ETag      string
+	Width     int
+	Height    int
 }
 
 type remoteOriginal struct {
@@ -125,13 +126,13 @@ func (c *RemoteImageCache) FetchImageVariant(ctx context.Context, rawURL string,
 func (original remoteOriginal) variant(data []byte, mimeType string, bucket int) CachedRemoteImage {
 	return CachedRemoteImage{
 		Data: data, MIMEType: mimeType, ETag: fmt.Sprintf("\"%.16s-w%d\"", original.sha, bucket),
-		Width: original.width, Height: original.height,
+		Width: original.width, Height: original.height, Thumbnail: bucket > 0,
 	}
 }
 
 // RemoteImageVariant builds a response for fetchers that do not have a disk cache.
 func RemoteImageVariant(data []byte, mimeType string, requestedWidth int) CachedRemoteImage {
-	width, height := probeImageDimensions(data, mimeType)
+	width, height := ProbeImageDimensions(data, mimeType)
 	original := remoteOriginal{data, mimeType, fmt.Sprintf("%x", sha256.Sum256(data)), width, height}
 	resized, outMIME, bucket, _ := ResizeImageBytes(data, mimeType, requestedWidth)
 	return original.variant(resized, outMIME, bucket)
@@ -167,7 +168,7 @@ func (c *RemoteImageCache) fetchOriginal(ctx context.Context, hash, rawURL strin
 		c.diskMu.Unlock()
 		return old, nil
 	}
-	width, height := probeImageDimensions(data, mimeType)
+	width, height := ProbeImageDimensions(data, mimeType)
 	original := remoteOriginal{data, mimeType, fmt.Sprintf("%x", sha256.Sum256(data)), width, height}
 	if int64(len(data)) > c.maxBytes || c.maxEntries < 1 {
 		return original, nil
@@ -328,7 +329,8 @@ func (c *RemoteImageCache) LookupDimensions(ctx context.Context, urls []string) 
 	return result
 }
 
-func probeImageDimensions(data []byte, mimeType string) (int, int) {
+// ProbeImageDimensions reads the original display dimensions without decoding pixels.
+func ProbeImageDimensions(data []byte, mimeType string) (int, int) {
 	if mimeType == "image/webp" && isAnimatedWebP(data) {
 		width := 1 + int(data[24]) + int(data[25])<<8 + int(data[26])<<16
 		height := 1 + int(data[27]) + int(data[28])<<8 + int(data[29])<<16

@@ -28,8 +28,8 @@ use crate::ui::clipboard_image::{
     resolve_clipboard_paste,
 };
 use crate::ui::image_cache::{
-    RAW_URI_BYTES_BUDGET, RawBytesCache, SESSION_WARM_THUMBNAIL_BUDGET_BYTES, TukaImageCache,
-    lookup_image_dimensions, probe_local_image_dimensions, record_image_dimensions,
+    SESSION_WARM_THUMBNAIL_BUDGET_BYTES, TukaImageCache, lookup_image_dimensions,
+    probe_local_image_dimensions, record_image_dimensions,
 };
 use crate::ui::image_viewer::{
     ImageGallerySource, ImagePreviewItem, ImageViewerCallbacks, ImageViewerState, OnPreviewImage,
@@ -518,7 +518,6 @@ pub struct TukaApp {
     image_viewer_focus: FocusHandle,
     image_viewer_focus_pending: bool,
     image_viewer_return_focus: Option<FocusHandle>,
-    image_raw_bytes: RawBytesCache,
     session_image_cache: Entity<TukaImageCache>,
     session_image_cache_scope: String,
     subagent_image_cache: Entity<TukaImageCache>,
@@ -802,11 +801,9 @@ impl TukaApp {
 
         let focus_handle = cx.focus_handle();
         let image_viewer_focus = cx.focus_handle();
-        let image_raw_bytes = RawBytesCache::new(RAW_URI_BYTES_BUDGET);
-        let session_image_cache = TukaImageCache::new_thumbnail(image_raw_bytes.clone(), cx);
-        let subagent_image_cache = TukaImageCache::new_thumbnail(image_raw_bytes.clone(), cx);
-        let viewer_image_cache =
-            TukaImageCache::new_windowed_full_res(3, image_raw_bytes.clone(), cx);
+        let session_image_cache = TukaImageCache::new_thumbnail(cx);
+        let subagent_image_cache = TukaImageCache::new_thumbnail(cx);
+        let viewer_image_cache = TukaImageCache::new_windowed_full_res(3, cx);
         subs.push(cx.observe_window_bounds(window, |_, _, cx| cx.notify()));
         subs.push(
             cx.observe_window_visibility(window, |this, visibility, _, cx| {
@@ -1030,7 +1027,6 @@ impl TukaApp {
             image_viewer_focus,
             image_viewer_focus_pending: false,
             image_viewer_return_focus: None,
-            image_raw_bytes,
             session_image_cache,
             session_image_cache_scope: String::new(),
             subagent_image_cache,
@@ -1378,13 +1374,14 @@ impl TukaApp {
         self.cancel_pending_viewer_open();
         self.image_viewer = None;
         self.image_viewer_focus_pending = false;
-        self.viewer_image_cache
-            .update(cx, |cache, cx| cache.clear(window, cx));
+        self.viewer_image_cache.update(cx, |cache, cx| {
+            cache.clear(window, cx);
+            cache.reset_raw_bytes();
+        });
         self.subagent_image_cache
             .update(cx, |cache, cx| cache.clear(window, cx));
         self.session_image_cache
             .update(cx, |cache, cx| cache.clear(window, cx));
-        self.image_raw_bytes.clear();
         self.subagent_image_cache_scope = None;
         self.clear_remote_sensitive();
         cx.notify();
@@ -1983,7 +1980,8 @@ impl TukaApp {
                 self.session_image_cache.update(cx, |cache, cx| {
                     cache.trim_to_budget(SESSION_WARM_THUMBNAIL_BUDGET_BYTES, window, cx)
                 });
-                self.image_raw_bytes.clear();
+                self.viewer_image_cache
+                    .update(cx, |cache, _| cache.reset_raw_bytes());
             }
             self.session_image_cache_scope = current_sid.to_owned();
         }
@@ -5128,9 +5126,10 @@ impl TukaApp {
             .update(cx, |cache, cx| cache.clear_deferred(cx));
         self.subagent_image_cache
             .update(cx, |cache, cx| cache.clear_deferred(cx));
-        self.viewer_image_cache
-            .update(cx, |cache, cx| cache.clear_deferred(cx));
-        self.image_raw_bytes.clear();
+        self.viewer_image_cache.update(cx, |cache, cx| {
+            cache.clear_deferred(cx);
+            cache.reset_raw_bytes();
+        });
         self.session_image_cache_scope.clear();
         self.subagent_image_cache_scope = None;
         if self.composer_session.is_empty() {
@@ -20674,16 +20673,21 @@ fn seed_session_image_dimensions(
     for ev in &detail.events {
         seed_event_image_dimensions(ev, api);
     }
-    if api.remote.is_some() {
-        return;
-    }
     for (url, dimensions) in &detail.image_dimensions {
+        let key = if api.remote.is_some() {
+            api.authenticated_image_proxy_url(url)
+        } else {
+            url.clone()
+        };
         record_image_dimensions(
-            &gpui::Resource::Uri(url.clone().into()),
+            &gpui::Resource::Uri(key.into()),
             (dimensions.width, dimensions.height),
         );
     }
 
+    if api.remote.is_some() {
+        return;
+    }
     let items = collect_conversation_images(vm, workspace_root, api, &HashSet::new());
     for item in items {
         if lookup_image_dimensions(&item.source).is_some() {

@@ -763,10 +763,7 @@ fn open_replay(scene: String, scale: f64, cx: &mut App) {
         let scroll = ScrollHandle::new();
         scroll.scroll_to_bottom();
         let start = Instant::now();
-        let images = ui::image_cache::TukaImageCache::new_thumbnail(
-            ui::image_cache::RawBytesCache::new(ui::image_cache::RAW_URI_BYTES_BUDGET),
-            cx,
-        );
+        let images = ui::image_cache::TukaImageCache::new_thumbnail(cx);
         let mut vm = fixture(&scene);
         let turns = vm.turns.len();
         let workspace = workspace.then(|| {

@@ -107,6 +107,9 @@ func TestCapabilitiesAndRemoteScopeIsolation(t *testing.T) {
 	if caps["mode"] != "desktop" {
 		t.Fatalf("expected desktop mode, got %v", caps["mode"])
 	}
+	if features, ok := caps["features"].(map[string]any); !ok || features["imageThumbnailsV2"] != true {
+		t.Fatal("missing long-edge image variant capability")
+	}
 
 	// Reveal remote token succeeds on local handler.
 	req = httptest.NewRequest(http.MethodPost, "/api/chat/remote/token/reveal", nil)
@@ -213,8 +216,9 @@ func TestMediaTicketAndThumbnails(t *testing.T) {
 		t.Fatalf("expected thumbnail width 320, got %d", cfg.Width)
 	}
 	etag := rec.Header().Get("ETag")
-	if etag == "" {
-		t.Fatal("expected ETag header on thumbnail")
+	if etag == "" || rec.Header().Get("X-Image-Variant") != "thumbnail" ||
+		rec.Header().Get("X-Image-Width") != "1600" || rec.Header().Get("X-Image-Height") != "900" {
+		t.Fatal("expected thumbnail ETag, variant and source dimensions")
 	}
 
 	// If-None-Match returns 304.
@@ -326,8 +330,9 @@ func TestSubagentScreenshotServingAndThumbnails(t *testing.T) {
 		t.Fatalf("expected resized width 320, got %d", imgCfg.Width)
 	}
 	etag := rec.Header().Get("ETag")
-	if etag == "" {
-		t.Fatal("expected ETag header on resized screenshot")
+	if etag == "" || rec.Header().Get("X-Image-Variant") != "thumbnail" ||
+		rec.Header().Get("X-Image-Width") != "1600" || rec.Header().Get("X-Image-Height") != "900" {
+		t.Fatal("expected screenshot ETag, variant and source dimensions")
 	}
 
 	// Matching ETag returns 304.

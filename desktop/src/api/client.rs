@@ -16,6 +16,13 @@ use std::time::Instant;
 pub(crate) const MAX_MEDIA_BYTES: usize = 50 << 20;
 const SESSION_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
+pub(crate) struct PreviewImage {
+    format: gpui::ImageFormat,
+    pub bytes: Vec<u8>,
+    pub original: bool,
+    pub source_dims: Option<(u32, u32)>,
+}
+
 #[derive(Default)]
 pub(crate) struct SessionHttpTiming {
     pub started_at: Option<Instant>,
@@ -170,10 +177,10 @@ impl ApiClient {
         &self,
         source: &str,
     ) -> Result<std::sync::Arc<gpui::Image>> {
-        let (format, bytes) = self.preview_bytes(source).await?;
-        Ok(Arc::new(gpui::Image::from_bytes(format, bytes)))
+        let image = self.preview_bytes(source, None).await?;
+        Ok(Arc::new(gpui::Image::from_bytes(image.format, image.bytes)))
     }
-    async fn preview_bytes(&self, source: &str) -> Result<(gpui::ImageFormat, Vec<u8>)> {
+    async fn preview_bytes(&self, source: &str, max_edge: Option<u32>) -> Result<PreviewImage> {
         let endpoint = self.endpoint();
         let origin = reqwest::Url::parse(&endpoint.base_url)?;
         let mut url = reqwest::Url::parse(source).map_err(|_| anyhow::anyhow!("图片地址无效"))?;
@@ -187,14 +194,42 @@ impl ApiClient {
                 || url.path() == "/api/chat/workspace/file"),
             "图片未通过当前实例的媒体服务加载"
         );
+        // Only vary the transport URL. The logical resource (including a
+        // nested signed proxy URL) remains the identity used by the viewer.
+        let thumbnail = max_edge.filter(|_| {
+            let Some(remote) = &self.remote else {
+                return false;
+            };
+            let caps = remote.caps.read().unwrap();
+            let has = |key: &str| caps.features.get(key) == Some(&true);
+            if has("imageThumbnailsV2") {
+                return true;
+            }
+            // Legacy media thumbnails can be unrotated or unbounded in height.
+            match url.path() {
+                "/api/chat/workspace/file" => has("workspaceFiles") && has("mediaThumbnails"),
+                "/api/chat/image_proxy" => has("mediaThumbnails"),
+                _ => false,
+            }
+        });
         let query = url
             .query_pairs()
-            .filter(|(key, _)| key != "token")
+            .filter(|(key, _)| !matches!(key.as_ref(), "token" | "w" | "thumbVersion"))
             .map(|(key, value)| (key.into_owned(), value.into_owned()))
             .collect::<Vec<_>>();
         url.set_query(None);
         if !query.is_empty() {
             url.query_pairs_mut().extend_pairs(query);
+        }
+        if let Some(edge) = thumbnail {
+            let width = match edge {
+                ..=320 => "320",
+                ..=640 => "640",
+                _ => "1024",
+            };
+            url.query_pairs_mut()
+                .append_pair("w", width)
+                .append_pair("thumbVersion", "2");
         }
         let response = self
             .request(
@@ -222,6 +257,21 @@ impl ApiClient {
                 gpui::ImageFormat::from_mime_type(value.split(';').next().unwrap_or("").trim())
             })
             .ok_or_else(|| anyhow::anyhow!("不支持此图片格式"))?;
+        let headers = response.headers();
+        let original = thumbnail.is_none()
+            || headers
+                .get("x-image-variant")
+                .is_some_and(|v| v == "original");
+        let dimension = |key: &str| {
+            headers
+                .get(key)?
+                .to_str()
+                .ok()?
+                .parse::<u32>()
+                .ok()
+                .filter(|n| *n > 0)
+        };
+        let source_dims = dimension("x-image-width").zip(dimension("x-image-height"));
         let mut stream = response.bytes_stream();
         let mut bytes = Vec::new();
         use futures_util::StreamExt as _;
@@ -233,7 +283,12 @@ impl ApiClient {
             );
             bytes.extend_from_slice(&chunk);
         }
-        Ok((format, bytes))
+        Ok(PreviewImage {
+            format,
+            bytes,
+            original,
+            source_dims,
+        })
     }
 
     async fn check_json<T: serde::de::DeserializeOwned>(

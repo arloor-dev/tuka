@@ -12,6 +12,7 @@ import (
 	"image/color"
 	"image/jpeg"
 	"image/png"
+	"io"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -48,10 +49,10 @@ func TestRemoteImageCachePersistsOriginalsVariantsAndDimensions(t *testing.T) {
 	for _, requestedWidth := range []int{640, 960} {
 		bucket := NormalizeThumbnailWidth(requestedWidth)
 		thumb, err := cache.FetchImageVariant(ctx, tallURL, requestedWidth)
-		if err != nil || thumb.Width != 256 || thumb.Height != 1280 || thumb.ETag == original.ETag {
+		if err != nil || !thumb.Thumbnail || thumb.Width != 256 || thumb.Height != 1280 || thumb.ETag == original.ETag {
 			t.Fatalf("invalid thumbnail metadata: %s %dx%d, %v", thumb.ETag, thumb.Width, thumb.Height, err)
 		}
-		if w, h := probeImageDimensions(thumb.Data, thumb.MIMEType); w != (bucket+2)/5 || h != bucket {
+		if w, h := ProbeImageDimensions(thumb.Data, thumb.MIMEType); w != (bucket+2)/5 || h != bucket {
 			t.Fatalf("bucket %d: got %dx%d", bucket, w, h)
 		}
 		path := cache.thumbnailPath(hash, bucket)
@@ -194,6 +195,10 @@ func TestRemoteImageCacheServesStaleOnUpstreamFailure(t *testing.T) {
 }
 
 func TestRemoteImageDimensionsRespectJPEGOrientation(t *testing.T) {
+	store, err := New(t.Context(), t.TempDir(), openTestDB(t))
+	if err != nil {
+		t.Fatal(err)
+	}
 	var buf bytes.Buffer
 	if err := jpeg.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 450, 900)), nil); err != nil {
 		t.Fatal(err)
@@ -213,12 +218,37 @@ func TestRemoteImageDimensionsRespectJPEGOrientation(t *testing.T) {
 		order.PutUint16(tiff[18:], 6)
 		data := append([]byte{0xff, 0xd8, 0xff, 0xe1, 0, byte(8 + len(tiff))}, []byte("Exif\x00\x00")...)
 		data = append(append(data, tiff...), buf.Bytes()[2:]...)
-		if w, h := probeImageDimensions(data, "image/jpeg"); w != 900 || h != 450 {
+		if w, h := ProbeImageDimensions(data, "image/jpeg"); w != 900 || h != 450 {
 			t.Fatalf("%s EXIF dimensions = %dx%d", order, w, h)
 		}
 		thumb := RemoteImageVariant(data, "image/jpeg", 320)
-		if w, h := probeImageDimensions(thumb.Data, thumb.MIMEType); w != 320 || h != 160 {
+		if w, h := ProbeImageDimensions(thumb.Data, thumb.MIMEType); w != 320 || h != 160 {
 			t.Fatalf("%s thumbnail dimensions = %dx%d", order, w, h)
+		}
+		saved, err := store.Save(t.Context(), data, "image/jpeg", "rotated.jpg")
+		if err != nil || saved.Width != 900 || saved.Height != 450 {
+			t.Fatalf("invalid JPEG dimensions: %+v, %v", saved, err)
+		}
+		// Existing non-zero rows cannot be assumed to have been EXIF corrected.
+		if _, err := store.db.Exec(`UPDATE tuka_media_objects SET width=450, height=900 WHERE sha256=?`, saved.ID); err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			rc, variant, err := store.OpenThumbnail(t.Context(), saved.ID, 320)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := io.ReadAll(rc)
+			rc.Close()
+			if err != nil || !variant.Thumbnail || variant.Width != 900 || variant.Height != 450 || !bytes.Equal(got, thumb.Data) {
+				t.Fatalf("stored JPEG differs from proxy result: %+v, %v", variant, err)
+			}
+		}
+		if _, err := store.db.Exec(`UPDATE tuka_media_objects SET width=0,height=0 WHERE sha256=?`, saved.ID); err != nil {
+			t.Fatal(err)
+		}
+		if w, h, ok := store.Dimensions(t.Context(), saved.ID); !ok || w != 900 || h != 450 {
+			t.Fatalf("legacy JPEG backfill = %dx%d", w, h)
 		}
 	}
 }
@@ -274,7 +304,7 @@ func TestThumbnailMemoryBudgetPlanAndCancellation(t *testing.T) {
 	if !resized || bucket != 320 || mime != "image/png" {
 		t.Fatalf("expected resize to succeed after budget release, got resized=%v bucket=%d mime=%s", resized, bucket, mime)
 	}
-	if w, h := probeImageDimensions(out, mime); w != 320 || h != 320 {
+	if w, h := ProbeImageDimensions(out, mime); w != 320 || h != 320 {
 		t.Fatalf("resized dimensions = %dx%d, want 320x320", w, h)
 	}
 }
@@ -305,7 +335,7 @@ func TestThumbnailMemoryBudgetRejects16BitPNGOverBudget(t *testing.T) {
 	if !resized || bucket != 320 || mime != "image/png" {
 		t.Fatalf("expected 16-bit PNG within 8 B/px budget to resize, got resized=%v bucket=%d mime=%s", resized, bucket, mime)
 	}
-	if w, h := probeImageDimensions(out, mime); w != 320 || h != 320 {
+	if w, h := ProbeImageDimensions(out, mime); w != 320 || h != 320 {
 		t.Fatalf("16-bit PNG thumbnail dimensions = %dx%d, want 320x320", w, h)
 	}
 }
@@ -316,9 +346,9 @@ func TestTransparentWebPThumbnailPreservesAlpha(t *testing.T) {
 	// 2. VP8X lossy with ALPH chunk
 	// 3. VP8 opaque lossy
 	const (
-		vp8lAlphaB64  = "UklGRjgAAABXRUJQVlA4TCsAAAAvj8FjEA8Q8x8DGAw1AQhBGujfUgOr3T0R/Z8AvP87WY7z/ff+23ve/+ULAA=="
-		vp8xAlphaB64  = "UklGRp4CAABXRUJQVlA4WAoAAAAQAAAAjwEAjwEAQUxQSCYAAAABDzC0ERFCTQBCkAb6t9TAandPRP8nAO//TpbjfP+9//ae93/5AlZQOCBSAgAAEDEAnQEqkAGQAT5tNplJJCKioSK3uFiADYlnbuF3YRGAB6sSwPMBygGj/9H/6Kv9m3l3/b9QAAeomU10+KFzVprp8ULmrTXT4oXNWmunxQuatNdPihc1aa6fFC5q010+KFzVprp8ULmrTXT4oXNWmunxQuatNdPihc1aa6fEzjPL1t6HhQ8Gh4UPBoeFDwaKm99dPig17UeWmunph7BAiZTXT0NzKFzVpqyoa/8tNdPhEl+geWmuVqaXHl10+JnjQcUxc1UOifBTXT4oNe1Hlprp6X7dIoxc1aX5/+Wmunwn/ObsQHlpqrGg4pi5qodE+CmunxQa9qPLTXT0v26RRi5q0vz/8tNdPhP+c3YgPLTVWNBxTFzVQ6J8FNdPig17UeWmunpft0ijFzVpfndEFfcuIm+5cRN9y4ib7q6v/LTXT4SvZuzTeA60yXbWcbs03gOtMqaB6iZTXT4oXNWmunxQuatNdPihc1aa6fFC5q010+KFzVprp8ULmrTXT4oXNWmunxQuatNdPihc1aa6YAAA/v/rAAAAAAAAAAp//qkf3xvSz5TJgVjU/+AvQeY1ajx/8gn+B5Bub//K/wIWt/3px/OLmchUjg+IHxA+IHxA+IHxA+I0VDrBt0YlUPrylQDKYZTxrm98I0/IW7JhI1aFbmAjJBIVoJqkK0E1SFaCapCtBNUhWgmqQrQTVIVoJqkK0E1SFaCauDjLx+imR41+vergMphlPddf/Cog2LhElzQ7Degb0Degc78cWRBX0H1uEfHIQa/uAAAAAAAAAAAA"
-		vp8OpaqueB64  = "" +
+		vp8lAlphaB64 = "UklGRjgAAABXRUJQVlA4TCsAAAAvj8FjEA8Q8x8DGAw1AQhBGujfUgOr3T0R/Z8AvP87WY7z/ff+23ve/+ULAA=="
+		vp8xAlphaB64 = "UklGRp4CAABXRUJQVlA4WAoAAAAQAAAAjwEAjwEAQUxQSCYAAAABDzC0ERFCTQBCkAb6t9TAandPRP8nAO//TpbjfP+9//ae93/5AlZQOCBSAgAAEDEAnQEqkAGQAT5tNplJJCKioSK3uFiADYlnbuF3YRGAB6sSwPMBygGj/9H/6Kv9m3l3/b9QAAeomU10+KFzVprp8ULmrTXT4oXNWmunxQuatNdPihc1aa6fFC5q010+KFzVprp8ULmrTXT4oXNWmunxQuatNdPihc1aa6fEzjPL1t6HhQ8Gh4UPBoeFDwaKm99dPig17UeWmunph7BAiZTXT0NzKFzVpqyoa/8tNdPhEl+geWmuVqaXHl10+JnjQcUxc1UOifBTXT4oNe1Hlprp6X7dIoxc1aX5/+Wmunwn/ObsQHlpqrGg4pi5qodE+CmunxQa9qPLTXT0v26RRi5q0vz/8tNdPhP+c3YgPLTVWNBxTFzVQ6J8FNdPig17UeWmunpft0ijFzVpfndEFfcuIm+5cRN9y4ib7q6v/LTXT4SvZuzTeA60yXbWcbs03gOtMqaB6iZTXT4oXNWmunxQuatNdPihc1aa6fFC5q010+KFzVprp8ULmrTXT4oXNWmunxQuatNdPihc1aa6YAAA/v/rAAAAAAAAAAp//qkf3xvSz5TJgVjU/+AvQeY1ajx/8gn+B5Bub//K/wIWt/3px/OLmchUjg+IHxA+IHxA+IHxA+I0VDrBt0YlUPrylQDKYZTxrm98I0/IW7JhI1aFbmAjJBIVoJqkK0E1SFaCapCtBNUhWgmqQrQTVIVoJqkK0E1SFaCauDjLx+imR41+vergMphlPddf/Cog2LhElzQ7Degb0Degc78cWRBX0H1uEfHIQa/uAAAAAAAAAAAA"
+		vp8OpaqueB64 = "" +
 			"UklGRhgBAABXRUJQVlA4IAwBAABwGwCdASpKAUoBPm02mUmkIyKhICgAgA2JaW7h" +
 			"d2Ee3AfgAAAT2Ae+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32y" +
 			"ch77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych" +

@@ -104,8 +104,12 @@ func TestProxyImageThumbnailAndConditionalRequest(t *testing.T) {
 		t.Fatalf("thumbnail size = %dx%d: %v", cfg.Width, cfg.Height, err)
 	}
 	etag := thumb.Header().Get("ETag")
-	if etag == "" || thumb.Header().Get("X-Image-Width") != "250" || thumb.Header().Get("X-Image-Height") != "1000" {
+	if etag == "" || thumb.Header().Get("X-Image-Variant") != "thumbnail" || thumb.Header().Get("X-Image-Width") != "250" || thumb.Header().Get("X-Image-Height") != "1000" {
 		t.Fatalf("missing original dimensions/ETag: %v", thumb.Header())
+	}
+	small := get("&w=1024", "")
+	if small.Header().Get("X-Image-Variant") != "original" || !bytes.Equal(small.Body.Bytes(), fetcher.data) {
+		t.Fatal("a small proxy image should be returned as an original")
 	}
 	unchanged := get("&w=320", `"other", W/`+etag)
 	if unchanged.Code != http.StatusNotModified || unchanged.Body.Len() != 0 ||

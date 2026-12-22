@@ -97,7 +97,7 @@ struct ImageRoute {
     rt: tokio::runtime::Handle,
 }
 static ROUTES: LazyLock<Mutex<HashMap<String, ImageRoute>>> = LazyLock::new(Default::default);
-pub async fn image_bytes(source: &str) -> Result<Vec<u8>> {
+pub(crate) async fn image_bytes(source: &str, max_edge: Option<u32>) -> Result<PreviewImage> {
     let url = reqwest::Url::parse(source)?;
     let (api, rt) = {
         let routes = ROUTES.lock().unwrap();
@@ -113,11 +113,10 @@ pub async fn image_bytes(source: &str) -> Result<Vec<u8>> {
         )
     };
     let source = source.to_owned();
-    rt.spawn(async move {
-        let (_, data) = api.preview_bytes(&source).await?;
-        Ok(data)
-    })
-    .await?
+    // Dropping a bare JoinHandle detaches the download after the cache has
+    // released its fetch permit (session switch, cancelled prewarm, etc.).
+    let download = rt.spawn(async move { api.preview_bytes(&source, max_edge).await });
+    crate::http::AbortOnDrop(download).await?
 }
 impl ApiClient {
     pub fn identity(&self) -> String {
@@ -990,8 +989,27 @@ mod tests {
         let media = api.import_local_media(&attachment).await?;
         let uri = api.authenticated_media_url(&media.url);
         assert!(uri.starts_with("tuka-image://") && !uri.contains(&key));
-        let bytes = image_bytes(&uri).await?;
-        assert!(!bytes.is_empty());
+        let image = image_bytes(&uri, None).await?;
+        assert!(!image.bytes.is_empty());
+        if c.features.get("imageThumbnailsV2") == Some(&true) {
+            let small = image_bytes(&uri, Some(320)).await?;
+            assert!(small.original && small.bytes == image.bytes);
+            let mut portrait = std::io::Cursor::new(vec![]);
+            image::RgbaImage::new(256, 1280).write_to(&mut portrait, image::ImageFormat::Png)?;
+            let media = api
+                .upload_media_bytes(portrait.get_ref().clone(), "portrait.png", "image/png")
+                .await?;
+            let source = api.authenticated_media_url(&media.url);
+            let thumb = image_bytes(&source, Some(480)).await?;
+            assert!(!thumb.original);
+            assert_eq!(thumb.source_dims, Some((256, 1280)));
+            let decoded = image::load_from_memory(&thumb.bytes)?;
+            assert_eq!((decoded.width(), decoded.height()), (128, 640));
+            assert_eq!(
+                api.download_preview_image(&source).await?.bytes,
+                portrait.into_inner()
+            );
+        }
         assert!(
             api.download_preview_image("https://example.org/api/chat/media/abc")
                 .await
