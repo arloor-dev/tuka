@@ -322,9 +322,10 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		if err := ValidateMemoryIsolation(databasePath, directory); err != nil {
 			return app, err
 		}
-		memories, memErr := usermemory.New(usermemory.Config{
+		memories, memErr := usermemory.NewWithContext(ctx, usermemory.Config{
 			Directory: directory, AppName: cfg.AppName, AgentName: cfg.AgentName,
 			Sessions: services.Sessions, SessionLookup: services.Catalog, Logger: logger,
+			LockWaitTimeout: 5 * time.Second,
 		})
 		if memErr != nil {
 			return app, fmt.Errorf("configure memory: %w", memErr)

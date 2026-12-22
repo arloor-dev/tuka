@@ -47,6 +47,10 @@ type Config struct {
 	Sessions                      session.Service
 	SessionLookup                 *sessioncatalog.Store
 	Logger                        *slog.Logger
+	// LockWaitTimeout optionally retries transient directory lock contention
+	// (such as a previous daemon finishing graceful shutdown during restart)
+	// before failing. Zero preserves immediate fail-fast behavior.
+	LockWaitTimeout time.Duration
 }
 
 type Source struct {
@@ -99,6 +103,13 @@ func hash(value string) string { h := sha256.Sum256([]byte(value)); return hex.E
 func Eligible(userID string) bool { return userID != "" && !strings.HasPrefix(userID, "feishu:") }
 
 func New(cfg Config) (*Service, error) {
+	return NewWithContext(context.Background(), cfg)
+}
+
+func NewWithContext(ctx context.Context, cfg Config) (*Service, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if cfg.Directory == "" || cfg.AppName == "" || cfg.Sessions == nil {
 		return nil, fmt.Errorf("memory directory, app and sessions are required")
 	}
@@ -133,12 +144,47 @@ func New(cfg Config) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := lockDirectory(s.lock); err != nil {
+	if err := acquireDirectoryLock(ctx, s.lock, cfg.LockWaitTimeout); err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
 		return nil, fmt.Errorf("memory directory already owned: %w", err)
 	}
 	cfg.Logger.Info("memory enabled")
 	ok = true
 	return s, nil
+}
+
+const lockRetryInterval = 25 * time.Millisecond
+
+func acquireDirectoryLock(ctx context.Context, f *os.File, waitTimeout time.Duration) error {
+	err := lockDirectory(f)
+	if err == nil || waitTimeout <= 0 || !isLockContended(err) {
+		return err
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	deadline := time.Now().Add(waitTimeout)
+	timer := time.NewTimer(lockRetryInterval)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			err = lockDirectory(f)
+			if err == nil || !isLockContended(err) || !time.Now().Before(deadline) {
+				return err
+			}
+			remaining := time.Until(deadline)
+			delay := lockRetryInterval
+			if remaining < delay {
+				delay = remaining
+			}
+			timer.Reset(delay)
+		}
+	}
 }
 
 func (s *Service) Close() error {

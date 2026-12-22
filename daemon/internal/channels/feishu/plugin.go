@@ -250,6 +250,9 @@ type Plugin struct {
 	allowedGroups   map[string]struct{}
 	observeMu       sync.RWMutex
 	observeRun      tukaruntime.ChannelRunObserver
+	stopMu          sync.Mutex
+	stopCh          chan struct{}
+	stopped         bool
 }
 
 // SetRunObserver installs the live-event mirror after the HTTP server exists.
@@ -495,13 +498,40 @@ func cloneStringAnyMap(source map[string]any) map[string]any {
 
 // Start blocks while the official SDK owns and automatically reconnects the
 // WebSocket. Call it in a process-supervised goroutine.
+//
+// Note: larkws.Client.Start ends with an unconditional `select {}` after a
+// successful connection, so it never returns even after Stop() closes the
+// underlying socket. We therefore wait on ctx cancellation and Stop() directly
+// so shutdown completes immediately instead of hitting the supervisor timeout.
 func (p *Plugin) Start(ctx context.Context) error {
 	if p == nil || p.channel == nil {
 		return fmt.Errorf("feishu plugin is not configured")
 	}
+	stopCh := p.stopSignal()
+	select {
+	case <-stopCh:
+		p.setStatus("disconnected", "")
+		return nil
+	case <-ctx.Done():
+		_ = p.Stop(context.Background())
+		return ctx.Err()
+	default:
+	}
 	p.setStatus("connecting", "")
-	err := p.channel.Start(ctx)
-	if err != nil && ctx.Err() == nil {
+	startDone := make(chan error, 1)
+	go func() {
+		startDone <- p.channel.Start(ctx)
+	}()
+	var err error
+	select {
+	case err = <-startDone:
+	case <-ctx.Done():
+		_ = p.Stop(context.Background())
+		err = ctx.Err()
+	case <-stopCh:
+		err = nil
+	}
+	if err != nil && ctx.Err() == nil && !p.isStopped() {
 		p.setStatus("error", err.Error())
 	} else {
 		p.setStatus("disconnected", "")
@@ -509,12 +539,66 @@ func (p *Plugin) Start(ctx context.Context) error {
 	return err
 }
 
-// Stop closes the current WebSocket connection and disables SDK reconnects.
+// Stop closes the current WebSocket connection, cancels active Feishu runs,
+// and unblocks Start immediately.
 func (p *Plugin) Stop(ctx context.Context) error {
-	if p == nil || p.channel == nil {
+	if p == nil {
 		return nil
 	}
-	return p.channel.Stop(ctx)
+	p.cancelActiveRuns()
+	firstStop := p.markStopped()
+	var err error
+	if firstStop && p.channel != nil {
+		err = p.channel.Stop(ctx)
+	}
+	p.setStatus("disconnected", "")
+	return err
+}
+
+func (p *Plugin) stopSignal() <-chan struct{} {
+	p.stopMu.Lock()
+	defer p.stopMu.Unlock()
+	if p.stopCh == nil {
+		p.stopCh = make(chan struct{})
+		if p.stopped {
+			close(p.stopCh)
+		}
+	}
+	return p.stopCh
+}
+
+func (p *Plugin) markStopped() bool {
+	p.stopMu.Lock()
+	defer p.stopMu.Unlock()
+	if p.stopped {
+		return false
+	}
+	p.stopped = true
+	if p.stopCh == nil {
+		p.stopCh = make(chan struct{})
+	}
+	close(p.stopCh)
+	return true
+}
+
+func (p *Plugin) isStopped() bool {
+	p.stopMu.Lock()
+	defer p.stopMu.Unlock()
+	return p.stopped
+}
+
+func (p *Plugin) cancelActiveRuns() {
+	p.runMu.Lock()
+	cancels := make([]context.CancelFunc, 0, len(p.runs))
+	for _, run := range p.runs {
+		if run != nil && run.cancel != nil {
+			cancels = append(cancels, run.cancel)
+		}
+	}
+	p.runMu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
 }
 
 func (p *Plugin) handleMessage(eventContext context.Context, message *channeltypes.NormalizedMessage) error {

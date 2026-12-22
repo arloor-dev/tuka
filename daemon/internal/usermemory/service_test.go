@@ -681,3 +681,51 @@ func TestStartupAndNotesIgnoreOSMetadataFiles(t *testing.T) {
 		t.Fatalf("expected 1 note (notes/coffee.md), got %+v", notes)
 	}
 }
+
+func TestDirectoryLockWaitRetriesUntilReleasedAndRespectsTimeoutAndCancel(t *testing.T) {
+	first, _ := newFixture(t)
+	defer func() { _ = first.Close() }()
+
+	// 1. Default zero LockWaitTimeout fails fast.
+	if _, err := New(first.cfg); err == nil || !strings.Contains(err.Error(), "memory directory already owned") {
+		t.Fatalf("expected immediate lock conflict, got %v", err)
+	}
+
+	// 2. Bounded timeout returns lock conflict if holder never releases.
+	shortCfg := first.cfg
+	shortCfg.LockWaitTimeout = 80 * time.Millisecond
+	start := time.Now()
+	if _, err := NewWithContext(context.Background(), shortCfg); err == nil || !strings.Contains(err.Error(), "memory directory already owned") {
+		t.Fatalf("expected lock timeout conflict, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed < 60*time.Millisecond {
+		t.Fatalf("expected bounded retry wait, returned too early in %v", elapsed)
+	}
+
+	// 3. Context cancellation aborts waiting promptly.
+	waitCfg := first.cfg
+	waitCfg.LockWaitTimeout = 2 * time.Second
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(60 * time.Millisecond)
+		cancel()
+	}()
+	start = time.Now()
+	if _, err := NewWithContext(cancelCtx, waitCfg); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("context cancel took too long: %v", elapsed)
+	}
+
+	// 4. Succeeds once the previous owner closes and releases the lock within LockWaitTimeout.
+	go func() {
+		time.Sleep(120 * time.Millisecond)
+		_ = first.Close()
+	}()
+	second, err := NewWithContext(context.Background(), waitCfg)
+	if err != nil {
+		t.Fatalf("expected takeover after lock release, got %v", err)
+	}
+	defer func() { _ = second.Close() }()
+}
