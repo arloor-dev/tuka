@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -28,6 +29,19 @@ type GitFileChange struct {
 	Removed int    `json:"removed"`
 }
 
+type GitRepoStatus struct {
+	Name         string          `json:"name"`
+	Root         string          `json:"root"`
+	Branch       string          `json:"branch"`
+	Dirty        bool            `json:"dirty"`
+	Ahead        int             `json:"ahead"`
+	Behind       int             `json:"behind"`
+	Files        []GitFileChange `json:"files"`
+	TotalAdded   int             `json:"totalAdded"`
+	TotalRemoved int             `json:"totalRemoved"`
+	Error        string          `json:"error,omitempty"`
+}
+
 type GitStatus struct {
 	IsRepo       bool            `json:"isRepo"`
 	Root         string          `json:"root"`
@@ -39,6 +53,7 @@ type GitStatus struct {
 	TotalAdded   int             `json:"totalAdded"`
 	TotalRemoved int             `json:"totalRemoved"`
 	Error        string          `json:"error,omitempty"`
+	Repos        []GitRepoStatus `json:"repos,omitempty"`
 }
 
 type GitDiffResult struct {
@@ -66,55 +81,103 @@ func runGit(ctx context.Context, dir string, args ...string) (string, error) {
 	return out.String(), nil
 }
 
-func gitRepoRoot(ctx context.Context, roots []string) (string, bool) {
+func gitRepoRoots(ctx context.Context, roots []string) []string {
+	seen := make(map[string]struct{}, len(roots))
+	result := make([]string, 0, len(roots))
 	for _, root := range roots {
 		root = strings.TrimSpace(root)
 		if root == "" {
 			continue
 		}
 		out, err := runGit(ctx, root, "rev-parse", "--show-toplevel")
-		if err == nil {
-			repoRoot := strings.TrimSpace(out)
-			if repoRoot != "" {
-				return repoRoot, true
-			}
+		if err != nil {
+			continue
 		}
+		repoRoot := filepath.Clean(strings.TrimSpace(out))
+		if repoRoot == "" {
+			continue
+		}
+		key := repoRoot
+		if os.PathSeparator == '\\' {
+			key = strings.ToLower(key)
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		result = append(result, repoRoot)
 	}
-	return "", false
+	return result
 }
 
-// LoadGitStatus inspects the primary Git repository among roots.
-func LoadGitStatus(ctx context.Context, roots []string) GitStatus {
-	status := GitStatus{Files: []GitFileChange{}}
-	repoRoot, ok := gitRepoRoot(ctx, roots)
-	if !ok {
-		return status
+func isAllowedWorkspacePath(fullPath string, roots, denied []string) bool {
+	if len(roots) > 0 {
+		inRoot := false
+		for _, r := range roots {
+			r = strings.TrimSpace(r)
+			if r != "" && Within(r, fullPath) {
+				inRoot = true
+				break
+			}
+		}
+		if !inRoot {
+			return false
+		}
 	}
-	status.IsRepo = true
-	status.Root = repoRoot
+	for _, d := range denied {
+		d = strings.TrimSpace(d)
+		if d != "" && Within(d, fullPath) {
+			return false
+		}
+	}
+	return true
+}
 
-	raw, err := runGit(ctx, repoRoot, "status", "--porcelain=v1", "-b", "--untracked-files=all")
+func loadSingleGitRepo(ctx context.Context, repoRoot string, roots, denied []string) GitRepoStatus {
+	repoName := filepath.Base(repoRoot)
+	if repoName == "" || repoName == "." || repoName == string(filepath.Separator) {
+		repoName = repoRoot
+	}
+	repo := GitRepoStatus{
+		Name:  repoName,
+		Root:  repoRoot,
+		Files: []GitFileChange{},
+	}
+
+	raw, err := runGit(ctx, repoRoot, "status", "--porcelain=v1", "-b", "-z", "--untracked-files=all")
 	if err != nil {
-		status.Error = err.Error()
-		return status
+		repo.Error = err.Error()
+		return repo
 	}
 
-	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
-	for i, line := range lines {
-		if i == 0 && strings.HasPrefix(line, "## ") {
-			parseBranchHeader(line[3:], &status)
+	var tmp GitStatus
+	tokens := strings.Split(raw, "\x00")
+	for i := 0; i < len(tokens); i++ {
+		tok := tokens[i]
+		if tok == "" {
 			continue
 		}
-		if len(line) < 4 {
+		if i == 0 && strings.HasPrefix(tok, "## ") {
+			parseBranchHeader(tok[3:], &tmp)
+			repo.Branch = tmp.Branch
+			repo.Ahead = tmp.Ahead
+			repo.Behind = tmp.Behind
 			continue
 		}
-		xy := line[:2]
-		pathPart := strings.TrimSpace(line[3:])
-		if idx := strings.Index(pathPart, " -> "); idx >= 0 {
-			pathPart = strings.TrimSpace(pathPart[idx+4:])
+		if len(tok) < 4 {
+			continue
 		}
-		pathPart = strings.Trim(pathPart, "\"")
+		xy := tok[:2]
+		pathPart := tok[3:]
+		// With -z, rename/copy entries emit destination first, followed by source as next NUL token.
+		if (xy[0] == 'R' || xy[0] == 'C' || xy[1] == 'R' || xy[1] == 'C') && i+1 < len(tokens) {
+			i++
+		}
 		if pathPart == "" {
+			continue
+		}
+		fullPath := filepath.Join(repoRoot, filepath.FromSlash(pathPart))
+		if !Within(repoRoot, fullPath) || !isAllowedWorkspacePath(fullPath, roots, denied) {
 			continue
 		}
 		change := GitFileChange{
@@ -122,94 +185,164 @@ func LoadGitStatus(ctx context.Context, roots []string) GitStatus {
 			Status: normalizePorcelainStatus(xy),
 			Staged: xy[0] != ' ' && xy[0] != '?',
 		}
-		status.Files = append(status.Files, change)
+		repo.Files = append(repo.Files, change)
 	}
 
-	// Collect line diff counts via `git diff --numstat HEAD` (fallback for unborn HEAD).
+	// Collect line diff counts via `git diff --numstat -z HEAD` (fallback for unborn HEAD).
 	numstat := map[string][2]int{}
-	if out, err := runGit(ctx, repoRoot, "diff", "--numstat", "HEAD"); err == nil {
-		parseNumstat(out, numstat)
+	if out, err := runGit(ctx, repoRoot, "diff", "--numstat", "-z", "HEAD"); err == nil {
+		parseNumstatZ(out, numstat)
 	} else {
-		if out1, err1 := runGit(ctx, repoRoot, "diff", "--numstat"); err1 == nil {
-			parseNumstat(out1, numstat)
+		if out1, err1 := runGit(ctx, repoRoot, "diff", "--numstat", "-z"); err1 == nil {
+			parseNumstatZ(out1, numstat)
 		}
-		if out2, err2 := runGit(ctx, repoRoot, "diff", "--cached", "--numstat"); err2 == nil {
-			parseNumstat(out2, numstat)
+		if out2, err2 := runGit(ctx, repoRoot, "diff", "--cached", "--numstat", "-z"); err2 == nil {
+			parseNumstatZ(out2, numstat)
 		}
 	}
 
-	for i := range status.Files {
-		if stats, ok := numstat[status.Files[i].Path]; ok {
-			status.Files[i].Added = stats[0]
-			status.Files[i].Removed = stats[1]
-		} else if status.Files[i].Status == "?" {
+	for i := range repo.Files {
+		if stats, ok := numstat[repo.Files[i].Path]; ok {
+			repo.Files[i].Added = stats[0]
+			repo.Files[i].Removed = stats[1]
+		} else if repo.Files[i].Status == "?" {
 			// Estimate added lines for untracked UTF-8 text files.
-			fullPath := filepath.Join(repoRoot, filepath.FromSlash(status.Files[i].Path))
+			fullPath := filepath.Join(repoRoot, filepath.FromSlash(repo.Files[i].Path))
 			if info, err := os.Stat(fullPath); err == nil && info.Mode().IsRegular() && info.Size() <= 256<<10 {
-				if data, err := os.ReadFile(fullPath); err == nil && utf8.Valid(data) && bytes.IndexByte(data, 0) < 0 {
-					status.Files[i].Added = countLines(string(data))
+				if data, err := readBoundedFile(fullPath, 256<<10); err == nil && utf8.Valid(data) && bytes.IndexByte(data, 0) < 0 {
+					repo.Files[i].Added = countLines(string(data))
 				}
 			}
 		}
-		status.TotalAdded += status.Files[i].Added
-		status.TotalRemoved += status.Files[i].Removed
+		repo.TotalAdded += repo.Files[i].Added
+		repo.TotalRemoved += repo.Files[i].Removed
 	}
 
-	sort.Slice(status.Files, func(i, j int) bool {
-		return status.Files[i].Path < status.Files[j].Path
+	sort.Slice(repo.Files, func(i, j int) bool {
+		return repo.Files[i].Path < repo.Files[j].Path
 	})
-	if len(status.Files) > maxGitFilesListed {
-		status.Files = status.Files[:maxGitFilesListed]
+	if len(repo.Files) > maxGitFilesListed {
+		repo.Files = repo.Files[:maxGitFilesListed]
 	}
-	status.Dirty = len(status.Files) > 0
+	repo.Dirty = len(repo.Files) > 0
 
-	if status.Branch == "" || status.Branch == "HEAD" {
+	if repo.Branch == "" || repo.Branch == "HEAD" {
 		if sha, err := runGit(ctx, repoRoot, "rev-parse", "--short", "HEAD"); err == nil {
 			sha = strings.TrimSpace(sha)
 			if sha != "" {
-				status.Branch = "detached@" + sha
+				repo.Branch = "detached@" + sha
 			}
 		}
+	}
+	return repo
+}
+
+// LoadGitStatus inspects all deduplicated Git repositories among roots.
+func LoadGitStatus(ctx context.Context, roots []string) GitStatus {
+	return LoadGitStatusScoped(ctx, roots, nil)
+}
+
+// LoadGitStatusScoped inspects all deduplicated Git repositories among roots while
+// enforcing workspace root and denied-directory boundaries.
+func LoadGitStatusScoped(ctx context.Context, roots, denied []string) GitStatus {
+	status := GitStatus{Files: []GitFileChange{}}
+	repoRoots := gitRepoRoots(ctx, roots)
+	if len(repoRoots) == 0 {
+		return status
+	}
+	repos := make([]GitRepoStatus, 0, len(repoRoots))
+	for _, repoRoot := range repoRoots {
+		repos = append(repos, loadSingleGitRepo(ctx, repoRoot, roots, denied))
+	}
+	primary := repos[0]
+	status.IsRepo = true
+	status.Root = primary.Root
+	status.Branch = primary.Branch
+	status.Ahead = primary.Ahead
+	status.Behind = primary.Behind
+	status.Files = primary.Files
+	status.Error = primary.Error
+	status.Repos = repos
+	for _, r := range repos {
+		if r.Dirty {
+			status.Dirty = true
+		}
+		status.TotalAdded += r.TotalAdded
+		status.TotalRemoved += r.TotalRemoved
 	}
 	return status
 }
 
-// LoadGitDiff returns a unified diff for a specific file relative to the Git repo root.
+// LoadGitDiff returns a unified diff for a specific file relative to the primary Git repo root.
 func LoadGitDiff(ctx context.Context, roots []string, relPath string) (GitDiffResult, error) {
+	return LoadGitDiffScoped(ctx, roots, nil, "", relPath)
+}
+
+// LoadGitDiffForRepo returns a unified diff for a specific file inside the requested
+// workspace Git repository (or the primary repository when requestedRepo is empty).
+func LoadGitDiffForRepo(ctx context.Context, roots []string, requestedRepo, relPath string) (GitDiffResult, error) {
+	return LoadGitDiffScoped(ctx, roots, nil, requestedRepo, relPath)
+}
+
+// LoadGitDiffScoped enforces workspace root, denied-directory, literal pathspec,
+// untracked-file verification, and bounded file read limits.
+func LoadGitDiffScoped(ctx context.Context, roots, denied []string, requestedRepo, relPath string) (GitDiffResult, error) {
 	relPath = strings.TrimSpace(relPath)
 	if relPath == "" {
 		return GitDiffResult{}, fmt.Errorf("文件路径不能为空")
 	}
-	repoRoot, ok := gitRepoRoot(ctx, roots)
-	if !ok {
+	repoRoots := gitRepoRoots(ctx, roots)
+	if len(repoRoots) == 0 {
 		return GitDiffResult{}, fmt.Errorf("当前工作区不是 Git 仓库")
 	}
+	repoRoot := repoRoots[0]
+	if trimmedRepo := strings.TrimSpace(requestedRepo); trimmedRepo != "" {
+		cleanedRepo := filepath.Clean(trimmedRepo)
+		matched := ""
+		for _, candidate := range repoRoots {
+			if candidate == cleanedRepo || (os.PathSeparator == '\\' && strings.EqualFold(candidate, cleanedRepo)) {
+				matched = candidate
+				break
+			}
+		}
+		if matched == "" {
+			return GitDiffResult{}, fmt.Errorf("仓库路径不在当前工作区范围内")
+		}
+		repoRoot = matched
+	}
 	cleaned := filepath.Clean(filepath.FromSlash(relPath))
-	if filepath.IsAbs(cleaned) || strings.HasPrefix(cleaned, "..") {
+	if cleaned == "." || filepath.IsAbs(cleaned) || strings.HasPrefix(cleaned, "..") {
 		return GitDiffResult{}, fmt.Errorf("非法文件路径")
 	}
 	fullPath := filepath.Join(repoRoot, cleaned)
-	if !Within(repoRoot, fullPath) {
-		return GitDiffResult{}, fmt.Errorf("路径超出当前仓库范围")
+	if !Within(repoRoot, fullPath) || !isAllowedWorkspacePath(fullPath, roots, denied) {
+		return GitDiffResult{}, fmt.Errorf("路径超出当前工作区范围")
+	}
+	if info, statErr := os.Lstat(fullPath); statErr == nil && info.IsDir() {
+		return GitDiffResult{}, fmt.Errorf("不支持对目录查看 Diff")
 	}
 	slashPath := filepath.ToSlash(cleaned)
+	literalSpec := ":(literal)" + slashPath
 
-	diffOut, err := runGit(ctx, repoRoot, "diff", "--no-color", "HEAD", "--", slashPath)
+	diffOut, err := runGit(ctx, repoRoot, "diff", "--no-color", "HEAD", "--", literalSpec)
 	if err != nil {
 		// Unborn repository without HEAD commit: combine staged and unstaged diffs.
-		cached, _ := runGit(ctx, repoRoot, "diff", "--no-color", "--cached", "--", slashPath)
-		unstaged, _ := runGit(ctx, repoRoot, "diff", "--no-color", "--", slashPath)
+		cached, _ := runGit(ctx, repoRoot, "diff", "--no-color", "--cached", "--", literalSpec)
+		unstaged, _ := runGit(ctx, repoRoot, "diff", "--no-color", "--", literalSpec)
 		diffOut = strings.TrimSpace(cached + "\n" + unstaged)
 	}
 
 	if strings.TrimSpace(diffOut) == "" {
-		// Check if this is an untracked regular text file.
-		if info, statErr := os.Stat(fullPath); statErr == nil && info.Mode().IsRegular() {
-			data, readErr := os.ReadFile(fullPath)
-			if readErr == nil && utf8.Valid(data) && bytes.IndexByte(data, 0) < 0 {
-				diffOut = syntheticNewFileDiff(slashPath, string(data))
-			} else if readErr == nil {
-				diffOut = fmt.Sprintf("Binary file %s (%d bytes)", slashPath, info.Size())
+		// Only synthesize new-file diff when Git confirms this exact file is untracked.
+		stOut, stErr := runGit(ctx, repoRoot, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--", literalSpec)
+		if stErr == nil && strings.HasPrefix(stOut, "?? ") {
+			if info, statErr := os.Lstat(fullPath); statErr == nil && info.Mode().IsRegular() {
+				data, readErr := readBoundedFile(fullPath, maxGitDiffBytes+1)
+				if readErr == nil && utf8.Valid(data) && bytes.IndexByte(data, 0) < 0 {
+					diffOut = syntheticNewFileDiff(slashPath, string(data))
+				} else if readErr == nil {
+					diffOut = fmt.Sprintf("Binary file %s (%d bytes)", slashPath, info.Size())
+				}
 			}
 		}
 	}
@@ -277,6 +410,44 @@ func normalizePorcelainStatus(xy string) string {
 		return "D"
 	}
 	return "M"
+}
+
+func readBoundedFile(path string, maxBytes int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	return io.ReadAll(io.LimitReader(f, maxBytes))
+}
+
+func parseNumstatZ(raw string, out map[string][2]int) {
+	tokens := strings.Split(raw, "\x00")
+	for i := 0; i < len(tokens); i++ {
+		tok := tokens[i]
+		if tok == "" {
+			continue
+		}
+		parts := strings.SplitN(tok, "\t", 3)
+		if len(parts) < 3 {
+			continue
+		}
+		added, err1 := strconv.Atoi(parts[0])
+		removed, err2 := strconv.Atoi(parts[1])
+		path := parts[2]
+		if path == "" && i+2 < len(tokens) {
+			// Rename in --numstat -z: "<added>\t<removed>\t\0<old>\0<new>\0"
+			path = tokens[i+2]
+			i += 2
+		}
+		if err1 != nil || err2 != nil || path == "" {
+			continue
+		}
+		cur := out[path]
+		cur[0] += added
+		cur[1] += removed
+		out[path] = cur
+	}
 }
 
 func parseNumstat(raw string, out map[string][2]int) {

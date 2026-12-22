@@ -205,6 +205,54 @@ pub struct EarlyToolResult {
     pub result: Option<serde_json::Value>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SideChatInfo {
+    #[serde(default)]
+    pub parent_session_id: String,
+    #[serde(default)]
+    pub fork_after_event_id: String,
+    #[serde(default)]
+    pub fork_turn_count: i32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SideChatListItem {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub parent_session_id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub fork_after_event_id: String,
+    #[serde(default)]
+    pub fork_turn_count: i32,
+    #[serde(default)]
+    pub unread: bool,
+    #[serde(default)]
+    pub running: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SideChatListResponse {
+    #[serde(default)]
+    pub side_chats: Vec<SideChatListItem>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateSideChatResponse {
+    #[serde(default)]
+    pub side_chat: SideChatListItem,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionDetailResponse {
@@ -213,6 +261,8 @@ pub struct SessionDetailResponse {
     #[serde(default)]
     pub can_compact: Option<bool>,
     pub session: SessionSummary,
+    #[serde(default)]
+    pub side_chat: Option<SideChatInfo>,
     #[serde(default)]
     pub chat_model: Option<ChatModel>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -1110,6 +1160,32 @@ pub struct GitFileChange {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[allow(dead_code)] // Preserve full daemon JSON schema fields.
+pub struct GitRepoStatus {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub root: String,
+    #[serde(default)]
+    pub branch: String,
+    #[serde(default)]
+    pub dirty: bool,
+    #[serde(default)]
+    pub ahead: i32,
+    #[serde(default)]
+    pub behind: i32,
+    #[serde(default)]
+    pub files: Vec<GitFileChange>,
+    #[serde(default)]
+    pub total_added: i32,
+    #[serde(default)]
+    pub total_removed: i32,
+    #[serde(default)]
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WorkspaceGitStatus {
     #[serde(default)]
     pub is_repo: bool,
@@ -1132,6 +1208,33 @@ pub struct WorkspaceGitStatus {
     pub total_removed: i32,
     #[serde(default)]
     pub error: String,
+    #[serde(default)]
+    pub repos: Vec<GitRepoStatus>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)] // Preserve full daemon JSON schema fields.
+pub struct WorkspaceFileEntry {
+    #[serde(default)]
+    pub root: String,
+    #[serde(default)]
+    pub root_name: String,
+    #[serde(default)]
+    pub rel_path: String,
+    #[serde(default)]
+    pub full_path: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub is_markdown: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceFilesResponse {
+    #[serde(default)]
+    pub files: Vec<WorkspaceFileEntry>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

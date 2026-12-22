@@ -98,6 +98,7 @@ mod instances;
 mod mcp;
 mod quick_search;
 mod quote;
+mod right_workbench;
 mod terminals;
 use quick_search::QuickSearch;
 pub(crate) mod work_panel;
@@ -117,6 +118,8 @@ actions!(
         FocusTaskSearch,
         ToggleSidebar,
         ToggleInspector,
+        ToggleOverview,
+        NewSideChat,
         CloseInspector,
         OpenSettings,
         NavigateBack,
@@ -343,6 +346,7 @@ pub struct TukaApp {
     inspector_visible: bool,
     inspector_tab: InspectorTab,
     inspector_tab_focus: [FocusHandle; InspectorTab::ALL.len()],
+    right_wb: right_workbench::RightWorkbench,
     last_viewport_width: f32,
     diff_fullscreen: bool,
     nav_history: Vec<NavEntry>,
@@ -450,7 +454,6 @@ pub struct TukaApp {
     selected_diff_path: String,
     selected_diff: Option<WorkspaceGitDiff>,
     diff_loading: bool,
-    diff_request: u64,
     project_edit_id: String,
     pending_project_name: Option<String>,
     project_roots: Vec<String>,
@@ -808,7 +811,7 @@ impl TukaApp {
         let skipped_update_version = preferences.skipped_update_version.clone();
         let pending_restore_project =
             (!preferences.last_project_id.is_empty()).then(|| preferences.last_project_id.clone());
-        let app = Self {
+        let mut app = Self {
             picker: None,
             instances: Default::default(),
             restored_questions: Default::default(),
@@ -852,6 +855,7 @@ impl TukaApp {
             inspector_visible: false,
             inspector_tab: InspectorTab::Changes,
             inspector_tab_focus: InspectorTab::ALL.map(|_| cx.focus_handle()),
+            right_wb: right_workbench::RightWorkbench::new(window, cx),
             last_viewport_width: 1360.0,
             diff_fullscreen: false,
             nav_history: vec![NavEntry::Home {
@@ -958,7 +962,6 @@ impl TukaApp {
             selected_diff_path: String::new(),
             selected_diff: None,
             diff_loading: false,
-            diff_request: 0,
             project_edit_id: String::new(),
             pending_project_name: None,
             project_roots: Vec::new(),
@@ -1032,6 +1035,20 @@ impl TukaApp {
         };
 
         CopyFeedback::register(cx.entity().downgrade(), cx);
+        let window_id = window.window_handle().window_id();
+        let md_owner = cx.entity().downgrade();
+        crate::ui::markdown_view::MarkdownLinkHandlers::register(
+            window_id,
+            Rc::new(move |path, _window, cx| {
+                let _ = md_owner.update(cx, |this, cx| {
+                    this.open_markdown_preview_tab(path, cx);
+                });
+            }),
+            cx,
+        );
+        app._subscriptions.push(cx.on_release(move |_, cx| {
+            crate::ui::markdown_view::MarkdownLinkHandlers::unregister(window_id, cx);
+        }));
         app.composer_input.focus_handle(cx).focus(window, cx);
         app
     }
@@ -1193,6 +1210,7 @@ impl TukaApp {
     fn current_preferences(&self, window: &Window) -> DesktopPreferences {
         let mut next = self.preferences.clone();
         next.dark = self.is_dark;
+        next.right_workbench_ratio = self.effective_workbench_ratio();
         next.ui_scale_pct = self.ui_scale_pct;
         next.ui_text_smoothing = self.ui_text_smoothing;
         next.conversation_steps_mode = self.conversation_steps_mode;
@@ -1947,11 +1965,18 @@ impl TukaApp {
             .image_viewer
             .as_ref()
             .is_some_and(|v| v.gallery_source == ImageGallerySource::Subagent);
-        let subagent_scope = if self.inspector_visible {
-            self.selected_agent
-                .as_ref()
-                .filter(|(sid, _, _)| sid == &self.current_vm.session_id)
-                .cloned()
+        let subagent_scope = if self.right_wb.workbench_open {
+            self.right_wb.active_tab().and_then(|tab| match &tab.kind {
+                right_workbench::WorkbenchTabKind::Subagent {
+                    session_id,
+                    invocation_id,
+                    call_id,
+                    ..
+                } if session_id == &self.current_vm.session_id => {
+                    Some((session_id.clone(), invocation_id.clone(), call_id.clone()))
+                }
+                _ => None,
+            })
         } else {
             None
         };
@@ -2412,6 +2437,12 @@ impl TukaApp {
                     && (this.running_sessions.contains(&session_id)
                         || this.pending_questions.contains_key(&session_id))
                 {
+                    if detail.side_chat.is_some() {
+                        this.running_sessions.remove(&session_id);
+                        this.refresh_side_chats(cx);
+                        cx.notify();
+                        return;
+                    }
                     let session = detail.session;
                     this.active_session_cache.insert(
                         session_id.clone(),
@@ -3505,22 +3536,38 @@ impl TukaApp {
                             changed = true;
                         }
                         "run_started" => {
+                            let parent_sid = evt
+                                .payload
+                                .get("parentSessionId")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
                             if let Some(sid) = evt.payload.get("sessionId").and_then(|v| v.as_str())
                             {
-                                if evt.payload["source"] == "manual_compaction" {
-                                    this.compacting_sessions.remove(sid);
-                                }
-                                this.run_notices.remove(sid);
-                                this.running_sessions.insert(sid.to_string());
-                                this.ensure_active_session_metadata(sid.to_string(), cx);
-                                if this.current_vm.session_id == sid
-                                    && !this.current_vm.running
-                                    && !this.session_loading
-                                {
-                                    this.attach_running_session_stream(sid.to_string(), cx);
+                                if !parent_sid.is_empty() {
+                                    for st in this.right_wb.side_chat_tabs.values_mut() {
+                                        if st.session_id.as_deref() == Some(sid) {
+                                            st.running = true;
+                                        }
+                                    }
+                                    if parent_sid == this.current_vm.session_id {
+                                        this.refresh_side_chats(cx);
+                                    }
+                                } else {
+                                    if evt.payload["source"] == "manual_compaction" {
+                                        this.compacting_sessions.remove(sid);
+                                    }
+                                    this.run_notices.remove(sid);
+                                    this.running_sessions.insert(sid.to_string());
+                                    this.ensure_active_session_metadata(sid.to_string(), cx);
+                                    if this.current_vm.session_id == sid
+                                        && !this.current_vm.running
+                                        && !this.session_loading
+                                    {
+                                        this.attach_running_session_stream(sid.to_string(), cx);
+                                    }
+                                    this.refresh_sessions_if_visible(cx);
                                 }
                             }
-                            this.refresh_sessions_if_visible(cx);
                             changed = true;
                         }
                         "session_title_updated" => {
@@ -3539,64 +3586,121 @@ impl TukaApp {
                             this.refresh_sessions_if_visible(cx);
                             changed = true;
                         }
+                        "side_chat_created" => {
+                            if evt
+                                .payload
+                                .get("parentSessionId")
+                                .and_then(|v| v.as_str())
+                                == Some(this.current_vm.session_id.as_str())
+                            {
+                                this.refresh_side_chats(cx);
+                                changed = true;
+                            }
+                        }
                         "session_deleted" => {
+                            let is_side_chat = evt
+                                .payload
+                                .get("parentSessionId")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|s| !s.is_empty());
                             if let Some(sid) = evt.payload.get("sessionId").and_then(|v| v.as_str())
                             {
                                 this.deleting_sessions.remove(sid);
-                                this.remove_session_locally(sid, cx);
+                                if is_side_chat {
+                                    this.right_wb.side_chats.retain(|s| s.id != sid);
+                                    this.right_wb.side_chat_tabs.remove(sid);
+                                    this.right_wb.tabs.retain(|t| {
+                                        !matches!(&t.kind, right_workbench::WorkbenchTabKind::SideChat { key } if key == sid)
+                                    });
+                                } else {
+                                    this.remove_session_locally(sid, cx);
+                                }
                             }
-                            this.refresh_sessions_if_visible(cx);
+                            if evt
+                                .payload
+                                .get("parentSessionId")
+                                .and_then(|v| v.as_str())
+                                == Some(this.current_vm.session_id.as_str())
+                            {
+                                this.refresh_side_chats(cx);
+                            }
+                            if !is_side_chat {
+                                this.refresh_sessions_if_visible(cx);
+                            }
                             changed = true;
                         }
                         "run_finished" | "session_updated" => {
-                            if let Some(sid) = evt.payload.get("sessionId").and_then(|v| v.as_str())
-                            {
-                                this.running_sessions.remove(sid);
-                                if evt.event_type == "run_finished" {
-                                    this.cancelling_sessions.remove(sid);
-                                    this.pending_steers.remove(sid);
-                                    this.action_banners.retain(|(_, action)| {
-                                        !matches!(action, BannerAction::Reply(session) if session == sid)
-                                    });
-                                    let (failed, error) = run_finished_error(&evt.payload);
-                                    let manual = evt.payload["source"] == "manual_compaction";
-                                    if manual {
-                                        this.compacting_sessions.remove(sid);
+                            let side_parent = evt
+                                .payload
+                                .get("parentSessionId")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty());
+                            if let Some(parent_id) = side_parent {
+                                if let Some(sid) = evt.payload.get("sessionId").and_then(|v| v.as_str())
+                                {
+                                    if let Some(st) = this.right_wb.side_chat_tabs.get_mut(sid)
+                                        && evt.event_type == "run_finished"
+                                        && !st.running
+                                    {
+                                        // Only reload from global event when no local SSE stream owns this run;
+                                        // otherwise let the local stream finish so errors aren't preempted.
+                                        this.load_side_chat_detail(sid, cx);
                                     }
-                                    if !failed || manual {
-                                        this.send_next_queued_message(sid.to_string(), cx);
-                                    }
-                                    if let Some(old) = this.pending_questions.remove(sid) {
-                                        this.question_drafts.remove(&old.request_id);
-                                    }
-                                    if let Some(error) = error.filter(|e| failed && !e.message.trim().is_empty()) {
-                                        this.run_notices
-                                            .entry(sid.to_string())
-                                            .or_insert(error.message);
-                                    }
-                                    if this.current_vm.session_id == sid && !this.session_loading {
-                                        this.current_vm.running = false;
-                                        if !failed || manual {
-                                            this.reload_session(sid.to_string(), None, cx);
+                                }
+                                if parent_id == this.current_vm.session_id {
+                                    this.refresh_side_chats(cx);
+                                }
+                                changed = true;
+                            } else {
+                                if let Some(sid) = evt.payload.get("sessionId").and_then(|v| v.as_str())
+                                {
+                                    this.running_sessions.remove(sid);
+                                    if evt.event_type == "run_finished" {
+                                        this.cancelling_sessions.remove(sid);
+                                        this.pending_steers.remove(sid);
+                                        this.action_banners.retain(|(_, action)| {
+                                            !matches!(action, BannerAction::Reply(session) if session == sid)
+                                        });
+                                        let (failed, error) = run_finished_error(&evt.payload);
+                                        let manual = evt.payload["source"] == "manual_compaction";
+                                        if manual {
+                                            this.compacting_sessions.remove(sid);
                                         }
+                                        if !failed || manual {
+                                            this.send_next_queued_message(sid.to_string(), cx);
+                                        }
+                                        if let Some(old) = this.pending_questions.remove(sid) {
+                                            this.question_drafts.remove(&old.request_id);
+                                        }
+                                        if let Some(error) = error.filter(|e| failed && !e.message.trim().is_empty()) {
+                                            this.run_notices
+                                                .entry(sid.to_string())
+                                                .or_insert(error.message);
+                                        }
+                                        if this.current_vm.session_id == sid && !this.session_loading {
+                                            this.current_vm.running = false;
+                                            if !failed || manual {
+                                                this.reload_session(sid.to_string(), None, cx);
+                                            }
+                                        }
+                                    } else if this.current_vm.session_id == sid
+                                        && !this.current_vm.running
+                                        && !this.session_loading
+                                    {
+                                        this.reload_session(sid.to_string(), None, cx);
                                     }
-                                } else if this.current_vm.session_id == sid
-                                    && !this.current_vm.running
-                                    && !this.session_loading
-                                {
-                                    this.reload_session(sid.to_string(), None, cx);
+                                    if !this.running_sessions.contains(sid)
+                                        && !this.pending_questions.contains_key(sid)
+                                    {
+                                        this.active_session_cache.remove(sid);
+                                        this.active_meta_inflight.remove(sid);
+                                        this.archived_active_sessions.remove(sid);
+                                    }
                                 }
-                                if !this.running_sessions.contains(sid)
-                                    && !this.pending_questions.contains_key(sid)
-                                {
-                                    this.active_session_cache.remove(sid);
-                                    this.active_meta_inflight.remove(sid);
-                                    this.archived_active_sessions.remove(sid);
-                                }
+                                this.refresh_sessions_if_visible(cx);
+                                this.refresh_git_status_if_visible(cx);
+                                changed = true;
                             }
-                            this.refresh_sessions_if_visible(cx);
-                            this.refresh_git_status_if_visible(cx);
-                            changed = true;
                         }
                         "run_steered" => {
                             if let Some(raw_s) = evt.payload.get("steer")
@@ -3641,29 +3745,38 @@ impl TukaApp {
                             }
                         }
                         "user_question_requested" => {
-                            if let Some(raw_q) = evt.payload.get("question")
+                            let is_side_chat = evt
+                                .payload
+                                .get("parentSessionId")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|s| !s.is_empty());
+                            if !is_side_chat
+                                && let Some(raw_q) = evt.payload.get("question")
                                 && let Ok(pq) =
                                     serde_json::from_value::<PendingQuestion>(raw_q.clone())
-                                {
-                                    let sid = pq.session_id.clone();
-                                    this.pending_questions.insert(sid.clone(), pq);
-                                    this.ensure_active_session_metadata(sid.clone(), cx);
-                                    changed = true;
-                                    // sync_question_draft consumes this before banners
-                                    // render if the question is actually on screen.
-                                    let title = this
-                                        .task_lists
-                                        .values()
-                                        .flat_map(|tasks| &tasks.page.sessions)
-                                        .find(|s| s.id == sid)
-                                        .map(|s| s.title.as_str())
-                                        .filter(|t| !t.trim().is_empty())
-                                        .unwrap_or("后台任务");
-                                    this.queue_action_banner(
-                                        format!("任务「{title}」正在等待你的回复"),
-                                        BannerAction::Reply(sid),
-                                    );
-                                }
+                                && !this.right_wb.side_chat_tabs.values().any(|st| {
+                                    st.session_id.as_deref() == Some(pq.session_id.as_str())
+                                })
+                            {
+                                let sid = pq.session_id.clone();
+                                this.pending_questions.insert(sid.clone(), pq);
+                                this.ensure_active_session_metadata(sid.clone(), cx);
+                                changed = true;
+                                // sync_question_draft consumes this before banners
+                                // render if the question is actually on screen.
+                                let title = this
+                                    .task_lists
+                                    .values()
+                                    .flat_map(|tasks| &tasks.page.sessions)
+                                    .find(|s| s.id == sid)
+                                    .map(|s| s.title.as_str())
+                                    .filter(|t| !t.trim().is_empty())
+                                    .unwrap_or("后台任务");
+                                this.queue_action_banner(
+                                    format!("任务「{title}」正在等待你的回复"),
+                                    BannerAction::Reply(sid),
+                                );
+                            }
                         }
                         "user_question_resolved" => {
                             let sid = evt
@@ -5092,6 +5205,22 @@ impl TukaApp {
                 this.loading_session_id = None;
                 match result {
                     Ok(Ok((detail, vm))) => {
+                        if let Some(side_info) = detail.side_chat.as_ref()
+                            && !side_info.parent_session_id.is_empty()
+                        {
+                            // Never render a side chat as a main conversation; route to its parent instead.
+                            let parent_id = side_info.parent_session_id.clone();
+                            if this.current_vm.session_id != parent_id {
+                                this.load_session(parent_id, cx);
+                            } else {
+                                this.refresh_side_chats(cx);
+                                this.right_wb.overview_open = true;
+                                this.sync_inspector_visible_compat();
+                            }
+                            this.set_banner("该会话为侧边会话，请在右侧概览中打开", false, cx);
+                            cx.notify();
+                            return "redirected-side-chat";
+                        }
                         let sid = detail.session.id.clone();
                         let is_running = detail.running;
                         this.banner_message = None;
@@ -6222,16 +6351,7 @@ impl TukaApp {
     /// Computes responsive `(sidebar_width, inspector_width, agent_detail_width)` from the
     /// current viewport width so the central conversation pane always retains generous width.
     fn pane_widths(&self) -> (f32, f32, f32) {
-        let vw = self.last_viewport_width.max(960.0);
-        if vw >= 1440.0 {
-            (276.0, 356.0, 420.0)
-        } else if vw >= 1160.0 {
-            (252.0, 324.0, 368.0)
-        } else {
-            let insp = (vw * 0.36).clamp(284.0, 324.0);
-            let agent = (vw * 0.39).clamp(304.0, 356.0);
-            (236.0, insp, agent)
-        }
+        self.right_pane_widths()
     }
 
     fn is_compact_viewport(&self) -> bool {
@@ -6245,6 +6365,7 @@ impl TukaApp {
         }
     }
 
+    #[allow(dead_code)]
     fn toggle_inspector_responsive(&mut self) {
         let mut state = RightSidebarState {
             on_chat_page: self.active_page == ActivePage::Chat,
@@ -6400,6 +6521,19 @@ impl TukaApp {
             cx.stop_propagation();
             return;
         }
+        if self.right_wb.overview_open && self.right_wb.workbench_open {
+            self.right_wb.overview_open = false;
+            self.sync_inspector_visible_compat();
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if self.right_wb.workbench_expanded {
+            self.right_wb.workbench_expanded = false;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if self.image_viewer.is_none()
             && !window.has_active_dialog(cx)
             && !self.search_visible
@@ -6412,7 +6546,7 @@ impl TukaApp {
             self.image_viewer.is_some() || window.has_active_dialog(cx),
             self.diff_fullscreen || self.search_visible || self.active_page != ActivePage::Chat,
             TextSelection::has_selection(window, cx),
-            false,
+            self.right_wb.workbench_open || self.right_wb.overview_open,
             self.pending_questions
                 .contains_key(&self.current_vm.session_id),
             self.current_vm.running,
@@ -6427,7 +6561,7 @@ impl TukaApp {
             EscapeAction::Page => self.return_to_chat(window, cx),
             EscapeAction::Selection => TextSelection::clear(window, cx),
             EscapeAction::Inspector => {
-                self.close_inspector();
+                self.close_right_panes(cx);
                 self.restore_focus_after_inspector_hide(window, cx);
             }
             EscapeAction::Question => self.focus_handle.focus(window, cx),
@@ -9250,18 +9384,12 @@ impl TukaApp {
                 }
                 this.git_loading = false;
                 if let Ok(Ok(status)) = result {
-                    let active_diff_exists = !this.selected_diff_path.is_empty()
-                        && status
-                            .files
-                            .iter()
-                            .any(|f| f.path == this.selected_diff_path);
                     this.git_status = status;
-                    if active_diff_exists {
-                        let p = this.selected_diff_path.clone();
-                        this.load_file_diff(p, cx);
-                    } else if !this.selected_diff_path.is_empty() {
-                        this.selected_diff_path.clear();
-                        this.selected_diff = None;
+                    if let Some(right_workbench::WorkbenchTabKind::GitDiff {
+                        repo_root, path, ..
+                    }) = this.right_wb.active_tab().map(|t| t.kind.clone())
+                    {
+                        this.fetch_git_diff_for_tab(repo_root, path, cx);
                     }
                 }
                 cx.notify();
@@ -9275,71 +9403,51 @@ impl TukaApp {
         if cleaned.is_empty() {
             return;
         }
-        // Normalize absolute path inside git root down to repo-relative path when possible.
-        let rel = if !self.git_status.root.is_empty() {
-            let root_norm = self
-                .git_status
-                .root
-                .replace('\\', "/")
-                .trim_end_matches('/')
-                .to_string();
-            let cleaned_norm = cleaned.replace('\\', "/");
+        let cleaned_norm = cleaned.replace('\\', "/");
+        let strip_root = |root: &str| -> Option<String> {
+            let root_norm = root.replace('\\', "/").trim_end_matches('/').to_string();
+            if root_norm.is_empty() {
+                return None;
+            }
             let prefix = format!("{root_norm}/");
             #[cfg(target_os = "windows")]
-            let stripped = if cleaned_norm
+            if cleaned_norm
                 .to_ascii_lowercase()
                 .starts_with(&prefix.to_ascii_lowercase())
             {
-                Some(cleaned_norm[prefix.len()..].to_string())
-            } else {
-                None
-            };
+                return Some(cleaned_norm[prefix.len()..].to_string());
+            }
             #[cfg(not(target_os = "windows"))]
-            let stripped = cleaned_norm.strip_prefix(&prefix).map(ToString::to_string);
-            stripped.unwrap_or(cleaned_norm)
-        } else {
-            cleaned.replace('\\', "/")
+            if let Some(rest) = cleaned_norm.strip_prefix(&prefix) {
+                return Some(rest.to_string());
+            }
+            None
         };
 
-        self.inspector_visible = true;
-        self.selected_agent = None;
-        self.inspector_tab = InspectorTab::Changes;
-        self.selected_diff_path = rel.clone();
-        self.diff_loading = true;
-        self.diff_request += 1;
-        let request = self.diff_request;
-        let api = self.api.clone();
-        let rt = self.rt.clone();
-        let project = self.selected_project.clone();
-        let session = self.current_vm.session_id.clone();
-        cx.notify();
-
-        cx.spawn(async move |this, cx| {
-            let result = rt
-                .spawn(async move { api.workspace_git_diff(&project, &session, &rel).await })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                if this.diff_request != request {
-                    return;
-                }
-                this.diff_loading = false;
-                match result {
-                    Ok(Ok(diff)) => {
-                        this.selected_diff = Some(diff);
-                    }
-                    Ok(Err(err)) => {
-                        this.selected_diff = None;
-                        this.set_banner(format!("读取 Diff 失败：{err}"), true, cx);
-                    }
-                    Err(err) => {
-                        this.selected_diff = None;
-                        this.set_banner(format!("读取 Diff 失败：{err}"), true, cx);
+        let mut matched_repo = String::new();
+        let mut rel = cleaned_norm.clone();
+        for repo in &self.git_status.repos {
+            if let Some(stripped) = strip_root(&repo.root) {
+                matched_repo = repo.root.clone();
+                rel = stripped;
+                break;
+            }
+        }
+        if matched_repo.is_empty() {
+            if let Some(stripped) = strip_root(&self.git_status.root) {
+                matched_repo = self.git_status.root.clone();
+                rel = stripped;
+            } else {
+                // Match against repo file lists by relative path if a multi-repo workspace has the file.
+                for repo in &self.git_status.repos {
+                    if repo.files.iter().any(|f| f.path == rel) {
+                        matched_repo = repo.root.clone();
+                        break;
                     }
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+            }
+        }
+        self.open_git_diff_tab(matched_repo, rel, true, cx);
     }
 
     fn edit_project(&mut self, project: Option<Project>, _: &mut Window, cx: &mut Context<Self>) {
@@ -13507,15 +13615,8 @@ impl TukaApp {
             }),
             on_open_agent: Rc::new(move |inv, call, cx| {
                 agent_entity.update(cx, |app, cx| {
-                    let target = (app.current_vm.session_id.clone(), inv, call);
-                    if app.inspector_visible && app.selected_agent.as_ref() == Some(&target) {
-                        app.selected_agent = None;
-                        app.inspector_visible = false;
-                    } else {
-                        app.selected_agent = Some(target);
-                        app.open_inspector_responsive();
-                    }
-                    cx.notify();
+                    let sid = app.current_vm.session_id.clone();
+                    app.open_subagent_workbench_tab(sid, inv, call, cx);
                 })
             }),
             on_toggle_thinking: Rc::new(move |key, cx| {
@@ -13835,11 +13936,7 @@ impl TukaApp {
                         self.git_status.branch.clone()
                     })
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.open_inspector_responsive();
-                        this.selected_agent = None;
-                        this.inspector_tab = InspectorTab::Changes;
-                        this.refresh_git_status(cx);
-                        cx.notify();
+                        this.toggle_overview(cx);
                     })),
             );
         }
@@ -13853,10 +13950,7 @@ impl TukaApp {
                     .icon(Icon::new(IconName::FilePen).xsmall())
                     .label(format!("{touched_count} 个文件"))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.open_inspector_responsive();
-                        this.selected_agent = None;
-                        this.inspector_tab = InspectorTab::Touched;
-                        cx.notify();
+                        this.toggle_overview(cx);
                     })),
             );
         }
@@ -15681,29 +15775,29 @@ impl TukaApp {
             .min_h_0()
             .min_w_0()
             .items_start()
-            .overflow_hidden()
-            .child(if virtual_enabled() {
+            .overflow_hidden();
+
+        let hide_main_for_expand =
+            self.right_wb.workbench_open && self.right_wb.workbench_expanded;
+        if !hide_main_for_expand {
+            let main_el = if virtual_enabled() {
                 root.into_any_element()
             } else {
                 root.contain_text_selection("legacy-selection")
                     .into_any_element()
-            });
-
-        if self.inspector_visible {
-            if let Some((sid, inv, call)) = &self.selected_agent
-                && sid == &self.current_vm.session_id
-                && let Some(tc) = self
-                    .current_vm
-                    .turns
-                    .iter()
-                    .flat_map(|t| &t.tool_calls)
-                    .find(|t| &t.invocation_id == inv && &t.call_id == call)
-            {
-                workspace_row = workspace_row.child(self.render_subagent_detail_panel(tc, sid, cx));
-            } else {
-                workspace_row = workspace_row.child(self.chat_pane(ChatPane::Inspector, window, cx));
-            }
+            };
+            workspace_row = workspace_row.child(main_el);
         }
+
+        if self.right_wb.workbench_open {
+            workspace_row = workspace_row.child(self.render_right_workbench(window, cx));
+            if self.right_wb.overview_open {
+                workspace_row = workspace_row.child(self.render_overview_popover(cx));
+            }
+        } else if self.right_wb.overview_open {
+            workspace_row = workspace_row.child(self.render_overview_drawer(cx));
+        }
+        let workspace_row = self.attach_workbench_resize_tracker(workspace_row, cx);
         self.with_terminal(workspace_row.into_any_element(), window, cx)
     }
 
@@ -16720,48 +16814,25 @@ impl TukaApp {
             );
         }
 
-        let (_, _, agent_detail_w) = self.pane_widths();
         v_flex()
-            .w(px(agent_detail_w))
+            .flex_1()
+            .w_full()
             .h_full()
             .min_h_0()
-            .flex_shrink_0()
+            .min_w_0()
             .overflow_hidden()
-            .border_l_1()
-            .border_color(theme.border)
-            .bg(theme.sidebar)
+            .bg(theme.background)
             .child(
                 h_flex()
                     .px_3()
-                    .h(px(46.))
+                    .h(px(36.))
                     .flex_shrink_0()
                     .items_center()
                     .justify_between()
                     .gap_2()
                     .border_b_1()
                     .border_color(theme.border.opacity(0.75))
-                    .child(header_left)
-                    .child(
-                        Button::new("close-agent")
-                            .ghost()
-                            .xsmall()
-                            .icon(Icon::new(IconName::X).xsmall())
-                            .tooltip(if cfg!(target_os = "macos") {
-                                "关闭子代理详情 (⌘⇧B / Esc)"
-                            } else {
-                                "关闭子代理详情 (Ctrl+Shift+B / Esc)"
-                            })
-                            .accessibility_label(if cfg!(target_os = "macos") {
-                                "关闭子代理详情，快捷键 Command Shift B 或 Esc"
-                            } else {
-                                "关闭子代理详情，快捷键 Ctrl Shift B 或 Esc"
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.close_inspector();
-                                this.restore_focus_after_inspector_hide(window, cx);
-                                cx.notify();
-                            })),
-                    ),
+                    .child(header_left),
             )
             .child(
                 div()
@@ -16805,7 +16876,6 @@ impl TukaApp {
         let in_session =
             self.active_page == ActivePage::Chat && !self.current_vm.session_id.is_empty();
         let export_sid = self.current_vm.session_id.clone();
-        let inspector_open = self.inspector_visible;
         let chatgpt_account_badge = resolve_session_chatgpt_account_badge(
             in_session,
             &self.current_vm.model,
@@ -17009,9 +17079,6 @@ impl TukaApp {
         );
 
         let mut right_cluster = h_flex().items_center().gap_1().flex_shrink_0();
-        if self.active_page == ActivePage::Chat {
-            right_cluster = right_cluster.child(self.terminal_toggle(cx));
-        }
         if let Some(chatgpt_account) = chatgpt_account_badge {
             right_cluster = right_cluster.child(
                 div()
@@ -17030,93 +17097,7 @@ impl TukaApp {
             ));
         }
         if self.active_page == ActivePage::Chat {
-            let insp_tooltip = match (self.inspector_visible, cfg!(target_os = "macos")) {
-                (true, true) => "收起右侧边栏 (⌘⌥B) · 关闭 (⌘⇧B)",
-                (false, true) => "展开右侧边栏 (⌘⌥B)",
-                (true, false) => "收起右侧边栏 (Ctrl+Alt+B) · 关闭 (Ctrl+Shift+B)",
-                (false, false) => "展开右侧边栏 (Ctrl+Alt+B)",
-            };
-            let mut insp_btn = h_flex()
-                .id("top-toggle-inspector")
-                .accessibility_id("tuka.chat.toggle-inspector")
-                .role(Role::Button)
-                .aria_label(match (self.inspector_visible, cfg!(target_os = "macos")) {
-                    (true, true) => "收起右侧边栏，快捷键 Command Option B",
-                    (false, true) => "展开右侧边栏，快捷键 Command Option B",
-                    (true, false) => "收起右侧边栏，快捷键 Ctrl Alt B",
-                    (false, false) => "展开右侧边栏，快捷键 Ctrl Alt B",
-                })
-                .aria_expanded(self.inspector_visible)
-                .focusable()
-                .tab_stop(true)
-                .tooltip(move |window, cx| Tooltip::new(insp_tooltip).build(window, cx))
-                .h(px(28.))
-                .px_2p5()
-                .gap_1p5()
-                .items_center()
-                .rounded(px(8.))
-                .border_1()
-                .border_color(if self.inspector_visible {
-                    card_border
-                } else {
-                    theme.transparent
-                })
-                .bg(if self.inspector_visible {
-                    theme.popover
-                } else {
-                    theme.transparent
-                })
-                .focus_visible(move |s| s.border_color(ring))
-                .hover(move |s| {
-                    if inspector_open {
-                        s.bg(theme.popover).border_color(hover_border)
-                    } else {
-                        s.bg(theme.popover.opacity(0.7)).border_color(card_border)
-                    }
-                })
-                .cursor_pointer()
-                .text_size(typography::CHROME_LABEL)
-                .font_medium()
-                .text_color(if self.inspector_visible {
-                    theme.foreground
-                } else {
-                    theme.muted_foreground
-                })
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.toggle_inspector_responsive();
-                    if !this.inspector_visible {
-                        this.restore_focus_after_inspector_hide(window, cx);
-                    }
-                    cx.notify();
-                }))
-                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                    if is_activation_key(event) {
-                        cx.stop_propagation();
-                        this.toggle_inspector_responsive();
-                        if !this.inspector_visible {
-                            this.restore_focus_after_inspector_hide(window, cx);
-                        }
-                        cx.notify();
-                    }
-                }))
-                .child(
-                    Icon::new(if self.inspector_visible {
-                        IconName::PanelRightClose
-                    } else {
-                        IconName::PanelRight
-                    })
-                    .xsmall()
-                    .text_color(if self.inspector_visible {
-                        theme.foreground
-                    } else {
-                        theme.muted_foreground
-                    }),
-                )
-                .child("检视器");
-            if self.inspector_visible {
-                insp_btn = insp_btn.shadow_xs();
-            }
-            right_cluster = right_cluster.child(insp_btn);
+            right_cluster = right_cluster.child(self.render_right_chrome_controls(cx));
         }
 
         let data_dir_for_menu = self.api.endpoint().data_dir;
@@ -19905,6 +19886,7 @@ enum ChatPane {
     Header,
     Navigation,
     Sidebar,
+    #[allow(dead_code)]
     Inspector,
     Composer,
 }
@@ -20326,7 +20308,8 @@ impl Render for TukaApp {
             .overflow_hidden()
             .pr_2()
             .pb_2();
-        if self.sidebar_visible {
+        self.sync_workbench_context(cx);
+        if self.sidebar_visible && !(self.right_wb.workbench_open && self.right_wb.workbench_expanded) {
             main_area = main_area.child(self.chat_pane(ChatPane::Sidebar, window, cx));
         } else {
             main_area = main_area.pl_2();
@@ -20360,14 +20343,39 @@ impl Render for TukaApp {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ToggleInspector, window, cx| {
-                this.toggle_inspector_responsive();
-                if !this.inspector_visible {
-                    this.restore_focus_after_inspector_hide(window, cx);
-                }
-                cx.notify();
+                this.toggle_workbench(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &ToggleOverview, _, cx| {
+                this.toggle_overview(cx);
+            }))
+            .on_action({
+                let side_owner = cx.weak_entity();
+                move |_: &NewSideChat, window, cx| {
+                    // Read selection BEFORE acquiring &mut TukaApp update lease so virtual-list
+                    // gap copy callbacks never re-enter TukaApp.
+                    let can_quote = side_owner
+                        .upgrade()
+                        .is_some_and(|e| e.read(cx).can_quote_selection(cx));
+                    let selected = if can_quote {
+                        let text = TextSelection::selected_text(window, cx);
+                        if !text.trim().is_empty() {
+                            TextSelection::clear(window, cx);
+                            Some(text)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(entity) = side_owner.upgrade() {
+                        entity.update(cx, |this, cx| {
+                            this.open_new_side_chat(selected, window, cx);
+                        });
+                    }
+                }
+            })
             .on_action(cx.listener(|this, _: &CloseInspector, window, cx| {
-                if this.close_inspector() {
+                if this.close_right_panes(cx) {
                     this.restore_focus_after_inspector_hide(window, cx);
                     cx.notify();
                 }
@@ -22272,6 +22280,7 @@ struct RightSidebarState {
 }
 
 impl RightSidebarState {
+    #[allow(dead_code)]
     fn toggle(&mut self) -> bool {
         if self.inspector_visible {
             self.inspector_visible = false;

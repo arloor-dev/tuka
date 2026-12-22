@@ -1,0 +1,3971 @@
+use super::*;
+use crate::markdown::incremental::IncrementalMarkdownDoc;
+use crate::state::session_vm::SessionViewModel;
+use crate::ui::markdown_view::{is_markdown_file_path, render_markdown_doc};
+use gpui::{Bounds, MouseMoveEvent, MouseUpEvent, Pixels, canvas};
+use std::cell::Cell;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum WorkbenchTabKind {
+    NewTab,
+    Markdown {
+        path: String,
+    },
+    PlanArtifact {
+        key: String,
+    },
+    SideChat {
+        key: String,
+    },
+    Terminal {
+        session_id: u64,
+    },
+    Subagent {
+        session_id: String,
+        invocation_id: String,
+        call_id: String,
+        is_browser: bool,
+    },
+    GitDiff {
+        repo_root: String,
+        path: String,
+        preview: bool,
+    },
+    Context,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct WorkbenchTab {
+    pub(super) id: String,
+    pub(super) title: String,
+    pub(super) kind: WorkbenchTabKind,
+}
+
+pub(super) struct MarkdownTabState {
+    pub(super) path: String,
+    pub(super) raw_text: String,
+    pub(super) markdown: IncrementalMarkdownDoc,
+    pub(super) source_mode: bool,
+    pub(super) loading: bool,
+    pub(super) error: Option<String>,
+    pub(super) request_gen: u64,
+}
+
+pub(super) struct PlanTabState {
+    pub(super) raw_text: String,
+    pub(super) markdown: IncrementalMarkdownDoc,
+    pub(super) note_open: bool,
+}
+
+pub(super) struct SideChatTabState {
+    pub(super) key: String,
+    pub(super) session_id: Option<String>,
+    pub(super) parent_session_id: String,
+    pub(super) title: String,
+    pub(super) fork_turn_count: i32,
+    pub(super) vm: SessionViewModel,
+    pub(super) composer: Entity<TextareaState>,
+    pub(super) _composer_sub: Subscription,
+    pub(super) pending_user_message: Option<String>,
+    pub(super) loading: bool,
+    pub(super) running: bool,
+    pub(super) cancelling: bool,
+    pub(super) error: Option<String>,
+    pub(super) request_gen: u64,
+}
+
+#[derive(Default)]
+pub(super) struct DiffTabCache {
+    pub(super) loading: bool,
+    pub(super) diff: Option<WorkspaceGitDiff>,
+    pub(super) error: Option<String>,
+    pub(super) request_gen: u64,
+}
+
+pub(super) struct RightWorkbench {
+    pub(super) overview_open: bool,
+    pub(super) workbench_open: bool,
+    pub(super) workbench_expanded: bool,
+    pub(super) width_ratio: Option<f32>,
+    pub(super) dragging: bool,
+    pub(super) shell_area: Rc<Cell<Bounds<Pixels>>>,
+    pub(super) tabs: Vec<WorkbenchTab>,
+    pub(super) active_tab_id: Option<String>,
+    pub(super) tab_bar_scroll: ScrollHandle,
+    pub(super) next_tab_seq: u64,
+    pub(super) collapsed_git_repos: HashSet<String>,
+    pub(super) project_scope: String,
+    pub(super) side_chats_parent: String,
+    pub(super) side_chats: Vec<SideChatListItem>,
+    pub(super) side_chats_loading: bool,
+    pub(super) side_chats_request: u64,
+    pub(super) side_chat_tabs: HashMap<String, SideChatTabState>,
+    pub(super) markdown_tabs: HashMap<String, MarkdownTabState>,
+    pub(super) plan_tabs: HashMap<String, PlanTabState>,
+    pub(super) diff_cache: HashMap<(String, String), DiffTabCache>,
+    pub(super) new_tab_search: Entity<TextareaState>,
+    pub(super) quick_files: Vec<WorkspaceFileEntry>,
+    pub(super) quick_files_query: String,
+    pub(super) quick_files_loading: bool,
+    pub(super) quick_files_request: u64,
+}
+
+impl RightWorkbench {
+    pub(super) fn new(window: &mut Window, cx: &mut Context<TukaApp>) -> Self {
+        let new_tab_search = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("搜索工作区文件（支持 .md 预览）…")
+                .auto_grow(1, 1)
+                .submit_on_enter(true)
+        });
+        Self {
+            overview_open: false,
+            workbench_open: false,
+            workbench_expanded: false,
+            width_ratio: None,
+            dragging: false,
+            shell_area: Rc::new(Cell::new(Bounds::default())),
+            tabs: Vec::new(),
+            active_tab_id: None,
+            tab_bar_scroll: ScrollHandle::new(),
+            next_tab_seq: 1,
+            collapsed_git_repos: HashSet::new(),
+            project_scope: String::new(),
+            side_chats_parent: String::new(),
+            side_chats: Vec::new(),
+            side_chats_loading: false,
+            side_chats_request: 0,
+            side_chat_tabs: HashMap::new(),
+            markdown_tabs: HashMap::new(),
+            plan_tabs: HashMap::new(),
+            diff_cache: HashMap::new(),
+            new_tab_search,
+            quick_files: Vec::new(),
+            quick_files_query: String::new(),
+            quick_files_loading: false,
+            quick_files_request: 0,
+        }
+    }
+
+    fn alloc_tab_id(&mut self, prefix: &str) -> String {
+        let seq = self.next_tab_seq;
+        self.next_tab_seq += 1;
+        format!("wb-{prefix}-{seq}")
+    }
+
+    pub(super) fn active_tab(&self) -> Option<&WorkbenchTab> {
+        let id = self.active_tab_id.as_deref()?;
+        self.tabs.iter().find(|t| t.id == id)
+    }
+
+    pub(super) fn active_terminal_tab_id(&self) -> Option<u64> {
+        match self.active_tab()?.kind {
+            WorkbenchTabKind::Terminal { session_id } => Some(session_id),
+            _ => None,
+        }
+    }
+
+    pub(super) fn active_side_chat_key(&self) -> Option<String> {
+        match &self.active_tab()?.kind {
+            WorkbenchTabKind::SideChat { key } => Some(key.clone()),
+            _ => None,
+        }
+    }
+}
+
+fn normalized_git_repos(status: &WorkspaceGitStatus) -> Vec<GitRepoStatus> {
+    if !status.repos.is_empty() {
+        return status.repos.clone();
+    }
+    if !status.is_repo {
+        return Vec::new();
+    }
+    let name = Path::new(&status.root)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("当前仓库")
+        .to_string();
+    vec![GitRepoStatus {
+        name,
+        root: status.root.clone(),
+        branch: status.branch.clone(),
+        dirty: !status.files.is_empty(),
+        ahead: status.ahead,
+        behind: status.behind,
+        files: status.files.clone(),
+        total_added: status.total_added,
+        total_removed: status.total_removed,
+        error: status.error.clone(),
+    }]
+}
+
+fn short_file_name(path: &str) -> String {
+    let cleaned = path.replace('\\', "/");
+    cleaned
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(path)
+        .to_string()
+}
+
+fn format_blockquote(selected: &str) -> String {
+    let mut out = String::new();
+    for line in selected.trim_matches(['\r', '\n']).lines() {
+        out.push('>');
+        if !line.is_empty() {
+            out.push(' ');
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out.push('\n');
+    out
+}
+
+impl TukaApp {
+    pub(super) fn effective_workbench_ratio(&self) -> f32 {
+        self.right_wb
+            .width_ratio
+            .unwrap_or(self.preferences.right_workbench_ratio)
+            .clamp(0.30, 0.72)
+    }
+
+    /// Computes responsive `(sidebar_width, overview_drawer_width, workbench_width)`.
+    pub(super) fn right_pane_widths(&self) -> (f32, f32, f32) {
+        let vw = self.last_viewport_width.max(960.0);
+        let ratio = self.effective_workbench_ratio();
+        if vw >= 1600.0 {
+            let sidebar = 264.0;
+            let avail = if self.sidebar_visible {
+                (vw - sidebar).max(700.0)
+            } else {
+                vw
+            };
+            let wb = (avail * ratio).clamp(540.0, (avail - 460.0).max(540.0));
+            (sidebar, 340.0, wb)
+        } else if vw >= 1280.0 {
+            let sidebar = 248.0;
+            let avail = if self.sidebar_visible {
+                (vw - sidebar).max(600.0)
+            } else {
+                vw
+            };
+            let wb = (avail * ratio).clamp(480.0, (avail - 420.0).max(480.0));
+            (sidebar, 332.0, wb)
+        } else {
+            let sidebar = 236.0;
+            let avail = if self.sidebar_visible {
+                (vw - sidebar).max(600.0)
+            } else {
+                vw
+            };
+            let wb = (avail * ratio.max(0.48)).clamp(360.0, (avail - 360.0).max(360.0));
+            (sidebar, 320.0, wb)
+        }
+    }
+
+    pub(super) fn sync_inspector_visible_compat(&mut self) {
+        self.inspector_visible = self.right_wb.workbench_open || self.right_wb.overview_open;
+    }
+
+    pub(super) fn ensure_workbench_responsive(&mut self) {
+        self.right_wb.workbench_open = true;
+        self.right_wb.overview_open = false;
+        let vw = self.last_viewport_width;
+        if vw > 0.0 && vw < 1260.0 {
+            self.sidebar_visible = false;
+        }
+        self.sync_inspector_visible_compat();
+    }
+
+    pub(super) fn toggle_overview(&mut self, cx: &mut Context<Self>) {
+        if self.active_page != ActivePage::Chat {
+            return;
+        }
+        self.right_wb.overview_open = !self.right_wb.overview_open;
+        if self.right_wb.overview_open {
+            if !self.right_wb.workbench_open && self.is_compact_viewport() {
+                self.sidebar_visible = false;
+            }
+            self.refresh_git_status(cx);
+            self.refresh_side_chats(cx);
+        }
+        self.sync_inspector_visible_compat();
+        cx.notify();
+    }
+
+    pub(super) fn toggle_workbench(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_page != ActivePage::Chat {
+            return;
+        }
+        if self.right_wb.workbench_open {
+            self.right_wb.workbench_open = false;
+            self.right_wb.workbench_expanded = false;
+            self.right_wb.overview_open = false;
+            self.terminal.detach(cx);
+            self.sync_inspector_visible_compat();
+            self.restore_focus_after_inspector_hide(window, cx);
+        } else {
+            self.ensure_workbench_responsive();
+            if self.right_wb.tabs.is_empty() {
+                self.open_new_workbench_tab(window, cx);
+                return;
+            }
+            if let Some(WorkbenchTabKind::Terminal { session_id }) =
+                self.right_wb.active_tab().map(|t| t.kind.clone())
+            {
+                if let (Some(m), Ok(r)) = (Self::terminal_manager(cx), self.terminal_route()) {
+                    let g = r.group.clone();
+                    let mut m = m.borrow_mut();
+                    if m.get(session_id).is_some_and(|s| !s.closed() && s.group == g) {
+                        let l = m.layouts.entry(g).or_default();
+                        l.expanded = true;
+                        l.active = Some(session_id);
+                    }
+                }
+            }
+            self.refresh_git_status(cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn close_right_panes(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.right_wb.workbench_open
+            && !self.right_wb.overview_open
+            && !self.right_wb.workbench_expanded
+        {
+            return false;
+        }
+        self.right_wb.workbench_open = false;
+        self.right_wb.overview_open = false;
+        self.right_wb.workbench_expanded = false;
+        self.selected_agent = None;
+        self.diff_fullscreen = false;
+        self.terminal.detach(cx);
+        self.sync_inspector_visible_compat();
+        true
+    }
+
+    pub(super) fn scroll_active_workbench_tab_into_view(&self) {
+        if let Some(active_id) = self.right_wb.active_tab_id.as_deref()
+            && let Some(idx) = self.right_wb.tabs.iter().position(|t| t.id == active_id)
+        {
+            self.right_wb.tab_bar_scroll.scroll_to_item(idx);
+        }
+    }
+
+    pub(super) fn insert_or_replace_new_tab(&mut self, tab: WorkbenchTab) {
+        self.ensure_workbench_responsive();
+        if let Some(active_id) = self.right_wb.active_tab_id.clone()
+            && let Some(idx) = self.right_wb.tabs.iter().position(|t| t.id == active_id)
+            && matches!(self.right_wb.tabs[idx].kind, WorkbenchTabKind::NewTab)
+        {
+            let id = tab.id.clone();
+            self.right_wb.tabs[idx] = tab;
+            self.right_wb.active_tab_id = Some(id);
+            self.scroll_active_workbench_tab_into_view();
+            return;
+        }
+        let id = tab.id.clone();
+        self.right_wb.tabs.push(tab);
+        self.right_wb.active_tab_id = Some(id);
+        self.scroll_active_workbench_tab_into_view();
+    }
+
+    pub(super) fn open_new_workbench_tab(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_workbench_responsive();
+        if let Some(existing) = self
+            .right_wb
+            .tabs
+            .iter()
+            .find(|t| matches!(t.kind, WorkbenchTabKind::NewTab))
+        {
+            self.right_wb.active_tab_id = Some(existing.id.clone());
+        } else {
+            let id = self.right_wb.alloc_tab_id("new");
+            self.right_wb.tabs.push(WorkbenchTab {
+                id: id.clone(),
+                title: "新标签页".to_string(),
+                kind: WorkbenchTabKind::NewTab,
+            });
+            self.right_wb.active_tab_id = Some(id);
+        }
+        self.refresh_quick_files("", cx);
+        self.right_wb
+            .new_tab_search
+            .focus_handle(cx)
+            .focus(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn select_workbench_tab(
+        &mut self,
+        tab_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(kind) = self
+            .right_wb
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .map(|t| t.kind.clone())
+        else {
+            return;
+        };
+        self.right_wb.active_tab_id = Some(tab_id.to_string());
+        self.scroll_active_workbench_tab_into_view();
+        match kind {
+            WorkbenchTabKind::Terminal { session_id } => {
+                if let (Some(m), Ok(r)) = (Self::terminal_manager(cx), self.terminal_route()) {
+                    let g = r.group.clone();
+                    let mut m = m.borrow_mut();
+                    if m.get(session_id).is_some_and(|s| !s.closed() && s.group == g) {
+                        let l = m.layouts.entry(g).or_default();
+                        l.expanded = true;
+                        l.active = Some(session_id);
+                    }
+                }
+                self.terminal.focus = Some(session_id);
+            }
+            WorkbenchTabKind::SideChat { key } => {
+                self.terminal.detach(cx);
+                if let Some(st) = self.right_wb.side_chat_tabs.get(&key) {
+                    st.composer.focus_handle(cx).focus(window, cx);
+                }
+            }
+            WorkbenchTabKind::NewTab => {
+                self.terminal.detach(cx);
+                self.refresh_quick_files(&self.right_wb.quick_files_query.clone(), cx);
+            }
+            _ => {
+                self.terminal.detach(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn close_workbench_tab(
+        &mut self,
+        tab_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(idx) = self.right_wb.tabs.iter().position(|t| t.id == tab_id) else {
+            return;
+        };
+        let kind = self.right_wb.tabs[idx].kind.clone();
+        if let WorkbenchTabKind::Terminal { session_id } = kind {
+            // Delegate terminal close to existing foreground-job confirmation flow.
+            self.close_terminal_tab_from_workbench(session_id, window, cx);
+            return;
+        }
+        self.remove_workbench_tab_at(idx, window, cx);
+    }
+
+    pub(super) fn remove_workbench_tab_at(
+        &mut self,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if idx >= self.right_wb.tabs.len() {
+            return;
+        }
+        let removed = self.right_wb.tabs.remove(idx);
+        match &removed.kind {
+            WorkbenchTabKind::Markdown { path } => {
+                self.right_wb.markdown_tabs.remove(path);
+            }
+            WorkbenchTabKind::PlanArtifact { key } => {
+                self.right_wb.plan_tabs.remove(key);
+            }
+            WorkbenchTabKind::SideChat { key } => {
+                // Unsaved draft side chats are discarded cleanly on close;
+                // idle persisted side chats release their VM history so memory stays bounded.
+                if let Some(st) = self.right_wb.side_chat_tabs.get_mut(key) {
+                    if st.session_id.is_none() {
+                        self.right_wb.side_chat_tabs.remove(key);
+                    } else if !st.running {
+                        st.vm = SessionViewModel::default();
+                    }
+                }
+            }
+            WorkbenchTabKind::Subagent {
+                session_id,
+                invocation_id,
+                call_id,
+                ..
+            } => {
+                if self.selected_agent.as_ref()
+                    == Some(&(
+                        session_id.clone(),
+                        invocation_id.clone(),
+                        call_id.clone(),
+                    ))
+                {
+                    self.selected_agent = None;
+                }
+            }
+            _ => {}
+        }
+        if self.right_wb.tabs.is_empty() {
+            self.right_wb.active_tab_id = None;
+            self.right_wb.workbench_open = false;
+            self.right_wb.workbench_expanded = false;
+            self.terminal.detach(cx);
+            self.sync_inspector_visible_compat();
+            self.restore_focus_after_inspector_hide(window, cx);
+        } else if self.right_wb.active_tab_id.as_deref() == Some(&removed.id) {
+            let next_idx = idx.saturating_sub(1).min(self.right_wb.tabs.len() - 1);
+            let next_id = self.right_wb.tabs[next_idx].id.clone();
+            self.select_workbench_tab(&next_id, window, cx);
+            return;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn remove_terminal_workbench_tab(
+        &mut self,
+        session_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(idx) = self.right_wb.tabs.iter().position(|t| {
+            matches!(
+                t.kind,
+                WorkbenchTabKind::Terminal { session_id: sid } if sid == session_id
+            )
+        }) {
+            self.remove_workbench_tab_at(idx, window, cx);
+        }
+    }
+
+    pub(super) fn switch_workbench_tab_delta(
+        &mut self,
+        delta: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let len = self.right_wb.tabs.len();
+        if len <= 1 {
+            return;
+        }
+        let cur = self
+            .right_wb
+            .active_tab_id
+            .as_deref()
+            .and_then(|id| self.right_wb.tabs.iter().position(|t| t.id == id))
+            .unwrap_or(0);
+        let next = (cur as isize + delta).rem_euclid(len as isize) as usize;
+        let next_id = self.right_wb.tabs[next].id.clone();
+        self.select_workbench_tab(&next_id, window, cx);
+    }
+
+    // ==================== Quick Files Search ====================
+
+    pub(super) fn refresh_quick_files(&mut self, query: &str, cx: &mut Context<Self>) {
+        self.right_wb.quick_files_query = query.to_string();
+        self.right_wb.quick_files_request += 1;
+        let req_id = self.right_wb.quick_files_request;
+        self.right_wb.quick_files_loading = true;
+        let api = self.api.clone();
+        let rt = self.rt.clone();
+        let project = self.selected_project.clone();
+        let session = self.current_vm.session_id.clone();
+        let q = query.to_string();
+        let markdown_only = q.trim().is_empty();
+        cx.spawn(async move |this, cx| {
+            let result = rt
+                .spawn(async move {
+                    api.workspace_files(&project, &session, &q, markdown_only, 40)
+                        .await
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.right_wb.quick_files_request != req_id {
+                    return;
+                }
+                this.right_wb.quick_files_loading = false;
+                if let Ok(Ok(files)) = result {
+                    this.right_wb.quick_files = files;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // ==================== Markdown Preview Tab ====================
+
+    pub(super) fn open_markdown_preview_tab(
+        &mut self,
+        raw_path: String,
+        cx: &mut Context<Self>,
+    ) {
+        let path = raw_path
+            .split('#')
+            .next()
+            .unwrap_or(&raw_path)
+            .split('?')
+            .next()
+            .unwrap_or(&raw_path)
+            .trim()
+            .to_string();
+        if path.is_empty() {
+            return;
+        }
+        let title = short_file_name(&path);
+        if let Some(existing) = self.right_wb.tabs.iter().find(|t| {
+            matches!(&t.kind, WorkbenchTabKind::Markdown { path: p } if p == &path)
+        }) {
+            let id = existing.id.clone();
+            self.ensure_workbench_responsive();
+            self.right_wb.active_tab_id = Some(id);
+            self.reload_markdown_tab(&path, cx);
+            cx.notify();
+            return;
+        }
+        let tab_id = self.right_wb.alloc_tab_id("md");
+        self.right_wb.markdown_tabs.insert(
+            path.clone(),
+            MarkdownTabState {
+                path: path.clone(),
+                raw_text: String::new(),
+                markdown: IncrementalMarkdownDoc::from_complete(""),
+                source_mode: false,
+                loading: true,
+                error: None,
+                request_gen: 0,
+            },
+        );
+        self.insert_or_replace_new_tab(WorkbenchTab {
+            id: tab_id,
+            title,
+            kind: WorkbenchTabKind::Markdown { path: path.clone() },
+        });
+        self.reload_markdown_tab(&path, cx);
+        cx.notify();
+    }
+
+    pub(super) fn reload_markdown_tab(&mut self, path: &str, cx: &mut Context<Self>) {
+        let Some(entry) = self.right_wb.markdown_tabs.get_mut(path) else {
+            return;
+        };
+        entry.loading = true;
+        entry.error = None;
+        entry.request_gen += 1;
+        let req_gen = entry.request_gen;
+        let path_owned = path.to_string();
+        let api = self.api.clone();
+        let rt = self.rt.clone();
+        let project = self.selected_project.clone();
+        let session = self.current_vm.session_id.clone();
+
+        // Always load via daemon `/api/chat/workspace/file` for both local and remote
+        // instances so canonicalize, workspace-root, denied-dir, regular-file, and size
+        // security checks are uniformly enforced.
+        cx.spawn(async move |this, cx| {
+            let path_for_fetch = path_owned.clone();
+            let result = rt
+                .spawn(async move {
+                    api.read_workspace_file_text(&project, &session, &path_for_fetch)
+                        .await
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(entry) = this.right_wb.markdown_tabs.get_mut(&path_owned) else {
+                    return;
+                };
+                if entry.request_gen != req_gen {
+                    return;
+                }
+                entry.loading = false;
+                match result {
+                    Ok(Ok(text)) => {
+                        entry.markdown = IncrementalMarkdownDoc::from_complete(&text);
+                        entry.raw_text = text;
+                        entry.error = None;
+                    }
+                    Ok(Err(err)) => {
+                        entry.error = Some(err.to_string());
+                    }
+                    Err(err) => {
+                        entry.error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // ==================== Plan / Walkthrough Artifact Tab ====================
+
+    pub(super) fn open_plan_artifact_tab(&mut self, key: &str, cx: &mut Context<Self>) {
+        let artifacts = self.current_vm.work_artifacts();
+        let Some(doc) = artifacts.documents.iter().find(|d| d.key == key) else {
+            return;
+        };
+        let title = doc.title.to_string();
+        let raw_text = doc.markdown.to_string();
+        let markdown = IncrementalMarkdownDoc::from_complete(&raw_text);
+        self.right_wb.plan_tabs.insert(
+            key.to_string(),
+            PlanTabState {
+                raw_text,
+                markdown,
+                note_open: false,
+            },
+        );
+        if let Some(existing) = self.right_wb.tabs.iter().find(|t| {
+            matches!(&t.kind, WorkbenchTabKind::PlanArtifact { key: k } if k == key)
+        }) {
+            let id = existing.id.clone();
+            self.ensure_workbench_responsive();
+            self.right_wb.active_tab_id = Some(id);
+            cx.notify();
+            return;
+        }
+        let tab_id = self.right_wb.alloc_tab_id("plan");
+        self.insert_or_replace_new_tab(WorkbenchTab {
+            id: tab_id,
+            title,
+            kind: WorkbenchTabKind::PlanArtifact {
+                key: key.to_string(),
+            },
+        });
+        cx.notify();
+    }
+
+    pub(super) fn close_plan_artifact_tab(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(idx) = self.right_wb.tabs.iter().position(|t| {
+            matches!(&t.kind, WorkbenchTabKind::PlanArtifact { key: k } if k == key)
+        }) {
+            self.remove_workbench_tab_at(idx, window, cx);
+        }
+    }
+
+    // ==================== Git Diff Tab ====================
+
+    pub(super) fn open_git_diff_tab(
+        &mut self,
+        repo_root: String,
+        rel_path: String,
+        pin: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let rel = rel_path.trim().replace('\\', "/");
+        if rel.is_empty() {
+            return;
+        }
+        let repo = repo_root.trim().to_string();
+        let title = format!("变更 · {}", short_file_name(&rel));
+
+        // Reuse already pinned exact match first
+        if let Some(existing) = self.right_wb.tabs.iter().find(|t| {
+            matches!(
+                &t.kind,
+                WorkbenchTabKind::GitDiff { repo_root: r, path: p, .. }
+                    if r == &repo && p == &rel
+            )
+        }) {
+            let id = existing.id.clone();
+            if pin
+                && let Some(tab) = self.right_wb.tabs.iter_mut().find(|t| t.id == id)
+                && let WorkbenchTabKind::GitDiff { preview, .. } = &mut tab.kind
+            {
+                *preview = false;
+            }
+            self.ensure_workbench_responsive();
+            self.right_wb.active_tab_id = Some(id);
+            self.fetch_git_diff_for_tab(repo, rel, cx);
+            cx.notify();
+            return;
+        }
+
+        // Reuse single preview diff tab on single-click to prevent tab explosion
+        if !pin
+            && let Some(preview_tab) = self.right_wb.tabs.iter_mut().find(|t| {
+                matches!(&t.kind, WorkbenchTabKind::GitDiff { preview: true, .. })
+            })
+        {
+            preview_tab.title = title;
+            preview_tab.kind = WorkbenchTabKind::GitDiff {
+                repo_root: repo.clone(),
+                path: rel.clone(),
+                preview: true,
+            };
+            let id = preview_tab.id.clone();
+            self.ensure_workbench_responsive();
+            self.right_wb.active_tab_id = Some(id);
+            self.fetch_git_diff_for_tab(repo, rel, cx);
+            cx.notify();
+            return;
+        }
+
+        let tab_id = self.right_wb.alloc_tab_id("diff");
+        self.insert_or_replace_new_tab(WorkbenchTab {
+            id: tab_id,
+            title,
+            kind: WorkbenchTabKind::GitDiff {
+                repo_root: repo.clone(),
+                path: rel.clone(),
+                preview: !pin,
+            },
+        });
+        self.fetch_git_diff_for_tab(repo, rel, cx);
+        cx.notify();
+    }
+
+    pub(super) fn fetch_git_diff_for_tab(
+        &mut self,
+        repo_root: String,
+        rel_path: String,
+        cx: &mut Context<Self>,
+    ) {
+        let cache_key = (repo_root.clone(), rel_path.clone());
+        // Bound diff cache size so preview clicks across many files never grow unbounded.
+        if self.right_wb.diff_cache.len() >= 16 && !self.right_wb.diff_cache.contains_key(&cache_key) {
+            let open_keys: HashSet<(String, String)> = self
+                .right_wb
+                .tabs
+                .iter()
+                .filter_map(|t| match &t.kind {
+                    WorkbenchTabKind::GitDiff { repo_root, path, .. } => {
+                        Some((repo_root.clone(), path.clone()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            self.right_wb.diff_cache.retain(|k, _| open_keys.contains(k));
+        }
+        let entry = self.right_wb.diff_cache.entry(cache_key.clone()).or_default();
+        entry.loading = true;
+        entry.error = None;
+        entry.request_gen += 1;
+        let req_gen = entry.request_gen;
+
+        let api = self.api.clone();
+        let rt = self.rt.clone();
+        let project = self.selected_project.clone();
+        let session = self.current_vm.session_id.clone();
+        let repo_req = repo_root.clone();
+        let rel_req = rel_path.clone();
+        cx.spawn(async move |this, cx| {
+            let result = rt
+                .spawn(async move {
+                    api.workspace_git_diff_for_repo(&project, &session, &repo_req, &rel_req)
+                        .await
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(entry) = this.right_wb.diff_cache.get_mut(&cache_key) else {
+                    return;
+                };
+                if entry.request_gen != req_gen {
+                    return;
+                }
+                entry.loading = false;
+                match result {
+                    Ok(Ok(diff)) => {
+                        entry.diff = Some(diff);
+                        entry.error = None;
+                    }
+                    Ok(Err(err)) => {
+                        entry.error = Some(err.to_string());
+                    }
+                    Err(err) => {
+                        entry.error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // ==================== Workspace Context Tab ====================
+
+    pub(super) fn open_context_workbench_tab(&mut self, cx: &mut Context<Self>) {
+        if let Some(existing) = self
+            .right_wb
+            .tabs
+            .iter()
+            .find(|t| matches!(t.kind, WorkbenchTabKind::Context))
+        {
+            let id = existing.id.clone();
+            self.ensure_workbench_responsive();
+            self.right_wb.active_tab_id = Some(id);
+            cx.notify();
+            return;
+        }
+        let tab_id = self.right_wb.alloc_tab_id("ctx");
+        self.insert_or_replace_new_tab(WorkbenchTab {
+            id: tab_id,
+            title: "工作区上下文".to_string(),
+            kind: WorkbenchTabKind::Context,
+        });
+        cx.notify();
+    }
+
+    // ==================== Subagent Tab ====================
+
+    pub(super) fn open_subagent_workbench_tab(
+        &mut self,
+        session_id: String,
+        invocation_id: String,
+        call_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let tc = self
+            .current_vm
+            .turns
+            .iter()
+            .flat_map(|t| &t.tool_calls)
+            .find(|t| t.invocation_id == invocation_id && t.call_id == call_id);
+        let is_browser = tc.is_none_or(|t| t.name == "browser_agent");
+        let label = if is_browser {
+            "浏览器子代理"
+        } else {
+            "桌面控制子代理"
+        };
+        let target = (session_id.clone(), invocation_id.clone(), call_id.clone());
+        self.selected_agent = Some(target);
+
+        if let Some(existing) = self.right_wb.tabs.iter().find(|t| {
+            matches!(
+                &t.kind,
+                WorkbenchTabKind::Subagent {
+                    session_id: s,
+                    invocation_id: i,
+                    call_id: c,
+                    ..
+                } if s == &session_id && i == &invocation_id && c == &call_id
+            )
+        }) {
+            let id = existing.id.clone();
+            self.ensure_workbench_responsive();
+            self.right_wb.active_tab_id = Some(id);
+            cx.notify();
+            return;
+        }
+        let tab_id = self.right_wb.alloc_tab_id("agent");
+        self.insert_or_replace_new_tab(WorkbenchTab {
+            id: tab_id,
+            title: label.to_string(),
+            kind: WorkbenchTabKind::Subagent {
+                session_id,
+                invocation_id,
+                call_id,
+                is_browser,
+            },
+        });
+        cx.notify();
+    }
+
+    // ==================== Terminal Tab Integration ====================
+
+    pub(super) fn open_terminal_workbench_tab(
+        &mut self,
+        session_id: u64,
+        title: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let (Some(m), Ok(r)) = (Self::terminal_manager(cx), self.terminal_route()) {
+            let g = r.group.clone();
+            let mut m = m.borrow_mut();
+            let l = m.layouts.entry(g).or_default();
+            l.expanded = true;
+            l.active = Some(session_id);
+        }
+        if let Some(existing) = self.right_wb.tabs.iter().find(|t| {
+            matches!(
+                t.kind,
+                WorkbenchTabKind::Terminal { session_id: sid } if sid == session_id
+            )
+        }) {
+            let id = existing.id.clone();
+            self.ensure_workbench_responsive();
+            self.right_wb.active_tab_id = Some(id);
+            self.terminal.focus = Some(session_id);
+            cx.notify();
+            return;
+        }
+        let tab_id = self.right_wb.alloc_tab_id("term");
+        self.insert_or_replace_new_tab(WorkbenchTab {
+            id: tab_id,
+            title,
+            kind: WorkbenchTabKind::Terminal { session_id },
+        });
+        self.terminal.focus = Some(session_id);
+        cx.notify();
+    }
+
+    // ==================== Side Chat Tabs (Full-History Fork, Lazy Persist) ====================
+
+    pub(super) fn refresh_side_chats(&mut self, cx: &mut Context<Self>) {
+        let parent_id = self.current_vm.session_id.clone();
+        if parent_id.is_empty() {
+            self.right_wb.side_chats_parent.clear();
+            self.right_wb.side_chats.clear();
+            self.right_wb.side_chats_loading = false;
+            return;
+        }
+        if self.right_wb.side_chats_parent != parent_id {
+            self.right_wb.side_chats.clear();
+        }
+        self.right_wb.side_chats_parent = parent_id.clone();
+        self.right_wb.side_chats_loading = true;
+        self.right_wb.side_chats_request += 1;
+        let req_id = self.right_wb.side_chats_request;
+        let api = self.api.clone();
+        let rt = self.rt.clone();
+        cx.spawn(async move |this, cx| {
+            let result = rt
+                .spawn(async move { api.list_side_chats(&parent_id).await })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.right_wb.side_chats_request != req_id {
+                    return;
+                }
+                this.right_wb.side_chats_loading = false;
+                if let Ok(Ok(items)) = result {
+                    this.right_wb.side_chats = items;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn make_side_chat_composer(
+        &self,
+        placeholder: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Entity<TextareaState>, Subscription) {
+        let composer = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder(placeholder)
+                .auto_grow(2, 6)
+                .submit_on_enter(true)
+        });
+        let composer_for_sub = composer.clone();
+        let sub = cx.subscribe_in(
+            &composer,
+            window,
+            move |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { secondary: false, .. }) {
+                    let eid = composer_for_sub.entity_id();
+                    if let Some(key) = this
+                        .right_wb
+                        .side_chat_tabs
+                        .iter()
+                        .find(|(_, st)| st.composer.entity_id() == eid)
+                        .map(|(k, _)| k.clone())
+                    {
+                        this.send_side_chat_message(key, window, cx);
+                    }
+                }
+            },
+        );
+        (composer, sub)
+    }
+
+    pub(super) fn open_new_side_chat(
+        &mut self,
+        initial_quote: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_page != ActivePage::Chat {
+            return;
+        }
+        let parent_id = self.current_vm.session_id.clone();
+        if parent_id.is_empty() {
+            self.set_banner("请先在主会话发送至少一条消息后再新建侧边会话", true, cx);
+            return;
+        }
+        let selected = initial_quote.unwrap_or_default();
+        let draft_key = format!("draft-{}", self.right_wb.next_tab_seq);
+        let (composer, sub) = self.make_side_chat_composer(
+            "基于当前主会话上下文提问（Enter 发送，Shift+Enter 换行）…",
+            window,
+            cx,
+        );
+        if !selected.trim().is_empty() {
+            let quoted = format_blockquote(&selected);
+            let end = quoted.len();
+            composer.update(cx, |state, cx| {
+                state.set_value(quoted, window, cx);
+                state.set_selected_range(end..end, cx);
+            });
+        }
+        let fork_turn_count = self
+            .current_vm
+            .turns
+            .iter()
+            .filter(|t| t.is_user())
+            .count() as i32;
+        let title = "新侧边会话".to_string();
+        self.right_wb.side_chat_tabs.insert(
+            draft_key.clone(),
+            SideChatTabState {
+                key: draft_key.clone(),
+                session_id: None,
+                parent_session_id: parent_id,
+                title: title.clone(),
+                fork_turn_count,
+                vm: SessionViewModel::default(),
+                composer: composer.clone(),
+                _composer_sub: sub,
+                pending_user_message: None,
+                loading: false,
+                running: false,
+                cancelling: false,
+                error: None,
+                request_gen: 0,
+            },
+        );
+        let tab_id = self.right_wb.alloc_tab_id("side");
+        self.insert_or_replace_new_tab(WorkbenchTab {
+            id: tab_id,
+            title,
+            kind: WorkbenchTabKind::SideChat { key: draft_key },
+        });
+        composer.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn quote_selection_to_side_chat(
+        &mut self,
+        selected: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if selected.trim().is_empty() {
+            return;
+        }
+        // If a side chat tab is currently active (or open), append quote to its composer;
+        // otherwise open a new forked side chat pre-filled with the quote.
+        let target_key = self.right_wb.active_side_chat_key().or_else(|| {
+            self.right_wb.tabs.iter().rev().find_map(|t| match &t.kind {
+                WorkbenchTabKind::SideChat { key } => Some(key.clone()),
+                _ => None,
+            })
+        });
+        if let Some(key) = target_key
+            && let Some(tab_id) = self
+                .right_wb
+                .tabs
+                .iter()
+                .find(|t| matches!(&t.kind, WorkbenchTabKind::SideChat { key: k } if k == &key))
+                .map(|t| t.id.clone())
+            && let Some(st) = self.right_wb.side_chat_tabs.get(&key)
+        {
+            let composer = st.composer.clone();
+            self.ensure_workbench_responsive();
+            self.right_wb.active_tab_id = Some(tab_id);
+            Self::append_quote(composer, &selected, true, window, cx);
+            cx.notify();
+            return;
+        }
+        self.open_new_side_chat(Some(selected), window, cx);
+    }
+
+    pub(super) fn open_existing_side_chat(
+        &mut self,
+        item: SideChatListItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = item.id.clone();
+        if let Some(existing) = self.right_wb.tabs.iter().find(|t| {
+            matches!(&t.kind, WorkbenchTabKind::SideChat { key: k } if k == &key)
+        }) {
+            let id = existing.id.clone();
+            self.ensure_workbench_responsive();
+            self.right_wb.active_tab_id = Some(id);
+            if let Some(st) = self.right_wb.side_chat_tabs.get(&key) {
+                st.composer.focus_handle(cx).focus(window, cx);
+            }
+            self.load_side_chat_detail(&key, cx);
+            cx.notify();
+            return;
+        }
+        if !self.right_wb.side_chat_tabs.contains_key(&key) {
+            let (composer, sub) = self.make_side_chat_composer(
+                "继续在侧边会话提问（Enter 发送，Shift+Enter 换行）…",
+                window,
+                cx,
+            );
+            self.right_wb.side_chat_tabs.insert(
+                key.clone(),
+                SideChatTabState {
+                    key: key.clone(),
+                    session_id: Some(item.id.clone()),
+                    parent_session_id: item.parent_session_id.clone(),
+                    title: item.title.clone(),
+                    fork_turn_count: item.fork_turn_count,
+                    vm: SessionViewModel::default(),
+                    composer,
+                    _composer_sub: sub,
+                    pending_user_message: None,
+                    loading: true,
+                    running: false,
+                    cancelling: false,
+                    error: None,
+                    request_gen: 0,
+                },
+            );
+        }
+        let composer = self.right_wb.side_chat_tabs[&key].composer.clone();
+        let tab_id = self.right_wb.alloc_tab_id("side");
+        self.insert_or_replace_new_tab(WorkbenchTab {
+            id: tab_id,
+            title: item.title,
+            kind: WorkbenchTabKind::SideChat { key: key.clone() },
+        });
+        self.load_side_chat_detail(&key, cx);
+        composer.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn load_side_chat_detail(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some(st) = self.right_wb.side_chat_tabs.get_mut(key) else {
+            return;
+        };
+        if st.running {
+            return;
+        }
+        let Some(sid) = st.session_id.clone() else {
+            return;
+        };
+        st.loading = true;
+        st.request_gen += 1;
+        let req_gen = st.request_gen;
+        let key_owned = key.to_string();
+        let api = self.api.clone();
+        let rt = self.rt.clone();
+        cx.spawn(async move |this, cx| {
+            let sid_req = sid.clone();
+            let result = rt
+                .spawn(async move { api.get_session(&sid_req, None).await })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(st) = this.right_wb.side_chat_tabs.get_mut(&key_owned) else {
+                    return;
+                };
+                if st.request_gen != req_gen || st.running {
+                    return;
+                }
+                st.loading = false;
+                match result {
+                    Ok(Ok(detail)) => {
+                        st.title = detail.session.title.clone();
+                        if let Some(info) = &detail.side_chat {
+                            st.fork_turn_count = info.fork_turn_count;
+                        }
+                        st.running = detail.running;
+                        st.pending_user_message = None;
+                        if let Some(err) = detail
+                            .last_run_error
+                            .as_ref()
+                            .filter(|e| !e.message.trim().is_empty())
+                        {
+                            st.error = Some(err.message.clone());
+                        }
+                        st.vm = SessionViewModel::from_replay(
+                            detail.session.id.clone(),
+                            detail.session.title.clone(),
+                            detail.session.model.clone(),
+                            detail.session.source.clone(),
+                            detail.running,
+                            &detail.events,
+                        );
+                        if let Some(tab) = this.right_wb.tabs.iter_mut().find(|t| {
+                            matches!(&t.kind, WorkbenchTabKind::SideChat { key: k } if k == &key_owned)
+                        }) {
+                            tab.title = detail.session.title;
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        st.error = Some(err.to_string());
+                    }
+                    Err(err) => {
+                        st.error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn send_side_chat_message(
+        &mut self,
+        key: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (message, existing_sid, parent_sid, composer) = {
+            let Some(st) = self.right_wb.side_chat_tabs.get(&key) else {
+                return;
+            };
+            if st.running {
+                return;
+            }
+            let raw = st.composer.read(cx).value().to_string();
+            let trimmed = raw.trim().to_string();
+            if trimmed.is_empty() {
+                return;
+            }
+            (
+                trimmed,
+                st.session_id.clone(),
+                st.parent_session_id.clone(),
+                st.composer.clone(),
+            )
+        };
+        composer.update(cx, |s, cx| s.set_value("", window, cx));
+
+        let title_hint: String = message
+            .lines()
+            .map(|l| l.trim_start_matches('>').trim())
+            .find(|l| !l.is_empty())
+            .unwrap_or(&message)
+            .chars()
+            .take(24)
+            .collect();
+
+        let Some(st) = self.right_wb.side_chat_tabs.get_mut(&key) else {
+            return;
+        };
+        st.running = true;
+        st.cancelling = false;
+        st.loading = false;
+        st.error = None;
+        st.pending_user_message = Some(message.clone());
+        st.request_gen += 1;
+        let req_gen = st.request_gen;
+        if existing_sid.is_none() && !title_hint.is_empty() {
+            st.title = title_hint.clone();
+            if let Some(tab) = self.right_wb.tabs.iter_mut().find(|t| {
+                matches!(&t.kind, WorkbenchTabKind::SideChat { key: k } if k == &key)
+            }) {
+                tab.title = title_hint.clone();
+            }
+        }
+        cx.notify();
+
+        let api = self.api.clone();
+        let rt = self.rt.clone();
+        let model = self.selected_model.clone();
+        let chat_model = self.chat_models.queued_selection(&model);
+        let key_owned = key.clone();
+        let msg_for_restore = message.clone();
+
+        cx.spawn_in(window, async move |this, cx| {
+            // Lazy persist: fork main session on the first message only!
+            let resolved_sid = match existing_sid {
+                Some(sid) => sid,
+                None => {
+                    let api_fork = api.clone();
+                    let parent_req = parent_sid.clone();
+                    let title_req = title_hint.clone();
+                    let fork_res = rt
+                        .spawn(async move {
+                            api_fork
+                                .create_side_chat(
+                                    &parent_req,
+                                    (!title_req.is_empty()).then_some(title_req.as_str()),
+                                )
+                                .await
+                        })
+                        .await;
+                    match fork_res {
+                        Ok(Ok(created)) => {
+                            let new_sid = created.id.clone();
+                            let cancelled_during_create = this
+                                .update_in(cx, |this, window, cx| {
+                                    let Some(mut st) =
+                                        this.right_wb.side_chat_tabs.remove(&key_owned)
+                                    else {
+                                        return true;
+                                    };
+                                    if st.request_gen != req_gen || st.cancelling {
+                                        st.running = false;
+                                        st.cancelling = false;
+                                        st.pending_user_message = None;
+                                        st.composer.update(cx, |s, cx| {
+                                            s.set_value(msg_for_restore.clone(), window, cx)
+                                        });
+                                        this.right_wb.side_chat_tabs.insert(key_owned.clone(), st);
+                                        cx.notify();
+                                        return true;
+                                    }
+                                    st.key = new_sid.clone();
+                                    st.session_id = Some(new_sid.clone());
+                                    st.fork_turn_count = created.fork_turn_count;
+                                    this.right_wb.side_chat_tabs.insert(new_sid.clone(), st);
+                                    if let Some(tab) = this.right_wb.tabs.iter_mut().find(|t| {
+                                        matches!(&t.kind, WorkbenchTabKind::SideChat { key: k } if k == &key_owned)
+                                    }) {
+                                        tab.kind = WorkbenchTabKind::SideChat {
+                                            key: new_sid.clone(),
+                                        };
+                                    }
+                                    this.refresh_side_chats(cx);
+                                    cx.notify();
+                                    false
+                                })
+                                .unwrap_or(true);
+                            if cancelled_during_create {
+                                let api_cleanup = api.clone();
+                                let sid_cleanup = new_sid.clone();
+                                rt.spawn(async move {
+                                    let _ = api_cleanup.delete_session(&sid_cleanup).await;
+                                });
+                                return;
+                            }
+                            new_sid
+                        }
+                        Ok(Err(err)) => {
+                            let _ = this.update_in(cx, |this, window, cx| {
+                                if let Some(st) = this.right_wb.side_chat_tabs.get_mut(&key_owned)
+                                    && st.request_gen == req_gen
+                                {
+                                    st.running = false;
+                                    st.cancelling = false;
+                                    st.pending_user_message = None;
+                                    st.error = Some(format!("创建侧边会话失败：{err}"));
+                                    st.composer.update(cx, |s, cx| {
+                                        s.set_value(msg_for_restore.clone(), window, cx)
+                                    });
+                                }
+                                cx.notify();
+                            });
+                            return;
+                        }
+                        Err(err) => {
+                            let _ = this.update_in(cx, |this, window, cx| {
+                                if let Some(st) = this.right_wb.side_chat_tabs.get_mut(&key_owned)
+                                    && st.request_gen == req_gen
+                                {
+                                    st.running = false;
+                                    st.cancelling = false;
+                                    st.pending_user_message = None;
+                                    st.error = Some(format!("创建侧边会话失败：{err}"));
+                                    st.composer.update(cx, |s, cx| {
+                                        s.set_value(msg_for_restore.clone(), window, cx)
+                                    });
+                                }
+                                cx.notify();
+                            });
+                            return;
+                        }
+                    }
+                }
+            };
+
+            let (tx, rx) = async_channel::unbounded();
+            let req = RunSSERequest {
+                project_id: None,
+                session_id: Some(resolved_sid.clone()),
+                message,
+                mode: None,
+                model: (!model.is_empty()).then_some(model),
+                chat_model,
+                images: Vec::new(),
+                files: Vec::new(),
+            };
+            let api_stream = api.clone();
+            rt.spawn(async move {
+                if let Err(err) = api_stream.run_sse(req, tx.clone()).await {
+                    let _ = tx
+                        .send(RunStreamMessage::Error(ErrorView {
+                            previous_model: String::new(),
+                            previous_thinking_level: String::new(),
+                            code: "stream_error".into(),
+                            message: format!("侧边会话流错误：{err}"),
+                            retryable: true,
+                        }))
+                        .await;
+                }
+            });
+
+            let state_key = resolved_sid.clone();
+            let mut had_error = false;
+            while let Ok(msg) = rx.recv().await {
+                let keep_going = this
+                    .update(cx, |this, cx| {
+                        let Some(st) = this.right_wb.side_chat_tabs.get_mut(&state_key) else {
+                            return false;
+                        };
+                        if st.request_gen != req_gen {
+                            return false;
+                        }
+                        match msg {
+                            RunStreamMessage::Session(_) => {}
+                            RunStreamMessage::Event(ev) => {
+                                if ev.author == "user" {
+                                    st.pending_user_message = None;
+                                }
+                                st.vm.apply_events(std::slice::from_ref(ev.as_ref()));
+                            }
+                            RunStreamMessage::Error(err) => {
+                                had_error = true;
+                                st.error = Some(err.message);
+                                st.running = false;
+                                st.cancelling = false;
+                                st.pending_user_message = None;
+                                cx.notify();
+                                return false;
+                            }
+                            RunStreamMessage::Done => {
+                                st.running = false;
+                                st.cancelling = false;
+                                st.pending_user_message = None;
+                                cx.notify();
+                                return false;
+                            }
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+            let _ = this.update(cx, |this, cx| {
+                if let Some(st) = this.right_wb.side_chat_tabs.get_mut(&state_key)
+                    && st.request_gen == req_gen
+                {
+                    st.running = false;
+                    st.cancelling = false;
+                    st.pending_user_message = None;
+                }
+                if !had_error {
+                    this.load_side_chat_detail(&state_key, cx);
+                }
+                this.refresh_side_chats(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn cancel_side_chat_run(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some(st) = self.right_wb.side_chat_tabs.get_mut(key) else {
+            return;
+        };
+        st.cancelling = true;
+        let Some(sid) = st.session_id.clone() else {
+            cx.notify();
+            return;
+        };
+        let api = self.api.clone();
+        let rt = self.rt.clone();
+        cx.spawn(async move |_, _| {
+            let _ = rt.spawn(async move { api.cancel_run(&sid).await }).await;
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn delete_side_chat_by_id(
+        &mut self,
+        side_chat_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let api = self.api.clone();
+        let rt = self.rt.clone();
+        let id_req = side_chat_id.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = rt
+                .spawn(async move { api.delete_session(&id_req).await })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(Ok(DeleteSessionOutcome::Deleted | DeleteSessionOutcome::NotFound)) => {
+                    if let Some(idx) = this.right_wb.tabs.iter().position(|t| {
+                        matches!(&t.kind, WorkbenchTabKind::SideChat { key } if key == &side_chat_id)
+                    }) {
+                        this.remove_workbench_tab_at(idx, window, cx);
+                    }
+                    this.right_wb.side_chat_tabs.remove(&side_chat_id);
+                    this.right_wb.side_chats.retain(|s| s.id != side_chat_id);
+                    this.refresh_side_chats(cx);
+                    cx.notify();
+                }
+                Ok(Err(err)) => {
+                    this.set_banner(format!("删除侧边会话失败：{err}"), true, cx);
+                }
+                Err(err) => {
+                    this.set_banner(format!("删除侧边会话失败：{err}"), true, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn insert_side_chat_reply_to_main(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(st) = self.right_wb.side_chat_tabs.get(key) else {
+            return;
+        };
+        let latest = st.vm.turns.iter().rev().find_map(|t| {
+            if t.is_user() {
+                return None;
+            }
+            let text = t.full_response_text();
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        });
+        let Some(reply) = latest else {
+            self.set_banner("当前侧边会话还没有可插入的回复", true, cx);
+            return;
+        };
+        let title = st.title.clone();
+        let snippet = format!("[侧边会话 · {title}]\n{reply}\n\n");
+        let current = self.composer_input.read(cx).value().to_string();
+        let next = if current.trim().is_empty() {
+            snippet
+        } else {
+            format!("{current}\n\n{snippet}")
+        };
+        let end = next.len();
+        self.composer_input.update(cx, |s, cx| {
+            s.set_value(next, window, cx);
+            s.set_selected_range(end..end, cx);
+        });
+        self.composer_input.focus_handle(cx).focus(window, cx);
+        self.set_banner("已将侧边会话结论插入主对话输入框", false, cx);
+        cx.notify();
+    }
+
+    pub(super) fn current_workbench_project_scope(&self) -> String {
+        let roots = if !self.current_vm.session_id.is_empty()
+            && !self.current_vm.workspace_roots.is_empty()
+        {
+            &self.current_vm.workspace_roots
+        } else {
+            &self.workspace_context.roots
+        };
+        format!("{}\0{}", self.selected_project, roots.join("\0"))
+    }
+
+    pub(super) fn sync_workbench_context(&mut self, cx: &mut Context<Self>) {
+        let active_sid = self.current_vm.session_id.clone();
+        let scope = self.current_workbench_project_scope();
+        let project_changed =
+            !self.right_wb.project_scope.is_empty() && self.right_wb.project_scope != scope;
+        let session_changed = self.right_wb.side_chats_parent != active_sid;
+        if !project_changed && !session_changed {
+            if self.right_wb.project_scope.is_empty() {
+                self.right_wb.project_scope = scope;
+            }
+            return;
+        }
+        self.right_wb.project_scope = scope;
+        if project_changed {
+            // Project changed: drop old project's terminal/markdown/diff/context tabs (background PTYs stay alive in Manager).
+            self.right_wb.tabs.retain(|t| {
+                matches!(
+                    t.kind,
+                    WorkbenchTabKind::NewTab
+                        | WorkbenchTabKind::SideChat { .. }
+                        | WorkbenchTabKind::Subagent { .. }
+                        | WorkbenchTabKind::PlanArtifact { .. }
+                )
+            });
+            self.right_wb.markdown_tabs.clear();
+            self.right_wb.diff_cache.clear();
+            self.right_wb.quick_files.clear();
+            self.right_wb.quick_files_query.clear();
+            self.right_wb.quick_files_loading = false;
+            self.right_wb.quick_files_request += 1;
+            self.terminal.detach(cx);
+            if matches!(
+                self.right_wb.active_tab().map(|t| &t.kind),
+                Some(WorkbenchTabKind::NewTab)
+            ) {
+                self.refresh_quick_files("", cx);
+            }
+        }
+        if session_changed {
+            self.right_wb.tabs.retain(|t| match &t.kind {
+                WorkbenchTabKind::Subagent { session_id, .. } => session_id == &active_sid,
+                WorkbenchTabKind::PlanArtifact { .. } => false,
+                WorkbenchTabKind::SideChat { key } => self
+                    .right_wb
+                    .side_chat_tabs
+                    .get(key)
+                    .is_some_and(|s| s.parent_session_id == active_sid),
+                _ => true,
+            });
+            self.right_wb.plan_tabs.clear();
+            // Evict unreachable unsaved draft side chats from previous main session.
+            self.right_wb
+                .side_chat_tabs
+                .retain(|_, s| s.session_id.is_some() || s.parent_session_id == active_sid);
+            self.refresh_side_chats(cx);
+        }
+        if let Some(active_id) = &self.right_wb.active_tab_id
+            && !self.right_wb.tabs.iter().any(|t| &t.id == active_id)
+        {
+            let next_tab = self.right_wb.tabs.first().cloned();
+            self.right_wb.active_tab_id = next_tab.as_ref().map(|t| t.id.clone());
+            if let Some(tab) = next_tab {
+                if let WorkbenchTabKind::Terminal { session_id } = tab.kind {
+                    if let (Some(m), Ok(r)) = (Self::terminal_manager(cx), self.terminal_route()) {
+                        let g = r.group.clone();
+                        let mut m = m.borrow_mut();
+                        if m.get(session_id).is_some_and(|s| !s.closed() && s.group == g) {
+                            let l = m.layouts.entry(g).or_default();
+                            l.expanded = true;
+                            l.active = Some(session_id);
+                        }
+                    }
+                    self.terminal.focus = Some(session_id);
+                } else {
+                    self.terminal.detach(cx);
+                }
+            } else {
+                self.right_wb.workbench_open = false;
+                self.right_wb.workbench_expanded = false;
+                self.terminal.detach(cx);
+                self.sync_inspector_visible_compat();
+            }
+        }
+    }
+
+    // ==================== Rendering: Top Chrome Dual Controls ====================
+
+    pub(super) fn render_right_chrome_controls(&self, cx: &Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let is_dark = self.is_dark;
+        let card_border = crate::ui::theme::subtle_card_border(is_dark);
+        let hover_border = crate::ui::theme::focused_card_border(is_dark);
+        let ring = theme.ring;
+
+        let repos = normalized_git_repos(&self.git_status);
+        let dirty_files: usize = repos.iter().map(|r| r.files.len()).sum();
+        let badge_count = dirty_files + self.right_wb.side_chats.len();
+
+        let overview_open = self.right_wb.overview_open;
+        let overview_tip = if cfg!(target_os = "macos") {
+            "概览：Git 变更与侧边会话 (⌘⌥O)"
+        } else {
+            "概览：Git 变更与侧边会话 (Ctrl+Alt+O)"
+        };
+        let mut overview_btn = h_flex()
+            .id("top-toggle-overview")
+            .accessibility_id("tuka.chat.toggle-overview")
+            .role(Role::Button)
+            .aria_label("概览")
+            .aria_expanded(overview_open)
+            .focusable()
+            .tab_stop(true)
+            .tooltip(move |window, cx| Tooltip::new(overview_tip).build(window, cx))
+            .h(px(28.))
+            .px_2()
+            .gap_1p5()
+            .items_center()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(if overview_open {
+                card_border
+            } else {
+                theme.transparent
+            })
+            .bg(if overview_open {
+                theme.popover
+            } else {
+                theme.transparent
+            })
+            .focus_visible(move |s| s.border_color(ring))
+            .hover(move |s| {
+                if overview_open {
+                    s.bg(theme.popover).border_color(hover_border)
+                } else {
+                    s.bg(theme.popover.opacity(0.7)).border_color(card_border)
+                }
+            })
+            .cursor_pointer()
+            .text_size(typography::CHROME_LABEL)
+            .font_medium()
+            .text_color(if overview_open {
+                theme.foreground
+            } else {
+                theme.muted_foreground
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.toggle_overview(cx);
+            }))
+            .child(
+                Icon::new(IconName::ListFilter)
+                    .xsmall()
+                    .text_color(if overview_open {
+                        theme.foreground
+                    } else {
+                        theme.muted_foreground
+                    }),
+            )
+            .child("概览")
+            .when(badge_count > 0, |el| {
+                el.child(
+                    div()
+                        .px_1p5()
+                        .rounded_full()
+                        .bg(theme.secondary)
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(badge_count.to_string()),
+                )
+            });
+        if overview_open {
+            overview_btn = overview_btn.shadow_xs();
+        }
+
+        let wb_open = self.right_wb.workbench_open;
+        let has_live_bg = Self::live_terminals(cx)
+            || self.right_wb.side_chat_tabs.values().any(|s| s.running);
+        let wb_tip = match (wb_open, cfg!(target_os = "macos")) {
+            (true, true) => "收起右侧边栏 (⌘⌥B) · 终端 (⌘J) · 侧边会话 (⌘⌥S)",
+            (false, true) => "展开右侧边栏 (⌘⌥B) · 终端 (⌘J) · 侧边会话 (⌘⌥S)",
+            (true, false) => "收起右侧边栏 (Ctrl+Alt+B) · 终端 (Ctrl+J) · 侧边会话 (Ctrl+Alt+S)",
+            (false, false) => "展开右侧边栏 (Ctrl+Alt+B) · 终端 (Ctrl+J) · 侧边会话 (Ctrl+Alt+S)",
+        };
+        let mut wb_btn = h_flex()
+            .id("top-toggle-inspector")
+            .accessibility_id("tuka.chat.toggle-inspector")
+            .role(Role::Button)
+            .aria_label(if wb_open {
+                "收起右侧边栏"
+            } else {
+                "展开右侧边栏"
+            })
+            .aria_expanded(wb_open)
+            .focusable()
+            .tab_stop(true)
+            .relative()
+            .tooltip(move |window, cx| Tooltip::new(wb_tip).build(window, cx))
+            .h(px(28.))
+            .px_2()
+            .gap_1()
+            .items_center()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(if wb_open {
+                card_border
+            } else {
+                theme.transparent
+            })
+            .bg(if wb_open {
+                theme.popover
+            } else {
+                theme.transparent
+            })
+            .focus_visible(move |s| s.border_color(ring))
+            .hover(move |s| {
+                if wb_open {
+                    s.bg(theme.popover).border_color(hover_border)
+                } else {
+                    s.bg(theme.popover.opacity(0.7)).border_color(card_border)
+                }
+            })
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_workbench(window, cx);
+            }))
+            .child(
+                Icon::new(if wb_open {
+                    IconName::PanelRightClose
+                } else {
+                    IconName::PanelRight
+                })
+                .xsmall()
+                .text_color(if wb_open {
+                    theme.foreground
+                } else {
+                    theme.muted_foreground
+                }),
+            )
+            .when(has_live_bg, |el| {
+                el.child(div().size(px(6.)).rounded_full().bg(theme.success))
+            });
+        if wb_open {
+            wb_btn = wb_btn.shadow_xs();
+        }
+
+        h_flex()
+            .items_center()
+            .gap_1()
+            .child(overview_btn)
+            .child(wb_btn)
+    }
+
+    // ==================== Rendering: Dual-Mode Overview ====================
+
+    pub(super) fn render_overview_drawer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (_, drawer_w, _) = self.right_pane_widths();
+        v_flex()
+            .id("overview-drawer")
+            .accessibility_id("tuka.overview.drawer")
+            .role(Role::Complementary)
+            .aria_label("工作区概览")
+            .w(px(drawer_w))
+            .flex_shrink_0()
+            .h_full()
+            .min_h_0()
+            .border_l_1()
+            .border_color(theme.border)
+            .bg(theme.sidebar)
+            .child(
+                h_flex()
+                    .h(px(44.))
+                    .px_3p5()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(theme.border.opacity(0.75))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .text_color(theme.foreground)
+                            .child("概览"),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new("overview-refresh")
+                                    .ghost()
+                                    .xsmall()
+                                    .tooltip("刷新 Git 状态与侧边会话")
+                                    .icon(Icon::new(IconName::RefreshCw).xsmall())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.refresh_git_status(cx);
+                                        this.refresh_side_chats(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("overview-close")
+                                    .ghost()
+                                    .xsmall()
+                                    .tooltip("关闭概览")
+                                    .icon(Icon::new(IconName::X).xsmall())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_overview(cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .id("overview-drawer-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .p_3()
+                    .child(self.render_overview_sections(cx)),
+            )
+    }
+
+    pub(super) fn render_overview_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let card_border = crate::ui::theme::subtle_card_border(self.is_dark);
+        div()
+            .id("overview-popover-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.right_wb.overview_open = false;
+                    this.sync_inspector_visible_compat();
+                    cx.notify();
+                }),
+            )
+            .child(
+                v_flex()
+                    .id("overview-popover")
+                    .accessibility_id("tuka.overview.popover")
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .absolute()
+                    .top(px(48.))
+                    .right(px(12.))
+                    .w(px(330.))
+                    .max_h(px(560.))
+                    .rounded(px(14.))
+                    .border_1()
+                    .border_color(card_border)
+                    .bg(theme.popover)
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("overview-popover-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scrollbar()
+                            .p_3()
+                            .child(self.render_overview_sections(cx)),
+                    ),
+            )
+    }
+
+    fn render_overview_sections(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let repos = normalized_git_repos(&self.git_status);
+        let total_added: i32 = repos.iter().map(|r| r.total_added).sum();
+        let total_removed: i32 = repos.iter().map(|r| r.total_removed).sum();
+
+        let mut root = v_flex().w_full().gap_3p5();
+
+        // -------- Section 1: Git Changes (Multi-repo default expanded) --------
+        let mut git_section = v_flex().w_full().gap_1p5().child(
+            h_flex()
+                .px_1()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(theme.muted_foreground)
+                        .child(if repos.len() > 1 {
+                            format!("更改（{} 个仓库）", repos.len())
+                        } else {
+                            "更改".to_string()
+                        }),
+                )
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .when(total_added > 0 || total_removed > 0, |el| {
+                            el.child(
+                                h_flex()
+                                    .gap_1()
+                                    .text_xs()
+                                    .font_family(theme.mono_font_family.clone())
+                                    .child(
+                                        div()
+                                            .text_color(theme.success)
+                                            .child(format!("+{total_added}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(theme.danger)
+                                            .child(format!("-{total_removed}")),
+                                    ),
+                            )
+                        })
+                        .when(self.git_loading, |el| el.child(Spinner::new().xsmall())),
+                ),
+        );
+
+        if repos.is_empty() {
+            let card_border = crate::ui::theme::subtle_card_border(self.is_dark);
+            git_section = git_section.child(
+                v_flex()
+                    .p_3()
+                    .gap_2()
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(card_border)
+                    .bg(theme.popover)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("未检测到 Git 仓库"),
+                    )
+                    .child(
+                        Button::new("overview-open-folder")
+                            .secondary()
+                            .xsmall()
+                            .icon(Icon::new(IconName::FolderPlus).xsmall())
+                            .label("打开本地项目文件夹…")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.quick_add_project(window, cx);
+                            })),
+                    ),
+            );
+        } else {
+            let multi_repo = repos.len() > 1;
+            for (r_idx, repo) in repos.iter().enumerate() {
+                let repo_root = repo.root.clone();
+                let expanded = !self.right_wb.collapsed_git_repos.contains(&repo_root);
+                let repo_toggle_key = repo_root.clone();
+                let hover_bg = theme.accent.opacity(0.65);
+
+                let mut repo_block = v_flex().w_full().gap_0p5();
+                // Repo header row (always shown for multi-repo, or compact branch strip for single-repo)
+                let branch_label = if repo.branch.is_empty() {
+                    "HEAD".to_string()
+                } else {
+                    repo.branch.clone()
+                };
+                repo_block = repo_block.child(
+                    h_flex()
+                        .id(named_id(format!("ov-repo:{r_idx}")))
+                        .cursor_pointer()
+                        .px_1p5()
+                        .py_1()
+                        .rounded(px(7.))
+                        .hover(move |s| s.bg(hover_bg))
+                        .items_center()
+                        .justify_between()
+                        .gap_1p5()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !this.right_wb.collapsed_git_repos.remove(&repo_toggle_key) {
+                                this.right_wb
+                                    .collapsed_git_repos
+                                    .insert(repo_toggle_key.clone());
+                            }
+                            cx.notify();
+                        }))
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    Icon::new(if expanded {
+                                        IconName::ChevronDown
+                                    } else {
+                                        IconName::ChevronRight
+                                    })
+                                    .xsmall()
+                                    .text_color(theme.muted_foreground),
+                                )
+                                .child(
+                                    Icon::new(IconName::GitBranch)
+                                        .xsmall()
+                                        .text_color(theme.muted_foreground),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(theme.foreground)
+                                        .truncate()
+                                        .child(if multi_repo {
+                                            format!("{} · {}", repo.name, branch_label)
+                                        } else {
+                                            branch_label
+                                        }),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .font_family(theme.mono_font_family.clone())
+                                .when(repo.total_added > 0, |el| {
+                                    el.child(
+                                        div()
+                                            .text_color(theme.success)
+                                            .child(format!("+{}", repo.total_added)),
+                                    )
+                                })
+                                .when(repo.total_removed > 0, |el| {
+                                    el.child(
+                                        div()
+                                            .text_color(theme.danger)
+                                            .child(format!("-{}", repo.total_removed)),
+                                    )
+                                }),
+                        ),
+                );
+
+                if expanded {
+                    if !repo.error.is_empty() {
+                        repo_block = repo_block.child(
+                            div()
+                                .pl_5()
+                                .py_0p5()
+                                .text_xs()
+                                .text_color(theme.danger)
+                                .child(format!("读取失败：{}", repo.error)),
+                        );
+                    } else if repo.files.is_empty() {
+                        repo_block = repo_block.child(
+                            div()
+                                .pl_5()
+                                .py_0p5()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("工作区干净"),
+                        );
+                    } else {
+                        for (f_idx, file) in repo.files.iter().take(40).enumerate() {
+                            let (fname, fdir) = split_filename_dir(&file.path);
+                            let repo_for_click = repo.root.clone();
+                            let path_for_click = file.path.clone();
+                            let status_color = match file.status.as_str() {
+                                "A" | "?" => theme.success,
+                                "D" => theme.danger,
+                                _ => theme.warning,
+                            };
+                            repo_block = repo_block.child(
+                                h_flex()
+                                    .id(named_id(format!("ov-git-file:{r_idx}:{f_idx}")))
+                                    .cursor_pointer()
+                                    .pl(if multi_repo { px(20.) } else { px(10.) })
+                                    .pr_1p5()
+                                    .py_1()
+                                    .rounded(px(7.))
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                            this.open_git_diff_tab(
+                                                repo_for_click.clone(),
+                                                path_for_click.clone(),
+                                                ev.click_count >= 2,
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .w(px(14.))
+                                                    .text_center()
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .font_family(theme.mono_font_family.clone())
+                                                    .text_color(status_color)
+                                                    .child(file.status.clone()),
+                                            )
+                                            .child(
+                                                v_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_medium()
+                                                            .text_color(theme.foreground)
+                                                            .truncate()
+                                                            .child(fname.to_string()),
+                                                    )
+                                                    .when(!fdir.is_empty(), |col| {
+                                                        col.child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(
+                                                                    theme
+                                                                        .muted_foreground
+                                                                        .opacity(0.8),
+                                                                )
+                                                                .truncate()
+                                                                .child(fdir.to_string()),
+                                                        )
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_1()
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .font_family(theme.mono_font_family.clone())
+                                            .when(file.staged, |el| {
+                                                el.child(div().text_color(theme.info).child("S"))
+                                            })
+                                            .when(file.added > 0, |el| {
+                                                el.child(
+                                                    div()
+                                                        .text_color(theme.success)
+                                                        .child(format!("+{}", file.added)),
+                                                )
+                                            })
+                                            .when(file.removed > 0, |el| {
+                                                el.child(
+                                                    div()
+                                                        .text_color(theme.danger)
+                                                        .child(format!("-{}", file.removed)),
+                                                )
+                                            }),
+                                    ),
+                            );
+                        }
+                    }
+                }
+                git_section = git_section.child(repo_block);
+            }
+        }
+        root = root.child(git_section);
+
+        // -------- Section 2: Side Chats --------
+        let hover_bg = theme.accent.opacity(0.65);
+        let new_side_tip = if cfg!(target_os = "macos") {
+            "新建侧边会话 (⌘⌥S)"
+        } else {
+            "新建侧边会话 (Ctrl+Alt+S)"
+        };
+        let mut sc_section = v_flex()
+            .w_full()
+            .gap_1()
+            .pt_2p5()
+            .border_t_1()
+            .border_color(theme.border.opacity(0.75))
+            .child(
+                h_flex()
+                    .px_1()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(theme.muted_foreground)
+                            .child("侧边会话"),
+                    )
+                    .child(
+                        Button::new("overview-new-side-chat")
+                            .ghost()
+                            .xsmall()
+                            .tooltip(new_side_tip)
+                            .icon(Icon::new(IconName::Plus).xsmall())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_new_side_chat(None, window, cx);
+                            })),
+                    ),
+            );
+
+        if self.right_wb.side_chats.is_empty() {
+            let hint = if cfg!(target_os = "macos") {
+                "按 ⌘⌥S 从当前主会话分叉临时提问"
+            } else {
+                "按 Ctrl+Alt+S 从当前主会话分叉临时提问"
+            };
+            sc_section = sc_section.child(
+                div()
+                    .px_1p5()
+                    .py_1()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(hint),
+            );
+        } else {
+            for (idx, item) in self.right_wb.side_chats.iter().enumerate() {
+                let item_click = item.clone();
+                let id_del = item.id.clone();
+                let is_running = item.running
+                    || self
+                        .right_wb
+                        .side_chat_tabs
+                        .get(&item.id)
+                        .is_some_and(|s| s.running);
+                sc_section = sc_section.child(
+                    h_flex()
+                        .id(named_id(format!("ov-side-chat:{idx}")))
+                        .cursor_pointer()
+                        .px_1p5()
+                        .py_1()
+                        .rounded(px(7.))
+                        .hover(move |s| s.bg(hover_bg))
+                        .items_center()
+                        .justify_between()
+                        .gap_1p5()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_existing_side_chat(item_click.clone(), window, cx);
+                        }))
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .items_center()
+                                .gap_1p5()
+                                .child(if is_running {
+                                    Spinner::new().xsmall().into_any_element()
+                                } else {
+                                    Icon::new(IconName::MessageSquare)
+                                        .xsmall()
+                                        .text_color(theme.muted_foreground)
+                                        .into_any_element()
+                                })
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(theme.foreground)
+                                        .truncate()
+                                        .child(item.title.clone()),
+                                ),
+                        )
+                        .child(
+                            Button::new(named_id(format!("ov-side-del:{idx}")))
+                                .ghost()
+                                .xsmall()
+                                .tooltip("删除侧边会话")
+                                .icon(
+                                    Icon::new(IconName::Trash)
+                                        .xsmall()
+                                        .text_color(theme.muted_foreground),
+                                )
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.delete_side_chat_by_id(id_del.clone(), window, cx);
+                                })),
+                        ),
+                );
+            }
+        }
+        root = root.child(sc_section);
+
+        // -------- Section 3: Compact Workspace & Artifacts --------
+        let roots_count = self.workspace_context.roots.len();
+        let rules_count = self.workspace_context.instructions.len();
+        let skills_count = self.workspace_context.skills.len();
+        let artifacts = self.current_vm.work_artifacts();
+
+        let mut footer_section = v_flex()
+            .w_full()
+            .gap_0p5()
+            .pt_2p5()
+            .border_t_1()
+            .border_color(theme.border.opacity(0.75))
+            .child(
+                div()
+                    .px_1()
+                    .pb_0p5()
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(theme.muted_foreground)
+                    .child("工作区与产物"),
+            )
+            .child(
+                h_flex()
+                    .id("ov-workspace-context")
+                    .cursor_pointer()
+                    .px_1p5()
+                    .py_1()
+                    .rounded(px(7.))
+                    .hover(move |s| s.bg(hover_bg))
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_context_workbench_tab(cx);
+                    }))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                Icon::new(IconName::Layers)
+                                    .xsmall()
+                                    .text_color(theme.muted_foreground),
+                            )
+                            .child(div().text_xs().text_color(theme.foreground).child("工作区上下文")),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(format!(
+                                "{roots_count} 目录 · {rules_count} 规则 · {skills_count} 技能"
+                            )),
+                    ),
+            );
+
+        for (idx, doc) in artifacts.documents.iter().rev().take(3).enumerate() {
+            let doc_key = doc.key.clone();
+            footer_section = footer_section.child(
+                h_flex()
+                    .id(named_id(format!("ov-artifact:{idx}")))
+                    .cursor_pointer()
+                    .px_1p5()
+                    .py_1()
+                    .rounded(px(7.))
+                    .hover(move |s| s.bg(hover_bg))
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_plan_artifact_tab(&doc_key, cx);
+                    }))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                Icon::new(IconName::FileText)
+                                    .xsmall()
+                                    .text_color(theme.muted_foreground),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .truncate()
+                                    .child(doc.title.to_string()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.link)
+                            .child(format!("v{}", doc.revision)),
+                    ),
+            );
+        }
+
+        root.child(footer_section)
+    }
+
+    // ==================== Rendering: Wide Multi-Tab Right Workbench ====================
+
+    pub(super) fn render_right_workbench(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        let border_color = theme.border;
+        let sidebar_bg = theme.sidebar;
+        let popover_bg = theme.popover;
+        let fg = theme.foreground;
+        let muted_fg = theme.muted_foreground;
+        let primary = theme.primary;
+        let transparent = theme.transparent;
+        let card_border = crate::ui::theme::subtle_card_border(self.is_dark);
+        let (_, _, wb_width) = self.right_pane_widths();
+        let expanded = self.right_wb.workbench_expanded;
+        let dragging = self.right_wb.dragging;
+
+        // Build tab strip pills
+        let active_id = self.right_wb.active_tab_id.clone();
+        let tabs_snapshot = self.right_wb.tabs.clone();
+        let mut tab_strip = h_flex()
+            .id("wb-tab-strip")
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .gap_1()
+            .overflow_x_scroll()
+            .track_scroll(&self.right_wb.tab_bar_scroll);
+
+        for tab in &tabs_snapshot {
+            let is_active = active_id.as_deref() == Some(tab.id.as_str());
+            let tab_id_click = tab.id.clone();
+            let tab_id_close = tab.id.clone();
+            let icon = match &tab.kind {
+                WorkbenchTabKind::NewTab => IconName::Plus,
+                WorkbenchTabKind::Markdown { .. } | WorkbenchTabKind::PlanArtifact { .. } => {
+                    IconName::FileText
+                }
+                WorkbenchTabKind::SideChat { .. } => IconName::MessageSquare,
+                WorkbenchTabKind::Terminal { .. } => IconName::Terminal,
+                WorkbenchTabKind::Subagent { is_browser, .. } => {
+                    if *is_browser {
+                        IconName::Globe
+                    } else {
+                        IconName::Laptop
+                    }
+                }
+                WorkbenchTabKind::GitDiff { .. } => IconName::FileDiff,
+                WorkbenchTabKind::Context => IconName::Layers,
+            };
+            let is_preview = matches!(
+                tab.kind,
+                WorkbenchTabKind::GitDiff { preview: true, .. }
+            );
+            let live_dot_color: Option<gpui::Hsla> = match &tab.kind {
+                WorkbenchTabKind::Terminal { session_id } => {
+                    self.terminal_session_status_color(*session_id, cx)
+                }
+                WorkbenchTabKind::SideChat { key } => self
+                    .right_wb
+                    .side_chat_tabs
+                    .get(key)
+                    .filter(|s| s.running)
+                    .map(|_| theme.success),
+                _ => None,
+            };
+            let display_title = match &tab.kind {
+                WorkbenchTabKind::Terminal { session_id } => self
+                    .terminal_session_display_title(*session_id, cx)
+                    .unwrap_or_else(|| tab.title.clone()),
+                _ => tab.title.clone(),
+            };
+
+            let mut pill = h_flex()
+                .id(named_id(format!("wb-tab:{}", tab.id)))
+                .flex_shrink_0()
+                .h(px(30.))
+                .pl_2()
+                .pr_1()
+                .gap_1p5()
+                .items_center()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(if is_active { card_border } else { transparent })
+                .bg(if is_active { popover_bg } else { transparent })
+                .hover(move |s| {
+                    if is_active {
+                        s.bg(popover_bg)
+                    } else {
+                        s.bg(popover_bg.opacity(0.6))
+                    }
+                })
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.select_workbench_tab(&tab_id_click, window, cx);
+                }))
+                .child(
+                    Icon::new(icon)
+                        .xsmall()
+                        .text_color(if is_active { fg } else { muted_fg }),
+                )
+                .when_some(live_dot_color, |el, dot| {
+                    el.child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(dot))
+                })
+                .child(
+                    div()
+                        .max_w(px(124.))
+                        .truncate()
+                        .text_xs()
+                        .font_weight(if is_active {
+                            gpui::FontWeight::SEMIBOLD
+                        } else {
+                            gpui::FontWeight::MEDIUM
+                        })
+                        .when(is_preview, |d| d.italic())
+                        .text_color(if is_active { fg } else { muted_fg })
+                        .child(display_title),
+                )
+                .child(
+                    Button::new(named_id(format!("wb-tab-close:{}", tab.id)))
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::new(IconName::X).xsmall().text_color(muted_fg))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.close_workbench_tab(&tab_id_close, window, cx);
+                        })),
+                );
+            if is_active {
+                pill = pill.shadow_xs();
+            }
+            tab_strip = tab_strip.child(pill);
+        }
+
+        let header = h_flex()
+            .h(px(44.))
+            .px_2()
+            .flex_shrink_0()
+            .items_center()
+            .gap_1()
+            .bg(sidebar_bg)
+            .border_b_1()
+            .border_color(border_color.opacity(0.85))
+            .child(tab_strip)
+            .child(
+                Button::new("wb-new-tab")
+                    .accessibility_id("tuka.workbench.new-tab")
+                    .ghost()
+                    .xsmall()
+                    .tooltip("新标签页")
+                    .icon(Icon::new(IconName::Plus).xsmall())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_new_workbench_tab(window, cx);
+                    })),
+            )
+            .child(div().h(px(16.)).w(px(1.)).bg(border_color).mx_0p5())
+            .child(
+                Button::new("wb-toggle-expand")
+                    .accessibility_id("tuka.workbench.expand")
+                    .ghost()
+                    .xsmall()
+                    .tooltip(if expanded {
+                        "还原右侧边栏宽度 (Esc)"
+                    } else {
+                        "宽屏展开右侧边栏"
+                    })
+                    .icon(
+                        Icon::new(if expanded {
+                            IconName::Minimize
+                        } else {
+                            IconName::Maximize
+                        })
+                        .xsmall(),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.right_wb.workbench_expanded = !this.right_wb.workbench_expanded;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("wb-close-panel")
+                    .accessibility_id("tuka.inspector.close")
+                    .ghost()
+                    .xsmall()
+                    .tooltip(if cfg!(target_os = "macos") {
+                        "收起右侧边栏 (⌘⌥B)"
+                    } else {
+                        "收起右侧边栏 (Ctrl+Alt+B)"
+                    })
+                    .icon(Icon::new(IconName::PanelRightClose).xsmall())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_workbench(window, cx);
+                    })),
+            );
+
+        let bg_color = theme.background;
+        let body = self.render_active_workbench_body(window, cx);
+
+        let panel = v_flex()
+            .id("right-workbench-panel")
+            .accessibility_id("tuka.inspector")
+            .role(Role::Complementary)
+            .aria_label("右侧工作区边栏")
+            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
+                let k = &ev.keystroke;
+                let mods = k.modifiers;
+                if mods.control && !mods.platform && !mods.alt && k.key == "tab" {
+                    this.switch_workbench_tab_delta(if mods.shift { -1 } else { 1 }, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if cfg!(target_os = "macos")
+                    && mods.platform
+                    && !mods.control
+                    && !mods.alt
+                    && (mods.shift || matches!(k.key.as_str(), "{" | "}"))
+                {
+                    match k.key.as_str() {
+                        "[" | "{" => {
+                            this.switch_workbench_tab_delta(-1, window, cx);
+                            cx.stop_propagation();
+                        }
+                        "]" | "}" => {
+                            this.switch_workbench_tab_delta(1, window, cx);
+                            cx.stop_propagation();
+                        }
+                        _ => {}
+                    }
+                }
+            }))
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .min_h_0()
+            .overflow_hidden()
+            .border_l_1()
+            .border_color(border_color)
+            .bg(bg_color)
+            .child(header)
+            .child(body);
+
+        let mut wrapper = h_flex()
+            .id("right-workbench-wrapper")
+            .h_full()
+            .min_h_0()
+            .when(expanded, |w| w.flex_1().min_w_0())
+            .when(!expanded, |w| w.flex_shrink_0().w(px(wb_width)));
+
+        if !expanded {
+            let line_color = if dragging { primary } else { transparent };
+            let hover_line = primary.opacity(0.65);
+            wrapper = wrapper.child(
+                div()
+                    .id("wb-resize-handle")
+                    .w(px(5.))
+                    .h_full()
+                    .flex_shrink_0()
+                    .cursor(gpui::CursorStyle::ResizeLeftRight)
+                    .hover(move |s| s.bg(hover_line.opacity(0.18)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &gpui::MouseDownEvent, window, cx| {
+                            if ev.click_count >= 2 {
+                                this.right_wb.width_ratio = None;
+                                this.preferences.right_workbench_ratio = 0.48;
+                                this.save_window_preferences(window, false, cx);
+                                cx.notify();
+                            } else {
+                                this.right_wb.dragging = true;
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .child(div().w(px(2.)).h_full().bg(line_color)),
+            );
+        }
+
+        wrapper.child(panel)
+    }
+
+    pub(super) fn attach_workbench_resize_tracker(
+        &self,
+        el: gpui::Stateful<gpui::Div>,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let area = self.right_wb.shell_area.clone();
+        let owner = cx.weak_entity();
+        el.child(
+            canvas(
+                move |bounds, _, _| {
+                    area.set(bounds);
+                },
+                move |_, _, window, _| {
+                    let mv = owner.clone();
+                    window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
+                        if phase.capture() {
+                            let _ = mv.update(cx, |this, cx| {
+                                if this.right_wb.dragging {
+                                    let b = this.right_wb.shell_area.get();
+                                    if b.size.width > px(0.) {
+                                        let ratio =
+                                            ((b.right() - e.position.x) / b.size.width)
+                                                .clamp(0.30, 0.72);
+                                        this.right_wb.width_ratio = Some(ratio);
+                                        cx.notify();
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    window.on_mouse_event(move |e: &MouseUpEvent, phase, window, cx| {
+                        if phase.capture() && e.button == MouseButton::Left {
+                            let _ = owner.update(cx, |this, cx| {
+                                if std::mem::take(&mut this.right_wb.dragging) {
+                                    if let Some(r) = this.right_wb.width_ratio.take() {
+                                        this.preferences.right_workbench_ratio = r;
+                                        this.save_window_preferences(window, false, cx);
+                                    }
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .inset_0()
+            .size_full(),
+        )
+    }
+
+    fn render_active_workbench_body(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let Some(active) = self.right_wb.active_tab().cloned() else {
+            return self.render_new_tab_launcher(cx).into_any_element();
+        };
+        match active.kind {
+            WorkbenchTabKind::NewTab => self.render_new_tab_launcher(cx).into_any_element(),
+            WorkbenchTabKind::Markdown { path } => {
+                self.render_markdown_tab(&path, cx).into_any_element()
+            }
+            WorkbenchTabKind::PlanArtifact { key } => self
+                .render_plan_artifact_tab(&key, window, cx)
+                .into_any_element(),
+            WorkbenchTabKind::SideChat { key } => {
+                self.render_side_chat_tab(&key, cx).into_any_element()
+            }
+            WorkbenchTabKind::Terminal { session_id } => self
+                .render_terminal_tab_body(session_id, window, cx)
+                .into_any_element(),
+            WorkbenchTabKind::Subagent {
+                session_id,
+                invocation_id,
+                call_id,
+                ..
+            } => self
+                .render_subagent_tab_body(&session_id, &invocation_id, &call_id, cx)
+                .into_any_element(),
+            WorkbenchTabKind::GitDiff {
+                repo_root,
+                path,
+                preview,
+            } => self
+                .render_git_diff_tab(&active.id, &repo_root, &path, preview, cx)
+                .into_any_element(),
+            WorkbenchTabKind::Context => self.render_context_tab(cx).into_any_element(),
+        }
+    }
+
+    // ==================== Tab Body: New Tab Quick Launcher ====================
+
+    fn render_new_tab_launcher(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        // Trigger file search reactively when query text changes.
+        let current_q = self.right_wb.new_tab_search.read(cx).value().to_string();
+        if current_q != self.right_wb.quick_files_query {
+            self.refresh_quick_files(&current_q, cx);
+        }
+
+        let theme = cx.theme();
+        let card_border = crate::ui::theme::subtle_card_border(self.is_dark);
+        let hover_bg = theme.accent.opacity(0.75);
+        let repos = normalized_git_repos(&self.git_status);
+        let dirty_count: usize = repos.iter().map(|r| r.files.len()).sum();
+        let first_dirty: Option<(String, String)> = repos
+            .iter()
+            .find_map(|r| r.files.first().map(|f| (r.root.clone(), f.path.clone())));
+
+        let quick_card = |id: &'static str,
+                          icon: IconName,
+                          title: &'static str,
+                          subtitle: String| {
+            v_flex()
+                .id(id)
+                .flex_1()
+                .min_w(px(76.))
+                .p_3()
+                .gap_2()
+                .rounded(px(14.))
+                .border_1()
+                .border_color(theme.transparent)
+                .bg(theme.secondary)
+                .hover(move |s| s.bg(hover_bg).border_color(card_border))
+                .cursor_pointer()
+                .child(Icon::new(icon).small().text_color(theme.foreground))
+                .child(
+                    v_flex()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(theme.foreground)
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(subtitle),
+                        ),
+                )
+        };
+
+        let term_hint = if cfg!(target_os = "macos") {
+            "⌘J".to_string()
+        } else {
+            "Ctrl+J".to_string()
+        };
+        let side_hint = if cfg!(target_os = "macos") {
+            "⌘⌥S".to_string()
+        } else {
+            "Ctrl+Alt+S".to_string()
+        };
+
+        let mut file_results = v_flex().w_full().gap_0p5();
+        if !self.right_wb.quick_files.is_empty() {
+            file_results = file_results.child(
+                div()
+                    .px_1()
+                    .pb_1()
+                    .text_xs()
+                    .font_medium()
+                    .text_color(theme.muted_foreground)
+                    .child(if current_q.trim().is_empty() {
+                        "工作区 Markdown 文档"
+                    } else {
+                        "匹配文件"
+                    }),
+            );
+            for (idx, f) in self.right_wb.quick_files.iter().take(8).enumerate() {
+                let full_path = f.full_path.clone();
+                let is_md = f.is_markdown;
+                file_results = file_results.child(
+                    h_flex()
+                        .id(named_id(format!("wb-quick-file:{idx}")))
+                        .cursor_pointer()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded(px(8.))
+                        .hover(move |s| s.bg(hover_bg))
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_markdown_preview_tab(full_path.clone(), cx);
+                        }))
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    Icon::new(if is_md {
+                                        IconName::FileText
+                                    } else {
+                                        IconName::File
+                                    })
+                                    .xsmall()
+                                    .text_color(theme.muted_foreground),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .font_family(theme.mono_font_family.clone())
+                                        .text_color(theme.foreground)
+                                        .truncate()
+                                        .child(f.rel_path.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(if is_md { "预览" } else { "查看" }),
+                        ),
+                );
+            }
+        }
+
+        div()
+            .id("wb-new-tab-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scrollbar()
+            .p_6()
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(520.))
+                    .mx_auto()
+                    .pt_8()
+                    .gap_6()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .px_3p5()
+                            .py_2()
+                            .gap_2()
+                            .items_center()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(card_border)
+                            .bg(theme.popover)
+                            .shadow_xs()
+                            .child(
+                                Icon::new(IconName::Search)
+                                    .small()
+                                    .text_color(theme.muted_foreground),
+                            )
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Textarea::new(&self.right_wb.new_tab_search).appearance(false),
+                                ),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap_2p5()
+                            .child(
+                                div()
+                                    .px_0p5()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(theme.muted_foreground)
+                                    .child("打开"),
+                            )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .gap_2()
+                                    .child(
+                                        quick_card("wb-quick-term", IconName::Terminal, "终端", term_hint)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.show_terminal(None, false, window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        quick_card(
+                                            "wb-quick-sidechat",
+                                            IconName::MessageSquare,
+                                            "侧边会话",
+                                            side_hint,
+                                        )
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_new_side_chat(None, window, cx);
+                                        })),
+                                    )
+                                    .child(
+                                        quick_card(
+                                            "wb-quick-diff",
+                                            IconName::FileDiff,
+                                            "变更",
+                                            if dirty_count > 0 {
+                                                format!("{dirty_count} 个文件")
+                                            } else {
+                                                "工作区干净".to_string()
+                                            },
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some((repo, path)) = first_dirty.clone() {
+                                                this.open_git_diff_tab(repo, path, false, cx);
+                                            } else {
+                                                this.toggle_overview(cx);
+                                            }
+                                        })),
+                                    )
+                                    .child(
+                                        quick_card(
+                                            "wb-quick-context",
+                                            IconName::Layers,
+                                            "上下文",
+                                            format!("{} 技能", self.workspace_context.skills.len()),
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.open_context_workbench_tab(cx);
+                                        })),
+                                    ),
+                            ),
+                    )
+                    .child(file_results),
+            )
+    }
+
+    // ==================== Tab Body: Markdown Preview ====================
+
+    fn render_markdown_tab(&self, path: &str, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let Some(entry) = self.right_wb.markdown_tabs.get(path) else {
+            return v_flex().flex_1().into_any_element();
+        };
+        let path_refresh = path.to_string();
+        let path_toggle = path.to_string();
+        let path_copy = path.to_string();
+        let path_reveal = path.to_string();
+        let source_mode = entry.source_mode;
+        let display_path = abbreviate_home(&entry.path);
+        let is_local = self.api.remote.is_none();
+
+        // Check if this markdown file has a git diff so we can offer 1-click Diff switch!
+        let matching_diff: Option<(String, String)> = normalized_git_repos(&self.git_status)
+            .into_iter()
+            .find_map(|repo| {
+                let norm_root = repo.root.replace('\\', "/").trim_end_matches('/').to_string();
+                let norm_path = entry.path.replace('\\', "/");
+                let rel = norm_path
+                    .strip_prefix(&format!("{norm_root}/"))
+                    .unwrap_or(&norm_path);
+                repo.files
+                    .iter()
+                    .find(|f| f.path == rel)
+                    .map(|f| (repo.root.clone(), f.path.clone()))
+            });
+
+        let toolbar = h_flex()
+            .h(px(36.))
+            .px_3()
+            .flex_shrink_0()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .border_b_1()
+            .border_color(theme.border.opacity(0.75))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_xs()
+                    .font_family(theme.mono_font_family.clone())
+                    .text_color(theme.muted_foreground)
+                    .truncate()
+                    .child(display_path),
+            )
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Button::new(named_id(format!("wb-md-mode:{path}")))
+                            .secondary()
+                            .xsmall()
+                            .label(if source_mode { "预览" } else { "源码" })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(m) = this.right_wb.markdown_tabs.get_mut(&path_toggle) {
+                                    m.source_mode = !m.source_mode;
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .when_some(matching_diff, |el, (repo, rel)| {
+                        el.child(
+                            Button::new(named_id(format!("wb-md-diff:{path}")))
+                                .ghost()
+                                .xsmall()
+                                .label("Diff")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_git_diff_tab(repo.clone(), rel.clone(), false, cx);
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new(named_id(format!("wb-md-refresh:{path}")))
+                            .ghost()
+                            .xsmall()
+                            .tooltip("重新加载文件")
+                            .icon(Icon::new(IconName::RefreshCw).xsmall())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.reload_markdown_tab(&path_refresh, cx);
+                            })),
+                    )
+                    .child(copy_button(
+                        format!("wb-md-copy:{path}"),
+                        path_copy,
+                        "复制文件路径",
+                        None,
+                        cx,
+                    ))
+                    .when(is_local, |el| {
+                        el.child(
+                            Button::new(named_id(format!("wb-md-reveal:{path}")))
+                                .ghost()
+                                .xsmall()
+                                .tooltip("在访达中显示")
+                                .icon(Icon::new(IconName::ExternalLink).xsmall())
+                                .on_click(move |_, _, cx| {
+                                    cx.reveal_path(Path::new(&path_reveal));
+                                }),
+                        )
+                    }),
+            );
+
+        let root_dir = self
+            .current_vm
+            .workspace_roots
+            .first()
+            .or_else(|| self.workspace_context.roots.first())
+            .cloned()
+            .unwrap_or_else(|| self.settings.workspace_dir.clone());
+
+        let content: gpui::AnyElement = if entry.loading {
+            h_flex()
+                .p_6()
+                .gap_2()
+                .items_center()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(Spinner::new().small())
+                .child("正在加载 Markdown 文件…")
+                .into_any_element()
+        } else if let Some(err) = &entry.error {
+            div()
+                .p_6()
+                .text_xs()
+                .text_color(theme.danger)
+                .child(format!("无法读取文件：{err}"))
+                .into_any_element()
+        } else if source_mode {
+            div()
+                .w_full()
+                .max_w(px(780.))
+                .mx_auto()
+                .p_4()
+                .rounded(px(10.))
+                .bg(theme.secondary)
+                .border_1()
+                .border_color(theme.border)
+                .text_size(typography::CODE)
+                .font_family(theme.mono_font_family.clone())
+                .child(entry.raw_text.clone())
+                .into_any_element()
+        } else {
+            div()
+                .w_full()
+                .max_w(px(760.))
+                .mx_auto()
+                .py_5()
+                .px_5()
+                .child(
+                    gpui::image_cache(self.session_image_cache.clone()).child(
+                        render_markdown_doc(
+                            &format!("wb-md:{}", entry.path),
+                            &entry.markdown,
+                            &root_dir,
+                            &self.api,
+                            Some(&Self::work_preview(cx)),
+                            cx,
+                        ),
+                    ),
+                )
+                .into_any_element()
+        };
+
+        let banner_owner = cx.weak_entity();
+        v_flex()
+            .id(named_id(format!("wb-md-panel:{path}")))
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(toolbar)
+            .child(
+                div()
+                    .id(named_id(format!("wb-md-scroll:{path}")))
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scrollbar()
+                    .child(content)
+                    .context_menu(move |menu, window, cx| {
+                        let banner_owner = banner_owner.clone();
+                        crate::ui::markdown_view::populate_markdown_context_menu(
+                            menu,
+                            window,
+                            cx,
+                            Some(Arc::new(move |msg, cx| {
+                                let _ = banner_owner.update(cx, |this, cx| {
+                                    this.set_banner(msg, false, cx);
+                                });
+                            })),
+                        )
+                    }),
+            )
+            .contain_text_selection("wb-markdown-selection")
+            .into_any_element()
+    }
+
+    // ==================== Tab Body: Plan / Walkthrough Artifact ====================
+
+    fn render_plan_artifact_tab(
+        &self,
+        key: &str,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        let artifacts = self.current_vm.work_artifacts();
+        let Some(doc) = artifacts.documents.iter().find(|d| d.key == key) else {
+            return div()
+                .p_6()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child("文档已不可用")
+                .into_any_element();
+        };
+        let Some(plan_state) = self.right_wb.plan_tabs.get(key) else {
+            return div().into_any_element();
+        };
+        self.render_plan_document_panel(doc, plan_state, window, cx)
+            .into_any_element()
+    }
+
+    // ==================== Tab Body: Side Chat (Post-Fork Only) ====================
+
+    fn render_side_chat_tab(&self, key: &str, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let Some(st) = self.right_wb.side_chat_tabs.get(key) else {
+            return v_flex().flex_1().into_any_element();
+        };
+        let key_send = key.to_string();
+        let key_stop = key.to_string();
+        let key_insert = key.to_string();
+        let sid_del = st.session_id.clone();
+        let running = st.running;
+        let root_dir = self
+            .current_vm
+            .workspace_roots
+            .first()
+            .or_else(|| self.workspace_context.roots.first())
+            .cloned()
+            .unwrap_or_else(|| self.settings.workspace_dir.clone());
+
+        let toolbar = h_flex()
+            .h(px(36.))
+            .px_3()
+            .flex_shrink_0()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .border_b_1()
+            .border_color(theme.border.opacity(0.75))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(theme.foreground)
+                            .truncate()
+                            .child(st.title.clone()),
+                    )
+                    .when(st.fork_turn_count > 0, |el| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded(px(5.))
+                                .bg(theme.secondary)
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(format!("分叉自第 {} 轮", st.fork_turn_count)),
+                        )
+                    }),
+            )
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Button::new(named_id(format!("sc-insert-main:{key}")))
+                            .secondary()
+                            .xsmall()
+                            .label("插入主对话")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.insert_side_chat_reply_to_main(&key_insert, window, cx);
+                            })),
+                    )
+                    .when_some(sid_del, |el, sid| {
+                        el.child(
+                            Button::new(named_id(format!("sc-del:{key}")))
+                                .ghost()
+                                .xsmall()
+                                .tooltip("删除此侧边会话")
+                                .icon(Icon::new(IconName::Trash).xsmall().text_color(theme.danger))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.delete_side_chat_by_id(sid.clone(), window, cx);
+                                })),
+                        )
+                    }),
+            );
+
+        let mut msgs = v_flex().w_full().p_4().gap_3();
+        if st.loading && st.vm.turns.is_empty() {
+            msgs = msgs.child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(Spinner::new().xsmall())
+                    .child("正在加载侧边会话…"),
+            );
+        } else if st.vm.turns.is_empty() {
+            msgs = msgs.child(
+                v_flex()
+                    .py_10()
+                    .px_4()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .size(px(36.))
+                            .justify_center()
+                            .items_center()
+                            .rounded(px(10.))
+                            .bg(theme.secondary)
+                            .child(
+                                Icon::new(IconName::MessageSquare)
+                                    .small()
+                                    .text_color(theme.foreground),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .text_color(theme.foreground)
+                            .child("侧边会话"),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(300.))
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("已从主会话当前状态全量分叉；仅展示分叉后的新对话，发首条消息时自动保存。"),
+                    ),
+            );
+        } else {
+            let user_bubble = crate::ui::theme::user_bubble_bg(self.is_dark);
+            for (idx, turn) in st.vm.turns.iter().enumerate() {
+                if !turn.user_text.trim().is_empty() {
+                    msgs = msgs.child(
+                        h_flex().w_full().justify_end().child(
+                            div()
+                                .max_w(px(460.))
+                                .px_3()
+                                .py_2()
+                                .rounded(px(12.))
+                                .bg(user_bubble)
+                                .text_size(typography::COMPACT_BODY)
+                                .text_color(theme.foreground)
+                                .child(turn.user_text.clone()),
+                        ),
+                    );
+                }
+                if !turn.tool_calls.is_empty() {
+                    msgs = msgs.child(
+                        div()
+                            .px_2p5()
+                            .py_1()
+                            .rounded(px(8.))
+                            .bg(theme.secondary.opacity(0.65))
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(format!("已调用 {} 个工具", turn.tool_calls.len())),
+                    );
+                }
+                let assistant_text = if !turn.is_user() {
+                    turn.full_response_text()
+                } else {
+                    String::new()
+                };
+                if !assistant_text.trim().is_empty() {
+                    let md = IncrementalMarkdownDoc::from_complete(&assistant_text);
+                    msgs = msgs.child(
+                        v_flex()
+                            .w_full()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(theme.muted_foreground)
+                                    .child("Tuka · 侧边会话"),
+                            )
+                            .child(
+                                gpui::image_cache(self.session_image_cache.clone()).child(
+                                    render_markdown_doc(
+                                        &format!("sc-md:{key}:{idx}"),
+                                        &md,
+                                        &root_dir,
+                                        &self.api,
+                                        Some(&Self::work_preview(cx)),
+                                        cx,
+                                    ),
+                                ),
+                            ),
+                    );
+                }
+            }
+        }
+        if let Some(pending_msg) = &st.pending_user_message {
+            let user_bubble = crate::ui::theme::user_bubble_bg(self.is_dark);
+            msgs = msgs.child(
+                h_flex().w_full().justify_end().child(
+                    div()
+                        .max_w(px(460.))
+                        .px_3()
+                        .py_2()
+                        .rounded(px(12.))
+                        .bg(user_bubble)
+                        .text_size(typography::COMPACT_BODY)
+                        .text_color(theme.foreground)
+                        .child(pending_msg.clone()),
+                ),
+            );
+        }
+        if running {
+            msgs = msgs.child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(Spinner::new().xsmall())
+                    .child("正在基于分叉上下文回复…"),
+            );
+        }
+        if let Some(err) = &st.error {
+            msgs = msgs.child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(8.))
+                    .bg(theme.danger.opacity(0.10))
+                    .text_xs()
+                    .text_color(theme.danger)
+                    .child(err.clone()),
+            );
+        }
+
+        let card_border = crate::ui::theme::subtle_card_border(self.is_dark);
+        let composer_box = div()
+            .flex_shrink_0()
+            .p_2p5()
+            .border_t_1()
+            .border_color(theme.border)
+            .bg(theme.sidebar)
+            .child(
+                v_flex()
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(card_border)
+                    .bg(theme.popover)
+                    .p_2()
+                    .gap_1p5()
+                    .child(Textarea::new(&st.composer).appearance(false))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .pt_1()
+                            .border_t_1()
+                            .border_color(theme.border.opacity(0.65))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("独立演化 · 不污染主会话"),
+                            )
+                            .child(if running {
+                                Button::new(named_id(format!("sc-stop:{key}")))
+                                    .secondary()
+                                    .xsmall()
+                                    .icon(Icon::new(IconName::Square).xsmall())
+                                    .label("停止")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.cancel_side_chat_run(&key_stop, cx);
+                                    }))
+                            } else {
+                                Button::new(named_id(format!("sc-send:{key}")))
+                                    .primary()
+                                    .xsmall()
+                                    .label("发送")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.send_side_chat_message(key_send.clone(), window, cx);
+                                    }))
+                            }),
+                    ),
+            );
+
+        v_flex()
+            .id(named_id(format!("wb-side-chat:{key}")))
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(toolbar)
+            .child(
+                div()
+                    .id(named_id(format!("wb-side-chat-scroll:{key}")))
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .child(msgs),
+            )
+            .child(composer_box)
+            .contain_text_selection("wb-sidechat-selection")
+            .into_any_element()
+    }
+
+    // ==================== Tab Body: Git Diff Detail ====================
+
+    fn render_git_diff_tab(
+        &self,
+        tab_id: &str,
+        repo_root: &str,
+        rel_path: &str,
+        preview: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        let cache_key = (repo_root.to_string(), rel_path.to_string());
+        let cache = self.right_wb.diff_cache.get(&cache_key);
+
+        let all_files: Vec<(String, String)> = normalized_git_repos(&self.git_status)
+            .into_iter()
+            .flat_map(|r| {
+                let root = r.root;
+                r.files.into_iter().map(move |f| (root.clone(), f.path))
+            })
+            .collect();
+        let cur_idx = all_files
+            .iter()
+            .position(|(r, p)| r == repo_root && p == rel_path);
+        let prev_target = cur_idx.and_then(|i| {
+            if all_files.len() > 1 {
+                Some(all_files[(i + all_files.len() - 1) % all_files.len()].clone())
+            } else {
+                None
+            }
+        });
+        let next_target = cur_idx.and_then(|i| {
+            if all_files.len() > 1 {
+                Some(all_files[(i + 1) % all_files.len()].clone())
+            } else {
+                None
+            }
+        });
+
+        let tab_id_pin = tab_id.to_string();
+        let full_md_path = if is_markdown_file_path(rel_path) {
+            if repo_root.is_empty() {
+                Some(rel_path.to_string())
+            } else {
+                Some(
+                    PathBuf::from(repo_root)
+                        .join(rel_path)
+                        .to_string_lossy()
+                        .into_owned(),
+                )
+            }
+        } else {
+            None
+        };
+        let copy_target = rel_path.to_string();
+        let repo_for_refresh = repo_root.to_string();
+        let path_for_refresh = rel_path.to_string();
+
+        let toolbar = h_flex()
+            .h(px(36.))
+            .px_3()
+            .flex_shrink_0()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .border_b_1()
+            .border_color(theme.border.opacity(0.75))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap_1()
+                    .when_some(prev_target, |el, (r, p)| {
+                        el.child(
+                            Button::new("wb-diff-prev")
+                                .ghost()
+                                .xsmall()
+                                .tooltip("上一个变更文件")
+                                .icon(Icon::new(IconName::ArrowLeft).xsmall())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_git_diff_tab(r.clone(), p.clone(), false, cx);
+                                })),
+                        )
+                    })
+                    .when_some(next_target, |el, (r, p)| {
+                        el.child(
+                            Button::new("wb-diff-next")
+                                .ghost()
+                                .xsmall()
+                                .tooltip("下一个变更文件")
+                                .icon(Icon::new(IconName::ArrowRight).xsmall())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_git_diff_tab(r.clone(), p.clone(), false, cx);
+                                })),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .font_family(theme.mono_font_family.clone())
+                            .font_medium()
+                            .text_color(theme.foreground)
+                            .truncate()
+                            .child(rel_path.to_string()),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_1()
+                    .when(preview, |el| {
+                        el.child(
+                            Button::new(named_id(format!("wb-diff-pin:{tab_id}")))
+                                .secondary()
+                                .xsmall()
+                                .icon(Icon::new(IconName::Pin).xsmall())
+                                .label("固定")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(t) =
+                                        this.right_wb.tabs.iter_mut().find(|t| t.id == tab_id_pin)
+                                        && let WorkbenchTabKind::GitDiff { preview, .. } =
+                                            &mut t.kind
+                                    {
+                                        *preview = false;
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                    })
+                    .when_some(full_md_path, |el, md_path| {
+                        el.child(
+                            Button::new(named_id(format!("wb-diff-md:{tab_id}")))
+                                .secondary()
+                                .xsmall()
+                                .label("预览 Markdown")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_markdown_preview_tab(md_path.clone(), cx);
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new(named_id(format!("wb-diff-refresh:{tab_id}")))
+                            .ghost()
+                            .xsmall()
+                            .tooltip("刷新 Diff")
+                            .icon(Icon::new(IconName::RefreshCw).xsmall())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.fetch_git_diff_for_tab(
+                                    repo_for_refresh.clone(),
+                                    path_for_refresh.clone(),
+                                    cx,
+                                );
+                            })),
+                    )
+                    .child(copy_button(
+                        format!("wb-diff-copy:{tab_id}"),
+                        copy_target,
+                        "复制文件路径",
+                        None,
+                        cx,
+                    )),
+            );
+
+        let body: gpui::AnyElement = if cache.is_none_or(|c| c.loading) {
+            h_flex()
+                .p_6()
+                .gap_2()
+                .items_center()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(Spinner::new().small())
+                .child("正在加载 Diff…")
+                .into_any_element()
+        } else if let Some(err) = cache.and_then(|c| c.error.as_ref()) {
+            div()
+                .p_6()
+                .text_xs()
+                .text_color(theme.danger)
+                .child(err.clone())
+                .into_any_element()
+        } else if let Some(diff) = cache.and_then(|c| c.diff.as_ref()) {
+            if diff.diff.trim().is_empty() {
+                div()
+                    .p_6()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("（无文本差异内容）")
+                    .into_any_element()
+            } else {
+                v_flex()
+                    .w_full()
+                    .child(render_unified_diff_view(
+                        SharedString::from(format!("wb-diff:{repo_root}:{rel_path}")),
+                        &diff.diff,
+                        None,
+                        cx,
+                    ))
+                    .when(diff.truncated, |col| {
+                        col.child(
+                            div()
+                                .px_3()
+                                .py_1p5()
+                                .text_xs()
+                                .text_color(theme.warning)
+                                .child("Diff 内容较长，已截断至 128 KiB"),
+                        )
+                    })
+                    .into_any_element()
+            }
+        } else {
+            div().into_any_element()
+        };
+
+        v_flex()
+            .id(named_id(format!("wb-diff-panel:{tab_id}")))
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(toolbar)
+            .child(
+                div()
+                    .id(named_id(format!("wb-diff-scroll:{tab_id}")))
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .py_2()
+                    .child(body),
+            )
+    }
+
+    // ==================== Tab Body: Subagent Detail ====================
+
+    fn render_subagent_tab_body(
+        &self,
+        sid: &str,
+        inv: &str,
+        call: &str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        if sid == self.current_vm.session_id
+            && let Some(tc) = self
+                .current_vm
+                .turns
+                .iter()
+                .flat_map(|t| &t.tool_calls)
+                .find(|t| t.invocation_id == inv && t.call_id == call)
+        {
+            return self
+                .render_subagent_detail_panel(tc, sid, cx)
+                .into_any_element();
+        }
+        div()
+            .p_6()
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child("未找到对应的子代理执行记录")
+            .into_any_element()
+    }
+}

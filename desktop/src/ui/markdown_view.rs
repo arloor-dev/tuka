@@ -1530,6 +1530,63 @@ fn workspace_reveal_path(root: &str, path: &Path) -> Option<PathBuf> {
         .then_some(canonical_target)
 }
 
+pub(crate) fn is_markdown_file_path(path: &str) -> bool {
+    let stripped = path
+        .split('#')
+        .next()
+        .unwrap_or(path)
+        .split('?')
+        .next()
+        .unwrap_or(path)
+        .trim();
+    let lower = stripped.to_ascii_lowercase();
+    lower.ends_with(".md") || lower.ends_with(".markdown") || lower.ends_with(".mdx")
+}
+
+#[derive(Default)]
+pub(crate) struct MarkdownLinkHandlers {
+    handlers: std::collections::HashMap<
+        gpui::WindowId,
+        std::rc::Rc<dyn Fn(String, &mut gpui::Window, &mut gpui::App)>,
+    >,
+}
+
+impl gpui::Global for MarkdownLinkHandlers {}
+
+impl MarkdownLinkHandlers {
+    pub(crate) fn register(
+        window_id: gpui::WindowId,
+        handler: std::rc::Rc<dyn Fn(String, &mut gpui::Window, &mut gpui::App)>,
+        cx: &mut gpui::App,
+    ) {
+        if !cx.has_global::<Self>() {
+            cx.set_global(Self::default());
+        }
+        cx.global_mut::<Self>().handlers.insert(window_id, handler);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn unregister(window_id: gpui::WindowId, cx: &mut gpui::App) {
+        if cx.has_global::<Self>() {
+            cx.global_mut::<Self>().handlers.remove(&window_id);
+        }
+    }
+
+    pub(crate) fn dispatch(path: String, window: &mut gpui::Window, cx: &mut gpui::App) -> bool {
+        let handler = cx.try_global::<Self>().and_then(|g| {
+            g.handlers
+                .get(&window.window_handle().window_id())
+                .cloned()
+        });
+        if let Some(handler) = handler {
+            handler(path, window, cx);
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Resolves a Markdown link for hover tooltips and left-click activation without
 /// extra uncached filesystem I/O.
 pub(crate) fn resolve_markdown_link(root: &str, reference: &str) -> Option<MarkdownLinkTarget> {

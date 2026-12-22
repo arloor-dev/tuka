@@ -135,6 +135,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_right_workbench_ratio() -> f32 {
+    0.48
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DesktopPreferences {
@@ -142,6 +146,8 @@ pub struct DesktopPreferences {
     pub notifications: NotificationPreferences,
     pub dark: bool,
     pub terminal_height_ratio: f32,
+    #[serde(default = "default_right_workbench_ratio")]
+    pub right_workbench_ratio: f32,
     pub ui_scale_pct: u16,
     pub ui_text_smoothing: UiTextSmoothing,
     pub conversation_steps_mode: ConversationStepsMode,
@@ -182,6 +188,7 @@ impl Default for DesktopPreferences {
             notifications: Default::default(),
             dark: false,
             terminal_height_ratio: 1. / 3.,
+            right_workbench_ratio: default_right_workbench_ratio(),
             ui_scale_pct: DEFAULT_UI_SCALE_PCT,
             ui_text_smoothing: DEFAULT_UI_TEXT_SMOOTHING,
             conversation_steps_mode: ConversationStepsMode::default(),
@@ -245,6 +252,9 @@ impl DesktopPreferences {
             .unwrap_or_default();
         if !(0.1..=0.9).contains(&prefs.terminal_height_ratio) {
             prefs.terminal_height_ratio = 1. / 3.;
+        }
+        if !(0.30..=0.72).contains(&prefs.right_workbench_ratio) {
+            prefs.right_workbench_ratio = default_right_workbench_ratio();
         }
         prefs.ui_scale_pct = normalize_ui_scale_pct(prefs.ui_scale_pct);
         prefs

@@ -608,6 +608,7 @@ func NewServer(cfg Config) (*Server, error) {
 	mux.HandleFunc("GET /api/chat/workspace", server.workspaceContext)
 	mux.HandleFunc("GET /api/chat/workspace/file", server.serveWorkspaceFile)
 	mux.HandleFunc("HEAD /api/chat/workspace/file", server.serveWorkspaceFile)
+	mux.HandleFunc("GET /api/chat/workspace/files", server.workspaceFiles)
 	mux.HandleFunc("GET /api/chat/workspace/git", server.workspaceGitStatus)
 	mux.HandleFunc("GET /api/chat/workspace/diff", server.workspaceGitDiff)
 	for _, pattern := range []string{
@@ -644,6 +645,8 @@ func NewServer(cfg Config) (*Server, error) {
 	mux.HandleFunc("GET /api/chat/sessions", server.listSessions)
 	mux.HandleFunc("GET /api/chat/questions", server.listPendingQuestions)
 	mux.HandleFunc("GET /api/chat/sessions/{sessionID}", server.getSession)
+	mux.HandleFunc("GET /api/chat/sessions/{sessionID}/side-chats", server.listSideChats)
+	mux.HandleFunc("POST /api/chat/sessions/{sessionID}/side-chats", server.createSideChat)
 	mux.HandleFunc("GET /api/chat/sessions/{sessionID}/run_events", server.getRunEvents)
 	mux.HandleFunc("POST /api/chat/sessions/{sessionID}/questions/{requestID}/answer", server.answerQuestion)
 	mux.HandleFunc("GET /api/chat/sessions/{sessionID}/export", server.exportSession)
@@ -891,6 +894,9 @@ func (s *Server) listAllSessions(w http.ResponseWriter, request *http.Request, u
 	}
 	items := make([]SessionListItem, 0, len(response.Sessions))
 	for _, value := range response.Sessions {
+		if extractSideChatInfo(value) != nil {
+			continue
+		}
 		item := sessionListItem(value)
 		item.Running = s.sessionRunning(userID, item.ID)
 		items = append(items, item)
@@ -1067,12 +1073,23 @@ func (s *Server) getSession(w http.ResponseWriter, request *http.Request) {
 	projection.restoreHostedSearches = true
 	files := s.workFiles(request.Context(), userID, sessionID)
 	history := stored.Events()
+	sideChat := extractSideChatInfo(stored)
+	skipUntilIdx := 0
+	if sideChat != nil && sideChat.ForkAfterEventID != "" && request.URL.Query().Get("includeInherited") != "1" {
+		for idx := 0; idx < history.Len(); idx++ {
+			if ev := history.At(idx); ev != nil && ev.ID == sideChat.ForkAfterEventID {
+				skipUntilIdx = idx + 1
+				break
+			}
+		}
+	}
 	catalog := files.CatalogFromEvents(stored.ID(), history, "")
 	storedEvents = history.Len()
 	projection.preloadMedia(ctx, history)
-	events := make([]EventView, 0, storedEvents)
-	for event := range history.All() {
-		if isInternalEvent(event) {
+	events := make([]EventView, 0, max(0, storedEvents-skipUntilIdx))
+	for idx := skipUntilIdx; idx < history.Len(); idx++ {
+		event := history.At(idx)
+		if event == nil || isInternalEvent(event) {
 			continue
 		}
 		view := projection.project(event)
@@ -1110,6 +1127,9 @@ func (s *Server) getSession(w http.ResponseWriter, request *http.Request) {
 		"session": summary,
 		"events":  window.Events,
 		"running": running,
+	}
+	if sideChat != nil {
+		payload["sideChat"] = sideChat
 	}
 	if !running {
 		if lastErr := s.runs.lastError(userID, sessionID); lastErr != nil {
@@ -1318,6 +1338,17 @@ func (s *Server) deleteSession(w http.ResponseWriter, request *http.Request) {
 		s.writeSessionLookupError(w, "delete session lookup", lookupErr)
 		return
 	}
+	sideChat := extractSideChatInfo(stored)
+	if sideChat == nil {
+		if err := s.deleteSideChatsBeforeParent(request.Context(), userID, sessionID); err != nil {
+			if errors.Is(err, tukaruntime.ErrSessionBusy) {
+				writeError(w, http.StatusConflict, "session_busy", "存在正在运行的侧边会话，请稍后重试删除")
+				return
+			}
+			s.internalError(w, "cascade delete side chats", err)
+			return
+		}
+	}
 	files := s.workFiles(request.Context(), userID, sessionID)
 	_ = files.Catalog(stored)
 	var err error
@@ -1338,7 +1369,11 @@ func (s *Server) deleteSession(w http.ResponseWriter, request *http.Request) {
 		s.cfg.BrowserSessions.CloseSession(userID, sessionID)
 	}
 	if s.cfg.Events != nil {
-		s.cfg.Events.Publish("session_deleted", map[string]any{"sessionId": sessionID})
+		payload := map[string]any{"sessionId": sessionID}
+		if sideChat != nil {
+			payload["parentSessionId"] = sideChat.ParentSessionID
+		}
+		s.cfg.Events.Publish("session_deleted", payload)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -1647,9 +1682,13 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 	publishedRunStart := false
 	runFinishStatus := "completed"
 	var runFinishErr *ErrorView
+	var sideChatParentID string
 	defer func() {
 		if publishedRunStart && s.cfg.Events != nil {
 			payload := map[string]any{"sessionId": sessionID, "source": "desktop", "status": runFinishStatus}
+			if sideChatParentID != "" {
+				payload["parentSessionId"] = sideChatParentID
+			}
 			if runFinishErr != nil {
 				payload["error"] = runFinishErr
 			}
@@ -1702,6 +1741,9 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 			return
 		}
 		existingSession = stored
+		if sc := extractSideChatInfo(existingSession); sc != nil {
+			sideChatParentID = sc.ParentSessionID
+		}
 	}
 	reducedSource := sessioncatalog.ReducedToolSource(existingSession)
 	if reducedSource == "" && s.canUseMCP(request, userID) {
@@ -1986,7 +2028,11 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 	defer unregister()
 	if s.cfg.Events != nil {
 		publishedRunStart = true
-		s.cfg.Events.PublishForUser(userID, "run_started", map[string]any{"sessionId": sessionID, "source": "desktop"})
+		startPayload := map[string]any{"sessionId": sessionID, "source": "desktop"}
+		if sideChatParentID != "" {
+			startPayload["parentSessionId"] = sideChatParentID
+		}
+		s.cfg.Events.PublishForUser(userID, "run_started", startPayload)
 	}
 	if err := stream.writeEvent("session", map[string]any{
 		"sessionId": sessionID, "title": title, "isNew": isNew, "model": selectedModel,

@@ -73,27 +73,19 @@ impl TukaApp {
         match action {
             WorkAction::ExitPlan => unreachable!(),
             WorkAction::Read => {
-                let Some(doc) = doc else { return };
-                let focus = cx.focus_handle();
-                let previous = self
-                    .work
-                    .reader
-                    .take()
-                    .and_then(|r| r.previous)
-                    .or_else(|| window.focused(cx));
-                focus.focus(window, cx);
-                self.work.reader = Some(Reader {
-                    key: key.to_owned(),
-                    focus,
-                    previous,
-                    note_open: false,
-                    markdown: IncrementalMarkdownDoc::from_complete(doc.markdown),
-                });
+                if doc.is_none() {
+                    return;
+                }
+                self.open_plan_artifact_tab(key, cx);
             }
             WorkAction::Close => {
+                self.close_plan_artifact_tab(key, window, cx);
                 self.close_work_overlay(window, cx);
             }
             WorkAction::ToggleNote => {
+                if let Some(plan) = self.right_wb.plan_tabs.get_mut(key) {
+                    plan.note_open = !plan.note_open;
+                }
                 if let Some(reader) = &mut self.work.reader {
                     reader.note_open = !reader.note_open;
                 }
@@ -166,17 +158,22 @@ impl TukaApp {
                         }
                     }
                     self.work.reader = None;
+                    self.right_wb.workbench_expanded = false;
                     self.follow_output = true;
                     self.timeline_scroll.scroll_to_bottom();
                     self.composer_input.focus_handle(cx).focus(window, cx);
                 } else {
-                    if !self.can_execute_plan()
-                        || !self
+                    let plan_matches = self
+                        .right_wb
+                        .plan_tabs
+                        .get(key)
+                        .is_some_and(|p| p.raw_text == doc.markdown)
+                        || self
                             .work
                             .reader
                             .as_ref()
-                            .is_some_and(|r| r.key == key && r.markdown.raw_text() == doc.markdown)
-                    {
+                            .is_some_and(|r| r.key == key && r.markdown.raw_text() == doc.markdown);
+                    if !self.can_execute_plan() || !plan_matches {
                         return;
                     }
                     let target_ref = match artifact_id.as_deref() {
@@ -199,6 +196,7 @@ impl TukaApp {
                             .update(cx, |s, cx| s.set_value("", window, cx));
                     }
                     self.work.plan_mode = false;
+                    self.close_plan_artifact_tab(key, window, cx);
                     self.close_work_overlay(window, cx);
                     self.dispatch_message_with_attachments(message, Vec::new(), Vec::new(), cx);
                 }
@@ -422,10 +420,33 @@ impl TukaApp {
     }
 
     pub(super) fn sync_work_overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let work = self.current_vm.work_artifacts();
+        // Keep Plan tabs in the Right Workbench synchronized when document content updates.
+        if !self.right_wb.plan_tabs.is_empty() {
+            let mut to_update: Vec<(String, String)> = Vec::new();
+            let mut to_remove: Vec<String> = Vec::new();
+            for (k, st) in &self.right_wb.plan_tabs {
+                if let Some(doc) = work.documents.iter().find(|d| d.key == *k) {
+                    if doc.markdown != st.raw_text {
+                        to_update.push((k.clone(), doc.markdown.to_string()));
+                    }
+                } else {
+                    to_remove.push(k.clone());
+                }
+            }
+            for (k, md) in to_update {
+                if let Some(st) = self.right_wb.plan_tabs.get_mut(&k) {
+                    st.markdown = IncrementalMarkdownDoc::from_complete(&md);
+                    st.raw_text = md;
+                }
+            }
+            for k in to_remove {
+                self.right_wb.plan_tabs.remove(&k);
+            }
+        }
         if self.work.reader.is_none() {
             return;
         }
-        let work = self.current_vm.work_artifacts();
         if self.work.reader.as_ref().is_some_and(|r| {
             self.active_page != ActivePage::Chat
                 || !work
@@ -438,6 +459,241 @@ impl TukaApp {
                 self.focus_handle.focus(window, cx);
             }
         }
+    }
+
+    pub(super) fn render_plan_document_panel(
+        &self,
+        doc: &WorkDocument<'_>,
+        plan: &super::right_workbench::PlanTabState,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let action = self.work_handler(cx);
+        let theme = cx.theme();
+        let mut panel = v_flex()
+            .id(named_id(format!("wb-plan:{}", doc.key)))
+            .accessibility_id("tuka.work.reader")
+            .flex_1()
+            .w_full()
+            .h_full()
+            .min_h_0()
+            .overflow_hidden()
+            .bg(theme.background)
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .h(px(36.))
+                    .w_full()
+                    .gap_2()
+                    .px_3()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(theme.border.opacity(0.75))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .font_semibold()
+                            .child(doc.kind_label()),
+                    )
+                    .child(status_badge(doc, cx))
+                    .when(doc.file_path.is_some(), |h| {
+                        h.child(
+                            work_button(
+                                "reader",
+                                &doc.key,
+                                "path",
+                                "复制路径",
+                                WorkAction::CopyPath,
+                                &action,
+                            )
+                            .ghost(),
+                        )
+                    })
+                    .child(more_menu("reader", doc, &action)),
+            );
+        let heading = doc
+            .markdown
+            .trim_start()
+            .lines()
+            .next()
+            .and_then(|s| s.strip_prefix("# "))
+            .map(str::trim);
+        let root = self
+            .current_vm
+            .workspace_roots
+            .first()
+            .unwrap_or(&self.settings.workspace_dir);
+        let body = v_flex()
+            .w_full()
+            .max_w(px(760.))
+            .min_w_0()
+            .mx_auto()
+            .py_5()
+            .gap_3()
+            .when(heading != Some(doc.title.trim()), |b| {
+                b.child(div().text_xl().font_semibold().child(doc.title.to_owned()))
+            })
+            .children(doc.source.map(|s| {
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(format!("导入自 {s}"))
+            }))
+            .when(doc.unavailable, |b| {
+                b.child(div().text_sm().child("文件不可用 · 可从更多菜单恢复副本"))
+            })
+            .child(
+                gpui::image_cache(self.session_image_cache.clone()).child(render_markdown_doc(
+                    &format!("reader:{}", doc.key),
+                    &plan.markdown,
+                    root,
+                    &self.api,
+                    Some(&Self::work_preview(cx)),
+                    cx,
+                )),
+            );
+        let reader_banner_owner = cx.weak_entity();
+        panel = panel.child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .px_5()
+                .child(body)
+                .overflow_y_scrollbar()
+                .id(named_id(format!("reader-body:{}", doc.key)))
+                .context_menu(move |menu, window, cx| {
+                    let banner_owner = reader_banner_owner.clone();
+                    crate::ui::markdown_view::populate_markdown_context_menu(
+                        menu,
+                        window,
+                        cx,
+                        Some(Arc::new(move |msg, cx| {
+                            let _ = banner_owner.update(cx, |this, cx| {
+                                this.set_banner(msg, false, cx);
+                            });
+                        })),
+                    )
+                }),
+        );
+        if doc.is_plan() {
+            let draft = self.composer_input.read(cx).value();
+            let note = draft.trim();
+            let disabled = !self.can_execute_plan();
+            let mut footer = v_flex()
+                .flex_shrink_0()
+                .border_t_1()
+                .border_color(theme.border)
+                .bg(theme.sidebar)
+                .px_4()
+                .py_3()
+                .gap_2()
+                .text_sm();
+            if !note.is_empty() {
+                footer = footer
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(format!("执行将附上草稿：{note}")),
+                            )
+                            .child(
+                                work_button(
+                                    "reader",
+                                    &doc.key,
+                                    "note",
+                                    if plan.note_open {
+                                        "收起"
+                                    } else {
+                                        "核对附注"
+                                    },
+                                    WorkAction::ToggleNote,
+                                    &action,
+                                )
+                                .ghost(),
+                            ),
+                    )
+                    .when(plan.note_open, |f| {
+                        f.child(
+                            div()
+                                .id("approval-note")
+                                .max_h(window.viewport_size().height * 0.16)
+                                .overflow_y_scroll()
+                                .child(note.to_owned()),
+                        )
+                    });
+            }
+            if !self.pending_attachments.is_empty() {
+                footer = footer.child("附件不会随本次快捷执行发送，将留在输入框中。");
+            }
+            let hint = if self.current_vm.running
+                || self.running_sessions.contains(&self.current_vm.session_id)
+            {
+                "本轮结束后可执行"
+            } else if self.uploading_attachments > 0 {
+                "等待附件上传完成"
+            } else if self
+                .pending_questions
+                .contains_key(&self.current_vm.session_id)
+            {
+                "请先回答待确认问题"
+            } else if disabled {
+                "等待会话和模型就绪"
+            } else {
+                "边看方案边在左侧对话修订，确认后点击执行"
+            };
+            panel = panel.child(
+                footer.child(
+                    h_flex()
+                        .w_full()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(hint),
+                        )
+                        .child(
+                            work_button(
+                                "reader",
+                                &doc.key,
+                                "revise",
+                                "提出修改",
+                                WorkAction::Revise,
+                                &action,
+                            )
+                            .secondary(),
+                        )
+                        .child(
+                            work_button(
+                                "reader",
+                                &doc.key,
+                                "execute",
+                                if note.is_empty() {
+                                    "按此方案执行"
+                                } else {
+                                    "附注并执行"
+                                },
+                                WorkAction::Execute,
+                                &action,
+                            )
+                            .primary()
+                            .disabled(disabled),
+                        ),
+                ),
+            );
+        }
+        panel.contain_text_selection("wb-plan-selection")
     }
 
     pub(super) fn work_reader(

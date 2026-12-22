@@ -21,21 +21,27 @@ func (s *Server) listPendingQuestions(w http.ResponseWriter, request *http.Reque
 	}
 	result := map[string]any{"questions": questions}
 	if request.URL.Query().Get("includeRunning") == "1" {
+		var rawIDs []string
 		if registry, ok := s.cfg.Sessions.(interface {
 			RunningSessionIDs(string, string) []string
 		}); ok {
-			result["runningSessionIds"] = registry.RunningSessionIDs(s.cfg.AppName, userID)
+			rawIDs = registry.RunningSessionIDs(s.cfg.AppName, userID)
 		} else {
-			ids := []string{}
 			s.runs.mu.Lock()
 			for key := range s.runs.runs {
 				if id, ok := strings.CutPrefix(key, userID+"\x00"); ok {
-					ids = append(ids, id)
+					rawIDs = append(rawIDs, id)
 				}
 			}
 			s.runs.mu.Unlock()
-			result["runningSessionIds"] = ids
 		}
+		mainIDs := make([]string, 0, len(rawIDs))
+		for _, id := range rawIDs {
+			if !s.isSideChatSessionID(request.Context(), userID, id) {
+				mainIDs = append(mainIDs, id)
+			}
+		}
+		result["runningSessionIds"] = mainIDs
 	}
 	writeJSON(w, http.StatusOK, result)
 }

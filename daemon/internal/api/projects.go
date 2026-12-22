@@ -4,6 +4,8 @@ import (
 	"database/sql"
 	"errors"
 	"net/http"
+	"strconv"
+	"strings"
 
 	"github.com/arloor/tuka/daemon/internal/workspace"
 )
@@ -132,7 +134,7 @@ func (s *Server) workspaceGitStatus(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	writeJSON(w, http.StatusOK, workspace.LoadGitStatus(r.Context(), roots))
+	writeJSON(w, http.StatusOK, workspace.LoadGitStatusScoped(r.Context(), roots, s.cfg.WorkspaceLoader.Denied))
 }
 
 func (s *Server) workspaceGitDiff(w http.ResponseWriter, r *http.Request) {
@@ -145,10 +147,38 @@ func (s *Server) workspaceGitDiff(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	filePath := r.URL.Query().Get("path")
-	diff, err := workspace.LoadGitDiff(r.Context(), roots, filePath)
+	repoRoot := r.URL.Query().Get("repo")
+	diff, err := workspace.LoadGitDiffScoped(r.Context(), roots, s.cfg.WorkspaceLoader.Denied, repoRoot, filePath)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_argument", err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, diff)
+}
+
+func (s *Server) workspaceFiles(w http.ResponseWriter, r *http.Request) {
+	user, ok := s.userID(w, r)
+	if !ok {
+		return
+	}
+	roots, ok := s.resolveWorkspaceRoots(w, r, user)
+	if !ok {
+		return
+	}
+	resolved, err := workspace.ResolveRoots(roots, s.cfg.WorkspaceLoader.Denied)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_workspace", err.Error())
+		return
+	}
+	q := r.URL.Query().Get("q")
+	mdOnly := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("markdownOnly")), "1") ||
+		strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("markdownOnly")), "true")
+	limit := 60
+	if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
+		if parsed, parseErr := strconv.Atoi(rawLimit); parseErr == nil && parsed > 0 {
+			limit = parsed
+		}
+	}
+	files := workspace.ListWorkspaceFiles(r.Context(), resolved.Active, s.cfg.WorkspaceLoader.Denied, q, mdOnly, limit)
+	writeJSON(w, http.StatusOK, map[string]any{"files": files})
 }

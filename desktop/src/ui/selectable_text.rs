@@ -1203,7 +1203,11 @@ impl Element for SelectableRichText {
                 && let Some(target) =
                     crate::ui::markdown_view::resolve_markdown_link(&self.workspace_root, &url)
             {
-                hovered_link = Some((url, target.open_url.is_some()));
+                let clickable = target.open_url.is_some()
+                    || (self.workspace_root == "\0remote"
+                        && target.kind == crate::ui::markdown_view::MarkdownLinkKind::File
+                        && crate::ui::markdown_view::is_markdown_file_path(&target.copy_text));
+                hovered_link = Some((url, clickable));
                 let view = cx.new(|_| gpui_component::tooltip::Tooltip::new(target.copy_text));
                 let current = hitbox.id;
                 window.set_tooltip(AnyTooltip {
@@ -1440,9 +1444,22 @@ impl Element for SelectableRichText {
             if up_link(event.position).as_deref() == Some(press_url.as_str())
                 && let Some(target) =
                     crate::ui::markdown_view::resolve_markdown_link(&workspace_root, &press_url)
-                && let Some(open_url) = target.open_url
             {
-                cx.open_url(&open_url);
+                let md_allowed = target.open_url.is_some() || workspace_root == "\0remote";
+                if md_allowed
+                    && target.kind == crate::ui::markdown_view::MarkdownLinkKind::File
+                    && crate::ui::markdown_view::is_markdown_file_path(&target.copy_text)
+                    && crate::ui::markdown_view::MarkdownLinkHandlers::dispatch(
+                        target.copy_text.clone(),
+                        window,
+                        cx,
+                    )
+                {
+                    return;
+                }
+                if let Some(open_url) = target.open_url {
+                    cx.open_url(&open_url);
+                }
             }
         });
     }

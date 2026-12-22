@@ -361,19 +361,113 @@ impl ApiClient {
         Self::check_json(self.request(Method::GET, &path).await?.send().await?, None).await
     }
 
-    pub async fn workspace_git_diff(
+    pub async fn workspace_git_diff_for_repo(
         &self,
         project: &str,
         session: &str,
+        repo_root: &str,
         file_path: &str,
     ) -> Result<WorkspaceGitDiff> {
-        let path = format!(
+        let mut path = format!(
             "/api/chat/workspace/diff?projectId={}&sessionId={}&path={}",
             url_encode(project),
             url_encode(session),
             url_encode(file_path)
         );
+        if !repo_root.trim().is_empty() {
+            path.push_str(&format!("&repo={}", url_encode(repo_root.trim())));
+        }
         Self::check_json(self.request(Method::GET, &path).await?.send().await?, None).await
+    }
+
+    pub async fn workspace_files(
+        &self,
+        project: &str,
+        session: &str,
+        query: &str,
+        markdown_only: bool,
+        limit: usize,
+    ) -> Result<Vec<WorkspaceFileEntry>> {
+        let path = format!(
+            "/api/chat/workspace/files?projectId={}&sessionId={}&q={}&markdownOnly={}&limit={}",
+            url_encode(project),
+            url_encode(session),
+            url_encode(query.trim()),
+            if markdown_only { "1" } else { "0" },
+            limit.clamp(1, 200)
+        );
+        let resp: WorkspaceFilesResponse =
+            Self::check_json(self.request(Method::GET, &path).await?.send().await?, None).await?;
+        Ok(resp.files)
+    }
+
+    pub async fn read_workspace_file_text(
+        &self,
+        project: &str,
+        session: &str,
+        file_path: &str,
+    ) -> Result<String> {
+        let path = format!(
+            "/api/chat/workspace/file?projectId={}&sessionId={}&path={}",
+            url_encode(project),
+            url_encode(session),
+            url_encode(file_path)
+        );
+        let resp = self
+            .request(Method::GET, &path)
+            .await?
+            .timeout(SESSION_RPC_TIMEOUT)
+            .send()
+            .await?;
+        let status = resp.status();
+        let bytes = resp.bytes().await?;
+        if !status.is_success() {
+            let msg = serde_json::from_slice::<serde_json::Value>(&bytes)
+                .ok()
+                .and_then(|v| v.get("message").and_then(|m| m.as_str()).map(str::to_owned))
+                .unwrap_or_else(|| format!("读取文件失败 (HTTP {})", status.as_u16()));
+            anyhow::bail!("{msg}");
+        }
+        String::from_utf8(bytes.to_vec()).map_err(|_| anyhow::anyhow!("文件不是有效的 UTF-8 文本"))
+    }
+
+    pub async fn list_side_chats(&self, parent_session_id: &str) -> Result<Vec<SideChatListItem>> {
+        let path = format!(
+            "/api/chat/sessions/{}/side-chats",
+            url_encode(parent_session_id)
+        );
+        let resp = self
+            .request(Method::GET, &path)
+            .await?
+            .timeout(SESSION_RPC_TIMEOUT)
+            .send()
+            .await?;
+        let parsed: SideChatListResponse = Self::check_json(resp, None).await?;
+        Ok(parsed.side_chats)
+    }
+
+    pub async fn create_side_chat(
+        &self,
+        parent_session_id: &str,
+        title: Option<&str>,
+    ) -> Result<SideChatListItem> {
+        let path = format!(
+            "/api/chat/sessions/{}/side-chats",
+            url_encode(parent_session_id)
+        );
+        let body = match title.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(t) => serde_json::json!({ "title": t }),
+            None => serde_json::json!({}),
+        };
+        let resp = self
+            .request(Method::POST, &path)
+            .await?
+            .timeout(SESSION_RPC_TIMEOUT)
+            .json(&body)
+            .send()
+            .await?;
+        let parsed: CreateSideChatResponse = Self::check_json(resp, None).await?;
+        Ok(parsed.side_chat)
     }
 
     pub async fn list_models(&self) -> Result<ModelsResponse> {

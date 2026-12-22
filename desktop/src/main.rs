@@ -30,8 +30,9 @@ use crate::api::client::ApiClient;
 use crate::sidecar::SidecarManager;
 use crate::tray::{TrayCommand, TrayHandle, setup_tray};
 use crate::ui::app_shell::{
-    CancelRun, CloseInspector, FocusTaskSearch, NavigateBack, NavigateForward, NewTask,
-    OpenSettings, SaveDocument, ToggleInspector, ToggleSidebar, TukaApp, WindowReopenState,
+    CancelRun, CloseInspector, FocusTaskSearch, NavigateBack, NavigateForward, NewSideChat,
+    NewTask, OpenSettings, SaveDocument, ToggleInspector, ToggleOverview, ToggleSidebar, TukaApp,
+    WindowReopenState,
 };
 use crate::updater::{UpdateManager, UpdatePhase, UpdateSettings};
 use gpui::{
@@ -1464,8 +1465,10 @@ fn main() {
                     MenuItem::action("关闭窗口", CloseToTray),
                 ]),
                 Menu::new("视图").items([
-                    MenuItem::action("切换侧栏", ToggleSidebar),
-                    MenuItem::action("切换检视器", ToggleInspector),
+                    MenuItem::action("切换左侧栏", ToggleSidebar),
+                    MenuItem::action("切换概览", ToggleOverview),
+                    MenuItem::action("切换右侧边栏", ToggleInspector),
+                    MenuItem::action("新建侧边会话", NewSideChat),
                     MenuItem::separator(),
                     MenuItem::action("切换全屏", ToggleFullscreen),
                 ]),
@@ -1819,6 +1822,8 @@ fn macos_key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-b", ToggleSidebar, Some(NON_TERMINAL)),
         KeyBinding::new("cmd-k", FocusTaskSearch, Some(NON_TERMINAL)),
         KeyBinding::new("cmd-alt-b", ToggleInspector, Some(NON_TERMINAL)),
+        KeyBinding::new("cmd-alt-o", ToggleOverview, Some(NON_TERMINAL)),
+        KeyBinding::new("cmd-alt-s", NewSideChat, Some("Tuka")),
         KeyBinding::new("cmd-shift-b", CloseInspector, Some(NON_TERMINAL)),
         KeyBinding::new("cmd-,", OpenSettings, Some(NON_TERMINAL)),
         KeyBinding::new("cmd-left", NavigateBack, Some(NON_TERMINAL)),
@@ -1836,6 +1841,8 @@ fn non_macos_key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-b", ToggleSidebar, Some(NON_TERMINAL)),
         KeyBinding::new("ctrl-k", FocusTaskSearch, Some(NON_TERMINAL)),
         KeyBinding::new("ctrl-alt-b", ToggleInspector, Some(NON_TERMINAL)),
+        KeyBinding::new("ctrl-alt-o", ToggleOverview, Some(NON_TERMINAL)),
+        KeyBinding::new("ctrl-alt-s", NewSideChat, Some("Tuka")),
         KeyBinding::new("ctrl-shift-b", CloseInspector, Some(NON_TERMINAL)),
         KeyBinding::new("ctrl-,", OpenSettings, Some(NON_TERMINAL)),
         KeyBinding::new("alt-left", NavigateBack, Some(NON_TERMINAL)),
@@ -1910,10 +1917,40 @@ mod keybinding_tests {
     fn macos_and_non_macos_key_bindings_parse_cleanly_including_right_sidebar_shortcuts() {
         let mac = macos_key_bindings();
         let win = non_macos_key_bindings();
-        assert_eq!(mac.len(), if cfg!(target_os = "macos") { 13 } else { 10 });
-        assert_eq!(win.len(), 10);
+        assert_eq!(mac.len(), if cfg!(target_os = "macos") { 15 } else { 12 });
+        assert_eq!(win.len(), 12);
         {
             use gpui::Action as _;
+            assert!(mac.iter().any(|b| {
+                b.action().name() == NewSideChat.name()
+                    && b.keystrokes().len() == 1
+                    && b.keystrokes()[0].key() == "s"
+                    && b.keystrokes()[0].modifiers().platform
+                    && b.keystrokes()[0].modifiers().alt
+                    && !b.keystrokes()[0].modifiers().control
+                    && !b.keystrokes()[0].modifiers().shift
+            }));
+            assert!(mac.iter().any(|b| {
+                b.action().name() == ToggleOverview.name()
+                    && b.keystrokes().len() == 1
+                    && b.keystrokes()[0].key() == "o"
+                    && b.keystrokes()[0].modifiers().platform
+                    && b.keystrokes()[0].modifiers().alt
+            }));
+            assert!(win.iter().any(|b| {
+                b.action().name() == NewSideChat.name()
+                    && b.keystrokes().len() == 1
+                    && b.keystrokes()[0].key() == "s"
+                    && b.keystrokes()[0].modifiers().control
+                    && b.keystrokes()[0].modifiers().alt
+            }));
+            assert!(win.iter().any(|b| {
+                b.action().name() == ToggleOverview.name()
+                    && b.keystrokes().len() == 1
+                    && b.keystrokes()[0].key() == "o"
+                    && b.keystrokes()[0].modifiers().control
+                    && b.keystrokes()[0].modifiers().alt
+            }));
             assert!(mac.iter().any(|b| {
                 b.action().name() == NavigateBack.name()
                     && b.keystrokes().len() == 1

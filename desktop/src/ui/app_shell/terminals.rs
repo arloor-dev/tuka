@@ -4,7 +4,7 @@ use crate::{
     terminal::{self, Group, Manager, Session, Status},
     ui::terminal::{Command, View},
 };
-use gpui::{Bounds, MouseMoveEvent, MouseUpEvent, Pixels, PromptLevel, canvas};
+use gpui::{Bounds, Pixels, PromptLevel, canvas};
 use std::cell::{Cell, RefCell};
 
 #[cfg(all(target_os = "macos", feature = "timeline-bench"))]
@@ -14,7 +14,7 @@ type Source = (String, String, u64, u64);
 type Key = (Group, String, String);
 pub(super) struct Route {
     source: Source,
-    group: Group,
+    pub(super) group: Group,
     dirs: Vec<(String, PathBuf)>,
 }
 #[derive(Clone)]
@@ -30,9 +30,9 @@ pub(super) struct Panel {
     pub(super) route: Option<Route>,
     drafts: HashMap<Key, (Draft, Entity<TextareaState>)>,
     area: Rc<Cell<Bounds<Pixels>>>,
-    dragging: bool,
+    #[allow(dead_code)]
     ratio: Option<f32>,
-    focus: Option<u64>,
+    pub(super) focus: Option<u64>,
     manage: bool,
     submitting: std::collections::HashSet<gpui::EntityId>,
     #[cfg(feature = "timeline-bench")]
@@ -114,6 +114,7 @@ fn tab_display_label(s: &Session) -> String {
         short
     }
 }
+#[cfg(any(test, all(target_os = "macos", feature = "timeline-bench")))]
 fn height(h: f32, ratio: f32) -> f32 {
     (h * ratio).clamp(140., (h - 240.).max(140.)).min(h.max(0.))
 }
@@ -132,6 +133,34 @@ impl TukaApp {
             return true;
         }
         self.api.is_managed_local() && cfg!(any(target_os = "macos", windows))
+    }
+    pub(super) fn terminal_manager(cx: &App) -> Option<Rc<RefCell<Manager>>> {
+        Self::manager(cx)
+    }
+    pub(super) fn terminal_route(&self) -> Result<&Route, &'static str> {
+        self.route()
+    }
+    pub(super) fn terminal_session_status_color(
+        &self,
+        id: u64,
+        cx: &App,
+    ) -> Option<gpui::Hsla> {
+        let m = Self::manager(cx)?;
+        let s = m.borrow().get(id)?;
+        Some(status_dot(s.status(), cx))
+    }
+    pub(super) fn terminal_session_display_title(&self, id: u64, cx: &App) -> Option<String> {
+        let m = Self::manager(cx)?;
+        let s = m.borrow().get(id)?;
+        Some(tab_display_label(&s))
+    }
+    pub(super) fn close_terminal_tab_from_workbench(
+        &mut self,
+        id: u64,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_terminal(id, w, cx);
     }
     fn manager(cx: &App) -> Option<Rc<RefCell<Manager>>> {
         #[cfg(feature = "timeline-bench")]
@@ -404,20 +433,28 @@ impl TukaApp {
         };
         let g = r.group.clone();
         let key = self.draft_key(&g);
-        let mut m = m.borrow_mut();
-        let mut iter = m.tabs.iter().filter(|s| s.group == g && !s.closed());
-        let id = if index == usize::MAX {
-            iter.next_back().map(|s| s.id)
-        } else {
-            iter.nth(index).map(|s| s.id)
-        };
-        if let Some(id) = id {
-            m.layouts.entry(g).or_default().active = Some(id);
-            self.terminal.focus = Some(id);
-            if let Some((d, _)) = self.terminal.drafts.get_mut(&key) {
-                d.target = Some(id);
+        let picked = {
+            let mut m = m.borrow_mut();
+            let mut iter = m.tabs.iter().filter(|s| s.group == g && !s.closed());
+            let found = if index == usize::MAX {
+                iter.next_back().cloned()
+            } else {
+                iter.nth(index).cloned()
+            };
+            if let Some(s) = found {
+                let id = s.id;
+                let title = tab_display_label(&s);
+                m.layouts.entry(g).or_default().active = Some(id);
+                if let Some((d, _)) = self.terminal.drafts.get_mut(&key) {
+                    d.target = Some(id);
+                }
+                Some((id, title))
+            } else {
+                None
             }
-            cx.notify();
+        };
+        if let Some((id, title)) = picked {
+            self.open_terminal_workbench_tab(id, title, cx);
         }
     }
     fn switch_terminal_tab(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -426,31 +463,36 @@ impl TukaApp {
         };
         let g = r.group.clone();
         let key = self.draft_key(&g);
-        let mut m = m.borrow_mut();
-        let ids: Vec<u64> = m
-            .tabs
-            .iter()
-            .filter(|s| s.group == g && !s.closed())
-            .map(|s| s.id)
-            .collect();
-        if ids.len() <= 1 {
-            return;
-        }
-        let cur = m
-            .layouts
-            .get(&g)
-            .and_then(|l| l.active)
-            .and_then(|active| ids.iter().position(|&id| id == active))
-            .unwrap_or(0);
-        let next = (cur as isize + delta).rem_euclid(ids.len() as isize) as usize;
-        let id = ids[next];
-        m.layouts.entry(g).or_default().active = Some(id);
-        self.terminal.focus = Some(id);
-        if let Some((d, _)) = self.terminal.drafts.get_mut(&key) {
-            d.target = Some(id);
-        }
-        cx.notify();
+        let picked = {
+            let mut m = m.borrow_mut();
+            let group_tabs: Vec<Arc<Session>> = m
+                .tabs
+                .iter()
+                .filter(|s| s.group == g && !s.closed())
+                .cloned()
+                .collect();
+            if group_tabs.len() <= 1 {
+                return;
+            }
+            let cur = m
+                .layouts
+                .get(&g)
+                .and_then(|l| l.active)
+                .and_then(|active| group_tabs.iter().position(|s| s.id == active))
+                .unwrap_or(0);
+            let next = (cur as isize + delta).rem_euclid(group_tabs.len() as isize) as usize;
+            let s = &group_tabs[next];
+            let id = s.id;
+            let title = tab_display_label(s);
+            m.layouts.entry(g).or_default().active = Some(id);
+            if let Some((d, _)) = self.terminal.drafts.get_mut(&key) {
+                d.target = Some(id);
+            }
+            (id, title)
+        };
+        self.open_terminal_workbench_tab(picked.0, picked.1, cx);
     }
+    #[allow(dead_code)]
     pub(super) fn terminal_toggle(&self, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let is_dark = theme.mode.is_dark();
@@ -637,7 +679,7 @@ impl TukaApp {
                 }
             }))
     }
-    fn show_terminal(
+    pub(super) fn show_terminal(
         &mut self,
         path: Option<String>,
         new: bool,
@@ -654,40 +696,59 @@ impl TukaApp {
         };
         let g = r.group.clone();
         let key = self.draft_key(&g);
-        let mut m = m.borrow_mut();
-        let expanded = m.layouts.get(&g).is_some_and(|l| l.expanded);
-        if expanded && !new {
-            m.layouts.get_mut(&g).unwrap().expanded = false;
+        let active_is_terminal =
+            self.right_wb.workbench_open && self.right_wb.active_terminal_tab_id().is_some();
+
+        // Keep Cmd+J muscle memory: if right workbench is currently showing a terminal tab, collapse it.
+        if active_is_terminal && !new && path.is_none() {
+            if let Some(l) = m.borrow_mut().layouts.get_mut(&g) {
+                l.expanded = false;
+            }
+            self.right_wb.workbench_open = false;
+            self.right_wb.workbench_expanded = false;
+            self.sync_inspector_visible_compat();
             self.terminal.detach(cx);
             self.terminal.focus = None;
-            self.composer_input.focus_handle(cx).focus(w, cx)
-        } else if new || m.active(&g).is_none() {
-            if !self.api.is_managed_local() {
-                return;
-            }
-            let Some((_, dir)) = r
-                .dirs
-                .iter()
-                .find(|(p, _)| path.as_ref().is_none_or(|d| p == d))
-            else {
-                return;
-            };
-            match m.open(g, dir.clone()) {
-                Ok(s) => {
-                    self.terminal.focus = Some(s.id);
-                    if let Some((d, _)) = self.terminal.drafts.get_mut(&key) {
-                        d.target = Some(s.id)
+            self.composer_input.focus_handle(cx).focus(w, cx);
+            cx.notify();
+            return;
+        }
+
+        let opened_session: Option<(u64, String)> = {
+            let mut mgr = m.borrow_mut();
+            if new || mgr.active(&g).is_none() {
+                if !self.api.is_managed_local() {
+                    return;
+                }
+                let Some((_, dir)) = r
+                    .dirs
+                    .iter()
+                    .find(|(p, _)| path.as_ref().is_none_or(|d| p == d))
+                else {
+                    return;
+                };
+                match mgr.open(g.clone(), dir.clone()) {
+                    Ok(s) => {
+                        if let Some((d, _)) = self.terminal.drafts.get_mut(&key) {
+                            d.target = Some(s.id);
+                        }
+                        Some((s.id, tab_display_label(&s)))
+                    }
+                    Err(e) => {
+                        self.terminal.manage = true;
+                        self.set_banner(e, true, cx);
+                        None
                     }
                 }
-                Err(e) => {
-                    self.terminal.manage = true;
-                    self.set_banner(e, true, cx)
-                }
+            } else {
+                let s = mgr.active(&g).unwrap();
+                mgr.layouts.entry(g.clone()).or_default().expanded = true;
+                Some((s.id, tab_display_label(&s)))
             }
-        } else {
-            let l = m.layouts.get_mut(&g).unwrap();
-            l.expanded = true;
-            self.terminal.focus = l.active
+        };
+
+        if let Some((sid, title)) = opened_session {
+            self.open_terminal_workbench_tab(sid, title, cx);
         }
         cx.notify()
     }
@@ -702,14 +763,16 @@ impl TukaApp {
                     d.target = None
                 }
             }
+            self.remove_terminal_workbench_tab(id, w, cx);
             cx.notify();
-            cx.spawn(async move |_, cx| {
+            cx.spawn(async move |owner, cx| {
                 while !s.finished_closing() {
                     cx.background_executor()
                         .timer(std::time::Duration::from_millis(50))
                         .await;
                 }
                 m.borrow_mut().reap();
+                let _ = owner.update(cx, |_, cx| cx.notify());
             })
             .detach();
             return;
@@ -721,15 +784,16 @@ impl TukaApp {
             &["取消", "关闭终端"],
             cx,
         );
-        cx.spawn(async move |owner, cx| {
+        cx.spawn_in(w, async move |owner, cx| {
             if choice.await == Ok(1) {
-                let _ = owner.update(cx, |t, cx| {
+                let _ = owner.update_in(cx, |t, w, cx| {
                     m.borrow_mut().close(id);
                     for (d, _) in t.terminal.drafts.values_mut() {
                         if d.target == Some(id) {
                             d.target = None
                         }
                     }
+                    t.remove_terminal_workbench_tab(id, w, cx);
                     cx.notify()
                 });
                 while !s.finished_closing() {
@@ -758,16 +822,35 @@ impl TukaApp {
         if m.borrow().active(&r.group).is_none_or(|s| s.id != id) || w.has_active_dialog(cx) {
             return;
         }
+        // Defer commands that can mutate tabs or detach/update the active terminal View
+        // so View::key finishes and releases its GPUI entity update lease first (avoids re-entrancy panic).
+        let owner = cx.weak_entity();
         match command {
-            Command::Close => self.close_terminal(id, w, cx),
-            Command::NewTab => self.show_terminal(None, true, w, cx),
+            Command::Close => {
+                w.defer(cx, move |w, cx| {
+                    let _ = owner.update(cx, |t, cx| t.close_terminal(id, w, cx));
+                });
+            }
+            Command::NewTab => {
+                w.defer(cx, move |w, cx| {
+                    let _ = owner.update(cx, |t, cx| t.show_terminal(None, true, w, cx));
+                });
+            }
             Command::Clear => {
                 if let Some(s) = m.borrow().get(id) {
                     s.clear_screen_and_history();
                 }
             }
-            Command::SelectTab(index) => self.select_terminal_tab(index, cx),
-            Command::SwitchTab(delta) => self.switch_terminal_tab(delta, cx),
+            Command::SelectTab(index) => {
+                w.defer(cx, move |_, cx| {
+                    let _ = owner.update(cx, |t, cx| t.select_terminal_tab(index, cx));
+                });
+            }
+            Command::SwitchTab(delta) => {
+                w.defer(cx, move |_, cx| {
+                    let _ = owner.update(cx, |t, cx| t.switch_terminal_tab(delta, cx));
+                });
+            }
             Command::Quote => self.quote_terminal(id, w, cx),
             Command::Paste(s) => self.paste_terminal(id, s, false, w, cx),
             Command::Changed => (),
@@ -980,17 +1063,26 @@ impl TukaApp {
                         if let (Some(m), Ok(r)) = (Self::manager(cx), t.route()) {
                             let g = r.group.clone();
                             let key = t.draft_key(&g);
-                            let mut m = m.borrow_mut();
-                            if m.get(id).is_some_and(|s| !s.closed() && s.group == g) {
-                                let l = m.layouts.entry(g).or_default();
-                                l.expanded = true;
-                                l.active = Some(id);
-                                t.terminal.focus = Some(id);
-                                t.terminal.manage = false;
-                                if let Some((d, _)) = t.terminal.drafts.get_mut(&key) {
-                                    d.target = Some(id);
+                            let picked = {
+                                let mut m = m.borrow_mut();
+                                if let Some(s) =
+                                    m.get(id).filter(|s| !s.closed() && s.group == g)
+                                {
+                                    let title = tab_display_label(&s);
+                                    let l = m.layouts.entry(g).or_default();
+                                    l.expanded = true;
+                                    l.active = Some(id);
+                                    t.terminal.manage = false;
+                                    if let Some((d, _)) = t.terminal.drafts.get_mut(&key) {
+                                        d.target = Some(id);
+                                    }
+                                    Some((id, title))
+                                } else {
+                                    None
                                 }
-                                cx.notify();
+                            };
+                            if let Some((id, title)) = picked {
+                                t.open_terminal_workbench_tab(id, title, cx);
                             }
                         }
                     }));
@@ -1065,236 +1157,53 @@ impl TukaApp {
             .child(body)
             .into_any_element()
     }
-    pub(super) fn with_terminal(
+    /// Renders a single native PTY terminal inside the Right Workbench (full height).
+    pub(super) fn render_terminal_tab_body(
         &mut self,
-        chat: gpui::AnyElement,
+        session_id: u64,
         w: &mut Window,
         cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
-        let Some(m) = Self::manager(cx) else {
-            return chat;
-        };
-        let show_manage = self.terminal.manage && self.local_terminal_available();
-        let mut content = v_flex()
-            .relative()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .overflow_hidden();
-        let Some(g) = self.route().ok().map(|r| r.group.clone()).filter(|g| {
-            self.window_visible && m.borrow().layouts.get(g).is_some_and(|l| l.expanded)
-        }) else {
-            self.terminal.detach(cx);
-            if show_manage {
-                let popover = self.render_terminal_manager_popover(&m, cx);
-                return content
-                    .child(div().flex_1().min_h_0().w_full().overflow_hidden().child(chat))
-                    .child(popover)
-                    .into_any_element();
-            }
-            return chat;
-        };
-        let area = self.terminal.area.clone();
-        let max = m.borrow().layouts[&g].maximized;
-        let active = m.borrow().active(&g);
-        let key = self.draft_key(&g);
-        let staged = self.terminal.drafts.contains_key(&key);
-        let h = f32::from(area.get().size.height);
-        let ratio = self
-            .terminal
-            .ratio
-            .unwrap_or(self.preferences.terminal_height_ratio);
-        let owner = cx.weak_entity();
-        let measure = owner.clone();
-        content = content.child(
-            canvas(
-                move |b, window, cx| {
-                    let old = area.replace(b);
-                    if old.size.height != b.size.height {
-                        let measure = measure.clone();
-                        window.defer(cx, move |_, cx| {
-                            let _ = measure.update(cx, |_, cx| cx.notify());
-                        })
-                    }
-                },
-                move |_, _, window, _| {
-                    let mv = owner.clone();
-                    window.on_mouse_event(move |e: &MouseMoveEvent, p, _, cx| {
-                        if p.capture() {
-                            let _ = mv.update(cx, |t, cx| {
-                                if t.terminal.dragging {
-                                    let b = t.terminal.area.get();
-                                    if b.size.height > px(0.) {
-                                        t.terminal.ratio = Some(
-                                            ((b.bottom() - e.position.y) / b.size.height)
-                                                .clamp(0.1, 0.9),
-                                        );
-                                        cx.notify()
-                                    }
-                                }
-                            });
-                        }
-                    });
-                    window.on_mouse_event(move |e: &MouseUpEvent, p, w, cx| {
-                        if p.capture() && e.button == MouseButton::Left {
-                            let _ = owner.update(cx, |t, cx| {
-                                if std::mem::take(&mut t.terminal.dragging) {
-                                    if let Some(r) = t.terminal.ratio.take() {
-                                        t.preferences.terminal_height_ratio = r;
-                                        t.save_window_preferences(w, false, cx);
-                                    }
-                                    cx.stop_propagation()
-                                }
-                            });
-                        }
-                    });
-                },
-            )
-            .absolute()
-            .inset_0()
-            .size_full(),
-        );
-        if !max {
-            content = content.child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .overflow_hidden()
-                    .child(chat),
-            )
-        }
+    ) -> impl IntoElement {
         let theme = cx.theme();
         let border = theme.border;
-        let primary = theme.primary;
-        let popover_bg = theme.popover;
         let sidebar_bg = theme.sidebar;
         let bg = theme.background;
         let fg = theme.foreground;
         let muted_fg = theme.muted_foreground;
-        let transparent = theme.transparent;
-        let dragging = self.terminal.dragging;
 
-        let mut tabs = h_flex()
-            .id("terminal-tabs")
-            .items_center()
-            .min_w_0()
-            .overflow_x_scroll()
-            .gap_1();
-        let group_tabs: Vec<Arc<Session>> = m
-            .borrow()
-            .tabs
-            .iter()
-            .filter(|s| s.group == g && !s.closed())
-            .cloned()
-            .collect();
-        for (idx, s) in group_tabs.iter().enumerate() {
-            let id = s.id;
-            let selected = active.as_ref().is_some_and(|a| a.id == id);
-            let name = s.name();
-            let display = tab_display_label(s);
-            let title = s.title();
-            let dot = status_dot(s.status(), cx);
-            let tip = if title.is_empty() {
-                format!(
-                    "{name} · {} · 启动目录 {}",
-                    s.status().label(),
-                    abbreviate_home(&s.dir.to_string_lossy())
-                )
-            } else {
-                format!(
-                    "{name} · {title} · {} · 启动目录 {}",
-                    s.status().label(),
-                    abbreviate_home(&s.dir.to_string_lossy())
-                )
-            };
-            let tab_id = format!("tuka.terminal.tab.{id}");
-            let close_id = format!("tuka.terminal.close.{id}");
-            let mut pill = h_flex()
-                .id(named_id(format!("term-pill:{id}")))
-                .flex_shrink_0()
-                .items_center()
-                .h(px(26.))
-                .pl_2()
-                .pr_0p5()
-                .gap_1()
-                .rounded(px(7.))
-                .border_1()
-                .border_color(if selected { border } else { transparent })
-                .bg(if selected { popover_bg } else { transparent })
-                .hover(move |st| {
-                    if selected {
-                        st.bg(popover_bg)
-                    } else {
-                        st.bg(popover_bg.opacity(0.65)).border_color(border.opacity(0.6))
-                    }
-                })
-                .child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(dot))
-                .child(
-                    div()
-                        .id(named_id(tab_id.clone()))
-                        .accessibility_id(tab_id)
-                        .role(Role::Tab)
-                        .aria_label(format!("{name}（第 {} 个标签）", idx + 1))
-                        .aria_selected(selected)
-                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                        .cursor_pointer()
-                        .text_xs()
-                        .font_medium()
-                        .text_color(if selected { fg } else { muted_fg })
-                        .max_w(px(160.))
-                        .truncate()
-                        .on_click(cx.listener(move |t, _, _, cx| {
-                            if let (Some(m), Ok(r)) = (Self::manager(cx), t.route()) {
-                                let g = r.group.clone();
-                                let key = t.draft_key(&g);
-                                let mut m = m.borrow_mut();
-                                if m.get(id).is_some_and(|s| !s.closed() && s.group == g) {
-                                    m.layouts.entry(g).or_default().active = Some(id);
-                                    t.terminal.focus = Some(id);
-                                    if let Some((d, _)) = t.terminal.drafts.get_mut(&key) {
-                                        d.target = Some(id)
-                                    }
-                                    cx.notify()
-                                }
-                            }
-                        }))
-                        .child(display),
-                )
-                .child(
-                    Button::new(named_id(close_id.clone()))
-                        .accessibility_id(close_id)
-                        .accessibility_label(format!("关闭 {name}"))
-                        .tooltip(if cfg!(target_os = "macos") {
-                            format!("关闭 {name} (⌘W)")
-                        } else {
-                            format!("关闭 {name} (Ctrl+Shift+W)")
-                        })
-                        .ghost()
-                        .xsmall()
-                        .icon(
-                            Icon::new(IconName::X)
-                                .xsmall()
-                                .text_color(if selected { muted_fg } else { muted_fg.opacity(0.75) }),
-                        )
-                        .on_click(cx.listener(move |t, _, w, cx| {
-                            cx.stop_propagation();
-                            t.close_terminal(id, w, cx);
-                        })),
-                );
-            if selected {
-                pill = pill.shadow_xs();
-            }
-            tabs = tabs.child(pill);
-        }
-        let target = active.as_ref().map(|s| s.id);
-        let source = self.terminal_source();
-        let selected_text = active.as_ref().is_some_and(|s| s.has_selection());
-        let new_tip = if cfg!(target_os = "macos") {
-            "新建本机终端 (⌘T / Ctrl+Shift+`)"
-        } else {
-            "新建本机终端 (Ctrl+Shift+T / Ctrl+Shift+`)"
+        let Some(m) = Self::manager(cx) else {
+            return div().flex_1().into_any_element();
         };
+        let route_group = self.route().ok().map(|r| r.group.clone());
+        let session = m.borrow().get(session_id).filter(|s| {
+            !s.closed() && route_group.as_ref().is_some_and(|g| &s.group == g)
+        });
+        let (total_tabs, live_tabs) = {
+            let mgr = m.borrow();
+            let total = mgr.tabs.iter().filter(|s| !s.closed()).count();
+            let live = mgr
+                .tabs
+                .iter()
+                .filter(|s| !s.closed() && s.status().live())
+                .count();
+            (total, live)
+        };
+        let staged_key = route_group.as_ref().map(|g| self.draft_key(g));
+        let staged = staged_key
+            .as_ref()
+            .is_some_and(|k| self.terminal.drafts.contains_key(k));
+        let source = self.terminal_source();
+        let source_clear = source.clone();
+        let selected_text = session.as_ref().is_some_and(|s| s.has_selection());
+        let dir_label = session
+            .as_ref()
+            .map(|s| abbreviate_home(&s.dir.to_string_lossy()))
+            .unwrap_or_default();
+        let dot_color = session
+            .as_ref()
+            .map(|s| status_dot(s.status(), cx))
+            .unwrap_or(muted_fg);
+
         let clear_tip = if cfg!(target_os = "macos") {
             "清屏 (⌘K)"
         } else {
@@ -1305,17 +1214,13 @@ impl TukaApp {
         } else {
             "将选中终端文本引用到对话 (Ctrl+Shift+L)"
         };
-        let new_btn = if target.is_none() {
-            button("new", "新建终端")
-                .accessibility_label("新建本机终端")
-                .tooltip(new_tip)
-                .icon(Icon::new(IconName::Plus).xsmall())
-                .on_click(cx.listener(|t, _, w, cx| t.show_terminal(None, true, w, cx)))
+        let new_tip = if cfg!(target_os = "macos") {
+            "新建本机终端 (⌘T / Ctrl+Shift+`)"
         } else {
-            icon_button("new", new_tip, IconName::Plus, muted_fg)
-                .accessibility_label("新建本机终端")
-                .on_click(cx.listener(|t, _, w, cx| t.show_terminal(None, true, w, cx)))
+            "新建本机终端 (Ctrl+Shift+T / Ctrl+Shift+`)"
         };
+
+        let area = self.terminal.area.clone();
         let mut panel = v_flex()
             .id("terminal-panel")
             .accessibility_id("tuka.terminal.panel")
@@ -1323,147 +1228,105 @@ impl TukaApp {
             .aria_label("本机终端")
             .key_context("TerminalPanel")
             .on_key_down(cx.listener(Self::terminal_panel_shortcut))
+            .relative()
+            .flex_1()
             .w_full()
             .min_h_0()
             .overflow_hidden()
             .bg(bg)
-            .when(max, |p| p.flex_1())
-            .when(!max, |p| {
-                p.flex_shrink_0()
-                    .h(px(if h > 0. { height(h, ratio) } else { 200. }))
-            });
-        // Crisp 1px divider inside a 5px transparent drag hit-target (hidden when maximized).
-        if !max {
-            let divider_line = if dragging { primary } else { border };
-            let divider_hover = primary.opacity(0.75);
-            panel = panel.child(
-                div()
-                    .id("terminal-resize-handle")
-                    .w_full()
-                    .h(px(5.))
-                    .flex_shrink_0()
-                    .cursor(gpui::CursorStyle::ResizeUpDown)
-                    .hover(move |s| s.bg(divider_hover.opacity(0.12)))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|t, e: &gpui::MouseDownEvent, _, cx| {
-                            if e.click_count >= 2 {
-                                if let (Some(m), Ok(r)) = (Self::manager(cx), t.route()) {
-                                    let mut m = m.borrow_mut();
-                                    let l = m.layouts.entry(r.group.clone()).or_default();
-                                    l.maximized = !l.maximized;
-                                    cx.notify();
-                                }
-                            } else {
-                                t.terminal.dragging = true;
-                            }
-                        }),
-                    )
-                    .child(div().w_full().h(px(1.)).bg(divider_line)),
-            );
-        }
-        let source_clear = source.clone();
-        panel = panel.child(
-            h_flex()
-                .h(px(36.))
-                .flex_shrink_0()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .px_2p5()
-                .bg(sidebar_bg)
-                .border_b_1()
-                .border_color(border)
-                .child(
-                    h_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            Icon::new(IconName::Terminal)
-                                .xsmall()
-                                .text_color(muted_fg),
-                        )
-                        .child(tabs)
-                        .child(new_btn),
+            .child(
+                canvas(
+                    move |b, _, _| {
+                        area.set(b);
+                    },
+                    |_, _, _, _| {},
                 )
-                .child(
-                    h_flex()
-                        .flex_shrink_0()
-                        .items_center()
-                        .gap_0p5()
-                        .when_some(target, |el, id| {
-                            let source_clear = source_clear.clone();
-                            el.child(
+                .absolute()
+                .inset_0()
+                .size_full(),
+            )
+            .child(
+                h_flex()
+                    .h(px(36.))
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_3()
+                    .bg(bg)
+                    .border_b_1()
+                    .border_color(border.opacity(0.75))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap_1p5()
+                            .child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(dot_color))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .font_family(theme.mono_font_family.clone())
+                                    .text_color(muted_fg)
+                                    .truncate()
+                                    .child(dir_label),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap_1()
+                            .child(
                                 button("clear", "清屏")
                                     .tooltip(clear_tip)
                                     .on_click(cx.listener(move |t, _, w, cx| {
                                         if source_clear == t.terminal_source() {
-                                            t.terminal_command(id, Command::Clear, w, cx);
+                                            t.terminal_command(session_id, Command::Clear, w, cx);
                                         }
                                     })),
                             )
-                        })
-                        .child(
-                            button("quote", "引用到对话")
-                                .tooltip(quote_tip)
-                                .icon(
-                                    Icon::new(IconName::TextQuote).xsmall().text_color(
-                                        if selected_text && self.quote_enabled() {
-                                            fg
-                                        } else {
-                                            muted_fg.opacity(0.5)
-                                        },
-                                    ),
+                            .child(
+                                button("quote", "引用到对话")
+                                    .tooltip(quote_tip)
+                                    .icon(
+                                        Icon::new(IconName::TextQuote).xsmall().text_color(
+                                            if selected_text && self.quote_enabled() {
+                                                fg
+                                            } else {
+                                                muted_fg.opacity(0.5)
+                                            },
+                                        ),
+                                    )
+                                    .disabled(!selected_text || !self.quote_enabled())
+                                    .on_click(cx.listener(move |t, _, w, cx| {
+                                        if source == t.terminal_source() {
+                                            t.terminal_command(session_id, Command::Quote, w, cx);
+                                        }
+                                    })),
+                            )
+                            .child(
+                                icon_button("new", new_tip, IconName::Plus, muted_fg)
+                                    .accessibility_label("新建本机终端")
+                                    .on_click(cx.listener(|t, _, w, cx| {
+                                        t.show_terminal(None, true, w, cx);
+                                    })),
+                            )
+                            .when(total_tabs > 1, |el| {
+                                el.child(
+                                    button("manage", &format!("全部({live_tabs}/{total_tabs})"))
+                                        .on_click(cx.listener(|t, _, _, cx| {
+                                            t.terminal.manage = !t.terminal.manage;
+                                            cx.notify();
+                                        })),
                                 )
-                                .disabled(!selected_text || !self.quote_enabled())
-                                .on_click(cx.listener(move |t, _, w, cx| {
-                                    if source == t.terminal_source()
-                                        && let Some(id) = target
-                                    {
-                                        t.terminal_command(id, Command::Quote, w, cx)
-                                    }
-                                })),
-                        )
-                        .child(
-                            icon_button(
-                                "maximize",
-                                if max { "还原高度" } else { "最大化终端" },
-                                if max {
-                                    IconName::Minimize
-                                } else {
-                                    IconName::Maximize
-                                },
-                                muted_fg,
-                            )
-                            .on_click(cx.listener(move |t, _, _, cx| {
-                                if let (Some(m), Ok(r)) = (Self::manager(cx), t.route()) {
-                                    m.borrow_mut()
-                                        .layouts
-                                        .entry(r.group.clone())
-                                        .or_default()
-                                        .maximized = !max;
-                                    cx.notify()
-                                }
-                            })),
-                        )
-                        .child(
-                            icon_button(
-                                "collapse",
-                                if cfg!(target_os = "macos") {
-                                    "收起终端 (⌘J)"
-                                } else {
-                                    "收起终端 (Ctrl+J)"
-                                },
-                                IconName::ChevronDown,
-                                muted_fg,
-                            )
-                            .on_click(cx.listener(|t, _, w, cx| t.show_terminal(None, false, w, cx))),
-                        ),
-                ),
-        );
-        if let Some(s) = active {
+                            }),
+                    ),
+            );
+
+        if let Some(s) = session {
             let status = s.status();
             if !status.live() {
                 let path = self
@@ -1499,12 +1362,13 @@ impl TukaApp {
                                 .disabled(path.is_none())
                                 .on_click(cx.listener(move |t, _, w, cx| {
                                     if let Some(m) = Self::manager(cx) {
-                                        m.borrow_mut().close(id)
+                                        m.borrow_mut().close(id);
                                     }
-                                    t.show_terminal(path.clone(), true, w, cx)
+                                    t.remove_terminal_workbench_tab(id, w, cx);
+                                    t.show_terminal(path.clone(), true, w, cx);
                                 })),
                         ),
-                )
+                );
             }
             let view = self.attach_terminal(s, w, cx);
             panel = panel.child(
@@ -1516,7 +1380,7 @@ impl TukaApp {
                     .py_2()
                     .bg(bg)
                     .child(view),
-            )
+            );
         } else {
             self.terminal.detach(cx);
             panel = panel.child(
@@ -1527,18 +1391,42 @@ impl TukaApp {
                     .justify_center()
                     .text_xs()
                     .text_color(muted_fg)
-                    .child("暂无活动终端，点击「新建终端」开始"),
-            )
+                    .child("此终端会话已关闭"),
+            );
         }
-        if staged {
-            panel = panel.child(self.stage_bar(key, cx))
+        if staged
+            && let Some(key) = staged_key
+        {
+            panel = panel.child(self.stage_bar(key, cx));
         }
-        content = content.child(panel);
-        if show_manage {
-            content = content.child(self.render_terminal_manager_popover(&m, cx));
-        }
-        content.into_any_element()
+        panel.into_any_element()
     }
+
+    pub(super) fn with_terminal(
+        &mut self,
+        chat: gpui::AnyElement,
+        _w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        // Terminal now lives inside the Right Workbench; only render the optional
+        // global terminal manager popover overlay here when toggled open.
+        if self.terminal.manage && self.local_terminal_available()
+            && let Some(m) = Self::manager(cx)
+        {
+            let popover = self.render_terminal_manager_popover(&m, cx);
+            return v_flex()
+                .relative()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .child(div().flex_1().min_h_0().w_full().overflow_hidden().child(chat))
+                .child(popover)
+                .into_any_element();
+        }
+        chat
+    }
+
 }
 
 use crate::state::session_vm::TurnSegment;
@@ -1676,9 +1564,15 @@ impl TukaApp {
                 (format!("{lang} 代码块"), text)
             }
         };
-        let mut m = m.borrow_mut();
-        m.layouts.entry(r.group.clone()).or_default().expanded = true;
-        let target = m.active(&r.group).map(|s| s.id);
+        let (target, open_info) = {
+            let mut m = m.borrow_mut();
+            m.layouts.entry(r.group.clone()).or_default().expanded = true;
+            if let Some(s) = m.active(&r.group) {
+                (Some(s.id), Some((s.id, tab_display_label(&s))))
+            } else {
+                (None, None)
+            }
+        };
         self.terminal.insert(
             key.clone(),
             Draft {
@@ -1689,6 +1583,11 @@ impl TukaApp {
             w,
             cx,
         );
+        if let Some((sid, title)) = open_info {
+            self.open_terminal_workbench_tab(sid, title, cx);
+        } else {
+            self.show_terminal(None, true, w, cx);
+        }
         self.terminal.drafts[&key].1.focus_handle(cx).focus(w, cx);
         cx.notify()
     }
@@ -2031,6 +1930,7 @@ impl TukaApp {
             assert!(m.borrow().tabs.is_empty());
             let s = m.borrow_mut().open(group, "fixture".into()).unwrap();
             s.fixture();
+            self.open_terminal_workbench_tab(s.id, s.name(), cx);
             self.terminal.focus = Some(s.id);
             self.terminal.drafts.get_mut(&key).unwrap().0.target = Some(s.id);
             cx.notify();

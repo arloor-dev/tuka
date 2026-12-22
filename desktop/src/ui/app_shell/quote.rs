@@ -131,9 +131,16 @@ impl TukaApp {
                 let is_dark = theme.mode.is_dark();
                 let border = crate::ui::theme::subtle_card_border(is_dark);
                 let quote_owner = owner.clone();
+                let side_quote_owner = owner.clone();
+                let side_shortcut = if cfg!(target_os = "macos") {
+                    "⌘⌥S"
+                } else {
+                    "Ctrl+Alt+S"
+                };
                 let mut bar = h_flex()
                     .occlude()
                     .items_center()
+                    .gap_0p5()
                     .p_0p5()
                     .rounded_full()
                     .bg(theme.popover)
@@ -161,6 +168,36 @@ impl TukaApp {
                             )
                             .on_click(move |_, window, cx| {
                                 Self::quote_selection(&quote_owner, window, cx)
+                            }),
+                    )
+                    .child(div().h(px(14.)).w(px(1.)).bg(border))
+                    .child(
+                        Button::new("quote-to-side-chat")
+                            .accessibility_id("tuka.chat.quote-side-chat")
+                            .accessibility_label(format!(
+                                "引用选中内容到侧边会话，快捷键 {side_shortcut}"
+                            ))
+                            .ghost()
+                            .small()
+                            .rounded_full()
+                            .icon(Icon::new(IconName::MessageSquare).xsmall())
+                            .label("侧边会话")
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .px_1()
+                                    .rounded(px(4.))
+                                    .bg(theme.muted.opacity(if is_dark { 0.8 } else { 0.9 }))
+                                    .child(side_shortcut),
+                            )
+                            .on_click(move |_, window, cx| {
+                                let selected = TextSelection::selected_text(window, cx);
+                                if let Some(entity) = side_quote_owner.upgrade() {
+                                    entity.update(cx, |this, cx| {
+                                        this.quote_selection_to_side_chat(selected, window, cx);
+                                    });
+                                }
                             }),
                     )
                     .into_any_element();

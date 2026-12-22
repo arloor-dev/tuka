@@ -75,6 +75,12 @@ const IdleIndexName = "idx_sessions_idle_activity_v1"
 
 const subagentParentIndex = "idx_sessions_subagent_parent_v1"
 
+const (
+	// SideChatStateKey stores side-chat fork metadata inside session state JSON.
+	SideChatStateKey    = "side_chat"
+	sideChatParentIndex = "idx_sessions_side_chat_parent_v1"
+)
+
 const activityTimeExpression = `COALESCE(
 	CAST(json_extract(state, '$.` + ActivityTimeStateKey + `') AS INTEGER),
 	CAST(strftime('%s', update_time) AS INTEGER) * 1000 + CAST(substr(strftime('%f', update_time), 4, 3) AS INTEGER)
@@ -131,6 +137,18 @@ type Item struct {
 type Page struct {
 	Items   []Item
 	HasMore bool
+}
+
+// SideChatItem summarizes one forked side-chat session belonging to a parent session.
+type SideChatItem struct {
+	ID               string
+	ParentSessionID  string
+	Title            string
+	Model            string
+	UpdatedAt        time.Time
+	ForkAfterEventID string
+	ForkTurnCount    int
+	Unread           bool
 }
 
 // IdleCandidate identifies one non-archived, non-empty session whose latest
@@ -196,6 +214,11 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 		WHERE json_extract(state,'$.subagent_run.parent_session_id') IS NOT NULL`); err != nil {
 		return fmt.Errorf("create subagent parent index: %w", err)
 	}
+	if _, err := db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS `+sideChatParentIndex+`
+		ON sessions (app_name, user_id, json_extract(state,'$.side_chat.parentSessionId'), `+activityTimeExpression+` DESC, id DESC)
+		WHERE json_extract(state,'$.side_chat.parentSessionId') IS NOT NULL`); err != nil {
+		return fmt.Errorf("create side chat parent index: %w", err)
+	}
 	_, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS session_navigation (
         app_name TEXT NOT NULL, user_id TEXT NOT NULL, id TEXT NOT NULL,
         pinned INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0, read_ms INTEGER NOT NULL DEFAULT 0,
@@ -235,6 +258,51 @@ func (s *Store) SubagentSessions(ctx context.Context, app, user, id string) ([]S
 		runs = append(runs, run)
 	}
 	return runs, rows.Err()
+}
+
+const sideChatsSQL = `SELECT s.id,
+		COALESCE(NULLIF(TRIM(CAST(json_extract(s.state, '$.title') AS TEXT)), ''), '侧边会话'),
+		COALESCE(NULLIF(TRIM(CAST(json_extract(s.state, '$.modelProvider') AS TEXT)), ''), ''),
+		` + activityTimeExpression + ` AS activity_time,
+		COALESCE(CAST(json_extract(s.state, '$.side_chat.forkAfterEventId') AS TEXT), ''),
+		COALESCE(CAST(json_extract(s.state, '$.side_chat.forkTurnCount') AS INTEGER), 0),
+		(` + activityTimeExpression + ` > COALESCE(n.read_ms, 0))
+	FROM sessions s
+	LEFT JOIN session_navigation n ON n.app_name = s.app_name AND n.user_id = s.user_id AND n.id = s.id
+	WHERE s.app_name = ? AND s.user_id = ?
+		AND json_extract(s.state, '$.side_chat.parentSessionId') = ?
+	ORDER BY activity_time DESC, s.id DESC`
+
+// ListSideChats returns forked side-chat sessions linked to a parent session, newest first.
+func (s *Store) ListSideChats(ctx context.Context, appName, userID, parentSessionID string) ([]SideChatItem, error) {
+	if strings.TrimSpace(appName) == "" || strings.TrimSpace(userID) == "" || strings.TrimSpace(parentSessionID) == "" {
+		return nil, nil
+	}
+	rows, err := s.reader.QueryContext(ctx, sideChatsSQL, appName, userID, parentSessionID)
+	if err != nil {
+		return nil, fmt.Errorf("query side chats: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	items := make([]SideChatItem, 0, 4)
+	for rows.Next() {
+		var item SideChatItem
+		var activityMillis int64
+		item.ParentSessionID = parentSessionID
+		if err := rows.Scan(
+			&item.ID,
+			&item.Title,
+			&item.Model,
+			&activityMillis,
+			&item.ForkAfterEventID,
+			&item.ForkTurnCount,
+			&item.Unread,
+		); err != nil {
+			return nil, fmt.Errorf("scan side chat: %w", err)
+		}
+		item.UpdatedAt = time.UnixMilli(activityMillis).UTC()
+		items = append(items, item)
+	}
+	return items, rows.Err()
 }
 
 // UpdateNavigation neither appends a chat event nor locks a running turn. A late
@@ -380,7 +448,8 @@ func pageSQL(query Query) (string, []any) {
 	}
 	statement := `WITH candidates AS (
         SELECT id, ` + projectExpression + ` AS project_id, ` + activityTimeExpression + ` AS activity_time, ` + titleExpression + ` AS title, ` + modelExpression + ` AS model, ` + sourceExpression + ` AS source, ` + flags + `
-        FROM ` + from + ` WHERE app_name = ? AND user_id = ?`
+        FROM ` + from + ` WHERE app_name = ? AND user_id = ?
+            AND json_extract(state, '$.side_chat.parentSessionId') IS NULL`
 	args := []any{query.AppName, query.UserID}
 	if query.FilterProject {
 		statement += ` AND ` + projectExpression + ` = ?`
@@ -452,6 +521,7 @@ func idleSQL(appName string, minActivityAt, maxActivityAt time.Time, after *Idle
 		FROM sessions s
 		LEFT JOIN session_navigation n ON n.app_name = s.app_name AND n.user_id = s.user_id AND n.id = s.id
 		WHERE s.app_name = ?
+			AND json_extract(s.state, '$.side_chat.parentSessionId') IS NULL
 			AND COALESCE(n.archived, 0) = 0
 			AND ` + sourceExpression + ` <> 'schedule'
 			AND ` + activityTimeExpression + ` >= ?
