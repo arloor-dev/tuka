@@ -259,6 +259,49 @@ impl RightWorkbench {
     }
 }
 
+pub(super) fn repo_change_count(repo: &GitRepoStatus) -> usize {
+    if !repo.files.is_empty() {
+        repo.files.len()
+    } else if repo.pointer_change.is_some() {
+        1
+    } else {
+        0
+    }
+}
+
+pub(super) fn total_git_change_count(status: &WorkspaceGitStatus) -> usize {
+    normalized_git_repos(status)
+        .iter()
+        .map(repo_change_count)
+        .sum()
+}
+
+pub(super) fn git_change_labels(file: &crate::api::types::GitFileChange) -> (&str, String) {
+    if file.status == "R" && !file.original_path.is_empty() {
+        return (&file.path, format!("原路径 {}", file.original_path));
+    }
+    let (name, dir) = split_filename_dir(&file.path);
+    (name, dir.to_owned())
+}
+
+pub(super) fn format_submodule_pointer_badge(
+    pointer: &crate::api::types::GitSubmodulePointerChange,
+) -> String {
+    let mut badge = match (pointer.old_sha.as_str(), pointer.new_sha.as_str()) {
+        ("", new_sha) if !new_sha.is_empty() => format!("+{new_sha}"),
+        (old_sha, "") if !old_sha.is_empty() => format!("-{old_sha}"),
+        (old_sha, new_sha) if !old_sha.is_empty() && !new_sha.is_empty() => {
+            format!("{old_sha}→{new_sha}")
+        }
+        _ => "指针变更".to_string(),
+    };
+    if !pointer.worktree_sha.is_empty() {
+        badge.push('→');
+        badge.push_str(&pointer.worktree_sha);
+    }
+    badge
+}
+
 fn normalized_git_repos(status: &WorkspaceGitStatus) -> Vec<GitRepoStatus> {
     if !status.repos.is_empty() {
         return status.repos.clone();
@@ -283,6 +326,10 @@ fn normalized_git_repos(status: &WorkspaceGitStatus) -> Vec<GitRepoStatus> {
         total_added: status.total_added,
         total_removed: status.total_removed,
         error: status.error.clone(),
+        is_submodule: false,
+        parent_root: String::new(),
+        submodule_rel_path: String::new(),
+        pointer_change: None,
     }]
 }
 
@@ -1078,7 +1125,16 @@ impl TukaApp {
             return;
         }
         let repo = repo_root.trim().to_string();
-        let title = format!("变更 · {}", short_file_name(&rel));
+        let is_submodule_pointer = normalized_git_repos(&self.git_status).iter().any(|r| {
+            r.is_submodule
+                && r.parent_root == repo
+                && r.submodule_rel_path == rel
+        });
+        let title = if is_submodule_pointer {
+            format!("子模块 · {}", short_file_name(&rel))
+        } else {
+            format!("变更 · {}", short_file_name(&rel))
+        };
 
         // Reuse already pinned exact match first
         if let Some(existing) = self.right_wb.tabs.iter().find(|t| {
@@ -2105,7 +2161,7 @@ impl TukaApp {
         let ring = theme.ring;
 
         let repos = normalized_git_repos(&self.git_status);
-        let dirty_files: usize = repos.iter().map(|r| r.files.len()).sum();
+        let dirty_files: usize = repos.iter().map(repo_change_count).sum();
         let badge_count = dirty_files + self.right_wb.side_chats.len();
 
         let overview_open = self.right_wb.overview_open;
@@ -2488,13 +2544,85 @@ impl TukaApp {
                 let repo_toggle_key = repo_root.clone();
                 let hover_bg = theme.accent.opacity(0.65);
 
-                let mut repo_block = v_flex().w_full().gap_0p5();
+                let mut repo_block = v_flex()
+                    .w_full()
+                    .gap_0p5()
+                    .when(repo.is_submodule, |el| el.pl_2());
                 // Repo header row (always shown for multi-repo, or compact branch strip for single-repo)
                 let branch_label = if repo.branch.is_empty() {
                     "HEAD".to_string()
                 } else {
                     repo.branch.clone()
                 };
+                let pointer_badge = repo.pointer_change.as_ref().map(|ptr| {
+                    let badge_text = format_submodule_pointer_badge(ptr);
+                    let tip = if !ptr.worktree_sha.is_empty() {
+                        format!("HEAD → 暂存区 → 工作树：{badge_text}，点击查看两段差异")
+                    } else if ptr.staged {
+                        format!(
+                            "子模块指针已变更（已暂存）：{badge_text}，点击查看提交摘要"
+                        )
+                    } else {
+                        format!("子模块指针已变更：{badge_text}，点击查看提交摘要")
+                    };
+                    let parent_root = if !repo.parent_root.is_empty() {
+                        repo.parent_root.clone()
+                    } else {
+                        self.git_status.root.clone()
+                    };
+                    let sub_rel = if !repo.submodule_rel_path.is_empty() {
+                        repo.submodule_rel_path.clone()
+                    } else {
+                        repo.name.clone()
+                    };
+                    let staged = ptr.staged;
+                    let badge_border = theme.border;
+                    let badge_hover_border = theme.info.opacity(0.6);
+                    let badge_bg = theme.secondary;
+                    let badge_hover_bg = theme.accent;
+                    h_flex()
+                        .id(named_id(format!("ov-repo-ptr:{r_idx}")))
+                        .cursor_pointer()
+                        .items_center()
+                        .gap_1()
+                        .px_1p5()
+                        .py_px()
+                        .rounded(px(5.))
+                        .border_1()
+                        .border_color(badge_border)
+                        .bg(badge_bg)
+                        .hover(move |s| s.bg(badge_hover_bg).border_color(badge_hover_border))
+                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.open_git_diff_tab(
+                                parent_root.clone(),
+                                sub_rel.clone(),
+                                false,
+                                cx,
+                            );
+                        }))
+                        .when(staged, |el| {
+                            el.child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_semibold()
+                                    .font_family(theme.mono_font_family.clone())
+                                    .text_color(theme.info)
+                                    .child("S"),
+                            )
+                        })
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_family(theme.mono_font_family.clone())
+                                .text_color(theme.muted_foreground)
+                                .child(badge_text),
+                        )
+                });
                 repo_block = repo_block.child(
                     h_flex()
                         .id(named_id(format!("ov-repo:{r_idx}")))
@@ -2530,9 +2658,13 @@ impl TukaApp {
                                     .text_color(theme.muted_foreground),
                                 )
                                 .child(
-                                    Icon::new(IconName::GitBranch)
-                                        .xsmall()
-                                        .text_color(theme.muted_foreground),
+                                    Icon::new(if repo.is_submodule {
+                                        IconName::FolderGit2
+                                    } else {
+                                        IconName::GitBranch
+                                    })
+                                    .xsmall()
+                                    .text_color(theme.muted_foreground),
                                 )
                                 .child(
                                     div()
@@ -2540,7 +2672,7 @@ impl TukaApp {
                                         .font_semibold()
                                         .text_color(theme.foreground)
                                         .truncate()
-                                        .child(if multi_repo {
+                                        .child(if multi_repo || repo.is_submodule {
                                             format!("{} · {}", repo.name, branch_label)
                                         } else {
                                             branch_label
@@ -2549,22 +2681,30 @@ impl TukaApp {
                         )
                         .child(
                             h_flex()
-                                .gap_1()
+                                .items_center()
+                                .gap_1p5()
                                 .flex_shrink_0()
-                                .text_xs()
-                                .font_family(theme.mono_font_family.clone())
-                                .when(repo.total_added > 0, |el| {
+                                .when_some(pointer_badge, |el, badge| el.child(badge))
+                                .when(repo.total_added > 0 || repo.total_removed > 0, |el| {
                                     el.child(
-                                        div()
-                                            .text_color(theme.success)
-                                            .child(format!("+{}", repo.total_added)),
-                                    )
-                                })
-                                .when(repo.total_removed > 0, |el| {
-                                    el.child(
-                                        div()
-                                            .text_color(theme.danger)
-                                            .child(format!("-{}", repo.total_removed)),
+                                        h_flex()
+                                            .gap_1()
+                                            .text_xs()
+                                            .font_family(theme.mono_font_family.clone())
+                                            .when(repo.total_added > 0, |s| {
+                                                s.child(
+                                                    div()
+                                                        .text_color(theme.success)
+                                                        .child(format!("+{}", repo.total_added)),
+                                                )
+                                            })
+                                            .when(repo.total_removed > 0, |s| {
+                                                s.child(
+                                                    div()
+                                                        .text_color(theme.danger)
+                                                        .child(format!("-{}", repo.total_removed)),
+                                                )
+                                            }),
                                     )
                                 }),
                         ),
@@ -2581,17 +2721,60 @@ impl TukaApp {
                                 .child(format!("读取失败：{}", repo.error)),
                         );
                     } else if repo.files.is_empty() {
-                        repo_block = repo_block.child(
-                            div()
-                                .pl_5()
-                                .py_0p5()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child("工作区干净"),
-                        );
+                        if repo.pointer_change.is_some()
+                            && !repo.parent_root.is_empty()
+                            && !repo.submodule_rel_path.is_empty()
+                        {
+                            let parent_root = repo.parent_root.clone();
+                            let sub_rel = repo.submodule_rel_path.clone();
+                            repo_block = repo_block.child(
+                                h_flex()
+                                    .id(named_id(format!("ov-repo-ptr-row:{r_idx}")))
+                                    .cursor_pointer()
+                                    .pl(px(20.))
+                                    .pr_1p5()
+                                    .py_1()
+                                    .rounded(px(7.))
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .items_center()
+                                    .gap_1p5()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                            this.open_git_diff_tab(
+                                                parent_root.clone(),
+                                                sub_rel.clone(),
+                                                ev.click_count >= 2,
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .child(
+                                        Icon::new(IconName::FileDiff)
+                                            .xsmall()
+                                            .text_color(theme.muted_foreground),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .truncate()
+                                            .child("仅指针变更 · 点击查看提交差异"),
+                                    ),
+                            );
+                        } else {
+                            repo_block = repo_block.child(
+                                div()
+                                    .pl_5()
+                                    .py_0p5()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("工作区干净"),
+                            );
+                        }
                     } else {
                         for (f_idx, file) in repo.files.iter().take(40).enumerate() {
-                            let (fname, fdir) = split_filename_dir(&file.path);
+                            let (fname, fdir) = git_change_labels(file);
                             let repo_for_click = repo.root.clone();
                             let path_for_click = file.path.clone();
                             let status_color = match file.status.as_str() {
@@ -2660,7 +2843,7 @@ impl TukaApp {
                                                                         .opacity(0.8),
                                                                 )
                                                                 .truncate()
-                                                                .child(fdir.to_string()),
+                                                                .child(fdir),
                                                         )
                                                     }),
                                             ),
@@ -3368,10 +3551,19 @@ impl TukaApp {
         let card_border = crate::ui::theme::subtle_card_border(self.is_dark);
         let hover_bg = theme.accent.opacity(0.75);
         let repos = normalized_git_repos(&self.git_status);
-        let dirty_count: usize = repos.iter().map(|r| r.files.len()).sum();
-        let first_dirty: Option<(String, String)> = repos
-            .iter()
-            .find_map(|r| r.files.first().map(|f| (r.root.clone(), f.path.clone())));
+        let dirty_count: usize = repos.iter().map(repo_change_count).sum();
+        let first_dirty: Option<(String, String)> = repos.iter().find_map(|r| {
+            if let Some(f) = r.files.first() {
+                Some((r.root.clone(), f.path.clone()))
+            } else if r.pointer_change.is_some()
+                && !r.parent_root.is_empty()
+                && !r.submodule_rel_path.is_empty()
+            {
+                Some((r.parent_root.clone(), r.submodule_rel_path.clone()))
+            } else {
+                None
+            }
+        });
 
         let quick_card = |id: &'static str,
                           icon: IconName,
@@ -3609,7 +3801,9 @@ impl TukaApp {
         let is_local = self.api.remote.is_none();
 
         // Check if this markdown file has a git diff so we can offer 1-click Diff switch!
-        let matching_diff: Option<(String, String)> = normalized_git_repos(&self.git_status)
+        let mut md_repos = normalized_git_repos(&self.git_status);
+        md_repos.sort_by_key(|r| std::cmp::Reverse(r.root.len()));
+        let matching_diff: Option<(String, String)> = md_repos
             .into_iter()
             .find_map(|repo| {
                 let norm_root = repo.root.replace('\\', "/").trim_end_matches('/').to_string();
@@ -4230,11 +4424,30 @@ impl TukaApp {
         let cache_key = (repo_root.to_string(), rel_path.to_string());
         let cache = self.right_wb.diff_cache.get(&cache_key);
 
-        let all_files: Vec<(String, String)> = normalized_git_repos(&self.git_status)
+        let all_repos = normalized_git_repos(&self.git_status);
+        let multi_repo = all_repos.len() > 1;
+        let active_repo_label = if multi_repo {
+            all_repos
+                .iter()
+                .find(|r| r.root == repo_root && r.is_submodule)
+                .map(|r| format!("{} / {}", r.name, rel_path))
+                .unwrap_or_else(|| rel_path.to_string())
+        } else {
+            rel_path.to_string()
+        };
+        let all_files: Vec<(String, String)> = all_repos
             .into_iter()
             .flat_map(|r| {
+                let mut entries = Vec::new();
+                if r.pointer_change.is_some()
+                    && !r.parent_root.is_empty()
+                    && !r.submodule_rel_path.is_empty()
+                {
+                    entries.push((r.parent_root, r.submodule_rel_path));
+                }
                 let root = r.root;
-                r.files.into_iter().map(move |f| (root.clone(), f.path))
+                entries.extend(r.files.into_iter().map(move |f| (root.clone(), f.path)));
+                entries
             })
             .collect();
         let cur_idx = all_files
@@ -4322,7 +4535,7 @@ impl TukaApp {
                             .font_medium()
                             .text_color(theme.foreground)
                             .truncate()
-                            .child(rel_path.to_string()),
+                            .child(active_repo_label),
                     ),
             )
             .child(
@@ -4554,5 +4767,112 @@ mod tests {
                 .as_deref(),
             Some("/srv/repo")
         );
+    }
+
+    #[test]
+    fn git_rename_shows_both_paths_and_accepts_legacy_status() {
+        let renamed = serde_json::from_str(
+            r#"{"status":"R","originalPath":"old/sub","path":"new/sub","staged":true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            super::git_change_labels(&renamed),
+            ("new/sub", "原路径 old/sub".into())
+        );
+        let legacy = serde_json::from_str(r#"{"status":"R","path":"new/sub"}"#).unwrap();
+        assert_eq!(super::git_change_labels(&legacy), ("sub", "new".into()));
+    }
+
+    #[test]
+    fn formats_submodule_pointer_badge_and_counts_repo_changes() {
+        use super::{format_submodule_pointer_badge, total_git_change_count};
+        use crate::api::types::{
+            GitFileChange, GitRepoStatus, GitSubmodulePointerChange, WorkspaceGitStatus,
+        };
+
+        assert_eq!(
+            format_submodule_pointer_badge(&GitSubmodulePointerChange {
+                old_sha: "a1b2c3d".into(),
+                new_sha: "e4f5g6h".into(),
+                worktree_sha: String::new(),
+                staged: false,
+            }),
+            "a1b2c3d→e4f5g6h"
+        );
+        assert_eq!(
+            format_submodule_pointer_badge(&GitSubmodulePointerChange {
+                old_sha: String::new(),
+                new_sha: "e4f5g6h".into(),
+                worktree_sha: String::new(),
+                staged: true,
+            }),
+            "+e4f5g6h"
+        );
+
+        let mixed: GitSubmodulePointerChange = serde_json::from_str(
+            r#"{"oldSha":"aaaaaaa","newSha":"bbbbbbb","staged":true,"worktreeSha":"aaaaaaa"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            format_submodule_pointer_badge(&mixed),
+            "aaaaaaa→bbbbbbb→aaaaaaa"
+        );
+
+        let status = WorkspaceGitStatus {
+            is_repo: true,
+            root: "/ws".into(),
+            branch: "main".into(),
+            repos: vec![
+                GitRepoStatus {
+                    name: "ws".into(),
+                    root: "/ws".into(),
+                    branch: "main".into(),
+                    files: vec![GitFileChange {
+                        path: "README.md".into(),
+                        status: "M".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                GitRepoStatus {
+                    name: "sub_a".into(),
+                    root: "/ws/sub_a".into(),
+                    branch: "detached@e4f5g6h".into(),
+                    is_submodule: true,
+                    parent_root: "/ws".into(),
+                    submodule_rel_path: "sub_a".into(),
+                    pointer_change: Some(GitSubmodulePointerChange {
+                        old_sha: "a1b2c3d".into(),
+                        new_sha: "e4f5g6h".into(),
+                        worktree_sha: String::new(),
+                        staged: false,
+                    }),
+                    ..Default::default()
+                },
+                GitRepoStatus {
+                    name: "sub_b".into(),
+                    root: "/ws/sub_b".into(),
+                    branch: "feat".into(),
+                    is_submodule: true,
+                    parent_root: "/ws".into(),
+                    submodule_rel_path: "sub_b".into(),
+                    files: vec![
+                        GitFileChange {
+                            path: "a.go".into(),
+                            status: "M".into(),
+                            ..Default::default()
+                        },
+                        GitFileChange {
+                            path: "b.go".into(),
+                            status: "?".into(),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(total_git_change_count(&status), 4);
     }
 }

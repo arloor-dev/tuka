@@ -267,33 +267,40 @@ type ContextUpdateRequest struct {
 
 // RemoteAccessConfig configures optional remote Web/Android access to tukad.
 type RemoteAccessConfig struct {
-	Enabled        bool         `json:"enabled"`
-	Addr           string       `json:"addr,omitempty"`
-	Token          string       `json:"token,omitempty"`
-	PublicBaseURL  string       `json:"publicBaseUrl,omitempty"`
-	AllowedOrigins []string     `json:"allowedOrigins,omitempty"`
-	Tunnel         TunnelConfig `json:"tunnel,omitzero"`
+	AllowRemoteTerminal *bool        `json:"allowRemoteTerminal,omitempty"`
+	Enabled             bool         `json:"enabled"`
+	Addr                string       `json:"addr,omitempty"`
+	Token               string       `json:"token,omitempty"`
+	PublicBaseURL       string       `json:"publicBaseUrl,omitempty"`
+	AllowedOrigins      []string     `json:"allowedOrigins,omitempty"`
+	Tunnel              TunnelConfig `json:"tunnel,omitzero"`
+}
+
+func (c RemoteAccessConfig) TerminalEnabled() bool {
+	return c.AllowRemoteTerminal == nil || *c.AllowRemoteTerminal
 }
 
 // RemoteAccessView is the redacted view of RemoteAccessConfig returned to UI.
 type RemoteAccessView struct {
-	Enabled        bool        `json:"enabled"`
-	Addr           string      `json:"addr"`
-	HasToken       bool        `json:"hasToken"`
-	TokenMasked    string      `json:"tokenMasked,omitempty"`
-	PublicBaseURL  string      `json:"publicBaseUrl,omitempty"`
-	AllowedOrigins []string    `json:"allowedOrigins"`
-	Tunnel         *TunnelView `json:"tunnel,omitempty"`
+	AllowRemoteTerminal *bool       `json:"allowRemoteTerminal,omitempty"`
+	Enabled             bool        `json:"enabled"`
+	Addr                string      `json:"addr"`
+	HasToken            bool        `json:"hasToken"`
+	TokenMasked         string      `json:"tokenMasked,omitempty"`
+	PublicBaseURL       string      `json:"publicBaseUrl,omitempty"`
+	AllowedOrigins      []string    `json:"allowedOrigins"`
+	Tunnel              *TunnelView `json:"tunnel,omitempty"`
 }
 
 // RemoteAccessUpdateRequest updates remote access settings via PUT /api/chat/settings.
 type RemoteAccessUpdateRequest struct {
-	Enabled           *bool                `json:"enabled,omitempty"`
-	Addr              *string              `json:"addr,omitempty"`
-	PublicBaseURL     *string              `json:"publicBaseUrl,omitempty"`
-	AllowedOrigins    []string             `json:"allowedOrigins,omitempty"`
-	HasAllowedOrigins bool                 `json:"hasAllowedOrigins,omitempty"`
-	Tunnel            *TunnelUpdateRequest `json:"tunnel,omitempty"`
+	AllowRemoteTerminal *bool                `json:"allowRemoteTerminal,omitempty"`
+	Enabled             *bool                `json:"enabled,omitempty"`
+	Addr                *string              `json:"addr,omitempty"`
+	PublicBaseURL       *string              `json:"publicBaseUrl,omitempty"`
+	AllowedOrigins      []string             `json:"allowedOrigins,omitempty"`
+	HasAllowedOrigins   bool                 `json:"hasAllowedOrigins,omitempty"`
+	Tunnel              *TunnelUpdateRequest `json:"tunnel,omitempty"`
 }
 
 const DefaultRemoteAddr = "127.0.0.1:18789"
@@ -866,12 +873,13 @@ func (s *Store) Public(ctx context.Context, effectiveWorkspace, effectiveDefault
 		Context:   contextView,
 		Telemetry: telemetryView,
 		RemoteAccess: RemoteAccessView{
-			Enabled:        cfg.RemoteAccess.Enabled,
-			Addr:           remoteAddr,
-			HasToken:       strings.TrimSpace(cfg.RemoteAccess.Token) != "",
-			TokenMasked:    maskSecret(cfg.RemoteAccess.Token),
-			PublicBaseURL:  strings.TrimSpace(cfg.RemoteAccess.PublicBaseURL),
-			AllowedOrigins: remoteOrigins,
+			AllowRemoteTerminal: new(cfg.RemoteAccess.TerminalEnabled()),
+			Enabled:             cfg.RemoteAccess.Enabled,
+			Addr:                remoteAddr,
+			HasToken:            strings.TrimSpace(cfg.RemoteAccess.Token) != "",
+			TokenMasked:         maskSecret(cfg.RemoteAccess.Token),
+			PublicBaseURL:       strings.TrimSpace(cfg.RemoteAccess.PublicBaseURL),
+			AllowedOrigins:      remoteOrigins,
 			Tunnel: &TunnelView{
 				Enabled:           cfg.RemoteAccess.Tunnel.Enabled,
 				RelayURL:          tunnelRelayView,

@@ -239,11 +239,16 @@ impl Render for View {
         let frame = self.frame.clone();
         let scrolled = frame.as_ref().is_some_and(|f| f.offset() > 0);
         let has_selection = session.has_selection();
-        let label = if window.is_a11y_active() {
-            frame.as_ref().map(|f| f.label()).unwrap_or_default()
+        let mut label = if session.is_remote() {
+            format!("远程终端 · {}", session.instance_label())
         } else {
-            "本机终端".into()
+            "本机终端".to_string()
         };
+        if window.is_a11y_active()
+            && let Some(frame) = &frame
+        {
+            frame.append_label(&mut label);
+        }
         let mut font = font(cx.theme().mono_font_family.clone());
         font.features = FontFeatures::disable_ligatures();
         font.fallbacks = terminal_font_fallbacks(window);

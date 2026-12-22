@@ -52,9 +52,22 @@ impl MainWindowHost {
         };
         // Subscribe before the snapshot, including when the last window is gone.
         let events = remote.events.subscribe();
-        let job = self
-            .rt
-            .spawn(wait_for_idle(connection.api.clone(), known, events));
+        // No new terminal can be launched on a parked profile. Reopening
+        // cancels this monitor and the next park takes a fresh snapshot.
+        let terminals = self
+            .terminals
+            .borrow()
+            .tabs
+            .iter()
+            .filter(|s| s.instance_id() == key && !s.closed() && s.status().live())
+            .cloned()
+            .collect();
+        let job = self.rt.spawn(wait_for_idle(
+            connection.api.clone(),
+            known,
+            events,
+            terminals,
+        ));
         let id = job.id();
         connection.monitor = Some(job.abort_handle());
         let key = key.to_owned();
@@ -70,6 +83,7 @@ impl MainWindowHost {
                 // while this completion was queued on the GPUI thread.
                 if !host.quitting
                     && !host.windows.in_use(&key)
+                    && !host.terminals.borrow().has_live_for_instance(&key)
                     && host
                         .windows
                         .connected
@@ -88,6 +102,7 @@ impl MainWindowHost {
 
 #[derive(Default)]
 struct Activity {
+    terminals: bool,
     runs: HashSet<String>,
     questions: HashMap<String, String>,
     idle_since: Option<Instant>,
@@ -95,7 +110,7 @@ struct Activity {
 
 impl Activity {
     fn busy(&self) -> bool {
-        !self.runs.is_empty() || !self.questions.is_empty()
+        self.terminals || !self.runs.is_empty() || !self.questions.is_empty()
     }
 
     fn deadline(&self, uncertain_since: Option<Instant>, now: Instant) -> Option<Instant> {
@@ -152,9 +167,17 @@ impl Activity {
     }
 }
 
-async fn wait_for_idle(api: ApiClient, known: HashSet<String>, mut events: Receiver<GlobalEvent>) {
+async fn wait_for_idle(
+    api: ApiClient,
+    known: HashSet<String>,
+    mut events: Receiver<GlobalEvent>,
+    terminals: Vec<Arc<terminal::Session>>,
+) {
+    let stopped = futures_util::future::join_all(terminals.iter().map(|s| s.wait_until_stopped()));
+    tokio::pin!(stopped);
     let mut state = Activity {
         runs: known,
+        terminals: !terminals.is_empty(),
         ..Default::default()
     };
     let mut refresh = Instant::now();
@@ -184,6 +207,10 @@ async fn wait_for_idle(api: ApiClient, known: HashSet<String>, mut events: Recei
         let deadline = state.deadline(uncertain_since, now);
         tokio::select! {
             biased;
+            _ = &mut stopped, if state.terminals => {
+                state.terminals = false;
+                state.transition(true, Instant::now());
+            }
             event = events.recv() => match event {
                 Ok(event) if event.event_type == "global_connected" => refresh = Instant::now(),
                 Ok(event) => state.apply(&event, Instant::now()),
@@ -233,6 +260,32 @@ mod tests {
         assert_eq!(state.deadline(None, later), Some(later + GRACE));
     }
 
+    #[tokio::test]
+    async fn smart_policy_keeps_terminal_until_last_close_then_starts_grace() {
+        let mut manager = terminal::Manager::default();
+        let group = terminal::Group("host".into(), "/workspace".into());
+        let a = manager.open(group.clone(), "/".into()).unwrap();
+        let b = manager.open(group, "/".into()).unwrap();
+        let mut state = Activity {
+            terminals: true,
+            ..Default::default()
+        };
+        let now = Instant::now();
+        state.apply(&event("run_finished", json!({"sessionId":"s"})), now);
+        assert_eq!(state.deadline(None, now), None);
+        let stopped = futures_util::future::join(a.wait_until_stopped(), b.wait_until_stopped());
+        tokio::pin!(stopped);
+        manager.close(a.id);
+        assert!(futures_util::poll!(&mut stopped).is_pending());
+        assert!(manager.has_live_for_instance("host"));
+        assert!(!manager.has_live_for_instance("other"));
+        manager.close_for_instance("host");
+        timeout(Duration::from_secs(1), stopped).await.unwrap();
+        state.terminals = false;
+        state.transition(true, now);
+        assert_eq!(state.deadline(None, now), Some(now + GRACE));
+    }
+
     #[test]
     fn pending_reply_survives_stale_resolution() {
         let mut state = Activity::default();
@@ -273,7 +326,7 @@ mod tests {
             SidecarManager::new_unmanaged_for_test(&format!("http://{}", listener.local_addr()?));
         let api = ApiClient::new(sidecar.endpoint());
         let (tx, rx) = tokio::sync::broadcast::channel(8);
-        let job = tokio::spawn(wait_for_idle(api.clone(), HashSet::new(), rx));
+        let job = tokio::spawn(wait_for_idle(api.clone(), HashSet::new(), rx, vec![]));
         let mut connection = Connection {
             api,
             policy: BackgroundPolicy::Smart,

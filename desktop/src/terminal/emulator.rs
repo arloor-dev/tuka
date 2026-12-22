@@ -44,6 +44,7 @@ pub struct Emulator {
     events: Events,
     pub size: Size,
     pub epoch: u64,
+    pub paste_unconfirmed: bool,
     pub title: String,
     pub dark: bool,
 }
@@ -71,6 +72,7 @@ impl Emulator {
             size,
             parser: Processor::default(),
             epoch: 0,
+            paste_unconfirmed: false,
             title: String::new(),
             dark: true,
         }
@@ -96,6 +98,9 @@ impl Emulator {
                 self.epoch += 1;
                 old = self.paste_mode();
             }
+        }
+        if self.term.mode().contains(TermMode::BRACKETED_PASTE) {
+            self.paste_unconfirmed = false;
         }
         let mut replies = Vec::new();
         let s = self.size;

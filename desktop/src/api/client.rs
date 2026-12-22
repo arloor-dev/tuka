@@ -259,6 +259,87 @@ impl ApiClient {
         serde_json::from_str(&text).context("响应格式错误")
     }
 
+    pub async fn create_terminal(
+        &self,
+        req: &RemoteTerminalCreateRequest,
+    ) -> Result<RemoteTerminalInfo> {
+        let response = self
+            .request(Method::POST, "/api/chat/terminals")
+            .await?
+            .json(req)
+            .send()
+            .await?
+            .error_for_status()?;
+        Self::check_json(response, None).await
+    }
+
+    #[allow(dead_code)] // Also used by integration tests and diagnostics.
+    pub async fn list_terminals(&self) -> Result<RemoteTerminalListResponse> {
+        let response = self
+            .request(Method::GET, "/api/chat/terminals")
+            .await?
+            .send()
+            .await?
+            .error_for_status()?;
+        Self::check_json(response, None).await
+    }
+
+    pub async fn stream_terminal(&self, id: &str, after_seq: u64) -> Result<reqwest::Response> {
+        let path = format!(
+            "/api/chat/terminals/{}/stream?afterSeq={after_seq}",
+            url_encode(id)
+        );
+        // Preserve reqwest::Error::status for the reconnect policy.
+        Ok(self
+            .request(Method::GET, &path)
+            .await?
+            .send()
+            .await?
+            .error_for_status()?)
+    }
+
+    // A redirect or a proxy's HTML login page must never acknowledge a write.
+    // Keep the status typed so the terminal can stop instead of replaying it.
+    fn terminal_ack(response: reqwest::Response, expected: reqwest::StatusCode) -> Result<()> {
+        let status = response.error_for_status()?.status();
+        anyhow::ensure!(status == expected, status);
+        Ok(())
+    }
+
+    pub async fn write_terminal_input(&self, id: &str, bytes: &[u8], seq: u64) -> Result<()> {
+        let path = format!("/api/chat/terminals/{}/input", url_encode(id));
+        let response = self
+            .request(Method::POST, &path)
+            .await?
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .header("X-Terminal-Seq", seq)
+            .body(bytes.to_vec())
+            .send()
+            .await?;
+        Self::terminal_ack(response, reqwest::StatusCode::NO_CONTENT)
+    }
+
+    pub async fn resize_terminal(&self, id: &str, size: crate::terminal::Size) -> Result<()> {
+        let path = format!("/api/chat/terminals/{}/resize", url_encode(id));
+        let response = self
+            .request(Method::POST, &path)
+            .await?
+            .json(&RemoteTerminalResizeRequest::from(size))
+            .send()
+            .await?;
+        Self::terminal_ack(response, reqwest::StatusCode::NO_CONTENT)
+    }
+
+    pub async fn close_terminal(&self, id: &str, force: bool) -> Result<()> {
+        let path = format!(
+            "/api/chat/terminals/{}?force={}",
+            url_encode(id),
+            u8::from(force)
+        );
+        let response = self.request(Method::DELETE, &path).await?.send().await?;
+        Self::terminal_ack(response, reqwest::StatusCode::ACCEPTED)
+    }
+
     pub async fn list_projects(&self) -> Result<Vec<Project>> {
         #[derive(Deserialize)]
         struct Wrap {

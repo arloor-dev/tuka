@@ -25,6 +25,7 @@ const (
 )
 
 type authScopeContextKey struct{}
+type remoteKeyChangedKey struct{}
 
 // WithAuthScope attaches an AuthScope to a request context.
 func WithAuthScope(ctx context.Context, scope AuthScope) context.Context {
@@ -88,6 +89,7 @@ func (s *Server) RemoteHandler() http.Handler {
 func (s *Server) SetRemoteRuntime(token string, allowedOrigins []string) {
 	s.remoteMu.Lock()
 	defer s.remoteMu.Unlock()
+	previous := s.remoteAPIKeyHash
 	trimmed := strings.TrimSpace(token)
 	if len(trimmed) >= MinimumInternalAPIKeyBytes {
 		s.remoteAPIKeyHash = sha256.Sum256([]byte(trimmed))
@@ -95,6 +97,12 @@ func (s *Server) SetRemoteRuntime(token string, allowedOrigins []string) {
 	} else {
 		s.remoteAPIKeyHash = [sha256.Size]byte{}
 		s.hasRemoteAPIKey = false
+	}
+	if s.remoteKeyChanged == nil || previous != s.remoteAPIKeyHash {
+		if s.remoteKeyChanged != nil {
+			close(s.remoteKeyChanged)
+		}
+		s.remoteKeyChanged = make(chan struct{})
 	}
 	origins := make(map[string]struct{}, len(allowedOrigins))
 	for _, o := range allowedOrigins {
@@ -151,7 +159,11 @@ func (s *Server) withRemoteAuthentication(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		remoteHash, ok := s.currentRemoteKeyHash()
+		// Snapshot revocation with the key so a concurrent rotation cannot
+		// bind an old credential to the new stream lifetime.
+		s.remoteMu.RLock()
+		remoteHash, ok, changed := s.remoteAPIKeyHash, s.hasRemoteAPIKey, s.remoteKeyChanged
+		s.remoteMu.RUnlock()
 		if !ok {
 			writeError(w, http.StatusUnauthorized, "unauthorized", "远程访问凭据未配置")
 			return
@@ -173,7 +185,8 @@ func (s *Server) withRemoteAuthentication(next http.Handler) http.Handler {
 			return
 		}
 		if managed, ok := s.authorizeInstance(r, remoteHash); ok {
-			next.ServeHTTP(w, managed)
+			ctx := context.WithValue(managed.Context(), remoteKeyChangedKey{}, changed)
+			next.ServeHTTP(w, managed.WithContext(ctx))
 			return
 		}
 		if s.authenticateRequest(r, remoteHash) {
@@ -231,6 +244,7 @@ func (s *Server) getCapabilities(w http.ResponseWriter, r *http.Request) {
 		version = "dev"
 	}
 	manager := manage(r)
+	terminalEnabled := s.remoteTerminalEnabled()
 	desktop := manager && !s.cfg.Headless
 	live := s.runtime()
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -239,6 +253,7 @@ func (s *Server) getCapabilities(w http.ResponseWriter, r *http.Request) {
 		"bootId":     s.bootID,
 		"platform":   runtime.GOOS,
 		"permissions": map[string]bool{
+			"useTerminal":        manager && terminalEnabled,
 			"manageMcp":          s.canUseMCP(r, user) && AuthScopeFromContext(r.Context()) == ScopeLocalAdmin,
 			"editSettings":       manager && s.cfg.Settings != nil,
 			"browseDirectories":  manager,
@@ -250,6 +265,7 @@ func (s *Server) getCapabilities(w http.ResponseWriter, r *http.Request) {
 		"version": version,
 		"mode":    mode,
 		"features": map[string]bool{
+			"remoteTerminal":       terminalEnabled,
 			"mcpTools":             s.canUseMCP(r, user),
 			"instanceManagementV1": true,
 			"directoryBrowser":     true,

@@ -38,6 +38,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/scheduletask"
 	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
 	"github.com/arloor/tuka/daemon/internal/telemetry"
+	"github.com/arloor/tuka/daemon/internal/terminal"
 	"github.com/arloor/tuka/daemon/internal/usermemory"
 	"github.com/arloor/tuka/daemon/internal/work"
 	"github.com/arloor/tuka/daemon/internal/workspace"
@@ -91,6 +92,8 @@ type RuntimeSnapshot struct {
 }
 
 type Config struct {
+	Terminals              *terminal.Manager
+	AllowRemoteTerminal    *bool
 	Runtime                func() RuntimeSnapshot
 	PrepareSettings        localsettings.Prepare
 	EnvironmentOverrides   []string
@@ -208,6 +211,7 @@ type Server struct {
 	paired               pairings
 	remoteMu             sync.RWMutex
 	remoteAPIKeyHash     [sha256.Size]byte
+	remoteKeyChanged     chan struct{}
 	hasRemoteAPIKey      bool
 	remoteAllowedOrigins map[string]struct{}
 	handler              http.Handler
@@ -587,7 +591,19 @@ func NewServer(cfg Config) (*Server, error) {
 		remoteAllowedOrigins: make(map[string]struct{}),
 		admit:                newRunAdmission(cfg.MaxConcurrentRuns, cfg.RunStartsPerMinute),
 	}
+	if server.cfg.Terminals == nil {
+		server.cfg.Terminals = terminal.NewManager(terminal.Options{Logger: cfg.Logger})
+	}
+	if cfg.AllowRemoteTerminal != nil {
+		server.SetRemoteTerminalEnabled(*cfg.AllowRemoteTerminal)
+	}
 	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/chat/terminals", server.terminalRequest)
+	mux.HandleFunc("GET /api/chat/terminals", server.terminalRequest)
+	mux.HandleFunc("GET /api/chat/terminals/{id}/stream", server.terminalRequest)
+	mux.HandleFunc("POST /api/chat/terminals/{id}/input", server.terminalRequest)
+	mux.HandleFunc("POST /api/chat/terminals/{id}/resize", server.terminalRequest)
+	mux.HandleFunc("DELETE /api/chat/terminals/{id}", server.terminalRequest)
 	mux.HandleFunc("POST /api/chat/instance/restart", server.restartEngine)
 	mux.HandleFunc("GET /api/chat/workspace/directories", server.directories)
 	mux.HandleFunc("POST /api/chat/auth/openai/complete", server.completeOAuth)

@@ -15,7 +15,7 @@ type Key = (Group, String, String);
 pub(super) struct Route {
     source: Source,
     pub(super) group: Group,
-    dirs: Vec<(String, PathBuf)>,
+    dirs: Vec<(String, Option<PathBuf>)>,
 }
 #[derive(Clone)]
 pub(super) struct Draft {
@@ -95,12 +95,20 @@ fn status_dot(status: Status, cx: &App) -> gpui::Hsla {
     let theme = cx.theme();
     match status {
         Status::Running => theme.success,
-        Status::Starting | Status::Closing => theme.warning,
+        Status::Starting | Status::Reconnecting | Status::Closing => theme.warning,
         Status::Failed => theme.danger,
         Status::Exited(_) | Status::Closed => theme.muted_foreground.opacity(0.6),
     }
 }
 fn tab_display_label(s: &Session) -> String {
+    let title = tab_title(s);
+    if s.is_remote() {
+        format!("远程 · {} | {title}", s.instance_label())
+    } else {
+        title
+    }
+}
+fn tab_title(s: &Session) -> String {
     let title = s.title();
     let trimmed = title.trim();
     if trimmed.is_empty() {
@@ -127,12 +135,24 @@ impl TukaApp {
             self.context_request,
         )
     }
-    fn local_terminal_available(&self) -> bool {
+    fn terminal_available(&self) -> bool {
         #[cfg(feature = "timeline-bench")]
         if self.terminal.replay {
             return true;
         }
-        self.api.is_managed_local() && cfg!(any(target_os = "macos", windows))
+        if self.api.remote.is_some() {
+            let caps = self.api.caps();
+            caps.can("useTerminal") && caps.features.get("remoteTerminal") == Some(&true)
+        } else {
+            self.api.is_managed_local() && cfg!(any(target_os = "macos", windows))
+        }
+    }
+    fn terminal_label(&self) -> String {
+        if self.api.remote.is_some() {
+            format!("远程终端（{}）", self.api.label())
+        } else {
+            "本机终端".into()
+        }
     }
     pub(super) fn terminal_manager(cx: &App) -> Option<Rc<RefCell<Manager>>> {
         Self::manager(cx)
@@ -178,7 +198,31 @@ impl TukaApp {
         Self::manager(cx).is_some_and(|m| m.borrow().live())
     }
     pub(super) fn resolve_terminal_roots(&mut self, cx: &mut Context<Self>) {
-        if !self.local_terminal_available() {
+        if !self.terminal_available() {
+            return;
+        }
+        let source = self.terminal_source();
+        let roots = if !self.current_vm.session_id.is_empty()
+            && !self.current_vm.workspace_roots.is_empty()
+        {
+            self.current_vm.workspace_roots.clone()
+        } else {
+            self.workspace_context.roots.clone()
+        };
+        if self.api.remote.is_some() {
+            let platform = self.api.caps().platform;
+            self.terminal.route = roots.first().filter(|r| !r.is_empty()).map(|root| {
+                let key = terminal::remote_root_key(root, &platform);
+                Route {
+                    source,
+                    group: Group(self.api.remote_id().to_owned(), key),
+                    dirs: roots
+                        .iter()
+                        .filter(|r| !r.is_empty())
+                        .map(|r| (r.clone(), None))
+                        .collect(),
+                }
+            });
             return;
         }
         let Some(h) = cx.try_global::<MainWindowHost>() else {
@@ -189,25 +233,17 @@ impl TukaApp {
         } else {
             h.windows.local_id.clone()
         };
-        let source = self.terminal_source();
-        let roots = if !self.current_vm.session_id.is_empty()
-            && !self.current_vm.workspace_roots.is_empty()
-        {
-            self.current_vm.workspace_roots.clone()
-        } else {
-            self.workspace_context.roots.clone()
-        };
         let task = self.rt.spawn_blocking(move || {
             let mut dirs = Vec::new();
             for (i, r) in roots.into_iter().enumerate() {
                 match terminal::directory(Path::new(&r)) {
-                    Ok(dir) => dirs.push((r, dir)),
+                    Ok(dir) => dirs.push((r, Some(dir))),
                     Err(_) if i == 0 => return None,
                     _ => (),
                 }
             }
             // Already canonicalized; do not trim trailing spaces on a valid Unix directory.
-            let key = dirs.first()?.1.to_str()?.to_owned();
+            let key = dirs.first()?.1.as_ref()?.to_str()?.to_owned();
             #[cfg(windows)]
             let key = key.to_lowercase();
             Some(Route {
@@ -219,7 +255,10 @@ impl TukaApp {
         cx.spawn(async move |owner, cx| {
             if let Ok(Some(route)) = task.await {
                 let _ = owner.update(cx, |t, cx| {
-                    if t.terminal_source() == route.source && t.local_terminal_available() {
+                    if t.api.remote.is_none()
+                        && t.terminal_source() == route.source
+                        && t.terminal_available()
+                    {
                         t.terminal.route = Some(route);
                         cx.notify()
                     }
@@ -229,8 +268,17 @@ impl TukaApp {
         .detach();
     }
     fn route(&self) -> Result<&Route, &'static str> {
-        if !self.local_terminal_available() {
-            return Err("仅支持应用托管的本机实例");
+        if !self.api.online() {
+            return Err("远端实例离线，请重连后打开终端");
+        }
+        if !self.terminal_available() {
+            if self.api.remote.is_none() {
+                return Err("本机终端仅支持应用托管的桌面实例");
+            }
+            if self.api.caps().features.get("remoteTerminal") != Some(&true) {
+                return Err("远端实例未启用远程终端或版本过旧");
+            }
+            return Err("当前连接缺少实例管理权限，无法打开终端");
         }
         if self.session_loading || self.workspace_loading {
             return Err("正在加载工作区");
@@ -246,11 +294,14 @@ impl TukaApp {
         {
             return Err("请先返回聊天工作台");
         }
-        self.terminal
-            .route
-            .as_ref()
-            .filter(|r| r.source == self.terminal_source())
+        self.current_terminal_route()
             .ok_or("工作区目录不可用，请刷新工作区")
+    }
+    fn current_terminal_route(&self) -> Option<&Route> {
+        self.terminal.route.as_ref().filter(|r| {
+            r.source == self.terminal_source()
+                && (self.api.remote.is_none() || r.group.0 == self.api.remote_id())
+        })
     }
     fn draft_key(&self, g: &Group) -> Key {
         (
@@ -527,12 +578,15 @@ impl TukaApp {
                 (total, live)
             })
             .unwrap_or((0, 0));
-        let tooltip_text = reason.unwrap_or(match (expanded, cfg!(target_os = "macos")) {
-            (true, true) => "收起本机终端 (⌘J)",
-            (false, true) => "展开本机终端 (⌘J)",
-            (true, false) => "收起本机终端 (Ctrl+J)",
-            (false, false) => "展开本机终端 (Ctrl+J)",
-        });
+        let action = if expanded { "收起" } else { "展开" };
+        let shortcut = if cfg!(target_os = "macos") {
+            "⌘J"
+        } else {
+            "Ctrl+J"
+        };
+        let tooltip_text = reason
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{action}{} ({shortcut})", self.terminal_label()));
         let disabled = reason.is_some();
         let popover = theme.popover;
         let transparent = theme.transparent;
@@ -545,7 +599,7 @@ impl TukaApp {
             .role(Role::Button)
             .aria_label("终端")
             .aria_expanded(expanded)
-            .tooltip(move |window, cx| Tooltip::new(tooltip_text).build(window, cx))
+            .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
             .h(px(28.))
             .px_2p5()
             .gap_1p5()
@@ -597,16 +651,15 @@ impl TukaApp {
             .items_center()
             .gap_1()
             .child(toggle_btn)
-            .when(total_tabs > 0 && self.local_terminal_available(), |el| {
+            .when(total_tabs > 0 && self.terminal_available(), |el| {
                 let manage_tip = format!(
-                    "全部本机终端 · 运行中 {live_tabs}/{}（共 {total_tabs} 个标签）",
-                    terminal::MAX_LIVE_TABS
+                    "全部终端 · 运行中 {live_tabs}（共 {total_tabs} 个标签）"
                 );
                 let mut mgr_btn = h_flex()
                     .id("tuka-terminal-manage")
                     .accessibility_id("tuka.terminal.manage")
                     .role(Role::Button)
-                    .aria_label("全部本机终端")
+                    .aria_label("全部终端")
                     .aria_expanded(manage_open)
                     .tooltip(move |window, cx| Tooltip::new(manage_tip.clone()).build(window, cx))
                     .h(px(28.))
@@ -656,17 +709,18 @@ impl TukaApp {
             .is_ok_and(|r| r.dirs.iter().any(|(p, _)| p == &path));
         let source = self.terminal_source();
         let id = format!("tuka.terminal.directory.{index}");
+        let label = format!("在{}打开", self.terminal_label());
         Button::new(named_id(id.clone()))
             .accessibility_id(id)
-            .accessibility_label("在内置终端打开")
+            .accessibility_label(label.clone())
             .outline()
             .xsmall()
             .disabled(!valid)
-            .tooltip(self.route().err().unwrap_or(if valid {
-                "在内置终端打开"
+            .tooltip(if valid {
+                label
             } else {
-                "启动目录不可用"
-            }))
+                self.route().err().unwrap_or("启动目录不可用").to_owned()
+            })
             .icon(
                 Icon::new(IconName::Terminal)
                     .xsmall()
@@ -722,17 +776,33 @@ impl TukaApp {
         let opened_session: Option<(u64, String)> = {
             let mut mgr = m.borrow_mut();
             if new || mgr.active(&g).is_none() {
-                if !self.api.is_managed_local() {
-                    return;
-                }
-                let Some((_, dir)) = r
+                let Some((cwd, dir)) = r
                     .dirs
                     .iter()
                     .find(|(p, _)| path.as_ref().is_none_or(|d| p == d))
                 else {
                     return;
                 };
-                match mgr.open(g.clone(), dir.clone()) {
+                let opened = match (dir, &self.api.remote) {
+                    (Some(dir), None) if self.api.is_managed_local() => {
+                        mgr.open_local(g.clone(), dir.clone())
+                    }
+                    (None, Some(remote)) => mgr.open_target(
+                        g.clone(),
+                        terminal::LaunchTarget::Remote {
+                            api: self.api.clone(),
+                            rt: self.rt.clone(),
+                            instance_id: self.api.remote_id().to_owned(),
+                            instance_label: remote.profile.name.clone(),
+                            cwd: cwd.clone(),
+                            platform: self.api.caps().platform,
+                            project_id: self.selected_project.clone(),
+                            session_id: self.current_vm.session_id.clone(),
+                        },
+                    ),
+                    _ => return,
+                };
+                match opened {
                     Ok(s) => {
                         if let Some((d, _)) = self.terminal.drafts.get_mut(&key) {
                             d.target = Some(s.id);
@@ -785,7 +855,12 @@ impl TukaApp {
         let choice = w.prompt(
             PromptLevel::Warning,
             "关闭将结束此终端及其中运行的程序",
-            Some(&format!("{} · 启动目录 {}", s.name(), s.dir.display())),
+            Some(&format!(
+                "{} · {} · 启动目录 {}",
+                s.instance_label(),
+                s.name(),
+                s.cwd()
+            )),
             &["取消", "关闭终端"],
             cx,
         );
@@ -924,7 +999,7 @@ impl TukaApp {
             .filter(|s| !s.closed())
             .cloned()
             .collect();
-        tabs.sort_by_key(|s| (s.group.1.clone(), s.id));
+        tabs.sort_by_key(|s| (s.is_remote(), s.group.0.clone(), s.group.1.clone(), s.id));
         let live_total = tabs.iter().filter(|s| s.status().live()).count();
         let mut body = v_flex()
             .id("terminal-manager-list")
@@ -939,17 +1014,31 @@ impl TukaApp {
                     .py_3()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child("当前没有运行中的本机终端"),
+                    .child("当前没有终端"),
             );
         } else {
             let mut group = None;
+            let mut instance = None;
             for s in &tabs {
+                if instance != Some(s.instance_id()) {
+                    instance = Some(s.instance_id());
+                    let label = if s.is_remote() {
+                        format!("远程 · {}", s.instance_label())
+                    } else {
+                        "本机".into()
+                    };
+                    body = body.child(div().px_2().pt_2().text_sm().font_semibold().child(label));
+                }
                 let id = s.id;
                 if group.as_ref() != Some(&s.group) {
                     group = Some(s.group.clone());
                     let count = tabs.iter().filter(|t| t.group == s.group).count();
                     let is_current = current_group.as_ref() == Some(&s.group);
-                    let group_path = abbreviate_home(&s.group.1);
+                    let group_path = if s.is_remote() {
+                        s.group.1.clone()
+                    } else {
+                        abbreviate_home(&s.group.1)
+                    };
                     body = body.child(
                         h_flex()
                             .items_center()
@@ -999,7 +1088,7 @@ impl TukaApp {
                 }
                 let is_current_group = current_group.as_ref() == Some(&s.group);
                 let dot = status_dot(s.status(), cx);
-                let dir_short = abbreviate_home(&s.dir.to_string_lossy());
+                let dir_short = s.display_cwd();
                 let row_hover = theme.secondary.opacity(0.55);
                 let mut row = h_flex()
                     .id(named_id(format!("term-mgr-row:{id}")))
@@ -1133,7 +1222,7 @@ impl TukaApp {
                                     .text_xs()
                                     .font_semibold()
                                     .text_color(theme.foreground)
-                                    .child("全部本机终端"),
+                                    .child("全部终端"),
                             )
                             .child(
                                 div()
@@ -1143,7 +1232,7 @@ impl TukaApp {
                                     .bg(theme.secondary.opacity(0.65))
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
-                                    .child(format!("运行中 {live_total}/{}", terminal::MAX_LIVE_TABS)),
+                                    .child(format!("运行中 {live_total}")),
                             ),
                     )
                     .child(
@@ -1179,9 +1268,13 @@ impl TukaApp {
         let Some(m) = Self::manager(cx) else {
             return div().flex_1().into_any_element();
         };
-        let route_group = self.route().ok().map(|r| r.group.clone());
+        // Keep the existing screen visible while the instance is offline.
+        // Creation and input still pass through route() and Session::enqueue.
+        let route_group = self.current_terminal_route().map(|r| r.group.clone());
         let session = m.borrow().get(session_id).filter(|s| {
-            !s.closed() && route_group.as_ref().is_some_and(|g| &s.group == g)
+            !s.closed()
+                && s.is_remote() == self.api.remote.is_some()
+                && route_group.as_ref().is_some_and(|g| &s.group == g)
         });
         let (total_tabs, live_tabs) = {
             let mgr = m.borrow();
@@ -1202,7 +1295,7 @@ impl TukaApp {
         let selected_text = session.as_ref().is_some_and(|s| s.has_selection());
         let dir_label = session
             .as_ref()
-            .map(|s| abbreviate_home(&s.dir.to_string_lossy()))
+            .map(|s| s.display_cwd())
             .unwrap_or_default();
         let dot_color = session
             .as_ref()
@@ -1219,18 +1312,20 @@ impl TukaApp {
         } else {
             "将选中终端文本引用到对话 (Ctrl+Shift+L)"
         };
-        let new_tip = if cfg!(target_os = "macos") {
-            "新建本机终端 (⌘T / Ctrl+Shift+`)"
+        let label = self.terminal_label();
+        let shortcut = if cfg!(target_os = "macos") {
+            "⌘T"
         } else {
-            "新建本机终端 (Ctrl+Shift+T / Ctrl+Shift+`)"
+            "Ctrl+Shift+T"
         };
+        let new_tip = format!("新建{label} ({shortcut} / Ctrl+Shift+`)");
 
         let area = self.terminal.area.clone();
         let mut panel = v_flex()
             .id("terminal-panel")
             .accessibility_id("tuka.terminal.panel")
             .role(Role::Group)
-            .aria_label("本机终端")
+            .aria_label(label.clone())
             .key_context("TerminalPanel")
             .on_key_down(cx.listener(Self::terminal_panel_shortcut))
             .relative()
@@ -1268,6 +1363,26 @@ impl TukaApp {
                             .items_center()
                             .gap_1p5()
                             .child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(dot_color))
+                            .when_some(session.as_ref().filter(|s| s.is_remote()), |el, s| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .max_w(px(160.))
+                                        .truncate()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded(px(4.))
+                                        .text_xs()
+                                        .font_medium()
+                                        .bg(theme.warning.opacity(0.18))
+                                        .text_color(fg)
+                                        .child(format!(
+                                            "远程 · {} · {}",
+                                            s.instance_label(),
+                                            s.remote_platform().unwrap_or_default()
+                                        )),
+                                )
+                            })
                             .child(
                                 div()
                                     .flex_1()
@@ -1313,13 +1428,13 @@ impl TukaApp {
                                     })),
                             )
                             .child(
-                                icon_button("new", new_tip, IconName::Plus, muted_fg)
-                                    .accessibility_label("新建本机终端")
+                                icon_button("new", &new_tip, IconName::Plus, muted_fg)
+                                    .accessibility_label(format!("新建{label}"))
                                     .on_click(cx.listener(|t, _, w, cx| {
                                         t.show_terminal(None, true, w, cx);
                                     })),
                             )
-                            .when(total_tabs > 1, |el| {
+                            .when(total_tabs > 0, |el| {
                                 el.child(
                                     button("manage", &format!("全部({live_tabs}/{total_tabs})"))
                                         .on_click(cx.listener(|t, _, _, cx| {
@@ -1333,11 +1448,35 @@ impl TukaApp {
 
         if let Some(s) = session {
             let status = s.status();
-            if !status.live() {
+            if status == Status::Reconnecting {
+                let reconnect = s.clone();
+                panel = panel.child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .px_3()
+                        .py_1p5()
+                        .bg(theme.warning.opacity(0.2))
+                        .text_color(fg)
+                        .text_xs()
+                        .child("远程终端重连中，已暂停输入")
+                        .child(
+                            button("reconnect", "立即重连")
+                                .outline()
+                                .on_click(move |_, _, _| reconnect.trigger_reconnect()),
+                        ),
+                );
+            } else if !status.live() {
                 let path = self
                     .route()
                     .ok()
-                    .and_then(|r| r.dirs.iter().find(|(_, p)| p == &s.dir))
+                    .and_then(|r| {
+                        r.dirs.iter().find(|(raw, dir)| {
+                            dir.as_ref()
+                                .map_or(raw == s.cwd(), |p| p == Path::new(s.cwd()))
+                        })
+                    })
                     .map(|(p, _)| p.clone());
                 let id = s.id;
                 let dot = status_dot(status, cx);
@@ -1415,7 +1554,8 @@ impl TukaApp {
     ) -> gpui::AnyElement {
         // Terminal now lives inside the Right Workbench; only render the optional
         // global terminal manager popover overlay here when toggled open.
-        if self.terminal.manage && self.local_terminal_available()
+        if self.terminal.manage
+            && self.terminal_available()
             && let Some(m) = Self::manager(cx)
         {
             let popover = self.render_terminal_manager_popover(&m, cx);
@@ -1462,7 +1602,7 @@ impl TukaApp {
         self.set_banner("仅加入草稿，发送前请检查敏感信息", false, cx)
     }
     pub(super) fn stage_callback(&self, cx: &Context<Self>) -> Option<StageCallback> {
-        if !self.local_terminal_available() {
+        if !self.terminal_available() {
             return None;
         }
         let owner = cx.weak_entity();
@@ -1612,9 +1752,10 @@ impl TukaApp {
         let label = target
             .map(|s| {
                 format!(
-                    "{} · {}",
+                    "{} · {} · {}",
+                    s.instance_label(),
                     s.name(),
-                    abbreviate_home(&s.dir.to_string_lossy())
+                    s.display_cwd()
                 )
             })
             .unwrap_or_else(|| "请选择目标标签或新建终端".into());
@@ -1766,7 +1907,10 @@ impl TukaApp {
         };
         let key = self.draft_key(&r.group);
         let source = self.terminal_source();
-        let Ok((mode, epoch)) = s.mode() else { return };
+        let (mode, epoch) = match s.paste_mode(staged) {
+            Ok(value) => value,
+            Err(e) => return self.set_banner(e, true, cx),
+        };
         let (bytes, multi) = match terminal::paste(&text, mode, staged) {
             Ok(v) => v,
             Err(e) => return self.set_banner(e, true, cx),
@@ -1910,7 +2054,7 @@ impl TukaApp {
         let group = Group("fixture".into(), "workspace-a".into());
         let key = self.draft_key(&group);
         if phase == 0 {
-            assert!(!self.local_terminal_available() && !cx.has_global::<MainWindowHost>());
+            assert!(!self.terminal_available() && !cx.has_global::<MainWindowHost>());
             cx.set_global(ReplayManager(Default::default()));
             self.terminal.replay = true;
             self.terminal.route = Some(Route {

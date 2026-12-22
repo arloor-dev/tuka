@@ -5623,6 +5623,7 @@ pub fn installed_tukad_pair_command(target_platform: &str, is_remote: bool) -> S
 #[allow(clippy::too_many_arguments)]
 pub fn build_remote_access_payload(
     enabled: bool,
+    allow_remote_terminal: Option<bool>,
     addr: &str,
     public_base_url: &str,
     allowed_origins: &[String],
@@ -5640,16 +5641,16 @@ pub fn build_remote_access_payload(
     } else if !access_token.trim().is_empty() {
         tunnel["accessToken"] = serde_json::json!(access_token.trim());
     }
-    serde_json::json!({
-        "remoteAccess": {
-            "enabled": enabled,
-            "addr": addr.trim(),
-            "publicBaseUrl": public_base_url.trim(),
-            "allowedOrigins": allowed_origins,
-            "hasAllowedOrigins": true,
-            "tunnel": tunnel,
-        }
-    })
+    let patch = crate::api::types::RemoteAccessPatch {
+        enabled,
+        allow_remote_terminal,
+        addr: addr.trim(),
+        public_base_url: public_base_url.trim(),
+        allowed_origins,
+        has_allowed_origins: true,
+        tunnel,
+    };
+    serde_json::json!({ "remoteAccess": patch })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -5664,6 +5665,7 @@ pub struct RemotePanelState<'a> {
     pub can_share_lan: bool,
     pub can_rotate_token: bool,
     pub enabled_draft: bool,
+    pub terminal_enabled_draft: bool,
     pub tunnel_enabled_draft: bool,
     pub revealed: Option<&'a RemoteTokenReveal>,
     pub relay_pairing_open: bool,
@@ -5955,6 +5957,7 @@ pub fn render_remote_panel<T: 'static>(
     state: RemotePanelState<'_>,
     cx: &mut Context<T>,
     on_toggle_enabled: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
+    on_toggle_terminal: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
     on_toggle_tunnel: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
     on_toggle_relay_pairing: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + Clone + 'static,
     on_toggle_lan_pairing: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
@@ -6957,6 +6960,36 @@ pub fn render_remote_panel<T: 'static>(
                 ),
         );
     }
+
+    security_card = security_card.child(
+        h_flex()
+            .items_center()
+            .gap_3()
+            .pt_3()
+            .border_t_1()
+            .border_color(theme.border.opacity(0.65))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .child(
+                        a11y_label("remote-terminal-label", "允许远程内置终端")
+                            .text_sm()
+                            .font_medium(),
+                    )
+                    .child(div().text_xs().text_color(theme.muted_foreground).child(
+                        "有管理权限的连接可在此实例上执行命令。关闭并保存后，现有远程终端将结束。",
+                    )),
+            )
+            .child(
+                Switch::new("remote-terminal-enabled-switch")
+                    .checked(state.terminal_enabled_draft)
+                    .on_click(cx.listener(move |this, checked: &bool, window, cx| {
+                        on_toggle_terminal(this, *checked, window, cx);
+                    })),
+            ),
+    );
 
     security_card = security_card.child(
         v_flex()
@@ -8015,6 +8048,7 @@ mod tests {
         let origins = vec!["https://web.example.com".to_string()];
         let payload = build_remote_access_payload(
             false,
+            Some(true),
             " 127.0.0.1:18789 ",
             " https://home.example.com ",
             &origins,
@@ -8026,13 +8060,14 @@ mod tests {
         assert_eq!(
             payload["remoteAccess"],
             serde_json::json!({
-                "enabled":false, "addr":"127.0.0.1:18789", "publicBaseUrl":"https://home.example.com",
+                "enabled":false, "allowRemoteTerminal":true, "addr":"127.0.0.1:18789", "publicBaseUrl":"https://home.example.com",
                 "allowedOrigins":origins, "hasAllowedOrigins":true,
                 "tunnel":{"enabled":true,"relayUrl":""},
             })
         );
         let set = build_remote_access_payload(
             true,
+            Some(false),
             "",
             "",
             &[],
@@ -8041,13 +8076,16 @@ mod tests {
             " test-only ",
             false,
         );
+        assert_eq!(set["remoteAccess"]["allowRemoteTerminal"], false);
         assert_eq!(
             set["remoteAccess"]["tunnel"],
             serde_json::json!({
                 "enabled":false, "relayUrl":"https://relay.example", "accessToken":"test-only",
             })
         );
-        let clear = build_remote_access_payload(false, "", "", &[], true, "", "ignored", true);
+        let clear =
+            build_remote_access_payload(false, None, "", "", &[], true, "", "ignored", true);
+        assert!(clear["remoteAccess"].get("allowRemoteTerminal").is_none());
         assert_eq!(
             clear["remoteAccess"]["tunnel"],
             serde_json::json!({

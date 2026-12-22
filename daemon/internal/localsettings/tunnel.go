@@ -164,6 +164,9 @@ func ValidateLANRuntime(cfg RemoteAccessConfig) error {
 
 func applyRemoteAccessConfigUpdate(cfg *FileConfig, patch RemoteAccessUpdateRequest) error {
 	ra := &cfg.RemoteAccess
+	if patch.AllowRemoteTerminal != nil {
+		ra.AllowRemoteTerminal = new(*patch.AllowRemoteTerminal)
+	}
 	if patch.Enabled != nil {
 		ra.Enabled = *patch.Enabled
 	}

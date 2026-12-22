@@ -276,7 +276,14 @@ async fn ack(cx: &mut AsyncApp, s: &terminal::Session, stage: usize) -> (i32, u3
             let parts: Vec<_> = title.split(':').collect();
             assert_eq!(parts.len(), 6, "unexpected recorder input");
             assert_eq!(parts[0], s.id.to_string());
-            assert_eq!(parts[2], s.dir.file_name().unwrap().to_str().unwrap());
+            assert_eq!(
+                parts[2],
+                std::path::Path::new(s.cwd())
+                    .file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+            );
             let done: usize = parts[3].parse().unwrap();
             assert!(done <= stage, "unexpected write");
             if done == stage {

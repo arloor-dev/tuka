@@ -42,8 +42,8 @@ impl Frame {
     pub fn offset(&self) -> usize {
         self.offset
     }
-    pub fn label(&self) -> String {
-        let mut out = String::from("本机终端\n");
+    pub fn append_label(&self, out: &mut String) {
+        out.push('\n');
         for row in self.cells.chunks(self.cols) {
             let s: String = row
                 .iter()
@@ -58,7 +58,6 @@ impl Frame {
             out.push_str(s.trim_end());
             out.push('\n')
         }
-        out
     }
     fn color(&self, color: Color, fg: Hsla, bg: Hsla, dark: bool) -> Hsla {
         let index = match color {

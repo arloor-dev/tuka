@@ -2,16 +2,20 @@ package harness
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"io"
 	"iter"
 	"log/slog"
 	"net/http"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/api"
+	"github.com/arloor/tuka/daemon/internal/terminal"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
@@ -142,4 +146,66 @@ func TestAppShutdownWithOpenStreams(t *testing.T) {
 		t.Fatalf("daemon shutdown and cleanup took %v", elapsed)
 	}
 	t.Logf("daemon shutdown and cleanup took %v", elapsed)
+}
+
+func TestTerminalShutdownDrainsHTTPBeforeCancel(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a Unix PTY fixture")
+	}
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := terminal.NewManager(terminal.Options{Command: []string{"/bin/cat"}})
+	defer m.CloseAll(t.Context())
+	s, err := m.Create(root, root, "test", terminal.Size{Cols: 80, Rows: 24})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := strings.Repeat("t", 64)
+	server, err := api.NewServer(api.Config{
+		AppName: "test", Sessions: session.InMemoryService(), Terminals: m,
+		InternalAPIKey: key, DefaultUserID: "local", Headless: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ready := make(chan string, 1)
+	app := &App{Handler: server, Addr: "127.0.0.1:0", logger: slog.Default(), terminals: m, onReady: func(addr string) { ready <- addr }}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	stopped := make(chan error, 1)
+	go func() { stopped <- app.Run(ctx) }()
+	var addr string
+	select {
+	case addr = <-ready:
+	case err := <-stopped:
+		t.Fatal(err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("startup timeout")
+	}
+	client := http.Client{Timeout: 5 * time.Second}
+	req, err := http.NewRequestWithContext(t.Context(), "GET", "http://"+addr+"/api/chat/terminals/"+s.Info().ID+"/stream", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Tuka-Instance "+key)
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	cancel()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil || !bytes.HasSuffix(data, []byte(`"reason":"daemon_shutdown"}`)) {
+		t.Fatalf("missing terminal shutdown frame: status %d, err %v", resp.StatusCode, err)
+	}
+	select {
+	case err := <-stopped:
+		if err != nil || len(m.List()) != 0 {
+			t.Fatalf("shutdown: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("terminal stalled shutdown")
+	}
 }

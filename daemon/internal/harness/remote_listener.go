@@ -76,6 +76,7 @@ func (m *RemoteListenerManager) Apply(ctx context.Context, cfg localsettings.Rem
 
 	// Shared business auth and dynamic CORS always refresh, even when neither
 	// entry is enabled, so revocations take effect immediately.
+	m.server.SetRemoteTerminalEnabled(cfg.TerminalEnabled())
 	m.server.SetRemoteRuntime(cfg.Token, cfg.AllowedOrigins)
 
 	m.reconcileTCP(ctx, cfg, addr, pub)

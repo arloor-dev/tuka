@@ -73,6 +73,7 @@ pub fn parse_unified_diff_lines(diff_text: &str) -> Vec<DiffLine> {
             let kind = if line.starts_with("@@") {
                 DiffLineKind::Hunk
             } else if line.starts_with("diff --git")
+                || line.starts_with("Submodule ")
                 || line.starts_with("index ")
                 || line.starts_with("--- ")
                 || line.starts_with("+++ ")

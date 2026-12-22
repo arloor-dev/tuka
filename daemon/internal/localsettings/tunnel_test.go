@@ -215,3 +215,31 @@ func TestRelayAccessTokenUpdates(t *testing.T) {
 		t.Fatal("disabling with explicit clear should remove only the saved relay token")
 	}
 }
+
+func TestAllowRemoteTerminalPersistence(t *testing.T) {
+	store, _ := newTestSettingsStore(t)
+	ctx := t.Context()
+	for _, value := range []*bool{nil, ptr(false), ptr(true)} {
+		if value != nil {
+			if _, err := store.Update(ctx, UpdateRequest{RemoteAccess: &RemoteAccessUpdateRequest{AllowRemoteTerminal: value}}); err != nil {
+				t.Fatal(err)
+			}
+			// An unrelated remote settings save must preserve an explicit false.
+			if _, err := store.Update(ctx, UpdateRequest{RemoteAccess: &RemoteAccessUpdateRequest{Addr: ptr(DefaultRemoteAddr)}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cfg, err := store.RemoteAccess(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := value == nil || *value
+		if (cfg.AllowRemoteTerminal == nil) != (value == nil) || cfg.TerminalEnabled() != want {
+			t.Fatal("terminal policy changed on disk")
+		}
+		view, err := store.Public(ctx, "", "")
+		if err != nil || view.RemoteAccess.AllowRemoteTerminal == nil || *view.RemoteAccess.AllowRemoteTerminal != want {
+			t.Fatalf("wrong effective policy: %v", err)
+		}
+	}
+}

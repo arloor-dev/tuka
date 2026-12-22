@@ -33,6 +33,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/processsandbox"
 	tukaruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"github.com/arloor/tuka/daemon/internal/scheduletask"
+	"github.com/arloor/tuka/daemon/internal/terminal"
 	webtools "github.com/arloor/tuka/daemon/internal/tools"
 	"github.com/arloor/tuka/daemon/internal/usermemory"
 	"github.com/arloor/tuka/daemon/internal/work"
@@ -48,6 +49,7 @@ import (
 // long-connection worker, and scheduled task worker.
 type App struct {
 	controlRuns  *controlrun.Registry
+	terminals    *terminal.Manager
 	Handler      http.Handler
 	Addr         string
 	AppName      string
@@ -608,8 +610,11 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		app.addCloser(func(context.Context) { idleCompactor.Close() })
 	}
 
+	app.terminals = terminal.NewManager(terminal.Options{Logger: logger})
 	apiConfig := api.Config{
-		RestartEngine: cfg.RestartEngine, EnvironmentOverrides: cfg.EnvironmentOverrides,
+		Terminals:           app.terminals,
+		AllowRemoteTerminal: cfg.HTTP.RemoteAccess.AllowRemoteTerminal,
+		RestartEngine:       cfg.RestartEngine, EnvironmentOverrides: cfg.EnvironmentOverrides,
 		Runtime: func() api.RuntimeSnapshot { return app.live.Load().RuntimeSnapshot },
 
 		ControlRuns: controlRuns,
@@ -945,6 +950,10 @@ func (a *App) Close(ctx context.Context) {
 }
 
 func (a *App) stopAPI() {
+	// Give streams their Exit frame before cancelling the remote transports.
+	if a.terminals != nil {
+		a.terminals.CloseAll(context.Background())
+	}
 	a.eventHub.Close()
 	if a.cancelAPIRuns != nil {
 		a.cancelAPIRuns()
@@ -963,9 +972,13 @@ func (a *App) Run(ctx context.Context) error {
 	boundAddr := ln.Addr().String()
 	a.Addr = boundAddr
 
+	// Keep the primary (including headless) HTTP transport alive through the
+	// bounded terminal drain, just like the separate remote listener.
+	requestCtx, cancelRequests := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancelRequests()
 	httpServer := &http.Server{
 		Addr: boundAddr, Handler: a.Handler,
-		BaseContext:       func(net.Listener) context.Context { return ctx },
+		BaseContext:       func(net.Listener) context.Context { return requestCtx },
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute, MaxHeaderBytes: 1 << 20,
 		ErrorLog: slog.NewLogLogger(a.logger.Handler(), slog.LevelError),
@@ -1007,12 +1020,14 @@ func (a *App) Run(ctx context.Context) error {
 	}
 	select {
 	case err := <-serveErrors:
+		a.stopAPI()
 		if errors.Is(err, http.ErrServerClosed) {
 			return nil
 		}
 		return err
 	case <-ctx.Done():
 		a.stopAPI()
+		cancelRequests()
 		shutdownContext, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		return httpServer.Shutdown(shutdownContext)

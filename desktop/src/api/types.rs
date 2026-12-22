@@ -685,9 +685,104 @@ pub struct TunnelSettingsView {
     pub access_token_masked: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAccessPatch<'a> {
+    pub enabled: bool,
+    pub addr: &'a str,
+    pub public_base_url: &'a str,
+    pub allowed_origins: &'a [String],
+    pub has_allowed_origins: bool,
+    pub tunnel: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_remote_terminal: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteTerminalInfo {
+    pub id: String,
+    pub status: String,
+    pub shell: String,
+    pub cwd: String,
+    pub busy: bool,
+    pub platform: String,
+    pub cols: u16,
+    pub rows: u16,
+    pub created_at: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteTerminalStateEvent {
+    pub status: String,
+    pub shell: String,
+    pub cwd: String,
+    pub busy: bool,
+    pub platform: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteTerminalExitEvent {
+    pub exit_code: u32,
+    pub reason: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteTerminalResizeRequest {
+    pub cols: u16,
+    pub rows: u16,
+    pub pixel_width: u16,
+    pub pixel_height: u16,
+}
+
+impl From<crate::terminal::Size> for RemoteTerminalResizeRequest {
+    fn from(s: crate::terminal::Size) -> Self {
+        Self {
+            cols: s.cols,
+            rows: s.rows,
+            pixel_width: s.cols.saturating_mul(s.width),
+            pixel_height: s.rows.saturating_mul(s.height),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteTerminalCreateRequest {
+    pub cwd: String,
+    #[serde(flatten)]
+    pub size: RemoteTerminalResizeRequest,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub project_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub session_id: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteTerminalLimits {
+    pub max_live: usize,
+    pub max_per_workspace: usize,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct RemoteTerminalListResponse {
+    pub terminals: Vec<RemoteTerminalInfo>,
+    pub limits: RemoteTerminalLimits,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteAccessSettingsView {
+    #[serde(default = "default_true")]
+    pub allow_remote_terminal: bool,
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
@@ -702,6 +797,21 @@ pub struct RemoteAccessSettingsView {
     pub allowed_origins: Vec<String>,
     #[serde(default)]
     pub tunnel: TunnelSettingsView,
+}
+
+impl Default for RemoteAccessSettingsView {
+    fn default() -> Self {
+        Self {
+            allow_remote_terminal: true,
+            enabled: false,
+            addr: String::new(),
+            has_token: false,
+            token_masked: String::new(),
+            public_base_url: String::new(),
+            allowed_origins: Vec::new(),
+            tunnel: TunnelSettingsView::default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -1149,6 +1259,8 @@ pub struct GitFileChange {
     #[serde(default)]
     pub path: String,
     #[serde(default)]
+    pub original_path: String,
+    #[serde(default)]
     pub status: String,
     #[serde(default)]
     pub staged: bool,
@@ -1156,6 +1268,19 @@ pub struct GitFileChange {
     pub added: i32,
     #[serde(default)]
     pub removed: i32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitSubmodulePointerChange {
+    #[serde(default)]
+    pub old_sha: String,
+    #[serde(default)]
+    pub new_sha: String,
+    #[serde(default)]
+    pub worktree_sha: String,
+    #[serde(default)]
+    pub staged: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -1182,6 +1307,14 @@ pub struct GitRepoStatus {
     pub total_removed: i32,
     #[serde(default)]
     pub error: String,
+    #[serde(default)]
+    pub is_submodule: bool,
+    #[serde(default)]
+    pub parent_root: String,
+    #[serde(default)]
+    pub submodule_rel_path: String,
+    #[serde(default)]
+    pub pointer_change: Option<GitSubmodulePointerChange>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -1272,6 +1405,7 @@ mod tests {
         )
         .unwrap();
         assert!(old_remote.enabled);
+        assert!(old_remote.allow_remote_terminal);
         assert!(!old_remote.tunnel.enabled);
         assert!(old_remote.tunnel.relay_url.is_empty());
         assert!(!old_remote.tunnel.has_access_token);

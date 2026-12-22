@@ -133,5 +133,8 @@ func (s *Server) restartEngine(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 202, map[string]string{"bootId": s.bootID, "requestId": input.RequestID})
 	_ = http.NewResponseController(w).Flush()
-	time.AfterFunc(200*time.Millisecond, s.cfg.RestartEngine)
+	time.AfterFunc(200*time.Millisecond, func() {
+		s.SetRemoteTerminalEnabled(false)
+		s.cfg.RestartEngine()
+	})
 }

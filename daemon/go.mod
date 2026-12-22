@@ -4,6 +4,7 @@ go 1.26.12
 
 require (
 	cloud.google.com/go/auth v0.24.4
+	github.com/creack/pty v1.1.24
 	github.com/glebarez/sqlite v1.11.0
 	github.com/google/jsonschema-go v0.4.3
 	github.com/google/uuid v1.6.0

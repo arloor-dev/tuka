@@ -461,7 +461,7 @@ func (m *Manager) serveSession(ctx context.Context, gen uint64, cfg localsetting
 		Handler:           http.MaxBytesHandler(m.handler, 64<<20),
 		BaseContext:       func(net.Listener) context.Context { return context.WithValue(sessionCtx, DeviceIDKey{}, instanceID) },
 		TLSConfig:         inner,
-		HTTP2:             &http.HTTP2Config{MaxConcurrentStreams: 32},
+		HTTP2:             &http.HTTP2Config{MaxConcurrentStreams: 64},
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 		MaxHeaderBytes:    1 << 20,

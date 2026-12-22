@@ -1,5 +1,5 @@
 use super::{
-    Error, Group, Size,
+    Error, Group, LaunchTarget, Size,
     emulator::Emulator,
     pty::{Pipes, Process},
 };
@@ -13,7 +13,6 @@ use alacritty_terminal::{
 use async_channel::{Receiver, Sender, bounded};
 use std::{
     io::{Read, Write},
-    path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering::*},
@@ -22,10 +21,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[path = "remote.rs"]
+mod remote;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
     Starting,
     Running,
+    Reconnecting,
     Closing,
     Exited(u32),
     Failed,
@@ -33,12 +36,16 @@ pub enum Status {
 }
 impl Status {
     pub fn live(self) -> bool {
-        matches!(self, Self::Starting | Self::Running | Self::Closing)
+        matches!(
+            self,
+            Self::Starting | Self::Running | Self::Reconnecting | Self::Closing
+        )
     }
     pub fn label(self) -> String {
         match self {
             Self::Starting => "启动中".into(),
             Self::Running => "运行中".into(),
+            Self::Reconnecting => "重连中".into(),
             Self::Closing => "关闭中".into(),
             Self::Exited(code) => format!("退出 {code}"),
             Self::Failed => "启动或连接失败".into(),
@@ -55,13 +62,16 @@ struct State {
     status: Status,
     size: Option<Size>,
     shell: String,
+    remote_cwd: Option<String>,
     notice: Option<Error>,
     worker: Option<thread::Thread>,
 }
 pub struct Session {
     pub id: u64,
     pub group: Group,
-    pub dir: PathBuf,
+    target: LaunchTarget,
+    resized: tokio::sync::Notify,
+    reconnect: tokio::sync::Notify,
     pub grid: Mutex<Option<Emulator>>,
     state: Mutex<State>,
     writes: Sender<Batch>,
@@ -72,18 +82,21 @@ pub struct Session {
     watchers: Mutex<Vec<Sender<()>>>,
 }
 impl Session {
-    pub(super) fn new(id: u64, group: Group, dir: PathBuf) -> Arc<Self> {
+    pub(super) fn new(id: u64, group: Group, target: LaunchTarget) -> Arc<Self> {
         // A slot includes the entire paste (including both markers); at most 32 * 65548 bytes.
         let (writes, rx) = bounded(32);
         Arc::new(Self {
             id,
             group,
-            dir,
+            target,
+            resized: Default::default(),
+            reconnect: Default::default(),
             grid: Mutex::new(None),
             state: Mutex::new(State {
                 status: Status::Starting,
                 size: None,
                 shell: "Shell".into(),
+                remote_cwd: None,
                 notice: None,
                 worker: None,
             }),
@@ -94,6 +107,58 @@ impl Session {
             busy: AtomicBool::new(false),
             watchers: Mutex::new(vec![]),
         })
+    }
+    // Immutable launch directory for routing and reopening. State frames may
+    // report a different resolved directory for display.
+    pub fn cwd(&self) -> &str {
+        match &self.target {
+            LaunchTarget::Local { dir } => dir.to_str().unwrap_or_default(),
+            LaunchTarget::Remote { cwd, .. } => cwd,
+        }
+    }
+    pub fn display_cwd(&self) -> String {
+        if self.is_remote() {
+            self.state
+                .lock()
+                .unwrap()
+                .remote_cwd
+                .clone()
+                .unwrap_or_else(|| self.cwd().to_owned())
+        } else {
+            crate::ui::chat_view::abbreviate_home(self.cwd())
+        }
+    }
+    pub fn is_remote(&self) -> bool {
+        matches!(self.target, LaunchTarget::Remote { .. })
+    }
+    pub fn instance_id(&self) -> &str {
+        &self.group.0
+    }
+    pub fn instance_label(&self) -> &str {
+        match &self.target {
+            LaunchTarget::Local { .. } => "本机",
+            LaunchTarget::Remote { instance_label, .. } => instance_label,
+        }
+    }
+    pub fn remote_platform(&self) -> Option<&str> {
+        match &self.target {
+            LaunchTarget::Local { .. } => None,
+            LaunchTarget::Remote { platform, .. } => Some(platform),
+        }
+    }
+    pub fn trigger_reconnect(&self) {
+        if self.status() == Status::Reconnecting {
+            if let LaunchTarget::Remote { api, .. } = &self.target
+                && !api.online()
+                && let Some(remote) = &api.remote
+            {
+                remote.retry.notify_one();
+            }
+            self.reconnect.notify_one();
+        }
+    }
+    pub async fn wait_until_stopped(&self) {
+        self.writes.closed().await;
     }
     pub fn subscribe(&self) -> Receiver<()> {
         let (tx, rx) = bounded(1);
@@ -164,7 +229,10 @@ impl Session {
                 GridPoint::new(Line(-history), Column(0)),
                 Side::Left,
             );
-            sel.update(GridPoint::new(Line(last_line), Column(last_col)), Side::Right);
+            sel.update(
+                GridPoint::new(Line(last_line), Column(last_col)),
+                Side::Right,
+            );
             e.term.selection = Some(sel);
             self.dirty()
         }
@@ -203,7 +271,9 @@ impl Session {
         self.stop.store(true, Release);
         self.writes.close();
         let mut st = self.state.lock().unwrap();
-        st.status = if st.worker.is_some() && st.status.live() {
+        st.status = if (st.worker.is_some() || (self.is_remote() && st.size.is_some()))
+            && st.status.live()
+        {
             Status::Closing
         } else {
             Status::Closed
@@ -217,11 +287,17 @@ impl Session {
     // Only explicit open registers a session. The first nonempty layout releases its launch latch.
     pub fn resize(self: &Arc<Self>, s: Size) {
         let mut st = self.state.lock().unwrap();
-        if st.size == Some(s) || self.closed() || !st.status.live() {
+        if s.cols < 2 || s.rows == 0 || st.size == Some(s) || self.closed() || !st.status.live() {
             return;
         }
         let first = st.size.replace(s).is_none();
-        if first {
+        if let LaunchTarget::Remote { rt, .. } = &self.target {
+            if first {
+                rt.spawn(self.clone().run_remote(s));
+            } else {
+                self.resized.notify_one();
+            }
+        } else if first {
             let session = self.clone();
             match thread::Builder::new()
                 .name("terminal-control".into())
@@ -240,6 +316,14 @@ impl Session {
     pub fn mode(&self) -> Result<(TermMode, u64), Error> {
         let guard = self.grid.lock().unwrap();
         let e = guard.as_ref().ok_or("终端未就绪")?;
+        Ok((*e.term.mode(), e.epoch))
+    }
+    pub fn paste_mode(&self, staged: bool) -> Result<(TermMode, u64), Error> {
+        let guard = self.grid.lock().unwrap();
+        let e = guard.as_ref().ok_or("终端未就绪")?;
+        if staged && e.paste_unconfirmed {
+            return Err("输出有缺失，等待终端重新启用括号粘贴后再粘入待输入命令");
+        }
         Ok((*e.term.mode(), e.epoch))
     }
     pub fn title(&self) -> String {
@@ -273,6 +357,9 @@ impl Session {
         self.writes.try_send(b).map_err(|_| "终端输入忙，未写入")
     }
     pub fn input(&self, bytes: Vec<u8>) {
+        if self.status() == Status::Reconnecting {
+            return;
+        }
         if let Err(e) = self.enqueue(Batch {
             bytes,
             epoch: None,
@@ -301,14 +388,28 @@ impl Session {
         Ok(rx)
     }
     fn parse(&self, bytes: &[u8]) {
-        let reply = {
-            let mut guard = self.grid.lock().unwrap();
-            let Some(e) = guard.as_mut() else { return };
-            if bytes.is_empty() && !e.sync_due() {
-                return;
-            }
-            e.feed(bytes)
-        };
+        if let Some(reply) = self.feed(bytes, false) {
+            self.finish_output(reply);
+        }
+    }
+    fn feed(&self, bytes: &[u8], reset: bool) -> Option<Vec<u8>> {
+        let mut guard = self.grid.lock().unwrap();
+        let e = guard.as_mut()?;
+        if reset {
+            // A truncated tail can start inside an escape sequence. Discard the
+            // old parser, screen and modes atomically with invalidating pastes.
+            let mut fresh = Emulator::new(e.size);
+            fresh.dark = e.dark;
+            fresh.epoch = e.epoch + 1;
+            fresh.paste_unconfirmed = true;
+            *e = fresh;
+        }
+        if bytes.is_empty() && !e.sync_due() {
+            return None;
+        }
+        Some(e.feed(bytes))
+    }
+    fn finish_output(&self, reply: Vec<u8>) {
         if !reply.is_empty()
             && self
                 .enqueue(Batch {
@@ -343,6 +444,9 @@ impl Session {
         self.dirty()
     }
     fn drive(self: &Arc<Self>, s: Size) -> anyhow::Result<u32> {
+        let LaunchTarget::Local { dir } = &self.target else {
+            unreachable!()
+        };
         #[cfg(test)]
         let exe = std::env::current_exe()?;
         #[cfg(test)]
@@ -364,7 +468,7 @@ impl Session {
         let id = self.id.to_string();
         #[cfg(all(not(test), target_os = "macos", feature = "timeline-bench"))]
         let (exe, args): (_, &[&str]) = if crate::terminal_lab::active() {
-            anyhow::ensure!(self.dir.starts_with(crate::terminal_lab::home()));
+            anyhow::ensure!(dir.starts_with(crate::terminal_lab::home()));
             (
                 std::env::current_exe()?,
                 &["--timeline-bench", "--pty-child", &id],
@@ -377,7 +481,7 @@ impl Session {
             mut process,
             mut reader,
             mut writer,
-        } = Process::spawn(&self.dir, &exe, args, s)?;
+        } = Process::spawn(dir, &exe, args, s)?;
         let mut em = Emulator::new(s);
         em.dark = self.dark.load(Acquire);
         *self.grid.lock().unwrap() = Some(em);
@@ -402,9 +506,11 @@ impl Session {
                     match reader.read(&mut bytes) {
                         Ok(0) => break,
                         Ok(n) => {
-                            this.parse(&bytes[..n]);
-                            if cfg!(unix) && this.closed() {
-                                break;
+                            // Keep draining the master during shutdown. On macOS
+                            // the session leader can wait for pending output to
+                            // drain before waitpid reports its exit.
+                            if !cfg!(unix) || !this.closed() {
+                                this.parse(&bytes[..n]);
                             }
                         }
                         Err(e)
@@ -720,7 +826,9 @@ fn bounded_writes_late_resize_and_final_wake() {
     let s = Session::new(
         1,
         Group("instance".into(), "group".into()),
-        "fixture".into(),
+        LaunchTarget::Local {
+            dir: "fixture".into(),
+        },
     );
     let wakes = s.subscribe();
     assert!(s.submit(vec![0], 0).is_err());
@@ -786,7 +894,10 @@ fn blocked_writer_exit_and_reopen() {
     assert!(s.notice().is_some());
     // Exited tab s does not consume a live slot: other groups can still open MAX_LIVE_TABS live tabs.
     for i in 0..super::MAX_LIVE_TABS {
-        let g = Group(format!("C{}", i / super::MAX_TABS_PER_GROUP), group.1.clone());
+        let g = Group(
+            group.0.clone(),
+            format!("C{}", i / super::MAX_TABS_PER_GROUP),
+        );
         m.open(g, dir.clone()).unwrap();
     }
     assert!(m.open(group.clone(), dir.clone()).is_err());

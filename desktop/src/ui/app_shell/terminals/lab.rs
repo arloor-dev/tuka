@@ -106,7 +106,7 @@ impl TukaApp {
                         generation: Default::default(),
                         online: Default::default(),
                     }));
-                    assert!(!self.local_terminal_available() && self.stage_callback(cx).is_none());
+                    assert!(!self.terminal_available() && self.stage_callback(cx).is_none());
                     self.show_terminal(None, true, w, cx);
                     self.show_terminal(
                         Some(self.current_vm.workspace_roots[0].clone()),
@@ -144,7 +144,7 @@ impl TukaApp {
                     w,
                     cx,
                 );
-                assert_eq!(m.borrow().tabs[0].dir, home().join("B 中文"));
+                assert_eq!(Path::new(m.borrow().tabs[0].cwd()), home().join("B 中文"));
             }
             "stale" => {
                 assert!(
@@ -194,7 +194,7 @@ impl TukaApp {
                 assert!(d.source.contains("/other"));
                 assert_eq!(e.read(cx).value().as_ref(), "echo from-tool");
                 assert_eq!(m.borrow().tabs.len(), 1);
-                assert_eq!(s().dir, home().join("B 中文"));
+                assert_eq!(Path::new(s().cwd()), home().join("B 中文"));
                 println!("PASS: PTY preview");
             }
             "resume" => {
@@ -351,7 +351,7 @@ impl TukaApp {
                 );
                 assert_eq!(self.terminal.drafts[&key].0.target, Some(s().id));
                 assert!(self.terminal.drafts[&key].1.read(cx).value().as_ref() == long_script());
-                assert_eq!(s().dir, root);
+                assert_eq!(Path::new(s().cwd()), root);
                 self.banner_message = None;
                 println!("PASS: PTY replaced");
             }
@@ -365,7 +365,7 @@ impl TukaApp {
                 assert_eq!(m.tabs.len(), 2, "Ctrl+Shift+` must open a new tab");
                 let other = home().join("C");
                 let a3 = Group("A".into(), other.to_str().unwrap().into());
-                let c = Group("C".into(), g.1.clone());
+                let c = Group(g.0.clone(), "other-workspace".into());
                 for _ in 0..7 {
                     for (group, dir) in [(&a3, &other), (&c, &root)] {
                         let tab = m.open(group.clone(), dir.clone()).unwrap();

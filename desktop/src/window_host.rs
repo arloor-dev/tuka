@@ -70,7 +70,22 @@ impl MainWindowHost {
     fn disconnect_remote(&mut self, key: &str, _cx: &mut gpui::App) {
         if let Some(mut connection) = self.windows.connected.remove(key) {
             connection.cancel_monitor();
-            connection.api.close_remote();
+            let sessions = self.terminals.borrow_mut().close_for_instance(key);
+            if sessions.iter().all(|s| s.finished_closing()) {
+                connection.api.close_remote();
+            } else {
+                // Closing the transport first would invalidate every DELETE,
+                // including the SSH forward and encrypted relay channel.
+                self.rt.spawn(async move {
+                    let _ = tokio::time::timeout(Duration::from_millis(1500), async {
+                        while sessions.iter().any(|s| !s.finished_closing()) {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                    })
+                    .await;
+                    connection.api.close_remote();
+                });
+            }
         }
         #[cfg(any(target_os = "macos", windows))]
         self.pending_notification_sessions.remove(key);

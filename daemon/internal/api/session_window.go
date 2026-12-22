@@ -63,6 +63,7 @@ func acceptsGzip(header string) bool {
 func shouldSkipGzipPath(path string) bool {
 	return path == "/api/chat/events" ||
 		path == "/api/chat/run_sse" ||
+		strings.HasPrefix(path, "/api/chat/terminals/") ||
 		strings.HasPrefix(path, "/api/chat/media/") ||
 		path == "/api/chat/image_proxy" ||
 		path == "/api/chat/workspace/file"

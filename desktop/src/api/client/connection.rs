@@ -207,8 +207,11 @@ impl ApiClient {
             });
         };
         anyhow::ensure!(!remote.closed.load(SeqCst), "实例已关闭");
+        // Global SSE may be reconnecting while the HTTP transport still works.
+        // Permit only teardown, preserving the generation and instance guards.
+        let cleanup = method == Method::DELETE && path.starts_with("/api/chat/terminals/");
         anyhow::ensure!(
-            probe || remote.online.load(SeqCst),
+            probe || cleanup || remote.online.load(SeqCst),
             "实例离线，请重连后再试"
         );
         if let Some(t) = remote.tunnel.lock().await.as_mut() {
@@ -221,14 +224,19 @@ impl ApiClient {
             (remote.pool.get(&url, builder).await?, url)
         };
         anyhow::ensure!(
-            probe || (generation == self.generation() && self.online()),
+            probe || (generation == self.generation() && (cleanup || self.online())),
             "连接已变更，请刷新"
         );
         let mut req = http.request(method, url);
         if remote.relay.is_some() {
             req = req.header("X-Tuka-Client", "Desktop");
         }
-        if !matches!(path, "/api/chat/run_sse" | "/api/chat/events") {
+        let route = path.split('?').next().unwrap_or_default();
+        let terminal_stream = route
+            .strip_prefix("/api/chat/terminals/")
+            .and_then(|tail| tail.strip_suffix("/stream"))
+            .is_some_and(|id| !id.is_empty() && !id.contains('/'));
+        if !terminal_stream && !matches!(route, "/api/chat/run_sse" | "/api/chat/events") {
             req = req.timeout(if probe {
                 Duration::from_secs(12)
             } else {
@@ -253,13 +261,14 @@ impl ApiClient {
     pub(super) async fn request(&self, method: Method, path: &str) -> Result<RequestBuilder> {
         let permission = match path
             .strip_prefix("/api/chat/")
-            .and_then(|s| s.split('/').next())
+            .and_then(|s| s.split(['/', '?']).next())
         {
             Some("settings" | "feishu") => "editSettings",
             Some("auth") => "manageOAuth",
             Some("remote") => "manageRemoteAccess",
             Some("weixin") => "manageWeixin",
             Some("instance") => "restartEngine",
+            Some("terminals") => "useTerminal",
             Some("workspace") if path == "/api/chat/workspace/directories" => "browseDirectories",
             _ => "",
         };
@@ -740,6 +749,171 @@ mod tests {
 
         server.await??;
         Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn real_remote_terminal_round_trip() -> Result<()> {
+        use crate::terminal::{Group, LaunchTarget, Manager, Status, emulator::TEST_SIZE};
+        use tokio::time::{sleep, timeout};
+
+        if crate::sidecar::resolve_daemon_binary().is_err() {
+            eprintln!("requires a built tukad");
+            return Ok(());
+        }
+        let root = std::env::temp_dir().join(format!("remote-pty-{}", id()));
+        let data = root.join("data");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&data)?;
+        std::fs::create_dir_all(&workspace)?;
+        let addr = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+        let key = id() + &id();
+        std::fs::write(
+            data.join("config.json"),
+            serde_json::to_vec(&json!({
+                "workspaceDir":workspace,
+                "remoteAccess":{"enabled":true, "addr":addr.to_string(), "token":key, "allowRemoteTerminal":true}
+            }))?,
+        )?;
+        let daemon = SidecarManager::start_managed_for_test(&data).context("start test sidecar")?;
+        let result = timeout(Duration::from_secs(30), async {
+            let profile = Profile {
+                id: id(),
+                name: "PTY".into(),
+                transport: Transport::Direct(format!("http://{addr}")),
+                background: Default::default(),
+                expected: String::new(),
+            };
+            let api = profile.connect(key.clone()).await?;
+            let caps = api.caps();
+            assert!(caps.can("useTerminal") && caps.features["remoteTerminal"]);
+            for (path, stream) in [
+                ("terminals", false),
+                ("terminals/id/stream?afterSeq=32", true),
+                ("terminals/id/stream", true),
+                ("terminals/id/input", false),
+                ("terminals/id/resize?x=1", false),
+                ("terminals/id/stream/extra", false),
+            ] {
+                let req = api
+                    .request(Method::GET, &format!("/api/chat/{path}"))
+                    .await?
+                    .build()?;
+                assert_eq!(
+                    req.timeout().copied(),
+                    (!stream).then_some(Duration::from_secs(45))
+                );
+                assert_eq!(req.headers()["Tuka-Expected-Instance"], caps.instance_id);
+                assert!(req.headers()["authorization"] == format!("Tuka-Instance {key}"));
+            }
+            let list = api.list_terminals().await?;
+            assert_eq!(
+                (list.limits.max_live, list.limits.max_per_workspace),
+                (16, 8)
+            );
+            assert!(list.terminals.is_empty());
+            let cwd = workspace.to_string_lossy().into_owned();
+            let mut manager = Manager::default();
+            let session = manager
+                .open_target(
+                    Group(profile.id.clone(), cwd.clone()),
+                    LaunchTarget::Remote {
+                        api: api.clone(),
+                        rt: tokio::runtime::Handle::current(),
+                        instance_id: profile.id,
+                        instance_label: profile.name,
+                        platform: caps.platform,
+                        cwd,
+                        project_id: String::new(),
+                        session_id: String::new(),
+                    },
+                )
+                .map_err(anyhow::Error::msg)?;
+            let changes = session.subscribe();
+            session.resize(TEST_SIZE);
+            while session.status() != Status::Running {
+                anyhow::ensure!(
+                    session.status().live(),
+                    "create failed: {:?}",
+                    session.notice()
+                );
+                changes.recv().await?;
+            }
+            let info = api.list_terminals().await?.terminals.remove(0);
+            assert_eq!(info.cols, TEST_SIZE.cols);
+            let screen = || {
+                session
+                    .grid
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .term
+                    .renderable_content()
+                    .display_iter
+                    .map(|c| c.c)
+                    .collect::<String>()
+            };
+            session.input(b"echo TUKA-$((6*7))\r".to_vec());
+            while !screen().contains("TUKA-42") {
+                changes.recv().await?;
+            }
+            let size = crate::terminal::Size {
+                cols: 102,
+                rows: 29,
+                ..TEST_SIZE
+            };
+            session.resize(size);
+            while session.grid.lock().unwrap().as_ref().unwrap().size != size {
+                changes.recv().await?;
+            }
+            let resized = api.list_terminals().await?.terminals.remove(0);
+            assert_eq!((resized.cols, resized.rows), (102, 29));
+
+            // A second attachment displaces the original reader on real tukad.
+            let displaced = api.stream_terminal(&info.id, 0).await?;
+            while session.status() != Status::Reconnecting {
+                changes.recv().await?;
+            }
+            drop(displaced);
+            session.trigger_reconnect();
+            while session.status() != Status::Running {
+                changes.recv().await?;
+            }
+            session.input(b"echo TUKA-$((7*8))\r".to_vec());
+            while !screen().contains("TUKA-56") {
+                changes.recv().await?;
+            }
+            assert_eq!(screen().matches("TUKA-42").count(), 1);
+            manager.close_for_instance(api.remote_id());
+            while !session.finished_closing() || !api.list_terminals().await?.terminals.is_empty() {
+                sleep(Duration::from_millis(20)).await;
+            }
+            let err = api.stream_terminal(&info.id, 0).await.unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<reqwest::Error>()
+                    .unwrap()
+                    .status()
+                    .unwrap(),
+                404
+            );
+            let local = ApiClient::new(daemon.endpoint());
+            let mut settings = local.get_settings().await?;
+            assert!(settings.remote_access.allow_remote_terminal);
+            for enabled in [false, true] {
+                let patch = json!({"remoteAccess":{"allowRemoteTerminal": enabled}});
+                (settings, _) = local.update_settings(patch, &settings.revision).await?;
+                assert_eq!(settings.remote_access.allow_remote_terminal, enabled);
+                api.validate_target().await?;
+                assert_eq!(api.caps().can("useTerminal"), enabled);
+                assert_eq!(api.caps().features["remoteTerminal"], enabled);
+            }
+            api.close_remote();
+            Ok::<_, anyhow::Error>(())
+        })
+        .await;
+        daemon.shutdown();
+        std::fs::remove_dir_all(root)?;
+        result?
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

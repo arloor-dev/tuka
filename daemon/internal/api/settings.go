@@ -260,6 +260,10 @@ func (s *Server) updateSettings(w http.ResponseWriter, request *http.Request) {
 		}
 	}
 
+	// Apply the terminal policy before the deferred listener reconfiguration.
+	if req.RemoteAccess != nil && req.RemoteAccess.AllowRemoteTerminal != nil {
+		s.SetRemoteTerminalEnabled(*req.RemoteAccess.AllowRemoteTerminal)
+	}
 	var remoteStatus *RemoteStatus
 	if req.RemoteAccess != nil {
 		if remoteCfg, cfgErr := s.cfg.Settings.RemoteAccess(request.Context()); cfgErr == nil {

@@ -373,22 +373,20 @@ fn quit_with_terminals(cx: &mut gpui::App, confirmed: bool) {
         cx.quit();
         return;
     }
+    let (local, remote) = terminals.borrow().live_counts();
+    let detail =
+        format!("将结束 {local} 个本机终端与 {remote} 个远程终端会话，以及其中运行的程序。");
     cx.update_global::<MainWindowHost, _>(|h, _| h.terminal_quit_pending = true);
     cx.spawn(async move |cx| {
-        if !confirmed
-            && !terminal::confirm(
-                "完全退出 Tuka？",
-                "这将结束所有工作区的本机终端及其中运行的程序。",
-            )
-            .await
+        if !confirmed && local + remote > 0 && !terminal::confirm("完全退出 Tuka？", &detail).await
         {
             cx.update(|cx| {
                 cx.update_global::<MainWindowHost, _>(|h, _| h.terminal_quit_pending = false)
             });
             return;
         }
-        let sessions = terminals.borrow_mut().shutdown();
         let start = std::time::Instant::now();
+        let sessions = terminals.borrow_mut().shutdown();
         while sessions.iter().any(|s| !s.finished_closing())
             && start.elapsed() < Duration::from_millis(1500)
         {

@@ -488,6 +488,7 @@ pub struct TukaApp {
     allow_unbound_dm_draft: bool,
     remote_status: RemoteRuntimeStatus,
     remote_enabled_draft: bool,
+    remote_terminal_draft: bool,
     remote_tunnel_enabled_draft: bool,
     remote_revealed: Option<RemoteTokenReveal>,
     remote_relay_qr_image: Option<std::sync::Arc<gpui::Image>>,
@@ -1001,6 +1002,7 @@ impl TukaApp {
             allow_unbound_dm_draft: false,
             remote_status: RemoteRuntimeStatus::default(),
             remote_enabled_draft: false,
+            remote_terminal_draft: true,
             remote_tunnel_enabled_draft: false,
             remote_revealed: None,
             remote_relay_qr_image: None,
@@ -2860,6 +2862,18 @@ impl TukaApp {
             let res = rt
                 .spawn(async move {
                     let s = api.get_settings().await?;
+                    if api.remote.is_some()
+                        && api
+                            .caps()
+                            .features
+                            .get("remoteTerminal")
+                            .is_some_and(|enabled| {
+                                *enabled != s.remote_access.allow_remote_terminal
+                            })
+                    {
+                        // Permissions must come from the managed capabilities handshake.
+                        let _ = api.validate_target().await;
+                    }
                     let f_stat = api.get_feishu_status().await.unwrap_or_default();
                     let f_bind = api.get_feishu_bind().await.unwrap_or_default();
                     let w_stat = api.get_weixin_status().await.unwrap_or_default();
@@ -2871,6 +2885,12 @@ impl TukaApp {
                 let _ = this.update_in(cx, |this, window, cx| {
                     if this.api.generation() != generation {
                         return;
+                    }
+                    if this.api.remote.is_some()
+                        && this.terminal.route.is_none()
+                        && !this.workspace_loading
+                    {
+                        this.resolve_terminal_roots(cx);
                     }
                     if std::mem::take(&mut this.instances.callback_pending) {
                         if let Some(status) = settings.open_ai_oauth.clone() {
@@ -2935,11 +2955,14 @@ impl TukaApp {
                     if !this.remote_clear_access_token
                         && !this.settings_inputs.remote_dirty(&this.settings, cx)
                         && this.remote_enabled_draft == this.settings.remote_access.enabled
+                        && this.remote_terminal_draft
+                            == this.settings.remote_access.allow_remote_terminal
                         && this.remote_tunnel_enabled_draft
                             == this.settings.remote_access.tunnel.enabled
                     {
                         this.settings_inputs.hydrate_remote(&settings, window, cx);
                         this.remote_enabled_draft = settings.remote_access.enabled;
+                        this.remote_terminal_draft = settings.remote_access.allow_remote_terminal;
                         this.remote_tunnel_enabled_draft = settings.remote_access.tunnel.enabled;
                     }
                     let old_remote_access = this.settings.remote_access.clone();
@@ -3884,6 +3907,8 @@ impl TukaApp {
                 self.remote_clear_access_token
                     || self.settings_inputs.remote_dirty(&self.settings, cx)
                     || self.remote_enabled_draft != self.settings.remote_access.enabled
+                    || self.remote_terminal_draft
+                        != self.settings.remote_access.allow_remote_terminal
                     || self.remote_tunnel_enabled_draft
                         != self.settings.remote_access.tunnel.enabled
             }
@@ -3967,6 +3992,7 @@ impl TukaApp {
             SettingsTab::RemoteAccess => {
                 self.remote_clear_access_token = false;
                 self.remote_enabled_draft = self.settings.remote_access.enabled;
+                self.remote_terminal_draft = self.settings.remote_access.allow_remote_terminal;
                 self.remote_tunnel_enabled_draft = self.settings.remote_access.tunnel.enabled;
                 self.settings_inputs
                     .hydrate_remote(&self.settings, window, cx);
@@ -4328,7 +4354,7 @@ impl TukaApp {
             let owner = cx.weak_entity();
             window.open_alert_dialog(cx, move |a, _, _| {
                 let owner = owner.clone();
-                a.title("重启将结束所有本机终端及其中的程序")
+                a.title("重启将结束所有本机和远程终端及其中的程序")
                     .confirm()
                     .cancel_text("取消")
                     .ok_text("重启")
@@ -4649,7 +4675,7 @@ impl TukaApp {
                 alert
                     .title(format!("确认重启并安装 Tuka v{ver}？"))
                     .description(
-                        "安装将重启 Tuka，中断运行中的任务并结束所有本机终端及其中的程序。",
+                        "安装将重启 Tuka，中断运行中的任务并结束所有本机和远程终端及其中的程序。",
                     )
                     .confirm()
                     .ok_text("重启并安装")
@@ -8237,6 +8263,8 @@ impl TukaApp {
             .value();
         let payload = build_remote_access_payload(
             self.remote_enabled_draft,
+            (self.remote_terminal_draft != self.settings.remote_access.allow_remote_terminal)
+                .then_some(self.remote_terminal_draft),
             &addr,
             &public_base_url,
             &origins,
@@ -8805,8 +8833,9 @@ impl TukaApp {
                         if saved_remote {
                             this.settings_inputs.hydrate_remote(&updated, window, cx);
                             this.remote_enabled_draft = updated.remote_access.enabled;
-                            this.remote_tunnel_enabled_draft =
-                                updated.remote_access.tunnel.enabled;
+                            this.remote_terminal_draft =
+                                updated.remote_access.allow_remote_terminal;
+                            this.remote_tunnel_enabled_draft = updated.remote_access.tunnel.enabled;
                             this.clear_remote_sensitive();
                             this.remote_clear_access_token = false;
                         }
@@ -9442,12 +9471,16 @@ impl TukaApp {
         };
 
         let mut matched_repo = String::new();
+        let mut matched_len = 0usize;
         let mut rel = cleaned_norm.clone();
         for repo in &self.git_status.repos {
             if let Some(stripped) = strip_root(&repo.root) {
-                matched_repo = repo.root.clone();
-                rel = stripped;
-                break;
+                let root_len = repo.root.trim_end_matches(['/', '\\']).len();
+                if root_len >= matched_len {
+                    matched_repo = repo.root.clone();
+                    matched_len = root_len;
+                    rel = stripped;
+                }
             }
         }
         if matched_repo.is_empty() {
@@ -10849,7 +10882,7 @@ impl TukaApp {
         let sidebar_bg = cx.theme().sidebar;
         let is_dark = self.is_dark;
         let (_, inspector_w, _) = self.pane_widths();
-        let dirty_count = self.git_status.files.len();
+        let dirty_count = right_workbench::total_git_change_count(&self.git_status);
         let touched = self.current_vm.touched_files();
 
         let close_inspector_tooltip = if cfg!(target_os = "macos") {
@@ -11356,7 +11389,7 @@ impl TukaApp {
             let active = self.selected_diff_path == file.path;
             let file_path_click = file.path.clone();
             let file_path_key = file.path.clone();
-            let (filename, parent_dir) = split_filename_dir(&file.path);
+            let (filename, parent_dir) = right_workbench::git_change_labels(file);
             let status_color = match file.status.as_str() {
                 "A" | "?" => theme.success,
                 "D" => theme.danger,
@@ -11372,6 +11405,9 @@ impl TukaApp {
                 other => other,
             };
             let mut file_aria = format!("{status_word} {}", file.path);
+            if !file.original_path.is_empty() {
+                file_aria.push_str(&format!("，原路径 {}", file.original_path));
+            }
             if file.staged {
                 file_aria.push_str("，已暂存");
             }
@@ -11398,7 +11434,7 @@ impl TukaApp {
                         .font_family(theme.mono_font_family.clone())
                         .text_color(theme.muted_foreground)
                         .truncate()
-                        .child(parent_dir.to_string()),
+                        .child(parent_dir),
                 );
             }
 
@@ -11809,7 +11845,11 @@ impl TukaApp {
                 } else {
                     "附加目录"
                 };
-                let short_path = abbreviate_home(path);
+                let short_path = if self.api.remote.is_some() {
+                    path.clone()
+                } else {
+                    abbreviate_home(path)
+                };
                 roots_list = roots_list.child(
                     v_flex()
                         .id(named_id(format!("insp-root:{index}")))
@@ -13936,7 +13976,7 @@ impl TukaApp {
 
         let mut header_right = h_flex().items_center().gap_1p5();
         if self.git_status.is_repo && !self.git_status.branch.is_empty() {
-            let dirty = self.git_status.files.len();
+            let dirty = right_workbench::total_git_change_count(&self.git_status);
             header_right = header_right.child(
                 Button::new("header-git-pill")
                     .accessibility_id("tuka.chat.header-git")
@@ -14349,7 +14389,7 @@ impl TukaApp {
             .child(project_picker);
 
         if self.git_status.is_repo && !self.git_status.branch.is_empty() {
-            let dirty = self.git_status.files.len();
+            let dirty = right_workbench::total_git_change_count(&self.git_status);
             let branch_label = if dirty > 0 {
                 format!("{} · {dirty} 改动", self.git_status.branch)
             } else {
@@ -18398,6 +18438,7 @@ impl TukaApp {
                     can_share_lan,
                     can_rotate_token: self.api.can_rotate_remote_token(),
                     enabled_draft: self.remote_enabled_draft,
+                    terminal_enabled_draft: self.remote_terminal_draft,
                     tunnel_enabled_draft: self.remote_tunnel_enabled_draft,
                     revealed: self.remote_revealed.as_ref(),
                     relay_pairing_open: self.remote_relay_pairing_open,
@@ -18415,6 +18456,10 @@ impl TukaApp {
                 cx,
                 |this, checked, _, cx| {
                     this.remote_enabled_draft = checked;
+                    cx.notify();
+                },
+                |this, checked, _, cx| {
+                    this.remote_terminal_draft = checked;
                     cx.notify();
                 },
                 |this, checked, _, cx| {

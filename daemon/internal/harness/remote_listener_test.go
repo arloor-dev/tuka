@@ -9,11 +9,14 @@ import (
 
 	"github.com/arloor/tuka/daemon/internal/api"
 	"github.com/arloor/tuka/daemon/internal/localsettings"
+	"github.com/arloor/tuka/daemon/internal/terminal"
 	"google.golang.org/adk/v2/session"
 )
 
 func TestRemoteListenerManagerHotLifecycle(t *testing.T) {
+	terminals := terminal.NewManager(terminal.Options{})
 	srv, err := api.NewServer(api.Config{
+		Terminals:      terminals,
 		AppName:        "tuka",
 		Sessions:       session.InMemoryService(),
 		InternalAPIKey: strings.Repeat("a", 64),
@@ -29,14 +32,18 @@ func TestRemoteListenerManagerHotLifecycle(t *testing.T) {
 
 	token1 := strings.Repeat("1", 64)
 	st := mgr.Apply(context.Background(), localsettings.RemoteAccessConfig{
-		Enabled: true,
-		Addr:    "127.0.0.1:0",
-		Token:   token1,
+		Enabled:             true,
+		Addr:                "127.0.0.1:0",
+		Token:               token1,
+		AllowRemoteTerminal: new(false),
 	})
 	if st.State != "listening" || st.BoundAddr == "" {
 		t.Fatalf("expected listening state, got %+v", st)
 	}
 
+	if terminals.Enabled() {
+		t.Fatal("terminal policy not applied")
+	}
 	client := &http.Client{Timeout: 3 * time.Second}
 	req, _ := http.NewRequest(http.MethodGet, "http://"+st.BoundAddr+"/api/chat/capabilities", nil)
 	req.Header.Set("Authorization", "Bearer "+token1)
@@ -56,6 +63,9 @@ func TestRemoteListenerManagerHotLifecycle(t *testing.T) {
 		Addr:    "127.0.0.1:0",
 		Token:   token2,
 	})
+	if !terminals.Enabled() {
+		t.Fatal("default terminal policy not restored")
+	}
 	if st2.State != "listening" || st2.BoundAddr != st.BoundAddr {
 		t.Fatalf("expected same listener kept alive, got %+v vs %+v", st2, st)
 	}
