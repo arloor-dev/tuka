@@ -423,7 +423,7 @@ impl TukaApp {
     pub(super) fn sync_work_overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let work = self.current_vm.work_artifacts();
         // Keep Plan tabs in the Right Workbench synchronized when document content updates.
-        if !self.right_wb.plan_tabs.is_empty() {
+        if !self.right_wb.restoring && !self.right_wb.plan_tabs.is_empty() {
             let mut to_update: Vec<(String, String)> = Vec::new();
             let mut to_remove: Vec<String> = Vec::new();
             for (k, st) in &self.right_wb.plan_tabs {

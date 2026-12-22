@@ -1,4 +1,5 @@
 //! Assertions on the offline workbench. The recorder is the only possible PTY child.
+use super::right_workbench::WorkbenchTabKind;
 use super::*;
 use crate::terminal_lab::home;
 use crate::ui::chat_view::ActivityExpansion;
@@ -6,6 +7,23 @@ thread_local! {pub(super) static PASTE_DECISION: Cell<Option<bool>> = const {Cel
 
 fn long_script() -> String {
     (0..400).map(|i| format!("echo fixture-{i}\n")).collect()
+}
+
+const PLAN_KEY: &str = "test-plan:implementation_plan:1";
+
+fn replay_workbench_events(vm: &mut crate::state::session_vm::SessionViewModel) {
+    vm.apply_event(
+        &serde_json::from_value(json!({
+            "id":"workbench","author":"assistant","invocationId":"workbench","parts":[
+                {"type":"tool_call","name":"browser_agent","callId":"browser","args":{}},
+                {"type":"tool_call","name":"write_artifact","callId":"plan",
+                    "args":{"title":"Test plan","content":"# Test plan"}},
+                {"type":"tool_result","name":"write_artifact","callId":"plan",
+                    "result":{"artifact_id":"test-plan","revision":1}}
+            ]
+        }))
+        .unwrap(),
+    );
 }
 
 impl TukaApp {
@@ -30,7 +48,19 @@ impl TukaApp {
         self.api.update_endpoint(endpoint);
         self.banner_message = None;
         if let Some(state) = state {
+            // Production opens an empty VM before the session and roots arrive.
+            let mut vm = std::mem::take(&mut self.current_vm);
             self.restore_reopen_state(state, None, w, cx);
+            self.session_loading = true;
+            self.sync_workbench_context(cx);
+            self.sync_work_overlays(w, cx);
+            assert_eq!(self.capture_reopen_state(cx).session_id, "A1");
+            self.session_loading = false;
+            replay_workbench_events(&mut vm);
+            self.apply_session_replay(vm);
+            self.workspace_loading = true;
+            self.sync_workbench_context(cx);
+            self.workspace_loading = false;
         } else {
             self.replay_edit("draft-A1", w, cx);
             self.pending_attachments.push(PendingAttachment {
@@ -409,7 +439,32 @@ impl TukaApp {
             }
             "start" => {
                 assert!(self.route().unwrap().group == g);
+                replay_workbench_events(&mut self.current_vm);
+                self.open_context_workbench_tab(cx);
+                self.open_git_changes_tab(cx);
+                self.open_git_diff_tab(
+                    root.to_string_lossy().into_owned(),
+                    "a.rs".into(),
+                    false,
+                    cx,
+                );
+                self.open_markdown_preview_tab("README.md".into(), cx);
+                self.right_wb
+                    .markdown_tabs
+                    .get_mut("README.md")
+                    .unwrap()
+                    .source_mode = true;
+                self.open_new_side_chat(Some("draft-side".into()), w, cx);
+                self.open_plan_artifact_tab(PLAN_KEY, cx);
+                self.right_wb.plan_tabs.get_mut(PLAN_KEY).unwrap().note_open = true;
+                self.open_subagent_workbench_tab(
+                    "A1".into(),
+                    "workbench".into(),
+                    "browser".into(),
+                    cx,
+                );
                 self.show_terminal(None, true, w, cx);
+                self.right_wb.width_ratio = Some(0.42);
                 let dir = home().join("C");
                 let other = m
                     .borrow_mut()
@@ -434,6 +489,28 @@ impl TukaApp {
             }
             "restored" => {
                 assert!(self.route().unwrap().group == g);
+                assert!(self.right_wb.workbench_open && self.inspector_visible);
+                assert_eq!(self.right_wb.width_ratio, Some(0.42));
+                assert_eq!(self.right_wb.active_terminal_tab_id(), Some(s().id));
+                let kinds: Vec<_> = self.right_wb.tabs.iter().map(|tab| &tab.kind).collect();
+                assert!(matches!(
+                    kinds.as_slice(),
+                    [
+                        WorkbenchTabKind::Context,
+                        WorkbenchTabKind::GitChanges,
+                        WorkbenchTabKind::GitDiff { preview: true, .. },
+                        WorkbenchTabKind::Markdown { .. },
+                        WorkbenchTabKind::SideChat { .. },
+                        WorkbenchTabKind::PlanArtifact { .. },
+                        WorkbenchTabKind::Subagent { .. },
+                        WorkbenchTabKind::Terminal { .. },
+                    ]
+                ));
+                assert_eq!(self.right_wb.plan_tabs[PLAN_KEY].raw_text, "# Test plan");
+                assert!(self.right_wb.plan_tabs[PLAN_KEY].note_open);
+                assert!(self.right_wb.markdown_tabs["README.md"].source_mode);
+                let side = self.right_wb.side_chat_tabs.values().next().unwrap();
+                assert!(side.composer.read(cx).value().contains("draft-side"));
                 assert_eq!(self.replay_terminal_view().read(cx).session.id, s().id);
                 assert_eq!(
                     self.terminal.drafts[&key].1.read(cx).value().as_ref(),
@@ -442,6 +519,43 @@ impl TukaApp {
                 assert_eq!(self.replay_draft(cx).0.as_ref(), "draft-A1");
                 assert_eq!(self.pending_attachments[0].media.id, "attachment-A1");
                 println!("PASS: PTY restored");
+            }
+            "restored-new-tab" => {
+                assert!(self.right_wb.workbench_open);
+                assert_eq!(
+                    self.right_wb.active_tab().unwrap().kind,
+                    WorkbenchTabKind::NewTab
+                );
+                assert_eq!(self.right_wb.tabs.len(), 9);
+                assert_eq!(
+                    self.right_wb.tabs[7].kind,
+                    WorkbenchTabKind::Terminal { session_id: s().id }
+                );
+                assert_eq!(m.borrow().tabs.len(), 2, "Cmd+T must not spawn a PTY");
+                self.right_wb
+                    .new_tab_search
+                    .update(cx, |s, cx| s.set_value("query", w, cx));
+                self.right_wb.workbench_expanded = true;
+                println!("PASS: PTY restored-new-tab");
+            }
+            "collapse" => self.toggle_workbench(w, cx),
+            "restored-open" | "restored-collapsed" => {
+                assert_eq!(self.right_wb.workbench_open, stage == "restored-open");
+                assert_eq!(self.right_wb.workbench_expanded, stage == "restored-open");
+                assert_eq!(self.right_wb.tabs.len(), 9);
+                assert_eq!(
+                    self.right_wb.active_tab().unwrap().kind,
+                    WorkbenchTabKind::NewTab
+                );
+                assert_eq!(
+                    self.right_wb.new_tab_search.read(cx).value().as_ref(),
+                    "query"
+                );
+                if !self.right_wb.workbench_open {
+                    self.toggle_workbench(w, cx);
+                    assert_eq!(self.right_wb.tabs.len(), 9);
+                }
+                println!("PASS: PTY {stage}");
             }
             _ => unreachable!(),
         }

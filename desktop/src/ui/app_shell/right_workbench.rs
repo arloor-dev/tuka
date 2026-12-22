@@ -8,6 +8,9 @@ use crate::ui::selectable_text::{TimelineSelection, selectable_text, with_surfac
 use gpui::{Bounds, MouseMoveEvent, MouseUpEvent, Pixels, canvas};
 use std::cell::{Cell, RefCell};
 
+mod reopen;
+pub(super) use reopen::WorkbenchSnapshot;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum WorkbenchTabKind {
     NewTab,
@@ -45,6 +48,55 @@ pub(super) struct WorkbenchTab {
     pub(super) kind: WorkbenchTabKind,
 }
 
+impl WorkbenchTab {
+    fn terminal(session_id: u64, title: String) -> Self {
+        Self {
+            id: format!("wb-term-{session_id}"),
+            title,
+            kind: WorkbenchTabKind::Terminal { session_id },
+        }
+    }
+}
+
+fn merge_terminal_tabs(
+    tabs: &mut Vec<WorkbenchTab>,
+    active_id: &mut Option<String>,
+    manager: &crate::terminal::Manager,
+    group: &crate::terminal::Group,
+    remote: bool,
+) {
+    let belongs =
+        |s: &crate::terminal::Session| !s.closed() && s.group == *group && s.is_remote() == remote;
+    tabs.retain(|tab| match tab.kind {
+        WorkbenchTabKind::Terminal { session_id } => {
+            manager.get(session_id).is_some_and(|s| belongs(&s))
+        }
+        _ => true,
+    });
+    for session in manager.tabs.iter().filter(|s| belongs(s)) {
+        let kind = WorkbenchTabKind::Terminal {
+            session_id: session.id,
+        };
+        if !tabs.iter().any(|tab| tab.kind == kind) {
+            tabs.push(WorkbenchTab::terminal(
+                session.id,
+                terminals::tab_display_label(session),
+            ));
+        }
+    }
+    // A launcher or document selected while the workspace loaded keeps its focus.
+    if !tabs.iter().any(|tab| Some(&tab.id) == active_id.as_ref()) {
+        let preferred = manager
+            .active(group)
+            .map(|s| WorkbenchTabKind::Terminal { session_id: s.id });
+        *active_id = tabs
+            .iter()
+            .find(|tab| Some(&tab.kind) == preferred.as_ref())
+            .or_else(|| tabs.first())
+            .map(|tab| tab.id.clone());
+    }
+}
+
 pub(super) struct MarkdownTabState {
     pub(super) path: String,
     pub(super) fallback_path: Option<String>,
@@ -56,10 +108,32 @@ pub(super) struct MarkdownTabState {
     pub(super) request_gen: u64,
 }
 
+impl MarkdownTabState {
+    fn new(path: String, fallback_path: Option<String>, source_mode: bool) -> Self {
+        Self {
+            path,
+            fallback_path,
+            source_mode,
+            raw_text: String::new(),
+            markdown: IncrementalMarkdownDoc::from_complete(""),
+            loading: true,
+            error: None,
+            request_gen: 0,
+        }
+    }
+}
+
 pub(super) struct PlanTabState {
     pub(super) raw_text: String,
     pub(super) markdown: IncrementalMarkdownDoc,
     pub(super) note_open: bool,
+}
+
+#[derive(Clone)]
+struct SideChatDraft {
+    session_id: Option<String>,
+    fork_turn_count: i32,
+    text: String,
 }
 
 pub(super) struct SideChatTabState {
@@ -74,6 +148,8 @@ pub(super) struct SideChatTabState {
     pub(super) pending_user_message: Option<String>,
     pub(super) loading: bool,
     pub(super) running: bool,
+    // A reopened tab can observe a running session without owning its SSE stream.
+    pub(super) owns_stream: bool,
     pub(super) cancelling: bool,
     pub(super) error: Option<String>,
     pub(super) request_gen: u64,
@@ -160,6 +236,7 @@ pub(super) struct RightWorkbench {
     pub(super) shell_area: Rc<Cell<Bounds<Pixels>>>,
     pub(super) tabs: Vec<WorkbenchTab>,
     pub(super) active_tab_id: Option<String>,
+    pub(super) restoring: bool,
     pub(super) tab_bar_scroll: ScrollHandle,
     pub(super) next_tab_seq: u64,
     pub(super) collapsed_git_repos: HashSet<String>,
@@ -202,6 +279,7 @@ impl RightWorkbench {
             shell_area: Rc::new(Cell::new(Bounds::default())),
             tabs: Vec::new(),
             active_tab_id: None,
+            restoring: false,
             tab_bar_scroll: ScrollHandle::new(),
             next_tab_seq: 1,
             collapsed_git_repos: HashSet::new(),
@@ -928,16 +1006,7 @@ impl TukaApp {
         let tab_id = self.right_wb.alloc_tab_id("md");
         self.right_wb.markdown_tabs.insert(
             path.clone(),
-            MarkdownTabState {
-                path: path.clone(),
-                fallback_path,
-                raw_text: String::new(),
-                markdown: IncrementalMarkdownDoc::from_complete(""),
-                source_mode: false,
-                loading: true,
-                error: None,
-                request_gen: 0,
-            },
+            MarkdownTabState::new(path.clone(), fallback_path, false),
         );
         self.insert_or_replace_new_tab(WorkbenchTab {
             id: tab_id,
@@ -1466,6 +1535,30 @@ impl TukaApp {
 
     // ==================== Terminal Tab Integration ====================
 
+    pub(super) fn restore_terminal_tabs(&mut self, cx: &mut Context<Self>) {
+        // Apply project eviction before rebuilding tabs, including when the remote
+        // route is resolved synchronously before the next render.
+        self.sync_workbench_context(cx);
+        let (Some(manager), Some(route)) = (Self::terminal_manager(cx), &self.terminal.route)
+        else {
+            return;
+        };
+        let wb = &mut self.right_wb;
+        merge_terminal_tabs(
+            &mut wb.tabs,
+            &mut wb.active_tab_id,
+            &manager.borrow(),
+            &route.group,
+            self.api.remote.is_some(),
+        );
+        if wb.tabs.is_empty() && wb.workbench_open {
+            wb.workbench_open = false;
+            wb.workbench_expanded = false;
+            self.sync_inspector_visible_compat();
+        }
+        self.scroll_active_workbench_tab_into_view();
+    }
+
     pub(super) fn open_terminal_workbench_tab(
         &mut self,
         session_id: u64,
@@ -1492,12 +1585,7 @@ impl TukaApp {
             cx.notify();
             return;
         }
-        let tab_id = self.right_wb.alloc_tab_id("term");
-        self.insert_or_replace_new_tab(WorkbenchTab {
-            id: tab_id,
-            title,
-            kind: WorkbenchTabKind::Terminal { session_id },
-        });
+        self.insert_or_replace_new_tab(WorkbenchTab::terminal(session_id, title));
         self.terminal.focus = Some(session_id);
         cx.notify();
     }
@@ -1505,6 +1593,9 @@ impl TukaApp {
     // ==================== Side Chat Tabs (Full-History Fork, Lazy Persist) ====================
 
     pub(super) fn refresh_side_chats(&mut self, cx: &mut Context<Self>) {
+        if self.right_wb.restoring {
+            return;
+        }
         let parent_id = self.current_vm.session_id.clone();
         if parent_id.is_empty() {
             self.right_wb.side_chats_parent.clear();
@@ -1539,18 +1630,33 @@ impl TukaApp {
         .detach();
     }
 
-    fn make_side_chat_composer(
+    fn make_side_chat_tab(
         &self,
-        placeholder: &'static str,
+        key: &str,
+        parent_session_id: &str,
+        title: &str,
+        draft: SideChatDraft,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> (Entity<TextareaState>, Subscription) {
+    ) -> SideChatTabState {
+        let placeholder = if draft.session_id.is_some() {
+            "继续在侧边会话提问…"
+        } else {
+            "基于当前主会话上下文提问…"
+        };
         let composer = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder(placeholder)
                 .auto_grow(1, 7)
                 .submit_on_enter(true)
         });
+        if !draft.text.is_empty() {
+            composer.update(cx, |s, cx| {
+                let end = draft.text.len();
+                s.set_value(draft.text, window, cx);
+                s.set_selected_range(end..end, cx);
+            });
+        }
         let composer_for_sub = composer.clone();
         let sub = cx.subscribe_in(
             &composer,
@@ -1577,7 +1683,23 @@ impl TukaApp {
                 }
             },
         );
-        (composer, sub)
+        SideChatTabState {
+            key: key.to_owned(),
+            parent_session_id: parent_session_id.to_owned(),
+            title: title.to_owned(),
+            loading: draft.session_id.is_some(),
+            session_id: draft.session_id,
+            fork_turn_count: draft.fork_turn_count,
+            vm: SessionViewModel::default(),
+            composer,
+            _composer_sub: sub,
+            pending_user_message: None,
+            running: false,
+            owns_stream: false,
+            cancelling: false,
+            error: None,
+            request_gen: 0,
+        }
     }
 
     pub(super) fn open_new_side_chat(
@@ -1596,19 +1718,6 @@ impl TukaApp {
         }
         let selected = initial_quote.unwrap_or_default();
         let draft_key = format!("draft-{}", self.right_wb.next_tab_seq);
-        let (composer, sub) = self.make_side_chat_composer(
-            "基于当前主会话上下文提问…",
-            window,
-            cx,
-        );
-        if !selected.trim().is_empty() {
-            let quoted = format_blockquote(&selected);
-            let end = quoted.len();
-            composer.update(cx, |state, cx| {
-                state.set_value(quoted, window, cx);
-                state.set_selected_range(end..end, cx);
-            });
-        }
         let fork_turn_count = self
             .current_vm
             .turns
@@ -1616,25 +1725,26 @@ impl TukaApp {
             .filter(|t| t.is_user())
             .count() as i32;
         let title = "新侧边会话".to_string();
-        self.right_wb.side_chat_tabs.insert(
-            draft_key.clone(),
-            SideChatTabState {
-                key: draft_key.clone(),
+        let state = self.make_side_chat_tab(
+            &draft_key,
+            &parent_id,
+            &title,
+            SideChatDraft {
                 session_id: None,
-                parent_session_id: parent_id,
-                title: title.clone(),
                 fork_turn_count,
-                vm: SessionViewModel::default(),
-                composer: composer.clone(),
-                _composer_sub: sub,
-                pending_user_message: None,
-                loading: false,
-                running: false,
-                cancelling: false,
-                error: None,
-                request_gen: 0,
+                text: if selected.trim().is_empty() {
+                    String::new()
+                } else {
+                    format_blockquote(&selected)
+                },
             },
+            window,
+            cx,
         );
+        let composer = state.composer.clone();
+        self.right_wb
+            .side_chat_tabs
+            .insert(draft_key.clone(), state);
         let tab_id = self.right_wb.alloc_tab_id("side");
         self.insert_or_replace_new_tab(WorkbenchTab {
             id: tab_id,
@@ -1719,30 +1829,19 @@ impl TukaApp {
             return;
         }
         if !self.right_wb.side_chat_tabs.contains_key(&key) {
-            let (composer, sub) = self.make_side_chat_composer(
-                "继续在侧边会话提问…",
+            let state = self.make_side_chat_tab(
+                &key,
+                &item.parent_session_id,
+                &item.title,
+                SideChatDraft {
+                    session_id: Some(item.id.clone()),
+                    fork_turn_count: item.fork_turn_count,
+                    text: String::new(),
+                },
                 window,
                 cx,
             );
-            self.right_wb.side_chat_tabs.insert(
-                key.clone(),
-                SideChatTabState {
-                    key: key.clone(),
-                    session_id: Some(item.id.clone()),
-                    parent_session_id: item.parent_session_id.clone(),
-                    title: item.title.clone(),
-                    fork_turn_count: item.fork_turn_count,
-                    vm: SessionViewModel::default(),
-                    composer,
-                    _composer_sub: sub,
-                    pending_user_message: None,
-                    loading: true,
-                    running: false,
-                    cancelling: false,
-                    error: None,
-                    request_gen: 0,
-                },
-            );
+            self.right_wb.side_chat_tabs.insert(key.clone(), state);
         }
         let composer = self.right_wb.side_chat_tabs[&key].composer.clone();
         let tab_id = self.right_wb.alloc_tab_id("side");
@@ -1760,7 +1859,7 @@ impl TukaApp {
         let Some(st) = self.right_wb.side_chat_tabs.get_mut(key) else {
             return;
         };
-        if st.running {
+        if st.owns_stream {
             return;
         }
         let Some(sid) = st.session_id.clone() else {
@@ -1781,7 +1880,7 @@ impl TukaApp {
                 let Some(st) = this.right_wb.side_chat_tabs.get_mut(&key_owned) else {
                     return;
                 };
-                if st.request_gen != req_gen || st.running {
+                if st.request_gen != req_gen || st.owns_stream {
                     return;
                 }
                 st.loading = false;
@@ -1792,6 +1891,9 @@ impl TukaApp {
                             st.fork_turn_count = info.fork_turn_count;
                         }
                         st.running = detail.running;
+                        if !st.running {
+                            st.cancelling = false;
+                        }
                         st.pending_user_message = None;
                         if let Some(err) = detail
                             .last_run_error
@@ -1873,6 +1975,7 @@ impl TukaApp {
             return;
         };
         st.running = true;
+        st.owns_stream = existing_sid.is_some();
         st.cancelling = false;
         st.loading = false;
         st.error = None;
@@ -1937,6 +2040,7 @@ impl TukaApp {
                                     }
                                     st.key = new_sid.clone();
                                     st.session_id = Some(new_sid.clone());
+                                    st.owns_stream = true;
                                     st.fork_turn_count = created.fork_turn_count;
                                     this.right_wb.side_chat_tabs.insert(new_sid.clone(), st);
                                     if let Some(tab) = this.right_wb.tabs.iter_mut().find(|t| {
@@ -2074,6 +2178,7 @@ impl TukaApp {
                     && st.request_gen == req_gen
                 {
                     st.running = false;
+                    st.owns_stream = false;
                     st.cancelling = false;
                     st.pending_user_message = None;
                 }
@@ -2192,6 +2297,25 @@ impl TukaApp {
     }
 
     pub(super) fn sync_workbench_context(&mut self, cx: &mut Context<Self>) {
+        // The initial blank VM and roots are not a navigation away from the parked tabs.
+        if self.right_wb.restoring {
+            if self.session_loading || self.workspace_loading {
+                return;
+            }
+            self.right_wb.restoring = false;
+            if self.right_wb.side_chats_parent == self.current_vm.session_id {
+                self.refresh_side_chats(cx);
+                if matches!(
+                    self.right_wb.active_tab().map(|t| &t.kind),
+                    Some(WorkbenchTabKind::NewTab)
+                ) {
+                    self.refresh_quick_files(
+                        &self.right_wb.new_tab_search.read(cx).value().to_string(),
+                        cx,
+                    );
+                }
+            }
+        }
         let active_sid = self.current_vm.session_id.clone();
         let scope = self.current_workbench_project_scope();
         let project_changed =
@@ -3672,15 +3796,38 @@ impl TukaApp {
         let Some(active) = active else {
             return self.render_new_tab_launcher(cx).into_any_element();
         };
+        if self.right_wb.restoring && !matches!(active.kind, WorkbenchTabKind::NewTab) {
+            return div()
+                .p_4()
+                .text_sm()
+                .child("正在恢复工作区…")
+                .into_any_element();
+        }
         match active.kind {
             WorkbenchTabKind::NewTab => self.render_new_tab_launcher(cx).into_any_element(),
             WorkbenchTabKind::Markdown { path } => {
+                if self
+                    .right_wb
+                    .markdown_tabs
+                    .get(&path)
+                    .is_some_and(|m| m.request_gen == 0)
+                {
+                    self.reload_markdown_tab(&path, cx);
+                }
                 self.render_markdown_tab(&path, cx).into_any_element()
             }
             WorkbenchTabKind::PlanArtifact { key } => self
                 .render_plan_artifact_tab(&key, window, cx)
                 .into_any_element(),
             WorkbenchTabKind::SideChat { key } => {
+                if self
+                    .right_wb
+                    .side_chat_tabs
+                    .get(&key)
+                    .is_some_and(|s| s.session_id.is_some() && s.request_gen == 0)
+                {
+                    self.load_side_chat_detail(&key, cx);
+                }
                 self.render_side_chat_tab(&key, window, cx).into_any_element()
             }
             WorkbenchTabKind::Terminal { session_id } => self
@@ -3699,9 +3846,14 @@ impl TukaApp {
                 .into_any_element(),
             WorkbenchTabKind::GitDiff {
                 repo_root, path, ..
-            } => self
-                .render_git_diff_tab(&active.id, &repo_root, &path, cx)
-                .into_any_element(),
+            } => {
+                let key = (repo_root, path);
+                if !self.right_wb.diff_cache.contains_key(&key) {
+                    self.fetch_git_diff_for_tab(key.0.clone(), key.1.clone(), cx);
+                }
+                self.render_git_diff_tab(&active.id, &key.0, &key.1, cx)
+                    .into_any_element()
+            }
             WorkbenchTabKind::Context => self.render_context_tab(cx).into_any_element(),
         }
     }
@@ -5450,7 +5602,72 @@ impl TukaApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{WorkspaceRootCache, markdown_parent_dir};
+    use super::{
+        WorkbenchTab, WorkbenchTabKind, WorkspaceRootCache, markdown_parent_dir,
+        merge_terminal_tabs,
+    };
+    use crate::terminal::{Group, Manager};
+
+    #[test]
+    fn terminal_tabs_follow_the_workspace_and_keep_the_active_shell() {
+        let mut manager = Manager::default();
+        let group = Group("local".into(), "/a".into());
+        let first = manager.open(group.clone(), "/a".into()).unwrap();
+        let second = manager.open(group.clone(), "/extra".into()).unwrap();
+        for other in [
+            Group("local".into(), "/b".into()),
+            Group("other".into(), "/a".into()),
+        ] {
+            manager.open(other, "/a".into()).unwrap();
+        }
+        let mut tabs = Vec::new();
+        let mut active = None;
+        for _ in 0..2 {
+            merge_terminal_tabs(&mut tabs, &mut active, &manager, &group, false);
+            assert_eq!(tabs.len(), 2);
+            assert_eq!(
+                tabs[0].kind,
+                WorkbenchTabKind::Terminal {
+                    session_id: first.id
+                }
+            );
+            assert_eq!(
+                tabs[1].kind,
+                WorkbenchTabKind::Terminal {
+                    session_id: second.id
+                }
+            );
+            assert_eq!(active.as_ref(), Some(&tabs[1].id));
+        }
+        manager.close(second.id);
+        merge_terminal_tabs(&mut tabs, &mut active, &manager, &group, false);
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(active.as_ref(), Some(&tabs[0].id));
+        merge_terminal_tabs(&mut tabs, &mut active, &manager, &group, true);
+        assert!(tabs.is_empty() && active.is_none());
+    }
+
+    #[test]
+    fn late_terminal_restore_preserves_new_tab_selection() {
+        let mut manager = Manager::default();
+        let group = Group("local".into(), "/a".into());
+        let shell = manager.open(group.clone(), "/a".into()).unwrap();
+        let mut tabs = vec![WorkbenchTab {
+            id: "new".into(),
+            title: "新标签页".into(),
+            kind: WorkbenchTabKind::NewTab,
+        }];
+        let mut active = Some(tabs[0].id.clone());
+        merge_terminal_tabs(&mut tabs, &mut active, &manager, &group, false);
+        assert_eq!(active.as_deref(), Some("new"));
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(
+            tabs[1].kind,
+            WorkbenchTabKind::Terminal {
+                session_id: shell.id
+            }
+        );
+    }
 
     #[test]
     fn extracts_markdown_parent_directory_across_posix_and_windows_paths() {

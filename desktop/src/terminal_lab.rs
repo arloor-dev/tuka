@@ -687,6 +687,23 @@ async fn lifecycle(cx: &mut AsyncApp, case: &str) {
     let win = open(cx).await;
     pause(cx, 350).await;
     phase(win, cx, "restored");
+    cx.update_window(win.into(), |_, w, cx| {
+        w.dispatch_keystroke(gpui::Keystroke::parse("cmd-t").unwrap(), cx);
+    })
+    .unwrap();
+    pause(cx, 160).await;
+    phase(win, cx, "restored-new-tab");
+    let expected = if case == "pty-tray" {
+        phase(win, cx, "collapse");
+        "restored-collapsed"
+    } else {
+        "restored-open"
+    };
+    park(win, cx);
+    pause(cx, 400).await;
+    let win = open(cx).await;
+    pause(cx, 350).await;
+    phase(win, cx, expected);
     if case == "pty-tray" {
         park(win, cx);
         pause(cx, 250).await;

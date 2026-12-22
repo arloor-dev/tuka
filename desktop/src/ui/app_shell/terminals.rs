@@ -100,7 +100,7 @@ fn status_dot(status: Status, cx: &App) -> gpui::Hsla {
         Status::Exited(_) | Status::Closed => theme.muted_foreground.opacity(0.6),
     }
 }
-fn tab_display_label(s: &Session) -> String {
+pub(super) fn tab_display_label(s: &Session) -> String {
     let title = tab_title(s);
     if s.is_remote() {
         format!("远程 · {} | {title}", s.instance_label())
@@ -238,6 +238,7 @@ impl TukaApp {
                         .collect(),
                 }
             });
+            self.restore_terminal_tabs(cx);
             return;
         }
         let Some(h) = cx.try_global::<MainWindowHost>() else {
@@ -275,6 +276,7 @@ impl TukaApp {
                         && t.terminal_available()
                     {
                         t.terminal.route = Some(route);
+                        t.restore_terminal_tabs(cx);
                         cx.notify()
                     }
                 });
@@ -1399,7 +1401,11 @@ impl TukaApp {
                     .justify_center()
                     .text_xs()
                     .text_color(muted_fg)
-                    .child("此终端会话已关闭"),
+                    .child(if m.borrow().get(session_id).is_some_and(|s| !s.closed()) {
+                        "正在等待工作区连接"
+                    } else {
+                        "此终端会话已关闭"
+                    }),
             );
         }
         if staged

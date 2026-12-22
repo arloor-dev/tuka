@@ -264,7 +264,7 @@ type QuestionSnapshot = (usize, HashMap<String, Vec<String>>, HashMap<String, St
 #[derive(Clone, Default)]
 pub struct WindowReopenState {
     sidebar_visible: bool,
-    inspector_visible: bool,
+    workbench: right_workbench::WorkbenchSnapshot,
     terminal_drafts: terminals::Drafts,
     queue: MessageQueue,
     questions: HashMap<String, QuestionSnapshot>,
@@ -1433,18 +1433,26 @@ impl TukaApp {
         }
         WindowReopenState {
             sidebar_visible: self.sidebar_visible,
-            inspector_visible: self.inspector_visible,
+            workbench: self.right_wb.snapshot(cx),
             terminal_drafts: self.terminal.park(cx),
             queue: self.message_queue.parked(),
             questions,
             restart: self.instances.restart,
-            session_id: self.current_vm.session_id.clone(),
+            session_id: if self.right_wb.restoring {
+                self.right_wb.side_chats_parent.clone()
+            } else {
+                self.current_vm.session_id.clone()
+            },
             selected_project: if !self.projects_loaded && self.selected_project.is_empty() {
                 self.pending_restore_project.clone().unwrap_or_default()
             } else {
                 self.selected_project.clone()
             },
-            composer_key: self.current_composer_key(),
+            composer_key: if self.right_wb.restoring {
+                self.composer_session.clone()
+            } else {
+                self.current_composer_key()
+            },
             composer_text: self.composer_input.read(cx).value().to_string(),
             pending_attachments: self.pending_attachments.clone(),
             drafts: self.drafts.clone(),
@@ -1460,13 +1468,18 @@ impl TukaApp {
         cx: &mut Context<Self>,
     ) {
         self.sidebar_visible = state.sidebar_visible;
-        self.inspector_visible = state.inspector_visible;
         self.terminal.restore(state.terminal_drafts, window, cx);
         self.message_queue = state.queue;
         self.restored_questions = state.questions;
         self.instances.restart = state.restart;
         self.selected_project = state.selected_project;
         self.pending_restore_project = None;
+        if notification_session
+            .as_ref()
+            .is_none_or(|sid| sid == &state.session_id)
+        {
+            self.restore_workbench(state.workbench, &state.session_id, window, cx);
+        }
         if let Some(NavEntry::Home { project_id }) = self.nav_history.get_mut(self.nav_index) {
             *project_id = self.selected_project.clone();
         }
@@ -3676,10 +3689,12 @@ impl TukaApp {
                                 {
                                     if let Some(st) = this.right_wb.side_chat_tabs.get_mut(sid)
                                         && evt.event_type == "run_finished"
-                                        && !st.running
+                                        && !st.owns_stream
                                     {
                                         // Only reload from global event when no local SSE stream owns this run;
                                         // otherwise let the local stream finish so errors aren't preempted.
+                                        st.running = false;
+                                        st.cancelling = false;
                                         this.load_side_chat_detail(sid, cx);
                                     }
                                 }
@@ -20177,6 +20192,7 @@ impl Render for TukaApp {
             self.follow_output = true;
         }
         self.last_viewport_width = window.viewport_size().width.into();
+        self.sync_workbench_context(cx);
         // Protect narrow/half-screen windows from crushing the central chat pane
         // when both left sidebar and right inspector/subagent drawer are open.
         if self.is_compact_viewport()
@@ -20442,7 +20458,6 @@ impl Render for TukaApp {
             .overflow_hidden()
             .pr_2()
             .pb_2();
-        self.sync_workbench_context(cx);
         if self.sidebar_visible && !(self.right_wb.workbench_open && self.right_wb.workbench_expanded) {
             main_area = main_area.child(self.chat_pane(ChatPane::Sidebar, window, cx));
         } else {
