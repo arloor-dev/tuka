@@ -78,8 +78,15 @@ function Ensure-BundledAgentBrowser {
 }
 
 Write-Host "[bundle] Building bundled ripgrep (rg.exe)..." -ForegroundColor Cyan
-cargo install ripgrep --version 15.1.0 --locked --no-default-features --root $ToolsDir
-if ($LASTEXITCODE -ne 0) { throw "Building bundled ripgrep failed (exit $LASTEXITCODE)" }
+$SavedPath = $env:PATH
+try {
+    $ToolsBinDir = Join-Path $ToolsDir "bin"
+    $env:PATH = if ([string]::IsNullOrEmpty($SavedPath)) { $ToolsBinDir } else { "$SavedPath;$ToolsBinDir" }
+    cargo install ripgrep --version 15.1.0 --locked --no-default-features --root $ToolsDir
+    if ($LASTEXITCODE -ne 0) { throw "Building bundled ripgrep failed (exit $LASTEXITCODE)" }
+} finally {
+    $env:PATH = $SavedPath
+}
 
 $BundledAgentBrowser = Join-Path $ToolsDir "bin\agent-browser.exe"
 Write-Host "[bundle] Preparing bundled agent-browser v$AgentBrowserVersion (agent-browser.exe)..." -ForegroundColor Cyan

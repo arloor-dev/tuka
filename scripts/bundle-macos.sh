@@ -295,7 +295,7 @@ ensure_bundled_agent_browser() {
 }
 
 echo "[1/6] Building bundled ripgrep (without Homebrew library dependencies)..."
-cargo install ripgrep --version 15.1.0 --locked --no-default-features --root "$TOOLS_DIR"
+PATH="${PATH:+$PATH:}$TOOLS_DIR/bin" cargo install ripgrep --version 15.1.0 --locked --no-default-features --root "$TOOLS_DIR"
 
 echo "[2/6] Preparing bundled agent-browser v$AGENT_BROWSER_VERSION..."
 ensure_bundled_agent_browser "$TOOLS_DIR/bin/agent-browser"
