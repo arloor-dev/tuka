@@ -346,9 +346,6 @@ cp "$ROOT_DIR/daemon/tukad" "$APP_DIR/Contents/MacOS/tukad"
 cp "$TOOLS_DIR/bin/rg" "$APP_DIR/Contents/MacOS/rg"
 cp "$TOOLS_DIR/bin/agent-browser" "$APP_DIR/Contents/MacOS/agent-browser"
 cp "$ROOT_DIR/desktop/assets/tuka.icns" "$APP_DIR/Contents/Resources/tuka.icns"
-ditto "$ROOT_DIR/desktop/macos/permissions/prebuilt/PermissionFlow_PermissionFlow.bundle" \
-  "$APP_DIR/Contents/Resources/PermissionFlow_PermissionFlow.bundle"
-cp "$ROOT_DIR/desktop/macos/permissions/prebuilt/PermissionFlow-LICENSE.txt" "$APP_DIR/Contents/Resources/"
 
 # A bare helper in Contents/Helpers avoids inheriting the Foreground Dock
 # identity of Tuka.app from Contents/MacOS. Without a nested app bundle,

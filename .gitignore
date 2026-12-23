@@ -8,8 +8,6 @@
 /relay/tuka-relay
 /relay/tuka-relay.exe
 /desktop/target
-/desktop/macos/permissions/.build/
-/desktop/macos/permissions/.swiftpm/
 /android-bff/target
 /android/build
 /android/app/build

@@ -26,15 +26,15 @@ fn main() {
             .flag_if_supported(if windows { "/std:c11" } else { "-std=c11" })
             .compile("tuka_vt");
         println!("cargo:rustc-link-search=native={}", sdk.display());
-        // Cargo places OUT_DIR below build/<package>[/<hash>]/out.
-        let profile = out
-            .ancestors()
-            .find(|dir| dir.ends_with("build"))
-            .unwrap()
-            .parent()
-            .unwrap();
         if windows {
             println!("cargo:rustc-link-lib=dylib=ghostty-vt");
+            // Cargo places OUT_DIR below build/<package>[/<hash>]/out.
+            let profile = out
+                .ancestors()
+                .find(|dir| dir.ends_with("build"))
+                .unwrap()
+                .parent()
+                .unwrap();
             for dir in [profile.to_owned(), profile.join("deps")] {
                 std::fs::create_dir_all(&dir).unwrap();
                 for file in ["ghostty-vt.dll", "conpty.dll", "OpenConsole.exe"] {
@@ -46,17 +46,6 @@ fn main() {
             }
         } else {
             println!("cargo:rustc-link-lib=static=ghostty-vt");
-            println!("cargo:rerun-if-changed=macos/permissions");
-            println!("cargo:rerun-if-env-changed=DEVELOPER_DIR");
-            let status = std::process::Command::new("bash")
-                .arg("macos/permissions/build.sh")
-                .arg(profile)
-                .status()
-                .expect("bash is required to prepare TukaPermissions");
-            assert!(
-                status.success(),
-                "Failed to prepare the PermissionFlow bridge"
-            );
         }
     }
     #[cfg(target_os = "macos")]
