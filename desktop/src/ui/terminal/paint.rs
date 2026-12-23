@@ -9,6 +9,59 @@ use alacritty_terminal::{
     },
     vte::ansi::{Color, CursorShape},
 };
+
+struct CellRun {
+    end: usize,
+    selected: bool,
+    text: String,
+}
+
+fn cell_run(row: &[(Cell, bool)], start: usize, block_cursor: Option<usize>) -> CellRun {
+    let (c, selected) = &row[start];
+    let mut run = CellRun {
+        end: start + 1,
+        selected: *selected,
+        text: String::new(),
+    };
+    if block_cursor != Some(start) && c.c.is_ascii() && c.zerowidth().is_none() {
+        while let Some((next, sel)) = row.get(run.end) {
+            if block_cursor == Some(run.end)
+                || next.fg != c.fg
+                || next.bg != c.bg
+                || next.flags != c.flags
+                || sel != selected
+                || !next.c.is_ascii()
+                || next.zerowidth().is_some()
+            {
+                break;
+            }
+            run.end += 1;
+        }
+    }
+    if !c
+        .flags
+        .intersects(Flags::HIDDEN | Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+    {
+        for (cell, _) in &row[start..run.end] {
+            run.text
+                .push(if cell.c.is_control() { ' ' } else { cell.c });
+        }
+        if let Some(extra) = c.zerowidth() {
+            run.text.extend(extra);
+        }
+    }
+    // The trailing spacer contributes width and selection, never text.
+    // A leading spacer at a soft wrap belongs to its own row.
+    if c.flags.contains(Flags::WIDE_CHAR)
+        && let Some((next, right_selected)) = row.get(run.end)
+        && next.flags.contains(Flags::WIDE_CHAR_SPACER)
+    {
+        run.end += 1;
+        run.selected |= *right_selected;
+    }
+    run
+}
+
 pub(super) struct Frame {
     cols: usize,
     rows: usize,
@@ -123,8 +176,11 @@ impl Frame {
         let cursor_visible = self.cursor.shape != CursorShape::Hidden && cursor_row < self.rows;
         let cursor_block = focused
             && cursor_visible
-            && !matches!(self.cursor.shape, CursorShape::Beam | CursorShape::Underline);
-        let cursor = Bounds::new(origin(cursor_col, cursor_row), cell);
+            && !matches!(
+                self.cursor.shape,
+                CursorShape::Beam | CursorShape::Underline
+            );
+        let mut cursor = Bounds::new(origin(cursor_col, cursor_row), cell);
         let (sel_bg, sel_fg): (Hsla, Hsla) = if dark {
             (rgb(0x2d5488).into(), rgb(0xffffff).into())
         } else {
@@ -157,55 +213,36 @@ impl Frame {
             let line = w.text_system().shape_line(text.into(), fs, &[run], None);
             let _ = line.paint(pos, cell.height, TextAlign::Left, None, w, cx);
         };
+        // A fallback symbol can overhang even a single-width cell. Paint all
+        // backgrounds in the row before any glyphs so the next cell can't erase it.
+        let mut foreground = Vec::new();
         for (y, row) in self.cells.chunks(self.cols).enumerate() {
+            let block_col = (cursor_block && y == cursor_row).then_some(cursor_col);
             let mut x = 0;
             while x < row.len() {
                 let start = x;
-                let (c, selected) = &row[x];
-                let is_cursor_cell = cursor_block && y == cursor_row && x == cursor_col;
+                let c = &row[start].0;
+                let run = cell_run(row, start, block_col);
+                x = run.end;
+                let pos = origin(start, y);
+                let width = origin(x, y).x - pos.x;
+                if y == cursor_row && start == cursor_col && c.flags.contains(Flags::WIDE_CHAR) {
+                    cursor.size.width = width;
+                }
                 let mut front = self.color(c.fg, fg, bg, dark);
                 let mut back = self.color(c.bg, fg, bg, dark);
                 let f = c.flags;
                 if f.contains(Flags::INVERSE) {
                     std::mem::swap(&mut front, &mut back)
                 }
-                if *selected {
+                if run.selected {
                     back = sel_bg;
                     front = sel_fg;
                 }
-                if is_cursor_cell {
+                if block_col == Some(start) {
                     back = fg.opacity(0.88);
                     front = bg;
                 }
-                let mut text = String::new();
-                while x < row.len() {
-                    let (next, sel) = &row[x];
-                    let next_cursor = cursor_block && y == cursor_row && x == cursor_col;
-                    if x > start
-                        && (next_cursor != is_cursor_cell
-                            || next.fg != c.fg
-                            || next.bg != c.bg
-                            || next.flags != f
-                            || selected != sel
-                            || !next.c.is_ascii()
-                            || !c.c.is_ascii()
-                            || next.zerowidth().is_some()
-                            || c.zerowidth().is_some())
-                    {
-                        break;
-                    }
-                    if !f.intersects(
-                        Flags::HIDDEN | Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER,
-                    ) {
-                        text.push(if next.c.is_control() { ' ' } else { next.c });
-                        if let Some(extra) = next.zerowidth() {
-                            text.extend(extra)
-                        }
-                    }
-                    x += 1;
-                }
-                let pos = origin(start, y);
-                let width = origin(x, y).x - pos.x;
                 if back != bg {
                     w.paint_quad(fill(Bounds::new(pos, size(width, cell.height)), back))
                 }
@@ -218,7 +255,12 @@ impl Frame {
                         front,
                     ))
                 }
-                draw(text, pos, f, front, w, cx);
+                if !run.text.is_empty() {
+                    foreground.push((run.text, pos, f, front));
+                }
+            }
+            for (text, pos, flags, front) in foreground.drain(..) {
+                draw(text, pos, flags, front, w, cx);
             }
         }
         if cursor_visible {
@@ -289,5 +331,61 @@ impl Frame {
             ));
         }
         cursor
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::terminal::emulator::{Size, TEST_SIZE};
+
+    #[::core::prelude::v1::test]
+    fn selecting_either_half_highlights_the_whole_glyph() {
+        let mut em = Emulator::new(TEST_SIZE);
+        em.feed("ab你好cd".as_bytes());
+        for col in [2, 3] {
+            let point = Pos::new(Line(0), Column(col));
+            let mut selection = Selection::new(SelectionType::Simple, point, Side::Left);
+            selection.update(point, Side::Right);
+            em.term.selection = Some(selection);
+            let frame = Frame::snapshot(&em);
+            let row = &frame.cells[..frame.cols];
+            let run = cell_run(row, 2, None);
+            assert!(run.selected);
+            assert_eq!((run.end, run.text.as_str()), (4, "你"));
+            assert!(!cell_run(row, 4, None).selected);
+            assert_eq!(em.term.selection_to_string().as_deref(), Some("你"));
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn wide_runs_preserve_styles_combining_marks_and_cursor_boundaries() {
+        let mut em = Emulator::new(TEST_SIZE);
+        em.feed("\x1b[37;40m中\u{301}\x1b[7m。🚀\x1b[0mabc\x1b[31m!".as_bytes());
+        let frame = Frame::snapshot(&em);
+        let row = &frame.cells[..frame.cols];
+        assert!(row[2].0.flags.contains(Flags::INVERSE));
+        for (start, text) in [(0, "中\u{301}"), (2, "。"), (4, "🚀")] {
+            let run = cell_run(row, start, Some(2));
+            assert_eq!((run.end, run.text.as_str()), (start + 2, text));
+        }
+        assert_eq!(cell_run(row, 6, None).text, "abc");
+        assert_eq!(cell_run(row, 6, Some(7)).text, "a");
+        assert_eq!(cell_run(row, 7, Some(7)).text, "b");
+    }
+
+    #[::core::prelude::v1::test]
+    fn wrapped_wide_char_starts_on_the_next_row() {
+        let mut em = Emulator::new(Size {
+            cols: 4,
+            ..TEST_SIZE
+        });
+        em.feed("abc界".as_bytes());
+        let frame = Frame::snapshot(&em);
+        let mut rows = frame.cells.chunks(frame.cols);
+        let spacer = cell_run(rows.next().unwrap(), 3, None);
+        assert_eq!((spacer.end, spacer.text.as_str()), (4, ""));
+        let glyph = cell_run(rows.next().unwrap(), 0, None);
+        assert_eq!((glyph.end, glyph.text.as_str()), (2, "界"));
     }
 }
