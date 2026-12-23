@@ -655,6 +655,7 @@ fn open_target_window(
         instance.clone()
     };
     if host.quitting
+        || host.windows.removing.contains(&key)
         || host.windows.pending.contains(&identity)
         || host.windows.pending.contains(&key)
         || host.windows.slots.iter().any(|s| s.key == key)

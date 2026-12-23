@@ -1293,7 +1293,7 @@ impl TukaApp {
                                 } else {
                                     false
                                 };
-                                if !stored && replace {
+                                if supplied && !remember && replace {
                                     let _ = target_secrets::remove(&key);
                                 }
                                 if let Some(r) = &api.remote {
@@ -1427,31 +1427,61 @@ impl TukaApp {
                 Some((NoticeTone::Warning, "请先关闭该实例窗口后再删除".into()));
             return cx.notify();
         }
-        let result = targets::read().and_then(|mut all| {
-            ensure!(all.iter().any(|current| current == p), "连接已变更");
-            all.retain(|q| q.id != p.id);
-            target_secrets::remove(&p.credential_key())?;
-            if p.prefs().exists() {
-                std::fs::remove_file(p.prefs())?
-            }
-            targets::save(&all)
-        });
-        if result.is_ok() {
-            window_host::forget(&p.id, cx);
-            window_host::refresh_tray(cx);
-            self.show_instances(None, cx);
-            self.instances.notice = Some((
-                NoticeTone::Success,
-                format!("已移除实例「{}」的本机配置", p.name),
-            ));
-            cx.notify();
-        } else {
-            self.instances.notice = Some((
-                NoticeTone::Danger,
-                "无法删除，请检查系统凭据库和文件权限".into(),
-            ));
-            cx.notify()
+        // Keychain authorization can outlive this picker. Reserve the profile
+        // across windows, but don't block GPUI or hold an old registry snapshot.
+        if !targets::read().is_ok_and(|profiles| profiles.contains(p)) {
+            self.show_instances(Some("实例配置已变更，请重试".into()), cx);
+            return;
         }
+        let p = p.clone();
+        cx.update_global::<crate::MainWindowHost, _>(|host, _| {
+            host.windows.removing.insert(p.id.clone());
+        });
+        cx.notify();
+        let key = p.credential_key();
+        let job = self.rt.spawn_blocking(move || target_secrets::remove(&key));
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            cx.update(|cx| {
+                cx.update_global::<crate::MainWindowHost, _>(|host, _| {
+                    host.windows.removing.remove(&p.id);
+                });
+                let removed = matches!(result, Ok(Ok(())))
+                    && targets::read()
+                        .and_then(|mut all| {
+                            ensure!(all.contains(&p), "连接已变更");
+                            all.retain(|q| q.id != p.id);
+                            if p.prefs().exists() {
+                                std::fs::remove_file(p.prefs())?
+                            }
+                            targets::save(&all)
+                        })
+                        .is_ok();
+                if removed {
+                    window_host::forget(&p.id, cx);
+                }
+                window_host::notify_all_views(cx);
+                let _ = this.update(cx, |this, cx| {
+                    if !this.instances.visible || this.instances.form.is_some() {
+                        return;
+                    }
+                    if removed {
+                        this.show_instances(None, cx);
+                        this.instances.notice = Some((
+                            NoticeTone::Success,
+                            format!("已移除实例「{}」的本机配置", p.name),
+                        ));
+                    } else {
+                        this.instances.notice = Some((
+                            NoticeTone::Danger,
+                            "无法删除，请检查系统凭据库和文件权限".into(),
+                        ));
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
     }
 
     pub(super) fn request_restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2931,8 +2961,11 @@ impl TukaApp {
                     let del = p.clone();
                     let is_window_open = window_host::is_window_open(&p.id, cx);
                     let is_dialing = window_host::is_dialing(&p.id, cx);
+                    let removing = cx
+                        .try_global::<crate::MainWindowHost>()
+                        .is_some_and(|host| host.windows.removing.contains(&p.id));
                     let open_or_dialing = window_host::is_open(&p.id, cx);
-                    let row_clickable = !is_dialing;
+                    let row_clickable = !is_dialing && !removing;
                     let is_relay = p.transport.is_relay();
                     let is_ssh = matches!(p.transport, Transport::Ssh { .. });
                     let health_key = p.health_key();
@@ -2999,7 +3032,9 @@ impl TukaApp {
                             })
                     };
 
-                    let status_hint = if is_dialing {
+                    let status_hint = if removing {
+                        Some(div().text_xs().child("移除中…").into_any_element())
+                    } else if is_dialing {
                         Some(
                             h_flex()
                                 .flex_shrink_0()
@@ -3100,7 +3135,9 @@ impl TukaApp {
                         .role(Role::ListItem)
                         .aria_position_in_set(i)
                         .aria_size_of_set(total)
-                        .aria_label(if is_dialing {
+                        .aria_label(if removing {
+                            format!("正在移除 {}", p.name)
+                        } else if is_dialing {
                             format!("正在连接 {}", p.name)
                         } else if is_window_open {
                             format!("切换到 {} 窗口", p.name)

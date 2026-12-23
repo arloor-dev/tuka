@@ -8264,6 +8264,7 @@ dependencies = [
  "anyhow",
  "async-channel",
  "block2 0.6.2",
+ "cc",
  "dirs 6.0.0",
  "embed-resource",
  "futures-util",

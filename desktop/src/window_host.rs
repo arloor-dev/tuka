@@ -11,6 +11,7 @@ pub(super) struct Windows {
     pub connected: HashMap<String, Connection>,
     pub pending: HashSet<String>,
     pub dialing: HashSet<String>,
+    pub removing: HashSet<String>,
     pub parked: HashMap<String, WindowReopenState>,
     pub last: String,
     pub error: Option<String>,
@@ -100,6 +101,7 @@ impl Windows {
         self.slots.iter().any(|s| s.key == key)
             || self.pending.contains(key)
             || self.dialing.contains(key)
+            || self.removing.contains(key)
     }
 }
 

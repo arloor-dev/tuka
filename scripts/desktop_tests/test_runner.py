@@ -65,6 +65,8 @@ class Matrix(unittest.TestCase):
                 for v in ('candidate', 'baseline'):
                     self.assertIn(v + '/desktop/Cargo.lock', names)
                     self.assertIn(v + '/desktop/src/main.rs', names)
+                for name in cli['MAC_CLIENT']:
+                    self.assertIn('candidate/' + name, names)
                 self.assertTrue(all(m.isfile() for m in archive))
                 self.assertFalse(any('.env' in p or '/target/' in p for p in names))
         for name in ['desktop/target/debug/tuka', 'desktop/assets/api.key', 'desktop/src/dev.env',

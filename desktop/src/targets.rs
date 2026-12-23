@@ -1,5 +1,5 @@
 use crate::{api::client::ApiClient, sidecar::DaemonEndpoint, ssh_tunnel::Tunnel, target_secrets};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -299,7 +299,10 @@ impl Profile {
             };
             token = tokio::task::spawn_blocking(move || target_secrets::load(&key))
                 .await?
-                .context(missing_msg)?;
+                .map_err(|e| {
+                    let message = target_secrets::load_message(&e, missing_msg);
+                    e.context(message)
+                })?;
         }
         ensure!(
             !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic()),
@@ -357,22 +360,27 @@ impl Profile {
         }
         let is_relay = self.transport.is_relay();
         let key = self.credential_key();
-        let token = match tokio::task::spawn_blocking(move || target_secrets::load(&key)).await {
-            Ok(Ok(token))
-                if !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic()) =>
-            {
+        let token = match tokio::task::spawn_blocking(move || target_secrets::load_for_probe(&key))
+            .await
+        {
+            Ok(Ok(token)) if !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic()) => {
                 token
             }
-            _ => {
+            failure => {
+                let missing = if is_relay {
+                    "未找到已保存的配对凭据，请编辑实例并重新配对"
+                } else {
+                    "未保存凭据，请编辑实例重新填写 Token"
+                };
+                let message = match failure {
+                    Ok(Err(error)) => target_secrets::load_message(&error, missing),
+                    _ => missing,
+                };
                 return TargetHealth {
                     target_key,
                     status: TargetHealthStatus::NeedsAuth,
                     latency_ms: None,
-                    error: Some(if is_relay {
-                        "未找到已保存的配对凭据，请编辑实例并重新配对".into()
-                    } else {
-                        "未保存凭据，请编辑实例重新填写 Token".into()
-                    }),
+                    error: Some(message.into()),
                 };
             }
         };

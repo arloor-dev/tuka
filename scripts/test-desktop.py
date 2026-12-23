@@ -21,8 +21,9 @@ import uuid
 from desktop_tests.suites import plan, SUITES, SCENES
 
 ROOT = Path(__file__).resolve().parents[1]
+MAC_CLIENT = ('desktop/macos/credentials/client.m', 'desktop/macos/credentials/protocol.h')
 INPUTS = ('desktop/Cargo.lock', 'desktop/Cargo.toml', 'desktop/build.rs', 'desktop/tuka.rc',
-          'desktop/src', 'desktop/assets')
+          'desktop/src', 'desktop/assets', *MAC_CLIENT)
 HOSTS = {'macos': 'macmini', 'windows': 'windows'}
 # Keep macmini awake for the entire worker, including builds and gaps between replays.
 # Tie assertions to the command, not a fixed timer or a detached background process.
@@ -38,7 +39,7 @@ def git(*args):
 
 
 def source(path):
-    return (path in INPUTS[:4] or path == 'desktop/src/terminal/LICENSES.txt'
+    return (path in INPUTS[:4] or path in MAC_CLIENT or path == 'desktop/src/terminal/LICENSES.txt'
             or path.startswith('desktop/src/') and path.endswith('.rs')
             or path.startswith('desktop/assets/') and Path(path).suffix in
             {'.svg', '.icns', '.ico', '.rgba', '.png'})
@@ -64,7 +65,9 @@ def package(archive, config):
                 add('candidate/' + name, local(name))
         if config['baseline']:
             ref = config['baseline']
-            tree = git('archive', '--format=tar', ref, '--', *INPUTS)
+            # Older baselines predate the XPC client; archive rejects absent pathspecs.
+            paths = git('ls-tree', '--name-only', '-z', ref, '--', *INPUTS).decode().split('\0')
+            tree = git('archive', '--format=tar', ref, '--', *filter(None, paths))
             with tarfile.open(fileobj=io.BytesIO(tree)) as snapshot:
                 for item in snapshot:
                     if item.isfile() and source(item.name):

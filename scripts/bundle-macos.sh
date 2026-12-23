@@ -351,6 +351,11 @@ cp "$ROOT_DIR/desktop/assets/tuka.icns" "$APP_DIR/Contents/Resources/tuka.icns"
 # macOS TCC attributes Accessibility and Screen Recording to Tuka.app.
 cp "$ROOT_DIR/computer-use/macos/.build/release/mac-ctl" "$APP_DIR/Contents/Helpers/mac-ctl"
 chmod 755 "$APP_DIR/Contents/Helpers/mac-ctl"
+CREDENTIAL_SERVICE="$APP_DIR/Contents/XPCServices/com.arloor.tuka.credentials.xpc"
+TUKA_CODESIGN_HARDENED_RUNTIME="$HARDENED_RUNTIME" \
+  bash "$ROOT_DIR/scripts/build-credential-helper.sh" "$CREDENTIAL_SERVICE" "$SIGN_IDENTITY"
+check_minos "$CREDENTIAL_SERVICE/Contents/MacOS/tuka-credentials" "$MIN_MACOS_VERSION"
+HELPER_CDHASH="$(codesign -dvvv "$CREDENTIAL_SERVICE" 2>&1 | awk -F= '/^CDHash=/{print $2}')"
 cp -R "$ROOT_DIR/builtin-skills" "$APP_DIR/Contents/Resources/builtin-skills"
 printf 'APPL????' > "$APP_DIR/Contents/PkgInfo"
 
@@ -404,9 +409,10 @@ done
 codesign "${CODESIGN_ARGS[@]}" --identifier "com.arloor.tuka.mac-ctl" "$APP_DIR/Contents/Helpers/mac-ctl"
 codesign "${CODESIGN_ARGS[@]}" "$APP_DIR"
 codesign --verify --deep --strict "$APP_DIR"
+test "$HELPER_CDHASH" = "$(codesign -dvvv "$CREDENTIAL_SERVICE" 2>&1 | awk -F= '/^CDHash=/{print $2}')"
 
 # Validate every TCC-relevant executable, including the worker (tukad).
-for signed_path in "$APP_DIR" "$APP_DIR/Contents/MacOS/tukad" "$APP_DIR/Contents/Helpers/mac-ctl"; do
+for signed_path in "$APP_DIR" "$APP_DIR/Contents/MacOS/tukad" "$APP_DIR/Contents/Helpers/mac-ctl" "$CREDENTIAL_SERVICE"; do
   DESIGNATED_REQ="$(codesign -d -r- "$signed_path" 2>&1)"
   if printf '%s\n' "$DESIGNATED_REQ" | grep -q 'cdhash H"'; then
     echo "Error: unstable designated requirement for $signed_path:" >&2

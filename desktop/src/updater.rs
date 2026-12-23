@@ -1870,6 +1870,8 @@ fn macos_app_bundle_has_quarantine(app_bundle: &Path) -> bool {
             "Contents/MacOS/agent-browser",
             "Contents/MacOS/rg",
             "Contents/Helpers/mac-ctl",
+            "Contents/XPCServices/com.arloor.tuka.credentials.xpc",
+            "Contents/XPCServices/com.arloor.tuka.credentials.xpc/Contents/MacOS/tuka-credentials",
         ]
         .into_iter()
         .any(|path| macos_path_has_quarantine(&app_bundle.join(path)))
@@ -3012,6 +3014,15 @@ mod tests {
         assert!(!macos_path_has_quarantine(&tukad));
         assert!(!macos_path_has_quarantine(&mac_ctl));
         assert!(!clear_macos_app_quarantine_if_needed(&app));
+
+        let credentials = app.join(
+            "Contents/XPCServices/com.arloor.tuka.credentials.xpc/Contents/MacOS/tuka-credentials",
+        );
+        std::fs::create_dir_all(credentials.parent().unwrap()).unwrap();
+        std::fs::write(&credentials, b"bin").unwrap();
+        stamp_quarantine(&credentials);
+        assert!(clear_macos_app_quarantine_if_needed(&app));
+        assert!(!macos_path_has_quarantine(&credentials));
 
         let _ = std::fs::remove_dir_all(&temp);
     }
