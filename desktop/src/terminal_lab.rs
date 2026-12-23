@@ -369,20 +369,25 @@ fn drag(
 }
 
 async fn resize_panel(win: WindowHandle<Root>, cx: &mut AsyncApp, follow: bool) {
-    let (list, anchor) = cx
+    let dx = if follow { -60. } else { 42. };
+    let (list, anchor, width) = cx
         .update_window(win.into(), |_, w, cx| {
             let view = app(cx).read(cx);
             let list = view.replay_list().unwrap().clone();
             let anchor = list.logical_scroll_top();
             assert_eq!(list.is_following_tail(), follow);
             let start = view.lab_divider();
-            let end = gpui::point(start.x, start.y + px(if follow { -60. } else { 42. }));
+            let width = view.lab_terminal_width();
+            let end = gpui::point(start.x + px(dx), start.y);
             drag(w, cx, start, end);
-            (list, anchor)
+            (list, anchor, width)
         })
         .unwrap();
     pause(cx, 180).await;
-    phase(win, cx, if follow { "taller" } else { "shorter" });
+    phase(win, cx, if follow { "wider" } else { "narrower" });
+    let delta = cx.update(|cx| f32::from(app(cx).read(cx).lab_terminal_width() - width));
+    // The pointer starts 2 px inside the handle; dragging places its left edge at the pointer.
+    assert!((delta + dx + 2.).abs() < 3., "width changed by {delta}px");
     assert_eq!(list.is_following_tail(), follow);
     if !follow {
         assert_eq!(list.logical_scroll_top(), anchor);
@@ -399,8 +404,11 @@ async fn input(cx: &mut AsyncApp) {
         .unwrap();
     phase(win, cx, "code");
     let s = sessions(cx).remove(0);
-    let (pid, _) = ack(cx, &s, 0).await;
+    let (pid, seq) = ack(cx, &s, 0).await;
     pause(cx, 150).await;
+    let now = ack(cx, &s, 0).await;
+    assert!(now.0 == pid && now.1 > seq);
+    phase(win, cx, "focus-grid");
     cx.update_window(win.into(), |_, w, cx| {
         let grid = app(cx).read(cx).replay_terminal_view();
         assert!(grid.read(cx).focus.is_focused(w));
@@ -439,7 +447,14 @@ async fn input(cx: &mut AsyncApp) {
     pause(cx, 250).await;
     cx.update_window(win.into(), |_, w, cx| click(w, cx))
         .unwrap();
+    pause(cx, 150).await;
+    assert_eq!(ack(cx, &s, 2).await.0, pid);
     phase(win, cx, "preview");
+    cx.update_window(win.into(), |_, w, cx| {
+        w.dispatch_keystroke(gpui::Keystroke::parse("enter").unwrap(), cx);
+    })
+    .unwrap();
+    phase(win, cx, "newline");
     for stage in [
         "cancel",
         "edit",
@@ -450,6 +465,12 @@ async fn input(cx: &mut AsyncApp) {
         "multi",
     ] {
         phase(win, cx, stage);
+        if stage == "multi" {
+            cx.update_window(win.into(), |_, w, cx| {
+                w.dispatch_keystroke(gpui::Keystroke::parse("cmd-enter").unwrap(), cx);
+            })
+            .unwrap();
+        }
         pause(cx, 150).await;
         if stage != "multi" {
             ack(cx, &s, 2).await;
@@ -463,6 +484,10 @@ async fn input(cx: &mut AsyncApp) {
     pause(cx, 120).await;
     cx.update_window(win.into(), |_, w, cx| {
         let grid = app(cx).read(cx).replay_terminal_view();
+        assert!(
+            grid.read(cx).focus.is_focused(w),
+            "paste must return focus to the grid"
+        );
         let row = {
             let lock = s.grid.lock().unwrap();
             let e = lock.as_ref().unwrap();

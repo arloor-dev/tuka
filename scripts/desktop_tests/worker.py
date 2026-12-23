@@ -141,7 +141,8 @@ def replay(binary, case, name, renderer=None):
             if case in PTY_CASES:
                 log.flush()
                 raw = Path(log.name).read_text(encoding='utf8', errors='replace')
-                pids = set(map(int, re.findall(r'^recorder tab=\d+ pid=(\d+) ', raw, re.M)))
+                recorders = set(re.findall(r'^recorder tab=(\d+) pid=(\d+) ', raw, re.M))
+                pids = {int(pid) for _, pid in recorders}
                 deadline = time.monotonic() + 3
                 for pid in sorted(pids):
                     if pid <= 1:
@@ -154,8 +155,12 @@ def replay(binary, case, name, renderer=None):
                         if time.monotonic() >= deadline:
                             raise AssertionError(f'fixture PID {pid} still present')
                         time.sleep(.025)
-                if not proc.returncode and len(pids) != (9 if case == 'pty-input' else 2):
-                    raise AssertionError('missing or changed fixture PID')
+                # Input replaces the first tab, then fills all 16 live slots across groups.
+                expected = 1 + 16 if case == 'pty-input' else 2
+                tabs = {int(tab) for tab, _ in recorders}
+                if not proc.returncode and (tabs != set(range(1, expected + 1)) or
+                                            len(pids) != expected or len(recorders) != expected):
+                    raise AssertionError(f'expected {expected} stable tab/PID pairs, got {sorted(recorders)}')
                 print(f'{case}: recorder PIDs {sorted(pids)} gone', flush=True)
         text = Path(log.name).read_text(encoding='utf8', errors='replace')
         validate(case, proc.returncode, text, macos=not WIN)

@@ -1754,6 +1754,9 @@ async fn drive(
                                 }),
                                 cx,
                             );
+                            // Mount the automatically opened tab before checking preview focus.
+                            w.refresh();
+                            w.draw(cx).clear(cx);
                         }
                         #[cfg(target_os = "macos")]
                         if phase == 2 && std::env::var_os("TUKA_BENCH_AX").is_some() {

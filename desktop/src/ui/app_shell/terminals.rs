@@ -122,10 +122,6 @@ fn tab_title(s: &Session) -> String {
         short
     }
 }
-#[cfg(any(test, all(target_os = "macos", feature = "timeline-bench")))]
-fn height(h: f32, ratio: f32) -> f32 {
-    (h * ratio).clamp(140., (h - 240.).max(140.)).min(h.max(0.))
-}
 impl TukaApp {
     pub(super) fn terminal_source(&self) -> Source {
         (
@@ -796,6 +792,10 @@ impl TukaApp {
                     return;
                 };
                 let opened = match (dir, &self.api.remote) {
+                    #[cfg(feature = "timeline-bench")]
+                    (Some(dir), None) if self.terminal.replay => mgr
+                        .open_local(g.clone(), dir.clone())
+                        .inspect(|s| s.fixture()),
                     (Some(dir), None) if self.api.is_managed_local() => {
                         mgr.open_local(g.clone(), dir.clone())
                     }
@@ -1606,6 +1606,8 @@ impl TukaApp {
         } else {
             self.show_terminal(None, true, w, cx);
         }
+        // Opening a tab normally focuses the grid on its next render. Keep typing in the preview.
+        self.terminal.focus = None;
         self.terminal.drafts[&key].1.focus_handle(cx).focus(w, cx);
         cx.notify()
     }
@@ -1875,6 +1877,8 @@ impl TukaApp {
                     t.terminal.submitting.remove(&eid);
                     cx.notify();
                 }
+                // Removing a focused preview also drops its focus handle.
+                let terminal_focused = t.terminal_focused(w, cx);
                 if result.is_ok()
                     && staged
                     && t.terminal.drafts.get(&key).is_some_and(|(d, e)| {
@@ -1894,7 +1898,7 @@ impl TukaApp {
                 } else if let Some(v) = &t.terminal.view
                     && v.read(cx).session.id == id
                     && !w.has_active_dialog(cx)
-                    && t.terminal_focused(w, cx)
+                    && terminal_focused
                 {
                     v.read(cx).focus.clone().focus(w, cx)
                 }
@@ -1903,13 +1907,6 @@ impl TukaApp {
         .detach()
     }
 }
-#[test]
-fn height_limits() {
-    assert_eq!(height(900., 1. / 3.), 300.);
-    assert_eq!(height(800., 0.9), 560.);
-    assert_eq!(height(90., 0.5), 90.)
-}
-
 #[cfg(feature = "timeline-bench")]
 struct ReplayManager(Rc<RefCell<Manager>>);
 #[cfg(feature = "timeline-bench")]
@@ -1930,7 +1927,7 @@ impl TukaApp {
         let route = Route {
             source: self.terminal_source(),
             group: Group("fixture".into(), project.into()),
-            dirs: vec![],
+            dirs: vec![(project.into(), Some(project.into()))],
         };
         self.apply_terminal_route(Some(route), cx);
     }
@@ -1955,21 +1952,25 @@ impl TukaApp {
         }
         let m = Self::manager(cx).unwrap();
         let key = self.draft_key(&group);
+        let s = m.borrow().active(&group).expect("staged terminal");
         if phase == 1 {
             assert_eq!(
                 self.terminal.drafts[&key].1.read(cx).value().as_ref(),
                 "echo ok\n"
             );
-            assert!(m.borrow().tabs.is_empty());
-            let s = m.borrow_mut().open(group, "fixture".into()).unwrap();
-            s.fixture();
-            self.open_terminal_workbench_tab(s.id, s.name(), cx);
-            self.terminal.focus = Some(s.id);
-            self.terminal.drafts.get_mut(&key).unwrap().0.target = Some(s.id);
-            cx.notify();
+            assert_eq!(m.borrow().tabs.len(), 1);
+            assert_eq!(self.right_wb.active_terminal_tab_id(), Some(s.id));
+            assert_eq!(self.terminal.drafts[&key].0.target, Some(s.id));
+            assert!(self.terminal.drafts[&key].1.focus_handle(cx).is_focused(w));
+            assert!(s.take_fixture_input().is_none());
+            // Deliberately leave the editor for the grid input and accessibility probes.
+            self.replay_terminal_view()
+                .read(cx)
+                .focus
+                .clone()
+                .focus(w, cx);
             return;
         }
-        let s = m.borrow().active(&group).unwrap();
         match phase {
             2 => {
                 assert!(
@@ -2060,6 +2061,9 @@ impl TukaApp {
                     assert_eq!(self.terminal.drafts.contains_key(&key), expected);
                 }
                 let parked = self.terminal.park(cx);
+                assert_eq!(m.borrow().tabs.len(), 1);
+                assert_eq!(self.right_wb.active_terminal_tab_id(), Some(s.id));
+                assert_eq!(self.terminal.drafts[&key].0.target, Some(s.id));
                 self.terminal.drafts.clear();
                 self.terminal.restore(parked, w, cx);
                 assert_eq!(

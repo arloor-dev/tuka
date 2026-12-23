@@ -73,12 +73,12 @@ impl TukaApp {
         self.resolve_terminal_roots(cx);
     }
     pub(crate) fn lab_divider(&self) -> gpui::Point<gpui::Pixels> {
-        let area = self.terminal.area.get();
-        let h = height(
-            f32::from(area.size.height),
-            self.preferences.terminal_height_ratio,
-        );
-        gpui::point(area.center().x, area.bottom() - px(h - 2.))
+        let area = self.right_wb.shell_area.get();
+        let left = area.right() - px(self.right_pane_widths().2);
+        gpui::point(left + px(2.), area.center().y)
+    }
+    pub(crate) fn lab_terminal_width(&self) -> gpui::Pixels {
+        self.terminal.area.get().size.width
     }
     pub(crate) fn lab_phase(&mut self, stage: &str, w: &mut Window, cx: &mut Context<Self>) {
         let m = Self::manager(cx).unwrap();
@@ -163,18 +163,23 @@ impl TukaApp {
                 println!("PASS: PTY routing");
             }
             "code" => {
-                assert!(m.borrow().tabs.is_empty());
+                assert_eq!(m.borrow().tabs.len(), 1);
+                assert_eq!(s().id, 1);
+                assert_eq!(Path::new(s().cwd()), root);
+                assert_eq!(self.right_wb.active_terminal_tab_id(), Some(s().id));
+                assert_eq!(self.terminal.drafts[&key].0.target, Some(s().id));
                 assert_eq!(
                     self.terminal.drafts[&key].1.read(cx).value().as_ref(),
                     "echo ok\n"
                 );
-                self.show_terminal(
-                    Some(self.current_vm.workspace_roots[1].clone()),
-                    true,
-                    w,
-                    cx,
-                );
-                assert_eq!(Path::new(m.borrow().tabs[0].cwd()), home().join("B 中文"));
+            }
+            "focus-grid" => {
+                assert!(self.terminal.drafts[&key].1.focus_handle(cx).is_focused(w));
+                self.replay_terminal_view()
+                    .read(cx)
+                    .focus
+                    .clone()
+                    .focus(w, cx);
             }
             "stale" => {
                 assert!(
@@ -224,8 +229,17 @@ impl TukaApp {
                 assert!(d.source.contains("/other"));
                 assert_eq!(e.read(cx).value().as_ref(), "echo from-tool");
                 assert_eq!(m.borrow().tabs.len(), 1);
-                assert_eq!(Path::new(s().cwd()), home().join("B 中文"));
+                assert_eq!(s().id, 1);
+                assert_eq!(Path::new(s().cwd()), root);
+                assert_eq!(self.right_wb.active_terminal_tab_id(), Some(s().id));
+                assert_eq!(d.target, Some(s().id));
+                assert!(e.focus_handle(cx).is_focused(w));
                 println!("PASS: PTY preview");
+            }
+            "newline" => {
+                let editor = &self.terminal.drafts[&key].1;
+                assert!(editor.focus_handle(cx).is_focused(w));
+                assert_eq!(editor.read(cx).value().as_ref(), "\necho from-tool");
             }
             "resume" => {
                 use gpui::EntityInputHandler;
@@ -235,7 +249,12 @@ impl TukaApp {
                 );
                 self.banner_message = None;
                 self.window_visible = true;
-                self.selected_project = self.terminal.route.as_ref().unwrap().source.0.clone();
+                let project = &self.terminal.route.as_ref().unwrap().source.0;
+                if self.selected_project != *project {
+                    self.selected_project = project.clone();
+                    self.restore_terminal_tabs(cx);
+                    assert_eq!(self.right_wb.active_terminal_tab_id(), Some(s().id));
+                }
                 let key = self.draft_key(&g);
                 self.terminal.drafts.get_mut(&key).unwrap().0.target = Some(s().id);
                 if let Some(v) = &self.terminal.view {
@@ -255,6 +274,11 @@ impl TukaApp {
                 }
                 editor.update(cx, |e, cx| e.set_value(text, w, cx));
                 PASTE_DECISION.set(Some(stage != "cancel"));
+                if stage == "multi" {
+                    editor.focus_handle(cx).focus(w, cx);
+                    // The driver dispatches Cmd+Enter after this entity update returns.
+                    return;
+                }
                 self.paste_terminal(s().id, text.into(), true, w, cx);
                 assert!(PASTE_DECISION.take().is_none());
                 match stage {
@@ -310,6 +334,7 @@ impl TukaApp {
                 println!("PASS: PTY quote-limits");
             }
             "quote" => {
+                assert!(PASTE_DECISION.take().is_none());
                 assert!(self.terminal.drafts.is_empty());
                 println!("PASS: PTY paste");
                 self.quote_terminal(s().id, w, cx);
@@ -370,9 +395,13 @@ impl TukaApp {
                 PASTE_DECISION.set(Some(true));
                 self.paste_terminal(s().id, long_script(), true, w, cx);
                 assert!(PASTE_DECISION.take().is_none());
-                self.terminal.detach(cx);
-                m.borrow_mut().close(s().id);
-                self.show_terminal(None, true, w, cx);
+                self.close_terminal(s().id, w, cx);
+                self.show_terminal(
+                    Some(self.current_vm.workspace_roots[1].clone()),
+                    true,
+                    w,
+                    cx,
+                );
             }
             "replaced" => {
                 assert_eq!(
@@ -381,7 +410,13 @@ impl TukaApp {
                 );
                 assert_eq!(self.terminal.drafts[&key].0.target, Some(s().id));
                 assert!(self.terminal.drafts[&key].1.read(cx).value().as_ref() == long_script());
-                assert_eq!(Path::new(s().cwd()), root);
+                assert_eq!(Path::new(s().cwd()), home().join("B 中文"));
+                assert_eq!(self.right_wb.active_terminal_tab_id(), Some(s().id));
+                assert!(
+                    !self.right_wb.tabs.iter().any(|t| {
+                        matches!(t.kind, WorkbenchTabKind::Terminal { session_id: 1 })
+                    })
+                );
                 self.banner_message = None;
                 println!("PASS: PTY replaced");
             }
@@ -393,6 +428,7 @@ impl TukaApp {
                 let mut m = m.borrow_mut();
                 m.reap();
                 assert_eq!(m.tabs.len(), 2, "Ctrl+Shift+` must open a new tab");
+                assert_eq!(Path::new(s().cwd()), root);
                 let other = home().join("C");
                 let a3 = Group("A".into(), other.to_str().unwrap().into());
                 let c = Group(g.0.clone(), "other-workspace".into());
@@ -423,15 +459,15 @@ impl TukaApp {
                 assert_eq!(m.borrow().tabs.len(), terminal::MAX_LIVE_TABS - 1);
                 println!("PASS: PTY cmd-w");
             }
-            "taller" | "shorter" => {
+            "wider" | "narrower" => {
                 let path = self.preferences_path.as_ref().unwrap();
                 assert!(path.is_file());
-                let ratio = DesktopPreferences::load(path).terminal_height_ratio;
-                assert_eq!(self.preferences.terminal_height_ratio, ratio);
+                let ratio = DesktopPreferences::load(path).right_workbench_ratio;
+                assert_eq!(self.preferences.right_workbench_ratio, ratio);
                 println!("panel {stage} ratio={ratio}");
-                let delta = (ratio - 1. / 3.) * f32::from(self.terminal.area.get().size.height);
-                let expected = if stage == "taller" { 58. } else { 14. };
-                assert!((delta - expected).abs() < 3., "dragged {delta}px");
+                assert!(!self.sidebar_visible);
+                let width = self.last_viewport_width * ratio;
+                assert!((width - self.right_pane_widths().2).abs() < 1.);
             }
             "close" => {
                 self.terminal.detach(cx);

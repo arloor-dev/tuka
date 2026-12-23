@@ -6,7 +6,7 @@
 
 ## 标签与进程
 
-- 拖动顶部边界改变高度；最大化保留侧栏与导航。普通高度比例保存在本实例的桌面偏好中。
+- 左右拖动右侧工作台的左边界调整宽度，松开后将宽度比例保存到本实例的桌面偏好。双击边界恢复默认宽度。
 - 同一实例、相同规范化主目录共享标签。切换任务、项目、收起面板或收到托盘不会结束进程。附加目录启动的标签也属于主目录组。通过「其他终端」查看各组启动目录和状态、关闭后台标签；要操作另一组，请先切回所属项目。
 - 切走工作区时正在显示的终端，切回后会重新显示并沿用原进程，不抢走聊天输入框的焦点。手动收起的面板保持收起；加载期间选中的其他标签也不会被终端替换。
 - 从托盘或 Dock 重开原窗口时，右侧栏会恢复关窗前的展开或收起状态、宽度、标签顺序和选中项。当前工作区未关闭的终端会重新连接原进程。按 `Cmd + T`（Windows `Ctrl + T`）会选中新标签页，原终端仍在标签栏中，不需要再按 `Cmd + J`。完全退出应用后不恢复这些标签。
@@ -18,7 +18,8 @@
 网格聚焦时，`Esc`、`Ctrl+C`、`Ctrl+B`、`Tab` 交给终端；`Shift+PageUp/PageDown/Home/End` 或滚轮查看历史，输入回到底部。双击选词、三击选行，应用接管鼠标时按住 Shift 拖选。macOS 支持 `Cmd+C/V/W/K/A`（复制、粘贴、关闭、清屏、全选）、`Cmd+1..8` / `Cmd+9`（末标签） / `Cmd+Shift+[/]` / `Ctrl+Tab` 切换标签、`Cmd+Shift+L` 引用选区、`Option+Left/Right/Backspace` 按词移动/删除与 `Cmd+Left/Right/Backspace` 行编辑；Windows 支持 `Ctrl+Shift+C/V/W/K/A/L` 与 `Ctrl+Tab` 切换标签；`Cmd+T`（Windows `Ctrl+T` / 终端内 `Ctrl+Shift+T`）打开新的右侧边栏标签页。空闲 Shell 关闭时直接关闭，仅在存在活跃前台子进程或备用屏幕时二次确认。
 
 - 选中文本后点「引用到对话」、使用右键菜单或按 `Cmd+Shift+L`（Windows `Ctrl+Shift+L`）。最多 32 KiB，只追加到当前草稿，不提交。发送前请检查敏感信息。
-- 已结束的 Shell 工具卡片和已闭合的 Shell 代码块可以「发送到终端」。仅打开可编辑预览，不启动 Shell，也不写入。工具的工作目录是提示，不会自动 `cd`。在标签条选择目标；没有标签时先新建。检查目标程序后再按「粘入当前终端」或 `Cmd+Enter`（Windows `Ctrl+Enter`），按 `Esc` 丢弃。编辑器里的 Enter 只是换行。
+- 已完成且未中断的 Shell 工具卡片和已闭合的 Shell 代码块可以「发送到终端」。右侧工作台会复用当前工作区的活动终端；没有活动终端时，在工作区主目录新建一个 Shell。工具的工作目录仅作提示，不会自动 `cd`。
+- **发送只把命令放进可编辑的「待输入」框，不会写入终端。** 焦点留在预览框，按 Enter 换行，按 `Esc` 丢弃。检查目标程序和内容后，点击「粘入当前终端」或按 `Cmd+Enter`（Windows `Ctrl+Enter`）。粘入成功后，焦点从预览框回到终端。
 - 普通粘贴和联动都限制为 64 KiB，移除末尾换行，不附加回车。拒绝危险控制字符；多行和 Tab 需要应用启用括号粘贴，多行另需确认。备用屏幕不接受联动粘入。写失败时先检查是否已部分输入，不要盲目重试。**不追加回车不等于程序不会执行输入**，终端无法判断对面是否空闲或正在要求密码。
 
 ## 在 macOS 内置终端看 Codex 年度回顾
@@ -40,7 +41,7 @@ TERM_PROGRAM=ghostty codex
 自动化入口和范围见[桌面测试](desktop-app-testing.md)。仅在 Mac mini 上复测时，从仓库根目录执行：
 
 ```sh
-python3 scripts/test-desktop.py regression --platform macos --suite unit terminal
+python3 scripts/test-desktop.py regression --platform macos --suite unit terminal terminal-pty
 ```
 
 - `unit` 中的 `macos_system_tui_and_repl` 使用临时 HOME、固定样本和系统自带的 Vim、less、bc，检查首末行跳转、备用屏幕恢复与交互计算。`close_reaps_hup_ignoring_foreground_job` 将忽略 SIGHUP 的程序设为 PTY 独立前台进程组，关闭标签后同时检查会话状态和进程是否消失。这些测试走真实 PTY 与模拟器，不验证屏幕显示。

@@ -466,6 +466,20 @@ fn format_blockquote(selected: &str) -> String {
     out
 }
 
+// Layout and drag ratios must use the same width. The workspace row excludes
+// window insets, so its bounds alone cannot invert the layout calculation.
+fn workbench_width_basis(viewport: f32, sidebar_visible: bool) -> (f32, f32) {
+    let vw = viewport.max(960.0);
+    let sidebar = if vw >= 1600.0 {
+        264.0
+    } else if vw >= 1280.0 {
+        248.0
+    } else {
+        236.0
+    };
+    (sidebar, if sidebar_visible { vw - sidebar } else { vw })
+}
+
 impl TukaApp {
     pub(super) fn active_workbench_supports_quote(&self) -> bool {
         matches!(
@@ -508,33 +522,15 @@ impl TukaApp {
 
     /// Computes responsive `(sidebar_width, overview_drawer_width, workbench_width)`.
     pub(super) fn right_pane_widths(&self) -> (f32, f32, f32) {
-        let vw = self.last_viewport_width.max(960.0);
+        let (sidebar, avail) = workbench_width_basis(self.last_viewport_width, self.sidebar_visible);
         let ratio = self.effective_workbench_ratio();
-        if vw >= 1600.0 {
-            let sidebar = 264.0;
-            let avail = if self.sidebar_visible {
-                (vw - sidebar).max(700.0)
-            } else {
-                vw
-            };
+        if self.last_viewport_width >= 1600.0 {
             let wb = (avail * ratio).clamp(540.0, (avail - 460.0).max(540.0));
             (sidebar, 340.0, wb)
-        } else if vw >= 1280.0 {
-            let sidebar = 248.0;
-            let avail = if self.sidebar_visible {
-                (vw - sidebar).max(600.0)
-            } else {
-                vw
-            };
+        } else if self.last_viewport_width >= 1280.0 {
             let wb = (avail * ratio).clamp(480.0, (avail - 420.0).max(480.0));
             (sidebar, 332.0, wb)
         } else {
-            let sidebar = 236.0;
-            let avail = if self.sidebar_visible {
-                (vw - sidebar).max(600.0)
-            } else {
-                vw
-            };
             let wb = (avail * ratio.max(0.48)).clamp(360.0, (avail - 360.0).max(360.0));
             (sidebar, 320.0, wb)
         }
@@ -3743,9 +3739,12 @@ impl TukaApp {
                                 if this.right_wb.dragging {
                                     let b = this.right_wb.shell_area.get();
                                     if b.size.width > px(0.) {
-                                        let ratio =
-                                            ((b.right() - e.position.x) / b.size.width)
-                                                .clamp(0.30, 0.72);
+                                        let (_, avail) = workbench_width_basis(
+                                            this.last_viewport_width,
+                                            this.sidebar_visible,
+                                        );
+                                        let ratio = ((b.right() - e.position.x) / px(avail))
+                                            .clamp(0.30, 0.72);
                                         this.right_wb.width_ratio = Some(ratio);
                                         cx.notify();
                                     }
@@ -5612,9 +5611,25 @@ impl TukaApp {
 mod tests {
     use super::{
         WorkbenchTab, WorkbenchTabKind, WorkspaceRootCache, markdown_parent_dir,
-        merge_terminal_tabs,
+        merge_terminal_tabs, workbench_width_basis,
     };
     use crate::terminal::{Group, Manager};
+
+    #[test]
+    fn workbench_width_excludes_only_a_visible_sidebar() {
+        for (viewport, sidebar, available) in [
+            (900., 236., 960.),
+            (980., 236., 980.),
+            (1280., 248., 1280.),
+            (1600., 264., 1600.),
+        ] {
+            assert_eq!(workbench_width_basis(viewport, false), (sidebar, available));
+            assert_eq!(
+                workbench_width_basis(viewport, true),
+                (sidebar, available - sidebar)
+            );
+        }
+    }
 
     #[test]
     fn terminal_tabs_follow_the_workspace_and_keep_the_active_shell() {
