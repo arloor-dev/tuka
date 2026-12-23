@@ -7716,18 +7716,16 @@ pub fn render_macos_permissions_content<T: 'static>(
 
     let theme = cx.theme();
     let mut content = v_flex().gap_1();
-    for (pane, key, granted, title) in [
+    for (pane, key, granted) in [
         (
             PermissionPane::Accessibility,
             "accessibility",
             status.accessibility,
-            "辅助功能",
         ),
         (
             PermissionPane::ScreenRecording,
             "screen-recording",
             status.screen_recording,
-            "屏幕录制",
         ),
     ] {
         let color = if granted {
@@ -7749,7 +7747,7 @@ pub fn render_macos_permissions_content<T: 'static>(
                         .items_center()
                         .gap_2()
                         .min_w_0()
-                        .child(div().text_sm().font_medium().child(title))
+                        .child(div().text_sm().font_medium().child(pane.label_zh()))
                         .child(
                             div()
                                 .id(SharedString::from(format!("{id_prefix}-{key}")))

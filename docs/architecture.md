@@ -215,7 +215,7 @@ open /Applications/Tuka.app
   - App、`tukad`（含 worker）与 `mac-ctl` 均保持固定标识符，打包时逐一检查 designated requirement 不依赖构建产物 `cdhash`。重装请沿用同一证书与安装位置，迁移机器时需导出并恢复原签名身份（系统权限仍由 macOS TCC 管理，签名校验不能代替实机授权验证）。
 - **实例凭据（与 TCC 不同）**：自签名应用访问登录钥匙串时，即使证书没变，新主程序的 CDHash 仍可能触发逐条授权。打包版通过 `Contents/XPCServices/com.arloor.tuka.credentials.xpc` 读写原有 `Tuka.instances.*` 条目，不迁移、不导出明文。首次主动连接旧实例时，确认请求方为 `tuka-credentials` 后可选「始终允许」。实例管理的健康探测不弹授权框。未打包的 `cargo run` 仍走原有直接访问路径。
   - XPC 服务随应用按需启动，加入调用方登录会话。双方校验签名标识符和同一张叶证书；桌面端先从已验证的回复取得匿名端点，再发实际请求。服务仅接受符合实例键格式的操作，串行隔离静默读取与交互授权。打包版助手缺失或校验失败不会回退到主程序访问。
-  - `scripts/build-credential-helper.sh` 按服务源码、共享头、固定 plist、架构、部署目标、签名身份和签名模式缓存已签名服务，默认在 `~/Library/Application Support/Tuka/credential-helper/`。不注入桌面版本或构建号，外层签名不重签嵌套服务。缓存命中时校验签名和 CDHash；更换构建机时可迁移该缓存与签名身份。修改服务、换证或丢失缓存后若重建出的 CDHash 改变，旧条目可能需要再次授权。
+  - `scripts/build-credential-helper.sh` 校验仓库中[预编译的未签名服务](local-development.md#macos-预编译依赖)和源码清单，按架构、二进制内容、固定 plist、签名身份和签名模式缓存本机签名的服务，默认在 `~/Library/Application Support/Tuka/credential-helper/`。不注入桌面版本或构建号，外层签名不重签嵌套服务。缓存命中时校验签名和 CDHash；换机需要沿用原签名身份，不依赖迁移该缓存。修改服务、换证或签名工具链变化若导致 CDHash 改变，旧条目可能需要再次授权。
   - 在已有固定签名身份的 Mac 上执行 `caffeinate -diu bash scripts/test-credential-helper.sh`，使用临时签名应用与合成钥匙串条目验证跨版本读取、静默探测、增改删和身份拒绝。普通单测不访问真实实例凭据。
 
 ### Windows 自包含打包与最小 PATH 校验

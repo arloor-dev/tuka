@@ -1,18 +1,23 @@
 #!/usr/bin/env bash
-# Build separately from Cargo and the app's changing version/build metadata.
+# Sign the pinned executable locally. Never recompile it during app packaging.
 set -euo pipefail
 src="$(cd "$(dirname "$0")/../desktop/macos/credentials" && pwd)"
 dest="${1:?destination .xpc}"
 identity="${2:?signing certificate SHA-1}"
 [[ "$identity" =~ ^[0-9a-fA-F]{40}$ ]] || exit 2
 arch="$(uname -m)"
-deployment=14.0
+prebuilt="$src/prebuilt/$arch/tuka-credentials"
+if ! (cd "$src" && shasum -a 256 --strict --check SHA256SUMS >/dev/null); then
+  echo 'Stale XPC helper inputs or binaries. Run: bash scripts/rebuild-macos-prebuilts.sh credentials' >&2
+  exit 1
+fi
+xcrun lipo -verify_arch "$arch" "$prebuilt"
 id=com.arloor.tuka.credentials
 exe=Contents/MacOS/tuka-credentials
 cache="${TUKA_CREDENTIAL_CACHE:-$HOME/Library/Application Support/Tuka/credential-helper}"
 inputs="$(cd "$src" && {
-  printf '%s\n' "$arch" "$deployment" "$identity" "${TUKA_CODESIGN_HARDENED_RUNTIME:-0}"
-  shasum -a 256 service.m protocol.h Info.plist
+  printf '%s\n' "$arch" "$identity" "${TUKA_CODESIGN_HARDENED_RUNTIME:-0}"
+  shasum -a 256 "prebuilt/$arch/tuka-credentials" Info.plist
 } | shasum -a 256 | awk '{print $1}')"
 dir="$cache/$inputs"
 requirement="identifier \"$id\" and certificate leaf = H\"$identity\""
@@ -38,8 +43,7 @@ if [[ ! -d "$dir" ]]; then
   bundle="$tmp/$id.xpc"
   mkdir -p "$bundle/Contents/MacOS"
   cp "$src/Info.plist" "$bundle/Contents/"
-  xcrun clang -arch "$arch" -mmacosx-version-min="$deployment" -Os -fobjc-arc \
-    -framework Security -framework Foundation "$src/service.m" -o "$bundle/$exe"
+  install -m 755 "$prebuilt" "$bundle/$exe"
   args=(--force --sign "$identity" --options runtime)
   if [[ -n "${TUKA_CODESIGN_KEYCHAIN:-}" ]]; then args+=(--keychain "$TUKA_CODESIGN_KEYCHAIN"); fi
   if [[ "${TUKA_CODESIGN_HARDENED_RUNTIME:-0}" == 1 ]]; then
@@ -51,7 +55,7 @@ if [[ ! -d "$dir" ]]; then
   cdhash "$bundle" > "$tmp/cdhash"
   verify "$bundle" "$(cat "$tmp/cdhash")"
   mv "$tmp" "$dir"
-  echo "Built new credential helper; existing items may require one authorization each."
+  echo "Signed prebuilt credential helper."
 fi
 
 # Only ship the verified executable, seal and source plist, never arbitrary

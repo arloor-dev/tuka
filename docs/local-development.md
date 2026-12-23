@@ -11,7 +11,7 @@
 | 模块 | 必备工具 | 说明 |
 | --- | --- | --- |
 | `daemon/` | [Go 1.26.12+](../daemon/go.mod) | 本地/无头引擎，零外部数据库依赖（SQLite WAL） |
-| `desktop/` | Rust stable + Cargo | Windows 需 MSVC 工具链；macOS 需 Xcode Command Line Tools |
+| `desktop/` | Rust stable + Cargo | Windows 需 MSVC 工具链；macOS 需 Command Line Tools（含 Swift 工具链和 macOS SDK） |
 | `android-bff/` | Rust stable + Cargo | `.cargo/config.toml` 默认开启 `SQLX_OFFLINE=true`，无 MySQL 也可编译测试 |
 | `web/` | Node.js 26+ / npm | React Router 7 + Vite 6 + Tailwind CSS 4 |
 | `android/` | JDK 17 + Android SDK (API 36) + adb | 在 `android/local.properties` 配置 `sdk.dir` |
@@ -37,6 +37,26 @@ chmod +x scripts/dev.sh
 - 桌面端自动通过随机空闲 Loopback 端口 + stdin 32 字节 Bearer Token 托管 `tukad`。
 - 并行调试多实例时，可设置 `TUKA_DATA_DIR` 指向临时目录（或 `TUKA_ALLOW_MULTI_INSTANCE=1`）。
 - 桌面端可在「设置 → 远程访问」开启远程监听并展示 `tuka://connect?...` 二维码，供 Android 或 Web 端扫码直连本机 `tukad`。
+
+### macOS 预编译依赖
+
+`desktop/macos/{permissions,credentials}/prebuilt/` 随 Git 分发 `arm64` 和 `x86_64` 产物。普通构建校验各自的 `SHA256SUMS`，不解析 PermissionFlow 的 SwiftPM 依赖、不编译 SwiftUI 或 XPC 服务。`mac-ctl` 和主程序内的 XPC 客户端 `client.m` 仍从源码构建。
+
+PermissionFlow 及其 Swift 桥接静态链接进桌面主进程；本地化资源和许可随包放进 `Contents/Resources`。只在运行 `.app` 时显示授权浮窗，裸 `cargo run` 只跳转系统设置。Tuka 保留真实权限检查、签名冲突处理、撤销和重启。
+
+仅在对应源码或锁定依赖变更时，从仓库根目录重建对应组件，核对差异后将源码、清单与产物一并提交：
+
+```bash
+# 修改 Package.swift 后先在 desktop/macos/permissions 更新 Package.resolved。
+# 生成静态库需要 Swift 6.1+ 和 SwiftUI 宏；独立 CLT 27 可用已安装的 macOS 26 SDK。
+bash scripts/rebuild-macos-prebuilts.sh permissions
+
+# 只在修改 XPC 服务、协议或 plist 时执行。重编可能让旧钥匙串条目重新要求授权。
+bash scripts/rebuild-macos-prebuilts.sh credentials
+caffeinate -diu bash scripts/test-credential-helper.sh
+```
+
+XPC 只入库未签名的 Mach-O，签名私钥和缓存留在构建机。首份 arm64 基线来自已核验签名的 `fab389b` 构建（SDK 15.5），在副本上去掉签名以保留原始机器码；不要为了换机或升级 SDK 重建它。换机仍需迁移原签名身份，详见[架构说明](architecture.md)。
 
 ### GPUI 依赖与离线 UI 回归
 

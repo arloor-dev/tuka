@@ -21,9 +21,16 @@ import uuid
 from desktop_tests.suites import plan, SUITES, SCENES
 
 ROOT = Path(__file__).resolve().parents[1]
-MAC_CLIENT = ('desktop/macos/credentials/client.m', 'desktop/macos/credentials/protocol.h')
+PERMISSIONS = 'desktop/macos/permissions/'
+PF_BUNDLE = PERMISSIONS + 'prebuilt/PermissionFlow_PermissionFlow.bundle/Contents/'
+MAC_CLIENT = ('desktop/macos/credentials/client.m', 'desktop/macos/credentials/protocol.h',
+              PERMISSIONS + 'Package.swift', PERMISSIONS + 'Package.resolved',
+              PERMISSIONS + 'build.sh', PERMISSIONS + 'Sources/Bridge.swift',
+              PERMISSIONS + 'SHA256SUMS', PERMISSIONS + 'prebuilt/PermissionFlow-LICENSE.txt',
+              PERMISSIONS + 'prebuilt/arm64/libTukaPermissions.a',
+              PERMISSIONS + 'prebuilt/x86_64/libTukaPermissions.a', PF_BUNDLE + 'Info.plist')
 INPUTS = ('desktop/Cargo.lock', 'desktop/Cargo.toml', 'desktop/build.rs', 'desktop/tuka.rc',
-          'desktop/src', 'desktop/assets', 'desktop/terminal_libs.py', *MAC_CLIENT)
+          'desktop/src', 'desktop/assets', 'desktop/terminal_libs.py', *MAC_CLIENT, PF_BUNDLE + 'Resources')
 HOSTS = {'macos': 'macmini', 'windows': 'windows'}
 # Keep macmini awake for the entire worker, including builds and gaps between replays.
 # Tie assertions to the command, not a fixed timer or a detached background process.
@@ -40,6 +47,7 @@ def git(*args):
 
 def source(path):
     return (path in INPUTS[:4] or path in ('desktop/src/terminal/ghostty/bridge.c', 'desktop/terminal_libs.py') or path in MAC_CLIENT or path == 'desktop/src/terminal/LICENSES.txt'
+            or path.startswith(PF_BUNDLE + 'Resources/') and path.endswith('.lproj/Localizable.strings')
             or path.startswith('desktop/src/') and path.endswith('.rs')
             or path.startswith('desktop/assets/') and Path(path).suffix in
             {'.svg', '.icns', '.ico', '.rgba', '.png'})

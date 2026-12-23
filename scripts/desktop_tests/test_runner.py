@@ -67,6 +67,8 @@ class Matrix(unittest.TestCase):
                     self.assertIn(v + '/desktop/src/main.rs', names)
                 for name in cli['MAC_CLIENT']:
                     self.assertIn('candidate/' + name, names)
+                self.assertIn('candidate/' + cli['PF_BUNDLE'] + 'Resources/zh-Hans.lproj/Localizable.strings', names)
+                self.assertFalse(any('/credentials/prebuilt/' in p for p in names))
                 self.assertTrue(all(m.isfile() for m in archive))
                 self.assertFalse(any('.env' in p or '/target/' in p for p in names))
         for name in ['desktop/target/debug/tuka', 'desktop/assets/api.key', 'desktop/src/dev.env',

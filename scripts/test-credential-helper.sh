@@ -44,6 +44,8 @@ EOF
   grep -q '1 passed' "$tmp/result"
 }
 run create com.arloor.tuka
+# Simulate the same signing identity on another machine with an empty cache.
+export TUKA_CREDENTIAL_CACHE="$tmp/fresh-cache"
 run upgrade com.arloor.tuka
 run denied com.arloor.tuka.wrong
 run wrong-service com.arloor.tuka
