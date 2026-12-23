@@ -163,7 +163,7 @@ mod unix {
             }
             self.master
                 .process_group_leader()
-                .is_some_and(|g| g > 1 && g != self.pid)
+                .is_none_or(|g| g <= 1 || g != self.pid)
         }
         pub fn terminate(&mut self, force: bool) {
             if self.done {

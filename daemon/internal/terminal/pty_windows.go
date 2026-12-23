@@ -186,7 +186,7 @@ func (p *process) HasForegroundJob() bool {
 	}
 	err := windows.QueryInformationJobObject(p.job, windows.JobObjectBasicAccountingInformation,
 		uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info)), nil)
-	return err == nil && info.ActiveProcesses > 1
+	return err != nil || info.ActiveProcesses != 1
 }
 
 func (p *process) Terminate(bool) { _ = windows.TerminateJobObject(p.job, 1) }

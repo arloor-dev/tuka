@@ -139,7 +139,8 @@ func TestTerminalAccessAndLimits(t *testing.T) {
 	}
 	call("POST", "terminals", relay, terminalCreate, 201)
 	checkCaps(relay, true, true)
-	for i := 1; i < terminal.MaxPerWorkspace; i++ {
+	// Two scoped terminals and one relay terminal already occupy three slots.
+	for i := 3; i < terminal.MaxLive; i++ {
 		call("POST", "terminals", direct, withCwd(subdir), 201)
 	}
 	call("POST", "terminals", direct, terminalCreate, 429)
@@ -147,7 +148,7 @@ func TestTerminalAccessAndLimits(t *testing.T) {
 		Terminals []terminal.Info
 		Limits    struct{ MaxLive, MaxPerWorkspace int }
 	}
-	if json.Unmarshal(call("GET", "terminals", direct, "", 200), &list) != nil || len(list.Terminals) != 10 || list.Limits.MaxPerWorkspace != 8 || list.Limits.MaxLive != 16 {
+	if json.Unmarshal(call("GET", "terminals", direct, "", 200), &list) != nil || len(list.Terminals) != terminal.MaxLive || list.Limits.MaxPerWorkspace != terminal.MaxLive || list.Limits.MaxLive != terminal.MaxLive {
 		t.Fatal("wrong terminal list")
 	}
 	for _, enabled := range []bool{false, true} {
@@ -434,7 +435,7 @@ func TestDirectTerminalTokenRotation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	term, err := s.cfg.Terminals.Create(root, root, "instance", terminal.Size{Cols: 80, Rows: 24})
+	term, err := s.cfg.Terminals.Create(root, "instance", terminal.Size{Cols: 80, Rows: 24})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -522,7 +523,7 @@ func TestTerminalReplayAfterDetachedExit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	term, err := m.Create(root, root, "instance", terminal.Size{Cols: 80, Rows: 24})
+	term, err := m.Create(root, "instance", terminal.Size{Cols: 80, Rows: 24})
 	if err != nil {
 		t.Fatal(err)
 	}

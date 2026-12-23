@@ -57,7 +57,11 @@ impl Panel {
             .collect()
     }
     pub(super) fn restore(&mut self, drafts: Drafts, w: &mut Window, cx: &mut Context<TukaApp>) {
-        for (k, d) in drafts {
+        let manager = TukaApp::manager(cx);
+        for (k, mut d) in drafts {
+            d.target = d.target.filter(|id| manager.as_ref().is_some_and(|m| {
+                m.borrow().get(*id).is_some_and(|s| !s.closed())
+            }));
             self.insert(k, d, w, cx)
         }
     }
@@ -281,6 +285,43 @@ impl TukaApp {
         cx.try_global::<MainWindowHost>()
             .map(|h| h.terminals.clone())
     }
+    pub(crate) fn visible_terminal_id(&self) -> Option<u64> {
+        if self.window_visible && self.active_page == ActivePage::Chat && self.right_wb.workbench_open {
+            self.right_wb.active_terminal_tab_id()
+        } else {
+            None
+        }
+    }
+
+    // Background cleanup must not move focus or reopen a collapsed workbench.
+    pub(crate) fn prune_closed_terminals(&mut self, cx: &mut Context<Self>) {
+        let Some(manager) = Self::manager(cx) else { return };
+        let manager = manager.borrow();
+        let open = |id: u64| manager.get(id).is_some_and(|s| !s.closed());
+        for (draft, _) in self.terminal.drafts.values_mut() {
+            draft.target = draft.target.filter(|id| open(*id));
+        }
+        let wb = &mut self.right_wb;
+        let len = wb.tabs.len();
+        wb.tabs.retain(|tab| match tab.kind {
+            right_workbench::WorkbenchTabKind::Terminal { session_id } => open(session_id),
+            _ => true,
+        });
+        if wb.tabs.len() != len {
+            if wb.active_tab().is_none() {
+                wb.active_tab_id = wb.tabs.first().map(|t| t.id.clone());
+                self.terminal.detach(cx);
+                self.terminal.focus = None;
+            }
+            if wb.tabs.is_empty() {
+                wb.workbench_open = false;
+                wb.workbench_expanded = false;
+                self.sync_inspector_visible_compat();
+            }
+            cx.notify();
+        }
+    }
+
     pub(super) fn live_terminals(cx: &App) -> bool {
         Self::manager(cx).is_some_and(|m| m.borrow().live())
     }
@@ -480,11 +521,6 @@ impl TukaApp {
         let k = &e.keystroke;
         let mods = k.modifiers;
         let key = k.key.as_str();
-        if mods.control && !mods.platform && !mods.alt && key == "tab" {
-            self.switch_terminal_tab(if mods.shift { -1 } else { 1 }, cx);
-            cx.stop_propagation();
-            return;
-        }
         if key == "escape" && self.terminal.manage {
             self.terminal.manage = false;
             cx.stop_propagation();
@@ -492,44 +528,30 @@ impl TukaApp {
             return;
         }
         let is_mac = cfg!(target_os = "macos");
-        let handled = if is_mac && mods.platform && !mods.control && !mods.alt {
-            if mods.shift || matches!(key, "{" | "}") {
-                match key {
-                    "[" | "{" => {
-                        self.switch_terminal_tab(-1, cx);
-                        true
+        let handled = if is_mac && mods.platform && !mods.control && !mods.alt && !mods.shift {
+            match key {
+                "w" => {
+                    if let Some(id) = self.active_terminal_id(cx) {
+                        self.close_terminal(id, w, cx);
                     }
-                    "]" | "}" => {
-                        self.switch_terminal_tab(1, cx);
-                        true
-                    }
-                    _ => false,
+                    true
                 }
-            } else {
-                match key {
-                    "w" => {
-                        if let Some(id) = self.active_terminal_id(cx) {
-                            self.close_terminal(id, w, cx);
-                        }
-                        true
+                "k" => {
+                    if let Some(s) = self.active_terminal_session(cx) {
+                        s.clear_screen_and_history();
                     }
-                    "k" => {
-                        if let Some(s) = self.active_terminal_session(cx) {
-                            s.clear_screen_and_history();
-                        }
-                        true
-                    }
-                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" => {
-                        let idx = (key.as_bytes()[0] - b'1') as usize;
-                        self.select_terminal_tab(idx, cx);
-                        true
-                    }
-                    "9" => {
-                        self.select_terminal_tab(usize::MAX, cx);
-                        true
-                    }
-                    _ => false,
+                    true
                 }
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" => {
+                    let idx = (key.as_bytes()[0] - b'1') as usize;
+                    self.select_terminal_tab(idx, cx);
+                    true
+                }
+                "9" => {
+                    self.select_terminal_tab(usize::MAX, cx);
+                    true
+                }
+                _ => false,
             }
         } else if !is_mac && mods.control && mods.shift && !mods.alt && !mods.platform {
             match key {
@@ -598,41 +620,6 @@ impl TukaApp {
         if let Some((id, title)) = picked {
             self.open_terminal_workbench_tab(id, title, cx);
         }
-    }
-    fn switch_terminal_tab(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let (Some(m), Ok(r)) = (Self::manager(cx), self.route()) else {
-            return;
-        };
-        let g = r.group.clone();
-        let key = self.draft_key(&g);
-        let picked = {
-            let mut m = m.borrow_mut();
-            let group_tabs: Vec<Arc<Session>> = m
-                .tabs
-                .iter()
-                .filter(|s| s.group == g && !s.closed())
-                .cloned()
-                .collect();
-            if group_tabs.len() <= 1 {
-                return;
-            }
-            let cur = m
-                .layouts
-                .get(&g)
-                .and_then(|l| l.active)
-                .and_then(|active| group_tabs.iter().position(|s| s.id == active))
-                .unwrap_or(0);
-            let next = (cur as isize + delta).rem_euclid(group_tabs.len() as isize) as usize;
-            let s = &group_tabs[next];
-            let id = s.id;
-            let title = tab_display_label(s);
-            m.layouts.entry(g).or_default().active = Some(id);
-            if let Some((d, _)) = self.terminal.drafts.get_mut(&key) {
-                d.target = Some(id);
-            }
-            (id, title)
-        };
-        self.open_terminal_workbench_tab(picked.0, picked.1, cx);
     }
     #[allow(dead_code)]
     pub(super) fn terminal_toggle(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -915,6 +902,8 @@ impl TukaApp {
 
         if let Some((sid, title)) = opened_session {
             self.open_terminal_workbench_tab(sid, title, cx);
+            // Opening a tab at capacity may have evicted an old exit screen.
+            self.prune_closed_terminals(cx);
         }
         cx.notify()
     }
@@ -1010,11 +999,6 @@ impl TukaApp {
             Command::SelectTab(index) => {
                 w.defer(cx, move |_, cx| {
                     let _ = owner.update(cx, |t, cx| t.select_terminal_tab(index, cx));
-                });
-            }
-            Command::SwitchTab(delta) => {
-                w.defer(cx, move |_, cx| {
-                    let _ = owner.update(cx, |t, cx| t.switch_terminal_tab(delta, cx));
                 });
             }
             Command::Quote => self.quote_terminal(id, w, cx),
@@ -2009,6 +1993,40 @@ impl TukaApp {
             dirs: vec![(project.into(), Some(project.into()))],
         };
         self.apply_terminal_route(Some(route), cx);
+    }
+    pub(crate) fn verify_workbench_tab_switching(app: &Entity<Self>, w: &mut Window, cx: &mut App) {
+        use right_workbench::WorkbenchTabKind::{Context, NewTab, Terminal};
+
+        let session_id = app.read(cx).right_wb.active_terminal_tab_id().unwrap();
+        app.update(cx, |t, cx| {
+            t.open_context_workbench_tab(cx);
+            t.open_new_workbench_tab(w, cx);
+        });
+        w.refresh();
+        w.draw(cx).clear(cx);
+        for (key, expected) in [
+            ("ctrl-tab", Terminal { session_id }),
+            ("ctrl-shift-tab", NewTab),
+            ("ctrl-shift-tab", Context),
+            ("ctrl-shift-tab", Terminal { session_id }),
+            ("ctrl-tab", Context),
+            ("ctrl-tab", NewTab),
+        ] {
+            w.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx);
+            w.refresh();
+            w.draw(cx).clear(cx);
+            let t = app.read(cx);
+            assert_eq!(t.right_wb.active_tab().unwrap().kind, expected, "{key}");
+            if matches!(expected, Terminal { .. }) {
+                assert!(t.replay_terminal_view().read(cx).focus.is_focused(w));
+            }
+        }
+        app.update(cx, |t, cx| {
+            t.close_active_workbench_tab(w, cx);
+            t.close_active_workbench_tab(w, cx);
+        });
+        w.refresh();
+        w.draw(cx).clear(cx);
     }
     pub(crate) fn verify_terminal(&mut self, phase: u8, w: &mut Window, cx: &mut Context<Self>) {
         let group = Group("fixture".into(), "workspace-a".into());

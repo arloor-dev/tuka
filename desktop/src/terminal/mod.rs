@@ -10,7 +10,6 @@ pub use session::{Session, Status};
 pub use shell::directory;
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
-pub const MAX_TABS_PER_GROUP: usize = 8;
 pub const MAX_LIVE_TABS: usize = 16;
 pub const MAX_TOTAL_TABS: usize = 32;
 
@@ -134,32 +133,6 @@ impl Manager {
         {
             return Err("当前实例最多 16 个运行中终端，请在全部终端中关闭标签");
         }
-        let group_live = self
-            .tabs
-            .iter()
-            .filter(|t| t.group == group && !t.closed() && t.status().live())
-            .count();
-        if group_live >= MAX_TABS_PER_GROUP {
-            return Err("当前工作区最多 8 个运行中终端，请先关闭标签");
-        }
-        // Exited/failed tabs do not block new live tabs; evict oldest exited tab when slot cap is reached.
-        while self
-            .tabs
-            .iter()
-            .filter(|t| t.group == group && !t.closed())
-            .count()
-            >= MAX_TABS_PER_GROUP
-        {
-            let Some(evict_id) = self
-                .tabs
-                .iter()
-                .find(|t| t.group == group && !t.closed() && !t.status().live())
-                .map(|t| t.id)
-            else {
-                break;
-            };
-            self.close(evict_id);
-        }
         while self.tabs.iter().filter(in_instance).count() >= MAX_TOTAL_TABS {
             let Some(evict_id) = self
                 .tabs
@@ -183,20 +156,38 @@ impl Manager {
     pub fn close(&mut self, id: u64) {
         if let Some(s) = self.get(id) {
             s.close();
-            let layout = self.layouts.entry(s.group.clone()).or_default();
-            if layout.active == Some(id) {
-                layout.active = self
-                    .tabs
-                    .iter()
-                    .rev()
-                    .find(|t| t.group == s.group && !t.closed())
-                    .map(|t| t.id);
-                if layout.active.is_none() {
-                    *layout = Layout::default()
-                }
-            }
+            self.remove_from_layout(&s);
         }
         self.reap()
+    }
+    pub fn close_idle(&mut self, visible: &[u64]) -> bool {
+        let now = std::time::Instant::now();
+        let closed: Vec<_> = self
+            .tabs
+            .iter()
+            .filter(|s| s.close_if_idle(now, visible.contains(&s.id)))
+            .cloned()
+            .collect();
+        for s in &closed {
+            self.remove_from_layout(s);
+        }
+        self.reap();
+        !closed.is_empty()
+    }
+    fn remove_from_layout(&mut self, s: &Session) {
+        let id = s.id;
+        let layout = self.layouts.entry(s.group.clone()).or_default();
+        if layout.active == Some(id) {
+            layout.active = self
+                .tabs
+                .iter()
+                .rev()
+                .find(|t| t.group == s.group && !t.closed())
+                .map(|t| t.id);
+            if layout.active.is_none() {
+                *layout = Layout::default()
+            }
+        }
     }
     pub fn reap(&mut self) {
         self.tabs.retain(|t| !t.finished_closing())
@@ -222,19 +213,13 @@ fn isolation() {
     let mut m = Manager::default();
     let a = Group("a".into(), "/".into());
     let b = Group("a".into(), "/b".into());
-    let c = Group("a".into(), "/c".into());
-    // Per-workspace limit is MAX_TABS_PER_GROUP (8).
-    for _ in 0..MAX_TABS_PER_GROUP {
+    for _ in 0..MAX_LIVE_TABS {
         m.open(a.clone(), "/".into()).unwrap();
     }
     assert!(m.active(&b).is_none());
     assert!(m.open(a.clone(), "/".into()).is_err());
-    // Another workspace can still open up to MAX_LIVE_TABS (16) on this instance.
-    for _ in 0..(MAX_LIVE_TABS - MAX_TABS_PER_GROUP) {
-        m.open(b.clone(), "/".into()).unwrap();
-    }
     assert_eq!(m.live_count(), MAX_LIVE_TABS);
-    assert!(m.open(c.clone(), "/".into()).is_err());
+    assert!(m.open(b.clone(), "/".into()).is_err());
     let other = Group("other".into(), "/".into());
     let tab = m.open(other.clone(), "/".into()).unwrap();
     assert!(m.has_live_for_instance("other"));
@@ -242,10 +227,10 @@ fn isolation() {
     assert!(tab.closed() && !m.layouts.contains_key(&other));
     assert!(!m.has_live_for_instance("other"));
     assert_eq!(m.live_counts(), (16, 0));
-    m.close(8);
-    m.close(8);
-    assert_eq!(m.active(&a).unwrap().id, 7);
-    assert_eq!(m.open(c, "/".into()).unwrap().id, 18);
+    m.close(16);
+    m.close(16);
+    assert_eq!(m.active(&a).unwrap().id, 15);
+    assert_eq!(m.open(b, "/".into()).unwrap().id, 18);
     m.shutdown();
     assert!(!m.live());
     assert!(m.open(a, "/".into()).is_err())
@@ -254,17 +239,17 @@ fn isolation() {
 fn exited_tabs_do_not_block_and_auto_evict() {
     let mut m = Manager::default();
     let a = Group("a".into(), "/".into());
-    for _ in 0..MAX_TABS_PER_GROUP {
-        m.open(a.clone(), "/".into()).unwrap();
+    for _ in 0..MAX_TOTAL_TABS {
+        m.open(a.clone(), "/".into())
+            .unwrap()
+            .mark_exited_for_test(0);
     }
-    assert!(m.open(a.clone(), "/".into()).is_err());
-    // Mark oldest tab exited without closing it; opening a new tab should evict it and succeed.
-    m.tabs[0].mark_exited_for_test(0);
-    assert_eq!(m.live_count(), MAX_TABS_PER_GROUP - 1);
-    let fresh = m.open(a.clone(), "/".into()).unwrap();
-    assert_eq!(fresh.id, (MAX_TABS_PER_GROUP + 1) as u64);
+    assert_eq!(m.live_count(), 0);
+    assert_eq!(m.tabs.len(), MAX_TOTAL_TABS);
+    let fresh = m.open(a, "/".into()).unwrap();
+    assert_eq!(fresh.id, (MAX_TOTAL_TABS + 1) as u64);
     assert!(m.get(1).is_none());
-    assert_eq!(m.tabs.len(), MAX_TABS_PER_GROUP);
+    assert_eq!(m.tabs.len(), MAX_TOTAL_TABS);
     m.shutdown();
 }
 

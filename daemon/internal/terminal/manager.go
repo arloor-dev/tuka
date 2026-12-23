@@ -17,7 +17,6 @@ import (
 
 const (
 	MaxLive         = 16
-	MaxPerWorkspace = 8
 	MaxInput        = 65548
 	ShutdownTimeout = 1500 * time.Millisecond
 )
@@ -91,8 +90,7 @@ func (m *Manager) Enable() {
 	m.mu.Unlock()
 }
 
-// Create groups subdirectories by the authorized workspace root, not by cwd.
-func (m *Manager) Create(root, cwd, client string, size Size) (*Session, error) {
+func (m *Manager) Create(cwd, client string, size Size) (*Session, error) {
 	if !size.Valid() || !filepath.IsAbs(cwd) {
 		return nil, os.ErrInvalid
 	}
@@ -115,9 +113,6 @@ func (m *Manager) Create(root, cwd, client string, size Size) (*Session, error) 
 	if !filepath.IsAbs(command[0]) {
 		return nil, os.ErrInvalid
 	}
-	if runtime.GOOS == "windows" {
-		root = strings.ToLower(root)
-	}
 
 	// Serialize admission and spawn with shutdown so a concurrent disable
 	// cannot miss a child that has started but isn't registered yet.
@@ -127,15 +122,6 @@ func (m *Manager) Create(root, cwd, client string, size Size) (*Session, error) 
 		return nil, ErrDisabled
 	}
 	if len(m.live) >= MaxLive {
-		return nil, ErrLimit
-	}
-	count := 0
-	for _, s := range m.live {
-		if s.root == root {
-			count++
-		}
-	}
-	if count >= MaxPerWorkspace {
 		return nil, ErrLimit
 	}
 	resolved, err := filepath.EvalSymlinks(cwd)
@@ -153,7 +139,6 @@ func (m *Manager) Create(root, cwd, client string, size Size) (*Session, error) 
 
 	id := uuid.NewString()
 	s := &Session{
-		root:      root,
 		proc:      p,
 		detachTTL: m.opts.DetachTTL,
 		done:      make(chan struct{}),

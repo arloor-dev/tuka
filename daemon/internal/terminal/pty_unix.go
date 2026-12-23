@@ -91,7 +91,8 @@ func (p *process) foregroundGroup() int {
 
 func (p *process) HasForegroundJob() bool {
 	group := p.foregroundGroup()
-	return group != 0 && group != p.cmd.Process.Pid
+	// Unknown foreground ownership must not make a shell eligible for idle closure.
+	return group == 0 || group != p.cmd.Process.Pid
 }
 
 func (p *process) Terminate(force bool) {

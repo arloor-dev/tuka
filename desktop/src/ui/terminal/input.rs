@@ -105,12 +105,6 @@ impl View {
             return;
         }
         let mode = self.session.mode().unwrap_or_default().0;
-        // Cross-platform Ctrl+Tab / Ctrl+Shift+Tab switches terminal tabs
-        if mods.control && !mods.platform && !mods.alt && key == "tab" {
-            (self.dispatch)(Command::SwitchTab(if mods.shift { -1 } else { 1 }), w, cx);
-            cx.stop_propagation();
-            return;
-        }
         // Shift + PageUp/PageDown/Home/End scrolls scrollback history outside alt-screen
         if mods.shift
             && !mods.control
@@ -134,24 +128,11 @@ impl View {
         }
         if cfg!(target_os = "macos") && mods.platform && !mods.control && !mods.alt {
             if mods.shift || matches!(key, "{" | "}") {
-                match key {
-                    "[" | "{" => {
-                        (self.dispatch)(Command::SwitchTab(-1), w, cx);
-                        cx.stop_propagation();
-                        return;
-                    }
-                    "]" | "}" => {
-                        (self.dispatch)(Command::SwitchTab(1), w, cx);
-                        cx.stop_propagation();
-                        return;
-                    }
-                    "l" => {
-                        (self.dispatch)(Command::Quote, w, cx);
-                        cx.stop_propagation();
-                        return;
-                    }
-                    _ => return,
+                if key == "l" {
+                    (self.dispatch)(Command::Quote, w, cx);
+                    cx.stop_propagation();
                 }
+                return;
             }
             match key {
                 "c" => self.copy(cx),

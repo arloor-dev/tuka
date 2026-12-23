@@ -51,7 +51,8 @@ func (s *Server) terminalRequest(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, 200, map[string]any{
 			"terminals": m.List(),
-			"limits":    map[string]int{"maxLive": terminal.MaxLive, "maxPerWorkspace": terminal.MaxPerWorkspace},
+			// Keep the legacy field. One workspace can use the entire instance quota.
+			"limits": map[string]int{"maxLive": terminal.MaxLive, "maxPerWorkspace": terminal.MaxLive},
 		})
 		return
 	}
@@ -134,14 +135,14 @@ func (s *Server) createTerminal(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	var root string
+	authorized := false
 	for _, candidate := range roots {
 		if resolved, err := workspace.BrowseRoot(candidate, denied); err == nil && workspace.Within(resolved, cwd) {
-			root = resolved
+			authorized = true
 			break
 		}
 	}
-	if root == "" {
+	if !authorized {
 		writeError(w, 403, "forbidden", "终端目录不在当前工作区内")
 		return
 	}
@@ -151,7 +152,7 @@ func (s *Server) createTerminal(w http.ResponseWriter, r *http.Request) {
 	} else if directManagement(r) {
 		client = "instance"
 	}
-	session, err := s.cfg.Terminals.Create(root, cwd, client, input.Size)
+	session, err := s.cfg.Terminals.Create(cwd, client, input.Size)
 	switch {
 	case errors.Is(err, terminal.ErrConPTY):
 		writeError(w, 424, "terminal_runtime_missing", "请修复远端 Windows 终端组件 conpty.dll 和 OpenConsole.exe")

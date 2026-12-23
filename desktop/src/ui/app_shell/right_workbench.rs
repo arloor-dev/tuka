@@ -3501,12 +3501,17 @@ impl TukaApp {
                 }
                 _ => tab.title.clone(),
             };
-            let tab_tooltip = match &tab.kind {
+            let mut tab_tooltip = match &tab.kind {
                 WorkbenchTabKind::Terminal { session_id } => {
                     self.terminal_session_tooltip(*session_id, cx)
                 }
                 _ => None,
             };
+
+            if is_active && tabs_snapshot.len() > 1 {
+                let tip = tab_tooltip.get_or_insert_with(|| display_title.clone());
+                tip.push_str("\n下一页 Ctrl+Tab · 上一页 Ctrl+Shift+Tab");
+            }
 
             let mut pill = h_flex()
                 .id(named_id(format!("wb-tab:{}", tab.id)))
@@ -3643,31 +3648,26 @@ impl TukaApp {
                 this.close_active_workbench_tab(window, cx);
                 cx.stop_propagation();
             }))
-            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
+            // Handle the whole strip before the focused terminal can encode Tab as PTY input.
+            .capture_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
                 let k = &ev.keystroke;
                 let mods = k.modifiers;
-                if mods.control && !mods.platform && !mods.alt && k.key == "tab" {
-                    this.switch_workbench_tab_delta(if mods.shift { -1 } else { 1 }, window, cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                if cfg!(target_os = "macos")
-                    && mods.platform
-                    && !mods.control
-                    && !mods.alt
-                    && (mods.shift || matches!(k.key.as_str(), "{" | "}"))
-                {
+                let delta = if mods.control && !mods.platform && !mods.alt && k.key == "tab" {
+                    if mods.shift { -1 } else { 1 }
+                } else if cfg!(target_os = "macos") && mods.platform && !mods.control && !mods.alt {
                     match k.key.as_str() {
-                        "[" | "{" => {
-                            this.switch_workbench_tab_delta(-1, window, cx);
-                            cx.stop_propagation();
-                        }
-                        "]" | "}" => {
-                            this.switch_workbench_tab_delta(1, window, cx);
-                            cx.stop_propagation();
-                        }
-                        _ => {}
+                        "{" => -1,
+                        "}" => 1,
+                        "[" if mods.shift => -1,
+                        "]" if mods.shift => 1,
+                        _ => return,
                     }
+                } else {
+                    return;
+                };
+                cx.stop_propagation();
+                if !window.has_active_dialog(cx) {
+                    this.switch_workbench_tab_delta(delta, window, cx);
                 }
             }))
             .flex_1()

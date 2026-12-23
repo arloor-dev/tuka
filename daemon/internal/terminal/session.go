@@ -48,7 +48,6 @@ type Frame struct {
 }
 
 type Session struct {
-	root           string
 	detachTTL      time.Duration
 	generation     uint64
 	done           chan struct{}

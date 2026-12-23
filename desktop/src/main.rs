@@ -359,6 +359,23 @@ fn should_reopen_on_os_activation(
     !has_main_window && !opening_window && !hiding_to_tray && !showing_tray_hint && !quitting
 }
 
+// Keep sweeping when all windows have been parked in the tray.
+fn sweep_idle_terminals(cx: &mut gpui::App) {
+    let host = cx.global::<MainWindowHost>();
+    if host.quitting || host.terminals.borrow().tabs.is_empty() {
+        return;
+    }
+    let visible: Vec<_> = host.windows.slots.iter()
+        .filter_map(|slot| slot.view.read(cx).visible_terminal_id())
+        .collect();
+    if host.terminals.borrow_mut().close_idle(&visible) {
+        let views: Vec<_> = host.windows.slots.iter().map(|s| s.view.clone()).collect();
+        for view in views {
+            view.update(cx, |app, cx| app.prune_closed_terminals(cx));
+        }
+    }
+}
+
 fn quit_with_terminals(cx: &mut gpui::App, confirmed: bool) {
     let Some(host) = cx.try_global::<MainWindowHost>() else {
         cx.quit();
@@ -1546,6 +1563,13 @@ fn main() {
             },
         });
 
+        cx.spawn(async move |cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(30)).await;
+                cx.update(sweep_idle_terminals);
+            }
+        }).detach();
+
         #[cfg(any(target_os = "macos", windows))]
         {
             #[cfg(target_os = "macos")]
@@ -1799,8 +1823,8 @@ fn app_key_bindings() -> Vec<KeyBinding> {
     let mut bindings = macos_key_bindings();
     #[cfg(not(target_os = "macos"))]
     let mut bindings = non_macos_key_bindings();
-    // Base Root consumes Tab before on_key_down. Only the focused grid owns
-    // completion, back-tab and Ctrl+Tab switching; leave focus traversal intact in other controls.
+    // Bypass Root focus traversal in the grid. The workbench captures Ctrl+Tab
+    // and Ctrl+Shift+Tab, while plain Tab and Shift+Tab reach the PTY.
     for key in ["tab", "shift-tab", "ctrl-tab", "ctrl-shift-tab"] {
         bindings.push(KeyBinding::new(key, gpui::NoAction {}, Some("Terminal")));
     }

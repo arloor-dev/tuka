@@ -235,8 +235,8 @@ impl Process {
                 (&raw mut info).cast(),
                 size_of_val(&info) as _,
                 null_mut(),
-            ) != 0
-                && info.ActiveProcesses > 1
+            ) == 0
+                || info.ActiveProcesses != 1
         }
     }
     pub fn terminate(&mut self, _: bool) {

@@ -54,7 +54,12 @@ struct Batch {
     epoch: Option<u64>,
     ack: Option<Sender<Result<(), Error>>>,
 }
+const IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
 struct State {
+    last_activity: Instant,
+    last_probe: Option<Instant>,
+    busy: bool,
     status: Status,
     size: Option<Size>,
     shell: String,
@@ -65,6 +70,15 @@ struct State {
     worker: Option<thread::Thread>,
 }
 impl State {
+    fn update_busy(&mut self, busy: bool) {
+        let now = Instant::now();
+        self.last_probe = Some(now);
+        if self.busy != busy {
+            self.busy = busy;
+            self.last_activity = now;
+        }
+    }
+
     fn set_title(&mut self, title: &str) {
         if self.title != title {
             self.title.clear();
@@ -94,7 +108,6 @@ pub struct Session {
     generation: AtomicU64,
     stop: AtomicBool,
     pending_appearance: Mutex<Option<Arc<Appearance>>>,
-    busy: AtomicBool,
     watchers: Mutex<Vec<Sender<()>>>,
 }
 impl Session {
@@ -110,6 +123,9 @@ impl Session {
             grid: Mutex::new(None),
             state: Mutex::new(State {
                 status: Status::Starting,
+                last_activity: Instant::now(),
+                last_probe: None,
+                busy: false,
                 size: None,
                 shell: "Shell".into(),
                 title: String::new(),
@@ -123,7 +139,6 @@ impl Session {
             generation: AtomicU64::new(0),
             stop: AtomicBool::new(false),
             pending_appearance: Mutex::new(None),
-            busy: AtomicBool::new(false),
             watchers: Mutex::new(vec![]),
         })
     }
@@ -231,14 +246,16 @@ impl Session {
         }
     }
     pub fn has_foreground_job(&self) -> bool {
-        if !self.status().live() {
+        let st = self.state.lock().unwrap();
+        if !st.status.live() {
             return false;
         }
-        self.status() == Status::Starting
-            || self.busy.load(Acquire)
-            || self
-                .mode()
-                .is_ok_and(|(m, _)| m.contains(TermMode::ALT_SCREEN))
+        if st.status == Status::Starting || st.busy {
+            return true;
+        }
+        drop(st);
+        self.mode()
+            .is_ok_and(|(m, _)| m.contains(TermMode::ALT_SCREEN))
     }
     pub fn scroll_display(&self, scroll: Scroll) {
         if let Some(e) = self.grid.lock().unwrap().as_mut() {
@@ -282,10 +299,41 @@ impl Session {
     pub fn finished_closing(&self) -> bool {
         self.status() == Status::Closed
     }
+    pub fn mark_activity(&self) {
+        self.state.lock().unwrap().last_activity = Instant::now();
+    }
+    pub(super) fn close_if_idle(&self, now: Instant, visible: bool) -> bool {
+        if visible {
+            self.mark_activity();
+            return false;
+        }
+        // Same lock order as feed(). Never wait on a decoder on the UI thread.
+        let Ok(grid) = self.grid.try_lock() else {
+            return false;
+        };
+        let Some(em) = grid.as_ref() else {
+            return false;
+        };
+        let st = self.state.lock().unwrap();
+        if st.status != Status::Running
+            || st.busy
+            || now.saturating_duration_since(st.last_activity) < IDLE_TIMEOUT
+            || st
+                .last_probe
+                .is_none_or(|at| now.saturating_duration_since(at) > Duration::from_secs(90))
+            || em.term.mode().contains(TermMode::ALT_SCREEN)
+        {
+            return false;
+        }
+        self.close_locked(st);
+        true
+    }
     pub fn close(&self) {
+        self.close_locked(self.state.lock().unwrap());
+    }
+    fn close_locked(&self, mut st: std::sync::MutexGuard<'_, State>) {
         self.stop.store(true, Release);
         self.writes.close();
-        let mut st = self.state.lock().unwrap();
         st.status = if (st.worker.is_some() || (self.is_remote() && st.size.is_some()))
             && st.status.live()
         {
@@ -362,10 +410,13 @@ impl Session {
         if b.bytes.len() > 65548 {
             return Err("单次输入过大");
         }
-        if self.status() != Status::Running {
+        let mut st = self.state.lock().unwrap();
+        if st.status != Status::Running {
             return Err("终端未运行");
         }
-        self.writes.try_send(b).map_err(|_| "终端输入忙，未写入")
+        self.writes.try_send(b).map_err(|_| "终端输入忙，未写入")?;
+        st.last_activity = Instant::now();
+        Ok(())
     }
     pub fn input(&self, bytes: Vec<u8>) {
         if self.status() == Status::Reconnecting {
@@ -414,7 +465,11 @@ impl Session {
         self.apply_pending_appearance(e);
         let reply = e.feed(bytes);
         // A tab must keep its last title while the next image is decoded under the grid lock.
-        self.state.lock().unwrap().set_title(&e.title);
+        let mut st = self.state.lock().unwrap();
+        if !bytes.is_empty() {
+            st.last_activity = Instant::now();
+        }
+        st.set_title(&e.title);
         Some(reply)
     }
     pub fn finish_output(&self, reply: Vec<u8>) {
@@ -500,6 +555,7 @@ impl Session {
             let mut st = self.state.lock().unwrap();
             anyhow::ensure!(!self.closed());
             st.status = Status::Running;
+            st.last_activity = Instant::now();
             st.set_shell(
                 exe.file_stem()
                     .unwrap_or_default()
@@ -573,11 +629,15 @@ impl Session {
                 process.terminate(since.elapsed() > Duration::from_millis(700));
             }
             if let Some(code) = process.poll()? {
-                self.busy.store(false, Release);
+                self.state.lock().unwrap().busy = false;
                 break code;
             }
-            self.busy.store(process.has_foreground_job(), Release);
-            let size = self.state.lock().unwrap().size.unwrap();
+            let busy = process.has_foreground_job();
+            let size = {
+                let mut st = self.state.lock().unwrap();
+                st.update_busy(busy);
+                st.size.unwrap()
+            };
             if size != last {
                 last = size;
                 if process.resize(size).is_ok() {
@@ -658,6 +718,58 @@ impl Session {
         }
         Some(b.bytes)
     }
+}
+
+#[test]
+fn idle_reaping_requires_continuous_background_inactivity() {
+    let mut manager = super::Manager::default();
+    let group = Group("test".into(), "/".into());
+    let other = manager.open(group.clone(), "/".into()).unwrap();
+    let s = manager.open(group.clone(), "/".into()).unwrap();
+    *s.grid.lock().unwrap() = Some(Emulator::new(super::emulator::TEST_SIZE));
+    let now = Instant::now();
+    let old = now - IDLE_TIMEOUT;
+    {
+        let mut st = s.state.lock().unwrap();
+        st.last_activity = old;
+        st.update_busy(false);
+    }
+    assert!(!manager.close_idle(&[])); // starting
+    s.state.lock().unwrap().status = Status::Running;
+    assert!(!s.close_if_idle(now - Duration::from_millis(1), false));
+    assert!(!manager.close_idle(&[s.id]));
+    assert!(!manager.close_idle(&[]));
+
+    s.state.lock().unwrap().last_activity = old;
+    s.input(vec![b'x']);
+    assert!(!manager.close_idle(&[]));
+    s.state.lock().unwrap().last_activity = old;
+    s.parse(b"output");
+    assert!(!manager.close_idle(&[]));
+    s.parse(b"\x1b[?1049h");
+    s.state.lock().unwrap().last_activity = old;
+    assert!(!manager.close_idle(&[]));
+    s.parse(b"\x1b[?1049l");
+
+    {
+        let mut st = s.state.lock().unwrap();
+        st.update_busy(true);
+        st.last_activity = old;
+    }
+    assert!(!manager.close_idle(&[]));
+    s.state.lock().unwrap().update_busy(false);
+    assert!(!manager.close_idle(&[]));
+    {
+        let mut st = s.state.lock().unwrap();
+        st.last_activity = old;
+        st.last_probe = Some(old);
+    }
+    assert!(!manager.close_idle(&[]));
+    s.state.lock().unwrap().update_busy(false);
+    s.parse(&[]); // periodic parser maintenance is not output
+    assert!(manager.close_idle(&[]));
+    assert!(s.finished_closing() && manager.get(s.id).is_none());
+    assert_eq!(manager.active(&group).unwrap().id, other.id);
 }
 
 #[test]
@@ -945,13 +1057,9 @@ fn blocked_writer_exit_and_reopen() {
             .all(|rx| !matches!(rx.try_recv(), Ok(Ok(()))))
     );
     assert!(s.notice().is_some());
-    // Exited tab s does not consume a live slot: other groups can still open MAX_LIVE_TABS live tabs.
-    for i in 0..super::MAX_LIVE_TABS {
-        let g = Group(
-            group.0.clone(),
-            format!("C{}", i / super::MAX_TABS_PER_GROUP),
-        );
-        m.open(g, dir.clone()).unwrap();
+    // An exited tab leaves the entire instance quota available in the same workspace.
+    for _ in 0..super::MAX_LIVE_TABS {
+        m.open(group.clone(), dir.clone()).unwrap();
     }
     assert!(m.open(group.clone(), dir.clone()).is_err());
     // Closing one live tab frees a live slot for reopening in `group`.

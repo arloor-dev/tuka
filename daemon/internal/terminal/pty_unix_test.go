@@ -31,7 +31,7 @@ func openTestSession(t *testing.T, opts Options) (*Manager, *Session, *Attachmen
 		defer cancel()
 		m.CloseAll(ctx)
 	})
-	s, err := m.Create(dir, dir, "test", Size{Cols: 80, Rows: 24})
+	s, err := m.Create(dir, "test", Size{Cols: 80, Rows: 24})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -272,7 +272,7 @@ func TestGlobalQuotaAndShutdown(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = m.Create(dir, dir, "test", Size{Cols: 80, Rows: 24})
+		_, err = m.Create(dir, "test", Size{Cols: 80, Rows: 24})
 		if i == MaxLive && err == ErrLimit {
 			break
 		}
@@ -332,7 +332,7 @@ func TestCompletedSessionsBoundedOutsideLiveQuota(t *testing.T) {
 	defer m.CloseAll(t.Context())
 	var ids []string
 	for i := 0; i <= MaxLive; i++ {
-		s, err := m.Create(root, root, "test", Size{Cols: 80, Rows: 24})
+		s, err := m.Create(root, "test", Size{Cols: 80, Rows: 24})
 		if err != nil {
 			t.Fatal(err)
 		}

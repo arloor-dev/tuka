@@ -121,7 +121,8 @@ impl Decoder {
                         serde_json::from_slice(payload).map_err(|_| PROTOCOL)?;
                     session.remote_state(event.shell, event.cwd, event.busy);
                 }
-                3 => {}
+                // A heartbeat confirms the stream is current, without counting as shell I/O.
+                3 => session.state.lock().unwrap().last_probe = Some(Instant::now()),
                 5 => {
                     let event: RemoteTerminalExitEvent =
                         serde_json::from_slice(payload).map_err(|_| PROTOCOL)?;
@@ -165,7 +166,7 @@ impl Session {
         let mut state = self.state.lock().unwrap();
         state.set_shell(shell);
         state.remote_cwd = Some(cwd);
-        self.busy.store(busy, Release);
+        state.update_busy(busy);
         drop(state);
         self.dirty();
     }
@@ -174,6 +175,7 @@ impl Session {
         let mut state = self.state.lock().unwrap();
         if !self.closed() && state.status != Status::Closing && state.status != status {
             state.status = status;
+            state.last_activity = Instant::now();
             drop(state);
             self.dirty();
             if status == Status::Running {
@@ -185,8 +187,8 @@ impl Session {
     pub(super) async fn run_remote(self: Arc<Self>, size: Size) {
         let result = self.drive_remote(size).await;
         self.writes.close();
-        self.busy.store(false, Release);
         let mut state = self.state.lock().unwrap();
+        state.busy = false;
         state.status = if self.closed() {
             Status::Closed
         } else {
@@ -616,7 +618,7 @@ mod tests {
         assert_eq!(last, 1 << 34);
         assert!(screen(&s).starts_with("tail"));
         assert_eq!(s.name(), "bash 1");
-        assert!(s.busy.load(Acquire));
+        assert!(s.state.lock().unwrap().busy);
         assert_eq!(s.state.lock().unwrap().remote_cwd.as_deref(), Some("/new"));
         assert_eq!(s.notice(), Some("断连期间部分历史输出已省略"));
         let mut oversized = frame(1, 0, &[]);
@@ -801,6 +803,41 @@ mod tests {
         assert!(headers.contains(&format!("x-terminal-seq: {seq}\r\n")));
         assert_eq!(body, expected);
         stream
+    }
+
+    #[tokio::test]
+    async fn idle_remote_ignores_heartbeats_and_deletes_the_session() {
+        timeout(Duration::from_secs(5), async {
+            let (listener, mut manager, _api, s, _stream) = open().await;
+            let old = Instant::now() - IDLE_TIMEOUT;
+            s.remote_status(Status::Reconnecting);
+            s.state.lock().unwrap().last_activity = old;
+            assert!(!manager.close_idle(&[]));
+            s.remote_status(Status::Running);
+            assert!(!manager.close_idle(&[]));
+            s.remote_state("pwsh".into(), "/".into(), true);
+            s.state.lock().unwrap().last_activity = old;
+            assert!(!manager.close_idle(&[]));
+            s.remote_state("pwsh".into(), "/".into(), false);
+            assert!(!manager.close_idle(&[]));
+            {
+                let mut st = s.state.lock().unwrap();
+                st.last_activity = old;
+                st.last_probe = Some(old);
+            }
+            Decoder::default()
+                .push(&frame(3, 0, &[]), &s, &mut 0)
+                .unwrap();
+            assert!(manager.close_idle(&[]));
+            assert_eq!(manager.live_count(), 0);
+            let (delete, _, _) = request(&listener, "DELETE /api/chat/terminals/t?force=0").await;
+            respond(delete, 202, "").await;
+            wait_status(&s, Status::Closed).await;
+            manager.reap();
+            assert!(manager.tabs.is_empty());
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

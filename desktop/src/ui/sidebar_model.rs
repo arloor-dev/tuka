@@ -18,6 +18,7 @@ pub enum TaskListScope {
     Global,
     Search,
     Pinned,
+    Unread,
     Project(String),
 }
 
@@ -128,36 +129,51 @@ fn item_timestamp(item: &SessionListItem) -> i64 {
         .unwrap_or(i64::MIN)
 }
 
-pub fn build_active_float_items(
+pub fn build_active_float_items<'a>(
     running_sessions: &HashSet<String>,
     pending_questions: &HashSet<String>,
+    candidates: impl IntoIterator<Item = &'a SessionListItem>,
     deleting_sessions: &HashSet<String>,
     suppressed_sessions: &HashSet<String>,
     lookup: impl Fn(&str) -> Option<SessionListItem>,
 ) -> Vec<SessionListItem> {
-    let mut ids: HashSet<_> = running_sessions.union(pending_questions).cloned().collect();
-    ids.retain(|id| !deleting_sessions.contains(id) && !suppressed_sessions.contains(id));
-    let mut items: Vec<_> = ids
-        .into_iter()
-        .filter_map(|id| {
-            let item = lookup(&id).unwrap_or_else(|| SessionListItem {
-                project_id: String::new(),
-                id,
-                title: "后台任务…".to_string(),
-                source: String::new(),
-                model: String::new(),
-                updated_at: String::new(),
-                unread: false,
-                pinned: false,
-                archived: false,
-            });
-            (!item.archived).then_some(item)
-        })
-        .collect();
+    let visible = |id: &str| !deleting_sessions.contains(id) && !suppressed_sessions.contains(id);
+    let mut unread_ids = HashSet::new();
+    let mut items = Vec::new();
+    for item in candidates {
+        if item.unread && !item.archived && visible(&item.id) && unread_ids.insert(item.id.as_str())
+        {
+            items.push(item.clone());
+        }
+    }
+    for id in running_sessions.union(pending_questions) {
+        if !visible(id) || unread_ids.contains(id.as_str()) {
+            continue;
+        }
+        let item = lookup(id).unwrap_or_else(|| SessionListItem {
+            project_id: String::new(),
+            id: id.clone(),
+            title: "后台任务…".to_string(),
+            source: String::new(),
+            model: String::new(),
+            updated_at: String::new(),
+            unread: false,
+            pinned: false,
+            archived: false,
+        });
+        if !item.archived {
+            items.push(item);
+        }
+    }
     items.sort_by(|left, right| {
         pending_questions
             .contains(&right.id)
             .cmp(&pending_questions.contains(&left.id))
+            .then_with(|| {
+                running_sessions
+                    .contains(&right.id)
+                    .cmp(&running_sessions.contains(&left.id))
+            })
             .then_with(|| item_timestamp(right).cmp(&item_timestamp(left)))
             .then_with(|| right.id.cmp(&left.id))
     });
@@ -331,6 +347,7 @@ mod tests {
         let active = build_active_float_items(
             &running,
             &HashSet::new(),
+            [],
             &HashSet::new(),
             &HashSet::new(),
             |_| Some(pinned.clone()),
@@ -343,6 +360,83 @@ mod tests {
         );
         assert_eq!(result.active_items.len(), 1);
         assert!(result.pinned_items.is_empty());
+    }
+
+    #[test]
+    fn finished_unread_session_stays_at_top_until_read() {
+        let mut task = item("task", "2026-12-11T10:00:00Z");
+        task.unread = true;
+        let mut running = HashSet::from([task.id.clone()]);
+        let empty = HashSet::new();
+        let sections = |task: &SessionListItem, running: &HashSet<String>| {
+            let active = build_active_float_items(
+                running,
+                &empty,
+                [task, task], // The preview and unread query can both include this session.
+                &empty,
+                &empty,
+                |_| Some(task.clone()),
+            );
+            let pins = if task.pinned {
+                vec![task.clone()]
+            } else {
+                vec![]
+            };
+            plan_sidebar_top_sections(TaskFilter::Active, active, pins, &empty)
+        };
+        assert_eq!(sections(&task, &running).active_items.len(), 1);
+        running.clear();
+        let finished = sections(&task, &running);
+        assert_eq!(finished.active_items.len(), 1);
+        assert!(finished.active_items[0].unread);
+        assert!(finished.excluded_from_main.contains(&task.id));
+
+        task.unread = false;
+        let read = sections(&task, &running);
+        assert!(read.active_items.is_empty());
+        assert!(!read.excluded_from_main.contains(&task.id));
+
+        task.pinned = true;
+        task.unread = true;
+        let pinned = sections(&task, &running);
+        assert_eq!(pinned.active_items.len(), 1);
+        assert!(pinned.pinned_items.is_empty());
+        task.unread = false;
+        assert_eq!(sections(&task, &running).pinned_items.len(), 1);
+    }
+
+    #[test]
+    fn unread_follows_pending_and_running_and_respects_visibility() {
+        let running = HashSet::from(["running".to_string()]);
+        let pending = HashSet::from(["pending".to_string()]);
+        let mut candidates = ["unread", "archived", "deleting", "suppressed", "running"]
+            .map(|id| item(id, "2026-12-11T10:00:00Z"));
+        for task in &mut candidates {
+            task.unread = true;
+            task.archived = task.id == "archived";
+        }
+        candidates[4].updated_at = "2026-12-11T09:00:00Z".to_string();
+        let active = build_active_float_items(
+            &running,
+            &pending,
+            &candidates,
+            &HashSet::from(["deleting".to_string()]),
+            &HashSet::from(["suppressed".to_string()]),
+            |_| None,
+        );
+        assert_eq!(
+            active
+                .iter()
+                .map(|task| task.id.as_str())
+                .collect::<Vec<_>>(),
+            ["pending", "running", "unread"]
+        );
+        for filter in [TaskFilter::Unread, TaskFilter::Archived] {
+            let sections =
+                plan_sidebar_top_sections(filter, active.clone(), vec![], &HashSet::new());
+            assert!(sections.active_items.is_empty());
+            assert!(sections.excluded_from_main.is_empty());
+        }
     }
 
     #[test]
@@ -402,6 +496,7 @@ mod tests {
         let active = build_active_float_items(
             &running,
             &HashSet::new(),
+            [],
             &HashSet::new(),
             &suppressed,
             |id| Some(item(id, "2026-12-11T10:00:00Z")),

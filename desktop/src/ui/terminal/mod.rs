@@ -21,7 +21,6 @@ pub enum Command {
     Close,
     Clear,
     SelectTab(usize),
-    SwitchTab(isize),
     Quote,
     Paste(String),
     Changed,
@@ -163,6 +162,8 @@ impl View {
         .detach();
         let rx = session.subscribe();
         cx.on_release(|view, cx| {
+            // Even a brief visit between two sweeps restarts the background timeout.
+            view.session.mark_activity();
             if let Some(frame) = view.frame.take() {
                 for image in frame.images() {
                     cx.drop_image(image.clone(), None);

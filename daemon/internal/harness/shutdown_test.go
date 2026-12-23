@@ -158,7 +158,7 @@ func TestTerminalShutdownDrainsHTTPBeforeCancel(t *testing.T) {
 	}
 	m := terminal.NewManager(terminal.Options{Command: []string{"/bin/cat"}})
 	defer m.CloseAll(t.Context())
-	s, err := m.Create(root, root, "test", terminal.Size{Cols: 80, Rows: 24})
+	s, err := m.Create(root, "test", terminal.Size{Cols: 80, Rows: 24})
 	if err != nil {
 		t.Fatal(err)
 	}

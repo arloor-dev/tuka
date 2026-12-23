@@ -29,7 +29,7 @@ func TestWindowsConPTYGraphics(t *testing.T) {
 	const script = `[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);[Console]::Write("READY");$x=[Console]::ReadLine();[Console]::Write($x+"|"+$env:TERM_PROGRAM+"|"+[Console]::WindowWidth+"|"+[char]27+"_Ga=T,f=32,s=1,v=1,i=7,q=2;/wAA/w=="+[char]27+"\");Start-Sleep -Milliseconds 200`
 	m := NewManager(Options{Command: []string{shell, "-NoProfile", "-Command", script}})
 	defer m.CloseAll(context.Background())
-	s, err := m.Create(dir, dir, "fixture", Size{Cols: 80, Rows: 24})
+	s, err := m.Create(dir, "fixture", Size{Cols: 80, Rows: 24})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1771,6 +1771,9 @@ async fn drive(
                         }
                         if phase == 2 {
                             use gpui::EntityInputHandler;
+                            ui::app_shell::TukaApp::verify_workbench_tab_switching(
+                                &workspace, w, cx,
+                            );
                             let grid = workspace.read(cx).replay_terminal_view();
                             grid.update(cx, |v, cx| {
                                 v.replace_and_mark_text_in_range(None, "拼🦀", Some(3..3), w, cx);

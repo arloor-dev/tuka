@@ -2413,6 +2413,10 @@ impl TukaApp {
         if matches!(self.task_filter, TaskFilter::Active | TaskFilter::Unread) {
             self.refresh_task_list(TaskListScope::Pinned, String::new(), cx);
         }
+        if self.task_filter == TaskFilter::Active {
+            // Project and global previews can omit older unread sessions.
+            self.refresh_task_list(TaskListScope::Unread, String::new(), cx);
+        }
         if self.sidebar_group_by == SidebarGroupBy::Project {
             let projects: Vec<_> = std::iter::once(String::new())
                 .chain(self.projects.iter().map(|project| project.id.clone()))
@@ -2549,15 +2553,17 @@ impl TukaApp {
             TaskListScope::Project(id) => Some(id.clone()),
             _ => None,
         };
+        let unread = filter == TaskFilter::Unread || scope == TaskListScope::Unread;
         let pinned = match &scope {
             TaskListScope::Pinned => Some(true),
+            TaskListScope::Unread => Some(false),
             TaskListScope::Search => None,
             TaskListScope::Global | TaskListScope::Project(_) => main_list_pinned_filter(filter),
         };
         let list = self.task_lists.entry(scope.clone()).or_default();
         list.loading_more = false;
         let (expanded, limit_override) = match &scope {
-            TaskListScope::Pinned => (true, None),
+            TaskListScope::Pinned | TaskListScope::Unread => (true, None),
             TaskListScope::Search => (list.show_all, None),
             TaskListScope::Global => (false, Some(list.visible_limit.max(FLAT_TASK_PREVIEW_LIMIT))),
             TaskListScope::Project(_) => (
@@ -2585,7 +2591,7 @@ impl TukaApp {
                 let result = api
                     .list_sessions(SessionListQuery {
                         project: request_project.as_deref(),
-                        unread: filter == TaskFilter::Unread,
+                        unread,
                         archived: filter == TaskFilter::Archived,
                         pinned,
                         expanded,
@@ -2610,7 +2616,7 @@ impl TukaApp {
                         .list_sessions(SessionListQuery {
                             query: &query,
                             project: request_project.as_deref(),
-                            unread: filter == TaskFilter::Unread,
+                            unread,
                             archived: filter == TaskFilter::Archived,
                             pinned,
                             expanded,
@@ -10155,6 +10161,10 @@ impl TukaApp {
         let active_candidates = sidebar_model::build_active_float_items(
             &self.running_sessions,
             &pending_ids,
+            self.task_lists
+                .iter()
+                .filter(|(scope, _)| **scope != TaskListScope::Search)
+                .flat_map(|(_, list)| &list.page.sessions),
             &self.deleting_sessions,
             &self.archived_active_sessions,
             |id| {
@@ -10234,7 +10244,7 @@ impl TukaApp {
                 tree = tree.child(div().pl_2().child(self.render_task_list(
                     TaskListScope::Global,
                     "active",
-                    true,
+                    false,
                     &HashSet::new(),
                     Some(top_sections.active_items.clone()),
                     window,
@@ -10257,7 +10267,7 @@ impl TukaApp {
                 tree = tree.child(div().pl_2().child(self.render_task_list(
                     TaskListScope::Pinned,
                     "pinned",
-                    true,
+                    false,
                     &HashSet::new(),
                     Some(top_sections.pinned_items.clone()),
                     window,
@@ -12650,7 +12660,9 @@ impl TukaApp {
             match &scope {
                 TaskListScope::Project(_) => PROJECT_TASK_PREVIEW_LIMIT,
                 TaskListScope::Global => FLAT_TASK_PREVIEW_LIMIT,
-                TaskListScope::Search | TaskListScope::Pinned => TASK_PREVIEW_LIMIT,
+                TaskListScope::Search | TaskListScope::Pinned | TaskListScope::Unread => {
+                    TASK_PREVIEW_LIMIT
+                }
             }
         };
         let total_sessions = if let Some(controls) = project_controls {
