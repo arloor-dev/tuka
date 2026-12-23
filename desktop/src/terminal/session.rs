@@ -57,6 +57,7 @@ struct State {
     status: Status,
     size: Option<Size>,
     shell: String,
+    title: String,
     remote_cwd: Option<String>,
     notice: Option<Error>,
     worker: Option<thread::Thread>,
@@ -92,6 +93,7 @@ impl Session {
                 status: Status::Starting,
                 size: None,
                 shell: "Shell".into(),
+                title: String::new(),
                 remote_cwd: None,
                 notice: None,
                 worker: None,
@@ -312,11 +314,7 @@ impl Session {
         Ok((e.term.mode(), e.epoch))
     }
     pub fn title(&self) -> String {
-        self.grid
-            .try_lock()
-            .ok()
-            .and_then(|grid| grid.as_ref().map(|e| e.title.clone()))
-            .unwrap_or_default()
+        self.state.lock().unwrap().title.clone()
     }
     pub fn has_selection(&self) -> bool {
         self.grid
@@ -385,7 +383,13 @@ impl Session {
         if bytes.is_empty() && !e.sync_due() {
             return None;
         }
-        Some(e.feed(bytes))
+        let reply = e.feed(bytes);
+        // A tab must keep its last title while the next image is decoded under the grid lock.
+        let mut state = self.state.lock().unwrap();
+        if state.title != e.title {
+            state.title.clone_from(&e.title);
+        }
+        Some(reply)
     }
     pub fn finish_output(&self, reply: Vec<u8>) {
         if !reply.is_empty()
@@ -628,6 +632,30 @@ impl Session {
         }
         Some(b.bytes)
     }
+}
+
+#[test]
+fn tab_title_survives_busy_grid_and_tracks_explicit_osc_changes() {
+    let s = Session::new(
+        1,
+        Group("x".into(), "/".into()),
+        LaunchTarget::Local { dir: "/".into() },
+    );
+    *s.grid.lock().unwrap() = Some(Emulator::new(super::emulator::TEST_SIZE));
+    s.parse(b"\x1b]2;Codex\x07");
+    assert_eq!(s.title(), "Codex");
+    for chunk in super::graphics::test_frame().chunks(8192) {
+        s.parse(chunk);
+        // Simulate rendering the tab while the PTY reader owns the grid.
+        let _busy = s.grid.lock().unwrap();
+        assert_eq!(s.title(), "Codex");
+    }
+    s.parse(b"\x1b]0;Next");
+    assert_eq!(s.title(), "Codex");
+    s.parse(b"\x1b\\");
+    assert_eq!(s.title(), "Next");
+    s.parse(b"\x1b]2;\x07");
+    assert!(s.title().is_empty());
 }
 
 #[cfg(test)]

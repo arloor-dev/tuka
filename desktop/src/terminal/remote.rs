@@ -100,6 +100,7 @@ impl Decoder {
                         fresh.epoch = e.epoch + 1;
                         fresh.paste_unconfirmed = true;
                         *e = fresh;
+                        session.state.lock().unwrap().title.clear();
                     }
                     session.warn("断连期间部分历史输出已省略");
                 }
@@ -649,16 +650,18 @@ mod tests {
         *s.grid.lock().unwrap() = Some(emulator);
         let mut decoder = Decoder::default();
         let mut last = 0;
-        let old = b"\x1b[?1049h\x1b[?2004h\x1b]0;unfinished";
+        let old = b"\x1b[?1049h\x1b[?2004h\x1b]2;old\x07\x1b]0;unfinished";
         decoder
             .push(&frame(1, old.len() as u64, old), &s, &mut last)
             .unwrap();
         let (mode, epoch) = s.mode().unwrap();
+        assert_eq!(s.title(), "old");
         assert!(mode.contains(TermMode::ALT_SCREEN | TermMode::BRACKETED_PASTE));
         decoder
             .push(&reset(500000, 1, b"tail"), &s, &mut last)
             .unwrap();
         assert!(screen(&s).starts_with("tail"));
+        assert!(s.title().is_empty());
         let (mode, next) = s.mode().unwrap();
         assert!(next > epoch);
         assert!(!mode.intersects(TermMode::ALT_SCREEN | TermMode::BRACKETED_PASTE));

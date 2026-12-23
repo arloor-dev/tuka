@@ -144,9 +144,10 @@ impl Frame {
                     pos: Point<Pixels>,
                     flags: Flags,
                     color: Hsla,
+                    background: Option<Hsla>,
                     w: &mut Window,
                     cx: &mut App| {
-            if text.trim().is_empty() {
+            if background.is_none() && text.trim().is_empty() {
                 return;
             }
             let mut font = font.clone();
@@ -165,6 +166,11 @@ impl Frame {
                 strikethrough: None,
             };
             let line = w.text_system().shape_line(text.into(), fs, &[run], None);
+            if let Some(background) = background {
+                // IME preedit can mix narrow pinyin, wide glyphs and combining marks.
+                let width = align(pos.x + line.width()) - pos.x;
+                w.paint_quad(fill(Bounds::new(pos, size(width, cell.height)), background));
+            }
             let _ = line.paint(pos, cell.height, TextAlign::Left, None, w, cx);
         };
         let paint_layer = |layer: i32, w: &mut Window| {
@@ -260,7 +266,7 @@ impl Frame {
                     w.paint_quad(quad);
                 }
                 for (text, pos, flags, front) in foreground.drain(..) {
-                    draw(text, pos, flags, front, w, cx);
+                    draw(text, pos, flags, front, None, w, cx);
                 }
             }
         }
@@ -270,7 +276,7 @@ impl Frame {
                 w.paint_quad(quad);
             }
             for (text, pos, flags, front) in foreground {
-                draw(text, pos, flags, front, w, cx);
+                draw(text, pos, flags, front, None, w, cx);
             }
         }
         paint_layer(2, w);
@@ -320,14 +326,7 @@ impl Frame {
         }
         if !ime.is_empty() {
             let t = ime.replace(['\n', '\r'], " ");
-            w.paint_quad(fill(
-                Bounds::new(
-                    cursor.origin,
-                    size(cell.width * (t.chars().count() * 2) as f32, cell.height),
-                ),
-                bg,
-            ));
-            draw(t, cursor.origin, Flags::empty(), fg, w, cx)
+            draw(t, cursor.origin, Flags::empty(), fg, Some(bg), w, cx)
         }
         // Subtle scrollback thumb on right edge when viewing history
         if self.offset > 0 && self.history > 0 && self.rows > 0 {
