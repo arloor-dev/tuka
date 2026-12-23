@@ -40,6 +40,7 @@ pub struct SessionListQuery<'a> {
     pub pinned: Option<bool>,
     pub expanded: bool,
     pub limit_override: Option<usize>,
+    pub cursor: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -616,30 +617,35 @@ impl ApiClient {
     }
 
     pub async fn list_sessions(&self, query: SessionListQuery<'_>) -> Result<SessionListResponse> {
-        let limit = if query.expanded {
-            100
+        let target_limit = if query.expanded {
+            None
         } else if let Some(limit) = query.limit_override {
-            limit.clamp(1, 100)
+            Some(limit.max(1))
         } else if query.project.is_some() {
-            PROJECT_TASK_PREVIEW_LIMIT
+            Some(PROJECT_TASK_PREVIEW_LIMIT)
         } else {
-            TASK_PREVIEW_LIMIT
+            Some(TASK_PREVIEW_LIMIT)
         };
-        let mut path = format!(
-            "/api/chat/sessions?limit={limit}&unread={}&archived={}",
+        let first_limit = target_limit.map(|limit| limit.min(100)).unwrap_or(100);
+        let mut base_path = format!(
+            "/api/chat/sessions?unread={}&archived={}",
             query.unread, query.archived
         );
         if let Some(id) = query.project {
-            path.push_str(&format!("&projectId={}", url_encode(id)));
+            base_path.push_str(&format!("&projectId={}", url_encode(id)));
         }
         if let Some(pinned) = query.pinned {
-            path.push_str(&format!("&pinned={pinned}"));
+            base_path.push_str(&format!("&pinned={pinned}"));
         }
         if !query.query.trim().is_empty() {
-            path.push_str(&format!("&q={}", url_encode(query.query.trim())));
+            base_path.push_str(&format!("&q={}", url_encode(query.query.trim())));
+        }
+        let mut first_path = format!("{base_path}&limit={first_limit}");
+        if let Some(cursor) = query.cursor.filter(|cursor| !cursor.is_empty()) {
+            first_path.push_str(&format!("&cursor={}", url_encode(cursor)));
         }
         let resp = self
-            .request(Method::GET, &path)
+            .request(Method::GET, &first_path)
             .await?
             .timeout(SESSION_RPC_TIMEOUT)
             .send()
@@ -647,11 +653,24 @@ impl ApiClient {
         let mut result: SessionListResponse = Self::check_json(resp, None).await?;
         let mut seen: std::collections::HashSet<_> =
             result.sessions.iter().map(|i| i.id.clone()).collect();
-        while query.expanded && !result.next_cursor.is_empty() {
+        while !result.next_cursor.is_empty() {
+            let next_limit = if query.expanded {
+                100
+            } else if let Some(target) = target_limit {
+                if result.sessions.len() >= target {
+                    break;
+                }
+                (target - result.sessions.len()).min(100)
+            } else {
+                break;
+            };
             let resp = self
                 .request(
                     Method::GET,
-                    &format!("{path}&cursor={}", url_encode(&result.next_cursor)),
+                    &format!(
+                        "{base_path}&limit={next_limit}&cursor={}",
+                        url_encode(&result.next_cursor)
+                    ),
                 )
                 .await?
                 .timeout(SESSION_RPC_TIMEOUT)
@@ -2155,5 +2174,91 @@ mod tests {
         assert_eq!(err.to_string(), "会话正在处理另一项请求");
 
         server_thread.join().expect("server thread");
+    }
+
+    #[tokio::test]
+    async fn list_sessions_supports_cursor_and_bounded_multipage_limit() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let addr = listener.local_addr().unwrap();
+
+        let server_thread = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for idx in 0..3 {
+                let (mut stream, _) = listener.accept().expect("accept request");
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).expect("read request");
+                let line = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_string();
+                requests.push(line);
+                let body = match idx {
+                    0 => r#"{"sessions":[{"projectId":"p1","id":"s7","title":"s7","updatedAt":"2026-12-23T01:00:00Z"},{"projectId":"p1","id":"s8","title":"s8","updatedAt":"2026-12-23T00:59:00Z"}],"nextCursor":"cur-2"}"#.to_string(),
+                    1 => {
+                        let items: Vec<_> = (0..100)
+                            .map(|i| format!(r#"{{"projectId":"p1","id":"m{i}","title":"m{i}","updatedAt":"2026-12-23T01:00:00Z"}}"#))
+                            .collect();
+                        format!(r#"{{"sessions":[{}],"nextCursor":"cur-100"}}"#, items.join(","))
+                    }
+                    _ => {
+                        let items: Vec<_> = (100..105)
+                            .map(|i| format!(r#"{{"projectId":"p1","id":"m{i}","title":"m{i}","updatedAt":"2026-12-23T00:58:00Z"}}"#))
+                            .collect();
+                        format!(r#"{{"sessions":[{}],"nextCursor":"cur-105"}}"#, items.join(","))
+                    }
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).expect("write response");
+            }
+            requests
+        });
+
+        let client = ApiClient::new(DaemonEndpoint {
+            base_url: format!("http://{addr}"),
+            token: "secret-token".into(),
+            data_dir: String::new(),
+            managed: false,
+        });
+
+        // 1. Single-page incremental cursor fetch stops once target count is satisfied.
+        let page = client
+            .list_sessions(SessionListQuery {
+                project: Some("p1"),
+                pinned: Some(false),
+                limit_override: Some(2),
+                cursor: Some("cur-1"),
+                ..Default::default()
+            })
+            .await
+            .expect("cursor page");
+        assert_eq!(page.sessions.len(), 2);
+        assert_eq!(page.next_cursor, "cur-2");
+
+        // 2. Bounded multi-page fetch (> 100) stops cleanly at 105 items.
+        let multipage = client
+            .list_sessions(SessionListQuery {
+                project: Some("p1"),
+                pinned: Some(false),
+                limit_override: Some(105),
+                ..Default::default()
+            })
+            .await
+            .expect("multipage");
+        assert_eq!(multipage.sessions.len(), 105);
+        assert_eq!(multipage.next_cursor, "cur-105");
+
+        let requests = server_thread.join().expect("server thread");
+        assert!(requests[0].contains("projectId=p1"));
+        assert!(requests[0].contains("pinned=false"));
+        assert!(requests[0].contains("limit=2"));
+        assert!(requests[0].contains("cursor=cur-1"));
+        assert!(requests[1].contains("limit=100"));
+        assert!(requests[2].contains("limit=5"));
+        assert!(requests[2].contains("cursor=cur-100"));
     }
 }

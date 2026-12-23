@@ -118,21 +118,8 @@ impl ConversationStepsMode {
 pub enum SidebarGroupBy {
     #[default]
     Project,
-    Time,
-    Status,
+    #[serde(alias = "time", alias = "status")]
     Flat,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProjectSortOrder {
-    #[default]
-    RecentActivity,
-    NameAsc,
-}
-
-fn default_true() -> bool {
-    true
 }
 
 fn default_right_workbench_ratio() -> f32 {
@@ -157,13 +144,6 @@ pub struct DesktopPreferences {
     pub update_download_source: crate::updater::DownloadSource,
     pub skipped_update_version: Option<String>,
     pub sidebar_group_by: SidebarGroupBy,
-    pub sidebar_project_sort: ProjectSortOrder,
-    #[serde(default = "default_true")]
-    pub sidebar_show_pinned_section: bool,
-    #[serde(default = "default_true")]
-    pub sidebar_float_active_tasks: bool,
-    #[serde(default = "default_true")]
-    pub sidebar_hide_empty_projects: bool,
     pub sidebar_collapsed_projects: BTreeSet<String>,
     pub sidebar_collapsed_sections: BTreeSet<String>,
     pub sidebar_pinned_projects: BTreeSet<String>,
@@ -198,10 +178,6 @@ impl Default for DesktopPreferences {
             update_download_source: Default::default(),
             skipped_update_version: None,
             sidebar_group_by: SidebarGroupBy::default(),
-            sidebar_project_sort: ProjectSortOrder::default(),
-            sidebar_show_pinned_section: true,
-            sidebar_float_active_tasks: true,
-            sidebar_hide_empty_projects: true,
             sidebar_collapsed_projects: BTreeSet::new(),
             sidebar_collapsed_sections: BTreeSet::new(),
             sidebar_pinned_projects: BTreeSet::new(),
@@ -372,20 +348,16 @@ mod tests {
         let first = dir.join("instances/first/ui.json");
         let second = dir.join("instances/second/ui.json");
         let mut shared = DesktopPreferences::default();
-        shared.sidebar_group_by = SidebarGroupBy::Status;
+        shared.sidebar_group_by = SidebarGroupBy::Flat;
         shared.save(&local).unwrap();
 
         let mut remote = DesktopPreferences::load(&first);
         remote.merge_global(&shared);
         assert_eq!(remote.sidebar_group_by, SidebarGroupBy::Project);
-        remote.sidebar_group_by = SidebarGroupBy::Time;
-        remote.sidebar_project_sort = ProjectSortOrder::NameAsc;
-        remote.sidebar_show_pinned_section = false;
-        remote.sidebar_float_active_tasks = false;
-        remote.sidebar_hide_empty_projects = false;
+        remote.sidebar_group_by = SidebarGroupBy::Flat;
         remote.save(&first).unwrap();
         let mut other = DesktopPreferences::load(&second);
-        other.sidebar_group_by = SidebarGroupBy::Flat;
+        other.sidebar_group_by = SidebarGroupBy::Project;
         other.save(&second).unwrap();
 
         shared.dark = true;
@@ -396,7 +368,7 @@ mod tests {
         assert_eq!(DesktopPreferences::load(&second), other);
         assert_eq!(
             DesktopPreferences::load(&local).sidebar_group_by,
-            SidebarGroupBy::Status
+            SidebarGroupBy::Flat
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -414,13 +386,9 @@ mod tests {
             auto_download_updates: false,
             update_download_source: crate::updater::DownloadSource::Direct,
             skipped_update_version: Some("0.1.9".to_string()),
-            sidebar_group_by: SidebarGroupBy::Status,
-            sidebar_project_sort: ProjectSortOrder::NameAsc,
-            sidebar_show_pinned_section: false,
-            sidebar_float_active_tasks: false,
-            sidebar_hide_empty_projects: false,
+            sidebar_group_by: SidebarGroupBy::Flat,
             sidebar_collapsed_projects: ["project-a".to_string()].into(),
-            sidebar_collapsed_sections: ["time:today".to_string()].into(),
+            sidebar_collapsed_sections: ["section:pinned".to_string()].into(),
             sidebar_pinned_projects: ["project-b".to_string()].into(),
             last_project_id: "project-a".to_string(),
             ..Default::default()
@@ -456,7 +424,7 @@ mod tests {
 
         std::fs::write(
             &path,
-            br#"{"dark":true,"sidebar_visible":false,"inspector_visible":true,"ui_scale_pct":100}"#,
+            br#"{"dark":true,"sidebar_visible":false,"inspector_visible":true,"ui_scale_pct":100,"sidebar_group_by":"status","sidebar_project_sort":"name_asc","sidebar_show_pinned_section":false}"#,
         )
         .unwrap();
         let upgraded = DesktopPreferences::load(&path);
@@ -464,13 +432,13 @@ mod tests {
         let saved = serde_json::to_value(&upgraded).unwrap();
         assert!(saved.get("sidebar_visible").is_none());
         assert!(saved.get("inspector_visible").is_none());
-        assert!(upgraded.sidebar_show_pinned_section);
-        assert!(upgraded.sidebar_float_active_tasks);
-        assert!(upgraded.sidebar_hide_empty_projects);
-        assert_eq!(upgraded.sidebar_group_by, SidebarGroupBy::Project);
+        assert!(saved.get("sidebar_project_sort").is_none());
+        assert!(saved.get("sidebar_show_pinned_section").is_none());
+        assert_eq!(upgraded.sidebar_group_by, SidebarGroupBy::Flat);
+        std::fs::write(&path, br#"{"sidebar_group_by":"time"}"#).unwrap();
         assert_eq!(
-            upgraded.sidebar_project_sort,
-            ProjectSortOrder::RecentActivity
+            DesktopPreferences::load(&path).sidebar_group_by,
+            SidebarGroupBy::Flat
         );
         assert_eq!(
             upgraded.conversation_steps_mode,

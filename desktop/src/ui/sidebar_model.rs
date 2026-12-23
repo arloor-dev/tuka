@@ -1,7 +1,6 @@
 use crate::api::types::{
-    FLAT_TASK_PREVIEW_LIMIT, GROUPED_GLOBAL_PREVIEW_LIMIT, SessionListItem,
+    FLAT_TASK_PREVIEW_LIMIT, PROJECT_TASK_PAGE_STEP, PROJECT_TASK_PREVIEW_LIMIT, SessionListItem,
 };
-use crate::ui::preferences::{ProjectSortOrder, SidebarGroupBy};
 use std::collections::HashSet;
 
 pub const SECTION_ACTIVE: &str = "section:active";
@@ -11,7 +10,6 @@ pub const SECTION_PINNED: &str = "section:pinned";
 pub enum TaskFilter {
     Active,
     Unread,
-    Pinned,
     Archived,
 }
 
@@ -24,62 +22,39 @@ pub enum TaskListScope {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TimeBucket {
-    Today,
-    Yesterday,
-    Last7Days,
-    Last30Days,
-    Older,
+pub struct TaskListControls {
+    pub visible_count: usize,
+    pub can_show_more: bool,
+    pub can_collapse: bool,
 }
 
-impl TimeBucket {
-    pub fn section_key(self) -> &'static str {
-        match self {
-            Self::Today => "time:today",
-            Self::Yesterday => "time:yesterday",
-            Self::Last7Days => "time:7d",
-            Self::Last30Days => "time:30d",
-            Self::Older => "time:older",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Today => "今天",
-            Self::Yesterday => "昨天",
-            Self::Last7Days => "近 7 天",
-            Self::Last30Days => "近 30 天",
-            Self::Older => "更早",
-        }
+pub fn task_list_controls(
+    loaded_visible_count: usize,
+    has_next_page: bool,
+    preview_limit: usize,
+    visible_limit: usize,
+) -> TaskListControls {
+    let effective_limit = visible_limit.max(preview_limit);
+    let visible_count = loaded_visible_count.min(effective_limit);
+    let can_show_more = loaded_visible_count > effective_limit || has_next_page;
+    let can_collapse = effective_limit > preview_limit && loaded_visible_count > preview_limit;
+    TaskListControls {
+        visible_count,
+        can_show_more,
+        can_collapse,
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StatusBucket {
-    WaitingAnswer,
-    Running,
-    Unread,
-    Recent,
+pub fn next_project_visible_limit(current_limit: usize) -> usize {
+    current_limit
+        .max(PROJECT_TASK_PREVIEW_LIMIT)
+        .saturating_add(PROJECT_TASK_PAGE_STEP)
 }
 
-impl StatusBucket {
-    pub fn section_key(self) -> &'static str {
-        match self {
-            Self::WaitingAnswer => "status:waiting",
-            Self::Running => "status:running",
-            Self::Unread => "status:unread",
-            Self::Recent => "status:recent",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::WaitingAnswer => "待回复",
-            Self::Running => "运行中",
-            Self::Unread => "未读",
-            Self::Recent => "最近活动",
-        }
-    }
+pub fn next_global_visible_limit(current_limit: usize) -> usize {
+    current_limit
+        .max(FLAT_TASK_PREVIEW_LIMIT)
+        .saturating_add(FLAT_TASK_PREVIEW_LIMIT)
 }
 
 pub fn parse_rfc3339_unix_secs(ts: &str) -> Option<(i64, u32, u32)> {
@@ -147,80 +122,6 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     era * 146_097 + day_of_era - 719_468
 }
 
-#[cfg(unix)]
-#[repr(C)]
-struct RawTm {
-    tm_sec: std::ffi::c_int,
-    tm_min: std::ffi::c_int,
-    tm_hour: std::ffi::c_int,
-    tm_mday: std::ffi::c_int,
-    tm_mon: std::ffi::c_int,
-    tm_year: std::ffi::c_int,
-    tm_wday: std::ffi::c_int,
-    tm_yday: std::ffi::c_int,
-    tm_isdst: std::ffi::c_int,
-    tm_gmtoff: std::ffi::c_long,
-    tm_zone: *const std::ffi::c_char,
-}
-
-#[cfg(unix)]
-unsafe extern "C" {
-    fn localtime_r(timep: *const i64, result: *mut RawTm) -> *mut RawTm;
-}
-
-#[cfg(windows)]
-#[repr(C)]
-struct RawTm {
-    tm_sec: std::ffi::c_int,
-    tm_min: std::ffi::c_int,
-    tm_hour: std::ffi::c_int,
-    tm_mday: std::ffi::c_int,
-    tm_mon: std::ffi::c_int,
-    tm_year: std::ffi::c_int,
-    tm_wday: std::ffi::c_int,
-    tm_yday: std::ffi::c_int,
-    tm_isdst: std::ffi::c_int,
-}
-
-#[cfg(windows)]
-unsafe extern "C" {
-    fn _localtime64_s(result: *mut RawTm, timep: *const i64) -> std::ffi::c_int;
-}
-
-#[cfg(any(unix, windows))]
-pub fn local_civil_day(unix_secs: i64) -> i64 {
-    let mut result = std::mem::MaybeUninit::<RawTm>::uninit();
-    #[cfg(unix)]
-    let ok = unsafe { !localtime_r(&unix_secs, result.as_mut_ptr()).is_null() };
-    #[cfg(windows)]
-    let ok = unsafe { _localtime64_s(result.as_mut_ptr(), &unix_secs) == 0 };
-    if ok {
-        let result = unsafe { result.assume_init() };
-        days_from_civil(
-            i64::from(result.tm_year) + 1900,
-            (result.tm_mon + 1) as u32,
-            result.tm_mday as u32,
-        )
-    } else {
-        unix_secs.div_euclid(86_400)
-    }
-}
-
-#[cfg(not(any(unix, windows)))]
-pub fn local_civil_day(unix_secs: i64) -> i64 {
-    unix_secs.div_euclid(86_400)
-}
-
-pub fn time_bucket_for_local_days(today_day: i64, item_day: i64) -> TimeBucket {
-    match today_day - item_day {
-        delta if delta <= 0 => TimeBucket::Today,
-        1 => TimeBucket::Yesterday,
-        delta if delta < 7 => TimeBucket::Last7Days,
-        delta if delta < 30 => TimeBucket::Last30Days,
-        _ => TimeBucket::Older,
-    }
-}
-
 fn item_timestamp(item: &SessionListItem) -> i64 {
     parse_rfc3339_unix_secs(&item.updated_at)
         .map(|value| value.0)
@@ -235,9 +136,7 @@ pub fn build_active_float_items(
     lookup: impl Fn(&str) -> Option<SessionListItem>,
 ) -> Vec<SessionListItem> {
     let mut ids: HashSet<_> = running_sessions.union(pending_questions).cloned().collect();
-    ids.retain(|id| {
-        !deleting_sessions.contains(id) && !suppressed_sessions.contains(id)
-    });
+    ids.retain(|id| !deleting_sessions.contains(id) && !suppressed_sessions.contains(id));
     let mut items: Vec<_> = ids
         .into_iter()
         .filter_map(|id| {
@@ -271,29 +170,13 @@ pub struct SidebarTopSections {
     pub excluded_from_main: HashSet<String>,
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn plan_sidebar_top_sections(
-    group_by: SidebarGroupBy,
     task_filter: TaskFilter,
-    show_pinned_section: bool,
-    float_active_tasks: bool,
     active_candidates: Vec<SessionListItem>,
     pinned_candidates: Vec<SessionListItem>,
     deleting_sessions: &HashSet<String>,
 ) -> SidebarTopSections {
-    let status_active_ids: HashSet<_> =
-        if group_by == SidebarGroupBy::Status && task_filter == TaskFilter::Active {
-            active_candidates
-                .iter()
-                .map(|item| item.id.clone())
-                .collect()
-        } else {
-            HashSet::new()
-        };
-    let active_items = if float_active_tasks
-        && task_filter == TaskFilter::Active
-        && group_by != SidebarGroupBy::Status
-    {
+    let active_items = if task_filter == TaskFilter::Active {
         active_candidates
             .into_iter()
             .filter(|item| !deleting_sessions.contains(&item.id))
@@ -303,19 +186,16 @@ pub fn plan_sidebar_top_sections(
     };
     let mut excluded_from_main: HashSet<_> =
         active_items.iter().map(|item| item.id.clone()).collect();
-    let pinned_items =
-        if show_pinned_section && matches!(task_filter, TaskFilter::Active | TaskFilter::Unread) {
-            pinned_candidates
-                .into_iter()
-                .filter(|item| {
-                    !deleting_sessions.contains(&item.id)
-                        && !excluded_from_main.contains(&item.id)
-                        && !status_active_ids.contains(&item.id)
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+    let pinned_items = if matches!(task_filter, TaskFilter::Active | TaskFilter::Unread) {
+        pinned_candidates
+            .into_iter()
+            .filter(|item| {
+                !deleting_sessions.contains(&item.id) && !excluded_from_main.contains(&item.id)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     excluded_from_main.extend(pinned_items.iter().map(|item| item.id.clone()));
     SidebarTopSections {
         active_items,
@@ -324,33 +204,11 @@ pub fn plan_sidebar_top_sections(
     }
 }
 
-pub fn global_preview_limit(group_by: SidebarGroupBy) -> usize {
-    match group_by {
-        SidebarGroupBy::Flat => FLAT_TASK_PREVIEW_LIMIT,
-        SidebarGroupBy::Time | SidebarGroupBy::Status => GROUPED_GLOBAL_PREVIEW_LIMIT,
-        SidebarGroupBy::Project => FLAT_TASK_PREVIEW_LIMIT,
-    }
-}
-
-pub fn should_show_global_list_toggle(
-    filtered_total: usize,
-    has_next_page: bool,
-    show_all: bool,
-    group_by: SidebarGroupBy,
-) -> bool {
-    show_all || has_next_page || filtered_total > global_preview_limit(group_by)
-}
-
-#[allow(clippy::too_many_arguments)]
 pub fn select_global_items(
-    group_by: SidebarGroupBy,
-    task_filter: TaskFilter,
     raw_global: &[SessionListItem],
-    active_candidates: &[SessionListItem],
     deleting_sessions: &HashSet<String>,
     excluded_from_main: &HashSet<String>,
-    suppressed_active_sessions: &HashSet<String>,
-    show_all: bool,
+    visible_limit: usize,
 ) -> (Vec<SessionListItem>, usize) {
     let mut items: Vec<SessionListItem> = raw_global
         .iter()
@@ -360,31 +218,14 @@ pub fn select_global_items(
         .cloned()
         .collect();
     let base_filtered_total = items.len();
-    if !show_all {
-        items.truncate(global_preview_limit(group_by));
-    }
-    if group_by == SidebarGroupBy::Status && task_filter == TaskFilter::Active {
-        let mut seen: HashSet<_> = items.iter().map(|item| item.id.clone()).collect();
-        items.extend(
-            active_candidates
-                .iter()
-                .filter(|item| {
-                    !item.archived
-                        && !deleting_sessions.contains(&item.id)
-                        && !suppressed_active_sessions.contains(&item.id)
-                        && seen.insert(item.id.clone())
-                })
-                .cloned(),
-        );
-    }
+    items.truncate(visible_limit.max(FLAT_TASK_PREVIEW_LIMIT));
     (items, base_filtered_total)
 }
 
-pub fn main_list_pinned_filter(task_filter: TaskFilter, show_pinned_section: bool) -> Option<bool> {
+pub fn main_list_pinned_filter(task_filter: TaskFilter) -> Option<bool> {
     match task_filter {
-        TaskFilter::Pinned => Some(true),
         TaskFilter::Archived => None,
-        TaskFilter::Active | TaskFilter::Unread => show_pinned_section.then_some(false),
+        TaskFilter::Active | TaskFilter::Unread => Some(false),
     }
 }
 
@@ -396,117 +237,31 @@ pub struct ProjectOrderInput<'a> {
     pub pinned: bool,
 }
 
-pub fn sort_projects(entries: &mut [ProjectOrderInput<'_>], order: ProjectSortOrder) {
+pub fn sort_projects(entries: &mut [ProjectOrderInput<'_>]) {
     entries.sort_by(|left, right| {
-        right.pinned.cmp(&left.pinned).then_with(|| match order {
-            ProjectSortOrder::RecentActivity => {
-                let timestamp = |entry: &ProjectOrderInput<'_>| {
-                    entry.latest_session_ts.unwrap_or_else(|| {
-                        parse_rfc3339_unix_secs(entry.updated_at)
-                            .map(|value| value.0)
-                            .unwrap_or(0)
-                    })
-                };
-                timestamp(right)
-                    .cmp(&timestamp(left))
-                    .then_with(|| right.id.is_empty().cmp(&left.id.is_empty()))
-                    .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
-                    .then_with(|| left.id.cmp(right.id))
-            }
-            ProjectSortOrder::NameAsc => right
-                .id
-                .is_empty()
-                .cmp(&left.id.is_empty())
-                .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
-                .then_with(|| left.id.cmp(right.id)),
-        })
+        let timestamp = |entry: &ProjectOrderInput<'_>| {
+            entry.latest_session_ts.unwrap_or_else(|| {
+                parse_rfc3339_unix_secs(entry.updated_at)
+                    .map(|value| value.0)
+                    .unwrap_or(0)
+            })
+        };
+        right
+            .pinned
+            .cmp(&left.pinned)
+            .then_with(|| timestamp(right).cmp(&timestamp(left)))
+            .then_with(|| right.id.is_empty().cmp(&left.id.is_empty()))
+            .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
+            .then_with(|| left.id.cmp(right.id))
     });
 }
 
 pub fn should_show_project_group(
     task_filter: TaskFilter,
-    hide_empty_projects: bool,
     is_loading: bool,
     visible_session_count: usize,
 ) -> bool {
-    task_filter == TaskFilter::Active
-        || !hide_empty_projects
-        || is_loading
-        || visible_session_count > 0
-}
-
-pub fn group_sessions_by_time<'a>(
-    sessions: &[&'a SessionListItem],
-    today_local_day: i64,
-) -> Vec<(TimeBucket, Vec<&'a SessionListItem>)> {
-    let mut groups = [
-        (TimeBucket::Today, Vec::new()),
-        (TimeBucket::Yesterday, Vec::new()),
-        (TimeBucket::Last7Days, Vec::new()),
-        (TimeBucket::Last30Days, Vec::new()),
-        (TimeBucket::Older, Vec::new()),
-    ];
-    for item in sessions {
-        let bucket = parse_rfc3339_unix_secs(&item.updated_at)
-            .map(|value| time_bucket_for_local_days(today_local_day, local_civil_day(value.0)))
-            .unwrap_or(TimeBucket::Older);
-        groups[bucket as usize].1.push(*item);
-    }
-    groups
-        .into_iter()
-        .filter_map(|(bucket, mut items)| {
-            if items.is_empty() {
-                None
-            } else {
-                items.sort_by(|left, right| {
-                    item_timestamp(right)
-                        .cmp(&item_timestamp(left))
-                        .then_with(|| right.id.cmp(&left.id))
-                });
-                Some((bucket, items))
-            }
-        })
-        .collect()
-}
-
-pub fn group_sessions_by_status<'a>(
-    sessions: &[&'a SessionListItem],
-    running: &HashSet<String>,
-    waiting: &HashSet<String>,
-) -> Vec<(StatusBucket, Vec<&'a SessionListItem>)> {
-    let mut groups = [
-        (StatusBucket::WaitingAnswer, Vec::new()),
-        (StatusBucket::Running, Vec::new()),
-        (StatusBucket::Unread, Vec::new()),
-        (StatusBucket::Recent, Vec::new()),
-    ];
-    for item in sessions {
-        let bucket = if waiting.contains(&item.id) {
-            StatusBucket::WaitingAnswer
-        } else if running.contains(&item.id) {
-            StatusBucket::Running
-        } else if item.unread {
-            StatusBucket::Unread
-        } else {
-            StatusBucket::Recent
-        };
-        groups[bucket as usize].1.push(*item);
-    }
-    groups
-        .into_iter()
-        .filter_map(|(bucket, mut items)| {
-            if items.is_empty() {
-                None
-            } else {
-                items.sort_by(|left, right| {
-                    item_timestamp(right)
-                        .cmp(&item_timestamp(left))
-                        .then_with(|| right.id.cmp(&left.id))
-                });
-                Some((bucket, items))
-            }
-        })
-        .collect()
+    task_filter == TaskFilter::Active || is_loading || visible_session_count > 0
 }
 
 #[cfg(test)]
@@ -528,25 +283,6 @@ mod tests {
     }
 
     #[test]
-    fn time_buckets_cover_all_boundaries() {
-        let today = 100;
-        assert_eq!(time_bucket_for_local_days(today, 101), TimeBucket::Today);
-        assert_eq!(time_bucket_for_local_days(today, 100), TimeBucket::Today);
-        assert_eq!(time_bucket_for_local_days(today, 99), TimeBucket::Yesterday);
-        assert_eq!(time_bucket_for_local_days(today, 98), TimeBucket::Last7Days);
-        assert_eq!(time_bucket_for_local_days(today, 94), TimeBucket::Last7Days);
-        assert_eq!(
-            time_bucket_for_local_days(today, 93),
-            TimeBucket::Last30Days
-        );
-        assert_eq!(
-            time_bucket_for_local_days(today, 71),
-            TimeBucket::Last30Days
-        );
-        assert_eq!(time_bucket_for_local_days(today, 70), TimeBucket::Older);
-    }
-
-    #[test]
     fn parses_timezone_and_fraction() {
         let utc = parse_rfc3339_unix_secs("2026-12-04T00:00:00Z").unwrap();
         let cst = parse_rfc3339_unix_secs("2026-12-04T08:00:00.123456+08:00").unwrap();
@@ -561,10 +297,7 @@ mod tests {
         active.pinned = true;
         let pinned = vec![active.clone(), item("pinned", "2026-12-11T09:00:00Z")];
         let result = plan_sidebar_top_sections(
-            SidebarGroupBy::Project,
             TaskFilter::Active,
-            true,
-            true,
             vec![active],
             pinned,
             &HashSet::new(),
@@ -603,10 +336,7 @@ mod tests {
             |_| Some(pinned.clone()),
         );
         let result = plan_sidebar_top_sections(
-            SidebarGroupBy::Project,
             TaskFilter::Active,
-            true,
-            true,
             active,
             vec![pinned],
             &HashSet::new(),
@@ -640,7 +370,7 @@ mod tests {
                 pinned: true,
             },
         ];
-        sort_projects(&mut projects, ProjectSortOrder::RecentActivity);
+        sort_projects(&mut projects);
         assert_eq!(
             projects
                 .iter()
@@ -652,82 +382,17 @@ mod tests {
 
     #[test]
     fn empty_projects_stay_visible_only_for_active_filter() {
-        assert!(should_show_project_group(
-            TaskFilter::Active,
-            true,
-            false,
-            0
-        ));
-        assert!(!should_show_project_group(
-            TaskFilter::Unread,
-            true,
-            false,
-            0
-        ));
-        assert!(should_show_project_group(TaskFilter::Unread, true, true, 0));
-        assert!(should_show_project_group(
-            TaskFilter::Unread,
-            true,
-            false,
-            1
-        ));
-    }
-
-    #[test]
-    fn status_grouping_applies_priority_once() {
-        let waiting_item = item("waiting", "2026-12-11T08:00:00Z");
-        let running_item = item("running", "2026-12-11T07:00:00Z");
-        let mut unread_item = item("unread", "2026-12-11T06:00:00Z");
-        unread_item.unread = true;
-        let recent_item = item("recent", "2026-12-11T05:00:00Z");
-        let sessions = [&waiting_item, &running_item, &unread_item, &recent_item];
-        let running = HashSet::from(["waiting".to_string(), "running".to_string()]);
-        let waiting = HashSet::from(["waiting".to_string()]);
-        let groups = group_sessions_by_status(&sessions, &running, &waiting);
-        assert_eq!(
-            groups
-                .iter()
-                .map(|(bucket, items)| (*bucket, items[0].id.as_str()))
-                .collect::<Vec<_>>(),
-            [
-                (StatusBucket::WaitingAnswer, "waiting"),
-                (StatusBucket::Running, "running"),
-                (StatusBucket::Unread, "unread"),
-                (StatusBucket::Recent, "recent"),
-            ]
-        );
+        assert!(should_show_project_group(TaskFilter::Active, false, 0));
+        assert!(!should_show_project_group(TaskFilter::Unread, false, 0));
+        assert!(should_show_project_group(TaskFilter::Unread, true, 0));
+        assert!(should_show_project_group(TaskFilter::Unread, false, 1));
     }
 
     #[test]
     fn pinned_query_matches_top_section_policy() {
-        assert_eq!(
-            main_list_pinned_filter(TaskFilter::Active, true),
-            Some(false)
-        );
-        assert_eq!(main_list_pinned_filter(TaskFilter::Unread, false), None);
-        assert_eq!(
-            main_list_pinned_filter(TaskFilter::Pinned, true),
-            Some(true)
-        );
-        assert_eq!(main_list_pinned_filter(TaskFilter::Archived, true), None);
-    }
-
-    #[test]
-    fn status_mode_moves_active_pinned_items_out_of_tier_two() {
-        let mut active_pinned = item("active-pinned", "2026-12-11T10:00:00Z");
-        active_pinned.pinned = true;
-        let result = plan_sidebar_top_sections(
-            SidebarGroupBy::Status,
-            TaskFilter::Active,
-            true,
-            true,
-            vec![active_pinned.clone()],
-            vec![active_pinned],
-            &HashSet::new(),
-        );
-        assert!(result.active_items.is_empty());
-        assert!(result.pinned_items.is_empty());
-        assert!(!result.excluded_from_main.contains("active-pinned"));
+        assert_eq!(main_list_pinned_filter(TaskFilter::Active), Some(false));
+        assert_eq!(main_list_pinned_filter(TaskFilter::Unread), Some(false));
+        assert_eq!(main_list_pinned_filter(TaskFilter::Archived), None);
     }
 
     #[test]
@@ -748,60 +413,75 @@ mod tests {
     }
 
     #[test]
-    fn global_toggle_survives_expand_and_collapse_cycle() {
-        assert_eq!(global_preview_limit(SidebarGroupBy::Flat), 20);
-        assert_eq!(global_preview_limit(SidebarGroupBy::Time), 50);
-        assert!(should_show_global_list_toggle(
-            20,
-            true,
-            false,
-            SidebarGroupBy::Flat
-        ));
-        assert!(should_show_global_list_toggle(
-            26,
-            false,
-            false,
-            SidebarGroupBy::Flat
-        ));
-        assert!(should_show_global_list_toggle(
-            26,
-            false,
-            true,
-            SidebarGroupBy::Flat
-        ));
-        assert!(!should_show_global_list_toggle(
-            20,
-            false,
-            false,
-            SidebarGroupBy::Flat
-        ));
+    fn incremental_controls_expand_step_by_step_and_collapse_cleanly() {
+        // Initial page with more items on server
+        assert_eq!(
+            task_list_controls(6, true, 6, 6),
+            TaskListControls {
+                visible_count: 6,
+                can_show_more: true,
+                can_collapse: false,
+            }
+        );
+        // After clicking "查看更多" once: 12 items loaded, still more on server
+        assert_eq!(
+            task_list_controls(12, true, 6, 12),
+            TaskListControls {
+                visible_count: 12,
+                can_show_more: true,
+                can_collapse: true,
+            }
+        );
+        // Reached the end (16 total items, visible_limit 18)
+        assert_eq!(
+            task_list_controls(16, false, 6, 18),
+            TaskListControls {
+                visible_count: 16,
+                can_show_more: false,
+                can_collapse: true,
+            }
+        );
+        // Collapsed back to 6 while 16 remain cached
+        assert_eq!(
+            task_list_controls(16, false, 6, 6),
+            TaskListControls {
+                visible_count: 6,
+                can_show_more: true,
+                can_collapse: false,
+            }
+        );
+        // Next click reveals 12 from cache without needing server cursor
+        assert_eq!(
+            task_list_controls(16, false, 6, next_project_visible_limit(6)),
+            TaskListControls {
+                visible_count: 12,
+                can_show_more: true,
+                can_collapse: true,
+            }
+        );
+        // Small project never shows controls
+        assert_eq!(
+            task_list_controls(5, false, 6, 6),
+            TaskListControls {
+                visible_count: 5,
+                can_show_more: false,
+                can_collapse: false,
+            }
+        );
     }
 
     #[test]
-    fn status_mode_retains_active_pinned_items_when_global_page_is_full() {
-        let raw_global: Vec<_> = (0..50)
+    fn global_items_truncate_to_visible_limit() {
+        let raw_global: Vec<_> = (0..35)
             .map(|idx| item(&format!("s-{idx:02}"), "2026-12-11T08:00:00Z"))
             .collect();
-        let mut active_pinned = item("pinned-running", "2026-12-11T10:00:00Z");
-        active_pinned.pinned = true;
-        let (items, base_total) = select_global_items(
-            SidebarGroupBy::Status,
-            TaskFilter::Active,
-            &raw_global,
-            std::slice::from_ref(&active_pinned),
-            &HashSet::new(),
-            &HashSet::new(),
-            &HashSet::new(),
-            false,
-        );
-        assert_eq!(base_total, 50);
-        assert_eq!(items.len(), 51);
-        assert!(items.iter().any(|entry| entry.id == "pinned-running"));
-        assert!(!should_show_global_list_toggle(
-            base_total,
-            false,
-            false,
-            SidebarGroupBy::Status
-        ));
+        let (items, total) = select_global_items(&raw_global, &HashSet::new(), &HashSet::new(), 20);
+        assert_eq!(total, 35);
+        assert_eq!(items.len(), 20);
+
+        let (expanded, total) =
+            select_global_items(&raw_global, &HashSet::new(), &HashSet::new(), 40);
+        assert_eq!(total, 35);
+        assert_eq!(expanded.len(), 35);
     }
 }
