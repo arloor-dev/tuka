@@ -1,9 +1,59 @@
 use std::path::{Path, PathBuf};
 
+// This optional execution policy is independent of the desktop-control guide
+// and its automatic signature cleanup. Explicit revocation covers all three.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeveloperToolStatus {
+    Checking,
+    NotGranted,
+    Restricted,
+    Granted,
+    Unknown,
+}
+
+impl DeveloperToolStatus {
+    #[cfg(any(target_os = "macos", test))]
+    fn from_raw(status: isize) -> Self {
+        // EPDeveloperToolStatus (ExecutionPolicy/EPDeveloperTool.h).
+        match status {
+            0 | 2 => Self::NotGranted, // NotDetermined or Denied
+            1 => Self::Restricted,
+            3 => Self::Granted,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Checking => "检测中",
+            Self::NotGranted => "未授权",
+            Self::Restricted => "受限制",
+            Self::Granted => "已授权",
+            Self::Unknown => "无法检测",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PermissionPane {
     Accessibility,
     ScreenRecording,
+}
+
+// Only the desktop-control panes participate in automatic signature cleanup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrivacyTarget {
+    Desktop(PermissionPane),
+    DeveloperTools,
+}
+
+impl PrivacyTarget {
+    pub fn needs_drag_bar(self, control: &MacOsPermissionStatus, dev: DeveloperToolStatus) -> bool {
+        match self {
+            Self::Desktop(pane) => !control.is_pane_granted(pane),
+            Self::DeveloperTools => control.supported && dev == DeveloperToolStatus::NotGranted,
+        }
+    }
 }
 
 impl PermissionPane {
@@ -54,14 +104,19 @@ pub struct FloatingBarPlacement {
 
 #[cfg(any(target_os = "macos", test))]
 pub fn floating_bar_pill_label(
-    pane: PermissionPane,
+    target: PrivacyTarget,
     direction: FloatingBarDragDirection,
 ) -> &'static str {
-    match (pane, direction) {
-        (PermissionPane::Accessibility, FloatingBarDragDirection::Up) => "↑ 拖入上方「辅助功能」",
-        (PermissionPane::Accessibility, FloatingBarDragDirection::Down) => "↓ 拖入下方「辅助功能」",
-        (PermissionPane::ScreenRecording, FloatingBarDragDirection::Up) => "↑ 拖入上方「屏幕录制」",
-        (PermissionPane::ScreenRecording, FloatingBarDragDirection::Down) => "↓ 拖入下方「屏幕录制」",
+    use FloatingBarDragDirection::{Down, Up};
+    use PermissionPane::{Accessibility, ScreenRecording};
+    use PrivacyTarget::{Desktop, DeveloperTools};
+    match (target, direction) {
+        (Desktop(Accessibility), Up) => "↑ 拖入上方「辅助功能」",
+        (Desktop(Accessibility), Down) => "↓ 拖入下方「辅助功能」",
+        (Desktop(ScreenRecording), Up) => "↑ 拖入上方「屏幕录制」",
+        (Desktop(ScreenRecording), Down) => "↓ 拖入下方「屏幕录制」",
+        (DeveloperTools, Up) => "↑ 拖入上方「开发者工具」",
+        (DeveloperTools, Down) => "↓ 拖入下方「开发者工具」",
     }
 }
 
@@ -245,7 +300,7 @@ pub fn tcc_reset_targets_for_pane(
 
 pub fn tcc_reset_targets(main_bundle_id: Option<&str>) -> Vec<(&'static str, String, bool)> {
     let bundle_ids = tcc_reset_bundle_ids(main_bundle_id);
-    let mut targets = Vec::with_capacity(bundle_ids.len() * 2);
+    let mut targets = Vec::with_capacity(bundle_ids.len() * 3);
     for (bundle_id, required) in bundle_ids {
         targets.push((
             PermissionPane::Accessibility.tcc_service(),
@@ -254,9 +309,13 @@ pub fn tcc_reset_targets(main_bundle_id: Option<&str>) -> Vec<(&'static str, Str
         ));
         targets.push((
             PermissionPane::ScreenRecording.tcc_service(),
-            bundle_id,
+            bundle_id.clone(),
             required,
         ));
+        // Developer Tools belongs to Tuka, never to the legacy mac-ctl helper.
+        if bundle_id != LEGACY_MAC_CTL_BUNDLE_ID {
+            targets.push(("DeveloperTool", bundle_id, required));
+        }
     }
     targets
 }
@@ -737,10 +796,32 @@ mod platform {
         }
     }
 
-    pub fn open_settings_pane(pane: PermissionPane) {
-        let pane = match pane {
-            PermissionPane::Accessibility => "Privacy_Accessibility",
-            PermissionPane::ScreenRecording => "Privacy_ScreenCapture",
+    pub fn supports_floating_drag_bar() -> bool {
+        // macOS 27.3 redesigned privacy permission granting; skip the floating drag bar there.
+        objc2::available!(macos = 14.0) && !objc2::available!(macos = 27.3)
+    }
+
+    #[link(name = "ExecutionPolicy", kind = "framework")]
+    unsafe extern "C" {}
+
+    pub fn developer_tool_status() -> DeveloperToolStatus {
+        // Query only. requestDeveloperToolAccess would add an entry in Settings.
+        // Drop the object after each check to release its XPC connection.
+        let Some(class) = objc2::runtime::AnyClass::get(c"EPDeveloperTool") else {
+            return DeveloperToolStatus::Unknown;
+        };
+        let tool: Option<Retained<NSObject>> = unsafe { msg_send![class, new] };
+        let Some(tool) = tool else {
+            return DeveloperToolStatus::Unknown;
+        };
+        DeveloperToolStatus::from_raw(unsafe { msg_send![&*tool, authorizationStatus] })
+    }
+
+    pub fn open_settings_pane(target: PrivacyTarget) {
+        let pane = match target {
+            PrivacyTarget::Desktop(PermissionPane::Accessibility) => "Privacy_Accessibility",
+            PrivacyTarget::Desktop(PermissionPane::ScreenRecording) => "Privacy_ScreenCapture",
+            PrivacyTarget::DeveloperTools => "Privacy_DevTools",
         };
         let address = format!("x-apple.systempreferences:com.apple.preference.security?{pane}");
         if NSURL::URLWithString(&NSString::from_str(&address))
@@ -769,10 +850,65 @@ mod platform {
         view_rect(width - 34.0, 11.0, 26.0, 26.0)
     }
 
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    enum DragPhase {
+        #[default]
+        Idle,
+        Pressed(NSPoint),
+        InSession,
+    }
+
+    #[derive(Default)]
     struct DragViewIvars {
         app_path: RefCell<PathBuf>,
-        drag_origin: Cell<Option<NSPoint>>,
-        is_dragging: Cell<bool>,
+        phase: Cell<DragPhase>,
+    }
+
+    impl DragViewIvars {
+        fn press(&self, origin: NSPoint) -> bool {
+            if self.phase.get() != DragPhase::Idle {
+                return false;
+            }
+            self.phase.set(DragPhase::Pressed(origin));
+            true
+        }
+
+        fn begin_session(&self, location: NSPoint) -> bool {
+            let DragPhase::Pressed(origin) = self.phase.get() else {
+                return false;
+            };
+            if (location.x - origin.x).hypot(location.y - origin.y) < 3.0 {
+                return false;
+            }
+            // AppKit can deliver more mouse events before the session ends.
+            self.phase.set(DragPhase::InSession);
+            true
+        }
+
+        fn finish(&self) -> bool {
+            self.phase.replace(DragPhase::Idle) != DragPhase::Idle
+        }
+    }
+
+    #[test]
+    fn floating_drag_blocks_reentry_and_recovers_after_cancel_or_rejection() {
+        let drag = DragViewIvars::default();
+        let origin = NSPoint::new(10.0, 10.0);
+        let moved = NSPoint::new(13.0, 10.0);
+        assert!(drag.press(origin));
+        assert!(!drag.begin_session(NSPoint::new(11.0, 11.0)));
+        assert!(drag.begin_session(moved));
+        assert!(!drag.press(origin));
+        assert!(!drag.begin_session(moved));
+        assert_eq!(drag.phase.get(), DragPhase::InSession);
+
+        // AppKit rejected or ended the drag. Pop the cursor exactly once.
+        assert!(drag.finish());
+        assert!(!drag.finish());
+        assert!(!drag.begin_session(moved));
+        assert!(drag.press(origin));
+        assert!(drag.begin_session(moved));
+        assert!(drag.finish());
     }
 
     define_class!(
@@ -820,22 +956,17 @@ mod platform {
 
             #[unsafe(method(mouseDown:))]
             fn mouse_down(&self, event: &NSEvent) {
-                self.ivars().drag_origin.set(Some(event.locationInWindow()));
-                if !self.ivars().is_dragging.replace(true) {
+                if self.ivars().press(event.locationInWindow()) {
                     NSCursor::closedHandCursor().push();
                 }
             }
 
             #[unsafe(method(mouseDragged:))]
             fn mouse_dragged(&self, event: &NSEvent) {
-                let Some(origin) = self.ivars().drag_origin.get() else {
-                    return;
-                };
                 let location = event.locationInWindow();
-                if (location.x - origin.x).hypot(location.y - origin.y) < 3.0 {
+                if !self.ivars().begin_session(location) {
                     return;
                 }
-                self.ivars().drag_origin.set(None);
 
                 let path = NSString::from_str(&self.ivars().app_path.borrow().to_string_lossy());
                 let url = NSURL::fileURLWithPath(&path);
@@ -854,16 +985,26 @@ mod platform {
                     item.setDraggingFrame_contents(frame, icon.as_deref().map(|image| image.as_ref()));
                 }
                 let items = NSArray::from_retained_slice(&[item]);
-                self.beginDraggingSessionWithItems_event_source(
-                    &items,
-                    event,
-                    ProtocolObject::from_ref(self),
-                );
+                // Despite the nonnull SDK annotation, AppKit returns nil when
+                // the previous drag is still winding down. The generated
+                // Retained<NSDraggingSession> binding would panic on nil.
+                let source: &ProtocolObject<dyn NSDraggingSource> = ProtocolObject::from_ref(self);
+                let session: Option<Retained<NSDraggingSession>> = unsafe {
+                    msg_send![self, beginDraggingSessionWithItems: &*items, event: event, source: source]
+                };
+                if let Some(session) = session {
+                    session.setAnimatesToStartingPositionsOnCancelOrFail(false);
+                } else {
+                    self.finish_drag();
+                }
             }
 
             #[unsafe(method(mouseUp:))]
             fn mouse_up(&self, _event: &NSEvent) {
-                self.finish_drag();
+                // A mouse-up may precede draggingSession:endedAtPoint:operation:.
+                if matches!(self.ivars().phase.get(), DragPhase::Pressed(_)) {
+                    self.finish_drag();
+                }
             }
         }
 
@@ -879,7 +1020,11 @@ mod platform {
             ) {
                 let _self = self.retain();
                 self.finish_drag();
-                if !operation.is_empty() {
+                if !operation.is_empty()
+                    && FLOATING_DRAG_BAR.with_borrow(|bar| {
+                        bar.as_ref().is_some_and(|bar| std::ptr::eq(&*bar.drag_view, self))
+                    })
+                {
                     hide_floating_drag_bar();
                 }
             }
@@ -897,8 +1042,7 @@ mod platform {
 
     impl TukaFloatingDragView {
         fn finish_drag(&self) {
-            self.ivars().drag_origin.set(None);
-            if self.ivars().is_dragging.replace(false) {
+            if self.ivars().finish() {
                 NSCursor::closedHandCursor().pop();
             }
         }
@@ -928,7 +1072,7 @@ mod platform {
         pill_view: Retained<NSView>,
         pill_label: Retained<NSTextField>,
         close_button: Retained<NSButton>,
-        pane: PermissionPane,
+        pane: PrivacyTarget,
         direction: Cell<FloatingBarDragDirection>,
         granted: Cell<bool>,
         _close_target: Retained<TukaFloatingBarCloseTarget>,
@@ -951,7 +1095,7 @@ mod platform {
         fn new(
             mtm: MainThreadMarker,
             position: ScreenRect,
-            pane: PermissionPane,
+            pane: PrivacyTarget,
             direction: FloatingBarDragDirection,
         ) -> Self {
             let frame = view_rect(0.0, 0.0, position.width, position.height);
@@ -995,11 +1139,7 @@ mod platform {
             }
 
             let drag_view: Retained<TukaFloatingDragView> = unsafe {
-                msg_send![super(TukaFloatingDragView::alloc(mtm).set_ivars(DragViewIvars {
-                    app_path: RefCell::new(PathBuf::new()),
-                    drag_origin: Cell::new(None),
-                    is_dragging: Cell::new(false),
-                })), initWithFrame: frame]
+                msg_send![super(TukaFloatingDragView::alloc(mtm).set_ivars(DragViewIvars::default())), initWithFrame: frame]
             };
             let icon_view = NSImageView::initWithFrame(
                 NSImageView::alloc(mtm),
@@ -1116,8 +1256,11 @@ mod platform {
         NSAnimationContext::endGrouping();
     }
 
-    pub fn show_floating_drag_bar(app_path: &Path, pane: PermissionPane) {
+    pub fn show_floating_drag_bar(app_path: &Path, pane: PrivacyTarget) {
         hide_floating_drag_bar();
+        if !supports_floating_drag_bar() {
+            return;
+        }
         let Some(mtm) = MainThreadMarker::new() else {
             return;
         };
@@ -1142,7 +1285,7 @@ mod platform {
         animate_alpha(&panel, 1.0);
     }
 
-    pub fn show_floating_drag_bar_granted(_: PermissionPane) {
+    pub fn show_floating_drag_bar_granted() {
         FLOATING_DRAG_BAR.with_borrow(|state| {
             if let Some(state) = state {
                 state.granted.set(true);
@@ -1175,7 +1318,7 @@ mod platform {
         FLOATING_DRAG_BAR.with_borrow(|state| {
             state
                 .as_ref()
-                .is_some_and(|state| state.drag_view.ivars().is_dragging.get())
+                .is_some_and(|state| state.drag_view.ivars().phase.get() != DragPhase::Idle)
         })
     }
 
@@ -1486,9 +1629,15 @@ mod platform {
         None
     }
 
-    pub fn open_settings_pane(_: PermissionPane) {}
-    pub fn show_floating_drag_bar(_: &Path, _: PermissionPane) {}
-    pub fn show_floating_drag_bar_granted(_: PermissionPane) {}
+    pub fn developer_tool_status() -> DeveloperToolStatus {
+        DeveloperToolStatus::Unknown
+    }
+    pub fn open_settings_pane(_: PrivacyTarget) {}
+    pub fn supports_floating_drag_bar() -> bool {
+        false
+    }
+    pub fn show_floating_drag_bar(_: &Path, _: PrivacyTarget) {}
+    pub fn show_floating_drag_bar_granted() {}
     pub fn fade_out_floating_drag_bar() {}
     pub fn is_system_settings_window_visible() -> bool {
         false
@@ -1658,11 +1807,17 @@ mod tests {
         assert_eq!((placement.frame.x, placement.frame.y), (112.0, 592.0));
         assert_eq!(placement.drag_direction, FloatingBarDragDirection::Down);
         assert_eq!(
-            floating_bar_pill_label(PermissionPane::Accessibility, placement.drag_direction),
+            floating_bar_pill_label(
+                PrivacyTarget::Desktop(PermissionPane::Accessibility),
+                placement.drag_direction
+            ),
             "↓ 拖入下方「辅助功能」"
         );
         assert_eq!(
-            floating_bar_pill_label(PermissionPane::ScreenRecording, placement.drag_direction),
+            floating_bar_pill_label(
+                PrivacyTarget::Desktop(PermissionPane::ScreenRecording),
+                placement.drag_direction
+            ),
             "↓ 拖入下方「屏幕录制」"
         );
 
@@ -1676,12 +1831,15 @@ mod tests {
         );
         assert_eq!(below_placement.drag_direction, FloatingBarDragDirection::Up);
         assert_eq!(
-            floating_bar_pill_label(PermissionPane::Accessibility, below_placement.drag_direction),
+            floating_bar_pill_label(
+                PrivacyTarget::Desktop(PermissionPane::Accessibility),
+                below_placement.drag_direction
+            ),
             "↑ 拖入上方「辅助功能」"
         );
         assert_eq!(
             floating_bar_pill_label(
-                PermissionPane::ScreenRecording,
+                PrivacyTarget::Desktop(PermissionPane::ScreenRecording),
                 below_placement.drag_direction
             ),
             "↑ 拖入上方「屏幕录制」"
@@ -1773,6 +1931,65 @@ mod tests {
     }
 
     #[test]
+    fn developer_tools_drag_bar_only_guides_an_ungranted_app() {
+        let control = MacOsPermissionStatus {
+            supported: true,
+            accessibility: true,
+            screen_recording: true,
+            ..Default::default()
+        };
+        let target = PrivacyTarget::DeveloperTools;
+        assert!(control.all_granted());
+        assert!(target.needs_drag_bar(&control, DeveloperToolStatus::NotGranted));
+        for status in [
+            DeveloperToolStatus::Granted,
+            DeveloperToolStatus::Checking,
+            DeveloperToolStatus::Restricted,
+            DeveloperToolStatus::Unknown,
+        ] {
+            assert!(!target.needs_drag_bar(&control, status));
+        }
+        assert_eq!(
+            floating_bar_pill_label(target, FloatingBarDragDirection::Up),
+            "↑ 拖入上方「开发者工具」"
+        );
+        assert_eq!(
+            floating_bar_pill_label(target, FloatingBarDragDirection::Down),
+            "↓ 拖入下方「开发者工具」"
+        );
+    }
+
+    #[test]
+    fn developer_tool_status_only_reports_explicit_authorization() {
+        for (raw, label) in [
+            (0, "未授权"),
+            (1, "受限制"),
+            (2, "未授权"),
+            (3, "已授权"),
+            (4, "无法检测"),
+        ] {
+            assert_eq!(DeveloperToolStatus::from_raw(raw).label_zh(), label);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn reads_developer_tool_status_from_execution_policy() {
+        assert_ne!(developer_tool_status(), DeveloperToolStatus::Unknown);
+    }
+
+    #[test]
+    fn floating_drag_bar_support_skips_macos_27_3_and_newer() {
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            supports_floating_drag_bar(),
+            objc2::available!(macos = 14.0) && !objc2::available!(macos = 27.3)
+        );
+        #[cfg(not(target_os = "macos"))]
+        assert!(!supports_floating_drag_bar());
+    }
+
+    #[test]
     fn reports_missing_permissions() {
         let unsupported = MacOsPermissionStatus::default();
         assert!(unsupported.all_granted());
@@ -1840,6 +2057,7 @@ mod tests {
             vec![
                 ("Accessibility", DEFAULT_MACOS_BUNDLE_ID.to_owned(), true),
                 ("ScreenCapture", DEFAULT_MACOS_BUNDLE_ID.to_owned(), true),
+                ("DeveloperTool", DEFAULT_MACOS_BUNDLE_ID.to_owned(), true),
                 ("Accessibility", LEGACY_MAC_CTL_BUNDLE_ID.to_owned(), false),
                 ("ScreenCapture", LEGACY_MAC_CTL_BUNDLE_ID.to_owned(), false),
             ]

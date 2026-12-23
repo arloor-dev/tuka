@@ -1,7 +1,7 @@
 use crate::api::client::{ApiClient, MAX_MEDIA_BYTES, SessionHttpTiming, SessionListQuery};
 use crate::api::types::*;
 use crate::autostart::AutostartStatus;
-use crate::macos_permissions::{self, MacOsPermissionStatus};
+use crate::macos_permissions::{self, DeveloperToolStatus, MacOsPermissionStatus};
 use crate::markdown::incremental::IncrementalMarkdownDoc;
 #[cfg(target_os = "macos")]
 use crate::notifications::permission as notification_permission;
@@ -334,6 +334,9 @@ pub struct TukaApp {
     mcp_panel: mcp::Panel,
     settings_tab: SettingsTab,
     macos_permissions: MacOsPermissionStatus,
+    developer_tool_status: DeveloperToolStatus,
+    #[cfg(target_os = "macos")]
+    developer_tool_check: Option<gpui::Task<()>>,
     floating_bar_generation: u64,
     floating_bar_task: Option<gpui::Task<()>>,
     permission_guide_open: bool,
@@ -841,6 +844,9 @@ impl TukaApp {
             mcp_panel: Default::default(),
             settings_tab: SettingsTab::Models,
             macos_permissions: macos_permissions::check_permissions(),
+            developer_tool_status: DeveloperToolStatus::Checking,
+            #[cfg(target_os = "macos")]
+            developer_tool_check: None,
             floating_bar_generation: 0,
             floating_bar_task: None,
             permission_guide_open: false,
@@ -4225,6 +4231,20 @@ impl TukaApp {
         #[cfg(target_os = "macos")]
         if self.active_page == ActivePage::Settings && self.settings_tab == SettingsTab::Workspace {
             notification_permission::refresh(cx);
+            // Keep the synchronous ExecutionPolicy XPC call off the UI thread.
+            // Replacing the task cancels delivery of any earlier result.
+            let check = self
+                .rt
+                .spawn_blocking(macos_permissions::developer_tool_status);
+            self.developer_tool_check = Some(cx.spawn(async move |this, cx| {
+                let status = check.await.unwrap_or(DeveloperToolStatus::Unknown);
+                let _ = this.update(cx, |this, cx| {
+                    if this.developer_tool_status != status {
+                        this.developer_tool_status = status;
+                        cx.notify();
+                    }
+                });
+            }));
         }
         let status = macos_permissions::check_permissions();
         let changed = status != self.macos_permissions;
@@ -4263,73 +4283,94 @@ impl TukaApp {
 
     fn open_macos_permission_settings(
         &mut self,
-        pane: macos_permissions::PermissionPane,
+        target: macos_permissions::PrivacyTarget,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        use macos_permissions::{PermissionPane, StaleTccCleanupOutcome};
+        use macos_permissions::{PermissionPane, PrivacyTarget, StaleTccCleanupOutcome};
 
-        self.refresh_macos_permissions(cx);
         self.cancel_floating_drag_bar();
-        if self.macos_permissions.is_pane_granted(pane) {
-            macos_permissions::open_settings_pane(pane);
-            return;
-        }
-        if pane == PermissionPane::ScreenRecording {
-            self.permission_restart_highlighted = true;
-            cx.notify();
+        if let PrivacyTarget::Desktop(pane) = target {
+            self.refresh_macos_permissions(cx);
+            if self.macos_permissions.is_pane_granted(pane) {
+                macos_permissions::open_settings_pane(target);
+                return;
+            }
+            if pane == PermissionPane::ScreenRecording {
+                self.permission_restart_highlighted = true;
+                cx.notify();
+            }
+        } else {
+            // Open immediately. The read-only ExecutionPolicy check runs before
+            // showing the bar, independently of desktop-control TCC cleanup.
+            macos_permissions::open_settings_pane(target);
+            if !macos_permissions::supports_floating_drag_bar() {
+                return;
+            }
         }
         let app_path = self.macos_permissions.app_bundle_path.clone();
         let rt = self.rt.clone();
         let generation = self.floating_bar_generation;
         self.floating_bar_task = Some(cx.spawn_in(window, async move |this, cx| {
-            let app_path_for_cleanup = app_path.clone();
-            let cleanup = rt
-                .spawn_blocking(move || {
-                    macos_permissions::prepare_ungranted_pane_before_open(
-                        pane,
-                        app_path_for_cleanup.as_deref(),
-                    )
-                })
-                .await;
-            let Ok(Some(app_path)) = this.update_in(cx, |this, _, cx| {
-                if this.floating_bar_generation != generation {
-                    return None;
-                }
-                match cleanup {
-                    Ok(Ok(StaleTccCleanupOutcome::ClearedAfterSignatureChange)) => {
-                        this.set_banner(
-                            format!(
-                                "检测到应用签名变更，已自动清除「{}」旧授权冲突记录。",
-                                pane.label_zh()
-                            ),
-                            false,
-                            cx,
-                        );
+            if let PrivacyTarget::Desktop(pane) = target {
+                let app_path_for_cleanup = app_path.clone();
+                let cleanup = rt
+                    .spawn_blocking(move || {
+                        macos_permissions::prepare_ungranted_pane_before_open(
+                            pane,
+                            app_path_for_cleanup.as_deref(),
+                        )
+                    })
+                    .await;
+                let Ok(true) = this.update_in(cx, |this, _, cx| {
+                    if this.floating_bar_generation != generation {
+                        return false;
                     }
-                    Ok(Ok(
-                        StaleTccCleanupOutcome::ClearedInitial | StaleTccCleanupOutcome::Unchanged,
-                    )) => {}
-                    Ok(Err(err)) => {
-                        tracing::warn!(%err, "auto-clearing stale macOS TCC entry failed");
+                    match cleanup {
+                        Ok(Ok(StaleTccCleanupOutcome::ClearedAfterSignatureChange)) => {
+                            this.set_banner(
+                                format!(
+                                    "检测到应用签名变更，已自动清除「{}」旧授权冲突记录。",
+                                    pane.label_zh()
+                                ),
+                                false,
+                                cx,
+                            );
+                        }
+                        Ok(Ok(
+                            StaleTccCleanupOutcome::ClearedInitial
+                            | StaleTccCleanupOutcome::Unchanged,
+                        )) => {}
+                        Ok(Err(err)) => {
+                            tracing::warn!(%err, "auto-clearing stale macOS TCC entry failed");
+                        }
+                        Err(err) => {
+                            tracing::warn!(%err, "joining stale macOS TCC cleanup task failed");
+                        }
                     }
-                    Err(err) => {
-                        tracing::warn!(%err, "joining stale macOS TCC cleanup task failed");
-                    }
-                }
-                macos_permissions::open_settings_pane(pane);
-                this.refresh_macos_permissions(cx);
-                if this.macos_permissions.is_pane_granted(pane) {
-                    return None;
-                }
-                app_path
-            }) else {
+                    macos_permissions::open_settings_pane(target);
+                    this.refresh_macos_permissions(cx);
+                    macos_permissions::supports_floating_drag_bar()
+                        && !this.macos_permissions.is_pane_granted(pane)
+                }) else {
+                    return;
+                };
+            }
+            if !macos_permissions::supports_floating_drag_bar() {
+                return;
+            }
+            let Some(app_path) = app_path else {
                 return;
             };
             let executor = cx.background_executor().clone();
             let still_pending = |this: &Self| {
                 this.floating_bar_generation == generation
-                    && !macos_permissions::check_permissions().is_pane_granted(pane)
+                    && match target {
+                        PrivacyTarget::Desktop(pane) => {
+                            !macos_permissions::check_permissions().is_pane_granted(pane)
+                        }
+                        PrivacyTarget::DeveloperTools => true,
+                    }
             };
             let mut settings_visible = false;
             for delay in [120, 120, 150, 200, 250, 300, 350, 450] {
@@ -4356,27 +4397,41 @@ impl TukaApp {
                 return;
             }
             executor.timer(Duration::from_millis(180)).await;
+            let check_developer_tools = async || {
+                if target == PrivacyTarget::DeveloperTools {
+                    rt.spawn_blocking(macos_permissions::developer_tool_status)
+                        .await
+                        .unwrap_or(DeveloperToolStatus::Unknown)
+                } else {
+                    DeveloperToolStatus::Unknown
+                }
+            };
+            let dev = check_developer_tools().await;
+            let watch_list = target != PrivacyTarget::Desktop(PermissionPane::Accessibility);
             let Ok(Some(initial_tuka_in_list)) = this.update_in(cx, |this, window, _| {
                 if !still_pending(this)
                     || window.is_window_active()
                     || !macos_permissions::is_system_settings_window_visible()
+                    || !target.needs_drag_bar(&this.macos_permissions, dev)
                 {
                     return None;
                 }
-                macos_permissions::show_floating_drag_bar(&app_path, pane);
-                macos_permissions::is_floating_drag_bar_visible().then(|| {
-                    if pane == PermissionPane::ScreenRecording {
-                        macos_permissions::system_settings_top_list_tuka_state()
-                    } else {
-                        None
-                    }
-                })
+                let initial = watch_list
+                    .then(macos_permissions::system_settings_top_list_tuka_state)
+                    .flatten();
+                // If Tuka already has a row, the user only needs to flip its switch.
+                if target == PrivacyTarget::DeveloperTools && initial.is_some_and(|s| s.present) {
+                    return None;
+                }
+                macos_permissions::show_floating_drag_bar(&app_path, target);
+                macos_permissions::is_floating_drag_bar_visible().then_some(initial)
             }) else {
                 return;
             };
 
             for _ in 0..450 {
                 executor.timer(Duration::from_millis(650)).await;
+                let dev = check_developer_tools().await;
                 match this.update_in(cx, |this, window, cx| {
                     if this.floating_bar_generation != generation
                         || !macos_permissions::is_floating_drag_bar_visible()
@@ -4389,14 +4444,15 @@ impl TukaApp {
                         macos_permissions::hide_floating_drag_bar();
                         return None;
                     }
-                    if pane == PermissionPane::Accessibility
-                        && macos_permissions::check_permissions().accessibility
+                    if (target == PrivacyTarget::Desktop(PermissionPane::Accessibility)
+                        && macos_permissions::check_permissions().accessibility)
+                        || dev == DeveloperToolStatus::Granted
                     {
                         this.refresh_macos_permissions(cx);
-                        macos_permissions::show_floating_drag_bar_granted(pane);
+                        macos_permissions::show_floating_drag_bar_granted();
                         return Some(true);
                     }
-                    if pane == PermissionPane::ScreenRecording
+                    if watch_list
                         && let Some(current) =
                             macos_permissions::system_settings_top_list_tuka_state()
                         && ((!initial_tuka_in_list.is_some_and(|state| state.present)
@@ -4462,7 +4518,7 @@ impl TukaApp {
                 this.refresh_macos_permissions(cx);
                 match res {
                     Ok(Ok(())) => this.set_banner(
-                        "已撤销 Tuka 权限授权，如需继续使用请点击「打开设置」重新授权。",
+                        "已撤销辅助功能、屏幕录制和开发者工具授权。",
                         false,
                         cx,
                     ),
@@ -4514,12 +4570,12 @@ impl TukaApp {
 
     fn render_macos_permissions(
         &self,
-        id_prefix: &'static str,
+        developer_tools: Option<DeveloperToolStatus>,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         render_macos_permissions_content(
-            id_prefix,
             &self.macos_permissions,
+            developer_tools,
             self.permission_restart_highlighted,
             PermissionActions {
                 on_open_settings: Self::open_macos_permission_settings,
@@ -4616,7 +4672,7 @@ impl TukaApp {
                                     })),
                             ),
                     )
-                    .child(self.render_macos_permissions("modal", cx))
+                    .child(self.render_macos_permissions(None, cx))
                     .child(
                         h_flex().justify_end().child(
                             Button::new("defer-permission-guide")
@@ -19117,12 +19173,12 @@ impl TukaApp {
                     body.child(
                         render_section_card(
                             "workspace.macos-permissions",
-                            "macOS 桌面操控权限",
+                            "macOS 权限",
                             "",
                             cx,
                         )
                         .gap_2p5()
-                        .child(self.render_macos_permissions("settings", cx)),
+                        .child(self.render_macos_permissions(Some(self.developer_tool_status), cx)),
                     )
                 })
                 .child(

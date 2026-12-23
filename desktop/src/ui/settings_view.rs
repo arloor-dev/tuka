@@ -7694,15 +7694,17 @@ pub fn render_notification_card<T: 'static>(
 
 pub struct PermissionActions<T: 'static> {
     pub on_open_settings:
-        fn(&mut T, crate::macos_permissions::PermissionPane, &mut Window, &mut Context<T>),
+        fn(&mut T, crate::macos_permissions::PrivacyTarget, &mut Window, &mut Context<T>),
     pub on_refresh: fn(&mut T, &mut Context<T>),
     pub on_reset: fn(&mut T, &mut Context<T>),
     pub on_relaunch: fn(&mut T, &mut Window, &mut Context<T>),
 }
 
+const DEVELOPER_TOOLS_TOOLTIP: &str = "可加速 Tuka 内置终端执行命令的速度";
+
 pub fn render_macos_permissions_content<T: 'static>(
-    id_prefix: &'static str,
     status: &crate::macos_permissions::MacOsPermissionStatus,
+    developer_tools: Option<crate::macos_permissions::DeveloperToolStatus>,
     highlight_restart: bool,
     PermissionActions {
         on_open_settings,
@@ -7712,68 +7714,118 @@ pub fn render_macos_permissions_content<T: 'static>(
     }: PermissionActions<T>,
     cx: &Context<T>,
 ) -> impl IntoElement + use<T> {
-    use crate::macos_permissions::PermissionPane;
+    use crate::macos_permissions::{DeveloperToolStatus, PermissionPane, PrivacyTarget};
 
     let theme = cx.theme();
-    let mut content = v_flex().gap_1();
-    for (pane, key, granted, title) in [
-        (
-            PermissionPane::Accessibility,
-            "accessibility",
-            status.accessibility,
-            "辅助功能",
-        ),
-        (
-            PermissionPane::ScreenRecording,
-            "screen-recording",
-            status.screen_recording,
-            "屏幕录制",
-        ),
-    ] {
-        let color = if granted {
-            theme.success
-        } else {
-            theme.warning
-        };
-        content = content.child(
-            h_flex()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .py_1p5()
-                .border_b_1()
-                .border_color(theme.border.opacity(0.6))
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_2()
-                        .min_w_0()
-                        .child(div().text_sm().font_medium().child(title))
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("{id_prefix}-{key}")))
-                                .role(Role::Status)
-                                .rounded_full()
-                                .px_2()
-                                .py_0p5()
+    let id_prefix = if developer_tools.is_some() {
+        "settings"
+    } else {
+        "modal"
+    };
+    let settings_button = |key: &str, target: PrivacyTarget| {
+        Button::new(SharedString::from(format!("{id_prefix}-{key}-settings")))
+            .small()
+            .label("打开设置")
+            .on_click(cx.listener(move |this, _, window, cx| {
+                on_open_settings(this, target, window, cx);
+            }))
+    };
+    let row = |key: &str,
+               title: &'static str,
+               label: &'static str,
+               color: gpui::Hsla,
+               optional_tooltip: Option<&'static str>,
+               button: Button| {
+        let hover_fg = theme.foreground;
+        h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .py_1p5()
+            .border_b_1()
+            .border_color(theme.border.opacity(0.6))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_medium()
+                            .text_color(theme.foreground)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("{id_prefix}-{key}")))
+                            .role(Role::Status)
+                            .rounded_full()
+                            .px_2()
+                            .py_0p5()
+                            .text_xs()
+                            .bg(color.opacity(0.12))
+                            .text_color(color)
+                            .child(label),
+                    )
+                    .when_some(optional_tooltip, |row, hint| {
+                        row.child(
+                            h_flex()
+                                .id(SharedString::from(format!("{id_prefix}-{key}-hint")))
+                                .items_center()
+                                .gap_1()
                                 .text_xs()
-                                .bg(color.opacity(0.12))
-                                .text_color(color)
-                                .child(if granted { "已授权" } else { "未授权" }),
-                        ),
-                )
-                .child(
-                    Button::new(SharedString::from(format!("{id_prefix}-{key}-settings")))
-                        .small()
-                        .when(granted, |button| button.secondary())
-                        .when(!granted, |button| button.primary())
-                        .label("打开设置")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            on_open_settings(this, pane, window, cx);
-                        })),
-                ),
-        );
+                                .text_color(theme.muted_foreground)
+                                .hover(move |s| s.text_color(hover_fg))
+                                .tooltip(move |window, cx| Tooltip::new(hint).build(window, cx))
+                                .child("可选")
+                                .child(Icon::new(IconName::Info).xsmall()),
+                        )
+                    }),
+            )
+            .child(div().flex_shrink_0().child(button))
+    };
+
+    let mut content = v_flex().gap_1();
+    for (pane, key) in [
+        (PermissionPane::Accessibility, "accessibility"),
+        (PermissionPane::ScreenRecording, "screen-recording"),
+    ] {
+        let granted = status.is_pane_granted(pane);
+        content = content.child(row(
+            key,
+            pane.label_zh(),
+            if granted { "已授权" } else { "未授权" },
+            if granted {
+                theme.success
+            } else {
+                theme.warning
+            },
+            None,
+            settings_button(key, PrivacyTarget::Desktop(pane))
+                .when(granted, |button| button.secondary())
+                .when(!granted, |button| button.primary()),
+        ));
+    }
+    if let Some(status) = developer_tools {
+        let key = "developer-tools";
+        let color = match status {
+            DeveloperToolStatus::Granted => theme.success,
+            DeveloperToolStatus::Restricted => theme.warning,
+            DeveloperToolStatus::Checking
+            | DeveloperToolStatus::NotGranted
+            | DeveloperToolStatus::Unknown => theme.muted_foreground,
+        };
+        content = content.child(row(
+            key,
+            "开发者工具",
+            status.label_zh(),
+            color,
+            Some(DEVELOPER_TOOLS_TOOLTIP),
+            settings_button(key, PrivacyTarget::DeveloperTools).secondary(),
+        ));
     }
 
     content.child(
@@ -7783,11 +7835,13 @@ pub fn render_macos_permissions_content<T: 'static>(
             .gap_2()
             .pt_2()
             .child(
-                Button::new(SharedString::from(format!("{id_prefix}-macos-permissions-refresh")))
-                    .small()
-                    .secondary()
-                    .label("重新检测")
-                    .on_click(cx.listener(move |this, _, _, cx| on_refresh(this, cx))),
+                Button::new(SharedString::from(format!(
+                    "{id_prefix}-macos-permissions-refresh"
+                )))
+                .small()
+                .secondary()
+                .label("重新检测")
+                .on_click(cx.listener(move |this, _, _, cx| on_refresh(this, cx))),
             )
             .child(
                 Button::new(SharedString::from(format!(
@@ -7796,14 +7850,17 @@ pub fn render_macos_permissions_content<T: 'static>(
                 .small()
                 .secondary()
                 .label("撤销授权")
+                .tooltip("撤销 Tuka 的辅助功能、屏幕录制和开发者工具授权")
                 .on_click(cx.listener(move |this, _, _, cx| on_reset(this, cx))),
             )
             .child(
-                Button::new(SharedString::from(format!("{id_prefix}-macos-permissions-relaunch")))
-                    .small()
-                    .label("重启 Tuka 生效")
-                    .when(highlight_restart, |button| button.primary())
-                    .on_click(cx.listener(move |this, _, window, cx| on_relaunch(this, window, cx))),
+                Button::new(SharedString::from(format!(
+                    "{id_prefix}-macos-permissions-relaunch"
+                )))
+                .small()
+                .label("重启 Tuka 生效")
+                .when(highlight_restart, |button| button.primary())
+                .on_click(cx.listener(move |this, _, window, cx| on_relaunch(this, window, cx))),
             ),
     )
 }
