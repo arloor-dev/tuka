@@ -2,6 +2,34 @@ use super::*;
 use crate::terminal::emulator::Emulator;
 use crate::terminal::ghostty::{Cell, Flags};
 use crate::terminal::graphics::Picture;
+
+// Only adapt text on the light canvas. Changing the VT palette itself would
+// also darken white backgrounds (e.g. PSReadLine's black-on-white selection).
+const LIGHT_ANSI_FG: [u32; 16] = [
+    0x18181b, 0xb42332, 0x166534, 0x815000, 0x1e4db7, 0x85339d, 0x00626e, 0x384352, 0x596474,
+    0xd12740, 0x167646, 0x965d00, 0x2463ce, 0x993eb0, 0x007580, 0x1f2328,
+];
+
+fn cell_colors(c: &Cell, fg: Hsla, bg: Hsla, appearance: &Appearance) -> (Hsla, Hsla) {
+    let mut front = if let Some(index) = c.default_ansi_fg
+        && c.bg.is_none()
+        && bg.l >= 0.9
+        && !appearance.palette.contains_key(&index)
+    {
+        rgb(LIGHT_ANSI_FG[index as usize]).into()
+    } else {
+        c.fg.map_or(fg, |c| rgb(c).into())
+    };
+    let mut back = c.bg.map_or(bg, |c| rgb(c).into());
+    if c.flags.contains(Flags::INVERSE) {
+        std::mem::swap(&mut front, &mut back);
+    }
+    if c.flags.contains(Flags::DIM) {
+        front = front.opacity(0.65);
+    }
+    (front, back)
+}
+
 struct CellRun {
     end: usize,
     selected: bool,
@@ -19,6 +47,7 @@ fn cell_run(row: &[Cell], start: usize, block_cursor: Option<usize>) -> CellRun 
         while let Some(next) = row.get(run.end) {
             if block_cursor == Some(run.end)
                 || next.fg != c.fg
+                || next.default_ansi_fg != c.default_ansi_fg
                 || next.bg != c.bg
                 || next.flags != c.flags
                 || next.selected != c.selected
@@ -221,15 +250,8 @@ impl Frame {
                 if y == cursor_row && start == cursor_col && c.flags.contains(Flags::WIDE_CHAR) {
                     cursor.size.width = width;
                 }
-                let mut front = c.fg.map_or(fg, |c| rgb(c).into());
-                let mut back = c.bg.map_or(bg, |c| rgb(c).into());
+                let (mut front, mut back) = cell_colors(c, fg, bg, appearance);
                 let f = c.flags;
-                if f.contains(Flags::INVERSE) {
-                    std::mem::swap(&mut front, &mut back)
-                }
-                if f.contains(Flags::DIM) {
-                    front = front.opacity(0.65)
-                }
                 if f.contains(Flags::STRIKE) {
                     overlay.push(fill(
                         Bounds::new(point(pos.x, pos.y + cell.height * 0.5), size(width, px(1.))),
@@ -356,6 +378,81 @@ impl Frame {
 mod tests {
     use super::*;
     use crate::terminal::emulator::{Size, TEST_SIZE};
+
+    #[::core::prelude::v1::test]
+    fn powershell_commands_arguments_and_predictions_on_white() {
+        let mut em = Emulator::new(TEST_SIZE);
+        em.set_appearance(&Arc::new(Appearance::defaults(false)));
+        em.feed(b"\x1b[93mping \x1b[37mbaidu.com\x1b[0m\r\n\x1b[93mcodex \x1b[97;2;3mupdate");
+        let frame = Frame::snapshot(&em);
+        let on_white = |cell| {
+            let (front, back) = cell_colors(cell, black(), white(), &em.appearance);
+            back.blend(front).to_rgb()
+        };
+        let contrast = |rgb: Rgba| {
+            let linear = |v: f32| {
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            let y = 0.2126 * linear(rgb.r) + 0.7152 * linear(rgb.g) + 0.0722 * linear(rgb.b);
+            1.05 / (y + 0.05)
+        };
+        let command = on_white(&frame.cells[0]);
+        let argument = on_white(&frame.cells[5]);
+        let suggestion = &frame.cells[frame.cols + 6];
+        assert!(suggestion.flags.contains(Flags::DIM | Flags::ITALIC));
+        let prediction = on_white(suggestion);
+        assert_ne!(command, argument);
+        assert!(contrast(argument) > contrast(prediction));
+        for color in [command, argument, prediction] {
+            assert!(contrast(color) >= 4.5, "{color:?}");
+        }
+        for color in LIGHT_ANSI_FG {
+            assert!(contrast(rgb(color)) >= 4.5, "{color:06x}");
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn light_ansi_preserves_explicit_colors_and_dark_mode() {
+        let mut em = Emulator::new(TEST_SIZE);
+        em.feed(b"\x1b[37mA\x1b[37;40mB\x1b[0;38;5;255mC");
+        let stock = em.term.snapshot().cells[0].fg.unwrap();
+        // Identical RGB from a different source must start a separate text run.
+        let [_, r, g, b] = stock.to_be_bytes();
+        em.feed(format!("\x1b[37mD\x1b[38;2;{r};{g};{b}mE").as_bytes());
+        let cells = em.term.snapshot().cells;
+        let light = Appearance::defaults(false);
+        assert_eq!(cell_run(&cells, 3, None).text, "D");
+        for i in [1, 2, 4] {
+            assert_eq!(
+                cell_colors(&cells[i], black(), white(), &light).0,
+                rgb(cells[i].fg.unwrap()).into()
+            );
+        }
+        assert_eq!(
+            cell_colors(&cells[0], white(), black(), &em.appearance).0,
+            rgb(stock).into()
+        );
+
+        let mut custom = light;
+        custom.palette.insert(7, stock);
+        em.set_appearance(&Arc::new(custom));
+        let cell = &em.term.snapshot().cells[0];
+        assert_eq!(
+            cell_colors(cell, black(), white(), &em.appearance).0,
+            rgb(stock).into()
+        );
+        em.set_appearance(&Arc::new(Appearance::defaults(false)));
+        em.feed(b"\x1b]4;7;rgb:12/34/56\x07");
+        let cell = &em.term.snapshot().cells[0];
+        assert_eq!(
+            cell_colors(cell, black(), white(), &em.appearance).0,
+            rgb(0x123456).into()
+        );
+    }
 
     #[::core::prelude::v1::test]
     fn selecting_either_half_highlights_the_whole_glyph() {

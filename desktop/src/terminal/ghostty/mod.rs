@@ -24,6 +24,7 @@ struct RawCell {
     selected: u8,
     len: u8,
     text: [u8; 64],
+    default_ansi_fg: u8,
 }
 const _: () = assert!(size_of::<RawCell>() == 80 && size_of::<Placement>() == 64);
 
@@ -100,6 +101,7 @@ pub struct Cell {
     pub c: char,
     pub fg: Option<u32>,
     pub bg: Option<u32>,
+    pub default_ansi_fg: Option<u8>,
     pub flags: Flags,
     pub selected: bool,
     extra: Option<Box<[char]>>,
@@ -126,6 +128,7 @@ impl From<&RawCell> for Cell {
             c,
             fg: (r.fg != u32::MAX).then_some(r.fg),
             bg: (r.bg != u32::MAX).then_some(r.bg),
+            default_ansi_fg: (r.default_ansi_fg < 16).then_some(r.default_ansi_fg),
             flags,
             selected: r.selected != 0,
             extra: (!text.as_str().is_empty()).then(|| text.collect()),

@@ -209,14 +209,16 @@ typedef struct {
   uint16_t flags;
   uint8_t wide, selected, len;
   uint8_t text[64];
+  uint8_t default_ansi_fg;
 } Cell;
 _Static_assert(sizeof(Cell) == 80, "RawCell layout");
+static uint32_t pack(GhosttyColorRgb c) {
+  return ((uint32_t)c.r << 16) | (c.g << 8) | c.b;
+}
 static uint32_t color(GhosttyRenderStateRowCells cells,
                       GhosttyRenderStateRowCellsData key) {
   GhosttyColorRgb c;
-  return ghostty_render_state_row_cells_get(cells, key, &c)
-             ? UINT32_MAX
-             : ((uint32_t)c.r << 16) | (c.g << 8) | c.b;
+  return ghostty_render_state_row_cells_get(cells, key, &c) ? UINT32_MAX : pack(c);
 }
 #define STATE(key, arg)                                                        \
   ghostty_render_state_get(v->state, GHOSTTY_RENDER_STATE_DATA_##key, arg)
@@ -263,6 +265,14 @@ bool vt_snapshot(Vt *v, Cell *out, size_t cap, uint16_t *cursor) {
       c->selected = selected;
       c->fg = color(v->cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_FG_COLOR);
       c->bg = color(v->cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR);
+      // Keep the source index only for stock ANSI colors. RGB and OSC 4
+      // overrides must survive even when they resemble a different ANSI slot.
+      c->default_ansi_fg = UINT8_MAX;
+      if (s.fg_color.tag == GHOSTTY_STYLE_COLOR_PALETTE) {
+        uint8_t i = s.fg_color.value.palette;
+        if (i < 16 && c->fg == pack(v->defaults[i]))
+          c->default_ansi_fg = i;
+      }
       GhosttyBuffer buf = {.ptr = c->text, .cap = sizeof(c->text)};
       if (!CELL(GRAPHEMES_UTF8, &buf))
         c->len = (uint8_t)buf.len;
