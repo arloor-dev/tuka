@@ -1,6 +1,9 @@
 # Build outputs
 /daemon/tukad
 /daemon/tukad.exe
+/daemon/conpty.dll
+/daemon/OpenConsole.exe
+/desktop/__pycache__/
 /relay/build/
 /relay/tuka-relay
 /relay/tuka-relay.exe

@@ -784,7 +784,7 @@ mod tests {
             };
             let api = profile.connect(key.clone()).await?;
             let caps = api.caps();
-            assert!(caps.can("useTerminal") && caps.features["remoteTerminal"]);
+            assert!(caps.can("useTerminal") && caps.features["remoteTerminalV2"]);
             for (path, stream) in [
                 ("terminals", false),
                 ("terminals/id/stream?afterSeq=32", true),
@@ -847,8 +847,9 @@ mod tests {
                     .as_ref()
                     .unwrap()
                     .term
-                    .renderable_content()
-                    .display_iter
+                    .snapshot()
+                    .cells
+                    .into_iter()
                     .map(|c| c.c)
                     .collect::<String>()
             };
@@ -883,6 +884,31 @@ mod tests {
                 changes.recv().await?;
             }
             assert_eq!(screen().matches("TUKA-42").count(), 1);
+
+            // Exercise the full shell → PTY → HTTP → Ghostty → GPUI image path.
+            // Send printable command text so an echoed command cannot draw the image.
+            use base64::{Engine as _, engine::general_purpose::STANDARD};
+            use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+            let mut png = Vec::new();
+            PngEncoder::new(&mut png).write_image(
+                &[11, 22, 33, 255], 1, 1, ExtendedColorType::Rgba8,
+            )?;
+            let packet = format!("_Ga=T,t=d,f=100,i=91,c=2,r=1,C=1,q=2;{}", STANDARD.encode(png));
+            let command = if cfg!(windows) {
+                format!("[Console]::Write([string][char]27+'{packet}'+[char]27+'\\')\r")
+            } else {
+                format!("printf '\\033{packet}\\033\\\\'\r")
+            };
+            session.input(command.into_bytes());
+            loop {
+                let picture = session.grid.lock().unwrap().as_ref().unwrap().picture();
+                if let Some(p) = picture {
+                    assert_eq!(p.placement.id, 91);
+                    assert_eq!(p.image.as_bytes(0).unwrap(), &[33, 22, 11, 255]);
+                    break;
+                }
+                changes.recv().await?;
+            }
             manager.close_for_instance(api.remote_id());
             while !session.finished_closing() || !api.list_terminals().await?.terminals.is_empty() {
                 sleep(Duration::from_millis(20)).await;

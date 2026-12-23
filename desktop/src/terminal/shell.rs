@@ -71,7 +71,7 @@ pub fn environment(exe: &Path) -> Vec<(OsString, OsString)> {
     for (k, v) in [
         ("TERM", "xterm-256color"),
         ("COLORTERM", "truecolor"),
-        ("TERM_PROGRAM", "Tuka"),
+        ("TERM_PROGRAM", "ghostty"),
     ] {
         vars.push((k.into(), v.into()));
     }

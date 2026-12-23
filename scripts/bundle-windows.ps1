@@ -219,6 +219,10 @@ if (Test-Path $DistDir) {
 New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 
 Copy-Item (Join-Path $DesktopDir "target\release\tuka.exe") (Join-Path $DistDir "tuka.exe")
+foreach ($file in @("ghostty-vt.dll", "conpty.dll", "OpenConsole.exe")) {
+    Copy-Item (Join-Path $DesktopDir "target\release\$file") $DistDir
+}
+Copy-Item (Join-Path $DesktopDir "src\terminal\LICENSES.txt") (Join-Path $DistDir "terminal-licenses.txt")
 # 192px rendition of desktop/assets/tuka.svg from scripts/generate-icons.py.
 Copy-Item (Join-Path $RootDir "web\public\logo.png") (Join-Path $DistDir "notification.png")
 Copy-Item (Join-Path $DaemonDir "tukad.exe") (Join-Path $DistDir "tukad.exe")
@@ -291,7 +295,7 @@ if ($Install) {
     if ($StopRunning) {
         Write-Host "[install] Stopping existing Tuka instances (-StopRunning)..." -ForegroundColor Yellow
         Get-Process -Name "tuka","tukad" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-        Get-Process -Name "win-ctl","agent-browser" -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$InstallDir*" } | Stop-Process -Force -ErrorAction SilentlyContinue
+        Get-Process -Name "win-ctl","agent-browser","OpenConsole" -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$InstallDir*" } | Stop-Process -Force -ErrorAction SilentlyContinue
         Start-Sleep -Milliseconds 500
     }
 

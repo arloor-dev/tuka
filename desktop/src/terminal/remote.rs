@@ -20,7 +20,11 @@ const WRITE_FAILED: Error = "远程输入未确认，可能已写入部分内容
 
 #[derive(Default)]
 struct Decoder {
-    waiting_for_output: bool,
+    replay_end: u64,
+    skipped_to: Option<u64>,
+    silent: bool,
+    exited: bool,
+    replies: Vec<u8>,
     bytes: Vec<u8>,
 }
 
@@ -47,22 +51,70 @@ impl Decoder {
             }
             let payload = &rest[13..13 + len];
             match kind {
-                1 | 4 => {
-                    if kind == 1 && last.checked_add(len as u64) != Some(seq) {
+                1 => {
+                    let start = self.skipped_to.take().unwrap_or(*last);
+                    if len == 0
+                        || start.checked_add(len as u64) != Some(seq)
+                        || (start < self.replay_end && seq > self.replay_end)
+                    {
                         return Err(PROTOCOL);
                     }
-                    let reply = session.feed(payload, kind == 4);
-                    if std::mem::take(&mut self.waiting_for_output) {
-                        session.remote_status(Status::Running);
-                    }
-                    if let Some(reply) = reply {
-                        session.finish_output(reply);
+                    let reply = session.feed(payload).unwrap_or_default();
+                    if !self.silent && !self.exited && self.replies.len() + reply.len() <= MAX_INPUT
+                    {
+                        self.replies.extend(reply);
                     }
                     *last = seq;
-                    if kind == 4 {
-                        session.warn("断连期间部分历史输出已省略");
+                    if seq >= self.replay_end && !self.exited {
+                        if self.silent
+                            && let Some(e) = session.grid.lock().unwrap().as_mut()
+                        {
+                            e.term.mute_partial()
+                        }
+                        self.silent = false;
+                        session.remote_status(Status::Running);
+                        session.finish_output(std::mem::take(&mut self.replies));
+                    } else if self.exited {
+                        session.dirty()
                     }
                 }
+                4 if len == 16 => {
+                    let generation = u64::from_be_bytes(payload[..8].try_into().unwrap());
+                    let end = u64::from_be_bytes(payload[8..].try_into().unwrap());
+                    if seq <= *last || end < seq || generation <= session.generation.load(Acquire) {
+                        return Err(PROTOCOL);
+                    }
+                    session.remote_status(Status::Reconnecting);
+                    session.generation.store(generation, Release);
+                    self.silent = true;
+                    self.replies.clear();
+                    self.replay_end = end;
+                    // Keep the last committed cursor until we know the new
+                    // offset is safe, even across a second disconnect.
+                    self.skipped_to = Some(seq);
+                    {
+                        let mut grid = session.grid.lock().unwrap();
+                        let e = grid.as_mut().ok_or(GONE)?;
+                        let mut fresh = Emulator::try_new(e.size)?;
+                        fresh.dark = e.dark;
+                        fresh.epoch = e.epoch + 1;
+                        fresh.paste_unconfirmed = true;
+                        *e = fresh;
+                    }
+                    session.warn("断连期间部分历史输出已省略");
+                }
+                4 if self.skipped_to.is_some_and(|n| seq > n) && matches!(payload, [] | [1]) => {
+                    self.skipped_to = Some(seq);
+                    if payload == [1] {
+                        self.skipped_to = None;
+                        *last = seq;
+                        if seq >= self.replay_end && !self.exited {
+                            self.silent = false;
+                            session.remote_status(Status::Running);
+                        }
+                    }
+                }
+                4 => return Err(PROTOCOL),
                 2 => {
                     let event: RemoteTerminalStateEvent =
                         serde_json::from_slice(payload).map_err(|_| PROTOCOL)?;
@@ -97,6 +149,8 @@ fn permanent_error(status: Option<u16>) -> Option<Error> {
     match status {
         Some(100..=399) => Some(PROTOCOL),
         Some(401) => Some("远端凭据已失效，请重新连接实例"),
+        Some(426) => Some("终端协议不匹配，请升级桌面端与远端 tukad"),
+        Some(424) => Some("远端缺少 ConPTY 运行库，请安装完整的 Windows tukad 包"),
         Some(403) => Some("远程终端已禁用或当前连接缺少管理权限"),
         Some(404) => Some(GONE),
         Some(409) => Some(CONFLICT),
@@ -164,6 +218,13 @@ impl Session {
             return Ok(0);
         }
         let remote = api.remote.as_ref().ok_or("远程实例不可用")?;
+        if !api.caps().can("useTerminal")
+            || api.caps().features.get("remoteTerminal") != Some(&true)
+            || api.caps().features.get("remoteTerminalV2") != Some(&true)
+        {
+            return Err("远端需要升级 tukad 并启用远程终端 V2");
+        }
+        let mut emulator = Emulator::try_new(size)?;
         let mut events = remote.events.subscribe();
         let boot = api.caps().boot_id;
         let req = RemoteTerminalCreateRequest {
@@ -185,7 +246,6 @@ impl Session {
             status => permanent_error(status).unwrap_or("无法启动远程终端，请检查连接、目录和默认 Shell"),
         })?;
         let id = &info.id;
-        let mut emulator = Emulator::new(size);
         emulator.dark = self.dark.load(Acquire);
         *self.grid.lock().unwrap() = Some(emulator);
         self.remote_state(info.shell, info.cwd, info.busy);
@@ -272,6 +332,7 @@ impl Session {
         boot: &str,
         lost: &Notify,
     ) -> Result<u32, Error> {
+        let mut decoder = Decoder::default();
         let mut last = 0;
         let mut delay = 1;
         loop {
@@ -281,6 +342,10 @@ impl Session {
             match api.stream_terminal(id, last).await {
                 Ok(mut stream) => {
                     if stream.status() != 200
+                        || !stream
+                            .headers()
+                            .get("X-Terminal-Protocol")
+                            .is_some_and(|v| v == "2")
                         || stream
                             .headers()
                             .get(reqwest::header::CONTENT_TYPE)
@@ -289,23 +354,38 @@ impl Session {
                     {
                         return Err(PROTOCOL);
                     }
-                    let mut decoder = Decoder::default();
-                    // Don't retry a pending paste until the first replay frame
-                    // has applied any mode changes or invalidated its epoch.
-                    match stream
+                    let header = |name: &str| {
+                        stream
+                            .headers()
+                            .get(name)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .ok_or(PROTOCOL)
+                    };
+                    decoder.bytes.clear();
+                    decoder.skipped_to = None;
+                    decoder.replay_end = header("X-Terminal-Replay-End")?;
+                    let generation = header("X-Terminal-Generation")?;
+                    if decoder.replay_end < last || generation < self.generation.load(Acquire) {
+                        return Err(PROTOCOL);
+                    }
+                    self.generation.store(generation, Release);
+                    decoder.exited = stream
                         .headers()
                         .get("X-Terminal-Replay")
-                        .map(|v| v.as_bytes())
-                    {
-                        Some(b"output") => decoder.waiting_for_output = true,
-                        Some(b"exit") => {}
-                        _ => self.remote_status(Status::Running),
+                        .is_some_and(|v| v == "exit");
+                    if !decoder.exited && decoder.replay_end == last {
+                        self.remote_status(Status::Running);
                     }
                     delay = 1;
                     loop {
                         let chunk = tokio::select! {
                             chunk = stream.chunk() => chunk,
                             _ = lost.notified() => break,
+                            _ = sleep(Duration::from_millis(160)), if self.grid.lock().unwrap().as_ref().is_some_and(Emulator::awaiting_captions) => {
+                                self.parse(&[]);
+                                continue;
+                            }
                         };
                         let Ok(Some(chunk)) = chunk else { break };
                         if let Some(code) = decoder.push(&chunk, self, &mut last)? {
@@ -349,7 +429,8 @@ impl Session {
             };
             if seq > 1 && batch.epoch.is_none() && batch.ack.is_none() {
                 while let Ok(next) = rx.try_recv() {
-                    if next.epoch.is_some()
+                    if next.generation != batch.generation
+                        || next.epoch.is_some()
                         || next.ack.is_some()
                         || batch.bytes.len() + next.bytes.len() > MAX_INPUT
                     {
@@ -359,7 +440,9 @@ impl Session {
                     batch.bytes.extend(next.bytes);
                 }
             }
-            let result = if self.closed() || self.status() != Status::Running {
+            let result = if batch.generation != self.generation.load(Acquire) {
+                Err(WRITE_FAILED)
+            } else if self.closed() || self.status() != Status::Running {
                 Err("终端连接中断，未写入")
             } else if batch
                 .epoch
@@ -370,12 +453,20 @@ impl Session {
                 // A lost response is ambiguous. The server de-duplicates the
                 // last sequence, so retry only the exact same bytes and ID.
                 loop {
-                    match api.write_terminal_input(id, &batch.bytes, seq).await {
+                    match api
+                        .write_terminal_input(id, &batch.bytes, seq, batch.generation)
+                        .await
+                    {
                         Ok(()) => {
                             seq += 1;
                             break Ok(());
                         }
                         Err(e) => {
+                            if http_status(&e) == Some(412)
+                                || batch.generation != self.generation.load(Acquire)
+                            {
+                                break Err(WRITE_FAILED);
+                            }
                             if let Some(error) = permanent_error(http_status(&e)) {
                                 if let Some(tx) = batch.ack {
                                     let _ = tx.try_send(Err(error));
@@ -389,6 +480,9 @@ impl Session {
                             }
                             while self.status() != Status::Running {
                                 changes.recv().await.map_err(|_| WRITE_FAILED)?;
+                            }
+                            if batch.generation != self.generation.load(Acquire) {
+                                break Err(WRITE_FAILED);
                             }
                             if batch
                                 .epoch
@@ -473,6 +567,14 @@ mod tests {
         bytes
     }
 
+    fn reset(end: u64, generation: u64, data: &[u8]) -> Vec<u8> {
+        let meta = [generation.to_be_bytes(), end.to_be_bytes()].concat();
+        [
+            frame(4, end - data.len() as u64, &meta),
+            frame(1, end, data),
+        ]
+        .concat()
+    }
     fn screen(s: &Session) -> String {
         s.grid
             .lock()
@@ -480,8 +582,9 @@ mod tests {
             .as_ref()
             .unwrap()
             .term
-            .renderable_content()
-            .display_iter
+            .snapshot()
+            .cells
+            .into_iter()
             .map(|c| c.c)
             .collect()
     }
@@ -500,7 +603,7 @@ mod tests {
             frame(1, 3, "中".as_bytes()),
             frame(2, 3, br#"{"shell":"bash","cwd":"/new","busy":true,"status":"running","platform":"linux"}"#),
             frame(3, 0, &[]),
-            frame(4, 1 << 34, b"tail"),
+            reset(1 << 34,1,b"tail"),
             frame(5, 1 << 34, br#"{"exitCode":17,"reason":"exited"}"#),
         ].concat();
         for (i, byte) in bytes.iter().enumerate() {
@@ -553,7 +656,7 @@ mod tests {
         let (mode, epoch) = s.mode().unwrap();
         assert!(mode.contains(TermMode::ALT_SCREEN | TermMode::BRACKETED_PASTE));
         decoder
-            .push(&frame(4, 500000, b"tail"), &s, &mut last)
+            .push(&reset(500000, 1, b"tail"), &s, &mut last)
             .unwrap();
         assert!(screen(&s).starts_with("tail"));
         let (mode, next) = s.mode().unwrap();
@@ -569,7 +672,7 @@ mod tests {
         assert!(paste("a\nb", s.paste_mode(true).unwrap().0, true).is_ok());
         let confirmed = s.mode().unwrap();
         decoder
-            .push(&frame(4, 1000000, enable), &s, &mut last)
+            .push(&reset(1000000, 2, enable), &s, &mut last)
             .unwrap();
         assert_eq!(s.mode().unwrap().0, confirmed.0);
         assert!(s.mode().unwrap().1 > confirmed.1);
@@ -588,6 +691,7 @@ mod tests {
         );
         let headers = headers.to_lowercase();
         if expected.contains("/terminals") {
+            assert!(headers.contains("x-terminal-protocol: 2"));
             assert!(headers.contains("authorization: tuka-instance "));
             assert!(headers.contains("tuka-expected-instance: fixture"));
         }
@@ -602,7 +706,7 @@ mod tests {
     }
 
     async fn respond(mut stream: TcpStream, status: u16, body: &str) {
-        stream.write_all(format!("HTTP/1.1 {status} Test\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+        stream.write_all(format!("HTTP/1.1 {status} Test\r\nConnection: close\r\nX-Terminal-Protocol: 2\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
     }
 
     async fn attach(listener: &TcpListener, seq: u64) -> TcpStream {
@@ -611,7 +715,8 @@ mod tests {
             &format!("GET /api/chat/terminals/t/stream?afterSeq={seq}"),
         )
         .await;
-        stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/vnd.tuka.terminal-stream\r\n\r\n").await.unwrap();
+        let generation = u64::from(seq == 70);
+        stream.write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\nX-Terminal-Protocol: 2\r\nX-Terminal-Replay-End: {seq}\r\nX-Terminal-Generation: {generation}\r\nContent-Type: application/vnd.tuka.terminal-stream\r\n\r\n").as_bytes()).await.unwrap();
         stream
     }
 
@@ -640,7 +745,7 @@ mod tests {
         let client = tokio::spawn(async move { profile.connect(id()).await.unwrap() });
         for _ in 0..2 {
             let (stream, _, _) = request(&listener, "GET /api/chat/capabilities").await;
-            respond(stream, 200, r#"{"mode":"desktop","instanceId":"fixture","bootId":"first","platform":"windows","permissions":{"useTerminal":true},"features":{"instanceManagementV1":true,"remoteTerminal":true}}"#).await;
+            respond(stream, 200, r#"{"mode":"desktop","instanceId":"fixture","bootId":"first","platform":"windows","permissions":{"useTerminal":true},"features":{"instanceManagementV1":true,"remoteTerminal":true,"remoteTerminalV2":true}}"#).await;
         }
         let (stream, _, _) = request(&listener, "GET /api/chat/models").await;
         respond(stream, 200, "{}").await;
@@ -751,7 +856,7 @@ mod tests {
                     &[
                         frame(1, 6, b"new"),
                         frame(3, 0, &[]),
-                        frame(4, 70, b"reset"),
+                        reset(70, 1, b"reset"),
                     ]
                     .concat(),
                 )
@@ -800,16 +905,18 @@ mod tests {
             let (mut replay, _, _) = request(
                 &listener, "GET /api/chat/terminals/t/stream?afterSeq=0"
             ).await;
-            replay.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nX-Terminal-Replay: output\r\nContent-Type: application/vnd.tuka.terminal-stream\r\n\r\n").await.unwrap();
-            let reset = frame(4, 500000, b"tail");
+            replay.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nX-Terminal-Protocol: 2\r\nX-Terminal-Replay-End: 500000\r\nX-Terminal-Generation: 0\r\nX-Terminal-Replay: output\r\nContent-Type: application/vnd.tuka.terminal-stream\r\n\r\n").await.unwrap();
+            let reset = reset(500000,1,b"tail");
             replay.write_all(&reset[..14]).await.unwrap();
             assert!(timeout(Duration::from_millis(100), listener.accept()).await.is_err());
             assert_eq!(s.status(), Status::Reconnecting);
             replay.write_all(&reset[14..]).await.unwrap();
             assert_eq!(ack.recv().await.unwrap(), Err(WRITE_FAILED));
-            let (delete, _, _) = request(&listener, "DELETE /api/chat/terminals/t?force=0").await;
-            respond(delete, 202, "").await;
-            wait_status(&s, Status::Failed).await;
+            assert_eq!(s.status(),Status::Running);
+            s.input(b"new".to_vec());
+            respond(input(&listener,1,b"new").await,204,"").await;
+            replay.write_all(&frame(5,500000,br#"{"exitCode":0,"reason":"exited"}"#)).await.unwrap();
+            wait_status(&s,Status::Exited(0)).await;
         }).await.unwrap();
     }
 
@@ -860,6 +967,29 @@ mod tests {
         .unwrap();
     }
 
+    #[test]
+    fn gap_discards_queries_and_waits_for_complete_replay() {
+        let s = Session::new(
+            1,
+            Group("fixture".into(), "/".into()),
+            LaunchTarget::Local { dir: "/".into() },
+        );
+        *s.grid.lock().unwrap() = Some(Emulator::new(TEST_SIZE));
+        let mut d = Decoder::default();
+        let mut last = 0;
+        let meta = [1u64.to_be_bytes(), 110u64.to_be_bytes()].concat();
+        d.push(&frame(4, 90, &meta), &s, &mut last).unwrap();
+        d.push(&frame(4, 100, &[]), &s, &mut last).unwrap();
+        assert_eq!(last, 0);
+        d.push(&frame(1, 104, b"\x1b[6n"), &s, &mut last).unwrap();
+        assert_eq!(s.status(), Status::Reconnecting);
+        d.push(&frame(1, 110, b"abc\x1b[6"), &s, &mut last).unwrap();
+        assert_eq!(s.status(), Status::Running);
+        d.push(&frame(1, 115, b"n\x1b[6n"), &s, &mut last).unwrap();
+        let rx = s.rx.lock().unwrap().take().unwrap();
+        assert_eq!(rx.try_recv().unwrap().bytes, b"\x1b[1;4R");
+        assert!(rx.try_recv().is_err());
+    }
     #[tokio::test]
     async fn protocol_reply_and_bounded_close_while_offline() {
         timeout(Duration::from_secs(4), async {
@@ -888,7 +1018,7 @@ mod tests {
             s.trigger_reconnect();
             let (mut stream, _, _) =
                 request(&listener, "GET /api/chat/terminals/t/stream?afterSeq=3").await;
-            stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nX-Terminal-Replay: exit\r\nContent-Type: application/vnd.tuka.terminal-stream\r\n\r\n").await.unwrap();
+            stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nX-Terminal-Protocol: 2\r\nX-Terminal-Replay-End: 7\r\nX-Terminal-Generation: 0\r\nX-Terminal-Replay: exit\r\nContent-Type: application/vnd.tuka.terminal-stream\r\n\r\n").await.unwrap();
             let changes = s.subscribe();
             stream.write_all(&frame(1, 7, b"tail")).await.unwrap();
             while !screen(&s).starts_with("oldtail") {

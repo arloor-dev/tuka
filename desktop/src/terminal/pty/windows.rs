@@ -30,10 +30,57 @@ fn coord(s: Size) -> COORD {
         Y: s.rows as i16,
     }
 }
-struct Console(HPCON);
+struct ConPty {
+    create: unsafe extern "system" fn(COORD, HANDLE, HANDLE, u32, *mut HPCON) -> i32,
+    resize: unsafe extern "system" fn(HPCON, COORD) -> i32,
+    close: unsafe extern "system" fn(HPCON),
+}
+fn conpty() -> Result<&'static ConPty> {
+    use windows_sys::Win32::System::LibraryLoader::*;
+    static API: std::sync::OnceLock<Option<ConPty>> = std::sync::OnceLock::new();
+    API.get_or_init(|| {
+        #[cfg(test)]
+        let dir = std::path::PathBuf::from(env!("OUT_DIR")).join("vt");
+        #[cfg(not(test))]
+        let dir = std::env::current_exe().ok()?.parent()?.to_owned();
+        if !dir.join("OpenConsole.exe").is_file() {
+            return None;
+        }
+        let path = wide(dir.join("conpty.dll").as_os_str());
+        // The module lives for the process lifetime. All HPCON operations
+        // must come from this exact DLL, including error-path cleanup.
+        unsafe {
+            let dll = LoadLibraryExW(
+                path.as_ptr(),
+                null_mut(),
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+            );
+            if dll.is_null() {
+                return None;
+            }
+            Some(ConPty {
+                create: std::mem::transmute(GetProcAddress(
+                    dll,
+                    c"ConptyCreatePseudoConsole".as_ptr().cast(),
+                )?),
+                resize: std::mem::transmute(GetProcAddress(
+                    dll,
+                    c"ConptyResizePseudoConsole".as_ptr().cast(),
+                )?),
+                close: std::mem::transmute(GetProcAddress(
+                    dll,
+                    c"ConptyClosePseudoConsole".as_ptr().cast(),
+                )?),
+            })
+        }
+    })
+    .as_ref()
+    .ok_or_else(|| anyhow::anyhow!("请修复 Windows 终端组件 conpty.dll 和 OpenConsole.exe"))
+}
+struct Console(HPCON, &'static ConPty);
 impl Drop for Console {
     fn drop(&mut self) {
-        unsafe { ClosePseudoConsole(self.0) }
+        unsafe { (self.1.close)(self.0) }
     }
 }
 struct Attributes(Vec<usize>);
@@ -90,9 +137,10 @@ impl Process {
                 (&raw const info).cast(),
                 size_of_val(&info) as _,
             ))?;
+            let api = conpty()?;
             let mut con = 0;
             ensure!(
-                CreatePseudoConsole(
+                (api.create)(
                     coord(s),
                     input.as_raw_handle(),
                     output.as_raw_handle(),
@@ -101,7 +149,7 @@ impl Process {
                 ) >= 0,
                 "ConPTY 创建失败"
             );
-            let console = Console(con);
+            let console = Console(con, api);
             drop((input, output));
             let mut n = 0;
             InitializeProcThreadAttributeList(null_mut(), 2, 0, &mut n);
@@ -162,7 +210,7 @@ impl Process {
     }
     pub fn resize(&self, s: Size) -> Result<()> {
         ensure!(
-            unsafe { ResizePseudoConsole(self.console.0, coord(s)) } >= 0,
+            unsafe { (self.console.1.resize)(self.console.0, coord(s)) } >= 0,
             "resize"
         );
         Ok(())

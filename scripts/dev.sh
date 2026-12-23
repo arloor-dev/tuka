@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export MACOSX_DEPLOYMENT_TARGET=14.0
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 

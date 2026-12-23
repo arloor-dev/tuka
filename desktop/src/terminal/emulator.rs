@@ -1,12 +1,5 @@
-use super::graphics::{Change, Graphics, Picture};
-use alacritty_terminal::{
-    Term,
-    event::{Event, EventListener, WindowSize},
-    grid::Dimensions,
-    term::{Config, Osc52, TermMode},
-    vte::ansi::{Processor, Rgb},
-};
-use std::sync::{Arc, Mutex};
+use super::ghostty::{TermMode, Terminal};
+use std::time::{Duration, Instant};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Size {
     pub cols: u16,
@@ -14,188 +7,70 @@ pub struct Size {
     pub width: u16,
     pub height: u16,
 }
-impl Dimensions for Size {
-    fn total_lines(&self) -> usize {
-        self.screen_lines()
-    }
-    fn screen_lines(&self) -> usize {
-        self.rows as usize
-    }
-    fn columns(&self) -> usize {
-        self.cols as usize
-    }
-}
-#[derive(Default, Clone)]
-pub struct Events(Arc<Mutex<Vec<Event>>>);
-impl EventListener for Events {
-    fn send_event(&self, e: Event) {
-        match e {
-            Event::PtyWrite(_)
-            | Event::ColorRequest(..)
-            | Event::TextAreaSizeRequest(_)
-            | Event::Title(_)
-            | Event::ResetTitle => self.0.lock().unwrap().push(e),
-            _ => (),
-        }
-    }
-}
+
 pub struct Emulator {
-    pub term: Term<Events>,
-    parser: Processor,
-    pub(super) graphics: Graphics,
-    events: Events,
+    pub term: Terminal,
     pub size: Size,
     pub epoch: u64,
     pub paste_unconfirmed: bool,
     pub title: String,
     pub dark: bool,
+    sync_deadline: Option<Instant>,
 }
 impl Emulator {
-    pub fn sync_due(&self) -> bool {
-        self.parser
-            .sync_timeout()
-            .sync_timeout()
-            .is_some_and(|t| t <= std::time::Instant::now())
-    }
+    #[cfg(any(test, feature = "timeline-bench"))]
     pub fn new(size: Size) -> Self {
-        let events = Events::default();
-        let term = Term::new(
-            Config {
-                osc52: Osc52::Disabled,
-                scrolling_history: 5000,
-                ..Default::default()
-            },
-            &size,
-            events.clone(),
-        );
-        Self {
-            term,
-            events,
+        Self::try_new(size).expect("terminal fixture")
+    }
+    pub fn try_new(size: Size) -> Result<Self, Error> {
+        Ok(Self {
+            term: Terminal::new(size)?,
             size,
-            parser: Processor::default(),
-            graphics: Graphics::default(),
             epoch: 0,
             paste_unconfirmed: false,
             title: String::new(),
             dark: true,
-        }
+            sync_deadline: None,
+        })
     }
     pub fn resize(&mut self, s: Size) {
-        if (self.size.cols, self.size.rows) != (s.cols, s.rows) {
-            self.graphics.clear();
+        if self.term.resize(s) {
+            self.size = s;
         }
-        self.term.resize(s);
-        self.size = s;
-    }
-    pub fn picture(&self) -> Option<&Picture> {
-        self.graphics.picture.as_ref()
     }
     pub fn awaiting_captions(&self) -> bool {
-        matches!(self.graphics.pending, Some(Change::Place(_)))
+        self.sync_deadline.is_some()
     }
-    fn observe_modes(&mut self, old: TermMode) {
-        let new = self.paste_mode();
-        if old != new {
-            self.epoch += 1;
-            if (old ^ new).contains(TermMode::ALT_SCREEN) {
-                self.graphics.clear();
-            }
-        }
+    pub fn sync_due(&self) -> bool {
+        self.sync_deadline.is_some_and(|t| Instant::now() >= t)
     }
-    fn advance(&mut self, bytes: &[u8]) {
-        // Observe reset+set even if the reader coalesced both sequences into a single read.
-        for chunk in bytes.split_inclusive(|b| matches!(b, b'h' | b'l' | b'c')) {
-            let old = self.paste_mode();
-            self.parser.advance(&mut self.term, chunk);
-            self.observe_modes(old);
-            if self.parser.sync_timeout().sync_timeout().is_none() {
-                self.graphics.commit();
-            }
-        }
-    }
-    pub fn feed(&mut self, mut bytes: &[u8]) -> Vec<u8> {
+    pub fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
         if self.sync_due() {
-            let old = self.paste_mode();
-            self.parser.stop_sync(&mut self.term);
-            self.observe_modes(old);
-            self.graphics.commit();
+            self.term.end_sync();
+            self.sync_deadline = None
         }
-        while !bytes.is_empty() {
-            let (n, payload, change) = self.graphics.scan(bytes);
-            if !payload {
-                self.advance(&bytes[..n]);
-            }
-            bytes = &bytes[n..];
-            let Some(mut change) = change else { continue };
-            let synced = self.parser.sync_timeout().sync_timeout().is_some();
-            if let Change::Place(picture) = &mut change {
-                // VTE buffers cursor motion inside DEC 2026. Materialize the
-                // anchor before the following captions move the cursor again.
-                if synced {
-                    let old = self.paste_mode();
-                    self.parser.stop_sync(&mut self.term);
-                    self.observe_modes(old);
-                    self.parser.advance(&mut self.term, b"\x1b[?2026h");
-                }
-                let anchor = self.term.grid().cursor.point;
-                picture.col = anchor.column.0;
-                picture.row = anchor.line.0.max(0) as usize;
-            }
-            self.graphics.pending = Some(change);
-            if !synced {
-                self.graphics.commit();
-            }
+        let replies = self
+            .term
+            .write(bytes, self.dark, &mut self.epoch, &mut self.title);
+        let modes = self.term.mode();
+        if modes.contains(TermMode::BRACKETED_PASTE) {
+            self.paste_unconfirmed = false
         }
-        if self.term.mode().contains(TermMode::BRACKETED_PASTE) {
-            self.paste_unconfirmed = false;
-        }
-        let mut replies = Vec::new();
-        let s = self.size;
-        for event in self.events.0.lock().unwrap().drain(..) {
-            match event {
-                Event::PtyWrite(x) => replies.extend(x.as_bytes()),
-                Event::TextAreaSizeRequest(f) => replies.extend(
-                    f(WindowSize {
-                        num_lines: s.rows,
-                        num_cols: s.cols,
-                        cell_width: s.width,
-                        cell_height: s.height,
-                    })
-                    .as_bytes(),
-                ),
-                Event::ColorRequest(i, f) => {
-                    let default = if i == 257 {
-                        if self.dark {
-                            Rgb { r: 24, g: 24, b: 27 }
-                        } else {
-                            Rgb {
-                                r: 255,
-                                g: 255,
-                                b: 255,
-                            }
-                        }
-                    } else if self.dark {
-                        Rgb {
-                            r: 228,
-                            g: 228,
-                            b: 231,
-                        }
-                    } else {
-                        Rgb { r: 24, g: 24, b: 27 }
-                    };
-                    replies.extend(f(self.term.colors()[i].unwrap_or(default)).as_bytes())
-                }
-                Event::Title(t) => {
-                    self.title = t.chars().filter(|c| !c.is_control()).take(64).collect()
-                }
-                Event::ResetTitle => self.title.clear(),
-                _ => (),
-            }
+        if modes.contains(TermMode::SYNC) {
+            self.sync_deadline
+                .get_or_insert_with(|| Instant::now() + Duration::from_millis(150));
+        } else {
+            self.sync_deadline = None
         }
         replies
     }
+    #[cfg(test)]
     pub fn paste_mode(&self) -> TermMode {
-        *self.term.mode() & (TermMode::BRACKETED_PASTE | TermMode::ALT_SCREEN)
+        self.term.mode() & (TermMode::BRACKETED_PASTE | TermMode::ALT_SCREEN)
+    }
+    #[cfg(any(test, feature = "timeline-bench"))]
+    pub fn picture(&self) -> Option<super::graphics::Picture> {
+        self.term.snapshot().pictures.into_iter().next()
     }
 }
 #[cfg(test)]
@@ -212,10 +87,7 @@ fn fragmented() {
         assert!(e.feed(&[*b]).is_empty())
     }
     assert!(e.paste_mode().contains(TermMode::BRACKETED_PASTE));
-    assert_eq!(
-        e.term.renderable_content().display_iter.next().unwrap().c,
-        '中'
-    );
+    assert_eq!(e.term.snapshot().cells.into_iter().next().unwrap().c, '中');
     assert!(!e.feed(b"\x1b[6n").is_empty());
 }
 
@@ -326,7 +198,7 @@ fn paste_utf8_boundaries_and_normalization() {
 
 #[test]
 fn terminal_modes_history_and_queries() {
-    use alacritty_terminal::{grid::Scroll, term::cell::Flags, vte::ansi::Color};
+    use super::ghostty::{Flags, Scroll};
     let mut em = Emulator::new(TEST_SIZE);
     let reply = em.feed(b"\x1b]52;c;QVBQ\x07\x1b]52;c;?\x07\x1b[?2004h\x1b[?2004l\x1b[?2004h");
     assert!(reply.is_empty());
@@ -341,9 +213,9 @@ fn terminal_modes_history_and_queries() {
     assert!(!em.feed(b"\x1b[14t").is_empty());
     em.feed("\x1b[38;5;120m中\x1b[38;2;11;22;33ma\u{301}".as_bytes());
     {
-        let mut cells = em.term.renderable_content().display_iter;
+        let mut cells = em.term.snapshot().cells.into_iter();
         let first = cells.next().unwrap();
-        assert_eq!(first.fg, Color::Indexed(120));
+        assert_eq!(first.fg, Some(0x87ff87));
         assert!(
             cells
                 .next()
@@ -353,25 +225,33 @@ fn terminal_modes_history_and_queries() {
         );
         let a = cells.next().unwrap();
         assert_eq!(a.zerowidth().unwrap(), &['\u{301}']);
-        assert_eq!(
-            a.fg,
-            Color::Spec(Rgb {
-                r: 11,
-                g: 22,
-                b: 33
-            })
-        );
+        assert_eq!(a.fg, Some(0x0b1621));
     }
     em.feed(b"\x1b[?1049h");
     assert!(em.paste_mode().contains(TermMode::ALT_SCREEN));
     em.feed(b"\x1b[?1049l");
-    assert_eq!(
-        em.term.renderable_content().display_iter.next().unwrap().c,
-        '中'
-    );
+    assert_eq!(em.term.snapshot().cells.into_iter().next().unwrap().c, '中');
     em.feed(&b"x\r\n".repeat(5100));
-    assert_eq!(em.term.grid().history_size(), 5000);
+    assert_eq!(em.term.history_size(), 5000);
     em.term.scroll_display(Scroll::Delta(50));
     em.feed(b"x\r\n");
-    assert_eq!(em.term.grid().display_offset(), 51);
+    assert_eq!(em.term.display_offset(), 51);
+    em.term.scroll_display(Scroll::Bottom);
+    em.feed(&b"line\r\n".repeat(10000));
+    em.feed(b"FOLLOW");
+    assert_eq!(em.term.display_offset(), 0);
+    let screen: String = em.term.snapshot().cells.into_iter().map(|c| c.c).collect();
+    assert!(screen.contains("FOLLOW"));
+}
+
+#[test]
+fn kitty_keyboard_and_mouse_follow_live_modes() {
+    let mut e = Emulator::new(TEST_SIZE);
+    assert_eq!(e.term.key("c", 2, 1), b"\x03");
+    e.feed(b"\x1b[>3u");
+    assert_eq!(e.term.key("c", 2, 1), b"\x1b[99;5u");
+    assert_eq!(e.term.key("c", 2, 0), b"\x1b[99;5:3u");
+    e.feed(b"\x1b[<u\x1b[?1002h\x1b[?1006h");
+    assert_eq!(e.term.mouse(2., 3., 0), b"\x1b[<0;3;4M");
+    assert_eq!(e.term.mouse(2., 3., 3), b"\x1b[<0;3;4m");
 }

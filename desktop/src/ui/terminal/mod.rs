@@ -9,12 +9,7 @@ use gpui_kit_assets::IconName;
 mod input;
 mod paint;
 use crate::terminal::Session;
-use alacritty_terminal::{
-    grid::Scroll,
-    index::{Column, Line, Point as Pos, Side},
-    selection::{Selection, SelectionType},
-    term::TermMode as Mode,
-};
+use crate::terminal::ghostty::{Scroll, TermMode as Mode};
 use gpui::*;
 use gpui_component::{ActiveTheme, WindowExt as _, menu::ContextMenuExt as _};
 use std::{
@@ -80,6 +75,7 @@ pub struct View {
     marked: String,
     selection: Range<usize>,
     drag: bool,
+    pressed: std::collections::HashSet<String>,
     remainder: f32,
     pub watch: Option<Task<()>>,
     valid: Rc<dyn Fn(&App) -> bool>,
@@ -94,13 +90,37 @@ impl View {
         session: Arc<Session>,
         dispatch: Dispatch,
         valid: Rc<dyn Fn(&App) -> bool>,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let focus = cx.focus_handle();
+        cx.on_focus(&focus, window, |view, _, _| {
+            if view
+                .session
+                .mode()
+                .is_ok_and(|(m, _)| m.contains(Mode::FOCUS))
+            {
+                view.session.finish_output(b"\x1b[I".to_vec())
+            }
+        })
+        .detach();
+        cx.on_blur(&focus, window, |view, _, _| {
+            view.pressed.clear();
+            if view
+                .session
+                .mode()
+                .is_ok_and(|(m, _)| m.contains(Mode::FOCUS))
+            {
+                view.session.finish_output(b"\x1b[O".to_vec())
+            }
+        })
+        .detach();
         let rx = session.subscribe();
         cx.on_release(|view, cx| {
-            if let Some(image) = view.frame.take().and_then(|frame| frame.image().cloned()) {
-                cx.drop_image(image, None);
+            if let Some(frame) = view.frame.take() {
+                for image in frame.images() {
+                    cx.drop_image(image.clone(), None);
+                }
             }
         })
         .detach();
@@ -131,7 +151,7 @@ impl View {
         });
         Self {
             session,
-            focus: cx.focus_handle(),
+            focus,
             dispatch,
             bounds: Bounds::default(),
             cell: size(px(8.), px(16.)),
@@ -139,6 +159,7 @@ impl View {
             marked: String::new(),
             selection: 0..0,
             drag: false,
+            pressed: Default::default(),
             remainder: 0.,
             watch: Some(watch),
             valid,
@@ -166,24 +187,19 @@ impl View {
         }
         let mut lock = self.session.grid.lock().unwrap();
         let Some(e) = lock.as_mut() else { return };
-        let m = *e.term.mode();
+        let m = e.term.mode();
         let col =
             ((p.x - self.bounds.left()) / self.cell.width).clamp(0., e.size.cols as f32 - 0.01);
         let row = ((p.y - self.bounds.top()) / self.cell.height).clamp(0., e.size.rows as f32 - 1.);
         if !shift && m.intersects(Mode::MOUSE_MODE) {
+            let bytes = e.term.mouse(col, row, code);
             drop(lock);
-            if code == 32 && !m.intersects(Mode::MOUSE_DRAG | Mode::MOUSE_MOTION) {
-                return;
+            if !bytes.is_empty() {
+                self.session.input(bytes)
             }
-            let (x, y) = (col as u16 + 1, row as u16 + 1);
-            if m.contains(Mode::SGR_MOUSE) {
-                let (c, end) = if code == 3 { (0, 'm') } else { (code, 'M') };
-                self.session
-                    .input(format!("\x1b[<{c};{x};{y}{end}").into_bytes())
-            } else if x <= 223 && y <= 223 {
-                self.session
-                    .input(vec![27, 91, 77, 32 + code, 32 + x as u8, 32 + y as u8])
-            }
+            return;
+        }
+        if code == 35 {
             return;
         }
         if code >= 64 {
@@ -202,25 +218,8 @@ impl View {
             e.term
                 .scroll_display(Scroll::Delta(if p.y < self.bounds.top() { 1 } else { -1 }))
         }
-        let point = Pos::new(
-            Line(row as i32 - e.term.grid().display_offset() as i32),
-            Column(col as usize),
-        );
-        let side = if col.fract() < 0.5 {
-            Side::Left
-        } else {
-            Side::Right
-        };
-        if code == 0 {
-            let kind = match click_count {
-                2 => SelectionType::Semantic,
-                3.. => SelectionType::Lines,
-                _ => SelectionType::Simple,
-            };
-            e.term.selection = Some(Selection::new(kind, point, side))
-        } else if let Some(s) = &mut e.term.selection {
-            s.update(point, side)
-        }
+        e.term
+            .mouse_selection(col, row as usize, code == 0, click_count);
         cx.notify()
     }
 }
@@ -240,10 +239,12 @@ impl Render for View {
             {
                 let next = Rc::new(paint::Frame::snapshot(e));
                 drop(g);
-                if let Some(old) = self.frame.as_ref().and_then(|frame| frame.image())
-                    && !next.image().is_some_and(|new| Arc::ptr_eq(old, new))
-                {
-                    cx.drop_image(old.clone(), Some(window));
+                if let Some(old) = &self.frame {
+                    for image in old.images() {
+                        if !next.images().any(|new| Arc::ptr_eq(image, new)) {
+                            cx.drop_image(image.clone(), Some(window));
+                        }
+                    }
                 }
                 self.frame = Some(next);
             }
@@ -299,6 +300,7 @@ impl Render for View {
             .bg(bg)
             .cursor_text()
             .on_key_down(cx.listener(Self::key))
+            .on_key_up(cx.listener(Self::key_up))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, e: &MouseDownEvent, w, cx| {
@@ -349,7 +351,14 @@ impl Render for View {
                         w.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
                             if phase.capture() {
                                 let _ = drag.update(cx, |v, cx| {
-                                    if v.drag {
+                                    if !v.drag
+                                        && v.bounds.contains(&e.position)
+                                        && v.session
+                                            .mode()
+                                            .is_ok_and(|(m, _)| m.contains(Mode::MOUSE_MOTION))
+                                    {
+                                        v.mouse(e.position, e.modifiers.shift, 35, 1, cx)
+                                    } else if v.drag {
                                         if e.pressed_button == Some(MouseButton::Left) {
                                             v.mouse(e.position, e.modifiers.shift, 32, 1, cx)
                                         } else {
@@ -431,7 +440,11 @@ impl Render for View {
                         .shadow_sm()
                         .text_xs()
                         .text_color(fg)
-                        .child(Icon::new(IconName::CircleAlert).xsmall().text_color(warning))
+                        .child(
+                            Icon::new(IconName::CircleAlert)
+                                .xsmall()
+                                .text_color(warning),
+                        )
                         .child(n)
                         .child(
                             Button::new("terminal-notice-dismiss")

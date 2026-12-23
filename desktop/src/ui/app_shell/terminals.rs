@@ -138,7 +138,9 @@ impl TukaApp {
         }
         if self.api.remote.is_some() {
             let caps = self.api.caps();
-            caps.can("useTerminal") && caps.features.get("remoteTerminal") == Some(&true)
+            caps.can("useTerminal")
+                && caps.features.get("remoteTerminal") == Some(&true)
+                && caps.features.get("remoteTerminalV2") == Some(&true)
         } else {
             self.api.is_managed_local() && cfg!(any(target_os = "macos", windows))
         }
@@ -291,8 +293,11 @@ impl TukaApp {
             if self.api.remote.is_none() {
                 return Err("本机终端仅支持应用托管的桌面实例");
             }
+            if self.api.caps().features.get("remoteTerminalV2") != Some(&true) {
+                return Err("请升级远端 tukad 至支持终端 V2 的版本");
+            }
             if self.api.caps().features.get("remoteTerminal") != Some(&true) {
-                return Err("远端实例未启用远程终端或版本过旧");
+                return Err("请先在远端设置中开启远程终端");
             }
             return Err("当前连接缺少实例管理权限，无法打开终端");
         }
@@ -1932,10 +1937,6 @@ impl TukaApp {
         self.apply_terminal_route(Some(route), cx);
     }
     pub(crate) fn verify_terminal(&mut self, phase: u8, w: &mut Window, cx: &mut Context<Self>) {
-        use alacritty_terminal::{
-            index::{Column, Line, Point, Side},
-            selection::{Selection, SelectionType},
-        };
         let group = Group("fixture".into(), "workspace-a".into());
         if phase == 0 {
             assert!(!self.terminal_available() && !cx.has_global::<MainWindowHost>());
@@ -1992,13 +1993,11 @@ impl TukaApp {
             }
             3 => {
                 assert!(self.terminal.area.get().size.height > px(0.));
-                let mut sel = Selection::new(
-                    SelectionType::Simple,
-                    Point::new(Line(0), Column(0)),
-                    Side::Left,
-                );
-                sel.update(Point::new(Line(0), Column(4)), Side::Right);
-                s.grid.lock().unwrap().as_mut().unwrap().term.selection = Some(sel);
+                let mut lock = s.grid.lock().unwrap();
+                let e = lock.as_mut().unwrap();
+                let start = e.term.history_size() * e.size.cols as usize;
+                e.term.select(1, start, start + 4);
+                drop(lock);
                 self.quote_terminal(s.id, w, cx);
                 assert!(self.replay_draft(cx).0.starts_with("已有草稿\n\n> READY"));
                 assert!(self.replay_composer_focused(w, cx));

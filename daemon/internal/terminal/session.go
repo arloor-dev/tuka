@@ -2,6 +2,7 @@ package terminal
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"os"
 	"sync"
@@ -15,7 +16,6 @@ const (
 	Reset      byte = 0x04
 	ExitFrame  byte = 0x05
 
-	bufferSize   = 256 << 10
 	writeTimeout = 2 * time.Second
 	gracePeriod  = 700 * time.Millisecond
 )
@@ -47,41 +47,14 @@ type Frame struct {
 	Payload []byte
 }
 
-type ring struct {
-	data            [bufferSize]byte
-	baseSeq, endSeq uint64
-}
-
-func (r *ring) append(b []byte) {
-	r.endSeq += uint64(len(b))
-	if r.endSeq > bufferSize {
-		r.baseSeq = r.endSeq - bufferSize
-	}
-	if len(b) > bufferSize {
-		b = b[len(b)-bufferSize:]
-	}
-	start := (r.endSeq - uint64(len(b))) % bufferSize
-	n := copy(r.data[start:], b)
-	copy(r.data[:], b[n:])
-}
-
-func (r *ring) after(seq uint64) Frame {
-	kind := Output
-	if seq < r.baseSeq {
-		kind, seq = Reset, r.baseSeq
-	}
-	data := make([]byte, r.endSeq-seq)
-	n := copy(data, r.data[seq%bufferSize:])
-	copy(data[n:], r.data[:])
-	return Frame{kind, r.endSeq, data}
-}
-
 type Session struct {
-	root      string
-	ttl       time.Duration
-	done      chan struct{}
-	writeSlot chan struct{}
-	lastInput *uint64 // protected by writeSlot
+	root           string
+	detachTTL      time.Duration
+	generation     uint64
+	done           chan struct{}
+	writeSlot      chan struct{}
+	lastGeneration uint64
+	lastInput      *uint64 // protected by writeSlot
 
 	mu                 sync.Mutex
 	proc               *process
@@ -118,6 +91,9 @@ func (s *Session) Resize(size Size) error {
 // Serialize retries with the original write. A timed-out write may have
 // partially succeeded, so close the PTY instead of risking a replay.
 func (s *Session) Input(ctx context.Context, data []byte, seq *uint64) error {
+	return s.InputAt(ctx, data, seq, 0)
+}
+func (s *Session) InputAt(ctx context.Context, data []byte, seq *uint64, generation uint64) error {
 	if len(data) > MaxInput {
 		return ErrInputSize
 	}
@@ -139,9 +115,13 @@ func (s *Session) Input(ctx context.Context, data []byte, seq *uint64) error {
 		s.mu.Unlock()
 		return ErrClosed
 	}
+	if generation != s.generation {
+		s.mu.Unlock()
+		return ErrGeneration
+	}
 	writer := s.proc.writer
 	s.mu.Unlock()
-	if seq != nil && s.lastInput != nil {
+	if seq != nil && s.lastInput != nil && s.lastGeneration == generation {
 		last := *s.lastInput
 		if *seq == last {
 			return nil
@@ -163,6 +143,7 @@ func (s *Session) Input(ctx context.Context, data []byte, seq *uint64) error {
 			return err
 		}
 		if seq != nil {
+			s.lastGeneration = generation
 			s.lastInput = new(*seq)
 		}
 		return nil
@@ -263,9 +244,9 @@ func (s *Session) cancelOrphan() {
 	}
 }
 
-func (s *Session) startOrphanTimer() {
+func (s *Session) startOrphanTimer(ttl time.Duration) {
 	var timer *time.Timer
-	timer = time.AfterFunc(s.ttl, func() {
+	timer = time.AfterFunc(ttl, func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if s.orphan == timer {
@@ -278,12 +259,15 @@ func (s *Session) startOrphanTimer() {
 // Attachment is a single consumer cursor. Only wakeups are coalesced, never
 // queued output: slow clients catch up from the ring or receive a Reset.
 type Attachment struct {
-	Replay   string // initial backlog: "output", "exit" (read-only), or empty
-	s        *Session
-	wake     chan struct{}
-	detached chan struct{}
-	seq      uint64
-	state    State
+	ReplayEnd  uint64
+	Generation uint64
+	skip       *boundary
+	Replay     string // initial backlog: "output", "exit" (read-only), or empty
+	s          *Session
+	wake       chan struct{}
+	detached   chan struct{}
+	seq        uint64
+	state      State
 }
 
 func (s *Session) notify() {
@@ -306,7 +290,7 @@ func (s *Session) Attach(after uint64) (*Attachment, error) {
 		s.notify() // wake the displaced reader so it observes the replacement
 		close(s.attached.detached)
 	}
-	a := &Attachment{s: s, seq: after, wake: make(chan struct{}, 1), detached: make(chan struct{})}
+	a := &Attachment{s: s, seq: after, ReplayEnd: s.output.endSeq, Generation: s.generation, wake: make(chan struct{}, 1), detached: make(chan struct{})}
 	if s.reason != "" {
 		a.Replay = "exit"
 	} else if after < s.output.endSeq {
@@ -325,7 +309,7 @@ func (a *Attachment) Detach() {
 		close(a.detached)
 		s.attached = nil
 		if s.reason == "" {
-			s.startOrphanTimer()
+			s.startOrphanTimer(s.detachTTL)
 		}
 	}
 }
@@ -346,8 +330,55 @@ func (a *Attachment) Next() (Frame, bool) {
 		payload, _ := json.Marshal(a.state)
 		return Frame{StateFrame, a.seq, payload}, true
 	}
+	if a.seq < s.output.baseSeq {
+		// Wait for an admitted write to finish before publishing the new
+		// generation. Never hold the ring lock while waiting on the pipe.
+		s.mu.Unlock()
+		s.writeSlot <- struct{}{}
+		defer func() { <-s.writeSlot }()
+		s.mu.Lock()
+		if s.attached != a {
+			return Frame{}, false
+		}
+		s.generation++
+		a.Generation = s.generation
+		a.seq = s.output.baseSeq
+		a.ReplayEnd = s.output.endSeq
+		scan := s.output.base
+		a.skip = &scan
+		payload := make([]byte, 16)
+		binary.BigEndian.PutUint64(payload, a.Generation)
+		binary.BigEndian.PutUint64(payload[8:], a.ReplayEnd)
+		return Frame{Reset, a.seq, payload}, true
+	}
+	if a.skip != nil {
+		start := a.seq
+		for _, ch := range s.output.chunk(a.seq) {
+			if a.skip.safe() {
+				break
+			}
+			a.skip.advance(ch)
+			a.seq++
+		}
+		if a.skip.safe() {
+			a.skip = nil
+		}
+		if a.seq != start {
+			// Reset continuation: move past the unusable prefix without
+			// injecting any part of it into the desktop parser.
+			var marker []byte
+			if a.skip == nil {
+				marker = []byte{1}
+			}
+			return Frame{Reset, a.seq, marker}, true
+		}
+	}
 	if a.seq < s.output.endSeq {
 		f := s.output.after(a.seq)
+		if a.seq < a.ReplayEnd && f.Seq > a.ReplayEnd {
+			f.Payload = f.Payload[:a.ReplayEnd-a.seq]
+			f.Seq = a.ReplayEnd
+		}
 		a.seq = f.Seq
 		return f, true
 	}

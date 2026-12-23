@@ -491,13 +491,12 @@ async fn input(cx: &mut AsyncApp) {
         let row = {
             let lock = s.grid.lock().unwrap();
             let e = lock.as_ref().unwrap();
-            let first = e
-                .term
-                .renderable_content()
-                .display_iter
-                .find(|c| c.point.column.0 == 0 && c.c == 'R')
-                .expect("missing READY");
-            first.point.line.0 as f32
+            e.term
+                .snapshot()
+                .cells
+                .chunks(e.size.cols as usize)
+                .position(|row| row[0].c == 'R')
+                .expect("missing READY") as f32
         };
         let start = grid.read(cx).lab_cell(0.3, row + 0.5);
         let end = grid.read(cx).lab_cell(2.8, row + 1.5);
@@ -650,8 +649,9 @@ async fn input(cx: &mut AsyncApp) {
             .as_ref()
             .unwrap()
             .term
-            .renderable_content()
-            .display_iter
+            .snapshot()
+            .cells
+            .into_iter()
             .map(|cell| cell.c)
             .collect();
         assert!(text.contains("FINAL-3"));

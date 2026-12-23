@@ -220,7 +220,7 @@ mod tests {
                 .to_string_lossy()
                 .starts_with("tuka 终端")
         );
-        assert_eq!(std::env::var("TERM_PROGRAM").unwrap(), "Tuka");
+        assert_eq!(std::env::var("TERM_PROGRAM").unwrap(), "ghostty");
         assert!(std::env::var_os("TUKA_BENCH_VERIFY").is_none());
         println!("READY");
         for line in std::io::stdin().lock().lines() {
@@ -392,11 +392,12 @@ mod tests {
                     }
                     matched |= emulator
                         .term
-                        .renderable_content()
-                        .display_iter
+                        .snapshot()
+                        .cells
+                        .into_iter()
                         .map(|cell| cell.c)
                         .collect::<String>()
-                        .contains("SHELL-Tuka");
+                        .contains("SHELL-ghostty");
                 }
                 matched
             });

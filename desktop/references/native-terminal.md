@@ -1,6 +1,6 @@
-# 桌面端本机终端
+# 桌面端内置终端
 
-在聊天工作台的顶部选择 **终端**，或按 `Cmd + J`（Windows `Ctrl + J`）展开/收起。按 `Ctrl + Shift + 反引号` 或在新标签页点击「终端」新建终端标签（`Cmd + T` / Windows `Ctrl + T`、`Ctrl + Shift + T` 打开新的右侧边栏标签页）。工作区目录旁的「内置」会在该目录新建标签，原外部终端按钮仍然可用。仅支持 Tuka 自管的 macOS / Windows 本机实例；外部 daemon（包括回环地址）、Direct、SSH 和 Relay 不能启动内置终端。加载失败时先刷新工作区。
+在聊天工作台的顶部选择 **终端**，或按 `Cmd + J`（Windows `Ctrl + J`）展开/收起。按 `Ctrl + Shift + 反引号` 或在新标签页点击「终端」新建终端标签（`Cmd + T` / Windows `Ctrl + T`、`Ctrl + Shift + T` 打开新的右侧边栏标签页）。工作区目录旁的「内置」会在该目录新建标签，原外部终端按钮仍然可用。支持 macOS 14 及以上版本、Windows x64 的自管本机实例，也支持通过 Direct、SSH 转发或 Relay 连接的远程实例。远端需要新版 `tukad`、开启远程终端并授予当前连接实例管理权限。
 
 **终端以当前用户身份运行，工作区只是启动目录，不是沙箱。** macOS 启动用户的登录交互 Shell，默认回退 `/bin/zsh`；Windows 从绝对 PATH 条目查找 `pwsh.exe`，否则使用系统 Windows PowerShell。启动时仅传递白名单环境；Shell 自己的配置和账户权限仍然生效。终端与 Agent 的一次性 `shell` 工具没有共享进程、环境或输入输出。
 
@@ -22,21 +22,31 @@
 - **发送只把命令放进可编辑的「待输入」框，不会写入终端。** 焦点留在预览框，按 Enter 换行，按 `Esc` 丢弃。检查目标程序和内容后，点击「粘入当前终端」或按 `Cmd+Enter`（Windows `Ctrl+Enter`）。粘入成功后，焦点从预览框回到终端。
 - 普通粘贴和联动都限制为 64 KiB，移除末尾换行，不附加回车。拒绝危险控制字符；多行和 Tab 需要应用启用括号粘贴，多行另需确认。备用屏幕不接受联动粘入。写失败时先检查是否已部分输入，不要盲目重试。**不追加回车不等于程序不会执行输入**，终端无法判断对面是否空闲或正在要求密码。
 
-## 在 macOS 内置终端看 Codex 年度回顾
+## 终端展示与图片
 
-Codex CLI 0.180.0 的年度回顾按终端名称选用绘图方式。默认的 `TERM_PROGRAM=Tuka` 会走字符色块；要使用像素画面，退出当前 Codex，在本机终端直接运行（不要经过 tmux、screen 或 Zellij）：
+桌面使用 libghostty-vt 1.1.0 解析本机和远端输出，GPUI 负责绘制。启动时统一设置 `TERM_PROGRAM=ghostty`、`TERM=xterm-256color`、`COLORTERM=truecolor`。直接运行 `codex` 即可使用支持 Kitty Graphics 的画面。若图片变为字符色块，先检查 Shell 配置是否改写环境变量，以及 tmux、screen、Zellij 等中间层是否透传 APC。
 
-```sh
-TERM_PROGRAM=ghostty codex
-```
+支持 Kitty 直传分块 PNG、多图、同图多位置、源矩形裁剪、图层、滚动、替换和删除。同步输出超时 150 ms 后恢复绘制。PNG 上限 4 MiB，每边不超过 4096 像素，总计不超过 2,097,152 像素。每会话给 Ghostty 的图像存储预算为 16 MiB，每帧最多绘制 1024 个位置。禁用文件、临时文件、共享内存加载和 OSC 52 剪贴板访问。首版不保证原生动画、相对位置或虚拟占位符。
 
-在 `/usage` 中回放年度回顾。这个环境变量只对本次进程及其子进程生效，不要全局 `export`。画面按终端宽高比居中，窄面板上下仍会留空。
+## 远程连接
 
-内置终端只实现本场景需要的 Kitty 图形子集：单个光标定位的直传 PNG（`a=T,f=100,C=1,c=…,r=…`），支持分块、负层级字幕、整帧替换及删除。不支持文件路径、共享内存或虚拟占位符，不代表完整 Ghostty 兼容。单帧 PNG 上限 4 MiB、解码上限 2,097,152 像素；不写入终端历史。
+远端在工作区目录启动进程。Windows 实例必须把同一发行包的 `conpty.dll` 和 `OpenConsole.exe` 放在 `tukad.exe` 旁。若组件缺失，启动远程终端会提示修复。macOS 和 Linux 远端使用系统 PTY。桌面端负责解析、协议应答和渲染，服务端只管理进程与字节流。
+
+- 意外断线后，从服务端检测到当前连接脱离起保留运行中的进程 **30 分钟**。重新连接会取消回收。首次挂载和正常退出后的尾部读取窗口各为 90 秒。显式关闭、禁用远程终端、守护进程退出会结束会话。
+- 每个会话按需分配 64 KiB 数据块，最多保留 **8 MiB** 输出。超过容量时覆盖最早的数据，进程可以继续运行。已退出会话合计最多保留 32 MiB。重连期间无法输入，恢复后先核对画面与任务进度，尤其不要直接重发未确认的命令。
+- 完整续传保留原屏幕、模式和正在接收的图片。出现缺口时会提示历史省略，清空旧屏幕，从可解析的边界静默重放尾部。部分 TUI 需要应用自行重绘。再次确认括号粘贴模式前，禁止联动粘入待输入命令。
+
+### 终端协议 V2
+
+`capabilities` 同时检查 `features.remoteTerminalV2`、`features.remoteTerminal` 和 `permissions.useTerminal`。在原有鉴权、实例标识和启动标识检查之外，创建、流、输入、缩放与关闭请求都带 `X-Terminal-Protocol: 2`。不兼容返回 426，Windows 运行库缺失返回 424。流响应带 `X-Terminal-Replay-End` 和 `X-Terminal-Generation`，输入携带同代次及 `X-Terminal-Seq`。旧代次写入返回 412，同代次只重试相同序号的原始字节。
+
+流仍以类型 u8、结束偏移 u64、负载长度 u32 组成 13 字节大端帧头。普通输出按绝对字节偏移续传，单帧最多 64 KiB。在首次缺口 Reset 帧中，偏移指向缓冲起点，负载是两个大端 u64，分别表示新输入代次和重放终点。跳过截断的 UTF-8、控制串或图片时，后续 Reset 用空负载推进临时偏移，单字节 `01` 表示已到安全边界。只有安全边界或完整输出帧才提交偏移。退出重放始终只读。
 
 ## 开发与验证
 
-会话由 `MainWindowHost` 持有。`src/terminal` 负责平台 PTY、模拟器与后台线程，`src/ui/terminal` 负责可见画面和输入，`src/ui/app_shell/terminals.rs` 负责工作区和草稿路由。Windows 以 ConPTY + 创建时 Job 属性约束进程树；macOS 使用 portable-pty 和独立 fd，避免写端析构自动发送换行。模拟器拒绝 OSC 52。新增依赖的[许可告知](../src/terminal/LICENSES.txt)编入二进制，可用 `tuka --terminal-licenses` 输出。未引入其他 GPUI、WebView 或 Zed 实现。
+会话由 `MainWindowHost` 持有。`src/terminal` 负责平台 PTY、模拟器与后台线程，`src/ui/terminal` 负责可见画面和输入，`src/ui/app_shell/terminals.rs` 负责工作区和草稿路由。Windows 以随包 ConPTY 和创建时 Job 属性约束进程树；macOS 使用 portable-pty 和独立 fd，避免写端析构自动发送换行。模拟器拒绝 OSC 52。新增依赖的[许可告知](../src/terminal/LICENSES.txt)编入二进制，可用 `tuka --terminal-licenses` 输出。未引入其他 GPUI、WebView 或 Zed 实现。
+
+构建依赖 Python 3 和 curl。`desktop/terminal_libs.py` 校验固定版本 SDK 的 SHA-256 后解包。离线构建可用 `TUKA_TERMINAL_ARCHIVES` 指向已缓存的归档目录。Windows 桌面应用另需同目录的 `ghostty-vt.dll`。可从仓库根目录运行 `python3 scripts/bundle-tukad-windows.py` 构建独立服务端包，产物在 `desktop/target/tukad-windows-x64.zip`。
 
 自动化入口和范围见[桌面测试](desktop-app-testing.md)。仅在 Mac mini 上复测时，从仓库根目录执行：
 

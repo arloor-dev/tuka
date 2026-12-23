@@ -1,222 +1,110 @@
-//! Single, cursor-anchored Kitty PNG frame. No files, shared memory or virtual placements.
+//! Ghostty owns the Kitty transaction and placement state. Supply only a
+//! bounded PNG decoder and a conversion to the pixel format used by GPUI.
+#[cfg(any(test, feature = "timeline-bench"))]
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use gpui::RenderImage;
 use image::{DynamicImage, ImageDecoder, Limits, codecs::png::PngDecoder};
-use std::{io::Cursor, sync::Arc};
+use std::{ffi::c_void, io::Cursor, sync::Arc};
 
-const MAX_PACKET: usize = 4096 + 256; // base64 chunk + control fields
-const MAX_PNG: usize = 4 << 20;
-const MAX_PIXELS: u64 = 2_097_152;
-
-#[derive(Clone)]
-pub(crate) struct Picture {
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct Placement {
+    pub generation: u64,
+    pub id: u32,
+    pub layer: i32,
+    pub z: i32,
+    pub col: i32,
+    pub row: i32,
+    pub dx: u32,
+    pub dy: u32,
+    pub width: u32,
+    pub height: u32,
+    pub sx: u32,
+    pub sy: u32,
+    pub sw: u32,
+    pub sh: u32,
+}
+pub struct Picture {
+    pub placement: Placement,
     pub image: Arc<RenderImage>,
-    id: u32,
-    pub col: usize,
-    pub row: usize,
-    pub cols: usize,
-    pub rows: usize,
-    pub behind_text: bool,
+    pub width: u32,
+    pub height: u32,
 }
-
-#[derive(Default)]
-struct Transfer {
-    id: u32,
-    cols: u16,
-    rows: u16,
-    behind_text: bool,
-    png: Vec<u8>,
+#[repr(C)]
+struct Decoded {
+    width: u32,
+    height: u32,
+    data: *mut u8,
+    len: usize,
 }
-
-impl Transfer {
-    fn finish(self) -> Option<Picture> {
-        let mut limits = Limits::default();
-        limits.max_image_width = Some(4096);
-        limits.max_image_height = Some(4096);
-        limits.max_alloc = Some(16 << 20);
-        let decoder = PngDecoder::with_limits(Cursor::new(self.png), limits).ok()?;
-        let (width, height) = decoder.dimensions();
-        if u64::from(width) * u64::from(height) > MAX_PIXELS {
-            return None;
-        }
-        let mut pixels = DynamicImage::from_decoder(decoder).ok()?.into_rgba8();
-        for pixel in pixels.pixels_mut() {
-            pixel.0.swap(0, 2); // GPUI expects BGRA
-        }
-        Some(Picture {
-            image: Arc::new(RenderImage::new([image::Frame::new(pixels)])),
-            id: self.id,
-            col: 0,
-            row: 0,
-            cols: self.cols.into(),
-            rows: self.rows.into(),
-            behind_text: self.behind_text,
-        })
+unsafe extern "C" {
+    fn ghostty_alloc(allocator: *const c_void, len: usize) -> *mut u8;
+}
+fn valid(w: u32, h: u32) -> bool {
+    w > 0 && h > 0 && w <= 4096 && h <= 4096 && u64::from(w) * u64::from(h) <= 2_097_152
+}
+fn decode(bytes: &[u8]) -> Option<image::RgbaImage> {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(16 << 20);
+    let decoder = PngDecoder::with_limits(Cursor::new(bytes), limits).ok()?;
+    let (w, h) = decoder.dimensions();
+    if !valid(w, h) {
+        return None;
     }
+    Some(DynamicImage::from_decoder(decoder).ok()?.into_rgba8())
 }
-
-pub(super) enum Change {
-    Erase,
-    Place(Picture),
-}
-
-#[derive(Default)]
-enum State {
-    #[default]
-    Text,
-    Escape,
-    Apc,
-    Csi,
-    Csi2,
-    Payload,
-    End,
-}
-
-#[derive(Default)]
-pub(super) struct Graphics {
-    state: State,
-    packet: Vec<u8>,
-    transfer: Option<Transfer>,
-    pub picture: Option<Picture>,
-    pub pending: Option<Change>,
-}
-
-impl Graphics {
-    pub fn commit(&mut self) {
-        match self.pending.take() {
-            Some(Change::Place(picture)) => self.picture = Some(picture),
-            Some(Change::Erase) => self.picture = None,
-            None => (),
-        }
+// Ghostty transfers ownership of the result to its allocator. Never return a
+// Rust allocation to the DLL or let a decoder panic unwind through C.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn tuka_decode_png(
+    _: *mut c_void,
+    a: *const c_void,
+    p: *const u8,
+    n: usize,
+    out: *mut Decoded,
+) -> bool {
+    if p.is_null() || out.is_null() || n > 4 << 20 {
+        return false;
     }
-
-    pub fn clear(&mut self) {
-        self.picture = None;
-        self.pending = None;
-        self.transfer = None;
+    let Ok(Some(img)) =
+        std::panic::catch_unwind(|| decode(unsafe { std::slice::from_raw_parts(p, n) }))
+    else {
+        return false;
+    };
+    unsafe {
+        let data = ghostty_alloc(a, img.len());
+        if data.is_null() {
+            return false;
+        }
+        data.copy_from_nonoverlapping(img.as_ptr(), img.len());
+        *out = Decoded {
+            width: img.width(),
+            height: img.height(),
+            data,
+            len: img.len(),
+        };
     }
-
-    // Observe the same stream as VTE. Leave APC delimiters in place, but skip
-    // base64 in the ANSI parser (especially its synchronized output buffer).
-    pub fn scan(&mut self, bytes: &[u8]) -> (usize, bool, Option<Change>) {
-        use State::*;
-        if matches!(self.state, Text) && !bytes.contains(&0x1b) {
-            return (bytes.len(), false, None);
-        }
-        if matches!(self.state, Payload) {
-            let n = bytes
-                .iter()
-                .position(|b| matches!(b, 0x1b | 0x18 | 0x1a))
-                .unwrap_or(bytes.len());
-            if n > 0 {
-                if self.packet.len() + n <= MAX_PACKET {
-                    self.packet.extend_from_slice(&bytes[..n]);
-                } else {
-                    self.packet.resize(MAX_PACKET + 1, 0);
-                    self.transfer = None;
-                }
-                return (n, true, None);
-            }
-        }
-        let mut change = None;
-        let mut n = 0;
-        for &b in bytes {
-            n += 1;
-            self.state = match (&self.state, b) {
-                (Payload, 0x1b) => End,
-                (End, b'\\') => {
-                    if self.packet.len() <= MAX_PACKET {
-                        change = self.command();
-                    }
-                    Text
-                }
-                (End, b'_' | b'[') => {
-                    self.transfer = None;
-                    if b == b'_' { Apc } else { Csi }
-                }
-                (Payload | End, _) => {
-                    self.transfer = None;
-                    if b == 0x1b { Escape } else { Text }
-                }
-                (_, 0x1b) => Escape,
-                (Escape, b'_') => Apc,
-                (Escape, b'[') => Csi,
-                (Csi, b'2') => Csi2,
-                (Csi2, b'J') | (Escape, b'c') => {
-                    self.transfer = None;
-                    change = Some(Change::Erase);
-                    Text
-                }
-                (Apc, b'G') => {
-                    self.packet.clear();
-                    Payload
-                }
-                _ => Text,
-            };
-            if change.is_some() || matches!(self.state, Payload) {
-                break;
-            }
-        }
-        (n, false, change)
-    }
-
-    fn command(&mut self) -> Option<Change> {
-        let previous = self.transfer.take();
-        let packet = std::str::from_utf8(&self.packet).ok()?;
-        let (header, data) = packet.split_once(';').unwrap_or((packet, ""));
-        if header.len() > 256 || data.len() > 4096 {
-            return None;
-        }
-        let mut action = "";
-        let mut delete = "a";
-        let mut more = false;
-        let mut png = false;
-        let mut stationary = false;
-        let mut frame = Transfer::default();
-        for field in header.split(',') {
-            match field.split_once('=')? {
-                ("a", value) => action = value,
-                ("m", "1") => more = true,
-                ("m", "0") | ("t", "d") | ("q", "2") => (),
-                ("f", "100") => png = true,
-                ("C", "1") => stationary = true,
-                ("c", value) => frame.cols = value.parse().ok()?,
-                ("r", value) => frame.rows = value.parse().ok()?,
-                ("i", value) => frame.id = value.parse().ok()?,
-                ("z", value) => frame.behind_text = value.parse::<i32>().ok()? < 0,
-                ("d", value) => delete = value,
-                _ => return None,
-            }
-        }
-        match action {
-            "d" => {
-                let all = matches!(delete, "a" | "A");
-                let current = match &self.pending {
-                    Some(Change::Place(p)) => Some(p),
-                    Some(Change::Erase) => None,
-                    None => self.picture.as_ref(),
-                };
-                let matched =
-                    matches!(delete, "i" | "I") && current.is_some_and(|p| p.id == frame.id);
-                return (all || matched).then_some(Change::Erase);
-            }
-            "T" if png && stationary && frame.cols > 0 && frame.rows > 0 => (),
-            "" => frame = previous?,
-            _ => return None,
-        }
-        STANDARD.decode_vec(data, &mut frame.png).ok()?;
-        if frame.png.len() > MAX_PNG {
-            return None;
-        }
-        if more {
-            self.transfer = Some(frame);
-            None
-        } else {
-            frame.finish().map(Change::Place)
-        }
-    }
+    true
 }
-
+pub fn upload(w: u32, h: u32, bytes: &[u8]) -> Option<Arc<RenderImage>> {
+    if !valid(w, h) {
+        return None;
+    }
+    let n = (w * h) as usize;
+    let mut pixels = match bytes.len() {
+        len if len == n * 4 => image::RgbaImage::from_raw(w, h, bytes.to_vec())?,
+        len if len == n * 3 => {
+            DynamicImage::ImageRgb8(image::RgbImage::from_raw(w, h, bytes.to_vec())?).into_rgba8()
+        }
+        _ => return None,
+    };
+    for p in pixels.pixels_mut() {
+        p.0.swap(0, 2)
+    }
+    Some(Arc::new(RenderImage::new([image::Frame::new(pixels)])))
+}
 // Exercise the same screen erase, 4096-byte chunks and live caption ordering
 // in both the emulator tests and the offline desktop terminal replay.
 #[cfg(any(test, feature = "timeline-bench"))]
@@ -270,15 +158,24 @@ mod tests {
             }
             assert!(!e.awaiting_captions());
             let p = e.picture().unwrap();
-            assert_eq!((p.col, p.row, p.cols, p.rows), (1, 1, 36, 8));
-            assert!(p.behind_text);
+            assert_eq!(
+                (
+                    p.placement.col,
+                    p.placement.row,
+                    p.placement.width,
+                    p.placement.height
+                ),
+                (1, 1, 288, 128)
+            );
+            assert_eq!(p.placement.layer, 1);
             let pixels = p.image.as_bytes(0).unwrap();
             assert_eq!(pixels.len(), 640 * 320 * 4);
             assert_eq!(&pixels[..4], &[156, 20, 4, 255]);
             let grid: String = e
                 .term
-                .renderable_content()
-                .display_iter
+                .snapshot()
+                .cells
+                .into_iter()
                 .map(|cell| cell.c)
                 .collect();
             assert_eq!(
@@ -286,13 +183,14 @@ mod tests {
                 ["Pixel", "test", "640", "x", "320", "PNG"]
             );
             let old = Arc::downgrade(&p.image);
+            drop(p);
             let (next, end) = frame.split_at(frame.len() - 8);
             e.feed(next);
             assert!(e.awaiting_captions());
             assert!(old.upgrade().is_some());
             e.feed(end);
-            assert!(old.upgrade().is_none());
             assert!(e.picture().is_some());
+            assert!(old.upgrade().is_none());
             e.feed(b"\x1b_Ga=d,d=I,i=2,q=2;\x1b\\");
             assert!(e.picture().is_some());
             e.feed(b"\x1b_Ga=d,d=I,i=49376,q=2;\x1b\\");
@@ -300,6 +198,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn multiple_placements_crop_layers_and_delete() {
+        let mut e = Emulator::new(TEST_SIZE);
+        e.feed(&test_frame());
+        e.feed(b"\x1b[3;4H\x1b_Ga=p,i=49376,p=2,x=10,y=20,w=100,h=80,c=3,r=2,C=1,z=2,q=2;\x1b\\");
+        e.feed(b"\x1b_Ga=T,i=42,f=32,s=1,v=1,c=1,r=1,C=1,z=3,q=2;/wAA/w==\x1b\\");
+        let screen = e.term.snapshot();
+        assert_eq!(screen.pictures.len(), 3);
+        let images = &screen.pictures;
+        assert!(Arc::ptr_eq(&images[0].image, &images[1].image));
+        let p = images[1].placement;
+        assert_eq!((p.sx, p.sy, p.sw, p.sh, p.layer), (10, 20, 100, 80, 2));
+        assert_eq!(images[2].placement.id, 42);
+        e.feed(b"\x1b_Ga=d,d=i,i=49376,p=2,q=2;\x1b\\");
+        assert_eq!(e.term.snapshot().pictures.len(), 2);
+        e.feed(b"\x1b_Ga=d,d=A,q=2;\x1b\\");
+        assert!(e.term.snapshot().pictures.is_empty());
+    }
     #[test]
     fn screen_lifecycle_and_invalid_packets() {
         let frame = test_frame();
@@ -325,9 +241,6 @@ mod tests {
         }
         e.feed(b"\x1b_Gbroken\x18ok\x1b[?2004h");
         assert_eq!(e.epoch, 1);
-        assert_eq!(
-            e.term.renderable_content().display_iter.next().unwrap().c,
-            'o'
-        );
+        assert_eq!(e.term.snapshot().cells.into_iter().next().unwrap().c, 'o');
     }
 }

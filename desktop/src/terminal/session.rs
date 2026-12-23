@@ -1,21 +1,15 @@
+use super::ghostty::{Scroll, TermMode};
 use super::{
     Error, Group, LaunchTarget, Size,
     emulator::Emulator,
     pty::{Pipes, Process},
-};
-use alacritty_terminal::{
-    grid::{Dimensions, Scroll},
-    index::{Column, Line, Point as GridPoint, Side},
-    selection::{Selection, SelectionType},
-    term::TermMode,
-    vte::ansi::{ClearMode, Handler},
 };
 use async_channel::{Receiver, Sender, bounded};
 use std::{
     io::{Read, Write},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering::*},
+        atomic::{AtomicBool, AtomicU64, Ordering::*},
     },
     thread,
     time::{Duration, Instant},
@@ -54,6 +48,7 @@ impl Status {
     }
 }
 struct Batch {
+    generation: u64,
     bytes: Vec<u8>,
     epoch: Option<u64>,
     ack: Option<Sender<Result<(), Error>>>,
@@ -76,6 +71,7 @@ pub struct Session {
     state: Mutex<State>,
     writes: Sender<Batch>,
     rx: Mutex<Option<Receiver<Batch>>>,
+    generation: AtomicU64,
     stop: AtomicBool,
     dark: AtomicBool,
     busy: AtomicBool,
@@ -102,6 +98,7 @@ impl Session {
             }),
             writes,
             rx: Mutex::new(Some(rx)),
+            generation: AtomicU64::new(0),
             stop: AtomicBool::new(false),
             dark: AtomicBool::new(true),
             busy: AtomicBool::new(false),
@@ -221,19 +218,7 @@ impl Session {
     }
     pub fn select_all(&self) {
         if let Some(e) = self.grid.lock().unwrap().as_mut() {
-            let history = e.term.grid().history_size() as i32;
-            let last_line = e.term.grid().screen_lines().saturating_sub(1) as i32;
-            let last_col = e.term.grid().columns().saturating_sub(1);
-            let mut sel = Selection::new(
-                SelectionType::Lines,
-                GridPoint::new(Line(-history), Column(0)),
-                Side::Left,
-            );
-            sel.update(
-                GridPoint::new(Line(last_line), Column(last_col)),
-                Side::Right,
-            );
-            e.term.selection = Some(sel);
+            e.term.select(4, 0, 0);
             self.dirty()
         }
     }
@@ -244,18 +229,17 @@ impl Session {
                 return;
             };
             let alt = e.term.mode().contains(TermMode::ALT_SCREEN);
-            e.term.selection = None;
+            e.term.select(0, 0, 0);
             e.term.scroll_display(Scroll::Bottom);
             if !alt {
-                e.graphics.clear();
-                e.term.clear_screen(ClearMode::Saved);
-                e.term.clear_screen(ClearMode::All);
+                e.feed(b"\x1b[3J\x1b[2J");
             }
             !alt
         };
         self.dirty();
         if send_ctrl_l && self.status() == Status::Running {
             let _ = self.enqueue(Batch {
+                generation: self.generation.load(Acquire),
                 bytes: vec![0x0c],
                 epoch: None,
                 ack: None,
@@ -317,7 +301,7 @@ impl Session {
     pub fn mode(&self) -> Result<(TermMode, u64), Error> {
         let guard = self.grid.lock().unwrap();
         let e = guard.as_ref().ok_or("终端未就绪")?;
-        Ok((*e.term.mode(), e.epoch))
+        Ok((e.term.mode(), e.epoch))
     }
     pub fn paste_mode(&self, staged: bool) -> Result<(TermMode, u64), Error> {
         let guard = self.grid.lock().unwrap();
@@ -325,7 +309,7 @@ impl Session {
         if staged && e.paste_unconfirmed {
             return Err("输出有缺失，等待终端重新启用括号粘贴后再粘入待输入命令");
         }
-        Ok((*e.term.mode(), e.epoch))
+        Ok((e.term.mode(), e.epoch))
     }
     pub fn title(&self) -> String {
         self.grid
@@ -335,10 +319,10 @@ impl Session {
             .unwrap_or_default()
     }
     pub fn has_selection(&self) -> bool {
-        self.grid.try_lock().ok().is_some_and(|g| {
-            g.as_ref()
-                .is_some_and(|e| e.term.selection.as_ref().is_some_and(|s| !s.is_empty()))
-        })
+        self.grid
+            .try_lock()
+            .ok()
+            .is_some_and(|g| g.as_ref().is_some_and(|e| e.term.has_selection()))
     }
     pub fn selection(&self) -> Option<String> {
         self.grid
@@ -362,6 +346,7 @@ impl Session {
             return;
         }
         if let Err(e) = self.enqueue(Batch {
+            generation: self.generation.load(Acquire),
             bytes,
             epoch: None,
             ack: None,
@@ -373,7 +358,7 @@ impl Session {
     }
     fn bottom(&self) {
         if let Some(e) = self.grid.lock().unwrap().as_mut() {
-            e.term.selection = None;
+            e.term.select(0, 0, 0);
             e.term.scroll_display(Scroll::Bottom)
         }
         self.dirty()
@@ -381,6 +366,7 @@ impl Session {
     pub fn submit(&self, bytes: Vec<u8>, epoch: u64) -> Result<Receiver<Result<(), Error>>, Error> {
         let (tx, rx) = bounded(1);
         self.enqueue(Batch {
+            generation: self.generation.load(Acquire),
             bytes,
             epoch: Some(epoch),
             ack: Some(tx),
@@ -389,31 +375,23 @@ impl Session {
         Ok(rx)
     }
     fn parse(&self, bytes: &[u8]) {
-        if let Some(reply) = self.feed(bytes, false) {
+        if let Some(reply) = self.feed(bytes) {
             self.finish_output(reply);
         }
     }
-    fn feed(&self, bytes: &[u8], reset: bool) -> Option<Vec<u8>> {
+    fn feed(&self, bytes: &[u8]) -> Option<Vec<u8>> {
         let mut guard = self.grid.lock().unwrap();
         let e = guard.as_mut()?;
-        if reset {
-            // A truncated tail can start inside an escape sequence. Discard the
-            // old parser, screen and modes atomically with invalidating pastes.
-            let mut fresh = Emulator::new(e.size);
-            fresh.dark = e.dark;
-            fresh.epoch = e.epoch + 1;
-            fresh.paste_unconfirmed = true;
-            *e = fresh;
-        }
         if bytes.is_empty() && !e.sync_due() {
             return None;
         }
         Some(e.feed(bytes))
     }
-    fn finish_output(&self, reply: Vec<u8>) {
+    pub fn finish_output(&self, reply: Vec<u8>) {
         if !reply.is_empty()
             && self
                 .enqueue(Batch {
+                    generation: self.generation.load(Acquire),
                     bytes: reply,
                     epoch: None,
                     ack: None,
@@ -478,12 +456,15 @@ impl Session {
             (super::shell::executable()?, args)
         };
         anyhow::ensure!(!self.closed());
+        let mut em = Emulator::try_new(s).map_err(|error| {
+            self.warn(error);
+            anyhow::anyhow!(error)
+        })?;
         let Pipes {
             mut process,
             mut reader,
             mut writer,
         } = Process::spawn(dir, &exe, args, s)?;
-        let mut em = Emulator::new(s);
         em.dark = self.dark.load(Acquire);
         *self.grid.lock().unwrap() = Some(em);
         {
@@ -599,7 +580,6 @@ impl Session {
 #[cfg(feature = "timeline-bench")]
 impl Session {
     pub fn fixture_burst(&self) {
-        use alacritty_terminal::grid::Dimensions;
         assert!(self.rx.lock().unwrap().is_some());
         self.parse(b"\x1b_Ga=d,d=I,i=49376,q=2;\x1b\\");
         let block = "\x1b[36m可见输出\x1b[0m\r\n".repeat(100);
@@ -612,10 +592,11 @@ impl Session {
         self.parse(b"END-OF-BURST");
         let grid = self.grid.lock().unwrap();
         let term = &grid.as_ref().unwrap().term;
-        assert_eq!(term.grid().history_size(), 5000);
+        assert_eq!(term.history_size(), 5000);
         assert!(
-            term.renderable_content()
-                .display_iter
+            term.snapshot()
+                .cells
+                .into_iter()
                 .map(|c| c.c)
                 .collect::<String>()
                 .contains("END-OF-BURST")
@@ -656,8 +637,9 @@ fn wait_for_grid(s: &Session, marker: &str) -> String {
         if let Some(e) = s.grid.lock().unwrap().as_ref() {
             let text = e
                 .term
-                .renderable_content()
-                .display_iter
+                .snapshot()
+                .cells
+                .into_iter()
                 .map(|c| c.c)
                 .collect::<String>();
             if text.contains(marker) {
@@ -768,7 +750,6 @@ fn close_reaps_hup_ignoring_foreground_job() {
 #[test]
 #[ignore]
 fn terminal_native_stress() {
-    use alacritty_terminal::grid::Dimensions;
     let dir = std::env::temp_dir().join(format!("tuka 终端 stress {}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
     let dir = dir.canonicalize().unwrap();
@@ -786,7 +767,7 @@ fn terminal_native_stress() {
             s.input(b"stress\r".to_vec());
             wait_for_grid(&s, "STRESS-END");
             let e = s.grid.lock().unwrap();
-            let history = e.as_ref().unwrap().term.grid().history_size();
+            let history = e.as_ref().unwrap().term.history_size();
             assert_eq!(history, 5000);
             println!(
                 "terminal: 100000 lines {:?}, history={history}",
@@ -908,7 +889,12 @@ fn blocked_writer_exit_and_reopen() {
     }
     assert!(m.open(group.clone(), dir.clone()).is_err());
     // Closing one live tab frees a live slot for reopening in `group`.
-    let live_id = m.tabs.iter().find(|t| t.id != s.id && t.status().live()).unwrap().id;
+    let live_id = m
+        .tabs
+        .iter()
+        .find(|t| t.id != s.id && t.status().live())
+        .unwrap()
+        .id;
     m.close(live_id);
     m.close(s.id);
     let fresh = m.open(group, dir.clone()).unwrap();

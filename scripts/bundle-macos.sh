@@ -3,7 +3,8 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="Tuka.app"
-MIN_MACOS_VERSION="12.0"
+MIN_MACOS_VERSION="14.0"
+export MACOSX_DEPLOYMENT_TARGET="$MIN_MACOS_VERSION"
 DIST_DIR="$ROOT_DIR/dist"
 APP_DIR="$DIST_DIR/$APP_NAME"
 TOOLS_DIR="$ROOT_DIR/desktop/target/bundle-tools"

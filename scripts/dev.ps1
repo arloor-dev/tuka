@@ -7,6 +7,9 @@ $ComputerWinDir = Join-Path $RootDir "computer-use\windows"
 $DaemonBin = Join-Path $DaemonDir "tukad.exe"
 $ComputerBin = Join-Path $ComputerWinDir "target\release\win-ctl.exe"
 
+python (Join-Path $DesktopDir "terminal_libs.py") conpty $DaemonDir
+if ($LASTEXITCODE -ne 0) { throw "Cannot prepare ConPTY" }
+
 Write-Host "[tuka] Building Go ADK v2 daemon (tukad.exe)..." -ForegroundColor Cyan
 Push-Location $DaemonDir
 try {

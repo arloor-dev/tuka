@@ -54,6 +54,7 @@ func TestTerminalAccessAndLimits(t *testing.T) {
 		t.Helper()
 		r := httptest.NewRequest(method, "https://tuka.invalid/api/chat/"+path, strings.NewReader(body))
 		r.Header.Set("Authorization", auth)
+		r.Header.Set("X-Terminal-Protocol", "2")
 		if auth == relay {
 			r = r.WithContext(context.WithValue(r.Context(), tunnel.DeviceIDKey{}, pin))
 		}
@@ -78,7 +79,7 @@ func TestTerminalAccessAndLimits(t *testing.T) {
 		}
 		f, ok := caps.Features["remoteTerminal"]
 		p, exists := caps.Permissions["useTerminal"]
-		if !ok || !exists || f != feature || p != permission {
+		if !caps.Features["remoteTerminalV2"] || !ok || !exists || f != feature || p != permission {
 			t.Fatal("unexpected terminal capabilities")
 		}
 	}
@@ -86,6 +87,12 @@ func TestTerminalAccessAndLimits(t *testing.T) {
 	checkCaps(direct, true, true)
 	r := httptest.NewRequest("POST", "/api/chat/terminals", strings.NewReader(terminalCreate))
 	r.Header.Set("Authorization", direct)
+	legacy := httptest.NewRecorder()
+	s.RemoteHandler().ServeHTTP(legacy, r)
+	if legacy.Code != 426 {
+		t.Fatalf("V1 create: %d", legacy.Code)
+	}
+	r.Header.Set("X-Terminal-Protocol", "2")
 	r.Header.Set("Tuka-Expected-Instance", "different")
 	rec := httptest.NewRecorder()
 	s.RemoteHandler().ServeHTTP(rec, r)
@@ -172,7 +179,7 @@ func readTerminalFrame(t *testing.T, r io.Reader) terminal.Frame {
 		t.Fatal(err)
 	}
 	n := binary.BigEndian.Uint32(h[9:])
-	if n > 256<<10 {
+	if n > 64<<10 {
 		t.Fatalf("frame length %d", n)
 	}
 	f := terminal.Frame{Type: h[0], Seq: binary.BigEndian.Uint64(h[1:9]), Payload: make([]byte, n)}
@@ -210,6 +217,8 @@ exit 19`}})
 		if err != nil {
 			t.Fatal(err)
 		}
+		req.Header.Set("X-Terminal-Protocol", "2")
+		req.Header.Set("X-Terminal-Generation", "0")
 		req.Header.Set("Authorization", "Tuka-Instance "+key)
 		req.Header.Set("Accept-Encoding", "gzip")
 		if seq != "" {
@@ -313,9 +322,22 @@ exit 19`}})
 	last := request("GET", path+"/stream?afterSeq=0", "", "", 200)
 	defer last.Body.Close()
 	readTerminalFrame(t, last.Body)
-	f = readTerminalFrame(t, last.Body)
-	if f.Type != 0x04 || f.Seq != uint64(len(output)) || len(f.Payload) != 256<<10 || !bytes.Equal(f.Payload, output[len(output)-(256<<10):]) {
-		t.Fatal("incorrect reset snapshot")
+	if last.Header.Get("X-Terminal-Replay-End") != fmt.Sprint(len(output)) {
+		t.Fatal("wrong replay end")
+	}
+	var replay []byte
+	for len(replay) < len(output) {
+		f = readTerminalFrame(t, last.Body)
+		if f.Type == terminal.Ping {
+			continue
+		}
+		if f.Type != terminal.Output || f.Seq != uint64(len(replay)+len(f.Payload)) {
+			t.Fatal("non-contiguous replay")
+		}
+		replay = append(replay, f.Payload...)
+	}
+	if !bytes.Equal(replay, output) {
+		t.Fatal("incomplete replay")
 	}
 	request("POST", path+"/input", "done\r", "3", 204)
 	var tail []byte
@@ -356,6 +378,8 @@ func TestTerminalStreamClosure(t *testing.T) {
 				if method == "POST" {
 					req.Body = io.NopCloser(strings.NewReader(terminalCreate))
 				}
+				req.Header.Set("X-Terminal-Protocol", "2")
+				req.Header.Set("X-Terminal-Generation", "0")
 				req.Header.Set("Authorization", "Tuka-Instance "+key)
 				resp, err := client.Do(req)
 				if err != nil {
@@ -422,6 +446,8 @@ func TestDirectTerminalTokenRotation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	req.Header.Set("X-Terminal-Protocol", "2")
+	req.Header.Set("X-Terminal-Generation", "0")
 	req.Header.Set("Authorization", "Tuka-Instance "+cfg.Token)
 	res, err := client.Do(req)
 	if err != nil {
@@ -474,6 +500,8 @@ func TestDirectTerminalTokenRotation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	req.Header.Set("X-Terminal-Protocol", "2")
+	req.Header.Set("X-Terminal-Generation", "0")
 	req.Header.Set("Authorization", "Tuka-Instance "+latest.Token)
 	renewed, err := client.Do(req)
 	if err != nil {
@@ -538,6 +566,8 @@ func TestTerminalReplayAfterDetachedExit(t *testing.T) {
 	}
 	call := func(method, path string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, "/api/chat/terminals/"+id+path, nil)
+		req.Header.Set("X-Terminal-Protocol", "2")
+		req.Header.Set("X-Terminal-Generation", "0")
 		req.Header.Set("Authorization", "Tuka-Instance "+key)
 		rec := httptest.NewRecorder()
 		s.ServeHTTP(rec, req)

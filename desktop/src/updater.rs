@@ -1580,7 +1580,7 @@ Start-Sleep -Milliseconds 400
 
 $cleanDir = $InstallDir.TrimEnd('\', '/')
 $prefix = [System.IO.Path]::GetFullPath($cleanDir).TrimEnd('\', '/') + '\'
-$targetBins = @('tuka.exe', 'tukad.exe', 'agent-browser.exe', 'win-ctl.exe', 'rg.exe')
+$targetBins = @('tuka.exe', 'tukad.exe', 'agent-browser.exe', 'win-ctl.exe', 'OpenConsole.exe', 'rg.exe')
 
 function Get-InstallDirProcessIds([string[]]$Names) {
     $pids = New-Object System.Collections.Generic.HashSet[int]

@@ -26,7 +26,7 @@ func environment(exe string) []string {
 			env = append(env, entry)
 		}
 	}
-	env = append(env, "TERM=xterm-256color", "COLORTERM=truecolor", "TERM_PROGRAM=Tuka")
+	env = append(env, "TERM=xterm-256color", "COLORTERM=truecolor", "TERM_PROGRAM=ghostty")
 	if runtime.GOOS != "windows" {
 		env = append(env, "SHELL="+exe)
 		if _, ok := os.LookupEnv("LANG"); !ok {

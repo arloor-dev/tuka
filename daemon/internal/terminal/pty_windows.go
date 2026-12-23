@@ -5,6 +5,8 @@ package terminal
 import (
 	"os"
 	"path/filepath"
+	"sync"
+	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -29,6 +31,7 @@ func defaultCommand() ([]string, error) {
 type process struct {
 	reader, writer      *os.File
 	console, job, child windows.Handle
+	api                 *conptyAPI
 }
 
 // ConPTY requires synchronous pipes. Neither end may be inherited by
@@ -41,9 +44,37 @@ func consolePipe() (*os.File, *os.File, error) {
 	return os.NewFile(uintptr(read), "conpty-read"), os.NewFile(uintptr(write), "conpty-write"), nil
 }
 
-func spawn(dir string, command []string, size Size) (*process, error) {
-	if err := windows.NewLazySystemDLL("kernel32.dll").NewProc("CreatePseudoConsole").Find(); err != nil {
+// Load only the pair installed alongside this daemon, never a workspace DLL.
+type conptyAPI struct{ create, resize, close *windows.Proc }
+
+var loadConPTY = sync.OnceValues(func() (*conptyAPI, error) {
+	exe, err := os.Executable()
+	if err != nil {
 		return nil, err
+	}
+	dir := filepath.Dir(exe)
+	if info, err := os.Stat(filepath.Join(dir, "OpenConsole.exe")); err != nil || !info.Mode().IsRegular() {
+		return nil, ErrConPTY
+	}
+	dll, err := windows.LoadDLL(filepath.Join(dir, "conpty.dll"))
+	if err != nil {
+		return nil, err
+	}
+	api := &conptyAPI{}
+	for name, dest := range map[string]**windows.Proc{"ConptyCreatePseudoConsole": &api.create, "ConptyResizePseudoConsole": &api.resize, "ConptyClosePseudoConsole": &api.close} {
+		*dest, err = dll.FindProc(name)
+		if err != nil {
+			dll.Release()
+			return nil, err
+		}
+	}
+	return api, nil
+})
+
+func spawn(dir string, command []string, size Size) (*process, error) {
+	api, err := loadConPTY()
+	if err != nil {
+		return nil, ErrConPTY
 	}
 	exe, err := windows.UTF16PtrFromString(command[0])
 	if err != nil {
@@ -67,7 +98,7 @@ func spawn(dir string, command []string, size Size) (*process, error) {
 	}
 	env = append(env, 0)
 
-	p := &process{}
+	p := &process{api: api}
 	defer func() {
 		if p.child == 0 {
 			if p.reader != nil {
@@ -77,7 +108,7 @@ func spawn(dir string, command []string, size Size) (*process, error) {
 				p.writer.Close()
 			}
 			if p.console != 0 {
-				windows.ClosePseudoConsole(p.console)
+				p.api.close.Call(uintptr(p.console))
 			}
 			if p.job != 0 {
 				windows.CloseHandle(p.job)
@@ -105,9 +136,9 @@ func spawn(dir string, command []string, size Size) (*process, error) {
 		return nil, err
 	}
 	defer out.Close()
-	coord := windows.Coord{X: int16(size.Cols), Y: int16(size.Rows)}
-	if err := windows.CreatePseudoConsole(coord, windows.Handle(in.Fd()), windows.Handle(out.Fd()), 0, &p.console); err != nil {
-		return nil, err
+	coord := uintptr(size.Cols) | uintptr(size.Rows)<<16
+	if hr, _, _ := api.create.Call(coord, in.Fd(), out.Fd(), 0, uintptr(unsafe.Pointer(&p.console))); int32(hr) < 0 {
+		return nil, syscall.Errno(hr)
 	}
 	attrs, err := windows.NewProcThreadAttributeList(2)
 	if err != nil {
@@ -140,7 +171,11 @@ func spawn(dir string, command []string, size Size) (*process, error) {
 }
 
 func (p *process) Resize(cols, rows, _, _ uint16) error {
-	return windows.ResizePseudoConsole(p.console, windows.Coord{X: int16(cols), Y: int16(rows)})
+	hr, _, _ := p.api.resize.Call(uintptr(p.console), uintptr(cols)|uintptr(rows)<<16)
+	if int32(hr) < 0 {
+		return syscall.Errno(hr)
+	}
+	return nil
 }
 
 func (p *process) HasForegroundJob() bool {
@@ -167,6 +202,6 @@ func (p *process) drain() {
 	windows.CloseHandle(p.child)
 	windows.CloseHandle(p.job)
 	// The reader must stay active while ConPTY flushes its final output.
-	windows.ClosePseudoConsole(p.console)
+	p.api.close.Call(uintptr(p.console))
 	p.writer.Close()
 }

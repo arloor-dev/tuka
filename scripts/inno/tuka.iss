@@ -97,7 +97,7 @@ begin
     '$ErrorActionPreference = ''SilentlyContinue''' + #13#10 +
     'if ([string]::IsNullOrWhiteSpace($AppDir) -or -not (Test-Path -LiteralPath $AppDir)) { exit 0 }' + #13#10 +
     '$prefix = [System.IO.Path]::GetFullPath($AppDir).TrimEnd(''\'', ''/'') + ''\''' + #13#10 +
-    '$allTargets = @(''tuka.exe'', ''tukad.exe'', ''agent-browser.exe'', ''win-ctl.exe'', ''rg.exe'')' + #13#10 +
+    '$allTargets = @(''tuka.exe'', ''tukad.exe'', ''agent-browser.exe'', ''win-ctl.exe'', ''OpenConsole.exe'', ''rg.exe'')' + #13#10 +
     'function Get-AppProcs([string[]]$Names) {' + #13#10 +
     '  $pids = New-Object System.Collections.Generic.HashSet[int]' + #13#10 +
     '  try {' + #13#10 +

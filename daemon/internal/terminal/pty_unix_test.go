@@ -102,7 +102,7 @@ exit 17`},
 		}
 		out.Write(f.Payload)
 	}
-	if !strings.Contains(out.String(), "xterm-256color/truecolor/Tuka//bin/sh/en_US.UTF-8") || strings.Contains(out.String(), "LEAK") {
+	if !strings.Contains(out.String(), "xterm-256color/truecolor/ghostty//bin/sh/en_US.UTF-8") || strings.Contains(out.String(), "LEAK") {
 		t.Fatal("unexpected child environment")
 	}
 	if err := s.Resize(Size{Cols: 113, Rows: 37, PixelWidth: 1024, PixelHeight: 768}); err != nil {
@@ -191,7 +191,7 @@ func TestForegroundStateAndHUPResistantJob(t *testing.T) {
 
 func TestOrphanAndResume(t *testing.T) {
 	const ttl = 150 * time.Millisecond
-	m, s, old := openTestSession(t, Options{Command: []string{"/bin/cat"}, OrphanTTL: ttl})
+	m, s, old := openTestSession(t, Options{Command: []string{"/bin/cat"}, OrphanTTL: ttl, DetachTTL: ttl})
 	if _, err := s.Attach(1); err != ErrSequence {
 		t.Fatal("future cursor accepted")
 	}
@@ -350,5 +350,66 @@ func TestCompletedSessionsBoundedOutsideLiveQuota(t *testing.T) {
 		if m.Exited(id) == nil {
 			t.Fatal("evicted a recent completion")
 		}
+	}
+}
+
+func TestDetachedOverflowKeepsProcessAndFencesInput(t *testing.T) {
+	// Write more than the entire ring while detached, then wait for a command.
+	dir := t.TempDir()
+	signal := filepath.Join(dir, "finished")
+	cmd := `read first; dd if=/dev/zero bs=65536 count=130 2>/dev/null | tr '\000' x; printf READY; touch "$1"; read line; printf 'AFTER:%s' "$line"`
+	_, s, a := openTestSession(t, Options{Command: []string{"/bin/sh", "-c", cmd, "test", signal}})
+	if s.detachTTL != 30*time.Minute {
+		t.Fatal("wrong retention")
+	}
+	a.Detach()
+	if err := s.Input(t.Context(), []byte("go\r"), new(uint64(1))); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, err := os.Stat(signal); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("PTY blocked on full ring")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	resumed, err := s.Attach(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resumed.Detach()
+	for f := nextFrame(t, resumed); ; f = nextFrame(t, resumed) {
+		if f.Type == StateFrame {
+			continue
+		}
+		if f.Type != Reset || len(f.Payload) != 16 || resumed.Generation != 1 || resumed.ReplayEnd < bufferSize {
+			t.Fatal("missing V2 reset")
+		}
+		break
+	}
+	if !errors.Is(s.InputAt(t.Context(), []byte("stale\r"), new(uint64(2)), 0), ErrGeneration) {
+		t.Fatal("stale input admitted")
+	}
+	if err := s.InputAt(t.Context(), []byte("valid\r"), new(uint64(2)), 1); err != nil {
+		t.Fatal(err)
+	}
+	var tail []byte
+	for {
+		f := nextFrame(t, resumed)
+		if f.Type == ExitFrame {
+			break
+		}
+		if f.Type == Output {
+			tail = append(tail, f.Payload...)
+			if len(tail) > 128 {
+				tail = tail[len(tail)-128:]
+			}
+		}
+	}
+	if !bytes.Contains(tail, []byte("AFTER:valid")) || bytes.Contains(tail, []byte("stale")) {
+		t.Fatalf("unexpected tail: %q", tail)
 	}
 }

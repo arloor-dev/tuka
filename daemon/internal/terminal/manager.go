@@ -23,12 +23,14 @@ const (
 )
 
 var (
-	ErrDisabled  = errors.New("terminal disabled")
-	ErrLimit     = errors.New("terminal quota exceeded")
-	ErrClosed    = errors.New("terminal closed")
-	ErrSequence  = errors.New("invalid terminal sequence")
-	ErrInputSize = errors.New("terminal input too large")
-	ErrTimeout   = errors.New("terminal input timeout")
+	ErrConPTY     = errors.New("missing Windows ConPTY runtime")
+	ErrGeneration = errors.New("stale terminal input")
+	ErrDisabled   = errors.New("terminal disabled")
+	ErrLimit      = errors.New("terminal quota exceeded")
+	ErrClosed     = errors.New("terminal closed")
+	ErrSequence   = errors.New("invalid terminal sequence")
+	ErrInputSize  = errors.New("terminal input too large")
+	ErrTimeout    = errors.New("terminal input timeout")
 )
 
 type Size struct {
@@ -43,6 +45,7 @@ func (s Size) Valid() bool { return s.Cols >= 2 && s.Cols <= 500 && s.Rows >= 1 
 type Options struct {
 	Logger    *slog.Logger
 	OrphanTTL time.Duration
+	DetachTTL time.Duration
 	// A trusted, profile-free override for embedded callers. Never sourced from HTTP.
 	Command []string
 }
@@ -52,12 +55,13 @@ type Manager struct {
 	opts     Options
 	disabled bool
 	live     map[string]*Session
-	// Oldest first. At most MaxLive completed rings (4 MiB), outside live quotas.
+	// Oldest first. At most MaxLive completed rings (32 MiB), outside live quotas.
 	exited []completedSession
 }
 
 type completedSession struct {
 	session *Session
+	cost    uint64
 	expiry  *time.Timer
 }
 
@@ -67,6 +71,9 @@ func NewManager(opts Options) *Manager {
 	}
 	if opts.OrphanTTL <= 0 {
 		opts.OrphanTTL = 90 * time.Second
+	}
+	if opts.DetachTTL <= 0 {
+		opts.DetachTTL = 30 * time.Minute
 	}
 	opts.Command = slices.Clone(opts.Command)
 	return &Manager{opts: opts, live: make(map[string]*Session)}
@@ -148,7 +155,7 @@ func (m *Manager) Create(root, cwd, client string, size Size) (*Session, error) 
 	s := &Session{
 		root:      root,
 		proc:      p,
-		ttl:       m.opts.OrphanTTL,
+		detachTTL: m.opts.DetachTTL,
 		done:      make(chan struct{}),
 		writeSlot: make(chan struct{}, 1),
 		info: Info{
@@ -165,7 +172,7 @@ func (m *Manager) Create(root, cwd, client string, size Size) (*Session, error) 
 	log := m.opts.Logger.With("sessionID", id, "cwd", cwd, "client", client)
 	log.Info("terminal created")
 	s.mu.Lock()
-	s.startOrphanTimer()
+	s.startOrphanTimer(m.opts.OrphanTTL)
 	s.mu.Unlock()
 	go func() {
 		exit := s.run()
@@ -175,7 +182,13 @@ func (m *Manager) Create(root, cwd, client string, size Size) (*Session, error) 
 		// A shell may exit while the stream is detached or its last response
 		// is in flight. Never retain explicit closes, orphans or shutdowns.
 		if !m.disabled && exit.Reason == "exited" {
-			if len(m.exited) == MaxLive {
+			cost := min(s.output.endSeq+frameSize-1, bufferSize) / frameSize * frameSize
+			total := cost
+			for _, entry := range m.exited {
+				total += entry.cost
+			}
+			for len(m.exited) >= MaxLive || total > 32<<20 {
+				total -= m.exited[0].cost
 				m.exited[0].expiry.Stop()
 				m.exited = slices.Delete(m.exited, 0, 1)
 			}
@@ -186,7 +199,7 @@ func (m *Manager) Create(root, cwd, client string, size Size) (*Session, error) 
 					return entry.session.info.ID == id
 				})
 			})
-			m.exited = append(m.exited, completedSession{s, expiry})
+			m.exited = append(m.exited, completedSession{s, cost, expiry})
 		}
 		close(s.done)
 		m.mu.Unlock()

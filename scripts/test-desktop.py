@@ -23,7 +23,7 @@ from desktop_tests.suites import plan, SUITES, SCENES
 ROOT = Path(__file__).resolve().parents[1]
 MAC_CLIENT = ('desktop/macos/credentials/client.m', 'desktop/macos/credentials/protocol.h')
 INPUTS = ('desktop/Cargo.lock', 'desktop/Cargo.toml', 'desktop/build.rs', 'desktop/tuka.rc',
-          'desktop/src', 'desktop/assets', *MAC_CLIENT)
+          'desktop/src', 'desktop/assets', 'desktop/terminal_libs.py', *MAC_CLIENT)
 HOSTS = {'macos': 'macmini', 'windows': 'windows'}
 # Keep macmini awake for the entire worker, including builds and gaps between replays.
 # Tie assertions to the command, not a fixed timer or a detached background process.
@@ -39,7 +39,7 @@ def git(*args):
 
 
 def source(path):
-    return (path in INPUTS[:4] or path in MAC_CLIENT or path == 'desktop/src/terminal/LICENSES.txt'
+    return (path in INPUTS[:4] or path in ('desktop/src/terminal/ghostty/bridge.c', 'desktop/terminal_libs.py') or path in MAC_CLIENT or path == 'desktop/src/terminal/LICENSES.txt'
             or path.startswith('desktop/src/') and path.endswith('.rs')
             or path.startswith('desktop/assets/') and Path(path).suffix in
             {'.svg', '.icns', '.ico', '.rgba', '.png'})
@@ -63,6 +63,17 @@ def package(archive, config):
         for name in sorted(set(files.decode().split('\0'))):
             if source(name) and (ROOT / name).exists():
                 add('candidate/' + name, local(name))
+        if config.get('matrix'):
+            import runpy
+            libs = runpy.run_path(str(ROOT / 'desktop/terminal_libs.py'))
+            keys = []
+            if 'macos' in config['matrix']:
+                keys.append('MAC')
+            if 'windows' in config['matrix']:
+                keys.extend(('WIN', 'PTY'))
+            for key in keys:
+                name = libs[key]
+                add('terminal-archives/' + name, libs['archive'](name).read_bytes())
         if config['baseline']:
             ref = config['baseline']
             # Older baselines predate the XPC client; archive rejects absent pathspecs.
@@ -130,7 +141,7 @@ def remote(platform, archive, out, run_id, cancel):
         try:
             ssh(f'New-Item -Type Directory {folder} -ErrorAction Stop' if win else
                 f'umask 077; mkdir -p tuka-desktop-tests && mkdir {folder}')
-            call(['scp', *SSH, '-q', str(archive), f'{host}:{folder}/input.tgz'])
+            call(['scp', *SSH, '-q', str(archive), f'{host}:{folder}/input.tgz'], timeout=600)
             launch = WORKERS[platform]
             # Keep the control channel alive on Ctrl-C until the remote task's finally
             # has unregistered it. Do not send an interrupt to unrelated desktop apps.

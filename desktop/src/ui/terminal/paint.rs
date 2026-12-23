@@ -1,36 +1,27 @@
 use super::*;
 use crate::terminal::emulator::Emulator;
+use crate::terminal::ghostty::{Cell, Flags};
 use crate::terminal::graphics::Picture;
-use alacritty_terminal::{
-    grid::Dimensions,
-    term::{
-        RenderableCursor,
-        cell::{Cell, Flags},
-        color::Colors,
-    },
-    vte::ansi::{Color, CursorShape},
-};
-
 struct CellRun {
     end: usize,
     selected: bool,
     text: String,
 }
 
-fn cell_run(row: &[(Cell, bool)], start: usize, block_cursor: Option<usize>) -> CellRun {
-    let (c, selected) = &row[start];
+fn cell_run(row: &[Cell], start: usize, block_cursor: Option<usize>) -> CellRun {
+    let c = &row[start];
     let mut run = CellRun {
         end: start + 1,
-        selected: *selected,
+        selected: c.selected,
         text: String::new(),
     };
     if block_cursor != Some(start) && c.c.is_ascii() && c.zerowidth().is_none() {
-        while let Some((next, sel)) = row.get(run.end) {
+        while let Some(next) = row.get(run.end) {
             if block_cursor == Some(run.end)
                 || next.fg != c.fg
                 || next.bg != c.bg
                 || next.flags != c.flags
-                || sel != selected
+                || next.selected != c.selected
                 || !next.c.is_ascii()
                 || next.zerowidth().is_some()
             {
@@ -43,7 +34,7 @@ fn cell_run(row: &[(Cell, bool)], start: usize, block_cursor: Option<usize>) -> 
         .flags
         .intersects(Flags::HIDDEN | Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
     {
-        for (cell, _) in &row[start..run.end] {
+        for cell in &row[start..run.end] {
             run.text
                 .push(if cell.c.is_control() { ' ' } else { cell.c });
         }
@@ -54,11 +45,11 @@ fn cell_run(row: &[(Cell, bool)], start: usize, block_cursor: Option<usize>) -> 
     // The trailing spacer contributes width and selection, never text.
     // A leading spacer at a soft wrap belongs to its own row.
     if c.flags.contains(Flags::WIDE_CHAR)
-        && let Some((next, right_selected)) = row.get(run.end)
+        && let Some(next) = row.get(run.end)
         && next.flags.contains(Flags::WIDE_CHAR_SPACER)
     {
         run.end += 1;
-        run.selected |= *right_selected;
+        run.selected |= next.selected;
     }
     run
 }
@@ -66,37 +57,31 @@ fn cell_run(row: &[(Cell, bool)], start: usize, block_cursor: Option<usize>) -> 
 pub(super) struct Frame {
     cols: usize,
     rows: usize,
-    cells: Vec<(Cell, bool)>,
-    cursor: RenderableCursor,
+    cells: Vec<Cell>,
+    cursor: [u16; 3],
     offset: usize,
     history: usize,
-    colors: Colors,
-    picture: Option<Picture>,
+    pictures: Vec<Picture>,
 }
 impl Frame {
     pub fn snapshot(e: &Emulator) -> Self {
-        let screen = e.term.renderable_content();
+        let screen = e.term.snapshot();
         Self {
             cols: e.size.cols.into(),
             rows: e.size.rows.into(),
-            cells: screen
-                .display_iter
-                .map(|c| {
-                    (
-                        c.cell.clone(),
-                        screen.selection.is_some_and(|s| s.contains(c.point)),
-                    )
-                })
-                .collect(),
+            cells: screen.cells,
             cursor: screen.cursor,
-            offset: screen.display_offset,
-            history: e.term.grid().history_size(),
-            colors: *screen.colors,
-            picture: e.picture().filter(|_| screen.display_offset == 0).cloned(),
+            offset: e.term.display_offset(),
+            history: e.term.history_size(),
+            pictures: screen.pictures,
         }
     }
-    pub fn image(&self) -> Option<&Arc<RenderImage>> {
-        self.picture.as_ref().map(|p| &p.image)
+    pub fn images(&self) -> impl Iterator<Item = &Arc<RenderImage>> {
+        let mut seen = std::collections::HashSet::new();
+        self.pictures
+            .iter()
+            .filter(move |p| seen.insert(Arc::as_ptr(&p.image)))
+            .map(|p| &p.image)
     }
     pub fn offset(&self) -> usize {
         self.offset
@@ -104,55 +89,23 @@ impl Frame {
     pub fn append_label(&self, out: &mut String) {
         out.push('\n');
         for row in self.cells.chunks(self.cols) {
-            let s: String = row
-                .iter()
-                .map(|(c, _)| {
-                    if c.flags.contains(Flags::HIDDEN) {
-                        ' '
-                    } else {
-                        c.c
+            let mut s = String::new();
+            for c in row {
+                if c.flags.contains(Flags::HIDDEN) {
+                    s.push(' ');
+                } else if !c
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    s.push(c.c);
+                    if let Some(extra) = c.zerowidth() {
+                        s.extend(extra);
                     }
-                })
-                .collect();
+                }
+            }
             out.push_str(s.trim_end());
             out.push('\n')
         }
-    }
-    fn color(&self, color: Color, fg: Hsla, bg: Hsla, dark: bool) -> Hsla {
-        let index = match color {
-            Color::Named(c) => c as usize,
-            Color::Spec(c) => {
-                return rgb((c.r as u32) << 16 | (c.g as u32) << 8 | c.b as u32).into();
-            }
-            Color::Indexed(i) => i as usize,
-        };
-        if let Some(c) = self.colors[index] {
-            return rgb((c.r as u32) << 16 | (c.g as u32) << 8 | c.b as u32).into();
-        }
-        let palette = if dark {
-            [
-                0x1e2025, 0xe06c75, 0x58c287, 0xe5c07b, 0x61afef, 0xc678dd, 0x56b6c2, 0xd4d7dd,
-                0x6b7280, 0xf4707c, 0x73d89c, 0xf0cf85, 0x7cc0ff, 0xd896f2, 0x6fd0db, 0xf4f5f7,
-            ]
-        } else {
-            [
-                0x1f2328, 0xcf222e, 0x1a7f37, 0x9a6700, 0x0969da, 0x8250df, 0x1b7c83, 0x57606a,
-                0x6e7781, 0xa40e26, 0x116329, 0x7d4e00, 0x0550ae, 0x6639ba, 0x136067, 0x24292f,
-            ]
-        };
-        rgb(match index {
-            0..=15 => palette[index],
-            16..=231 => {
-                let v = index - 16;
-                let step = |n: usize| if n == 0 { 0 } else { 55 + 40 * n as u32 };
-                step(v / 36) << 16 | step(v / 6 % 6) << 8 | step(v % 6)
-            }
-            232..=255 => (8 + (index as u32 - 232) * 10) * 0x10101,
-            257 => return bg,
-            259..=266 => palette[index - 259],
-            _ => return fg,
-        })
-        .into()
     }
     #[allow(clippy::too_many_arguments)]
     pub fn paint(
@@ -177,15 +130,10 @@ impl Frame {
                 align(b.top() + cell.height * y as f32),
             )
         };
-        let cursor_row = (self.cursor.point.line.0 + self.offset as i32).max(0) as usize;
-        let cursor_col = self.cursor.point.column.0;
-        let cursor_visible = self.cursor.shape != CursorShape::Hidden && cursor_row < self.rows;
-        let cursor_block = focused
-            && cursor_visible
-            && !matches!(
-                self.cursor.shape,
-                CursorShape::Beam | CursorShape::Underline
-            );
+        let [x, y, style] = self.cursor;
+        let (cursor_col, cursor_row) = (x as usize, y as usize);
+        let cursor_visible = style != u16::MAX && cursor_row < self.rows;
+        let cursor_block = focused && cursor_visible && style == 1;
         let mut cursor = Bounds::new(origin(cursor_col, cursor_row), cell);
         let (sel_bg, sel_fg): (Hsla, Hsla) = if dark {
             (rgb(0x2d5488).into(), rgb(0xffffff).into())
@@ -219,15 +167,33 @@ impl Frame {
             let line = w.text_system().shape_line(text.into(), fs, &[run], None);
             let _ = line.paint(pos, cell.height, TextAlign::Left, None, w, cx);
         };
-        let paint_picture = |p: &Picture, w: &mut Window| {
-            let start = origin(p.col, p.row);
-            let end = origin(p.col + p.cols, p.row + p.rows);
-            let bounds = Bounds::from_corners(start, end);
-            let _ = w.paint_image(b, bounds, Default::default(), p.image.clone(), 0, false);
+        let paint_layer = |layer: i32, w: &mut Window| {
+            for picture in self.pictures.iter().filter(|p| p.placement.layer == layer) {
+                let p = picture.placement;
+                let start = point(
+                    align(b.left() + cell.width * p.col as f32 + px(p.dx as f32 / scale)),
+                    align(b.top() + cell.height * p.row as f32 + px(p.dy as f32 / scale)),
+                );
+                let dest = size(px(p.width as f32 / scale), px(p.height as f32 / scale));
+                let clip = b.intersect(&Bounds::new(start, dest));
+                let sx = dest.width / p.sw as f32;
+                let sy = dest.height / p.sh as f32;
+                let full = Bounds::new(
+                    start - point(sx * p.sx as f32, sy * p.sy as f32),
+                    size(sx * picture.width as f32, sy * picture.height as f32),
+                );
+                let _ = w.paint_image(
+                    clip,
+                    full,
+                    Default::default(),
+                    picture.image.clone(),
+                    0,
+                    false,
+                );
+            }
         };
-        // Negative z: cell backgrounds, then the PNG, then live text. Keep
-        // selection, decorations and the cursor visible over the picture.
-        let underlay = self.picture.as_ref().filter(|p| p.behind_text);
+        paint_layer(0, w);
+        let underlay = self.pictures.iter().any(|p| p.placement.layer == 1);
         let mut overlay = Vec::new();
         // A fallback symbol can overhang even a single-width cell. Paint all
         // backgrounds in the row before any glyphs so the next cell can't erase it.
@@ -237,7 +203,7 @@ impl Frame {
             let mut x = 0;
             while x < row.len() {
                 let start = x;
-                let c = &row[start].0;
+                let c = &row[start];
                 let run = cell_run(row, start, block_col);
                 x = run.end;
                 let pos = origin(start, y);
@@ -245,11 +211,20 @@ impl Frame {
                 if y == cursor_row && start == cursor_col && c.flags.contains(Flags::WIDE_CHAR) {
                     cursor.size.width = width;
                 }
-                let mut front = self.color(c.fg, fg, bg, dark);
-                let mut back = self.color(c.bg, fg, bg, dark);
+                let mut front = c.fg.map_or(fg, |c| rgb(c).into());
+                let mut back = c.bg.map_or(bg, |c| rgb(c).into());
                 let f = c.flags;
                 if f.contains(Flags::INVERSE) {
                     std::mem::swap(&mut front, &mut back)
+                }
+                if f.contains(Flags::DIM) {
+                    front = front.opacity(0.65)
+                }
+                if f.contains(Flags::STRIKE) {
+                    overlay.push(fill(
+                        Bounds::new(point(pos.x, pos.y + cell.height * 0.5), size(width, px(1.))),
+                        front,
+                    ));
                 }
                 if run.selected {
                     back = sel_bg;
@@ -259,9 +234,9 @@ impl Frame {
                     back = fg.opacity(0.88);
                     front = bg;
                 }
-                if back != bg {
+                if back != bg || c.bg.is_some() {
                     let quad = fill(Bounds::new(pos, size(width, cell.height)), back);
-                    if underlay.is_some() && (run.selected || block_col == Some(start)) {
+                    if underlay && (run.selected || block_col == Some(start)) {
                         overlay.push(quad);
                     } else {
                         w.paint_quad(quad);
@@ -280,7 +255,7 @@ impl Frame {
                     foreground.push((run.text, pos, f, front));
                 }
             }
-            if underlay.is_none() {
+            if !underlay {
                 for quad in overlay.drain(..) {
                     w.paint_quad(quad);
                 }
@@ -289,25 +264,24 @@ impl Frame {
                 }
             }
         }
-        if let Some(p) = underlay {
-            paint_picture(p, w);
+        if underlay {
+            paint_layer(1, w);
             for quad in overlay {
                 w.paint_quad(quad);
             }
             for (text, pos, flags, front) in foreground {
                 draw(text, pos, flags, front, w, cx);
             }
-        } else if let Some(p) = &self.picture {
-            paint_picture(p, w);
         }
+        paint_layer(2, w);
         if cursor_visible {
             if focused {
-                match self.cursor.shape {
-                    CursorShape::Beam => {
+                match style {
+                    0 => {
                         let r = Bounds::new(cursor.origin, size(px(2.), cursor.size.height));
                         w.paint_quad(fill(r, fg.opacity(0.9)))
                     }
-                    CursorShape::Underline => {
+                    2 => {
                         let r = Bounds::new(
                             point(cursor.origin.x, cursor.bottom() - px(2.)),
                             size(cursor.size.width, px(2.)),
@@ -381,10 +355,7 @@ mod tests {
         let mut em = Emulator::new(TEST_SIZE);
         em.feed("ab你好cd".as_bytes());
         for col in [2, 3] {
-            let point = Pos::new(Line(0), Column(col));
-            let mut selection = Selection::new(SelectionType::Simple, point, Side::Left);
-            selection.update(point, Side::Right);
-            em.term.selection = Some(selection);
+            em.term.select(1, col, col);
             let frame = Frame::snapshot(&em);
             let row = &frame.cells[..frame.cols];
             let run = cell_run(row, 2, None);
@@ -401,7 +372,7 @@ mod tests {
         em.feed("\x1b[37;40m中\u{301}\x1b[7m。🚀\x1b[0mabc\x1b[31m!".as_bytes());
         let frame = Frame::snapshot(&em);
         let row = &frame.cells[..frame.cols];
-        assert!(row[2].0.flags.contains(Flags::INVERSE));
+        assert!(row[2].flags.contains(Flags::INVERSE));
         for (start, text) in [(0, "中\u{301}"), (2, "。"), (4, "🚀")] {
             let run = cell_run(row, start, Some(2));
             assert_eq!((run.end, run.text.as_str()), (start + 2, text));

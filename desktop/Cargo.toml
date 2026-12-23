@@ -10,8 +10,6 @@ path = "src/main.rs"
 
 [build-dependencies]
 embed-resource = "3"
-
-[target.'cfg(target_os = "macos")'.build-dependencies]
 cc = "1"
 
 [dependencies]
@@ -20,7 +18,7 @@ rustls-webpki = "0.103"
 tokio-tungstenite = "0.26"
 anyhow = "1"
 base64 = "0.22.1"
-alacritty_terminal = { version = "=0.26.0", default-features = false }
+bitflags = "2"
 async-channel = "2"
 dirs = "6"
 futures-util = { version = "0.3", features = ["sink"] }
@@ -67,7 +65,7 @@ objc2-user-notifications = { version = "0.3", default-features = false, features
 windows = { version = "0.62.2", features = ["Data_Xml_Dom", "Foundation", "UI_Notifications", "Win32_System_WinRT"] }
 windows-registry = "0.101"
 raw-window-handle = "0.6"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Credentials", "Win32_System_JobObjects", "Win32_System_Console", "Win32_System_Pipes", "Win32_System_IO", "Win32_System_Memory", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Credentials", "Win32_System_JobObjects", "Win32_System_Console", "Win32_System_Pipes", "Win32_System_LibraryLoader", "Win32_System_IO", "Win32_System_Memory", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 
 [features]
 default = ["code-highlighting"]

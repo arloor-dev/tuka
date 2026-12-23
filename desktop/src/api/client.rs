@@ -322,10 +322,18 @@ impl ApiClient {
         let response = self
             .request(Method::POST, "/api/chat/terminals")
             .await?
+            .header("X-Terminal-Protocol", "2")
             .json(req)
             .send()
             .await?
             .error_for_status()?;
+        anyhow::ensure!(
+            response
+                .headers()
+                .get("X-Terminal-Protocol")
+                .is_some_and(|v| v == "2"),
+            "终端协议不匹配"
+        );
         Self::check_json(response, None).await
     }
 
@@ -349,6 +357,7 @@ impl ApiClient {
         Ok(self
             .request(Method::GET, &path)
             .await?
+            .header("X-Terminal-Protocol", "2")
             .send()
             .await?
             .error_for_status()?)
@@ -362,13 +371,21 @@ impl ApiClient {
         Ok(())
     }
 
-    pub async fn write_terminal_input(&self, id: &str, bytes: &[u8], seq: u64) -> Result<()> {
+    pub async fn write_terminal_input(
+        &self,
+        id: &str,
+        bytes: &[u8],
+        seq: u64,
+        generation: u64,
+    ) -> Result<()> {
         let path = format!("/api/chat/terminals/{}/input", url_encode(id));
         let response = self
             .request(Method::POST, &path)
             .await?
             .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .header("X-Terminal-Protocol", "2")
             .header("X-Terminal-Seq", seq)
+            .header("X-Terminal-Generation", generation)
             .body(bytes.to_vec())
             .send()
             .await?;
@@ -380,6 +397,7 @@ impl ApiClient {
         let response = self
             .request(Method::POST, &path)
             .await?
+            .header("X-Terminal-Protocol", "2")
             .json(&RemoteTerminalResizeRequest::from(size))
             .send()
             .await?;
@@ -392,7 +410,12 @@ impl ApiClient {
             url_encode(id),
             u8::from(force)
         );
-        let response = self.request(Method::DELETE, &path).await?.send().await?;
+        let response = self
+            .request(Method::DELETE, &path)
+            .await?
+            .header("X-Terminal-Protocol", "2")
+            .send()
+            .await?;
         Self::terminal_ack(response, reqwest::StatusCode::ACCEPTED)
     }
 

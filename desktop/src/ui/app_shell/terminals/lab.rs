@@ -293,32 +293,12 @@ impl TukaApp {
                 }
             }
             "quote-limits" => {
-                use alacritty_terminal::{
-                    grid::Dimensions,
-                    index::{Column, Line, Point, Side},
-                    selection::{Selection, SelectionType},
-                };
                 for len in [32767, 32768, 32769] {
                     {
                         let mut lock = s().grid.lock().unwrap();
-                        let term = &mut lock.as_mut().unwrap().term;
-                        let row = (-(term.grid().history_size() as i32)..0)
-                            .find(|&i| term.grid()[Line(i)][Column(0)].c == 'x')
-                            .unwrap();
-                        let cols = term.grid().columns();
-                        let mut sel = Selection::new(
-                            SelectionType::Simple,
-                            Point::new(Line(row), Column(0)),
-                            Side::Left,
-                        );
-                        sel.update(
-                            Point::new(
-                                Line(row + ((len - 1) / cols) as i32),
-                                Column((len - 1) % cols),
-                            ),
-                            Side::Right,
-                        );
-                        term.selection = Some(sel);
+                        let e = lock.as_mut().unwrap();
+                        let start = e.term.find_history('x').unwrap() * e.size.cols as usize;
+                        e.term.select(1, start, start + len - 1);
                     }
                     assert_eq!(s().selection().unwrap().len(), len);
                     self.replay_edit("draft-A1", w, cx);

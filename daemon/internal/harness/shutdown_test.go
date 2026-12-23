@@ -190,6 +190,7 @@ func TestTerminalShutdownDrainsHTTPBeforeCancel(t *testing.T) {
 		t.Fatal(err)
 	}
 	req.Header.Set("Authorization", "Tuka-Instance "+key)
+	req.Header.Set("X-Terminal-Protocol", "2")
 	resp, err := client.Do(req)
 	if err != nil {
 		t.Fatal(err)

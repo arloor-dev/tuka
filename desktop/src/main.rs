@@ -1267,7 +1267,6 @@ fn main() {
         tracing_subscriber::EnvFilter::try_from_default_env()
             .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"))
             .add_directive("vte=off".parse().unwrap())
-            .add_directive("alacritty_terminal=off".parse().unwrap())
             .add_directive("portable_pty=off".parse().unwrap()),
     );
     let tracing = tracing_subscriber::registry().with(console);

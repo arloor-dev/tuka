@@ -266,6 +266,7 @@ func (s *Server) getCapabilities(w http.ResponseWriter, r *http.Request) {
 		"mode":    mode,
 		"features": map[string]bool{
 			"remoteTerminal":       terminalEnabled,
+			"remoteTerminalV2":     true,
 			"mcpTools":             s.canUseMCP(r, user),
 			"instanceManagementV1": true,
 			"directoryBrowser":     true,

@@ -61,6 +61,9 @@ def command(cmd, name, timeout, **kwargs):
 
 def cargo(name, *args, version='candidate', dest=None, test_args=()):
     src = ROOT / version / 'desktop'
+    os.environ['TUKA_TERMINAL_ARCHIVES'] = str(ROOT / 'terminal-archives')
+    if not WIN:
+        os.environ['MACOSX_DEPLOYMENT_TARGET'] = '14.0'
     # The shared target contains third-party dependencies. Always invalidate path inputs
     # after archive extraction, including when switching revisions with identical mtimes.
     for path in src.rglob('*'):
@@ -89,6 +92,9 @@ def cargo(name, *args, version='candidate', dest=None, test_args=()):
     if dest:
         built = TARGET / ('release' if '--release' in args else 'debug') / ('tuka' + EXT)
         shutil.copy2(built, dest)
+        if WIN and version == 'candidate':
+            for file in ('ghostty-vt.dll', 'conpty.dll', 'OpenConsole.exe'):
+                shutil.copy2(built.parent / file, dest.parent / file)
         return {'sha256': hashlib.sha256(dest.read_bytes()).hexdigest(), 'bytes': dest.stat().st_size}
 
 

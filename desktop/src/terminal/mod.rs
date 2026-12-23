@@ -1,4 +1,5 @@
 pub(crate) mod emulator;
+pub(crate) mod ghostty;
 pub(crate) mod graphics;
 mod pty;
 mod session;

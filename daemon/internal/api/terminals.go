@@ -37,6 +37,13 @@ func (s *Server) terminalRequest(w http.ResponseWriter, r *http.Request) {
 	}
 	m := s.cfg.Terminals
 	id := r.PathValue("id")
+	// V1 interprets Reset metadata as PTY output. Reject before spawning
+	// or displacing an existing reader. Listing remains backward compatible.
+	if (id != "" || r.Method == http.MethodPost) && r.Header.Get("X-Terminal-Protocol") != "2" {
+		writeError(w, 426, "terminal_upgrade_required", "请升级桌面端以使用远程终端 V2")
+		return
+	}
+	w.Header().Set("X-Terminal-Protocol", "2")
 	if id == "" {
 		if r.Method == http.MethodPost {
 			s.createTerminal(w, r)
@@ -146,6 +153,8 @@ func (s *Server) createTerminal(w http.ResponseWriter, r *http.Request) {
 	}
 	session, err := s.cfg.Terminals.Create(root, cwd, client, input.Size)
 	switch {
+	case errors.Is(err, terminal.ErrConPTY):
+		writeError(w, 424, "terminal_runtime_missing", "请修复远端 Windows 终端组件 conpty.dll 和 OpenConsole.exe")
 	case errors.Is(err, terminal.ErrLimit):
 		writeError(w, 429, "terminal_limit", "已达到终端数量上限")
 	case errors.Is(err, terminal.ErrDisabled):
@@ -172,7 +181,20 @@ func terminalInput(w http.ResponseWriter, r *http.Request, session *terminal.Ses
 		writeError(w, 400, "invalid_argument", "无法读取终端输入")
 		return
 	}
-	switch err := session.Input(r.Context(), data, seq); err {
+	generation := uint64(0)
+	if h := r.Header.Get("X-Terminal-Generation"); h != "" && len(r.Header.Values("X-Terminal-Generation")) == 1 {
+		generation, err = strconv.ParseUint(h, 10, 64)
+		if err != nil {
+			writeError(w, 400, "invalid_argument", "无效的终端输入代次")
+			return
+		}
+	} else {
+		writeError(w, 400, "invalid_argument", "缺少终端输入代次")
+		return
+	}
+	switch err := session.InputAt(r.Context(), data, seq, generation); err {
+	case terminal.ErrGeneration:
+		writeError(w, 412, "stale_input", "终端输出已重置，未重复写入")
 	case nil:
 		w.WriteHeader(http.StatusNoContent)
 	case terminal.ErrInputSize:
@@ -214,6 +236,8 @@ func (s *Server) streamTerminal(w http.ResponseWriter, r *http.Request, session 
 		return
 	}
 	defer stream.Detach()
+	w.Header().Set("X-Terminal-Replay-End", strconv.FormatUint(stream.ReplayEnd, 10))
+	w.Header().Set("X-Terminal-Generation", strconv.FormatUint(stream.Generation, 10))
 	if stream.Replay != "" {
 		w.Header().Set("X-Terminal-Replay", stream.Replay)
 	}

@@ -29,9 +29,7 @@ fn encode(key: &str, m: Mode, mods: Modifiers) -> Option<Vec<u8>> {
         "tab" if mods.shift => b"\x1b[Z",
         "tab" => b"\t",
         // macOS standard word navigation (matches Terminal.app / iTerm2 / Ghostty / VS Code)
-        "left" if cfg!(target_os = "macos") && mods.alt && !mods.control && !mods.shift => {
-            b"\x1bb"
-        }
+        "left" if cfg!(target_os = "macos") && mods.alt && !mods.control && !mods.shift => b"\x1bb",
         "right" if cfg!(target_os = "macos") && mods.alt && !mods.control && !mods.shift => {
             b"\x1bf"
         }
@@ -81,6 +79,15 @@ impl View {
         if self.composing() {
             return;
         }
+        // Workbench new-terminal shortcut. Shift+backquote may be normalized to "~".
+        if mods.control
+            && !mods.platform
+            && !mods.alt
+            && matches!(key, "`" | "~" | "backquote")
+            && (mods.shift || key == "~")
+        {
+            return;
+        }
         // Let the panel toggle shortcut bubble up to TukaApp::terminal_shortcut (Cmd+J on macOS, Ctrl+J on Windows).
         if (!cfg!(target_os = "macos")
             && mods.control
@@ -100,11 +107,7 @@ impl View {
         let mode = self.session.mode().unwrap_or_default().0;
         // Cross-platform Ctrl+Tab / Ctrl+Shift+Tab switches terminal tabs
         if mods.control && !mods.platform && !mods.alt && key == "tab" {
-            (self.dispatch)(
-                Command::SwitchTab(if mods.shift { -1 } else { 1 }),
-                w,
-                cx,
-            );
+            (self.dispatch)(Command::SwitchTab(if mods.shift { -1 } else { 1 }), w, cx);
             cx.stop_propagation();
             return;
         }
@@ -201,9 +204,58 @@ impl View {
         if mods.platform {
             return;
         }
-        if let Some(bytes) = encode(key, mode, mods) {
+        let legacy = encode(key, mode, mods);
+        let word_navigation = cfg!(target_os = "macos")
+            && mods.alt
+            && !mods.control
+            && !mods.shift
+            && matches!(key, "left" | "right");
+        if word_navigation || (mods.control && key == "backspace" && mode.bits() >> 8 == 0) {
+            if let Some(bytes) = legacy {
+                self.session.input(bytes);
+                cx.stop_propagation()
+            }
+            return;
+        }
+        // Ordinary text stays on GPUI's IME path unless the application explicitly
+        // requests Kitty report-all-keys mode.
+        if legacy.is_none() && !mode.contains(Mode::KITTY_ALL) && !mods.control {
+            return;
+        }
+        let bytes = self.encode_key(key, mods, if e.is_held { 2 } else { 1 });
+        if !bytes.is_empty() {
+            if mode.contains(Mode::KITTY_EVENTS) {
+                self.pressed.insert(key.to_owned());
+            }
             self.session.input(bytes);
             cx.stop_propagation()
+        } else if let Some(bytes) = legacy {
+            self.session.input(bytes);
+            cx.stop_propagation()
+        }
+    }
+    fn encode_key(&self, key: &str, mods: Modifiers, action: i32) -> Vec<u8> {
+        let bits = mods.shift as u16 | ((mods.control as u16) << 1) | ((mods.alt as u16) << 2);
+        self.session
+            .grid
+            .lock()
+            .unwrap()
+            .as_mut()
+            .map(|e| e.term.key(key, bits, action))
+            .unwrap_or_default()
+    }
+    pub(super) fn key_up(&mut self, e: &KeyUpEvent, w: &mut Window, cx: &mut Context<Self>) {
+        let key = e.keystroke.key.as_str();
+        if self.pressed.remove(key)
+            && (self.valid)(cx)
+            && self.focus.is_focused(w)
+            && !w.has_active_dialog(cx)
+        {
+            let bytes = self.encode_key(key, e.keystroke.modifiers, 0);
+            if !bytes.is_empty() {
+                self.session.input(bytes);
+                cx.stop_propagation()
+            }
         }
     }
 }
