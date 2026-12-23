@@ -555,7 +555,7 @@ impl TukaApp {
             }
         } else if !is_mac && mods.control && mods.shift && !mods.alt && !mods.platform {
             match key {
-                "w" => {
+                "w" if !cfg!(windows) => {
                     if let Some(id) = self.active_terminal_id(cx) {
                         self.close_terminal(id, w, cx);
                     }
@@ -2004,14 +2004,7 @@ impl TukaApp {
         });
         w.refresh();
         w.draw(cx).clear(cx);
-        for (key, expected) in [
-            ("ctrl-tab", Terminal { session_id }),
-            ("ctrl-shift-tab", NewTab),
-            ("ctrl-shift-tab", Context),
-            ("ctrl-shift-tab", Terminal { session_id }),
-            ("ctrl-tab", Context),
-            ("ctrl-tab", NewTab),
-        ] {
+        let mut press = |key, expected| {
             w.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx);
             w.refresh();
             w.draw(cx).clear(cx);
@@ -2020,13 +2013,54 @@ impl TukaApp {
             if matches!(expected, Terminal { .. }) {
                 assert!(t.replay_terminal_view().read(cx).focus.is_focused(w));
             }
+        };
+        press("ctrl-tab", Terminal { session_id });
+        press("ctrl-shift-tab", NewTab);
+        press("ctrl-shift-tab", Context);
+        press("ctrl-shift-tab", Terminal { session_id });
+        press("ctrl-tab", Context);
+        press("ctrl-tab", NewTab);
+        #[cfg(windows)]
+        {
+            press("ctrl-1", Terminal { session_id });
+            press("ctrl-shift-w", Terminal { session_id });
+            press("ctrl-2", Context);
+            press("ctrl-8", Context);
+            press("ctrl-9", NewTab);
+            press("ctrl-shift-]", Terminal { session_id });
+            press("ctrl-shift-[", NewTab);
+            press("ctrl-}", Terminal { session_id });
+            press("ctrl-{", NewTab);
         }
-        app.update(cx, |t, cx| {
-            t.close_active_workbench_tab(w, cx);
-            t.close_active_workbench_tab(w, cx);
-        });
-        w.refresh();
-        w.draw(cx).clear(cx);
+        press("ctrl-w", Context);
+        press("ctrl-w", Terminal { session_id });
+        #[cfg(windows)]
+        {
+            // Open a fixture without retargeting the staged paste on the original terminal.
+            app.update(cx, |t, cx| {
+                let group = t.route().unwrap().group.clone();
+                let extra = Self::manager(cx)
+                    .unwrap()
+                    .borrow_mut()
+                    .open(group, "workspace-a".into())
+                    .unwrap();
+                extra.fixture();
+                t.open_terminal_workbench_tab(extra.id, tab_display_label(&extra), cx);
+            });
+            w.refresh();
+            w.draw(cx).clear(cx);
+            let grid = app.read(cx).replay_terminal_view();
+            assert_ne!(grid.read(cx).session.id, session_id);
+            assert!(grid.read(cx).focus.is_focused(w));
+            w.dispatch_keystroke(gpui::Keystroke::parse("ctrl-w").unwrap(), cx);
+            w.refresh();
+            w.draw(cx).clear(cx);
+            assert!(grid.read(cx).session.closed());
+            assert_eq!(
+                app.read(cx).right_wb.active_terminal_tab_id(),
+                Some(session_id)
+            );
+        }
     }
     pub(crate) fn verify_terminal(&mut self, phase: u8, w: &mut Window, cx: &mut Context<Self>) {
         let group = Group("fixture".into(), "workspace-a".into());

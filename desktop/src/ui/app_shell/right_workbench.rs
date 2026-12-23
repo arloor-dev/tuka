@@ -875,25 +875,57 @@ impl TukaApp {
         }
     }
 
-    pub(super) fn switch_workbench_tab_delta(
+    fn workbench_tab_shortcut(
         &mut self,
-        delta: isize,
+        event: &gpui::KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let len = self.right_wb.tabs.len();
-        if len <= 1 {
-            return;
+        let key = event.keystroke.key.as_str();
+        let mods = event.keystroke.modifiers;
+        let ctrl = mods.control && !mods.platform && !mods.alt;
+        let cmd = mods.platform && !mods.control && !mods.alt;
+        let brackets = (cfg!(windows) && ctrl) || (cfg!(target_os = "macos") && cmd);
+        let tabs = &self.right_wb.tabs;
+        let next = if cfg!(windows)
+            && ctrl
+            && !mods.shift
+            && let &[digit @ b'1'..=b'9'] = key.as_bytes()
+        {
+            if digit == b'9' {
+                tabs.last()
+            } else {
+                tabs.get(usize::from(digit - b'1'))
+            }
+        } else {
+            // GPUI can report Shift+[ and Shift+] as braces with Shift cleared.
+            let delta = match key {
+                "tab" if ctrl && mods.shift => -1,
+                "tab" if ctrl => 1,
+                "{" if brackets => -1,
+                "}" if brackets => 1,
+                "[" if brackets && mods.shift => -1,
+                "]" if brackets && mods.shift => 1,
+                _ => return,
+            };
+            if tabs.len() <= 1 {
+                cx.stop_propagation();
+                return;
+            }
+            let cur = tabs
+                .iter()
+                .position(|t| Some(&t.id) == self.right_wb.active_tab_id.as_ref())
+                .unwrap_or(0);
+            tabs.get((cur as isize + delta).rem_euclid(tabs.len() as isize) as usize)
+        };
+        cx.stop_propagation();
+        if !window.has_active_dialog(cx)
+            && let Some(tab) = next
+            && Some(&tab.id) != self.right_wb.active_tab_id.as_ref()
+        {
+            let id = tab.id.clone();
+            self.select_workbench_tab(&id, window, cx);
         }
-        let cur = self
-            .right_wb
-            .active_tab_id
-            .as_deref()
-            .and_then(|id| self.right_wb.tabs.iter().position(|t| t.id == id))
-            .unwrap_or(0);
-        let next = (cur as isize + delta).rem_euclid(len as isize) as usize;
-        let next_id = self.right_wb.tabs[next].id.clone();
-        self.select_workbench_tab(&next_id, window, cx);
     }
 
     // ==================== Quick Files Search ====================
@@ -3438,6 +3470,22 @@ impl TukaApp {
 
         // Build tab strip pills
         let active_id = self.right_wb.active_tab_id.clone();
+        let (active_close_tip, other_close_tip) = if cfg!(target_os = "macos") {
+            ("关闭标签页 (⌘W)", "关闭此标签页\n⌘W 关闭当前标签页")
+        } else if !cfg!(windows)
+            && self
+                .terminal
+                .view
+                .as_ref()
+                .is_some_and(|v| v.read(cx).focus.is_focused(window))
+        {
+            (
+                "关闭标签页 (Ctrl+Shift+W)",
+                "关闭此标签页\nCtrl+Shift+W 关闭当前标签页",
+            )
+        } else {
+            ("关闭标签页 (Ctrl+W)", "关闭此标签页\nCtrl+W 关闭当前标签页")
+        };
         let tabs_snapshot = self.right_wb.tabs.clone();
         let mut tab_strip = h_flex()
             .id("wb-tab-strip")
@@ -3513,32 +3561,14 @@ impl TukaApp {
                 tip.push_str("\n下一页 Ctrl+Tab · 上一页 Ctrl+Shift+Tab");
             }
 
-            let mut pill = h_flex()
-                .id(named_id(format!("wb-tab:{}", tab.id)))
+            // Keep the tab details and the close shortcut on separate hover targets.
+            let label = h_flex()
+                .id("wb-tab-label")
+                .items_center()
+                .gap_1p5()
                 .when_some(tab_tooltip, |el, tip| {
                     el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                 })
-                .flex_shrink_0()
-                .h(px(30.))
-                .pl_2()
-                .pr_1()
-                .gap_1p5()
-                .items_center()
-                .rounded(px(8.))
-                .border_1()
-                .border_color(if is_active { card_border } else { transparent })
-                .bg(if is_active { popover_bg } else { transparent })
-                .hover(move |s| {
-                    if is_active {
-                        s.bg(popover_bg)
-                    } else {
-                        s.bg(popover_bg.opacity(0.6))
-                    }
-                })
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.select_workbench_tab(&tab_id_click, window, cx);
-                }))
                 .child(
                     Icon::new(icon)
                         .xsmall()
@@ -3560,11 +3590,41 @@ impl TukaApp {
                         .when(is_preview, |d| d.italic())
                         .text_color(if is_active { fg } else { muted_fg })
                         .child(display_title),
-                )
+                );
+
+            let mut pill = h_flex()
+                .id(named_id(format!("wb-tab:{}", tab.id)))
+                .flex_shrink_0()
+                .h(px(30.))
+                .pl_2()
+                .pr_1()
+                .gap_1p5()
+                .items_center()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(if is_active { card_border } else { transparent })
+                .bg(if is_active { popover_bg } else { transparent })
+                .hover(move |s| {
+                    if is_active {
+                        s.bg(popover_bg)
+                    } else {
+                        s.bg(popover_bg.opacity(0.6))
+                    }
+                })
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.select_workbench_tab(&tab_id_click, window, cx);
+                }))
+                .child(label)
                 .child(
                     Button::new(named_id(format!("wb-tab-close:{}", tab.id)))
                         .ghost()
                         .xsmall()
+                        .tooltip(if is_active {
+                            active_close_tip
+                        } else {
+                            other_close_tip
+                        })
                         .icon(Icon::new(IconName::X).xsmall().text_color(muted_fg))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
@@ -3648,28 +3708,8 @@ impl TukaApp {
                 this.close_active_workbench_tab(window, cx);
                 cx.stop_propagation();
             }))
-            // Handle the whole strip before the focused terminal can encode Tab as PTY input.
-            .capture_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
-                let k = &ev.keystroke;
-                let mods = k.modifiers;
-                let delta = if mods.control && !mods.platform && !mods.alt && k.key == "tab" {
-                    if mods.shift { -1 } else { 1 }
-                } else if cfg!(target_os = "macos") && mods.platform && !mods.control && !mods.alt {
-                    match k.key.as_str() {
-                        "{" => -1,
-                        "}" => 1,
-                        "[" if mods.shift => -1,
-                        "]" if mods.shift => 1,
-                        _ => return,
-                    }
-                } else {
-                    return;
-                };
-                cx.stop_propagation();
-                if !window.has_active_dialog(cx) {
-                    this.switch_workbench_tab_delta(delta, window, cx);
-                }
-            }))
+            // Switch tabs before the focused terminal can encode the shortcut as PTY input.
+            .capture_key_down(cx.listener(Self::workbench_tab_shortcut))
             .flex_1()
             .min_w_0()
             .h_full()

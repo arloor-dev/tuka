@@ -127,7 +127,10 @@ Tuka 统一通过 ADK `skill.Source` 接入内置与本地技能，并采用**�
 | 引用选中的对话正文 | `Ctrl+L` | `⌘L` |
 | 切换左侧项目与任务栏 | `Ctrl+B` | `⌘B` |
 | 展开 / 收起右侧检视器 | `Ctrl+Alt+B` | `⌘⌥B` |
-| 右侧工作区聚焦时，循环切换到下一个 / 上一个标签页 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | `⌃Tab` / `⌃⇧Tab`，也可用 `⌘⇧]` / `⌘⇧[` |
+| 新建右侧标签页 | `Ctrl+T`（终端内用 `Ctrl+Shift+T`） | `⌘T` |
+| 右侧工作区聚焦时，关闭当前标签页 | `Ctrl+W`（Linux 终端内用 `Ctrl+Shift+W`） | `⌘W` |
+| 右侧工作区聚焦时，按顺序选择第 1～8 个 / 最后一个标签页 | Windows 用 `Ctrl+1`～`Ctrl+8` / `Ctrl+9` | 终端内用 `⌘1`～`⌘8` / `⌘9`，仅在终端之间切换 |
+| 右侧工作区聚焦时，循环切换到下一个 / 上一个标签页 | `Ctrl+Tab` / `Ctrl+Shift+Tab`，Windows 也可用 `Ctrl+Shift+]` / `Ctrl+Shift+[` | `⌃Tab` / `⌃⇧Tab`，也可用 `⌘⇧]` / `⌘⇧[` |
 | 关闭右侧检视器 | `Ctrl+Shift+B`（空闲时亦可 `Esc`） | `⌘⇧B`（空闲时亦可 `Esc`） |
 | 历史视图后退 / 前进 | `Alt+Left` / `Alt+Right` | `⌘←` / `⌘→` |
 | 打开偏好设置 | `Ctrl+,` | `⌘,` |

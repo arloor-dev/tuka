@@ -1865,9 +1865,13 @@ fn macos_key_bindings() -> Vec<KeyBinding> {
 #[allow(dead_code)]
 fn non_macos_key_bindings() -> Vec<KeyBinding> {
     const NON_TERMINAL: &str = "!Terminal && !TerminalEditor && !TerminalPanel";
-    const WORKBENCH_NON_TERMINAL: &str = "RightWorkbench && !Terminal";
+    const CLOSE_TAB_CONTEXT: &str = if cfg!(windows) {
+        "RightWorkbench"
+    } else {
+        "RightWorkbench && !Terminal"
+    };
     vec![
-        KeyBinding::new("ctrl-w", CloseWorkbenchTab, Some(WORKBENCH_NON_TERMINAL)),
+        KeyBinding::new("ctrl-w", CloseWorkbenchTab, Some(CLOSE_TAB_CONTEXT)),
         KeyBinding::new("ctrl-t", NewWorkbenchTab, Some("Tuka && !Terminal")),
         KeyBinding::new("ctrl-shift-t", NewWorkbenchTab, Some("Tuka")),
         KeyBinding::new("ctrl-n", NewTask, Some(NON_TERMINAL)),
@@ -2112,7 +2116,14 @@ mod keybinding_tests {
         for stack in [&workbench, &workbench_input, &terminal_panel, &terminal_editor] {
             assert_eq!(resolved_action(&win_map, "ctrl-w", stack), close_tab);
         }
-        assert_eq!(resolved_action(&win_map, "ctrl-w", &terminal_pty), None);
+        assert_eq!(
+            resolved_action(&win_map, "ctrl-w", &terminal_pty),
+            if cfg!(windows) { close_tab } else { None }
+        );
+        assert_eq!(
+            resolved_action(&win_map, "ctrl-shift-w", &terminal_pty),
+            None
+        );
 
         // Windows/Linux Ctrl+T opens a new right-sidebar tab outside PTY (^T stays intact in PTY);
         // Ctrl+Shift+T opens a new right-sidebar tab from anywhere, including inside PTY.

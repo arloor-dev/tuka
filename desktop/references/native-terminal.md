@@ -19,9 +19,11 @@
 
 ## 输入与联动
 
-网格聚焦时，`Esc`、`Ctrl+C`、`Ctrl+B`、`Tab` 交给终端；`Shift+PageUp/PageDown/Home/End` 或滚轮查看历史，输入回到底部。双击选词、三击选行，应用接管鼠标时按住 Shift 拖选。macOS 支持 `Cmd+C/V/W/K/A`（复制、粘贴、关闭、清屏、全选）、`Cmd+1..8` / `Cmd+9`（按序号选择终端 / 最后一个终端）、`Cmd+Shift+L` 引用选区、`Option+Left/Right/Backspace` 按词移动/删除与 `Cmd+Left/Right/Backspace` 行编辑；Windows 支持 `Ctrl+Shift+C/V/W/K/A/L`。
+网格聚焦时，`Esc`、`Ctrl+C`、`Ctrl+B`、`Tab` 交给终端；`Shift+PageUp/PageDown/Home/End` 或滚轮查看历史，输入回到底部。双击选词、三击选行，应用接管鼠标时按住 Shift 拖选。macOS 支持 `Cmd+C/V/W/K/A`（复制、粘贴、关闭、清屏、全选）、`Cmd+1..8` / `Cmd+9`（按序号选择终端 / 最后一个终端）、`Cmd+Shift+L` 引用选区、`Option+Left/Right/Backspace` 按词移动/删除与 `Cmd+Left/Right/Backspace` 行编辑；Windows 用 `Ctrl+Shift+C/V/K/A/L` 复制、粘贴、清屏、全选和引用选区。
 
-焦点在右侧工作区内时，`Ctrl+Tab` / `Ctrl+Shift+Tab` 按标签栏顺序向后 / 向前循环切换，包括终端和其他类型的标签页。macOS 也可用 `Cmd+Shift+]` / `Cmd+Shift+[`。`Cmd+T`（Windows `Ctrl+T` / 终端内 `Ctrl+Shift+T`）打开新的右侧边栏标签页。空闲 Shell 关闭时直接关闭，仅在存在活跃前台子进程或备用屏幕时二次确认。
+Windows 在右侧工作区内用 `Ctrl+W` 关闭当前标签页，终端聚焦时也一样，Shell 不再收到 `Ctrl+W`。用 `Ctrl+1`～`Ctrl+8` 选择标签栏中对应位置的标签页，用 `Ctrl+9` 选择最后一个，所有类型的标签页都参与排序。
+
+焦点在右侧工作区内时，`Ctrl+Tab` / `Ctrl+Shift+Tab` 按标签栏顺序向后 / 向前循环切换，包括终端和其他类型的标签页。Windows 也可用 `Ctrl+Shift+]` / `Ctrl+Shift+[`，macOS 也可用 `Cmd+Shift+]` / `Cmd+Shift+[`。`Cmd+T`（Windows `Ctrl+T` / 终端内 `Ctrl+Shift+T`）打开新的右侧边栏标签页。空闲 Shell 关闭时直接关闭，仅在存在活跃前台子进程或备用屏幕时二次确认。
 
 - 选中文本后点「引用到对话」、使用右键菜单或按 `Cmd+Shift+L`（Windows `Ctrl+Shift+L`）。最多 32 KiB，只追加到当前草稿，不提交。发送前请检查敏感信息。
 - 已完成且未中断的 Shell 工具卡片和已闭合的 Shell 代码块可以「发送到终端」。右侧工作台会复用当前工作区的活动终端；没有活动终端时，在工作区主目录新建一个 Shell。工具的工作目录仅作提示，不会自动 `cd`。

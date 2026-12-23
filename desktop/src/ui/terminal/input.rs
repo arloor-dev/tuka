@@ -169,7 +169,7 @@ impl View {
                         (self.dispatch)(Command::Paste(s), w, cx)
                     }
                 }
-                "w" => (self.dispatch)(Command::Close, w, cx),
+                "w" if !cfg!(windows) => (self.dispatch)(Command::Close, w, cx),
                 "k" => (self.dispatch)(Command::Clear, w, cx),
                 "a" => {
                     self.session.select_all();
