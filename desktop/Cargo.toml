@@ -19,6 +19,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rustls-webpki = "0.103"
 tokio-tungstenite = "0.26"
 anyhow = "1"
+base64 = "0.22.1"
 alacritty_terminal = { version = "=0.26.0", default-features = false }
 async-channel = "2"
 dirs = "6"

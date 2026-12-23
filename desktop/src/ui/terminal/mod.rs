@@ -98,6 +98,12 @@ impl View {
         cx: &mut Context<Self>,
     ) -> Self {
         let rx = session.subscribe();
+        cx.on_release(|view, cx| {
+            if let Some(image) = view.frame.take().and_then(|frame| frame.image().cloned()) {
+                cx.drop_image(image, None);
+            }
+        })
+        .detach();
         let mut status = session.status();
         let mut selection = session.has_selection();
         let watch = cx.spawn_in(window, async move |view, cx| {
@@ -229,8 +235,17 @@ impl Render for View {
         let is_dark = cx.theme().mode.is_dark();
         session.set_dark(is_dark);
         if let Ok(g) = session.grid.try_lock() {
-            if let Some(e) = g.as_ref() {
-                self.frame = Some(Rc::new(paint::Frame::snapshot(e)))
+            if let Some(e) = g.as_ref()
+                && !e.awaiting_captions()
+            {
+                let next = Rc::new(paint::Frame::snapshot(e));
+                drop(g);
+                if let Some(old) = self.frame.as_ref().and_then(|frame| frame.image())
+                    && !next.image().is_some_and(|new| Arc::ptr_eq(old, new))
+                {
+                    cx.drop_image(old.clone(), Some(window));
+                }
+                self.frame = Some(next);
             }
         } else {
             window.request_animation_frame()
@@ -322,8 +337,10 @@ impl Render for View {
                             session.resize(crate::terminal::Size {
                                 cols: (b.size.width / cell.width).clamp(2., 400.) as u16,
                                 rows: (b.size.height / cell.height).clamp(1., 200.) as u16,
-                                width: f32::from(cell.width).round().clamp(1., 128.) as u16,
-                                height: f32::from(cell.height).round().clamp(1., 128.) as u16,
+                                width: (f32::from(cell.width) * scale).round().clamp(1., 128.)
+                                    as u16,
+                                height: (f32::from(cell.height) * scale).round().clamp(1., 128.)
+                                    as u16,
                             })
                         }
                     },

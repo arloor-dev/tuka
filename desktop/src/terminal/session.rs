@@ -247,6 +247,7 @@ impl Session {
             e.term.selection = None;
             e.term.scroll_display(Scroll::Bottom);
             if !alt {
+                e.graphics.clear();
                 e.term.clear_screen(ClearMode::Saved);
                 e.term.clear_screen(ClearMode::All);
             }
@@ -600,6 +601,7 @@ impl Session {
     pub fn fixture_burst(&self) {
         use alacritty_terminal::grid::Dimensions;
         assert!(self.rx.lock().unwrap().is_some());
+        self.parse(b"\x1b_Ga=d,d=I,i=49376,q=2;\x1b\\");
         let block = "\x1b[36m可见输出\x1b[0m\r\n".repeat(100);
         for i in 0..1000 {
             self.parse(block.as_bytes());
@@ -627,7 +629,11 @@ impl Session {
             height: 16,
         };
         let mut e = Emulator::new(size);
-        e.feed(b"READY\x1b[?2004h");
+        for chunk in super::graphics::test_frame().chunks(8192) {
+            assert!(e.feed(chunk).is_empty());
+        }
+        assert!(e.picture().is_some());
+        e.feed(b"\x1b[HREADY\x1b[?2004h");
         *self.grid.lock().unwrap() = Some(e);
         let mut st = self.state.lock().unwrap();
         assert!(st.worker.is_none());

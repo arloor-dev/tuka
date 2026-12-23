@@ -21,6 +21,18 @@
 - 已结束的 Shell 工具卡片和已闭合的 Shell 代码块可以「发送到终端」。仅打开可编辑预览，不启动 Shell，也不写入。工具的工作目录是提示，不会自动 `cd`。在标签条选择目标；没有标签时先新建。检查目标程序后再按「粘入当前终端」或 `Cmd+Enter`（Windows `Ctrl+Enter`），按 `Esc` 丢弃。编辑器里的 Enter 只是换行。
 - 普通粘贴和联动都限制为 64 KiB，移除末尾换行，不附加回车。拒绝危险控制字符；多行和 Tab 需要应用启用括号粘贴，多行另需确认。备用屏幕不接受联动粘入。写失败时先检查是否已部分输入，不要盲目重试。**不追加回车不等于程序不会执行输入**，终端无法判断对面是否空闲或正在要求密码。
 
+## 在 macOS 内置终端看 Codex 年度回顾
+
+Codex CLI 0.180.0 的年度回顾按终端名称选用绘图方式。默认的 `TERM_PROGRAM=Tuka` 会走字符色块；要使用像素画面，退出当前 Codex，在本机终端直接运行（不要经过 tmux、screen 或 Zellij）：
+
+```sh
+TERM_PROGRAM=ghostty codex
+```
+
+在 `/usage` 中回放年度回顾。这个环境变量只对本次进程及其子进程生效，不要全局 `export`。画面按终端宽高比居中，窄面板上下仍会留空。
+
+内置终端只实现本场景需要的 Kitty 图形子集：单个光标定位的直传 PNG（`a=T,f=100,C=1,c=…,r=…`），支持分块、负层级字幕、整帧替换及删除。不支持文件路径、共享内存或虚拟占位符，不代表完整 Ghostty 兼容。单帧 PNG 上限 4 MiB、解码上限 2,097,152 像素；不写入终端历史。
+
 ## 开发与验证
 
 会话由 `MainWindowHost` 持有。`src/terminal` 负责平台 PTY、模拟器与后台线程，`src/ui/terminal` 负责可见画面和输入，`src/ui/app_shell/terminals.rs` 负责工作区和草稿路由。Windows 以 ConPTY + 创建时 Job 属性约束进程树；macOS 使用 portable-pty 和独立 fd，避免写端析构自动发送换行。模拟器拒绝 OSC 52。新增依赖的[许可告知](../src/terminal/LICENSES.txt)编入二进制，可用 `tuka --terminal-licenses` 输出。未引入其他 GPUI、WebView 或 Zed 实现。

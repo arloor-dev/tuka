@@ -1,3 +1,4 @@
+use super::graphics::{Change, Graphics, Picture};
 use alacritty_terminal::{
     Term,
     event::{Event, EventListener, WindowSize},
@@ -41,6 +42,7 @@ impl EventListener for Events {
 pub struct Emulator {
     pub term: Term<Events>,
     parser: Processor,
+    pub(super) graphics: Graphics,
     events: Events,
     pub size: Size,
     pub epoch: u64,
@@ -71,6 +73,7 @@ impl Emulator {
             events,
             size,
             parser: Processor::default(),
+            graphics: Graphics::default(),
             epoch: 0,
             paste_unconfirmed: false,
             title: String::new(),
@@ -78,25 +81,69 @@ impl Emulator {
         }
     }
     pub fn resize(&mut self, s: Size) {
+        if (self.size.cols, self.size.rows) != (s.cols, s.rows) {
+            self.graphics.clear();
+        }
         self.term.resize(s);
         self.size = s;
     }
-    pub fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
-        let mut old = self.paste_mode();
-        if self
-            .parser
-            .sync_timeout()
-            .sync_timeout()
-            .is_some_and(|t| t <= std::time::Instant::now())
-        {
-            self.parser.stop_sync(&mut self.term)
+    pub fn picture(&self) -> Option<&Picture> {
+        self.graphics.picture.as_ref()
+    }
+    pub fn awaiting_captions(&self) -> bool {
+        matches!(self.graphics.pending, Some(Change::Place(_)))
+    }
+    fn observe_modes(&mut self, old: TermMode) {
+        let new = self.paste_mode();
+        if old != new {
+            self.epoch += 1;
+            if (old ^ new).contains(TermMode::ALT_SCREEN) {
+                self.graphics.clear();
+            }
         }
+    }
+    fn advance(&mut self, bytes: &[u8]) {
         // Observe reset+set even if the reader coalesced both sequences into a single read.
         for chunk in bytes.split_inclusive(|b| matches!(b, b'h' | b'l' | b'c')) {
+            let old = self.paste_mode();
             self.parser.advance(&mut self.term, chunk);
-            if old != self.paste_mode() {
-                self.epoch += 1;
-                old = self.paste_mode();
+            self.observe_modes(old);
+            if self.parser.sync_timeout().sync_timeout().is_none() {
+                self.graphics.commit();
+            }
+        }
+    }
+    pub fn feed(&mut self, mut bytes: &[u8]) -> Vec<u8> {
+        if self.sync_due() {
+            let old = self.paste_mode();
+            self.parser.stop_sync(&mut self.term);
+            self.observe_modes(old);
+            self.graphics.commit();
+        }
+        while !bytes.is_empty() {
+            let (n, payload, change) = self.graphics.scan(bytes);
+            if !payload {
+                self.advance(&bytes[..n]);
+            }
+            bytes = &bytes[n..];
+            let Some(mut change) = change else { continue };
+            let synced = self.parser.sync_timeout().sync_timeout().is_some();
+            if let Change::Place(picture) = &mut change {
+                // VTE buffers cursor motion inside DEC 2026. Materialize the
+                // anchor before the following captions move the cursor again.
+                if synced {
+                    let old = self.paste_mode();
+                    self.parser.stop_sync(&mut self.term);
+                    self.observe_modes(old);
+                    self.parser.advance(&mut self.term, b"\x1b[?2026h");
+                }
+                let anchor = self.term.grid().cursor.point;
+                picture.col = anchor.column.0;
+                picture.row = anchor.line.0.max(0) as usize;
+            }
+            self.graphics.pending = Some(change);
+            if !synced {
+                self.graphics.commit();
             }
         }
         if self.term.mode().contains(TermMode::BRACKETED_PASTE) {

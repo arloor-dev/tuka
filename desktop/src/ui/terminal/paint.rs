@@ -1,5 +1,6 @@
 use super::*;
 use crate::terminal::emulator::Emulator;
+use crate::terminal::graphics::Picture;
 use alacritty_terminal::{
     grid::Dimensions,
     term::{
@@ -70,6 +71,7 @@ pub(super) struct Frame {
     offset: usize,
     history: usize,
     colors: Colors,
+    picture: Option<Picture>,
 }
 impl Frame {
     pub fn snapshot(e: &Emulator) -> Self {
@@ -90,7 +92,11 @@ impl Frame {
             offset: screen.display_offset,
             history: e.term.grid().history_size(),
             colors: *screen.colors,
+            picture: e.picture().filter(|_| screen.display_offset == 0).cloned(),
         }
+    }
+    pub fn image(&self) -> Option<&Arc<RenderImage>> {
+        self.picture.as_ref().map(|p| &p.image)
     }
     pub fn offset(&self) -> usize {
         self.offset
@@ -213,6 +219,16 @@ impl Frame {
             let line = w.text_system().shape_line(text.into(), fs, &[run], None);
             let _ = line.paint(pos, cell.height, TextAlign::Left, None, w, cx);
         };
+        let paint_picture = |p: &Picture, w: &mut Window| {
+            let start = origin(p.col, p.row);
+            let end = origin(p.col + p.cols, p.row + p.rows);
+            let bounds = Bounds::from_corners(start, end);
+            let _ = w.paint_image(b, bounds, Default::default(), p.image.clone(), 0, false);
+        };
+        // Negative z: cell backgrounds, then the PNG, then live text. Keep
+        // selection, decorations and the cursor visible over the picture.
+        let underlay = self.picture.as_ref().filter(|p| p.behind_text);
+        let mut overlay = Vec::new();
         // A fallback symbol can overhang even a single-width cell. Paint all
         // backgrounds in the row before any glyphs so the next cell can't erase it.
         let mut foreground = Vec::new();
@@ -244,10 +260,15 @@ impl Frame {
                     front = bg;
                 }
                 if back != bg {
-                    w.paint_quad(fill(Bounds::new(pos, size(width, cell.height)), back))
+                    let quad = fill(Bounds::new(pos, size(width, cell.height)), back);
+                    if underlay.is_some() && (run.selected || block_col == Some(start)) {
+                        overlay.push(quad);
+                    } else {
+                        w.paint_quad(quad);
+                    }
                 }
                 if f.intersects(Flags::ALL_UNDERLINES) {
-                    w.paint_quad(fill(
+                    overlay.push(fill(
                         Bounds::new(
                             point(pos.x, pos.y + cell.height - px(2.)),
                             size(width, px(1.)),
@@ -259,9 +280,25 @@ impl Frame {
                     foreground.push((run.text, pos, f, front));
                 }
             }
-            for (text, pos, flags, front) in foreground.drain(..) {
+            if underlay.is_none() {
+                for quad in overlay.drain(..) {
+                    w.paint_quad(quad);
+                }
+                for (text, pos, flags, front) in foreground.drain(..) {
+                    draw(text, pos, flags, front, w, cx);
+                }
+            }
+        }
+        if let Some(p) = underlay {
+            paint_picture(p, w);
+            for quad in overlay {
+                w.paint_quad(quad);
+            }
+            for (text, pos, flags, front) in foreground {
                 draw(text, pos, flags, front, w, cx);
             }
+        } else if let Some(p) = &self.picture {
+            paint_picture(p, w);
         }
         if cursor_visible {
             if focused {
