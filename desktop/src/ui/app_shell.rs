@@ -10144,7 +10144,7 @@ impl TukaApp {
         )
     }
 
-    fn render_project_navigation(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn render_project_navigation(&self, window: &mut Window, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let ring = theme.ring;
         let app_filter = cx.weak_entity();
@@ -10237,6 +10237,7 @@ impl TukaApp {
                     true,
                     &HashSet::new(),
                     Some(top_sections.active_items.clone()),
+                    window,
                     cx,
                 )));
             }
@@ -10259,6 +10260,7 @@ impl TukaApp {
                     true,
                     &HashSet::new(),
                     Some(top_sections.pinned_items.clone()),
+                    window,
                     cx,
                 )));
             }
@@ -10298,6 +10300,7 @@ impl TukaApp {
                 true,
                 &top_sections.excluded_from_main,
                 Some(global_items.clone()),
+                window,
                 cx,
             ));
             if global_items.is_empty()
@@ -10622,6 +10625,7 @@ impl TukaApp {
                         false,
                         &top_sections.excluded_from_main,
                         None,
+                        window,
                         cx,
                     )));
                 }
@@ -12595,6 +12599,7 @@ impl TukaApp {
         show_project_subtitle: bool,
         excluded_ids: &HashSet<String>,
         override_items: Option<Vec<SessionListItem>>,
+        window: &mut Window,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme();
@@ -12854,6 +12859,16 @@ impl TukaApp {
             }
 
             let row_group: SharedString = format!("sess-row:{row_id_prefix}:{}", item.id).into();
+            // Only the button's own focus should reveal it. An ancestor can have
+            // focus across the entire sidebar, including every session row.
+            let menu_id = named_id(format!("task-menu:{row_id_prefix}:{}", item.id));
+            let menu_focus = window.with_global_id(menu_id.clone(), |id, window| {
+                window.with_element_state(id, |prior: Option<FocusHandle>, _| {
+                    let handle = prior.unwrap_or_else(|| cx.focus_handle());
+                    (handle.clone(), handle)
+                })
+            });
+            let menu_focused = menu_focus.is_focused(window);
             let has_status_trailing = waiting_answer || is_running;
             let trailing = if waiting_answer {
                 div()
@@ -12873,64 +12888,41 @@ impl TukaApp {
                     .pr_0p5()
                     .child(Spinner::new().xsmall().color(theme.primary))
                     .into_any_element()
-            } else if !rel_time.is_empty() {
-                div()
-                    .flex_shrink_0()
-                    .text_size(typography::META)
-                    .text_color(quiet.opacity(0.8))
-                    .group_hover(row_group.clone(), |s| s.opacity(0.0))
-                    .child(rel_time)
-                    .into_any_element()
-            } else {
-                div().into_any_element()
-            };
-
-            let menu_button = Button::new(named_id(format!(
-                "task-menu:{row_id_prefix}:{}",
-                item.id
-            )))
-            .accessibility_id(format!("tuka.sidebar.session.{}.menu", item.id))
-            .accessibility_label(format!("任务操作：{title}"))
-            .tooltip("任务操作")
-            .ghost()
-            .xsmall()
-            .icon(Icon::new(IconName::Ellipsis).xsmall())
-            .dropdown_menu({
-                let app = cx.weak_entity();
-                let item = (*item).clone();
-                move |menu, _, _| populate_session_popup_menu(menu, app.clone(), item.clone())
-            });
-
-            let menu_slot = if has_status_trailing {
-                div()
-                    .id(named_id(format!(
-                        "session-menu-actions:{row_id_prefix}:{}",
-                        item.id
-                    )))
-                    .focusable()
-                    .opacity(0.0)
-                    .group_hover(row_group.clone(), |s| s.opacity(0.95))
-                    .in_focus(|s| s.opacity(1.0))
-                    .child(menu_button)
-                    .into_any_element()
             } else {
                 h_flex()
-                    .id(named_id(format!(
-                        "session-menu-actions:{row_id_prefix}:{}",
-                        item.id
-                    )))
-                    .absolute()
-                    .right(px(4.))
-                    .top_0()
-                    .bottom_0()
-                    .items_center()
-                    .focusable()
-                    .opacity(0.0)
-                    .group_hover(row_group.clone(), |s| s.opacity(0.95))
-                    .in_focus(|s| s.opacity(1.0))
-                    .child(menu_button)
+                    .flex_shrink_0()
+                    .min_w_5()
+                    .justify_end()
+                    .text_size(typography::META)
+                    .text_color(quiet.opacity(0.8))
+                    .when(menu_focused, |s| s.invisible())
+                    .group_hover(row_group.clone(), |s| s.invisible())
+                    .child(rel_time)
                     .into_any_element()
             };
+
+            let menu_button = Button::new(menu_id)
+                .track_focus(&menu_focus)
+                .accessibility_id(format!("tuka.sidebar.session.{}.menu", item.id))
+                .accessibility_label(format!("任务操作：{title}"))
+                .tooltip("任务操作")
+                .ghost()
+                .xsmall()
+                .icon(Icon::new(IconName::Ellipsis).xsmall())
+                .dropdown_menu({
+                    let app = cx.weak_entity();
+                    let item = (*item).clone();
+                    move |menu, _, _| populate_session_popup_menu(menu, app.clone(), item.clone())
+                });
+
+            let menu_slot = h_flex()
+                .flex_shrink_0()
+                .when(!has_status_trailing, |slot| {
+                    slot.absolute().right(px(4.)).top_0().bottom_0().items_center()
+                })
+                .opacity(if menu_focused { 1.0 } else { 0.0 })
+                .group_hover(row_group.clone(), |s| s.opacity(0.95))
+                .child(menu_button);
 
             let mut row_el = h_flex()
                 .id(named_id(format!(
@@ -13091,7 +13083,7 @@ impl TukaApp {
         list
     }
 
-    fn render_sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let ring = theme.ring;
         let is_dark = self.is_dark;
@@ -13468,11 +13460,12 @@ impl TukaApp {
                         true,
                         &HashSet::new(),
                         None,
+                        window,
                         cx,
                     ))
                     .into_any_element()
             } else {
-                self.render_project_navigation(cx).into_any_element()
+                self.render_project_navigation(window, cx).into_any_element()
             })
             // 5. Pinned bottom Settings footer + subtle status indicators & theme switch
             .child(
@@ -20194,7 +20187,7 @@ impl ChatPane {
             Self::Header => app.chat_header(cx),
             Self::Composer => app.render_composer(window, cx),
             Self::Navigation => app.render_top_chrome(window, cx).into_any_element(),
-            Self::Sidebar => app.render_sidebar(cx).into_any_element(),
+            Self::Sidebar => app.render_sidebar(window, cx).into_any_element(),
             Self::Inspector => app.render_workspace_inspector(cx).into_any_element(),
         }
     }
