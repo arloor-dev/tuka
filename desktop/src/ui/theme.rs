@@ -272,7 +272,7 @@ fn system_font_names(cx: &App) -> &'static [String] {
         .as_slice()
 }
 
-fn installed_font_names(cx: &App) -> &'static [String] {
+pub(super) fn installed_font_names(cx: &App) -> &'static [String] {
     ALL_FONT_NAMES
         .get_or_init(|| cx.text_system().all_font_names())
         .as_slice()

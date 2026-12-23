@@ -6,6 +6,7 @@
 
 typedef struct {
   GhosttyTerminal t;
+  GhosttyColorRgb defaults[256];
   GhosttyRenderState state;
   GhosttyRenderStateRowIterator rows;
   GhosttyRenderStateRowCells cells;
@@ -81,6 +82,7 @@ Vt *vt_new(uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
   const uint64_t limit = 16u << 20;
 
   if (!v || ghostty_terminal_new(NULL, &v->t, x, y) ||
+      GET(COLOR_PALETTE_DEFAULT, &v->defaults) ||
       ghostty_render_state_new(NULL, &v->state) ||
       ghostty_render_state_row_iterator_new(NULL, &v->rows) ||
       ghostty_render_state_row_cells_new(NULL, &v->cells) ||
@@ -101,13 +103,21 @@ Vt *vt_new(uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
   }
   return v;
 }
-void vt_theme(Vt *v, bool dark) {
-  GhosttyColorRgb fg =
-      dark ? (GhosttyColorRgb){228, 228, 231} : (GhosttyColorRgb){24, 24, 27};
-  GhosttyColorRgb bg =
-      dark ? (GhosttyColorRgb){24, 24, 27} : (GhosttyColorRgb){255, 255, 255};
+static GhosttyColorRgb unpack(uint32_t rgb) {
+  return (GhosttyColorRgb){(uint8_t)(rgb >> 16), (uint8_t)(rgb >> 8),
+                           (uint8_t)rgb};
+}
+void vt_theme(Vt *v, uint32_t foreground, uint32_t background, uint32_t cursor,
+              const uint32_t *overrides) {
+  GhosttyColorRgb fg = unpack(foreground), bg = unpack(background);
+  GhosttyColorRgb caret = unpack(cursor), palette[256];
+  // Always start from the SDK palette, even when removing an old override.
+  for (size_t i = 0; i < 256; ++i)
+    palette[i] = overrides[i] == UINT32_MAX ? v->defaults[i] : unpack(overrides[i]);
   SET(COLOR_FOREGROUND, &fg);
   SET(COLOR_BACKGROUND, &bg);
+  SET(COLOR_CURSOR, cursor == UINT32_MAX ? NULL : &caret);
+  SET(COLOR_PALETTE, &palette);
 }
 static bool mode(Vt *v, uint16_t n) {
   GhosttyTerminalModeConfig m = {.mode = ghostty_mode_new(n, false)};

@@ -1,6 +1,7 @@
 use super::ghostty::{Scroll, TermMode};
 use super::{
     Error, Group, LaunchTarget, Size,
+    appearance::Appearance,
     emulator::Emulator,
     pty::{Pipes, Process},
 };
@@ -58,9 +59,27 @@ struct State {
     size: Option<Size>,
     shell: String,
     title: String,
+    title_changes: tokio::sync::watch::Sender<()>,
     remote_cwd: Option<String>,
     notice: Option<Error>,
     worker: Option<thread::Thread>,
+}
+impl State {
+    fn set_title(&mut self, title: &str) {
+        if self.title != title {
+            self.title.clear();
+            self.title.push_str(title);
+            self.title_changes.send_replace(());
+        }
+    }
+    fn set_shell(&mut self, shell: String) {
+        if self.shell != shell {
+            self.shell = shell;
+            if self.title.trim().is_empty() {
+                self.title_changes.send_replace(());
+            }
+        }
+    }
 }
 pub struct Session {
     pub id: u64,
@@ -74,7 +93,7 @@ pub struct Session {
     rx: Mutex<Option<Receiver<Batch>>>,
     generation: AtomicU64,
     stop: AtomicBool,
-    dark: AtomicBool,
+    pending_appearance: Mutex<Option<Arc<Appearance>>>,
     busy: AtomicBool,
     watchers: Mutex<Vec<Sender<()>>>,
 }
@@ -94,6 +113,7 @@ impl Session {
                 size: None,
                 shell: "Shell".into(),
                 title: String::new(),
+                title_changes: tokio::sync::watch::Sender::new(()),
                 remote_cwd: None,
                 notice: None,
                 worker: None,
@@ -102,7 +122,7 @@ impl Session {
             rx: Mutex::new(Some(rx)),
             generation: AtomicU64::new(0),
             stop: AtomicBool::new(false),
-            dark: AtomicBool::new(true),
+            pending_appearance: Mutex::new(None),
             busy: AtomicBool::new(false),
             watchers: Mutex::new(vec![]),
         })
@@ -178,6 +198,12 @@ impl Session {
     pub fn name(&self) -> String {
         format!("{} {}", self.state.lock().unwrap().shell, self.id)
     }
+    pub fn shell_name(&self) -> String {
+        self.state.lock().unwrap().shell.clone()
+    }
+    pub fn subscribe_title(&self) -> tokio::sync::watch::Receiver<()> {
+        self.state.lock().unwrap().title_changes.subscribe()
+    }
     pub fn notice(&self) -> Option<Error> {
         self.state.lock().unwrap().notice
     }
@@ -194,12 +220,14 @@ impl Session {
             self.dirty()
         }
     }
-    pub fn set_dark(&self, dark: bool) {
-        if self.dark.swap(dark, AcqRel) != dark
-            && let Ok(mut guard) = self.grid.try_lock()
-            && let Some(e) = guard.as_mut()
-        {
-            e.dark = dark;
+    pub fn queue_appearance(&self, appearance: &Arc<Appearance>) {
+        *self.pending_appearance.lock().unwrap() = Some(appearance.clone());
+    }
+    // Hidden tabs still answer OSC queries. Consume changes before the next
+    // output chunk, without blocking the UI on a busy grid.
+    pub fn apply_pending_appearance(&self, em: &mut Emulator) {
+        if let Some(style) = self.pending_appearance.lock().unwrap().take() {
+            em.set_appearance(&style);
         }
     }
     pub fn has_foreground_job(&self) -> bool {
@@ -383,12 +411,10 @@ impl Session {
         if bytes.is_empty() && !e.sync_due() {
             return None;
         }
+        self.apply_pending_appearance(e);
         let reply = e.feed(bytes);
         // A tab must keep its last title while the next image is decoded under the grid lock.
-        let mut state = self.state.lock().unwrap();
-        if state.title != e.title {
-            state.title.clone_from(&e.title);
-        }
+        self.state.lock().unwrap().set_title(&e.title);
         Some(reply)
     }
     pub fn finish_output(&self, reply: Vec<u8>) {
@@ -460,7 +486,7 @@ impl Session {
             (super::shell::executable()?, args)
         };
         anyhow::ensure!(!self.closed());
-        let mut em = Emulator::try_new(s).map_err(|error| {
+        let em = Emulator::try_new(s).map_err(|error| {
             self.warn(error);
             anyhow::anyhow!(error)
         })?;
@@ -469,17 +495,17 @@ impl Session {
             mut reader,
             mut writer,
         } = Process::spawn(dir, &exe, args, s)?;
-        em.dark = self.dark.load(Acquire);
         *self.grid.lock().unwrap() = Some(em);
         {
             let mut st = self.state.lock().unwrap();
             anyhow::ensure!(!self.closed());
             st.status = Status::Running;
-            st.shell = exe
-                .file_stem()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
+            st.set_shell(
+                exe.file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+            );
         }
         self.dirty();
         let rx = self.rx.lock().unwrap().take().unwrap();
@@ -642,8 +668,16 @@ fn tab_title_survives_busy_grid_and_tracks_explicit_osc_changes() {
         LaunchTarget::Local { dir: "/".into() },
     );
     *s.grid.lock().unwrap() = Some(Emulator::new(super::emulator::TEST_SIZE));
+    let mut changes = s.subscribe_title();
+    s.state.lock().unwrap().set_shell("zsh".into());
+    assert!(changes.has_changed().unwrap());
+    changes.borrow_and_update();
+    assert_eq!(s.shell_name(), "zsh");
     s.parse(b"\x1b]2;Codex\x07");
     assert_eq!(s.title(), "Codex");
+    assert!(changes.has_changed().unwrap());
+    changes.borrow_and_update();
+    s.parse(b"\x1b]2;Codex\x07");
     for chunk in super::graphics::test_frame().chunks(8192) {
         s.parse(chunk);
         // Simulate rendering the tab while the PTY reader owns the grid.
@@ -652,10 +686,14 @@ fn tab_title_survives_busy_grid_and_tracks_explicit_osc_changes() {
     }
     s.parse(b"\x1b]0;Next");
     assert_eq!(s.title(), "Codex");
+    assert!(!changes.has_changed().unwrap());
     s.parse(b"\x1b\\");
     assert_eq!(s.title(), "Next");
+    assert!(changes.has_changed().unwrap());
+    changes.borrow_and_update();
     s.parse(b"\x1b]2;\x07");
     assert!(s.title().is_empty());
+    assert!(changes.has_changed().unwrap());
 }
 
 #[cfg(test)]

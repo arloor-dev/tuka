@@ -8,16 +8,14 @@ use gpui_component::{
 use gpui_kit_assets::IconName;
 mod input;
 mod paint;
-use crate::terminal::Session;
 use crate::terminal::ghostty::{Scroll, TermMode as Mode};
+use crate::terminal::{
+    Session,
+    appearance::{self, Appearance},
+};
 use gpui::*;
 use gpui_component::{ActiveTheme, WindowExt as _, menu::ContextMenuExt as _};
-use std::{
-    ops::Range,
-    rc::Rc,
-    sync::{Arc, OnceLock},
-    time::Duration,
-};
+use std::{ops::Range, rc::Rc, sync::Arc, time::Duration};
 
 pub enum Command {
     Close,
@@ -29,40 +27,88 @@ pub enum Command {
     Changed,
 }
 
-fn terminal_font_fallbacks(window: &Window) -> Option<FontFallbacks> {
-    static FALLBACKS: OnceLock<Option<FontFallbacks>> = OnceLock::new();
-    FALLBACKS
-        .get_or_init(|| {
-            const CANDIDATES: &[&str] = &[
-                "Symbols Nerd Font Mono",
-                "Symbols Nerd Font",
-                "MesloLGS NF",
-                "JetBrainsMono Nerd Font Mono",
-                "JetBrainsMono Nerd Font",
-                "Hack Nerd Font Mono",
-                "Hack Nerd Font",
-                "FiraCode Nerd Font Mono",
-                "FiraCode Nerd Font",
-                "CaskaydiaCove Nerd Font Mono",
-                "CaskaydiaCove Nerd Font",
-                "Cascadia Mono NF",
-                "Cascadia Code NF",
-                "Iosevka Nerd Font Mono",
-                "SFMono Nerd Font",
-            ];
-            let installed = window.text_system().all_font_names();
-            let found: Vec<String> = CANDIDATES
-                .iter()
-                .filter(|name| installed.iter().any(|f| f.eq_ignore_ascii_case(name)))
-                .map(|name| (*name).to_owned())
-                .collect();
-            if found.is_empty() {
-                None
-            } else {
-                Some(FontFallbacks::from_fonts(found))
+pub(super) struct TerminalSettings {
+    modes: [Arc<Appearance>; 2],
+    fonts: [(Option<SharedString>, Option<FontFallbacks>); 2],
+    pub error: Option<String>,
+}
+impl Global for TerminalSettings {}
+
+impl TerminalSettings {
+    pub fn apply(result: anyhow::Result<[Arc<Appearance>; 2]>, cx: &mut App) {
+        let (modes, error) = match result {
+            Ok(modes) => (modes, None),
+            Err(err) => {
+                let error = Some(format!("{err:#}"));
+                if cx.has_global::<Self>() {
+                    cx.global_mut::<Self>().error = error;
+                    return;
+                }
+                (
+                    [false, true].map(|dark| Arc::new(Appearance::defaults(dark))),
+                    error,
+                )
             }
-        })
-        .clone()
+        };
+        let installed = super::theme::installed_font_names(cx);
+        let fonts = modes
+            .each_ref()
+            .map(|style| terminal_fonts(&style.families, installed));
+        cx.set_global(Self {
+            modes,
+            fonts,
+            error,
+        });
+    }
+
+    pub fn current(cx: &App) -> Arc<Appearance> {
+        cx.global::<Self>().modes[cx.theme().mode.is_dark() as usize].clone()
+    }
+}
+
+pub(crate) fn init_terminal_settings(cx: &mut App) {
+    TerminalSettings::apply(appearance::load(&appearance::path()), cx);
+}
+
+fn terminal_fonts(
+    families: &[String],
+    installed: &[String],
+) -> (Option<SharedString>, Option<FontFallbacks>) {
+    const CANDIDATES: &[&str] = &[
+        "Symbols Nerd Font Mono",
+        "Symbols Nerd Font",
+        "MesloLGS NF",
+        "JetBrainsMono Nerd Font Mono",
+        "JetBrainsMono Nerd Font",
+        "Hack Nerd Font Mono",
+        "Hack Nerd Font",
+        "FiraCode Nerd Font Mono",
+        "FiraCode Nerd Font",
+        "CaskaydiaCove Nerd Font Mono",
+        "CaskaydiaCove Nerd Font",
+        "Cascadia Mono NF",
+        "Cascadia Code NF",
+        "Iosevka Nerd Font Mono",
+        "SFMono Nerd Font",
+    ];
+
+    let mut configured = families
+        .iter()
+        .filter_map(|name| installed.iter().find(|f| f.eq_ignore_ascii_case(name)));
+    let primary = configured.next().cloned().map(SharedString::from);
+    let mut found: Vec<_> = configured.cloned().collect();
+    for name in CANDIDATES {
+        if let Some(family) = installed.iter().find(|f| f.eq_ignore_ascii_case(name))
+            && primary.as_deref() != Some(family.as_str())
+            && !found.contains(family)
+        {
+            found.push(family.clone());
+        }
+    }
+    (
+        primary,
+        (!found.is_empty()).then(|| FontFallbacks::from_fonts(found)),
+    )
 }
 type Dispatch = Rc<dyn Fn(Command, &mut Window, &mut App)>;
 pub struct View {
@@ -232,11 +278,23 @@ impl Render for View {
         let dispatch = self.dispatch.clone();
         let session = self.session.clone();
         let is_dark = cx.theme().mode.is_dark();
-        session.set_dark(is_dark);
-        if let Ok(g) = session.grid.try_lock() {
-            if let Some(e) = g.as_ref()
+        if !cx.has_global::<TerminalSettings>() {
+            // Isolated UI fixtures have no MainWindowHost or user configuration.
+            TerminalSettings::apply(
+                Ok([false, true].map(|d| Arc::new(Appearance::defaults(d)))),
+                cx,
+            );
+        }
+        let style = TerminalSettings::current(cx);
+        if let Ok(mut g) = session.grid.try_lock() {
+            if g.is_none() {
+                session.queue_appearance(&style);
+            }
+            if let Some(e) = g.as_mut()
                 && !e.awaiting_captions()
             {
+                session.apply_pending_appearance(e);
+                e.set_appearance(&style);
                 let next = Rc::new(paint::Frame::snapshot(e));
                 drop(g);
                 if let Some(old) = &self.frame {
@@ -264,12 +322,21 @@ impl Render for View {
         {
             frame.append_label(&mut label);
         }
-        let mut font = font(cx.theme().mono_font_family.clone());
+        let (family, fallbacks) = &cx.global::<TerminalSettings>().fonts[is_dark as usize];
+        let mut font = font(
+            family
+                .as_ref()
+                .unwrap_or(&cx.theme().mono_font_family)
+                .clone(),
+        );
         font.features = FontFeatures::disable_ligatures();
-        font.fallbacks = terminal_font_fallbacks(window);
-        let fs = cx.theme().mono_font_size;
-        let fg = cx.theme().foreground;
-        let bg = cx.theme().background;
+        font.fallbacks = fallbacks.clone();
+        let fs = style.size.map(px).unwrap_or(cx.theme().mono_font_size);
+        let ui_fg = cx.theme().foreground;
+        let fg = style.foreground.map_or(ui_fg, |v| rgb(v).into());
+        let bg = style
+            .background
+            .map_or(cx.theme().background, |v| rgb(v).into());
         let border = cx.theme().border;
         let popover = cx.theme().popover;
         let muted_fg = cx.theme().muted_foreground;
@@ -392,7 +459,7 @@ impl Render for View {
                                 fs,
                                 fg,
                                 bg,
-                                is_dark,
+                                &style,
                                 &ime,
                                 focus.is_focused(w),
                                 w,
@@ -439,7 +506,7 @@ impl Render for View {
                         .bg(popover)
                         .shadow_sm()
                         .text_xs()
-                        .text_color(fg)
+                        .text_color(ui_fg)
                         .child(
                             Icon::new(IconName::CircleAlert)
                                 .xsmall()
@@ -582,4 +649,18 @@ pub fn stage_button(key: &str, cb: StageCallback, stage: Stage) -> impl IntoElem
             .into_any_element();
     }
     button.into_any_element()
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn terminal_font_priorities_and_symbol_fallbacks() {
+    let installed = ["Menlo", "SF Mono", "Symbols Nerd Font Mono"].map(String::from);
+    let families = ["Missing", "sf mono", "Menlo"].map(String::from);
+    let (main, fallbacks) = terminal_fonts(&families, &installed);
+    assert_eq!(main.as_deref(), Some("SF Mono"));
+    assert_eq!(
+        fallbacks.unwrap().fallback_list(),
+        ["Menlo", "Symbols Nerd Font Mono"]
+    );
+    assert!(terminal_fonts(&families, &[]).0.is_none());
 }

@@ -116,7 +116,7 @@ impl Frame {
         fs: Pixels,
         fg: Hsla,
         bg: Hsla,
-        dark: bool,
+        appearance: &Appearance,
         ime: &str,
         focused: bool,
         w: &mut Window,
@@ -135,11 +135,15 @@ impl Frame {
         let cursor_visible = style != u16::MAX && cursor_row < self.rows;
         let cursor_block = focused && cursor_visible && style == 1;
         let mut cursor = Bounds::new(origin(cursor_col, cursor_row), cell);
-        let (sel_bg, sel_fg): (Hsla, Hsla) = if dark {
+        let (sel_bg, sel_fg): (Hsla, Hsla) = if appearance.dark {
             (rgb(0x2d5488).into(), rgb(0xffffff).into())
         } else {
             (rgb(0xcce2ff).into(), rgb(0x1f2328).into())
         };
+        let sel_bg = appearance.selection_bg.map_or(sel_bg, |c| rgb(c).into());
+        let sel_fg = appearance.selection_fg.map_or(sel_fg, |c| rgb(c).into());
+        let caret: Hsla = appearance.cursor.map_or(fg, |c| rgb(c).into());
+        let caret_text = appearance.cursor_text.map_or(bg, |c| rgb(c).into());
         let draw = |text: String,
                     pos: Point<Pixels>,
                     flags: Flags,
@@ -237,8 +241,12 @@ impl Frame {
                     front = sel_fg;
                 }
                 if block_col == Some(start) {
-                    back = fg.opacity(0.88);
-                    front = bg;
+                    back = if appearance.cursor.is_some() {
+                        caret
+                    } else {
+                        caret.opacity(0.88)
+                    };
+                    front = caret_text;
                 }
                 if back != bg || c.bg.is_some() {
                     let quad = fill(Bounds::new(pos, size(width, cell.height)), back);
@@ -285,20 +293,20 @@ impl Frame {
                 match style {
                     0 => {
                         let r = Bounds::new(cursor.origin, size(px(2.), cursor.size.height));
-                        w.paint_quad(fill(r, fg.opacity(0.9)))
+                        w.paint_quad(fill(r, caret.opacity(0.9)))
                     }
                     2 => {
                         let r = Bounds::new(
                             point(cursor.origin.x, cursor.bottom() - px(2.)),
                             size(cursor.size.width, px(2.)),
                         );
-                        w.paint_quad(fill(r, fg.opacity(0.9)))
+                        w.paint_quad(fill(r, caret.opacity(0.9)))
                     }
                     _ => (),
                 }
             } else {
                 // Hollow 1px outline cursor when unfocused so position remains visible
-                let outline = fg.opacity(0.42);
+                let outline = caret.opacity(0.42);
                 let t = px(1.);
                 w.paint_quad(fill(
                     Bounds::new(cursor.origin, size(cursor.size.width, t)),

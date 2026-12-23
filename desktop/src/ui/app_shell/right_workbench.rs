@@ -3429,6 +3429,8 @@ impl TukaApp {
         let muted_fg = theme.muted_foreground;
         let primary = theme.primary;
         let transparent = theme.transparent;
+        let success = theme.success;
+        let bg_color = theme.background;
         let card_border = crate::ui::theme::subtle_card_border(self.is_dark);
         let (_, _, wb_width) = self.right_pane_widths();
         let expanded = self.right_wb.workbench_expanded;
@@ -3482,12 +3484,12 @@ impl TukaApp {
                     .side_chat_tabs
                     .get(key)
                     .filter(|s| s.running)
-                    .map(|_| theme.success),
+                    .map(|_| success),
                 _ => None,
             };
             let display_title = match &tab.kind {
                 WorkbenchTabKind::Terminal { session_id } => self
-                    .terminal_session_display_title(*session_id, cx)
+                    .terminal_session_display_title(*session_id, window, cx)
                     .unwrap_or_else(|| tab.title.clone()),
                 WorkbenchTabKind::GitChanges => {
                     let count = total_git_change_count(&self.git_status);
@@ -3620,7 +3622,6 @@ impl TukaApp {
                     })),
             );
 
-        let bg_color = theme.background;
         let body = self.render_active_workbench_body(window, cx);
 
         let panel = v_flex()
@@ -5648,6 +5649,8 @@ mod tests {
         for _ in 0..2 {
             merge_terminal_tabs(&mut tabs, &mut active, &manager, &group, false);
             assert_eq!(tabs.len(), 2);
+            assert_eq!(tabs[0].title, "Shell");
+            assert_eq!(tabs[1].title, "Shell");
             assert_eq!(
                 tabs[0].kind,
                 WorkbenchTabKind::Terminal {

@@ -9067,6 +9067,7 @@ impl TukaApp {
     fn set_theme(&mut self, dark: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.is_dark = dark;
         self.apply_appearance(window, cx);
+        Self::sync_terminal_appearance(cx);
         cx.notify();
     }
 
@@ -19331,6 +19332,7 @@ impl TukaApp {
                                             .child("等比调整全局字号、行高与间距。"),
                                     ),
                             )
+                            .child(self.render_terminal_settings(cx))
                             .when(!cfg!(target_os = "macos"), |col| {
                                 col.child(
                                     v_flex()

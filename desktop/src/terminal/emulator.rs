@@ -1,4 +1,6 @@
+use super::appearance::Appearance;
 use super::ghostty::{TermMode, Terminal};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Size {
@@ -14,7 +16,7 @@ pub struct Emulator {
     pub epoch: u64,
     pub paste_unconfirmed: bool,
     pub title: String,
-    pub dark: bool,
+    pub appearance: Arc<Appearance>,
     sync_deadline: Option<Instant>,
 }
 impl Emulator {
@@ -23,15 +25,24 @@ impl Emulator {
         Self::try_new(size).expect("terminal fixture")
     }
     pub fn try_new(size: Size) -> Result<Self, Error> {
+        let appearance = Arc::new(Appearance::defaults(true));
+        let mut term = Terminal::new(size)?;
+        term.apply_appearance(&appearance);
         Ok(Self {
-            term: Terminal::new(size)?,
+            term,
             size,
             epoch: 0,
             paste_unconfirmed: false,
             title: String::new(),
-            dark: true,
+            appearance,
             sync_deadline: None,
         })
+    }
+    pub fn set_appearance(&mut self, appearance: &Arc<Appearance>) {
+        if !Arc::ptr_eq(&self.appearance, appearance) {
+            self.term.apply_appearance(appearance);
+            self.appearance = appearance.clone();
+        }
     }
     pub fn resize(&mut self, s: Size) {
         if self.term.resize(s) {
@@ -49,9 +60,7 @@ impl Emulator {
             self.term.end_sync();
             self.sync_deadline = None
         }
-        let replies = self
-            .term
-            .write(bytes, self.dark, &mut self.epoch, &mut self.title);
+        let replies = self.term.write(bytes, &mut self.epoch, &mut self.title);
         let modes = self.term.mode();
         if modes.contains(TermMode::BRACKETED_PASTE) {
             self.paste_unconfirmed = false
@@ -206,10 +215,10 @@ fn terminal_modes_history_and_queries() {
     assert!(!em.feed(b"\x1b]10;?\x07").is_empty());
     let dark_bg = String::from_utf8(em.feed(b"\x1b]11;?\x07")).unwrap();
     assert!(dark_bg.contains("1818/1818/1b1b"), "dark bg: {dark_bg}");
-    em.dark = false;
+    em.set_appearance(&Arc::new(Appearance::defaults(false)));
     let light_bg = String::from_utf8(em.feed(b"\x1b]11;?\x07")).unwrap();
     assert!(light_bg.contains("ffff/ffff/ffff"), "light bg: {light_bg}");
-    em.dark = true;
+    em.set_appearance(&Arc::new(Appearance::defaults(true)));
     assert!(!em.feed(b"\x1b[14t").is_empty());
     em.feed("\x1b[38;5;120m中\x1b[38;2;11;22;33ma\u{301}".as_bytes());
     {
@@ -254,4 +263,34 @@ fn kitty_keyboard_and_mouse_follow_live_modes() {
     e.feed(b"\x1b[<u\x1b[?1002h\x1b[?1006h");
     assert_eq!(e.term.mouse(2., 3., 0), b"\x1b[<0;3;4M");
     assert_eq!(e.term.mouse(2., 3., 3), b"\x1b[<0;3;4m");
+}
+
+#[test]
+fn reloading_recolors_existing_cells_and_answers_osc_queries() {
+    let mut em = Emulator::new(TEST_SIZE);
+    let original = em.appearance.clone();
+    em.feed(b"\x1b[31;48;5;255mA\x1b[38;2;1;2;3mB");
+    let before = em.term.snapshot().cells[0].fg;
+    let mut style = Appearance::defaults(true);
+    style.palette.insert(1, 0x123456);
+    style.palette.insert(255, 0xabcdef);
+    style.foreground = Some(0x112233);
+    style.background = Some(0x445566);
+    let style = Arc::new(style);
+    em.set_appearance(&style);
+    let screen = em.term.snapshot();
+    assert_eq!(screen.cells[0].fg, Some(0x123456));
+    assert_eq!(screen.cells[0].bg, Some(0xabcdef));
+    assert_eq!(screen.cells[1].fg, Some(0x010203));
+    let replies = String::from_utf8(em.feed(b"\x1b]10;?\x07\x1b]11;?\x07\x1b]4;1;?\x07")).unwrap();
+    for rgb in ["1111/2222/3333", "4444/5555/6666", "1212/3434/5656"] {
+        assert!(replies.contains(rgb), "{replies:?}");
+    }
+    em.feed(b"\x1b]4;1;rgb:ff/00/00\x07");
+    em.set_appearance(&style);
+    assert_eq!(em.term.snapshot().cells[0].fg, Some(0xff0000));
+    em.feed(b"\x1b]104;1\x07");
+    assert_eq!(em.term.snapshot().cells[0].fg, Some(0x123456));
+    em.set_appearance(&original);
+    assert_eq!(em.term.snapshot().cells[0].fg, before);
 }

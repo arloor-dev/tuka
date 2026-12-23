@@ -96,11 +96,11 @@ impl Decoder {
                         let mut grid = session.grid.lock().unwrap();
                         let e = grid.as_mut().ok_or(GONE)?;
                         let mut fresh = Emulator::try_new(e.size)?;
-                        fresh.dark = e.dark;
+                        fresh.set_appearance(&e.appearance);
                         fresh.epoch = e.epoch + 1;
                         fresh.paste_unconfirmed = true;
                         *e = fresh;
-                        session.state.lock().unwrap().title.clear();
+                        session.state.lock().unwrap().set_title("");
                     }
                     session.warn("断连期间部分历史输出已省略");
                 }
@@ -163,7 +163,7 @@ fn permanent_error(status: Option<u16>) -> Option<Error> {
 impl Session {
     fn remote_state(&self, shell: String, cwd: String, busy: bool) {
         let mut state = self.state.lock().unwrap();
-        state.shell = shell;
+        state.set_shell(shell);
         state.remote_cwd = Some(cwd);
         self.busy.store(busy, Release);
         drop(state);
@@ -225,7 +225,7 @@ impl Session {
         {
             return Err("远端需要升级 tukad 并启用远程终端 V2");
         }
-        let mut emulator = Emulator::try_new(size)?;
+        let emulator = Emulator::try_new(size)?;
         let mut events = remote.events.subscribe();
         let boot = api.caps().boot_id;
         let req = RemoteTerminalCreateRequest {
@@ -247,7 +247,6 @@ impl Session {
             status => permanent_error(status).unwrap_or("无法启动远程终端，请检查连接、目录和默认 Shell"),
         })?;
         let id = &info.id;
-        emulator.dark = self.dark.load(Acquire);
         *self.grid.lock().unwrap() = Some(emulator);
         self.remote_state(info.shell, info.cwd, info.busy);
         let rx = self.rx.lock().unwrap().take().unwrap();
@@ -646,7 +645,7 @@ mod tests {
             LaunchTarget::Local { dir: "/".into() },
         );
         let mut emulator = Emulator::new(TEST_SIZE);
-        emulator.dark = false;
+        emulator.set_appearance(&Arc::new(Appearance::defaults(false)));
         *s.grid.lock().unwrap() = Some(emulator);
         let mut decoder = Decoder::default();
         let mut last = 0;
@@ -656,19 +655,21 @@ mod tests {
             .unwrap();
         let (mode, epoch) = s.mode().unwrap();
         assert_eq!(s.title(), "old");
+        let changes = s.subscribe_title();
         assert!(mode.contains(TermMode::ALT_SCREEN | TermMode::BRACKETED_PASTE));
         decoder
             .push(&reset(500000, 1, b"tail"), &s, &mut last)
             .unwrap();
         assert!(screen(&s).starts_with("tail"));
         assert!(s.title().is_empty());
+        assert!(changes.has_changed().unwrap());
         let (mode, next) = s.mode().unwrap();
         assert!(next > epoch);
         assert!(!mode.intersects(TermMode::ALT_SCREEN | TermMode::BRACKETED_PASTE));
         assert!(paste("a\nb", mode, false).is_err());
         assert!(paste("a\tb", mode, false).is_err());
         assert!(s.paste_mode(true).is_err());
-        assert!(!s.grid.lock().unwrap().as_ref().unwrap().dark);
+        assert!(!s.grid.lock().unwrap().as_ref().unwrap().appearance.dark);
         let enable = b"\x1b[?2004h";
         let end = last + enable.len() as u64;
         decoder.push(&frame(1, end, enable), &s, &mut last).unwrap();

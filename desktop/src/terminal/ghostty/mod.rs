@@ -32,7 +32,7 @@ unsafe extern "C" {
     fn vt_new(x: u16, y: u16, w: u16, h: u16) -> Handle;
     fn vt_free(v: Handle);
     fn vt_resize(v: Handle, x: u16, y: u16, w: u16, h: u16) -> bool;
-    fn vt_theme(v: Handle, dark: bool);
+    fn vt_theme(v: Handle, fg: u32, bg: u32, cursor: u32, palette: *const u32);
     fn vt_write(v: Handle, p: *const u8, n: usize) -> usize;
     fn vt_end_sync(v: Handle);
     fn vt_mute_partial(v: Handle);
@@ -141,7 +141,6 @@ type ImageCache = HashMap<(u32, u64), (Arc<RenderImage>, u32, u32)>;
 pub struct Terminal {
     handle: NonNull<c_void>,
     size: Size,
-    dark: Option<bool>,
     raw: RefCell<Vec<RawCell>>,
     cache: RefCell<ImageCache>,
     anchor: Option<usize>,
@@ -168,7 +167,6 @@ impl Terminal {
             raw: RefCell::default(),
             cache: RefCell::default(),
             anchor: None,
-            dark: None,
         })
     }
     fn ptr(&self) -> Handle {
@@ -191,18 +189,29 @@ impl Terminal {
     pub fn end_sync(&mut self) {
         unsafe { vt_end_sync(self.ptr()) }
     }
-    pub fn write(
-        &mut self,
-        bytes: &[u8],
-        dark: bool,
-        epoch: &mut u64,
-        title: &mut String,
-    ) -> Vec<u8> {
+    pub fn apply_appearance(&mut self, style: &super::appearance::Appearance) {
+        let mut palette = [u32::MAX; 256];
+        for (&index, &value) in &style.palette {
+            palette[index as usize] = value;
+        }
+        let (fg, bg) = if style.dark {
+            (0xe4e4e7, 0x18181b)
+        } else {
+            (0x18181b, 0xffffff)
+        };
+        // SAFETY: vt_theme reads exactly 256 entries and copies all colors.
         unsafe {
-            if self.dark != Some(dark) {
-                vt_theme(self.ptr(), dark);
-                self.dark = Some(dark)
-            }
+            vt_theme(
+                self.ptr(),
+                style.foreground.unwrap_or(fg),
+                style.background.unwrap_or(bg),
+                style.cursor.unwrap_or(u32::MAX),
+                palette.as_ptr(),
+            );
+        }
+    }
+    pub fn write(&mut self, bytes: &[u8], epoch: &mut u64, title: &mut String) -> Vec<u8> {
+        unsafe {
             *epoch += vt_write(self.ptr(), bytes.as_ptr(), bytes.len()) as u64;
             let (n, y) = self.scrollbar();
             if n.saturating_sub(y) > 5000 {

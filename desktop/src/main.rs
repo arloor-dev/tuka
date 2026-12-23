@@ -1445,6 +1445,7 @@ fn main() {
 
         gpui_component::init(cx);
         ui::theme::init_bundled_fonts(cx);
+        ui::init_terminal_settings(cx);
         cx.bind_keys(app_key_bindings());
 
         #[cfg(target_os = "macos")]

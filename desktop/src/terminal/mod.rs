@@ -1,3 +1,4 @@
+pub(crate) mod appearance;
 pub(crate) mod emulator;
 pub(crate) mod ghostty;
 pub(crate) mod graphics;

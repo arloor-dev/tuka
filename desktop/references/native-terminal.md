@@ -6,6 +6,7 @@
 
 ## 标签与进程
 
+- 标签默认显示 Shell 名称（如 `zsh`），不附加会话编号。Shell 或程序通过 OSC 0 / OSC 2 设置标题时，标签栏会自动更新，包括未选中的标签。清空标题后恢复显示 Shell 名称。
 - 左右拖动右侧工作台的左边界调整宽度，松开后将宽度比例保存到本实例的桌面偏好。双击边界恢复默认宽度。
 - 同一实例、相同规范化主目录共享标签。切换任务、项目、收起面板或收到托盘不会结束进程。附加目录启动的标签也属于主目录组。通过「其他终端」查看各组启动目录和状态、关闭后台标签；要操作另一组，请先切回所属项目。
 - 切走工作区时正在显示的终端，切回后会重新显示并沿用原进程，不抢走聊天输入框的焦点。手动收起的面板保持收起；加载期间选中的其他标签也不会被终端替换。
@@ -21,6 +22,44 @@
 - 已完成且未中断的 Shell 工具卡片和已闭合的 Shell 代码块可以「发送到终端」。右侧工作台会复用当前工作区的活动终端；没有活动终端时，在工作区主目录新建一个 Shell。工具的工作目录仅作提示，不会自动 `cd`。
 - **发送只把命令放进可编辑的「待输入」框，不会写入终端。** 焦点留在预览框，按 Enter 换行，按 `Esc` 丢弃。检查目标程序和内容后，点击「粘入当前终端」或按 `Cmd+Enter`（Windows `Ctrl+Enter`）。粘入成功后，焦点从预览框回到终端。
 - 普通粘贴和联动都限制为 64 KiB，移除末尾换行，不附加回车。拒绝危险控制字符；多行和 Tab 需要应用启用括号粘贴，多行另需确认。备用屏幕不接受联动粘入。写失败时先检查是否已部分输入，不要盲目重试。**不追加回车不等于程序不会执行输入**，终端无法判断对面是否空闲或正在要求密码。
+
+## 字体与配色
+
+进入 **设置 → 通用与存储 → 外观 → 内置终端**，点击「编辑配置」。首次打开会创建带注释的 `terminal.ghostty`。保存后点击「重新加载」，现有标签会保留进程和输出。配置由本机桌面端读取，适用于本机及远程终端，其他界面的字体和颜色保持原样。
+
+- macOS 默认路径为 `~/Library/Application Support/tuka/terminal.ghostty`。
+- Windows 默认路径为 `%APPDATA%\tuka\terminal.ghostty`。
+- 设置了 `TUKA_DATA_DIR` 时，文件位于该目录下。
+
+可以直接粘贴 Ghostty 主题文件内容，也可以按名称或绝对路径引用。下面的示例需要本机有对应的两个主题文件，浅色与深色跟随 Tuka 切换。
+
+```ini
+font-family = "JetBrains Mono"
+font-family = Menlo
+font-size = 14.5
+theme = light:Catppuccin Latte,dark:Catppuccin Mocha
+```
+
+按名称查找时，优先使用配置文件同目录下的 `themes/`，支持原文件名和附加 `.ghostty` 后缀。也会查找 Ghostty 的 `$XDG_CONFIG_HOME/ghostty/themes`（默认 `~/.config/ghostty/themes`）和 `$GHOSTTY_RESOURCES_DIR/themes`。macOS 还会查找 `~/Library/Application Support/com.mitchellh.ghostty/themes` 以及 `/Applications`、`~/Applications` 下 Ghostty.app 的随附主题。Tuka 不打包 Ghostty 主题库，也不会自动导入 Ghostty 主配置。
+
+以下示例可以独立使用。与 `theme` 一起使用时，主文件里的颜色始终优先。颜色可写成 `#RRGGBB` 或 `RRGGBB`，注释放在单独一行。
+
+```ini
+foreground = #abb2bf
+background = #282c34
+cursor-color = #528bff
+cursor-text = #282c34
+selection-background = #3e4451
+selection-foreground = #ffffff
+palette = 1=#e06c75
+palette = 2=#98c379
+palette = 12=#61afef
+```
+
+- `font-family` 可重复，按顺序使用已安装或随 Tuka 加载的字体。建议首选等宽字体。找不到时使用 Tuka 的等宽字体，保留 Nerd Font 符号回退。
+- `font-size` 支持 6–96 的小数，单位为 GPUI 逻辑像素。显式设置后独立于界面缩放，留空时跟随全局等宽字号。
+- `palette` 可设置 0–255 号索引，未指定的索引沿用 libghostty-vt 默认值。程序直接输出的 RGB 真彩色不会被重映射。
+- 支持上述 [Ghostty 外观配置项](https://ghostty.org/docs/config/reference)。其他选项会被忽略，包括命令、快捷键和 `config-file`。重新加载遇到无效颜色、字号或找不到主题时，设置页会显示原因并保留上次生效的配置。清空文件后重新加载即可恢复默认值。
 
 ## 终端展示与图片
 

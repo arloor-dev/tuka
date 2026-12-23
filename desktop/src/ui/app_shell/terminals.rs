@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     MainWindowHost,
     terminal::{self, Group, Manager, Session, Status},
-    ui::terminal::{Command, View},
+    ui::terminal::{Command, TerminalSettings, View},
 };
 use gpui::{Bounds, Pixels, PromptLevel, canvas};
 use std::cell::{Cell, RefCell};
@@ -112,7 +112,7 @@ fn tab_title(s: &Session) -> String {
     let title = s.title();
     let trimmed = title.trim();
     if trimmed.is_empty() {
-        return s.name();
+        return s.shell_name();
     }
     // Keep concise display: prefer short dynamic title (e.g. "vim" or folder) without overflowing tab width
     let short: String = trimmed.chars().take(18).collect();
@@ -123,6 +123,63 @@ fn tab_title(s: &Session) -> String {
     }
 }
 impl TukaApp {
+    pub(super) fn render_terminal_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let error = cx
+            .try_global::<TerminalSettings>()
+            .and_then(|s| s.error.clone());
+        v_flex()
+            .gap_1p5()
+            .child(
+                h_flex().justify_between().gap_2().flex_wrap()
+                    .child(div().text_size(typography::SETTINGS_LABEL).font_medium().child("内置终端"))
+                    .child(
+                        h_flex().gap_2()
+                            .child(Button::new("terminal-config-edit").small().secondary()
+                                .label("编辑配置")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Err(err) = terminal::appearance::edit() {
+                                        this.set_banner(format!("打开终端配置失败，{err:#}"), true, cx);
+                                    }
+                                })))
+                            .child(Button::new("terminal-config-reload").small().secondary()
+                                .label("重新加载")
+                                .on_click(cx.listener(|_, _, _, cx| {
+                                    let load = cx.background_spawn(async {
+                                        terminal::appearance::load(&terminal::appearance::path())
+                                    });
+                                    cx.spawn(async move |this, cx| {
+                                        let result = load.await;
+                                        let _ = this.update(cx, |this, cx| {
+                                            let success = result.is_ok();
+                                            TerminalSettings::apply(result, cx);
+                                            if success {
+                                                Self::sync_terminal_appearance(cx);
+                                                this.set_banner("已重新加载终端配置", false, cx);
+                                            }
+                                            cx.refresh_windows();
+                                            cx.notify();
+                                        });
+                                    }).detach();
+                                })))
+                    )
+            )
+            .child(div().text_xs().text_color(cx.theme().muted_foreground)
+                .child("用 Ghostty 语法单独设置字体、字号和配色。保存后点击「重新加载」，本机和远程终端均生效。"))
+            .when_some(error, |el, error| el.child(div().text_xs().text_color(cx.theme().warning)
+                .child(format!("终端配置未生效，{error}"))))
+    }
+
+    pub(super) fn sync_terminal_appearance(cx: &App) {
+        if cx.has_global::<TerminalSettings>()
+            && let Some(manager) = Self::manager(cx)
+        {
+            let style = TerminalSettings::current(cx);
+            for session in &manager.borrow().tabs {
+                session.queue_appearance(&style);
+            }
+        }
+    }
+
     pub(super) fn terminal_source(&self) -> Source {
         (
             self.selected_project.clone(),
@@ -167,9 +224,26 @@ impl TukaApp {
         let s = m.borrow().get(id)?;
         Some(status_dot(s.status(), cx))
     }
-    pub(super) fn terminal_session_display_title(&self, id: u64, cx: &App) -> Option<String> {
+    pub(super) fn terminal_session_display_title(
+        &self,
+        id: u64,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<String> {
         let m = Self::manager(cx)?;
         let s = m.borrow().get(id)?;
+        // The grid view is detached for inactive tabs. Watch titles for the
+        // lifetime of each tab in the strip, independently of grid output.
+        window.use_keyed_state(("terminal-title", id), cx, |_, cx| {
+            let mut changes = s.subscribe_title();
+            cx.spawn(async move |state, cx| {
+                while changes.changed().await.is_ok() {
+                    if state.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                }
+            })
+        });
         Some(tab_display_label(&s))
     }
     pub(super) fn terminal_session_tooltip(&self, id: u64, cx: &App) -> Option<String> {
