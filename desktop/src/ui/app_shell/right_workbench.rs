@@ -236,6 +236,8 @@ pub(super) struct RightWorkbench {
     pub(super) shell_area: Rc<Cell<Bounds<Pixels>>>,
     pub(super) tabs: Vec<WorkbenchTab>,
     pub(super) active_tab_id: Option<String>,
+    // Visible in this window when navigation evicted the tab, not manually hidden.
+    displaced_terminals: HashSet<u64>,
     pub(super) restoring: bool,
     pub(super) tab_bar_scroll: ScrollHandle,
     pub(super) next_tab_seq: u64,
@@ -279,6 +281,7 @@ impl RightWorkbench {
             shell_area: Rc::new(Cell::new(Bounds::default())),
             tabs: Vec::new(),
             active_tab_id: None,
+            displaced_terminals: HashSet::new(),
             restoring: false,
             tab_bar_scroll: ScrollHandle::new(),
             next_tab_seq: 1,
@@ -1543,17 +1546,32 @@ impl TukaApp {
         else {
             return;
         };
+        let manager = manager.borrow();
         let wb = &mut self.right_wb;
         merge_terminal_tabs(
             &mut wb.tabs,
             &mut wb.active_tab_id,
-            &manager.borrow(),
+            &manager,
             &route.group,
             self.api.remote.is_some(),
         );
+        // Only the selected tab can reopen the pane. Consume the intent even
+        // if the user chose another tab while the workspace was loading.
+        let reopen = wb
+            .active_terminal_tab_id()
+            .is_some_and(|id| wb.displaced_terminals.contains(&id));
+        wb.displaced_terminals.retain(|id| {
+            manager
+                .get(*id)
+                .is_some_and(|s| !s.closed() && s.group != route.group)
+        });
         if wb.tabs.is_empty() && wb.workbench_open {
             wb.workbench_open = false;
             wb.workbench_expanded = false;
+            self.sync_inspector_visible_compat();
+        } else if reopen && !wb.workbench_open && !wb.overview_open {
+            // Restore visibility without moving keyboard focus out of the composer.
+            wb.workbench_open = true;
             self.sync_inspector_visible_compat();
         }
         self.scroll_active_workbench_tab_into_view();
@@ -2329,6 +2347,11 @@ impl TukaApp {
         }
         self.right_wb.project_scope = scope;
         if project_changed {
+            if self.right_wb.workbench_open
+                && let Some(id) = self.right_wb.active_terminal_tab_id()
+            {
+                self.right_wb.displaced_terminals.insert(id);
+            }
             // Project changed: drop old project's terminal/markdown/diff/context tabs (background PTYs stay alive in Manager).
             self.right_wb.tabs.retain(|t| {
                 matches!(
@@ -3598,21 +3621,6 @@ impl TukaApp {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.right_wb.workbench_expanded = !this.right_wb.workbench_expanded;
                         cx.notify();
-                    })),
-            )
-            .child(
-                Button::new("wb-close-panel")
-                    .accessibility_id("tuka.inspector.close")
-                    .ghost()
-                    .xsmall()
-                    .tooltip(if cfg!(target_os = "macos") {
-                        "收起右侧边栏 (⌘⌥B)"
-                    } else {
-                        "收起右侧边栏 (Ctrl+Alt+B)"
-                    })
-                    .icon(Icon::new(IconName::PanelRightClose).xsmall())
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_workbench(window, cx);
                     })),
             );
 

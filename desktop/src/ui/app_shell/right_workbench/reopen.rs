@@ -6,6 +6,7 @@ use super::*;
 pub(in crate::ui::app_shell) struct WorkbenchSnapshot {
     tabs: Vec<WorkbenchTab>,
     active_tab_id: Option<String>,
+    displaced_terminals: HashSet<u64>,
     next_tab_seq: u64,
     project_scope: String,
     open: bool,
@@ -24,6 +25,7 @@ impl RightWorkbench {
         let mut snapshot = WorkbenchSnapshot {
             tabs: self.tabs.clone(),
             active_tab_id: self.active_tab_id.clone(),
+            displaced_terminals: self.displaced_terminals.clone(),
             next_tab_seq: self.next_tab_seq,
             project_scope: self.project_scope.clone(),
             open: self.workbench_open,
@@ -150,6 +152,7 @@ impl TukaApp {
             .filter(|id| wb.tabs.iter().any(|t| t.id == *id))
             .or_else(|| wb.tabs.first().map(|t| t.id.clone()));
         wb.next_tab_seq = saved.next_tab_seq.max(1);
+        wb.displaced_terminals = saved.displaced_terminals;
         wb.project_scope = saved.project_scope;
         wb.side_chats_parent = session_id.to_owned();
         wb.restoring = true;

@@ -212,6 +212,10 @@ impl TukaApp {
     pub(super) fn live_terminals(cx: &App) -> bool {
         Self::manager(cx).is_some_and(|m| m.borrow().live())
     }
+    fn apply_terminal_route(&mut self, route: Option<Route>, cx: &mut Context<Self>) {
+        self.terminal.route = route;
+        self.restore_terminal_tabs(cx);
+    }
     pub(super) fn resolve_terminal_roots(&mut self, cx: &mut Context<Self>) {
         if !self.terminal_available() {
             return;
@@ -226,7 +230,7 @@ impl TukaApp {
         };
         if self.api.remote.is_some() {
             let platform = self.api.caps().platform;
-            self.terminal.route = roots.first().filter(|r| !r.is_empty()).map(|root| {
+            let route = roots.first().filter(|r| !r.is_empty()).map(|root| {
                 let key = terminal::remote_root_key(root, &platform);
                 Route {
                     source,
@@ -238,7 +242,7 @@ impl TukaApp {
                         .collect(),
                 }
             });
-            self.restore_terminal_tabs(cx);
+            self.apply_terminal_route(route, cx);
             return;
         }
         let Some(h) = cx.try_global::<MainWindowHost>() else {
@@ -275,8 +279,7 @@ impl TukaApp {
                         && t.terminal_source() == route.source
                         && t.terminal_available()
                     {
-                        t.terminal.route = Some(route);
-                        t.restore_terminal_tabs(cx);
+                        t.apply_terminal_route(Some(route), cx);
                         cx.notify()
                     }
                 });
@@ -1916,31 +1919,42 @@ impl TukaApp {
     pub(crate) fn replay_terminal_view(&self) -> Entity<View> {
         self.terminal.view.clone().unwrap()
     }
+    fn replay_terminal_workspace(&mut self, project: &str, cx: &mut Context<Self>) {
+        // Mirror refresh_workspace, substituting only the offline directory lookup.
+        self.selected_project = project.into();
+        self.view_epoch += 1;
+        assert!(self.route().is_err());
+        self.terminal.route = None;
+        self.terminal.detach(cx);
+        self.context_request += 1;
+        let route = Route {
+            source: self.terminal_source(),
+            group: Group("fixture".into(), project.into()),
+            dirs: vec![],
+        };
+        self.apply_terminal_route(Some(route), cx);
+    }
     pub(crate) fn verify_terminal(&mut self, phase: u8, w: &mut Window, cx: &mut Context<Self>) {
         use alacritty_terminal::{
             index::{Column, Line, Point, Side},
             selection::{Selection, SelectionType},
         };
         let group = Group("fixture".into(), "workspace-a".into());
-        let key = self.draft_key(&group);
         if phase == 0 {
             assert!(!self.terminal_available() && !cx.has_global::<MainWindowHost>());
             cx.set_global(ReplayManager(Default::default()));
             self.terminal.replay = true;
-            self.terminal.route = Some(Route {
-                source: self.terminal_source(),
-                group: group.clone(),
-                dirs: vec![],
-            });
+            self.replay_terminal_workspace("workspace-a", cx);
             self.composer_session = self.current_composer_key();
             self.replay_edit("已有草稿", w, cx);
             let ev=serde_json::from_value(json!({"id":"fixture-terminal","author":"assistant","invocationId":"terminal","parts":[{"type":"text","text":"```sh\necho ok\n```\n"}]})).unwrap();
             self.current_vm.apply_event(&ev);
-            assert!(!self.terminal.drafts.contains_key(&key));
+            assert!(!self.terminal.drafts.contains_key(&self.draft_key(&group)));
             cx.notify();
             return;
         }
         let m = Self::manager(cx).unwrap();
+        let key = self.draft_key(&group);
         if phase == 1 {
             assert_eq!(
                 self.terminal.drafts[&key].1.read(cx).value().as_ref(),
@@ -1991,18 +2005,20 @@ impl TukaApp {
             }
             4 => {
                 self.paste_terminal(s.id, "echo ok\n".into(), true, w, cx);
-                self.view_epoch += 1;
-                self.selected_project = "workspace-b".into();
-                assert!(self.route().is_err());
+                self.replay_terminal_workspace("workspace-b", cx);
                 assert!(!self.terminal.drafts.contains_key(&self.draft_key(&group)));
             }
             5 => {
                 assert!(s.take_fixture_input().is_none());
                 assert!(self.terminal.view.is_none());
-                self.selected_project = self.terminal.route.as_ref().unwrap().source.0.clone();
-                self.terminal.route.as_mut().unwrap().source.2 = self.view_epoch;
+                assert!(self.right_wb.active_terminal_tab_id().is_none());
+                self.replay_terminal_workspace("workspace-a", cx);
             }
             6 => {
+                assert!(self.right_wb.workbench_open && self.inspector_visible);
+                assert_eq!(self.right_wb.active_terminal_tab_id(), Some(s.id));
+                assert_eq!(m.borrow().tabs.len(), 1);
+                assert!(self.replay_composer_focused(w, cx));
                 assert_eq!(
                     self.terminal.view.as_ref().unwrap().read(cx).session.id,
                     s.id
@@ -2051,6 +2067,13 @@ impl TukaApp {
                     "echo from-tool"
                 );
                 assert!(s.take_fixture_input().is_none());
+                // A user-collapsed workbench must stay closed on the same trip.
+                self.toggle_workbench(w, cx);
+                assert!(!self.right_wb.workbench_open);
+                self.replay_terminal_workspace("workspace-b", cx);
+                self.replay_terminal_workspace("workspace-a", cx);
+                assert_eq!(self.right_wb.active_terminal_tab_id(), Some(s.id));
+                assert!(!self.right_wb.workbench_open && self.terminal.view.is_none());
                 self.terminal.detach(cx);
                 m.borrow_mut().close(s.id);
                 assert!(m.borrow().tabs.is_empty());
