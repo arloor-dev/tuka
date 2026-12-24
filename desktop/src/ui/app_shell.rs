@@ -7517,8 +7517,9 @@ impl TukaApp {
                                 let _ = this.update(cx, |this, cx| match result {
                                     Ok(Ok(sid)) => {
                                         if this.current_vm.session_id == sid {
-                                            this.current_vm.title = updated_name;
+                                            this.current_vm.title = updated_name.clone();
                                         }
+                                        this.apply_session_title_locally(&sid, &updated_name);
                                         this.refresh_sessions(cx);
                                         this.set_banner("对话已重命名", false, cx);
                                     }

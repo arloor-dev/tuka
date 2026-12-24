@@ -4430,7 +4430,7 @@ export default function AgentPage() {
   const saveRename = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const title = renameValue.trim();
-    if (!renamingId || !title || savingTitle || runningSessionIds.has(renamingId)) return;
+    if (!renamingId || !title || savingTitle) return;
     setSavingTitle(true);
     try {
       const response = await tukaFetch(
@@ -4456,7 +4456,13 @@ export default function AgentPage() {
       setSessions((current) =>
         current.map((session) =>
           session.id === renamingId
-            ? { ...session, ...(updated || {}), title: updated?.title || title }
+            ? {
+                ...session,
+                ...(updated || {}),
+                title: updated?.title || title,
+                running: session.running,
+                starred: session.starred,
+              }
             : session
         )
       );
@@ -5019,7 +5025,7 @@ export default function AgentPage() {
                         />
                         <button
                           type="submit"
-                          disabled={!renameValue.trim() || savingTitle || runningSessionIds.has(session.id)}
+                          disabled={!renameValue.trim() || savingTitle}
                           aria-label="保存名称"
                         >
                           <CheckIcon />
@@ -5090,13 +5096,8 @@ export default function AgentPage() {
                           <button
                             type="button"
                             onClick={() => beginRename(session)}
-                            disabled={runningSessionIds.has(session.id)}
                             aria-label={`重命名 ${session.title}`}
-                            title={
-                              runningSessionIds.has(session.id)
-                                ? "生成完成后可重命名"
-                                : "重命名"
-                            }
+                            title="重命名"
                           >
                             <PencilSquareIcon />
                           </button>

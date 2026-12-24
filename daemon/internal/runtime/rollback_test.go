@@ -375,10 +375,88 @@ func TestRestartAdmission(t *testing.T) {
 	if _, err := svc.BeginRollback(t.Context(), "a", "u", "s"); err == nil {
 		t.Fatal("rollback admitted")
 	}
+	if _, ok := svc.TryAcquireFork("a", "u", "s"); ok {
+		t.Fatal("fork admitted during restart freeze")
+	}
 	svc.ThawAfterBusy()
 	release, ok = svc.AcquireRun("a", "u", "s", func() {})
 	if !ok {
 		t.Fatal("not thawed")
 	}
 	release()
+}
+
+func TestForkReservationAllowsRunsAndCoordinatesDestructiveMutations(t *testing.T) {
+	svc := &serializedSessionService{}
+
+	// Active run must allow concurrent forks (even multiple at once).
+	releaseRun, ok := svc.AcquireRun("a", "u", "s", func() {})
+	if !ok {
+		t.Fatal("AcquireRun failed")
+	}
+	releaseFork1, ok := svc.TryAcquireFork("a", "u", "s")
+	if !ok {
+		t.Fatal("TryAcquireFork should succeed while a run is active")
+	}
+	releaseFork2, ok := svc.TryAcquireFork("a", "u", "s")
+	if !ok {
+		t.Fatal("second concurrent TryAcquireFork should succeed")
+	}
+	// Active fork must block restart freeze and destructive background commits (e.g. delete).
+	if svc.FreezeForRestart() {
+		t.Fatal("active fork did not block restart")
+	}
+	releaseRun()
+	if _, ok := svc.TryAcquireBackgroundCommit("a", "u", "s"); ok {
+		t.Fatal("background commit admitted during active fork")
+	}
+
+	// BeginRollback waits for active forks to drain and honors context cancellation.
+	timed, cancelTimed := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancelTimed()
+	if _, err := svc.BeginRollback(timed, "a", "u", "s"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("BeginRollback during fork = %v, want DeadlineExceeded", err)
+	}
+	releaseFork1()
+	// Calling releaseFork1 twice must be idempotent and not close the group early.
+	releaseFork1()
+	if _, ok := svc.TryAcquireBackgroundCommit("a", "u", "s"); ok {
+		t.Fatal("background commit admitted while second fork still active")
+	}
+
+	rbDone := make(chan func(), 1)
+	go func() {
+		rel, err := svc.BeginRollback(t.Context(), "a", "u", "s")
+		if err != nil {
+			rbDone <- nil
+			return
+		}
+		rbDone <- rel
+	}()
+	time.Sleep(15 * time.Millisecond)
+	releaseFork2()
+	var releaseRollback func()
+	select {
+	case releaseRollback = <-rbDone:
+		if releaseRollback == nil {
+			t.Fatal("BeginRollback failed after forks drained")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("BeginRollback did not unblock after forks drained")
+	}
+	// Active rollback must block new forks.
+	if _, ok := svc.TryAcquireFork("a", "u", "s"); ok {
+		t.Fatal("fork admitted during active rollback")
+	}
+	releaseRollback()
+
+	// Active background commit (e.g. parent deletion) must block new forks.
+	releaseBg, ok := svc.TryAcquireBackgroundCommit("a", "u", "s")
+	if !ok {
+		t.Fatal("TryAcquireBackgroundCommit failed when idle")
+	}
+	if _, ok := svc.TryAcquireFork("a", "u", "s"); ok {
+		t.Fatal("fork admitted during active background commit")
+	}
+	releaseBg()
 }

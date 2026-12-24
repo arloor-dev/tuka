@@ -180,6 +180,7 @@ type serializedSessionService struct {
 	runs       map[string]*sessionRun
 	rollbacks  map[string]bool
 	bgCommits  map[string]*bgCommit
+	forks      map[string]*forkReservation
 	reader     *gorm.DB
 	readDB     *sql.DB
 	registryMu sync.RWMutex

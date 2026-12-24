@@ -1505,8 +1505,16 @@ func TestSessionMutationsAreRejectedWhileTurnIsRunning(t *testing.T) {
 		}
 	}
 	assertBusy(http.MethodPost, "/api/chat/run_sse", `{"sessionId":"busy-session","message":"second"}`)
-	assertBusy(http.MethodPatch, "/api/chat/sessions/busy-session", `{"title":"racing rename"}`)
 	assertBusy(http.MethodDelete, "/api/chat/sessions/busy-session", "")
+
+	// Renaming a running session must succeed without blocking or aborting the active run.
+	renameReq := httptest.NewRequest(http.MethodPatch, "/api/chat/sessions/busy-session", strings.NewReader(`{"title":"运行中重命名"}`))
+	setTestIdentity(renameReq, "owner")
+	renameRec := httptest.NewRecorder()
+	server.ServeHTTP(renameRec, renameReq)
+	if renameRec.Code != http.StatusOK || !strings.Contains(renameRec.Body.String(), `"title":"运行中重命名"`) {
+		t.Fatalf("rename while running status=%d body=%s", renameRec.Code, renameRec.Body.String())
+	}
 
 	overloaded := httptest.NewRequest(http.MethodPost, "/api/chat/run_sse", strings.NewReader(`{"sessionId":"other-session","message":"must-not-persist"}`))
 	setTestIdentity(overloaded, "owner")
@@ -1537,8 +1545,95 @@ func TestSessionMutationsAreRejectedWhileTurnIsRunning(t *testing.T) {
 	detailRecorder := httptest.NewRecorder()
 	server.ServeHTTP(detailRecorder, detailRequest)
 	if detailRecorder.Code != http.StatusOK || strings.Contains(detailRecorder.Body.String(), "second") ||
-		!strings.Contains(detailRecorder.Body.String(), `"running":false`) {
-		t.Fatalf("replay contains rejected turn: status=%d body=%s", detailRecorder.Code, detailRecorder.Body.String())
+		!strings.Contains(detailRecorder.Body.String(), `"running":false`) ||
+		!strings.Contains(detailRecorder.Body.String(), `"title":"运行中重命名"`) {
+		t.Fatalf("replay contains rejected turn or lost title: status=%d body=%s", detailRecorder.Code, detailRecorder.Body.String())
+	}
+}
+
+func TestRenameSessionDuringActiveRunPreservesSteerAndBlocksLateAutoTitle(t *testing.T) {
+	ctx := t.Context()
+	services, err := runtime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "rename-running.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer services.Close()
+	hub, steer := NewEventHub(), hitl.NewSteerBroker()
+	server, _ := testServer(t, func(cfg *Config) {
+		cfg.Sessions = services.Sessions
+		cfg.SessionLookup = services.Catalog
+		cfg.SessionCatalog = services.Catalog
+		cfg.Events = hub
+		cfg.Steer = steer
+	})
+	subID, events := hub.subscribe()
+	defer hub.unsubscribe(subID)
+
+	created, err := services.Sessions.Create(ctx, &session.CreateRequest{
+		AppName: "tuke", UserID: "owner", SessionID: "running-chat",
+		State: map[string]any{sessionTitleKey: "初始标题", sessionModelKey: "openai"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := steer.Enqueue("owner", "running-chat", "keep queued steer"); err != nil {
+		t.Fatal(err)
+	}
+	releaseTurn, ok := server.turns.tryAcquire("owner", "running-chat")
+	if !ok {
+		t.Fatal("failed to acquire turn lock")
+	}
+	defer releaseTurn()
+	guard := services.Sessions.(interface {
+		AcquireRun(string, string, string, context.CancelFunc) (func(), bool)
+	})
+	_, cancel := context.WithCancel(ctx)
+	defer cancel()
+	releaseRun, ok := guard.AcquireRun("tuke", "owner", "running-chat", cancel)
+	if !ok {
+		t.Fatal("failed to acquire active run")
+	}
+	defer releaseRun()
+
+	req := httptest.NewRequest(http.MethodPatch, "/api/chat/sessions/running-chat", strings.NewReader(`{"title":"用户自定义标题"}`))
+	setTestIdentity(req, "owner")
+	rec := httptest.NewRecorder()
+	server.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("rename while running status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if pending := steer.Pending("owner", "running-chat"); len(pending) != 1 || pending[0].Text != "keep queued steer" {
+		t.Fatalf("rename dropped queued steer: %+v", pending)
+	}
+	select {
+	case evt := <-events:
+		if evt.Type != "session_title_updated" || evt.Payload["title"] != "用户自定义标题" {
+			t.Fatalf("unexpected hub event: %+v", evt)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("missing session_title_updated event")
+	}
+
+	// Subsequent events appended by the active run must not overwrite the new title.
+	nextEvent := session.NewEvent(ctx, "inv-running")
+	nextEvent.Author = "assistant"
+	nextEvent.Content = genai.NewContentFromText("继续回复", genai.RoleModel)
+	if err := services.Sessions.AppendEvent(ctx, created.Session, nextEvent); err != nil {
+		t.Fatalf("AppendEvent after rename: %v", err)
+	}
+
+	// Late async title generation comparing against initial title must not overwrite manual rename.
+	persisted, err := server.persistGeneratedTitle(ctx, "owner", "running-chat", "初始标题", "迟到的自动标题")
+	if err != nil || persisted {
+		t.Fatalf("late generated title should be skipped: persisted=%v err=%v", persisted, err)
+	}
+
+	got, err := services.Sessions.Get(ctx, &session.GetRequest{AppName: "tuke", UserID: "owner", SessionID: "running-chat"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if title := sessionTitle(got.Session); title != "用户自定义标题" {
+		t.Fatalf("stored title = %q, want 用户自定义标题", title)
 	}
 }
 

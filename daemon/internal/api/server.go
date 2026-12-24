@@ -1299,17 +1299,6 @@ func (s *Server) renameSession(w http.ResponseWriter, request *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "会话不存在")
 		return
 	}
-	defer func() {
-		if s.cfg.Steer != nil {
-			s.cfg.Steer.ClearSession(userID, sessionID)
-		}
-	}()
-	release, acquired := s.turns.tryAcquire(userID, sessionID)
-	if !acquired {
-		writeError(w, http.StatusConflict, "session_busy", "会话正在处理另一项请求")
-		return
-	}
-	defer release()
 	stored, err := s.storedSession(request.Context(), userID, sessionID)
 	if err != nil {
 		s.writeSessionLookupError(w, "rename session lookup", err)

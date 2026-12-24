@@ -146,6 +146,147 @@ func TestSideChatsForkProjectionAndCascadeDelete(t *testing.T) {
 	}
 }
 
+func TestCreateSideChatWhileParentIsRunningAndGuardsDestructiveOps(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "tuka-running-fork.db")
+	services, err := tukaruntime.NewPersistentServices(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("NewPersistentServices: %v", err)
+	}
+	defer func() { _ = services.Close() }()
+
+	parentResp, err := services.Sessions.Create(ctx, &session.CreateRequest{
+		AppName:   "tuka",
+		UserID:    "default",
+		SessionID: "parent-run",
+		State: map[string]any{
+			"title":         "运行中的主任务",
+			"modelProvider": "openai",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Create parent: %v", err)
+	}
+	ev1 := &session.Event{ID: "p-1", InvocationID: "inv-1", Author: "user", Timestamp: time.Now().UTC().Add(-2 * time.Minute)}
+	ev1.Content = genai.NewContentFromText("第一轮问题", "user")
+	ev2 := &session.Event{ID: "p-2", InvocationID: "inv-1", Author: "assistant", Timestamp: time.Now().UTC().Add(-time.Minute)}
+	ev2.Content = genai.NewContentFromText("第一轮回答", "model")
+	// Simulate an active turn 2 with an in-flight unclosed tool call.
+	ev3 := &session.Event{ID: "p-3", InvocationID: "inv-2", Author: "user", Timestamp: time.Now().UTC().Add(-10 * time.Second)}
+	ev3.Content = genai.NewContentFromText("第二轮运行中任务", "user")
+	ev4 := &session.Event{ID: "p-4", InvocationID: "inv-2", Author: "assistant", Timestamp: time.Now().UTC()}
+	ev4.Content = &genai.Content{
+		Role:  "model",
+		Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{ID: "call-live", Name: "run_shell"}}},
+	}
+	for _, ev := range []*session.Event{ev1, ev2, ev3, ev4} {
+		if err := services.Sessions.AppendEvent(ctx, parentResp.Session, ev); err != nil {
+			t.Fatalf("AppendEvent %s: %v", ev.ID, err)
+		}
+	}
+
+	srv, err := NewServer(Config{
+		AppName:         "tuka",
+		DefaultUserID:   "default",
+		DefaultModel:    "openai",
+		InternalAPIKey:  "0123456789abcdef0123456789abcdef",
+		Sessions:        services.Sessions,
+		SessionLookup:   services.Catalog,
+		SessionCatalog:  services.Catalog,
+		WorkspaceDir:    t.TempDir(),
+		WorkspaceLoader: workspace.Loader{},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	doReq := func(method, target string, body []byte) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, target, bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer 0123456789abcdef0123456789abcdef")
+		if len(body) > 0 {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	guard := services.Sessions.(interface {
+		AcquireRun(string, string, string, context.CancelFunc) (func(), bool)
+		BeginRollback(context.Context, string, string, string) (func(), error)
+		TryAcquireBackgroundCommit(string, string, string) (func(), bool)
+	})
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	releaseTurn, ok := srv.turns.tryAcquire("default", "parent-run")
+	if !ok {
+		t.Fatal("failed to acquire parent turn")
+	}
+	releaseRun, ok := guard.AcquireRun("tuka", "default", "parent-run", cancel)
+	if !ok {
+		t.Fatal("failed to acquire parent run")
+	}
+
+	// Forking while parent is actively running must succeed and snapshot at the safe cut (p-3, trimming unclosed p-4).
+	rec := doReq(http.MethodPost, "/api/chat/sessions/parent-run/side-chats", []byte(`{"title":"运行中分叉"}`))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST side-chats while running status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if runCtx.Err() != nil {
+		t.Fatal("forking side chat cancelled the active parent run")
+	}
+	var createOut struct {
+		SideChat SideChatListItem `json:"sideChat"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &createOut); err != nil {
+		t.Fatalf("decode createSideChat: %v", err)
+	}
+	if createOut.SideChat.ForkAfterEventID != "p-3" || createOut.SideChat.ForkTurnCount != 2 {
+		t.Fatalf("unexpected fork snapshot while running: %+v", createOut.SideChat)
+	}
+
+	// Parent finishes its in-flight tool call after the fork; child snapshot stays frozen at p-3.
+	ev5 := &session.Event{ID: "p-5", InvocationID: "inv-2", Author: "user", Timestamp: time.Now().UTC().Add(time.Second)}
+	ev5.Content = &genai.Content{
+		Role:  "user",
+		Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{ID: "call-live", Name: "run_shell", Response: map[string]any{"ok": true}}}},
+	}
+	if err := services.Sessions.AppendEvent(ctx, parentResp.Session, ev5); err != nil {
+		t.Fatalf("parent AppendEvent after fork: %v", err)
+	}
+	childGot, err := services.Sessions.Get(ctx, &session.GetRequest{AppName: "tuka", UserID: "default", SessionID: createOut.SideChat.ID})
+	if err != nil {
+		t.Fatalf("Get child: %v", err)
+	}
+	if childGot.Session.Events().Len() != 3 {
+		t.Fatalf("child event count = %d, want 3 (p-1, p-2, p-3)", childGot.Session.Events().Len())
+	}
+
+	releaseRun()
+	releaseTurn()
+
+	// Destructive operations (delete / rollback) must still reject concurrent fork with 409 session_busy.
+	releaseBg, ok := guard.TryAcquireBackgroundCommit("tuka", "default", "parent-run")
+	if !ok {
+		t.Fatal("failed to acquire background commit")
+	}
+	busyDeleteRec := doReq(http.MethodPost, "/api/chat/sessions/parent-run/side-chats", []byte(`{"title":"删除中分叉"}`))
+	if busyDeleteRec.Code != http.StatusConflict {
+		t.Fatalf("POST side-chats during delete status=%d body=%s", busyDeleteRec.Code, busyDeleteRec.Body.String())
+	}
+	releaseBg()
+
+	releaseRollback, err := guard.BeginRollback(ctx, "tuka", "default", "parent-run")
+	if err != nil {
+		t.Fatalf("BeginRollback: %v", err)
+	}
+	busyRollbackRec := doReq(http.MethodPost, "/api/chat/sessions/parent-run/side-chats", []byte(`{"title":"回滚中分叉"}`))
+	if busyRollbackRec.Code != http.StatusConflict {
+		t.Fatalf("POST side-chats during rollback status=%d body=%s", busyRollbackRec.Code, busyRollbackRec.Body.String())
+	}
+	releaseRollback()
+}
+
 func TestMultiRepoGitStatusAndWorkspaceFiles(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()

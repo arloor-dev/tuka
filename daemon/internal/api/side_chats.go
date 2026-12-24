@@ -134,12 +134,12 @@ func (s *Server) createSideChat(w http.ResponseWriter, r *http.Request) {
 	if r.Body != nil {
 		_ = decodeJSON(r.Body, 4<<10, &input)
 	}
-	releaseMutation, acquired := tukaruntime.TryAcquireSessionMutation(s.cfg.Sessions, s.cfg.AppName, userID, parentID)
+	releaseFork, acquired := tukaruntime.TryAcquireSessionFork(s.cfg.Sessions, s.cfg.AppName, userID, parentID)
 	if !acquired {
 		writeError(w, http.StatusConflict, "session_busy", "主会话正在执行变更操作，请稍后重试")
 		return
 	}
-	defer releaseMutation()
+	defer releaseFork()
 	newID := uuid.NewString()
 	result, err := tukaruntime.ForkSession(
 		r.Context(),

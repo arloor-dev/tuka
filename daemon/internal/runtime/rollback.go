@@ -25,6 +25,58 @@ type bgCommit struct {
 	done chan struct{}
 }
 
+type forkReservation struct {
+	count int
+	done  chan struct{}
+}
+
+// TryAcquireSessionFork reserves a parent session for a non-destructive fork
+// snapshot. Unlike TryAcquireSessionMutation, it allows concurrent active runs
+// because ForkSession snapshots committed history under writeMu and trims
+// unclosed in-flight tool calls, while still excluding destructive mutations
+// (delete, rollback, restart freeze) so parent deletion never orphans a child.
+func TryAcquireSessionFork(sessions session.Service, app, user, id string) (func(), bool) {
+	if guard, ok := sessions.(interface {
+		TryAcquireFork(string, string, string) (func(), bool)
+	}); ok {
+		return guard.TryAcquireFork(app, user, id)
+	}
+	return func() {}, true
+}
+
+// TryAcquireFork reserves a session for a concurrent-safe fork snapshot.
+func (s *serializedSessionService) TryAcquireFork(app, user, id string) (func(), bool) {
+	key := app + "\x00" + user + "\x00" + id
+	s.registryMu.Lock()
+	defer s.registryMu.Unlock()
+	if s.restarting || s.rollbacks[key] || s.bgCommits[key] != nil {
+		return nil, false
+	}
+	if s.forks == nil {
+		s.forks = make(map[string]*forkReservation)
+	}
+	group := s.forks[key]
+	if group == nil {
+		group = &forkReservation{done: make(chan struct{})}
+		s.forks[key] = group
+	}
+	group.count++
+	released := false
+	return func() {
+		s.registryMu.Lock()
+		defer s.registryMu.Unlock()
+		if released {
+			return
+		}
+		released = true
+		group.count--
+		if group.count == 0 {
+			delete(s.forks, key)
+			close(group.done)
+		}
+	}, true
+}
+
 // TryAcquireSessionMutation reserves an idle session for a short write without
 // advertising a cancellable run. Plain ADK services have no shared registry.
 func TryAcquireSessionMutation(sessions session.Service, app, user, id string) (func(), bool) {
@@ -41,7 +93,7 @@ func (s *serializedSessionService) TryAcquireBackgroundCommit(app, user, id stri
 	key := app + "\x00" + user + "\x00" + id
 	s.registryMu.Lock()
 	defer s.registryMu.Unlock()
-	if s.restarting || s.runs[key] != nil || s.rollbacks[key] || s.bgCommits[key] != nil {
+	if s.restarting || s.runs[key] != nil || s.rollbacks[key] || s.bgCommits[key] != nil || s.forks[key] != nil {
 		return nil, false
 	}
 	if s.bgCommits == nil {
@@ -122,12 +174,21 @@ func (s *serializedSessionService) CancelRun(app, user, id string) bool {
 func (s *serializedSessionService) BeginRollback(ctx context.Context, app, user, id string) (func(), error) {
 	key := app + "\x00" + user + "\x00" + id
 	s.registryMu.Lock()
-	for bg := s.bgCommits[key]; bg != nil; bg = s.bgCommits[key] {
+	for {
+		var wait <-chan struct{}
+		if bg := s.bgCommits[key]; bg != nil {
+			wait = bg.done
+		} else if fg := s.forks[key]; fg != nil {
+			wait = fg.done
+		}
+		if wait == nil {
+			break
+		}
 		s.registryMu.Unlock()
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		case <-bg.done:
+		case <-wait:
 		}
 		s.registryMu.Lock()
 	}
@@ -164,7 +225,7 @@ func (s *serializedSessionService) BeginRollback(ctx context.Context, app, user,
 func (s *serializedSessionService) Rollback(ctx context.Context, app, user, id, eventID, defaultProvider string) error {
 	key := app + "\x00" + user + "\x00" + id
 	s.registryMu.Lock()
-	if s.runs[key] != nil || s.bgCommits[key] != nil {
+	if s.runs[key] != nil || s.bgCommits[key] != nil || s.forks[key] != nil {
 		s.registryMu.Unlock()
 		return ErrSessionBusy
 	}
@@ -278,7 +339,7 @@ func (s *serializedSessionService) Rollback(ctx context.Context, app, user, id, 
 func (s *serializedSessionService) FreezeForRestart() bool {
 	s.registryMu.Lock()
 	defer s.registryMu.Unlock()
-	if s.restarting || len(s.runs)+len(s.bgCommits)+len(s.rollbacks) > 0 {
+	if s.restarting || len(s.runs)+len(s.bgCommits)+len(s.rollbacks)+len(s.forks) > 0 {
 		return false
 	}
 	s.restarting = true

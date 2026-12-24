@@ -1120,7 +1120,7 @@ private fun SessionRow(
                         .semantics { testTagsAsResourceId = true },
                 )
                 DropdownMenuItem(
-                    text = { Text("重命名", color = if (running) TextSubtle else TextPrimary) },
+                    text = { Text("重命名", color = TextPrimary) },
                     leadingIcon = {
                         Icon(
                             imageVector = Icons.Default.Edit,
@@ -1129,7 +1129,6 @@ private fun SessionRow(
                             modifier = Modifier.size(18.dp),
                         )
                     },
-                    enabled = !running,
                     onClick = {
                         menuExpanded = false
                         onRename()
