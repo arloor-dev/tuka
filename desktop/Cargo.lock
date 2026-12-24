@@ -8189,7 +8189,7 @@ dependencies = [
 
 [[package]]
 name = "tuka-desktop"
-version = "0.1.43"
+version = "0.1.44"
 dependencies = [
  "anyhow",
  "async-channel",
