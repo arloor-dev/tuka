@@ -33,7 +33,7 @@ func TestLiveCodexGatewayEndToEnd(t *testing.T) {
 			Role: "user", Content: "Reply with exactly the token GATEWAY_E2E_OK and nothing else.",
 		}},
 		Thinking:       tukamodel.ThinkingRequest{Level: tukamodel.ThinkingLow, PreserveItems: true},
-		PromptCacheKey: "tuke-codex-gateway-e2e",
+		PromptCacheKey: "tuka-codex-gateway-e2e",
 		Store:          false,
 	})
 	if err != nil {
@@ -54,9 +54,9 @@ func TestLiveCodexGatewayEndToEnd(t *testing.T) {
 			Role: "user", Content: "Reply with exactly the token GATEWAY_E2E_OK and nothing else.",
 		}},
 		Thinking:       tukamodel.ThinkingRequest{Level: tukamodel.ThinkingLow, PreserveItems: true},
-		PromptCacheKey: "tuke-codex-gateway-e2e",
+		PromptCacheKey: "tuka-codex-gateway-e2e",
 		Store:          false,
-		RequestID:      "tuke-e2e-1",
+		RequestID:      "tuka-e2e-1",
 	})
 	if !strings.Contains(first.text, "GATEWAY_E2E_OK") {
 		t.Fatalf("first turn text %q does not contain GATEWAY_E2E_OK", first.text)
@@ -76,16 +76,16 @@ func TestLiveCodexGatewayEndToEnd(t *testing.T) {
 			{Role: "user", Content: "Reply with exactly the token GATEWAY_E2E_TURN2 and nothing else."},
 		},
 		Thinking:       tukamodel.ThinkingRequest{Level: tukamodel.ThinkingLow, PreserveItems: true},
-		PromptCacheKey: "tuke-codex-gateway-e2e",
+		PromptCacheKey: "tuka-codex-gateway-e2e",
 		Store:          false,
-		RequestID:      "tuke-e2e-2",
+		RequestID:      "tuka-e2e-2",
 	}
 	if wire2, err := backend.toWireRequest(secondReq); err != nil {
 		t.Fatal(err)
 	} else if payload, err := marshalStreamingRequest(wire2); err != nil {
 		t.Fatal(err)
 	} else {
-		t.Logf("second-turn tuke payload: %s", payload)
+		t.Logf("second-turn tuka payload: %s", payload)
 	}
 	second := streamTurn(t, ctx, backend, secondReq)
 	if !strings.Contains(second.text, "GATEWAY_E2E_TURN2") {
@@ -97,8 +97,8 @@ func TestLiveCodexGatewayEndToEnd(t *testing.T) {
 
 func liveCodexGateway(t *testing.T) (baseURL, key, model string) {
 	t.Helper()
-	if os.Getenv("TUKE_RUN_CODEX_GATEWAY_E2E") != "1" {
-		t.Skip("set TUKE_RUN_CODEX_GATEWAY_E2E=1 to hit the deployed Codex gateway")
+	if os.Getenv("TUKA_RUN_CODEX_GATEWAY_E2E") != "1" {
+		t.Skip("set TUKA_RUN_CODEX_GATEWAY_E2E=1 to hit the deployed Codex gateway")
 	}
 	baseURL = strings.TrimSpace(os.Getenv("OPENAI_BASE_URL"))
 	if baseURL == "" {

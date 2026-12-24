@@ -21,7 +21,7 @@ import (
 )
 
 // TestStreamRetryRetractsPreviewEndToEnd covers the complete production path:
-// OpenAI Responses SSE -> retry decorator -> ADK bridge/runner -> Tuke SSE and
+// OpenAI Responses SSE -> retry decorator -> ADK bridge/runner -> Tuka SSE and
 // SessionService. The first provider attempt emits visible output and then an
 // error; only the second attempt may survive as the canonical session event.
 func TestStreamRetryRetractsPreviewEndToEnd(t *testing.T) {
@@ -77,13 +77,13 @@ func TestStreamRetryRetractsPreviewEndToEnd(t *testing.T) {
 	}
 	sessions := session.InMemoryService()
 	run, err := runner.New(runner.Config{
-		AppName: "tuke", Agent: agentValue, SessionService: sessions, AutoCreateSession: true,
+		AppName: "tuka", Agent: agentValue, SessionService: sessions, AutoCreateSession: true,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	server, err := NewServer(Config{
-		AppName: "tuke", Runner: run, Sessions: sessions, InternalAPIKey: testInternalAPIKey,
+		AppName: "tuka", Runner: run, Sessions: sessions, InternalAPIKey: testInternalAPIKey,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -152,7 +152,7 @@ func TestStreamRetryRetractsPreviewEndToEnd(t *testing.T) {
 	}
 
 	stored, err := sessions.Get(context.Background(), &session.GetRequest{
-		AppName: "tuke", UserID: "retry-user", SessionID: sessionID,
+		AppName: "tuka", UserID: "retry-user", SessionID: sessionID,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -238,13 +238,13 @@ func TestRepetitionGuardRecoversViaResetEndToEnd(t *testing.T) {
 	}
 	sessions := session.InMemoryService()
 	run, err := runner.New(runner.Config{
-		AppName: "tuke", Agent: agentValue, SessionService: sessions, AutoCreateSession: true,
+		AppName: "tuka", Agent: agentValue, SessionService: sessions, AutoCreateSession: true,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	server, err := NewServer(Config{
-		AppName: "tuke", Runner: run, Sessions: sessions, InternalAPIKey: testInternalAPIKey,
+		AppName: "tuka", Runner: run, Sessions: sessions, InternalAPIKey: testInternalAPIKey,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -301,7 +301,7 @@ func TestRepetitionGuardRecoversViaResetEndToEnd(t *testing.T) {
 	}
 
 	stored, err := sessions.Get(context.Background(), &session.GetRequest{
-		AppName: "tuke", UserID: "loop-user", SessionID: sessionID,
+		AppName: "tuka", UserID: "loop-user", SessionID: sessionID,
 	})
 	if err != nil {
 		t.Fatal(err)

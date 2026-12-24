@@ -20,7 +20,7 @@ fun configValue(name: String): String? =
         ?.takeIf { it.isNotEmpty() }
 
 val apiBaseUrl = configValue("API_BASE_URL")?.removeSuffix("/")
-    ?: "https://tuke.arloor.com/mobile-api"
+    ?: "https://tuka.arloor.com/mobile-api"
 
 fun readDesktopCargoVersion(): String {
     val cargoToml = rootProject.file("../desktop/Cargo.toml")
@@ -65,11 +65,11 @@ val localDebugKeystoreAlias = "androiddebugkey"
 val localDebugKeystorePassword = "android"
 
 android {
-    namespace = "com.anonymous.stocknative.nativeapp"
+    namespace = "com.arloor.tuka"
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "com.anonymous.stocknative.nativeapp"
+        applicationId = "com.arloor.tuka"
         minSdk = 24
         targetSdk = 36
         versionCode = appVersionCode
@@ -137,7 +137,7 @@ android {
     productFlavors {
         create("prod") {
             dimension = "channel"
-            applicationId = "com.anonymous.stocknative"
+            applicationId = "com.arloor.tuka"
         }
     }
 

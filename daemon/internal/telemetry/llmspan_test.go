@@ -21,7 +21,7 @@ func TestLLMSpanEnricherRecordsInvocationPromptDeltas(t *testing.T) {
 
 	enricher := NewLLMSpanEnricher("https://api.deepseek.com")
 	info := RunInfo{
-		AppName: "tuke", UserID: "user-a", SessionID: "session-a",
+		AppName: "tuka", UserID: "user-a", SessionID: "session-a",
 		AgentName: "agent-a", System: "deepseek",
 	}
 	ctx, invocation := provider.Tracer("test").Start(ContextWithRunInfo(context.Background(), info), "invocation")
@@ -36,7 +36,7 @@ func TestLLMSpanEnricherRecordsInvocationPromptDeltas(t *testing.T) {
 	withToolResult := &model.LLMRequest{Contents: []*genai.Content{
 		genai.NewContentFromText("question", genai.RoleUser),
 		{Role: genai.RoleModel, Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{
-			ID: "call-1", Name: "web_search", Args: map[string]any{"query": "tuke"},
+			ID: "call-1", Name: "web_search", Args: map[string]any{"query": "tuka"},
 		}}}},
 		{Role: genai.RoleUser, Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{
 			ID: "call-1", Name: "web_search", Response: map[string]any{"result": "found"},
@@ -152,7 +152,7 @@ func TestLLMSpanEnricherSeparatesPromptFamiliesWithinInvocation(t *testing.T) {
 
 	enricher := NewLLMSpanEnricher("https://api.deepseek.com")
 	info := RunInfo{
-		AppName: "tuke", UserID: "user-a", SessionID: "session-a",
+		AppName: "tuka", UserID: "user-a", SessionID: "session-a",
 		AgentName: "agent-a", System: "deepseek",
 	}
 	mainRequest := &model.LLMRequest{
@@ -231,7 +231,7 @@ func TestLLMSpanEnricherStartsNewInvocationAtCurrentUserContent(t *testing.T) {
 
 	enricher := NewLLMSpanEnricher("https://api.deepseek.com")
 	info := RunInfo{
-		AppName: "tuke", UserID: "user-a", SessionID: "session-a",
+		AppName: "tuka", UserID: "user-a", SessionID: "session-a",
 		AgentName: "agent-a", System: "deepseek",
 	}
 	baseCtx := ContextWithRunInfo(context.Background(), info)

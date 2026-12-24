@@ -452,7 +452,7 @@ func TestBridgeUsesPrivacySafeStableSessionModelAgentPromptCacheKey(t *testing.T
 	bridge := &Bridge{Backend: backend, DefaultModel: "fixture-model"}
 	cacheAgent := newCacheAgent(t, "research-agent")
 	ctx := cacheContext{Context: context.Background(), session: cacheSession{
-		appName: "tuke", userID: "private-user", id: "session-123",
+		appName: "tuka", userID: "private-user", id: "session-123",
 	}, agent: cacheAgent}
 
 	for _, err := range bridge.GenerateContent(ctx, &adkmodel.LLMRequest{
@@ -469,7 +469,7 @@ func TestBridgeUsesPrivacySafeStableSessionModelAgentPromptCacheKey(t *testing.T
 		t.Fatalf("prompt cache key = %q", key)
 	}
 	other := cacheContext{Context: context.Background(), session: cacheSession{
-		appName: "tuke", userID: "private-user", id: "session-456",
+		appName: "tuka", userID: "private-user", id: "session-456",
 	}, agent: cacheAgent}
 	if promptCacheKey(other, "fixture-model") == key {
 		t.Fatal("different sessions must not share a prompt cache key")
@@ -500,7 +500,7 @@ func TestBridgeKeepsCachePrefixAndToolOrderStableAcrossCalls(t *testing.T) {
 		}}},
 	}
 	ctx := cacheContext{Context: context.Background(), session: cacheSession{
-		appName: "tuke", userID: "user", id: "stable-session",
+		appName: "tuka", userID: "user", id: "stable-session",
 	}, agent: newCacheAgent(t, "stable-agent")}
 	for _, question := range []string{"first question", "second question"} {
 		for _, err := range bridge.GenerateContent(ctx, &adkmodel.LLMRequest{
@@ -784,9 +784,9 @@ func TestBridgePassesResponseMIMETypeAndExplicitCacheKey(t *testing.T) {
 	}}
 	bridge := &Bridge{Backend: backend, DefaultModel: "fixture-model"}
 	invocation := cacheContext{Context: t.Context(), session: cacheSession{
-		appName: "tuke", userID: "private-user", id: "session",
+		appName: "tuka", userID: "private-user", id: "session",
 	}, agent: newCacheAgent(t, "assistant")}
-	const cacheKey = "tuke-memory-v1:fixture"
+	const cacheKey = "tuka-memory-v1:fixture"
 	if fallback := promptCacheKey(WithPromptCacheKey(invocation, ""), "fixture-model"); fallback == "" || fallback != promptCacheKey(invocation, "fixture-model") {
 		t.Fatal("empty override should preserve the chat cache key")
 	}

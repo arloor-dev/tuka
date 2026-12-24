@@ -78,7 +78,7 @@ type conversationScope struct {
 	userID   string
 	threadID string
 	// bound reports that userID is the bound product account (the web/App
-	// X-Tuke-User-ID) instead of an isolated feishu:* channel identity.
+	// X-Tuka-User-ID) instead of an isolated feishu:* channel identity.
 	// Explicit selection is limited to this owner's reduced-tool sessions.
 	bound bool
 }
@@ -1129,7 +1129,7 @@ func (p *Plugin) resolveScope(ctx context.Context, message *channeltypes.Normali
 	return scope
 }
 
-// RunScheduled creates a product-user session (the web/App X-Tuke-User-ID)
+// RunScheduled creates a product-user session (the web/App X-Tuka-User-ID)
 // and streams the agent result to the bound Feishu private chat. Feishu
 // open_id is only the delivery target; it never becomes the session owner.
 func (p *Plugin) RunScheduled(ctx context.Context, ownerUserID, openID, taskName, sessionTitle, prompt string) (string, error) {

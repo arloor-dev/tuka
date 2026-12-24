@@ -28,25 +28,25 @@ func TestSessionCatalogPaginatesSearchesAndHidesEmptyFeishuSessions(t *testing.T
 		"session-4": "宏观观察",
 	} {
 		if _, err := services.Sessions.Create(context.Background(), &session.CreateRequest{
-			AppName: "tuke", UserID: "user-1", SessionID: id, State: map[string]any{"title": title},
+			AppName: "tuka", UserID: "user-1", SessionID: id, State: map[string]any{"title": title},
 		}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if _, err := services.Sessions.Create(context.Background(), &session.CreateRequest{
-		AppName: "tuke", UserID: "user-1", SessionID: "session-schedule",
+		AppName: "tuka", UserID: "user-1", SessionID: "session-schedule",
 		State: map[string]any{"title": "早报", "source": "schedule"},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := services.Sessions.Create(context.Background(), &session.CreateRequest{
-		AppName: "tuke", UserID: "user-1", SessionID: "feishu-empty",
+		AppName: "tuka", UserID: "user-1", SessionID: "feishu-empty",
 		State: map[string]any{"title": "飞书私聊", "source": "feishu"},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	created, err := services.Sessions.Create(context.Background(), &session.CreateRequest{
-		AppName: "tuke", UserID: "user-1", SessionID: "feishu-with-message",
+		AppName: "tuka", UserID: "user-1", SessionID: "feishu-with-message",
 		State: map[string]any{"title": "飞书里的真实对话", "source": "feishu"},
 	})
 	if err != nil {
@@ -59,7 +59,7 @@ func TestSessionCatalogPaginatesSearchesAndHidesEmptyFeishuSessions(t *testing.T
 	}
 
 	first, err := services.Catalog.List(context.Background(), sessioncatalog.Query{
-		AppName: "tuke", UserID: "user-1", Limit: 2,
+		AppName: "tuka", UserID: "user-1", Limit: 2,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -69,7 +69,7 @@ func TestSessionCatalogPaginatesSearchesAndHidesEmptyFeishuSessions(t *testing.T
 	}
 	last := first.Items[len(first.Items)-1]
 	second, err := services.Catalog.List(context.Background(), sessioncatalog.Query{
-		AppName: "tuke", UserID: "user-1", Limit: 2,
+		AppName: "tuka", UserID: "user-1", Limit: 2,
 		After: &sessioncatalog.Cursor{UpdatedAt: last.UpdatedAt, ID: last.ID},
 	})
 	if err != nil {
@@ -79,7 +79,7 @@ func TestSessionCatalogPaginatesSearchesAndHidesEmptyFeishuSessions(t *testing.T
 		t.Fatalf("second page = %#v", second)
 	}
 	third, err := services.Catalog.List(context.Background(), sessioncatalog.Query{
-		AppName: "tuke", UserID: "user-1", Limit: 2,
+		AppName: "tuka", UserID: "user-1", Limit: 2,
 		After: &sessioncatalog.Cursor{UpdatedAt: second.Items[len(second.Items)-1].UpdatedAt, ID: second.Items[len(second.Items)-1].ID},
 	})
 	if err != nil {
@@ -114,7 +114,7 @@ func TestSessionCatalogPaginatesSearchesAndHidesEmptyFeishuSessions(t *testing.T
 	}
 
 	search, err := services.Catalog.List(context.Background(), sessioncatalog.Query{
-		AppName: "tuke", UserID: "user-1", Title: "芯片", Limit: 20,
+		AppName: "tuka", UserID: "user-1", Title: "芯片", Limit: 20,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -139,7 +139,7 @@ func TestMetadataEventPreservesConversationActivityTime(t *testing.T) {
 	createdAt := time.Date(2026, 8, 29, 12, 0, 0, 123_000_000, time.UTC)
 	created, err := services.Sessions.Create(
 		platform.WithTimeProvider(context.Background(), func() time.Time { return createdAt }),
-		&session.CreateRequest{AppName: "tuke", UserID: "owner", SessionID: "session-activity"},
+		&session.CreateRequest{AppName: "tuka", UserID: "owner", SessionID: "session-activity"},
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -155,7 +155,7 @@ func TestMetadataEventPreservesConversationActivityTime(t *testing.T) {
 
 	metadataAt := conversationAt.Add(time.Minute)
 	stored, err := services.Sessions.Get(context.Background(), &session.GetRequest{
-		AppName: "tuke", UserID: "owner", SessionID: "session-activity",
+		AppName: "tuka", UserID: "owner", SessionID: "session-activity",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -169,7 +169,7 @@ func TestMetadataEventPreservesConversationActivityTime(t *testing.T) {
 	}
 
 	updated, err := services.Sessions.Get(context.Background(), &session.GetRequest{
-		AppName: "tuke", UserID: "owner", SessionID: "session-activity",
+		AppName: "tuka", UserID: "owner", SessionID: "session-activity",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -185,7 +185,7 @@ func TestMetadataEventPreservesConversationActivityTime(t *testing.T) {
 		t.Fatalf("conversation activity state = %#v, want %d", activity, conversationAt.UnixMilli())
 	}
 	page, err := services.Catalog.List(context.Background(), sessioncatalog.Query{
-		AppName: "tuke", UserID: "owner", Limit: 10,
+		AppName: "tuka", UserID: "owner", Limit: 10,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -205,7 +205,7 @@ func TestCompactionEventPreservesConversationActivityTime(t *testing.T) {
 	createdAt := time.Date(2026, 8, 29, 12, 0, 0, 123_000_000, time.UTC)
 	created, err := services.Sessions.Create(
 		platform.WithTimeProvider(context.Background(), func() time.Time { return createdAt }),
-		&session.CreateRequest{AppName: "tuke", UserID: "owner", SessionID: "session-compaction"},
+		&session.CreateRequest{AppName: "tuka", UserID: "owner", SessionID: "session-compaction"},
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -221,7 +221,7 @@ func TestCompactionEventPreservesConversationActivityTime(t *testing.T) {
 
 	compactionAt := conversationAt.Add(time.Minute)
 	stored, err := services.Sessions.Get(context.Background(), &session.GetRequest{
-		AppName: "tuke", UserID: "owner", SessionID: "session-compaction",
+		AppName: "tuka", UserID: "owner", SessionID: "session-compaction",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -238,7 +238,7 @@ func TestCompactionEventPreservesConversationActivityTime(t *testing.T) {
 	}
 
 	updated, err := services.Sessions.Get(context.Background(), &session.GetRequest{
-		AppName: "tuke", UserID: "owner", SessionID: "session-compaction",
+		AppName: "tuka", UserID: "owner", SessionID: "session-compaction",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -251,7 +251,7 @@ func TestCompactionEventPreservesConversationActivityTime(t *testing.T) {
 		t.Fatalf("conversation activity state = %#v, want %d", activity, conversationAt.UnixMilli())
 	}
 	page, err := services.Catalog.List(context.Background(), sessioncatalog.Query{
-		AppName: "tuke", UserID: "owner", Limit: 10,
+		AppName: "tuka", UserID: "owner", Limit: 10,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -269,7 +269,7 @@ func TestPersistentSessionServicePersistsTranscriptions(t *testing.T) {
 	defer func() { _ = services.Close() }()
 
 	created, err := services.Sessions.Create(context.Background(), &session.CreateRequest{
-		AppName: "tuke", UserID: "owner", SessionID: "session-transcriptions",
+		AppName: "tuka", UserID: "owner", SessionID: "session-transcriptions",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -283,7 +283,7 @@ func TestPersistentSessionServicePersistsTranscriptions(t *testing.T) {
 	}
 
 	stored, err := services.Sessions.Get(context.Background(), &session.GetRequest{
-		AppName: "tuke", UserID: "owner", SessionID: "session-transcriptions",
+		AppName: "tuka", UserID: "owner", SessionID: "session-transcriptions",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -309,14 +309,14 @@ func TestPersistentSessionServiceReportsErrNotFound(t *testing.T) {
 	defer func() { _ = services.Close() }()
 
 	_, err = services.Sessions.Get(context.Background(), &session.GetRequest{
-		AppName: "tuke", UserID: "owner", SessionID: "does-not-exist",
+		AppName: "tuka", UserID: "owner", SessionID: "does-not-exist",
 	})
 	if !errors.Is(err, session.ErrNotFound) {
 		t.Fatalf("Get missing session err = %v, want session.ErrNotFound", err)
 	}
 
 	created, err := services.Sessions.Create(context.Background(), &session.CreateRequest{
-		AppName: "tuke", UserID: "owner", SessionID: "existing-session",
+		AppName: "tuka", UserID: "owner", SessionID: "existing-session",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -324,7 +324,7 @@ func TestPersistentSessionServiceReportsErrNotFound(t *testing.T) {
 	event := session.NewEvent(context.Background(), "late-append")
 	event.Author = "user"
 	if err := services.Sessions.Delete(context.Background(), &session.DeleteRequest{
-		AppName: "tuke", UserID: "owner", SessionID: "existing-session",
+		AppName: "tuka", UserID: "owner", SessionID: "existing-session",
 	}); err != nil {
 		t.Fatal(err)
 	}

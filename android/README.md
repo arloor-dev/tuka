@@ -4,7 +4,7 @@ Tuka Monorepo 的纯原生 Android 客户端（Kotlin + Jetpack Compose，原 `s
 
 ## 关键点
 
-- `prod` flavor：`com.anonymous.stocknative`（正式包名，保持覆盖安装兼容）。
+- `prod` flavor：`com.arloor.tuka`（正式包名，与桌面端 Bundle ID 对齐）。
 - AI 助手连接目标由用户在 App 内手动添加或通过 `tuka://connect` 配对，由 App 直连对应 `tukad`；APK 不内置任何守护进程密钥。
 - 移动端接口（登录、自选股、人气榜、更新检查）由同仓 [`android-bff/`](../android-bff/README.md) 提供。
 - **实时行情请求内置在 Android 端**，直接访问东方财富、腾讯或新浪公开接口，不经过后端。
@@ -29,7 +29,7 @@ npm run android:debug:device
 
 1. 执行 `installProdDebug`
 2. 自动检测在线 Android 设备
-3. 安装后自动拉起 App（`com.anonymous.stocknative.debug`）
+3. 安装后自动拉起 App（`com.arloor.tuka.debug`）
 
 如果连接了多台设备，可先设置 `ANDROID_SERIAL` 指定目标设备。
 

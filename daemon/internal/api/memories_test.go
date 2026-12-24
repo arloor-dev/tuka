@@ -96,7 +96,7 @@ func TestMemorySnapshotHiddenInDetails(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := created.SessionID
-	stored, err := sessions.Get(ctx, &session.GetRequest{AppName: "tuke", UserID: "alice", SessionID: id})
+	stored, err := sessions.Get(ctx, &session.GetRequest{AppName: "tuka", UserID: "alice", SessionID: id})
 	if err != nil {
 		t.Fatal(err)
 	}

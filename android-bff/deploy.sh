@@ -7,7 +7,7 @@ cd "$(dirname "$0")"
 IMAGE=${IMAGE:-quay.io/arloor/app:tuka-android-bff}
 BUILDER=${BUILDER:-cache-builder}
 REMOTE=${REMOTE:-root@ttl.arloor.com}
-COMPOSE_FILE=${COMPOSE_FILE:-/opt/stock-stack/compose.yaml}
+COMPOSE_FILE=${COMPOSE_FILE:-/opt/tuka-stack/compose.yaml}
 COMPOSE_SERVICE=${COMPOSE_SERVICE:-android-bff}
 TARGET_TRIPLE=x86_64-unknown-linux-gnu
 

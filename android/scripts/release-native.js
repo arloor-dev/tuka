@@ -419,9 +419,8 @@ function verifyBuildConfigHasNoDaemonToken() {
     "prod",
     "release",
     "com",
-    "anonymous",
-    "stocknative",
-    "nativeapp",
+    "arloor",
+    "tuka",
     "BuildConfig.java",
   );
   if (!fs.existsSync(buildConfigPath)) {
@@ -512,6 +511,7 @@ function verifyApkHasNoForbiddenSecrets(apkFilePath) {
     "TUKA_DEFAULT_TOKEN",
     "TUKA_DEFAULT_URL",
     "https://tuke.arloor.com/tuka",
+    "https://tuka.arloor.com/tuka",
   ];
   let totalBytes = 0;
   for (const entry of dexEntries) {

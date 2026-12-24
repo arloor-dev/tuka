@@ -4,7 +4,7 @@ Android 先将附件上传到选中的 Tuka 目标，再用 SSE 发送消息并�
 
 ## 目标与接口路径
 
-`AgentScreen` → `AgentViewModel` → `AgentRepository`（OkHttp）。[TukaTargetStore](../app/src/main/java/com/anonymous/stocknative/nativeapp/core/agent/TukaTargetStore.kt) 管理用户配置的目标与当前选择。下文的路径均相对于当前 `TukaTarget.baseUrl`。
+`AgentScreen` → `AgentViewModel` → `AgentRepository`（OkHttp）。[TukaTargetStore](../app/src/main/java/com/arloor/tuka/core/agent/TukaTargetStore.kt) 管理用户配置的目标与当前选择。下文的路径均相对于当前 `TukaTarget.baseUrl`。
 
 | 目标 | `baseUrl` | 请求如何到达 `tukad` |
 | --- | --- | --- |
@@ -14,9 +14,9 @@ Android 先将附件上传到选中的 Tuka 目标，再用 SSE 发送消息并�
 
 实现入口：
 
-- [AgentRepository.kt](../app/src/main/java/com/anonymous/stocknative/nativeapp/core/agent/AgentRepository.kt)
-- [AgentViewModel.kt](../app/src/main/java/com/anonymous/stocknative/nativeapp/feature/agent/AgentViewModel.kt)
-- [AgentStreamService.kt](../app/src/main/java/com/anonymous/stocknative/nativeapp/core/agent/AgentStreamService.kt)
+- [AgentRepository.kt](../app/src/main/java/com/arloor/tuka/core/agent/AgentRepository.kt)
+- [AgentViewModel.kt](../app/src/main/java/com/arloor/tuka/feature/agent/AgentViewModel.kt)
+- [AgentStreamService.kt](../app/src/main/java/com/arloor/tuka/core/agent/AgentStreamService.kt)
 
 ## 发送一轮
 

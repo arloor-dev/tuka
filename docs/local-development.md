@@ -265,13 +265,13 @@ sdk.dir=C\:\\Users\\<user>\\AppData\\Local\\Android\\Sdk
 
 ### 构建与安装调试
 
-默认配置指向线上 BFF（`API_BASE_URL=https://tuke.arloor.com/mobile-api`）。在仓库根目录执行：
+默认配置指向线上 BFF（`API_BASE_URL=https://tuka.arloor.com/mobile-api`）。在仓库根目录执行：
 
 ```bash
 # 构建 prod debug APK
 npm run android:build:prod:debug
 
-# 构建并安装到已连接真机（或模拟器），自动拉起 com.anonymous.stocknative.debug
+# 构建并安装到已连接真机（或模拟器），自动拉起 com.arloor.tuka.debug
 npm run android:debug:device
 ```
 

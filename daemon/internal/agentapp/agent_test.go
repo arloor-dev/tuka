@@ -145,7 +145,7 @@ func TestRunCompletesWhenLastModelEventIsPartial(t *testing.T) {
 		t.Fatal(err)
 	}
 	run, err := runner.New(runner.Config{
-		AppName: "tuke-test", Agent: agentValue,
+		AppName: "tuka-test", Agent: agentValue,
 		SessionService: session.InMemoryService(), AutoCreateSession: true,
 	})
 	if err != nil {
@@ -194,7 +194,7 @@ func TestSystemInstructionStaysStableAcrossToolLoop(t *testing.T) {
 		t.Fatal(err)
 	}
 	run, err := runner.New(runner.Config{
-		AppName: "tuke-test", Agent: agentValue,
+		AppName: "tuka-test", Agent: agentValue,
 		SessionService: session.InMemoryService(), AutoCreateSession: true,
 	})
 	if err != nil {
@@ -272,7 +272,7 @@ func TestCalendarContextFreezesPerSessionAcrossMidnightAndNextDayTurns(t *testin
 	}
 	sessions := session.InMemoryService()
 	run, err := runner.New(runner.Config{
-		AppName: "tuke-test", Agent: agentValue,
+		AppName: "tuka-test", Agent: agentValue,
 		SessionService: sessions, AutoCreateSession: true,
 	})
 	if err != nil {
@@ -318,14 +318,14 @@ func TestCalendarContextFreezesPerSessionAcrossMidnightAndNextDayTurns(t *testin
 	if !strings.HasSuffix(strings.TrimSpace(instructions[3]), day3) {
 		t.Fatalf("session-b did not freeze its own initial calendar %q: %q", day3, instructions[3])
 	}
-	storedA, err := sessions.Get(context.Background(), &session.GetRequest{AppName: "tuke-test", UserID: "user", SessionID: "session-a"})
+	storedA, err := sessions.Get(context.Background(), &session.GetRequest{AppName: "tuka-test", UserID: "user", SessionID: "session-a"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got, err := storedA.Session.State().Get(calendarContextStateKey); err != nil || got != day1 {
 		t.Fatalf("session-a state[%q] = %#v (err=%v), want %q", calendarContextStateKey, got, err, day1)
 	}
-	storedB, err := sessions.Get(context.Background(), &session.GetRequest{AppName: "tuke-test", UserID: "user", SessionID: "session-b"})
+	storedB, err := sessions.Get(context.Background(), &session.GetRequest{AppName: "tuka-test", UserID: "user", SessionID: "session-b"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -413,7 +413,7 @@ func TestStructuredToolFailureContinuesToolLoop(t *testing.T) {
 		t.Fatal(err)
 	}
 	run, err := runner.New(runner.Config{
-		AppName: "tuke-test", Agent: agentValue,
+		AppName: "tuka-test", Agent: agentValue,
 		SessionService: session.InMemoryService(), AutoCreateSession: true,
 	})
 	if err != nil {

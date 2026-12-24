@@ -8,7 +8,7 @@ cd "$(dirname "$0")"
 
 IMAGE=${IMAGE:-docker.io/arloor/app:tuka-web}
 REMOTE=${REMOTE:-root@ttl.arloor.com}
-COMPOSE_FILE=${COMPOSE_FILE:-/opt/stock-stack/compose.yaml}
+COMPOSE_FILE=${COMPOSE_FILE:-/opt/tuka-stack/compose.yaml}
 COMPOSE_SERVICE=${COMPOSE_SERVICE:-web}
 STAGE_DIR=${STAGE_DIR:-"$HOME/build/tuka-web-image"}
 REMOTE_STAGE=${REMOTE_STAGE:-/tmp/tuka-web-image}

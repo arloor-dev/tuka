@@ -4,15 +4,15 @@
     {
       "type": "lldb",
       "request": "launch",
-      "name": "Debug stock-mobile-api",
+      "name": "Debug android-bff",
       "cargo": {
         "args": [
           "build",
           "--bin",
-          "stock-api"
+          "android-bff"
         ],
         "filter": {
-          "name": "stock-api",
+          "name": "android-bff",
           "kind": "bin"
         }
       },

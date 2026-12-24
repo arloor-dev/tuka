@@ -131,13 +131,13 @@ impl HttpClient for ReqwestHttpClient {
                 }
                 let mut has_user_header = false;
                 for (name, value) in &parts.headers {
-                    if name.as_str().eq_ignore_ascii_case("x-tuke-user-id") {
+                    if name.as_str().eq_ignore_ascii_case("x-tuka-user-id") {
                         has_user_header = true;
                     }
                     builder = builder.header(name.as_str(), value.as_bytes());
                 }
                 if loopback && !has_user_header {
-                    builder = builder.header("X-Tuke-User-ID", "local");
+                    builder = builder.header("X-Tuka-User-ID", "local");
                 }
                 if !body_bytes.is_empty() {
                     builder = builder.body(body_bytes);
@@ -236,8 +236,8 @@ mod tests {
         assert!(
             received_req
                 .to_ascii_lowercase()
-                .contains("x-tuke-user-id: local"),
-            "expected X-Tuke-User-ID header, got: {received_req}"
+                .contains("x-tuka-user-id: local"),
+            "expected X-Tuka-User-ID header, got: {received_req}"
         );
     }
 

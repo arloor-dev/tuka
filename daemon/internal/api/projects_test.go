@@ -50,7 +50,7 @@ func TestProjectRunSnapshotAndOwnership(t *testing.T) {
 	if response.Code != 200 {
 		t.Fatalf("run: %d %s", response.Code, response.Body.String())
 	}
-	list, err := sessions.List(ctx, &session.ListRequest{AppName: "tuke", UserID: "test-user"})
+	list, err := sessions.List(ctx, &session.ListRequest{AppName: "tuka", UserID: "test-user"})
 	if err != nil || len(list.Sessions) != 1 {
 		t.Fatalf("sessions: %v %v", list, err)
 	}
@@ -196,14 +196,14 @@ func TestNewSessionWorkspaceAvailableImmediatelyOnSessionSSEEvent(t *testing.T) 
 
 	service := session.InMemoryService()
 	adkRunner, err := runner.New(runner.Config{
-		AppName: "tuke", Agent: slowAgent, SessionService: service, AutoCreateSession: true,
+		AppName: "tuka", Agent: slowAgent, SessionService: service, AutoCreateSession: true,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	srv, err := NewServer(Config{
-		AppName: "tuke", AgentName: "slow-race-agent",
+		AppName: "tuka", AgentName: "slow-race-agent",
 		Runner: adkRunner, Sessions: service, Projects: store, WorkspaceDir: root,
 		InternalAPIKey: testInternalAPIKey,
 	})

@@ -17,7 +17,7 @@ func TestSpanKindProcessorUsesCanonicalRunIdentityAttributesOnly(t *testing.T) {
 	defer func() { _ = provider.Shutdown(context.Background()) }()
 
 	ctx := ContextWithRunInfo(context.Background(), RunInfo{
-		AppName: "tuke", AgentName: "agent-a", UserID: "user-a",
+		AppName: "tuka", AgentName: "agent-a", UserID: "user-a",
 		SessionID: "session-a", System: "deepseek",
 	})
 	_, span := provider.Tracer("test").Start(ctx, "generate_content test")
@@ -28,7 +28,7 @@ func TestSpanKindProcessorUsesCanonicalRunIdentityAttributesOnly(t *testing.T) {
 		t.Fatalf("ended spans = %d, want 1", len(spans))
 	}
 	attrs := spanAttributes(spans[0].Attributes())
-	assertStringAttribute(t, attrs, "gen_ai.app.name", "tuke")
+	assertStringAttribute(t, attrs, "gen_ai.app.name", "tuka")
 	assertStringAttribute(t, attrs, "gen_ai.agent.name", "agent-a")
 	assertStringAttribute(t, attrs, "gen_ai.user.id", "user-a")
 	assertStringAttribute(t, attrs, "gen_ai.session.id", "session-a")

@@ -19,7 +19,7 @@ import (
 	"google.golang.org/genai"
 )
 
-const interruptedTestAgent = "tuke_general_agent"
+const interruptedTestAgent = "tuka_general_agent"
 
 type interruptedFixture struct {
 	t        *testing.T

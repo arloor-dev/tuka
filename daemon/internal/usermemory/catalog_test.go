@@ -20,7 +20,7 @@ func TestCatalogDiscoveryAndPaginationThroughRunner(t *testing.T) {
 	ctx := context.Background()
 	s, _ := newFixture(t)
 	for i, name := range []string{"notes/a-testing.md", "notes/b-storage.md"} {
-		content := fmt.Sprintf("---\nname: 项目约定%d\nsummary: Tuke 的测试与存储约定\ncategory: project\nscope: tuke\n---\nDETAIL_CANARY_%d", i, i)
+		content := fmt.Sprintf("---\nname: 项目约定%d\nsummary: Tuka 的测试与存储约定\ncategory: project\nscope: tuka\n---\nDETAIL_CANARY_%d", i, i)
 		if _, err := s.Write(ctx, "alice", name, content, "", nil); err != nil {
 			t.Fatal(err)
 		}
@@ -72,7 +72,7 @@ func TestCatalogDiscoveryAndPaginationThroughRunner(t *testing.T) {
 		if len(pair) != 2 || pair[0] != pair[1] {
 			t.Fatalf("snapshot not reused through tool loop: %d", len(pair))
 		}
-		if !strings.Contains(pair[0], "notes/a-testing.md") || !strings.Contains(pair[0], "[project; tuke]") || strings.Contains(pair[0], "DETAIL_CANARY") {
+		if !strings.Contains(pair[0], "notes/a-testing.md") || !strings.Contains(pair[0], "[project; tuka]") || strings.Contains(pair[0], "DETAIL_CANARY") {
 			t.Fatalf("catalog missing or project body eagerly loaded: %s", pair[0])
 		}
 		snapshots = append(snapshots, pair[0])

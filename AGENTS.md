@@ -61,7 +61,7 @@ Android BFF (android-bff/)
 - 修改 `daemon/` 的 HTTP/SSE 接口或事件格式时，需同步核对 `desktop/`、`web/app/lib/tuka-client.ts` 与 `android/app/src/main/java/.../core/agent/`。
 - **三端执行过程渲染差异为刻意设计**：Desktop 按 `part` 粒度严格时序交错渲染，Web 与 Android 按 `event` 粒度通过 `aggregateTurnParts` 将单轮思考/工具汇总到正文上方（详见 [`docs/architecture.md#5-三端时间线与执行过程渲染差异刻意为之`](docs/architecture.md#5-三端时间线与执行过程渲染差异刻意为之)），非必要勿强行抹平。
 - 修改 `android-bff/` 的 `/api/mobile/*` 契约时，需同步核对 `android/app/src/main/java/.../core/network/MobileApiService.kt`。
-- 保持 `android/` 的 `applicationId = "com.anonymous.stocknative"`（prod）与签名策略不变，确保已有手机可覆盖安装。
+- 保持 `android/` 的 `applicationId = "com.arloor.tuka"`（prod）与签名策略稳定。
 
 ---
 
@@ -106,8 +106,8 @@ Android 端到端真机/模拟器测试规范见 [`android/references/android-ap
   - 必须在 WSL Debian **原生文件系统**（如 `~/build/...`）构建，**禁止**直接在 `/mnt/*` 路径执行 `docker buildx` 或 `cargo build`。
   - 使用 Buildx 推送镜像的脚本统一使用 `cache-builder`（`docker-container` driver + `--network host` + 继承 `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`），缓存固定为 `<image>-buildcache`（默认 `type=registry,mode=max`；`tukad` 配合 BuildKit cache mount 默认使用 `CACHE_MODE=inline` 避免双倍上传）。
 - **服务镜像与部署脚本**：
-  - Web：[`web/deploy.sh`](web/deploy.sh) → 本机编译并传输镜像或构建产物（`docker.io/arloor/app:tuka-web` 为镜像标签，不走仓库推拉）→ 更新 `root@ttl.arloor.com:/opt/stock-stack/compose.yaml` 的 `web` 服务
-  - Android BFF：[`android-bff/deploy.sh`](android-bff/deploy.sh) → `quay.io/arloor/app:tuka-android-bff` → 更新 `root@ttl.arloor.com:/opt/stock-stack/compose.yaml` 的 `android-bff` 服务（`RN_RELEASE_REPO_NAME=tuka`）
+  - Web：[`web/deploy.sh`](web/deploy.sh) → 本机编译并传输镜像或构建产物（`docker.io/arloor/app:tuka-web` 为镜像标签，不走仓库推拉）→ 更新 `root@ttl.arloor.com:/opt/tuka-stack/compose.yaml` 的 `web` 服务
+  - Android BFF：[`android-bff/deploy.sh`](android-bff/deploy.sh) → `quay.io/arloor/app:tuka-android-bff` → 更新 `root@ttl.arloor.com:/opt/tuka-stack/compose.yaml` 的 `android-bff` 服务（`RN_RELEASE_REPO_NAME=tuka`）
   - Android 正式发版：`npm run release:apk` → 递增 `android/version.properties` 的 `versionCode`（`versionName` 来自 `desktop/Cargo.toml`）→ 构建 `assembleProdRelease` → 打 tag `vX.Y.Z+android.code.N` 并推送至 `arloor-dev/tuka` → 创建 GitHub Release 上传 `release.apk`
   - Desktop 自包含打包：`./scripts/bundle-macos.sh` / `.\scripts\bundle-windows.ps1`
   - 三端 SemVer 共用 `desktop/Cargo.toml`。标签为 `vX.Y.Z+macos`、`vX.Y.Z+windows`、`vX.Y.Z+android.code.N`。桌面端默认补发当前版本的缺失平台标签，`--bump` 或 `--version` 可更新共享版本；Android 默认只递增 `versionCode`，用 `--bump-version` 同时递增共享版本。macOS 通过本机 `npm run release:macos` 打包签名并调用 `gh release` 发布，不走 GitHub Actions（workflow 已禁用为 `.github/workflows/release-macos.yml.disabled`）。Windows 仅通过本机 `npm run release:windows` 用 Inno Setup 生成安装包并发布，不走 GitHub Actions

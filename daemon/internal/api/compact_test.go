@@ -110,7 +110,7 @@ func TestManualCompactionLifecycleAndGuards(t *testing.T) {
 	}
 
 	// Empty session cannot be compacted.
-	created, err := services.Sessions.Create(ctx, &session.CreateRequest{AppName: "tuke", UserID: "owner", SessionID: "chat"})
+	created, err := services.Sessions.Create(ctx, &session.CreateRequest{AppName: "tuka", UserID: "owner", SessionID: "chat"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,7 +137,7 @@ func TestManualCompactionLifecycleAndGuards(t *testing.T) {
 	guard := services.Sessions.(interface {
 		AcquireRun(string, string, string, context.CancelFunc) (func(), bool)
 	})
-	release, ok := guard.AcquireRun("tuke", "owner", "chat", func() {})
+	release, ok := guard.AcquireRun("tuka", "owner", "chat", func() {})
 	if !ok {
 		t.Fatal("acquire run")
 	}
@@ -311,7 +311,7 @@ func TestManualCompactionCanBeCancelled(t *testing.T) {
 		c.SessionLookup = services.Catalog
 		c.ManualCompaction = compactor
 	})
-	created, err := services.Sessions.Create(ctx, &session.CreateRequest{AppName: "tuke", UserID: "owner", SessionID: "chat"})
+	created, err := services.Sessions.Create(ctx, &session.CreateRequest{AppName: "tuka", UserID: "owner", SessionID: "chat"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -348,7 +348,7 @@ func TestManualCompactionCanBeCancelled(t *testing.T) {
 	if server.sessionRunning("owner", "chat") {
 		t.Fatal("cancelled manual compaction did not stop in time")
 	}
-	stored, err := services.Sessions.Get(ctx, &session.GetRequest{AppName: "tuke", UserID: "owner", SessionID: "chat"})
+	stored, err := services.Sessions.Get(ctx, &session.GetRequest{AppName: "tuka", UserID: "owner", SessionID: "chat"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -379,7 +379,7 @@ func TestManualCompactionRejectsNonShrinkingCheckpoints(t *testing.T) {
 			}
 			defer services.Close()
 			svc := services.Sessions
-			created, err := svc.Create(ctx, &session.CreateRequest{AppName: "tuke", UserID: "owner", SessionID: "chat"})
+			created, err := svc.Create(ctx, &session.CreateRequest{AppName: "tuka", UserID: "owner", SessionID: "chat"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -428,7 +428,7 @@ func TestManualCompactionRejectsNonShrinkingCheckpoints(t *testing.T) {
 			if tt.fail && !strings.Contains(last.Message, "手动压缩") {
 				t.Fatalf("wrong failure message: %s", last.Message)
 			}
-			stored, err := svc.Get(ctx, &session.GetRequest{AppName: "tuke", UserID: "owner", SessionID: "chat"})
+			stored, err := svc.Get(ctx, &session.GetRequest{AppName: "tuka", UserID: "owner", SessionID: "chat"})
 			if err != nil {
 				t.Fatal(err)
 			}

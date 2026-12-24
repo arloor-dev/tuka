@@ -56,7 +56,7 @@ import {
 import "./agent.css";
 
 export const meta: MetaFunction = () => [
-  { title: "设置 | Tuka Stock" },
+  { title: "设置 | Tuka" },
   {
     name: "description",
     content: "管理 Tuka 连接目标、AI 助手默认模型、长期记忆、定时任务和飞书绑定。",

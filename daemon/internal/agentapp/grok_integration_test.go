@@ -18,8 +18,8 @@ import (
 )
 
 func TestLiveGrokAgentLoopKeepsResponseBodiesIndependent(t *testing.T) {
-	if os.Getenv("TUKE_RUN_GROK_INTEGRATION") != "1" {
-		t.Skip("set TUKE_RUN_GROK_INTEGRATION=1 to run the paid Grok agent-loop gate")
+	if os.Getenv("TUKA_RUN_GROK_INTEGRATION") != "1" {
+		t.Skip("set TUKA_RUN_GROK_INTEGRATION=1 to run the paid Grok agent-loop gate")
 	}
 	key := strings.TrimSpace(os.Getenv("GROK_API_KEY"))
 	if key == "" {
@@ -46,7 +46,7 @@ func TestLiveGrokAgentLoopKeepsResponseBodiesIndependent(t *testing.T) {
 	}
 	sessions := session.InMemoryService()
 	run, err := runner.New(runner.Config{
-		AppName: "tuke-grok-integration", Agent: root,
+		AppName: "tuka-grok-integration", Agent: root,
 		SessionService: sessions, AutoCreateSession: true,
 	})
 	if err != nil {
@@ -111,7 +111,7 @@ func TestLiveGrokAgentLoopKeepsResponseBodiesIndependent(t *testing.T) {
 		t.Fatalf("second response round = text %q, tools %d, finals %d", second.text.String(), second.toolCalls, second.finalEvents)
 	}
 	stored, err := sessions.Get(context.Background(), &session.GetRequest{
-		AppName: "tuke-grok-integration", UserID: "integration-user", SessionID: "integration-session",
+		AppName: "tuka-grok-integration", UserID: "integration-user", SessionID: "integration-session",
 	})
 	if err != nil {
 		t.Fatal(err)

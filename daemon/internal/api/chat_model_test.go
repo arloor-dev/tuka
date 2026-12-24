@@ -112,12 +112,12 @@ func TestChatModelSwitchEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	run, err := runner.New(runner.Config{AppName: "tuke", Agent: root, SessionService: counted, PluginConfig: runner.PluginConfig{Plugins: []*plugin.Plugin{restore}}})
+	run, err := runner.New(runner.Config{AppName: "tuka", Agent: root, SessionService: counted, PluginConfig: runner.PluginConfig{Plugins: []*plugin.Plugin{restore}}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	server, err := NewServer(Config{
-		AppName: "tuke", RunnerRestoresWork: true, Sessions: &countedRunSessions{countingSessionService: counted}, InternalAPIKey: testInternalAPIKey, DefaultModel: "openai",
+		AppName: "tuka", RunnerRestoresWork: true, Sessions: &countedRunSessions{countingSessionService: counted}, InternalAPIKey: testInternalAPIKey, DefaultModel: "openai",
 		Runtimes: map[string]ModelRuntime{"openai": {Runner: run, MainLLM: bridge}},
 	})
 	if err != nil {
@@ -164,7 +164,7 @@ func TestChatModelSwitchEndToEnd(t *testing.T) {
 			t.Fatalf("history calls full=%d tail1=%d tail64=%d", counted.fullCalls.Load(), counted.oneCalls.Load(), counted.repairCalls.Load())
 		}
 		if tc.want == "" {
-			stored, getErr := sessions.Get(t.Context(), &session.GetRequest{AppName: "tuke", UserID: "user", SessionID: sid})
+			stored, getErr := sessions.Get(t.Context(), &session.GetRequest{AppName: "tuka", UserID: "user", SessionID: sid})
 			if getErr != nil {
 				t.Fatal(getErr)
 			}
@@ -311,11 +311,11 @@ func TestResponsesSwitchChecksReplayedImagesBeforeCommit(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer services.Close()
-			run, err := runner.New(runner.Config{AppName: "tuke", Agent: root, SessionService: services.Sessions})
+			run, err := runner.New(runner.Config{AppName: "tuka", Agent: root, SessionService: services.Sessions})
 			if err != nil {
 				t.Fatal(err)
 			}
-			server, err := NewServer(Config{AppName: "tuke", Sessions: services.Sessions, InternalAPIKey: testInternalAPIKey, DefaultModel: profile.ID,
+			server, err := NewServer(Config{AppName: "tuka", Sessions: services.Sessions, InternalAPIKey: testInternalAPIKey, DefaultModel: profile.ID,
 				Runtimes: map[string]ModelRuntime{profile.ID: {Runner: run, MainLLM: bridge}}})
 			if err != nil {
 				t.Fatal(err)

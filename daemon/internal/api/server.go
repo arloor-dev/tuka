@@ -52,7 +52,7 @@ import (
 )
 
 const (
-	defaultUserHeader          = "X-Tuke-User-ID"
+	defaultUserHeader          = "X-Tuka-User-ID"
 	sessionLoadRequestIDHeader = "X-Tuka-Session-Load-ID"
 	slowSessionLoad            = 200 * time.Millisecond
 	sessionTitleKey            = "title"

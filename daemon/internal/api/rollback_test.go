@@ -22,7 +22,7 @@ func TestRollbackEndpointOwnershipBusyAndReplay(t *testing.T) {
 	}
 	defer func() { _ = services.Close() }()
 	server, _ := testServer(t, func(c *Config) { c.Sessions = services.Sessions; c.SessionLookup = services.Catalog })
-	created, err := services.Sessions.Create(ctx, &session.CreateRequest{AppName: "tuke", UserID: "owner", SessionID: "chat"})
+	created, err := services.Sessions.Create(ctx, &session.CreateRequest{AppName: "tuka", UserID: "owner", SessionID: "chat"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,7 +79,7 @@ func TestRollbackCancelsActiveRunAndWaitsForCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = services.Close() }()
-	_, err = services.Sessions.Create(ctx, &session.CreateRequest{AppName: "tuke", UserID: "owner", SessionID: "chat"})
+	_, err = services.Sessions.Create(ctx, &session.CreateRequest{AppName: "tuka", UserID: "owner", SessionID: "chat"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,7 +101,7 @@ func TestRollbackCancelsActiveRunAndWaitsForCleanup(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("run did not start")
 	}
-	stored, err := services.Sessions.Get(ctx, &session.GetRequest{AppName: "tuke", UserID: "owner", SessionID: "chat"})
+	stored, err := services.Sessions.Get(ctx, &session.GetRequest{AppName: "tuka", UserID: "owner", SessionID: "chat"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +136,7 @@ func TestRollbackCancelsActiveRunAndWaitsForCleanup(t *testing.T) {
 	default:
 	}
 	// While cleanup is pending, history and the session turn lock still exist.
-	stored, err = services.Sessions.Get(ctx, &session.GetRequest{AppName: "tuke", UserID: "owner", SessionID: "chat"})
+	stored, err = services.Sessions.Get(ctx, &session.GetRequest{AppName: "tuka", UserID: "owner", SessionID: "chat"})
 	if err != nil || stored.Session.Events().Len() == 0 {
 		t.Fatalf("history removed before cleanup: %v", err)
 	}
@@ -150,7 +150,7 @@ func TestRollbackCancelsActiveRunAndWaitsForCleanup(t *testing.T) {
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `"events":[]`) || !strings.Contains(w.Body.String(), `"running":false`) {
 		t.Fatalf("rollback response: %d %s", w.Code, w.Body.String())
 	}
-	stored, err = services.Sessions.Get(ctx, &session.GetRequest{AppName: "tuke", UserID: "owner", SessionID: "chat"})
+	stored, err = services.Sessions.Get(ctx, &session.GetRequest{AppName: "tuka", UserID: "owner", SessionID: "chat"})
 	if err != nil || stored.Session.Events().Len() != 0 {
 		t.Fatalf("history survived: %v", err)
 	}

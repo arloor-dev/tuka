@@ -22,7 +22,7 @@ Android App（android/app/）
 
 要点：
 
-1. **移动端协议以 `android-bff/` 为准**：`/api/mobile/*` 的字段、鉴权、路径约定以 `android-bff/` 的 Rust 实现为参考。修改共享接口时需同步检查 Android 调用方（`app/src/main/java/com/anonymous/stocknative/nativeapp/core/network/MobileApiService.kt`）。
+1. **移动端协议以 `android-bff/` 为准**：`/api/mobile/*` 的字段、鉴权、路径约定以 `android-bff/` 的 Rust 实现为参考。修改共享接口时需同步检查 Android 调用方（`app/src/main/java/com/arloor/tuka/core/network/MobileApiService.kt`）。
 2. **实时行情例外**：App 内置实时行情请求（东方财富/新浪/腾讯公开接口），不调用后端 `/api/mobile/realtime`。
 
 相关文档：

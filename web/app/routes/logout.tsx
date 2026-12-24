@@ -5,7 +5,7 @@ import { getSession, destroySession } from "../lib/sessions.server";
 import type { Route } from "./+types/logout";
 
 export const meta: MetaFunction = () => [
-  { title: "退出登录 | Tuka Stock" },
+  { title: "退出登录 | Tuka" },
 ];
 
 export async function action({ request }: Route.ActionArgs) {

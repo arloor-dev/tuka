@@ -99,7 +99,7 @@ func TestSetupExportsToAPMPlusEndpoint(t *testing.T) {
 		}
 		return
 	}
-	// Start with ADK's new default; Setup must retain Tuke's existing format.
+	// Start with ADK's new default; Setup must retain Tuka's existing format.
 	t.Setenv(envADKSchema, "otel_semconv_1_44")
 	previousTracer, previousMeter := otel.GetTracerProvider(), otel.GetMeterProvider()
 	t.Cleanup(func() {

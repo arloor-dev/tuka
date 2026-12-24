@@ -254,7 +254,7 @@ func TestRunSSERewritesTitleWhileLongRunIsStillInProgress(t *testing.T) {
 		t.Fatal(err)
 	}
 	adkRunner, err := runner.New(runner.Config{
-		AppName: "tuke", Agent: slowAgent, SessionService: services.Sessions, AutoCreateSession: true,
+		AppName: "tuka", Agent: slowAgent, SessionService: services.Sessions, AutoCreateSession: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -265,7 +265,7 @@ func TestRunSSERewritesTitleWhileLongRunIsStillInProgress(t *testing.T) {
 
 	fakeTitle := &titleFixtureModel{text: "浏览器订单排查任务"}
 	server, err := NewServer(Config{
-		AppName:        "tuke",
+		AppName:        "tuka",
 		Runner:         adkRunner,
 		Sessions:       services.Sessions,
 		InternalAPIKey: testInternalAPIKey,

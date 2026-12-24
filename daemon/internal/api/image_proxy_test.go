@@ -131,7 +131,7 @@ func TestSessionDetailIncludesOnlyReferencedCachedRemoteImageDimensions(t *testi
 	server, sessions := testServer(t, func(cfg *Config) { cfg.Images = cache })
 	ctx := context.Background()
 	created, err := sessions.Create(ctx, &session.CreateRequest{
-		AppName: "tuke", UserID: "test-user", SessionID: "image-dimensions",
+		AppName: "tuka", UserID: "test-user", SessionID: "image-dimensions",
 	})
 	if err != nil {
 		t.Fatal(err)

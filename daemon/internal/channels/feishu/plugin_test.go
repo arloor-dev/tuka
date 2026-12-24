@@ -130,7 +130,7 @@ func newAnswerRunner(t *testing.T, service session.Service, provider, answer str
 		t.Fatal(err)
 	}
 	adkRunner, err := runner.New(runner.Config{
-		AppName: "tuke", Agent: fakeAgent, SessionService: service, AutoCreateSession: true,
+		AppName: "tuka", Agent: fakeAgent, SessionService: service, AutoCreateSession: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -146,7 +146,7 @@ func TestStreamAgentMirrorsEventsToRunObserver(t *testing.T) {
 	var lifecycle []string
 	plugin := &Plugin{
 		cfg: Config{
-			AppName:  "tuke",
+			AppName:  "tuka",
 			Sessions: service,
 			Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
 		},
@@ -174,12 +174,12 @@ func TestStreamAgentMirrorsEventsToRunObserver(t *testing.T) {
 			}
 	})
 	created, err := service.Create(t.Context(), &session.CreateRequest{
-		AppName: "tuke", UserID: "owner", SessionID: "feishu-live", State: map[string]any{"source": "feishu"},
+		AppName: "tuka", UserID: "owner", SessionID: "feishu-live", State: map[string]any{"source": "feishu"},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	turn, err := tukaruntime.BeginChannelRun(t.Context(), service, "tuke", "owner", created.Session)
+	turn, err := tukaruntime.BeginChannelRun(t.Context(), service, "tuka", "owner", created.Session)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -288,13 +288,13 @@ func TestRunAgentSplitsFormalModelResponsesWithoutDuplicatingCanonicalEvents(t *
 		t.Fatal(err)
 	}
 	adkRunner, err := runner.New(runner.Config{
-		AppName: "tuke", Agent: fakeAgent, SessionService: service, AutoCreateSession: true,
+		AppName: "tuka", Agent: fakeAgent, SessionService: service, AutoCreateSession: true,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	plugin := &Plugin{cfg: Config{
-		AppName: "tuke", Runtimes: testModelRuntimes(adkRunner, "deepseek"), DefaultModel: "deepseek", Sessions: service,
+		AppName: "tuka", Runtimes: testModelRuntimes(adkRunner, "deepseek"), DefaultModel: "deepseek", Sessions: service,
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}}
 	message := &channeltypes.NormalizedMessage{
@@ -331,7 +331,7 @@ func TestRunAgentSplitsFormalModelResponsesWithoutDuplicatingCanonicalEvents(t *
 	}
 
 	userID := scopeForMessage(message).userID
-	listed, err := service.List(context.Background(), &session.ListRequest{AppName: "tuke", UserID: userID})
+	listed, err := service.List(context.Background(), &session.ListRequest{AppName: "tuka", UserID: userID})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -346,7 +346,7 @@ func TestRunAgentSplitsFormalModelResponsesWithoutDuplicatingCanonicalEvents(t *
 		t.Fatal("generated session ID contains the Feishu chat ID")
 	}
 	stored, err := service.Get(context.Background(), &session.GetRequest{
-		AppName: "tuke", UserID: userID, SessionID: sessionID,
+		AppName: "tuka", UserID: userID, SessionID: sessionID,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -441,7 +441,7 @@ func TestNewCommandReusesSelectedEmptySession(t *testing.T) {
 	plugin := &Plugin{
 		outboundChannel: outbound,
 		cfg: Config{
-			AppName: "tuke", Sessions: service,
+			AppName: "tuka", Sessions: service,
 			Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		},
 	}
@@ -459,7 +459,7 @@ func TestNewCommandReusesSelectedEmptySession(t *testing.T) {
 	}
 
 	userID := scopeForMessage(message).userID
-	listed, err := service.List(context.Background(), &session.ListRequest{AppName: "tuke", UserID: userID})
+	listed, err := service.List(context.Background(), &session.ListRequest{AppName: "tuka", UserID: userID})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -495,7 +495,7 @@ func TestNewCommandReusesSelectedEmptySession(t *testing.T) {
 	}
 	topicScope := scopeForMessage(topicMessage)
 	topicSessions, err := service.List(context.Background(), &session.ListRequest{
-		AppName: "tuke", UserID: topicScope.userID,
+		AppName: "tuka", UserID: topicScope.userID,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -504,7 +504,7 @@ func TestNewCommandReusesSelectedEmptySession(t *testing.T) {
 		t.Fatalf("topic scope = %#v, sessions = %d", topicScope, len(topicSessions.Sessions))
 	}
 	groupSessions, err := service.List(context.Background(), &session.ListRequest{
-		AppName: "tuke", UserID: userID,
+		AppName: "tuka", UserID: userID,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -520,7 +520,7 @@ func TestNewCommandKeepsSessionWithConversation(t *testing.T) {
 	plugin := &Plugin{
 		outboundChannel: outbound,
 		cfg: Config{
-			AppName: "tuke", Sessions: service,
+			AppName: "tuka", Sessions: service,
 			Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		},
 	}
@@ -531,13 +531,13 @@ func TestNewCommandKeepsSessionWithConversation(t *testing.T) {
 		t.Fatal(err)
 	}
 	userID := scopeForMessage(message).userID
-	listed, err := service.List(context.Background(), &session.ListRequest{AppName: "tuke", UserID: userID})
+	listed, err := service.List(context.Background(), &session.ListRequest{AppName: "tuka", UserID: userID})
 	if err != nil || len(listed.Sessions) != 1 {
 		t.Fatalf("after first /new: sessions=%d err=%v", len(listed.Sessions), err)
 	}
 	usedID := listed.Sessions[0].ID()
 	stored, err := service.Get(context.Background(), &session.GetRequest{
-		AppName: "tuke", UserID: userID, SessionID: usedID,
+		AppName: "tuka", UserID: userID, SessionID: usedID,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -553,12 +553,12 @@ func TestNewCommandKeepsSessionWithConversation(t *testing.T) {
 	if err := plugin.handleMessage(context.Background(), message); err != nil {
 		t.Fatal(err)
 	}
-	listed, err = service.List(context.Background(), &session.ListRequest{AppName: "tuke", UserID: userID})
+	listed, err = service.List(context.Background(), &session.ListRequest{AppName: "tuka", UserID: userID})
 	if err != nil || len(listed.Sessions) != 2 {
 		t.Fatalf("used session must be kept: sessions=%d err=%v", len(listed.Sessions), err)
 	}
 	if _, err := service.Get(context.Background(), &session.GetRequest{
-		AppName: "tuke", UserID: userID, SessionID: usedID,
+		AppName: "tuka", UserID: userID, SessionID: usedID,
 	}); err != nil {
 		t.Fatalf("used session was deleted: %v", err)
 	}
@@ -570,19 +570,19 @@ func TestNewCommandReusesBoundUserEmptyFeishuSession(t *testing.T) {
 	plugin := &Plugin{
 		outboundChannel: outbound,
 		cfg: Config{
-			AppName: "tuke", Sessions: service, Binder: &fakeBinder{userID: "demo@arloor.com"},
+			AppName: "tuka", Sessions: service, Binder: &fakeBinder{userID: "demo@arloor.com"},
 			Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		},
 	}
 	if _, err := service.Create(context.Background(), &session.CreateRequest{
-		AppName: "tuke", UserID: "demo@arloor.com", SessionID: "from-new",
+		AppName: "tuka", UserID: "demo@arloor.com", SessionID: "from-new",
 		State: plugin.newSessionState(context.Background(), conversationPrivate, "", ""),
 	}); err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(2 * time.Millisecond)
 	if _, err := service.Create(context.Background(), &session.CreateRequest{
-		AppName: "tuke", UserID: "demo@arloor.com", SessionID: "web-session",
+		AppName: "tuka", UserID: "demo@arloor.com", SessionID: "web-session",
 		State: map[string]any{"title": "网页会话"},
 	}); err != nil {
 		t.Fatal(err)
@@ -594,16 +594,16 @@ func TestNewCommandReusesBoundUserEmptyFeishuSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := service.Get(context.Background(), &session.GetRequest{
-		AppName: "tuke", UserID: "demo@arloor.com", SessionID: "web-session",
+		AppName: "tuka", UserID: "demo@arloor.com", SessionID: "web-session",
 	}); err != nil {
 		t.Fatalf("web session was deleted: %v", err)
 	}
 	if _, err := service.Get(context.Background(), &session.GetRequest{
-		AppName: "tuke", UserID: "demo@arloor.com", SessionID: "from-new",
+		AppName: "tuka", UserID: "demo@arloor.com", SessionID: "from-new",
 	}); err != nil {
 		t.Fatalf("empty Feishu /new session was not reused: %v", err)
 	}
-	listed, err := service.List(context.Background(), &session.ListRequest{AppName: "tuke", UserID: "demo@arloor.com"})
+	listed, err := service.List(context.Background(), &session.ListRequest{AppName: "tuka", UserID: "demo@arloor.com"})
 	if err != nil || len(listed.Sessions) != 2 {
 		t.Fatalf("product sessions = %d err=%v", len(listed.Sessions), err)
 	}
@@ -740,7 +740,7 @@ func TestModelMenuSwitchesProviderWithNewEmptySession(t *testing.T) {
 		},
 		runs: map[string]*activeRun{},
 		cfg: Config{
-			AppName: "tuke", DefaultModel: "grok", Sessions: services.Sessions,
+			AppName: "tuka", DefaultModel: "grok", Sessions: services.Sessions,
 			SessionCatalog: services.Catalog, SessionSelections: services.FeishuSelections,
 			ModelResolver: store, SetDefaultModel: store.SetDefaultModelOnly,
 			Runtimes: map[string]ModelRuntime{
@@ -757,7 +757,7 @@ func TestModelMenuSwitchesProviderWithNewEmptySession(t *testing.T) {
 	}
 	scope := plugin.resolveScope(context.Background(), message)
 	if _, err := services.Sessions.Create(context.Background(), &session.CreateRequest{
-		AppName: "tuke", UserID: owner, SessionID: "existing-grok",
+		AppName: "tuka", UserID: owner, SessionID: "existing-grok",
 		State: map[string]any{
 			"title": "已有会话", "source": sessionSourceFeishu, "modelProvider": "grok",
 			sessionStateFeishuEmpty: false,
@@ -819,7 +819,7 @@ func TestModelMenuSwitchesProviderWithNewEmptySession(t *testing.T) {
 		t.Fatalf("selected model session = (%q, %v, %v)", selectedID, ok, err)
 	}
 	selected, err := services.Sessions.Get(context.Background(), &session.GetRequest{
-		AppName: "tuke", UserID: owner, SessionID: selectedID,
+		AppName: "tuka", UserID: owner, SessionID: selectedID,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -831,7 +831,7 @@ func TestModelMenuSwitchesProviderWithNewEmptySession(t *testing.T) {
 	}
 
 	before, err := services.Sessions.List(context.Background(), &session.ListRequest{
-		AppName: "tuke", UserID: owner,
+		AppName: "tuka", UserID: owner,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -845,7 +845,7 @@ func TestModelMenuSwitchesProviderWithNewEmptySession(t *testing.T) {
 		t.Fatal(err)
 	}
 	after, err := services.Sessions.List(context.Background(), &session.ListRequest{
-		AppName: "tuke", UserID: owner,
+		AppName: "tuka", UserID: owner,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -898,7 +898,7 @@ func TestModelMenuSwitchesProviderWithNewEmptySession(t *testing.T) {
 func TestModelCardIsolatedScopesDoNotWriteInstanceDefault(t *testing.T) {
 	p := &Plugin{
 		cfg: Config{
-			AppName: "tuke", Sessions: session.InMemoryService(), Binder: &fakeBinder{},
+			AppName: "tuka", Sessions: session.InMemoryService(), Binder: &fakeBinder{},
 			Runtimes: testModelRuntimes(&runner.Runner{}, "grok"), Logger: slog.Default(),
 			SetDefaultModel: func(context.Context, string) error {
 				t.Fatal("isolated chat changed the instance default")
@@ -937,7 +937,7 @@ func TestModelCardRejectsActiveRunAndUnknownProvider(t *testing.T) {
 			"feishu:group:oc_chat": {cancel: cancel},
 		},
 		cfg: Config{
-			AppName: "tuke", Sessions: service, DefaultModel: "grok",
+			AppName: "tuka", Sessions: service, DefaultModel: "grok",
 			Runtimes: map[string]ModelRuntime{"grok": {Runner: runtime}},
 			Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
 		},
@@ -966,7 +966,7 @@ func TestModelCardRejectsActiveRunAndUnknownProvider(t *testing.T) {
 		t.Fatalf("unknown-provider reply = %#v", outbound.sent)
 	}
 	listed, err := service.List(context.Background(), &session.ListRequest{
-		AppName: "tuke", UserID: "feishu:group:oc_chat",
+		AppName: "tuka", UserID: "feishu:group:oc_chat",
 	})
 	if err != nil || len(listed.Sessions) != 0 {
 		t.Fatalf("rejected model actions created sessions: %#v err=%v", listed, err)
@@ -988,7 +988,7 @@ func TestModelSwitchReusesCurrentEmptySessionAcrossProviders(t *testing.T) {
 	deepSeekRunner := newAnswerRunner(t, services.Sessions, "deepseek", "DeepSeek", &calls)
 	plugin := &Plugin{
 		cfg: Config{
-			AppName: "tuke", DefaultModel: "grok", Sessions: services.Sessions,
+			AppName: "tuka", DefaultModel: "grok", Sessions: services.Sessions,
 			SessionCatalog: services.Catalog, SessionSelections: services.FeishuSelections,
 			Runtimes: map[string]ModelRuntime{
 				"grok":     {Runner: grokRunner, ModelSystem: "grok"},
@@ -1004,7 +1004,7 @@ func TestModelSwitchReusesCurrentEmptySessionAcrossProviders(t *testing.T) {
 	scope := plugin.resolveScope(context.Background(), message)
 	const sessionID = "empty-grok"
 	if _, err := services.Sessions.Create(context.Background(), &session.CreateRequest{
-		AppName: "tuke", UserID: owner, SessionID: sessionID,
+		AppName: "tuka", UserID: owner, SessionID: sessionID,
 		State: map[string]any{
 			"title": scopeTitle(conversationPrivate), "source": sessionSourceFeishu,
 			"modelProvider": "grok", sessionStateFeishuEmpty: true,
@@ -1028,7 +1028,7 @@ func TestModelSwitchReusesCurrentEmptySessionAcrossProviders(t *testing.T) {
 		t.Fatalf("selected session = (%q, %v, %v), want reused %q", selectedID, ok, err, sessionID)
 	}
 	listed, err := services.Sessions.List(context.Background(), &session.ListRequest{
-		AppName: "tuke", UserID: owner,
+		AppName: "tuka", UserID: owner,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1037,7 +1037,7 @@ func TestModelSwitchReusesCurrentEmptySessionAcrossProviders(t *testing.T) {
 		t.Fatalf("sessions after provider switch = %d, want 1", len(listed.Sessions))
 	}
 	stored, err := services.Sessions.Get(context.Background(), &session.GetRequest{
-		AppName: "tuke", UserID: owner, SessionID: sessionID,
+		AppName: "tuka", UserID: owner, SessionID: sessionID,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1138,7 +1138,7 @@ func TestSessionCommandsListAndSwitchBoundSessions(t *testing.T) {
 			}
 		}
 		if _, err := services.Sessions.Create(context.Background(), &session.CreateRequest{
-			AppName: "tuke", UserID: owner, SessionID: item.id, State: state,
+			AppName: "tuka", UserID: owner, SessionID: item.id, State: state,
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -1156,7 +1156,7 @@ func TestSessionCommandsListAndSwitchBoundSessions(t *testing.T) {
 			return nil
 		},
 		cfg: Config{
-			AppName: "tuke", Sessions: services.Sessions,
+			AppName: "tuka", Sessions: services.Sessions,
 			SessionCatalog: services.Catalog, SessionSelections: services.FeishuSelections,
 			Binder: &fakeBinder{userID: owner},
 			Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -1174,7 +1174,7 @@ func TestSessionCommandsListAndSwitchBoundSessions(t *testing.T) {
 	}
 
 	before, err := services.Catalog.List(context.Background(), sessioncatalog.Query{
-		AppName: "tuke", UserID: owner, Source: sessionSourceFeishu,
+		AppName: "tuka", UserID: owner, Source: sessionSourceFeishu,
 		Limit: 10, IncludeEmptyFeishu: true,
 	})
 	if err != nil {
@@ -1319,7 +1319,7 @@ func TestSessionCommandsListAndSwitchBoundSessions(t *testing.T) {
 	guard := services.Sessions.(interface {
 		AcquireRun(string, string, string, context.CancelFunc) (func(), bool)
 	})
-	release, acquired := guard.AcquireRun("tuke", owner, "wx-session", cancelRun)
+	release, acquired := guard.AcquireRun("tuka", owner, "wx-session", cancelRun)
 	if !acquired {
 		t.Fatal("could not acquire cross-channel run")
 	}
@@ -1336,7 +1336,7 @@ func TestSessionCommandsListAndSwitchBoundSessions(t *testing.T) {
 
 	// Other users remain inaccessible even for channel sessions.
 	if _, err := services.Sessions.Create(context.Background(), &session.CreateRequest{
-		AppName: "tuke", UserID: "other", SessionID: "foreign-session", State: map[string]any{"source": "weixin"},
+		AppName: "tuka", UserID: "other", SessionID: "foreign-session", State: map[string]any{"source": "weixin"},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -1356,7 +1356,7 @@ func TestSessionCommandsListAndSwitchBoundSessions(t *testing.T) {
 	}
 
 	after, err := services.Catalog.List(context.Background(), sessioncatalog.Query{
-		AppName: "tuke", UserID: owner, Source: sessionSourceFeishu,
+		AppName: "tuka", UserID: owner, Source: sessionSourceFeishu,
 		Limit: 10, IncludeEmptyFeishu: true,
 	})
 	if err != nil {
@@ -1387,7 +1387,7 @@ func TestSessionCommandsListAndSwitchBoundSessions(t *testing.T) {
 		t.Fatalf("/new did not select a new session: %q", selectedID)
 	}
 	created, err := services.Sessions.Get(context.Background(), &session.GetRequest{
-		AppName: "tuke", UserID: owner, SessionID: selectedID,
+		AppName: "tuka", UserID: owner, SessionID: selectedID,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1408,7 +1408,7 @@ func TestUseCommandRejectsActiveRun(t *testing.T) {
 			"feishu:group:oc_chat": {cancel: cancel},
 		},
 		cfg: Config{
-			AppName: "tuke", Sessions: service,
+			AppName: "tuka", Sessions: service,
 			Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		},
 	}
@@ -1453,7 +1453,7 @@ func TestCurrentSessionRepairsInvalidSelectionAndKeepsScopesIsolated(t *testing.
 	}
 	defer func() { _ = services.Close() }()
 	plugin := &Plugin{cfg: Config{
-		AppName: "tuke", Sessions: services.Sessions,
+		AppName: "tuka", Sessions: services.Sessions,
 		SessionCatalog: services.Catalog, SessionSelections: services.FeishuSelections,
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}}
@@ -1465,7 +1465,7 @@ func TestCurrentSessionRepairsInvalidSelectionAndKeepsScopesIsolated(t *testing.
 		{"feishu:topic:oc_chat:thread-1", "topic-session", 3000},
 	} {
 		if _, err := services.Sessions.Create(context.Background(), &session.CreateRequest{
-			AppName: "tuke", UserID: item.owner, SessionID: item.id,
+			AppName: "tuka", UserID: item.owner, SessionID: item.id,
 			State: map[string]any{
 				"title": item.id, "source": sessionSourceFeishu,
 				sessioncatalog.ActivityTimeStateKey: item.activity,
@@ -1574,7 +1574,7 @@ func TestMessageRunHasNoDeadlineAndStops(t *testing.T) {
 		t.Fatal(err)
 	}
 	adkRunner, err := runner.New(runner.Config{
-		AppName: "tuke", Agent: fakeAgent, SessionService: service, AutoCreateSession: true,
+		AppName: "tuka", Agent: fakeAgent, SessionService: service, AutoCreateSession: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1582,7 +1582,7 @@ func TestMessageRunHasNoDeadlineAndStops(t *testing.T) {
 	stream := &recordingStream{}
 	plugin := &Plugin{
 		cfg: Config{
-			AppName: "tuke", Runtimes: testModelRuntimes(adkRunner, "deepseek"),
+			AppName: "tuka", Runtimes: testModelRuntimes(adkRunner, "deepseek"),
 			DefaultModel: "deepseek", Sessions: service,
 			Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		},
@@ -1674,7 +1674,7 @@ func TestStopCommandCancelsActiveRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	adkRunner, err := runner.New(runner.Config{
-		AppName: "tuke", Agent: fakeAgent, SessionService: service, AutoCreateSession: true,
+		AppName: "tuka", Agent: fakeAgent, SessionService: service, AutoCreateSession: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1683,7 +1683,7 @@ func TestStopCommandCancelsActiveRun(t *testing.T) {
 	plugin := &Plugin{
 		outboundChannel: outbound,
 		cfg: Config{
-			AppName: "tuke", Runtimes: testModelRuntimes(adkRunner, "deepseek"), DefaultModel: "deepseek", Sessions: service,
+			AppName: "tuka", Runtimes: testModelRuntimes(adkRunner, "deepseek"), DefaultModel: "deepseek", Sessions: service,
 			Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		},
 	}
@@ -1741,7 +1741,7 @@ func TestStopCommandCancelsActiveRun(t *testing.T) {
 		t.Fatal("run did not stop after /stop")
 	}
 
-	listed, err := service.List(context.Background(), &session.ListRequest{AppName: "tuke", UserID: userID})
+	listed, err := service.List(context.Background(), &session.ListRequest{AppName: "tuka", UserID: userID})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1749,7 +1749,7 @@ func TestStopCommandCancelsActiveRun(t *testing.T) {
 		t.Fatalf("session count = %d", len(listed.Sessions))
 	}
 	stored, err := service.Get(context.Background(), &session.GetRequest{
-		AppName: "tuke", UserID: userID, SessionID: listed.Sessions[0].ID(),
+		AppName: "tuka", UserID: userID, SessionID: listed.Sessions[0].ID(),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1812,7 +1812,7 @@ func TestBindCommandsStayInPrivateChat(t *testing.T) {
 		outboundChannel: outbound,
 		cfg: Config{
 			Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-			Binder: &fakeBinder{url: "https://stock.arloor.com/bind-feishu?token=abc"},
+			Binder: &fakeBinder{url: "https://tuka.arloor.com/bind-feishu?token=abc"},
 		},
 	}
 	group := &channeltypes.NormalizedMessage{
@@ -1831,7 +1831,7 @@ func TestBindCommandsStayInPrivateChat(t *testing.T) {
 	if err := plugin.handleMessage(context.Background(), private); err != nil {
 		t.Fatal(err)
 	}
-	if len(outbound.sent) != 2 || !strings.Contains(outbound.sent[1].Text, "https://stock.arloor.com/bind-feishu?token=abc") {
+	if len(outbound.sent) != 2 || !strings.Contains(outbound.sent[1].Text, "https://tuka.arloor.com/bind-feishu?token=abc") {
 		t.Fatalf("private bind reply = %#v", outbound.sent)
 	}
 
@@ -2086,13 +2086,13 @@ func TestRunAgentStoresImagePartsInUserContent(t *testing.T) {
 		t.Fatal(err)
 	}
 	adkRunner, err := runner.New(runner.Config{
-		AppName: "tuke", Agent: fakeAgent, SessionService: service, AutoCreateSession: true,
+		AppName: "tuka", Agent: fakeAgent, SessionService: service, AutoCreateSession: true,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	plugin := &Plugin{cfg: Config{
-		AppName: "tuke", Runtimes: testModelRuntimes(adkRunner, "deepseek"), DefaultModel: "deepseek", Sessions: service,
+		AppName: "tuka", Runtimes: testModelRuntimes(adkRunner, "deepseek"), DefaultModel: "deepseek", Sessions: service,
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}}
 	message := &channeltypes.NormalizedMessage{
@@ -2111,7 +2111,7 @@ func TestRunAgentStoresImagePartsInUserContent(t *testing.T) {
 	}
 
 	userID := scopeForMessage(message).userID
-	listed, err := service.List(context.Background(), &session.ListRequest{AppName: "tuke", UserID: userID})
+	listed, err := service.List(context.Background(), &session.ListRequest{AppName: "tuka", UserID: userID})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2119,7 +2119,7 @@ func TestRunAgentStoresImagePartsInUserContent(t *testing.T) {
 		t.Fatalf("session count = %d", len(listed.Sessions))
 	}
 	stored, err := service.Get(context.Background(), &session.GetRequest{
-		AppName: "tuke", UserID: userID, SessionID: listed.Sessions[0].ID(),
+		AppName: "tuka", UserID: userID, SessionID: listed.Sessions[0].ID(),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -2238,13 +2238,13 @@ func TestRunAgentIgnoresTransientProgressEvents(t *testing.T) {
 		t.Fatal(err)
 	}
 	adkRunner, err := runner.New(runner.Config{
-		AppName: "tuke", Agent: fakeAgent, SessionService: service, AutoCreateSession: true,
+		AppName: "tuka", Agent: fakeAgent, SessionService: service, AutoCreateSession: true,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	plugin := &Plugin{cfg: Config{
-		AppName: "tuke", Runtimes: testModelRuntimes(adkRunner, "deepseek"), DefaultModel: "deepseek", Sessions: service,
+		AppName: "tuka", Runtimes: testModelRuntimes(adkRunner, "deepseek"), DefaultModel: "deepseek", Sessions: service,
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}}
 	message := &channeltypes.NormalizedMessage{
@@ -2308,7 +2308,7 @@ func TestRunScheduledStreamsToOpenIDAndIsolatesSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	adkRunner, err := runner.New(runner.Config{
-		AppName: "tuke", Agent: fakeAgent, SessionService: service, AutoCreateSession: true,
+		AppName: "tuka", Agent: fakeAgent, SessionService: service, AutoCreateSession: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -2317,7 +2317,7 @@ func TestRunScheduledStreamsToOpenIDAndIsolatesSession(t *testing.T) {
 	stream := &recordingStream{}
 	resolver := &fakeModelResolver{model: "deepseek"}
 	plugin := &Plugin{cfg: Config{
-		AppName: "tuke", DefaultModel: "grok", Sessions: service,
+		AppName: "tuka", DefaultModel: "grok", Sessions: service,
 		Runtimes: map[string]ModelRuntime{
 			"deepseek": {Runner: adkRunner, ModelSystem: "deepseek"},
 			"grok":     {Runner: adkRunner, ModelSystem: "grok"},
@@ -2342,7 +2342,7 @@ func TestRunScheduledStreamsToOpenIDAndIsolatesSession(t *testing.T) {
 		!strings.Contains(text, "不支持直接续聊") || strings.Count(text, "/sessions") != 1 || len(targets) != 1 || !stream.closed {
 		t.Fatalf("streamed = %#v", stream.appended)
 	}
-	full, err := service.Get(t.Context(), &session.GetRequest{AppName: "tuke", UserID: "demo@arloor.com", SessionID: sessionID})
+	full, err := service.Get(t.Context(), &session.GetRequest{AppName: "tuka", UserID: "demo@arloor.com", SessionID: sessionID})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2362,7 +2362,7 @@ func TestRunScheduledStreamsToOpenIDAndIsolatesSession(t *testing.T) {
 	if storedAnswer != "早报正文" {
 		t.Fatalf("stored answer = %q", storedAnswer)
 	}
-	listed, err := service.List(context.Background(), &session.ListRequest{AppName: "tuke", UserID: "demo@arloor.com"})
+	listed, err := service.List(context.Background(), &session.ListRequest{AppName: "tuka", UserID: "demo@arloor.com"})
 	if err != nil || len(listed.Sessions) != 1 {
 		t.Fatalf("schedule sessions = %#v err=%v", listed, err)
 	}
@@ -2376,11 +2376,11 @@ func TestRunScheduledStreamsToOpenIDAndIsolatesSession(t *testing.T) {
 	if modelProvider, _ := stored.State().Get("modelProvider"); modelProvider != "deepseek" || resolver.calls != 1 {
 		t.Fatalf("modelProvider = %#v, resolver calls = %d", modelProvider, resolver.calls)
 	}
-	isolated, err := service.List(context.Background(), &session.ListRequest{AppName: "tuke", UserID: "feishu:private:ou_user"})
+	isolated, err := service.List(context.Background(), &session.ListRequest{AppName: "tuka", UserID: "feishu:private:ou_user"})
 	if err != nil || len(isolated.Sessions) != 0 {
 		t.Fatalf("private sessions = %#v err=%v", isolated, err)
 	}
-	legacy, err := service.List(context.Background(), &session.ListRequest{AppName: "tuke", UserID: "feishu:schedule:ou_user"})
+	legacy, err := service.List(context.Background(), &session.ListRequest{AppName: "tuka", UserID: "feishu:schedule:ou_user"})
 	if err != nil || len(legacy.Sessions) != 0 {
 		t.Fatalf("legacy schedule sessions = %#v err=%v", legacy, err)
 	}
@@ -2407,13 +2407,13 @@ func newBoundTestPlugin(t *testing.T, binder AccountBinder) (*Plugin, session.Se
 		t.Fatal(err)
 	}
 	adkRunner, err := runner.New(runner.Config{
-		AppName: "tuke", Agent: fakeAgent, SessionService: service, AutoCreateSession: true,
+		AppName: "tuka", Agent: fakeAgent, SessionService: service, AutoCreateSession: true,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	return &Plugin{cfg: Config{
-		AppName: "tuke", Runtimes: testModelRuntimes(adkRunner, "grok"), DefaultModel: "grok", Sessions: service,
+		AppName: "tuka", Runtimes: testModelRuntimes(adkRunner, "grok"), DefaultModel: "grok", Sessions: service,
 		Binder: binder,
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}}, service
@@ -2435,7 +2435,7 @@ func TestBoundUserModelPreferenceRoutesNewFeishuSessionsAndKeepsExistingLock(t *
 	plugin := &Plugin{
 		outboundChannel: &recordingOutbound{},
 		cfg: Config{
-			AppName: "tuke", Sessions: service, DefaultModel: "grok",
+			AppName: "tuka", Sessions: service, DefaultModel: "grok",
 			Runtimes: map[string]ModelRuntime{
 				"deepseek": {Runner: newAnswerRunner(t, service, "deepseek", "DeepSeek答复", &deepSeekCalls), ModelSystem: "deepseek"},
 				"grok":     {Runner: newAnswerRunner(t, service, "grok", "Grok答复", &grokCalls), ModelSystem: "grok"},
@@ -2466,7 +2466,7 @@ func TestBoundUserModelPreferenceRoutesNewFeishuSessionsAndKeepsExistingLock(t *
 		t.Fatalf("session model = %q, want deepseek", got)
 	}
 	full, err := service.Get(context.Background(), &session.GetRequest{
-		AppName: "tuke", UserID: scope.userID, SessionID: current.ID(),
+		AppName: "tuka", UserID: scope.userID, SessionID: current.ID(),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -2524,7 +2524,7 @@ func TestRepeatedNewReappliesBoundUserDefaultModel(t *testing.T) {
 	plugin := &Plugin{
 		outboundChannel: outbound,
 		cfg: Config{
-			AppName: "tuke", Sessions: service, DefaultModel: "deepseek",
+			AppName: "tuka", Sessions: service, DefaultModel: "deepseek",
 			Runtimes: map[string]ModelRuntime{"deepseek": {}, "grok": {}},
 			Binder:   &fakeBinder{userID: "demo@arloor.com"}, ModelResolver: resolver,
 			Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -2537,7 +2537,7 @@ func TestRepeatedNewReappliesBoundUserDefaultModel(t *testing.T) {
 		t.Fatal(err)
 	}
 	listed, err := service.List(context.Background(), &session.ListRequest{
-		AppName: "tuke", UserID: "demo@arloor.com",
+		AppName: "tuka", UserID: "demo@arloor.com",
 	})
 	if err != nil || len(listed.Sessions) != 1 {
 		t.Fatalf("initial sessions = %d, err = %v", len(listed.Sessions), err)
@@ -2550,7 +2550,7 @@ func TestRepeatedNewReappliesBoundUserDefaultModel(t *testing.T) {
 		t.Fatal(err)
 	}
 	stored, err := service.Get(context.Background(), &session.GetRequest{
-		AppName: "tuke", UserID: "demo@arloor.com", SessionID: sessionID,
+		AppName: "tuka", UserID: "demo@arloor.com", SessionID: sessionID,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -2580,7 +2580,7 @@ func TestRepeatedNewReappliesBoundUserDefaultModel(t *testing.T) {
 		t.Fatal(err)
 	}
 	stored, err = service.Get(context.Background(), &session.GetRequest{
-		AppName: "tuke", UserID: "demo@arloor.com", SessionID: sessionID,
+		AppName: "tuka", UserID: "demo@arloor.com", SessionID: sessionID,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -2609,7 +2609,7 @@ func TestBoundPrivateChatOwnsSessionsUnderProductUser(t *testing.T) {
 	if err := plugin.runAgent(context.Background(), scope, message, "请分析今天的大盘走势", nil, newRecordingResponses()); err != nil {
 		t.Fatal(err)
 	}
-	listed, err := service.List(context.Background(), &session.ListRequest{AppName: "tuke", UserID: "demo@arloor.com"})
+	listed, err := service.List(context.Background(), &session.ListRequest{AppName: "tuka", UserID: "demo@arloor.com"})
 	if err != nil || len(listed.Sessions) != 1 {
 		t.Fatalf("product sessions = %d err=%v", len(listed.Sessions), err)
 	}
@@ -2623,7 +2623,7 @@ func TestBoundPrivateChatOwnsSessionsUnderProductUser(t *testing.T) {
 	if modelProvider, _ := feishuSession.State().Get("modelProvider"); modelProvider != "grok" {
 		t.Fatalf("modelProvider = %#v", modelProvider)
 	}
-	isolated, err := service.List(context.Background(), &session.ListRequest{AppName: "tuke", UserID: "feishu:private:ou_bound"})
+	isolated, err := service.List(context.Background(), &session.ListRequest{AppName: "tuka", UserID: "feishu:private:ou_bound"})
 	if err != nil || len(isolated.Sessions) != 0 {
 		t.Fatalf("channel-identity sessions = %d err=%v", len(isolated.Sessions), err)
 	}
@@ -2631,7 +2631,7 @@ func TestBoundPrivateChatOwnsSessionsUnderProductUser(t *testing.T) {
 	// 网页侧随后创建了一个更新的普通会话；飞书续聊必须仍回到 source=feishu
 	// 的会话，而不是接管这条网页会话。
 	if _, err := service.Create(context.Background(), &session.CreateRequest{
-		AppName: "tuke", UserID: "demo@arloor.com", SessionID: "web-session",
+		AppName: "tuka", UserID: "demo@arloor.com", SessionID: "web-session",
 		State: map[string]any{"title": "网页会话"},
 	}); err != nil {
 		t.Fatal(err)
@@ -2641,12 +2641,12 @@ func TestBoundPrivateChatOwnsSessionsUnderProductUser(t *testing.T) {
 	if err := plugin.runAgent(context.Background(), scope, message, "继续", nil, newRecordingResponses()); err != nil {
 		t.Fatal(err)
 	}
-	listed, err = service.List(context.Background(), &session.ListRequest{AppName: "tuke", UserID: "demo@arloor.com"})
+	listed, err = service.List(context.Background(), &session.ListRequest{AppName: "tuka", UserID: "demo@arloor.com"})
 	if err != nil || len(listed.Sessions) != 2 {
 		t.Fatalf("product sessions after second turn = %d err=%v", len(listed.Sessions), err)
 	}
 	web, err := service.Get(context.Background(), &session.GetRequest{
-		AppName: "tuke", UserID: "demo@arloor.com", SessionID: "web-session",
+		AppName: "tuka", UserID: "demo@arloor.com", SessionID: "web-session",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -2655,7 +2655,7 @@ func TestBoundPrivateChatOwnsSessionsUnderProductUser(t *testing.T) {
 		t.Fatalf("Feishu turn leaked into the web session: %d events", web.Session.Events().Len())
 	}
 	continued, err := service.Get(context.Background(), &session.GetRequest{
-		AppName: "tuke", UserID: "demo@arloor.com", SessionID: feishuSession.ID(),
+		AppName: "tuka", UserID: "demo@arloor.com", SessionID: feishuSession.ID(),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -2672,7 +2672,7 @@ func TestEmptySessionFromNewUsesFirstMessageForGeneratedTitle(t *testing.T) {
 	runtime.TitleGenerator = generator
 	plugin.cfg.Runtimes["grok"] = runtime
 	if _, err := service.Create(context.Background(), &session.CreateRequest{
-		AppName: "tuke", UserID: "demo@arloor.com", SessionID: "from-new",
+		AppName: "tuka", UserID: "demo@arloor.com", SessionID: "from-new",
 		State: plugin.newSessionState(context.Background(), conversationPrivate, "", "grok"),
 	}); err != nil {
 		t.Fatal(err)
@@ -2689,7 +2689,7 @@ func TestEmptySessionFromNewUsesFirstMessageForGeneratedTitle(t *testing.T) {
 		t.Fatal(err)
 	}
 	stored, err := service.Get(context.Background(), &session.GetRequest{
-		AppName: "tuke", UserID: "demo@arloor.com", SessionID: "from-new",
+		AppName: "tuka", UserID: "demo@arloor.com", SessionID: "from-new",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -2738,7 +2738,7 @@ func TestFeishuRewritesTitleWhileLongRunIsStillInProgress(t *testing.T) {
 		t.Fatal(err)
 	}
 	slowRunner, err := runner.New(runner.Config{
-		AppName: "tuke", Agent: slowAgent, SessionService: service, AutoCreateSession: true,
+		AppName: "tuka", Agent: slowAgent, SessionService: service, AutoCreateSession: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -2800,7 +2800,7 @@ func TestUnboundPrivateChatKeepsChannelIdentity(t *testing.T) {
 	if err := plugin.runAgent(context.Background(), scope, message, "你好", nil, newRecordingResponses()); err != nil {
 		t.Fatal(err)
 	}
-	isolated, err := service.List(context.Background(), &session.ListRequest{AppName: "tuke", UserID: "feishu:private:ou_free"})
+	isolated, err := service.List(context.Background(), &session.ListRequest{AppName: "tuka", UserID: "feishu:private:ou_free"})
 	if err != nil || len(isolated.Sessions) != 1 {
 		t.Fatalf("channel-identity sessions = %d err=%v", len(isolated.Sessions), err)
 	}
@@ -2927,7 +2927,7 @@ func TestFeishuBusyPlaceholderRejectsFirstMessageAndModelChanges(t *testing.T) {
 	msg := &channeltypes.NormalizedMessage{ChatID: "oc_private", ChatType: "p2p", MessageID: "om_first", UserID: "ou_bound"}
 	scope := p.resolveScope(ctx, msg)
 	created, err := services.Sessions.Create(ctx, &session.CreateRequest{
-		AppName: "tuke", UserID: scope.userID, SessionID: "shared",
+		AppName: "tuka", UserID: scope.userID, SessionID: "shared",
 		State: map[string]any{"title": "before", "source": "feishu", "feishuEmpty": true, "modelProvider": "grok"},
 	})
 	if err != nil {
@@ -2936,7 +2936,7 @@ func TestFeishuBusyPlaceholderRejectsFirstMessageAndModelChanges(t *testing.T) {
 	if err := p.selectSession(ctx, scope, "shared"); err != nil {
 		t.Fatal(err)
 	}
-	other, err := tukaruntime.BeginChannelRun(ctx, services.Sessions, "tuke", scope.userID, created.Session)
+	other, err := tukaruntime.BeginChannelRun(ctx, services.Sessions, "tuka", scope.userID, created.Session)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2996,17 +2996,17 @@ func TestScheduledSessionReservedDuringFeishuCardSetup(t *testing.T) {
 		RunActive(string, string, string) bool
 	})
 	p.startCard = func(ctx context.Context, _ cardMessageTarget) (responseStream, error) {
-		list, err := services.Sessions.List(ctx, &session.ListRequest{AppName: "tuke", UserID: "owner"})
+		list, err := services.Sessions.List(ctx, &session.ListRequest{AppName: "tuka", UserID: "owner"})
 		if err != nil || len(list.Sessions) != 1 {
 			t.Fatalf("scheduled session: %v %v", list, err)
 		}
-		if !guard.RunActive("tuke", "owner", list.Sessions[0].ID()) {
+		if !guard.RunActive("tuka", "owner", list.Sessions[0].ID()) {
 			t.Fatal("scheduled session could be deleted before streaming")
 		}
 		return nil, io.ErrClosedPipe
 	}
 	id, err := p.RunScheduled(ctx, "owner", "ou_user", "task", "title", "run")
-	if !errors.Is(err, io.ErrClosedPipe) || id == "" || guard.RunActive("tuke", "owner", id) {
+	if !errors.Is(err, io.ErrClosedPipe) || id == "" || guard.RunActive("tuka", "owner", id) {
 		t.Fatalf("failed card setup did not release the reservation: id=%q err=%v", id, err)
 	}
 }

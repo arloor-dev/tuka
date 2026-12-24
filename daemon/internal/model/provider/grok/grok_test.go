@@ -454,8 +454,8 @@ func TestThinkingOffOmitsUnsupportedReasoningParameter(t *testing.T) {
 }
 
 func TestLiveManualContextWebSearchAndVision(t *testing.T) {
-	if os.Getenv("TUKE_RUN_GROK_INTEGRATION") != "1" {
-		t.Skip("set TUKE_RUN_GROK_INTEGRATION=1 to run the paid Grok release gate")
+	if os.Getenv("TUKA_RUN_GROK_INTEGRATION") != "1" {
+		t.Skip("set TUKA_RUN_GROK_INTEGRATION=1 to run the paid Grok release gate")
 	}
 	key := strings.TrimSpace(os.Getenv("GROK_API_KEY"))
 	if key == "" {
@@ -497,8 +497,8 @@ func TestLiveManualContextWebSearchAndVision(t *testing.T) {
 }
 
 func TestLiveXSearchAndReplay(t *testing.T) {
-	if os.Getenv("TUKE_RUN_GROK_INTEGRATION") != "1" {
-		t.Skip("set TUKE_RUN_GROK_INTEGRATION=1 to run the paid Grok release gate")
+	if os.Getenv("TUKA_RUN_GROK_INTEGRATION") != "1" {
+		t.Skip("set TUKA_RUN_GROK_INTEGRATION=1 to run the paid Grok release gate")
 	}
 	key := strings.TrimSpace(os.Getenv("GROK_API_KEY"))
 	if key == "" {
@@ -552,8 +552,8 @@ func TestLiveXSearchAndReplay(t *testing.T) {
 }
 
 func TestLiveCodeInterpreterAndReplay(t *testing.T) {
-	if os.Getenv("TUKE_RUN_GROK_INTEGRATION") != "1" {
-		t.Skip("set TUKE_RUN_GROK_INTEGRATION=1 to run the paid Grok release gate")
+	if os.Getenv("TUKA_RUN_GROK_INTEGRATION") != "1" {
+		t.Skip("set TUKA_RUN_GROK_INTEGRATION=1 to run the paid Grok release gate")
 	}
 	key := strings.TrimSpace(os.Getenv("GROK_API_KEY"))
 	if key == "" {

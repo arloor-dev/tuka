@@ -168,7 +168,7 @@ func testAskUserEndToEndOverAPI(t *testing.T, parallel bool) {
 	}
 	sessions := session.InMemoryService()
 	r, err := runner.New(runner.Config{
-		AppName:           "tuke",
+		AppName:           "tuka",
 		Agent:             ag,
 		SessionService:    sessions,
 		AutoCreateSession: true,
@@ -177,7 +177,7 @@ func testAskUserEndToEndOverAPI(t *testing.T, parallel bool) {
 		t.Fatalf("runner.New: %v", err)
 	}
 	srv, err = NewServer(Config{
-		AppName:        "tuke",
+		AppName:        "tuka",
 		Runner:         r,
 		Sessions:       sessions,
 		InternalAPIKey: testInternalAPIKey,
@@ -378,7 +378,7 @@ func TestAskUserDismissAndCancelOverAPI(t *testing.T) {
 	}
 	sessions := session.InMemoryService()
 	r, err := runner.New(runner.Config{
-		AppName:           "tuke",
+		AppName:           "tuka",
 		Agent:             ag,
 		SessionService:    sessions,
 		AutoCreateSession: true,
@@ -387,7 +387,7 @@ func TestAskUserDismissAndCancelOverAPI(t *testing.T) {
 		t.Fatalf("runner.New: %v", err)
 	}
 	srv, err := NewServer(Config{
-		AppName:        "tuke",
+		AppName:        "tuka",
 		Runner:         r,
 		Sessions:       sessions,
 		InternalAPIKey: testInternalAPIKey,

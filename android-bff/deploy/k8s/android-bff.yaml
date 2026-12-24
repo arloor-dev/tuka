@@ -5,7 +5,7 @@ metadata:
   labels:
     app: android-bff
 data:
-  api_pub_url_base: "https://stock.arloor.com"
+  api_pub_url_base: "https://tuka.arloor.com/mobile-api"
 ---
 apiVersion: v1
 kind: Secret

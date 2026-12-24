@@ -421,7 +421,7 @@ func TestLiveOpenAIOAuthPromptCache(t *testing.T) {
 		fmt.Fprintf(&sb, "Rule #%04d: Verify deterministic prefix caching and developer role framing for module_%04d (%s).\n", i, i, tag)
 	}
 	systemPrompt := sb.String()
-	cacheKey := "tuke-live-oauth-cache:" + tag
+	cacheKey := "tuka-live-oauth-cache:" + tag
 
 	messages := []tukamodel.Message{
 		{Role: "system", Content: systemPrompt},

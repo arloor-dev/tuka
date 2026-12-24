@@ -52,7 +52,7 @@ func TestChannelSessionKeepsToolPrefixAcrossHTTPContinuation(t *testing.T) {
 		t.Fatal(err)
 	}
 	svc := session.InMemoryService()
-	run, err := runner.New(runner.Config{AppName: "tuke", Agent: ag, SessionService: svc})
+	run, err := runner.New(runner.Config{AppName: "tuka", Agent: ag, SessionService: svc})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +67,7 @@ func TestChannelSessionKeepsToolPrefixAcrossHTTPContinuation(t *testing.T) {
 		} else if source != "desktop" {
 			state["source"], state[source+"Empty"] = source, true
 		}
-		if _, err := svc.Create(ctx, &session.CreateRequest{AppName: "tuke", UserID: "owner", SessionID: source, State: state}); err != nil {
+		if _, err := svc.Create(ctx, &session.CreateRequest{AppName: "tuka", UserID: "owner", SessionID: source, State: state}); err != nil {
 			t.Fatal(err)
 		}
 		declarations = nil
@@ -95,7 +95,7 @@ func TestChannelSessionKeepsToolPrefixAcrossHTTPContinuation(t *testing.T) {
 			}
 		}
 		if source != "desktop" {
-			stored, err := svc.Get(ctx, &session.GetRequest{AppName: "tuke", UserID: "owner", SessionID: source})
+			stored, err := svc.Get(ctx, &session.GetRequest{AppName: "tuka", UserID: "owner", SessionID: source})
 			if err != nil || sessioncatalog.ReducedToolSource(stored.Session) != source || sessioncatalog.IsEmptyChannel(stored.Session) {
 				t.Fatalf("%s: HTTP did not initialize the channel placeholder: %v", source, err)
 			}
@@ -126,7 +126,7 @@ func TestChannelSessionKeepsToolPrefixAcrossHTTPContinuation(t *testing.T) {
 func TestRunSSEModeValidationAndRemovedWorkModeRoute(t *testing.T) {
 	svc := session.InMemoryService()
 	server, _ := testServer(t, func(cfg *Config) { cfg.Sessions = svc })
-	if _, err := svc.Create(t.Context(), &session.CreateRequest{AppName: "tuke", UserID: "owner", SessionID: "task"}); err != nil {
+	if _, err := svc.Create(t.Context(), &session.CreateRequest{AppName: "tuka", UserID: "owner", SessionID: "task"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -185,12 +185,12 @@ func TestPlanUserInputAndProjection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	run, err := runner.New(runner.Config{AppName: "tuke", Agent: ag, SessionService: svc})
+	run, err := runner.New(runner.Config{AppName: "tuka", Agent: ag, SessionService: svc})
 	if err != nil {
 		t.Fatal(err)
 	}
 	srv, _ := testServer(t, func(cfg *Config) { cfg.Sessions, cfg.Runner = svc, run })
-	if _, err := svc.Create(t.Context(), &session.CreateRequest{AppName: "tuke", UserID: "owner", SessionID: "plan-test", State: map[string]any{"modelProvider": "deepseek"}}); err != nil {
+	if _, err := svc.Create(t.Context(), &session.CreateRequest{AppName: "tuka", UserID: "owner", SessionID: "plan-test", State: map[string]any{"modelProvider": "deepseek"}}); err != nil {
 		t.Fatal(err)
 	}
 	var want []string
@@ -269,7 +269,7 @@ func TestArtifactSSEAndRollback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	run, err := runner.New(runner.Config{AppName: "tuke", Agent: ag, SessionService: svc.Sessions, ArtifactService: plans, PluginConfig: runner.PluginConfig{Plugins: []*plugin.Plugin{restore}}})
+	run, err := runner.New(runner.Config{AppName: "tuka", Agent: ag, SessionService: svc.Sessions, ArtifactService: plans, PluginConfig: runner.PluginConfig{Plugins: []*plugin.Plugin{restore}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -282,7 +282,7 @@ func TestArtifactSSEAndRollback(t *testing.T) {
 		c.SessionLookup = svc.Catalog
 	})
 	for _, sid := range []string{"chat", "import"} {
-		_, err = svc.Sessions.Create(ctx, &session.CreateRequest{AppName: "tuke", UserID: "owner", SessionID: sid, State: map[string]any{"modelProvider": "deepseek"}})
+		_, err = svc.Sessions.Create(ctx, &session.CreateRequest{AppName: "tuka", UserID: "owner", SessionID: sid, State: map[string]any{"modelProvider": "deepseek"}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -367,7 +367,7 @@ func TestArtifactSSEAndRollback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := plans.Files("tuke", "owner", "chat", false).Catalog(snapshot); len(got) != 2 || got[0].Revision != 0 || got[1].Revision != 1 {
+	if got := plans.Files("tuka", "owner", "chat", false).Catalog(snapshot); len(got) != 2 || got[0].Revision != 0 || got[1].Revision != 1 {
 		t.Fatal("rollback failed to scope reads")
 	}
 	write(3)

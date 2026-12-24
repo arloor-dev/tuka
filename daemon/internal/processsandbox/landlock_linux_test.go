@@ -13,14 +13,14 @@ import (
 	"testing"
 )
 
-const landlockTestHelperEnvironment = "TUKE_LANDLOCK_TEST_HELPER"
+const landlockTestHelperEnvironment = "TUKA_LANDLOCK_TEST_HELPER"
 
 func TestLandlockDeniesProtectedDirectoryAndAllowsSibling(t *testing.T) {
 	if os.Getenv(landlockTestHelperEnvironment) == "1" {
 		runtime.LockOSThread()
-		denied := os.Getenv("TUKE_LANDLOCK_TEST_DENIED")
-		allowed := os.Getenv("TUKE_LANDLOCK_TEST_ALLOWED")
-		deniedAlias := os.Getenv("TUKE_LANDLOCK_TEST_DENIED_ALIAS")
+		denied := os.Getenv("TUKA_LANDLOCK_TEST_DENIED")
+		allowed := os.Getenv("TUKA_LANDLOCK_TEST_ALLOWED")
+		deniedAlias := os.Getenv("TUKA_LANDLOCK_TEST_DENIED_ALIAS")
 		abi, err := restrictLandlock([]string{denied}, nil)
 		if err != nil {
 			_, _ = fmt.Fprintln(os.Stderr, err)
@@ -50,7 +50,7 @@ func TestLandlockDeniesProtectedDirectoryAndAllowsSibling(t *testing.T) {
 			_, _ = fmt.Fprintf(os.Stderr, "protected symlink alias read succeeded: %q\n", contents)
 			os.Exit(11)
 		}
-		if contents, err := os.ReadFile(os.Getenv("TUKE_LANDLOCK_TEST_PARENT_FD")); err == nil {
+		if contents, err := os.ReadFile(os.Getenv("TUKA_LANDLOCK_TEST_PARENT_FD")); err == nil {
 			_, _ = fmt.Fprintf(os.Stderr, "protected parent fd read succeeded: %q\n", contents)
 			os.Exit(9)
 		}
@@ -101,10 +101,10 @@ func TestLandlockDeniesProtectedDirectoryAndAllowsSibling(t *testing.T) {
 	command.Dir = denied
 	command.Env = append(os.Environ(),
 		landlockTestHelperEnvironment+"=1",
-		"TUKE_LANDLOCK_TEST_DENIED="+denied,
-		"TUKE_LANDLOCK_TEST_DENIED_ALIAS="+deniedAlias,
-		"TUKE_LANDLOCK_TEST_ALLOWED="+allowed,
-		fmt.Sprintf("TUKE_LANDLOCK_TEST_PARENT_FD=/proc/%d/fd/%d", os.Getpid(), protectedFile.Fd()),
+		"TUKA_LANDLOCK_TEST_DENIED="+denied,
+		"TUKA_LANDLOCK_TEST_DENIED_ALIAS="+deniedAlias,
+		"TUKA_LANDLOCK_TEST_ALLOWED="+allowed,
+		fmt.Sprintf("TUKA_LANDLOCK_TEST_PARENT_FD=/proc/%d/fd/%d", os.Getpid(), protectedFile.Fd()),
 	)
 	output, err := command.CombinedOutput()
 	if err != nil {
@@ -121,7 +121,7 @@ func TestLandlockDeniesProtectedDirectoryAndAllowsSibling(t *testing.T) {
 	}
 }
 
-const landlockAllowTestHelperEnvironment = "TUKE_LANDLOCK_ALLOW_TEST_HELPER"
+const landlockAllowTestHelperEnvironment = "TUKA_LANDLOCK_ALLOW_TEST_HELPER"
 
 // TestLandlockReallowsUserDirectoryInsideDeniedRoot verifies that an
 // --allow-dir rule re-grants access to one user's materialized skill
@@ -129,9 +129,9 @@ const landlockAllowTestHelperEnvironment = "TUKE_LANDLOCK_ALLOW_TEST_HELPER"
 func TestLandlockReallowsUserDirectoryInsideDeniedRoot(t *testing.T) {
 	if os.Getenv(landlockAllowTestHelperEnvironment) == "1" {
 		runtime.LockOSThread()
-		deniedRoot := os.Getenv("TUKE_LANDLOCK_TEST_DENIED_ROOT")
-		allowedUser := os.Getenv("TUKE_LANDLOCK_TEST_ALLOWED_USER")
-		otherUser := os.Getenv("TUKE_LANDLOCK_TEST_OTHER_USER")
+		deniedRoot := os.Getenv("TUKA_LANDLOCK_TEST_DENIED_ROOT")
+		allowedUser := os.Getenv("TUKA_LANDLOCK_TEST_ALLOWED_USER")
+		otherUser := os.Getenv("TUKA_LANDLOCK_TEST_OTHER_USER")
 		abi, err := restrictLandlock([]string{deniedRoot}, []string{allowedUser})
 		if err != nil {
 			_, _ = fmt.Fprintln(os.Stderr, err)
@@ -173,9 +173,9 @@ func TestLandlockReallowsUserDirectoryInsideDeniedRoot(t *testing.T) {
 	command := exec.Command(os.Args[0], "-test.run=^TestLandlockReallowsUserDirectoryInsideDeniedRoot$")
 	command.Env = append(os.Environ(),
 		landlockAllowTestHelperEnvironment+"=1",
-		"TUKE_LANDLOCK_TEST_DENIED_ROOT="+deniedRoot,
-		"TUKE_LANDLOCK_TEST_ALLOWED_USER="+allowedUser,
-		"TUKE_LANDLOCK_TEST_OTHER_USER="+otherUser,
+		"TUKA_LANDLOCK_TEST_DENIED_ROOT="+deniedRoot,
+		"TUKA_LANDLOCK_TEST_ALLOWED_USER="+allowedUser,
+		"TUKA_LANDLOCK_TEST_OTHER_USER="+otherUser,
 	)
 	output, err := command.CombinedOutput()
 	if err != nil {

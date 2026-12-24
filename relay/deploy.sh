@@ -8,7 +8,7 @@ cd "$SCRIPT_DIR"
 
 IMAGE=${IMAGE:-quay.io/arloor/app:tuka-relay}
 BUILDER=${BUILDER:-cache-builder}
-COMPOSE_FILE=${COMPOSE_FILE:-/opt/stock-stack/compose.yaml}
+COMPOSE_FILE=${COMPOSE_FILE:-/opt/tuka-stack/compose.yaml}
 COMPOSE_SERVICE=${COMPOSE_SERVICE:-tuka-relay}
 TARGET_ARCH=${TARGET_ARCH:-amd64}
 TARGET_GOARCH=${TARGET_GOARCH:-$TARGET_ARCH}

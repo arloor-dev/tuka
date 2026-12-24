@@ -114,7 +114,7 @@ func (c *Client) Do(ctx context.Context, method, path string, input, output any)
 	}
 	req.Header.Set("Authorization", "Bearer "+ep.Token)
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Tuke-User-ID", "local")
+	req.Header.Set("X-Tuka-User-ID", "local")
 	// Loopback traffic must not use the user's outbound proxy. Model traffic
 	// still uses the daemon's normal proxy-aware transport.
 	transport := &http.Transport{DialContext: (&net.Dialer{Timeout: 5 * time.Second}).DialContext, ResponseHeaderTimeout: 12 * time.Minute}

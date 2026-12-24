@@ -18,8 +18,8 @@ import {
 } from "../lib/sessions.server";
 
 export const meta: MetaFunction = () => [
-  { title: "登录 | Tuka Stock" },
-  { name: "description", content: "登录 Tuka Stock 查看实时行情与 AI 助手。" },
+  { title: "登录 | Tuka" },
+  { name: "description", content: "登录 Tuka 查看实时行情与 AI 助手。" },
 ];
 
 export async function loader({ request }: Route.LoaderArgs) {

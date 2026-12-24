@@ -2,7 +2,7 @@
 
 Android App 的 BFF 后端（原 `stock-mobile-api`）。登录、自选股、人气榜和应用更新走本服务。Android 的 Tuka AI 目标由 App 直连 `tukad`。
 
-公网地址是 `https://tuke.arloor.com/mobile-api`（`ttl.arloor.com` 上的反代把 `/mobile-api/` 剥掉后再打到同机 Docker Compose 中本服务的根路径）。
+公网地址是 `https://tuka.arloor.com/mobile-api`（`ttl.arloor.com` 上的反代把 `/mobile-api/` 剥掉后再打到同机 Docker Compose 中本服务的根路径）。
 
 完整路由与字段以本目录代码为准。Android 客户端说明见 [`android/docs/android-agent-client.md`](../android/docs/android-agent-client.md)。
 

@@ -119,12 +119,12 @@ func testServer(t *testing.T, configure ...func(*Config)) (*Server, session.Serv
 		t.Fatal(err)
 	}
 	run, err := runner.New(runner.Config{
-		AppName: "tuke", Agent: fake, SessionService: service, AutoCreateSession: true,
+		AppName: "tuka", Agent: fake, SessionService: service, AutoCreateSession: true,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg := Config{AppName: "tuke", Runner: run, Sessions: service, InternalAPIKey: testInternalAPIKey}
+	cfg := Config{AppName: "tuka", Runner: run, Sessions: service, InternalAPIKey: testInternalAPIKey}
 	for _, apply := range configure {
 		apply(&cfg)
 	}
@@ -187,7 +187,7 @@ func TestListSessionsUsesCursorPaginationAndTitleSearch(t *testing.T) {
 	server, _ := testServer(t, func(cfg *Config) {
 		cfg.SessionCatalog = sessionCatalogFunc(func(_ context.Context, query sessioncatalog.Query) (sessioncatalog.Page, error) {
 			callCount++
-			if query.AppName != "tuke" || query.UserID != "test-user" || query.Title != "芯片" || query.Limit != 2 {
+			if query.AppName != "tuka" || query.UserID != "test-user" || query.Title != "芯片" || query.Limit != 2 {
 				t.Fatalf("query = %#v", query)
 			}
 			if callCount == 1 {
@@ -281,7 +281,7 @@ func TestSessionNavigationRoundTrip(t *testing.T) {
 	}
 	defer func() { _ = services.Close() }()
 	server, _ := testServer(t, func(cfg *Config) { cfg.Sessions = services.Sessions; cfg.SessionCatalog = services.Catalog })
-	_, err = services.Sessions.Create(ctx, &session.CreateRequest{AppName: "tuke", UserID: "owner", SessionID: "task"})
+	_, err = services.Sessions.Create(ctx, &session.CreateRequest{AppName: "tuka", UserID: "owner", SessionID: "task"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -350,7 +350,7 @@ func TestLegacySessionListDoesNotLoadSessionDetails(t *testing.T) {
 		cfg.Sessions = counted
 	})
 	if _, err := service.Create(context.Background(), &session.CreateRequest{
-		AppName: "tuke", UserID: "test-user", SessionID: "session-1", State: map[string]any{"title": "只读标题"},
+		AppName: "tuka", UserID: "test-user", SessionID: "session-1", State: map[string]any{"title": "只读标题"},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -770,7 +770,7 @@ func TestRunSSERejectsSessionLockedToRemovedProvider(t *testing.T) {
 		cfg.DefaultModel = "deepseek"
 	})
 	created, err := service.Create(context.Background(), &session.CreateRequest{
-		AppName: "tuke", UserID: "test-user", SessionID: "openai-locked",
+		AppName: "tuka", UserID: "test-user", SessionID: "openai-locked",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -813,7 +813,7 @@ func TestHistoricalSessionInfersProviderFromContinuationEnvelope(t *testing.T) {
 		cfg.DefaultModel = "deepseek"
 	})
 	created, err := service.Create(context.Background(), &session.CreateRequest{
-		AppName: "tuke", UserID: "test-user", SessionID: "historical-openai",
+		AppName: "tuka", UserID: "test-user", SessionID: "historical-openai",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1245,7 +1245,7 @@ func TestSessionHistoryRestoresStoredWebSearches(t *testing.T) {
 	server, sessions := testServer(t)
 	ctx := context.Background()
 	created, err := sessions.Create(ctx, &session.CreateRequest{
-		AppName: "tuke", UserID: "test-user", SessionID: "stored-searches",
+		AppName: "tuka", UserID: "test-user", SessionID: "stored-searches",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1306,7 +1306,7 @@ func TestSessionHistoryPreservesOrderedHostedToolStatusesAcrossReload(t *testing
 	server, sessions := testServer(t)
 	ctx := context.Background()
 	created, err := sessions.Create(ctx, &session.CreateRequest{
-		AppName: "tuke", UserID: "test-user", SessionID: "ordered-hosted-searches",
+		AppName: "tuka", UserID: "test-user", SessionID: "ordered-hosted-searches",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1387,7 +1387,7 @@ func TestProjectorDropsWhitespaceOnlyTextOnCompletedEventsOnly(t *testing.T) {
 func TestSessionRenameDeleteAndUserIsolation(t *testing.T) {
 	server, sessions := testServer(t)
 	created, err := sessions.Create(context.Background(), &session.CreateRequest{
-		AppName: "tuke", UserID: "owner", SessionID: "session-1", State: map[string]any{sessionTitleKey: "旧标题"},
+		AppName: "tuka", UserID: "owner", SessionID: "session-1", State: map[string]any{sessionTitleKey: "旧标题"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1422,13 +1422,13 @@ func TestSessionRenameDeleteAndUserIsolation(t *testing.T) {
 func TestSessionMutationsAreRejectedWhileTurnIsRunning(t *testing.T) {
 	service := session.InMemoryService()
 	if _, err := service.Create(context.Background(), &session.CreateRequest{
-		AppName: "tuke", UserID: "owner", SessionID: "busy-session",
+		AppName: "tuka", UserID: "owner", SessionID: "busy-session",
 		State: map[string]any{sessionTitleKey: "忙碌会话"},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := service.Create(context.Background(), &session.CreateRequest{
-		AppName: "tuke", UserID: "owner", SessionID: "other-session",
+		AppName: "tuka", UserID: "owner", SessionID: "other-session",
 		State: map[string]any{sessionTitleKey: "另一会话"},
 	}); err != nil {
 		t.Fatal(err)
@@ -1460,13 +1460,13 @@ func TestSessionMutationsAreRejectedWhileTurnIsRunning(t *testing.T) {
 		t.Fatal(err)
 	}
 	run, err := runner.New(runner.Config{
-		AppName: "tuke", Agent: fake, SessionService: service, AutoCreateSession: true,
+		AppName: "tuka", Agent: fake, SessionService: service, AutoCreateSession: true,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	server, err := NewServer(Config{
-		AppName: "tuke", Runner: run, Sessions: service, InternalAPIKey: testInternalAPIKey, MaxConcurrentRuns: 1,
+		AppName: "tuka", Runner: run, Sessions: service, InternalAPIKey: testInternalAPIKey, MaxConcurrentRuns: 1,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1524,7 +1524,7 @@ func TestSessionMutationsAreRejectedWhileTurnIsRunning(t *testing.T) {
 		t.Fatalf("overload status=%d headers=%v body=%s", overloadedRecorder.Code, overloadedRecorder.Header(), overloadedRecorder.Body.String())
 	}
 	other, err := service.Get(context.Background(), &session.GetRequest{
-		AppName: "tuke", UserID: "owner", SessionID: "other-session",
+		AppName: "tuka", UserID: "owner", SessionID: "other-session",
 	})
 	if err != nil || other.Session.Events().Len() != 0 {
 		t.Fatalf("rejected run persisted events: session=%#v error=%v", other, err)
@@ -1570,7 +1570,7 @@ func TestRenameSessionDuringActiveRunPreservesSteerAndBlocksLateAutoTitle(t *tes
 	defer hub.unsubscribe(subID)
 
 	created, err := services.Sessions.Create(ctx, &session.CreateRequest{
-		AppName: "tuke", UserID: "owner", SessionID: "running-chat",
+		AppName: "tuka", UserID: "owner", SessionID: "running-chat",
 		State: map[string]any{sessionTitleKey: "初始标题", sessionModelKey: "openai"},
 	})
 	if err != nil {
@@ -1589,7 +1589,7 @@ func TestRenameSessionDuringActiveRunPreservesSteerAndBlocksLateAutoTitle(t *tes
 	})
 	_, cancel := context.WithCancel(ctx)
 	defer cancel()
-	releaseRun, ok := guard.AcquireRun("tuke", "owner", "running-chat", cancel)
+	releaseRun, ok := guard.AcquireRun("tuka", "owner", "running-chat", cancel)
 	if !ok {
 		t.Fatal("failed to acquire active run")
 	}
@@ -1628,7 +1628,7 @@ func TestRenameSessionDuringActiveRunPreservesSteerAndBlocksLateAutoTitle(t *tes
 		t.Fatalf("late generated title should be skipped: persisted=%v err=%v", persisted, err)
 	}
 
-	got, err := services.Sessions.Get(ctx, &session.GetRequest{AppName: "tuke", UserID: "owner", SessionID: "running-chat"})
+	got, err := services.Sessions.Get(ctx, &session.GetRequest{AppName: "tuka", UserID: "owner", SessionID: "running-chat"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1735,7 +1735,7 @@ func TestSessionDetailLogsSQLitePoolWait(t *testing.T) {
 	}
 	defer func() { _ = services.Close() }()
 	if _, err := services.Sessions.Create(ctx, &session.CreateRequest{
-		AppName: "tuke", UserID: "owner", SessionID: "timed-session",
+		AppName: "tuka", UserID: "owner", SessionID: "timed-session",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -1802,7 +1802,7 @@ func TestSessionDetailLogsSQLitePoolWait(t *testing.T) {
 func TestSessionDatabaseFailuresAreNotReportedAsMissing(t *testing.T) {
 	server, service := testServer(t)
 	if _, err := service.Create(context.Background(), &session.CreateRequest{
-		AppName: "tuke", UserID: "owner", SessionID: "database-error-session",
+		AppName: "tuka", UserID: "owner", SessionID: "database-error-session",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -1904,13 +1904,13 @@ func blockingAgent(t *testing.T, name string, started chan<- struct{}, gate <-ch
 func serverWithAgent(t *testing.T, fake agent.Agent, service session.Service, configure ...func(*Config)) *Server {
 	t.Helper()
 	run, err := runner.New(runner.Config{
-		AppName: "tuke", Agent: fake, SessionService: service, AutoCreateSession: true,
+		AppName: "tuka", Agent: fake, SessionService: service, AutoCreateSession: true,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	cfg := Config{
-		AppName: "tuke", Runner: run, Sessions: service, InternalAPIKey: testInternalAPIKey,
+		AppName: "tuka", Runner: run, Sessions: service, InternalAPIKey: testInternalAPIKey,
 	}
 	for _, apply := range configure {
 		apply(&cfg)
@@ -1925,7 +1925,7 @@ func serverWithAgent(t *testing.T, fake agent.Agent, service session.Service, co
 func TestRunSSEContinuesAfterClientDisconnect(t *testing.T) {
 	service := session.InMemoryService()
 	if _, err := service.Create(context.Background(), &session.CreateRequest{
-		AppName: "tuke", UserID: "owner", SessionID: "sess-detach-1",
+		AppName: "tuka", UserID: "owner", SessionID: "sess-detach-1",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -1966,7 +1966,7 @@ func TestRunSSEContinuesAfterClientDisconnect(t *testing.T) {
 	}
 
 	stored, err := service.Get(context.Background(), &session.GetRequest{
-		AppName: "tuke", UserID: "owner", SessionID: "sess-detach-1",
+		AppName: "tuka", UserID: "owner", SessionID: "sess-detach-1",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1985,7 +1985,7 @@ func TestRunSSEContinuesAfterClientDisconnect(t *testing.T) {
 func TestRunEventsReturnsActivePartialStreamWithCursor(t *testing.T) {
 	service := session.InMemoryService()
 	if _, err := service.Create(context.Background(), &session.CreateRequest{
-		AppName: "tuke", UserID: "owner", SessionID: "sess-events-1",
+		AppName: "tuka", UserID: "owner", SessionID: "sess-events-1",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -2076,7 +2076,7 @@ func TestChannelRunOutcomeAndSessionRecovery(t *testing.T) {
 	defer hub.Close()
 	const sid = "channel-session"
 	if _, err := service.Create(t.Context(), &session.CreateRequest{
-		AppName: "tuke", UserID: "owner", SessionID: sid,
+		AppName: "tuka", UserID: "owner", SessionID: sid,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -2134,7 +2134,7 @@ func TestChannelRunOutcomeAndSessionRecovery(t *testing.T) {
 func TestObserveExternalRunFeedsRunEvents(t *testing.T) {
 	service := session.InMemoryService()
 	if _, err := service.Create(context.Background(), &session.CreateRequest{
-		AppName: "tuke", UserID: "owner", SessionID: "feishu-live",
+		AppName: "tuka", UserID: "owner", SessionID: "feishu-live",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -2234,7 +2234,7 @@ func TestRunRegistryKeepsPartialAndNonPartialEvents(t *testing.T) {
 func TestCancelRunStopsActiveRun(t *testing.T) {
 	service := session.InMemoryService()
 	if _, err := service.Create(context.Background(), &session.CreateRequest{
-		AppName: "tuke", UserID: "owner", SessionID: "sess-cancel-1",
+		AppName: "tuka", UserID: "owner", SessionID: "sess-cancel-1",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -2277,7 +2277,7 @@ func TestCancelRunStopsActiveRun(t *testing.T) {
 	}
 
 	stored, err := service.Get(context.Background(), &session.GetRequest{
-		AppName: "tuke", UserID: "owner", SessionID: "sess-cancel-1",
+		AppName: "tuka", UserID: "owner", SessionID: "sess-cancel-1",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -2324,7 +2324,7 @@ func TestSharedChannelRunStatusAndCancellation(t *testing.T) {
 	server, _ := testServer(t)
 	server.cfg.Sessions = services.Sessions
 	_, err = services.Sessions.Create(context.Background(), &session.CreateRequest{
-		AppName: "tuke", UserID: "owner", SessionID: "shared-session",
+		AppName: "tuka", UserID: "owner", SessionID: "shared-session",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -2334,7 +2334,7 @@ func TestSharedChannelRunStatusAndCancellation(t *testing.T) {
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	release, ok := guard.AcquireRun("tuke", "owner", "shared-session", cancel)
+	release, ok := guard.AcquireRun("tuka", "owner", "shared-session", cancel)
 	if !ok {
 		t.Fatal("could not acquire channel run")
 	}
@@ -2396,13 +2396,13 @@ func TestRunSSEEmitsKeepalivePingDuringSlowStep(t *testing.T) {
 		t.Fatal(err)
 	}
 	run, err := runner.New(runner.Config{
-		AppName: "tuke", Agent: slowAgent, SessionService: service, AutoCreateSession: true,
+		AppName: "tuka", Agent: slowAgent, SessionService: service, AutoCreateSession: true,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	server, err := NewServer(Config{
-		AppName:              "tuke",
+		AppName:              "tuka",
 		Runner:               run,
 		Sessions:             service,
 		InternalAPIKey:       testInternalAPIKey,
@@ -2472,13 +2472,13 @@ func TestSteerEndpointValidationAndFollowUpContinuation(t *testing.T) {
 		t.Fatal(err)
 	}
 	run, err := runner.New(runner.Config{
-		AppName: "tuke", Agent: steerableAgent, SessionService: service, AutoCreateSession: true,
+		AppName: "tuka", Agent: steerableAgent, SessionService: service, AutoCreateSession: true,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	server, err := NewServer(Config{
-		AppName:        "tuke",
+		AppName:        "tuka",
 		Runner:         run,
 		Sessions:       service,
 		InternalAPIKey: testInternalAPIKey,
@@ -2489,7 +2489,7 @@ func TestSteerEndpointValidationAndFollowUpContinuation(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := service.Create(context.Background(), &session.CreateRequest{
-		AppName: "tuke", UserID: "alice", SessionID: "sess-steer-1",
+		AppName: "tuka", UserID: "alice", SessionID: "sess-steer-1",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -2574,7 +2574,7 @@ func TestDeleteSessionPublishesDeletedEvent(t *testing.T) {
 		cfg.Events = hub
 	})
 	if _, err := sessions.Create(context.Background(), &session.CreateRequest{
-		AppName: "tuke", UserID: "alice", SessionID: "sess-del-1",
+		AppName: "tuka", UserID: "alice", SessionID: "sess-del-1",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -2710,7 +2710,7 @@ func TestSteerImmediatelyInterruptsRunningToolAndPersistsVisibleUserMessage(t *t
 	}
 
 	rootAgent, err := llmagent.New(llmagent.Config{
-		Name:                 "tuke_agent",
+		Name:                 "tuka_agent",
 		Model:                &steerToolInterruptModel{},
 		Tools:                []adktool.Tool{slowTool},
 		OnToolErrorCallbacks: []llmagent.OnToolErrorCallback{tools.RecoverToolError},
@@ -2719,7 +2719,7 @@ func TestSteerImmediatelyInterruptsRunningToolAndPersistsVisibleUserMessage(t *t
 		t.Fatal(err)
 	}
 	adkRunner, err := runner.New(runner.Config{
-		AppName:           "tuke",
+		AppName:           "tuka",
 		Agent:             rootAgent,
 		SessionService:    persistent.Sessions,
 		AutoCreateSession: true,
@@ -2729,7 +2729,7 @@ func TestSteerImmediatelyInterruptsRunningToolAndPersistsVisibleUserMessage(t *t
 	}
 	steerBroker := hitl.NewSteerBroker()
 	server, err := NewServer(Config{
-		AppName:        "tuke",
+		AppName:        "tuka",
 		Runner:         adkRunner,
 		Sessions:       persistent.Sessions,
 		InternalAPIKey: testInternalAPIKey,
@@ -2739,7 +2739,7 @@ func TestSteerImmediatelyInterruptsRunningToolAndPersistsVisibleUserMessage(t *t
 		t.Fatal(err)
 	}
 	if _, err := persistent.Sessions.Create(context.Background(), &session.CreateRequest{
-		AppName: "tuke", UserID: "alice", SessionID: "sess-steer-tool",
+		AppName: "tuka", UserID: "alice", SessionID: "sess-steer-tool",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -2901,14 +2901,14 @@ func TestSteerInterruptsStreamingModelAndResetsUnfinalizedPartial(t *testing.T) 
 		interrupted: make(chan struct{}, 1),
 	}
 	rootAgent, err := llmagent.New(llmagent.Config{
-		Name:  "tuke_agent",
+		Name:  "tuka_agent",
 		Model: streamModel,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	adkRunner, err := runner.New(runner.Config{
-		AppName:           "tuke",
+		AppName:           "tuka",
 		Agent:             rootAgent,
 		SessionService:    persistent.Sessions,
 		AutoCreateSession: true,
@@ -2917,7 +2917,7 @@ func TestSteerInterruptsStreamingModelAndResetsUnfinalizedPartial(t *testing.T) 
 		t.Fatal(err)
 	}
 	server, err := NewServer(Config{
-		AppName:        "tuke",
+		AppName:        "tuka",
 		Runner:         adkRunner,
 		Sessions:       persistent.Sessions,
 		InternalAPIKey: testInternalAPIKey,
@@ -2927,7 +2927,7 @@ func TestSteerInterruptsStreamingModelAndResetsUnfinalizedPartial(t *testing.T) 
 		t.Fatal(err)
 	}
 	if _, err := persistent.Sessions.Create(context.Background(), &session.CreateRequest{
-		AppName: "tuke", UserID: "alice", SessionID: "sess-steer-stream",
+		AppName: "tuka", UserID: "alice", SessionID: "sess-steer-stream",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -3057,7 +3057,7 @@ func TestConsecutiveSteersPreserveUnpersistedFollowup(t *testing.T) {
 		appendStarted: make(chan struct{}),
 	}
 	if _, err := service.Create(context.Background(), &session.CreateRequest{
-		AppName: "tuke", UserID: "alice", SessionID: sessionID,
+		AppName: "tuka", UserID: "alice", SessionID: sessionID,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -3065,7 +3065,7 @@ func TestConsecutiveSteersPreserveUnpersistedFollowup(t *testing.T) {
 		partialSent: make(chan struct{}, 1),
 		interrupted: make(chan struct{}, 1),
 	}
-	rootAgent, err := llmagent.New(llmagent.Config{Name: "tuke_agent", Model: streamModel})
+	rootAgent, err := llmagent.New(llmagent.Config{Name: "tuka_agent", Model: streamModel})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3200,7 +3200,7 @@ func TestSteerImmediatelyKillsRealShellProcessAndPreservesPartialOutput(t *testi
 	}
 	shellStarted := make(chan struct{}, 1)
 	rootAgent, err := llmagent.New(llmagent.Config{
-		Name:  "tuke_agent",
+		Name:  "tuka_agent",
 		Model: &steerShellInterruptModel{command: command},
 		Tools: []adktool.Tool{shellTool},
 		BeforeToolCallbacks: []llmagent.BeforeToolCallback{
@@ -3226,7 +3226,7 @@ func TestSteerImmediatelyKillsRealShellProcessAndPreservesPartialOutput(t *testi
 		t.Fatal(err)
 	}
 	adkRunner, err := runner.New(runner.Config{
-		AppName:           "tuke",
+		AppName:           "tuka",
 		Agent:             rootAgent,
 		SessionService:    persistent.Sessions,
 		AutoCreateSession: true,
@@ -3235,7 +3235,7 @@ func TestSteerImmediatelyKillsRealShellProcessAndPreservesPartialOutput(t *testi
 		t.Fatal(err)
 	}
 	server, err := NewServer(Config{
-		AppName:        "tuke",
+		AppName:        "tuka",
 		Runner:         adkRunner,
 		Sessions:       persistent.Sessions,
 		InternalAPIKey: testInternalAPIKey,
@@ -3245,7 +3245,7 @@ func TestSteerImmediatelyKillsRealShellProcessAndPreservesPartialOutput(t *testi
 		t.Fatal(err)
 	}
 	if _, err := persistent.Sessions.Create(context.Background(), &session.CreateRequest{
-		AppName: "tuke", UserID: "alice", SessionID: "sess-steer-shell",
+		AppName: "tuka", UserID: "alice", SessionID: "sess-steer-shell",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -3339,7 +3339,7 @@ func TestRunSSETerminalErrorIsPublishedAndClearedOnNextRun(t *testing.T) {
 	server := serverWithAgent(t, fake, service, func(cfg *Config) { cfg.Events = hub })
 	const userID, sessionID = "owner", "terminal-error-session"
 	if _, err := service.Create(t.Context(), &session.CreateRequest{
-		AppName: "tuke", UserID: userID, SessionID: sessionID,
+		AppName: "tuka", UserID: userID, SessionID: sessionID,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -3411,7 +3411,7 @@ func TestRunSSETerminalErrorIsPublishedAndClearedOnNextRun(t *testing.T) {
 		t.Fatalf("run_finished error = %#v", view)
 	}
 	poll(false, view)
-	stored, err := service.Get(t.Context(), &session.GetRequest{AppName: "tuke", UserID: userID, SessionID: sessionID})
+	stored, err := service.Get(t.Context(), &session.GetRequest{AppName: "tuka", UserID: userID, SessionID: sessionID})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3457,7 +3457,7 @@ func TestSessionDetailAndWorkspaceReadOnce(t *testing.T) {
 	}
 	defer svc.Close()
 	root := t.TempDir()
-	c, err := svc.Sessions.Create(ctx, &session.CreateRequest{AppName: "tuke", UserID: "owner", SessionID: "chat", State: map[string]any{"workspaceRoots": []string{root}}})
+	c, err := svc.Sessions.Create(ctx, &session.CreateRequest{AppName: "tuka", UserID: "owner", SessionID: "chat", State: map[string]any{"workspaceRoots": []string{root}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3469,11 +3469,11 @@ func TestSessionDetailAndWorkspaceReadOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	ids, err := svc.Catalog.UserEventIDs(ctx, "tuke", "owner", "chat", "turn")
+	ids, err := svc.Catalog.UserEventIDs(ctx, "tuka", "owner", "chat", "turn")
 	if err != nil || len(ids) != 2 {
 		t.Fatalf("ids=%v: %v", ids, err)
 	}
-	if _, err := svc.Catalog.UserEventIDs(ctx, "tuke", "other", "chat", "turn"); !errors.Is(err, session.ErrNotFound) {
+	if _, err := svc.Catalog.UserEventIDs(ctx, "tuka", "other", "chat", "turn"); !errors.Is(err, session.ErrNotFound) {
 		t.Fatalf("ownership: %v", err)
 	}
 	counted := &countingSessionService{Service: svc.Sessions}
@@ -3504,7 +3504,7 @@ func TestSessionDetailAndWorkspaceReadOnce(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil {
 		t.Fatal(err)
 	}
-	got, err := svc.Sessions.Get(ctx, &session.GetRequest{AppName: "tuke", UserID: "owner", SessionID: "chat"})
+	got, err := svc.Sessions.Get(ctx, &session.GetRequest{AppName: "tuka", UserID: "owner", SessionID: "chat"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3530,7 +3530,7 @@ func TestDeleteSessionRespectsSharedReservations(t *testing.T) {
 	server.cfg.Sessions = services.Sessions
 	subID, events := hub.subscribe()
 	defer hub.unsubscribe(subID)
-	created, err := services.Sessions.Create(ctx, &session.CreateRequest{AppName: "tuke", UserID: "owner", SessionID: "shared"})
+	created, err := services.Sessions.Create(ctx, &session.CreateRequest{AppName: "tuka", UserID: "owner", SessionID: "shared"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3554,7 +3554,7 @@ func TestDeleteSessionRespectsSharedReservations(t *testing.T) {
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	release, ok := guard.AcquireRun("tuke", "owner", "shared", cancel)
+	release, ok := guard.AcquireRun("tuka", "owner", "shared", cancel)
 	if !ok {
 		t.Fatal("cannot start external run")
 	}
@@ -3573,13 +3573,13 @@ func TestDeleteSessionRespectsSharedReservations(t *testing.T) {
 	finish()
 	release()
 
-	release, err = guard.BeginRollback(ctx, "tuke", "owner", "shared")
+	release, err = guard.BeginRollback(ctx, "tuka", "owner", "shared")
 	if err != nil {
 		t.Fatal(err)
 	}
 	requestDelete(http.StatusConflict)
 	release()
-	release, ok = guard.TryAcquireBackgroundCommit("tuke", "owner", "shared")
+	release, ok = guard.TryAcquireBackgroundCommit("tuka", "owner", "shared")
 	if !ok {
 		t.Fatal("cannot reserve background commit")
 	}
@@ -3612,7 +3612,7 @@ func TestDeleteSessionRespectsSharedReservations(t *testing.T) {
 		t.Fatal("missing session_deleted")
 	}
 	requestDelete(http.StatusNotFound)
-	release, ok = guard.TryAcquireBackgroundCommit("tuke", "owner", "shared")
+	release, ok = guard.TryAcquireBackgroundCommit("tuka", "owner", "shared")
 	if !ok {
 		t.Fatal("failed lookup leaked the shared reservation")
 	}

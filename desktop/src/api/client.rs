@@ -2072,7 +2072,7 @@ mod tests {
         let req_text = String::from_utf8_lossy(&raw_req);
         assert!(req_text.starts_with("POST /api/chat/media HTTP/1.1\r\n"));
         assert!(req_text.contains("authorization: Bearer secret-token"));
-        assert!(req_text.contains("x-tuke-user-id: local"));
+        assert!(req_text.contains("x-tuka-user-id: local"));
         assert!(req_text.contains("multipart/form-data"));
         assert!(req_text.contains("name=\"file\""));
         assert!(req_text.contains("filename=\"pasted-image-1.png\""));

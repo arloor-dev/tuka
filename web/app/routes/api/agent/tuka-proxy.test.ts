@@ -50,7 +50,7 @@ describe("tuka-proxy target routing", () => {
       return new Response("unexpected", { status: 500 });
     }) as typeof fetch;
 
-    const req = new Request("https://tuke.arloor.com/api/agent/tuka/memories", {
+    const req = new Request("https://tuka.arloor.com/api/agent/tuka/memories", {
       method: "GET",
     });
     const resp = await loader(makeLoaderArgs(req, "memories"));
@@ -58,7 +58,7 @@ describe("tuka-proxy target routing", () => {
     assert.equal(fetchCalled, false);
   });
 
-  it("does not forward X-Tuke-User-ID when proxying a custom Tuka target", async () => {
+  it("does not forward X-Tuka-User-ID when proxying a custom Tuka target", async () => {
     const calls: Array<{ url: string; headers: Headers }> = [];
     globalThis.fetch = (async (input, init) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
@@ -69,13 +69,13 @@ describe("tuka-proxy target routing", () => {
       });
     }) as typeof fetch;
 
-    const req = new Request("https://tuke.arloor.com/api/agent/tuka/memories", {
+    const req = new Request("https://tuka.arloor.com/api/agent/tuka/memories", {
       method: "GET",
       headers: {
         Cookie: "website=ignored",
         "X-Tuka-Target-URL": "https://93.184.216.34:18789",
         "X-Tuka-Target-Token": "custom-target-token",
-        "X-Tuke-User-ID": "spoofed@example.com",
+        "X-Tuka-User-ID": "spoofed@example.com",
       },
     });
     const resp = await loader(makeLoaderArgs(req, "memories"));
@@ -83,7 +83,7 @@ describe("tuka-proxy target routing", () => {
     assert.equal(calls.length, 1);
     assert.equal(calls[0].url, "https://93.184.216.34:18789/api/chat/memories");
     assert.equal(calls[0].headers.get("Authorization"), "Bearer custom-target-token");
-    assert.equal(calls[0].headers.get("X-Tuke-User-ID"), null);
+    assert.equal(calls[0].headers.get("X-Tuka-User-ID"), null);
     assert.equal(calls[0].headers.get("Cookie"), null);
   });
 

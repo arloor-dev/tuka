@@ -66,7 +66,7 @@ function splitMarketCode(fullCode: string): { market: string; number: string } {
 
 export const meta: MetaFunction = () => {
   return [
-    { title: "股票列表管理 | Tuka Stock" },
+    { title: "股票列表管理 | Tuka" },
     {
       name: "description",
       content: "管理您的股票列表，添加、编辑、删除和排序股票。",

@@ -1,4 +1,4 @@
-# Tuka Web + Android BFF 部署编排模板（对应远端 /opt/stock-stack/compose.yaml）。
+# Tuka Web + Android BFF 部署编排模板（对应远端 /opt/tuka-stack/compose.yaml）。
 # 从 stock-vite / stock-mobile-api 迁入 tuka monorepo 后，服务名与镜像已统一为 web / android-bff。
 name: tuka-stack
 
@@ -8,7 +8,7 @@ services:
     restart: unless-stopped
     network_mode: host
     env_file:
-      - /etc/stock-stack/stock-vite.env
+      - /etc/tuka-stack/tuka-web.env
     environment:
       HOST: 127.0.0.1
       PORT: "7780"
@@ -16,8 +16,8 @@ services:
       HTTPS_PROXY: http://127.0.0.1:3128
       http_proxy: http://127.0.0.1:3128
       https_proxy: http://127.0.0.1:3128
-      NO_PROXY: localhost,127.0.0.1,tuke.arloor.com,stock.arloor.com,.myqcloud.com
-      no_proxy: localhost,127.0.0.1,tuke.arloor.com,stock.arloor.com,.myqcloud.com
+      NO_PROXY: localhost,127.0.0.1,tuka.arloor.com,stock.arloor.com,.myqcloud.com
+      no_proxy: localhost,127.0.0.1,tuka.arloor.com,stock.arloor.com,.myqcloud.com
     healthcheck:
       test:
         [
@@ -42,7 +42,7 @@ services:
     # 或 TUKA_RELAY_ALLOWED_IDS（设备指纹列表），也可同时启用，命中任一即可。
     # 默认拒绝匿名且不限额。仅公开服务显式设置 TUKA_RELAY_ALLOW_ANONYMOUS=true 并启用配额。
     env_file:
-      - /etc/stock-stack/tuka-tunnel.env
+      - /etc/tuka-stack/tuka-tunnel.env
     environment:
       TUKA_RELAY_LISTEN: 127.0.0.1:4580
       # 部署时将示例域名和下方 source 替换为实际证书域名和证书输出目录。
@@ -66,7 +66,7 @@ services:
     restart: unless-stopped
     network_mode: host
     env_file:
-      - /etc/stock-stack/stock-mobile-api.env
+      - /etc/tuka-stack/tuka-android-bff.env
     environment:
       HOST: 127.0.0.1
       PORT: "4560"
@@ -77,8 +77,8 @@ services:
       HTTPS_PROXY: http://127.0.0.1:3128
       http_proxy: http://127.0.0.1:3128
       https_proxy: http://127.0.0.1:3128
-      NO_PROXY: localhost,127.0.0.1,tuke.arloor.com,stock.arloor.com,.myqcloud.com
-      no_proxy: localhost,127.0.0.1,tuke.arloor.com,stock.arloor.com,.myqcloud.com
+      NO_PROXY: localhost,127.0.0.1,tuka.arloor.com,stock.arloor.com,.myqcloud.com
+      no_proxy: localhost,127.0.0.1,tuka.arloor.com,stock.arloor.com,.myqcloud.com
     security_opt:
       - no-new-privileges:true
     mem_limit: 128m

@@ -240,14 +240,14 @@ func TestListFiltersSourceAndCanIncludeEmptyFeishuSessions(t *testing.T) {
 		{"weixin-meta-empty", `{"title":"微信新会话","source":"weixin","weixinEmpty":true}`, -3*time.Minute - 30*time.Second},
 		{"weixin-used", `{"title":"微信对话","source":"weixin"}`, -4 * time.Minute},
 	} {
-		if _, err := db.Exec(insert, "tuke", "owner", row.id, row.state, now.Add(row.delta)); err != nil {
+		if _, err := db.Exec(insert, "tuka", "owner", row.id, row.state, now.Add(row.delta)); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for _, id := range []string{"feishu-used", "weixin-meta-empty", "weixin-used"} {
 		if _, err := db.Exec(
 			`INSERT INTO events (app_name, user_id, session_id) VALUES (?, ?, ?)`,
-			"tuke", "owner", id,
+			"tuka", "owner", id,
 		); err != nil {
 			t.Fatal(err)
 		}
@@ -258,7 +258,7 @@ func TestListFiltersSourceAndCanIncludeEmptyFeishuSessions(t *testing.T) {
 		t.Fatal(err)
 	}
 	visible, err := store.List(context.Background(), Query{
-		AppName: "tuke", UserID: "owner", Source: "feishu", Limit: 10,
+		AppName: "tuka", UserID: "owner", Source: "feishu", Limit: 10,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -267,7 +267,7 @@ func TestListFiltersSourceAndCanIncludeEmptyFeishuSessions(t *testing.T) {
 		t.Fatalf("visible Feishu sessions = %#v", got)
 	}
 	withEmpty, err := store.List(context.Background(), Query{
-		AppName: "tuke", UserID: "owner", Source: "feishu", Limit: 10, IncludeEmptyFeishu: true,
+		AppName: "tuka", UserID: "owner", Source: "feishu", Limit: 10, IncludeEmptyFeishu: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -276,14 +276,14 @@ func TestListFiltersSourceAndCanIncludeEmptyFeishuSessions(t *testing.T) {
 		t.Fatalf("Feishu sessions including empty = %#v", got)
 	}
 	first, err := store.List(context.Background(), Query{
-		AppName: "tuke", UserID: "owner", Source: "feishu",
+		AppName: "tuka", UserID: "owner", Source: "feishu",
 		Limit: 1, IncludeEmptyFeishu: true,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	second, err := store.List(context.Background(), Query{
-		AppName: "tuke", UserID: "owner", Source: "feishu",
+		AppName: "tuka", UserID: "owner", Source: "feishu",
 		Limit: 1, After: cursorFor(first.Items[0]), IncludeEmptyFeishu: true,
 	})
 	if err != nil {
@@ -293,7 +293,7 @@ func TestListFiltersSourceAndCanIncludeEmptyFeishuSessions(t *testing.T) {
 		t.Fatalf("second Feishu page = %#v", second)
 	}
 	previous, err := store.List(context.Background(), Query{
-		AppName: "tuke", UserID: "owner", Source: "feishu",
+		AppName: "tuka", UserID: "owner", Source: "feishu",
 		Limit: 1, Before: cursorFor(second.Items[0]), IncludeEmptyFeishu: true,
 	})
 	if err != nil {
@@ -303,7 +303,7 @@ func TestListFiltersSourceAndCanIncludeEmptyFeishuSessions(t *testing.T) {
 		t.Fatalf("previous Feishu page = %#v", previous)
 	}
 	wxVisible, err := store.List(context.Background(), Query{
-		AppName: "tuke", UserID: "owner", Source: "weixin", Limit: 10,
+		AppName: "tuka", UserID: "owner", Source: "weixin", Limit: 10,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -312,7 +312,7 @@ func TestListFiltersSourceAndCanIncludeEmptyFeishuSessions(t *testing.T) {
 		t.Fatalf("visible Weixin sessions = %#v", got)
 	}
 	wxWithEmpty, err := store.List(context.Background(), Query{
-		AppName: "tuke", UserID: "owner", Source: "weixin", Limit: 10, IncludeEmptyFeishu: true,
+		AppName: "tuka", UserID: "owner", Source: "weixin", Limit: 10, IncludeEmptyFeishu: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -341,7 +341,7 @@ func TestListCursorPaginationRemainsStableWhenNewSessionsArrive(t *testing.T) {
 	base := time.Date(2026, 8, 29, 12, 0, 0, 0, time.UTC)
 	insert := `INSERT INTO sessions (app_name, user_id, id, state, update_time) VALUES (?, ?, ?, ?, ?)`
 	for index, id := range []string{"a", "b", "c", "d"} {
-		if _, err := db.Exec(insert, "tuke", "owner", id, `{"source":"feishu"}`, base.Add(-time.Duration(index)*time.Minute)); err != nil {
+		if _, err := db.Exec(insert, "tuka", "owner", id, `{"source":"feishu"}`, base.Add(-time.Duration(index)*time.Minute)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -351,7 +351,7 @@ func TestListCursorPaginationRemainsStableWhenNewSessionsArrive(t *testing.T) {
 		t.Fatal(err)
 	}
 	first, err := store.List(context.Background(), Query{
-		AppName: "tuke", UserID: "owner", Source: "feishu", Limit: 2, IncludeEmptyFeishu: true,
+		AppName: "tuka", UserID: "owner", Source: "feishu", Limit: 2, IncludeEmptyFeishu: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -359,12 +359,12 @@ func TestListCursorPaginationRemainsStableWhenNewSessionsArrive(t *testing.T) {
 	if got := ids(first.Items); len(got) != 2 || got[0] != "a" || got[1] != "b" || !first.HasMore {
 		t.Fatalf("first page = %#v", first)
 	}
-	if _, err := db.Exec(insert, "tuke", "owner", "new", `{"source":"feishu"}`, base.Add(time.Minute)); err != nil {
+	if _, err := db.Exec(insert, "tuka", "owner", "new", `{"source":"feishu"}`, base.Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 
 	second, err := store.List(context.Background(), Query{
-		AppName: "tuke", UserID: "owner", Source: "feishu", Limit: 2,
+		AppName: "tuka", UserID: "owner", Source: "feishu", Limit: 2,
 		After: cursorFor(first.Items[len(first.Items)-1]), IncludeEmptyFeishu: true,
 	})
 	if err != nil {
@@ -374,7 +374,7 @@ func TestListCursorPaginationRemainsStableWhenNewSessionsArrive(t *testing.T) {
 		t.Fatalf("second page after insertion = %#v", second)
 	}
 	previous, err := store.List(context.Background(), Query{
-		AppName: "tuke", UserID: "owner", Source: "feishu", Limit: 2,
+		AppName: "tuka", UserID: "owner", Source: "feishu", Limit: 2,
 		Before: cursorFor(second.Items[0]), IncludeEmptyFeishu: true,
 	})
 	if err != nil {
@@ -397,7 +397,7 @@ func TestListRejectsBothCursorDirections(t *testing.T) {
 	}
 	cursor := &Cursor{UpdatedAt: time.Now(), ID: "session"}
 	_, err = store.List(context.Background(), Query{
-		AppName: "tuke", UserID: "owner", Limit: 1, After: cursor, Before: cursor,
+		AppName: "tuka", UserID: "owner", Limit: 1, After: cursor, Before: cursor,
 	})
 	if err == nil || !strings.Contains(err.Error(), "mutually exclusive") {
 		t.Fatalf("both cursor directions error = %v", err)
@@ -422,12 +422,12 @@ func TestListSortsByConversationActivityInsteadOfMetadataUpdate(t *testing.T) {
 	}
 	base := time.Date(2026, 8, 29, 12, 0, 0, 0, time.UTC)
 	insert := `INSERT INTO sessions (app_name, user_id, id, state, update_time) VALUES (?, ?, ?, ?, ?)`
-	if _, err := db.Exec(insert, "tuke", "owner", "recent-conversation",
+	if _, err := db.Exec(insert, "tuka", "owner", "recent-conversation",
 		`{"title":"最近对话","`+ActivityTimeStateKey+`":`+fmt.Sprint(base.Add(2*time.Minute).UnixMilli())+`}`,
 		base.Add(2*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(insert, "tuke", "owner", "old-but-just-starred",
+	if _, err := db.Exec(insert, "tuka", "owner", "old-but-just-starred",
 		`{"title":"旧对话","starred":true,"`+ActivityTimeStateKey+`":`+fmt.Sprint(base.UnixMilli())+`}`,
 		base.Add(3*time.Minute)); err != nil {
 		t.Fatal(err)
@@ -437,7 +437,7 @@ func TestListSortsByConversationActivityInsteadOfMetadataUpdate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	page, err := store.List(context.Background(), Query{AppName: "tuke", UserID: "owner", Limit: 10})
+	page, err := store.List(context.Background(), Query{AppName: "tuka", UserID: "owner", Limit: 10})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -484,7 +484,7 @@ func TestMigrateCreatesActivityIndexUsedForOrdering(t *testing.T) {
 		SELECT id FROM sessions
 		WHERE app_name = ? AND user_id = ?
 		ORDER BY `+activityTimeExpression+` DESC, id DESC
-		LIMIT ?`, "tuke", "owner", 20)
+		LIMIT ?`, "tuka", "owner", 20)
 	if err != nil {
 		t.Fatal(err)
 	}

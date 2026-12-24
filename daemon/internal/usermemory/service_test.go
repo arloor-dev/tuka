@@ -51,7 +51,7 @@ func newFixture(t *testing.T) (*Service, *tukaruntime.Services) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = services.Close() })
-	s, err := New(Config{Directory: filepath.Join(dir, "memory"), AppName: "tuke", AgentName: "assistant", Sessions: services.Sessions})
+	s, err := New(Config{Directory: filepath.Join(dir, "memory"), AppName: "tuka", AgentName: "assistant", Sessions: services.Sessions})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +99,7 @@ func TestFilesPersistenceIsolationAndRecovery(t *testing.T) {
 	if err != nil || len(matches) != 1 || matches[0].Revision != n.Revision {
 		t.Fatalf("Chinese recall: %+v %v", matches, err)
 	}
-	result, err := s.SearchMemory(ctx, &memory.SearchRequest{AppName: "tuke", UserID: "alice", Query: "咖啡"})
+	result, err := s.SearchMemory(ctx, &memory.SearchRequest{AppName: "tuka", UserID: "alice", Query: "咖啡"})
 	if err != nil || len(result.Memories) != 1 || result.Memories[0].ID != n.Path || result.Memories[0].CustomMetadata["revision"] != n.Revision {
 		t.Fatalf("ADK recall: %+v %v", result, err)
 	}
@@ -194,9 +194,9 @@ func TestAddSessionToMemoryOnlyChecksIdentity(t *testing.T) {
 		app, user string
 		want      error
 	}{
-		{"tuke", "alice", nil},
+		{"tuka", "alice", nil},
 		{"other", "alice", ErrIdentity},
-		{"tuke", "feishu:private:someone", ErrIdentity},
+		{"tuka", "feishu:private:someone", ErrIdentity},
 	} {
 		created, err := services.Sessions.Create(t.Context(), &session.CreateRequest{AppName: tc.app, UserID: tc.user, SessionID: "chat"})
 		if err != nil {
@@ -305,7 +305,7 @@ func memoryRunner(t *testing.T, s *Service, chat *chatModel) *runner.Runner {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, err := runner.New(runner.Config{AppName: "tuke", Agent: a, SessionService: s.cfg.Sessions, MemoryService: s, AutoCreateSession: true, PluginConfig: runner.PluginConfig{Plugins: []*plugin.Plugin{p}}})
+	r, err := runner.New(runner.Config{AppName: "tuka", Agent: a, SessionService: s.cfg.Sessions, MemoryService: s, AutoCreateSession: true, PluginConfig: runner.PluginConfig{Plugins: []*plugin.Plugin{p}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -341,7 +341,7 @@ func TestMemoryMutationToolsThroughRunner(t *testing.T) {
 			if err := s.DeleteSession(ctx, "alice", "write"); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := s.cfg.Sessions.Get(ctx, &session.GetRequest{AppName: "tuke", UserID: "alice", SessionID: "write"}); err == nil {
+			if _, err := s.cfg.Sessions.Get(ctx, &session.GetRequest{AppName: "tuka", UserID: "alice", SessionID: "write"}); err == nil {
 				t.Fatal("source session still exists")
 			}
 			if _, err := s.Read(ctx, "alice", notes[0].Path, 0, 0); err != nil {
@@ -383,7 +383,7 @@ func TestRunnerSnapshotCaching(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		response, err := services.Sessions.Get(ctx, &session.GetRequest{AppName: "tuke", UserID: "alice", SessionID: sessionID})
+		response, err := services.Sessions.Get(ctx, &session.GetRequest{AppName: "tuka", UserID: "alice", SessionID: sessionID})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -460,7 +460,7 @@ func TestMemoryToolPermissions(t *testing.T) {
 		{"alice", "memory_delete", map[string]any{"path": note.Path, "expected_revision": note.Revision}, ErrReadOnly},
 	} {
 		t.Run(tc.tool, func(t *testing.T) {
-			req := &session.CreateRequest{AppName: "tuke", UserID: tc.user, SessionID: tc.tool}
+			req := &session.CreateRequest{AppName: "tuka", UserID: tc.user, SessionID: tc.tool}
 			if tc.want == ErrReadOnly {
 				req.State = map[string]any{"source": "schedule"}
 			}
@@ -519,7 +519,7 @@ func TestSnapshotOncePerSessionAndAfterCompaction(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		response, err := services.Sessions.Get(ctx, &session.GetRequest{AppName: "tuke", UserID: "alice", SessionID: "chat"})
+		response, err := services.Sessions.Get(ctx, &session.GetRequest{AppName: "tuka", UserID: "alice", SessionID: "chat"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -553,7 +553,7 @@ func TestSnapshotOncePerSessionAndAfterCompaction(t *testing.T) {
 		t.Fatalf("second turn request carries %d snapshots", injected)
 	}
 
-	response, err := services.Sessions.Get(ctx, &session.GetRequest{AppName: "tuke", UserID: "alice", SessionID: "chat"})
+	response, err := services.Sessions.Get(ctx, &session.GetRequest{AppName: "tuka", UserID: "alice", SessionID: "chat"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -612,7 +612,7 @@ func TestFileQuotaSnapshotBudgetAndScopedTopics(t *testing.T) {
 	if len(data) > SearchBytes {
 		t.Fatalf("search bytes: %d", len(data))
 	}
-	project := strings.ReplaceAll(strings.ReplaceAll(coffeeNote, "category: preference", "category: project"), "scope: global", "scope: tuke")
+	project := strings.ReplaceAll(strings.ReplaceAll(coffeeNote, "category: preference", "category: project"), "scope: global", "scope: tuka")
 	project = strings.ReplaceAll(project, "咖啡", "项目数据库")
 	if _, err := s.Write(ctx, "bob", "notes/project.md", project, "", nil); err != nil {
 		t.Fatal(err)
@@ -621,7 +621,7 @@ func TestFileQuotaSnapshotBudgetAndScopedTopics(t *testing.T) {
 	if err != nil || strings.Contains(snapshot, "Core preferences") || strings.Contains(snapshot, "用户喝项目数据库不加糖。") {
 		t.Fatalf("project promoted to global: %s %v", snapshot, err)
 	}
-	if !strings.Contains(snapshot, "[project; tuke]") || !strings.Contains(snapshot, "项目数据库") {
+	if !strings.Contains(snapshot, "[project; tuka]") || !strings.Contains(snapshot, "项目数据库") {
 		t.Fatalf("project scope missing: %s %v", snapshot, err)
 	}
 	unicodeNote := strings.Replace(coffeeNote, "用户喝咖啡不加糖。", strings.Repeat("Ⱥ", 1000)+"尾部证据", 1)

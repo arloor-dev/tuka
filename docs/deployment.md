@@ -10,8 +10,8 @@
 flowchart LR
     Client["浏览器 / Android 客户端"] -->|HTTPS| Proxy["ttl.arloor.com\nproxy.service (/etc/location.yaml)"]
 
-    Proxy -->|"tuke.arloor.com/"| Web["Compose: web\n127.0.0.1:7780\ndocker.io/arloor/app:tuka-web"]
-    Proxy -->|"tuke.arloor.com/mobile-api/"| BFF["Compose: android-bff\n127.0.0.1:4560\nquay.io/arloor/app:tuka-android-bff"]
+    Proxy -->|"tuka.arloor.com/"| Web["Compose: web\n127.0.0.1:7780\ndocker.io/arloor/app:tuka-web"]
+    Proxy -->|"tuka.arloor.com/mobile-api/"| BFF["Compose: android-bff\n127.0.0.1:4560\nquay.io/arloor/app:tuka-android-bff"]
     Proxy -->|"HTTPS / WSS\nrelay.example.com/tunnel/v2/connect\n& /i/<fingerprint>/e2e"| Relay["Compose: tuka-relay\n127.0.0.1:4580\nquay.io/arloor/app:tuka-relay"]
     DesktopPC["桌面端本机 tukad\nRemoteHandler()"] ==>|"出站 WSS 443 + yamux"| Proxy
 
@@ -20,7 +20,7 @@ flowchart LR
 ```
 
 核心宿主机与集群分工：
-- **Compose 宿主机（Docker Compose `/opt/stock-stack/compose.yaml`）**：运行 `web`、`android-bff` 与 `tuka-relay`，密钥存放在服务器 `/etc/stock-stack/*.env`（权限 `0600`，不入 Git）。编排模板参考 [`deploy/stack/compose.yaml`](../deploy/stack/compose.yaml)。`tuka-relay` 在 `127.0.0.1:4580` 提供 HTTPS，只读挂载 `proxy.service` 的证书输出目录，单独引入 `/etc/stock-stack/tuka-tunnel.env`（中继鉴权配置），不继承业务服务代理变量。
+- **Compose 宿主机（Docker Compose `/opt/tuka-stack/compose.yaml`）**：运行 `web`、`android-bff` 与 `tuka-relay`，密钥存放在服务器 `/etc/tuka-stack/*.env`（权限 `0600`，不入 Git）。编排模板参考 [`deploy/stack/compose.yaml`](../deploy/stack/compose.yaml)。`tuka-relay` 在 `127.0.0.1:4580` 提供 HTTPS，只读挂载 `proxy.service` 的证书输出目录，单独引入 `/etc/tuka-stack/tuka-tunnel.env`（中继鉴权配置），不继承业务服务代理变量。
 - **k3s（`kubectl context=default`，`default` namespace）**：云端无头 `tuka-agent` 已下线，部署清单已从 `../settings` 移除。
 - **公网反代**：`ttl.arloor.com` 的 `proxy.service`（`/etc/location.yaml`，改动后执行 `systemctl restart proxy.service`）。
 
@@ -63,9 +63,9 @@ flowchart LR
 - **有 Docker**：在开发机组装运行镜像，通过 `docker save`、gzip 和 SSH 传输到远端，再由 `docker load` 加载。
 - **无 Docker**：上传本机编译的 `build/` 和运行镜像 Dockerfile，远端只组装镜像。远端缺少对应哈希的依赖底包时，才在开发机安装并上传 Linux 生产依赖，供远端组装底包。
 
-两条路径最后都在远端执行 `docker compose -f /opt/stock-stack/compose.yaml up -d --force-recreate --no-deps web`。不要在此之前拉取同名镜像，否则可能覆盖刚传输或组装的版本。
+两条路径最后都在远端执行 `docker compose -f /opt/tuka-stack/compose.yaml up -d --force-recreate --no-deps web`。不要在此之前拉取同名镜像，否则可能覆盖刚传输或组装的版本。
 
-- 验收：`curl -fsSI https://tuke.arloor.com/tuka.svg` 与访问 `https://tuke.arloor.com/login`。
+- 验收：`curl -fsSI https://tuka.arloor.com/tuka.svg` 与访问 `https://tuka.arloor.com/login`。
 - 生产路径不得再使用带 `npm ci` / `npm run build` 的多阶段 Dockerfile。
 
 ### 3.2 Android BFF（`android-bff/`）
@@ -81,17 +81,17 @@ tar -C /mnt/c/Users/arloor/tuka/android-bff --exclude=target -cf - . | tar -C "$
 ```
 
 - 镜像：`quay.io/arloor/app:tuka-android-bff`（入口二进制 `/android-bff`）
-- 远端更新：`ssh root@ttl.arloor.com "docker compose -f /opt/stock-stack/compose.yaml pull android-bff && docker compose -f /opt/stock-stack/compose.yaml up -d android-bff"`
+- 远端更新：`ssh root@ttl.arloor.com "docker compose -f /opt/tuka-stack/compose.yaml pull android-bff && docker compose -f /opt/tuka-stack/compose.yaml up -d android-bff"`
 - 关键环境变量：`RN_RELEASE_REPO_OWNER=arloor-dev`、`RN_RELEASE_REPO_NAME=tuka`（从 `arloor-dev/tuka` 拉取 Android GitHub Release）
 - 验收：
-  - `curl -fsS https://tuke.arloor.com/mobile-api/healthz` → `{"ok":true}`
-  - `curl -fsS "https://tuke.arloor.com/mobile-api/api/mobile/app-release?currentVersion=0.1.10&currentVersionCode=1"` → 应返回最新 `vX.Y.Z+android.code.N`（兼容历史 `vX.Y.Z+code.N`）与 `release.apk` 下载地址。
+  - `curl -fsS https://tuka.arloor.com/mobile-api/healthz` → `{"ok":true}`
+  - `curl -fsS "https://tuka.arloor.com/mobile-api/api/mobile/app-release?currentVersion=0.1.10&currentVersionCode=1"` → 应返回最新 `vX.Y.Z+android.code.N`（兼容历史 `vX.Y.Z+code.N`）与 `release.apk` 下载地址。
 
 ### 3.2.1 公网加密中继 V2（`tuka-relay` / `relay/`）
 
 新版桌面端通过 WSS 主动注册在线路由，手机、Web 和其他桌面端直接连接 Relay。内层 TLS 1.3 在目标 `tukad` 终止。局域网监听保持独立，公网中继默认关闭。
 
-- **首次安装**。将 [Compose 模板](../deploy/stack/compose.yaml) 中的 `tuka-relay` 合并到宿主机的 `/opt/stock-stack/compose.yaml`，填写证书域名和目录。准备 `/etc/stock-stack/tuka-tunnel.env`，权限设为 `0600`。模板使用独立的 `env_file`，请勿提交该文件。
+- **首次安装**。将 [Compose 模板](../deploy/stack/compose.yaml) 中的 `tuka-relay` 合并到宿主机的 `/opt/tuka-stack/compose.yaml`，填写证书域名和目录。准备 `/etc/tuka-stack/tuka-tunnel.env`，权限设为 `0600`。模板使用独立的 `env_file`，请勿提交该文件。
 - **鉴权模式**。默认 `TUKA_RELAY_ALLOW_ANONYMOUS=false`。至少配置一项，可同时配置。缺失时服务拒绝启动。
   - `TUKA_RELAY_ACCESS_TOKENS` 使用逗号分隔的 `名称=令牌`。令牌至少 16 个字符，名称和令牌均不可重复。桌面端只填令牌值。提供错误令牌会在 WebSocket 升级前返回 401。
   - `TUKA_RELAY_ALLOWED_IDS` 使用逗号分隔的设备公钥指纹。在桌面端「设置 → 远程访问 → 公网中继」直接复制本机设备指纹（64 位小写十六进制），无需先配置中继。白名单内的设备无需令牌；若已保存令牌，改用白名单时点「清除令牌」并保存。两种方式都需要通过 P-256 随机挑战签名。
@@ -276,4 +276,4 @@ k3s 集群由 `argocd/settings` 应用自动同步 `https://github.com/arloor/se
 - `android/gradle.properties`、`android/app/build.gradle.kts` 及产出的 APK 均不包含任何 `tukad` Token（`release-native.js` 亦会拦截历史 `TUKA_DEFAULT_*` 密钥配置）；
 - `android-bff/deploy/k8s/android-bff.yaml`、`web/Dockerfile`、`*.env.example` 均仅包含占位符，不含真实数据库密码、会话密钥或 GitHub PAT；
 - `git status` 未追踪任何 `.env`、`local.properties`、`keystore.properties`、`*.apk` 或构建产物目录；
-- 仓库内文件与 `*.env.example` 不包含真实中继接入令牌或远程访问 Token。服务端的接入令牌只写入 relay 宿主机的 `/etc/stock-stack/tuka-tunnel.env`（权限 `0600`，不入 Git）。入口反代与 relay 日志不记录 `Authorization`、接入令牌或完整查询串。
+- 仓库内文件与 `*.env.example` 不包含真实中继接入令牌或远程访问 Token。服务端的接入令牌只写入 relay 宿主机的 `/etc/tuka-stack/tuka-tunnel.env`（权限 `0600`，不入 Git）。入口反代与 relay 日志不记录 `Authorization`、接入令牌或完整查询串。

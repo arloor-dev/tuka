@@ -202,7 +202,7 @@ impl ApiClient {
             return Ok(if ep.managed {
                 req
             } else {
-                req.header("X-Tuke-User-ID", "local")
+                req.header("X-Tuka-User-ID", "local")
             });
         };
         anyhow::ensure!(!remote.closed.load(SeqCst), "实例已关闭");
@@ -1135,7 +1135,7 @@ mod isolation {
                 assert!(request.contains(&format!(" /workspaces/{name}/api/chat/{route} HTTP")));
                 assert!(
                     request.contains(&expected)
-                        && !request.to_lowercase().contains("x-tuke-user-id")
+                        && !request.to_lowercase().contains("x-tuka-user-id")
                 );
                 let body = match route {
                     "capabilities" => json!({"mode":"desktop"}).to_string(),

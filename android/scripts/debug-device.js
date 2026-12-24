@@ -10,7 +10,7 @@ const unixGradleWrapper = "gradlew";
 const windowsGradleWrapper = "gradlew.bat";
 const adbBinary = isWindows ? "adb.exe" : "adb";
 const installTask = "installProdDebug";
-const packageName = "com.anonymous.stocknative.debug";
+const packageName = "com.arloor.tuka.debug";
 const signatureMismatchMarkers = [
   "INSTALL_FAILED_UPDATE_INCOMPATIBLE",
   "signatures do not match newer version",
