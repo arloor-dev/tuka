@@ -10,6 +10,7 @@ import (
 	"image/png"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -292,6 +293,107 @@ func TestWorkspaceFileEndpointSecurity(t *testing.T) {
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for path traversal, got %d", rec.Code)
+	}
+}
+
+func TestWorkspaceFileExternalMarkdownPreviewSecurity(t *testing.T) {
+	srv, localKey, wsDir, _ := newTestPhase1Server(t, false)
+	remoteKey := strings.Repeat("b", 64)
+	srv.SetRemoteRuntime(remoteKey, nil)
+	parentDir := filepath.Dir(wsDir)
+	outsideDocs := filepath.Join(parentDir, "other-repo", "docs")
+	if err := os.MkdirAll(outsideDocs, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	outsideMD := filepath.Join(outsideDocs, "README.md")
+	if err := os.WriteFile(outsideMD, []byte("# External Doc\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outsideTXT := filepath.Join(outsideDocs, "secret.txt")
+	if err := os.WriteFile(outsideTXT, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	symlinkMD := filepath.Join(outsideDocs, "link-to-secret.md")
+	if err := os.Symlink(outsideTXT, symlinkMD); err != nil {
+		t.Fatal(err)
+	}
+	sshDir := filepath.Join(parentDir, ".ssh")
+	if err := os.MkdirAll(sshDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sshMD := filepath.Join(sshDir, "notes.md")
+	if err := os.WriteFile(sshMD, []byte("# SSH"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	deniedMD := filepath.Join(srv.cfg.WorkspaceLoader.Denied[0], "internal.md")
+	if err := os.MkdirAll(filepath.Dir(deniedMD), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(deniedMD, []byte("# Denied"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Local admin can preview an absolute Markdown file outside the active workspace.
+	req := httptest.NewRequest(http.MethodGet, "/api/chat/workspace/file?path="+url.QueryEscape(outsideMD), nil)
+	req.Header.Set("Authorization", "Bearer "+localKey)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Body.String() != "# External Doc\n" {
+		t.Fatalf("local admin external markdown status=%d body=%q", rec.Code, rec.Body.String())
+	}
+
+	// Remote Tuka-Instance management caller can also preview external Markdown.
+	req = httptest.NewRequest(http.MethodGet, "/api/chat/workspace/file?path="+url.QueryEscape(outsideMD), nil)
+	req.Header.Set("Authorization", "Tuka-Instance "+remoteKey)
+	rec = httptest.NewRecorder()
+	srv.RemoteHandler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Body.String() != "# External Doc\n" {
+		t.Fatalf("remote management external markdown status=%d body=%q", rec.Code, rec.Body.String())
+	}
+
+	// Non-management remote Bearer caller and query-token requests MUST be blocked with 403.
+	req = httptest.NewRequest(http.MethodGet, "/api/chat/workspace/file?path="+url.QueryEscape(outsideMD), nil)
+	req.Header.Set("Authorization", "Bearer "+remoteKey)
+	rec = httptest.NewRecorder()
+	srv.RemoteHandler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-management remote bearer, got %d", rec.Code)
+	}
+	req = httptest.NewRequest(http.MethodGet, "/api/chat/workspace/file?path="+url.QueryEscape(outsideMD)+"&token="+url.QueryEscape(localKey), nil)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for query-token external markdown, got %d", rec.Code)
+	}
+
+	// Missing external Markdown outside sensitive/denied dirs returns 404.
+	missingMD := filepath.Join(outsideDocs, "missing.md")
+	req = httptest.NewRequest(http.MethodGet, "/api/chat/workspace/file?path="+url.QueryEscape(missingMD), nil)
+	req.Header.Set("Authorization", "Bearer "+localKey)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing external markdown, got %d", rec.Code)
+	}
+
+	// Relative traversal, non-Markdown files, symlinks to non-Markdown, sensitive dirs,
+	// and denied dirs MUST remain blocked with 403.
+	for _, blocked := range []string{
+		"../other-repo/docs/README.md",
+		outsideTXT,
+		symlinkMD,
+		sshMD,
+		filepath.Join(sshDir, "missing.md"),
+		deniedMD,
+		filepath.Join(srv.cfg.WorkspaceLoader.Denied[0], "missing.md"),
+	} {
+		req = httptest.NewRequest(http.MethodGet, "/api/chat/workspace/file?path="+url.QueryEscape(blocked), nil)
+		req.Header.Set("Authorization", "Bearer "+localKey)
+		rec = httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for %q, got %d", blocked, rec.Code)
+		}
 	}
 }
 

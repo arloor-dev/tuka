@@ -18,9 +18,9 @@ use crate::ui::a11y::{
 use crate::ui::chat_view::{
     ActivityOverrides, ChatEmptyStateContext, ChatTimelineCallbacks, ChatTimelineView,
     RECENT_ACTIVITY_LIMIT, ReplyUsage, SubagentCompactionStatus, SubagentLiveStats,
-    TimelinePlanCache, abbreviate_home,
-    chat_content_column, format_short_url, normalize_screenshot_path_key, render_chat_timeline,
-    render_empty_workbench, render_usage_compact_pill, split_filename_dir,
+    TimelinePlanCache, abbreviate_home, chat_content_column, format_short_url,
+    normalize_screenshot_path_key, render_chat_timeline, render_empty_workbench,
+    render_side_chat_timeline, render_usage_compact_pill, split_filename_dir,
     toggle_activity_override, virtual_enabled,
 };
 use crate::ui::clipboard_image::{
@@ -1243,7 +1243,11 @@ impl TukaApp {
     pub fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.activate_window();
         if self.busy_for_close() {
-            self.set_banner("请等待保存、上传、重启或消息提交确认完成后再退出", true, cx);
+            self.set_banner(
+                "请等待保存、上传、回滚、重启或消息提交确认完成后再退出",
+                true,
+                cx,
+            );
             return;
         }
         if self.confirm_discard(|this, window, cx| this.request_quit(window, cx), cx) {
@@ -1276,7 +1280,11 @@ impl TukaApp {
 
     pub fn confirm_close(&mut self, cx: &mut Context<Self>) -> bool {
         if self.busy_for_close() {
-            self.set_banner("请等待保存、上传、重启或消息提交确认完成后再退出", true, cx);
+            self.set_banner(
+                "请等待保存、上传、回滚、重启或消息提交确认完成后再退出",
+                true,
+                cx,
+            );
             return true;
         }
         self.confirm_discard(|this, window, cx| this.request_quit(window, cx), cx)
@@ -1432,7 +1440,7 @@ impl TukaApp {
             questions,
             restart: self.instances.restart,
             session_id: if self.right_wb.restoring {
-                self.right_wb.side_chats_parent.clone()
+                self.right_wb.session_scope.clone()
             } else {
                 self.current_vm.session_id.clone()
             },
@@ -1471,7 +1479,9 @@ impl TukaApp {
             .as_ref()
             .is_none_or(|sid| sid == &state.session_id)
         {
-            self.restore_workbench(state.workbench, &state.session_id, window, cx);
+            self.restore_workbench(state.workbench, window, cx);
+        } else {
+            self.restore_workbench_parked(state.workbench, window, cx);
         }
         if let Some(NavEntry::Home { project_id }) = self.nav_history.get_mut(self.nav_index) {
             *project_id = self.selected_project.clone();
@@ -1993,9 +2003,7 @@ impl TukaApp {
                     invocation_id,
                     call_id,
                     ..
-                } if session_id == &self.current_vm.session_id => {
-                    Some((session_id.clone(), invocation_id.clone(), call_id.clone()))
-                }
+                } => Some((session_id.clone(), invocation_id.clone(), call_id.clone())),
                 _ => None,
             })
         } else {
@@ -2215,6 +2223,11 @@ impl TukaApp {
 
     fn refresh_pending_questions(&mut self, cx: &mut Context<Self>) {
         let generation = self.api.generation();
+        let initial: HashMap<_, _> = self
+            .pending_questions
+            .iter()
+            .map(|(sid, q)| (sid.clone(), q.request_id.clone()))
+            .collect();
         let api = self.api.clone();
         let rt = self.rt.clone();
         cx.spawn(async move |this, cx| {
@@ -2226,14 +2239,31 @@ impl TukaApp {
                     if this.api.generation() != generation {
                         return;
                     }
-                    this.pending_questions.clear();
-                    let mut live_req_ids = HashSet::new();
-                    for q in questions {
-                        live_req_ids.insert(q.request_id.clone());
-                        let session_id = q.session_id.clone();
-                        this.pending_questions.insert(session_id.clone(), q);
-                        this.ensure_active_session_metadata(session_id, cx);
+                    // Preserve questions delivered or resolved while the list was in flight.
+                    let mut refreshed: HashMap<_, _> = questions
+                        .into_iter()
+                        .map(|q| (q.session_id.clone(), q))
+                        .collect();
+                    for (sid, previous) in &initial {
+                        if this
+                            .pending_questions
+                            .get(sid)
+                            .is_none_or(|q| q.request_id != *previous)
+                        {
+                            refreshed.remove(sid);
+                        }
                     }
+                    for (sid, q) in this.pending_questions.drain() {
+                        if initial.get(&sid) != Some(&q.request_id) {
+                            refreshed.insert(sid, q);
+                        }
+                    }
+                    this.pending_questions = refreshed;
+                    let live_req_ids: HashSet<_> = this
+                        .pending_questions
+                        .values()
+                        .map(|q| q.request_id.clone())
+                        .collect();
                     let active_ids: HashSet<_> = this
                         .running_sessions
                         .iter()
@@ -2248,10 +2278,8 @@ impl TukaApp {
                         .retain(|id| active_ids.contains(id));
                     this.question_drafts
                         .retain(|req_id, _| live_req_ids.contains(req_id));
-                    if prune_stale_reply_banners(&mut this.action_banners, &this.pending_questions)
-                    {
-                        this.notify_if_visible(cx);
-                    }
+                    prune_stale_reply_banners(&mut this.action_banners, &this.pending_questions);
+                    this.notify_if_visible(cx);
                     this.refresh_sessions_if_visible(cx);
                 });
             }
@@ -2436,7 +2464,8 @@ impl TukaApp {
     }
 
     fn ensure_active_session_metadata(&mut self, session_id: String, cx: &mut Context<Self>) {
-        if self.active_session_cache.contains_key(&session_id)
+        if self.has_side_chat_session(&session_id)
+            || self.active_session_cache.contains_key(&session_id)
             || self.active_meta_inflight.contains(&session_id)
             || self.archived_active_sessions.contains(&session_id)
             || self
@@ -2523,6 +2552,9 @@ impl TukaApp {
             .is_some_and(|(sid, _, _)| sid == session_id)
         {
             self.selected_agent = None;
+        }
+        if self.right_wb.purge_session(session_id) {
+            self.sync_inspector_visible_compat();
         }
         let fallback_project = self.selected_project.clone();
         prune_nav_history_for_session(
@@ -3503,7 +3535,9 @@ impl TukaApp {
                                     action,
                                     screenshot_path,
                                 );
-                                if this.current_vm.session_id == sid {
+                                if this.current_vm.session_id == sid
+                                    || this.has_side_chat_session(sid)
+                                {
                                     changed = true;
                                 }
                             }
@@ -3522,7 +3556,9 @@ impl TukaApp {
                             ) {
                                 this.agent_usage
                                     .insert((sid.into(), inv.into(), call.into()), usage);
-                                if this.current_vm.session_id == sid {
+                                if this.current_vm.session_id == sid
+                                    || this.has_side_chat_session(sid)
+                                {
                                     changed = true;
                                 }
                             }
@@ -3541,7 +3577,9 @@ impl TukaApp {
                             ) {
                                 this.agent_compaction
                                     .insert((sid.into(), inv.into(), call.into()), compaction);
-                                if this.current_vm.session_id == sid {
+                                if this.current_vm.session_id == sid
+                                    || this.has_side_chat_session(sid)
+                                {
                                     changed = true;
                                 }
                             }
@@ -3556,14 +3594,28 @@ impl TukaApp {
                             }
                             if let (Some(sid), Some(call_id)) =
                                 (field("sessionId"), field("callId"))
-                                && this.current_vm.session_id == sid {
-                                    let inv = field("invocationId").unwrap_or("");
+                            {
+                                let inv = field("invocationId").unwrap_or("");
+                                if this.current_vm.session_id == sid {
                                     if this.current_vm
                                         .apply_early_tool_result(inv, call_id, result.cloned())
                                     {
                                         changed = true;
                                     }
+                                } else {
+                                    for st in this.right_wb.side_chat_tabs.values_mut() {
+                                        if st.session_id.as_deref() == Some(sid)
+                                            && st.vm.apply_early_tool_result(
+                                                inv,
+                                                call_id,
+                                                result.cloned(),
+                                            )
+                                        {
+                                            changed = true;
+                                        }
+                                    }
                                 }
+                            }
                         }
                         "feishu_status" => {
                             let state = evt
@@ -3713,7 +3765,7 @@ impl TukaApp {
                                 if !parent_sid.is_empty() {
                                     for st in this.right_wb.side_chat_tabs.values_mut() {
                                         if st.session_id.as_deref() == Some(sid) {
-                                            st.running = true;
+                                            st.vm.running = true;
                                         }
                                     }
                                     if parent_sid == this.current_vm.session_id {
@@ -3774,11 +3826,21 @@ impl TukaApp {
                             {
                                 this.deleting_sessions.remove(sid);
                                 if is_side_chat {
-                                    this.right_wb.side_chats.retain(|s| s.id != sid);
-                                    this.right_wb.side_chat_tabs.remove(sid);
-                                    this.right_wb.tabs.retain(|t| {
-                                        !matches!(&t.kind, right_workbench::WorkbenchTabKind::SideChat { key } if key == sid)
-                                    });
+                                    this.clear_side_question(sid);
+                                    this.agent_steps.retain(|(s, _, _), _| s != sid);
+                                    this.agent_status.retain(|(s, _, _), _| s != sid);
+                                    this.agent_usage.retain(|(s, _, _), _| s != sid);
+                                    this.agent_compaction.retain(|(s, _, _), _| s != sid);
+                                    if this
+                                        .selected_agent
+                                        .as_ref()
+                                        .is_some_and(|(s, _, _)| s == sid)
+                                    {
+                                        this.selected_agent = None;
+                                    }
+                                    if this.right_wb.purge_side_chat(sid) {
+                                        this.sync_inspector_visible_compat();
+                                    }
                                 } else {
                                     this.remove_session_locally(sid, cx);
                                 }
@@ -3805,13 +3867,15 @@ impl TukaApp {
                             if let Some(parent_id) = side_parent {
                                 if let Some(sid) = evt.payload.get("sessionId").and_then(|v| v.as_str())
                                 {
+                                    if evt.event_type == "run_finished" {
+                                        this.clear_side_question(sid);
+                                    }
                                     if let Some(st) = this.right_wb.side_chat_tabs.get_mut(sid)
                                         && evt.event_type == "run_finished"
-                                        && !st.owns_stream
+                                        && st.can_refresh()
                                     {
-                                        // Only reload from global event when no local SSE stream owns this run;
-                                        // otherwise let the local stream finish so errors aren't preempted.
-                                        st.running = false;
+                                        // Local streams and rollback apply their own completion state.
+                                        st.vm.running = false;
                                         st.cancelling = false;
                                         this.load_side_chat_detail(sid, cx);
                                     }
@@ -3919,32 +3983,34 @@ impl TukaApp {
                                 .get("parentSessionId")
                                 .and_then(|v| v.as_str())
                                 .is_some_and(|s| !s.is_empty());
-                            if !is_side_chat
-                                && let Some(raw_q) = evt.payload.get("question")
+                            if let Some(raw_q) = evt.payload.get("question")
                                 && let Ok(pq) =
                                     serde_json::from_value::<PendingQuestion>(raw_q.clone())
-                                && !this.right_wb.side_chat_tabs.values().any(|st| {
-                                    st.session_id.as_deref() == Some(pq.session_id.as_str())
-                                })
                             {
                                 let sid = pq.session_id.clone();
                                 this.pending_questions.insert(sid.clone(), pq);
-                                this.ensure_active_session_metadata(sid.clone(), cx);
                                 changed = true;
-                                // sync_question_draft consumes this before banners
-                                // render if the question is actually on screen.
-                                let title = this
-                                    .task_lists
-                                    .values()
-                                    .flat_map(|tasks| &tasks.page.sessions)
-                                    .find(|s| s.id == sid)
-                                    .map(|s| s.title.as_str())
-                                    .filter(|t| !t.trim().is_empty())
-                                    .unwrap_or("后台任务");
-                                this.queue_action_banner(
-                                    format!("任务「{title}」正在等待你的回复"),
-                                    BannerAction::Reply(sid),
-                                );
+                                if is_side_chat || this.has_side_chat_session(&sid) {
+                                    if let Some(side) = this.right_wb.side_chat_tabs.get_mut(&sid) {
+                                        side.vm.running = true;
+                                    }
+                                } else {
+                                    this.ensure_active_session_metadata(sid.clone(), cx);
+                                    // sync_question_draft consumes this before banners
+                                    // render if the question is actually on screen.
+                                    let title = this
+                                        .task_lists
+                                        .values()
+                                        .flat_map(|tasks| &tasks.page.sessions)
+                                        .find(|s| s.id == sid)
+                                        .map(|s| s.title.as_str())
+                                        .filter(|t| !t.trim().is_empty())
+                                        .unwrap_or("后台任务");
+                                    this.queue_action_banner(
+                                        format!("任务「{title}」正在等待你的回复"),
+                                        BannerAction::Reply(sid),
+                                    );
+                                }
                             }
                         }
                         "user_question_resolved" => {
@@ -6749,6 +6815,14 @@ impl TukaApp {
             cx.stop_propagation();
             return;
         }
+        if self.image_viewer.is_none()
+            && !window.has_active_dialog(cx)
+            && !self.search_visible
+            && self.close_work_overlay(window, cx)
+        {
+            cx.stop_propagation();
+            return;
+        }
         if self.right_wb.overview_open && self.right_wb.workbench_open {
             self.right_wb.overview_open = false;
             self.sync_inspector_visible_compat();
@@ -6760,14 +6834,6 @@ impl TukaApp {
             self.right_wb.workbench_expanded = false;
             cx.stop_propagation();
             cx.notify();
-            return;
-        }
-        if self.image_viewer.is_none()
-            && !window.has_active_dialog(cx)
-            && !self.search_visible
-            && self.close_work_overlay(window, cx)
-        {
-            cx.stop_propagation();
             return;
         }
         let action = escape_action(
@@ -6805,24 +6871,53 @@ impl TukaApp {
             self.active_question_focus = None;
             return;
         }
-        let Some(pending) = self
+        if let Some(pending) = self
             .pending_questions
             .get(&self.current_vm.session_id)
             .cloned()
-        else {
+        {
+            self.prepare_question_draft(pending, true, window, cx);
+        } else {
             self.active_question_focus = None;
-            return;
-        };
+        }
+        if self.right_wb.workbench_open
+            && let Some(key) = self.right_wb.active_side_chat_key()
+            && let Some(pending) = self.pending_questions.get(&key).cloned()
+            && let Some(side) = self.right_wb.side_chat_tabs.get(&key)
+            && side.parent_session_id == self.current_vm.session_id
+        {
+            // A background question must not move focus out of the main conversation.
+            let focus = side.composer.focus_handle(cx).is_focused(window)
+                || self
+                    .question_drafts
+                    .get(&pending.request_id)
+                    .is_some_and(|d| d.focus_next);
+            self.prepare_question_draft(pending, focus, window, cx);
+        }
+    }
+
+    fn prepare_question_draft(
+        &mut self,
+        pending: PendingQuestion,
+        auto_focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let unobscured = self.image_viewer.is_none() && !window.has_active_dialog(cx);
         if self.window_visible && unobscured {
-            clear_reply_banner(&mut self.action_banners, &self.current_vm.session_id);
+            clear_reply_banner(&mut self.action_banners, &pending.session_id);
         }
-        let needs_focus =
-            self.active_question_focus.as_ref() != Some(&pending.request_id) && unobscured;
-        if self.question_drafts.contains_key(&pending.request_id) {
+        let main = pending.session_id == self.current_vm.session_id;
+        let needs_focus = auto_focus
+            && unobscured
+            && (!main || self.active_question_focus.as_ref() != Some(&pending.request_id));
+        if let Some(draft) = self.question_drafts.get_mut(&pending.request_id) {
             if needs_focus {
-                self.active_question_focus = Some(pending.request_id);
-                self.focus_question(window, cx);
+                draft.focus_next = false;
+                if main {
+                    self.active_question_focus = Some(pending.request_id);
+                }
+                self.focus_question(&pending.session_id, window, cx);
             }
             return;
         }
@@ -6850,8 +6945,8 @@ impl TukaApp {
                     InputEvent::PressEnter {
                         shift: false,
                         secondary,
-                    } if this.active_question_focus.as_ref() == Some(&request_id) => {
-                        this.advance_question(*secondary, cx);
+                    } => {
+                        this.advance_question(&request_id, *secondary, cx);
                     }
                     _ => {}
                 },
@@ -6872,6 +6967,7 @@ impl TukaApp {
         self.question_drafts.insert(
             pending.request_id.clone(),
             QuestionDraft {
+                focus_next: false,
                 active_index: active_index.min(total.saturating_sub(1)),
                 selections,
                 custom_inputs,
@@ -6888,34 +6984,59 @@ impl TukaApp {
             },
         );
         if needs_focus {
-            self.active_question_focus = Some(pending.request_id);
-            self.focus_question(window, cx);
+            if main {
+                self.active_question_focus = Some(pending.request_id);
+            }
+            self.focus_question(&pending.session_id, window, cx);
         }
     }
 
-    fn focus_question(&self, window: &mut Window, cx: &mut App) {
-        let text_focus = self
-            .pending_questions
-            .get(&self.current_vm.session_id)
-            .and_then(|pending| {
-                let draft = self.question_drafts.get(&pending.request_id)?;
-                let question = pending.questions.get(draft.active_index)?;
-                if draft.submitting || !question.options.is_empty() {
-                    return None;
-                }
-                draft
-                    .custom_inputs
-                    .get(&question.id)
-                    .map(|input| input.focus_handle(cx))
-            });
+    fn focus_question(&self, sid: &str, window: &mut Window, cx: &mut App) {
+        let text_focus = self.pending_questions.get(sid).and_then(|pending| {
+            let draft = self.question_drafts.get(&pending.request_id)?;
+            let question = pending.questions.get(draft.active_index)?;
+            if draft.submitting || !question.options.is_empty() {
+                return None;
+            }
+            draft
+                .custom_inputs
+                .get(&question.id)
+                .map(|input| input.focus_handle(cx))
+        });
         text_focus
             .as_ref()
-            .unwrap_or(&self.question_focus)
+            .unwrap_or_else(|| self.question_panel_focus(sid))
             .focus(window, cx);
     }
 
-    fn advance_question(&mut self, submit: bool, cx: &mut Context<Self>) {
-        let Some(pending) = self.pending_questions.get(&self.current_vm.session_id) else {
+    fn question_panel_focus(&self, sid: &str) -> &FocusHandle {
+        self.right_wb
+            .side_chat_tabs
+            .get(sid)
+            .map(|side| &side.question_focus)
+            .unwrap_or(&self.question_focus)
+    }
+
+    // Reject callbacks from a removed panel, including an older request in the same session.
+    fn visible_question(&self, request_id: &str) -> Option<&PendingQuestion> {
+        let main = &self.current_vm.session_id;
+        if let Some(pending) = self.pending_questions.get(main)
+            && pending.request_id == request_id
+        {
+            return Some(pending);
+        }
+        let key = self.right_wb.active_side_chat_key()?;
+        let side = self.right_wb.side_chat_tabs.get(&key)?;
+        if !self.right_wb.workbench_open || side.parent_session_id != *main {
+            return None;
+        }
+        self.pending_questions
+            .get(&key)
+            .filter(|p| p.request_id == request_id)
+    }
+
+    fn advance_question(&mut self, request_id: &str, submit: bool, cx: &mut Context<Self>) {
+        let Some(pending) = self.visible_question(request_id) else {
             return;
         };
         let Some(draft) = self.question_drafts.get(&pending.request_id) else {
@@ -6925,37 +7046,38 @@ impl TukaApp {
             return;
         }
         if submit || draft.active_index + 1 >= pending.questions.len() {
-            self.submit_current_question(cx);
+            self.submit_current_question(request_id, cx);
         } else {
-            self.select_question_tab(draft.active_index + 1, cx);
+            self.select_question_tab(request_id, draft.active_index + 1, cx);
         }
     }
 
-    fn select_question_tab(&mut self, idx: usize, cx: &mut Context<Self>) {
-        let Some(pending) = self.pending_questions.get(&self.current_vm.session_id) else {
+    fn select_question_tab(&mut self, request_id: &str, idx: usize, cx: &mut Context<Self>) {
+        let Some(pending) = self.visible_question(request_id) else {
             return;
         };
-        if let Some(draft) = self.question_drafts.get_mut(&pending.request_id)
+        let main = pending.session_id == self.current_vm.session_id;
+        if idx < pending.questions.len()
+            && let Some(draft) = self.question_drafts.get_mut(request_id)
             && !draft.submitting
-            && idx < pending.questions.len()
         {
             draft.active_index = idx;
-            self.active_question_focus = None;
+            draft.focus_next = !main;
+            if main {
+                self.active_question_focus = None;
+            }
             cx.notify();
         }
     }
 
     fn toggle_question_option(
         &mut self,
+        request_id: &str,
         question_id: String,
         label: String,
         cx: &mut Context<Self>,
     ) {
-        let Some(pending) = self
-            .pending_questions
-            .get(&self.current_vm.session_id)
-            .cloned()
-        else {
+        let Some(pending) = self.visible_question(request_id).cloned() else {
             return;
         };
         let Some(question) = pending.questions.iter().find(|q| q.id == question_id) else {
@@ -6970,12 +7092,8 @@ impl TukaApp {
         }
     }
 
-    fn submit_current_question(&mut self, cx: &mut Context<Self>) {
-        let Some(pending) = self
-            .pending_questions
-            .get(&self.current_vm.session_id)
-            .cloned()
-        else {
+    fn submit_current_question(&mut self, request_id: &str, cx: &mut Context<Self>) {
+        let Some(pending) = self.visible_question(request_id).cloned() else {
             return;
         };
         let Some(draft) = self.question_drafts.get(&pending.request_id) else {
@@ -6990,7 +7108,7 @@ impl TukaApp {
                 .iter()
                 .position(|q| !draft.is_question_answered(&q.id, cx))
             {
-                self.select_question_tab(i, cx);
+                self.select_question_tab(request_id, i, cx);
             }
             return;
         }
@@ -7052,16 +7170,12 @@ impl TukaApp {
         .detach();
     }
 
-    fn dismiss_current_question(&mut self, cx: &mut Context<Self>) {
+    fn dismiss_current_question(&mut self, request_id: &str, cx: &mut Context<Self>) {
         #[cfg(all(debug_assertions, feature = "ui-driver"))]
         if self.driver.is_some() {
             return;
         }
-        let Some(pending) = self
-            .pending_questions
-            .get(&self.current_vm.session_id)
-            .cloned()
-        else {
+        let Some(pending) = self.visible_question(request_id).cloned() else {
             return;
         };
         if let Some(draft_mut) = self.question_drafts.get_mut(&pending.request_id) {
@@ -10214,7 +10328,12 @@ impl TukaApp {
         let current_filter = self.task_filter;
         let merge_active = self.sidebar_group_by != SidebarGroupBy::Project;
         let filter_modified = current_filter != TaskFilter::Active;
-        let pending_ids: HashSet<_> = self.pending_questions.keys().cloned().collect();
+        let pending_ids: HashSet<_> = self
+            .pending_questions
+            .keys()
+            .filter(|sid| !self.has_side_chat_session(sid))
+            .cloned()
+            .collect();
         let active_candidates = sidebar_model::build_active_float_items(
             &self.running_sessions,
             &pending_ids,
@@ -13710,12 +13829,17 @@ impl TukaApp {
     }
 
     fn work_handler(&self, cx: &Context<Self>) -> OnWorkAction {
+        self.work_handler_for(&self.current_vm.session_id, cx)
+    }
+
+    fn work_handler_for(&self, sid: &str, cx: &Context<Self>) -> OnWorkAction {
+        let sid = sid.to_owned();
         let work_entity = cx.entity();
         let work_session = self.current_vm.session_id.clone();
         Rc::new(move |action, key, window, cx| {
             work_entity.update(cx, |this, cx| {
                 if this.current_vm.session_id == work_session && !this.session_loading {
-                    this.handle_work_action(action, key, window, cx);
+                    this.handle_work_action(&sid, action, key, window, cx);
                 }
             });
         })
@@ -13832,6 +13956,86 @@ impl TukaApp {
         })
     }
 
+    fn has_side_chat_session(&self, sid: &str) -> bool {
+        !sid.is_empty()
+            && self
+                .right_wb
+                .side_chat_tabs
+                .values()
+                .any(|st| st.session_id.as_deref() == Some(sid))
+    }
+
+    fn collect_subagent_timeline_state(
+        &self,
+        sid: &str,
+    ) -> (
+        HashMap<(String, String), String>,
+        HashMap<(String, String), SubagentLiveStats>,
+        HashMap<(String, String), ReplyUsage>,
+        HashMap<(String, String), SubagentCompactionStatus>,
+        Option<(String, String)>,
+    ) {
+        if sid.is_empty() {
+            return (
+                HashMap::new(),
+                HashMap::new(),
+                HashMap::new(),
+                HashMap::new(),
+                None,
+            );
+        }
+        let latest_steps = latest_agent_steps(&self.agent_steps, &self.agent_status, sid);
+        let subagent_live_stats = self
+            .agent_steps
+            .iter()
+            .filter(|((s, _, _), _)| s == sid)
+            .map(|((_, inv, call), steps)| {
+                let screenshot_paths = steps
+                    .values()
+                    .filter(|entry| is_screenshot_step(&entry.action))
+                    .filter_map(|entry| {
+                        entry
+                            .screenshot_path
+                            .as_ref()
+                            .map(|p| p.to_string_lossy().trim().to_owned())
+                            .filter(|s| !s.is_empty())
+                    })
+                    .collect();
+                (
+                    (inv.clone(), call.clone()),
+                    SubagentLiveStats {
+                        steps_count: steps.len() as u64,
+                        screenshot_paths,
+                    },
+                )
+            })
+            .collect();
+        let subagent_usage = self
+            .agent_usage
+            .iter()
+            .filter(|((s, _, _), _)| s == sid)
+            .map(|((_, inv, call), usage)| ((inv.clone(), call.clone()), usage.clone()))
+            .collect();
+        let subagent_compaction = self
+            .agent_compaction
+            .iter()
+            .filter(|((s, _, _), _)| s == sid)
+            .map(|((_, inv, call), status)| ((inv.clone(), call.clone()), status.clone()))
+            .collect();
+        let selected_agent = self
+            .selected_agent
+            .as_ref()
+            .filter(|(s, _, _)| self.inspector_visible && s == sid)
+            .map(|(_, inv, call)| (inv.clone(), call.clone()));
+        (
+            latest_steps,
+            subagent_live_stats,
+            subagent_usage,
+            subagent_compaction,
+            selected_agent,
+        )
+    }
+
     fn timeline_callbacks(&self, cx: &Context<Self>) -> Rc<ChatTimelineCallbacks> {
         let entity = cx.entity().clone();
         let e1 = entity.clone();
@@ -13841,57 +14045,21 @@ impl TukaApp {
         let e7 = entity.clone();
 
         let agent_entity = entity.clone();
-        let selected_agent = self
-            .selected_agent
-            .as_ref()
-            .filter(|(sid, _, _)| self.inspector_visible && sid == &self.current_vm.session_id)
-            .map(|(_, inv, call)| (inv.clone(), call.clone()));
+        let (
+            latest_steps,
+            subagent_live_stats,
+            subagent_usage,
+            subagent_compaction,
+            selected_agent,
+        ) = self.collect_subagent_timeline_state(&self.current_vm.session_id);
         let copy_entity = entity.clone();
         Rc::new(ChatTimelineCallbacks {
             on_stage_terminal: self.stage_callback(cx),
             on_work_action: self.work_handler(cx),
-            latest_steps: latest_agent_steps(
-                &self.agent_steps,
-                &self.agent_status,
-                &self.current_vm.session_id,
-            ),
-            subagent_live_stats: self
-                .agent_steps
-                .iter()
-                .filter(|((sid, _, _), _)| sid == &self.current_vm.session_id)
-                .map(|((_, inv, call), steps)| {
-                    let screenshot_paths = steps
-                        .values()
-                        .filter(|entry| is_screenshot_step(&entry.action))
-                        .filter_map(|entry| {
-                            entry
-                                .screenshot_path
-                                .as_ref()
-                                .map(|p| p.to_string_lossy().trim().to_owned())
-                                .filter(|s| !s.is_empty())
-                        })
-                        .collect();
-                    (
-                        (inv.clone(), call.clone()),
-                        SubagentLiveStats {
-                            steps_count: steps.len() as u64,
-                            screenshot_paths,
-                        },
-                    )
-                })
-                .collect(),
-            subagent_usage: self
-                .agent_usage
-                .iter()
-                .filter(|((sid, _, _), _)| sid == &self.current_vm.session_id)
-                .map(|((_, inv, call), usage)| ((inv.clone(), call.clone()), usage.clone()))
-                .collect(),
-            subagent_compaction: self
-                .agent_compaction
-                .iter()
-                .filter(|((sid, _, _), _)| sid == &self.current_vm.session_id)
-                .map(|((_, inv, call), status)| ((inv.clone(), call.clone()), status.clone()))
-                .collect(),
+            latest_steps,
+            subagent_live_stats,
+            subagent_usage,
+            subagent_compaction,
             selected_agent,
             running: self.current_vm.running,
             steps_mode: self.conversation_steps_mode,
@@ -13963,7 +14131,9 @@ impl TukaApp {
             on_focus_question: {
                 let view = entity.clone();
                 Rc::new(move |window, cx| {
-                    view.update(cx, |this, cx| this.focus_question(window, cx))
+                    view.update(cx, |this, cx| {
+                        this.focus_question(&this.current_vm.session_id, window, cx)
+                    })
                 })
             },
             on_rollback: Rc::new(move |event_id, window, cx| {
@@ -14152,6 +14322,9 @@ impl TukaApp {
                 });
             }),
             on_preview_image: Self::work_preview(cx),
+            id_prefix: None,
+            a11y_prefix: None,
+            allow_rollback: true,
         })
     }
 
@@ -15148,10 +15321,18 @@ impl TukaApp {
     }
 
     fn question_card(&self, cx: &Context<Self>) -> Option<gpui::AnyElement> {
-        // Human-in-the-Loop pending question panel docked above composer
-        if let Some(pending_q) = self.pending_questions.get(&self.current_vm.session_id)
+        self.question_card_for(&self.current_vm.session_id, cx)
+    }
+
+    fn question_card_for(&self, sid: &str, cx: &Context<Self>) -> Option<gpui::AnyElement> {
+        if let Some(pending_q) = self.pending_questions.get(sid)
             && let Some(draft) = self.question_drafts.get(&pending_q.request_id)
         {
+            let tab = pending_q.request_id.clone();
+            let option = tab.clone();
+            let submit = tab.clone();
+            let dismiss = tab.clone();
+            let enter = tab.clone();
             let entity = cx.entity();
             let q_ent1 = entity.clone();
             let q_ent2 = entity.clone();
@@ -15160,20 +15341,23 @@ impl TukaApp {
             let q_enter = entity.clone();
             let q_callbacks = QuestionPanelCallbacks {
                 on_select_tab: Rc::new(move |idx, cx| {
-                    q_ent1.update(cx, |this, cx| this.select_question_tab(idx, cx));
+                    q_ent1.update(cx, |this, cx| this.select_question_tab(&tab, idx, cx));
                 }),
                 on_toggle_option: Rc::new(move |qid, label, cx| {
-                    q_ent2.update(cx, |this, cx| this.toggle_question_option(qid, label, cx));
+                    q_ent2.update(cx, |this, cx| {
+                        this.toggle_question_option(&option, qid, label, cx)
+                    });
                 }),
                 on_submit: Rc::new(move |cx| {
-                    q_ent3.update(cx, |this, cx| this.submit_current_question(cx));
+                    q_ent3.update(cx, |this, cx| this.submit_current_question(&submit, cx));
                 }),
                 on_dismiss: Rc::new(move |cx| {
-                    q_ent4.update(cx, |this, cx| this.dismiss_current_question(cx));
+                    q_ent4.update(cx, |this, cx| this.dismiss_current_question(&dismiss, cx));
                 }),
             };
             return Some(
                 chat_content_column()
+                    .when(sid != self.current_vm.session_id, |card| card.px_2().pb_2())
                     .pt_2()
                     .pb_1()
                     .child(render_question_panel(
@@ -15181,9 +15365,10 @@ impl TukaApp {
                         draft,
                         self.is_dark,
                         &q_callbacks,
-                        &self.question_focus,
+                        self.question_panel_focus(sid),
+                        sid != self.current_vm.session_id,
                         move |submit, cx| {
-                            q_enter.update(cx, |this, cx| this.advance_question(submit, cx))
+                            q_enter.update(cx, |this, cx| this.advance_question(&enter, submit, cx))
                         },
                         cx,
                     ))
@@ -16155,18 +16340,19 @@ impl TukaApp {
     fn render_subagent_detail_panel(
         &self,
         tc: &ToolCallItem,
-        sid: &str,
+        vm: &SessionViewModel,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme();
-        let workspace_root = self
-            .current_vm
+        let sid = vm.session_id.as_str();
+        let workspace_root = vm
             .workspace_roots
             .first()
+            .or_else(|| self.current_vm.workspace_roots.first())
             .or_else(|| self.workspace_context.roots.first())
             .map(String::as_str)
             .unwrap_or("");
-        let done = tc.completed || !self.current_vm.running;
+        let done = tc.completed || !vm.running;
         let interrupted = (done && !tc.completed) || tc.is_interrupted_result();
         let is_err = !interrupted && tc.result.as_ref().is_some_and(|r| r.get("error").is_some());
         let agent_key = (sid.to_owned(), tc.invocation_id.clone(), tc.call_id.clone());

@@ -17,6 +17,7 @@ use std::collections::HashMap;
 
 /// Interactive client-side draft state for one active `PendingQuestion`.
 pub struct QuestionDraft {
+    pub focus_next: bool,
     pub active_index: usize,
     pub selections: HashMap<String, Vec<String>>,
     pub custom_inputs: HashMap<String, Entity<InputState>>,
@@ -106,9 +107,15 @@ pub fn render_question_panel(
     is_dark: bool,
     callbacks: &QuestionPanelCallbacks,
     focus: &gpui::FocusHandle,
+    side_chat: bool,
     on_enter: impl Fn(bool, &mut App) + 'static,
     cx: &App,
 ) -> AnyElement {
+    let prefix = if side_chat {
+        format!("tuka.side-chat.{}", pending.session_id)
+    } else {
+        "tuka.chat".to_owned()
+    };
     let theme = cx.theme();
     let ring = theme.ring;
     let total = pending.questions.len();
@@ -136,7 +143,7 @@ pub fn render_question_panel(
     let handles = draft.option_focus[..options.len()].to_vec();
     let mut card = v_flex()
         .id(named_id(format!("hitl-panel:{}", pending.request_id)))
-        .accessibility_id("tuka.chat.question-panel")
+        .accessibility_id(format!("{prefix}.question-panel"))
         .role(Role::Region)
         .aria_label("Agent 向你提问")
         .track_focus(focus)
@@ -186,43 +193,45 @@ pub fn render_question_panel(
         .gap_3();
 
     // Header row
-    let mut header = h_flex()
-        .w_full()
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .child(
-            h_flex()
-                .items_center()
-                .gap_2()
-                .min_w_0()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(24.))
-                        .rounded_md()
-                        .bg(theme.primary.opacity(0.12))
-                        .child(
-                            Icon::new(IconName::MessageSquare)
-                                .xsmall()
-                                .text_color(theme.primary),
-                        ),
-                )
-                .child(
-                    a11y_heading("hitl-panel-title", 2, "Agent 向你提问")
-                        .text_sm()
-                        .font_semibold()
-                        .text_color(theme.foreground),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child("回答后将继续当前任务"),
-                ),
-        );
+    let mut header =
+        h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(24.))
+                            .rounded_md()
+                            .bg(theme.primary.opacity(0.12))
+                            .child(
+                                Icon::new(IconName::MessageSquare)
+                                    .xsmall()
+                                    .text_color(theme.primary),
+                            ),
+                    )
+                    .child(
+                        a11y_heading("hitl-panel-title", 2, "Agent 向你提问")
+                            .text_sm()
+                            .font_semibold()
+                            .text_color(theme.foreground),
+                    )
+                    .child(div().text_xs().text_color(theme.muted_foreground).child(
+                        if side_chat {
+                            "侧边会话"
+                        } else {
+                            "回答后将继续当前任务"
+                        },
+                    )),
+            );
 
     if total > 1 {
         header = header.child(
@@ -535,7 +544,7 @@ pub fn render_question_panel(
         body = body.child(
             div().id("question-supplement").w_full().child(
                 Input::new(input_entity)
-                    .accessibility_id(format!("tuka.chat.question.input.{}", current.id))
+                    .accessibility_id(format!("{prefix}.question.input.{}", current.id))
                     .aria_label(input_label)
                     .disabled(draft.submitting)
                     .small(),
@@ -556,7 +565,7 @@ pub fn render_question_panel(
     // Footer action bar
     let on_dismiss = callbacks.on_dismiss.clone();
     let on_submit = callbacks.on_submit.clone();
-    let mut right_actions = h_flex().items_center().gap_1p5();
+    let mut right_actions = h_flex().flex_wrap().items_center().gap_1p5();
 
     if total > 1 && unanswered_count > 0 && !draft.submitting {
         right_actions = right_actions.child(
@@ -608,7 +617,7 @@ pub fn render_question_panel(
             .into_any_element()
     } else {
         Button::new("hitl-submit-btn")
-            .accessibility_id("tuka.chat.question.submit")
+            .accessibility_id(format!("{prefix}.question.submit"))
             .accessibility_label("提交回复并继续任务")
             .primary()
             .xsmall()
@@ -624,6 +633,7 @@ pub fn render_question_panel(
         h_flex()
             .w_full()
             .pt_1()
+            .flex_wrap()
             .border_t_1()
             .border_color(theme.border.opacity(0.75))
             .items_center()
@@ -631,7 +641,7 @@ pub fn render_question_panel(
             .gap_2()
             .child(
                 Button::new("hitl-dismiss-btn")
-                    .accessibility_id("tuka.chat.question.dismiss")
+                    .accessibility_id(format!("{prefix}.question.dismiss"))
                     .accessibility_label("跳过提问，让 Agent 自行决定")
                     .tooltip("暂不回答，让 Agent 自行决定")
                     .ghost()
@@ -677,6 +687,7 @@ mod tests {
         };
 
         let mut draft = QuestionDraft {
+            focus_next: false,
             active_index: 0,
             selections: HashMap::new(),
             custom_inputs: HashMap::new(),

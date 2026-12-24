@@ -1538,6 +1538,15 @@ impl TukaApp {
         self.set_banner("仅加入草稿，发送前请检查敏感信息", false, cx)
     }
     pub(super) fn stage_callback(&self, cx: &Context<Self>) -> Option<StageCallback> {
+        self.stage_callback_for(&self.current_vm.session_id, cx)
+    }
+
+    pub(super) fn stage_callback_for(
+        &self,
+        sid: &str,
+        cx: &Context<Self>,
+    ) -> Option<StageCallback> {
+        let sid = sid.to_owned();
         if !self.terminal_available() {
             return None;
         }
@@ -1546,12 +1555,19 @@ impl TukaApp {
         Some(Rc::new(move |payload, w, cx| {
             let _ = owner.update(cx, |t, cx| {
                 if source == t.terminal_source() {
-                    t.stage(payload, false, w, cx)
+                    t.stage(&sid, payload, false, w, cx)
                 }
             });
         }))
     }
-    fn stage(&mut self, payload: Stage, replace: bool, w: &mut Window, cx: &mut Context<Self>) {
+    fn stage(
+        &mut self,
+        sid: &str,
+        payload: Stage,
+        replace: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if w.has_active_dialog(cx) || self.composer_session != self.current_composer_key() {
             return;
         }
@@ -1574,11 +1590,12 @@ impl TukaApp {
                 cx,
             );
             let source = self.terminal_source();
+            let sid = sid.to_owned();
             cx.spawn_in(w, async move |owner, cx| {
                 if choice.await == Ok(1) {
                     let _ = owner.update_in(cx, |t, w, cx| {
                         if source == t.terminal_source() {
-                            t.stage(payload, true, w, cx)
+                            t.stage(&sid, payload, true, w, cx)
                         }
                     });
                 }
@@ -1586,20 +1603,14 @@ impl TukaApp {
             .detach();
             return;
         }
+        let Some(vm) = self.chat_vm(sid) else {
+            return;
+        };
         let (source, text) = match payload {
             Stage::Tool(inv, call, text) => {
-                let Some(args) = self
-                    .current_vm
-                    .turns
-                    .iter()
-                    .flat_map(|t| &t.tool_calls)
-                    .find(|t| {
-                        t.name == "shell"
-                            && t.completed
-                            && !t.is_interrupted_result()
-                            && t.invocation_id == inv
-                            && t.call_id == call
-                    })
+                let Some(args) = vm
+                    .tool_call(&inv, &call)
+                    .filter(|t| t.name == "shell" && t.completed && !t.is_interrupted_result())
                     .and_then(|t| t.args.as_ref())
                 else {
                     return;
@@ -1621,8 +1632,7 @@ impl TukaApp {
                 )
             }
             Stage::Code(turn, seg, revision, lang, text) => {
-                let Some(TurnSegment::Text(doc)) = self
-                    .current_vm
+                let Some(TurnSegment::Text(doc)) = vm
                     .turns
                     .iter()
                     .find(|t| t.key == turn && !t.partial && t.activity_revision == revision)
@@ -2068,6 +2078,7 @@ impl TukaApp {
             assert!(!self.terminal_available() && !cx.has_global::<MainWindowHost>());
             cx.set_global(ReplayManager(Default::default()));
             self.terminal.replay = true;
+            self.verify_side_chat_parking(w, cx);
             self.replay_terminal_workspace("workspace-a", cx);
             self.composer_session = self.current_composer_key();
             self.replay_edit("已有草稿", w, cx);
@@ -2176,8 +2187,60 @@ impl TukaApp {
                         patch_files: vec![],
                         edit_preview: Default::default(),
                     });
+                // Same tool IDs, distinct commands. Validate against the originating
+                // side chat and preserve both the main draft and the terminal input.
+                self.open_new_side_chat(None, w, cx);
+                let draft = self.right_wb.active_side_chat_key().unwrap();
+                let sid = "fixture-side";
+                let mut side = self.right_wb.side_chat_tabs.remove(&draft).unwrap();
+                side.key = sid.into();
+                side.session_id = Some(sid.into());
+                side.vm.session_id = sid.into();
+                side.vm.apply_event(&serde_json::from_value(json!({
+                    "id":"side-event", "invocationId":"terminal", "author":"assistant",
+                    "parts":[
+                        {"type":"tool_call","name":"shell","callId":"fixture-shell","args":{"command":"echo side"}},
+                        {"type":"tool_result","name":"shell","callId":"fixture-shell","result":{"exit_code":0}},
+                        {"type":"tool_call","name":"write_artifact","callId":"plan","args":{"title":"Side plan","content":"# Side"}},
+                        {"type":"tool_result","name":"write_artifact","callId":"plan","result":{"artifact_id":"side-plan","revision":1}}
+                    ]
+                })).unwrap());
+                let plan = side.vm.work_artifacts().latest_plan().unwrap().key.clone();
+                self.right_wb.side_chat_tabs.insert(sid.into(), side);
+                self.right_wb.rekey_side_chat(&draft, sid);
+                self.handle_work_action(sid, work_panel::WorkAction::Read, &plan, w, cx);
+                self.sync_work_overlays(w, cx);
+                assert!(self.work_reader(w, cx).is_some());
+                self.handle_work_action(sid, work_panel::WorkAction::Revise, &plan, w, cx);
+                assert!(!self.work_reader_open());
+                assert!(
+                    self.right_wb.side_chat_tabs[sid]
+                        .composer
+                        .focus_handle(cx)
+                        .is_focused(w)
+                );
+                assert!(self.replay_draft(cx).0.starts_with("已有草稿"));
+                for (text, expected) in [("echo from-tool", false), ("echo side", true)] {
+                    self.stage(
+                        sid,
+                        Stage::Tool("terminal".into(), "fixture-shell".into(), text.into()),
+                        false,
+                        w,
+                        cx,
+                    );
+                    assert_eq!(self.terminal.drafts.contains_key(&key), expected);
+                }
+                assert_eq!(
+                    self.terminal.drafts[&key].1.read(cx).value().as_ref(),
+                    "echo side"
+                );
+                assert!(s.take_fixture_input().is_none());
+                self.terminal.drafts.clear();
+                self.right_wb.purge_side_chat(sid);
+                let main_sid = self.current_vm.session_id.clone();
                 for (text, expected) in [("not a command", false), ("echo from-tool", true)] {
                     self.stage(
+                        &main_sid,
                         Stage::Tool("terminal".into(), "fixture-shell".into(), text.into()),
                         false,
                         w,

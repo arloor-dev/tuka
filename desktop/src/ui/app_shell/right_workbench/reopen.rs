@@ -1,5 +1,12 @@
 use super::*;
 
+#[derive(Clone)]
+struct SavedSideChat {
+    parent: String,
+    title: String,
+    draft: SideChatDraft,
+}
+
 /// Only tab identities, layout and editable text survive window destruction.
 /// Views, subscriptions, file contents, replay VMs and diff caches stay window-local.
 #[derive(Clone, Default)]
@@ -9,6 +16,7 @@ pub(in crate::ui::app_shell) struct WorkbenchSnapshot {
     displaced_terminals: HashSet<u64>,
     next_tab_seq: u64,
     project_scope: String,
+    session_scope: String,
     open: bool,
     expanded: bool,
     overview_open: bool,
@@ -17,10 +25,40 @@ pub(in crate::ui::app_shell) struct WorkbenchSnapshot {
     search: String,
     markdown: HashMap<String, (Option<String>, bool)>,
     open_notes: HashSet<String>,
-    side_chats: HashMap<String, SideChatDraft>,
+    side_chats: HashMap<String, SavedSideChat>,
+    parked_sessions: HashMap<String, ParkedSessionTabs>,
+    park_seq: u64,
 }
 
 impl RightWorkbench {
+    fn snapshot_side_chat(&self, key: &str, cx: &App) -> Option<SavedSideChat> {
+        let st = self.side_chat_tabs.get(key)?;
+        let mut text = st.composer.read(cx).value().to_string();
+        // A fork still being created has not sent the message yet. Once the
+        // session exists, an outstanding POST may already have reached the daemon.
+        let mut unconfirmed = st.unconfirmed.clone();
+        if let Some(pending) = &st.pending_user_message {
+            if st.session_id.is_some() {
+                unconfirmed = Some(pending.clone());
+            } else if text.is_empty() {
+                text.clone_from(pending);
+            } else if &text != pending {
+                text.push_str("\n\n");
+                text.push_str(pending);
+            }
+        }
+        Some(SavedSideChat {
+            parent: st.parent_session_id.clone(),
+            title: st.title.clone(),
+            draft: SideChatDraft {
+                session_id: st.session_id.clone(),
+                fork_turn_count: st.fork_turn_count,
+                text,
+                unconfirmed,
+            },
+        })
+    }
+
     pub(in crate::ui::app_shell) fn snapshot(&self, cx: &App) -> WorkbenchSnapshot {
         let mut snapshot = WorkbenchSnapshot {
             tabs: self.tabs.clone(),
@@ -28,11 +66,14 @@ impl RightWorkbench {
             displaced_terminals: self.displaced_terminals.clone(),
             next_tab_seq: self.next_tab_seq,
             project_scope: self.project_scope.clone(),
+            session_scope: self.session_scope.clone(),
             open: self.workbench_open,
             expanded: self.workbench_expanded,
             overview_open: self.overview_open,
             width_ratio: self.width_ratio,
             collapsed_git_repos: self.collapsed_git_repos.clone(),
+            parked_sessions: self.parked_sessions.clone(),
+            park_seq: self.park_seq,
             ..Default::default()
         };
         for tab in &self.tabs {
@@ -52,24 +93,19 @@ impl RightWorkbench {
                         snapshot.open_notes.insert(key.clone());
                     }
                 }
-                WorkbenchTabKind::SideChat { key } => {
-                    if let Some(st) = self.side_chat_tabs.get(key) {
-                        let mut text = st.composer.read(cx).value().to_string();
-                        // A fork not yet created has no server-side history to replay.
-                        if st.session_id.is_none() && text.is_empty() {
-                            text = st.pending_user_message.clone().unwrap_or_default();
-                        }
-                        snapshot.side_chats.insert(
-                            key.clone(),
-                            SideChatDraft {
-                                session_id: st.session_id.clone(),
-                                fork_turn_count: st.fork_turn_count,
-                                text,
-                            },
-                        );
-                    }
-                }
                 _ => {}
+            }
+        }
+        for tab in self
+            .tabs
+            .iter()
+            .chain(self.parked_sessions.values().flat_map(|p| &p.tabs))
+        {
+            if let Some(key) = tab.kind.chat_source()
+                && !snapshot.side_chats.contains_key(key)
+                && let Some(saved) = self.snapshot_side_chat(key, cx)
+            {
+                snapshot.side_chats.insert(key.to_owned(), saved);
             }
         }
         snapshot
@@ -77,13 +113,50 @@ impl RightWorkbench {
 }
 
 impl TukaApp {
-    pub(in crate::ui::app_shell) fn restore_workbench(
+    fn restore_chat_sources(
         &mut self,
-        mut saved: WorkbenchSnapshot,
-        session_id: &str,
+        saved: &mut WorkbenchSnapshot,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        for (key, source) in saved.side_chats.drain() {
+            let state = self.make_side_chat_tab(
+                &key,
+                &source.parent,
+                &source.title,
+                source.draft,
+                window,
+                cx,
+            );
+            self.right_wb.side_chat_tabs.insert(key, state);
+        }
+        self.right_wb.parked_sessions.clear();
+        for (parent_sid, mut parked) in saved.parked_sessions.drain() {
+            parked.tabs.retain(|tab| {
+                !matches!(&tab.kind, WorkbenchTabKind::SideChat { key }
+                    if !self.right_wb.side_chat_tabs.contains_key(key))
+            });
+            if let Some(active_id) = parked.active_tab_id.as_deref()
+                && !parked.tabs.iter().any(|t| t.id == active_id)
+            {
+                parked.active_tab_id = None;
+                parked.reopen = false;
+                parked.expanded = false;
+            }
+            if !parked.tabs.is_empty() {
+                self.right_wb.parked_sessions.insert(parent_sid, parked);
+            }
+        }
+        self.right_wb.park_seq = saved.park_seq;
+    }
+
+    pub(in crate::ui::app_shell) fn restore_workbench(
+        &mut self,
+        mut saved: WorkbenchSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.restore_chat_sources(&mut saved, window, cx);
         let manager = Self::terminal_manager(cx);
         for tab in saved.tabs {
             match &tab.kind {
@@ -115,12 +188,9 @@ impl TukaApp {
                     );
                 }
                 WorkbenchTabKind::SideChat { key } => {
-                    let Some(draft) = saved.side_chats.remove(key) else {
+                    if !self.right_wb.side_chat_tabs.contains_key(key) {
                         continue;
-                    };
-                    let state =
-                        self.make_side_chat_tab(key, session_id, &tab.title, draft, window, cx);
-                    self.right_wb.side_chat_tabs.insert(key.clone(), state);
+                    }
                 }
                 WorkbenchTabKind::NewTab => {
                     if !saved.search.is_empty() {
@@ -154,7 +224,7 @@ impl TukaApp {
         wb.next_tab_seq = saved.next_tab_seq.max(1);
         wb.displaced_terminals = saved.displaced_terminals;
         wb.project_scope = saved.project_scope;
-        wb.side_chats_parent = session_id.to_owned();
+        wb.session_scope = saved.session_scope;
         wb.restoring = true;
         wb.workbench_open = saved.open && !wb.tabs.is_empty();
         wb.workbench_expanded = wb.workbench_open && saved.expanded;
@@ -163,5 +233,64 @@ impl TukaApp {
         wb.collapsed_git_repos = saved.collapsed_git_repos;
         self.sync_inspector_visible_compat();
         self.scroll_active_workbench_tab_into_view();
+    }
+
+    /// Parks a saved workbench snapshot when reopening into a different target session
+    /// (for example, clicking a desktop notification), so returning to the previous
+    /// session or project still restores its tabs without flashing them during load.
+    pub(in crate::ui::app_shell) fn restore_workbench_parked(
+        &mut self,
+        mut saved: WorkbenchSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut park_seq = saved.park_seq;
+        if saved.open
+            && let Some(active_id) = saved.active_tab_id.as_deref()
+            && let Some(WorkbenchTabKind::Terminal { session_id: tid }) = saved
+                .tabs
+                .iter()
+                .find(|t| t.id == active_id)
+                .map(|t| &t.kind)
+        {
+            saved.displaced_terminals.insert(*tid);
+        }
+        if !saved.session_scope.is_empty() {
+            let session_tabs: Vec<WorkbenchTab> = saved
+                .tabs
+                .iter()
+                .filter(|t| is_session_scoped_tab(&t.kind))
+                .cloned()
+                .collect();
+            if !session_tabs.is_empty() {
+                let active_in_session = saved
+                    .active_tab_id
+                    .as_deref()
+                    .is_some_and(|id| session_tabs.iter().any(|t| t.id == id));
+                park_seq += 1;
+                saved.parked_sessions.insert(
+                    saved.session_scope.clone(),
+                    ParkedSessionTabs {
+                        tabs: session_tabs,
+                        active_tab_id: active_in_session
+                            .then(|| saved.active_tab_id.clone())
+                            .flatten(),
+                        reopen: saved.open && active_in_session,
+                        expanded: saved.open && saved.expanded && active_in_session,
+                        open_notes: std::mem::take(&mut saved.open_notes),
+                        seq: park_seq,
+                    },
+                );
+            }
+        }
+        saved.park_seq = park_seq;
+        self.restore_chat_sources(&mut saved, window, cx);
+        let wb = &mut self.right_wb;
+        wb.next_tab_seq = saved.next_tab_seq.max(1);
+        wb.displaced_terminals = saved.displaced_terminals;
+        wb.width_ratio = saved.width_ratio;
+        wb.collapsed_git_repos = saved.collapsed_git_repos;
+        wb.restoring = false;
+        self.sync_inspector_visible_compat();
     }
 }

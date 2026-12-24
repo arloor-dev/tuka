@@ -11,7 +11,10 @@ pub(super) struct WorkPanel {
     reader: Option<Reader>,
 }
 
+// Side chats keep their own composer and history beneath the reader.
+// Main-session documents use workbench tabs.
 struct Reader {
+    side_chat_id: String,
     key: String,
     focus: FocusHandle,
     previous: Option<FocusHandle>,
@@ -56,6 +59,7 @@ impl TukaApp {
 
     pub(super) fn handle_work_action(
         &mut self,
+        sid: &str,
         action: WorkAction,
         key: &str,
         window: &mut Window,
@@ -66,7 +70,11 @@ impl TukaApp {
             cx.notify();
             return;
         }
-        let artifacts = self.current_vm.work_artifacts();
+        let Some(vm) = self.chat_vm(sid) else {
+            return;
+        };
+        let side = self.right_wb.side_chat_tabs.get(sid);
+        let artifacts = vm.work_artifacts();
         let doc = artifacts.documents.iter().find(|doc| doc.key == key);
         if self.api.remote.is_some() && matches!(action, WorkAction::Reveal | WorkAction::Restore) {
             return self.set_banner("远端仅展示已投影的内容", false, cx);
@@ -74,21 +82,37 @@ impl TukaApp {
         match action {
             WorkAction::ExitPlan => unreachable!(),
             WorkAction::Read => {
-                if doc.is_none() {
-                    return;
+                let Some(doc) = doc else { return };
+                if side.is_some() {
+                    let focus = cx.focus_handle();
+                    let previous = window.focused(cx);
+                    focus.focus(window, cx);
+                    self.work.reader = Some(Reader {
+                        side_chat_id: sid.to_owned(),
+                        key: key.to_owned(),
+                        focus,
+                        previous,
+                        note_open: false,
+                        markdown: IncrementalMarkdownDoc::from_complete(doc.markdown),
+                    });
+                } else {
+                    self.open_plan_artifact_tab(key, cx);
                 }
-                self.open_plan_artifact_tab(key, cx);
             }
             WorkAction::Close => {
-                self.close_plan_artifact_tab(key, window, cx);
-                self.close_work_overlay(window, cx);
+                if side.is_some() {
+                    self.close_work_overlay(window, cx);
+                } else {
+                    self.close_plan_artifact_tab(key, window, cx);
+                }
             }
             WorkAction::ToggleNote => {
-                if let Some(plan) = self.right_wb.plan_tabs.get_mut(key) {
+                if side.is_some() {
+                    if let Some(reader) = &mut self.work.reader {
+                        reader.note_open = !reader.note_open;
+                    }
+                } else if let Some(plan) = self.right_wb.plan_tabs.get_mut(key) {
                     plan.note_open = !plan.note_open;
-                }
-                if let Some(reader) = &mut self.work.reader {
-                    reader.note_open = !reader.note_open;
                 }
             }
             WorkAction::Restore => {
@@ -100,7 +124,7 @@ impl TukaApp {
                 };
                 let (id, file, content) = (id.to_owned(), file.to_owned(), doc.markdown.to_owned());
                 let api = self.api.clone();
-                let sid = self.current_vm.session_id.clone();
+                let sid = sid.to_owned();
                 let task = self
                     .rt
                     .spawn(async move { api.restore_artifact(&sid, &id, &file, &content).await });
@@ -140,10 +164,13 @@ impl TukaApp {
                 let title = doc.title.to_owned();
                 let revision = doc.revision;
                 let artifact_id = doc.artifact_id.map(str::to_owned);
+                let composer = side
+                    .map(|st| st.composer.clone())
+                    .unwrap_or_else(|| self.composer_input.clone());
                 let is_latest = artifacts.latest_plan().is_some_and(|p| p.key == key);
                 if matches!(action, WorkAction::Revise) {
                     if !is_latest {
-                        let draft = self.composer_input.read(cx).value();
+                        let draft = composer.read(cx).value();
                         if draft.trim().is_empty() {
                             let prefix = match artifact_id.as_deref() {
                                 Some(id) if !id.is_empty() => format!(
@@ -152,39 +179,48 @@ impl TukaApp {
                                 _ => format!("基于实施方案《{title}》(v{revision})修订："),
                             };
                             let end = prefix.len();
-                            self.composer_input.update(cx, |s, cx| {
+                            composer.update(cx, |s, cx| {
                                 s.set_value(prefix, window, cx);
                                 s.set_selected_range(end..end, cx);
                             });
                         }
                     }
                     self.work.reader = None;
-                    self.right_wb.workbench_expanded = false;
-                    self.follow_output = true;
-                    self.timeline_scroll.scroll_to_bottom();
-                    self.composer_input.focus_handle(cx).focus(window, cx);
+                    if side.is_none() {
+                        self.right_wb.workbench_expanded = false;
+                        self.follow_output = true;
+                        self.timeline_scroll.scroll_to_bottom();
+                    }
+                    composer.focus_handle(cx).focus(window, cx);
                 } else {
-                    let plan_matches = self
-                        .right_wb
-                        .plan_tabs
-                        .get(key)
-                        .is_some_and(|p| p.raw_text == doc.markdown)
-                        || self
-                            .work
-                            .reader
-                            .as_ref()
-                            .is_some_and(|r| r.key == key && r.markdown.raw_text() == doc.markdown);
-                    if !self.can_execute_plan() || !plan_matches {
+                    let ready = if let Some(st) = side {
+                        self.side_chat_ready(st)
+                            && self.work.reader.as_ref().is_some_and(|r| {
+                                r.side_chat_id == sid
+                                    && r.key == key
+                                    && r.markdown.raw_text() == doc.markdown
+                            })
+                    } else {
+                        self.can_execute_plan()
+                            && self
+                                .right_wb
+                                .plan_tabs
+                                .get(key)
+                                .is_some_and(|p| p.raw_text == doc.markdown)
+                    };
+                    if !ready {
                         return;
                     }
                     let target_ref = match artifact_id.as_deref() {
                         Some(id) if !id.is_empty() => {
-                            format!("按实施方案《{title}》(v{revision}, artifact_id: {id})开始执行。")
+                            format!(
+                                "按实施方案《{title}》(v{revision}, artifact_id: {id})开始执行。"
+                            )
                         }
                         _ => format!("按实施方案《{title}》(v{revision})开始执行。"),
                     };
                     let (message, has_note) = {
-                        let draft = self.composer_input.read(cx).value();
+                        let draft = composer.read(cx).value();
                         let note = draft.trim();
                         if note.is_empty() {
                             (target_ref, false)
@@ -192,9 +228,13 @@ impl TukaApp {
                             (format!("{target_ref}\n\n补充说明：{note}"), true)
                         }
                     };
+                    if side.is_some() {
+                        self.close_work_overlay(window, cx);
+                        self.dispatch_side_chat_message(sid.to_owned(), message, window, cx);
+                        return;
+                    }
                     if has_note {
-                        self.composer_input
-                            .update(cx, |s, cx| s.set_value("", window, cx));
+                        composer.update(cx, |s, cx| s.set_value("", window, cx));
                     }
                     self.work.plan_mode = false;
                     self.close_plan_artifact_tab(key, window, cx);
@@ -445,15 +485,14 @@ impl TukaApp {
                 self.right_wb.plan_tabs.remove(&k);
             }
         }
-        if self.work.reader.is_none() {
-            return;
-        }
         if self.work.reader.as_ref().is_some_and(|r| {
             self.active_page != ActivePage::Chat
-                || !work
-                    .documents
-                    .iter()
-                    .any(|d| d.key == r.key && d.markdown == r.markdown.raw_text())
+                || self.chat_vm(&r.side_chat_id).is_none_or(|vm| {
+                    !vm.work_artifacts()
+                        .documents
+                        .iter()
+                        .any(|d| d.key == r.key && d.markdown == r.markdown.raw_text())
+                })
         }) {
             self.work.reader = None;
             if self.active_page == ActivePage::Chat {
@@ -717,9 +756,10 @@ impl TukaApp {
         cx: &Context<Self>,
     ) -> Option<gpui::AnyElement> {
         let reader = self.work.reader.as_ref()?;
-        let artifacts = self.current_vm.work_artifacts();
+        let side = self.right_wb.side_chat_tabs.get(&reader.side_chat_id)?;
+        let artifacts = side.vm.work_artifacts();
         let doc = artifacts.documents.iter().find(|d| d.key == reader.key)?;
-        let action = self.work_handler(cx);
+        let action = self.work_handler_for(&reader.side_chat_id, cx);
         let theme = cx.theme();
         let mut panel = v_flex()
             .w_full()
@@ -805,19 +845,17 @@ impl TukaApp {
             .when(doc.unavailable, |b| {
                 b.child(div().text_sm().child("文件不可用 · 可从更多菜单恢复副本"))
             })
-            .child(
-                gpui::image_cache(self.session_image_cache.clone()).child(
-                    render_markdown_doc_with_base(
-                        &format!("reader:{}", doc.key),
-                        &reader.markdown,
-                        &root,
-                        doc_dir.as_deref(),
-                        &self.api,
-                        Some(&Self::work_preview(cx)),
-                        cx,
-                    ),
+            .child(gpui::image_cache(self.session_image_cache.clone()).child(
+                render_markdown_doc_with_base(
+                    &format!("reader:{}", doc.key),
+                    &reader.markdown,
+                    &root,
+                    doc_dir.as_deref(),
+                    &self.api,
+                    Some(&Self::work_preview(cx)),
+                    cx,
                 ),
-            );
+            ));
         let reader_banner_owner = cx.weak_entity();
         panel = panel.child(
             div()
@@ -843,9 +881,9 @@ impl TukaApp {
                 }),
         );
         if doc.is_plan() {
-            let draft = self.composer_input.read(cx).value();
+            let draft = side.composer.read(cx).value();
             let note = draft.trim();
-            let disabled = !self.can_execute_plan();
+            let disabled = !self.side_chat_ready(side);
             let mut footer = v_flex()
                 .flex_shrink_0()
                 .border_t_1()
@@ -892,24 +930,12 @@ impl TukaApp {
                         )
                     });
             }
-            if !self.pending_attachments.is_empty() {
-                footer = footer.child("附件不会随本次快捷执行发送，将留在输入框中。");
-            }
-            let hint = if self.current_vm.running
-                || self.running_sessions.contains(&self.current_vm.session_id)
-            {
-                "本轮结束后可执行"
-            } else if self.uploading_attachments > 0 {
-                "等待附件上传完成"
-            } else if self
-                .pending_questions
-                .contains_key(&self.current_vm.session_id)
-            {
-                "请先回答待确认问题"
+            let hint = if side.vm.running {
+                "侧边会话本轮结束后可执行"
             } else if disabled {
-                "等待会话和模型就绪"
+                "等待侧边会话和模型就绪"
             } else {
-                "点击执行将切回 Auto 模式并发送自然语言确认"
+                "将在当前侧边会话中执行"
             };
             panel = panel.child(
                 footer.child(

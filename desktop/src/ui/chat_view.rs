@@ -148,6 +148,37 @@ pub struct ChatTimelineCallbacks {
     pub on_open_settings: crate::ui::AppAction,
     pub on_inspect_file: crate::ui::AppCallback<String>,
     pub on_preview_image: OnPreviewImage,
+    pub id_prefix: Option<String>,
+    pub a11y_prefix: Option<String>,
+    pub allow_rollback: bool,
+}
+
+impl ChatTimelineCallbacks {
+    fn scope_str(&self, raw: impl std::fmt::Display) -> String {
+        match &self.id_prefix {
+            Some(prefix) => format!("{prefix}{raw}"),
+            None => raw.to_string(),
+        }
+    }
+
+    fn scope_id(&self, raw: impl std::fmt::Display) -> gpui::ElementId {
+        named_id(self.scope_str(raw))
+    }
+
+    fn scope_a11y(&self, raw: &str) -> String {
+        match &self.a11y_prefix {
+            Some(prefix) => {
+                if let Some(rest) = raw.strip_prefix("tuka.chat.") {
+                    format!("{prefix}.{rest}")
+                } else if let Some(rest) = raw.strip_prefix("tuka.tool.") {
+                    format!("{prefix}.tool.{rest}")
+                } else {
+                    format!("{prefix}.{raw}")
+                }
+            }
+            None => raw.to_string(),
+        }
+    }
 }
 
 /// Formats token counts compactly for UI display (e.g. `3.95M`, `144.7k`, `820`).
@@ -1444,13 +1475,57 @@ pub fn render_chat_timeline(
 ) -> AnyElement {
     let list = chat_content_column()
         .v_flex()
-        .id("chat-turns-list")
-        .accessibility_id("tuka.chat.turns")
+        .id(callbacks.scope_id("chat-turns-list"))
+        .accessibility_id(callbacks.scope_a11y("tuka.chat.turns"))
         .role(Role::List)
         .aria_label("任务消息记录")
         .gap_3()
         .pt_5()
         .pb_8();
+
+    plan_cache.sync(vm, callbacks.running);
+    render_items(
+        vm,
+        plan_cache,
+        api,
+        empty_ctx,
+        expanded_thinking,
+        expanded_tools,
+        activity_overrides,
+        callbacks,
+        inline_artifacts,
+        list,
+        0..plan_cache.items.len(),
+        false,
+        ActivityPart::Whole,
+        cx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_side_chat_timeline(
+    vm: &SessionViewModel,
+    plan_cache: &mut TimelinePlanCache,
+    api: &ApiClient,
+    empty_ctx: &ChatEmptyStateContext,
+    expanded_thinking: &HashSet<String>,
+    expanded_tools: &HashSet<String>,
+    activity_overrides: &ActivityOverrides,
+    callbacks: &ChatTimelineCallbacks,
+    inline_artifacts: &mut HashMap<String, AnyElement>,
+    cx: &App,
+) -> AnyElement {
+    let list = v_flex()
+        .w_full()
+        .min_w_0()
+        .id(callbacks.scope_id("chat-turns-list"))
+        .accessibility_id(callbacks.scope_a11y("tuka.chat.turns"))
+        .role(Role::List)
+        .aria_label("侧边会话消息记录")
+        .gap_3()
+        .px_4()
+        .pt_4()
+        .pb_4();
 
     plan_cache.sync(vm, callbacks.running);
     render_items(
@@ -1549,7 +1624,8 @@ fn render_items(
                     )
                 {
                     let first_idx = segments[0].turn_idx;
-                    let header_id = format!("turn:{first_idx}:{}:heading", vm.turns[first_idx].key);
+                    let header_id =
+                        callbacks.scope_str(format!("turn:{first_idx}:{}:heading", vm.turns[first_idx].key));
                     list = list.child(
                         v_flex()
                             .w_full()
@@ -1572,7 +1648,8 @@ fn render_items(
                 let mut group = v_flex().w_full().min_w_0().gap_1p5();
                 if show_header {
                     let first_idx = segments[0].turn_idx;
-                    let header_id = format!("turn:{first_idx}:{}:heading", vm.turns[first_idx].key);
+                    let header_id =
+                        callbacks.scope_str(format!("turn:{first_idx}:{}:heading", vm.turns[first_idx].key));
                     group = group.child(render_assistant_header(header_id, cx));
                 }
                 for slice in activity_request_slices(segments) {
@@ -1594,7 +1671,7 @@ fn render_items(
                         activity_slice_usage(&vm.turns, slice).and_then(ReplyUsage::for_request)
                     {
                         let last = slice.last().unwrap();
-                        let id = turn.segment_element_id(last.turn_idx, last.seg_idx);
+                        let id = callbacks.scope_str(turn.segment_element_id(last.turn_idx, last.seg_idx));
                         let number = request_numbers[last.turn_idx];
                         group = group.child(h_flex().w_full().justify_end().px_2().child(
                             render_request_usage(&id, &usage, (number > 0).then_some(number), cx),
@@ -1613,7 +1690,7 @@ fn render_items(
                     let mut group = v_flex().w_full().min_w_0().gap_2();
                     if show_header {
                         group = group.child(render_assistant_header(
-                            format!("turn:{turn_idx}:{}:heading", turn.key),
+                            callbacks.scope_str(format!("turn:{turn_idx}:{}:heading", turn.key)),
                             cx,
                         ));
                     }
@@ -1623,7 +1700,7 @@ fn render_items(
                         .flatten()
                     {
                         group = group.child(render_request_usage(
-                            &format!("artifact:{key}:usage"),
+                            &callbacks.scope_str(format!("artifact:{key}:usage")),
                             &usage,
                             Some(request_numbers[*turn_idx]),
                             cx,
@@ -1680,7 +1757,10 @@ fn render_items(
                 let merged_reply_footer = match items.get(item_idx + 1) {
                     Some(TimelineItem::ReplyUsageFooter(range)) => {
                         advance = 2;
-                        build_reply_footer_data(&vm.session_id, &vm.turns, range)
+                        build_reply_footer_data(&vm.session_id, &vm.turns, range).map(|mut f| {
+                            f.key = callbacks.scope_str(&f.key);
+                            f
+                        })
                     }
                     _ => None,
                 };
@@ -1713,7 +1793,10 @@ fn render_items(
                 let merged_reply_footer = match items.get(item_idx + 1) {
                     Some(TimelineItem::ReplyUsageFooter(range)) => {
                         advance = 2;
-                        build_reply_footer_data(&vm.session_id, &vm.turns, range)
+                        build_reply_footer_data(&vm.session_id, &vm.turns, range).map(|mut f| {
+                            f.key = callbacks.scope_str(&f.key);
+                            f
+                        })
                     }
                     _ => None,
                 };
@@ -1738,7 +1821,7 @@ fn render_items(
                 let idx = *idx;
                 let turn = &vm.turns[idx];
                 if let Some(usage) = ReplyUsage::for_request(turn) {
-                    let turn_id = format!("turn:{idx}:{}", turn.key);
+                    let turn_id = callbacks.scope_str(format!("turn:{idx}:{}", turn.key));
                     let number = request_numbers[idx];
                     list = list.child(h_flex().w_full().justify_end().child(render_request_usage(
                         &turn_id,
@@ -1749,7 +1832,8 @@ fn render_items(
                 }
             }
             TimelineItem::ReplyUsageFooter(range) => {
-                if let Some(footer) = build_reply_footer_data(&vm.session_id, &vm.turns, range) {
+                if let Some(mut footer) = build_reply_footer_data(&vm.session_id, &vm.turns, range) {
+                    footer.key = callbacks.scope_str(&footer.key);
                     list = list.child(render_reply_usage_footer(&footer, cx));
                 }
             }
@@ -1861,7 +1945,7 @@ fn render_compaction_notice(
     };
 
     let mut pill = h_flex()
-        .id(named_id(format!("turn:{turn_idx}:{}:compaction", turn.key)))
+        .id(callbacks.scope_id(format!("turn:{turn_idx}:{}:compaction", turn.key)))
         .role(Role::Status)
         .aria_label(full_label.clone())
         .items_center()
@@ -1908,7 +1992,7 @@ fn render_compaction_notice(
     if is_open {
         container = container.child(
             div()
-                .id(named_id(format!(
+                .id(callbacks.scope_id(format!(
                     "turn:{turn_idx}:{}:compaction:summary",
                     turn.key
                 )))
@@ -2394,10 +2478,10 @@ fn render_turn(
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
-    let turn_id = match body_seg_idx {
+    let turn_id = callbacks.scope_str(match body_seg_idx {
         Some(seg_idx) => turn.segment_element_id(turn_idx, seg_idx),
         None => format!("turn:{turn_idx}:{}", turn.key),
-    };
+    });
     if turn.is_user() {
         let is_dark = theme.mode.is_dark();
         let mut bubble = v_flex()
@@ -2615,7 +2699,7 @@ fn render_turn(
 
         let mut wrap = v_flex()
             .id(named_id(turn_id.clone()))
-            .accessibility_id(format!("tuka.chat.turn.{turn_idx}"))
+            .accessibility_id(callbacks.scope_a11y(&format!("tuka.chat.turn.{turn_idx}")))
             .role(Role::Article)
             .aria_label(format!("第 {} 条，任务指令", turn_idx + 1))
             .aria_position_in_set(turn_idx)
@@ -2626,7 +2710,7 @@ fn render_turn(
             .child(bubble);
 
         let has_copy = !turn.user_text.is_empty();
-        let has_rollback = !turn.event_id.is_empty();
+        let has_rollback = callbacks.allow_rollback && !turn.event_id.is_empty();
         if has_copy || has_rollback {
             let mut actions = h_flex()
                 .id(named_id(format!("{turn_id}:user-actions")))
@@ -2648,7 +2732,9 @@ fn render_turn(
                         .hover(|s| s.opacity(1.0))
                         .child(
                             copy_button(copy_key, copy_text, "复制消息", Some("复制"), cx)
-                                .accessibility_id(format!("tuka.chat.turn.{turn_idx}.copy")),
+                                .accessibility_id(
+                                    callbacks.scope_a11y(&format!("tuka.chat.turn.{turn_idx}.copy")),
+                                ),
                         ),
                 );
             }
@@ -2661,7 +2747,10 @@ fn render_turn(
                         .hover(|s| s.opacity(1.0))
                         .child(
                             Button::new(named_id(SharedString::from(format!("rb:{turn_id}"))))
-                                .accessibility_id(format!("tuka.chat.turn.{turn_idx}.rollback"))
+                                .accessibility_id(
+                                    callbacks
+                                        .scope_a11y(&format!("tuka.chat.turn.{turn_idx}.rollback")),
+                                )
                                 .accessibility_label("回滚到此轮")
                                 .tooltip("回滚到此轮")
                                 .ghost()
@@ -2686,14 +2775,14 @@ fn render_turn(
         Some(TurnSegment::Text(doc)) if !doc.raw_text().trim().is_empty() => Some(doc),
         _ => None,
     });
-    let a11y_turn_id = match body_seg_idx {
+    let a11y_turn_id = callbacks.scope_a11y(&match body_seg_idx {
         Some(seg_idx) if seg_idx > 0 => format!("tuka.chat.turn.{turn_idx}.seg{seg_idx}"),
         _ => format!("tuka.chat.turn.{turn_idx}"),
-    };
-    let a11y_copy_id = match body_seg_idx {
+    });
+    let a11y_copy_id = callbacks.scope_a11y(&match body_seg_idx {
         Some(seg_idx) if seg_idx > 0 => format!("tuka.chat.turn.{turn_idx}.seg{seg_idx}.copy"),
         _ => format!("tuka.chat.turn.{turn_idx}.copy"),
-    };
+    });
     let mut card = v_flex()
         .id(named_id(turn_id.clone()))
         .accessibility_id(if footer_only {
@@ -2901,19 +2990,20 @@ fn render_activity_group(
     let first_ref = segments[0];
     let first_idx = first_ref.turn_idx;
     let key = activity_group_key(session_id, first_ref, &turns[first_idx]);
+    let el_key = callbacks.scope_str(&key);
     let is_dark = theme.mode.is_dark();
     let ring = theme.ring;
     let card_border = crate::ui::theme::subtle_card_border(is_dark);
     let hover_border = crate::ui::theme::focused_card_border(is_dark);
     let quiet = crate::ui::theme::quiet_text(is_dark);
-    let a11y_prefix = if first_ref.seg_idx == 0 {
+    let a11y_prefix = callbacks.scope_a11y(&if first_ref.seg_idx == 0 {
         format!("tuka.chat.activity.{first_idx}")
     } else {
         format!("tuka.chat.activity.{first_idx}.seg{}", first_ref.seg_idx)
-    };
+    });
     let details = || {
         v_flex()
-            .id(named_id(format!("{key}:details")))
+            .id(named_id(format!("{el_key}:details")))
             .min_w_0()
             .gap_1p5()
             .ml_3()
@@ -2947,7 +3037,7 @@ fn render_activity_group(
         let label = format!("已折叠更早的 {hidden_count} 次模型调用");
         let aria = format!("{label}，点击展开全部");
         h_flex()
-            .id(named_id(format!("{key}:folded-prefix")))
+            .id(named_id(format!("{el_key}:folded-prefix")))
             .accessibility_id(format!("{a11y_prefix}.expand-earlier"))
             .role(Role::Button)
             .aria_label(aria)
@@ -3016,7 +3106,7 @@ fn render_activity_group(
                 .border_t_1()
                 .border_color(theme.border.opacity(0.45));
         }
-        let id = turn.segment_element_id(first.turn_idx, first.seg_idx);
+        let id = callbacks.scope_str(turn.segment_element_id(first.turn_idx, first.seg_idx));
         let number = request_numbers[first.turn_idx];
         let (aria_label, label) =
             activity_request_label(number, continuation_starts.contains(&first));
@@ -3045,7 +3135,8 @@ fn render_activity_group(
             activity_slice_usage(turns, slice).and_then(ReplyUsage::for_request)
         {
             let last = slice.last().unwrap();
-            let usage_id = turn.segment_element_id(last.turn_idx, last.seg_idx);
+            let usage_id =
+                callbacks.scope_str(turn.segment_element_id(last.turn_idx, last.seg_idx));
             step_header = step_header.child(div().min_w_0().ml_auto().child(
                 render_request_usage(&usage_id, &usage, (number > 0).then_some(number), cx),
             ));
@@ -3090,7 +3181,7 @@ fn render_activity_group(
         ActivitySummary::from_segments(turns, segments, running)
     };
     let mut group = v_flex()
-        .id(named_id(key.clone()))
+        .id(named_id(el_key.clone()))
         .w_full()
         .min_w_0()
         .gap_1();
@@ -3329,7 +3420,7 @@ fn render_activity_group(
         }
 
         v_flex()
-            .id(named_id(format!("{key}:toggle")))
+            .id(named_id(format!("{el_key}:toggle")))
             .accessibility_id(a11y_toggle_id)
             .role(Role::Button)
             .aria_label(aria_label)
@@ -3375,7 +3466,7 @@ fn render_activity_group(
             .into_any_element()
     } else {
         let mut header = h_flex()
-            .id(named_id(format!("{key}:toggle")))
+            .id(named_id(format!("{el_key}:toggle")))
             .accessibility_id(a11y_toggle_id)
             .role(Role::Button)
             .aria_label(aria_label)
@@ -3557,7 +3648,7 @@ fn render_activity_tool(
 ) -> AnyElement {
     let tc = &turn.tool_calls[idx];
     let key = timeline_tool_key(tc, turn_idx, idx);
-    let a11y_key = format!("turn:{turn_idx}:{}:tool:{idx}", turn.key);
+    let a11y_key = callbacks.scope_str(format!("turn:{turn_idx}:{}:tool:{idx}", turn.key));
     render_semantic_tool_card(
         &key,
         &a11y_key,
@@ -3584,8 +3675,8 @@ fn render_turn_activity(
     let theme = cx.theme();
     let turn_idx = seg_ref.turn_idx;
     let seg_idx = seg_ref.seg_idx;
-    let turn_id = format!("turn:{turn_idx}:{}", turn.key);
-    let seg_id = turn.segment_element_id(turn_idx, seg_idx);
+    let turn_id = callbacks.scope_str(format!("turn:{turn_idx}:{}", turn.key));
+    let seg_id = callbacks.scope_str(turn.segment_element_id(turn_idx, seg_idx));
     let mut card = v_flex().w_full().min_w_0().gap_0p5();
     let Some(seg) = turn.segments.get(seg_idx) else {
         return card.into_any_element();
@@ -3661,11 +3752,11 @@ fn render_turn_activity(
                     Some(snippet) => format!("{label}，{snippet}"),
                     None => label.clone(),
                 };
-                let a11y_think_id = if seg_idx == 0 {
+                let a11y_think_id = callbacks.scope_a11y(&if seg_idx == 0 {
                     format!("tuka.chat.turn.{turn_idx}.thinking.toggle")
                 } else {
                     format!("tuka.chat.turn.{turn_idx}.seg{seg_idx}.thinking.toggle")
-                };
+                });
 
                 let toggle_key_kbd = toggle_key.clone();
                 let cb_kbd = cb.clone();
@@ -8316,6 +8407,24 @@ mod tests {
     }
 
     #[test]
+    fn replay_rebuilds_timeline_even_when_revision_and_length_match() {
+        use serde_json::json;
+
+        let user = replay(json!([{"id":"u","author":"user","invocationId":"i",
+            "parts":[{"type":"text","text":"question"}]}]));
+        let reply = replay(json!([{"id":"a","author":"assistant","invocationId":"i",
+            "parts":[{"type":"text","text":"answer"}]}]));
+        assert_eq!(user.revision(), reply.revision());
+        assert_eq!(user.turns.len(), reply.turns.len());
+        let mut cache = TimelinePlanCache::default();
+        cache.sync(&user, false);
+        assert!(matches!(cache.items[0], TimelineItem::UserTurn(0)));
+        cache.invalidate_replay();
+        cache.sync(&reply, false);
+        assert!(matches!(cache.items[0], TimelineItem::AssistantBody { .. }));
+    }
+
+    #[test]
     fn shell_stderr_tone_follows_exit_status() {
         use serde_json::json;
         let vm = replay(json!([
@@ -8343,5 +8452,60 @@ mod tests {
         assert_eq!(shell_stderr_tone(&calls[3]), ShellStderrTone::Danger);
         assert_eq!(shell_stderr_tone(&calls[4]), ShellStderrTone::Neutral);
         assert_eq!(shell_stderr_tone(&calls[5]), ShellStderrTone::Neutral);
+    }
+
+    #[test]
+    fn timeline_callback_scoping_preserves_main_ids_and_isolates_side_chat() {
+        let make_cb = |id_prefix: Option<&str>, a11y_prefix: Option<&str>| ChatTimelineCallbacks {
+            on_stage_terminal: None,
+            on_work_action: Rc::new(|_, _, _, _| {}),
+            latest_steps: Default::default(),
+            subagent_live_stats: Default::default(),
+            subagent_usage: Default::default(),
+            subagent_compaction: Default::default(),
+            selected_agent: None,
+            running: false,
+            steps_mode: ConversationStepsMode::Default,
+            copied_key: None,
+            on_copy_text: Rc::new(|_, _, _| {}),
+            on_open_agent: Rc::new(|_, _, _| {}),
+            on_toggle_thinking: Rc::new(|_, _| {}),
+            on_toggle_tool: Rc::new(|_, _| {}),
+            on_toggle_activity: Rc::new(|_, _, _, _, _| {}),
+            on_rollback: Rc::new(|_, _, _| {}),
+            expanded_tools: Default::default(),
+            pending_call_id: None,
+            on_focus_question: Rc::new(|_, _| {}),
+            on_open_settings: Rc::new(|_| {}),
+            on_inspect_file: Rc::new(|_, _| {}),
+            on_preview_image: OnPreviewImage::new(|_, _, _| {}, |_, _| {}),
+            id_prefix: id_prefix.map(str::to_owned),
+            a11y_prefix: a11y_prefix.map(str::to_owned),
+            allow_rollback: true,
+        };
+
+        let main = make_cb(None, None);
+        assert_eq!(main.scope_str("turn:0:k"), "turn:0:k");
+        assert_eq!(main.scope_a11y("tuka.chat.turns"), "tuka.chat.turns");
+        assert_eq!(main.scope_a11y("tuka.chat.turn.0"), "tuka.chat.turn.0");
+        assert_eq!(
+            main.scope_a11y("tuka.tool.turn:0:k:tool:0.toggle"),
+            "tuka.tool.turn:0:k:tool:0.toggle"
+        );
+
+        let side = make_cb(Some("sc:s1:"), Some("tuka.side-chat.s1"));
+        assert_eq!(side.scope_str("turn:0:k"), "sc:s1:turn:0:k");
+        assert_eq!(
+            side.scope_a11y("tuka.chat.turns"),
+            "tuka.side-chat.s1.turns"
+        );
+        assert_eq!(
+            side.scope_a11y("tuka.chat.turn.0"),
+            "tuka.side-chat.s1.turn.0"
+        );
+        assert_eq!(
+            side.scope_a11y("tuka.tool.sc:s1:turn:0:k:tool:0.toggle"),
+            "tuka.side-chat.s1.tool.sc:s1:turn:0:k:tool:0.toggle"
+        );
     }
 }

@@ -1,9 +1,7 @@
 use super::*;
 use crate::markdown::incremental::IncrementalMarkdownDoc;
 use crate::state::session_vm::SessionViewModel;
-use crate::ui::markdown_view::{
-    is_markdown_file_path, render_markdown_doc, render_markdown_doc_with_base,
-};
+use crate::ui::markdown_view::{is_markdown_file_path, render_markdown_doc_with_base};
 use crate::ui::selectable_text::{TimelineSelection, selectable_text, with_surface_selection};
 use gpui::{Bounds, MouseMoveEvent, MouseUpEvent, Pixels, canvas};
 use std::cell::{Cell, RefCell};
@@ -39,6 +37,17 @@ pub(super) enum WorkbenchTabKind {
         preview: bool,
     },
     Context,
+}
+
+impl WorkbenchTabKind {
+    // A subagent can outlive its conversation tab. Both need the same replay.
+    fn chat_source(&self) -> Option<&str> {
+        match self {
+            Self::SideChat { key } => Some(key),
+            Self::Subagent { session_id, .. } => Some(session_id),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -134,6 +143,7 @@ struct SideChatDraft {
     session_id: Option<String>,
     fork_turn_count: i32,
     text: String,
+    unconfirmed: Option<String>,
 }
 
 pub(super) struct SideChatTabState {
@@ -143,16 +153,168 @@ pub(super) struct SideChatTabState {
     pub(super) title: String,
     pub(super) fork_turn_count: i32,
     pub(super) vm: SessionViewModel,
+    pub(super) timeline_plan_cache: TimelinePlanCache,
+    pub(super) expanded_thinking: HashSet<String>,
+    pub(super) expanded_tools: HashSet<String>,
+    pub(super) activity_overrides: ActivityOverrides,
+    pub(super) scroll_handle: ScrollHandle,
+    pub(super) follow_output: bool,
     pub(super) composer: Entity<TextareaState>,
+    pub(super) question_focus: FocusHandle,
     pub(super) _composer_sub: Subscription,
     pub(super) pending_user_message: Option<String>,
-    pub(super) loading: bool,
-    pub(super) running: bool,
-    // A reopened tab can observe a running session without owning its SSE stream.
-    pub(super) owns_stream: bool,
+    unconfirmed: Option<String>,
+    requests: SideChatRequests,
     pub(super) cancelling: bool,
     pub(super) error: Option<String>,
-    pub(super) request_gen: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SideChatRequest {
+    #[default]
+    Idle,
+    Unloaded,
+    Loading,
+    Streaming,
+    Rollback,
+}
+
+// Only the current generation may finish a request. Rollback supersedes a
+// local stream, including its cleanup and any concurrent run_finished event.
+#[derive(Default)]
+struct SideChatRequests {
+    current: SideChatRequest,
+    generation: u64,
+}
+
+impl SideChatRequests {
+    fn allows(&self, next: SideChatRequest) -> bool {
+        use SideChatRequest::*;
+        match next {
+            Streaming => self.current == Idle,
+            Loading => !matches!(self.current, Streaming | Rollback),
+            Rollback => matches!(self.current, Idle | Streaming),
+            Idle | Unloaded => false,
+        }
+    }
+
+    fn begin(&mut self, next: SideChatRequest) -> Option<u64> {
+        if !self.allows(next) {
+            return None;
+        }
+        self.generation += 1;
+        self.current = next;
+        Some(self.generation)
+    }
+
+    fn finish(&mut self, generation: u64) -> bool {
+        if self.generation != generation || self.current == SideChatRequest::Idle {
+            return false;
+        }
+        self.current = SideChatRequest::Idle;
+        true
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SideChatDelivery {
+    Unconfirmed,
+    Rejected,
+    Accepted,
+}
+
+impl SideChatDelivery {
+    fn on_server_error(self, code: &str) -> Self {
+        // A structured refusal before the receipt did not start a run. A model
+        // switch can also be rejected after the server sent the session ID.
+        if (self == Self::Unconfirmed && !code.is_empty())
+            || code == "model_switch_context_exceeded"
+        {
+            Self::Rejected
+        } else {
+            self
+        }
+    }
+}
+
+impl SideChatTabState {
+    pub(super) fn rolling_back(&self) -> bool {
+        self.requests.current == SideChatRequest::Rollback
+    }
+
+    pub(super) fn can_refresh(&self) -> bool {
+        self.requests.allows(SideChatRequest::Loading)
+    }
+
+    pub(super) fn ready_to_send(&self) -> bool {
+        self.requests.allows(SideChatRequest::Streaming)
+            && !self.vm.running
+            && self.unconfirmed.is_none()
+    }
+
+    fn restore_draft(&self, previous: &str, restored: String, window: &mut Window, cx: &mut App) {
+        self.composer.update(cx, |s, cx| {
+            // Keep edits made while waiting for a fork, send or rollback.
+            let current = s.value();
+            let text = if current.as_ref() == previous || current.is_empty() {
+                restored
+            } else if restored.is_empty() || current.as_ref() == restored {
+                return;
+            } else {
+                format!("{current}\n\n{restored}")
+            };
+            let end = text.len();
+            s.set_value(text, window, cx);
+            s.set_selected_range(end..end, cx);
+        });
+    }
+
+    fn restore_pending_message(&mut self, window: &mut Window, cx: &mut App) {
+        if let Some(text) = self.pending_user_message.take() {
+            self.restore_draft("", text, window, cx);
+        }
+    }
+
+    fn finish_submission(&mut self, delivery: SideChatDelivery, window: &mut Window, cx: &mut App) {
+        self.vm.running = false;
+        self.cancelling = false;
+        match delivery {
+            SideChatDelivery::Rejected => self.restore_pending_message(window, cx),
+            SideChatDelivery::Unconfirmed => self.unconfirmed = self.pending_user_message.take(),
+            SideChatDelivery::Accepted => self.pending_user_message = None,
+        }
+    }
+
+    fn apply_replay(&mut self, vm: SessionViewModel) {
+        self.timeline_plan_cache.invalidate_replay();
+        self.vm = vm;
+        self.pending_user_message = None;
+        if !self.vm.running {
+            self.cancelling = false;
+        }
+        if self.follow_output {
+            self.scroll_handle.scroll_to_bottom();
+        }
+    }
+}
+
+fn replay_side_chat(detail: &SessionDetailResponse, api: &ApiClient) -> SessionViewModel {
+    let mut vm = SessionViewModel::from_replay(
+        detail.session.id.clone(),
+        detail.session.title.clone(),
+        detail.session.model.clone(),
+        detail.session.source.clone(),
+        detail.running,
+        &detail.events,
+    );
+    vm.can_compact = detail.can_compact;
+    vm.workspace_roots = detail.session.workspace_roots.clone();
+    for item in &detail.early_tool_results {
+        vm.apply_early_tool_result(&item.invocation_id, &item.call_id, item.result.clone());
+    }
+    let root = vm.workspace_roots.first().map(String::as_str).unwrap_or("");
+    seed_session_image_dimensions(detail, &vm, root, api);
+    vm
 }
 
 #[derive(Default)]
@@ -227,6 +389,330 @@ impl WorkspaceRootCache {
     }
 }
 
+const MAX_PARKED_SESSIONS: usize = 32;
+
+fn is_session_scoped_tab(kind: &WorkbenchTabKind) -> bool {
+    matches!(
+        kind,
+        WorkbenchTabKind::SideChat { .. }
+            | WorkbenchTabKind::PlanArtifact { .. }
+            | WorkbenchTabKind::Subagent { .. }
+    )
+}
+
+#[derive(Clone, Default)]
+pub(super) struct ParkedSessionTabs {
+    pub(super) tabs: Vec<WorkbenchTab>,
+    pub(super) active_tab_id: Option<String>,
+    pub(super) reopen: bool,
+    pub(super) expanded: bool,
+    pub(super) open_notes: HashSet<String>,
+    pub(super) seq: u64,
+}
+
+struct WorkbenchContextState<'a> {
+    tabs: &'a mut Vec<WorkbenchTab>,
+    active_tab_id: &'a mut Option<String>,
+    workbench_open: &'a mut bool,
+    workbench_expanded: &'a mut bool,
+    overview_open: bool,
+    displaced_terminals: &'a mut HashSet<u64>,
+    parked_sessions: &'a mut HashMap<String, ParkedSessionTabs>,
+    park_seq: &'a mut u64,
+}
+
+#[derive(Default)]
+struct WorkbenchTransitionOutcome {
+    selection_cleared: bool,
+    visibility_changed: bool,
+    scroll_active: bool,
+    restored_plans: Vec<(String, bool)>,
+    active_terminal_fallback: Option<u64>,
+    active_subagent: Option<(String, String, String)>,
+    detach_terminal: bool,
+}
+
+fn active_terminal_in(tabs: &[WorkbenchTab], active_tab_id: Option<&str>) -> Option<u64> {
+    let id = active_tab_id?;
+    match tabs.iter().find(|t| t.id == id)?.kind {
+        WorkbenchTabKind::Terminal { session_id } => Some(session_id),
+        _ => None,
+    }
+}
+
+fn transition_workbench_context<FNote, FSideBelongs, FPlanValid>(
+    state: &mut WorkbenchContextState<'_>,
+    prev_sid: &str,
+    active_sid: &str,
+    project_changed: bool,
+    session_changed: bool,
+    plan_note_open: FNote,
+    side_chat_belongs_to: FSideBelongs,
+    plan_is_valid: FPlanValid,
+) -> WorkbenchTransitionOutcome
+where
+    FNote: Fn(&str) -> bool,
+    FSideBelongs: Fn(&str, &str) -> bool,
+    FPlanValid: Fn(&str) -> bool,
+{
+    let mut outcome = WorkbenchTransitionOutcome::default();
+    let prev_open = *state.workbench_open;
+    let prev_expanded = *state.workbench_expanded;
+    let prev_active_id = state.active_tab_id.clone();
+
+    let mut restored_session_active: Option<(String, bool, bool)> = None;
+
+    if project_changed {
+        if prev_open
+            && let Some(id) = active_terminal_in(state.tabs, prev_active_id.as_deref())
+        {
+            state.displaced_terminals.insert(id);
+        }
+        // Project changed: drop old project's terminal/markdown/diff/context tabs (background PTYs stay alive in Manager).
+        state.tabs.retain(|t| {
+            matches!(
+                t.kind,
+                WorkbenchTabKind::NewTab
+                    | WorkbenchTabKind::SideChat { .. }
+                    | WorkbenchTabKind::Subagent { .. }
+                    | WorkbenchTabKind::PlanArtifact { .. }
+            )
+        });
+        outcome.detach_terminal = true;
+    }
+
+    if session_changed {
+        if !prev_sid.is_empty() {
+            let mut session_tabs = Vec::new();
+            let mut open_notes = HashSet::new();
+            for tab in state.tabs.iter() {
+                let belongs_to_prev = match &tab.kind {
+                    WorkbenchTabKind::Subagent { session_id, .. } => {
+                        session_id == prev_sid || side_chat_belongs_to(session_id, prev_sid)
+                    }
+                    WorkbenchTabKind::PlanArtifact { .. } => true,
+                    WorkbenchTabKind::SideChat { key } => side_chat_belongs_to(key, prev_sid),
+                    _ => false,
+                };
+                if belongs_to_prev {
+                    if let WorkbenchTabKind::PlanArtifact { key } = &tab.kind
+                        && plan_note_open(key)
+                    {
+                        open_notes.insert(key.clone());
+                    }
+                    session_tabs.push(tab.clone());
+                }
+            }
+            if session_tabs.is_empty() {
+                state.parked_sessions.remove(prev_sid);
+            } else {
+                let active_in_session = prev_active_id
+                    .as_deref()
+                    .is_some_and(|id| session_tabs.iter().any(|t| t.id == id));
+                *state.park_seq += 1;
+                let seq = *state.park_seq;
+                state.parked_sessions.insert(
+                    prev_sid.to_string(),
+                    ParkedSessionTabs {
+                        tabs: session_tabs,
+                        active_tab_id: active_in_session
+                            .then(|| prev_active_id.clone())
+                            .flatten(),
+                        reopen: prev_open && active_in_session,
+                        expanded: prev_open && prev_expanded && active_in_session,
+                        open_notes,
+                        seq,
+                    },
+                );
+            }
+        }
+
+        state.tabs.retain(|t| match &t.kind {
+            WorkbenchTabKind::Subagent { session_id, .. } => {
+                session_id == active_sid || side_chat_belongs_to(session_id, active_sid)
+            }
+            WorkbenchTabKind::PlanArtifact { .. } => false,
+            WorkbenchTabKind::SideChat { key } => side_chat_belongs_to(key, active_sid),
+            _ => true,
+        });
+
+        if !active_sid.is_empty()
+            && let Some(parked) = state.parked_sessions.remove(active_sid)
+        {
+            for tab in parked.tabs {
+                if state
+                    .tabs
+                    .iter()
+                    .any(|t| t.id == tab.id || t.kind == tab.kind)
+                {
+                    continue;
+                }
+                match &tab.kind {
+                    WorkbenchTabKind::SideChat { key } => {
+                        if !side_chat_belongs_to(key, active_sid) {
+                            continue;
+                        }
+                    }
+                    WorkbenchTabKind::PlanArtifact { key } => {
+                        if !plan_is_valid(key) {
+                            continue;
+                        }
+                        outcome
+                            .restored_plans
+                            .push((key.clone(), parked.open_notes.contains(key)));
+                    }
+                    WorkbenchTabKind::Subagent { session_id, .. } => {
+                        if session_id != active_sid
+                            && !side_chat_belongs_to(session_id, active_sid)
+                        {
+                            continue;
+                        }
+                    }
+                    _ => continue,
+                }
+                state.tabs.push(tab);
+            }
+            if let Some(id) = parked
+                .active_tab_id
+                .filter(|id| state.tabs.iter().any(|t| &t.id == id))
+            {
+                restored_session_active = Some((id, parked.reopen, parked.expanded));
+            }
+        }
+    }
+
+    let current_active_valid = state
+        .active_tab_id
+        .as_deref()
+        .is_some_and(|id| state.tabs.iter().any(|t| t.id == id));
+
+    if let Some((tab_id, reopen, expanded)) = restored_session_active
+        && (reopen || !current_active_valid || !*state.workbench_open)
+    {
+        if state.active_tab_id.as_deref() != Some(tab_id.as_str()) {
+            outcome.selection_cleared = true;
+        }
+        *state.active_tab_id = Some(tab_id);
+        outcome.detach_terminal = true;
+        if let Some(WorkbenchTabKind::Subagent {
+            session_id,
+            invocation_id,
+            call_id,
+            ..
+        }) = state
+            .active_tab_id
+            .as_deref()
+            .and_then(|id| state.tabs.iter().find(|t| t.id == id))
+            .map(|t| t.kind.clone())
+        {
+            outcome.active_subagent = Some((session_id, invocation_id, call_id));
+        }
+        // Restore this session's layout even when the previous pane was already open.
+        let open = reopen && !state.overview_open;
+        outcome.visibility_changed = prev_open != open;
+        *state.workbench_open = open;
+        *state.workbench_expanded = open && expanded;
+        outcome.scroll_active = true;
+    } else if !current_active_valid {
+        outcome.selection_cleared = true;
+        if state.tabs.is_empty() || (project_changed && !state.displaced_terminals.is_empty()) {
+            // Wait for the destination terminal route before choosing a background tab.
+            // Keep the launcher hidden even if the previous project had an open pane.
+            *state.active_tab_id = None;
+            *state.workbench_open = false;
+            *state.workbench_expanded = false;
+            outcome.detach_terminal = true;
+            outcome.visibility_changed = true;
+        } else {
+            let next_tab = state.tabs.first().cloned();
+            *state.active_tab_id = next_tab.as_ref().map(|t| t.id.clone());
+            if let Some(tab) = next_tab {
+                match tab.kind {
+                    WorkbenchTabKind::Terminal { session_id } => {
+                        outcome.active_terminal_fallback = Some(session_id);
+                    }
+                    WorkbenchTabKind::Subagent {
+                        session_id,
+                        invocation_id,
+                        call_id,
+                        ..
+                    } => {
+                        outcome.active_subagent = Some((session_id, invocation_id, call_id));
+                        outcome.detach_terminal = true;
+                    }
+                    _ => {
+                        outcome.detach_terminal = true;
+                    }
+                }
+            }
+        }
+    }
+
+    outcome
+}
+
+fn rekey_side_chat_in_maps(
+    tabs: &mut [WorkbenchTab],
+    parked_sessions: &mut HashMap<String, ParkedSessionTabs>,
+    old_key: &str,
+    new_key: &str,
+) {
+    for tab in tabs {
+        if matches!(&tab.kind, WorkbenchTabKind::SideChat { key } if key == old_key) {
+            tab.kind = WorkbenchTabKind::SideChat {
+                key: new_key.to_string(),
+            };
+        }
+    }
+    for parked in parked_sessions.values_mut() {
+        for tab in &mut parked.tabs {
+            if matches!(&tab.kind, WorkbenchTabKind::SideChat { key } if key == old_key) {
+                tab.kind = WorkbenchTabKind::SideChat {
+                    key: new_key.to_string(),
+                };
+            }
+        }
+    }
+}
+
+fn purge_side_chat_in_parked(
+    parked_sessions: &mut HashMap<String, ParkedSessionTabs>,
+    side_chat_id: &str,
+) {
+    let mut empty_parents = Vec::new();
+    for (parent_id, parked) in parked_sessions.iter_mut() {
+        let mut removed_ids = HashSet::new();
+        parked.tabs.retain(|t| {
+            let drop = matches!(
+                &t.kind,
+                WorkbenchTabKind::SideChat { key } if key == side_chat_id
+            ) || matches!(
+                &t.kind,
+                WorkbenchTabKind::Subagent { session_id, .. } if session_id == side_chat_id
+            );
+            if drop {
+                removed_ids.insert(t.id.clone());
+            }
+            !drop
+        });
+        if parked
+            .active_tab_id
+            .as_deref()
+            .is_some_and(|id| removed_ids.contains(id))
+        {
+            parked.active_tab_id = None;
+            parked.reopen = false;
+            parked.expanded = false;
+        }
+        if parked.tabs.is_empty() {
+            empty_parents.push(parent_id.clone());
+        }
+    }
+    for parent_id in empty_parents {
+        parked_sessions.remove(&parent_id);
+    }
+}
+
 pub(super) struct RightWorkbench {
     pub(super) overview_open: bool,
     pub(super) workbench_open: bool,
@@ -238,12 +724,16 @@ pub(super) struct RightWorkbench {
     pub(super) active_tab_id: Option<String>,
     // Visible in this window when navigation evicted the tab, not manually hidden.
     displaced_terminals: HashSet<u64>,
+    pub(super) parked_sessions: HashMap<String, ParkedSessionTabs>,
+    pub(super) park_seq: u64,
     pub(super) restoring: bool,
     pub(super) tab_bar_scroll: ScrollHandle,
     pub(super) next_tab_seq: u64,
     pub(super) collapsed_git_repos: HashSet<String>,
     pub(super) project_scope: String,
-    pub(super) side_chats_parent: String,
+    // The list can refresh between a VM change and the next workbench transition.
+    pub(super) session_scope: String,
+    side_chats_parent: String,
     pub(super) side_chats: Vec<SideChatListItem>,
     pub(super) side_chats_loading: bool,
     pub(super) side_chats_request: u64,
@@ -282,11 +772,14 @@ impl RightWorkbench {
             tabs: Vec::new(),
             active_tab_id: None,
             displaced_terminals: HashSet::new(),
+            parked_sessions: HashMap::new(),
+            park_seq: 0,
             restoring: false,
             tab_bar_scroll: ScrollHandle::new(),
             next_tab_seq: 1,
             collapsed_git_repos: HashSet::new(),
             project_scope: String::new(),
+            session_scope: String::new(),
             side_chats_parent: String::new(),
             side_chats: Vec::new(),
             side_chats_loading: false,
@@ -338,6 +831,134 @@ impl RightWorkbench {
             WorkbenchTabKind::SideChat { key } => Some(key.clone()),
             _ => None,
         }
+    }
+
+    pub(super) fn rekey_side_chat(&mut self, old_key: &str, new_key: &str) {
+        rekey_side_chat_in_maps(&mut self.tabs, &mut self.parked_sessions, old_key, new_key);
+    }
+
+    pub(super) fn purge_side_chat(&mut self, side_chat_id: &str) -> bool {
+        self.side_chats.retain(|s| s.id != side_chat_id);
+        self.side_chat_tabs.remove(side_chat_id);
+        let matches_side_chat = |kind: &WorkbenchTabKind| {
+            matches!(kind, WorkbenchTabKind::SideChat { key } if key == side_chat_id)
+                || matches!(kind, WorkbenchTabKind::Subagent { session_id, .. } if session_id == side_chat_id)
+        };
+        let removed_active_tab = self
+            .active_tab()
+            .is_some_and(|t| matches_side_chat(&t.kind));
+        let before = self.tabs.len();
+        self.tabs.retain(|t| !matches_side_chat(&t.kind));
+        let removed_from_tabs = self.tabs.len() != before;
+        if removed_active_tab {
+            self.clear_selection_tracker();
+            self.active_tab_id = self.tabs.first().map(|t| t.id.clone());
+            if self.tabs.is_empty() {
+                self.workbench_open = false;
+                self.workbench_expanded = false;
+            }
+        }
+        purge_side_chat_in_parked(&mut self.parked_sessions, side_chat_id);
+        removed_from_tabs
+    }
+
+    pub(super) fn purge_session(&mut self, session_id: &str) -> bool {
+        self.parked_sessions.remove(session_id);
+        let mut removed_side_chat_ids: HashSet<String> = self
+            .side_chat_tabs
+            .values()
+            .filter(|s| s.parent_session_id == session_id)
+            .filter_map(|s| s.session_id.clone())
+            .collect();
+        self.side_chat_tabs
+            .retain(|_, s| s.parent_session_id != session_id);
+        let is_current = self.session_scope == session_id;
+        if self.side_chats_parent == session_id {
+            self.side_chats_request += 1;
+            for item in &self.side_chats {
+                removed_side_chat_ids.insert(item.id.clone());
+            }
+            self.side_chats_parent.clear();
+            self.side_chats.clear();
+            self.side_chats_loading = false;
+        }
+        if is_current {
+            self.plan_tabs.clear();
+        }
+        let removed_active_tab = self.active_tab().is_some_and(|t| match &t.kind {
+            WorkbenchTabKind::Subagent {
+                session_id: sid, ..
+            } => sid == session_id || removed_side_chat_ids.contains(sid),
+            WorkbenchTabKind::PlanArtifact { .. } => is_current,
+            WorkbenchTabKind::SideChat { key } => !self.side_chat_tabs.contains_key(key),
+            _ => false,
+        });
+        let before = self.tabs.len();
+        self.tabs.retain(|t| match &t.kind {
+            WorkbenchTabKind::Subagent {
+                session_id: sid, ..
+            } => sid != session_id && !removed_side_chat_ids.contains(sid),
+            WorkbenchTabKind::PlanArtifact { .. } => !is_current,
+            WorkbenchTabKind::SideChat { key } => self.side_chat_tabs.contains_key(key),
+            _ => true,
+        });
+        let changed = self.tabs.len() != before;
+        if removed_active_tab {
+            self.clear_selection_tracker();
+            self.active_tab_id = self.tabs.first().map(|t| t.id.clone());
+            if self.tabs.is_empty() {
+                self.workbench_open = false;
+                self.workbench_expanded = false;
+            }
+        }
+        changed
+    }
+
+    fn prune_parked_sessions(&mut self, active_sid: &str, cx: &App) {
+        // A parked entry may be the only way back to an unsent draft.
+        let protected: HashSet<_> = self
+            .side_chat_tabs
+            .values()
+            .filter(|s| {
+                s.vm.running
+                    || !s.can_refresh()
+                    || s.pending_user_message.is_some()
+                    || s.unconfirmed.is_some()
+                    || s.composer.read(cx).text().len() > 0
+            })
+            .map(|s| s.parent_session_id.clone())
+            .collect();
+        let mut evicted = HashSet::new();
+        while self.parked_sessions.len() > MAX_PARKED_SESSIONS {
+            let victim = self
+                .parked_sessions
+                .iter()
+                .filter(|(sid, _)| !protected.contains(*sid))
+                .min_by_key(|(_, parked)| parked.seq)
+                .map(|(sid, _)| sid.clone());
+            let Some(victim) = victim else {
+                break;
+            };
+            self.parked_sessions.remove(&victim);
+            evicted.insert(victim);
+        }
+        let referenced_side_chats: HashSet<_> = self
+            .tabs
+            .iter()
+            .chain(self.parked_sessions.values().flat_map(|p| &p.tabs))
+            .filter_map(|tab| tab.kind.chat_source())
+            .collect();
+        self.side_chat_tabs.retain(|k, s| {
+            if protected.contains(&s.parent_session_id)
+                || referenced_side_chats.contains(k.as_str())
+            {
+                return true;
+            }
+            if evicted.contains(&s.parent_session_id) {
+                return false;
+            }
+            s.session_id.is_some() || s.parent_session_id == active_sid
+        });
     }
 }
 
@@ -591,6 +1212,9 @@ impl TukaApp {
                 self.open_new_workbench_tab(window, cx);
                 return;
             }
+            if self.right_wb.active_tab().is_none() {
+                self.right_wb.active_tab_id = self.right_wb.tabs.first().map(|t| t.id.clone());
+            }
             if let Some(WorkbenchTabKind::Terminal { session_id }) =
                 self.right_wb.active_tab().map(|t| t.kind.clone())
             {
@@ -804,6 +1428,16 @@ impl TukaApp {
         if idx >= self.right_wb.tabs.len() {
             return;
         }
+        if let WorkbenchTabKind::SideChat { key } = &self.right_wb.tabs[idx].kind
+            && self
+                .right_wb
+                .side_chat_tabs
+                .get(key)
+                .is_some_and(SideChatTabState::rolling_back)
+        {
+            self.set_banner("请等待回滚完成后再关闭侧边会话", true, cx);
+            return;
+        }
         let removed = self.right_wb.tabs.remove(idx);
         match &removed.kind {
             WorkbenchTabKind::Markdown { path } => {
@@ -818,8 +1452,10 @@ impl TukaApp {
                 if let Some(st) = self.right_wb.side_chat_tabs.get_mut(key) {
                     if st.session_id.is_none() {
                         self.right_wb.side_chat_tabs.remove(key);
-                    } else if !st.running {
+                    } else if st.ready_to_send() {
                         st.vm = SessionViewModel::default();
+                        st.timeline_plan_cache = Default::default();
+                        st.requests.current = SideChatRequest::Unloaded;
                     }
                 }
             }
@@ -1064,8 +1700,8 @@ impl TukaApp {
         let session = self.current_vm.session_id.clone();
 
         // Always load via daemon `/api/chat/workspace/file` for both local and remote
-        // instances so canonicalize, workspace-root, denied-dir, regular-file, and size
-        // security checks are uniformly enforced.
+        // instances so canonicalize, extension, sensitive/denied-dir, regular-file, and
+        // size security checks are uniformly enforced.
         cx.spawn(async move |this, cx| {
             let path_for_fetch = path_owned.clone();
             let result = rt
@@ -1511,6 +2147,20 @@ impl TukaApp {
 
     // ==================== Subagent Tab ====================
 
+    pub(super) fn chat_vm(&self, sid: &str) -> Option<&SessionViewModel> {
+        if sid == self.current_vm.session_id {
+            return Some(&self.current_vm);
+        }
+        self.right_wb
+            .side_chat_tabs
+            .get(sid)
+            .filter(|st| {
+                st.parent_session_id == self.current_vm.session_id
+                    && st.session_id.as_deref() == Some(sid)
+            })
+            .map(|st| &st.vm)
+    }
+
     pub(super) fn open_subagent_workbench_tab(
         &mut self,
         session_id: String,
@@ -1519,11 +2169,8 @@ impl TukaApp {
         cx: &mut Context<Self>,
     ) {
         let tc = self
-            .current_vm
-            .turns
-            .iter()
-            .flat_map(|t| &t.tool_calls)
-            .find(|t| t.invocation_id == invocation_id && t.call_id == call_id);
+            .chat_vm(&session_id)
+            .and_then(|vm| vm.tool_call(&invocation_id, &call_id));
         let is_browser = tc.is_none_or(|t| t.name == "browser_agent");
         let label = if is_browser {
             "浏览器子代理"
@@ -1642,6 +2289,7 @@ impl TukaApp {
         if self.right_wb.restoring {
             return;
         }
+        self.right_wb.side_chats_request += 1;
         let parent_id = self.current_vm.session_id.clone();
         if parent_id.is_empty() {
             self.right_wb.side_chats_parent.clear();
@@ -1654,7 +2302,6 @@ impl TukaApp {
         }
         self.right_wb.side_chats_parent = parent_id.clone();
         self.right_wb.side_chats_loading = true;
-        self.right_wb.side_chats_request += 1;
         let req_id = self.right_wb.side_chats_request;
         let api = self.api.clone();
         let rt = self.rt.clone();
@@ -1663,7 +2310,9 @@ impl TukaApp {
                 .spawn(async move { api.list_side_chats(&parent_id).await })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.right_wb.side_chats_request != req_id {
+                if this.right_wb.side_chats_request != req_id
+                    || this.right_wb.side_chats_parent != this.current_vm.session_id
+                {
                     return;
                 }
                 this.right_wb.side_chats_loading = false;
@@ -1733,18 +2382,30 @@ impl TukaApp {
             key: key.to_owned(),
             parent_session_id: parent_session_id.to_owned(),
             title: title.to_owned(),
-            loading: draft.session_id.is_some(),
+            requests: SideChatRequests {
+                current: if draft.session_id.is_some() {
+                    SideChatRequest::Unloaded
+                } else {
+                    SideChatRequest::Idle
+                },
+                generation: 0,
+            },
             session_id: draft.session_id,
             fork_turn_count: draft.fork_turn_count,
             vm: SessionViewModel::default(),
+            timeline_plan_cache: TimelinePlanCache::default(),
+            expanded_thinking: HashSet::new(),
+            expanded_tools: HashSet::new(),
+            activity_overrides: HashMap::new(),
+            scroll_handle: ScrollHandle::new(),
+            follow_output: true,
             composer,
+            question_focus: cx.focus_handle(),
             _composer_sub: sub,
             pending_user_message: None,
-            running: false,
-            owns_stream: false,
+            unconfirmed: draft.unconfirmed,
             cancelling: false,
             error: None,
-            request_gen: 0,
         }
     }
 
@@ -1778,6 +2439,7 @@ impl TukaApp {
             SideChatDraft {
                 session_id: None,
                 fork_turn_count,
+                unconfirmed: None,
                 text: if selected.trim().is_empty() {
                     String::new()
                 } else {
@@ -1843,6 +2505,7 @@ impl TukaApp {
                 .find(|t| matches!(&t.kind, WorkbenchTabKind::SideChat { key: k } if k == &key))
                 .map(|t| t.id.clone())
             && let Some(st) = self.right_wb.side_chat_tabs.get(&key)
+            && st.parent_session_id == self.current_vm.session_id
         {
             let composer = st.composer.clone();
             self.ensure_workbench_responsive();
@@ -1860,6 +2523,9 @@ impl TukaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if item.parent_session_id != self.current_vm.session_id {
+            return;
+        }
         let key = item.id.clone();
         if let Some(existing) = self.right_wb.tabs.iter().find(|t| {
             matches!(&t.kind, WorkbenchTabKind::SideChat { key: k } if k == &key)
@@ -1882,6 +2548,7 @@ impl TukaApp {
                 SideChatDraft {
                     session_id: Some(item.id.clone()),
                     fork_turn_count: item.fork_turn_count,
+                    unconfirmed: None,
                     text: String::new(),
                 },
                 window,
@@ -1901,61 +2568,68 @@ impl TukaApp {
         cx.notify();
     }
 
+    pub(super) fn clear_side_question(&mut self, sid: &str) {
+        resolve_pending_question_state(
+            &mut self.pending_questions,
+            &mut self.question_drafts,
+            &mut self.action_banners,
+            sid,
+            "",
+        );
+    }
+
     pub(super) fn load_side_chat_detail(&mut self, key: &str, cx: &mut Context<Self>) {
         let Some(st) = self.right_wb.side_chat_tabs.get_mut(key) else {
             return;
         };
-        if st.owns_stream {
-            return;
-        }
         let Some(sid) = st.session_id.clone() else {
             return;
         };
-        st.loading = true;
-        st.request_gen += 1;
-        let req_gen = st.request_gen;
+        let Some(req_gen) = st.requests.begin(SideChatRequest::Loading) else {
+            return;
+        };
+        let initial_question = self
+            .pending_questions
+            .get(&sid)
+            .map(|p| p.request_id.clone());
         let key_owned = key.to_string();
         let api = self.api.clone();
         let rt = self.rt.clone();
         cx.spawn(async move |this, cx| {
             let sid_req = sid.clone();
             let result = rt
-                .spawn(async move { api.get_session(&sid_req, None).await })
+                .spawn(async move {
+                    let detail = api.get_session(&sid_req, None).await?;
+                    let vm = replay_side_chat(&detail, &api);
+                    Ok::<_, anyhow::Error>((detail, vm))
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 let Some(st) = this.right_wb.side_chat_tabs.get_mut(&key_owned) else {
                     return;
                 };
-                if st.request_gen != req_gen || st.owns_stream {
+                if !st.requests.finish(req_gen) {
                     return;
                 }
-                st.loading = false;
                 match result {
-                    Ok(Ok(detail)) => {
+                    Ok(Ok((detail, vm))) => {
                         st.title = detail.session.title.clone();
                         if let Some(info) = &detail.side_chat {
                             st.fork_turn_count = info.fork_turn_count;
                         }
-                        st.running = detail.running;
-                        if !st.running {
-                            st.cancelling = false;
-                        }
-                        st.pending_user_message = None;
-                        if let Some(err) = detail
-                            .last_run_error
-                            .as_ref()
+                        st.error = detail.last_run_error
                             .filter(|e| !e.message.trim().is_empty())
+                            .map(|e| e.message);
+                        st.apply_replay(vm);
+                        if this.pending_questions.get(&sid).map(|p| &p.request_id)
+                            == initial_question.as_ref()
                         {
-                            st.error = Some(err.message.clone());
+                            if let Some(pending) = detail.pending_question {
+                                this.pending_questions.insert(sid.clone(), pending);
+                            } else {
+                                this.clear_side_question(&sid);
+                            }
                         }
-                        st.vm = SessionViewModel::from_replay(
-                            detail.session.id.clone(),
-                            detail.session.title.clone(),
-                            detail.session.model.clone(),
-                            detail.session.source.clone(),
-                            detail.running,
-                            &detail.events,
-                        );
                         if let Some(tab) = this.right_wb.tabs.iter_mut().find(|t| {
                             matches!(&t.kind, WorkbenchTabKind::SideChat { key: k } if k == &key_owned)
                         }) {
@@ -1975,39 +2649,39 @@ impl TukaApp {
         .detach();
     }
 
-    pub(super) fn can_send_side_chat(&self, st: &SideChatTabState, cx: &App) -> bool {
+    pub(super) fn side_chat_ready(&self, st: &SideChatTabState) -> bool {
         !self.models.is_empty()
             && !self.models_loading
             && self.models_error.is_none()
-            && !st.loading
-            && !st.running
-            && !st.composer.read(cx).value().trim().is_empty()
+            && st.parent_session_id == self.current_vm.session_id
+            && !self.pending_questions.contains_key(&st.key)
+            && st.ready_to_send()
     }
 
-    pub(super) fn send_side_chat_message(
+    fn send_side_chat_message(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(st) = self.right_wb.side_chat_tabs.get(&key) else {
+            return;
+        };
+        let message = st.composer.read(cx).value().trim().to_owned();
+        self.dispatch_side_chat_message(key, message, window, cx);
+    }
+
+    pub(super) fn dispatch_side_chat_message(
         &mut self,
         key: String,
+        message: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (message, existing_sid, parent_sid, composer) = {
-            let Some(st) = self.right_wb.side_chat_tabs.get(&key) else {
-                return;
-            };
-            if !self.can_send_side_chat(st, cx) {
-                return;
-            }
-            let raw = st.composer.read(cx).value().to_string();
-            let trimmed = raw.trim().to_string();
-            (
-                trimmed,
-                st.session_id.clone(),
-                st.parent_session_id.clone(),
-                st.composer.clone(),
-            )
+        let Some(st) = self.right_wb.side_chat_tabs.get(&key) else {
+            return;
         };
-        composer.update(cx, |s, cx| s.set_value("", window, cx));
-
+        if message.is_empty() || !self.side_chat_ready(st) {
+            return;
+        }
+        let existing_sid = st.session_id.clone();
+        let parent_sid = st.parent_session_id.clone();
+        let composer = st.composer.clone();
         let title_hint: String = message
             .lines()
             .map(|l| l.trim_start_matches('>').trim())
@@ -2020,14 +2694,16 @@ impl TukaApp {
         let Some(st) = self.right_wb.side_chat_tabs.get_mut(&key) else {
             return;
         };
-        st.running = true;
-        st.owns_stream = existing_sid.is_some();
+        let Some(req_gen) = st.requests.begin(SideChatRequest::Streaming) else {
+            return;
+        };
+        composer.update(cx, |s, cx| s.set_value("", window, cx));
+        st.vm.running = true;
         st.cancelling = false;
-        st.loading = false;
         st.error = None;
+        st.follow_output = true;
         st.pending_user_message = Some(message.clone());
-        st.request_gen += 1;
-        let req_gen = st.request_gen;
+        st.scroll_handle.scroll_to_bottom();
         if existing_sid.is_none() && !title_hint.is_empty() {
             st.title = title_hint.clone();
             if let Some(tab) = self.right_wb.tabs.iter_mut().find(|t| {
@@ -2043,7 +2719,6 @@ impl TukaApp {
         let model = self.selected_model.clone();
         let chat_model = self.chat_models.queued_selection(&model);
         let key_owned = key.clone();
-        let msg_for_restore = message.clone();
 
         cx.spawn_in(window, async move |this, cx| {
             // Lazy persist: fork main session on the first message only!
@@ -2063,8 +2738,11 @@ impl TukaApp {
                                 .await
                         })
                         .await;
-                    match fork_res {
-                        Ok(Ok(created)) => {
+                    match fork_res
+                        .map_err(anyhow::Error::from)
+                        .and_then(|result| result)
+                    {
+                        Ok(created) => {
                             let new_sid = created.id.clone();
                             let cancelled_during_create = this
                                 .update_in(cx, |this, window, cx| {
@@ -2073,29 +2751,25 @@ impl TukaApp {
                                     else {
                                         return true;
                                     };
-                                    if st.request_gen != req_gen || st.cancelling {
-                                        st.running = false;
+                                    if st.requests.generation != req_gen {
+                                        this.right_wb.side_chat_tabs.insert(key_owned.clone(), st);
+                                        return true;
+                                    }
+                                    if st.cancelling {
+                                        st.requests.finish(req_gen);
+                                        st.vm.running = false;
                                         st.cancelling = false;
-                                        st.pending_user_message = None;
-                                        st.composer.update(cx, |s, cx| {
-                                            s.set_value(msg_for_restore.clone(), window, cx)
-                                        });
+                                        st.restore_pending_message(window, cx);
                                         this.right_wb.side_chat_tabs.insert(key_owned.clone(), st);
                                         cx.notify();
                                         return true;
                                     }
                                     st.key = new_sid.clone();
                                     st.session_id = Some(new_sid.clone());
-                                    st.owns_stream = true;
+                                    st.vm.session_id = new_sid.clone();
                                     st.fork_turn_count = created.fork_turn_count;
                                     this.right_wb.side_chat_tabs.insert(new_sid.clone(), st);
-                                    if let Some(tab) = this.right_wb.tabs.iter_mut().find(|t| {
-                                        matches!(&t.kind, WorkbenchTabKind::SideChat { key: k } if k == &key_owned)
-                                    }) {
-                                        tab.kind = WorkbenchTabKind::SideChat {
-                                            key: new_sid.clone(),
-                                        };
-                                    }
+                                    this.right_wb.rekey_side_chat(&key_owned, &new_sid);
                                     this.refresh_side_chats(cx);
                                     cx.notify();
                                     false
@@ -2111,35 +2785,15 @@ impl TukaApp {
                             }
                             new_sid
                         }
-                        Ok(Err(err)) => {
-                            let _ = this.update_in(cx, |this, window, cx| {
-                                if let Some(st) = this.right_wb.side_chat_tabs.get_mut(&key_owned)
-                                    && st.request_gen == req_gen
-                                {
-                                    st.running = false;
-                                    st.cancelling = false;
-                                    st.pending_user_message = None;
-                                    st.error = Some(format!("创建侧边会话失败：{err}"));
-                                    st.composer.update(cx, |s, cx| {
-                                        s.set_value(msg_for_restore.clone(), window, cx)
-                                    });
-                                }
-                                cx.notify();
-                            });
-                            return;
-                        }
                         Err(err) => {
                             let _ = this.update_in(cx, |this, window, cx| {
                                 if let Some(st) = this.right_wb.side_chat_tabs.get_mut(&key_owned)
-                                    && st.request_gen == req_gen
+                                    && st.requests.finish(req_gen)
                                 {
-                                    st.running = false;
+                                    st.vm.running = false;
                                     st.cancelling = false;
-                                    st.pending_user_message = None;
                                     st.error = Some(format!("创建侧边会话失败：{err}"));
-                                    st.composer.update(cx, |s, cx| {
-                                        s.set_value(msg_for_restore.clone(), window, cx)
-                                    });
+                                    st.restore_pending_message(window, cx);
                                 }
                                 cx.notify();
                             });
@@ -2160,75 +2814,115 @@ impl TukaApp {
                 images: Vec::new(),
                 files: Vec::new(),
             };
-            let api_stream = api.clone();
-            rt.spawn(async move {
-                if let Err(err) = api_stream.run_sse(req, tx.clone()).await {
-                    let _ = tx
-                        .send(RunStreamMessage::Error(ErrorView {
-                            previous_model: String::new(),
-                            previous_thinking_level: String::new(),
-                            code: "stream_error".into(),
-                            message: format!("侧边会话流错误：{err}"),
-                            retryable: true,
-                        }))
-                        .await;
-                }
-            });
-
-            let state_key = resolved_sid.clone();
-            let mut had_error = false;
+            let stream = rt.spawn(async move { api.run_sse(req, tx).await });
+            let state_key = resolved_sid;
+            let mut delivery = SideChatDelivery::Unconfirmed;
+            let mut error = None;
+            let mut done = false;
             while let Ok(msg) = rx.recv().await {
                 let keep_going = this
                     .update(cx, |this, cx| {
-                        let Some(st) = this.right_wb.side_chat_tabs.get_mut(&state_key) else {
-                            return false;
-                        };
-                        if st.request_gen != req_gen {
-                            return false;
-                        }
-                        match msg {
-                            RunStreamMessage::Session(_) => {}
-                            RunStreamMessage::Event(ev) => {
-                                if ev.author == "user" {
-                                    st.pending_user_message = None;
+                        let api_ref = this.api.clone();
+                        let check_macos_perm = this.macos_permissions.supported;
+                        let mut perm_texts: Vec<String> = Vec::new();
+                        let keep = {
+                            let Some(st) = this.right_wb.side_chat_tabs.get_mut(&state_key) else {
+                                return false;
+                            };
+                            if st.requests.generation != req_gen {
+                                return false;
+                            }
+                            match msg {
+                                RunStreamMessage::Session(ev) => {
+                                    delivery = SideChatDelivery::Accepted;
+                                    if !ev.session_id.is_empty() {
+                                        st.vm.session_id = ev.session_id;
+                                    }
+                                    if !ev.title.is_empty() {
+                                        st.title = ev.title.clone();
+                                        st.vm.title = ev.title;
+                                    }
+                                    if !ev.model.is_empty() {
+                                        st.vm.model = ev.model;
+                                    }
+                                    true
                                 }
-                                st.vm.apply_events(std::slice::from_ref(ev.as_ref()));
+                                RunStreamMessage::Event(ev) => {
+                                    delivery = SideChatDelivery::Accepted;
+                                    seed_event_image_dimensions(ev.as_ref(), &api_ref);
+                                    if check_macos_perm {
+                                        for part in &ev.parts {
+                                            if part.part_type == "tool_result"
+                                                && let Some(result) = &part.result
+                                            {
+                                                perm_texts.push(result.to_string());
+                                            }
+                                        }
+                                    }
+                                    if ev.author == "user" {
+                                        st.pending_user_message = None;
+                                    }
+                                    st.vm.apply_events(std::slice::from_ref(ev.as_ref()));
+                                    if st.follow_output {
+                                        st.scroll_handle.scroll_to_bottom();
+                                    }
+                                    true
+                                }
+                                RunStreamMessage::Error(err) => {
+                                    delivery = delivery.on_server_error(&err.code);
+                                    error = Some(err.message);
+                                    false
+                                }
+                                RunStreamMessage::Done => {
+                                    done = true;
+                                    delivery = SideChatDelivery::Accepted;
+                                    false
+                                }
                             }
-                            RunStreamMessage::Error(err) => {
-                                had_error = true;
-                                st.error = Some(err.message);
-                                st.running = false;
-                                st.cancelling = false;
-                                st.pending_user_message = None;
-                                cx.notify();
-                                return false;
-                            }
-                            RunStreamMessage::Done => {
-                                st.running = false;
-                                st.cancelling = false;
-                                st.pending_user_message = None;
-                                cx.notify();
-                                return false;
-                            }
+                        };
+                        for text in perm_texts {
+                            this.maybe_prompt_macos_permissions_for_text(&text, cx);
                         }
                         cx.notify();
-                        true
+                        keep
                     })
                     .unwrap_or(false);
                 if !keep_going {
+                    if !done && error.is_none() {
+                        return; // The tab disappeared or rollback superseded the stream.
+                    }
                     break;
                 }
             }
-            let _ = this.update(cx, |this, cx| {
-                if let Some(st) = this.right_wb.side_chat_tabs.get_mut(&state_key)
-                    && st.request_gen == req_gen
-                {
-                    st.running = false;
-                    st.owns_stream = false;
-                    st.cancelling = false;
-                    st.pending_user_message = None;
+            let interrupted = !done && error.is_none();
+            if interrupted {
+                // The sender was dropped without a terminal event. Only a connection
+                // failure proves the POST did not reach the server.
+                match stream.await {
+                    Ok(Err(err)) => {
+                        if delivery == SideChatDelivery::Unconfirmed
+                            && err
+                                .downcast_ref::<reqwest::Error>()
+                                .is_some_and(|e| e.is_connect())
+                        {
+                            delivery = SideChatDelivery::Rejected;
+                        }
+                        error = Some(format!("侧边会话连接中断：{err}"));
+                    }
+                    Err(err) => error = Some(format!("侧边会话请求中断：{err}")),
+                    Ok(Ok(())) => error = Some("侧边会话连接已关闭".into()),
                 }
-                if !had_error {
+            }
+            let _ = this.update_in(cx, |this, window, cx| {
+                let Some(st) = this.right_wb.side_chat_tabs.get_mut(&state_key) else {
+                    return;
+                };
+                if !st.requests.finish(req_gen) {
+                    return;
+                }
+                st.finish_submission(delivery, window, cx);
+                st.error = error;
+                if done || (interrupted && delivery != SideChatDelivery::Rejected) {
                     this.load_side_chat_detail(&state_key, cx);
                 }
                 this.refresh_side_chats(cx);
@@ -2242,6 +2936,9 @@ impl TukaApp {
         let Some(st) = self.right_wb.side_chat_tabs.get_mut(key) else {
             return;
         };
+        if st.rolling_back() || !st.vm.running {
+            return;
+        }
         st.cancelling = true;
         let Some(sid) = st.session_id.clone() else {
             cx.notify();
@@ -2262,6 +2959,15 @@ impl TukaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .right_wb
+            .side_chat_tabs
+            .get(&side_chat_id)
+            .is_some_and(SideChatTabState::rolling_back)
+        {
+            self.set_banner("请等待回滚完成后再删除侧边会话", true, cx);
+            return;
+        }
         let api = self.api.clone();
         let rt = self.rt.clone();
         let id_req = side_chat_id.clone();
@@ -2276,8 +2982,8 @@ impl TukaApp {
                     }) {
                         this.remove_workbench_tab_at(idx, window, cx);
                     }
-                    this.right_wb.side_chat_tabs.remove(&side_chat_id);
-                    this.right_wb.side_chats.retain(|s| s.id != side_chat_id);
+                    this.clear_side_question(&side_chat_id);
+                    this.right_wb.purge_side_chat(&side_chat_id);
                     this.refresh_side_chats(cx);
                     cx.notify();
                 }
@@ -2301,6 +3007,9 @@ impl TukaApp {
         let Some(st) = self.right_wb.side_chat_tabs.get(key) else {
             return;
         };
+        if st.parent_session_id != self.current_vm.session_id {
+            return;
+        }
         let latest = st.vm.turns.iter().rev().find_map(|t| {
             if t.is_user() {
                 return None;
@@ -2349,7 +3058,7 @@ impl TukaApp {
                 return;
             }
             self.right_wb.restoring = false;
-            if self.right_wb.side_chats_parent == self.current_vm.session_id {
+            if self.right_wb.session_scope == self.current_vm.session_id {
                 self.refresh_side_chats(cx);
                 if matches!(
                     self.right_wb.active_tab().map(|t| &t.kind),
@@ -2364,9 +3073,10 @@ impl TukaApp {
         }
         let active_sid = self.current_vm.session_id.clone();
         let scope = self.current_workbench_project_scope();
-        let project_changed =
-            !self.right_wb.project_scope.is_empty() && self.right_wb.project_scope != scope;
-        let session_changed = self.right_wb.side_chats_parent != active_sid;
+        let prev_scope = self.right_wb.project_scope.clone();
+        let prev_sid = self.right_wb.session_scope.clone();
+        let project_changed = !prev_scope.is_empty() && prev_scope != scope;
+        let session_changed = prev_sid != active_sid;
         if !project_changed && !session_changed {
             if self.right_wb.project_scope.is_empty() {
                 self.right_wb.project_scope = scope;
@@ -2374,81 +3084,116 @@ impl TukaApp {
             return;
         }
         self.right_wb.project_scope = scope;
+        self.right_wb.session_scope.clone_from(&active_sid);
+
+        let work_docs: HashMap<String, String> = if session_changed {
+            self.current_vm
+                .work_artifacts()
+                .documents
+                .into_iter()
+                .map(|d| (d.key.to_string(), d.markdown.to_string()))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        let session_loading = self.session_loading;
+        let wb = &mut self.right_wb;
+        let outcome = {
+            let plan_tabs = &wb.plan_tabs;
+            let side_chat_tabs = &wb.side_chat_tabs;
+            let mut state = WorkbenchContextState {
+                tabs: &mut wb.tabs,
+                active_tab_id: &mut wb.active_tab_id,
+                workbench_open: &mut wb.workbench_open,
+                workbench_expanded: &mut wb.workbench_expanded,
+                overview_open: wb.overview_open,
+                displaced_terminals: &mut wb.displaced_terminals,
+                parked_sessions: &mut wb.parked_sessions,
+                park_seq: &mut wb.park_seq,
+            };
+            transition_workbench_context(
+                &mut state,
+                &prev_sid,
+                &active_sid,
+                project_changed,
+                session_changed,
+                |key| plan_tabs.get(key).is_some_and(|p| p.note_open),
+                |key, parent| {
+                    side_chat_tabs
+                        .get(key)
+                        .is_some_and(|s| s.parent_session_id == parent)
+                },
+                |key| session_loading || work_docs.contains_key(key),
+            )
+        };
+
         if project_changed {
-            if self.right_wb.workbench_open
-                && let Some(id) = self.right_wb.active_terminal_tab_id()
-            {
-                self.right_wb.displaced_terminals.insert(id);
-            }
-            // Project changed: drop old project's terminal/markdown/diff/context tabs (background PTYs stay alive in Manager).
-            self.right_wb.tabs.retain(|t| {
-                matches!(
-                    t.kind,
-                    WorkbenchTabKind::NewTab
-                        | WorkbenchTabKind::SideChat { .. }
-                        | WorkbenchTabKind::Subagent { .. }
-                        | WorkbenchTabKind::PlanArtifact { .. }
-                )
-            });
             self.right_wb.markdown_tabs.clear();
             self.right_wb.diff_cache.clear();
             self.right_wb.quick_files.clear();
             self.right_wb.quick_files_query.clear();
             self.right_wb.quick_files_loading = false;
             self.right_wb.quick_files_request += 1;
-            self.terminal.detach(cx);
-            if matches!(
-                self.right_wb.active_tab().map(|t| &t.kind),
-                Some(WorkbenchTabKind::NewTab)
-            ) {
-                self.refresh_quick_files("", cx);
-            }
         }
         if session_changed {
-            self.right_wb.tabs.retain(|t| match &t.kind {
-                WorkbenchTabKind::Subagent { session_id, .. } => session_id == &active_sid,
-                WorkbenchTabKind::PlanArtifact { .. } => false,
-                WorkbenchTabKind::SideChat { key } => self
-                    .right_wb
-                    .side_chat_tabs
-                    .get(key)
-                    .is_some_and(|s| s.parent_session_id == active_sid),
-                _ => true,
-            });
             self.right_wb.plan_tabs.clear();
-            // Evict unreachable unsaved draft side chats from previous main session.
-            self.right_wb
-                .side_chat_tabs
-                .retain(|_, s| s.session_id.is_some() || s.parent_session_id == active_sid);
+            if self
+                .selected_agent
+                .as_ref()
+                .is_some_and(|(sid, _, _)| sid != &active_sid)
+            {
+                self.selected_agent = None;
+            }
+            for (key, note_open) in outcome.restored_plans {
+                let raw_text = work_docs.get(&key).cloned().unwrap_or_default();
+                let markdown = IncrementalMarkdownDoc::from_complete(&raw_text);
+                self.right_wb.plan_tabs.insert(
+                    key,
+                    PlanTabState {
+                        raw_text,
+                        markdown,
+                        note_open,
+                    },
+                );
+            }
+            self.right_wb.prune_parked_sessions(&active_sid, cx);
             self.refresh_side_chats(cx);
         }
-        if let Some(active_id) = &self.right_wb.active_tab_id
-            && !self.right_wb.tabs.iter().any(|t| &t.id == active_id)
-        {
+
+        if outcome.selection_cleared {
             self.right_wb.clear_selection_tracker();
-            let next_tab = self.right_wb.tabs.first().cloned();
-            self.right_wb.active_tab_id = next_tab.as_ref().map(|t| t.id.clone());
-            if let Some(tab) = next_tab {
-                if let WorkbenchTabKind::Terminal { session_id } = tab.kind {
-                    if let (Some(m), Ok(r)) = (Self::terminal_manager(cx), self.terminal_route()) {
-                        let g = r.group.clone();
-                        let mut m = m.borrow_mut();
-                        if m.get(session_id).is_some_and(|s| !s.closed() && s.group == g) {
-                            let l = m.layouts.entry(g).or_default();
-                            l.expanded = true;
-                            l.active = Some(session_id);
-                        }
-                    }
-                    self.terminal.focus = Some(session_id);
-                } else {
-                    self.terminal.detach(cx);
+        }
+        if let Some(agent) = outcome.active_subagent {
+            self.selected_agent = Some(agent);
+        }
+        if let Some(session_id) = outcome.active_terminal_fallback {
+            if let (Some(m), Ok(r)) = (Self::terminal_manager(cx), self.terminal_route()) {
+                let g = r.group.clone();
+                let mut m = m.borrow_mut();
+                if m.get(session_id).is_some_and(|s| !s.closed() && s.group == g) {
+                    let l = m.layouts.entry(g).or_default();
+                    l.expanded = true;
+                    l.active = Some(session_id);
                 }
-            } else {
-                self.right_wb.workbench_open = false;
-                self.right_wb.workbench_expanded = false;
-                self.terminal.detach(cx);
-                self.sync_inspector_visible_compat();
             }
+            self.terminal.focus = Some(session_id);
+        } else if outcome.detach_terminal {
+            self.terminal.detach(cx);
+        }
+        if outcome.visibility_changed {
+            self.sync_inspector_visible_compat();
+        }
+        if outcome.scroll_active {
+            self.scroll_active_workbench_tab_into_view();
+        }
+
+        if project_changed
+            && matches!(
+                self.right_wb.active_tab().map(|t| &t.kind),
+                Some(WorkbenchTabKind::NewTab)
+            )
+        {
+            self.refresh_quick_files("", cx);
         }
     }
 
@@ -2542,7 +3287,7 @@ impl TukaApp {
 
         let wb_open = self.right_wb.workbench_open;
         let has_live_bg = Self::live_terminals(cx)
-            || self.right_wb.side_chat_tabs.values().any(|s| s.running);
+            || self.right_wb.side_chat_tabs.values().any(|s| s.vm.running);
         let wb_tip = match (wb_open, cfg!(target_os = "macos")) {
             (true, true) => "收起右侧边栏 (⌘⌥B) · 终端 (⌘J) · 侧边会话 (⌘⌥S)",
             (false, true) => "展开右侧边栏 (⌘⌥B) · 终端 (⌘J) · 侧边会话 (⌘⌥S)",
@@ -3260,7 +4005,7 @@ impl TukaApp {
                         .right_wb
                         .side_chat_tabs
                         .get(&item.id)
-                        .is_some_and(|s| s.running);
+                        .is_some_and(|s| s.vm.running);
                 sc_section = sc_section.child(
                     h_flex()
                         .id(named_id(format!("ov-side-chat:{idx}")))
@@ -3296,7 +4041,11 @@ impl TukaApp {
                                         .text_xs()
                                         .text_color(theme.foreground)
                                         .truncate()
-                                        .child(item.title.clone()),
+                                        .child(if self.pending_questions.contains_key(&item.id) {
+                                            format!("待回复 · {}", item.title)
+                                        } else {
+                                            item.title.clone()
+                                        }),
                                 ),
                         )
                         .child(
@@ -3531,11 +4280,14 @@ impl TukaApp {
                     .right_wb
                     .side_chat_tabs
                     .get(key)
-                    .filter(|s| s.running)
+                    .filter(|s| s.vm.running)
                     .map(|_| success),
                 _ => None,
             };
             let display_title = match &tab.kind {
+                WorkbenchTabKind::SideChat { key } if self.pending_questions.contains_key(key) => {
+                    format!("待回复 · {}", tab.title)
+                }
                 WorkbenchTabKind::Terminal { session_id } => self
                     .terminal_session_display_title(*session_id, window, cx)
                     .unwrap_or_else(|| tab.title.clone()),
@@ -3851,6 +4603,15 @@ impl TukaApp {
                 .child("正在恢复工作区…")
                 .into_any_element();
         }
+        if let Some(key) = active.kind.chat_source()
+            && self
+                .right_wb
+                .side_chat_tabs
+                .get(key)
+                .is_some_and(|s| s.requests.current == SideChatRequest::Unloaded)
+        {
+            self.load_side_chat_detail(key, cx);
+        }
         match active.kind {
             WorkbenchTabKind::NewTab => self.render_new_tab_launcher(cx).into_any_element(),
             WorkbenchTabKind::Markdown { path } => {
@@ -3868,14 +4629,6 @@ impl TukaApp {
                 .render_plan_artifact_tab(&key, window, cx)
                 .into_any_element(),
             WorkbenchTabKind::SideChat { key } => {
-                if self
-                    .right_wb
-                    .side_chat_tabs
-                    .get(&key)
-                    .is_some_and(|s| s.session_id.is_some() && s.request_gen == 0)
-                {
-                    self.load_side_chat_detail(&key, cx);
-                }
                 self.render_side_chat_tab(&key, window, cx).into_any_element()
             }
             WorkbenchTabKind::Terminal { session_id } => self
@@ -4376,21 +5129,260 @@ impl TukaApp {
 
     // ==================== Tab Body: Side Chat (Post-Fork Only) ====================
 
-    fn render_side_chat_tab(
+    fn side_chat_timeline_callbacks(
         &self,
+        key: &str,
+        cx: &Context<Self>,
+    ) -> Rc<ChatTimelineCallbacks> {
+        let entity = cx.entity().clone();
+        let e_think = entity.clone();
+        let e_tool = entity.clone();
+        let e_activity = entity.clone();
+        let e_agent = entity.clone();
+        let e_copy = entity.clone();
+        let e_rollback = entity.clone();
+        let e_settings = entity.clone();
+        let e_inspect = entity.clone();
+
+        let st = self.right_wb.side_chat_tabs.get(key);
+        let sid = st.and_then(|s| s.session_id.as_deref()).unwrap_or("");
+        let running = st.is_some_and(|s| s.vm.running);
+        let expanded_tools = st.map(|s| s.expanded_tools.clone()).unwrap_or_default();
+        let (
+            latest_steps,
+            subagent_live_stats,
+            subagent_usage,
+            subagent_compaction,
+            selected_agent,
+        ) = self.collect_subagent_timeline_state(sid);
+
+        let key_think = key.to_string();
+        let key_tool = key.to_string();
+        let key_activity = key.to_string();
+        let key_rollback = key.to_string();
+        let sid_agent = sid.to_string();
+        let sid_question = sid.to_owned();
+
+        Rc::new(ChatTimelineCallbacks {
+            on_stage_terminal: self.stage_callback_for(sid, cx),
+            on_work_action: self.work_handler_for(sid, cx),
+            latest_steps,
+            subagent_live_stats,
+            subagent_usage,
+            subagent_compaction,
+            selected_agent,
+            running,
+            steps_mode: self.conversation_steps_mode,
+            copied_key: cx
+                .try_global::<CopyFeedback>()
+                .and_then(|feedback| feedback.copied_key.clone()),
+            on_copy_text: Rc::new(move |copy_key, text, cx| {
+                e_copy.update(cx, |app, cx| {
+                    app.copy_with_feedback(copy_key, text, cx);
+                });
+            }),
+            on_open_agent: Rc::new(move |inv, call, cx| {
+                let sid = sid_agent.clone();
+                if sid.is_empty() {
+                    return;
+                }
+                e_agent.update(cx, |app, cx| {
+                    app.open_subagent_workbench_tab(sid, inv, call, cx);
+                });
+            }),
+            on_toggle_thinking: Rc::new(move |think_key, cx| {
+                let tab_key = key_think.clone();
+                e_think.update(cx, |this, cx| {
+                    if let Some(st) = this.right_wb.side_chat_tabs.get_mut(&tab_key) {
+                        if !st.expanded_thinking.remove(&think_key) {
+                            st.expanded_thinking.insert(think_key);
+                        }
+                        st.timeline_plan_cache.invalidate_disclosures();
+                        cx.notify();
+                    }
+                });
+            }),
+            on_toggle_tool: Rc::new(move |tool_key, cx| {
+                let tab_key = key_tool.clone();
+                e_tool.update(cx, |this, cx| {
+                    if let Some(st) = this.right_wb.side_chat_tabs.get_mut(&tab_key) {
+                        if tool_key.starts_with("todos:") {
+                            st.follow_output = false;
+                        }
+                        if !st.expanded_tools.remove(&tool_key) {
+                            st.expanded_tools.insert(tool_key);
+                        }
+                        st.timeline_plan_cache.invalidate_disclosures();
+                        cx.notify();
+                    }
+                });
+            }),
+            on_toggle_activity: Rc::new(move |act_key, current_expansion, is_tail_range, action, cx| {
+                let tab_key = key_activity.clone();
+                e_activity.update(cx, |this, cx| {
+                    let steps_mode = this.conversation_steps_mode;
+                    if let Some(st) = this.right_wb.side_chat_tabs.get_mut(&tab_key) {
+                        toggle_activity_override(
+                            &mut st.activity_overrides,
+                            act_key,
+                            current_expansion,
+                            is_tail_range,
+                            steps_mode,
+                            action,
+                        );
+                        st.timeline_plan_cache.invalidate_activity_rows();
+                        cx.notify();
+                    }
+                });
+            }),
+            expanded_tools,
+            pending_call_id: self.pending_questions.get(sid).map(|question| {
+                if question.call_id.is_empty() {
+                    question.request_id.clone()
+                } else {
+                    question.call_id.clone()
+                }
+            }),
+            on_focus_question: Rc::new(move |window, cx| {
+                entity.update(cx, |app, cx| app.focus_question(&sid_question, window, cx));
+            }),
+            on_rollback: Rc::new(move |event_id, window, cx| {
+                let entity = e_rollback.clone();
+                let tab_key = key_rollback.clone();
+                let (sid, initial_text) = {
+                    let app = entity.read(cx);
+                    let Some(st) = app.right_wb.side_chat_tabs.get(&tab_key) else {
+                        return;
+                    };
+                    let Some(sid) = st.session_id.clone() else {
+                        return;
+                    };
+                    if !st.requests.allows(SideChatRequest::Rollback) {
+                        return;
+                    }
+                    let restore_text = st
+                        .vm
+                        .turns
+                        .iter()
+                        .find(|turn| turn.is_user() && turn.event_id == event_id)
+                        .map(|turn| turn.user_text.clone());
+                    (sid, restore_text)
+                };
+                window.open_alert_dialog(cx, move |alert, _, _| {
+                    let entity = entity.clone();
+                    let tab_key = tab_key.clone();
+                    let sid = sid.clone();
+                    let event_id = event_id.clone();
+                    let initial_text = initial_text.clone();
+                    alert
+                        .title("回滚侧边会话到此轮？")
+                        .description("此轮及后续侧边对话将被移除，正在运行的回复也会停止，本轮输入将替换当前草稿。")
+                        .confirm()
+                        .ok_text("回滚")
+                        .ok_variant(ButtonVariant::Danger)
+                        .cancel_text("取消")
+                        .on_ok(move |_, window, cx| {
+                            let tab_key = tab_key.clone();
+                            let sid = sid.clone();
+                            let event_id = event_id.clone();
+                            let initial_text = initial_text.clone();
+                            entity.update(cx, |this, cx| {
+                                let Some(st) = this.right_wb.side_chat_tabs.get_mut(&tab_key)
+                                else {
+                                    return;
+                                };
+                                if st.session_id.as_deref() != Some(sid.as_str()) {
+                                    return;
+                                }
+                                let restore_text = st
+                                    .vm
+                                    .turns
+                                    .iter()
+                                    .find(|turn| turn.is_user() && turn.event_id == event_id)
+                                    .map(|turn| turn.user_text.clone())
+                                    .or(initial_text);
+                                let Some(req_gen) = st.requests.begin(SideChatRequest::Rollback) else {
+                                    return;
+                                };
+                                let previous = st.composer.read(cx).value();
+                                st.cancelling = st.vm.running;
+                                let api = this.api.clone();
+                                let rt = this.rt.clone();
+                                let sid_req = sid.clone();
+                                cx.spawn_in(window, async move |this, cx| {
+                                    let res = rt
+                                        .spawn(async move {
+                                            let detail =
+                                                api.rollback_session(&sid_req, &event_id).await?;
+                                            let vm = replay_side_chat(&detail, &api);
+                                            Ok::<_, anyhow::Error>(vm)
+                                        })
+                                        .await;
+                                    let _ = this.update_in(cx, |this, window, cx| {
+                                        let Some(st) = this.right_wb.side_chat_tabs.get_mut(&tab_key) else {
+                                            return;
+                                        };
+                                        if !st.requests.finish(req_gen) {
+                                            return;
+                                        }
+                                        st.cancelling = false;
+                                        match res.map_err(anyhow::Error::from).and_then(|result| result) {
+                                            Ok(vm) => {
+                                                st.error = None;
+                                                st.apply_replay(vm);
+                                                if let Some(text) = restore_text {
+                                                    st.restore_draft(&previous, text, window, cx);
+                                                }
+                                                this.clear_side_question(&tab_key);
+                                                this.refresh_side_chats(cx);
+                                                this.set_banner("侧边会话已回滚到选定轮次", false, cx);
+                                            }
+                                            Err(err) => {
+                                                // The server may have stopped the run even if the RPC failed.
+                                                st.vm.running = false;
+                                                st.pending_user_message = None;
+                                                this.load_side_chat_detail(&tab_key, cx);
+                                                this.set_banner(format!("回滚失败：{err}"), true, cx);
+                                            }
+                                        }
+                                    });
+                                })
+                                .detach();
+                                cx.notify();
+                            });
+                            true
+                        })
+                });
+            }),
+            on_open_settings: Rc::new(move |cx| {
+                e_settings.update(cx, |this, cx| {
+                    this.open_settings_tab(SettingsTab::Models, cx);
+                });
+            }),
+            on_inspect_file: Rc::new(move |path, cx| {
+                e_inspect.update(cx, |this, cx| {
+                    this.load_file_diff(path, cx);
+                });
+            }),
+            on_preview_image: Self::work_preview(cx),
+            id_prefix: Some(format!("sc:{key}:")),
+            a11y_prefix: Some(format!("tuka.side-chat.{key}")),
+            allow_rollback: !sid.is_empty()
+                && st.is_some_and(|s| s.requests.allows(SideChatRequest::Rollback)),
+        })
+    }
+
+    fn render_side_chat_tab(
+        &mut self,
         key: &str,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let theme = cx.theme();
-        let Some(st) = self.right_wb.side_chat_tabs.get(key) else {
+        if !self.right_wb.side_chat_tabs.contains_key(key) {
             return v_flex().flex_1().into_any_element();
-        };
-        let key_send = key.to_string();
-        let key_stop = key.to_string();
-        let key_insert = key.to_string();
-        let sid_del = st.session_id.clone();
-        let running = st.running;
+        }
+        let callbacks = self.side_chat_timeline_callbacks(key, cx);
+        let question = self.question_card_for(key, cx);
         let root_dir = self
             .current_vm
             .workspace_roots
@@ -4398,6 +5390,35 @@ impl TukaApp {
             .or_else(|| self.workspace_context.roots.first())
             .cloned()
             .unwrap_or_else(|| self.settings.workspace_dir.clone());
+        let empty_ctx = ChatEmptyStateContext {
+            primary_root: root_dir,
+            show_model_setup_hint: false,
+        };
+        let is_dark = self.is_dark;
+        let session_image_cache = self.session_image_cache.clone();
+        let api = self.api.clone();
+        let can_send = self.right_wb.side_chat_tabs.get(key).is_some_and(|st| {
+            self.side_chat_ready(st) && !st.composer.read(cx).value().trim().is_empty()
+        });
+        let theme = cx.theme();
+        let Some(st) = self.right_wb.side_chat_tabs.get_mut(key) else {
+            return v_flex().flex_1().into_any_element();
+        };
+        let key_send = key.to_string();
+        let key_stop = key.to_string();
+        let key_insert = key.to_string();
+        let key_scroll = key.to_string();
+        let sid_del = st.session_id.clone();
+        let running = st.vm.running;
+        let cancelling = st.cancelling;
+        let scroll_handle = st.scroll_handle.clone();
+        let composer = st.composer.clone();
+        let title = st.title.clone();
+        let fork_turn_count = st.fork_turn_count;
+        let composer_focused = composer.focus_handle(cx).is_focused(window);
+        let card_border = crate::ui::theme::subtle_card_border(is_dark);
+        let focused_border = crate::ui::theme::focused_card_border(is_dark);
+        let send_disabled = !can_send;
 
         let toolbar = h_flex()
             .h(px(36.))
@@ -4420,9 +5441,9 @@ impl TukaApp {
                             .font_semibold()
                             .text_color(theme.foreground)
                             .truncate()
-                            .child(st.title.clone()),
+                            .child(title),
                     )
-                    .when(st.fork_turn_count > 0, |el| {
+                    .when(fork_turn_count > 0, |el| {
                         el.child(
                             div()
                                 .flex_shrink_0()
@@ -4432,7 +5453,7 @@ impl TukaApp {
                                 .bg(theme.secondary)
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
-                                .child(format!("分叉自第 {} 轮", st.fork_turn_count)),
+                                .child(format!("分叉自第 {} 轮", fork_turn_count)),
                         )
                     }),
             )
@@ -4464,10 +5485,13 @@ impl TukaApp {
                     }),
             );
 
-        let mut msgs = v_flex().w_full().px_4().pt_4().pb_6().gap_3();
-        if st.loading && st.vm.turns.is_empty() {
-            msgs = msgs.child(
+        let mut body = v_flex().w_full().min_w_0().pb_6();
+        let has_turns = !st.vm.turns.is_empty();
+        if st.requests.current == SideChatRequest::Loading && !has_turns {
+            body = body.child(
                 h_flex()
+                    .px_4()
+                    .pt_4()
                     .gap_2()
                     .items_center()
                     .text_xs()
@@ -4475,8 +5499,8 @@ impl TukaApp {
                     .child(Spinner::new().xsmall())
                     .child("正在加载侧边会话…"),
             );
-        } else if st.vm.turns.is_empty() {
-            msgs = msgs.child(
+        } else if !has_turns && st.pending_user_message.is_none() {
+            body = body.child(
                 v_flex()
                     .py_10()
                     .px_4()
@@ -4510,124 +5534,161 @@ impl TukaApp {
                             .child("已从主会话当前状态全量分叉；仅展示分叉后的新对话，发首条消息时自动保存。"),
                     ),
             );
-        } else {
-            let user_bubble = crate::ui::theme::user_bubble_bg(self.is_dark);
-            for (idx, turn) in st.vm.turns.iter().enumerate() {
-                if !turn.user_text.trim().is_empty() {
-                    msgs = msgs.child(
-                        h_flex().w_full().justify_end().child(
-                            div()
-                                .max_w(px(460.))
-                                .px_3()
-                                .py_2()
-                                .rounded(px(12.))
-                                .bg(user_bubble)
-                                .text_size(typography::COMPACT_BODY)
-                                .text_color(theme.foreground)
-                                .child(turn.user_text.clone()),
+        } else if has_turns {
+            let artifacts = st.vm.work_artifacts();
+            let latest_plan = artifacts.latest_plan();
+            let mut inline_artifacts: HashMap<_, _> = artifacts
+                .documents
+                .iter()
+                .map(|doc| {
+                    (
+                        doc.key.clone(),
+                        Self::render_inline_work_document(
+                            doc,
+                            &callbacks.on_work_action,
+                            latest_plan.is_some_and(|p| p.key == doc.key),
+                            cx,
                         ),
-                    );
-                }
-                if !turn.tool_calls.is_empty() {
-                    msgs = msgs.child(
-                        div()
-                            .px_2p5()
-                            .py_1()
-                            .rounded(px(8.))
-                            .bg(theme.secondary.opacity(0.65))
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(format!("已调用 {} 个工具", turn.tool_calls.len())),
-                    );
-                }
-                let assistant_text = if !turn.is_user() {
-                    turn.full_response_text()
-                } else {
-                    String::new()
-                };
-                if !assistant_text.trim().is_empty() {
-                    let md = IncrementalMarkdownDoc::from_complete(&assistant_text);
-                    msgs = msgs.child(
-                        v_flex()
-                            .w_full()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_medium()
-                                    .text_color(theme.muted_foreground)
-                                    .child("Tuka · 侧边会话"),
-                            )
-                            .child(
-                                gpui::image_cache(self.session_image_cache.clone()).child(
-                                    render_markdown_doc(
-                                        &format!("sc-md:{key}:{idx}"),
-                                        &md,
-                                        &root_dir,
-                                        &self.api,
-                                        Some(&Self::work_preview(cx)),
-                                        cx,
-                                    ),
-                                ),
-                            ),
-                    );
-                }
-            }
+                    )
+                })
+                .collect();
+            body = body.child(
+                gpui::image_cache(session_image_cache)
+                    .w_full()
+                    .min_w_0()
+                    .child(render_side_chat_timeline(
+                        &st.vm,
+                        &mut st.timeline_plan_cache,
+                        &api,
+                        &empty_ctx,
+                        &st.expanded_thinking,
+                        &st.expanded_tools,
+                        &st.activity_overrides,
+                        &callbacks,
+                        &mut inline_artifacts,
+                        cx,
+                    )),
+            );
         }
         if let Some(pending_msg) = &st.pending_user_message {
-            let user_bubble = crate::ui::theme::user_bubble_bg(self.is_dark);
-            msgs = msgs.child(
-                h_flex().w_full().justify_end().child(
-                    div()
-                        .max_w(px(460.))
-                        .px_3()
-                        .py_2()
-                        .rounded(px(12.))
+            let user_bubble = crate::ui::theme::user_bubble_bg(is_dark);
+            body = body.child(
+                div().w_full().px_4().pt_2().child(
+                    v_flex()
+                        .w_full()
+                        .rounded(px(14.))
+                        .border_1()
+                        .border_color(card_border)
                         .bg(user_bubble)
-                        .text_size(typography::COMPACT_BODY)
+                        .px_4()
+                        .py_3()
+                        .text_size(typography::USER_BUBBLE)
+                        .line_height(typography::USER_BUBBLE_LINE_HEIGHT)
                         .text_color(theme.foreground)
                         .child(pending_msg.clone()),
                 ),
             );
         }
         if running {
-            msgs = msgs.child(
-                h_flex()
+            let has_tail_assistant = st.vm.turns.last().is_some_and(|t| !t.is_user())
+                && st.pending_user_message.is_none();
+            if cancelling || !has_tail_assistant {
+                body = body.child(
+                    h_flex()
+                        .px_4()
+                        .pt_2()
+                        .gap_2()
+                        .items_center()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(Spinner::new().xsmall())
+                        .child(if cancelling {
+                            "正在停止当前回复…"
+                        } else {
+                            "正在基于分叉上下文思考…"
+                        }),
+                );
+            }
+        }
+        if let Some(message) = &st.unconfirmed {
+            let restore_key = key.to_owned();
+            let dismiss_key = key.to_owned();
+            let refresh_key = key.to_owned();
+            body = body.child(
+                v_flex()
+                    .w_full()
+                    .p_3()
                     .gap_2()
-                    .items_center()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(Spinner::new().xsmall())
-                    .child("正在基于分叉上下文回复…"),
+                    .text_sm()
+                    .bg(theme.secondary)
+                    .child("消息是否送达尚未确认，请先核对历史记录。")
+                    .child(message.clone())
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                Button::new("side-check-history")
+                                    .small()
+                                    .label("刷新记录")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.load_side_chat_detail(&refresh_key, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("side-recover-message")
+                                    .small()
+                                    .label("放回草稿")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if let Some(st) =
+                                            this.right_wb.side_chat_tabs.get_mut(&restore_key)
+                                            && let Some(text) = st.unconfirmed.take()
+                                        {
+                                            st.restore_draft("", text, window, cx);
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new("side-dismiss-message")
+                                    .small()
+                                    .label("已送达")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(st) = this.right_wb.side_chat_tabs.get_mut(&dismiss_key) {
+                                            st.unconfirmed = None;
+                                            cx.notify();
+                                        }
+                                    })),
+                            ),
+                    ),
             );
         }
         if let Some(err) = &st.error {
-            msgs = msgs.child(
-                div()
-                    .px_3()
-                    .py_2()
-                    .rounded(px(8.))
-                    .bg(theme.danger.opacity(0.10))
-                    .text_xs()
-                    .text_color(theme.danger)
-                    .child(err.clone()),
+            body = body.child(
+                div().px_4().pt_2().child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(8.))
+                        .bg(theme.danger.opacity(0.10))
+                        .text_xs()
+                        .text_color(theme.danger)
+                        .child(err.clone()),
+                ),
             );
         }
 
-        let composer_focused = st.composer.focus_handle(cx).is_focused(window);
-        let card_border = crate::ui::theme::subtle_card_border(self.is_dark);
-        let focused_border = crate::ui::theme::focused_card_border(self.is_dark);
-        let send_disabled = !self.can_send_side_chat(st, cx);
-
         let bottom_right = h_flex().items_center().gap_1p5().flex_shrink_0().child(
-            if running {
+            if st.rolling_back() {
+                div().text_xs().child("正在回滚…").into_any_element()
+            } else if running {
                 Button::new(named_id(format!("sc-stop:{key}")))
                     .accessibility_label("停止侧边会话回复")
                     .primary()
                     .small()
                     .icon(Icon::new(IconName::Square).xsmall())
                     .rounded_full()
-                    .tooltip(if st.cancelling {
+                    .tooltip(if cancelling {
                         "正在停止…"
                     } else {
                         "停止"
@@ -4635,6 +5696,7 @@ impl TukaApp {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.cancel_side_chat_run(&key_stop, cx);
                     }))
+                    .into_any_element()
             } else {
                 Button::new(named_id(format!("sc-send:{key}")))
                     .accessibility_label("发送侧边会话消息")
@@ -4647,6 +5709,7 @@ impl TukaApp {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.send_side_chat_message(key_send.clone(), window, cx);
                     }))
+                    .into_any_element()
             },
         );
 
@@ -4658,7 +5721,8 @@ impl TukaApp {
             .gap_2()
             .child(
                 div().w_full().child(
-                    Textarea::new(&st.composer)
+                    Textarea::new(&composer)
+                        .disabled(st.rolling_back())
                         .appearance(false)
                         .text_size(typography::COMPOSER)
                         .aria_label("侧边会话输入"),
@@ -4701,7 +5765,7 @@ impl TukaApp {
             .w_full()
             .overflow_hidden()
             .rounded(px(16.))
-            .bg(crate::ui::theme::composer_card_bg(self.is_dark))
+            .bg(crate::ui::theme::composer_card_bg(is_dark))
             .border_1()
             .border_color(if composer_focused {
                 focused_border
@@ -4740,8 +5804,28 @@ impl TukaApp {
                         div()
                             .id(named_id(format!("wb-side-chat-scroll:{key}")))
                             .size_full()
+                            .track_scroll(&scroll_handle)
                             .overflow_y_scrollbar()
-                            .child(msgs),
+                            .on_scroll(cx.listener(move |this, event: &gpui::ScrollEvent, _, _| {
+                                let delta = event.delta.pixel_delta(px(20.));
+                                if delta.y.abs() < delta.x.abs() || delta.y == px(0.) {
+                                    return;
+                                }
+                                let Some(st) = this.right_wb.side_chat_tabs.get_mut(&key_scroll)
+                                else {
+                                    return;
+                                };
+                                let max_y = st.scroll_handle.max_offset().y;
+                                if delta.y > px(0.) && max_y > px(0.) {
+                                    st.follow_output = false;
+                                } else if delta.y < px(0.) {
+                                    let offset_y = -st.scroll_handle.offset().y;
+                                    if max_y - offset_y <= px(48.) {
+                                        st.follow_output = true;
+                                    }
+                                }
+                            }))
+                            .child(body),
                     )
                     .child(
                         div()
@@ -4757,7 +5841,7 @@ impl TukaApp {
                             )),
                     ),
             )
-            .child(composer_box)
+            .child(question.unwrap_or_else(|| composer_box.into_any_element()))
             .contain_text_selection("wb-sidechat-selection")
             .into_any_element()
     }
@@ -5627,34 +6711,219 @@ impl TukaApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme();
-        if sid == self.current_vm.session_id
-            && let Some(tc) = self
-                .current_vm
-                .turns
-                .iter()
-                .flat_map(|t| &t.tool_calls)
-                .find(|t| t.invocation_id == inv && t.call_id == call)
+        if let Some(vm) = self.chat_vm(sid)
+            && let Some(tc) = vm.tool_call(inv, call)
         {
             return self
-                .render_subagent_detail_panel(tc, sid, cx)
+                .render_subagent_detail_panel(tc, vm, cx)
                 .into_any_element();
         }
+        let message = match self.right_wb.side_chat_tabs.get(sid) {
+            Some(st) if st.requests.current == SideChatRequest::Loading => "正在加载侧边会话…".to_owned(),
+            Some(st) if st.error.is_some() => st.error.clone().unwrap_or_default(),
+            _ => "未找到对应的子代理执行记录".to_owned(),
+        };
         div()
             .p_6()
             .text_xs()
             .text_color(theme.muted_foreground)
-            .child("未找到对应的子代理执行记录")
+            .child(message)
             .into_any_element()
+    }
+}
+
+#[cfg(feature = "timeline-bench")]
+impl TukaApp {
+    pub(super) fn verify_side_chat_parking(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let original = std::mem::replace(&mut self.right_wb, RightWorkbench::new(window, cx));
+        let sid = std::mem::take(&mut self.current_vm.session_id);
+        self.right_wb.session_scope = "parent".into();
+        self.right_wb.side_chats_parent = "parent".into();
+        let mut side = self.make_side_chat_tab(
+            "side",
+            "parent",
+            "Side",
+            SideChatDraft {
+                session_id: Some("side".into()),
+                fork_turn_count: 0,
+                unconfirmed: None,
+                text: "before".into(),
+            },
+            window,
+            cx,
+        );
+        side.requests.current = SideChatRequest::Idle;
+        self.right_wb.side_chat_tabs.insert("side".into(), side);
+        self.right_wb.tabs.push(WorkbenchTab {
+            id: "tab".into(),
+            title: "Side".into(),
+            kind: WorkbenchTabKind::SideChat { key: "side".into() },
+        });
+        self.right_wb.active_tab_id = Some("tab".into());
+
+        // Two simultaneous questions may use the same question and option IDs.
+        self.current_vm.session_id = "parent".into();
+        self.right_wb.workbench_open = true;
+        for (session, request) in [("parent", "main-request"), ("side", "side-request")] {
+            let pending = serde_json::from_value(json!({
+                "requestId": request, "sessionId": session, "callId": "ask",
+                "questions": [
+                    {"id": "one", "question": "Choose", "options": [{"label":"A"}]},
+                    {"id": "two", "question": "Explain"}
+                ]
+            }))
+            .unwrap();
+            self.pending_questions.insert(session.into(), pending);
+        }
+        self.sync_question_draft(window, cx);
+        assert!(self.question_card(cx).is_some());
+        assert!(self.question_card_for("side", cx).is_some());
+        assert_eq!(
+            self.side_chat_timeline_callbacks("side", cx)
+                .pending_call_id
+                .as_deref(),
+            Some("ask")
+        );
+        self.toggle_question_option("side-request", "one".into(), "A".into(), cx);
+        self.advance_question("side-request", false, cx);
+        let draft = &self.question_drafts["side-request"];
+        assert_eq!(draft.active_index, 1);
+        draft.custom_inputs["two"].update(cx, |s, cx| s.set_value("side reply", window, cx));
+        let answers = draft.build_answers(&self.pending_questions["side"], cx);
+        assert_eq!(answers[0].selected, ["A"]);
+        assert_eq!(answers[1].custom_text, "side reply");
+        assert!(self.question_drafts["main-request"].selections.is_empty());
+        assert_eq!(self.question_drafts["main-request"].active_index, 0);
+        self.right_wb.workbench_open = false;
+        assert!(self.visible_question("side-request").is_none());
+        self.clear_side_question("side");
+        assert!(!self.question_drafts.contains_key("side-request"));
+        assert!(self.visible_question("main-request").is_some());
+        self.pending_questions.remove("parent");
+        self.question_drafts.remove("main-request");
+        self.active_question_focus = None;
+        self.current_vm.session_id.clear();
+
+        let side = self.right_wb.side_chat_tabs.get_mut("side").unwrap();
+        side.pending_user_message = Some("first".into());
+        side.restore_pending_message(window, cx);
+        assert_eq!(side.composer.read(cx).value().as_ref(), "before\n\nfirst");
+        side.pending_user_message = Some("rejected".into());
+        side.finish_submission(SideChatDelivery::Rejected, window, cx);
+        let edited = side.composer.read(cx).value();
+        assert_eq!(edited.as_ref(), "before\n\nfirst\n\nrejected");
+        side.pending_user_message = Some("uncertain".into());
+        side.finish_submission(SideChatDelivery::Unconfirmed, window, cx);
+        assert!(!side.ready_to_send());
+        assert_eq!(side.unconfirmed.take().as_deref(), Some("uncertain"));
+        side.pending_user_message = Some("accepted".into());
+        side.finish_submission(SideChatDelivery::Accepted, window, cx);
+        assert_eq!(side.composer.read(cx).value(), edited);
+        assert!(side.ready_to_send());
+        let generation = side.requests.begin(SideChatRequest::Rollback).unwrap();
+
+        // An early refresh for the blank VM must not consume the navigation.
+        self.refresh_side_chats(cx);
+        assert!(self.right_wb.side_chats_parent.is_empty());
+        self.sync_workbench_context(cx);
+        assert!(self.right_wb.tabs.is_empty());
+        assert_eq!(self.right_wb.parked_sessions["parent"].tabs.len(), 1);
+        assert!(self.busy_for_close());
+
+        let side = self.right_wb.side_chat_tabs.get_mut("side").unwrap();
+        side.composer
+            .update(cx, |s, cx| s.set_value("new", window, cx));
+        assert!(side.requests.finish(generation));
+        side.restore_draft("before", "recovered".into(), window, cx);
+        assert_eq!(side.composer.read(cx).value().as_ref(), "new\n\nrecovered");
+        assert!(!self.busy_for_close());
+
+        for i in 0..MAX_PARKED_SESSIONS {
+            self.right_wb.parked_sessions.insert(
+                format!("clean-{i}"),
+                ParkedSessionTabs {
+                    seq: i as u64 + 2,
+                    ..Default::default()
+                },
+            );
+        }
+        self.right_wb.prune_parked_sessions("", cx);
+        assert_eq!(self.right_wb.parked_sessions.len(), MAX_PARKED_SESSIONS);
+        assert!(!self.right_wb.parked_sessions.contains_key("clean-0"));
+        assert!(self.right_wb.parked_sessions.contains_key("parent"));
+        assert!(self.right_wb.side_chat_tabs.contains_key("side"));
+        self.current_vm.session_id = sid;
+        self.right_wb = original;
+        self.sync_inspector_visible_compat();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        WorkbenchTab, WorkbenchTabKind, WorkspaceRootCache, markdown_parent_dir,
-        merge_terminal_tabs, workbench_width_basis,
+        ParkedSessionTabs, SideChatRequest, SideChatRequests, WorkbenchContextState, WorkbenchTab,
+        WorkbenchTabKind, WorkbenchTransitionOutcome, WorkspaceRootCache, active_terminal_in,
+        markdown_parent_dir, merge_terminal_tabs, purge_side_chat_in_parked,
+        rekey_side_chat_in_maps, transition_workbench_context, workbench_width_basis,
     };
     use crate::terminal::{Group, Manager};
+    use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn delivery_distinguishes_rejection_from_an_interrupted_reply() {
+        use super::SideChatDelivery::*;
+        assert!(Unconfirmed.on_server_error("session_busy") == Rejected);
+        assert!(Unconfirmed.on_server_error("") == Unconfirmed);
+        assert!(Accepted.on_server_error("model_error") == Accepted);
+        assert!(Accepted.on_server_error("model_switch_context_exceeded") == Rejected);
+    }
+
+    #[test]
+    fn rollback_supersedes_stream_and_allows_failure_recovery() {
+        use SideChatRequest::*;
+        let mut requests = SideChatRequests::default();
+        let stream = requests.begin(Streaming).unwrap();
+        assert!(requests.begin(Loading).is_none());
+        let rollback = requests.begin(Rollback).unwrap();
+        assert!(!requests.finish(stream));
+        assert!(requests.begin(Loading).is_none());
+        assert!(requests.begin(Streaming).is_none());
+        assert!(requests.finish(rollback));
+        let reload = requests.begin(Loading).unwrap();
+        assert!(!requests.finish(stream));
+        assert!(!requests.finish(rollback));
+        assert!(requests.finish(reload));
+        assert!(requests.begin(Streaming).is_some());
+    }
+
+    #[test]
+    fn idle_rollback_blocks_send_and_duplicate_requests_until_completion() {
+        use SideChatRequest::*;
+        let mut requests = SideChatRequests::default();
+        let rollback = requests.begin(Rollback).unwrap();
+        for request in [Streaming, Loading, Rollback] {
+            assert!(requests.begin(request).is_none());
+        }
+        assert!(requests.finish(rollback));
+        assert!(!requests.finish(rollback));
+        assert!(requests.begin(Streaming).is_some());
+    }
+
+    #[test]
+    fn restored_side_chat_loads_before_send_and_ignores_stale_details() {
+        use SideChatRequest::*;
+        let mut requests = SideChatRequests {
+            current: Unloaded,
+            generation: 0,
+        };
+        assert!(requests.begin(Streaming).is_none());
+        let first = requests.begin(Loading).unwrap();
+        let last = requests.begin(Loading).unwrap();
+        assert!(!requests.finish(first));
+        assert!(requests.begin(Rollback).is_none());
+        assert!(requests.finish(last));
+        assert!(requests.begin(Streaming).is_some());
+    }
 
     #[test]
     fn workbench_width_excludes_only_a_visible_sidebar() {
@@ -5887,5 +7156,420 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(total_git_change_count(&status), 4);
+    }
+
+    #[derive(Clone, Default)]
+    struct TestWorkbenchHarness {
+        tabs: Vec<WorkbenchTab>,
+        active_tab_id: Option<String>,
+        workbench_open: bool,
+        workbench_expanded: bool,
+        overview_open: bool,
+        displaced_terminals: HashSet<u64>,
+        parked_sessions: HashMap<String, ParkedSessionTabs>,
+        park_seq: u64,
+        project_scope: String,
+        session_id: String,
+        plan_notes: HashSet<String>,
+        side_chat_parents: HashMap<String, String>,
+        valid_plans: HashMap<String, HashSet<String>>,
+    }
+
+    impl TestWorkbenchHarness {
+        fn switch_to(&mut self, scope: &str, sid: &str) -> WorkbenchTransitionOutcome {
+            let prev_scope = self.project_scope.clone();
+            let prev_sid = self.session_id.clone();
+            let project_changed = !prev_scope.is_empty() && prev_scope != scope;
+            let session_changed = prev_sid != sid;
+            self.project_scope = scope.to_string();
+            self.session_id = sid.to_string();
+            let mut state = WorkbenchContextState {
+                tabs: &mut self.tabs,
+                active_tab_id: &mut self.active_tab_id,
+                workbench_open: &mut self.workbench_open,
+                workbench_expanded: &mut self.workbench_expanded,
+                overview_open: self.overview_open,
+                displaced_terminals: &mut self.displaced_terminals,
+                parked_sessions: &mut self.parked_sessions,
+                park_seq: &mut self.park_seq,
+            };
+            let outcome = transition_workbench_context(
+                &mut state,
+                &prev_sid,
+                sid,
+                project_changed,
+                session_changed,
+                |key| self.plan_notes.contains(key),
+                |key, parent| {
+                    self.side_chat_parents
+                        .get(key)
+                        .is_some_and(|p| p == parent)
+                },
+                |key| {
+                    self.valid_plans
+                        .get(sid)
+                        .is_some_and(|keys| keys.contains(key))
+                },
+            );
+            if session_changed {
+                self.plan_notes.clear();
+                for (key, note_open) in &outcome.restored_plans {
+                    if *note_open {
+                        self.plan_notes.insert(key.clone());
+                    }
+                }
+            }
+            outcome
+        }
+    }
+
+    #[test]
+    fn switching_sessions_and_returning_restores_side_chat_plan_and_subagent_tabs() {
+        let mut h = TestWorkbenchHarness {
+            project_scope: "projA\0/a".into(),
+            session_id: "A1".into(),
+            workbench_open: true,
+            workbench_expanded: true,
+            ..Default::default()
+        };
+        h.side_chat_parents.insert("sc1".into(), "A1".into());
+        h.plan_notes.insert("plan-1".into());
+        h.valid_plans
+            .entry("A1".into())
+            .or_default()
+            .insert("plan-1".into());
+        h.tabs = vec![
+            WorkbenchTab {
+                id: "wb-side-1".into(),
+                title: "侧边讨论".into(),
+                kind: WorkbenchTabKind::SideChat { key: "sc1".into() },
+            },
+            WorkbenchTab {
+                id: "wb-plan-2".into(),
+                title: "方案".into(),
+                kind: WorkbenchTabKind::PlanArtifact {
+                    key: "plan-1".into(),
+                },
+            },
+            WorkbenchTab {
+                id: "wb-agent-3".into(),
+                title: "Browser".into(),
+                kind: WorkbenchTabKind::Subagent {
+                    session_id: "A1".into(),
+                    invocation_id: "inv-1".into(),
+                    call_id: "call-1".into(),
+                    is_browser: true,
+                },
+            },
+        ];
+        h.active_tab_id = Some("wb-side-1".into());
+
+        // Switch to A2 (no tabs): workbench collapses and A1's tabs are parked.
+        h.switch_to("projA\0/a", "A2");
+        assert!(h.tabs.is_empty());
+        assert!(!h.workbench_open);
+        assert!(!h.workbench_expanded);
+        assert!(h.parked_sessions.contains_key("A1"));
+
+        // Hop through A3 without losing A1's parked tabs.
+        h.switch_to("projA\0/a", "A3");
+        assert!(h.tabs.is_empty());
+        assert!(!h.workbench_open);
+        assert!(h.parked_sessions.contains_key("A1"));
+
+        // Switch back to A1: tabs, active side chat, expanded state, and plan note restore.
+        let out = h.switch_to("projA\0/a", "A1");
+        assert!(h.workbench_open);
+        assert!(h.workbench_expanded);
+        assert_eq!(h.active_tab_id.as_deref(), Some("wb-side-1"));
+        assert_eq!(h.tabs.len(), 3);
+        assert!(h.plan_notes.contains("plan-1"));
+        assert!(out.visibility_changed);
+        assert!(out.scroll_active);
+    }
+
+    #[test]
+    fn manually_collapsed_side_chat_stays_collapsed_on_session_return() {
+        let mut h = TestWorkbenchHarness {
+            project_scope: "projA\0/a".into(),
+            session_id: "A1".into(),
+            workbench_open: false,
+            ..Default::default()
+        };
+        h.side_chat_parents.insert("sc1".into(), "A1".into());
+        h.tabs = vec![WorkbenchTab {
+            id: "wb-side-1".into(),
+            title: "侧边讨论".into(),
+            kind: WorkbenchTabKind::SideChat { key: "sc1".into() },
+        }];
+        h.active_tab_id = Some("wb-side-1".into());
+
+        h.switch_to("projA\0/a", "A2");
+        assert!(h.tabs.is_empty());
+        assert!(!h.workbench_open);
+
+        h.switch_to("projA\0/a", "A1");
+        assert_eq!(h.tabs.len(), 1);
+        assert_eq!(h.active_tab_id.as_deref(), Some("wb-side-1"));
+        assert!(
+            !h.workbench_open,
+            "user-collapsed workbench must stay closed"
+        );
+    }
+
+    #[test]
+    fn returning_to_session_restores_its_own_pane_visibility_and_expansion() {
+        for (open, expanded, other_expanded) in [
+            (false, false, true),
+            (true, false, true),
+            (true, true, false),
+        ] {
+            let mut h = TestWorkbenchHarness::default();
+            for (sid, key) in [("A", "side-a"), ("B", "side-b")] {
+                h.switch_to("project", sid);
+                h.side_chat_parents.insert(key.into(), sid.into());
+                h.tabs.push(WorkbenchTab {
+                    id: key.into(),
+                    title: key.into(),
+                    kind: WorkbenchTabKind::SideChat { key: key.into() },
+                });
+                h.active_tab_id = Some(key.into());
+                h.workbench_open = sid == "B" || open;
+                h.workbench_expanded = if sid == "B" { other_expanded } else { expanded };
+            }
+            let outcome = h.switch_to("project", "A");
+            assert_eq!(h.active_tab_id.as_deref(), Some("side-a"));
+            assert_eq!(h.workbench_open, open);
+            assert_eq!(h.workbench_expanded, expanded);
+            assert_eq!(outcome.visibility_changed, !open);
+        }
+    }
+
+    #[test]
+    fn same_project_terminal_stays_open_while_side_chat_parks_and_restores_focus() {
+        let mut h = TestWorkbenchHarness {
+            project_scope: "projA\0/a".into(),
+            session_id: "A1".into(),
+            workbench_open: true,
+            ..Default::default()
+        };
+        h.side_chat_parents.insert("sc1".into(), "A1".into());
+        h.tabs = vec![
+            WorkbenchTab::terminal(7, "Shell".into()),
+            WorkbenchTab {
+                id: "wb-side-1".into(),
+                title: "侧边讨论".into(),
+                kind: WorkbenchTabKind::SideChat { key: "sc1".into() },
+            },
+        ];
+        h.active_tab_id = Some("wb-side-1".into());
+
+        // Switching to A2 keeps Terminal open and falls back to it.
+        let to_a2 = h.switch_to("projA\0/a", "A2");
+        assert!(h.workbench_open);
+        assert_eq!(h.tabs.len(), 1);
+        assert_eq!(h.active_tab_id.as_deref(), Some("wb-term-7"));
+        assert_eq!(to_a2.active_terminal_fallback, Some(7));
+
+        // Returning to A1 restores SideChat and selects it again.
+        let to_a1 = h.switch_to("projA\0/a", "A1");
+        assert!(h.workbench_open);
+        assert_eq!(h.tabs.len(), 2);
+        assert_eq!(h.active_tab_id.as_deref(), Some("wb-side-1"));
+        assert!(to_a1.detach_terminal);
+    }
+
+    #[test]
+    fn cross_project_switch_drops_project_tabs_but_restores_session_side_chat() {
+        let mut h = TestWorkbenchHarness {
+            project_scope: "projA\0/a".into(),
+            session_id: "A1".into(),
+            workbench_open: true,
+            ..Default::default()
+        };
+        h.side_chat_parents.insert("sc1".into(), "A1".into());
+        h.tabs = vec![
+            WorkbenchTab {
+                id: "wb-md-1".into(),
+                title: "README.md".into(),
+                kind: WorkbenchTabKind::Markdown {
+                    path: "README.md".into(),
+                },
+            },
+            WorkbenchTab {
+                id: "wb-diff-2".into(),
+                title: "lib.rs".into(),
+                kind: WorkbenchTabKind::GitDiff {
+                    repo_root: "/a".into(),
+                    path: "src/lib.rs".into(),
+                    preview: false,
+                },
+            },
+            WorkbenchTab {
+                id: "wb-side-3".into(),
+                title: "侧边讨论".into(),
+                kind: WorkbenchTabKind::SideChat { key: "sc1".into() },
+            },
+        ];
+        h.active_tab_id = Some("wb-side-3".into());
+
+        h.switch_to("projB\0/b", "B1");
+        assert!(h.tabs.is_empty());
+        assert!(!h.workbench_open);
+
+        h.switch_to("projA\0/a", "A1");
+        assert!(h.workbench_open);
+        assert_eq!(h.active_tab_id.as_deref(), Some("wb-side-3"));
+        assert_eq!(h.tabs.len(), 1);
+        assert_eq!(
+            h.tabs[0].kind,
+            WorkbenchTabKind::SideChat { key: "sc1".into() }
+        );
+    }
+
+    #[test]
+    fn cross_project_return_keeps_displaced_terminal_priority_over_background_side_chat() {
+        use crate::terminal::{Group, Manager};
+
+        let mut manager = Manager::default();
+        let group_a = Group("local".into(), "/a".into());
+        let shell = manager.open(group_a.clone(), "/a".into()).unwrap();
+
+        let mut h = TestWorkbenchHarness {
+            project_scope: "projA\0/a".into(),
+            session_id: "A1".into(),
+            workbench_open: true,
+            ..Default::default()
+        };
+        h.side_chat_parents.insert("sc1".into(), "A1".into());
+        h.tabs = vec![
+            WorkbenchTab::terminal(shell.id, "Shell".into()),
+            WorkbenchTab {
+                id: "wb-side-1".into(),
+                title: "侧边讨论".into(),
+                kind: WorkbenchTabKind::SideChat { key: "sc1".into() },
+            },
+        ];
+        h.active_tab_id = Some(format!("wb-term-{}", shell.id));
+
+        h.switch_to("projB\0/b", "B1");
+        assert!(h.tabs.is_empty());
+        assert!(!h.workbench_open);
+        assert!(h.displaced_terminals.contains(&shell.id));
+
+        for other_terminal_open in [false, true] {
+            let mut h = h.clone();
+            if other_terminal_open {
+                let other = WorkbenchTab::terminal(999, "Other".into());
+                h.active_tab_id = Some(other.id.clone());
+                h.tabs.push(other);
+                h.workbench_open = true;
+            }
+            // Defer selection until the destination project's terminals are merged.
+            h.switch_to("projA\0/a", "A1");
+            assert_eq!(h.tabs.len(), 1);
+            assert!(h.active_tab_id.is_none());
+            assert!(!h.workbench_open);
+            merge_terminal_tabs(&mut h.tabs, &mut h.active_tab_id, &manager, &group_a, false);
+            assert_eq!(h.tabs.len(), 2);
+            assert_eq!(
+                active_terminal_in(&h.tabs, h.active_tab_id.as_deref()),
+                Some(shell.id)
+            );
+            assert!(h.displaced_terminals.contains(&shell.id));
+        }
+    }
+
+    #[test]
+    fn parked_side_chat_rekey_and_purge_keep_state_consistent() {
+        let mut h = TestWorkbenchHarness {
+            project_scope: "projA\0/a".into(),
+            session_id: "A1".into(),
+            workbench_open: true,
+            ..Default::default()
+        };
+        h.side_chat_parents.insert("draft-1".into(), "A1".into());
+        h.tabs = vec![WorkbenchTab {
+            id: "wb-side-1".into(),
+            title: "新侧边会话".into(),
+            kind: WorkbenchTabKind::SideChat {
+                key: "draft-1".into(),
+            },
+        }];
+        h.active_tab_id = Some("wb-side-1".into());
+
+        // User switches away while create_side_chat is in flight, then server returns sid-99.
+        h.switch_to("projA\0/a", "A2");
+        h.side_chat_parents.remove("draft-1");
+        h.side_chat_parents.insert("sid-99".into(), "A1".into());
+        rekey_side_chat_in_maps(&mut h.tabs, &mut h.parked_sessions, "draft-1", "sid-99");
+
+        h.switch_to("projA\0/a", "A1");
+        assert!(h.workbench_open);
+        assert_eq!(
+            h.tabs[0].kind,
+            WorkbenchTabKind::SideChat {
+                key: "sid-99".into()
+            }
+        );
+
+        // Switch away again, delete sid-99 remotely, and confirm A1 no longer reopens it.
+        h.switch_to("projA\0/a", "A2");
+        h.side_chat_parents.remove("sid-99");
+        purge_side_chat_in_parked(&mut h.parked_sessions, "sid-99");
+        assert!(!h.parked_sessions.contains_key("A1"));
+
+        h.switch_to("projA\0/a", "A1");
+        assert!(h.tabs.is_empty());
+        assert!(!h.workbench_open);
+    }
+
+    #[test]
+    fn side_chat_subagent_tab_parks_restores_and_purges_with_side_chat() {
+        let mut h = TestWorkbenchHarness {
+            project_scope: "projA\0/a".into(),
+            session_id: "A1".into(),
+            workbench_open: true,
+            ..Default::default()
+        };
+        h.side_chat_parents.insert("sc-1".into(), "A1".into());
+        h.tabs = vec![
+            WorkbenchTab {
+                id: "wb-side-1".into(),
+                title: "侧边会话".into(),
+                kind: WorkbenchTabKind::SideChat {
+                    key: "sc-1".into(),
+                },
+            },
+            WorkbenchTab {
+                id: "wb-agent-1".into(),
+                title: "浏览器子代理".into(),
+                kind: WorkbenchTabKind::Subagent {
+                    session_id: "sc-1".into(),
+                    invocation_id: "inv-1".into(),
+                    call_id: "call-1".into(),
+                    is_browser: true,
+                },
+            },
+        ];
+        h.active_tab_id = Some("wb-agent-1".into());
+        assert_eq!(h.tabs[0].kind.chat_source(), Some("sc-1"));
+        assert_eq!(h.tabs[1].kind.chat_source(), Some("sc-1"));
+
+        // Switching to another main session parks both the side chat and its subagent tab.
+        h.switch_to("projA\0/a", "A2");
+        assert!(h.tabs.is_empty());
+        assert_eq!(h.parked_sessions["A1"].tabs.len(), 2);
+
+        // Returning to A1 restores the subagent tab belonging to A1's side chat.
+        h.switch_to("projA\0/a", "A1");
+        assert_eq!(h.tabs.len(), 2);
+        assert_eq!(h.active_tab_id.as_deref(), Some("wb-agent-1"));
+
+        // Switching away and purging sc-1 removes both tabs from parked state.
+        h.switch_to("projA\0/a", "A2");
+        h.side_chat_parents.remove("sc-1");
+        purge_side_chat_in_parked(&mut h.parked_sessions, "sc-1");
+        assert!(!h.parked_sessions.contains_key("A1"));
     }
 }

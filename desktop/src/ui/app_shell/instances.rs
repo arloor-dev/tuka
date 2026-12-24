@@ -605,11 +605,20 @@ impl TukaApp {
             || self.uploading_attachments > 0
             || self.instances.restarting
             || !self.instances.awaiting_receipt.is_empty()
+            || self
+                .right_wb
+                .side_chat_tabs
+                .values()
+                .any(|st| st.rolling_back())
     }
 
     pub fn defer_unsafe_close(&mut self, cx: &mut Context<Self>) -> bool {
         if self.busy_for_close() {
-            self.set_banner("请等待保存、上传、重启或消息提交确认完成后再关闭", true, cx);
+            self.set_banner(
+                "请等待保存、上传、回滚、重启或消息提交确认完成后再关闭",
+                true,
+                cx,
+            );
             return true;
         }
         self.confirm_discard(

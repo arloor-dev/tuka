@@ -485,6 +485,13 @@ pub struct SessionViewModel {
 type PendingMarkdown = HashMap<(usize, usize), usize>;
 
 impl SessionViewModel {
+    pub fn tool_call(&self, invocation_id: &str, call_id: &str) -> Option<&ToolCallItem> {
+        self.turns
+            .iter()
+            .flat_map(|turn| &turn.tool_calls)
+            .find(|call| call.invocation_id == invocation_id && call.call_id == call_id)
+    }
+
     pub fn revision(&self) -> u64 {
         self.revision
     }

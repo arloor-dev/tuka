@@ -85,6 +85,26 @@ func (s *Server) serveWorkspaceFile(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if file == nil && canPreviewExternalMarkdown(r) {
+		resolved, allowed, resolveErr := resolveSafeExternalMarkdownFile(s.cfg.WorkspaceLoader.Denied, rawPath)
+		if allowed {
+			opened, err := os.Open(resolved)
+			if err != nil {
+				if os.IsNotExist(err) {
+					writeError(w, http.StatusNotFound, "not_found", "文件不存在")
+					return
+				}
+				writeError(w, http.StatusForbidden, "forbidden", "无法读取目标文件")
+				return
+			}
+			file = opened
+			resolvedName = filepath.Base(resolved)
+		} else if os.IsNotExist(resolveErr) {
+			writeError(w, http.StatusNotFound, "not_found", "文件不存在")
+			return
+		}
+	}
+
 	if file == nil {
 		writeError(w, http.StatusForbidden, "forbidden", "文件路径不在允许的工作区范围内")
 		return
@@ -218,6 +238,75 @@ func openSafeSubagentScreenshot(runDirs []string, rawPath string) (*os.File, str
 	return nil, "", false, nil
 }
 
+func resolveDeniedDirs(denied []string) []string {
+	resolvedDenied := make([]string, 0, len(denied))
+	for _, dir := range denied {
+		if r, err := filepath.EvalSymlinks(dir); err == nil {
+			resolvedDenied = append(resolvedDenied, r)
+		} else if abs, err2 := filepath.Abs(dir); err2 == nil {
+			resolvedDenied = append(resolvedDenied, abs)
+		}
+	}
+	return resolvedDenied
+}
+
+func isWithinAny(dirs []string, target string) bool {
+	for _, d := range dirs {
+		if workspace.Within(d, target) {
+			return true
+		}
+	}
+	return false
+}
+
+func canPreviewExternalMarkdown(r *http.Request) bool {
+	if !manage(r) {
+		return false
+	}
+	q := r.URL.Query()
+	return !q.Has("token") && !q.Has("ticket")
+}
+
+func isMarkdownFilePath(path string) bool {
+	switch strings.ToLower(filepath.Ext(strings.TrimSpace(path))) {
+	case ".md", ".markdown", ".mdx":
+		return true
+	default:
+		return false
+	}
+}
+
+func resolveSafeExternalMarkdownFile(denied []string, rawPath string) (string, bool, error) {
+	if strings.HasPrefix(rawPath, `\\`) || strings.HasPrefix(rawPath, "//") {
+		return "", false, nil
+	}
+	cleaned := filepath.Clean(rawPath)
+	if !filepath.IsAbs(cleaned) || strings.HasPrefix(cleaned, `\\`) || strings.HasPrefix(cleaned, "//") {
+		return "", false, nil
+	}
+	if !isMarkdownFilePath(cleaned) {
+		return "", false, nil
+	}
+	resolvedDenied := resolveDeniedDirs(denied)
+	if workspace.HasSensitivePathSegment(cleaned) || isWithinAny(denied, cleaned) || isWithinAny(resolvedDenied, cleaned) {
+		return "", false, nil
+	}
+	resolved, err := filepath.EvalSymlinks(cleaned)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", false, os.ErrNotExist
+		}
+		return "", false, nil
+	}
+	if strings.HasPrefix(resolved, `\\`) || strings.HasPrefix(resolved, "//") {
+		return "", false, nil
+	}
+	if !isMarkdownFilePath(resolved) || workspace.HasSensitivePathSegment(resolved) || isWithinAny(resolvedDenied, resolved) {
+		return "", false, nil
+	}
+	return resolved, true, nil
+}
+
 func resolveSafeWorkspaceFile(roots, denied []string, rawPath string) (string, bool) {
 	cleaned := filepath.Clean(rawPath)
 	candidates := make([]string, 0, len(roots)+1)
@@ -237,38 +326,17 @@ func resolveSafeWorkspaceFile(roots, denied []string, rawPath string) (string, b
 			resolvedRoots = append(resolvedRoots, abs)
 		}
 	}
-	resolvedDenied := make([]string, 0, len(denied))
-	for _, dir := range denied {
-		if r, err := filepath.EvalSymlinks(dir); err == nil {
-			resolvedDenied = append(resolvedDenied, r)
-		} else if abs, err2 := filepath.Abs(dir); err2 == nil {
-			resolvedDenied = append(resolvedDenied, abs)
-		}
-	}
+	resolvedDenied := resolveDeniedDirs(denied)
 
 	for _, candidate := range candidates {
 		resolved, err := filepath.EvalSymlinks(candidate)
 		if err != nil {
 			continue
 		}
-		inRoot := false
-		for _, root := range resolvedRoots {
-			if workspace.Within(root, resolved) {
-				inRoot = true
-				break
-			}
-		}
-		if !inRoot {
+		if !isWithinAny(resolvedRoots, resolved) {
 			continue
 		}
-		blocked := false
-		for _, d := range resolvedDenied {
-			if workspace.Within(d, resolved) {
-				blocked = true
-				break
-			}
-		}
-		if blocked {
+		if isWithinAny(resolvedDenied, resolved) {
 			continue
 		}
 		return resolved, true

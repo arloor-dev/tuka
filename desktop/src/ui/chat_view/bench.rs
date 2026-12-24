@@ -174,6 +174,9 @@ fn callbacks() -> ChatTimelineCallbacks {
         on_open_settings: Rc::new(|_| {}),
         on_inspect_file: Rc::new(|_, _| {}),
         on_preview_image: OnPreviewImage::new(|_, _, _| {}, |_, _| {}),
+        id_prefix: None,
+        a11y_prefix: None,
+        allow_rollback: true,
     }
 }
 

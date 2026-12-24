@@ -1437,10 +1437,71 @@ const WORKSPACE_URL_CACHE_MAX: usize = 512;
 const WORKSPACE_URL_MISS_TTL: Duration = Duration::from_secs(3);
 
 type WorkspaceFileUrlCache = HashMap<(String, Option<String>, String), (Option<Url>, Instant)>;
+type ExternalMarkdownCache = HashMap<PathBuf, (bool, Instant)>;
 
 thread_local! {
     static WORKSPACE_FILE_URL_CACHE: RefCell<WorkspaceFileUrlCache> =
         RefCell::new(HashMap::new());
+    static EXTERNAL_MARKDOWN_CACHE: RefCell<ExternalMarkdownCache> =
+        RefCell::new(HashMap::new());
+}
+
+fn has_sensitive_path_segment(path: &Path) -> bool {
+    path.components().any(|c| {
+        let Some(seg) = c.as_os_str().to_str() else {
+            return false;
+        };
+        matches!(
+            seg.to_ascii_lowercase().as_str(),
+            ".ssh"
+                | ".gnupg"
+                | ".aws"
+                | ".azure"
+                | ".kube"
+                | ".docker"
+                | ".password-store"
+                | "keychains"
+                | ".pki"
+                | ".gcloud"
+        )
+    })
+}
+
+fn can_preview_external_markdown_file(path: &Path) -> bool {
+    if !path.is_absolute()
+        || !is_markdown_file_path(&path.to_string_lossy())
+        || has_sensitive_path_segment(path)
+    {
+        return false;
+    }
+    let now = Instant::now();
+    let cached = EXTERNAL_MARKDOWN_CACHE.with(|cache| {
+        let map = cache.borrow();
+        map.get(path).and_then(|(allowed, ts)| {
+            if *allowed || now.duration_since(*ts) < WORKSPACE_URL_MISS_TTL {
+                Some(*allowed)
+            } else {
+                None
+            }
+        })
+    });
+    if let Some(hit) = cached {
+        return hit;
+    }
+
+    let allowed = std::fs::canonicalize(path).is_ok_and(|canonical| {
+        canonical.is_file()
+            && is_markdown_file_path(&canonical.to_string_lossy())
+            && !has_sensitive_path_segment(&canonical)
+    });
+    EXTERNAL_MARKDOWN_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if map.len() >= WORKSPACE_URL_CACHE_MAX {
+            map.clear();
+        }
+        map.insert(path.to_path_buf(), (allowed, now));
+    });
+    allowed
 }
 
 pub(crate) fn workspace_file_url(root: &str, reference: &str) -> Option<Url> {
@@ -1854,23 +1915,25 @@ pub(crate) fn resolve_markdown_link_with_base(
             fallback_preview_path: None,
         });
     }
-    let path =
-        if root.is_empty() && !Path::new(reference).is_absolute() && Url::parse(reference).is_err()
-        {
-            // No workspace to resolve a relative path against: allow copying only.
-            PathBuf::from(reference)
-        } else {
-            let resolve_root = base_dir.filter(|d| !d.is_empty()).unwrap_or(root);
-            markdown_file_url(resolve_root, reference)?
-                .to_file_path()
-                .ok()?
-        };
+    let resolve_root = base_dir.filter(|d| !d.is_empty()).unwrap_or(root);
+    let path = if resolve_root.is_empty()
+        && !Path::new(reference).is_absolute()
+        && Url::parse(reference).is_err()
+    {
+        // No workspace or document directory to resolve a relative path against: allow copying only.
+        PathBuf::from(reference)
+    } else {
+        markdown_file_url(resolve_root, reference)?
+            .to_file_path()
+            .ok()?
+    };
+    let can_preview_markdown = can_preview_external_markdown_file(&path);
     Some(MarkdownLinkTarget {
         kind: MarkdownLinkKind::File,
         copy_text: path.to_string_lossy().into_owned(),
         open_url: None,
         reveal_path: None,
-        can_preview_markdown: false,
+        can_preview_markdown,
         fallback_preview_path: None,
     })
 }
@@ -2811,12 +2874,93 @@ mod tests {
         assert!(png.open_url.is_some());
         assert!(!png.can_preview_markdown);
 
-        // Escaping workspace root via `../` is blocked.
+        // Outside-workspace Markdown files can be previewed in the sidebar,
+        // while OS open_url & reveal_path remain restricted to the workspace.
         let escaped_ref = format!("../../tuka-outside-{}.md", std::process::id());
         let escaped = resolve_markdown_link_with_base(root_str, Some(docs_str), &escaped_ref)
-            .expect("escaped target stays copy-only");
+            .expect("outside markdown target");
         assert!(escaped.open_url.is_none());
-        assert!(!escaped.can_preview_markdown);
+        assert!(escaped.reveal_path.is_none());
+        assert!(escaped.can_preview_markdown);
+
+        let outside_abs = resolve_markdown_link_with_base(root_str, None, outside.to_str().unwrap())
+            .expect("absolute outside markdown");
+        assert_eq!(PathBuf::from(&outside_abs.copy_text), outside);
+        assert!(outside_abs.open_url.is_none());
+        assert!(outside_abs.reveal_path.is_none());
+        assert!(outside_abs.can_preview_markdown);
+
+        let outside_file_url = Url::from_file_path(&outside).unwrap();
+        let outside_from_url =
+            resolve_markdown_link_with_base(root_str, None, outside_file_url.as_str())
+                .expect("file url outside markdown");
+        assert!(outside_from_url.open_url.is_none());
+        assert!(outside_from_url.can_preview_markdown);
+
+        // Relative links inside an outside-workspace Markdown document resolve against its dir,
+        // even when workspace root is empty or points elsewhere.
+        let outside_dir = root
+            .parent()
+            .unwrap()
+            .join(format!("tuka-outside-dir-{}", std::process::id()));
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let outside_sibling = outside_dir.join("architecture.md");
+        let outside_txt = outside_dir.join("notes.txt");
+        let outside_ssh_dir = outside_dir.join(".ssh");
+        std::fs::create_dir_all(&outside_ssh_dir).unwrap();
+        let outside_ssh_md = outside_ssh_dir.join("secret.md");
+        std::fs::write(&outside_sibling, "# Arch").unwrap();
+        std::fs::write(&outside_txt, "plain").unwrap();
+        std::fs::write(&outside_ssh_md, "# Secret").unwrap();
+
+        let outside_rel = resolve_markdown_link_with_base(
+            "",
+            outside_dir.to_str(),
+            "./architecture.md#overview",
+        )
+        .expect("relative link inside outside markdown");
+        assert_eq!(PathBuf::from(&outside_rel.copy_text), outside_sibling);
+        assert!(outside_rel.open_url.is_none());
+        assert!(outside_rel.can_preview_markdown);
+
+        let outside_missing = resolve_markdown_link_with_base(
+            root_str,
+            outside_dir.to_str(),
+            "./missing.md",
+        )
+        .expect("missing outside markdown");
+        assert!(!outside_missing.can_preview_markdown);
+
+        let outside_non_md = resolve_markdown_link_with_base(
+            root_str,
+            outside_dir.to_str(),
+            "./notes.txt",
+        )
+        .expect("outside non-markdown");
+        assert!(outside_non_md.open_url.is_none());
+        assert!(!outside_non_md.can_preview_markdown);
+
+        let outside_sensitive = resolve_markdown_link_with_base(
+            root_str,
+            None,
+            outside_ssh_md.to_str().unwrap(),
+        )
+        .expect("sensitive outside markdown");
+        assert!(outside_sensitive.open_url.is_none());
+        assert!(!outside_sensitive.can_preview_markdown);
+
+        #[cfg(unix)]
+        {
+            let symlink_md = outside_dir.join("evil.md");
+            std::os::unix::fs::symlink(&outside_txt, &symlink_md).unwrap();
+            let symlink_target = resolve_markdown_link_with_base(
+                root_str,
+                None,
+                symlink_md.to_str().unwrap(),
+            )
+            .expect("symlink to non-markdown");
+            assert!(!symlink_target.can_preview_markdown);
+        }
 
         // Remote mode resolves relative paths lexically against document directory,
         // while keeping a workspace-root-relative fallback for non-escaping relative links.
@@ -2874,6 +3018,7 @@ mod tests {
         assert_eq!(remote_web.kind, MarkdownLinkKind::Url);
         assert!(!remote_web.can_preview_markdown);
 
+        let _ = std::fs::remove_dir_all(&outside_dir);
         let _ = std::fs::remove_file(outside);
         let _ = std::fs::remove_dir_all(&root);
     }

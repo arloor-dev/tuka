@@ -11,7 +11,7 @@ if ! (cd "$src" && shasum -a 256 --strict --check SHA256SUMS >/dev/null); then
   echo 'Stale XPC helper inputs or binaries. Run: bash scripts/rebuild-macos-prebuilts.sh credentials' >&2
   exit 1
 fi
-xcrun lipo -verify_arch "$arch" "$prebuilt"
+xcrun lipo "$prebuilt" -verify_arch "$arch"
 id=com.arloor.tuka.credentials
 exe=Contents/MacOS/tuka-credentials
 cache="${TUKA_CREDENTIAL_CACHE:-$HOME/Library/Application Support/Tuka/credential-helper}"

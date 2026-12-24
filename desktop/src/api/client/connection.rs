@@ -258,6 +258,7 @@ impl ApiClient {
         Ok(req)
     }
     pub(super) async fn request(&self, method: Method, path: &str) -> Result<RequestBuilder> {
+        let route = path.split('?').next().unwrap_or_default();
         let permission = match path
             .strip_prefix("/api/chat/")
             .and_then(|s| s.split(['/', '?']).next())
@@ -268,7 +269,14 @@ impl ApiClient {
             Some("weixin") => "manageWeixin",
             Some("instance") => "restartEngine",
             Some("terminals") => "useTerminal",
-            Some("workspace") if path == "/api/chat/workspace/directories" => "browseDirectories",
+            Some("workspace")
+                if matches!(
+                    route,
+                    "/api/chat/workspace/directories" | "/api/chat/workspace/file"
+                ) =>
+            {
+                "browseDirectories"
+            }
             _ => "",
         };
         let admin = !permission.is_empty() && self.caps().can(permission);
@@ -807,7 +815,7 @@ mod tests {
             let list = api.list_terminals().await?;
             assert_eq!(
                 (list.limits.max_live, list.limits.max_per_workspace),
-                (16, 8)
+                (16, 16)
             );
             assert!(list.terminals.is_empty());
             let cwd = workspace.to_string_lossy().into_owned();

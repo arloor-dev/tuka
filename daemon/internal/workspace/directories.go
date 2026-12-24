@@ -13,6 +13,17 @@ import (
 	"strings"
 )
 
+// HasSensitivePathSegment reports whether path traverses a known credential or key directory.
+func HasSensitivePathSegment(path string) bool {
+	for _, part := range strings.Split(filepath.ToSlash(path), "/") {
+		switch strings.ToLower(part) {
+		case ".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".password-store", "keychains", ".pki", ".gcloud":
+			return true
+		}
+	}
+	return false
+}
+
 // BrowseRoot validates typed paths as well as paths supplied by the picker.
 func BrowseRoot(path string, denied []string) (string, error) {
 	if !filepath.IsAbs(path) || strings.HasPrefix(path, `\\`) || strings.HasPrefix(path, "//") {
@@ -25,11 +36,8 @@ func BrowseRoot(path string, denied []string) (string, error) {
 	if strings.HasPrefix(resolved, `\\`) {
 		return "", os.ErrPermission
 	}
-	for _, part := range strings.Split(filepath.ToSlash(resolved), "/") {
-		switch strings.ToLower(part) {
-		case ".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".password-store", "keychains", ".pki", ".gcloud":
-			return "", os.ErrPermission
-		}
+	if HasSensitivePathSegment(resolved) {
+		return "", os.ErrPermission
 	}
 	for _, d := range denied {
 		if Within(d, resolved) {

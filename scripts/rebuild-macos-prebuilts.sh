@@ -21,7 +21,7 @@ for arch in arm64 x86_64; do
     -framework Security -framework Foundation service.m -o "$exe"
   # Strip the linker's ad-hoc signature. Only the packager signs the XPC.
   if codesign -d "$exe" 2>/dev/null; then codesign --remove-signature "$exe"; fi
-  xcrun lipo -verify_arch "$arch" "$exe"
+  xcrun lipo "$exe" -verify_arch "$arch"
   chmod 644 "$exe"
 done
 
