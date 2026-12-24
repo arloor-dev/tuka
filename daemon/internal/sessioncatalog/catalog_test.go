@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/glebarez/sqlite"
+	"gorm.io/driver/sqlite"
 )
 
 func TestNavigationFilteringAndPinnedPagination(t *testing.T) {

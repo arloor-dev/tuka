@@ -1,7 +1,9 @@
 package runtime
 
 import (
+	"crypto/rand"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -14,7 +16,12 @@ import (
 
 func BenchmarkSessionStorage(b *testing.B) {
 	ctx := b.Context()
-	svc, err := NewPersistentServices(ctx, filepath.Join(b.TempDir(), "benchmark.db"))
+	var key []byte
+	if os.Getenv("TUKA_BENCH_DB_CIPHER") == "1" {
+		key = make([]byte, 32)
+		rand.Read(key)
+	}
+	svc, err := OpenPersistentServices(ctx, filepath.Join(b.TempDir(), "benchmark.db"), key, true)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -93,7 +100,12 @@ func BenchmarkSessionStorage(b *testing.B) {
 
 func BenchmarkSessionCatalog(b *testing.B) {
 	ctx := b.Context()
-	svc, err := NewPersistentServices(ctx, filepath.Join(b.TempDir(), "catalog.db"))
+	var key []byte
+	if os.Getenv("TUKA_BENCH_DB_CIPHER") == "1" {
+		key = make([]byte, 32)
+		rand.Read(key)
+	}
+	svc, err := OpenPersistentServices(ctx, filepath.Join(b.TempDir(), "catalog.db"), key, true)
 	if err != nil {
 		b.Fatal(err)
 	}

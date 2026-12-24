@@ -188,7 +188,7 @@ Ensure-FontPack -PackName "JetBrainsMono" -ZipUrl "https://github.com/JetBrains/
 Write-Host "[bundle] Building Go daemon (tukad.exe)..." -ForegroundColor Cyan
 Push-Location $DaemonDir
 try {
-    go build -trimpath -ldflags="-s -w" -o (Join-Path $DaemonDir "tukad.exe") ./cmd/tukad
+    python (Join-Path $RootDir "scripts/build-tukad.py") build --target windows-amd64 --output (Join-Path $DaemonDir "tukad.exe")
     if ($LASTEXITCODE -ne 0) { throw "Building tukad.exe failed (exit $LASTEXITCODE)" }
 } finally {
     Pop-Location
@@ -225,6 +225,7 @@ foreach ($file in @("ghostty-vt.dll", "conpty.dll", "OpenConsole.exe")) {
 Copy-Item (Join-Path $DesktopDir "src\terminal\LICENSES.txt") (Join-Path $DistDir "terminal-licenses.txt")
 # 192px rendition of desktop/assets/tuka.svg from scripts/generate-icons.py.
 Copy-Item (Join-Path $RootDir "web\public\logo.png") (Join-Path $DistDir "notification.png")
+Copy-Item (Join-Path $DaemonDir "third_party/go-sqlite3/native/windows-amd64/database-licenses.txt") $DistDir
 Copy-Item (Join-Path $DaemonDir "tukad.exe") (Join-Path $DistDir "tukad.exe")
 Copy-Item (Join-Path $ToolsDir "bin\rg.exe") (Join-Path $DistDir "rg.exe")
 Copy-Item $BundledAgentBrowser (Join-Path $DistDir "agent-browser.exe")

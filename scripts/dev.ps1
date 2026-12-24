@@ -13,7 +13,8 @@ if ($LASTEXITCODE -ne 0) { throw "Cannot prepare ConPTY" }
 Write-Host "[tuka] Building Go ADK v2 daemon (tukad.exe)..." -ForegroundColor Cyan
 Push-Location $DaemonDir
 try {
-    go build -o $DaemonBin ./cmd/tukad
+    python (Join-Path $RootDir "scripts/build-tukad.py") build --debug --target windows-amd64 --output (Join-Path $DaemonDir "tukad.exe")
+    if ($LASTEXITCODE -ne 0) { throw "Building tukad.exe failed (exit $LASTEXITCODE)" }
 } finally {
     Pop-Location
 }

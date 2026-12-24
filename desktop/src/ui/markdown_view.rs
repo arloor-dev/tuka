@@ -1469,7 +1469,7 @@ fn has_sensitive_path_segment(path: &Path) -> bool {
 
 fn can_preview_external_markdown_file(path: &Path) -> bool {
     if !path.is_absolute()
-        || !is_markdown_file_path(&path.to_string_lossy())
+        || !is_markdown_file_path(path)
         || has_sensitive_path_segment(path)
     {
         return false;
@@ -1491,7 +1491,7 @@ fn can_preview_external_markdown_file(path: &Path) -> bool {
 
     let allowed = std::fs::canonicalize(path).is_ok_and(|canonical| {
         canonical.is_file()
-            && is_markdown_file_path(&canonical.to_string_lossy())
+            && is_markdown_file_path(&canonical)
             && !has_sensitive_path_segment(&canonical)
     });
     EXTERNAL_MARKDOWN_CACHE.with(|cache| {
@@ -1785,17 +1785,17 @@ fn workspace_reveal_path(root: &str, path: &Path) -> Option<PathBuf> {
         .then_some(canonical_target)
 }
 
-pub(crate) fn is_markdown_file_path(path: &str) -> bool {
-    let stripped = path
-        .split('#')
-        .next()
-        .unwrap_or(path)
-        .split('?')
-        .next()
-        .unwrap_or(path)
-        .trim();
-    let lower = stripped.to_ascii_lowercase();
-    lower.ends_with(".md") || lower.ends_with(".markdown") || lower.ends_with(".mdx")
+pub(crate) fn is_markdown_file_path(path: impl AsRef<Path>) -> bool {
+    // URL parsing already removed fragments and queries. A resolved path can
+    // contain a literal '#' or the Windows verbatim prefix \\?\.
+    path.as_ref()
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("md")
+                || ext.eq_ignore_ascii_case("markdown")
+                || ext.eq_ignore_ascii_case("mdx")
+        })
 }
 
 type MarkdownPreviewHandler =
@@ -1896,7 +1896,7 @@ pub(crate) fn resolve_markdown_link_with_base(
         if url.scheme() == "file" {
             let path = url.to_file_path().ok()?;
             let copy_text = path.to_string_lossy().into_owned();
-            let can_preview_markdown = is_markdown_file_path(&copy_text);
+            let can_preview_markdown = is_markdown_file_path(&path);
             return Some(MarkdownLinkTarget {
                 kind: MarkdownLinkKind::File,
                 copy_text,
@@ -2740,6 +2740,7 @@ mod tests {
         let encoded = sub_dir.join("report%231.md#L3");
         let hash_target = resolve_markdown_link_for_menu(root_text, encoded.to_str().unwrap())
             .expect("encoded hash in filename");
+        assert!(hash_target.can_preview_markdown);
         assert_eq!(hash_target.reveal_path.as_ref(), Some(&hash_path));
         assert_eq!(PathBuf::from(hash_target.copy_text), hash_path);
         assert!(hash_target.open_url.unwrap().ends_with("report%231.md#L3"));
@@ -2796,6 +2797,15 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn markdown_preview_checks_the_resolved_file_extension() {
+        assert!(is_markdown_file_path(r"\\?\C:\docs\guide.MD"));
+        assert!(is_markdown_file_path(r"\\?\C:\docs\report#1.Markdown"));
+        assert!(is_markdown_file_path("docs/issue#123.MdX"));
+        assert!(!is_markdown_file_path("docs/report.md#1.txt"));
+        assert!(!is_markdown_file_path("docs/report.md?1.txt"));
     }
 
     #[test]
@@ -2879,6 +2889,7 @@ mod tests {
         let escaped_ref = format!("../../tuka-outside-{}.md", std::process::id());
         let escaped = resolve_markdown_link_with_base(root_str, Some(docs_str), &escaped_ref)
             .expect("outside markdown target");
+        assert_eq!(Path::new(&escaped.copy_text), outside);
         assert!(escaped.open_url.is_none());
         assert!(escaped.reveal_path.is_none());
         assert!(escaped.can_preview_markdown);

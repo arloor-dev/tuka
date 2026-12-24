@@ -113,7 +113,7 @@ func TestTerminalAccessAndLimits(t *testing.T) {
 	}
 	call("POST", "terminals", direct, withCwd(filepath.Join(root, "missing")), 400)
 
-	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "projects.db"))
+	db, err := sql.Open("sqlite3", filepath.Join(t.TempDir(), "projects.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

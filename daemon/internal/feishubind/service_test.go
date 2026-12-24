@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/glebarez/sqlite"
+	"gorm.io/driver/sqlite"
 )
 
 func openTestSQLite(t *testing.T) *sql.DB {

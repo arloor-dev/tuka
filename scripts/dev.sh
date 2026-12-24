@@ -5,7 +5,7 @@ export MACOSX_DEPLOYMENT_TARGET=14.0
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 
 echo "[1/3] Building Go ADK v2 sidecar daemon (tukad)..."
-(cd "$ROOT_DIR/daemon" && go build -o "$ROOT_DIR/daemon/tukad" ./cmd/tukad)
+python3 "$ROOT_DIR/scripts/build-tukad.py" build --debug --output "$ROOT_DIR/daemon/tukad"
 
 if [ "$(uname -s)" = Darwin ] && [ -f "$ROOT_DIR/computer-use/macos/Package.swift" ] &&
    [ "$(sw_vers -productVersion | cut -d. -f1)" -ge 14 ]; then

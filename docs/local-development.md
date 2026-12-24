@@ -10,7 +10,7 @@
 
 | 模块 | 必备工具 | 说明 |
 | --- | --- | --- |
-| `daemon/` | [Go 1.26.12+](../daemon/go.mod) | 本地/无头引擎，零外部数据库依赖（SQLite WAL） |
+| `daemon/` | [Go 1.26.12+](../daemon/go.mod) | 本地/无头引擎，[SQLCipher WAL 与 CGO 构建](database-encryption.md)，首次手动编译前先运行 `python3 scripts/build-tukad.py prepare` |
 | `desktop/` | Rust stable + Cargo | Windows 需 MSVC 工具链；macOS 需 Xcode Command Line Tools |
 | `android-bff/` | Rust stable + Cargo | `.cargo/config.toml` 默认开启 `SQLX_OFFLINE=true`，无 MySQL 也可编译测试 |
 | `web/` | Node.js 26+ / npm | React Router 7 + Vite 6 + Tailwind CSS 4 |
@@ -98,7 +98,7 @@ Driver 不启动守护进程、不读取真实会话；搜索、提问、字段�
 
 ```bash
 mkdir -p desktop/target/debug
-(cd daemon && go build -o ../desktop/target/debug/tukad ./cmd/tukad)
+python3 scripts/build-tukad.py build --debug --output desktop/target/debug/tukad
 (cd desktop && TMPDIR=/private/tmp TUKA_BROWSER_RELAY_ADDR=127.0.0.1:0 \
   TUKA_DAEMON_BIN="$PWD/target/debug/tukad" cargo test --locked --offline api::client::connection)
 ```

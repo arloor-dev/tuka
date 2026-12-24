@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import runpy
 import subprocess
+import sys
 import tempfile
 import zipfile
 
@@ -16,14 +17,13 @@ def main():
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
         stage = Path(tmp)
         sdk['prepare']('conpty', stage)
-        subprocess.run(['go', 'build', '-trimpath', '-ldflags=-s -w', '-o',
-                        stage / 'tukad.exe', './cmd/tukad'],
-                       cwd=ROOT / 'daemon', check=True,
-                       env=dict(os.environ, GOOS='windows', GOARCH='amd64', CGO_ENABLED='0'))
+        subprocess.run([sys.executable, ROOT / 'scripts/build-tukad.py', 'build',
+                        '--target', 'windows-amd64', '--output', stage / 'tukad.exe'], check=True)
         archive = stage / output.name
         with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED) as z:
             for file in ('tukad.exe', 'conpty.dll', 'OpenConsole.exe'):
                 z.write(stage / file, file)
+            z.write(ROOT / 'daemon/third_party/go-sqlite3/native/windows-amd64/database-licenses.txt', 'database-licenses.txt')
             z.write(ROOT / 'desktop/src/terminal/LICENSES.txt', 'terminal-licenses.txt')
         os.replace(archive, output)
     print(output)

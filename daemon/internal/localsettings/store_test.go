@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/glebarez/sqlite"
+	"gorm.io/driver/sqlite"
 )
 
 func TestDeepSeekSettingsReportFlashWithoutPersistingAModelOverride(t *testing.T) {

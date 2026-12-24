@@ -19,7 +19,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/localmedia"
 	"github.com/arloor/tuka/daemon/internal/localsettings"
 	"github.com/arloor/tuka/daemon/internal/workspace"
-	_ "github.com/glebarez/sqlite"
+	_ "gorm.io/driver/sqlite"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
 )
@@ -37,7 +37,7 @@ func newTestPhase1Server(t *testing.T, headless bool) (*Server, string, string, 
 			t.Fatal(err)
 		}
 	}
-	db, err := sql.Open("sqlite", filepath.Join(dir, "test.db"))
+	db, err := sql.Open("sqlite3", filepath.Join(dir, "test.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -486,7 +486,7 @@ func TestRemoteAndHeadlessDefaultModelUpdateAndBroadcast(t *testing.T) {
 		if err := os.MkdirAll(wsDir, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		db, err := sql.Open("sqlite", filepath.Join(dir, "test.db"))
+		db, err := sql.Open("sqlite3", filepath.Join(dir, "test.db"))
 		if err != nil {
 			t.Fatal(err)
 		}

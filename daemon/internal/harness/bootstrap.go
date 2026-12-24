@@ -131,6 +131,12 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 
 	runScreenshotDirs := []string{filepath.Join(dataDir, "browser-runs"), filepath.Join(dataDir, "computer-runs")}
 	toolDeniedDirectories := []string{filepath.Dir(databasePath)}
+	if keyFile := cfg.Isolation.KeyFile; keyFile != "" {
+		if err := ValidateWorkspaceIsolation(keyFile, workspaceDir); err != nil {
+			return app, fmt.Errorf("keep database key in a dedicated directory outside the workspace: %w", err)
+		}
+		toolDeniedDirectories = append(toolDeniedDirectories, filepath.Dir(keyFile))
+	}
 	if absData, err := filepath.Abs(dataDir); err == nil {
 		if absDBDir, err2 := filepath.Abs(filepath.Dir(databasePath)); err2 == nil && absData != absDBDir {
 			toolDeniedDirectories = append(toolDeniedDirectories, absData)
@@ -155,7 +161,8 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		}
 	}
 
-	services, err := tukaruntime.NewPersistentServices(ctx, databasePath)
+	services, err := tukaruntime.OpenPersistentServices(ctx, databasePath, cfg.Isolation.DatabaseKey, true)
+	cfg.Isolation.DatabaseKey = nil
 	if err != nil {
 		return app, err
 	}

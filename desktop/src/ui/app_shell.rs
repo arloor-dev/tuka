@@ -398,6 +398,8 @@ pub struct TukaApp {
     run_stream_gen: u64,
     session_loading: bool,
     loading_session_id: Option<String>,
+    database_encrypted: bool,
+    database_progress: Option<&'static str>,
     settings_saving: bool,
     settings_saving_inline: bool,
     gemini_mode_draft: Option<bool>,
@@ -821,7 +823,11 @@ impl TukaApp {
         let skipped_update_version = preferences.skipped_update_version.clone();
         let pending_restore_project =
             (!preferences.last_project_id.is_empty()).then(|| preferences.last_project_id.clone());
+        let database_encrypted = api.is_managed_local()
+            && crate::database::encrypted(std::path::Path::new(&api.endpoint().data_dir));
         let mut app = Self {
+            database_encrypted,
+            database_progress: None,
             picker: None,
             instances: Default::default(),
             restored_questions: Default::default(),
@@ -7717,6 +7723,120 @@ impl TukaApp {
             return model.catalog_provider == "googleAiStudio";
         }
         default_use_google_ai_studio(&self.settings)
+    }
+
+    fn confirm_database_action(
+        &mut self,
+        action: crate::database::Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::database::Action;
+        if self.settings_saving || !self.api.is_managed_local() || window.has_active_dialog(cx) {
+            return;
+        }
+        let (title, body, button) = match action {
+            Action::Encrypt => (
+                "开启数据库加密？",
+                "本地引擎和定时任务将短暂停止。完成后请单独导出恢复密钥，丢失系统凭据和恢复密钥将无法找回会话。",
+                "开启加密",
+            ),
+            Action::Decrypt => (
+                "关闭数据库加密？",
+                "本地引擎将短暂停止。关闭后，任何可以复制数据库的人均可直接读取聊天记录。",
+                "关闭加密",
+            ),
+            Action::Export => (
+                "导出恢复密钥？",
+                "持有恢复密钥及数据库文件即可读取全部会话。请保存到数据目录和工作区之外的安全位置。",
+                "选择保存位置",
+            ),
+        };
+        let entity = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let entity = entity.clone();
+            alert
+                .title(title)
+                .description(body)
+                .confirm()
+                .ok_text(button)
+                .cancel_text("取消")
+                .on_ok(move |_, _, cx| {
+                    let _ = entity.update(cx, |this, cx| this.run_database_action(action, cx));
+                    true
+                })
+        });
+    }
+
+    fn run_database_action(&mut self, action: crate::database::Action, cx: &mut Context<Self>) {
+        if !self.api.is_managed_local() || self.settings_saving {
+            return;
+        }
+        let converting = action != crate::database::Action::Export;
+        if converting
+            && (!self.running_sessions.is_empty()
+                || !self.pending_questions.is_empty()
+                || Self::live_terminals(cx))
+        {
+            self.set_banner("请先结束运行中的任务和终端，再更改加密设置", true, cx);
+            return;
+        }
+        self.settings_saving = true;
+        self.database_progress = Some(if converting {
+            "正在停止本地引擎并检查数据库…"
+        } else {
+            "请选择恢复密钥保存位置…"
+        });
+        cx.notify();
+        let sidecar = self.sidecar.clone();
+        let api = self.api.clone();
+        let rt = self.rt.clone();
+        cx.spawn(async move |this, cx| {
+            let dir = std::path::PathBuf::from(api.endpoint().data_dir);
+            let job = rt.spawn_blocking(move || {
+                let (endpoint, result) = sidecar.database_action(action)?;
+                if converting {
+                    api.update_endpoint(endpoint);
+                }
+                result
+            });
+            while converting && !job.is_finished() {
+                cx.background_executor()
+                    .timer(Duration::from_millis(350))
+                    .await;
+                let phase = cx
+                    .background_executor()
+                    .spawn({
+                        let dir = dir.clone();
+                        async move { crate::database::migration_status(&dir) }
+                    })
+                    .await;
+                if let Some(phase) = phase {
+                    let _ = this.update(cx, |this, cx| {
+                        if this.database_progress != Some(phase) {
+                            this.database_progress = Some(phase);
+                            cx.notify();
+                        }
+                    });
+                }
+            }
+            let result = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.settings_saving = false;
+                this.database_progress = None;
+                this.database_encrypted =
+                    crate::database::encrypted(std::path::Path::new(&this.api.endpoint().data_dir));
+                if converting {
+                    this.refresh_sessions(cx);
+                }
+                match result {
+                    Ok(Ok(message)) => this.set_banner(message, false, cx),
+                    Ok(Err(err)) => this.set_banner(format!("数据库操作失败，{err:#}"), true, cx),
+                    Err(err) => this.set_banner(err.to_string(), true, cx),
+                }
+            });
+        })
+        .detach();
     }
 
     fn restart_sidecar_for_openai_oauth(&mut self, cx: &mut Context<Self>) {
@@ -19249,6 +19369,10 @@ impl TukaApp {
             }
             SettingsTab::Workspace => render_workspace_panel(
                 is_remote,
+                self.api
+                    .is_managed_local()
+                    .then_some((self.database_encrypted, self.database_progress)),
+                |this, action, window, cx| this.confirm_database_action(action, window, cx),
                 &self.settings,
                 &self.autostart_status,
                 cx,

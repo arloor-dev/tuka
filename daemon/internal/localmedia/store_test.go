@@ -14,7 +14,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/glebarez/sqlite"
+	"gorm.io/driver/sqlite"
 )
 
 func TestStoredThumbnailLongEdgeAndCacheIsolation(t *testing.T) {
@@ -92,7 +92,7 @@ func TestStoredThumbnailPreservesAnimation(t *testing.T) {
 func openTestDB(t *testing.T) *sql.DB {
 	t.Helper()
 	dbPath := filepath.Join(t.TempDir(), "test.db")
-	db, err := sql.Open(sqlite.DriverName, "file:"+filepath.ToSlash(dbPath)+"?_pragma=journal_mode(WAL)")
+	db, err := sql.Open(sqlite.DriverName, "file:"+filepath.ToSlash(dbPath)+"?_journal_mode=WAL")
 	if err != nil {
 		t.Fatal(err)
 	}

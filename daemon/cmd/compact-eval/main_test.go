@@ -10,11 +10,12 @@ import (
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/contextcompact"
+	"github.com/arloor/tuka/daemon/internal/localdb"
 	"github.com/arloor/tuka/daemon/internal/localsettings"
-	"github.com/glebarez/sqlite"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/genai"
+	"gorm.io/driver/sqlite"
 )
 
 type stubSession struct {
@@ -106,7 +107,7 @@ func TestSnapshotSQLiteWAL(t *testing.T) {
 	src := filepath.Join(dir, "live.db")
 	dst := filepath.Join(dir, "snap.db")
 
-	db, err := sql.Open(sqlite.DriverName, "file:"+filepath.ToSlash(src)+"?_pragma=journal_mode(WAL)")
+	db, err := sql.Open(sqlite.DriverName, "file:"+filepath.ToSlash(src)+"?_journal_mode=WAL")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +116,7 @@ func TestSnapshotSQLiteWAL(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := snapshotSQLite(t.Context(), src, dst); err != nil {
+	if err := localdb.Snapshot(t.Context(), src, dst, nil, nil); err != nil {
 		t.Fatalf("snapshotSQLite: %v", err)
 	}
 

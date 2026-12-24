@@ -1668,6 +1668,8 @@ BACKUP_APP="$4"
 CLEANUP_DIR="$5"
 ERROR_MARKER="$6"
 FIX_CMD="$7"
+READY_ID="${8:-}"
+READY_FILE="$(dirname "$ERROR_MARKER")/ready-$READY_ID"
 
 i=0
 while [ "$i" -lt 150 ]; do
@@ -1725,7 +1727,7 @@ rollback_and_relaunch() {
   exit 1
 }
 
-if ! open "$TARGET_APP" >/dev/null 2>&1; then
+if ! open "$TARGET_APP" --args "--tuka-update=$READY_ID" >/dev/null 2>&1; then
   rollback_and_relaunch "新版本 Tuka.app 启动失败，已自动回滚到原版本。若系统拦截未公证应用，请在终端执行：${FIX_CMD}"
 fi
 
@@ -1747,6 +1749,23 @@ if [ "$LAUNCHED" -ne 1 ]; then
   rollback_and_relaunch "新版本 Tuka.app 启动超时或被系统拦截，已自动回滚到原版本。若系统拦截未公证应用，请在终端执行：${FIX_CMD}"
 fi
 
+# A locked Keychain can leave a healthy UI waiting for the user. Preserve
+# the backup while waiting, and never replace an app that is still running.
+if [ -n "$READY_ID" ]; then
+  j=0
+  while [ ! -f "$READY_FILE" ]; do
+    if ! is_target_running; then
+      rollback_and_relaunch "新版本在本地数据库就绪前退出，已回滚到原版本。"
+    fi
+    if [ "$j" -ge 600 ]; then
+      printf '%s\n' "仍在等待本地数据库解锁，已保留应用备份 $BACKUP_APP" > "$ERROR_MARKER"
+      exit 1
+    fi
+    sleep 0.5
+    j=$((j + 1))
+  done
+  rm -f "$READY_FILE"
+fi
 rm -rf "$BACKUP_APP" "$CLEANUP_DIR"
 if [ "${TUKA_SKIP_DOCK_REFRESH:-0}" != "1" ]; then
   if defaults read com.apple.dock persistent-apps 2>/dev/null | grep -q 'com.arloor.tuka'; then
@@ -2125,6 +2144,7 @@ fn spawn_macos_installer(
         .arg(&tag_dir)
         .arg(&error_marker)
         .arg(&fix_cmd)
+        .arg(format!("{:032x}", rand::random::<u128>()))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

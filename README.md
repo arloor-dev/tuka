@@ -443,10 +443,12 @@ Windows 下将 `command` 替换为本机 `tukad.exe` 的绝对路径，或运行
 
 ## 验证与测试
 
+新安装的桌面端默认加密会话库。已有数据库可从工作区设置启用加密，换机前请单独导出恢复密钥。详见[数据库加密、恢复和 CGO 构建](docs/database-encryption.md)。
+
 ```bash
 # 1. Go 守护进程单元测试（macOS 如遇 /var 符号链接差异可加 TMPDIR=/private/tmp）
+python3 scripts/build-tukad.py test
 cd daemon
-go test -gcflags="all=-N -l" ./...
 
 # 2. 操控与隔离回归测试
 go test -race -gcflags="all=-N -l" ./internal/agentworker ./internal/controlrun ./internal/browseragent ./internal/computeragent ./internal/api ./internal/harness

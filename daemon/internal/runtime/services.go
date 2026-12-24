@@ -6,8 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net/url"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -15,16 +13,17 @@ import (
 	"github.com/arloor/tuka/daemon/internal/feishubind"
 	"github.com/arloor/tuka/daemon/internal/feishuselection"
 	"github.com/arloor/tuka/daemon/internal/hitl"
+	"github.com/arloor/tuka/daemon/internal/localdb"
 	"github.com/arloor/tuka/daemon/internal/localmedia"
 	"github.com/arloor/tuka/daemon/internal/localsettings"
 	"github.com/arloor/tuka/daemon/internal/scheduletask"
 	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
 	"github.com/arloor/tuka/daemon/internal/weixinstate"
-	"github.com/glebarez/sqlite"
 	"google.golang.org/adk/v2/artifact"
 	"google.golang.org/adk/v2/memory"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/session/database"
+	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 	gormlogger "gorm.io/gorm/logger"
 )
@@ -74,18 +73,11 @@ func newPersistentServices(ctx context.Context, databasePath string, separateRea
 	if strings.TrimSpace(databasePath) == "" {
 		return Services{}, fmt.Errorf("database path is required")
 	}
-	absolute, err := filepath.Abs(databasePath)
-	if err != nil {
-		return Services{}, fmt.Errorf("resolve database path: %w", err)
-	}
-	path := filepath.ToSlash(absolute)
-	// Use file:///C:/... for Windows drive letters.
-	if !strings.HasPrefix(path, "/") {
-		path = "/" + path
-	}
-	uri := (&url.URL{Scheme: "file", Path: path}).String() + "?_pragma=busy_timeout(5000)"
-	dsn := uri + "&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"
-	rawDB, err := sql.Open(sqlite.DriverName, dsn)
+	return OpenPersistentServices(ctx, databasePath, nil, separateReaders)
+}
+
+func OpenPersistentServices(ctx context.Context, databasePath string, key []byte, separateReaders bool) (Services, error) {
+	rawDB, err := localdb.Open(ctx, localdb.Options{Path: databasePath, Key: key, WAL: true})
 	if err != nil {
 		return Services{}, fmt.Errorf("open ADK session database: %w", err)
 	}
@@ -145,7 +137,7 @@ func newPersistentServices(ctx context.Context, databasePath string, separateRea
 		if err := rawDB.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&mode); err != nil || mode != "wal" {
 			return Services{}, fmt.Errorf("SQLite WAL unavailable (mode=%q): %v", mode, err)
 		}
-		readDB, err = sql.Open(sqlite.DriverName, uri+"&mode=ro&_pragma=query_only(1)")
+		readDB, err = localdb.Open(ctx, localdb.Options{Path: databasePath, Key: key, ReadOnly: true})
 		if err != nil {
 			return Services{}, fmt.Errorf("open SQLite reader: %w", err)
 		}

@@ -264,10 +264,12 @@ chmod +x scripts/dev.sh scripts/bundle-macos.sh
 
 ### 单元测试与操控回归测试
 
+新安装的桌面端默认加密会话库。已有数据库可从工作区设置启用加密，换机前请单独导出恢复密钥。详见[数据库加密、恢复和 CGO 构建](database-encryption.md)。
+
 ```bash
 # 1. Go 守护进程全量单元测试
+python3 scripts/build-tukad.py test
 cd daemon
-go test -gcflags="all=-N -l" ./...
 
 # 2. Rust 桌面端单元测试
 cd ../desktop

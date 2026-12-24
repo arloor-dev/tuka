@@ -1,0 +1,21 @@
+{
+  "zig": "0.17.1",
+  "driver": {
+    "version": "v1.14.55",
+    "sum": "h1:U2ipyCnQu8LPVzG8ukhA10DbSje3G/Dr9NOV4oGd31g="
+  },
+  "sqlcipher": {
+    "version": "4.22.0",
+    "url": "https://codeload.github.com/sqlcipher/sqlcipher/tar.gz/refs/tags/v4.22.0",
+    "sha256": "da37fa00352b7f95fbea49edbe564bceb6279ba780fe011caf6c3bf4d9807089"
+  },
+  "openssl": {
+    "version": "3.5.10",
+    "url": "https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz",
+    "sha256": "809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03"
+  },
+  "zigArchives": {
+    "x86_64-linux": "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a",
+    "x86_64-windows": "b03f477a1943673e02aca0f570e8030dffd536ce1f45cbc4d3326ec31159562e"
+  }
+}

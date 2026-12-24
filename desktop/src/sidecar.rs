@@ -42,6 +42,7 @@ struct ManagedState {
     spawn: Option<SpawnConfig>,
     running: Option<RunningChild>,
     shutting_down: bool,
+    locked: bool,
 }
 
 /// Supervises the local Go ADK v2 `tukad` sidecar process.
@@ -65,6 +66,7 @@ impl SidecarManager {
                 spawn: None,
                 running: None,
                 shutting_down: false,
+                locked: false,
             })),
             endpoint: Arc::new(Mutex::new(ep)),
         }
@@ -72,7 +74,7 @@ impl SidecarManager {
 
     /// Connects to an external daemon if `TUKA_DAEMON_URL` is provided,
     /// otherwise spawns and handshakes with the local `tukad` binary.
-    pub fn start_or_connect() -> Result<Self> {
+    pub fn start_or_connect(hidden: bool) -> Result<Self> {
         if let Ok(url) = std::env::var("TUKA_DAEMON_URL") {
             let trimmed = url.trim().trim_end_matches('/').to_string();
             if !trimmed.is_empty() {
@@ -88,6 +90,7 @@ impl SidecarManager {
                         spawn: None,
                         running: None,
                         shutting_down: false,
+                        locked: false,
                     })),
                     endpoint: Arc::new(Mutex::new(ep)),
                 });
@@ -105,16 +108,33 @@ impl SidecarManager {
             data_dir,
             builtin_skills_dir,
         };
-        let (ep, child) = spawn_daemon(
+        let (ep, running, locked) = match spawn_with_keys(
             &spawn_cfg.daemon_bin,
             spawn_cfg.data_dir.as_deref(),
             spawn_cfg.builtin_skills_dir.as_deref(),
-        )?;
+            !hidden,
+        ) {
+            Ok((ep, child)) => (ep, Some(child), false),
+            Err(err) if err.is::<crate::database::Locked>() => (
+                DaemonEndpoint {
+                    base_url: String::new(),
+                    token: String::new(),
+                    data_dir: crate::instance::resolve_data_dir()
+                        .to_string_lossy()
+                        .into_owned(),
+                    managed: true,
+                },
+                None,
+                true,
+            ),
+            Err(err) => return Err(err),
+        };
         Ok(Self {
             inner: Arc::new(Mutex::new(ManagedState {
                 spawn: Some(spawn_cfg),
-                running: Some(child),
+                running,
                 shutting_down: false,
+                locked,
             })),
             endpoint: Arc::new(Mutex::new(ep)),
         })
@@ -154,7 +174,7 @@ impl SidecarManager {
     /// started, or `Ok(None)` when the current child is already healthy (or unmanaged/shutting down).
     pub fn ensure_running(&self) -> Result<Option<DaemonEndpoint>> {
         let mut guard = self.inner.lock().unwrap();
-        if guard.shutting_down {
+        if guard.shutting_down || guard.locked {
             return Ok(None);
         }
         let Some(spawn_cfg) = guard.spawn.clone() else {
@@ -171,10 +191,70 @@ impl SidecarManager {
             &spawn_cfg.daemon_bin,
             spawn_cfg.data_dir.as_deref(),
             spawn_cfg.builtin_skills_dir.as_deref(),
-        )?;
+        )
+        .inspect_err(|err| guard.locked = err.is::<crate::database::Locked>())?;
         guard.running = Some(next_child);
         *self.endpoint.lock().unwrap() = ep.clone();
         Ok(Some(ep))
+    }
+
+    pub fn needs_unlock(&self) -> bool {
+        self.inner.try_lock().is_ok_and(|guard| guard.locked)
+    }
+
+    pub fn unlock(&self) -> Result<Option<DaemonEndpoint>> {
+        let mut guard = self.inner.lock().unwrap();
+        if !guard.locked {
+            return Ok(None);
+        }
+        let cfg = guard.spawn.clone().context("没有本地引擎")?;
+        let dir = crate::instance::resolve_data_dir();
+        if !crate::database::prompt_recovery(&cfg.daemon_bin, &dir)? {
+            return Ok(None);
+        }
+        let (ep, child) = spawn_with_keys(
+            &cfg.daemon_bin,
+            Some(&dir),
+            cfg.builtin_skills_dir.as_deref(),
+            true,
+        )?;
+        guard.running = Some(child);
+        guard.locked = false;
+        *self.endpoint.lock().unwrap() = ep.clone();
+        Ok(Some(ep))
+    }
+
+    // The same mutex serializes settings changes, watchdog respawns and
+    // database replacement. Always reconnect, even after a failed export.
+    pub fn database_action(
+        &self,
+        action: crate::database::Action,
+    ) -> Result<(DaemonEndpoint, Result<&'static str>)> {
+        let mut guard = self.inner.lock().unwrap();
+        anyhow::ensure!(!guard.shutting_down && !guard.locked, "本地引擎不可用");
+        let cfg = guard.spawn.clone().context("仅支持本地托管引擎")?;
+        let dir = PathBuf::from(self.endpoint().data_dir);
+        if action == crate::database::Action::Export {
+            drop(guard);
+            return Ok((
+                self.endpoint(),
+                crate::database::maintain(&cfg.daemon_bin, &dir, action),
+            ));
+        }
+        if let Some(child) = guard.running.take() {
+            stop_running_child(child, Duration::from_secs(15));
+        }
+        let result = crate::database::maintain(&cfg.daemon_bin, &dir, action);
+        let (ep, child) = spawn_with_keys(
+            &cfg.daemon_bin,
+            Some(&dir),
+            cfg.builtin_skills_dir.as_deref(),
+            true,
+        )
+        .inspect_err(|err| guard.locked = err.is::<crate::database::Locked>())?;
+        guard.running = Some(child);
+        *self.endpoint.lock().unwrap() = ep.clone();
+        Ok((ep, result))
     }
 
     pub fn is_shutting_down(&self) -> bool {
@@ -195,6 +275,7 @@ impl SidecarManager {
                 }),
                 running: Some(child),
                 shutting_down: false,
+                locked: false,
             })),
             endpoint: Arc::new(Mutex::new(ep)),
         })
@@ -207,6 +288,7 @@ impl SidecarManager {
                 spawn: None,
                 running: None,
                 shutting_down: false,
+                locked: false,
             })),
             endpoint: Arc::new(Mutex::new(DaemonEndpoint {
                 base_url: base_url.to_string(),
@@ -266,6 +348,23 @@ fn spawn_daemon(
     data_dir: Option<&Path>,
     builtin_skills_dir: Option<&Path>,
 ) -> Result<(DaemonEndpoint, RunningChild)> {
+    spawn_with_keys(daemon_bin, data_dir, builtin_skills_dir, false)
+}
+
+fn spawn_with_keys(
+    daemon_bin: &Path,
+    data_dir: Option<&Path>,
+    builtin_skills_dir: Option<&Path>,
+    interactive: bool,
+) -> Result<(DaemonEndpoint, RunningChild)> {
+    let dir = data_dir
+        .map(Path::to_owned)
+        .unwrap_or_else(crate::instance::resolve_data_dir);
+    let key = if cfg!(test) {
+        None
+    } else {
+        crate::database::startup(daemon_bin, &dir, interactive).context(crate::database::Locked)?
+    };
     let token = generate_token_hex(32);
     let mut cmd = Command::new(daemon_bin);
     cmd.env("TUKA_MANAGED_RESTART_V1", "1")
@@ -273,6 +372,7 @@ fn spawn_daemon(
         .arg("127.0.0.1:0")
         .arg("--token-stdin")
         .arg("--watch-stdin")
+        .arg("--db-key-stdin")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
@@ -300,14 +400,23 @@ fn spawn_daemon(
         .take()
         .ok_or_else(|| anyhow!("tukad stdin unavailable"))?;
     writeln!(stdin, "{token}").context("failed to write token to tukad stdin")?;
-    stdin.flush().context("failed to flush tukad stdin")?;
+    crate::database::send(&mut stdin, key.as_ref())?;
+    drop(key);
 
     let stdout = child
         .stdout
         .take()
         .ok_or_else(|| anyhow!("tukad stdout unavailable"))?;
     let mut reader = BufReader::new(stdout);
-    let handshake = read_ready_handshake(&mut reader, &mut child)?;
+    let handshake = match read_ready_handshake(&mut reader, &mut child) {
+        Ok(h) => h,
+        Err(e) => {
+            drop(stdin);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
+    };
 
     // Drain any subsequent stdout output to stderr so an older daemon or stray
     // stdout write never hits SIGPIPE; exits immediately once tukad closes its
@@ -337,6 +446,21 @@ fn spawn_daemon(
         data_dir: handshake.data_dir,
         managed: true,
     };
+    #[cfg(target_os = "macos")]
+    if let Some(id) = std::env::args_os()
+        .find_map(|arg| {
+            arg.to_str()?
+                .strip_prefix("--tuka-update=")
+                .map(str::to_owned)
+        })
+        .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        static UPDATE_READY: std::sync::Once = std::sync::Once::new();
+        UPDATE_READY.call_once(|| {
+            let marker = dir.join("updates").join(format!("ready-{id}"));
+            let _ = std::fs::File::create_new(marker);
+        });
+    }
     let running = RunningChild {
         child,
         _stdin: stdin,
@@ -379,6 +503,9 @@ where
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
+        }
+        if trimmed == r#"{"databaseLocked":true}"# {
+            return Err(crate::database::Locked.into());
         }
         if let Ok(handshake) = serde_json::from_str::<ReadyHandshake>(trimmed) {
             if !handshake.ready || handshake.addr.is_empty() {
@@ -524,6 +651,7 @@ mod tests {
                 }),
                 running: Some(child),
                 shutting_down: false,
+                locked: false,
             })),
             endpoint: Arc::new(Mutex::new(ep.clone())),
         };
@@ -587,6 +715,7 @@ mod tests {
                 }),
                 running: Some(child1),
                 shutting_down: false,
+                locked: false,
             })),
             endpoint: Arc::new(Mutex::new(ep1.clone())),
         };
@@ -659,6 +788,7 @@ mod tests {
                 }),
                 running: Some(child1),
                 shutting_down: false,
+                locked: false,
             })),
             endpoint: Arc::new(Mutex::new(ep1.clone())),
         };

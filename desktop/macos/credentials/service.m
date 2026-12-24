@@ -1,14 +1,17 @@
 #import "protocol.h"
 
-// Only existing Tuka instance keys, never a general-purpose keychain API.
+// Only Tuka instance and database keys, never a general-purpose keychain API.
 static OSStatus handle(xpc_object_t request, xpc_object_t reply) {
     const char *service = xpc_dictionary_get_string(request, "service");
     const char *account = xpc_dictionary_get_string(request, "account");
     const char *op = xpc_dictionary_get_string(request, "op");
     const char prefix[] = "Tuka.instances.";
     const char hex[] = "0123456789abcdef";
-    if (!op || !service || !account ||
-        strncmp(service, prefix, strlen(prefix)) || strlen(service) != strlen(prefix) + 64 ||
+    if (!op || !service || !account) return errSecParam;
+    bool database = !strcmp(service, "Tuka.database");
+    if (database) {
+        if (strlen(account) != 32 || strspn(account, hex) != 32) return errSecParam;
+    } else if (strncmp(service, prefix, strlen(prefix)) || strlen(service) != strlen(prefix) + 64 ||
         strspn(service + strlen(prefix), hex) != 64 ||
         strlen(account) != 97 || strspn(account, hex) != 32 ||
         account[32] != '-' || strspn(account + 33, hex) != 64) return errSecParam;
@@ -26,7 +29,7 @@ static OSStatus handle(xpc_object_t request, xpc_object_t reply) {
     if (!strcmp(op, "store")) {
         size_t length = 0;
         const void *data = xpc_dictionary_get_data(request, "value", &length);
-        if (!data || !length) return errSecParam;
+        if (!data || !length || (database && length != 32)) return errSecParam;
         NSDictionary *value = @{(__bridge id)kSecValueData: [NSData dataWithBytes:data length:length]};
         [query addEntriesFromDictionary:value];
         OSStatus status = SecItemAdd((__bridge CFDictionaryRef)query, NULL);
@@ -48,7 +51,7 @@ static OSStatus handle(xpc_object_t request, xpc_object_t reply) {
 #pragma clang diagnostic pop
     NSData *value = CFBridgingRelease(result);
     if (status == errSecSuccess) {
-        if (!value.length) return errSecDecode;
+        if (!value.length || (database && value.length != 32)) return errSecDecode;
         xpc_dictionary_set_data(reply, "value", value.bytes, value.length);
     }
     return status;

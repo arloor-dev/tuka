@@ -39,7 +39,11 @@ mod os {
     }
 
     fn request(op: &CStr, id: &str, value: &[u8]) -> Result<Vec<u8>> {
-        let service = CString::new(service())?;
+        request_for(&service(), op, id, value)
+    }
+
+    fn request_for(service: &str, op: &CStr, id: &str, value: &[u8]) -> Result<Vec<u8>> {
+        let service = CString::new(service)?;
         let account = CString::new(id)?;
         let mut data = std::ptr::null_mut();
         let mut len = 0;
@@ -63,10 +67,33 @@ mod os {
             return Ok(Vec::new());
         }
         unsafe {
-            let bytes = std::slice::from_raw_parts(data.cast::<u8>(), len).to_vec();
+            let buf = std::slice::from_raw_parts_mut(data.cast::<u8>(), len);
+            let bytes = buf.to_vec();
+            zeroize::Zeroize::zeroize(buf);
             libc::free(data);
             Ok(bytes)
         }
+    }
+
+    const DATABASE: &str = "Tuka.database";
+
+    pub fn database_load(id: &str, interactive: bool) -> Result<Vec<u8>> {
+        if bundled()? {
+            request_for(
+                DATABASE,
+                if interactive { c"load" } else { c"probe" },
+                id,
+                &[],
+            )
+        } else {
+            Ok(get_generic_password(DATABASE, id)?)
+        }
+    }
+    pub fn database_store(id: &str, value: &[u8]) -> Result<()> {
+        if bundled()? {
+            return request_for(DATABASE, c"store", id, value).map(drop);
+        }
+        Ok(set_generic_password(DATABASE, id, value)?)
     }
 
     pub fn load_for_probe(id: &str) -> Result<String> {
@@ -108,6 +135,7 @@ mod os {
         assert!(bundled()?);
         assert!(crate::instance::resolve_data_dir().ends_with("synthetic-instance"));
         let id = format!("{}-{}", "0".repeat(32), "1".repeat(64));
+        let test_db = std::env::var("TUKA_CREDENTIAL_TEST_DB_ID")?;
         let status = |err: anyhow::Error| err.downcast::<Error>().unwrap().code();
         match std::env::var("TUKA_CREDENTIAL_TEST")?.as_str() {
             "create" => {
@@ -120,10 +148,15 @@ mod os {
                 delete_generic_password(&service(), &id).context("legacy delete")?;
                 assert!(matches!(status(probe.err().unwrap()), -25308 | -25293));
                 store(&id, "first").context("XPC store")?;
+                let db_id = test_db.as_str();
+                assert!(database_store(db_id, b"short").is_err());
+                database_store(db_id, &[7; 32])?;
             }
             "upgrade" => {
                 let result = (|| -> Result<()> {
                     assert!(load_for_probe(&id)? == "first");
+                    assert!(database_load(&test_db, false)? == [7; 32]);
+                    request_for(DATABASE, c"remove", &test_db, &[])?;
                     store(&id, "second")?;
                     assert!(load(&id)? == "second");
                     Ok(())

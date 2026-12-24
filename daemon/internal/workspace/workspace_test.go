@@ -11,7 +11,7 @@ import (
 	"testing"
 
 	"github.com/arloor/tuka/daemon/internal/workspace"
-	"github.com/glebarez/sqlite"
+	"gorm.io/driver/sqlite"
 )
 
 func TestResolveRootsSkipsOnlyMissingBindings(t *testing.T) {

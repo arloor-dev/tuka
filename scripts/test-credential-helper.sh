@@ -7,6 +7,7 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 export TUKA_CREDENTIAL_CACHE="$tmp/cache"
 export TUKA_DATA_DIR="$tmp/synthetic-instance"
+export TUKA_CREDENTIAL_TEST_DB_ID="$(openssl rand -hex 16)"
 test_bin="$(cd "$root/desktop" && cargo test --locked --bin tuka --no-run --message-format=json |
   python3 -c 'import sys,json
 for line in sys.stdin:

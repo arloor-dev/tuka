@@ -13,7 +13,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/glebarez/sqlite"
+	"gorm.io/driver/sqlite"
 	"github.com/google/uuid"
 	"google.golang.org/adk/v2/artifact"
 	"google.golang.org/adk/v2/session"
@@ -22,7 +22,7 @@ import (
 
 func testStore(t *testing.T, dir string) *ArtifactService {
 	t.Helper()
-	db, err := sql.Open(sqlite.DriverName, filepath.Join(dir, "artifacts.db")+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)")
+	db, err := sql.Open(sqlite.DriverName, filepath.Join(dir, "artifacts.db")+"?_busy_timeout=5000&_journal_mode=WAL")
 	if err != nil {
 		t.Fatal(err)
 	}

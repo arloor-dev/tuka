@@ -23,7 +23,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/turncontext"
 	"github.com/arloor/tuka/daemon/internal/work"
 	"github.com/arloor/tuka/daemon/internal/workspace"
-	"github.com/glebarez/sqlite"
+	"gorm.io/driver/sqlite"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"

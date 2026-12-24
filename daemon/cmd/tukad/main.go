@@ -24,12 +24,20 @@ import (
 	"github.com/arloor/tuka/daemon/internal/computerclient"
 	"github.com/arloor/tuka/daemon/internal/harness"
 	"github.com/arloor/tuka/daemon/internal/hostenv"
+	"github.com/arloor/tuka/daemon/internal/localdb"
 	"github.com/arloor/tuka/daemon/internal/processsandbox"
 	"github.com/arloor/tuka/daemon/internal/telemetry"
 )
 
 func main() {
 	if hostenv.HandlePrintEnv(os.Args) {
+		return
+	}
+	if len(os.Args) >= 2 && os.Args[1] == "db" {
+		if err := dbCommand(os.Args[2:]); err != nil && err != flag.ErrHelp {
+			fmt.Fprintln(os.Stderr, "tukad db:", err)
+			os.Exit(1)
+		}
 		return
 	}
 	if len(os.Args) >= 2 && os.Args[1] == "pair" {
@@ -86,7 +94,7 @@ func main() {
 		watchParentStdin bool
 	)
 	flag.Usage = func() {
-		fmt.Fprintln(flag.CommandLine.Output(), "Usage: tukad [flags] | tukad <pair|browser|computer-use> [options]")
+		fmt.Fprintln(flag.CommandLine.Output(), "Usage: tukad [flags] | tukad <pair|browser|computer-use|db> [options]")
 		flag.PrintDefaults()
 	}
 	flag.StringVar(&dataDir, "data-dir", "", "Tuka local data directory (default OS app support dir)")
@@ -96,6 +104,8 @@ func main() {
 	flag.BoolVar(&headless, "headless", false, "Run in standalone headless cloud mode (disables browser/computer desktop agents)")
 	flag.BoolVar(&tokenStdin, "token-stdin", false, "Read daemon bearer token from first line of stdin")
 	flag.BoolVar(&watchParentStdin, "watch-stdin", false, "Exit gracefully when stdin reaches EOF (sidecar parent exited)")
+	keyFile := flag.String("db-key-file", os.Getenv("TUKA_DB_KEY_FILE"), "private SQLCipher key file")
+	keyStdin := flag.Bool("db-key-stdin", false, "read database credentials after token")
 	flag.Parse()
 
 	handshakeOut := reserveHandshakeStdout()
@@ -116,6 +126,22 @@ func main() {
 		}
 		token = strings.TrimSpace(line)
 	}
+	var creds localdb.Credentials
+	var keyErr error
+	if *keyStdin {
+		if stdinReader == nil {
+			stdinReader = bufio.NewReader(os.Stdin)
+		}
+		creds, keyErr = localdb.ReadCredentials(stdinReader)
+		*keyFile = ""
+	} else {
+		creds, keyErr = localdb.ReadKeyFile(*keyFile)
+	}
+	if keyErr != nil {
+		logger.Error("database credentials unavailable", "error", keyErr)
+		os.Exit(1)
+	}
+	defer clear(creds.Key)
 	if token == "" {
 		token = strings.TrimSpace(os.Getenv("TUKA_DAEMON_TOKEN"))
 	}
@@ -156,6 +182,30 @@ func main() {
 		logger.Error("load tukad configuration failed", "error", err)
 		os.Exit(1)
 	}
+	lock, err := localdb.Lock(cfg.Isolation.DatabasePath)
+	if err != nil {
+		logger.Error("database lock failed", "error", err)
+		os.Exit(1)
+	}
+	defer lock.Close()
+	if *keyFile != "" {
+		cfg.Isolation.KeyFile, err = filepath.EvalSymlinks(*keyFile)
+		if err == nil {
+			cfg.Isolation.KeyFile, err = filepath.Abs(cfg.Isolation.KeyFile)
+		}
+		if err != nil {
+			logger.Error("cannot resolve database key path")
+			os.Exit(1)
+		}
+	}
+	if err = localdb.Prepare(ctx, cfg.Isolation.DatabasePath, creds, true, false); err != nil {
+		if *keyStdin {
+			fmt.Fprintln(handshakeOut, `{"databaseLocked":true}`)
+		}
+		logger.Error("database initialization failed", "error", err)
+		os.Exit(1)
+	}
+	cfg.Isolation.DatabaseKey = creds.Key
 	if !cfg.Headless {
 		hostenv.Start(ctx, logger)
 	}

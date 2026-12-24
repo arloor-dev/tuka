@@ -5274,6 +5274,8 @@ fn summarize_release_notes(raw: &str) -> String {
 
 pub fn render_workspace_panel<T: 'static>(
     is_remote: bool,
+    database: Option<(bool, Option<&'static str>)>,
+    on_database: impl Fn(&mut T, crate::database::Action, &mut Window, &mut Context<T>) + Copy + 'static,
     settings: &PublicSettings,
     autostart: &AutostartStatus,
     cx: &mut Context<T>,
@@ -5345,6 +5347,69 @@ pub fn render_workspace_panel<T: 'static>(
                 .font_semibold()
                 .text_color(theme.muted_foreground)
                 .child("远端实例目录（保存在目标机器）"),
+        );
+    }
+    if let Some((encrypted, progress)) = database {
+        let busy = progress.is_some();
+        use crate::database::Action;
+        let title = if encrypted {
+            "数据库加密 · 已启用"
+        } else {
+            "数据库加密 · 未启用"
+        };
+        let status = if let Some(phase) = progress {
+            phase
+        } else if !encrypted {
+            "使用 SQLCipher 保护本地会话和 WAL。图片、附件、记忆和独立配置文件不在保护范围内。"
+        } else if cfg!(target_os = "macos") {
+            "SQLCipher 4 · macOS 钥匙串自动解锁。请单独保存恢复密钥。附件、记忆和配置文件不在保护范围内。"
+        } else {
+            "SQLCipher 4 · Windows 用户凭据自动解锁。请单独保存恢复密钥。附件、记忆和配置文件不在保护范围内。"
+        };
+        let action = if encrypted {
+            Action::Decrypt
+        } else {
+            Action::Encrypt
+        };
+        panel = panel.child(
+            render_section_card("workspace.encryption", title, status, cx).child(
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .when(encrypted, |row| {
+                        row.child(
+                            Button::new("db-export")
+                                .secondary()
+                                .label("导出恢复密钥")
+                                .disabled(busy)
+                                .accessibility_id("tuka.settings.database.export")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    on_database(this, Action::Export, window, cx)
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new("db-convert")
+                            .secondary()
+                            .disabled(busy)
+                            .accessibility_id("tuka.settings.database.convert")
+                            .label(if encrypted {
+                                "关闭加密"
+                            } else {
+                                "开启加密"
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                on_database(this, action, window, cx)
+                            })),
+                    ),
+            ),
+        );
+    } else {
+        panel = panel.child(
+            div()
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child("数据库加密由目标实例的管理员管理。"),
         );
     }
     panel

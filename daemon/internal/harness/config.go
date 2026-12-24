@@ -70,6 +70,8 @@ type Config struct {
 }
 
 type IsolationConfig struct {
+	DatabaseKey    []byte `json:"-"`
+	KeyFile        string `json:"-"`
 	DatabasePath   string
 	WorkspaceDir   string
 	MediaDir       string

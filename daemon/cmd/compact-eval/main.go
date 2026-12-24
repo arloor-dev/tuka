@@ -4,7 +4,9 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"encoding/json"
 	"flag"
@@ -23,6 +25,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/agentapp"
 	"github.com/arloor/tuka/daemon/internal/contextcompact"
 	"github.com/arloor/tuka/daemon/internal/harness"
+	"github.com/arloor/tuka/daemon/internal/localdb"
 	"github.com/arloor/tuka/daemon/internal/localmedia"
 	"github.com/arloor/tuka/daemon/internal/localsettings"
 	tukamodel "github.com/arloor/tuka/daemon/internal/model"
@@ -32,13 +35,14 @@ import (
 	"github.com/arloor/tuka/daemon/internal/model/provider/openairesponses"
 	"github.com/arloor/tuka/daemon/internal/openaioauth"
 	"github.com/arloor/tuka/daemon/internal/runtime"
-	"github.com/glebarez/sqlite"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tuka/compactionbridge"
 	"google.golang.org/genai"
 )
 
 type cliOptions struct {
+	keyFile         string
+	keyStdin        bool
 	mode            contextcompact.Mode
 	dataDir         string
 	appName         string
@@ -107,6 +111,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	var mode string
 	fs := flag.NewFlagSet("compact-eval", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	fs.StringVar(&opts.keyFile, "db-key-file", os.Getenv("TUKA_DB_KEY_FILE"), "Private SQLCipher key file")
+	fs.BoolVar(&opts.keyStdin, "db-key-stdin", false, "Read database credentials from stdin")
 	fs.StringVar(&opts.dataDir, "data-dir", defaultAppDataDir(), "Tuka data directory (read-only)")
 	fs.StringVar(&opts.appName, "app", "tuka", "ADK app name")
 	fs.StringVar(&opts.userID, "user", "local", "ADK user ID")
@@ -159,11 +165,24 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	defer func() { _ = os.RemoveAll(tmpDir) }()
 
 	snapshotDB := filepath.Join(tmpDir, "tuka-snapshot.db")
-	if err := snapshotSQLite(ctx, srcDB, snapshotDB); err != nil {
+	var creds localdb.Credentials
+	if opts.keyStdin {
+		creds, err = localdb.ReadCredentials(bufio.NewReader(os.Stdin))
+	} else {
+		creds, err = localdb.ReadKeyFile(opts.keyFile)
+	}
+	if err != nil {
+		return err
+	}
+	defer clear(creds.Key)
+	tmpKey := make([]byte, 32)
+	rand.Read(tmpKey)
+	defer clear(tmpKey)
+	if err := localdb.Snapshot(ctx, srcDB, snapshotDB, creds.Key, tmpKey); err != nil {
 		return fmt.Errorf("snapshot sqlite database: %w", err)
 	}
 
-	services, err := runtime.NewPersistentServices(ctx, snapshotDB)
+	services, err := runtime.OpenPersistentServices(ctx, snapshotDB, tmpKey, true)
 	if err != nil {
 		return fmt.Errorf("open snapshot session service: %w", err)
 	}
@@ -332,31 +351,6 @@ func defaultAppDataDir() string {
 		return filepath.Join(home, ".tuka")
 	}
 	return filepath.Join(".", "data")
-}
-
-// snapshotSQLite creates an atomic read-only copy of srcPath at dstPath via
-// SQLite's VACUUM INTO so a live WAL database can be inspected without locking
-// or mutating it.
-func snapshotSQLite(ctx context.Context, srcPath, dstPath string) error {
-	absSrc, err := filepath.Abs(srcPath)
-	if err != nil {
-		return err
-	}
-	absDst, err := filepath.Abs(dstPath)
-	if err != nil {
-		return err
-	}
-	dsn := "file:" + strings.ReplaceAll(filepath.ToSlash(absSrc), "?", "%3F") +
-		"?mode=ro&_pragma=busy_timeout(5000)"
-	db, err := sql.Open(sqlite.DriverName, dsn)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = db.Close() }()
-	if _, err := db.ExecContext(ctx, "VACUUM INTO ?", absDst); err != nil {
-		return err
-	}
-	return nil
 }
 
 func copyFile(src, dst string) error {

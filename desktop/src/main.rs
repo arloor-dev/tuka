@@ -17,6 +17,7 @@ mod ssh_tunnel;
 mod state;
 mod system_proxy;
 mod target_secrets;
+mod database;
 mod targets;
 mod terminal;
 #[cfg(all(target_os = "macos", feature = "timeline-bench"))]
@@ -660,6 +661,26 @@ fn open_target_window(
         return;
     };
     let api = target.unwrap_or_else(|| host.api.clone());
+    if api.is_managed_local() && host.sidecar.needs_unlock() {
+        if start_hidden {
+            return;
+        }
+        let sidecar = host.sidecar.clone();
+        let rt = host.rt.clone();
+        cx.spawn(
+            async move |cx| match rt.spawn_blocking(move || sidecar.unlock()).await {
+                Ok(Ok(Some(ep))) => {
+                    api.update_endpoint(ep);
+                    cx.update(|cx| open_main_window(false, true, cx));
+                }
+                Ok(Ok(None)) => {}
+                Ok(Err(err)) => show_fatal_startup_error(&format!("无法恢复数据库，{err:#}")),
+                Err(err) => show_fatal_startup_error(&err.to_string()),
+            },
+        )
+        .detach();
+        return;
+    }
     let key = api.remote_id().to_string();
     let instance = if api.remote.is_some() {
         api.identity()
@@ -1380,7 +1401,7 @@ fn main() {
     #[cfg(target_os = "macos")]
     let tokio_for_native_quit = tokio_rt.clone();
 
-    let sidecar = SidecarManager::start_or_connect().unwrap_or_else(|err| {
+    let sidecar = SidecarManager::start_or_connect(start_hidden).unwrap_or_else(|err| {
         show_fatal_startup_error(&format!("无法启动本地 tukad 引擎：{err}"));
         std::process::exit(1);
     });
@@ -1405,7 +1426,7 @@ fn main() {
     let mut update_loop = Some(updater.spawn_background_loop());
     let managed = endpoint.managed;
     let api = ApiClient::new(endpoint);
-    let local_id = if managed {
+    let local_id = if managed && !sidecar.needs_unlock() {
         std::fs::read_to_string(preferences_path.with_file_name("instance-id"))
             .ok()
             .map(|v| v.trim().to_owned())
