@@ -113,9 +113,15 @@ impl Cell {
 }
 impl From<&RawCell> for Cell {
     fn from(r: &RawCell) -> Self {
-        let mut text = std::str::from_utf8(&r.text[..r.len as usize])
-            .unwrap_or("�")
-            .chars();
+        let grapheme = std::str::from_utf8(&r.text[..r.len as usize]).unwrap_or("�");
+        // Ghostty already resolves Kitty virtual placements in the image
+        // iterator. Neither the placeholder nor its coordinate marks are text.
+        let mut text = if grapheme.starts_with('\u{10eeee}') {
+            ""
+        } else {
+            grapheme
+        }
+        .chars();
         let mut flags = Flags::from_bits_truncate(r.flags);
         flags |= match r.wide {
             1 => Flags::WIDE_CHAR,

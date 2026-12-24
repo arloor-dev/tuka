@@ -96,11 +96,16 @@ fn terminal_fonts(
         .filter_map(|name| installed.iter().find(|f| f.eq_ignore_ascii_case(name)));
     let primary = configured.next().cloned().map(SharedString::from);
     let mut found: Vec<_> = configured.cloned().collect();
-    for name in CANDIDATES {
-        if let Some(family) = installed.iter().find(|f| f.eq_ignore_ascii_case(name))
-            && primary.as_deref() != Some(family.as_str())
-            && !found.contains(family)
-        {
+    let preferred = CANDIDATES
+        .iter()
+        .filter_map(|name| installed.iter().find(|f| f.eq_ignore_ascii_case(name)));
+    // Also discover patched families outside the preferred list (e.g. 3270).
+    // Single-cell glyphs fit the terminal grid better than proportional ones.
+    let discovered = [" Nerd Font Mono", " Nerd Font", " Nerd Font Propo"]
+        .into_iter()
+        .flat_map(|suffix| installed.iter().filter(move |f| f.ends_with(suffix)));
+    for family in preferred.chain(discovered) {
+        if primary.as_deref() != Some(family.as_str()) && !found.contains(family) {
             found.push(family.clone());
         }
     }
@@ -664,4 +669,33 @@ fn terminal_font_priorities_and_symbol_fallbacks() {
         ["Menlo", "Symbols Nerd Font Mono"]
     );
     assert!(terminal_fonts(&families, &[]).0.is_none());
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn discovers_nerd_font_families_without_replacing_the_grid_font() {
+    let installed = [
+        "3270 Nerd Font Propo",
+        "3270 Nerd Font",
+        "3270 Nerd Font Mono",
+        "3270 Nerd Font Mono",
+        "Menlo",
+    ]
+    .map(String::from);
+    let (main, fallbacks) = terminal_fonts(&[], &installed);
+    assert!(main.is_none());
+    assert_eq!(
+        fallbacks.unwrap().fallback_list(),
+        [
+            "3270 Nerd Font Mono",
+            "3270 Nerd Font",
+            "3270 Nerd Font Propo"
+        ]
+    );
+    let (main, fallbacks) = terminal_fonts(&installed[2..3], &installed);
+    assert_eq!(main.as_deref(), Some("3270 Nerd Font Mono"));
+    assert_eq!(
+        fallbacks.unwrap().fallback_list(),
+        ["3270 Nerd Font", "3270 Nerd Font Propo"]
+    );
 }

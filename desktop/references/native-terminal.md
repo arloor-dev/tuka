@@ -63,7 +63,7 @@ palette = 2=#98c379
 palette = 12=#61afef
 ```
 
-- `font-family` 可重复，按顺序使用已安装或随 Tuka 加载的字体。建议首选等宽字体。找不到时使用 Tuka 的等宽字体，保留 Nerd Font 符号回退。
+- `font-family` 可重复，按顺序使用已安装或随 Tuka 加载的字体。建议首选等宽字体。找不到时使用 Tuka 的等宽字体。终端会自动查找已安装的 Nerd Font（如 `3270 Nerd Font Mono`）补齐 Yazi 等程序的图标，不必把它设为主字体。若图标仍显示为方框，请确认已安装 Nerd Font 并重启 Tuka。
 - `font-size` 支持 6–96 的小数，单位为 GPUI 逻辑像素。显式设置后独立于界面缩放，留空时跟随全局等宽字号。
 - `palette` 可设置 0–255 号索引，未指定的索引沿用 libghostty-vt 默认值。在浅色底上，Tuka 会加深使用默认 ANSI 颜色（0–15）且未指定背景的文字，让 PowerShell 命令、参数和斜体补全建议更易辨认。显式设置的调色板颜色、带背景色的文字和 RGB 真彩色保持原样。
 - 支持上述 [Ghostty 外观配置项](https://ghostty.org/docs/config/reference)。其他选项会被忽略，包括命令、快捷键和 `config-file`。重新加载遇到无效颜色、字号或找不到主题时，设置页会显示原因并保留上次生效的配置。清空文件后重新加载即可恢复默认值。
@@ -72,7 +72,7 @@ palette = 12=#61afef
 
 桌面使用 libghostty-vt 1.1.0 解析本机和远端输出，GPUI 负责绘制。启动时统一设置 `TERM_PROGRAM=ghostty`、`TERM=xterm-256color`、`COLORTERM=truecolor`。直接运行 `codex` 即可使用支持 Kitty Graphics 的画面。若图片变为字符色块，先检查 Shell 配置是否改写环境变量，以及 tmux、screen、Zellij 等中间层是否透传 APC。
 
-支持 Kitty 直传分块 PNG、多图、同图多位置、源矩形裁剪、图层、滚动、替换和删除。同步输出超时 150 ms 后恢复绘制。PNG 上限 4 MiB，每边不超过 4096 像素，总计不超过 2,097,152 像素。每会话给 Ghostty 的图像存储预算为 16 MiB，每帧最多绘制 1024 个位置。禁用文件、临时文件、共享内存加载和 OSC 52 剪贴板访问。首版不保证原生动画、相对位置或虚拟占位符。
+支持 Kitty 直传分块 PNG、多图、同图多位置、源矩形裁剪、图层、滚动、替换、删除和 Yazi 图片预览使用的 Unicode 虚拟占位符。同步输出超时 150 ms 后恢复绘制。PNG 上限 4 MiB，每边不超过 4096 像素，总计不超过 2,097,152 像素。每会话给 Ghostty 的图像存储预算为 16 MiB，每帧最多绘制 1024 个位置。禁用文件、临时文件、共享内存加载和 OSC 52 剪贴板访问。首版不保证原生动画或相对位置。
 
 ## 远程连接
 

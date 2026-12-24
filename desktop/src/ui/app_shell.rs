@@ -14653,91 +14653,78 @@ impl TukaApp {
                 .into_any_element()
         });
         let chat_selectors = self.render_chat_models(effective_model, provider_locked, cx);
-        let openai_account_switcher: Option<gpui::AnyElement> = if effective_model
-            .eq_ignore_ascii_case("openai")
-                && self.default_use_openai_oauth()
-            {
-                self.settings
-                    .open_ai_oauth
-                    .as_ref()
-                    .filter(|st| st.accounts.len() > 1)
-                    .map(|oauth| {
-                        let accounts = oauth.accounts.clone();
-                        let active_acct = accounts
-                            .iter()
-                            .find(|a| a.active)
-                            .or_else(|| accounts.first())
-                            .cloned();
-                        let full_label = active_acct
-                            .as_ref()
-                            .map(OpenAiOAuthAccount::display_label)
-                            .unwrap_or_else(|| "ChatGPT 账号".to_string());
-                        let short_label = compact_account_pill_label(&full_label);
-                        let app_acct = cx.weak_entity();
-                        Button::new("chat-openai-account-selector")
-                            .accessibility_id("tuka.chat.openai-account-selector")
-                            .accessibility_label(format!("切换 ChatGPT 账号，当前：{full_label}"))
-                            .secondary()
-                            .small()
-                            .rounded_full()
-                            .label(short_label)
-                            .dropdown_caret(true)
-                            .disabled(self.openai_oauth_busy || oauth.pending)
-                            .dropdown_menu(move |mut menu, _, _| {
-                                menu = menu
-                                    .check_side(Side::Right)
-                                    .label("ChatGPT 订阅账号")
-                                    .scrollable(true)
-                                    .max_h(px(280.));
-                                for acct in &accounts {
-                                    let acct_id = acct.id.clone();
-                                    let is_active = acct.active;
-                                    let plan = crate::ui::settings_view::format_openai_plan_label(
-                                        &acct.plan_type,
-                                    );
-                                    let mut item_label = acct.display_label();
-                                    if !plan.is_empty() {
-                                        item_label.push_str(&format!(" · {plan}"));
-                                    }
-                                    if acct.needs_reauth {
-                                        item_label.push_str("（需重登）");
-                                    } else if !acct.plan_usage_granted {
-                                        item_label.push_str("（无额度权限）");
-                                    }
-                                    let app = app_acct.clone();
-                                    menu = menu.item(
+        let openai_account_switcher = if self.default_use_openai_oauth() {
+            self.settings.open_ai_oauth.as_ref().and_then(|oauth| {
+                let badge = resolve_chatgpt_account_badge(effective_model, oauth)?;
+                let accounts = oauth.accounts.clone();
+                let full_label = badge.identity_label();
+                let app_acct = cx.weak_entity();
+                Some(
+                    Button::new("chat-openai-account-selector")
+                        .accessibility_id("tuka.chat.openai-account-selector")
+                        .accessibility_label(format!("切换 ChatGPT 账号，当前：{full_label}"))
+                        .secondary()
+                        .small()
+                        .rounded_full()
+                        .label(badge.compact_label())
+                        .dropdown_caret(true)
+                        .disabled(self.openai_oauth_busy || oauth.pending)
+                        .dropdown_menu(move |mut menu, _, _| {
+                            menu = menu
+                                .check_side(Side::Right)
+                                .label("ChatGPT 订阅账号")
+                                .scrollable(true)
+                                .max_h(px(280.));
+                            for acct in &accounts {
+                                let acct_id = acct.id.clone();
+                                let is_active = acct.active;
+                                let plan = crate::ui::settings_view::format_openai_plan_label(
+                                    &acct.plan_type,
+                                );
+                                let mut item_label = acct.display_label();
+                                if !plan.is_empty() {
+                                    item_label.push_str(&format!(" · {plan}"));
+                                }
+                                if acct.needs_reauth {
+                                    item_label.push_str("（需重登）");
+                                } else if !acct.plan_usage_granted {
+                                    item_label.push_str("（无额度权限）");
+                                }
+                                let app = app_acct.clone();
+                                menu = menu.item(
                                     PopupMenuItem::new(item_label).checked(is_active).on_click(
                                         move |_, window, cx| {
-                                                if !is_active {
-                                                    let _ = app.update(cx, |this, cx| {
-                                                        this.switch_openai_oauth_account(
-                                                            acct_id.clone(),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    });
-                                                }
+                                            if !is_active {
+                                                let _ = app.update(cx, |this, cx| {
+                                                    this.switch_openai_oauth_account(
+                                                        acct_id.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            }
                                         },
                                     ),
-                                    );
-                                }
-                                let app_add = app_acct.clone();
-                                menu = menu.separator().item(
-                                    PopupMenuItem::new("添加 ChatGPT 账号…")
-                                        .icon(IconName::Plus)
-                                        .on_click(move |_, window, cx| {
-                                            let _ = app_add.update(cx, |this, cx| {
-                                                this.start_openai_oauth(true, None, window, cx);
-                                            });
-                                        }),
                                 );
-                                menu
-                            })
-                            .into_any_element()
-                    })
-            } else {
-                None
-            };
+                            }
+                            let app_add = app_acct.clone();
+                            menu = menu.separator().item(
+                                PopupMenuItem::new("添加 ChatGPT 账号…")
+                                    .icon(IconName::Plus)
+                                    .on_click(move |_, window, cx| {
+                                        let _ = app_add.update(cx, |this, cx| {
+                                            this.start_openai_oauth(true, None, window, cx);
+                                        });
+                                    }),
+                            );
+                            menu
+                        })
+                        .into_any_element(),
+                )
+            })
+        } else {
+            None
+        };
 
         // Antigravity Composer Top Context Strip: Environment · Project Picker · Git Branch
         let project_name = self.active_project_name();
@@ -20162,24 +20149,37 @@ struct SessionChatGptAccountBadge {
 }
 
 impl SessionChatGptAccountBadge {
-    fn display_parts(&self) -> (String, Option<String>) {
-        let name = self.name.trim();
+    fn compact_label(&self) -> String {
         let email = self.email.trim();
-        if !name.is_empty() && !email.is_empty() && !name.eq_ignore_ascii_case(email) {
-            (name.to_string(), Some(email.to_string()))
-        } else if !email.is_empty() {
-            (email.to_string(), None)
-        } else if !name.is_empty() {
-            (name.to_string(), None)
+        let prefix = email
+            .split_once('@')
+            .map_or(email, |(local, _)| local)
+            .trim();
+        let label = if prefix.is_empty() {
+            self.name.trim()
         } else {
-            ("ChatGPT 账号".to_string(), None)
+            prefix
+        };
+        if label.is_empty() {
+            return "ChatGPT".to_string();
         }
+        if label.chars().count() > 18 {
+            return format!("{}…", label.chars().take(17).collect::<String>());
+        }
+        label.to_string()
     }
 
     fn identity_label(&self) -> String {
-        match self.display_parts() {
-            (primary, Some(secondary)) => format!("{primary} · {secondary}"),
-            (primary, None) => primary,
+        let name = self.name.trim();
+        let email = self.email.trim();
+        if !name.is_empty() && !email.is_empty() && !name.eq_ignore_ascii_case(email) {
+            format!("{name} · {email}")
+        } else if !email.is_empty() {
+            email.to_string()
+        } else if !name.is_empty() {
+            name.to_string()
+        } else {
+            "ChatGPT 账号".to_string()
         }
     }
 
@@ -20201,18 +20201,25 @@ fn resolve_session_chatgpt_account_badge(
     session_model: &str,
     settings: &PublicSettings,
 ) -> Option<SessionChatGptAccountBadge> {
-    if !in_session || ModelProvider::parse(session_model) != Some(ModelProvider::OpenAI) {
-        return None;
-    }
-    if !settings
-        .openai
-        .auth_mode
-        .trim()
-        .eq_ignore_ascii_case("chatgpt_oauth")
+    if !in_session
+        || !settings
+            .openai
+            .auth_mode
+            .trim()
+            .eq_ignore_ascii_case("chatgpt_oauth")
     {
         return None;
     }
-    let oauth = settings.open_ai_oauth.as_ref()?;
+    resolve_chatgpt_account_badge(session_model, settings.open_ai_oauth.as_ref()?)
+}
+
+fn resolve_chatgpt_account_badge(
+    model: &str,
+    oauth: &OpenAiOAuthStatus,
+) -> Option<SessionChatGptAccountBadge> {
+    if ModelProvider::parse(model) != Some(ModelProvider::OpenAI) {
+        return None;
+    }
     let active_acct = oauth
         .accounts
         .iter()
@@ -20266,7 +20273,6 @@ fn render_session_chatgpt_account_pill(
     let card_border = crate::ui::theme::subtle_card_border(is_dark);
     let hover_border = crate::ui::theme::focused_card_border(is_dark);
     let quiet = crate::ui::theme::quiet_text(is_dark);
-    let (primary, secondary) = badge.display_parts();
     let tooltip_text = badge.tooltip_text();
     let aria_label = format!(
         "ChatGPT 账号：{}，点击在浏览器中打开用量详情",
@@ -20314,45 +20320,16 @@ fn render_session_chatgpt_account_pill(
         );
     }
 
-    if let Some(email) = secondary {
-        pill = pill
-            .child(
-                div()
-                    .max_w(px(120.))
-                    .truncate()
-                    .text_size(typography::META)
-                    .font_medium()
-                    .text_color(theme.foreground.opacity(0.88))
-                    .child(primary),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .text_size(typography::META)
-                    .text_color(quiet.opacity(0.65))
-                    .child("·"),
-            )
-            .child(
-                div()
-                    .max_w(px(180.))
-                    .truncate()
-                    .text_size(typography::META)
-                    .text_color(quiet)
-                    .child(email),
-            );
-    } else {
-        pill = pill.child(
-            div()
-                .max_w(px(220.))
-                .truncate()
-                .text_size(typography::META)
-                .font_medium()
-                .text_color(theme.foreground.opacity(0.88))
-                .child(primary),
-        );
-    }
-
     pill.child(
+        div()
+            .max_w(px(150.))
+            .truncate()
+            .text_size(typography::META)
+            .font_medium()
+            .text_color(theme.foreground.opacity(0.88))
+            .child(badge.compact_label()),
+    )
+    .child(
         Icon::new(IconName::ExternalLink)
             .size(px(11.))
             .flex_shrink_0()
@@ -20370,27 +20347,6 @@ fn default_use_openai_oauth(settings: &PublicSettings) -> bool {
         return false;
     }
     !settings.openai.has_api_key && settings.openai.base_url.trim().is_empty()
-}
-
-fn compact_account_pill_label(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return "ChatGPT".to_string();
-    }
-    if trimmed.chars().count() <= 20 {
-        return trimmed.to_string();
-    }
-    let candidate = trimmed
-        .split_once('@')
-        .map(|(local, _)| local)
-        .filter(|local| !local.is_empty())
-        .unwrap_or(trimmed);
-    if candidate.chars().count() <= 18 {
-        candidate.to_string()
-    } else {
-        let prefix: String = candidate.chars().take(17).collect();
-        format!("{prefix}…")
-    }
 }
 
 fn default_use_google_ai_studio(settings: &PublicSettings) -> bool {
@@ -22360,10 +22316,7 @@ mod tests {
             .expect("OpenAI session with ChatGPT OAuth should show badge");
         assert_eq!(badge.name, "Alice");
         assert_eq!(badge.email, "alice@example.com");
-        assert_eq!(
-            badge.display_parts(),
-            ("Alice".to_string(), Some("alice@example.com".to_string()))
-        );
+        assert_eq!(badge.compact_label(), "alice");
         assert_eq!(badge.identity_label(), "Alice · alice@example.com");
         assert!(badge.tooltip_text().contains("Alice · alice@example.com"));
         assert!(badge.tooltip_text().contains("Pro"));
@@ -22395,14 +22348,43 @@ mod tests {
     }
 
     #[test]
-    fn session_chatgpt_account_badge_display_parts_handles_partial_and_duplicate_fields() {
+    fn chatgpt_account_badge_accepts_single_account_and_legacy_status() {
+        let mut oauth = OpenAiOAuthStatus {
+            connected: true,
+            accounts: vec![OpenAiOAuthAccount {
+                active: true,
+                name: "Alice".into(),
+                email: "work@example.com".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        for model in ["openai", "gpt-6.2-sol"] {
+            let badge = resolve_chatgpt_account_badge(model, &oauth).unwrap();
+            assert_eq!(badge.compact_label(), "work");
+            assert_eq!(badge.identity_label(), "Alice · work@example.com");
+        }
+        assert!(resolve_chatgpt_account_badge("gemini", &oauth).is_none());
+
+        oauth.accounts.clear();
+        oauth.email = "超过十八个字符的账号前缀不能撑开整个标题栏@example.com".into();
+        let badge = resolve_chatgpt_account_badge("openai", &oauth).unwrap();
+        assert_eq!(badge.compact_label(), "超过十八个字符的账号前缀不能撑开整…");
+        assert_eq!(badge.identity_label(), oauth.email);
+        oauth.connected = false;
+        assert!(resolve_chatgpt_account_badge("openai", &oauth).is_none());
+    }
+
+    #[test]
+    fn chatgpt_account_badge_handles_partial_and_duplicate_fields() {
         let same = SessionChatGptAccountBadge {
             name: "alice@example.com".to_string(),
             email: "Alice@Example.com".to_string(),
             plan_label: String::new(),
             needs_reauth: false,
         };
-        assert_eq!(same.display_parts(), ("Alice@Example.com".to_string(), None));
+        assert_eq!(same.identity_label(), "Alice@Example.com");
+        assert_eq!(same.compact_label(), "Alice");
 
         let email_only = SessionChatGptAccountBadge {
             name: String::new(),
@@ -22410,10 +22392,8 @@ mod tests {
             plan_label: String::new(),
             needs_reauth: false,
         };
-        assert_eq!(
-            email_only.display_parts(),
-            ("alice@example.com".to_string(), None)
-        );
+        assert_eq!(email_only.identity_label(), "alice@example.com");
+        assert_eq!(email_only.compact_label(), "alice");
 
         let name_only = SessionChatGptAccountBadge {
             name: "Alice".to_string(),
@@ -22421,7 +22401,8 @@ mod tests {
             plan_label: String::new(),
             needs_reauth: false,
         };
-        assert_eq!(name_only.display_parts(), ("Alice".to_string(), None));
+        assert_eq!(name_only.identity_label(), "Alice");
+        assert_eq!(name_only.compact_label(), "Alice");
 
         let empty = SessionChatGptAccountBadge {
             name: String::new(),
@@ -22429,7 +22410,8 @@ mod tests {
             plan_label: String::new(),
             needs_reauth: true,
         };
-        assert_eq!(empty.display_parts(), ("ChatGPT 账号".to_string(), None));
+        assert_eq!(empty.identity_label(), "ChatGPT 账号");
+        assert_eq!(empty.compact_label(), "ChatGPT");
         assert!(empty.tooltip_text().contains("授权已失效"));
     }
 

@@ -380,6 +380,36 @@ mod tests {
     use crate::terminal::emulator::{Size, TEST_SIZE};
 
     #[::core::prelude::v1::test]
+    fn yazi_virtual_preview_paints_only_pixels_not_placeholder_glyphs() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+        let mut em = Emulator::new(TEST_SIZE);
+        // As in Yazi, the foreground RGB encodes the image ID, and the two
+        // combining marks encode the row and column within the image.
+        let pixels = STANDARD.encode([255; 16 * 16 * 4]);
+        em.feed(format!("\x1b_Gq=2,a=T,C=1,U=1,f=32,s=16,v=16,i=80351;{pixels}\x1b\\").as_bytes());
+        let row = "\u{e60d}\x1b[38;2;1;57;223m\u{10eeee}\u{305}\u{305}\u{10eeee}\u{305}\u{30d}\x1b[0me\u{301}";
+        for chunk in row.as_bytes().chunks(3) {
+            em.feed(chunk);
+        }
+        let frame = Frame::snapshot(&em);
+        assert_eq!(frame.pictures.len(), 1);
+        let p = frame.pictures[0].placement;
+        assert_eq!(
+            (p.id, p.col, p.row, p.width, p.height),
+            (80351, 1, 0, 16, 16)
+        );
+        assert_eq!(cell_run(&frame.cells, 1, None).text.trim(), "");
+        let mut label = String::new();
+        frame.append_label(&mut label);
+        assert_eq!(label.trim(), "\u{e60d}  e\u{301}");
+        em.feed(b"\x1b[1;2H\x1b[0mOK");
+        let frame = Frame::snapshot(&em);
+        assert!(frame.pictures.is_empty());
+        assert_eq!(cell_run(&frame.cells, 1, None).text, "OK");
+    }
+
+    #[::core::prelude::v1::test]
     fn powershell_commands_arguments_and_predictions_on_white() {
         let mut em = Emulator::new(TEST_SIZE);
         em.set_appearance(&Arc::new(Appearance::defaults(false)));
