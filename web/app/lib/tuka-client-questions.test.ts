@@ -66,3 +66,42 @@ describe("normalizePendingQuestion", () => {
     );
   });
 });
+
+describe("durable question snapshots", () => {
+  it("retains a paused card without a running session", async () => {
+    const { extractSessionDetail } = await import("../components/agent/agent-view");
+    const detail = extractSessionDetail({running: false, pendingQuestion});
+    assert.equal(detail.running, false);
+    assert.equal(detail.pendingQuestion?.requestId, pendingQuestion.requestId);
+    const stopped = extractSessionDetail({running:false, lastRunError:{code:"question_needs_review",message:"Check the operation"}});
+    assert.equal(stopped.lastRunError, "Check the operation");
+  });
+});
+
+it("reads the native clients' resumed session", {skip: !process.env.TUKA_HITL_FIXTURE_PORT}, async () => {
+  const { tukaFetch } = await import("./tuka-client");
+  const { extractSessionDetail } = await import("../components/agent/agent-view");
+  const port = Number(process.env.TUKA_HITL_FIXTURE_PORT);
+  assert.ok(Number.isInteger(port) && port > 0 && port < 65536);
+  const target = {id:"fixture",name:"fixture",baseUrl:`http://127.0.0.1:${port}`,token:"q".repeat(32),connectionMode:"direct" as const,createdAt:0};
+  const sid = process.env.TUKA_HITL_FIXTURE_SESSION;
+  assert.ok(sid);
+  const response = await tukaFetch(target, `sessions/${encodeURIComponent(sid)}`);
+  assert.equal(response.status, 200);
+  const detail = extractSessionDetail(await response.json());
+  assert.equal(detail.running,false);
+  assert.equal(detail.pendingQuestion,null);
+  assert.equal(detail.events.filter(e => e.parts.some(p => p.type === "text" && p.text?.includes("android-fixture-choice"))).length,1);
+});
+
+it("shows the waiting badge ahead of running, and removes it once resolved", async () => {
+  const { createElement } = await import("react");
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const { SessionActivityLabel } = await import("../components/agent/agent-view");
+  const badge = (waiting: boolean, running: boolean) =>
+    renderToStaticMarkup(createElement(SessionActivityLabel, { waiting, running }));
+  assert.equal(badge(true, false), "<small>待回复</small>");
+  assert.equal(badge(true, true), badge(true, false));
+  assert.equal(badge(false, true), "<small>正在生成…</small>");
+  assert.equal(badge(false, false), "");
+});

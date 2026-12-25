@@ -395,6 +395,10 @@
   font-weight: 600;
 }
 
+.agent-session-row.is-waiting .agent-session-copy small {
+  color: #a16207;
+}
+
 .agent-session-copy {
   min-width: 0;
   display: flex;

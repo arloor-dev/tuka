@@ -146,7 +146,8 @@ type Config struct {
 	// DaemonContext cancels work that intentionally survives a client disconnect.
 	DaemonContext context.Context
 	// Questions coordinates in-turn Human-in-the-Loop user questions.
-	Questions *hitl.Broker
+	Questions       *hitl.Broker
+	QuestionChannel func(context.Context, hitl.Record, *string) error
 	// Steer coordinates live mid-run user guidance for active runs and subagents.
 	Steer *hitl.SteerBroker
 	// FeishuStatus reports the live Feishu WebSocket state ("disabled", "connected", ...).
@@ -199,6 +200,7 @@ type ModelRuntime struct {
 }
 
 type Server struct {
+	questionWake         chan struct{}
 	writes               sync.RWMutex
 	bootID, instanceID   string
 	cfg                  Config
@@ -700,6 +702,10 @@ func NewServer(cfg Config) (*Server, error) {
 	})
 	server.handler = server.withHeaders(server.withGzipCompression(server.withInternalAuthentication(server.guardWrites(mux))))
 	server.remoteHandler = server.withHeaders(server.withGzipCompression(server.withRemoteAuthentication(server.guardWrites(mux))))
+	server.questionWake = make(chan struct{}, 1)
+	if server.cfg.Questions != nil && server.cfg.Questions.Store != nil {
+		server.cfg.Questions.AddHooks(hitl.Hooks{OnResolved: func(q hitl.PendingQuestion, res hitl.Resolution) { server.wakeQuestions() }})
+	}
 	return server, nil
 }
 
@@ -1175,8 +1181,9 @@ func (s *Server) getSession(w http.ResponseWriter, request *http.Request) {
 		payload["earlyToolResults"] = early
 	}
 	if s.cfg.Questions != nil {
-		if pending := s.cfg.Questions.PendingForSession(userID, stored.ID()); pending != nil {
-			payload["pendingQuestion"] = pending
+		if err := s.addContinuation(request.Context(), payload, userID, stored.ID()); err != nil {
+			s.internalError(w, "read pending question", err)
+			return
 		}
 	}
 	if s.cfg.Steer != nil {
@@ -1265,8 +1272,9 @@ func (s *Server) getRunEvents(w http.ResponseWriter, request *http.Request) {
 		payload["earlyToolResults"] = early
 	}
 	if s.cfg.Questions != nil {
-		if pending := s.cfg.Questions.PendingForSession(userID, sessionID); pending != nil {
-			payload["pendingQuestion"] = pending
+		if err := s.addContinuation(request.Context(), payload, userID, sessionID); err != nil {
+			s.internalError(w, "read pending question", err)
+			return
 		}
 	}
 	if s.cfg.Steer != nil {
@@ -1408,6 +1416,11 @@ func (s *Server) ObserveChannelRun(userID, source string, turn *tukaruntime.Chan
 			runErr = turn.Context.Err()
 		}
 		payload := map[string]any{"sessionId": sessionID, "source": source, "status": "completed"}
+		if runErr == nil {
+			if blocked, _ := s.cfg.Questions.Blocked(turn.Context, userID, sessionID); blocked {
+				payload["status"] = hitl.WaitingForUser
+			}
+		}
 		if runErr != nil {
 			view := classifyError(runErr)
 			if view.Code == string(contracts.ErrCancelled) {
@@ -1419,6 +1432,13 @@ func (s *Server) ObserveChannelRun(userID, source string, turn *tukaruntime.Chan
 			}
 		}
 		unregister()
+		// An early answer may already be queued. Publish the pause before
+		// releasing its reservation so a late finish cannot hide the resumed run.
+		if payload["status"] == hitl.WaitingForUser && s.cfg.Events != nil {
+			s.cfg.Events.PublishForUser(userID, "run_finished", payload)
+			turn.Close()
+			return
+		}
 		turn.Close()
 		if s.cfg.Events != nil {
 			s.cfg.Events.PublishForUser(userID, "run_finished", payload)
@@ -1588,6 +1608,10 @@ func (s *Server) cancelRun(w http.ResponseWriter, request *http.Request) {
 	if s.cfg.Steer != nil {
 		s.cfg.Steer.ClearSession(userID, sessionID)
 	}
+	if _, err := s.cfg.Questions.Cancel(request.Context(), userID, sessionID); err != nil {
+		s.internalError(w, "cancel question", err)
+		return
+	}
 	if guard, ok := s.cfg.Sessions.(interface {
 		CancelRun(string, string, string) bool
 	}); ok {
@@ -1688,7 +1712,7 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 	runFinishStatus := "completed"
 	var runFinishErr *ErrorView
 	var sideChatParentID string
-	defer func() {
+	publishFinish := func() {
 		if publishedRunStart && s.cfg.Events != nil {
 			payload := map[string]any{"sessionId": sessionID, "source": "desktop", "status": runFinishStatus}
 			if sideChatParentID != "" {
@@ -1699,7 +1723,8 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 			}
 			s.cfg.Events.PublishForUser(userID, "run_finished", payload)
 		}
-	}()
+	}
+	defer publishFinish()
 	release, acquired := s.turns.tryAcquire(userID, sessionID)
 	if !acquired {
 		writeError(w, http.StatusConflict, "session_busy", "会话正在处理另一条消息")
@@ -1722,6 +1747,10 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 		defer releaseRun()
 	}
 	if !isNew {
+		if blocked, err := s.cfg.Questions.Blocked(runContext, userID, sessionID); err != nil || blocked {
+			writeError(w, 409, "session_busy", "请先回答或取消当前问题")
+			return
+		}
 		s.closeInterruptedToolCalls(request.Context(), userID, sessionID)
 	}
 	defer func() {
@@ -2134,6 +2163,7 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 	stopKeepalive := stream.startKeepalive(s.cfg.SSEKeepaliveInterval)
 	defer stopKeepalive()
 
+	runContext = hitl.WithOrigin(runContext, hitl.Origin{Channel: "desktop", Provider: selectedModel, Model: turnChoice.ID, Thinking: string(turnChoice.ThinkingLevel), Plan: planMode, LocalAdmin: s.allowWorkPaths(request.Context(), userID), LocalMCP: reducedSource == "" && s.canUseMCP(request, userID)})
 	currentContent := content
 	currentOptions := options
 	turnIdx := 0
@@ -2207,6 +2237,11 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 				return
 			}
 			if event != nil {
+				if parked, err := s.cfg.Questions.Park(turnCtx, userID, sessionID, event); err != nil {
+					s.cfg.Logger.Error("persist question checkpoint", "error", err)
+				} else if parked {
+					runFinishStatus = hitl.WaitingForUser
+				}
 				sawAnyEvent = true
 				if usage := event.UsageMetadata; usage != nil {
 					runTokens += int64(usage.TotalTokenCount)
@@ -2249,7 +2284,7 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 			turnInterruptedBySteer = true
 		}
 		turnCancel(nil)
-		if runContext.Err() != nil || s.cfg.Steer == nil {
+		if runFinishStatus == hitl.WaitingForUser || runContext.Err() != nil || s.cfg.Steer == nil {
 			break
 		}
 		if turnInterruptedBySteer {
@@ -2311,8 +2346,12 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 	s.runs.clearLastError(userID, sessionID)
 	stopKeepalive()
 	s.waitForAsyncTitle(titleDone, titleApplyWait)
+	if runFinishStatus == hitl.WaitingForUser {
+		publishFinish()
+		publishedRunStart = false
+	}
 	if !stream.isGone() {
-		_ = stream.writeFinalEvent("done", map[string]any{"sessionId": sessionID, "status": "completed"})
+		_ = stream.writeFinalEvent("done", map[string]any{"sessionId": sessionID, "status": runFinishStatus})
 	}
 }
 

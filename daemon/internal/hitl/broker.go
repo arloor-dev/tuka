@@ -4,6 +4,7 @@ package hitl
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"regexp"
@@ -118,6 +119,8 @@ type pendingEntry struct {
 
 // Broker coordinates active in-flight user questions across transports.
 type Broker struct {
+	Store *Store
+
 	mu        sync.Mutex
 	bySession map[sessionKey]*pendingEntry
 	hooks     []Hooks
@@ -230,6 +233,13 @@ func (b *Broker) Answer(userID, sessionID, requestID string, res Resolution) err
 	if b == nil {
 		return ErrNotFound
 	}
+	if b.Store != nil && requestID != "" {
+		if _, err := b.Store.Lookup(context.Background(), userID, sessionID, requestID); err == nil {
+			return b.Accept(context.Background(), userID, sessionID, requestID, res, "", "")
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+	}
 	key := sessionKey{userID: strings.TrimSpace(userID), sessionID: strings.TrimSpace(sessionID)}
 	reqID := strings.TrimSpace(requestID)
 
@@ -281,8 +291,16 @@ func (b *Broker) AnswerByText(userID, sessionID, text string) (PendingQuestion, 
 
 // PendingForSession returns a copy of the active pending question for one session, or nil.
 func (b *Broker) PendingForSession(userID, sessionID string) *PendingQuestion {
-	if b == nil {
+	if b == nil || strings.TrimSpace(userID) == "" || strings.TrimSpace(sessionID) == "" {
 		return nil
+	}
+	if b.Store != nil {
+		rows, _ := b.Store.Records(context.Background(), userID, sessionID)
+		for _, r := range rows {
+			if r.Visible && r.Phase == Collecting {
+				return &r.PendingQuestion
+			}
+		}
 	}
 	key := sessionKey{userID: strings.TrimSpace(userID), sessionID: strings.TrimSpace(sessionID)}
 	b.mu.Lock()
@@ -302,8 +320,19 @@ func (b *Broker) PendingForUser(userID string) []PendingQuestion {
 		return nil
 	}
 	uid := strings.TrimSpace(userID)
-	b.mu.Lock()
+	if uid == "" {
+		return nil
+	}
 	out := make([]PendingQuestion, 0)
+	if b.Store != nil {
+		rows, _ := b.Store.Records(context.Background(), uid, "")
+		for _, r := range rows {
+			if r.Visible && r.Phase == Collecting {
+				out = append(out, r.PendingQuestion)
+			}
+		}
+	}
+	b.mu.Lock()
 	for key, entry := range b.bySession {
 		if key.userID == uid && entry != nil {
 			out = append(out, clonePendingQuestion(entry.question))
@@ -533,4 +562,30 @@ func cloneResolution(r Resolution) Resolution {
 		}
 	}
 	return cp
+}
+
+func (b *Broker) NotifyRequested(q PendingQuestion) {
+	b.mu.Lock()
+	hooks := append([]Hooks(nil), b.hooks...)
+	b.mu.Unlock()
+	for _, h := range hooks {
+		if h.OnRequested != nil {
+			h.OnRequested(q)
+		}
+	}
+}
+func (b *Broker) Accept(ctx context.Context, user, sid, id string, res Resolution, source, msg string) error {
+	r, changed, err := b.Store.accept(ctx, user, sid, id, res, source, msg)
+	if err != nil || !changed {
+		return err
+	}
+	b.mu.Lock()
+	hooks := append([]Hooks(nil), b.hooks...)
+	b.mu.Unlock()
+	for _, h := range hooks {
+		if h.OnResolved != nil {
+			h.OnResolved(r.PendingQuestion, r.Resolution)
+		}
+	}
+	return nil
 }

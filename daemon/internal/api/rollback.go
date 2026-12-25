@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"errors"
+	"github.com/arloor/tuka/daemon/internal/hitl"
 	"net/http"
 	"time"
 
@@ -36,7 +37,7 @@ func (s *Server) rollbackSession(w http.ResponseWriter, r *http.Request) {
 		stored, err = s.storedSession(r.Context(), user, id)
 		if err == nil {
 			for event := range stored.Events().All() {
-				if event.ID == input.EventID && event.Author == "user" && event.Content != nil && event.Actions.Compaction == nil {
+				if event.ID == input.EventID && event.Author == "user" && event.Content != nil && !hitl.IsControlInput(event.Content) && event.Actions.Compaction == nil {
 					valid = true
 					break
 				}

@@ -42,5 +42,15 @@ class SessionDrawerTest {
         rule.runOnIdle { state.value = state.value.withRemoteRun("a", false).withRemoteRun("b", true) }
         first.assertDoesNotExist()
         second.assertIsDisplayed()
+        rule.runOnIdle { state.value = state.value.copy(waitingSessionIds = setOf("a", "b")) }
+        val waitingA = rule.onNodeWithTag("agent.session.waiting.a", useUnmergedTree = true)
+        val waitingB = rule.onNodeWithTag("agent.session.waiting.b", useUnmergedTree = true)
+        waitingA.assertIsDisplayed() // parked, no active run
+        waitingB.assertIsDisplayed() // pending while a sibling tool is still running
+        second.assertDoesNotExist()
+        rule.runOnIdle { state.value = state.value.copy(waitingSessionIds = emptySet()) }
+        waitingA.assertDoesNotExist()
+        waitingB.assertDoesNotExist()
+        second.assertIsDisplayed()
     }
 }

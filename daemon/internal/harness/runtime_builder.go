@@ -487,7 +487,7 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 			// A successful Save is only a reservation until the merged response
 			// commits its ArtifactDelta. Neither early events nor interrupt repair
 			// may turn a provisional receipt into a plan card.
-			if ctx == nil || (t != nil && t.Name() == "write_artifact") {
+			if ctx == nil || (t != nil && t.Name() == "ask_user" && b.questions != nil && b.questions.Store != nil) || (t != nil && t.Name() == "write_artifact") {
 				return nil, nil
 			}
 			callID := strings.TrimSpace(ctx.FunctionCallID())

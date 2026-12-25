@@ -65,6 +65,14 @@ class AgentSseParserTest {
     }
 
     @Test
+    fun `pause terminates stream but not the task`() {
+        val source = Buffer().writeUtf8("event: done\ndata: {\"sessionId\":\"s\",\"status\":\"waiting_for_user\"}\n\n")
+        val packets = mutableListOf<AgentStreamPacket>()
+        readAgentSse(source, json, packets::add)
+        assertEquals(listOf(AgentStreamPacket.Done("s", waitingForUser = true)), packets)
+    }
+
+    @Test
     fun `plain done marker ends the stream`() {
         val source = Buffer().writeUtf8("data: [DONE]\n\n")
         val packets = mutableListOf<AgentStreamPacket>()

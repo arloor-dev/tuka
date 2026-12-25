@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/contracts"
+	"github.com/arloor/tuka/daemon/internal/hitl"
 	"github.com/arloor/tuka/daemon/internal/localsettings"
 	tukaruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
@@ -3030,5 +3031,22 @@ func TestLiveAccessRevokesExistingScopes(t *testing.T) {
 	active = false
 	if p.allowed(dm, "dm") || p.allowed(group, "two") {
 		t.Fatal("retired bot still has access")
+	}
+}
+
+func TestQuestionDeliveryRestoresOriginalThread(t *testing.T) {
+	out := &recordingOutbound{}
+	p := &Plugin{cfg: Config{AppID: "fixture", StrictAccess: true}, allowedGroups: map[string]struct{}{"chat": {}}, outboundChannel: out}
+	r := hitl.Record{PendingQuestion: hitl.PendingQuestion{UserID: "feishu:topic:chat:thread"}, Origin: hitl.Origin{Channel: "feishu", Account: "fixture", Chat: "chat", Thread: "thread", Message: "root-message", ChatType: "group", Peer: "sender"}}
+	text := "result"
+	if err := p.QuestionDelivery(t.Context(), r, &text); err != nil {
+		t.Fatal(err)
+	}
+	if len(out.sent) != 1 || out.sent[0].ChatID != "chat" || out.sent[0].ReplyMessageID != "root-message" {
+		t.Fatal("lost original destination")
+	}
+	delete(p.allowedGroups, "chat")
+	if err := p.QuestionDelivery(t.Context(), r, &text); err == nil || len(out.sent) != 1 {
+		t.Fatal("delivered after authorization revoked")
 	}
 }

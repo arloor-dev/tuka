@@ -129,6 +129,11 @@ export function AgentModelLogo({ model }: { model: AgentModel }) {
   return <DeepSeekLogo />;
 }
 
+export function SessionActivityLabel({ waiting, running }: { waiting: boolean; running: boolean }) {
+  if (waiting) return <small>待回复</small>;
+  return running ? <small>正在生成…</small> : null;
+}
+
 export const DEFAULT_PROJECT_LABEL = "默认工作区";
 
 export interface TukaProject {
@@ -417,6 +422,8 @@ export interface EarlyToolResult {
 }
 
 export interface SessionDetail {
+  lastRunError?: string;
+  questionContinuationStatus?: string;
   canCompact?: boolean;
   chatModel?: AgentChatModel | null;
   session: ChatSession | null;
@@ -925,6 +932,8 @@ export function extractSessionDetail(payload: unknown): SessionDetail {
   const chatModel = parseAgentChatModel(root?.chatModel ?? data?.chatModel);
   return {
     session,
+    questionContinuationStatus: firstString(asRecord(root?.questionContinuation ?? data?.questionContinuation), ["status"]) || undefined,
+    lastRunError: firstString(asRecord(root?.lastRunError ?? data?.lastRunError), ["message"]) || undefined,
     ...(chatModel ? { chatModel } : {}),
     canCompact: typeof canCompact === "boolean" ? canCompact : undefined,
     imageDimensions,

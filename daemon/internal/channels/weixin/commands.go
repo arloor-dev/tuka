@@ -71,11 +71,20 @@ func (p *Plugin) handleSlashCommand(ctx context.Context, acct weixinstate.Accoun
 
 func (p *Plugin) stopCommand(ctx context.Context, acct weixinstate.Account, peerUserID, contextToken string) error {
 	stopped := p.stopRun(acct.OwnerUserID)
+	if p.cfg.Questions != nil && p.cfg.Questions.Store != nil {
+		if cur, e := p.currentSession(ctx, acct); e == nil && cur != nil {
+			q, e := p.cfg.Questions.Cancel(ctx, acct.OwnerUserID, cur.ID())
+			if e != nil {
+				return e
+			}
+			stopped = q || stopped
+		}
+	}
 	if guard, ok := p.cfg.Sessions.(interface {
 		CancelRun(string, string, string) bool
-	}); ok && !stopped {
+	}); ok {
 		if current, err := p.currentSession(ctx, acct); err == nil && current != nil {
-			stopped = guard.CancelRun(p.cfg.AppName, acct.OwnerUserID, current.ID())
+			stopped = guard.CancelRun(p.cfg.AppName, acct.OwnerUserID, current.ID()) || stopped
 		}
 	}
 	if !stopped {

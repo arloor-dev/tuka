@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/arloor/tuka/daemon/internal/hitl"
 	"strings"
 	"time"
 
@@ -249,7 +250,7 @@ func (s *serializedSessionService) Rollback(ctx context.Context, app, user, id, 
 	cut := -1
 	for i := 0; i < events.Len(); i++ {
 		e := events.At(i)
-		if e.ID == eventID && e.Author == "user" && e.Content != nil && e.Actions.Compaction == nil {
+		if e.ID == eventID && e.Author == "user" && e.Content != nil && !hitl.IsControlInput(e.Content) && e.Actions.Compaction == nil {
 			cut = i
 			break
 		}

@@ -208,6 +208,7 @@ impl NotificationState {
                     return None;
                 }
             }
+            "run_finished" if payload["status"] == "waiting_for_user" => return None,
             "run_finished" if payload["source"] != "manual_compaction" => {
                 if let Some(notification) = notification_for_run_finished(sid, payload) {
                     self.questions.remove(sid);
@@ -492,6 +493,8 @@ mod tests {
                 Some(NotificationCommand::Show(_))
             ));
         }
+        // The initial SSE segment ended, but the pending card remains actionable.
+        assert_eq!(state.handle(&event("run_finished", json!({"sessionId":"s", "status":"waiting_for_user"}))), None);
         assert_eq!(state.handle(&resolved("a")), None);
         assert_eq!(
             state.handle(&resolved("b")),

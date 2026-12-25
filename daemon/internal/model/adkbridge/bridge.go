@@ -1207,6 +1207,10 @@ func (b *Bridge) BindDefault(ctx context.Context) context.Context {
 		return ctx
 	}
 	modelID, thinking := b.Defaults()
+	if origin, ok := hitl.TurnOrigin(ctx); ok && origin.Model == "" {
+		origin.Model, origin.Thinking = modelID, string(thinking.Level)
+		ctx = hitl.WithOrigin(ctx, origin)
+	}
 	if modelID != "" {
 		ctx = b.WithTurnModel(ctx, modelID, thinking.Level)
 	}

@@ -839,6 +839,7 @@ internal fun AgentSessionDrawer(
                                 session = session,
                                 active = session.id == uiState.activeSessionId,
                                 running = uiState.isSessionRunning(session.id),
+                                waiting = session.id in uiState.waitingSessionIds,
                                 animateSpinner = drawerVisible,
                                 onClick = { onSelect(session.id) },
                                 onRename = { onRename(session) },
@@ -1024,6 +1025,7 @@ private fun SessionRow(
     session: ChatSession,
     active: Boolean,
     running: Boolean,
+    waiting: Boolean,
     animateSpinner: Boolean,
     onClick: () -> Unit,
     onRename: () -> Unit,
@@ -1040,7 +1042,14 @@ private fun SessionRow(
             .padding(start = SpacingMd, end = SpacingXs, top = 6.dp, bottom = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (running) {
+        if (waiting) {
+            Text(
+                text = "待回复",
+                style = MaterialTheme.typography.labelSmall,
+                color = Primary,
+                modifier = Modifier.testTag("agent.session.waiting.${session.id}"),
+            )
+        } else if (running) {
             LoadingSpinner(
                 modifier = Modifier.size(16.dp).testTag("agent.session.running.${session.id}"),
                 color = Primary,
@@ -1055,7 +1064,7 @@ private fun SessionRow(
                 modifier = Modifier.size(16.dp),
             )
         }
-        if (running || session.starred) {
+        if (waiting || running || session.starred) {
             Spacer(modifier = Modifier.width(SpacingSm))
         }
         Row(

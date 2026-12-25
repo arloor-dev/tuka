@@ -722,6 +722,22 @@ func (p *Plugin) activeSessionIDForUser(userID string) string {
 
 func (p *Plugin) OnQuestionRequested(q hitl.PendingQuestion) {
 	msg := p.activeRunForSession(q.UserID, q.SessionID)
+	if p.cfg.Questions != nil && p.cfg.Questions.Store != nil {
+		r, err := p.cfg.Questions.Store.Lookup(context.Background(), q.UserID, q.SessionID, q.RequestID)
+		if err == nil {
+			if r.Origin.Channel == "feishu" {
+				notice := formatFeishuQuestionNotice(q)
+				go func() {
+					ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+					defer cancel()
+					if err := p.QuestionDelivery(ctx, r, &notice); err != nil {
+						p.cfg.Logger.Warn("deliver Feishu question", "session", q.SessionID)
+					}
+				}()
+			}
+			return
+		}
+	}
 	if msg == nil {
 		return
 	}
@@ -773,6 +789,12 @@ func (p *Plugin) tryAnswerPendingQuestion(eventContext context.Context, message 
 		return false, nil
 	}
 	scope := p.resolveScope(eventContext, message)
+	if st := p.cfg.Questions.Store; st != nil && message.MessageID != "" {
+		seen, err := st.SeenMessage(eventContext, "feishu:"+p.cfg.AppID, message.MessageID)
+		if seen || err != nil {
+			return true, err
+		}
+	}
 	sessionID := p.activeSessionIDForUser(scope.userID)
 	if sessionID == "" {
 		if current, err := p.currentSession(eventContext, scope); err == nil && current != nil {
@@ -782,7 +804,7 @@ func (p *Plugin) tryAnswerPendingQuestion(eventContext context.Context, message 
 	if sessionID == "" || p.cfg.Questions.PendingForSession(scope.userID, sessionID) == nil {
 		return false, nil
 	}
-	_, res, err := p.cfg.Questions.AnswerByText(scope.userID, sessionID, content)
+	_, res, err := p.cfg.Questions.AnswerMessage(eventContext, scope.userID, sessionID, content, "feishu:"+p.cfg.AppID, message.MessageID, hitl.Origin{Channel: "feishu", Account: p.cfg.AppID, Peer: message.UserID, Chat: message.ChatID, Thread: scope.threadID})
 	if err != nil {
 		if errors.Is(err, hitl.ErrNotFound) {
 			return false, nil
@@ -832,15 +854,24 @@ func (p *Plugin) stopCurrentRun(eventContext context.Context, message *channelty
 	defer cancel()
 	scope := p.resolveScope(ctx, message)
 	stopped := p.stopRun(scope.userID)
+	if p.cfg.Questions != nil && p.cfg.Questions.Store != nil {
+		if cur, e := p.currentSession(ctx, scope); e == nil && cur != nil {
+			q, e := p.cfg.Questions.Cancel(ctx, scope.userID, cur.ID())
+			if e != nil {
+				return e
+			}
+			stopped = q || stopped
+		}
+	}
 	if guard, ok := p.cfg.Sessions.(interface {
 		CancelRun(string, string, string) bool
-	}); ok && !stopped {
+	}); ok {
 		current, err := p.currentSession(ctx, scope)
 		if err != nil {
 			return p.sendNotice(ctx, message, "读取当前会话失败，请稍后重试。")
 		}
 		if current != nil {
-			stopped = guard.CancelRun(p.cfg.AppName, scope.userID, current.ID())
+			stopped = guard.CancelRun(p.cfg.AppName, scope.userID, current.ID()) || stopped
 		}
 	}
 	if !stopped {
@@ -1018,6 +1049,10 @@ func (p *Plugin) runAgent(ctx context.Context, scope conversationScope, message 
 	var titleDone <-chan struct{}
 	if isNew && prepersisted && runtime.TitleGenerator != nil && visibleRuneCount(content) >= titleGenerationMinRunes {
 		titleDone = p.startAsyncTitleRewrite(ctx, scope.userID, sessionID, initialTitle, runtime.TitleGenerator, content)
+	}
+	turn.Context = hitl.WithOrigin(turn.Context, hitl.Origin{Channel: "feishu", Provider: modelName, Account: p.cfg.AppID, Peer: message.UserID, Chat: message.ChatID, ChatType: message.ChatType, Thread: scope.threadID, Message: message.MessageID})
+	if blocked, err := p.cfg.Questions.Blocked(ctx, scope.userID, sessionID); err != nil || blocked {
+		return errors.New("请先处理当前提问")
 	}
 	runErr = p.streamAgent(turn, runtime, modelName, scope.userID, sessionSourceFeishu, prompt, imageParts, responses, options...)
 	if runErr == nil {
@@ -1280,6 +1315,7 @@ func (p *Plugin) streamAgent(turn *tukaruntime.ChannelRun, runtime ModelRuntime,
 	events := runtime.Runner.Run(ctx, userID, sessionID, input, agent.RunConfig{
 		StreamingMode: agent.StreamingModeSSE, MaxLLMCalls: defaultMainTurnMaxLLMCalls,
 	}, runOptions...)
+	var parked bool
 	var delivered bool
 	streamedResponses := make(map[string]bool)
 	var streamErr error
@@ -1289,6 +1325,11 @@ func (p *Plugin) streamAgent(turn *tukaruntime.ChannelRun, runtime ModelRuntime,
 		}
 		if event == nil {
 			continue
+		}
+		if pending, err := p.cfg.Questions.Park(ctx, userID, sessionID, event); err != nil {
+			return err
+		} else if pending {
+			parked = true
 		}
 		if appendLive != nil {
 			appendLive(event)
@@ -1336,7 +1377,7 @@ func (p *Plugin) streamAgent(turn *tukaruntime.ChannelRun, runtime ModelRuntime,
 	if streamErr != nil {
 		return streamErr
 	}
-	if delivered || responses == nil {
+	if parked || delivered || responses == nil {
 		return nil
 	}
 	return responses.Append(ctx, "Agent 已完成处理，但没有生成文本回复。")
@@ -2087,4 +2128,20 @@ func (l slogAdapter) Info(context.Context, ...interface{})        {}
 func (l slogAdapter) Warn(_ context.Context, args ...interface{}) { l.logger.Warn(fmt.Sprint(args...)) }
 func (l slogAdapter) Error(_ context.Context, args ...interface{}) {
 	l.logger.Error(fmt.Sprint(args...))
+}
+
+func (p *Plugin) QuestionDelivery(ctx context.Context, r hitl.Record, text *string) error {
+	o := r.Origin
+	if o.Channel != "feishu" || o.Account != p.cfg.AppID || o.Chat == "" || o.Message == "" {
+		return errors.New("invalid Feishu question target")
+	}
+	msg := &channeltypes.NormalizedMessage{UserID: o.Peer, ChatType: o.ChatType, ChatID: o.Chat, MessageID: o.Message, RawEvent: cardActionThreadContext{threadID: o.Thread}}
+	scope := p.resolveScope(ctx, msg)
+	if scope.userID != r.UserID || !p.allowed(scope, o.Chat) {
+		return errors.New("Feishu question target no longer authorized")
+	}
+	if text == nil {
+		return nil
+	}
+	return p.sendNotice(ctx, msg, *text)
 }
