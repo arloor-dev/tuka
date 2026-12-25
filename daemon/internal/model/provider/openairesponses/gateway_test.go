@@ -352,3 +352,120 @@ func TestGatewaySummaryNegotiation(t *testing.T) {
 		})
 	}
 }
+
+func TestThirdPartyPromptCacheKeyNegotiation(t *testing.T) {
+	var attempts []string
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		var req struct {
+			Model          string
+			PromptCacheKey string `json:"prompt_cache_key"`
+			Include        []string
+			Input          json.RawMessage
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(req.Input), "replayed-signature") {
+			t.Fatal("retry dropped historical signature")
+		}
+		attempts = append(attempts, fmt.Sprintf("%s:%s:%d", req.Model, req.PromptCacheKey, len(req.Include)))
+		w := httptest.NewRecorder()
+		switch {
+		case req.Model == "supported":
+			w.Header().Set("Content-Type", "text/event-stream")
+			emitSSE(t, w, "response.completed", map[string]any{"response": map[string]any{"status": "completed", "output": []any{}}})
+		case req.Model == "volcengine" && req.PromptCacheKey != "":
+			http.Error(w, `{"error":{"code":"InvalidParameter","message":"unknown field \"prompt_cache_key\""}}`, 400)
+		case req.Model == "fastapi" && (len(req.Include) > 0 || req.PromptCacheKey != ""):
+			var detail []map[string]any
+			if len(req.Include) > 0 {
+				detail = append(detail, map[string]any{"type": "extra_forbidden", "loc": []any{"body", "include"}})
+			}
+			if req.PromptCacheKey != "" {
+				detail = append(detail, map[string]any{"type": "extra_forbidden", "loc": []any{"body", "prompt_cache_key"}})
+			}
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_ = json.NewEncoder(w).Encode(map[string]any{"detail": detail})
+		case req.Model == "other":
+			http.Error(w, `{"error":{"param":"reasoning.effort","code":"unsupported_value","message":"unsupported effort"}}`, 400)
+		case req.Model == "reject":
+			http.Error(w, `{"error":{"param":"prompt_cache_key","code":"unknown_parameter","message":"Unknown parameter: 'prompt_cache_key'."}}`, 400)
+		default:
+			w.Header().Set("Content-Type", "text/event-stream")
+			emitSSE(t, w, "response.completed", map[string]any{"response": map[string]any{"status": "completed", "output": []any{}}})
+		}
+		return w.Result(), nil
+	})}
+	p := ThirdPartyResponsesProfile(testConnection)
+	b := mustBackend(t, Config{Profile: &p, BaseURL: "https://gateway.invalid/v1", Model: "supported", HTTPClient: client, APIKey: func(context.Context) (string, error) { return "fixture", nil }})
+	for _, id := range []string{"supported", "volcengine", "volcengine", "fastapi", "fastapi", "other", "reject"} {
+		req := model.Request{
+			Model:          id,
+			PromptCacheKey: "sess-key",
+			Thinking:       model.ThinkingRequest{PreserveItems: true},
+			Messages: []model.Message{
+				{Role: "assistant", ReplayProvider: p.ID, RawItems: json.RawMessage(`[{"type":"reasoning","encrypted_content":"replayed-signature"}]`)},
+				{Role: "user", Content: "continue"},
+			},
+		}
+		stream, err := b.Stream(t.Context(), req)
+		wantOK := id == "supported" || id == "volcengine" || id == "fastapi"
+		if (err == nil) != wantOK {
+			t.Fatalf("model=%s error=%v", id, err)
+		}
+		if err == nil {
+			for _, err := range stream {
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+	want := []string{
+		"supported:sess-key:1",
+		"volcengine:sess-key:1", "volcengine::1", "volcengine::1",
+		"fastapi:sess-key:1", "fastapi:sess-key:0", "fastapi::0", "fastapi::0",
+		"other:sess-key:1",
+		"reject:sess-key:1", "reject::1",
+	}
+	if !slices.Equal(attempts, want) {
+		t.Fatalf("attempts=%q want=%q", attempts, want)
+	}
+
+	// OpenCode Go uses its dedicated x-opencode-session header and must still omit body prompt_cache_key.
+	oc := OpenCodeGoProfile()
+	ocBackend := mustBackend(t, Config{Profile: &oc, APIKey: func(context.Context) (string, error) { return "fixture", nil }})
+	wire, err := ocBackend.toWireRequest(model.Request{
+		Model:          OpenCodeGoModel,
+		PromptCacheKey: "sess-key",
+		Messages:       []model.Message{{Role: "user", Content: "hello"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wire.PromptCacheKey.Value != "" {
+		t.Fatalf("opencode-go sent prompt_cache_key = %q", wire.PromptCacheKey.Value)
+	}
+}
+
+func TestRejectsPromptCacheKey(t *testing.T) {
+	for _, tc := range []struct {
+		body   string
+		reject bool
+	}{
+		{`{"error":{"message":"Unknown parameter: 'prompt_cache_key'."}}`, true},
+		{`{"error":{"code":"InvalidParameter","message":"unknown field \"prompt_cache_key\""}}`, true},
+		{`{"error":{"param":"prompt_cache_key","code":"unsupported_parameter"}}`, true},
+		{`{"error":{"param":"prompt_cache_key","code":"unknown_field"}}`, true},
+		{`{"detail":[{"type":"extra_forbidden","loc":["body","prompt_cache_key"]}]}`, true},
+		{`{"detail":[{"type":"extra_forbidden","loc":["body","include"]},{"type":"extra_forbidden","loc":["body","prompt_cache_key"]}]}`, true},
+		{`{"error":{"message":"Invalid prompt_cache_key format"}}`, false},
+		{`{"error":{"param":"input","message":"Unsupported 'prompt_cache_key' in input message"}}`, false},
+		{`{"error":{"message":"Invalid request"}}`, false},
+		{`{"detail":[{"type":"extra_forbidden","loc":["body","tools",0,"prompt_cache_key"]}]}`, false},
+	} {
+		if rejectsGatewayParameter([]byte(tc.body), "prompt_cache_key") != tc.reject {
+			t.Errorf("wrong prompt_cache_key negotiation for %s", tc.body)
+		}
+	}
+}
