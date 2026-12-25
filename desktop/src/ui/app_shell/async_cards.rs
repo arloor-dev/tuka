@@ -211,6 +211,36 @@ impl TukaApp {
         (command, cwd)
     }
 
+    pub(super) fn open_async_task_shots(&mut self, cx: &mut Context<Self>) {
+        let Some((sid, epoch, remote_id, items)) = self.task_cards.as_ref().and_then(|e| {
+            let c = e.read(cx);
+            if c.generation != c.api.generation() || c.output.shots.is_empty() {
+                return None;
+            }
+            let items = c
+                .output
+                .shots
+                .iter()
+                .enumerate()
+                .map(|(i, path)| ImagePreviewItem {
+                    key: path.clone(),
+                    source: c.api.authenticated_workspace_file_url(path).into(),
+                    title: format!("后台任务截图 {}", i + 1),
+                    open_target: None,
+                })
+                .collect();
+            Some((c.sid.clone(), c.epoch, c.api.remote_id(), items))
+        }) else {
+            return;
+        };
+        if self.current_vm.session_id == sid
+            && self.view_epoch == epoch
+            && self.api.remote_id() == remote_id
+        {
+            self.open_image_viewer(items, 0, ImageGallerySource::Subagent, cx);
+        }
+    }
+
     pub(super) fn sync_inspected_async_task(&mut self, cx: &mut Context<Self>) {
         let desired = self.active_async_task_id_for(&self.current_vm.session_id);
         if let Some(cards) = self.task_cards.clone() {
@@ -568,7 +598,6 @@ impl TukaApp {
         let cards_for_copy_out = cards_entity.clone();
         let cards_for_copy_err = cards_entity.clone();
         let cards_for_copy_sum = cards_entity.clone();
-        let cards_for_shots = cards_entity.clone();
         let stop_id = row.task_id.clone();
 
         // ---- Pinned Header ----
@@ -1259,9 +1288,9 @@ impl TukaApp {
                                 .secondary()
                                 .xsmall()
                                 .label("查看大图")
-                                .on_click(move |_, _, cx| {
-                                    cards_for_shots.update(cx, |c, cx| c.open_shots(cx));
-                                }),
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_async_task_shots(cx);
+                                })),
                         ),
                 );
             }
@@ -1795,35 +1824,6 @@ impl Cards {
         })
         .detach();
     }
-
-    fn open_shots(&self, cx: &mut Context<Self>) {
-        if self.generation != self.api.generation() || self.output.shots.is_empty() {
-            return;
-        }
-        let items = self
-            .output
-            .shots
-            .iter()
-            .enumerate()
-            .map(|(i, path)| ImagePreviewItem {
-                key: path.clone(),
-                source: self.api.authenticated_workspace_file_url(path).into(),
-                title: format!("后台任务截图 {}", i + 1),
-                open_target: None,
-            })
-            .collect();
-        let sid = self.sid.clone();
-        let epoch = self.epoch;
-        let remote_id = self.api.remote_id();
-        let _ = self.owner.update(cx, |app, cx| {
-            if app.current_vm.session_id == sid
-                && app.view_epoch == epoch
-                && app.api.remote_id() == remote_id
-            {
-                app.open_image_viewer(items, 0, ImageGallerySource::Subagent, cx);
-            }
-        });
-    }
 }
 
 impl Render for Cards {
@@ -1856,6 +1856,7 @@ impl Render for Cards {
             None
         };
 
+        let owner = self.owner.clone();
         #[allow(unused_mut)]
         let mut banner = h_flex()
             .id("background-tasks-banner")
@@ -1874,11 +1875,13 @@ impl Render for Cards {
             .bg(composer_shell_bg(is_dark))
             .cursor_pointer()
             .hover(|s| s.bg(theme.secondary.opacity(0.85)))
-            .on_click(cx.listener(|this, _, _, cx| {
-                let _ = this.owner.update(cx, |app, cx| {
+            .on_click(move |_, _, cx| {
+                // Invoke on `TukaApp` without holding a mutable borrow on `Entity<Cards>`,
+                // because `open_overview` refreshes `self.task_cards`.
+                let _ = owner.update(cx, |app, cx| {
                     app.open_overview(cx);
                 });
-            }))
+            })
             .child(
                 h_flex()
                     .flex_1()
