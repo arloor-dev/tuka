@@ -28,6 +28,10 @@ const (
 	ErrInternal              ErrorCode = "internal"
 )
 
+const (
+	ErrorDetailUserMessage = "user_message"
+)
+
 // Error is safe to return across the model boundary. Cause is deliberately
 // excluded from JSON and Error() so a credential resolver cannot accidentally
 // expose secret material through ordinary logs or API responses.

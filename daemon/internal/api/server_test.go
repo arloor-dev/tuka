@@ -409,6 +409,19 @@ func TestClassifyErrorDescribesRetryableTruncatedStream(t *testing.T) {
 	}
 }
 
+func TestClassifyErrorPreservesUserFacingProviderMessage(t *testing.T) {
+	wantMsg := "已达到 ChatGPT 订阅共享用量上限，请前往 ChatGPT 设置（chatgpt.com/settings/usage）查看或调整每周限额"
+	view := classifyError(&contracts.Error{
+		Code:      contracts.ErrRateLimited,
+		Message:   "OpenAI status 429: " + wantMsg,
+		Retryable: false,
+		Details:   map[string]any{contracts.ErrorDetailUserMessage: wantMsg},
+	})
+	if view.Code != "rate_limited" || view.Retryable || view.Message != wantMsg {
+		t.Fatalf("view = %#v", view)
+	}
+}
+
 func newTestLocalMedia(t *testing.T) *localmedia.Store {
 	t.Helper()
 	db, err := sql.Open(sqlite.DriverName, "file:"+filepath.ToSlash(filepath.Join(t.TempDir(), "media.db")))

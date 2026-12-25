@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/arloor/tuka/daemon/internal/contracts"
 	"github.com/arloor/tuka/daemon/internal/hitl"
 	"github.com/arloor/tuka/daemon/internal/mcpclient"
 	"github.com/arloor/tuka/daemon/internal/model"
@@ -125,6 +126,7 @@ func (s *Server) continueQuestion(parent context.Context, old hitl.Record) (bool
 		return false, err
 	}
 	ev, err := r.Evidence(stored.Events())
+	doneObserve := func() {}
 	review := func(reason string) (bool, error) {
 		if ctx.Err() != nil {
 			return false, ctx.Err()
@@ -133,6 +135,7 @@ func (s *Server) continueQuestion(parent context.Context, old hitl.Record) (bool
 			reason += ":" + strings.Join(ev.Unfinished, ", ")
 		}
 		err := b.Store.Transition(ctx, r, hitl.NeedsReview, reason)
+		doneObserve()
 		if err == nil && s.cfg.Events != nil {
 			r.Reason = reason
 			s.cfg.Events.PublishForUser(r.UserID, "run_finished", map[string]any{"sessionId": r.SessionID, "status": "needs_review", "requestId": r.RequestID, "reasonCode": reason, "error": ErrorView{Code: "question_needs_review", Message: reviewMessage(r)}})
@@ -255,21 +258,53 @@ func (s *Server) continueQuestion(parent context.Context, old hitl.Record) (bool
 		}
 	}
 	observe, unregister := s.ObserveExternalRun(r.UserID, r.SessionID, cancel)
-	defer unregister()
-	notify := func(name, status string) {
+	doneObserve = sync.OnceFunc(unregister)
+	defer doneObserve()
+	notify := func(name, status string, errView *ErrorView) {
 		if s.cfg.Events != nil {
 			payload := map[string]any{"sessionId": r.SessionID, "source": r.Origin.Channel, "status": status, "requestId": r.RequestID}
 			if side := extractSideChatInfo(stored); side != nil {
 				payload["parentSessionId"] = side.ParentSessionID
 			}
+			if errView != nil {
+				payload["error"] = errView
+			}
 			s.cfg.Events.PublishForUser(r.UserID, name, payload)
 		}
 	}
-	notify("run_started", "running")
+	notify("run_started", "running", nil)
 	var answer string
 	var paused bool
 	for e, err := range mr.Runner.Run(ctx, r.UserID, r.SessionID, r.Input(), agent.RunConfig{StreamingMode: agent.StreamingModeSSE, MaxLLMCalls: defaultMainTurnMaxLLMCalls}, runner.WithYieldUserMessage()) {
 		if err != nil {
+			if ctx.Err() != nil {
+				return false, ctx.Err()
+			}
+			view := classifyError(err)
+			s.cfg.Logger.ErrorContext(ctx, "Resumed question run failed",
+				"session_id", r.SessionID,
+				"request_id", r.RequestID,
+				"phase", r.Phase,
+				"error_code", view.Code,
+				"retryable", view.Retryable,
+				"error", err,
+			)
+			if r.Phase == hitl.Delivered {
+				s.closeInterruptedToolCalls(ctx, r.UserID, r.SessionID)
+				if transErr := b.Store.Transition(ctx, r, hitl.Closed, "run_failed"); transErr != nil {
+					return false, transErr
+				}
+				if view.Code == string(contracts.ErrCancelled) {
+					s.runs.clearLastError(r.UserID, r.SessionID)
+					doneObserve()
+					notify("run_finished", "cancelled", nil)
+				} else {
+					s.runs.setLastError(r.UserID, r.SessionID, view)
+					doneObserve()
+					notify("run_finished", "error", &view)
+				}
+				return false, nil
+			}
 			return review("resume_failed")
 		}
 		if e == nil {
@@ -313,11 +348,13 @@ func (s *Server) continueQuestion(parent context.Context, old hitl.Record) (bool
 	if err = b.Store.Transition(ctx, r, hitl.Closed, ""); err != nil {
 		return false, err
 	}
+	s.runs.clearLastError(r.UserID, r.SessionID)
+	doneObserve()
 	status := "completed"
 	if paused {
 		status = hitl.WaitingForUser
 	}
-	notify("run_finished", status)
+	notify("run_finished", status, nil)
 	return false, nil
 }
 
@@ -358,7 +395,16 @@ func (s *Server) addContinuation(ctx context.Context, payload map[string]any, us
 
 func reviewMessage(r hitl.Record) string {
 	code, unfinished, _ := strings.Cut(r.Reason, ":")
-	reason := map[string]string{"channel_delivery_unknown": "无法确认结果是否已送达原聊天，不会重复发送。", "workspace_unavailable": "原工作区不可用。", "channel_unavailable": "原聊天连接或权限已变更。", "model_unavailable": "原模型不可用。", "checkpoint_incomplete": "提问时并行执行的操作未能确认完成。", "execution_interrupted": "执行已中断，后续操作可能已生效。"}[code]
+	reason := map[string]string{
+		"channel_delivery_unknown": "无法确认结果是否已送达原聊天，不会重复发送。",
+		"workspace_unavailable":    "原工作区不可用。",
+		"channel_unavailable":      "原聊天连接或权限已变更。",
+		"model_unavailable":        "原模型不可用。",
+		"checkpoint_incomplete":    "提问时并行执行的操作未能确认完成。",
+		"execution_interrupted":    "执行已中断，后续操作可能已生效。",
+		"resume_failed":            "恢复执行时发生错误，未能确认答复已送达模型。",
+		"answer_not_delivered":     "未能确认答复已送达模型。",
+	}[code]
 	if reason == "" {
 		reason = "无法确认执行进度。"
 	}

@@ -536,6 +536,7 @@ func (b *Backend) Stream(ctx context.Context, req tukamodel.Request) (tukamodel.
 			stop()
 			code, retryable := classifyStatus(response.StatusCode)
 			message := sanitize(raw, key)
+			var details map[string]any
 			if b.profile.ThirdParty {
 				b.logger().WarnContext(requestCtx, "third-party Responses HTTP error",
 					"provider", b.profile.ID,
@@ -556,6 +557,7 @@ func (b *Backend) Stream(ctx context.Context, req tukamodel.Request) (tukamodel.
 					code = siwcCode
 					retryable = siwcRetryable
 					message = siwcMsg
+					details = map[string]any{contracts.ErrorDetailUserMessage: siwcMsg}
 				}
 			}
 			if b.profile.ThirdParty {
@@ -576,6 +578,7 @@ func (b *Backend) Stream(ctx context.Context, req tukamodel.Request) (tukamodel.
 				Message:    fmt.Sprintf("%s status %d: %s", provider, response.StatusCode, message),
 				Retryable:  retryable,
 				RetryAfter: providerhttp.ParseRetryAfter(response.Header.Get("Retry-After"), time.Now()),
+				Details:    details,
 			}
 		}
 		if contentType := response.Header.Get("Content-Type"); contentType != "" {
@@ -662,7 +665,11 @@ func classifySIWCError(raw []byte) (contracts.ErrorCode, string, bool, bool) {
 	if code == "" {
 		code = strings.ToLower(strings.TrimSpace(body.Code))
 	}
-	switch code {
+	return classifySIWCErrorCode(code)
+}
+
+func classifySIWCErrorCode(code string) (contracts.ErrorCode, string, bool, bool) {
+	switch strings.ToLower(strings.TrimSpace(code)) {
 	case "subscription_sharing_usage_limit_exceeded":
 		return contracts.ErrRateLimited, "已达到 ChatGPT 订阅共享用量上限，请前往 ChatGPT 设置（chatgpt.com/settings/usage）查看或调整每周限额", false, true
 	case "subscription_sharing_user_not_eligible", "subscription_sharing_v2_user_not_eligible":
@@ -2500,6 +2507,15 @@ func (b *Backend) decodeWithNotices(ctx context.Context, cancel context.CancelFu
 				} else {
 					message += ": provider omitted error details"
 				}
+				if siwcCode, siwcMsg, siwcRetryable, matched := classifySIWCErrorCode(string(payload.Response.Error.Code)); matched {
+					yield(tukamodel.StreamEvent{}, &contracts.Error{
+						Code:      siwcCode,
+						Message:   siwcMsg,
+						Retryable: siwcRetryable,
+						Details:   map[string]any{contracts.ErrorDetailUserMessage: siwcMsg},
+					})
+					return
+				}
 				failProvider(classifyEventCode(payload.Response.Error), message)
 				return
 			case "error":
@@ -2526,6 +2542,15 @@ func (b *Backend) decodeWithNotices(ctx context.Context, cancel context.CancelFu
 					message += ": " + safeDetail
 				} else {
 					message += ": provider omitted error details"
+				}
+				if siwcCode, siwcMsg, siwcRetryable, matched := classifySIWCErrorCode(code); matched {
+					yield(tukamodel.StreamEvent{}, &contracts.Error{
+						Code:      siwcCode,
+						Message:   siwcMsg,
+						Retryable: siwcRetryable,
+						Details:   map[string]any{contracts.ErrorDetailUserMessage: siwcMsg},
+					})
+					return
 				}
 				failProvider(classifyErrorCode(code), message)
 				return
