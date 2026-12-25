@@ -134,6 +134,7 @@ impl TukaApp {
                 return;
             }
             let mut changed = this.right_wb.overview_open
+                || this.is_async_tasks_tab_active()
                 || this.active_async_task_id_for(&cards.sid).is_some();
             for task in &cards.rows {
                 changed |= this.current_vm.apply_background_status(task);
@@ -174,6 +175,13 @@ impl TukaApp {
                     .filter(|t| t.finished_at.is_none())
                     .count()
             })
+            .unwrap_or(0)
+    }
+
+    pub(super) fn total_async_task_count(&self, cx: &App) -> usize {
+        self.task_cards
+            .as_ref()
+            .map(|e| e.read(cx).rows.len())
             .unwrap_or(0)
     }
 
@@ -299,10 +307,14 @@ impl TukaApp {
                         }),
                 )
                 .child(
-                    div()
-                        .text_xs()
-                        .text_color(quiet)
-                        .child(format!("共 {total_count} 项")),
+                    Button::new("ov-async-open-list")
+                        .ghost()
+                        .xsmall()
+                        .tooltip("在右侧工作台查看后台任务列表")
+                        .label(format!("共 {total_count} 项"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_async_tasks_tab(cx);
+                        })),
                 ),
         );
 
@@ -530,19 +542,516 @@ impl TukaApp {
         )
     }
 
+    pub(super) fn render_workbench_async_tasks_tab(
+        &mut self,
+        tab_id: &str,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let cards_entity = self.async_cards(cx);
+        let theme = cx.theme();
+        let is_dark = self.is_dark;
+        let quiet = quiet_text(is_dark);
+        let card_border = subtle_card_border(is_dark);
+        let hover_bg = theme.accent.opacity(0.65);
+
+        let (rows, pending, has_error) = match cards_entity.as_ref() {
+            Some(entity) => {
+                let cards = entity.read(cx);
+                (cards.rows.clone(), cards.pending, cards.error)
+            }
+            None => (Vec::new(), false, false),
+        };
+        let active_count = rows.iter().filter(|t| t.finished_at.is_none()).count();
+        let total_count = rows.len();
+
+        let cards_for_refresh = cards_entity.clone();
+        let toolbar = h_flex()
+            .h(px(36.))
+            .px_3()
+            .flex_shrink_0()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .border_b_1()
+            .border_color(theme.border.opacity(0.75))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(theme.foreground)
+                            .truncate()
+                            .child(if total_count > 0 {
+                                format!("后台任务（{total_count}）")
+                            } else {
+                                "后台任务".to_string()
+                            }),
+                    )
+                    .when(active_count > 0, |el| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .px_1p5()
+                                .py_px()
+                                .rounded_full()
+                                .bg(theme.primary.opacity(0.12))
+                                .text_xs()
+                                .font_medium()
+                                .text_color(theme.primary)
+                                .child(format!("{active_count} 进行中")),
+                        )
+                    })
+                    .when(pending, |el| el.child(Spinner::new().xsmall())),
+            )
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_1()
+                    .when_some(cards_for_refresh, |el, cards_ref| {
+                        el.child(
+                            Button::new(named_id(format!("wb-async-list-refresh:{tab_id}")))
+                                .ghost()
+                                .xsmall()
+                                .disabled(pending)
+                                .tooltip("刷新后台任务")
+                                .icon(Icon::new(IconName::RefreshCw).xsmall())
+                                .on_click(move |_, _, cx| {
+                                    cards_ref.update(cx, |c, cx| c.refresh(cx));
+                                }),
+                        )
+                    }),
+            );
+
+        let mut list_content = v_flex().w_full().gap_2();
+
+        if has_error
+            && let Some(cards_dismiss) = cards_entity.clone()
+        {
+            list_content = list_content.child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_1p5()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded(px(8.))
+                    .bg(theme.danger.opacity(0.10))
+                    .text_xs()
+                    .text_color(theme.danger)
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(Icon::new(IconName::CircleAlert).xsmall())
+                            .child("停止任务失败，请重试"),
+                    )
+                    .child(
+                        Button::new(named_id(format!("wb-async-list-err-dismiss:{tab_id}")))
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(IconName::X).xsmall())
+                            .on_click(move |_, _, cx| {
+                                cards_dismiss.update(cx, |c, cx| {
+                                    c.error = false;
+                                    cx.notify();
+                                });
+                            }),
+                    ),
+            );
+        }
+
+        if cards_entity.is_none() {
+            list_content = list_content.child(
+                v_flex()
+                    .p_4()
+                    .gap_2()
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(card_border)
+                    .bg(theme.popover)
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                Icon::new(IconName::Clock)
+                                    .xsmall()
+                                    .text_color(theme.muted_foreground),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(theme.foreground)
+                                    .child("后台任务服务当前不可用"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("连接服务并进入会话后，可在此查看后台运行的命令与子代理任务。"),
+                    ),
+            );
+        } else if rows.is_empty() {
+            if pending {
+                list_content = list_content.child(
+                    h_flex()
+                        .p_4()
+                        .gap_2()
+                        .items_center()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(Spinner::new().small())
+                        .child("正在加载后台任务…"),
+                );
+            } else {
+                list_content = list_content.child(
+                    v_flex()
+                        .p_4()
+                        .gap_2()
+                        .rounded(px(12.))
+                        .border_1()
+                        .border_color(card_border)
+                        .bg(theme.popover)
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    Icon::new(IconName::Clock)
+                                        .xsmall()
+                                        .text_color(theme.muted_foreground),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(theme.foreground)
+                                        .child("当前会话暂无后台任务"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("当 Agent 在后台运行终端命令或子代理任务时，会在此处实时展示进度与输出。"),
+                        ),
+                );
+            }
+        } else {
+            let cards_for_stop = cards_entity.clone();
+            for (idx, row) in rows.iter().enumerate() {
+                let sid = row.session_id.clone();
+                let tid = row.task_id.clone();
+                let stop_id = tid.clone();
+                let tab_id_click = tab_id.to_string();
+                let short_id = tid.get(..6).unwrap_or(&tid).to_string();
+                let is_active = row.finished_at.is_none();
+                let (tool_title, tool_icon) = async_tool_display(&row.tool);
+                let (badge_bg, badge_fg) = status_badge_colors(&row.status, theme);
+                let (cmd, cwd) = self.resolve_async_task_command_and_cwd(row);
+                let subtitle = if !cmd.is_empty() {
+                    clean_shell_preview(&cmd).chars().take(120).collect::<String>()
+                } else if !row.action.trim().is_empty() {
+                    row.action.trim().chars().take(120).collect::<String>()
+                } else if !row.summary.trim().is_empty() {
+                    row.summary.trim().chars().take(120).collect::<String>()
+                } else if !cwd.is_empty() {
+                    abbreviate_home(&cwd)
+                } else {
+                    String::new()
+                };
+                let stream_meta =
+                    if row.tool == "shell" && (row.stdout_bytes > 0 || row.stderr_bytes > 0) {
+                        let mut parts = Vec::new();
+                        if row.stdout_bytes > 0 {
+                            parts.push(format!("out {}", format_stream_bytes(row.stdout_bytes)));
+                        }
+                        if row.stderr_bytes > 0 {
+                            parts.push(format!("err {}", format_stream_bytes(row.stderr_bytes)));
+                        }
+                        parts.join(" · ")
+                    } else {
+                        String::new()
+                    };
+                let cards_stop = cards_for_stop.clone();
+
+                let mut item = v_flex()
+                    .id(named_id(format!("wb-async-list-row:{tab_id}:{idx}")))
+                    .role(Role::Button)
+                    .cursor_pointer()
+                    .w_full()
+                    .px_2p5()
+                    .py_2()
+                    .gap_1()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(card_border.opacity(0.65))
+                    .bg(theme.popover.opacity(0.65))
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_async_task_from_list_tab(
+                            &tab_id_click,
+                            sid.clone(),
+                            tid.clone(),
+                            cx,
+                        );
+                    }))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(if is_active {
+                                        Spinner::new()
+                                            .xsmall()
+                                            .color(theme.primary)
+                                            .into_any_element()
+                                    } else {
+                                        Icon::new(tool_icon)
+                                            .xsmall()
+                                            .text_color(theme.muted_foreground)
+                                            .into_any_element()
+                                    })
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(theme.foreground)
+                                            .truncate()
+                                            .child(tool_title.to_string()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px_1()
+                                            .rounded_sm()
+                                            .bg(subtle_pill_bg(is_dark))
+                                            .font_family(theme.mono_font_family.clone())
+                                            .text_xs()
+                                            .text_color(quiet)
+                                            .child(format!("#{short_id}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px_1p5()
+                                            .py_px()
+                                            .rounded_full()
+                                            .bg(badge_bg)
+                                            .text_xs()
+                                            .font_medium()
+                                            .text_color(badge_fg)
+                                            .child(row.label()),
+                                    )
+                                    .when_some(row.exit_code, |el, code| {
+                                        let ok = code == 0;
+                                        el.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px_1()
+                                                .rounded_sm()
+                                                .bg(if ok {
+                                                    theme.success.opacity(0.14)
+                                                } else {
+                                                    theme.danger.opacity(0.14)
+                                                })
+                                                .font_family(theme.mono_font_family.clone())
+                                                .text_xs()
+                                                .text_color(if ok {
+                                                    theme.success
+                                                } else {
+                                                    theme.danger
+                                                })
+                                                .child(format!("exit {code}")),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .gap_1()
+                                    .when(is_active, |el| {
+                                        el.when_some(cards_stop, |el, cards_ref| {
+                                            el.child(
+                                                Button::new(named_id(format!(
+                                                    "wb-async-list-stop:{tab_id}:{idx}"
+                                                )))
+                                                .ghost()
+                                                .xsmall()
+                                                .tooltip("停止任务")
+                                                .icon(Icon::new(IconName::Square).xsmall())
+                                                .disabled(row.status == "cancelling")
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                })
+                                                .on_click(move |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                    cards_ref.update(cx, |c, cx| {
+                                                        c.stop(stop_id.clone(), cx);
+                                                    });
+                                                }),
+                                            )
+                                        })
+                                    })
+                                    .child(
+                                        Icon::new(IconName::ChevronRight)
+                                            .xsmall()
+                                            .text_color(theme.muted_foreground.opacity(0.65)),
+                                    ),
+                            ),
+                    );
+
+                if !subtitle.is_empty()
+                    || !stream_meta.is_empty()
+                    || !row.matches.is_empty()
+                    || row.screenshot_count > 0
+                {
+                    item = item.child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .pl_5()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(if row.tool == "shell" {
+                                        theme.mono_font_family.clone()
+                                    } else {
+                                        theme.font_family.clone()
+                                    })
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(subtitle),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .when(!row.matches.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.info)
+                                                .child(format!("命中 {}", row.matches.len())),
+                                        )
+                                    })
+                                    .when(row.screenshot_count > 0, |el| {
+                                        el.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(quiet)
+                                                .child(format!("{} 张截图", row.screenshot_count)),
+                                        )
+                                    })
+                                    .when(!stream_meta.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .font_family(theme.mono_font_family.clone())
+                                                .text_xs()
+                                                .text_color(quiet)
+                                                .child(stream_meta),
+                                        )
+                                    }),
+                            ),
+                    );
+                }
+
+                list_content = list_content.child(item);
+            }
+        }
+
+        v_flex()
+            .id(named_id(format!("wb-async-tasks-panel:{tab_id}")))
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(toolbar)
+            .child(
+                div()
+                    .id(named_id(format!("wb-async-tasks-scroll:{tab_id}")))
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scrollbar()
+                    .p_3()
+                    .child(list_content),
+            )
+            .into_any_element()
+    }
+
     pub(super) fn render_async_task_tab_body(
         &mut self,
+        tab_id: &str,
         sid: &str,
         task_id: &str,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
+        let tab_id_back = tab_id.to_string();
+        let make_fallback = |this: &Self, msg: &'static str, loading: bool, cx: &mut Context<Self>| {
+            let theme = cx.theme();
+            let back_id = tab_id_back.clone();
+            let toolbar = h_flex()
+                .h(px(36.))
+                .px_3()
+                .flex_shrink_0()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .border_b_1()
+                .border_color(theme.border.opacity(0.75))
+                .child(
+                    Button::new(named_id(format!("wb-async-back:{tab_id}")))
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::new(IconName::ArrowLeft).xsmall())
+                        .label("返回任务列表")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.return_to_async_tasks_list(&back_id, cx);
+                        })),
+                );
+            let _ = this;
+            v_flex()
+                .id(named_id(format!("wb-async-body-empty:{tab_id}")))
+                .size_full()
+                .min_h_0()
+                .bg(theme.background)
+                .child(toolbar)
+                .child(
+                    h_flex()
+                        .p_6()
+                        .gap_2()
+                        .items_center()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .when(loading, |el| el.child(Spinner::new().small()))
+                        .child(msg),
+                )
+                .into_any_element()
+        };
+
         let Some(cards_entity) = self.async_cards(cx) else {
-            return div()
-                .p_6()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child("后台任务服务当前不可用")
-                .into_any_element();
+            return make_fallback(self, "后台任务服务当前不可用", false, cx);
         };
 
         if cards_entity.read(cx).sid == sid && cards_entity.read(cx).open != task_id {
@@ -555,17 +1064,36 @@ impl TukaApp {
         let quiet = quiet_text(is_dark);
 
         let cards = cards_entity.read(cx);
-        let Some(row) = cards.rows.iter().find(|r| r.task_id == task_id).cloned() else {
-            return div()
-                .p_6()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(if cards.pending {
+        let total_tasks = cards.rows.len();
+        let cur_idx = cards.rows.iter().position(|r| r.task_id == task_id);
+        let prev_target = cur_idx.and_then(|i| {
+            (total_tasks > 1).then(|| {
+                let target = &cards.rows[(i + total_tasks - 1) % total_tasks];
+                (target.session_id.clone(), target.task_id.clone())
+            })
+        });
+        let next_target = cur_idx.and_then(|i| {
+            (total_tasks > 1).then(|| {
+                let target = &cards.rows[(i + 1) % total_tasks];
+                (target.session_id.clone(), target.task_id.clone())
+            })
+        });
+        let task_counter = cur_idx.and_then(|i| {
+            (total_tasks > 1).then(|| format!("{}/{}", i + 1, total_tasks))
+        });
+
+        let Some(row) = cur_idx.map(|i| cards.rows[i].clone()) else {
+            let pending = cards.pending;
+            return make_fallback(
+                self,
+                if pending {
                     "正在加载后台任务详情…"
                 } else {
                     "未找到对应的后台任务记录"
-                })
-                .into_any_element();
+                },
+                pending,
+                cx,
+            );
         };
 
         let is_shell = row.tool == "shell";
@@ -600,12 +1128,33 @@ impl TukaApp {
         let cards_for_copy_sum = cards_entity.clone();
         let stop_id = row.task_id.clone();
 
-        // ---- Pinned Header ----
+        // ---- Pinned Header (Back to List + Task Meta + Pager) ----
+        let tab_id_prev = tab_id.to_string();
+        let tab_id_next = tab_id.to_string();
         let mut header_left = h_flex()
             .flex_1()
             .min_w_0()
+            .overflow_hidden()
             .items_center()
-            .gap_2()
+            .gap_1p5()
+            .child(
+                Button::new(named_id(format!("wb-async-back:{tab_id}")))
+                    .ghost()
+                    .xsmall()
+                    .icon(Icon::new(IconName::ArrowLeft).xsmall())
+                    .label("返回任务列表")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.return_to_async_tasks_list(&tab_id_back, cx);
+                    })),
+            )
+            .child(
+                div()
+                    .h(px(14.))
+                    .w(px(1.))
+                    .flex_shrink_0()
+                    .bg(theme.border.opacity(0.75))
+                    .mx_0p5(),
+            )
             .child(if is_active {
                 Spinner::new().xsmall().color(theme.primary).into_any_element()
             } else {
@@ -616,9 +1165,10 @@ impl TukaApp {
             })
             .child(
                 div()
-                    .text_sm()
+                    .text_xs()
                     .font_semibold()
                     .text_color(theme.foreground)
+                    .truncate()
                     .child(tool_title.to_string()),
             )
             .child(
@@ -680,21 +1230,44 @@ impl TukaApp {
             );
         }
 
-        let mut header_right = h_flex().flex_shrink_0().items_center().gap_1p5();
+        let mut header_right = h_flex().flex_shrink_0().items_center().gap_1();
         header_right = header_right
+            .when_some(task_counter, |el, label| {
+                el.child(
+                    div()
+                        .px_1()
+                        .text_xs()
+                        .font_family(theme.mono_font_family.clone())
+                        .text_color(theme.muted_foreground)
+                        .child(label),
+                )
+            })
+            .when_some(prev_target, |el, (s, t)| {
+                el.child(
+                    Button::new(named_id(format!("wb-async-prev:{tab_id}")))
+                        .ghost()
+                        .xsmall()
+                        .tooltip("上一个后台任务")
+                        .icon(Icon::new(IconName::ChevronLeft).xsmall())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.navigate_async_task_in_tab(&tab_id_prev, s.clone(), t.clone(), cx);
+                        })),
+                )
+            })
+            .when_some(next_target, |el, (s, t)| {
+                el.child(
+                    Button::new(named_id(format!("wb-async-next:{tab_id}")))
+                        .ghost()
+                        .xsmall()
+                        .tooltip("下一个后台任务")
+                        .icon(Icon::new(IconName::ChevronRight).xsmall())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.navigate_async_task_in_tab(&tab_id_next, s.clone(), t.clone(), cx);
+                        })),
+                )
+            })
             .child(
-                Button::new("async-tab-overview")
-                    .ghost()
-                    .xsmall()
-                    .tooltip("在概览中查看所有后台任务")
-                    .icon(Icon::new(IconName::ListFilter).xsmall())
-                    .label("任务列表")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.open_overview(cx);
-                    })),
-            )
-            .child(
-                Button::new("async-tab-refresh")
+                Button::new(named_id(format!("wb-async-refresh:{tab_id}")))
                     .ghost()
                     .xsmall()
                     .tooltip("刷新任务状态与输出")
@@ -705,7 +1278,7 @@ impl TukaApp {
             );
         if is_active {
             header_right = header_right.child(
-                Button::new("async-tab-stop")
+                Button::new(named_id(format!("wb-async-stop:{tab_id}")))
                     .secondary()
                     .xsmall()
                     .icon(Icon::new(IconName::Square).xsmall())
@@ -722,16 +1295,15 @@ impl TukaApp {
         }
 
         let header = h_flex()
+            .h(px(36.))
+            .px_3()
             .w_full()
             .flex_shrink_0()
             .items_center()
             .justify_between()
             .gap_2()
-            .px_4()
-            .py_2p5()
             .border_b_1()
             .border_color(theme.border.opacity(0.75))
-            .bg(theme.sidebar)
             .child(header_left)
             .child(header_right);
 
@@ -1877,9 +2449,9 @@ impl Render for Cards {
             .hover(|s| s.bg(theme.secondary.opacity(0.85)))
             .on_click(move |_, _, cx| {
                 // Invoke on `TukaApp` without holding a mutable borrow on `Entity<Cards>`,
-                // because `open_overview` refreshes `self.task_cards`.
+                // because `open_async_tasks_tab` refreshes `self.task_cards`.
                 let _ = owner.update(cx, |app, cx| {
-                    app.open_overview(cx);
+                    app.open_async_tasks_tab(cx);
                 });
             })
             .child(
