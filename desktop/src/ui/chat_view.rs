@@ -3025,6 +3025,16 @@ fn render_activity_group(
         )
     };
     if let ActivityPart::Interactive { turn_idx, tool_idx } = part {
+        if parse_answered_ask_user(&turns[turn_idx].tool_calls[tool_idx]).is_some() {
+            return v_flex()
+                .id(named_id(format!("{el_key}:ask-user:{turn_idx}:{tool_idx}")))
+                .w_full()
+                .min_w_0()
+                .pt_1()
+                .pb_0p5()
+                .child(interactive_card(turn_idx, tool_idx))
+                .into_any_element();
+        }
         return details()
             .child(interactive_card(turn_idx, tool_idx))
             .into_any_element();
@@ -3614,12 +3624,28 @@ fn render_activity_group(
             group = group.child(recent_details);
         }
         ActivityExpansion::Collapsed => {
-            let mut cards = activity_tools(turns, segments)
+            let mut rail_cards = Vec::new();
+            for (turn_idx, tool_idx, tc) in activity_tools(turns, segments)
                 .filter(|(_, _, tc)| activity_tool_visible_when_collapsed(tc))
-                .map(|(turn_idx, tool_idx, _)| interactive_card(turn_idx, tool_idx))
-                .peekable();
-            if cards.peek().is_some() {
-                group = group.child(details().children(cards));
+            {
+                if parse_answered_ask_user(tc).is_some() {
+                    if !rail_cards.is_empty() {
+                        group = group.child(details().children(std::mem::take(&mut rail_cards)));
+                    }
+                    group = group.child(
+                        v_flex()
+                            .w_full()
+                            .min_w_0()
+                            .pt_1()
+                            .pb_0p5()
+                            .child(interactive_card(turn_idx, tool_idx)),
+                    );
+                } else {
+                    rail_cards.push(interactive_card(turn_idx, tool_idx));
+                }
+            }
+            if !rail_cards.is_empty() {
+                group = group.child(details().children(rail_cards));
             }
         }
     }
@@ -6011,6 +6037,251 @@ fn render_shell_tool_card(
     card.into_any_element()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AnsweredAskUserItem {
+    question: String,
+    selected: Vec<String>,
+    custom_text: String,
+}
+
+fn parse_answered_ask_user(tc: &ToolCallItem) -> Option<Vec<AnsweredAskUserItem>> {
+    if tc.name != "ask_user"
+        || !tc.completed
+        || tool_result_has_error(tc)
+        || tc.is_interrupted_result()
+    {
+        return None;
+    }
+    let result_obj = tc.result.as_ref()?.as_object()?;
+    let status = result_obj
+        .get("status")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let raw_answers: Vec<&serde_json::Value> = result_obj
+        .get("answers")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().collect())
+        .unwrap_or_default();
+    if status != "answered" && !(status.is_empty() && !raw_answers.is_empty()) {
+        return None;
+    }
+
+    struct NormalizedAnswer {
+        question_id: String,
+        question: String,
+        selected: Vec<String>,
+        custom_text: String,
+    }
+
+    let first_str = |obj: &serde_json::Map<String, serde_json::Value>, keys: &[&str]| -> String {
+        keys.iter()
+            .filter_map(|k| obj.get(*k).and_then(|v| v.as_str()))
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+            .unwrap_or("")
+            .to_string()
+    };
+
+    let normalized_answers: Vec<NormalizedAnswer> = raw_answers
+        .iter()
+        .filter_map(|raw| {
+            let obj = raw.as_object()?;
+            let selected = obj
+                .get("selected")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|s| s.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(NormalizedAnswer {
+                question_id: first_str(obj, &["question_id", "questionId"]),
+                question: first_str(obj, &["question"]),
+                selected,
+                custom_text: first_str(obj, &["custom_text", "customText"]),
+            })
+        })
+        .collect();
+
+    let raw_questions: Vec<&serde_json::Value> = tc
+        .args
+        .as_ref()
+        .and_then(|a| a.get("questions"))
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().collect())
+        .unwrap_or_default();
+
+    let mut items = Vec::new();
+    if !raw_questions.is_empty() {
+        let mut claimed = vec![false; normalized_answers.len()];
+        for (idx, q) in raw_questions.iter().enumerate() {
+            let q_obj = q.as_object();
+            let qid = q_obj
+                .map(|o| first_str(o, &["id"]))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("q{}", idx + 1));
+            let q_text = q_obj.map(|o| first_str(o, &["question"])).unwrap_or_default();
+
+            let mut matched_idx = normalized_answers
+                .iter()
+                .enumerate()
+                .find(|(i, a)| !claimed[*i] && a.question_id == qid)
+                .map(|(i, _)| i);
+            if matched_idx.is_none() && !q_text.is_empty() {
+                matched_idx = normalized_answers
+                    .iter()
+                    .enumerate()
+                    .find(|(i, a)| !claimed[*i] && a.question == q_text)
+                    .map(|(i, _)| i);
+            }
+            if matched_idx.is_none()
+                && idx < normalized_answers.len()
+                && !claimed[idx]
+                && normalized_answers[idx].question_id.is_empty()
+            {
+                matched_idx = Some(idx);
+            }
+            let matched = matched_idx.map(|i| {
+                claimed[i] = true;
+                &normalized_answers[i]
+            });
+            let question = if !q_text.is_empty() {
+                q_text
+            } else if let Some(m) = matched
+                && !m.question.is_empty()
+            {
+                m.question.clone()
+            } else {
+                format!("问题 {}", idx + 1)
+            };
+            items.push(AnsweredAskUserItem {
+                question,
+                selected: matched.map(|m| m.selected.clone()).unwrap_or_default(),
+                custom_text: matched.map(|m| m.custom_text.clone()).unwrap_or_default(),
+            });
+        }
+    } else {
+        for (idx, ans) in normalized_answers.into_iter().enumerate() {
+            items.push(AnsweredAskUserItem {
+                question: if ans.question.is_empty() {
+                    format!("问题 {}", idx + 1)
+                } else {
+                    ans.question
+                },
+                selected: ans.selected,
+                custom_text: ans.custom_text,
+            });
+        }
+    }
+
+    (!items.is_empty()).then_some(items)
+}
+
+fn render_answered_ask_user_card(
+    a11y_key: &str,
+    items: Vec<AnsweredAskUserItem>,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let count = items.len();
+    let header = h_flex()
+        .w_full()
+        .min_w_0()
+        .items_center()
+        .gap_2()
+        .px_4()
+        .py_2p5()
+        .child(
+            Icon::new(IconName::MessageCircleQuestionMark)
+                .size(px(15.))
+                .text_color(theme.muted_foreground),
+        )
+        .child(
+            div()
+                .text_size(typography::CHROME_LABEL)
+                .font_medium()
+                .text_color(theme.muted_foreground)
+                .child(format!("{count} 个问题")),
+        );
+
+    let mut card = v_flex()
+        .id(named_id(format!("card:{a11y_key}")))
+        .role(Role::Region)
+        .aria_label(format!("问答记录，共 {count} 个问题"))
+        .w_full()
+        .min_w_0()
+        .rounded_xl()
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.popover)
+        .overflow_hidden()
+        .child(header);
+
+    for item in items {
+        let mut row = v_flex()
+            .w_full()
+            .min_w_0()
+            .px_4()
+            .py_3()
+            .gap_1p5()
+            .border_t_1()
+            .border_color(theme.border.opacity(0.8))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_size(typography::CARD_TITLE)
+                    .line_height(typography::COMPACT_LINE_HEIGHT)
+                    .font_semibold()
+                    .text_color(theme.foreground)
+                    .child(item.question),
+            );
+
+        let has_selected = !item.selected.is_empty();
+        let has_custom = !item.custom_text.is_empty();
+        if has_selected {
+            row = row.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_size(typography::COMPACT_BODY)
+                    .line_height(typography::COMPACT_LINE_HEIGHT)
+                    .text_color(theme.foreground.opacity(0.78))
+                    .child(item.selected.join(" · ")),
+            );
+        }
+        if has_custom {
+            row = row.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_size(typography::COMPACT_BODY)
+                    .line_height(typography::COMPACT_LINE_HEIGHT)
+                    .text_color(theme.foreground.opacity(0.78))
+                    .child(format!("{}（手填）", item.custom_text)),
+            );
+        }
+        if !has_selected && !has_custom {
+            row = row.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_size(typography::CARD_BODY)
+                    .text_color(theme.muted_foreground)
+                    .child("未作答"),
+            );
+        }
+        card = card.child(row);
+    }
+
+    card.into_any_element()
+}
+
 fn render_ask_user_tool_card(
     tool_key: &str,
     a11y_key: &str,
@@ -6020,6 +6291,9 @@ fn render_ask_user_tool_card(
     callbacks: &ChatTimelineCallbacks,
     cx: &App,
 ) -> AnyElement {
+    if let Some(items) = parse_answered_ask_user(tc) {
+        return render_answered_ask_user_card(a11y_key, items, cx);
+    }
     let theme = cx.theme();
     let ring = theme.ring;
     let is_err = tool_result_has_error(tc);
@@ -7802,6 +8076,56 @@ mod tests {
         let stopped = ActivitySummary::from_segments(&vm.turns, &[seg(0, 0)], false);
         assert_eq!(stopped.stopped, 4);
         assert!(stopped.active.is_none());
+    }
+
+    #[test]
+    fn parses_answered_ask_user_items_and_ignores_non_answered_states() {
+        use serde_json::json;
+        let vm = replay(json!([
+            {"id":"a","invocationId":"run","parts":[
+                {"type":"tool_call","name":"ask_user","callId":"answered","args":{"questions":[
+                    {"id":"q1","question":"第一题"},
+                    {"id":"q2","question":"第二题"},
+                    {"id":"q3","question":"第三题"}
+                ]}},
+                {"type":"tool_call","name":"ask_user","callId":"dismissed","args":{"questions":[{"id":"q1","question":"跳过？"}]}},
+                {"type":"tool_call","name":"ask_user","callId":"pending","args":{"questions":[{"id":"q1","question":"等待？"}]}}
+            ]},
+            {"id":"r","invocationId":"run","parts":[
+                {"type":"tool_result","callId":"answered","result":{
+                    "status":"answered",
+                    "answers":[
+                        {"question_id":"q1","custom_text":"自定义说明"},
+                        {"questionId":"q3","selected":["方案 A","方案 B"]}
+                    ]
+                }},
+                {"type":"tool_result","callId":"dismissed","result":{"status":"dismissed","note":"用户跳过"}}
+            ]}
+        ]));
+        let calls = &vm.turns[0].tool_calls;
+        let items = parse_answered_ask_user(&calls[0]).expect("answered ask_user should parse");
+        assert_eq!(
+            items,
+            vec![
+                AnsweredAskUserItem {
+                    question: "第一题".into(),
+                    selected: vec![],
+                    custom_text: "自定义说明".into(),
+                },
+                AnsweredAskUserItem {
+                    question: "第二题".into(),
+                    selected: vec![],
+                    custom_text: String::new(),
+                },
+                AnsweredAskUserItem {
+                    question: "第三题".into(),
+                    selected: vec!["方案 A".into(), "方案 B".into()],
+                    custom_text: String::new(),
+                },
+            ]
+        );
+        assert!(parse_answered_ask_user(&calls[1]).is_none());
+        assert!(parse_answered_ask_user(&calls[2]).is_none());
     }
 
     #[test]

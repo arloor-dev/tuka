@@ -22,6 +22,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.HelpOutline
+import androidx.compose.material.icons.automirrored.outlined.LiveHelp
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
@@ -43,10 +44,16 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.testTagsAsResourceId
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import com.arloor.tuka.core.agent.AgentPendingQuestion
 import com.arloor.tuka.core.agent.AgentQuestionAnswer
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import com.arloor.tuka.ui.BannerTone
 import com.arloor.tuka.ui.Border
 import com.arloor.tuka.ui.Card
@@ -276,6 +283,202 @@ internal fun AskUserPanel(
                     Spacer(Modifier.width(6.dp))
                 }
                 Text("提交回答", style = MaterialTheme.typography.labelLarge)
+            }
+        }
+    }
+}
+
+internal data class AnsweredAskUserItem(
+    val id: String,
+    val question: String,
+    val selected: List<String>,
+    val customText: String,
+)
+
+internal data class AnsweredAskUserView(
+    val items: List<AnsweredAskUserItem>,
+)
+
+private fun JsonObject.firstNonBlankString(vararg keys: String): String {
+    for (key in keys) {
+        val primitive = this[key] as? JsonPrimitive ?: continue
+        if (primitive.isString) {
+            val trimmed = primitive.content.trim()
+            if (trimmed.isNotEmpty()) return trimmed
+        }
+    }
+    return ""
+}
+
+internal fun parseAnsweredAskUser(execution: ToolExecution): AnsweredAskUserView? {
+    val toolName = (execution.call?.name ?: execution.result?.name)?.trim().orEmpty()
+    if (toolName != "ask_user") return null
+    val resultPart = execution.result ?: return null
+    if (toolExecutionHasError(execution) || toolExecutionIsInterrupted(execution)) return null
+
+    val resultObj = resultPart.result as? JsonObject ?: return null
+    val status = resultObj.firstNonBlankString("status").lowercase()
+    val rawAnswers = resultObj["answers"] as? JsonArray ?: JsonArray(emptyList())
+    if (status != "answered" && !(status.isEmpty() && rawAnswers.isNotEmpty())) {
+        return null
+    }
+
+    data class NormalizedAnswer(
+        val questionId: String,
+        val question: String,
+        val selected: List<String>,
+        val customText: String,
+    )
+
+    val normalizedAnswers = rawAnswers.mapNotNull { elem ->
+        val obj = elem as? JsonObject ?: return@mapNotNull null
+        val selected = (obj["selected"] as? JsonArray)
+            ?.mapNotNull { item ->
+                val primitive = item as? JsonPrimitive
+                if (primitive != null && primitive.isString) primitive.content.trim().takeIf { it.isNotEmpty() } else null
+            }
+            .orEmpty()
+        NormalizedAnswer(
+            questionId = obj.firstNonBlankString("question_id", "questionId"),
+            question = obj.firstNonBlankString("question"),
+            selected = selected,
+            customText = obj.firstNonBlankString("custom_text", "customText"),
+        )
+    }
+
+    val argsObj = execution.call?.args as? JsonObject
+    val rawQuestions = argsObj?.get("questions") as? JsonArray ?: JsonArray(emptyList())
+    val items = mutableListOf<AnsweredAskUserItem>()
+
+    if (rawQuestions.isNotEmpty()) {
+        val claimed = mutableSetOf<Int>()
+        rawQuestions.forEachIndexed { idx, elem ->
+            val obj = elem as? JsonObject
+            val qId = obj?.firstNonBlankString("id").orEmpty().ifEmpty { "q${idx + 1}" }
+            val qText = obj?.firstNonBlankString("question").orEmpty()
+            var matchedIndex = normalizedAnswers.withIndex().firstOrNull { (ansIdx, ans) ->
+                ansIdx !in claimed && ans.questionId == qId
+            }?.index ?: -1
+            if (matchedIndex < 0 && qText.isNotEmpty()) {
+                matchedIndex = normalizedAnswers.withIndex().firstOrNull { (ansIdx, ans) ->
+                    ansIdx !in claimed && ans.question == qText
+                }?.index ?: -1
+            }
+            if (matchedIndex < 0 && idx < normalizedAnswers.size && idx !in claimed && normalizedAnswers[idx].questionId.isEmpty()) {
+                matchedIndex = idx
+            }
+            val matched = if (matchedIndex >= 0) {
+                claimed.add(matchedIndex)
+                normalizedAnswers[matchedIndex]
+            } else {
+                null
+            }
+            items += AnsweredAskUserItem(
+                id = qId,
+                question = qText.ifEmpty { matched?.question.orEmpty() }.ifEmpty { "问题 ${idx + 1}" },
+                selected = matched?.selected.orEmpty(),
+                customText = matched?.customText.orEmpty(),
+            )
+        }
+    } else {
+        normalizedAnswers.forEachIndexed { idx, ans ->
+            items += AnsweredAskUserItem(
+                id = ans.questionId.ifEmpty { "q${idx + 1}" },
+                question = ans.question.ifEmpty { "问题 ${idx + 1}" },
+                selected = ans.selected,
+                customText = ans.customText,
+            )
+        }
+    }
+
+    return if (items.isNotEmpty()) AnsweredAskUserView(items) else null
+}
+
+/**
+ * 已得到回答的 `ask_user` 问答卡片：直接展示全部问题与用户回答，视觉更显著。
+ */
+@OptIn(ExperimentalComposeUiApi::class)
+@Composable
+internal fun AskUserAnsweredCard(
+    view: AnsweredAskUserView,
+    modifier: Modifier = Modifier,
+) {
+    val shape = RoundedCornerShape(12.dp)
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(Card)
+            .border(1.dp, Border, shape)
+            .semantics { testTagsAsResourceId = true }
+            .testTag("agent.askUser.answeredCard"),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
+        ) {
+            Icon(
+                imageVector = Icons.AutoMirrored.Outlined.LiveHelp,
+                contentDescription = null,
+                tint = TextSubtle,
+                modifier = Modifier.size(16.dp),
+            )
+            Text(
+                text = "${view.items.size} 个问题",
+                style = MaterialTheme.typography.bodySmall,
+                fontWeight = FontWeight.Medium,
+                color = TextMuted,
+            )
+        }
+
+        view.items.forEach { item ->
+            HorizontalDivider(
+                thickness = 1.dp,
+                color = Border.copy(alpha = 0.75f),
+            )
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = item.question,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TextPrimary,
+                )
+                val selectedText = item.selected.joinToString(" · ")
+                val hasCustom = item.customText.isNotBlank()
+                if (selectedText.isNotEmpty()) {
+                    Text(
+                        text = selectedText,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TextMuted,
+                    )
+                }
+                if (hasCustom) {
+                    Text(
+                        text = buildAnnotatedString {
+                            append(item.customText)
+                            withStyle(SpanStyle(color = TextSubtle)) {
+                                append("（手填）")
+                            }
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TextMuted,
+                    )
+                }
+                if (selectedText.isEmpty() && !hasCustom) {
+                    Text(
+                        text = "未作答",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSubtle,
+                    )
+                }
             }
         }
     }

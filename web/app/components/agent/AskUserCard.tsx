@@ -1,10 +1,178 @@
 import { useEffect, useRef, useState } from "react";
 import { CheckIcon, QuestionMarkCircleIcon } from "@heroicons/react/24/outline";
 
+import {
+  toolExecutionHasError,
+  toolExecutionIsInterrupted,
+} from "~/components/agent/agent-timeline";
+import {
+  asRecord,
+  firstString,
+  type ToolExecution,
+} from "~/components/agent/agent-view";
 import type {
   TukaPendingQuestion,
   TukaQuestionAnswer,
 } from "~/lib/tuka-client";
+
+export interface AnsweredAskUserItem {
+  id: string;
+  question: string;
+  selected: string[];
+  customText: string;
+}
+
+export interface AnsweredAskUserView {
+  items: AnsweredAskUserItem[];
+}
+
+export function parseAnsweredAskUser(
+  execution: ToolExecution
+): AnsweredAskUserView | null {
+  const toolName = (execution.call?.name || execution.result?.name || "").trim();
+  if (toolName !== "ask_user") return null;
+  if (!execution.result) return null;
+  if (toolExecutionHasError(execution) || toolExecutionIsInterrupted(execution)) {
+    return null;
+  }
+
+  const resultObj = asRecord(execution.result.result);
+  const status = (firstString(resultObj, ["status"]) || "").toLowerCase();
+  const rawAnswers = Array.isArray(resultObj?.answers) ? resultObj.answers : [];
+  if (status !== "answered" && !(status === "" && rawAnswers.length > 0)) {
+    return null;
+  }
+
+  const normalizedAnswers = rawAnswers
+    .map((entry) => {
+      const record = asRecord(entry);
+      if (!record) return null;
+      const selected = Array.isArray(record.selected)
+        ? record.selected
+            .filter((item): item is string => typeof item === "string")
+            .map((item) => item.trim())
+            .filter(Boolean)
+        : [];
+      return {
+        questionId: firstString(record, ["question_id", "questionId"]) || "",
+        question: firstString(record, ["question"]) || "",
+        selected,
+        customText: firstString(record, ["custom_text", "customText"]) || "",
+      };
+    })
+    .filter((item): item is NonNullable<typeof item> => item !== null);
+
+  const argsObj = asRecord(execution.call?.args);
+  const rawQuestions = Array.isArray(argsObj?.questions) ? argsObj.questions : [];
+  const items: AnsweredAskUserItem[] = [];
+
+  if (rawQuestions.length > 0) {
+    const claimedAnswers = new Set<number>();
+    rawQuestions.forEach((raw, idx) => {
+      const record = asRecord(raw);
+      const qId = firstString(record, ["id"]) || `q${idx + 1}`;
+      const qText = firstString(record, ["question"]) || "";
+      let matchedIndex = normalizedAnswers.findIndex(
+        (ans, ansIdx) => !claimedAnswers.has(ansIdx) && ans.questionId === qId
+      );
+      if (matchedIndex < 0 && qText) {
+        matchedIndex = normalizedAnswers.findIndex(
+          (ans, ansIdx) => !claimedAnswers.has(ansIdx) && ans.question === qText
+        );
+      }
+      if (
+        matchedIndex < 0 &&
+        idx < normalizedAnswers.length &&
+        !claimedAnswers.has(idx) &&
+        !normalizedAnswers[idx].questionId
+      ) {
+        matchedIndex = idx;
+      }
+      const matched =
+        matchedIndex >= 0 ? normalizedAnswers[matchedIndex] : undefined;
+      if (matchedIndex >= 0) {
+        claimedAnswers.add(matchedIndex);
+      }
+      const question = qText || matched?.question || `问题 ${idx + 1}`;
+      items.push({
+        id: qId,
+        question,
+        selected: matched?.selected ?? [],
+        customText: matched?.customText ?? "",
+      });
+    });
+  } else {
+    normalizedAnswers.forEach((ans, idx) => {
+      items.push({
+        id: ans.questionId || `q${idx + 1}`,
+        question: ans.question || `问题 ${idx + 1}`,
+        selected: ans.selected,
+        customText: ans.customText,
+      });
+    });
+  }
+
+  return items.length > 0 ? { items } : null;
+}
+
+export function AskUserAnsweredCard({
+  view,
+}: {
+  view: AnsweredAskUserView;
+}) {
+  return (
+    <section
+      className="agent-ask-user-answered"
+      data-testid="agent.askUser.answeredCard"
+      aria-label={`问答记录，共 ${view.items.length} 个问题`}
+    >
+      <header className="agent-ask-user-answered-header">
+        <svg
+          className="agent-ask-user-answered-icon"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.8"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+          <path d="M9.6 9.3a2.4 2.4 0 0 1 4.6.8c0 1.6-2.2 2-2.2 3.1" />
+          <circle cx="12" cy="16" r="0.6" fill="currentColor" stroke="none" />
+        </svg>
+        <span>{view.items.length} 个问题</span>
+      </header>
+      <div className="agent-ask-user-answered-list">
+        {view.items.map((item) => {
+          const selectedText = item.selected.join(" · ");
+          const hasCustom = Boolean(item.customText);
+          const hasAnswer = Boolean(selectedText || hasCustom);
+          return (
+            <div key={item.id} className="agent-ask-user-answered-item">
+              <p className="agent-ask-user-answered-question">{item.question}</p>
+              {hasAnswer ? (
+                <div className="agent-ask-user-answered-answer">
+                  {selectedText && <p>{selectedText}</p>}
+                  {hasCustom && (
+                    <p>
+                      {item.customText}
+                      <span className="agent-ask-user-answered-manual">
+                        （手填）
+                      </span>
+                    </p>
+                  )}
+                </div>
+              ) : (
+                <p className="agent-ask-user-answered-empty">未作答</p>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
 
 interface AskUserCardProps {
   question: TukaPendingQuestion;

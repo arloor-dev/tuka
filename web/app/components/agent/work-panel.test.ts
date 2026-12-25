@@ -4,6 +4,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { AgentConversationTimeline, buildToolExecutionIndex, type AgentEvent } from "./agent-view";
 import { ComposerMenu } from "./ComposerMenu";
+import { parseAnsweredAskUser } from "./AskUserCard";
 import { isSuccessfulTodosExecution, parseWorkCommand, WorkDocument, workCards } from "./work-panel";
 
 test("work history keeps plan revisions and only the last successful list per reply/work", () => {
@@ -231,4 +232,83 @@ test("composer keeps one closed trigger, separate multi-select pickers and no pl
   assert.doesNotMatch(inputs[0], /\.pdf/);
   assert.match(inputs[1], /\.pdf/);
   assert.doesNotMatch(inputs[1], /image\//);
+});
+
+test("answered ask_user renders prominent Q&A card outside collapsed activity", () => {
+  const events: AgentEvent[] = [
+    {
+      id: "a1",
+      invocationId: "inv",
+      author: "assistant",
+      partial: false,
+      parts: [
+        {
+          type: "tool_call",
+          name: "ask_user",
+          callId: "ask-1",
+          args: {
+            questions: [
+              { id: "q1", question: "范围是否去掉轮间注入？" },
+              { id: "q2", question: "读取方式选哪种？" },
+              { id: "q3", question: "开关加在哪些工具上？" },
+            ],
+          },
+        },
+        {
+          type: "tool_result",
+          name: "ask_user",
+          callId: "ask-1",
+          result: {
+            status: "answered",
+            answers: [
+              { question_id: "q1", custom_text: "先介绍下这个机制" },
+              { questionId: "q2", selected: ["(Recommended) 去掉 task_output"] },
+              { question_id: "q3", selected: ["shell", "browser_agent"] },
+            ],
+          },
+        },
+      ],
+    },
+  ];
+  const index = buildToolExecutionIndex(events);
+  const parsed = parseAnsweredAskUser([...index.byCallLocation.values()][0]!);
+  assert.equal(parsed?.items.length, 3);
+  assert.equal(parsed?.items[0]?.customText, "先介绍下这个机制");
+  assert.deepEqual(parsed?.items[1]?.selected, ["(Recommended) 去掉 task_output"]);
+
+  const html = renderToStaticMarkup(createElement(AgentConversationTimeline, {
+    events,
+    toolExecutions: index,
+    lastUserIndex: -1,
+    onImageOpen: () => {},
+  }));
+  assert.match(html, /agent-ask-user-answered/);
+  assert.match(html, /3 个问题/);
+  assert.match(html, /范围是否去掉轮间注入？/);
+  assert.match(html, /先介绍下这个机制<span class="agent-ask-user-answered-manual">（手填）<\/span>/);
+  assert.match(html, /\(Recommended\) 去掉 task_output/);
+  assert.match(html, /shell · browser_agent/);
+  assert.doesNotMatch(html, /agent-activity-summary/);
+
+  const mixedEvents: AgentEvent[] = [
+    {
+      id: "read-1",
+      invocationId: "inv",
+      author: "assistant",
+      partial: false,
+      parts: [
+        { type: "tool_call", name: "Read", callId: "r1", args: { path: "a.ts" } },
+        { type: "tool_result", name: "Read", callId: "r1", result: { ok: true } },
+      ],
+    },
+    ...events,
+  ];
+  const mixedHtml = renderToStaticMarkup(createElement(AgentConversationTimeline, {
+    events: mixedEvents,
+    toolExecutions: buildToolExecutionIndex(mixedEvents),
+    lastUserIndex: -1,
+    onImageOpen: () => {},
+  }));
+  assert.match(mixedHtml, /agent-activity-summary/);
+  assert.match(mixedHtml, /agent-ask-user-answered/);
 });
