@@ -1531,6 +1531,84 @@
   gap: 8px;
 }
 
+.agent-ask-user-answered {
+  width: 100%;
+  overflow: hidden;
+  border: 1px solid #e2e4ec;
+  border-radius: 12px;
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+}
+
+.agent-ask-user-answered-header {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 9px 14px;
+  border-bottom: 1px solid #eceef4;
+  color: #525866;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.4;
+}
+
+.agent-ask-user-answered-icon {
+  width: 15px;
+  height: 15px;
+  flex: 0 0 auto;
+  color: #64748b;
+}
+
+.agent-ask-user-answered-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.agent-ask-user-answered-item {
+  padding: 12px 14px;
+}
+
+.agent-ask-user-answered-item + .agent-ask-user-answered-item {
+  border-top: 1px solid #eceef4;
+}
+
+.agent-ask-user-answered-question {
+  margin: 0;
+  color: #111827;
+  font-size: 14.5px;
+  font-weight: 650;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.agent-ask-user-answered-answer {
+  margin-top: 6px;
+  color: #374151;
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.agent-ask-user-answered-answer p {
+  margin: 0;
+}
+
+.agent-ask-user-answered-answer p + p {
+  margin-top: 4px;
+}
+
+.agent-ask-user-answered-manual {
+  color: #6b7280;
+}
+
+.agent-ask-user-answered-empty {
+  margin: 6px 0 0;
+  color: #9ca3af;
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+
 .agent-activity-wrap {
   display: flex;
   flex-direction: column;

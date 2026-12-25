@@ -3682,8 +3682,10 @@ private fun ActivityGroupItem(
 ) {
     val canHavePendingWork = sessionRunning && item.isInTailAssistantTurn
     val isTailActive = sessionRunning && item.isTailGroup
-    val allSubagents = item.steps.isNotEmpty() && item.steps.all { step ->
-        step is ActivityStep.ToolCall && isSubagentToolName(step.execution.call?.name ?: step.execution.result?.name)
+    val allProminent = item.steps.isNotEmpty() && item.steps.all { step ->
+        if (step !is ActivityStep.ToolCall) return@all false
+        val toolName = step.execution.call?.name ?: step.execution.result?.name
+        isSubagentToolName(toolName) || parseAnsweredAskUser(step.execution) != null
     }
 
     @Composable
@@ -3707,13 +3709,18 @@ private fun ActivityGroupItem(
         )
     }
 
-    if (allSubagents && nestedTodos == null) {
+    if (allProminent && nestedTodos == null) {
         Column(
             modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(SpacingXs),
         ) {
             item.steps.filterIsInstance<ActivityStep.ToolCall>().forEach { step ->
-                RenderSubagent(step.execution)
+                val answered = parseAnsweredAskUser(step.execution)
+                if (answered != null) {
+                    AskUserAnsweredCard(view = answered)
+                } else {
+                    RenderSubagent(step.execution)
+                }
             }
             item.trailingUsage?.let { usage ->
                 AssistantMessageTools(copyableText = "", usage = usage)
@@ -3809,11 +3816,14 @@ private fun ActivityGroupItem(
         }
 
         if (!expanded) {
-            // 折叠时仍保留非报错的子代理卡片，方便直接查看截图和实时步骤。
+            // 折叠时仍保留非报错的子代理卡片与已回答的问答卡片，方便直接查看关键结果。
             item.steps.forEach { step ->
                 if (step is ActivityStep.ToolCall) {
                     val toolName = step.execution.call?.name ?: step.execution.result?.name
-                    if (isSubagentToolName(toolName) && !toolExecutionHasError(step.execution)) {
+                    val answered = parseAnsweredAskUser(step.execution)
+                    if (answered != null) {
+                        AskUserAnsweredCard(view = answered)
+                    } else if (isSubagentToolName(toolName) && !toolExecutionHasError(step.execution)) {
                         RenderSubagent(step.execution)
                     }
                 }
@@ -3850,8 +3860,11 @@ private fun ActivityGroupItem(
                         }
                         is ActivityStep.ToolCall -> {
                             val toolName = step.execution.call?.name ?: step.execution.result?.name
+                            val answered = parseAnsweredAskUser(step.execution)
                             if (isSubagentToolName(toolName)) {
                                 RenderSubagent(step.execution)
+                            } else if (answered != null) {
+                                AskUserAnsweredCard(view = answered)
                             } else {
                                 CompactToolCallStepRow(
                                     execution = step.execution,

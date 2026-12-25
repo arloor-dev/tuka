@@ -6,6 +6,7 @@ import { createPortal } from "react-dom";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { isSuccessfulTodosExecution, parseWorkCommand, todoCardFromExecution, WorkDocument, workCards, type ReviewActions, type WorkCard } from "./work-panel";
+import { AskUserAnsweredCard, parseAnsweredAskUser } from "./AskUserCard";
 import {
   ArrowDownIcon,
   ArrowPathIcon,
@@ -4256,15 +4257,16 @@ const ActivitySegmentView = memo(function ActivitySegmentView({
     );
   };
 
-  const allSubagents =
+  const allProminent =
     segment.steps.length > 0 &&
-    segment.steps.every(
-      (step) =>
-        step.kind === "tool_call" &&
-        isSubagentToolName(
-          step.execution.call?.name || step.execution.result?.name
-        )
-    );
+    segment.steps.every((step) => {
+      if (step.kind !== "tool_call") return false;
+      const toolName = step.execution.call?.name || step.execution.result?.name;
+      return (
+        isSubagentToolName(toolName) ||
+        parseAnsweredAskUser(step.execution) !== null
+      );
+    });
 
   const summary = useMemo(
     () => summarizeActivity(segment.steps, canHavePendingWork),
@@ -4274,26 +4276,37 @@ const ActivitySegmentView = memo(function ActivitySegmentView({
   const primaryTitle =
     summary.activeTitle ??
     (isTailActive ? "正在处理…" : segment.steps.length === 0 ? "执行过程 · 任务清单" : summary.description || "执行过程");
-  const collapsedSubagents = useMemo(
+  const collapsedProminent = useMemo(
     () =>
       segment.steps.filter(
-        (step): step is Extract<ActivityStep, { kind: "tool_call" }> =>
-          step.kind === "tool_call" &&
-          isSubagentToolName(
-            step.execution.call?.name || step.execution.result?.name
-          ) &&
-          !toolExecutionHasError(step.execution)
+        (step): step is Extract<ActivityStep, { kind: "tool_call" }> => {
+          if (step.kind !== "tool_call") return false;
+          const toolName =
+            step.execution.call?.name || step.execution.result?.name;
+          if (isSubagentToolName(toolName) && !toolExecutionHasError(step.execution)) {
+            return true;
+          }
+          return parseAnsweredAskUser(step.execution) !== null;
+        }
       ),
     [segment.steps]
   );
 
-  if (allSubagents && !nestedTodos) {
+  const renderProminentStep = (
+    step: Extract<ActivityStep, { kind: "tool_call" }>
+  ) => {
+    const answered = parseAnsweredAskUser(step.execution);
+    if (answered) {
+      return <AskUserAnsweredCard key={step.key} view={answered} />;
+    }
+    return renderSubagent(step.execution, step.key);
+  };
+
+  if (allProminent && !nestedTodos) {
     return (
       <div className="agent-subagent-stack">
         {segment.steps.map((step) =>
-          step.kind === "tool_call"
-            ? renderSubagent(step.execution, step.key)
-            : null
+          step.kind === "tool_call" ? renderProminentStep(step) : null
         )}
       </div>
     );
@@ -4350,6 +4363,15 @@ const ActivitySegmentView = memo(function ActivitySegmentView({
               if (isSubagentToolName(toolName)) {
                 return renderSubagent(step.execution, step.key);
               }
+              const answeredAskUser = parseAnsweredAskUser(step.execution);
+              if (answeredAskUser) {
+                return (
+                  <AskUserAnsweredCard
+                    key={step.key}
+                    view={answeredAskUser}
+                  />
+                );
+              }
               return (
                 <CompactToolCallStep
                   key={step.key}
@@ -4363,11 +4385,9 @@ const ActivitySegmentView = memo(function ActivitySegmentView({
         )}
       </div>
 
-      {!expanded && collapsedSubagents.length > 0 && (
+      {!expanded && collapsedProminent.length > 0 && (
         <div className="agent-subagent-stack">
-          {collapsedSubagents.map((step) =>
-            renderSubagent(step.execution, step.key)
-          )}
+          {collapsedProminent.map((step) => renderProminentStep(step))}
         </div>
       )}
     </div>
