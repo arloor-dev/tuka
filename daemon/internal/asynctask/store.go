@@ -1,0 +1,295 @@
+package asynctask
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"slices"
+	"time"
+
+	"google.golang.org/adk/v2/session"
+)
+
+// Each task is a bounded aggregate. Its <=9 notices (including delivery and
+// ack IDs) commit atomically with the state, never in a session transaction.
+func Migrate(ctx context.Context, db *sql.DB) error {
+	_, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS tuka_async_tasks(
+ id TEXT PRIMARY KEY, owner TEXT NOT NULL, anchor TEXT NOT NULL, call_id TEXT NOT NULL,
+ finished INTEGER NOT NULL, body BLOB NOT NULL, UNIQUE(owner,anchor,call_id));
+ CREATE INDEX IF NOT EXISTS async_finished ON tuka_async_tasks(finished)`)
+	return err
+}
+func (m *Manager) save(t *task) error {
+	if m.db == nil {
+		return nil
+	}
+	rec := t.record
+	if !rec.Background {
+		rec.Export = nil
+	}
+	data, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	o, _ := json.Marshal(t.Owner)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	for range 3 {
+		_, err = m.db.ExecContext(ctx, `INSERT INTO tuka_async_tasks VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET finished=excluded.finished,body=excluded.body`, t.ID, string(o), t.Anchor, t.CallID, t.Finished, data)
+		if err == nil {
+			return nil
+		}
+	}
+	slog.Error("async task persistence failed", "task_id", t.ID)
+	return err
+}
+
+// Recover is only called after acquiring the instance's dispatcher lease.
+func (m *Manager) Recover(ctx context.Context) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.ready {
+		return nil
+	}
+	if m.db != nil {
+		rows, err := m.db.QueryContext(ctx, `SELECT body FROM tuka_async_tasks`)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var b []byte
+			if err = rows.Scan(&b); err != nil {
+				return err
+			}
+			t := new(task)
+			if err = json.Unmarshal(b, &t.record); err != nil {
+				return err
+			}
+			t.Passive = true
+			m.tasks[t.ID] = t
+		}
+		if err = rows.Err(); err != nil {
+			return err
+		}
+		rows.Close()
+		owners := map[Owner]bool{}
+		for _, t := range m.tasks {
+			owners[t.Owner] = true
+			if t.active() {
+				t.Status = "interrupted"
+				t.Expired = true
+				t.Shots = nil
+				t.ScreenshotCount = 0
+				t.StopReason = "daemon_restarted"
+				t.Finished = time.Now().UnixMilli()
+				t.update()
+				if t.Background {
+					t.notice("terminal", nil)
+				}
+				if err = m.save(t); err != nil {
+					return err
+				}
+			}
+		}
+		if m.sessions != nil {
+			for o := range owners {
+				resp, err := m.sessions.Get(ctx, &session.GetRequest{AppName: o.App, UserID: o.User, SessionID: o.Session})
+				if errors.Is(err, session.ErrNotFound) {
+					for _, t := range m.tasks {
+						if t.Owner == o {
+							if err = m.remove(t); err != nil {
+								return err
+							}
+						}
+					}
+					continue
+				}
+				if err != nil {
+					return err
+				}
+				m.reconcile(o, resp.Session)
+			}
+		}
+	}
+	m.prune()
+	m.ready = true
+	return nil
+}
+func (m *Manager) remove(t *task) error {
+	if m.db != nil {
+		if _, err := m.db.Exec(`DELETE FROM tuka_async_tasks WHERE id=?`, t.ID); err != nil {
+			return err
+		}
+	}
+	delete(m.tasks, t.ID)
+	delete(m.pending, t.ID)
+	return nil
+}
+
+const userOutputBudget = 32 << 20
+
+func (m *Manager) prune() {
+	m.nextPrune = time.Now().Add(time.Minute)
+	var done []*task
+	for _, t := range m.tasks {
+		if !t.active() && !t.waitingInline {
+			done = append(done, t)
+		}
+	}
+	// Allocate space to unacknowledged notices first, even if they have
+	// already been appended to history. UI reads do not count as model ACKs.
+	unread := func(t *task) bool {
+		return slices.ContainsFunc(t.Notices, func(n Notice) bool { return !n.Ack })
+	}
+	slices.SortFunc(done, func(a, b *task) int {
+		if unread(a) != unread(b) {
+			if unread(a) {
+				return -1
+			}
+			return 1
+		}
+		return int(b.Finished - a.Finished)
+	})
+	used := map[string]int{}
+	now := time.Now().UnixMilli()
+	for _, t := range done {
+		age := time.Duration(now-t.Finished) * time.Millisecond
+		if age > 7*24*time.Hour || !t.Background && age > time.Hour {
+			_ = m.remove(t)
+			continue
+		}
+		if t.Expired {
+			continue
+		}
+		size := len(t.Saved[0].Bytes) + len(t.Saved[1].Bytes)
+		for _, shot := range t.Shots {
+			size += len(shot.Path) + len(shot.ID)
+		}
+		if t.Export != nil {
+			data, _ := json.Marshal(t.Export)
+			size += len(data)
+		}
+		if age > 24*time.Hour || used[t.Owner.User]+size > userOutputBudget {
+			t.Expired = true
+			t.Shots = nil
+			t.ScreenshotCount = 0
+			t.Saved = [2]Buffer{}
+			t.Export = nil
+			for i := range t.Hits {
+				t.Hits[i].Preview = ""
+			}
+			for _, n := range t.Notices {
+				if n.Match != nil {
+					n.Match.Preview = ""
+				}
+			}
+			_ = m.commit(t)
+		} else {
+			used[t.Owner.User] += size
+		}
+	}
+}
+func (m *Manager) Freeze() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, t := range m.tasks {
+		if t.active() {
+			return false
+		}
+	}
+	m.frozen = true
+	return true
+}
+func (m *Manager) Thaw() { m.mu.Lock(); defer m.mu.Unlock(); m.frozen = false }
+func (m *Manager) Close(ctx context.Context) {
+	m.mu.Lock()
+	m.frozen = true
+	for _, t := range m.tasks {
+		if t.active() && t.StopReason == "" {
+			t.StopReason = "daemon_shutdown"
+		}
+		m.stop(t)
+	}
+	m.mu.Unlock()
+	done := make(chan struct{})
+	go func() { m.jobs.Wait(); close(done) }()
+	select {
+	case <-ctx.Done():
+	case <-done:
+	}
+}
+func (r *Run) Finish(stopped bool) {
+	m := r.M
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, t := range m.tasks {
+		if t.Owner != r.Owner {
+			continue
+		}
+		if t.RunID == r.ID && (stopped || t.Receipt == "") {
+			if t.active() && t.StopReason == "" {
+				if stopped {
+					t.StopReason = "run_stopped"
+				} else {
+					t.StopReason = "unconfirmed_receipt"
+				}
+			}
+			m.stop(t)
+		}
+		if stopped && (t.RunID == r.ID || r.Auto && t.UserEvent == r.UserEvent) {
+			t.Passive = true
+			_ = m.save(t)
+		}
+		if !t.Passive {
+			t.wakeAt = time.Now().Add(time.Second)
+		}
+	}
+}
+
+// Retire is called under the session's mutation reservation. A nil keep set
+// means deletion. Wait outside the manager lock for workers to close journals.
+func (m *Manager) Retire(ctx context.Context, o Owner, keep map[string]bool, remove bool) error {
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var retiring []*task
+	for _, t := range m.tasks {
+		if t.Owner != o {
+			continue
+		}
+		t.Passive = true
+		if keep[t.Anchor] {
+			if remove {
+				t.retain(keep)
+			}
+			if err := m.save(t); err != nil {
+				return err
+			}
+			continue
+		}
+		m.stop(t)
+		retiring = append(retiring, t)
+	}
+	for _, t := range retiring {
+		if t.active() {
+			m.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				m.mu.Lock()
+				return errors.New("task cleanup incomplete")
+			case <-t.done:
+			}
+			m.mu.Lock()
+		}
+		if remove {
+			if err := m.remove(t); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}

@@ -147,6 +147,12 @@ const (
 
 ---
 
+### 5.3 后台任务通知跨压缩
+
+`adkbridge` 先预览待投递的[后台任务通知](async-tasks.md)，压缩本身不消费这些通知。压缩结束后重新读取当前域的有效历史和任务状态，再按预算缩减批次。若任务在摘要期间失败，主请求使用最新状态，而不是沿用压缩前的运行中快照。
+
+`metadata-async-*` 是内部数据事件，不是新用户轮次。按身份和历史代际过滤私有标记；已在有效尾部的投递不重复追加，被压缩覆盖且尚未确认的通知可按原逻辑 ID 恢复。只有对应的非 partial、无错误主模型响应落库后才确认，摘要、预览和流式首包均不确认。
+
 ## 6. User-role 压缩提示词规范
 
 融合行业最佳实践（Claude Code `NO_TOOLS` 前言与全量交接、Factory.ai Artifact Tracking 与 Anchored Merge、JetBrains《The Complexity Trap》防轨迹拉长、Manus 可逆指针）：

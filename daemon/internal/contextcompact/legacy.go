@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/arloor/tuka/daemon/internal/asynctask"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/session/compaction"
@@ -19,6 +20,13 @@ import (
 func (s *Summarizer) summarizeLegacy(ctx context.Context, events []*session.Event) (result compaction.SummarizeResult, err error) {
 	if len(events) == 0 {
 		return compaction.SummarizeResult{}, nil
+	}
+	// Unlike cache-safe forks, the legacy transcript flattens PartMetadata.
+	// Filter before flattening; unbound idle summaries omit private notices.
+	if slices.ContainsFunc(events, asynctask.Internal) {
+		events = slices.DeleteFunc(slices.Clone(events), func(e *session.Event) bool {
+			return asynctask.Internal(e) && (e.Content == nil || len(asynctask.VisibleContents(ctx, []*genai.Content{e.Content})) == 0)
+		})
 	}
 	start := time.Now()
 	transcript, hasSeed, err := s.renderTranscript(events)

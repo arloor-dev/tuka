@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +14,8 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/arloor/tuka/daemon/internal/asynctask"
 
 	"github.com/arloor/tuka/daemon/internal/hitl"
 	"github.com/arloor/tuka/daemon/internal/hostenv"
@@ -46,9 +49,11 @@ const (
 
 // ShellInput is the public input contract for the cross-platform shell tool.
 type ShellInput struct {
-	Command          string `json:"command" jsonschema:"Shell command to execute on the local computer."`
-	WorkingDirectory string `json:"working_directory,omitempty" jsonschema:"Optional permitted working directory on the local computer. Relative paths are resolved from the default working directory."`
-	TimeoutSeconds   *int   `json:"timeout_seconds,omitempty" jsonschema:"Optional execution timeout in seconds, from 1 to 900; defaults to 180."`
+	Yield            *int                    `json:"yield_time_ms,omitempty" jsonschema:"Optional: omit for synchronous execution; 0-60000 waits up to this many ms then returns a background receipt, not success. Await dependencies."`
+	Notify           *asynctask.Subscription `json:"notify_on,omitempty" jsonschema:"Optional first-hit notification. Requires yield_time_ms."`
+	Command          string                  `json:"command" jsonschema:"Shell command to execute on the local computer."`
+	WorkingDirectory string                  `json:"working_directory,omitempty" jsonschema:"Optional permitted working directory on the local computer. Relative paths are resolved from the default working directory."`
+	TimeoutSeconds   *int                    `json:"timeout_seconds,omitempty" jsonschema:"Optional execution timeout in seconds, from 1 to 900; defaults to 180."`
 }
 
 // ShellOutput contains bounded process output. A non-zero exit status is a
@@ -225,10 +230,38 @@ func NewShellTool(cfg ShellServiceConfig) (adktool.Tool, error) {
 				"The process uses developer paths and proxy settings without inheriting model API keys, with a timeout and bounded stdout/stderr.",
 			service.shellLabel, runtime.GOOS,
 		),
-	}, func(ctx agent.Context, input ShellInput) (ShellOutput, error) {
-		return service.run(ctx, input, []string{
-			"AGENT_BROWSER_SESSION=" + browserSessionName(ctx.UserID(), ctx.SessionID()),
-		}, service.allowedDirectories(ctx.UserID()))
+	}, func(ctx agent.Context, input ShellInput) (map[string]any, error) {
+		env := []string{"AGENT_BROWSER_SESSION=" + browserSessionName(ctx.UserID(), ctx.SessionID())}
+		dirs := service.allowedDirectories(ctx.UserID())
+		if input.Yield == nil {
+			if input.Notify != nil {
+				return nil, errors.New("notify_on requires yield_time_ms")
+			}
+			out, err := service.run(ctx, input, env, dirs)
+			return asynctask.Encode(out), err
+		}
+		command, cwd, timeout, err := service.validateInput(input)
+		if err != nil {
+			return nil, err
+		}
+		cmd := service.commandContext(ctx, command, cwd, env, dirs)
+		return asynctask.Start(ctx, "shell", input, *input.Yield, input.Notify, func(bg context.Context, c *asynctask.Capture) (asynctask.Result, error) {
+			out, err := service.execute(bg, cmd, timeout, c)
+			res := asynctask.Result{Export: asynctask.Encode(out)}
+			if err == nil {
+				res.Exit = &out.ExitCode
+				if out.TimedOut {
+					res.Status = "timed_out"
+				} else if out.ExitCode != 0 {
+					res.Status = "failed"
+				}
+			} else if errors.Is(err, errShellWaitExpired) {
+				res.Status = "interrupted"
+			} else if errors.Is(err, context.DeadlineExceeded) {
+				res.Status = "timed_out"
+			}
+			return res, err
+		})
 	})
 }
 
@@ -352,6 +385,9 @@ func (s *ShellService) run(ctx context.Context, input ShellInput, additionalEnvi
 	if err != nil {
 		return ShellOutput{}, err
 	}
+	return s.execute(ctx, s.commandContext(ctx, command, workingDirectory, additionalEnvironment, allowedDirectories), timeout, nil)
+}
+func (s *ShellService) execute(ctx context.Context, cmd *exec.Cmd, timeout time.Duration, capture *asynctask.Capture) (ShellOutput, error) {
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	select {
@@ -363,13 +399,23 @@ func (s *ShellService) run(ctx context.Context, input ShellInput, additionalEnvi
 
 	stdout := newCappedBuffer(s.maxOutputBytes)
 	stderr := newCappedBuffer(s.maxOutputBytes)
-	cmd := s.commandContext(runCtx, command, workingDirectory, additionalEnvironment, allowedDirectories)
+	if runCtx.Err() != nil {
+		return ShellOutput{}, runCtx.Err()
+	}
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
+	if capture != nil {
+		capture.Limit(s.maxOutputBytes)
+		cmd.Stdout = io.MultiWriter(stdout, capture.Writer(false))
+		cmd.Stderr = io.MultiWriter(stderr, capture.Writer(true))
+	}
 	if err := cmd.Start(); err != nil {
 		return ShellOutput{}, toolError(ErrorUnavailable, "shell", "could not start shell process", err)
 	}
 
+	if capture != nil {
+		capture.Started()
+	}
 	waitResult := make(chan error, 1)
 	go func() { waitResult <- cmd.Wait() }()
 
@@ -379,6 +425,9 @@ func (s *ShellService) run(ctx context.Context, input ShellInput, additionalEnvi
 	case <-runCtx.Done():
 		killShellProcess(cmd)
 		waitErr := s.waitForStoppedProcess(waitResult)
+		if capture != nil && errors.Is(waitErr, errShellWaitExpired) {
+			return ShellOutput{}, waitErr
+		}
 		if ctx.Err() != nil {
 			if errors.Is(context.Cause(ctx), hitl.ErrSteerInterrupted) {
 				if ac, ok := ctx.(agent.Context); ok {

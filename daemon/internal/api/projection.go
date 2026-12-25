@@ -175,7 +175,7 @@ func isCompactionEvent(event *session.Event) bool {
 }
 
 func isInternalEvent(event *session.Event) bool {
-	return event != nil && hitl.IsControlInput(event.Content) || mcpclient.IsSnapshot(event) || usermemory.IsSnapshot(event) || workspace.IsSnapshot(event)
+	return event != nil && strings.HasPrefix(event.InvocationID, "metadata-async-") || event != nil && hitl.IsControlInput(event.Content) || mcpclient.IsSnapshot(event) || usermemory.IsSnapshot(event) || workspace.IsSnapshot(event)
 }
 
 func compactionStatusMetadata(event *session.Event) (map[string]any, bool) {

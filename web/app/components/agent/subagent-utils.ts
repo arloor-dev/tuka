@@ -36,6 +36,7 @@ export interface SelectedSubagentRef {
 }
 
 export type SubagentStatus =
+  | "submitted"
   | "running"
   | "completed"
   | "partial"
@@ -574,7 +575,7 @@ export function buildSubagentExecutionView(
   const isError = !interrupted && Boolean(errorText);
   const isPartial = resObj?.partial === true;
 
-  const status: SubagentStatus = !done
+  const status: SubagentStatus = resObj?.notification === "automatic" ? "submitted" : !done
     ? "running"
     : interrupted
       ? "interrupted"
@@ -583,7 +584,7 @@ export function buildSubagentExecutionView(
         : isPartial
           ? "partial"
           : "completed";
-  const statusLabel =
+  const statusLabel = status === "submitted" ? `已提交后台 ${readStr(resObj, "task_id").slice(0,6)}` :
     status === "running"
       ? "运行中"
       : status === "interrupted"

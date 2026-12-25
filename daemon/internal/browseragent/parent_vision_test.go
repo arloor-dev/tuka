@@ -14,7 +14,10 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/arloor/tuka/daemon/internal/asynctask"
+	"github.com/arloor/tuka/daemon/internal/controlrun"
 	tukaruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"github.com/arloor/tuka/daemon/internal/subagentvision"
 	"google.golang.org/adk/v2/agent"
@@ -27,6 +30,7 @@ import (
 )
 
 type parentVisionCaptureModel struct {
+	async          bool
 	calls          int
 	imagesPerCall  []int
 	headersPerCall []string
@@ -63,15 +67,19 @@ func (m *parentVisionCaptureModel) GenerateContent(_ context.Context, req *adkmo
 	return func(yield func(*adkmodel.LLMResponse, error) bool) {
 		switch call {
 		case 1:
+			args := map[string]any{
+				"task": "Open dashboard and take a clean screenshot",
+				"url":  "https://example.com/dashboard",
+			}
+			if m.async {
+				args["yield_time_ms"] = 0
+			}
 			yield(&adkmodel.LLMResponse{
 				Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{
 					FunctionCall: &genai.FunctionCall{
 						ID:   "call-browser-1",
 						Name: ToolName,
-						Args: map[string]any{
-							"task": "Open dashboard and take a clean screenshot",
-							"url":  "https://example.com/dashboard",
-						},
+						Args: args,
 					},
 				}}},
 			}, nil)
@@ -101,6 +109,7 @@ func (m *twoShotBrowserSubagentModel) GenerateContent(_ context.Context, _ *adkm
 		switch call {
 		case 1:
 			yield(&adkmodel.LLMResponse{
+				UsageMetadata: &genai.GenerateContentResponseUsageMetadata{PromptTokenCount: 11, CandidatesTokenCount: 3},
 				Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{
 					FunctionCall: &genai.FunctionCall{
 						ID:   "ab-1",
@@ -111,6 +120,7 @@ func (m *twoShotBrowserSubagentModel) GenerateContent(_ context.Context, _ *adkm
 			}, nil)
 		case 2:
 			yield(&adkmodel.LLMResponse{
+				UsageMetadata: &genai.GenerateContentResponseUsageMetadata{PromptTokenCount: 11, CandidatesTokenCount: 3},
 				Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{
 					FunctionCall: &genai.FunctionCall{
 						ID:   "ab-2",
@@ -121,14 +131,21 @@ func (m *twoShotBrowserSubagentModel) GenerateContent(_ context.Context, _ *adkm
 			}, nil)
 		default:
 			yield(&adkmodel.LLMResponse{
-				Content:      genai.NewContentFromText("仪表盘见 shot-1.png 和 shot-2.png。", genai.RoleModel),
-				TurnComplete: true,
+				UsageMetadata: &genai.GenerateContentResponseUsageMetadata{PromptTokenCount: 11, CandidatesTokenCount: 3},
+				Content:       genai.NewContentFromText("仪表盘见 shot-1.png 和 shot-2.png。", genai.RoleModel),
+				TurnComplete:  true,
 			}, nil)
 		}
 	}
 }
 
 func TestBrowserSubagentReturnsPathsWithoutAutomaticImages(t *testing.T) {
+	t.Run("sync", func(t *testing.T) { testParentVision(t, false, false) })
+	t.Run("async", func(t *testing.T) { testParentVision(t, true, false) })
+	t.Run("async-queued-cancel", func(t *testing.T) { testParentVision(t, true, true) })
+}
+
+func testParentVision(t *testing.T, async, queued bool) {
 	home := t.TempDir()
 	edgeBin := filepath.Join(home, "edge")
 	abBin := filepath.Join(home, "agent-browser")
@@ -200,8 +217,18 @@ func TestBrowserSubagentReturnsPathsWithoutAutomaticImages(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = persistent.Close() })
 
+	controls := controlrun.New()
+	var holder *controlrun.Lease
+	if queued {
+		holder, err = controls.Begin(t.Context(), "alice", "holder", ToolName, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer holder.Finish(nil)
+	}
 	parentVision := subagentvision.NewImageBroker()
 	browserTool, err := NewTool(ToolConfig{
+		ControlRuns:    controls,
 		SessionService: persistent.Sessions,
 		Manager:        m,
 		Model:          &twoShotBrowserSubagentModel{},
@@ -212,7 +239,7 @@ func TestBrowserSubagentReturnsPathsWithoutAutomaticImages(t *testing.T) {
 		t.Fatalf("NewTool: %v", err)
 	}
 
-	parentModel := &parentVisionCaptureModel{}
+	parentModel := &parentVisionCaptureModel{async: async}
 	parentAgent, err := llmagent.New(llmagent.Config{
 		Name:                 "parent",
 		Model:                &subagentvision.FallbackModel{Inner: parentModel, Images: parentVision},
@@ -232,9 +259,20 @@ func TestBrowserSubagentReturnsPathsWithoutAutomaticImages(t *testing.T) {
 		t.Fatalf("parent runner: %v", err)
 	}
 
+	ctx := context.Background()
+	var run *asynctask.Run
+	var receipt map[string]any
+	if async {
+		tasks := asynctask.New(persistent.DB(), persistent.Sessions, nil)
+		if err := tasks.Recover(ctx); err != nil {
+			t.Fatal(err)
+		}
+		defer tasks.Close(ctx)
+		ctx, run = tasks.Bind(ctx, asynctask.Owner{App: "tuka-test", User: "alice", Session: "conv-parent-vision", Agent: "parent"}, asynctask.Origin{}, true, false)
+	}
 	var toolOutput BrowserAgentOutput
 	for ev, runErr := range parentRunner.Run(
-		context.Background(),
+		ctx,
 		"alice",
 		"conv-parent-vision",
 		genai.NewContentFromText("check dashboard", genai.RoleUser),
@@ -246,7 +284,8 @@ func TestBrowserSubagentReturnsPathsWithoutAutomaticImages(t *testing.T) {
 		if ev != nil && ev.Content != nil {
 			for _, p := range ev.Content.Parts {
 				if p != nil && p.FunctionResponse != nil && p.FunctionResponse.Name == ToolName {
-					raw, _ := json.Marshal(p.FunctionResponse.Response)
+					receipt = p.FunctionResponse.Response
+					raw, _ := json.Marshal(receipt)
 					_ = json.Unmarshal(raw, &toolOutput)
 				}
 			}
@@ -266,6 +305,67 @@ func TestBrowserSubagentReturnsPathsWithoutAutomaticImages(t *testing.T) {
 		}
 	}
 
+	if async {
+		id, _ := receipt["task_id"].(string)
+		if id == "" || !asynctask.IsReceipt(receipt) || len(toolOutput.Screenshots) != 0 {
+			t.Fatal("expected only a task receipt")
+		}
+		if queued {
+			deadline := time.Now().Add(5 * time.Second)
+			for !strings.Contains(run.M.Snapshot(run.Owner)[0].Action, "排队中") {
+				if time.Now().After(deadline) {
+					t.Fatal("missing controller queue state")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if _, err := run.M.Cancel(run.Owner, id); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := run.Wait(ctx, []string{id}, true, 10*time.Second); err != nil {
+			t.Fatal(err)
+		}
+		out, err := run.M.Output(run.Owner, id, "", nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		task := out["task"].(asynctask.View)
+		if queued {
+			if task.Status != "cancelled" || task.Usage != nil || task.ScreenshotCount != 0 || holder.Context().Err() != nil {
+				t.Fatalf("queue cancel affected lease holder or ran worker: %+v", task)
+			}
+			return
+		}
+		if task.Status != "succeeded" || task.Usage == nil || task.Usage.TotalTokens != 42 {
+			t.Fatalf("unexpected status or cumulative usage: %s %+v", task.Status, task.Usage)
+		}
+		raw, err := json.Marshal(out["result"])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = json.Unmarshal(raw, &toolOutput); err != nil {
+			t.Fatal(err)
+		}
+		if toolOutput.Usage == nil || *toolOutput.Usage != *task.Usage {
+			t.Fatal("result and status usage differ")
+		}
+		for _, ref := range toolOutput.Screenshots {
+			path, err := run.M.EvidencePath(run.Owner, ref)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = png.DecodeConfig(bytes.NewReader(data)); err != nil {
+				t.Fatal(err)
+			}
+			if bytes.Contains(raw, []byte(filepath.Dir(path))) {
+				t.Fatal("private screenshot directory exposed")
+			}
+		}
+	}
 	if len(toolOutput.Screenshots) != 2 {
 		t.Fatalf("expected 2 total screenshots, got %v", toolOutput.Screenshots)
 	}

@@ -1833,3 +1833,56 @@ pub struct McpTool {
     pub disabled: bool,
     pub input_schema: Option<Value>,
 }
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AsyncTaskView {
+    #[serde(default)]
+    pub usage: Option<Value>,
+    #[serde(default)]
+    pub screenshot_count: u32,
+    #[serde(default)]
+    pub matches: Vec<AsyncTaskMatch>,
+    pub invocation_id: String,
+    pub call_id: String,
+    pub task_id: String,
+    pub session_id: String,
+    pub tool: String,
+    pub status: String,
+    pub revision: u64,
+    pub finished_at: Option<u64>,
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub stdout_bytes: u64,
+    #[serde(default)]
+    pub stderr_bytes: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct AsyncTaskMatch {
+    pub rule: u8,
+    pub stream: String,
+    pub offset: u64,
+}
+
+#[derive(Deserialize)]
+pub struct AsyncTaskPage {
+    pub tasks: Vec<AsyncTaskView>,
+}
+
+impl AsyncTaskView {
+    pub fn label(&self) -> &'static str {
+        match self.status.as_str() {
+                "running" => "后台运行",
+                "cancelling" => "正在停止",
+                "cancelled" => "已取消",
+                "succeeded" => "已完成",
+                "partial" => "部分完成",
+                "failed" => "失败",
+                "timed_out" => "已超时",
+                "interrupted" => "已中断，结果未知",
+                _ => "排队中",
+            }
+    }
+}

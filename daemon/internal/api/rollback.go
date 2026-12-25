@@ -3,9 +3,10 @@ package api
 import (
 	"context"
 	"errors"
-	"github.com/arloor/tuka/daemon/internal/hitl"
 	"net/http"
 	"time"
+
+	"github.com/arloor/tuka/daemon/internal/hitl"
 
 	tukaruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"google.golang.org/adk/v2/session"
@@ -86,6 +87,24 @@ func (s *Server) rollbackSession(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	defer release()
+	keep := map[string]bool{}
+	if m := s.cfg.Async; m != nil {
+		stored, err := s.storedSession(ctx, user, id)
+		if err != nil {
+			s.writeSessionLookupError(w, "rollback", err)
+			return
+		}
+		for e := range stored.Events().All() {
+			if e.ID == input.EventID {
+				break
+			}
+			keep[e.ID] = true
+		}
+		if err := m.Retire(ctx, s.asyncOwner(user, id), keep, false); err != nil {
+			writeError(w, 409, "session_busy", "后台任务尚未完成清理")
+			return
+		}
+	}
 	// The writer revalidates the target and resolves any legacy provider on
 	// the same post-cleanup snapshot used for state replay.
 	if err := service.Rollback(ctx, s.cfg.AppName, user, id, input.EventID, s.defaultModel()); err != nil {
@@ -103,6 +122,12 @@ func (s *Server) rollbackSession(w http.ResponseWriter, r *http.Request) {
 		}
 		s.internalError(w, "rollback session", err)
 		return
+	}
+	if m := s.cfg.Async; m != nil {
+		if err := m.Retire(ctx, s.asyncOwner(user, id), keep, true); err != nil {
+			s.internalError(w, "rollback tasks", err)
+			return
+		}
 	}
 	s.runs.clearLastError(user, id)
 	s.getSession(w, r)

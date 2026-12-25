@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/arloor/tuka/daemon/internal/asynctask"
+
 	"github.com/arloor/tuka/daemon/internal/agentapp"
 	"github.com/arloor/tuka/daemon/internal/api"
 	"github.com/arloor/tuka/daemon/internal/browseragent"
@@ -493,6 +495,9 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 			callID := strings.TrimSpace(ctx.FunctionCallID())
 			if callID != "" && toolErr == nil && len(result) > 0 {
 				hitl.RecordTurnToolResult(ctx, callID, result)
+				if asynctask.IsReceipt(result) {
+					return nil, nil
+				}
 			}
 			sessionID := strings.TrimSpace(ctx.SessionID())
 			if callID == "" || sessionID == "" {

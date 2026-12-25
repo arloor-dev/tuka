@@ -23,18 +23,7 @@ import (
 	"google.golang.org/genai"
 )
 
-// UsageSummary aggregates completed LLM call token usage for one subagent run,
-// matching the main-agent desktop usage metrics and hosted-tool cache-rate estimation.
-type UsageSummary struct {
-	InputTokens          int64 `json:"inputTokens"`
-	OutputTokens         int64 `json:"outputTokens"`
-	ThinkingTokens       int64 `json:"thinkingTokens,omitempty"`
-	CachedTokens         int64 `json:"cachedTokens,omitempty"`
-	TotalTokens          int64 `json:"totalTokens"`
-	CacheHitInputTokens  int64 `json:"cacheHitInputTokens,omitempty"`
-	CacheHitCachedTokens int64 `json:"cacheHitCachedTokens,omitempty"`
-	CacheHitEstimated    bool  `json:"cacheHitEstimated,omitempty"`
-}
+type UsageSummary = contracts.SubagentUsage
 
 type CompactionSummary struct {
 	Count        int    `json:"count"`

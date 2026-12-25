@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/arloor/tuka/daemon/internal/asynctask"
+
 	tukaruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/session"
@@ -90,5 +92,30 @@ func TestJournalUsesTailForBookkeeping(t *testing.T) {
 	state, err := child.Session.State().Get("subagent_run")
 	if err != nil || state.(map[string]any)["status"] != "done" || child.Session.Events().Len() != 2 {
 		t.Fatalf("child history: %v", err)
+	}
+}
+
+func TestAsyncDetachedDelegation(t *testing.T) {
+	d := Freeze(parentContext{}, nil)
+	called := false
+	_, err := d.Run(t.Context(), time.Second, func(c agent.Context) (asynctask.Result, error) {
+		called = true
+		lease, stop := context.WithCancel(c)
+		defer stop()
+		c = c.WithDelta(&agent.CommonContextDelta{InvocationContextDelta: &agent.InvocationContextDelta{Context: &lease}})
+		if c.SessionID() != "parent" || c.FunctionCallID() != "call" || c.InvocationID() != "turn" || c.AppName() != "app" || asynctask.Current(c) != nil {
+			t.Error("invalid delegation binding")
+		}
+		if err := c.State().Set("child", true); err != nil {
+			t.Error(err)
+		}
+		stop()
+		if c.Err() == nil {
+			t.Error("lease ignored")
+		}
+		return asynctask.Result{}, nil
+	})
+	if err != nil || !called {
+		t.Fatal(err)
 	}
 }

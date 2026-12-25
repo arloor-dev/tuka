@@ -217,11 +217,17 @@ func (s *Server) deleteSideChatsBeforeParent(ctx context.Context, userID, parent
 			cancel()
 			return tukaruntime.ErrSessionBusy
 		}
-		delErr := s.cfg.Sessions.Delete(childCtx, &session.DeleteRequest{
-			AppName:   s.cfg.AppName,
-			UserID:    userID,
-			SessionID: item.ID,
-		})
+		var delErr error
+		if m := s.cfg.Async; m != nil {
+			delErr = m.Retire(childCtx, s.asyncOwner(userID, item.ID), nil, true)
+		}
+		if delErr == nil {
+			delErr = s.cfg.Sessions.Delete(childCtx, &session.DeleteRequest{
+				AppName:   s.cfg.AppName,
+				UserID:    userID,
+				SessionID: item.ID,
+			})
+		}
 		releaseTurn()
 		if releaseRollback != nil {
 			releaseRollback()

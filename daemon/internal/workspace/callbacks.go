@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/arloor/tuka/daemon/internal/asynctask"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/tool"
@@ -53,7 +54,7 @@ func (l Loader) BeforeTool(ctx agent.Context, t tool.Tool, args map[string]any) 
 	cwd := roots.Active[0]
 	if t.Name() == "inspect_image" {
 		resolve := func(item map[string]any) {
-			if value, _ := item["path"].(string); strings.TrimSpace(value) != "" {
+			if value, _ := item["path"].(string); strings.TrimSpace(value) != "" && !strings.HasPrefix(value, asynctask.EvidencePrefix) {
 				l.resolvePath(item, "path", cwd)
 			}
 		}

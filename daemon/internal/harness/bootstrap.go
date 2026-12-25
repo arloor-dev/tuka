@@ -16,6 +16,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/arloor/tuka/daemon/internal/asynctask"
+
 	"github.com/arloor/tuka/daemon/internal/api"
 	"github.com/arloor/tuka/daemon/internal/browseragent"
 	"github.com/arloor/tuka/daemon/internal/channels/feishu"
@@ -625,6 +627,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 
 	app.terminals = terminal.NewManager(terminal.Options{Logger: logger})
 	apiConfig := api.Config{
+		Async:               asynctask.New(services.DB(), services.Sessions, eventHub.PublishAsyncTask),
 		Terminals:           app.terminals,
 		AllowRemoteTerminal: cfg.HTTP.RemoteAccess.AllowRemoteTerminal,
 		RestartEngine:       cfg.RestartEngine, EnvironmentOverrides: cfg.EnvironmentOverrides,
@@ -888,6 +891,11 @@ func assembleTools(
 			agentTools = append(agentTools, shellTool)
 		}
 	}
+	asyncTools, err := webtools.AsyncTools()
+	if err != nil {
+		return nil, nil, err
+	}
+	agentTools = append(agentTools, asyncTools...)
 	return agentTools, builtinSkills, nil
 }
 
@@ -1010,6 +1018,12 @@ func (a *App) Run(ctx context.Context) error {
 			return fmt.Errorf("reserve question dispatcher: %w", e)
 		}
 		defer lease.Close()
+		closeAsync, err := a.questionServer.StartAsync(ctx)
+		if err != nil {
+			ln.Close()
+			return err
+		}
+		defer closeAsync()
 		resumeCtx, stop := context.WithCancel(ctx)
 		done := make(chan struct{})
 		go func() { defer close(done); a.questionServer.RunQuestionContinuations(resumeCtx) }()

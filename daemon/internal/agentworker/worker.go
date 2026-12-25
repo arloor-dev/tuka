@@ -16,6 +16,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/arloor/tuka/daemon/internal/asynctask"
+
 	"github.com/arloor/tuka/daemon/internal/contracts"
 	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
 	"github.com/google/uuid"
@@ -88,7 +90,6 @@ type runnable interface {
 type Runner struct {
 	cfg        llmagent.Config
 	executable string
-	parent     agent.Context
 	sessions   session.Service
 	onPID      func(int)
 	local      *runner.Runner
@@ -114,12 +115,12 @@ func (o *CompactionOptions) BindWorker(ctx context.Context, cfg llmagent.Config)
 	return ctx
 }
 
-func NewWithOptions(cfg llmagent.Config, executable string, parent agent.Context, sessions session.Service, onPID func(int), opts *CompactionOptions) (*Runner, error) {
+func NewWithOptions(cfg llmagent.Config, executable string, _ agent.Context, sessions session.Service, onPID func(int), opts *CompactionOptions) (*Runner, error) {
 	if opts != nil && (opts.Config == nil || opts.Config.Summarizer == nil || opts.Estimate == nil ||
 		opts.Config.TokenThreshold <= 0 || opts.Config.EventRetentionSize < 0) {
 		opts = nil
 	}
-	r := &Runner{cfg: cfg, executable: executable, parent: parent, sessions: sessions, onPID: onPID, compaction: opts}
+	r := &Runner{cfg: cfg, executable: executable, sessions: sessions, onPID: onPID, compaction: opts}
 	if executable == "" {
 		var compactionCfg *compaction.Config
 		if opts != nil {
@@ -156,6 +157,7 @@ func (r *Runner) RunExclusive(ctx context.Context, userID, sessionID string, con
 }
 
 func (r *Runner) run(ctx context.Context, userID, sessionID string, content *genai.Content, rc agent.RunConfig, exclusive bool) iter.Seq2[*session.Event, error] {
+	ctx = asynctask.WithRun(ctx, nil)
 	if r.local != nil {
 		return r.local.Run(ctx, userID, sessionID, content, rc)
 	}
@@ -283,7 +285,8 @@ func (r *Runner) run(ctx context.Context, userID, sessionID string, content *gen
 					history = current
 				}
 			}
-			ac := &callContext{Context: r.parent, base: ctx, current: current, invocationID: req.InvocationID, callID: req.CallID, actions: &session.EventActions{}}
+			ic := workerInvocation{Context: ctx, current: current, invocationID: req.InvocationID, identity: workerAgentIdentity{name: r.cfg.Name}, config: &rc, input: content}
+			ac := &callContext{Context: agent.NewCallbackContext(ic, nil), callID: req.CallID}
 			switch req.Kind {
 			case "append":
 				previous := current.LastUpdateTime()
@@ -297,7 +300,8 @@ func (r *Runner) run(ctx context.Context, userID, sessionID string, content *gen
 				// Journal writes through ModelSession can add same-time metadata.
 				// Invalidate on access rather than trusting update_time as a version.
 				callbackSession := &modelCallbackSession{session: current}
-				ac.base = context.WithValue(ctx, modelSessionKey{}, callbackSession)
+				ic.Context = context.WithValue(ctx, modelSessionKey{}, callbackSession)
+				ac.Context = agent.NewCallbackContext(ic, nil)
 				var response *model.LLMResponse
 				for _, cb := range r.cfg.BeforeModelCallbacks {
 					response, err = cb(ac, req.Request)
@@ -541,33 +545,65 @@ type workerAgentIdentity struct {
 
 func (a workerAgentIdentity) Name() string { return a.name }
 
-// callContext binds callbacks to the child session rather than the parent chat.
-type callContext struct {
-	agent.Context
-	base                 context.Context
-	current              session.Session
-	invocationID, callID string
-	actions              *session.EventActions
+// IPC callbacks must not retain the parent tool context: ADK unwraps it
+// through WithICDelta, bypassing overrides of SessionID and AgentName.
+// These dedicated child sessions have no branch, memory or artifact service.
+type workerInvocation struct {
+	context.Context
+	current       session.Session
+	invocationID  string
+	identity      agent.Agent
+	config        *agent.RunConfig
+	input         *genai.Content
+	branch, scope string
 }
 
-func (c *callContext) Deadline() (time.Time, bool)          { return c.base.Deadline() }
-func (c *callContext) Done() <-chan struct{}                { return c.base.Done() }
-func (c *callContext) Err() error                           { return c.base.Err() }
-func (c *callContext) Value(k any) any                      { return c.base.Value(k) }
-func (c *callContext) Session() session.Session             { return c.current }
-func (c *callContext) SessionID() string                    { return c.current.ID() }
-func (c *callContext) AppName() string                      { return c.current.AppName() }
-func (c *callContext) AgentName() string                    { return c.current.AppName() }
-func (c *callContext) UserID() string                       { return c.current.UserID() }
-func (c *callContext) InvocationID() string                 { return c.invocationID }
-func (c *callContext) FunctionCallID() string               { return c.callID }
-func (c *callContext) State() session.State                 { return c.current.State() }
-func (c *callContext) ReadonlyState() session.ReadonlyState { return c.current.State() }
-func (c *callContext) Actions() *session.EventActions       { return c.actions }
-func (c *callContext) WithAgentContext(ctx context.Context) agent.Context {
-	copy := *c
-	copy.base = ctx
-	return &copy
+func (w workerInvocation) Session() session.Session        { return w.current }
+func (w workerInvocation) InvocationID() string            { return w.invocationID }
+func (w workerInvocation) Agent() agent.Agent              { return w.identity }
+func (w workerInvocation) Branch() string                  { return w.branch }
+func (w workerInvocation) IsolationScope() string          { return w.scope }
+func (w workerInvocation) Artifacts() agent.Artifacts      { return nil }
+func (w workerInvocation) Memory() agent.Memory            { return nil }
+func (w workerInvocation) UserContent() *genai.Content     { return w.input }
+func (w workerInvocation) RunConfig() *agent.RunConfig     { return w.config }
+func (w workerInvocation) EndInvocation()                  {}
+func (w workerInvocation) Ended() bool                     { return w.Err() != nil }
+func (w workerInvocation) ResumedInput(string) (any, bool) { return nil, false }
+func (w workerInvocation) WithContext(ctx context.Context) agent.InvocationContext {
+	w.Context = asynctask.WithRun(ctx, nil)
+	return w
+}
+func (w workerInvocation) WithICDelta(d *agent.InvocationContextDelta) agent.InvocationContext {
+	if d == nil {
+		return w
+	}
+	if d.Context != nil {
+		w.Context = asynctask.WithRun(*d.Context, nil)
+	}
+	if d.Agent != nil {
+		w.identity = *d.Agent
+	}
+	if d.UserContent != nil {
+		w.input = *d.UserContent
+	}
+	if d.Branch != nil {
+		w.branch = *d.Branch
+	}
+	if d.IsolationScope != nil {
+		w.scope = *d.IsolationScope
+	}
+	return w
+}
+
+type callContext struct {
+	agent.Context
+	callID string
+}
+
+func (c *callContext) FunctionCallID() string { return c.callID }
+func (c *callContext) WithDelta(d *agent.CommonContextDelta) agent.Context {
+	return &callContext{Context: c.Context.WithDelta(d), callID: c.callID}
 }
 
 type client struct {

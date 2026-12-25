@@ -285,6 +285,7 @@ internal fun extractSubagentScreenshotPathsFromText(text: String): List<String> 
 
 internal enum class SubagentStatus {
     RUNNING,
+    SUBMITTED,
     COMPLETED,
     PARTIAL,
     INTERRUPTED,
@@ -346,6 +347,7 @@ internal fun buildSubagentExecutionView(
     val isPartial = resObj?.boolField("partial") == true
 
     val status = when {
+        resObj?.stringField("notification") == "automatic" -> SubagentStatus.SUBMITTED
         !done -> SubagentStatus.RUNNING
         interrupted -> SubagentStatus.INTERRUPTED
         isError -> SubagentStatus.ERROR
@@ -353,6 +355,7 @@ internal fun buildSubagentExecutionView(
         else -> SubagentStatus.COMPLETED
     }
     val statusLabel = when (status) {
+        SubagentStatus.SUBMITTED -> "已提交后台 ${resObj?.stringField("task_id")?.take(6).orEmpty()}"
         SubagentStatus.RUNNING -> "运行中"
         SubagentStatus.INTERRUPTED -> "已停止"
         SubagentStatus.ERROR -> "执行失败"
@@ -662,7 +665,7 @@ private fun SubagentStatusPill(
     label: String,
 ) {
     val tint = when (status) {
-        SubagentStatus.RUNNING -> Primary
+        SubagentStatus.SUBMITTED, SubagentStatus.RUNNING -> Primary
         SubagentStatus.COMPLETED -> Success
         SubagentStatus.PARTIAL, SubagentStatus.INTERRUPTED -> WarningColor
         SubagentStatus.ERROR -> Danger
@@ -676,6 +679,7 @@ private fun SubagentStatusPill(
         horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         when (status) {
+            SubagentStatus.SUBMITTED -> Text("↗", color = Primary)
             SubagentStatus.RUNNING -> LoadingSpinner(
                 modifier = Modifier.size(10.dp),
                 strokeWidth = 1.5.dp,

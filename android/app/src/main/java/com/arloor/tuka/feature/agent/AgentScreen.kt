@@ -266,6 +266,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.JsonPrimitive
 import kotlin.math.abs
 import java.io.File
@@ -527,6 +529,8 @@ fun AgentScreen(
         }
     }
 
+    val taskLabels = remember(uiState.activeTarget, uiState.activeSessionId) { mutableStateMapOf<String, String>() }
+    androidx.compose.runtime.CompositionLocalProvider(LocalTaskLabels provides taskLabels) {
     AgentChatContent(
         uiState = uiState,
         onOpenDrawer = onOpenDrawer,
@@ -536,6 +540,12 @@ fun AgentScreen(
         onConsumePendingPrompt = viewModel::consumePendingComposerPrompt,
         onSend = viewModel::send,
         onStop = viewModel::stopGeneration,
+        asyncCards = { showShots ->
+            val sid = uiState.activeSessionId
+            if (sid != null && uiState.capabilities?.features?.asyncTasksV1 == true) {
+                androidx.compose.runtime.key(uiState.activeTarget, sid) { AsyncTaskCards(viewModel, uiState.activeTarget, sid, taskLabels, showShots) }
+            }
+        },
         onRollback = viewModel::rollbackTurn,
         onDismissError = viewModel::dismissStreamError,
         onSelectModel = viewModel::selectModel,
@@ -595,6 +605,7 @@ fun AgentScreen(
         onUpdateQueuedMessage = viewModel::updateQueuedMessage,
         onDeleteQueuedMessage = viewModel::deleteQueuedMessage,
     )
+    }
 
     if (galleryPickerVisible) {
         val usedSlots = uiState.pendingImages.size + uiState.pendingFiles.size + uiState.imageUploadsInProgress
@@ -1190,6 +1201,7 @@ internal fun AgentChatContent(
     onConsumePendingPrompt: () -> Unit,
     onSend: (String, String?) -> Boolean,
     onStop: () -> Unit,
+    asyncCards: @Composable ((List<ViewerImage>) -> Unit) -> Unit = {},
     onRollback: (AgentEvent, (Result<Unit>) -> Unit) -> Unit,
     onDismissError: () -> Unit,
     onSelectModel: (String) -> Unit,
@@ -1935,6 +1947,7 @@ internal fun AgentChatContent(
                 onDelete = onDeleteQueuedMessage,
             )
         }
+        asyncCards { images -> viewedImages = ImageViewerSelection(images, 0) }
         uiState.pendingQuestion?.let { question ->
             AskUserPanel(
                 question = question,
@@ -4614,7 +4627,10 @@ internal fun CompactToolCallStepRow(
     onToggle: () -> Unit,
 ) {
     val rawName = execution.call?.name ?: execution.result?.name ?: "工具"
-    val label = activityToolLabel(rawName, execution)
+    val receipt = execution.result?.result as? kotlinx.serialization.json.JsonObject
+    val taskId = if (receipt?.get("notification")?.jsonPrimitive?.contentOrNull == "automatic") receipt["task_id"]?.jsonPrimitive?.contentOrNull else null
+    val taskLabel = taskId?.let { LocalTaskLabels.current[it] ?: "已提交后台" }
+    val label = activityToolLabel(rawName, execution) + (taskId?.let { " · $taskLabel ${it.take(6)}" } ?: "")
     val preview = remember(execution.call?.args, execution.result) { toolCallPreview(execution, maxChars = 64) }
     val completed = execution.result != null
     val interrupted = remember(execution.result) { toolExecutionIsInterrupted(execution) }
@@ -4634,6 +4650,7 @@ internal fun CompactToolCallStepRow(
             horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
             when {
+                taskId != null -> Icon(Icons.Default.Build, taskLabel, Modifier.size(13.dp), tint = Primary)
                 inProgress -> LoadingSpinner(
                     modifier = Modifier.size(12.dp),
                     color = Primary,

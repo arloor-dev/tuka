@@ -13,6 +13,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/arloor/tuka/daemon/internal/asynctask"
+
 	"github.com/arloor/tuka/daemon/internal/agentworker"
 	"github.com/arloor/tuka/daemon/internal/contracts"
 	"github.com/arloor/tuka/daemon/internal/controlrun"
@@ -137,6 +139,7 @@ type BrowserAgentOutput struct {
 }
 
 type subagentService struct {
+	capture          *asynctask.Capture
 	compaction       *compaction.Config
 	estimateBudget   func(context.Context, *adkmodel.LLMRequest) (int, error)
 	onCompaction     func(sessionID, invocationID, callID string, info subagentrun.CompactionSummary)
@@ -169,7 +172,32 @@ func NewTool(cfg ToolConfig) (adktool.Tool, error) {
 	return functiontool.New(functiontool.Config{
 		Name:        ToolName,
 		Description: "Delegate browser automation (live pages, JS-rendered content, forms, authenticated browsing, frontend debugging, screenshots) to an isolated agent-browser subagent. Returns a concise summary, metadata, and screenshot paths.",
-	}, svc.Run)
+	}, func(ctx agent.Context, input struct {
+		BrowserAgentInput
+		Yield *int `json:"yield_time_ms,omitempty" jsonschema:"Omit for synchronous delegation; 0-60000 waits at most this many ms before returning a background task receipt, not success. Await dependencies."`
+	}) (map[string]any, error) {
+		if input.Yield == nil {
+			out, err := svc.Run(ctx, input.BrowserAgentInput)
+			return asynctask.Encode(out), err
+		}
+		if task := strings.TrimSpace(input.Task); task == "" || !utf8.ValidString(task) || utf8.RuneCountInString(task) > maxTaskRunes {
+			return nil, fmt.Errorf("invalid delegation task")
+		}
+		d := subagentrun.Freeze(ctx, svc.model)
+		return asynctask.Start(ctx, ToolName, input, *input.Yield, nil, func(bg context.Context, c *asynctask.Capture) (asynctask.Result, error) {
+			worker := *svc
+			worker.steer = nil
+			worker.onScreenshot = c.Screenshot
+			worker.onUsage = c.Usage
+			worker.onCompaction = nil
+			worker.capture = c
+			worker.onProgress = func(_, _, _ string, step int, action string) { c.Progress(step, action) }
+			return d.Run(bg, worker.timeout, func(child agent.Context) (asynctask.Result, error) {
+				out, err := worker.Run(child, input.BrowserAgentInput)
+				return subagentrun.Export(out, out.Summary, out.StopReason, out.SubagentSessionID, out.Steps, out.Partial, err)
+			})
+		})
+	})
 }
 
 func newService(cfg ToolConfig) (*subagentService, error) {
@@ -324,6 +352,9 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 			InvocationContextDelta: &agent.InvocationContextDelta{Context: &leaseCtx},
 		})
 	}
+	if s.capture != nil {
+		s.capture.Started()
+	}
 	runCtx, cancel := context.WithTimeout(toolCtx, s.timeout)
 	defer cancel()
 
@@ -368,7 +399,10 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 			output.Partial = true
 			output.StopReason = "human_takeover"
 			output.Summary = "用户在浏览器页面点击了「我要接管」，已停止当前浏览器操作。不要重试，等待用户后续指示。"
-			err = releaseExtension()
+			err = nil
+			if releaseExtension != nil {
+				err = releaseExtension()
+			}
 			if err != nil {
 				output.Summary = "用户在浏览器页面点击了「我要接管」，当前浏览器任务已取消，尚未确认调试连接释放。不要重试，等待用户后续指示。"
 				err = fmt.Errorf("%s %w", output.Summary, err)
@@ -405,6 +439,9 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 			return output, grantErr
 		}
 		extensionControlled = true
+	} else if lease != nil {
+		// A staged/direct session can lose its control lease without an extension grant.
+		defer finishHandover()
 	}
 	headless := input.Headed != nil && !*input.Headed
 	req := SessionRequest{
@@ -468,6 +505,9 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 	if logErr != nil {
 		return output, &tools.ToolError{Code: tools.ErrorUnavailable, Operation: ToolName, Detail: fmt.Sprintf("create browser run journal: %v", logErr)}
 	}
+	if s.capture != nil {
+		s.capture.BindJournal(journal.ScreenshotDir)
+	}
 	runCtx = context.WithValue(runCtx, subagentrun.ContextKey{}, journal)
 	if s.onUsage != nil {
 		invID, callID := toolCtx.InvocationID(), toolCtx.FunctionCallID()
@@ -511,7 +551,7 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 				status = "timeout"
 			}
 		}
-		if releaseExtension != nil && finishHandover() {
+		if finishHandover() {
 			status = "handed_over"
 			if err != nil {
 				status = "failed"

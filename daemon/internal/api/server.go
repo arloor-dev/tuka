@@ -22,6 +22,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/arloor/tuka/daemon/internal/asynctask"
+
 	"github.com/arloor/tuka/daemon/internal/browseragent"
 	"github.com/arloor/tuka/daemon/internal/computeragent"
 	"github.com/arloor/tuka/daemon/internal/contracts"
@@ -92,6 +94,7 @@ type RuntimeSnapshot struct {
 }
 
 type Config struct {
+	Async                  *asynctask.Manager
 	Terminals              *terminal.Manager
 	AllowRemoteTerminal    *bool
 	Runtime                func() RuntimeSnapshot
@@ -200,6 +203,9 @@ type ModelRuntime struct {
 }
 
 type Server struct {
+	autoMu               sync.Mutex
+	inputs               map[asynctask.Owner]int
+	automatic            map[asynctask.Owner]*autoRun
 	questionWake         chan struct{}
 	writes               sync.RWMutex
 	bootID, instanceID   string
@@ -672,6 +678,9 @@ func NewServer(cfg Config) (*Server, error) {
 	mux.HandleFunc("PATCH /api/chat/sessions/{sessionID}", server.renameSession)
 	mux.HandleFunc("DELETE /api/chat/sessions/{sessionID}", server.deleteSession)
 	mux.HandleFunc("POST /api/chat/run_sse", server.runSSE)
+	mux.HandleFunc("GET /api/chat/sessions/{sessionID}/async-tasks", server.asyncTask)
+	mux.HandleFunc("GET /api/chat/sessions/{sessionID}/async-tasks/{taskID}/output", server.asyncTask)
+	mux.HandleFunc("POST /api/chat/sessions/{sessionID}/async-tasks/{taskID}/cancel", server.asyncTask)
 	mux.HandleFunc("POST /api/chat/sessions/{sessionID}/steer", server.steerRun)
 	mux.HandleFunc("POST /api/chat/sessions/{sessionID}/cancel", server.cancelRun)
 	mux.HandleFunc("POST /api/computer/tasks", server.computerTask)
@@ -990,6 +999,9 @@ func (s *Server) patchSessionNavigation(w http.ResponseWriter, request *http.Req
 	if err != nil {
 		s.internalError(w, "update session navigation", err)
 		return
+	}
+	if patch.Archived != nil && *patch.Archived && s.cfg.Async != nil {
+		s.cfg.Async.Passive(s.asyncOwner(user, id), "")
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -1362,6 +1374,12 @@ func (s *Server) deleteSession(w http.ResponseWriter, request *http.Request) {
 			return
 		}
 	}
+	if m := s.cfg.Async; m != nil {
+		if err := m.Retire(request.Context(), s.asyncOwner(userID, sessionID), nil, true); err != nil {
+			writeError(w, 409, "session_busy", "后台任务尚未完成清理")
+			return
+		}
+	}
 	files := s.workFiles(request.Context(), userID, sessionID)
 	_ = files.Catalog(stored)
 	var err error
@@ -1666,6 +1684,7 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 		return
 	}
 	var input struct {
+		Async     bool       `json:"asyncTasksV1,omitempty"`
 		SessionID string     `json:"sessionId"`
 		ProjectID string     `json:"projectId"`
 		Message   string     `json:"message"`
@@ -1725,6 +1744,9 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 		}
 	}
 	defer publishFinish()
+	if s.cfg.Async != nil {
+		defer s.foreground(request.Context(), s.asyncOwner(userID, sessionID))()
+	}
 	release, acquired := s.turns.tryAcquire(userID, sessionID)
 	if !acquired {
 		writeError(w, http.StatusConflict, "session_busy", "会话正在处理另一条消息")
@@ -2163,7 +2185,23 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 	stopKeepalive := stream.startKeepalive(s.cfg.SSEKeepaliveInterval)
 	defer stopKeepalive()
 
-	runContext = hitl.WithOrigin(runContext, hitl.Origin{Channel: "desktop", Provider: selectedModel, Model: turnChoice.ID, Thinking: string(turnChoice.ThinkingLevel), Plan: planMode, LocalAdmin: s.allowWorkPaths(request.Context(), userID), LocalMCP: reducedSource == "" && s.canUseMCP(request, userID)})
+	lease, _ := request.Context().Value(leaseKey{}).(asyncLease)
+	runContext = hitl.WithOrigin(runContext, hitl.Origin{AsyncLease: lease.ref, Async: input.Async && reducedSource == "", Remote: AuthScopeFromContext(request.Context()) == ScopeRemoteClient, Channel: "desktop", Provider: selectedModel, Model: turnChoice.ID, Thinking: string(turnChoice.ThinkingLevel), Plan: planMode, LocalAdmin: s.allowWorkPaths(request.Context(), userID), LocalMCP: reducedSource == "" && s.canUseMCP(request, userID)})
+	if m := s.cfg.Async; m != nil && reducedSource == "" {
+		h, _ := hitl.TurnOrigin(runContext)
+		origin := asynctask.Origin{Provider: selectedModel, Model: h.Model, Thinking: h.Thinking, LocalAdmin: h.LocalAdmin, LocalMCP: h.LocalMCP, Roots: roots, Remote: h.Remote}
+		if origin.Remote {
+			origin.Revoked, origin.Lease = lease.done, lease.ref
+		}
+		var ar *asynctask.Run
+		runContext, ar = m.Bind(runContext, s.asyncOwner(userID, sessionID), origin, input.Async, planMode)
+		defer func() {
+			if runFinishStatus == "error" {
+				m.Passive(ar.Owner, "")
+			}
+			ar.Finish(runContext.Err() != nil)
+		}()
+	}
 	currentContent := content
 	currentOptions := options
 	turnIdx := 0

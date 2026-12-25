@@ -168,6 +168,7 @@ pub struct FileAttachmentView {
 
 #[derive(Debug, Clone)]
 pub struct ToolCallItem {
+    pub background_status: Option<&'static str>,
     pub invocation_id: String,
     pub call_id: String,
     pub name: String,
@@ -198,6 +199,7 @@ impl ToolCallItem {
             name: part.name.clone(),
             args: part.args.clone(),
             patch_files,
+            background_status: None,
             edit_preview: Default::default(),
             result: None,
             completed: false,
@@ -1067,6 +1069,22 @@ impl SessionViewModel {
         if !tool_results_inline.is_empty() {
             self.apply_tool_results(&event.invocation_id, &tool_results_inline);
         }
+    }
+
+    /// Update the badge only. The actual FunctionResponse remains the original receipt.
+    pub fn apply_background_status(&mut self, task: &crate::api::types::AsyncTaskView) -> bool {
+        if self.session_id != task.session_id { return false; }
+        let key = (task.invocation_id.clone(), task.call_id.clone());
+        let Some(&(turn_idx, tool_idx)) = self.tool_index.get(&key) else { return false };
+        let turn = &mut self.turns[turn_idx];
+        let tool = &mut turn.tool_calls[tool_idx];
+        if tool.background_status == Some(task.label()) || !tool.result.as_ref().is_some_and(|r| {
+            r["notification"] == "automatic" && r["task_id"].as_str() == Some(task.task_id.as_str())
+        }) { return false; }
+        tool.background_status = Some(task.label());
+        turn.activity_revision = self.revision.wrapping_add(1);
+        self.bump_revision();
+        true
     }
 
     /// Applies an early per-tool completion notification emitted while sibling
@@ -2004,6 +2022,7 @@ mod tests {
             name: "browser_agent".into(),
             args: None,
             patch_files: Vec::new(),
+            background_status: None,
             edit_preview: Default::default(),
             result: Some(result),
             completed: true,

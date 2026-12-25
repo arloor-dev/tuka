@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/arloor/tuka/daemon/internal/asynctask"
 	"github.com/arloor/tuka/daemon/internal/localmedia"
 	"github.com/arloor/tuka/daemon/internal/workspace"
 )
@@ -45,6 +46,22 @@ func (s *Server) serveWorkspaceFile(w http.ResponseWriter, r *http.Request) {
 		resolvedName string
 	)
 
+	evidence := strings.HasPrefix(rawPath, asynctask.EvidencePrefix)
+	if evidence {
+		sid, _, _ := strings.Cut(strings.TrimPrefix(rawPath, asynctask.EvidencePrefix), "/")
+		requested := r.URL.Query().Get("sessionId")
+		if s.cfg.Async == nil || !safeIdentity.MatchString(sid) || requested != "" && requested != sid {
+			writeError(w, 404, "not_found", "截图不存在")
+			return
+		}
+		path, err := s.cfg.Async.EvidencePath(s.asyncOwner(user, sid), rawPath)
+		if err != nil {
+			writeError(w, 404, "not_found", "截图不存在")
+			return
+		}
+		rawPath = path
+	}
+
 	// Narrow exception matching tools.FileService.ReadLocalImage: allow only
 	// <session>/<run>/screenshots/{shot-,crop-}* images inside configured
 	// browser-runs / computer-runs directories via os.OpenInRoot. Checked
@@ -63,6 +80,10 @@ func (s *Server) serveWorkspaceFile(w http.ResponseWriter, r *http.Request) {
 		resolvedName = name
 	}
 
+	if evidence && file == nil {
+		writeError(w, 404, "not_found", "截图不存在")
+		return
+	}
 	if file == nil {
 		roots, ok := s.resolveWorkspaceRoots(w, r, user)
 		if !ok {
@@ -124,6 +145,10 @@ func (s *Server) serveWorkspaceFile(w http.ResponseWriter, r *http.Request) {
 	head := make([]byte, 512)
 	n, _ := io.ReadFull(file, head)
 	head = head[:n]
+	if evidence && !strings.HasPrefix(http.DetectContentType(head), "image/") {
+		writeError(w, 404, "not_found", "截图不存在")
+		return
+	}
 	if _, err := file.Seek(0, io.SeekStart); err != nil {
 		s.internalError(w, "seek workspace file", err)
 		return

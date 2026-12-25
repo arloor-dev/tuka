@@ -10,6 +10,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/arloor/tuka/daemon/internal/asynctask"
 	"github.com/arloor/tuka/daemon/internal/localmedia"
 	"google.golang.org/adk/v2/agent"
 	adktool "google.golang.org/adk/v2/tool"
@@ -129,6 +130,17 @@ func (s *inspectImageService) Inspect(ctx agent.Context, input InspectImageInput
 	}
 	batch := make([]ImageSourceData, 0, len(sources))
 	for i, item := range sources {
+		ref := item.Path
+		if strings.HasPrefix(ref, asynctask.EvidencePrefix) {
+			r, err := asynctask.Caller(ctx, false)
+			if err != nil {
+				return out, toolError(ErrorNotFound, inspectImageName, "screenshot unavailable", nil)
+			}
+			item.Path, err = r.M.EvidencePath(r.Owner, ref)
+			if err != nil {
+				return out, toolError(ErrorNotFound, inspectImageName, "screenshot unavailable", nil)
+			}
+		}
 		img, err := s.load(ctx, item)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -142,6 +154,9 @@ func (s *inspectImageService) Inspect(ctx agent.Context, input InspectImageInput
 				return out, &copy
 			}
 			return out, toolError(ErrorUnavailable, inspectImageName, fmt.Sprintf("image %d could not be loaded", i+1), err)
+		}
+		if ref != item.Path {
+			img.Source = ref
 		}
 		batch = append(batch, img)
 	}

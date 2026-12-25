@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/arloor/tuka/daemon/internal/asynctask"
+
 	"github.com/arloor/tuka/daemon/internal/contextcompact"
 	"github.com/arloor/tuka/daemon/internal/contracts"
 	tukamodel "github.com/arloor/tuka/daemon/internal/model"
@@ -267,6 +269,7 @@ func TestWorkerCompaction(t *testing.T) {
 func TestWorkerRoundTripPersistsToolHistory(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	ctx = asynctask.WithRun(ctx, &asynctask.Run{Enabled: true})
 	sessions := session.InMemoryService()
 	_, err := sessions.Create(ctx, &session.CreateRequest{AppName: "worker_test", UserID: "u", SessionID: "s"})
 	if err != nil {
@@ -277,6 +280,10 @@ func TestWorkerRoundTripPersistsToolHistory(t *testing.T) {
 		Value string `json:"value"`
 	}) (map[string]any, error) {
 		called = true
+		ic := ctx.WithICDelta(nil)
+		if ic.Session().ID() != "s" || ic.Agent().Name() != "worker_test" || asynctask.Current(ic) != nil || asynctask.Current(ctx) != nil {
+			t.Error("worker leaked parent identity")
+		}
 		if ctx.AppName() != "worker_test" || ctx.SessionID() != "s" || ctx.UserID() != "u" || ctx.FunctionCallID() == "" {
 			t.Errorf("wrong callback identity: %s %s %s %s", ctx.AppName(), ctx.SessionID(), ctx.UserID(), ctx.FunctionCallID())
 		}

@@ -2185,6 +2185,7 @@ impl TukaApp {
                         result: Some(json!({"stdout":"not a command"})),
                         completed: true,
                         patch_files: vec![],
+                        background_status: None,
                         edit_preview: Default::default(),
                     });
                 // Same tool IDs, distinct commands. Validate against the originating

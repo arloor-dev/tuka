@@ -1147,7 +1147,7 @@ impl<'a> ActivitySummary<'a> {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ReplyUsage {
     reported: UsageView,
     cache_hit_input: i64,
@@ -3908,8 +3908,16 @@ fn render_turn_activity(
     card.into_any_element()
 }
 
+fn background_receipt(tc: &ToolCallItem) -> Option<&str> {
+    let result = tc.result.as_ref()?;
+    if result["notification"] != "automatic" { return None; }
+    result["task_id"].as_str()
+}
+
 fn tool_status_spoken(tc: &ToolCallItem, is_error: bool) -> &'static str {
-    if !tc.completed {
+    if background_receipt(tc).is_some() {
+        tc.background_status.unwrap_or("已提交后台")
+    } else if !tc.completed {
         "运行中"
     } else if tc.is_interrupted_result() {
         "已停止"
@@ -4133,7 +4141,9 @@ fn render_subagent_card(
         .and_then(|r| r.get("partial"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let status_pill = if !done {
+    let status_pill = if background_receipt(tc).is_some() {
+        render_tool_status_badge(tc, false, running, cx)
+    } else if !done {
         h_flex()
             .items_center()
             .gap_1()
@@ -4798,6 +4808,9 @@ fn render_tool_status_badge(
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
+    if let Some(id) = background_receipt(tc) {
+        return div().text_xs().text_color(theme.primary).child(format!("{} {}", tool_status_spoken(tc, false), id.get(..6).unwrap_or(""))).into_any_element();
+    }
     if !tc.completed && running {
         return h_flex()
             .items_center()
@@ -6652,6 +6665,7 @@ mod tests {
             name: "mcp_call".into(),
             args: None,
             patch_files: vec![],
+            background_status: None,
             edit_preview: Default::default(),
             result: Some(
                 serde_json::json!({"server":"github","name":"list_issues","error_code":"outcome_unknown","error":"unknown"}),
@@ -8287,6 +8301,7 @@ mod tests {
             name: "browser_agent".into(),
             args: Some(json!({ "task": "check kafka" })),
             patch_files: Vec::new(),
+            background_status: None,
             edit_preview: Default::default(),
             result: None,
             completed: false,
@@ -8310,6 +8325,7 @@ mod tests {
             name: "browser_agent".into(),
             args: Some(json!({ "task": "check kafka" })),
             patch_files: Vec::new(),
+            background_status: None,
             edit_preview: Default::default(),
             result: Some(json!({
                 "steps": 32,
@@ -8345,6 +8361,7 @@ mod tests {
             name: "computer_agent".into(),
             args: None,
             patch_files: Vec::new(),
+            background_status: None,
             edit_preview: Default::default(),
             result: Some(json!({
                 "screenshots": [

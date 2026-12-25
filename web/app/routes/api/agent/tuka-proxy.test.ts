@@ -309,3 +309,20 @@ describe("tuka-proxy with reverse proxy prefix", () => {
     assert.equal(calls[4].duplex, "half");
   });
 });
+
+it('only forwards async snapshot, output with cursor, and single cancel', async () => {
+  const base = 'sessions/session-1/async-tasks';
+  const id = 'f7006114-cdcb-4540-9233-4b7f80b464de';
+  const output = `${base}/${id}/output`;
+  const stop = `${base}/${id}/cancel`;
+  const forwarded: string[] = [];
+  globalThis.fetch = async (input) => { forwarded.push(String(input)); return Response.json({}); };
+  for (const [method, path, expected] of [['GET',base,200],['GET',output,200],['POST',stop,200],['GET',stop,400],['POST',output,400],['POST',base,400],['GET',`${base}/other/output`,400]] as const) {
+    const suffix = path === output ? '?stream=stderr&cursor=12&_tuka_target=ignored' : '';
+    const req = new Request('https://example.com/api/agent/tuka/' + path + suffix, {method, headers: {'X-Tuka-Target-URL':'https://93.184.216.34:18789','X-Tuka-Target-Token':'fixture'}});
+    const resp = method === 'GET' ? await loader(makeLoaderArgs(req,path)) : await action(makeActionArgs(req,path));
+    assert.equal(resp.status, expected);
+  }
+  assert.equal(forwarded.length, 3);
+  assert.equal(new URL(forwarded[1]).search,'?stream=stderr&cursor=12');
+});

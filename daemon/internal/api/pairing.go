@@ -27,6 +27,9 @@ type pairings struct {
 	expires time.Time
 	grants  map[string]localsettings.PairedDevice
 	active  map[*context.CancelFunc]string
+	// Device lifetime is independent of individual HTTP connections. The
+	// random reference, not the device digest, can be saved on a parked question.
+	leases map[string]asyncLease
 }
 
 const (
@@ -177,6 +180,10 @@ func (s *Server) relayDevices(w http.ResponseWriter, r *http.Request) {
 	if r.Method == "DELETE" {
 		id := r.PathValue("id")
 		delete(p.grants, id)
+		if lease, ok := p.leases[id]; ok {
+			close(lease.done)
+			delete(p.leases, id)
+		}
 		for c, device := range p.active {
 			if device == id {
 				(*c)()

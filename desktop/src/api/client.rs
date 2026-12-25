@@ -950,6 +950,31 @@ impl ApiClient {
         Ok(snapshot["browserBridgeConnected"].as_bool())
     }
 
+    pub async fn async_enabled(&self) -> bool {
+        if self.remote.is_some() { return self.caps().features.get("asyncTasksV1") == Some(&true); }
+        self.capabilities(false).await.is_ok_and(|c| c.features.get("asyncTasksV1") == Some(&true))
+    }
+
+    pub async fn async_tasks(&self, sid: &str) -> Result<Vec<AsyncTaskView>> {
+        let path = format!("/api/chat/sessions/{}/async-tasks", url_encode(sid));
+        let resp = self.request(Method::GET, &path).await?.send().await?;
+        Ok(Self::check_json::<AsyncTaskPage>(resp, None).await?.tasks)
+    }
+
+    pub async fn async_output(&self, sid: &str, id: &str, stderr: bool, cursor: Option<u64>) -> Result<Value> {
+        let stream = if stderr { "stderr" } else { "stdout" };
+        let mut path = format!("/api/chat/sessions/{}/async-tasks/{}/output?stream={stream}", url_encode(sid), url_encode(id));
+        if let Some(cursor) = cursor {path.push_str(&format!("&cursor={cursor}"));}
+        let resp = self.request(Method::GET, &path).await?.send().await?;
+        Self::check_json(resp, None).await
+    }
+
+    pub async fn cancel_task(&self, sid: &str, id: &str) -> Result<()> {
+        let path = format!("/api/chat/sessions/{}/async-tasks/{}/cancel", url_encode(sid), url_encode(id));
+        self.request(Method::POST, &path).await?.send().await?.error_for_status()?;
+        Ok(())
+    }
+
     pub async fn cancel_run(&self, session_id: &str) -> Result<()> {
         let resp = self
             .request(
@@ -1111,10 +1136,9 @@ impl ApiClient {
     ) -> Result<()> {
         let mut terminal = false;
         let generation = self.generation();
-        let request = self
-            .request(Method::POST, "/api/chat/run_sse")
-            .await?
-            .json(&req);
+        let mut body = serde_json::to_value(req)?;
+        if self.async_enabled().await { body["asyncTasksV1"] = Value::Bool(true); }
+        let request = self.request(Method::POST, "/api/chat/run_sse").await?.json(&body);
         let resp = if self.remote.is_some() {
             tokio::time::timeout(SESSION_RPC_TIMEOUT, request.send()).await?
         } else {

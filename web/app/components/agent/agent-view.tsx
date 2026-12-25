@@ -1,3 +1,4 @@
+import { AsyncStatusContext } from "./AsyncTasks";
 // Conversation normalization, Markdown rendering and event views.
 import { createContext, Fragment, isValidElement, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ComponentPropsWithoutRef, ReactNode, WheelEvent as ReactWheelEvent, PointerEvent as ReactPointerEvent } from "react";
@@ -4087,7 +4088,11 @@ const CompactToolCallStep = memo(function CompactToolCallStep({
   running: boolean;
 }) {
   const rawName = execution.call?.name || execution.result?.name || "工具";
-  const label = activityToolLabel(rawName, execution);
+  const receipt = asRecord(execution.result?.result);
+  const submitted = receipt?.notification === "automatic" && typeof receipt?.task_id === "string";
+  const taskLabels = useContext(AsyncStatusContext);
+  const taskId = submitted ? String(receipt?.task_id) : "";
+  const label = activityToolLabel(rawName, execution) + (submitted ? ` · ${taskLabels[taskId] ?? "已提交后台"} ${taskId.slice(0,6)}` : "");
   const preview = useMemo(() => toolCallPreview(execution, 72), [execution]);
   const completed = execution.result !== null;
   const interrupted = useMemo(
@@ -4118,7 +4123,7 @@ const CompactToolCallStep = memo(function CompactToolCallStep({
       <summary className="agent-activity-step-summary">
         <span
           className={`agent-activity-step-icon ${
-            inProgress
+            inProgress || submitted
               ? "is-running"
               : outcomeUnknown || hasWarnings
               ? "is-warning"
@@ -4136,7 +4141,7 @@ const CompactToolCallStep = memo(function CompactToolCallStep({
               : undefined
           }
         >
-          {inProgress ? (
+          {inProgress || submitted ? (
             <WrenchScrewdriverIcon aria-hidden="true" />
           ) : outcomeUnknown || hasWarnings ? (
             <ExclamationTriangleIcon aria-hidden="true" />

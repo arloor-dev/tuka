@@ -26,6 +26,7 @@ pub(crate) struct TableCellSample {
 thread_local! {
     // Only the synthetic copy verifier installs a sink. Never overwrite the user's pasteboard.
     pub(crate) static COPY_SINK: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+    pub(crate) static QUOTE_POINT: Cell<Option<gpui::Point<gpui::Pixels>>> = const { Cell::new(None) };
     static TIMES:std::cell::RefCell<Vec<Instant>>=const{std::cell::RefCell::new(Vec::new())};
     static IDLE_ROWS: std::cell::RefCell<Option<Vec<usize>>> = const { std::cell::RefCell::new(None) };
     pub static ROWS:Cell<usize>=const{Cell::new(0)};
@@ -717,10 +718,16 @@ pub fn run(scene: String) {
         .ok()
         .and_then(|v| v.parse::<f64>().ok())
         .unwrap_or(1.);
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    // Offline replays never drive Tokio; the opt-in HTTP fixture needs a
+    // worker while GPUI owns the main thread.
+    let mut builder = if std::env::var("TUKA_BENCH_VERIFY").as_deref() == Ok("async-client") {
+        let mut builder = tokio::runtime::Builder::new_multi_thread();
+        builder.worker_threads(1);
+        builder
+    } else {
+        tokio::runtime::Builder::new_current_thread()
+    };
+    let rt = builder.enable_all().build().unwrap();
     let _guard = rt.enter();
     gpui_platform::application()
         .with_assets(crate::TukaAssets)
@@ -908,6 +915,7 @@ async fn verify_quote(cx: &mut gpui::AsyncWindowContext, view: &gpui::Entity<Rep
             .await;
         // Synthetic events do not wait for a display tick. Project the
         // selection and update hitboxes before sampling or clicking them.
+        QUOTE_POINT.set(None);
         cx.update(|window, cx| {
             window.refresh();
             window.draw(cx).clear(cx);
@@ -991,7 +999,7 @@ async fn verify_quote(cx: &mut gpui::AsyncWindowContext, view: &gpui::Entity<Rep
                     } else {
                         assert_eq!(selected.lines().count(), 1);
                         first_quote.clone_from(&expected);
-                        let position = point(end.x, end.y + window.rem_size() + px(12.));
+                        let position = QUOTE_POINT.get().expect("quote toolbar was not laid out");
                         window.dispatch_event(down(position), cx);
                         window.dispatch_event(up(position), cx);
                     }
@@ -1693,6 +1701,60 @@ async fn drive(
             return;
         }
         if std::env::var_os("TUKA_BENCH_WORKSPACE").is_some() {
+            if std::env::var("TUKA_BENCH_VERIFY").as_deref() == Ok("async-client") {
+                let app = cx
+                    .update(|_, cx| view.read(cx).workspace.clone().unwrap())
+                    .unwrap();
+                cx.update(|_, cx| app.update(cx, |app, cx| app.replay_start_async_fixture(cx)))
+                    .unwrap()
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let deadline = Instant::now() + Duration::from_secs(24);
+                let mut clicked = false;
+                loop {
+                    executor.timer(Duration::from_millis(100)).await;
+                    let ready = cx
+                        .update(|w, cx| {
+                            w.refresh();
+                            w.draw(cx).clear(cx);
+                            if !clicked && let Some(bounds) = app.read(cx).replay_async_row(cx) {
+                                let position = point(bounds.left() + px(32.), bounds.center().y);
+                                w.dispatch_event(
+                                    PlatformInput::MouseDown(gpui::MouseDownEvent {
+                                        position,
+                                        button: MouseButton::Left,
+                                        click_count: 1,
+                                        ..Default::default()
+                                    }),
+                                    cx,
+                                );
+                                w.dispatch_event(
+                                    PlatformInput::MouseUp(gpui::MouseUpEvent {
+                                        position,
+                                        button: MouseButton::Left,
+                                        click_count: 1,
+                                        ..Default::default()
+                                    }),
+                                    cx,
+                                );
+                                clicked = true;
+                            }
+                            app.read(cx).replay_async_tail(cx)
+                        })
+                        .unwrap();
+                    if ready {
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "async task row clicked={clicked}, missing stdout"
+                    );
+                }
+                println!("PASS: native task card opened fixture stdout");
+                cx.update(|_, cx| cx.quit()).unwrap();
+                return;
+            }
             if std::env::var("TUKA_BENCH_VERIFY").as_deref() == Ok("terminal") {
                 assert_eq!(scene, "S6");
                 cx.update(|_, cx| cx.bind_keys(crate::app_key_bindings()))

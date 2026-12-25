@@ -151,6 +151,10 @@ MCP 的 `tools/list` 会随工具定义一起返回 `inputSchema`。守护进程
 
 模型调用传入 `server`、`name` 和 `arguments_json`。最后一项是单个 JSON 对象的字符串，空参数传 `"{}"`。这样可以避免 ADK 在校验前把大整数舍入。数字绝对值达到 2^53 时拒绝调用。SDK 收到的是经过本地 Schema 校验的原始对象。搜索和调用各有 48 KiB 回包预算。结果进入模型和会话，已知凭据与常见敏感键会被遮盖，不能保证识别任意业务秘密。服务程序以本机用户权限运行，用户仍需确认具体业务操作的授权。
 
+### 按需后台工具
+
+每个持有 `.runner.lock` 的 daemon 实例管理一套 `asynctask.Manager`。Shell、浏览器和电脑工具可提前交还回执；后台执行不持有会话运行预约，不自行追加父历史。`api/async_resume.go` 在会话空闲且原指令仍有效时重新申请预约，沿用主 Runner。SQLite 记录任务与通知，但不保存可重放的执行队列。详见[后台任务协议与恢复边界](async-tasks.md)。
+
 ## 3. 本地数据目录结构（`<data_dir>`）
 
 Tuka **零 MySQL 依赖、零对象存储 / media-gateway 依赖**，全部状态存储在用户本地应用数据目录（优先级：`TUKA_DATA_DIR` > 系统配置目录 `tuka` > `~/.tuka`）：

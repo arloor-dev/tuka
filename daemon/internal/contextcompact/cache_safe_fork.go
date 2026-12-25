@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/arloor/tuka/daemon/internal/asynctask"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
@@ -33,6 +34,7 @@ func (s *Summarizer) summarizeCacheSafeFork(ctx context.Context, events []*sessi
 			textifyUnsignedToolExchanges(contents)
 		}
 	}
+	contents = asynctask.VisibleContents(ctx, contents)
 	if len(contents) == 0 {
 		return compaction.SummarizeResult{}, nil
 	}

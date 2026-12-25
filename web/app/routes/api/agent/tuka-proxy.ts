@@ -209,6 +209,7 @@ export function stripInternalProxyParams(search: string): string {
 // Only forward the routes used by the Web workbench, never a generic HTTP path.
 const allowedRoutes: Record<string, RegExp[]> = {
   GET: [
+    /^sessions\/[A-Za-z0-9@._:+-]{1,160}\/async-tasks(\/[a-f0-9-]{36}\/output)?$/,
     /^(healthz|capabilities|events|models|model-catalog|projects|questions|memories)$/,
     /^sessions(\/[^/]+(\/(run_events|export))?)?$/,
     /^(media\/[^/]+|image_proxy|workspace\/file|feishu\/bind)$/,
@@ -216,6 +217,7 @@ const allowedRoutes: Record<string, RegExp[]> = {
     /^schedules(\/[^/]+)?$/,
   ],
   POST: [
+    /^sessions\/[A-Za-z0-9@._:+-]{1,160}\/async-tasks\/[a-f0-9-]{36}\/cancel$/,
     /^(media|run_sse|schedules|schedules\/[^/]+\/run)$/,
     /^sessions\/[^/]+\/(cancel|compact|rollback|share|questions\/[^/]+\/answer)$/,
   ],

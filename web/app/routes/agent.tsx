@@ -1,3 +1,4 @@
+import { AsyncTasks, AsyncStatusContext } from "~/components/agent/AsyncTasks";
 import { parseWorkCommand, workCards, type WorkCard } from "~/components/agent/work-panel";
 import {
   isValidElement,
@@ -507,6 +508,8 @@ export default function AgentPage() {
 
   const detailAbortRef = useRef<AbortController | null>(null);
   const compactAbortRefs = useRef(new Map<string, AbortController>());
+  const [taskLabels,setTaskLabels] = useState<Record<string,string>>({});
+  const autoSessions = useRef(new Set<string>());
   const recoveryAbortRefs = useRef(new Map<string, AbortController>());
   const activeSessionIdRef = useRef<string | null>(null);
   const activeConversationKeyRef = useRef(initialDraftKeyRef.current);
@@ -1756,6 +1759,7 @@ export default function AgentPage() {
     prevTargetKeyRef.current = targetKey;
 
     const epoch = ++targetEpochRef.current;
+    autoSessions.current.clear();
     targetConnectStartedAtRef.current = Date.now();
     lastAppliedHealthRef.current = null;
     sessionsLoadedEpochRef.current = -1;
@@ -2086,7 +2090,9 @@ export default function AgentPage() {
             activeTarget,
             (event) => {
               if (controller.signal.aborted || targetEpochRef.current !== expectedEpoch) return;
-              if (event.type === "tool_completed") {
+              if (event.type === "async_task_updated" || event.type === "async_task_output_available") {
+                window.dispatchEvent(new CustomEvent("tuka-async", {detail: asRecord(event.payload)?.task}));
+              } else if (event.type === "tool_completed") {
                 const rec = asRecord(event.payload);
                 const sessionId = firstString(rec, ["sessionId", "session_id"]);
                 const item = normalizeEarlyToolResult(rec);
@@ -2221,6 +2227,8 @@ export default function AgentPage() {
               } else if (event.type === "run_started" || event.type === "run_finished") {
                 const sid = firstString(asRecord(event.payload), ["sessionId", "session_id"]);
                 const started = event.type === "run_started";
+                if (sid && started && asRecord(event.payload)?.source === "async_task") autoSessions.current.add(sid);
+                else if (sid) autoSessions.current.delete(sid);
                 if (sid) {
                   setRemoteRunningSessionIds((current) =>
                     mergeSessionRunStates(current, [{ id: sid, running: started }])
@@ -3670,6 +3678,7 @@ export default function AgentPage() {
       }
 
       const requestPayload = {
+        ...(capabilities?.features.asyncTasksV1 ? {asyncTasksV1: true} : {}),
         ...(initialSessionId ? { sessionId: initialSessionId } : {}),
         ...(!initialSessionId ? { model } : {}),
         ...(mode ? { mode } : {}),
@@ -3999,6 +4008,7 @@ export default function AgentPage() {
       }
     },
     [
+      capabilities,
       flushPendingEvents,
       handleStreamPacket,
       loadSessions,
@@ -4274,6 +4284,13 @@ export default function AgentPage() {
       setPendingImages([]);
       setPendingFiles([]);
       setImageError(null);
+      if (sessionId && autoSessions.current.has(sessionId) && !pendingBySessionRef.current.has(sessionId) && !runsRef.current.has(key)) {
+        recoveryAbortRefs.current.get(key)?.abort();
+        recoveryAbortRefs.current.delete(key);
+        autoSessions.current.delete(sessionId);
+        void startMessage(key, queuedMessage);
+        return;
+      }
       if (view.compactPending || recoveryAbortRefs.current.has(key) || view.running || view.queuedMessages.length > 0) {
         if (
           sessionId &&
@@ -5425,6 +5442,7 @@ export default function AgentPage() {
               </section>
             ) : (
               <div className="agent-message-column">
+                <AsyncStatusContext.Provider value={taskLabels}>
                 <AgentConversationTimeline
                   events={events}
                   toolExecutions={toolExecutions}
@@ -5443,6 +5461,7 @@ export default function AgentPage() {
                   showTyping={running && !events.some((event) => event.partial)}
                   onImageOpen={handleTimelineImageOpen}
                 />
+                </AsyncStatusContext.Provider>
               </div>
             )}
 
@@ -5480,6 +5499,7 @@ export default function AgentPage() {
               textareaRef.current?.focus();
             }}
           >
+            {capabilities?.features.asyncTasksV1 && activeSessionId && <AsyncTasks key={`${activeTarget.id}:${activeSessionId}:${targetEpochRef.current}`} target={activeTarget} sessionId={activeSessionId} onStatus={setTaskLabels} onOpenGallery={(images) => setViewedImages({images, initialIndex: 0})} />}
             {pendingQuestion &&
               pendingQuestion.sessionId === activeSessionId && (
                 <AskUserCard

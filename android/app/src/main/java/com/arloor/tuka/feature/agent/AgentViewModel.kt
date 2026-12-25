@@ -52,6 +52,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import com.arloor.tuka.core.agent.AsyncTaskView
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -330,6 +333,20 @@ class AgentViewModel(
             targets = targetStore.state.value.targets,
         ),
     )
+    private val automaticSessions = mutableSetOf<String>()
+    internal val asyncUpdates = MutableStateFlow(0L)
+    internal val asyncOutput = MutableSharedFlow<AsyncTaskView?>(
+        extraBufferCapacity = 16, onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+    internal suspend fun readTasks(target: TukaTarget, sid: String) =
+        json.decodeFromString<com.arloor.tuka.core.agent.AsyncTaskPage>(agentRepository.asyncTasks(target, sid)).tasks
+    internal suspend fun readTaskTail(target: TukaTarget, sid: String, id: String, stderr: Boolean, cursor: Long?) =
+        json.decodeFromString<com.arloor.tuka.core.agent.AsyncTaskTail>(agentRepository.asyncTasks(target, sid, id, stderr = stderr, cursor = cursor))
+    internal suspend fun stopTask(target: TukaTarget, sid: String, id: String) {
+        agentRepository.asyncTasks(target, sid, id, stop = true)
+        asyncUpdates.update { it + 1 }
+    }
+
     val uiState: StateFlow<AgentUiState> = _uiState.asStateFlow()
 
     private var detailJob: Job? = null
@@ -558,6 +575,7 @@ class AgentViewModel(
         runCatching { agentRepository.testTarget(baseUrl, token) }
 
     private fun resetForTargetSwitch() {
+        automaticSessions.clear()
         sessionStreams.values.toSet().forEach {
             it.suppressRecovery = true
             it.coalescer?.discard()
@@ -940,6 +958,8 @@ class AgentViewModel(
                     .collect { evt ->
                         if (lastTargetSignature != expectedSig) return@collect
                         if (evt.type == "stream_connected") {
+                            asyncUpdates.update { it + 1 }
+                            asyncOutput.tryEmit(null)
                             if (reconnecting) loadSessions(quiet = true)
                             refreshPendingQuestions()
                             return@collect
@@ -1085,9 +1105,20 @@ class AgentViewModel(
                                     }
                                 }
                             }
+                            "async_task_updated", "async_task_output_available" -> {
+                                val task = payloadObj?.get("task")?.let { value ->
+                                    runCatching { json.decodeFromJsonElement<AsyncTaskView>(value) }.getOrNull()
+                                } ?: return@collect
+                                if (task.sessionId != _uiState.value.activeSessionId || target != _uiState.value.activeTarget) return@collect
+                                asyncOutput.tryEmit(task)
+                                if (evt.type == "async_task_updated") asyncUpdates.update { it + 1 }
+                            }
                             "run_started", "run_finished" -> {
                                 val sid = payloadObj?.get("sessionId")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
                                 val started = evt.type == "run_started"
+                                if (started && payloadObj?.get("source")?.jsonPrimitive?.contentOrNull == "async_task") {
+                                    automaticSessions.add(sid)
+                                } else automaticSessions.remove(sid)
                                 _uiState.update { it.withRemoteRun(sid, started) }
                                 loadSessions(quiet = true)
                                 if (started) {
@@ -1990,6 +2021,11 @@ class AgentViewModel(
             resetChatModel = state.chatModelResetPending,
         )
         _uiState.update { it.copy(pendingImages = emptyList(), pendingFiles = emptyList(), imageUploadError = null) }
+        if (view.pendingQuestion == null && !sessionStreams.containsKey(key) && automaticSessions.remove(sessionIdFromKey(key).orEmpty())) {
+            syncJobs.remove(key)?.cancel()
+            startMessage(key, queuedMessage)
+            return true
+        }
         if (view.compacting || syncJobs[key]?.isActive == true || view.running || view.queuedMessages.isNotEmpty()) {
             updateConversation(key) {
                 it.copy(queuedMessages = it.queuedMessages + queuedMessage, streamError = null)
@@ -2778,7 +2814,7 @@ class AgentViewModel(
      * 补拉一次持久会话详情完成对账；不干扰本端 SSE 正常结束流程。
      */
     private fun refreshSettledExternalRun(sessionId: String, source: String) {
-        if (source != "feishu" && source != "weixin" && source != "schedule" && source != "manual_compaction") return
+        if (source != "feishu" && source != "weixin" && source != "schedule" && source != "manual_compaction" && source != "async_task") return
         refreshIdleUpdatedSession(sessionId)
     }
 

@@ -94,11 +94,16 @@ func (s *serializedSessionService) ForkSession(ctx context.Context, app, user, p
 			args[2] = user
 			args[3] = parentSessionID
 			for i := start; i < end; i++ {
-				args = append(args, events.At(i).ID)
+				if !strings.HasPrefix(events.At(i).InvocationID, "metadata-async-") {
+					args = append(args, events.At(i).ID)
+				}
+			}
+			if len(args) == 4 {
+				continue
 			}
 			stmt := `INSERT INTO events (session_id, ` + colList + `) SELECT ?, ` + colList +
 				` FROM events WHERE app_name=? AND user_id=? AND session_id=? AND id IN (?` +
-				strings.Repeat(",?", end-start-1) + `)`
+				strings.Repeat(",?", len(args)-5) + `)`
 			if _, err := tx.ExecContext(ctx, stmt, args...); err != nil {
 				return ForkResult{}, fmt.Errorf("clone forked events: %w", err)
 			}
@@ -154,6 +159,9 @@ func forkGenericSession(ctx context.Context, sessions session.Service, app, user
 	for i := 0; i < cut; i++ {
 		ev := events.At(i)
 		if ev == nil {
+			continue
+		}
+		if strings.HasPrefix(ev.InvocationID, "metadata-async-") {
 			continue
 		}
 		cloned := *ev

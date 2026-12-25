@@ -89,6 +89,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod async_cards;
 mod chat_models;
 mod connections;
 mod directory_picker;
@@ -385,6 +386,8 @@ pub struct TukaApp {
     global_reconnecting: bool,
     pending_steers: HashMap<String, Vec<SteerMessage>>,
     message_queue: MessageQueue,
+    task_cards: Option<Entity<async_cards::Cards>>,
+    automatic_sessions: HashSet<String>,
     pending_questions: HashMap<String, PendingQuestion>,
     question_drafts: HashMap<String, QuestionDraft>,
     question_focus: FocusHandle,
@@ -904,6 +907,8 @@ impl TukaApp {
             global_reconnecting: false,
             pending_steers: HashMap::new(),
             message_queue: MessageQueue::default(),
+            task_cards: None,
+            automatic_sessions: HashSet::new(),
             pending_questions: HashMap::new(),
             question_drafts: HashMap::new(),
             question_focus: cx.focus_handle(),
@@ -1199,6 +1204,7 @@ impl TukaApp {
         }
         self.window_visible = visible;
         if !visible {
+            self.task_cards = None;
             self.terminal.detach(cx);
         } else {
             cx.notify();
@@ -3760,7 +3766,19 @@ impl TukaApp {
                             this.refresh_management_tabs_if_visible(cx);
                             changed = true;
                         }
+                        "async_task_updated" | "async_task_output_available" => {
+                            if evt.payload["sessionId"].as_str() == Some(&this.current_vm.session_id)
+                                && let Some(cards) = &this.task_cards
+                                && let Ok(task) = serde_json::from_value(evt.payload["task"].clone())
+                            {
+                                cards.update(cx, |cards, cx| cards.receive(task, cx));
+                            }
+                        }
                         "run_started" => {
+                            if let Some(sid) = evt.payload["sessionId"].as_str() {
+                                if evt.payload["source"] == "async_task" { this.automatic_sessions.insert(sid.to_owned()); }
+                                else { this.automatic_sessions.remove(sid); }
+                            }
                             let parent_sid = evt
                                 .payload
                                 .get("parentSessionId")
@@ -3865,6 +3883,9 @@ impl TukaApp {
                             changed = true;
                         }
                         "run_finished" | "session_updated" => {
+                            if evt.event_type == "run_finished" && let Some(sid) = evt.payload["sessionId"].as_str() {
+                                this.automatic_sessions.remove(sid);
+                            }
                             let waiting = evt.payload["status"] == "waiting_for_user";
                             let side_parent = evt
                                 .payload
@@ -5910,6 +5931,13 @@ impl TukaApp {
         }
         let message = self.composer_input.read(cx).value().trim().to_string();
         let sid = self.current_vm.session_id.clone();
+        if self.current_vm.running && !self.pending_questions.contains_key(&sid)
+            && (!message.is_empty() || !self.pending_attachments.is_empty()) && self.automatic_sessions.remove(&sid)
+        {
+            self.run_stream_gen += 1;
+            self.current_vm.running = false;
+            self.current_vm.drop_partial_previews();
+        }
         if self.current_vm.running
             || self.compacting_sessions.contains(&sid)
             || !self.message_queue.messages(&sid).is_empty()
@@ -15490,6 +15518,7 @@ impl TukaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let async_cards = self.async_cards(cx);
         let placeholder = if self.work.plan_mode {
             "Plan 模式：描述需求或修改意见，仅调研并编写方案…"
         } else {
@@ -16332,6 +16361,7 @@ impl TukaApp {
             root = root.child(queue_strip);
         }
 
+        if let Some(cards) = async_cards { root = root.child(chat_content_column().child(cards)); }
         if let Some(panel) = self.question_card(cx) {
             root = root.child(panel);
         }
