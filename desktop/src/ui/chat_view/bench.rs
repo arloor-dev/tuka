@@ -1711,14 +1711,17 @@ async fn drive(
                     .unwrap()
                     .unwrap();
                 let deadline = Instant::now() + Duration::from_secs(24);
-                let mut clicked = false;
+                let mut clicked_banner = false;
+                let mut opened_task = false;
                 loop {
                     executor.timer(Duration::from_millis(100)).await;
                     let ready = cx
                         .update(|w, cx| {
                             w.refresh();
                             w.draw(cx).clear(cx);
-                            if !clicked && let Some(bounds) = app.read(cx).replay_async_row(cx) {
+                            if !clicked_banner
+                                && let Some(bounds) = app.read(cx).replay_async_banner(cx)
+                            {
                                 let position = point(bounds.left() + px(32.), bounds.center().y);
                                 w.dispatch_event(
                                     PlatformInput::MouseDown(gpui::MouseDownEvent {
@@ -1738,7 +1741,10 @@ async fn drive(
                                     }),
                                     cx,
                                 );
-                                clicked = true;
+                                clicked_banner = true;
+                            } else if clicked_banner && !opened_task {
+                                opened_task =
+                                    app.update(cx, |a, cx| a.replay_open_first_async_task(cx));
                             }
                             app.read(cx).replay_async_tail(cx)
                         })
@@ -1748,7 +1754,7 @@ async fn drive(
                     }
                     assert!(
                         Instant::now() < deadline,
-                        "async task row clicked={clicked}, missing stdout"
+                        "async task banner_clicked={clicked_banner}, opened_task={opened_task}, missing stdout"
                     );
                 }
                 println!("PASS: native task card opened fixture stdout");

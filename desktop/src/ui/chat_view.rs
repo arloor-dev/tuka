@@ -9,6 +9,7 @@ use crate::state::session_vm::{
     WorkCommand, WorkDocument, todo_progress,
 };
 use crate::ui::a11y::{a11y_heading, a11y_label, a11y_label_with, is_activation_key, named_id};
+use crate::ui::ansi::{has_ansi, selectable_ansi_text, strip_ansi};
 use crate::ui::app_shell::{copy_button, work_panel::OnWorkAction};
 use crate::ui::image_cache::{fit_inline_box, lookup_image_dimensions};
 use crate::ui::image_viewer::{ImagePreviewItem, OnPreviewImage};
@@ -241,7 +242,7 @@ pub fn format_short_url(raw: &str) -> String {
 
 /// Strips noisy PowerShell UTF-8 encoding boilerplate from collapsed shell command previews
 /// so users immediately see the actual command being executed.
-fn clean_shell_preview(cmd: &str) -> &str {
+pub(crate) fn clean_shell_preview(cmd: &str) -> &str {
     let mut s = cmd.trim();
     loop {
         let before = s;
@@ -764,6 +765,43 @@ fn tool_label(tc: &ToolCallItem) -> &str {
     }
 }
 
+fn async_tool_preview(tc: &ToolCallItem) -> Option<String> {
+    let args = tc.args.as_ref()?;
+    match tc.name.as_str() {
+        "await_task" => {
+            let ids = args.get("task_ids").and_then(|v| v.as_array())?;
+            let first = ids.first().and_then(|v| v.as_str()).filter(|s| !s.is_empty())?;
+            let short = first.get(..6).unwrap_or(first);
+            let mut label = if ids.len() > 1 {
+                format!("#{short} 等 {} 项", ids.len())
+            } else {
+                format!("#{short}")
+            };
+            if args.get("wait_for").and_then(|v| v.as_str()) == Some("all") {
+                label.push_str(" · 全部完成");
+            }
+            Some(label)
+        }
+        "task_output" => {
+            let id = args.get("task_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty())?;
+            let short = id.get(..6).unwrap_or(id);
+            let stream = args
+                .get("stream")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty());
+            Some(match stream {
+                Some(s) => format!("#{short} · {s}"),
+                None => format!("#{short}"),
+            })
+        }
+        "cancel_task" => {
+            let id = args.get("task_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty())?;
+            Some(format!("#{}", id.get(..6).unwrap_or(id)))
+        }
+        _ => None,
+    }
+}
+
 fn activity_tool_label(name: &str) -> &str {
     match name {
         "mcp_search" => "搜索 MCP 工具",
@@ -774,6 +812,9 @@ fn activity_tool_label(name: &str) -> &str {
         "apply_patch" => "应用补丁",
         "Grep" | "Glob" => "搜索文件",
         "shell" | "bash" | "bash_session" => "执行命令",
+        "await_task" => "等待后台任务",
+        "task_output" => "读取任务输出",
+        "cancel_task" => "停止后台任务",
         "inspect_image" => "查看图片",
         "load_skill" => "加载技能",
         "browser_agent" => "浏览器任务",
@@ -853,6 +894,9 @@ fn activity_live_tool_line(tc: &ToolCallItem, active: bool) -> ActivityLiveLine 
         "Grep" => ("搜索", IconName::Search, true),
         "Glob" => ("查找", IconName::FolderOpen, true),
         "shell" | "bash" | "bash_session" => ("执行", IconName::Terminal, true),
+        "await_task" => ("等待后台任务", IconName::Clock, true),
+        "task_output" => ("读取任务输出", IconName::Terminal, true),
+        "cancel_task" => ("停止后台任务", IconName::Square, true),
         "inspect_image" => ("查看图片", IconName::Image, true),
         "load_skill" => ("加载技能", IconName::Sparkles, false),
         "browser_agent" => ("浏览器任务", IconName::Bot, false),
@@ -863,6 +907,8 @@ fn activity_live_tool_line(tc: &ToolCallItem, active: bool) -> ActivityLiveLine 
         other => (other, IconName::Wrench, true),
     };
     let detail = if let Some(preview) = mcp_preview(tc) {
+        preview
+    } else if let Some(preview) = async_tool_preview(tc) {
         preview
     } else if !tc.patch_files.is_empty() {
         format_patch_files_summary(&tc.patch_files)
@@ -960,6 +1006,8 @@ impl ActivityStep<'_> {
             Self::Tool(tc) => {
                 let label = tool_label(tc);
                 let preview = if let Some(preview) = mcp_preview(tc) {
+                    preview
+                } else if let Some(preview) = async_tool_preview(tc) {
                     preview
                 } else if tc.name == "update_todos" {
                     todo_tool_progress(tc)
@@ -4602,6 +4650,9 @@ fn render_semantic_tool_card(
             "Grep" => ("搜索", IconName::Search, theme.info, true),
             "Glob" => ("查找", IconName::FolderOpen, theme.info, true),
             "shell" | "bash" | "bash_session" => ("执行", IconName::Terminal, theme.primary, true),
+            "await_task" => ("等待后台任务", IconName::Clock, theme.info, true),
+            "task_output" => ("读取任务输出", IconName::Terminal, theme.primary, true),
+            "cancel_task" => ("停止后台任务", IconName::Square, theme.warning, true),
             "inspect_image" => ("查看图片", IconName::Image, theme.info, true),
             "load_skill" => ("加载技能", IconName::Sparkles, theme.primary, true),
             "update_todos" | "write_artifact" | "read_artifact" => (
@@ -4618,6 +4669,8 @@ fn render_semantic_tool_card(
             .find(|v| !v.is_empty())
             .unwrap_or("");
         let target: std::borrow::Cow<'_, str> = if let Some(preview) = mcp_preview(tc) {
+            preview.into()
+        } else if let Some(preview) = async_tool_preview(tc) {
             preview.into()
         } else if tc.name == "update_todos" {
             todo_tool_progress(tc).into()
@@ -4797,6 +4850,9 @@ fn render_semantic_tool_card(
         "shell" | "bash" | "bash_session" => {
             render_shell_tool_card(tool_key, a11y_key, tc, running, callbacks, cx)
         }
+        "task_output" => {
+            render_task_output_tool_card(tool_key, a11y_key, tc, running, callbacks, cx)
+        }
         _ => render_generic_tool_card(tool_key, a11y_key, tc, is_open, running, callbacks, cx),
     }
 }
@@ -4809,7 +4865,45 @@ fn render_tool_status_badge(
 ) -> AnyElement {
     let theme = cx.theme();
     if let Some(id) = background_receipt(tc) {
-        return div().text_xs().text_color(theme.primary).child(format!("{} {}", tool_status_spoken(tc, false), id.get(..6).unwrap_or(""))).into_any_element();
+        let label = tool_status_spoken(tc, false);
+        let short_id = id.get(..6).unwrap_or(id);
+        let is_running = matches!(label, "后台运行" | "排队中" | "已提交后台");
+        let (bg, fg) = match label {
+            "已完成" => (theme.success.opacity(0.14), theme.success),
+            "失败" => (theme.danger.opacity(0.14), theme.danger),
+            "正在停止" | "已超时" | "部分完成" | "已中断，结果未知" => {
+                (theme.warning.opacity(0.15), theme.warning)
+            }
+            "已取消" => (theme.muted, theme.muted_foreground),
+            _ => (theme.primary.opacity(0.12), theme.primary),
+        };
+        let mut pill = h_flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_1()
+            .px_1p5()
+            .py_px()
+            .rounded_full()
+            .bg(bg)
+            .text_xs()
+            .font_medium()
+            .text_color(fg);
+        if is_running {
+            pill = pill.child(Spinner::new().xsmall().color(fg));
+        } else if label == "已完成" {
+            pill = pill.child(Icon::new(IconName::CircleCheck).xsmall());
+        } else if label == "失败" {
+            pill = pill.child(Icon::new(IconName::CircleAlert).xsmall());
+        }
+        return pill
+            .child(label)
+            .child(
+                div()
+                    .font_family(theme.mono_font_family.clone())
+                    .text_color(fg.opacity(0.85))
+                    .child(format!("#{short_id}")),
+            )
+            .into_any_element();
     }
     if !tc.completed && running {
         return h_flex()
@@ -5938,9 +6032,10 @@ fn render_shell_tool_card(
             .collect::<Vec<_>>()
             .join("\n");
         if !all_output.is_empty() {
+            let clean_output = strip_ansi(&all_output);
             let mut actions = h_flex().px_3().gap_2().justify_end().child(copy_button(
                 format!("copy-output:{a11y_key}"),
-                all_output,
+                clean_output,
                 "复制输出",
                 Some("复制输出"),
                 cx,
@@ -5966,6 +6061,7 @@ fn render_shell_tool_card(
             .restrict_scroll_to_axis()
             .border_t_1()
             .border_color(theme.border.opacity(0.6));
+        let is_dark = theme.mode.is_dark();
         let stderr_color = match shell_stderr_tone(tc) {
             ShellStderrTone::Danger => theme.danger,
             ShellStderrTone::Warning => theme.warning,
@@ -5981,23 +6077,41 @@ fn render_shell_tool_card(
             } else {
                 truncate_text(text, limit)
             };
+            let label_color = if index == 1 {
+                stderr_color
+            } else {
+                theme.foreground
+            };
+            // When stderr contains ANSI SGR colors (e.g. rustc/cargo/git), keep the
+            // section label semantic while rendering the body on default foreground so
+            // ANSI colors stay faithful rather than tinting plain code lines red.
+            let body_color = if index == 1 && !has_ansi(&visible) {
+                stderr_color
+            } else {
+                theme.foreground
+            };
             output = output.child(
                 v_flex()
                     .gap_1()
-                    .text_color(if index == 1 {
-                        stderr_color
-                    } else {
-                        theme.foreground
-                    })
-                    .child(div().text_xs().font_medium().child(label))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(label_color)
+                            .child(label),
+                    )
                     .child(
                         div()
                             .text_xs()
                             .line_height(px(18.))
                             .font_family(theme.mono_font_family.clone())
-                            .child(selectable_text(
+                            .text_color(body_color)
+                            .child(selectable_ansi_text(
                                 named_id(format!("shell-output:{a11y_key}:{index}")),
-                                visible,
+                                &visible,
+                                is_dark,
+                                body_color,
+                                theme.sidebar,
                             )),
                     ),
             );
@@ -6018,6 +6132,246 @@ fn render_shell_tool_card(
             );
         } else {
             card = card.child(output.overflow_y_scrollbar());
+        }
+    }
+
+    card.into_any_element()
+}
+
+fn render_task_output_tool_card(
+    tool_key: &str,
+    a11y_key: &str,
+    tc: &ToolCallItem,
+    running: bool,
+    callbacks: &ChatTimelineCallbacks,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let is_dark = theme.mode.is_dark();
+    let ring = theme.ring;
+    let is_err = tool_result_has_error(tc);
+    let status_word = tool_status_spoken(tc, is_err);
+    let task_id = arg_str(tc, "task_id");
+    let short_id = task_id.get(..6).unwrap_or(task_id);
+    let stream = {
+        let s = arg_str(tc, "stream");
+        if s.is_empty() { "stdout" } else { s }
+    };
+    let toggle_click = tool_key.to_string();
+    let toggle_key = tool_key.to_string();
+    let cb_click = callbacks.on_toggle_tool.clone();
+    let cb_key = callbacks.on_toggle_tool.clone();
+
+    let raw_text = tc
+        .result
+        .as_ref()
+        .and_then(|r| {
+            r.get("text")
+                .and_then(|v| v.as_str())
+                .or_else(|| r.get("result").and_then(|v| v.get("summary")).and_then(|v| v.as_str()))
+        })
+        .unwrap_or("");
+    let byte_range = tc.result.as_ref().and_then(|r| {
+        let from = r.get("from").and_then(|v| v.as_u64())?;
+        let next = r.get("next").and_then(|v| v.as_u64())?;
+        let total = r.get("totalBytes").and_then(|v| v.as_u64())?;
+        Some(format!("{from}–{next} / {total} B"))
+    });
+    let card_summary = format!("读取任务输出 #{short_id} {stream}，{status_word}");
+
+    let mut header_left = h_flex()
+        .items_center()
+        .gap_2()
+        .flex_1()
+        .min_w_0()
+        .child(
+            Icon::new(IconName::ChevronDown)
+                .xsmall()
+                .text_color(theme.muted_foreground),
+        )
+        .child(
+            Icon::new(IconName::Terminal)
+                .xsmall()
+                .text_color(theme.primary),
+        )
+        .child(div().text_xs().font_medium().child("读取任务输出"));
+    if !short_id.is_empty() {
+        header_left = header_left.child(
+            div()
+                .px_1p5()
+                .py_px()
+                .rounded_sm()
+                .bg(crate::ui::theme::subtle_pill_bg(is_dark))
+                .font_family(theme.mono_font_family.clone())
+                .text_xs()
+                .text_color(crate::ui::theme::quiet_text(is_dark))
+                .child(format!("#{short_id}")),
+        );
+    }
+    header_left = header_left.child(
+        div()
+            .px_1p5()
+            .py_px()
+            .rounded_sm()
+            .bg(theme.secondary)
+            .font_family(theme.mono_font_family.clone())
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child(stream.to_string()),
+    );
+    if let Some(range) = byte_range {
+        header_left = header_left.child(
+            div()
+                .font_family(theme.mono_font_family.clone())
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .truncate()
+                .child(range),
+        );
+    }
+
+    let mut header_right = h_flex()
+        .items_center()
+        .gap_1p5()
+        .child(render_tool_status_badge(tc, is_err, running, cx));
+    if !raw_text.is_empty() {
+        header_right = header_right.child(copy_button(
+            format!("copy-task-out:{a11y_key}"),
+            strip_ansi(raw_text),
+            "复制输出",
+            Some("复制输出"),
+            cx,
+        ));
+    }
+
+    let mut card = v_flex()
+        .id(named_id(format!("card:{a11y_key}")))
+        .role(Role::Region)
+        .aria_label(card_summary.clone())
+        .w_full()
+        .rounded_lg()
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.sidebar)
+        .overflow_hidden()
+        .child(
+            h_flex()
+                .id(named_id(SharedString::from(format!("hdr:{a11y_key}"))))
+                .accessibility_id(format!("tuka.tool.{a11y_key}.toggle"))
+                .role(Role::Button)
+                .aria_label(card_summary)
+                .aria_expanded(true)
+                .focusable()
+                .tab_stop(true)
+                .border_b_1()
+                .border_color(theme.transparent)
+                .focus_visible(move |s| s.border_color(ring))
+                .w_full()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_1p5()
+                .bg(theme.secondary.opacity(0.55))
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.secondary.opacity(0.8)))
+                .on_click(move |_, _, cx| cb_click(toggle_click.clone(), cx))
+                .on_key_down(move |event, _, cx| {
+                    if is_activation_key(event) {
+                        cx.stop_propagation();
+                        cb_key(toggle_key.clone(), cx);
+                    }
+                })
+                .child(header_left)
+                .child(header_right),
+        );
+
+    if tc.completed {
+        if is_err && let Some(res) = &tc.result {
+            let err_msg = extract_error_message(res);
+            card = card.child(
+                div()
+                    .id(named_id(format!("err:{a11y_key}")))
+                    .role(Role::Alert)
+                    .px_3()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(theme.border.opacity(0.6))
+                    .bg(theme.danger.opacity(0.08))
+                    .text_xs()
+                    .text_color(theme.danger)
+                    .child(selectable_text(
+                        named_id(format!("err:{a11y_key}:sel")),
+                        err_msg,
+                    )),
+            );
+        } else if !raw_text.is_empty() {
+            let output_key = format!("{tool_key}:full-output");
+            let full = callbacks.expanded_tools.contains(&output_key);
+            let limit = 4500;
+            let truncated = raw_text.chars().count() > limit;
+            let visible = if full {
+                raw_text.to_owned()
+            } else {
+                truncate_text(raw_text, limit)
+            };
+            if truncated {
+                let toggle_output = callbacks.on_toggle_tool.clone();
+                card = card.child(
+                    h_flex().px_3().py_1().justify_end().child(
+                        Button::new(named_id(format!("show-task-out:{a11y_key}")))
+                            .ghost()
+                            .xsmall()
+                            .label(if full { "收起输出" } else { "展开全部" })
+                            .on_click(move |_, _, cx| toggle_output(output_key.clone(), cx)),
+                    ),
+                );
+            }
+            card = card.child(
+                div()
+                    .id(named_id(format!("task-output-body:{a11y_key}")))
+                    .w_full()
+                    .max_h(px(300.))
+                    .px_3()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(theme.border.opacity(0.6))
+                    .font_family(theme.mono_font_family.clone())
+                    .text_xs()
+                    .line_height(px(19.))
+                    .text_color(theme.foreground)
+                    .restrict_scroll_to_axis()
+                    .overflow_y_scrollbar()
+                    .child(selectable_ansi_text(
+                        named_id(format!("task-output-body:{a11y_key}:sel")),
+                        &visible,
+                        is_dark,
+                        theme.foreground,
+                        theme.sidebar,
+                    )),
+            );
+        } else if let Some(res) = &tc.result {
+            let pretty = serde_json::to_string_pretty(res).unwrap_or_default();
+            card = card.child(
+                div()
+                    .id(named_id(format!("task-output-json:{a11y_key}")))
+                    .w_full()
+                    .max_h(px(260.))
+                    .px_3()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(theme.border.opacity(0.6))
+                    .font_family(theme.mono_font_family.clone())
+                    .text_xs()
+                    .line_height(px(18.))
+                    .text_color(theme.muted_foreground)
+                    .restrict_scroll_to_axis()
+                    .overflow_y_scrollbar()
+                    .child(selectable_text(
+                        named_id(format!("task-output-json:{a11y_key}:sel")),
+                        truncate_text(&pretty, 2500),
+                    )),
+            );
         }
     }
 
@@ -6432,13 +6786,13 @@ fn render_generic_tool_card(
     let cb_key = callbacks.on_toggle_tool.clone();
 
     let tool_name = match tc.name.as_str() {
-        "update_todos" | "write_artifact" | "read_artifact" | "mcp_search" | "mcp_call" => {
-            tool_label(tc)
-        }
+        "update_todos" | "write_artifact" | "read_artifact" | "mcp_search" | "mcp_call"
+        | "await_task" | "task_output" | "cancel_task" => tool_label(tc),
         other => other,
     }
     .to_owned();
     let todo_summary = todo_tool_progress(tc);
+    let async_summary = async_tool_preview(tc);
     let summary = tc
         .args
         .as_ref()
@@ -6453,6 +6807,8 @@ fn render_generic_tool_card(
         .unwrap_or("");
     let mcp = mcp_preview(tc);
     let summary = if let Some(ref preview) = mcp {
+        preview.as_str()
+    } else if let Some(ref preview) = async_summary {
         preview.as_str()
     } else if tc.name == "update_todos" {
         &todo_summary
@@ -6566,27 +6922,96 @@ fn render_generic_tool_card(
             );
         }
         if let Some(res) = &tc.result {
-            let pretty = serde_json::to_string_pretty(res).unwrap_or_default();
-            let res_text = format!("结果:\n{}", truncate_text(&pretty, 2500));
-            card = card.child(
-                div()
+            let is_dark = theme.mode.is_dark();
+            // Render text fields containing ANSI SGR sequences (or code_interpreter streams)
+            // directly with ANSI colors instead of JSON-escaped `\u001b` strings.
+            let ansi_fields: Vec<(&str, &str)> = res
+                .as_object()
+                .map(|obj| {
+                    [
+                        ("stdout", "标准输出"),
+                        ("stderr", "标准错误"),
+                        ("output", "输出"),
+                        ("text", "输出"),
+                    ]
+                    .into_iter()
+                    .filter_map(|(k, label)| {
+                        let s = obj.get(k)?.as_str()?;
+                        if !s.is_empty() && (has_ansi(s) || tc.name == "code_interpreter") {
+                            Some((label, s))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+                })
+                .unwrap_or_default();
+            if !ansi_fields.is_empty() {
+                let mut out_box = v_flex()
                     .id(named_id(format!("gres:{a11y_key}")))
                     .role(Role::Code)
                     .aria_label("工具结果")
-                    .aria_value(res_text.clone())
+                    .w_full()
+                    .max_h(px(300.))
                     .px_3()
                     .py_2()
+                    .gap_2()
                     .border_t_1()
                     .border_color(theme.border.opacity(0.6))
                     .bg(theme.sidebar)
-                    .font_family(theme.mono_font_family.clone())
-                    .text_xs()
-                    .text_color(theme.foreground)
-                    .child(selectable_text(
-                        named_id(format!("gres:{a11y_key}:sel")),
-                        res_text,
-                    )),
-            );
+                    .restrict_scroll_to_axis();
+                for (idx, (label, text)) in ansi_fields.iter().enumerate() {
+                    let visible = truncate_text(text, 4500);
+                    out_box = out_box.child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(theme.muted_foreground)
+                                    .child(*label),
+                            )
+                            .child(
+                                div()
+                                    .font_family(theme.mono_font_family.clone())
+                                    .text_xs()
+                                    .line_height(px(18.))
+                                    .text_color(theme.foreground)
+                                    .child(selectable_ansi_text(
+                                        named_id(format!("gres:{a11y_key}:ansi:{idx}")),
+                                        &visible,
+                                        is_dark,
+                                        theme.foreground,
+                                        theme.sidebar,
+                                    )),
+                            ),
+                    );
+                }
+                card = card.child(out_box.overflow_y_scrollbar());
+            } else {
+                let pretty = serde_json::to_string_pretty(res).unwrap_or_default();
+                let res_text = format!("结果:\n{}", truncate_text(&pretty, 2500));
+                card = card.child(
+                    div()
+                        .id(named_id(format!("gres:{a11y_key}")))
+                        .role(Role::Code)
+                        .aria_label("工具结果")
+                        .aria_value(res_text.clone())
+                        .px_3()
+                        .py_2()
+                        .border_t_1()
+                        .border_color(theme.border.opacity(0.6))
+                        .bg(theme.sidebar)
+                        .font_family(theme.mono_font_family.clone())
+                        .text_xs()
+                        .text_color(theme.foreground)
+                        .child(selectable_text(
+                            named_id(format!("gres:{a11y_key}:sel")),
+                            res_text,
+                        )),
+                );
+            }
         }
     }
 

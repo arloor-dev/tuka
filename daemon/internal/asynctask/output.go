@@ -147,7 +147,7 @@ func (b Buffer) read(cursor *int64, limit int, final bool) (Chunk, error) {
 		n += size
 	}
 	return Chunk{From: from, Next: from + int64(n), AvailableFrom: base, Total: b.Total, Gap: gap, Truncated: base > 0 || from+int64(n) < b.Total, Text: strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) && r != '\n' && r != '\t' {
+		if unicode.IsControl(r) && r != '\n' && r != '\r' && r != '\t' && r != '\x1b' {
 			return '�'
 		}
 		return r

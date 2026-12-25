@@ -1854,6 +1854,16 @@ pub struct AsyncTaskView {
     #[serde(default)]
     pub action: String,
     #[serde(default)]
+    pub command: String,
+    #[serde(default)]
+    pub working_directory: String,
+    #[serde(default)]
+    pub started_at: u64,
+    #[serde(default)]
+    pub exit_code: Option<i64>,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
     pub stdout_bytes: u64,
     #[serde(default)]
     pub stderr_bytes: u64,

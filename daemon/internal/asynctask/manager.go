@@ -46,6 +46,8 @@ func (m *Manager) changed(t *task, event string) {
 	}
 	if t.Background && m.publish != nil {
 		v := t.public()
+		v.Command = ""
+		v.WorkingDirectory = ""
 		for i := range v.Hits {
 			v.Hits[i].Preview = ""
 		}
@@ -98,7 +100,14 @@ func Start(c agent.Context, tool string, input any, yield int, sub *Subscription
 	if err != nil {
 		return nil, err
 	}
-	rec := record{View: View{ID: uuid.NewString(), SessionID: r.Owner.Session, InvocationID: c.InvocationID(), CallID: c.FunctionCallID(), Tool: tool, Started: time.Now().UnixMilli(), Status: "reserved"}, Owner: r.Owner, Lineage: lineage(c.WithICDelta(nil).Session()), Origin: r.Origin, UserEvent: user, Anchor: event, Fingerprint: fmt.Sprintf("%x", sha256.Sum256(raw)), RunID: r.ID, Wakes: r.Wakes, Background: yield == 0}
+	var shellMeta struct {
+		Command          string `json:"command"`
+		WorkingDirectory string `json:"working_directory"`
+	}
+	if tool == "shell" {
+		_ = json.Unmarshal(raw, &shellMeta)
+	}
+	rec := record{View: View{ID: uuid.NewString(), SessionID: r.Owner.Session, InvocationID: c.InvocationID(), CallID: c.FunctionCallID(), Tool: tool, Started: time.Now().UnixMilli(), Status: "reserved", Command: clip(shellMeta.Command, 8192), WorkingDirectory: clip(shellMeta.WorkingDirectory, 512)}, Owner: r.Owner, Lineage: lineage(c.WithICDelta(nil).Session()), Origin: r.Origin, UserEvent: user, Anchor: event, Fingerprint: fmt.Sprintf("%x", sha256.Sum256(raw)), RunID: r.ID, Wakes: r.Wakes, Background: yield == 0}
 	return r.M.start(c, rec, time.Duration(yield)*time.Millisecond, sub, execute)
 }
 func (m *Manager) start(parent context.Context, rec record, wait time.Duration, sub *Subscription, execute Execute) (map[string]any, error) {

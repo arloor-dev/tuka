@@ -210,7 +210,8 @@ impl TukaApp {
                             Some((session_id.clone(), invocation_id.clone(), call_id.clone()));
                     }
                 }
-                WorkbenchTabKind::GitChanges
+                WorkbenchTabKind::AsyncTask { .. }
+                | WorkbenchTabKind::GitChanges
                 | WorkbenchTabKind::GitDiff { .. }
                 | WorkbenchTabKind::Context => {}
             }

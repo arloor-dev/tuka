@@ -51,6 +51,18 @@ func TestAsyncMatchesAndCursors(t *testing.T) {
 	if _, err = b.read(&cursor, 4, true); err == nil {
 		t.Fatal("accepted future cursor")
 	}
+
+	var colored Buffer
+	colored.write([]byte("\x1b[31;1merror\x1b[0m\r\nok\x00\x07\t\n"), 256)
+	var zero int64
+	chunk, err = colored.read(&zero, 256, true)
+	if err != nil {
+		t.Fatalf("colored read: %v", err)
+	}
+	want := "\x1b[31;1merror\x1b[0m\r\nok\uFFFD\uFFFD\t\n"
+	if chunk.Text != want {
+		t.Fatalf("colored chunk text = %q, want %q", chunk.Text, want)
+	}
 }
 
 func TestAsyncOutputRingRecovery(t *testing.T) {

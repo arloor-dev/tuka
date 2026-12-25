@@ -39,8 +39,10 @@ type View struct {
 	Finished        int64                    `json:"finishedAt,omitempty"`
 	Stdout          int64                    `json:"stdoutBytes"`
 	Stderr          int64                    `json:"stderrBytes"`
-	Action          string                   `json:"action,omitempty"`
-	Step            int                      `json:"step,omitempty"`
+	Action           string                   `json:"action,omitempty"`
+	Command          string                   `json:"command,omitempty"`
+	WorkingDirectory string                   `json:"workingDirectory,omitempty"`
+	Step             int                      `json:"step,omitempty"`
 	Hits            []Hit                    `json:"matches,omitempty"`
 	Exit            *int                     `json:"exitCode,omitempty"`
 	Summary         string                   `json:"summary,omitempty"`

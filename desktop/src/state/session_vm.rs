@@ -709,6 +709,39 @@ impl SessionViewModel {
                         })
                         .unwrap_or_else(|| "正在更新任务清单…".into());
                 }
+                let async_target = if matches!(
+                    tc.name.as_str(),
+                    "await_task" | "task_output" | "cancel_task"
+                ) {
+                    tc.args.as_ref().and_then(|a| {
+                        if let Some(id) = a.get("task_id").and_then(|v| v.as_str())
+                            && !id.is_empty()
+                        {
+                            let short = id.get(..6).unwrap_or(id);
+                            let stream = a
+                                .get("stream")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty());
+                            return Some(match stream {
+                                Some(s) => format!("#{short} · {s}"),
+                                None => format!("#{short}"),
+                            });
+                        }
+                        let ids = a.get("task_ids").and_then(|v| v.as_array())?;
+                        let first = ids.first()?.as_str()?;
+                        if first.is_empty() {
+                            return None;
+                        }
+                        let short = first.get(..6).unwrap_or(first);
+                        if ids.len() > 1 {
+                            Some(format!("#{short} 等 {} 项", ids.len()))
+                        } else {
+                            Some(format!("#{short}"))
+                        }
+                    })
+                } else {
+                    None
+                };
                 let target = tc
                     .args
                     .as_ref()
@@ -722,11 +755,15 @@ impl SessionViewModel {
                             .and_then(|v| v.as_str())
                     })
                     .unwrap_or("");
-                let short: String = target.chars().take(48).collect();
+                let short: String = async_target
+                    .unwrap_or_else(|| target.chars().take(48).collect());
                 let verb = match tc.name.as_str() {
                     "shell" | "bash" | "bash_session" => "正在执行命令",
                     "browser_agent" => "正在使用浏览器子代理",
                     "computer_agent" => "正在使用桌面操控子代理",
+                    "await_task" => "正在等待后台任务",
+                    "task_output" => "正在读取任务输出",
+                    "cancel_task" => "正在停止后台任务",
                     "Edit" => "正在编辑文件",
                     "apply_patch" => "正在应用补丁",
                     "Write" => "正在写入文件",

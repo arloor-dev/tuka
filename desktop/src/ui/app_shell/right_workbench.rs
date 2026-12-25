@@ -30,6 +30,10 @@ pub(super) enum WorkbenchTabKind {
         call_id: String,
         is_browser: bool,
     },
+    AsyncTask {
+        session_id: String,
+        task_id: String,
+    },
     GitChanges,
     GitDiff {
         repo_root: String,
@@ -397,6 +401,7 @@ fn is_session_scoped_tab(kind: &WorkbenchTabKind) -> bool {
         WorkbenchTabKind::SideChat { .. }
             | WorkbenchTabKind::PlanArtifact { .. }
             | WorkbenchTabKind::Subagent { .. }
+            | WorkbenchTabKind::AsyncTask { .. }
     )
 }
 
@@ -475,6 +480,7 @@ where
                 WorkbenchTabKind::NewTab
                     | WorkbenchTabKind::SideChat { .. }
                     | WorkbenchTabKind::Subagent { .. }
+                    | WorkbenchTabKind::AsyncTask { .. }
                     | WorkbenchTabKind::PlanArtifact { .. }
             )
         });
@@ -490,6 +496,7 @@ where
                     WorkbenchTabKind::Subagent { session_id, .. } => {
                         session_id == prev_sid || side_chat_belongs_to(session_id, prev_sid)
                     }
+                    WorkbenchTabKind::AsyncTask { session_id, .. } => session_id == prev_sid,
                     WorkbenchTabKind::PlanArtifact { .. } => true,
                     WorkbenchTabKind::SideChat { key } => side_chat_belongs_to(key, prev_sid),
                     _ => false,
@@ -531,6 +538,7 @@ where
             WorkbenchTabKind::Subagent { session_id, .. } => {
                 session_id == active_sid || side_chat_belongs_to(session_id, active_sid)
             }
+            WorkbenchTabKind::AsyncTask { session_id, .. } => session_id == active_sid,
             WorkbenchTabKind::PlanArtifact { .. } => false,
             WorkbenchTabKind::SideChat { key } => side_chat_belongs_to(key, active_sid),
             _ => true,
@@ -565,6 +573,11 @@ where
                         if session_id != active_sid
                             && !side_chat_belongs_to(session_id, active_sid)
                         {
+                            continue;
+                        }
+                    }
+                    WorkbenchTabKind::AsyncTask { session_id, .. } => {
+                        if session_id != active_sid {
                             continue;
                         }
                     }
@@ -889,6 +902,9 @@ impl RightWorkbench {
             WorkbenchTabKind::Subagent {
                 session_id: sid, ..
             } => sid == session_id || removed_side_chat_ids.contains(sid),
+            WorkbenchTabKind::AsyncTask {
+                session_id: sid, ..
+            } => sid == session_id,
             WorkbenchTabKind::PlanArtifact { .. } => is_current,
             WorkbenchTabKind::SideChat { key } => !self.side_chat_tabs.contains_key(key),
             _ => false,
@@ -898,6 +914,9 @@ impl RightWorkbench {
             WorkbenchTabKind::Subagent {
                 session_id: sid, ..
             } => sid != session_id && !removed_side_chat_ids.contains(sid),
+            WorkbenchTabKind::AsyncTask {
+                session_id: sid, ..
+            } => sid != session_id,
             WorkbenchTabKind::PlanArtifact { .. } => !is_current,
             WorkbenchTabKind::SideChat { key } => self.side_chat_tabs.contains_key(key),
             _ => true,
@@ -1172,6 +1191,28 @@ impl TukaApp {
         self.sync_inspector_visible_compat();
     }
 
+    pub(super) fn open_overview(&mut self, cx: &mut Context<Self>) {
+        if self.active_page != ActivePage::Chat {
+            return;
+        }
+        if !self.right_wb.overview_open {
+            self.right_wb.overview_open = true;
+            if !self.right_wb.workbench_open {
+                self.right_wb.focus_pending = true;
+                if self.is_compact_viewport() {
+                    self.sidebar_visible = false;
+                }
+            }
+        }
+        self.refresh_git_status(cx);
+        self.refresh_side_chats(cx);
+        if let Some(cards) = self.task_cards.clone() {
+            cards.update(cx, |c, cx| c.refresh(cx));
+        }
+        self.sync_inspector_visible_compat();
+        cx.notify();
+    }
+
     pub(super) fn toggle_overview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_page != ActivePage::Chat {
             return;
@@ -1186,6 +1227,9 @@ impl TukaApp {
             }
             self.refresh_git_status(cx);
             self.refresh_side_chats(cx);
+            if let Some(cards) = self.task_cards.clone() {
+                cards.update(cx, |c, cx| c.refresh(cx));
+            }
         } else if !self.right_wb.workbench_open {
             self.right_wb.focus_pending = false;
             self.restore_focus_after_inspector_hide(window, cx);
@@ -1204,6 +1248,7 @@ impl TukaApp {
             self.right_wb.overview_open = false;
             self.right_wb.clear_selection_tracker();
             self.terminal.detach(cx);
+            self.sync_inspected_async_task(cx);
             self.sync_inspector_visible_compat();
             self.restore_focus_after_inspector_hide(window, cx);
         } else {
@@ -1228,6 +1273,7 @@ impl TukaApp {
                     }
                 }
             }
+            self.sync_inspected_async_task(cx);
             self.refresh_git_status(cx);
         }
         cx.notify();
@@ -1247,6 +1293,7 @@ impl TukaApp {
         self.selected_agent = None;
         self.diff_fullscreen = false;
         self.terminal.detach(cx);
+        self.sync_inspected_async_task(cx);
         self.sync_inspector_visible_compat();
         true
     }
@@ -1370,6 +1417,7 @@ impl TukaApp {
                 self.right_wb.focus_handle.focus(window, cx);
             }
         }
+        self.sync_inspected_async_task(cx);
         cx.notify();
     }
 
@@ -1484,6 +1532,7 @@ impl TukaApp {
             self.right_wb.overview_open = false;
             self.right_wb.clear_selection_tracker();
             self.terminal.detach(cx);
+            self.sync_inspected_async_task(cx);
             self.sync_inspector_visible_compat();
             self.restore_focus_after_inspector_hide(window, cx);
         } else if self.right_wb.active_tab_id.as_deref() == Some(&removed.id) {
@@ -1492,6 +1541,7 @@ impl TukaApp {
             self.select_workbench_tab(&next_id, window, cx);
             return;
         }
+        self.sync_inspected_async_task(cx);
         cx.notify();
     }
 
@@ -2208,6 +2258,67 @@ impl TukaApp {
                 is_browser,
             },
         });
+        cx.notify();
+    }
+
+    // ==================== Async Background Task Tab ====================
+
+    pub(super) fn active_async_task_id_for(&self, sid: &str) -> Option<String> {
+        if !self.right_wb.workbench_open {
+            return None;
+        }
+        match self.right_wb.active_tab().map(|t| &t.kind) {
+            Some(WorkbenchTabKind::AsyncTask {
+                session_id,
+                task_id,
+            }) if session_id == sid => Some(task_id.clone()),
+            _ => None,
+        }
+    }
+
+    pub(super) fn open_async_task_workbench_tab(
+        &mut self,
+        session_id: String,
+        task_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(existing) = self.right_wb.tabs.iter().find(|t| {
+            matches!(
+                &t.kind,
+                WorkbenchTabKind::AsyncTask {
+                    session_id: s,
+                    task_id: tid,
+                } if s == &session_id && tid == &task_id
+            )
+        }) {
+            let id = existing.id.clone();
+            self.ensure_workbench_responsive();
+            self.right_wb.active_tab_id = Some(id);
+            self.sync_inspected_async_task(cx);
+            cx.notify();
+            return;
+        }
+        let short_id = task_id.get(..6).unwrap_or(&task_id);
+        let prefix = match self
+            .async_task_view(&session_id, &task_id, cx)
+            .map(|r| r.tool)
+            .as_deref()
+        {
+            Some("shell" | "bash" | "bash_session") => "终端",
+            Some("browser_agent") => "浏览器",
+            Some("computer_agent") => "桌面",
+            _ => "后台任务",
+        };
+        let tab_id = self.right_wb.alloc_tab_id("async");
+        self.insert_or_replace_new_tab(WorkbenchTab {
+            id: tab_id,
+            title: format!("{prefix} #{short_id}"),
+            kind: WorkbenchTabKind::AsyncTask {
+                session_id,
+                task_id,
+            },
+        });
+        self.sync_inspected_async_task(cx);
         cx.notify();
     }
 
@@ -3208,13 +3319,14 @@ impl TukaApp {
 
         let repos = normalized_git_repos(&self.git_status);
         let dirty_files: usize = repos.iter().map(repo_change_count).sum();
-        let badge_count = dirty_files + self.right_wb.side_chats.len();
+        let active_async = self.active_async_task_count(cx);
+        let badge_count = dirty_files + self.right_wb.side_chats.len() + active_async;
 
         let overview_open = self.right_wb.overview_open;
         let overview_tip = if cfg!(target_os = "macos") {
-            "概览：Git 变更与侧边会话 (⌘⌥O)"
+            "概览：后台任务、Git 变更与侧边会话 (⌘⌥O)"
         } else {
-            "概览：Git 变更与侧边会话 (Ctrl+Alt+O)"
+            "概览：后台任务、Git 变更与侧边会话 (Ctrl+Alt+O)"
         };
         let mut overview_btn = h_flex()
             .id("top-toggle-overview")
@@ -3287,6 +3399,7 @@ impl TukaApp {
 
         let wb_open = self.right_wb.workbench_open;
         let has_live_bg = Self::live_terminals(cx)
+            || active_async > 0
             || self.right_wb.side_chat_tabs.values().any(|s| s.vm.running);
         let wb_tip = match (wb_open, cfg!(target_os = "macos")) {
             (true, true) => "收起右侧边栏 (⌘⌥B) · 终端 (⌘J) · 侧边会话 (⌘⌥S)",
@@ -3428,11 +3541,14 @@ impl TukaApp {
                                 Button::new("overview-refresh")
                                     .ghost()
                                     .xsmall()
-                                    .tooltip("刷新 Git 状态与侧边会话")
+                                    .tooltip("刷新后台任务、Git 状态与侧边会话")
                                     .icon(Icon::new(IconName::RefreshCw).xsmall())
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.refresh_git_status(cx);
                                         this.refresh_side_chats(cx);
+                                        if let Some(cards) = this.task_cards.clone() {
+                                            cards.update(cx, |c, cx| c.refresh(cx));
+                                        }
                                     })),
                             )
                             .child(
@@ -3523,12 +3639,18 @@ impl TukaApp {
     }
 
     fn render_overview_sections(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let async_section = self.render_overview_async_tasks_section(cx);
         let theme = cx.theme();
         let repos = normalized_git_repos(&self.git_status);
         let total_added: i32 = repos.iter().map(|r| r.total_added).sum();
         let total_removed: i32 = repos.iter().map(|r| r.total_removed).sum();
 
         let mut root = v_flex().w_full().gap_3p5();
+
+        // -------- Section 0: Background Async Tasks --------
+        if let Some(async_section) = async_section {
+            root = root.child(async_section);
+        }
 
         // -------- Section 1: Git Changes (Multi-repo default expanded) --------
         let mut git_section = v_flex().w_full().gap_1p5().child(
@@ -4263,6 +4385,13 @@ impl TukaApp {
                         IconName::Laptop
                     }
                 }
+                WorkbenchTabKind::AsyncTask {
+                    session_id,
+                    task_id,
+                } => self
+                    .async_task_view(session_id, task_id, cx)
+                    .map(|r| async_cards::async_tool_display(&r.tool).1)
+                    .unwrap_or(IconName::Terminal),
                 WorkbenchTabKind::GitChanges | WorkbenchTabKind::GitDiff { .. } => {
                     IconName::FileDiff
                 }
@@ -4282,6 +4411,13 @@ impl TukaApp {
                     .get(key)
                     .filter(|s| s.vm.running)
                     .map(|_| success),
+                WorkbenchTabKind::AsyncTask {
+                    session_id,
+                    task_id,
+                } => self
+                    .async_task_view(session_id, task_id, cx)
+                    .filter(|r| r.finished_at.is_none())
+                    .map(|_| primary),
                 _ => None,
             };
             let display_title = match &tab.kind {
@@ -4642,6 +4778,10 @@ impl TukaApp {
             } => self
                 .render_subagent_tab_body(&session_id, &invocation_id, &call_id, cx)
                 .into_any_element(),
+            WorkbenchTabKind::AsyncTask {
+                session_id,
+                task_id,
+            } => self.render_async_task_tab_body(&session_id, &task_id, cx),
             WorkbenchTabKind::GitChanges => self
                 .render_workbench_git_changes_tab(&active.id, cx)
                 .into_any_element(),

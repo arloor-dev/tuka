@@ -998,12 +998,26 @@ impl TimelinePlanCache {
                                             for name in ["stdout", "stderr"] {
                                                 let value = res_str(call, name);
                                                 if !value.is_empty() {
-                                                    out.push(if full {
+                                                    let shown = if full {
                                                         value.to_string()
                                                     } else {
                                                         truncate_text(value, 4500)
-                                                    });
+                                                    };
+                                                    out.push(crate::ui::ansi::strip_ansi(&shown));
                                                 }
+                                            }
+                                        }
+                                        "task_output" => {
+                                            let value = res_str(call, "text");
+                                            if !value.is_empty() {
+                                                let full =
+                                                    tools.contains(&format!("{key}:full-output"));
+                                                let shown = if full {
+                                                    value.to_string()
+                                                } else {
+                                                    truncate_text(value, 4500)
+                                                };
+                                                out.push(crate::ui::ansi::strip_ansi(&shown));
                                             }
                                         }
                                         _ => {}
