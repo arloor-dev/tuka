@@ -73,7 +73,7 @@ func TestThirdPartyErrorsAndOrigin(t *testing.T) {
 			var requests atomic.Int32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				requests.Add(1)
-				if r.URL.Path != "/api/v1/responses" || r.Header.Get("Authorization") != "Bearer fixture-only" || r.Header.Get("session_id") != "" || r.Header.Get("x-opencode-session") != "" || r.Header.Get("X-Client-Request-Id") != "" {
+				if r.URL.Path != "/api/v1/responses" || r.Header.Get("Authorization") != "Bearer fixture-only" || r.Header.Get("User-Agent") != model.DefaultUserAgent || r.Header.Get("session_id") != "" || r.Header.Get("x-opencode-session") != "" || r.Header.Get("X-Client-Request-Id") != "" {
 					t.Error("unexpected path or header")
 				}
 				if status == 307 {
@@ -102,10 +102,16 @@ func TestThirdPartyErrorsAndOrigin(t *testing.T) {
 			if err == nil || requests.Load() != 1 {
 				t.Fatal("missing error or unexpected retry/redirect")
 			}
-			for _, s := range []string{"private-upstream", "fixture-only"} {
-				if strings.Contains(logs.String()+err.Error(), s) {
-					t.Fatal("upstream error or credential exposed")
-				}
+			// Credentials must never appear in logs or user-facing errors.
+			if strings.Contains(logs.String()+err.Error(), "fixture-only") {
+				t.Fatal("credential exposed")
+			}
+			// User-facing errors remain sanitized, while diagnostic logs capture upstream detail.
+			if strings.Contains(err.Error(), "private-upstream") {
+				t.Fatal("raw upstream error exposed to user")
+			}
+			if !strings.Contains(logs.String(), "private-upstream") {
+				t.Fatalf("expected detailed upstream error in logs, got %q", logs.String())
 			}
 			var e *contracts.Error
 			if !errors.As(err, &e) || (status == 429 && !e.Retryable) || (status == 400 && (e.Retryable || !strings.Contains(e.Message, "自动"))) {
@@ -254,5 +260,111 @@ func TestThirdPartyHostedWebSearch(t *testing.T) {
 		}); err == nil {
 			t.Fatalf("expected error for unsupported third-party hosted tool %+v", bad)
 		}
+	}
+}
+
+func TestThirdPartyCatalogDialects(t *testing.T) {
+	for _, tc := range []struct {
+		baseURL  string
+		dialect  CatalogDialect
+		endpoint string
+	}{
+		{"https://api.kimi.com/coding/v1", CatalogDialectKimiCode, "https://api.kimi.com/coding/v1/models"},
+		{"https://api.kimi.ai/coding/v1/", CatalogDialectKimiCode, "https://api.kimi.ai/coding/v1/models"},
+		{"https://opencode.ai/inference/go/openai/v1", CatalogDialectOpenCodeGo, "https://opencode.ai/inference/go/v1/models"},
+		{"https://opencode.ai/inference/go/v1", CatalogDialectOpenCodeGo, "https://opencode.ai/inference/go/v1/models"},
+		{"https://opencode.ai/inference/go", CatalogDialectOpenCodeGo, "https://opencode.ai/inference/go/v1/models"},
+		{"https://ark.cn-beijing.volces.com/api/v3", CatalogDialectGeneric, "https://ark.cn-beijing.volces.com/api/v3/models"},
+		{"https://openrouter.ai/api/v1", CatalogDialectGeneric, "https://openrouter.ai/api/v1/models"},
+	} {
+		gotDialect := DetectCatalogDialect(tc.baseURL)
+		if gotDialect != tc.dialect {
+			t.Fatalf("DetectCatalogDialect(%q) = %q, want %q", tc.baseURL, gotDialect, tc.dialect)
+		}
+		if gotEndpoint := catalogEndpoint(tc.baseURL, gotDialect); gotEndpoint != tc.endpoint {
+			t.Fatalf("catalogEndpoint(%q) = %q, want %q", tc.baseURL, gotEndpoint, tc.endpoint)
+		}
+	}
+
+	// Kimi Code dialect: flat supports_image_in / supports_reasoning / context_length.
+	kimiRaw := []byte(`{"object":"list","data":[
+		{"id":"k3.1-pro","display_name":"K3.1 Pro","context_length":1048576,"supports_image_in":true,"supports_video_in":true,"supports_reasoning":true},
+		{"id":"kimi-for-coding","display_name":"Kimi For Coding","context_length":262144,"supports_reasoning":true},
+		{"id":"kimi-non-reasoning","context_length":131072,"supports_image_in":false,"supports_reasoning":false}
+	]}`)
+	kimiModels, err := thirdPartyModelsForDialect(kimiRaw, CatalogDialectKimiCode)
+	if err != nil || len(kimiModels) != 3 {
+		t.Fatalf("kimiModels = %+v, err = %v", kimiModels, err)
+	}
+	if kimiModels[0].SupportsImages == nil || !*kimiModels[0].SupportsImages ||
+		kimiModels[0].TokenLimits.Context != 1048576 ||
+		!kimiModels[0].InferredLevels ||
+		!slices.Equal(kimiModels[0].Capabilities.ThinkingLevels, []model.ThinkingLevel{model.ThinkingLow, model.ThinkingHigh, model.ThinkingMax}) {
+		t.Fatalf("unexpected k3.1-pro descriptor: %+v", kimiModels[0])
+	}
+	if kimiModels[1].SupportsImages == nil || *kimiModels[1].SupportsImages || kimiModels[1].TokenLimits.Context != 262144 {
+		t.Fatalf("unexpected kimi-for-coding descriptor: %+v", kimiModels[1])
+	}
+	if len(kimiModels[2].Capabilities.ThinkingLevels) != 0 || kimiModels[2].InferredLevels {
+		t.Fatalf("unexpected non-reasoning descriptor: %+v", kimiModels[2])
+	}
+
+	// OpenCode Go dialect via third-party Responses connection: rewrites /openai/v1 -> /v1/models and parses Go schema.
+	var gotPath, gotUA string
+	goRaw := `{"data":[
+		{"id":"deepseek-v4.1-flash","name":"DeepSeek Flash","type":"chat","modalities":{"input":["text","image"]},"limit":{"context":262144,"output":65536},"capabilities":{"tools":{"supported":true},"reasoning":{"effort":["low","high","max"],"default":{"type":"effort","value":"high"}}},"go":{"monthly_usage":{"limit":100}}},
+		{"id":"embed-only","type":"embedding","capabilities":{"tools":{"supported":false}},"go":{"monthly_usage":{"limit":100}}}
+	]}`
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		gotPath = r.URL.Path
+		gotUA = r.Header.Get("User-Agent")
+		w := httptest.NewRecorder()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.WriteString(goRaw)
+		return w.Result(), nil
+	})}
+	p := ThirdPartyResponsesProfile(testConnection)
+	b := mustBackend(t, Config{
+		Profile: &p, BaseURL: OpenCodeGoBaseURL, Model: OpenCodeGoModel, HTTPClient: client,
+		APIKey: func(context.Context) (string, error) { return "fixture", nil },
+	})
+	ocModels, err := b.DiscoverModels(t.Context())
+	if err != nil || len(ocModels) != 1 {
+		t.Fatalf("ocModels = %+v, err = %v", ocModels, err)
+	}
+	if gotPath != "/inference/go/v1/models" || gotUA != model.DefaultUserAgent {
+		t.Fatalf("path=%q ua=%q", gotPath, gotUA)
+	}
+	if ocModels[0].ID != "deepseek-v4.1-flash" || ocModels[0].SupportsImages == nil || !*ocModels[0].SupportsImages ||
+		ocModels[0].DefaultThinking != model.ThinkingAuto || ocModels[0].AdvertisedDefaultThinking != model.ThinkingHigh ||
+		!slices.Equal(ocModels[0].Capabilities.ThinkingLevels, []model.ThinkingLevel{model.ThinkingLow, model.ThinkingHigh, model.ThinkingMax}) {
+		t.Fatalf("unexpected opencode-go third-party descriptor: %+v", ocModels[0])
+	}
+}
+
+func TestThirdPartyCatalogErrorLoggingRedactsKey(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("User-Agent") != model.DefaultUserAgent {
+			t.Errorf("User-Agent = %q", r.Header.Get("User-Agent"))
+		}
+		http.Error(w, `{"error":"Kimi For Coding is only available for Coding Agents secret-key-123"}`, http.StatusForbidden)
+	}))
+	defer srv.Close()
+	var logs bytes.Buffer
+	p := ThirdPartyResponsesProfile(testConnection)
+	b := mustBackend(t, Config{
+		Profile: &p, BaseURL: srv.URL + "/coding/v1", Model: "k3.1-pro",
+		Logger: slog.New(slog.NewTextHandler(&logs, nil)),
+		APIKey: func(context.Context) (string, error) { return "secret-key-123", nil },
+	})
+	_, err := b.DiscoverModels(t.Context())
+	if err == nil {
+		t.Fatal("expected catalog error")
+	}
+	if strings.Contains(logs.String(), "secret-key-123") {
+		t.Fatalf("API key leaked into catalog logs: %s", logs.String())
+	}
+	if !strings.Contains(logs.String(), "Coding Agents") || !strings.Contains(logs.String(), "status=403") {
+		t.Fatalf("expected detailed catalog error log, got: %s", logs.String())
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"maps"
 	"strings"
 
+	"github.com/arloor/tuka/daemon/internal/contracts"
 	"github.com/openai/openai-go/v3/responses"
 )
 
@@ -154,72 +155,25 @@ func (g *gatewayThought) delta(rawType string, index int64, text string) string 
 	return prefix + text
 }
 
-func rejectsGatewayParameter(raw []byte, parameter string) bool {
-	var body struct {
-		Error  struct{ Code, Param, Message string }
-		Detail []struct {
-			Loc  []any
-			Type string
-		}
+func gatewayDowngradeNotice(dropped []string) []contracts.CompatibilityNoticeRecord {
+	if len(dropped) == 0 {
+		return nil
 	}
-	if json.Unmarshal(raw, &body) != nil {
-		return false
-	}
-	// FastAPI reports unknown top-level fields as a 422 validation error.
-	if len(body.Detail) > 0 {
-		for _, d := range body.Detail {
-			if d.Type != "extra_forbidden" || len(d.Loc) < 2 || d.Loc[0] != "body" {
-				continue
-			}
-			if parameter == "reasoning.summary" {
-				if len(d.Loc) == 3 && d.Loc[1] == "reasoning" && d.Loc[2] == "summary" {
-					return true
-				}
-				continue
-			}
-			if len(d.Loc) == 2 && d.Loc[1] == parameter {
-				return true
-			}
-		}
-		return false
-	}
-	e := body.Error
-	message := strings.ToLower(e.Message)
-	param := e.Param
-	if param == "include[0]" || param == "include.0" || param == "reasoning.encrypted_content" {
-		param = "include"
-	}
-	switch param {
-	case parameter:
-		switch e.Code {
-		case "unsupported_parameter", "unknown_parameter", "unknown_field", "unsupported_value", "invalid_value", "invalid_enum_value":
-			return true
-		}
-	case "":
-		// Require the full parameter path. Avoid matching unrelated errors
-		// such as "unsupported values include ...".
-		switch parameter {
+	labels := make([]string, 0, len(dropped))
+	for _, param := range dropped {
+		switch param {
 		case "reasoning.summary":
-			if !strings.Contains(message, "reasoning.summary") {
-				return false
-			}
-		case "prompt_cache_key":
-			if !strings.Contains(message, "prompt_cache_key") {
-				return false
-			}
+			labels = append(labels, "思考摘要 (reasoning.summary)")
 		case "include":
-			if !strings.Contains(message, "reasoning.encrypted_content") &&
-				!strings.Contains(message, "'include'") && !strings.Contains(message, `"include"`) &&
-				!strings.HasPrefix(message, "include ") && !strings.Contains(message, "parameter: include") {
-				return false
-			}
+			labels = append(labels, "加密推理回放 (include)")
+		case "prompt_cache_key":
+			labels = append(labels, "缓存路由键 (prompt_cache_key)")
 		default:
-			return false
+			labels = append(labels, param)
 		}
-	default:
-		return false
 	}
-	return strings.Contains(message, "unsupported") || strings.Contains(message, "not supported") ||
-		strings.Contains(message, "unknown parameter") || strings.Contains(message, "unknown field") || strings.Contains(message, "unrecognized") ||
-		strings.Contains(message, "not permitted") || strings.Contains(message, "not allowed")
+	return []contracts.CompatibilityNoticeRecord{{
+		Code:    contracts.CompatibilityNoticeGatewayParamsDowngraded,
+		Summary: "上游网关拒绝部分可选参数，已自动降级并省略：" + strings.Join(labels, "、"),
+	}}
 }

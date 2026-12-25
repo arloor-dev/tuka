@@ -520,6 +520,12 @@ data class AgentCacheAnomaly(
 )
 
 @Serializable
+data class AgentCompatibilityNotice(
+    val code: String = "",
+    val summary: String = "",
+)
+
+@Serializable
 data class AgentUsage(
     val inputTokens: Int = 0,
     val outputTokens: Int = 0,
@@ -529,6 +535,7 @@ data class AgentUsage(
     val estimatedInputTokens: Int = 0,
     val providerWindowTokens: Int = 0,
     val cacheAnomalies: List<AgentCacheAnomaly> = emptyList(),
+    val compatibilityNotices: List<AgentCompatibilityNotice> = emptyList(),
 )
 
 /**

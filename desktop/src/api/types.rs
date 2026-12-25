@@ -336,6 +336,15 @@ pub struct CacheAnomalyView {
     pub summary: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CompatibilityNoticeView {
+    #[serde(default)]
+    pub code: String,
+    #[serde(default)]
+    pub summary: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageView {
@@ -357,6 +366,8 @@ pub struct UsageView {
     pub provider_window_tokens: i32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cache_anomalies: Vec<CacheAnomalyView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compatibility_notices: Vec<CompatibilityNoticeView>,
 }
 
 impl UsageView {
@@ -365,6 +376,7 @@ impl UsageView {
             || self.estimated_input_tokens > 0
             || self.provider_window_tokens > 0
             || !self.cache_anomalies.is_empty()
+            || !self.compatibility_notices.is_empty()
     }
 }
 

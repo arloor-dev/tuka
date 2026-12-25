@@ -1151,6 +1151,30 @@ func TestProjectorExposesPromptCacheAnomalies(t *testing.T) {
 		persistedView.Usage.CacheAnomalies[0].Code != contracts.CacheAnomalyUnexpectedMiss {
 		t.Fatalf("persisted cache anomalies projection = %+v", persistedView.Usage)
 	}
+
+	compatLive := session.NewEvent(t.Context(), "compat-notice-live")
+	compatLive.CustomMetadata = map[string]any{
+		contracts.CompatibilityNoticesMetadataKey: []contracts.CompatibilityNoticeRecord{
+			{Code: contracts.CompatibilityNoticeGatewayParamsDowngraded, Summary: "上游网关拒绝部分可选参数，已自动降级并省略：缓存路由键 (prompt_cache_key)"},
+		},
+	}
+	compatLiveView := newProjector().project(compatLive)
+	if compatLiveView.Usage == nil || len(compatLiveView.Usage.CompatibilityNotices) != 1 ||
+		compatLiveView.Usage.CompatibilityNotices[0].Code != contracts.CompatibilityNoticeGatewayParamsDowngraded {
+		t.Fatalf("live compatibility notices projection = %+v", compatLiveView.Usage)
+	}
+
+	compatPersisted := session.NewEvent(t.Context(), "compat-notice-persisted")
+	compatPersisted.CustomMetadata = map[string]any{
+		contracts.CompatibilityNoticesMetadataKey: []any{
+			map[string]any{"code": contracts.CompatibilityNoticeGatewayParamsDowngraded, "summary": "已自动降级"},
+		},
+	}
+	compatPersistedView := newProjector().project(compatPersisted)
+	if compatPersistedView.Usage == nil || len(compatPersistedView.Usage.CompatibilityNotices) != 1 ||
+		compatPersistedView.Usage.CompatibilityNotices[0].Summary != "已自动降级" {
+		t.Fatalf("persisted compatibility notices projection = %+v", compatPersistedView.Usage)
+	}
 }
 
 func TestProjectorExposesStreamResetWithResponseIdentity(t *testing.T) {

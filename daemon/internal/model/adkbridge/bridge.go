@@ -703,6 +703,12 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 					metadata[contracts.EstimatedInputTokensMetadataKey] = estimate.PromptTokens()
 					metadata[contracts.ContextBudgetMarginTokensMetadataKey] = estimate.BudgetMarginTokens()
 				}
+				if len(event.CompatibilityNotices) > 0 {
+					if metadata == nil {
+						metadata = make(map[string]any, 1)
+					}
+					metadata[contracts.CompatibilityNoticesMetadataKey] = slices.Clone(event.CompatibilityNotices)
+				}
 				if contextWindowTokens > 0 {
 					if metadata == nil {
 						metadata = make(map[string]any, 1)

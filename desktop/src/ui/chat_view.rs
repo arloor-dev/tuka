@@ -1,6 +1,6 @@
 use gpui::prelude::FluentBuilder as _;
 use crate::api::client::ApiClient;
-use crate::api::types::{CacheAnomalyView, UsageView};
+use crate::api::types::{CacheAnomalyView, CompatibilityNoticeView, UsageView};
 use crate::markdown::diff::InlineDiff;
 use crate::markdown::incremental::IncrementalMarkdownDoc;
 use crate::state::patch::{FileOp, PatchFile};
@@ -1195,6 +1195,49 @@ fn cache_anomaly_tooltip_text(anomalies: &[CacheAnomalyView]) -> Option<String> 
     Some(format!("上下文缓存异常：\n{}", lines.join("\n")))
 }
 
+fn merge_compatibility_notices(
+    target: &mut Vec<CompatibilityNoticeView>,
+    incoming: &[CompatibilityNoticeView],
+) {
+    for item in incoming {
+        if item.code.trim().is_empty() && item.summary.trim().is_empty() {
+            continue;
+        }
+        if !target
+            .iter()
+            .any(|existing| existing.code == item.code && existing.summary == item.summary)
+        {
+            target.push(item.clone());
+        }
+    }
+}
+
+fn compatibility_notice_badge_text(notices: &[CompatibilityNoticeView]) -> Option<String> {
+    match notices.len() {
+        0 => None,
+        1 => Some("⚠ 参数已降级".to_string()),
+        n => Some(format!("⚠ 参数已降级 · {n}")),
+    }
+}
+
+fn compatibility_notice_tooltip_text(notices: &[CompatibilityNoticeView]) -> Option<String> {
+    if notices.is_empty() {
+        return None;
+    }
+    let lines: Vec<String> = notices
+        .iter()
+        .map(|item| {
+            let text = if item.summary.trim().is_empty() {
+                item.code.as_str()
+            } else {
+                item.summary.as_str()
+            };
+            format!("• {text}")
+        })
+        .collect();
+    Some(format!("兼容降级提示：\n{}", lines.join("\n")))
+}
+
 impl ReplyUsage {
     fn from_usage(usage: &UsageView, has_hosted_tool: bool) -> Self {
         let estimated = has_hosted_tool && usage.estimated_input_tokens > 0;
@@ -1228,12 +1271,15 @@ impl ReplyUsage {
             .filter(|turn| is_model_request(turn))
             .find_map(Self::for_request)?;
         let mut anomalies = Vec::new();
+        let mut notices = Vec::new();
         for turn in turns.iter().filter(|turn| is_model_request(turn)) {
             if let Some(usage) = completed_usage(turn) {
                 merge_cache_anomalies(&mut anomalies, &usage.cache_anomalies);
+                merge_compatibility_notices(&mut notices, &usage.compatibility_notices);
             }
         }
         last.reported.cache_anomalies = anomalies;
+        last.reported.compatibility_notices = notices;
         Some(last)
     }
 
@@ -1304,6 +1350,10 @@ impl ReplyUsage {
             &mut self.reported.cache_anomalies,
             &other.reported.cache_anomalies,
         );
+        merge_compatibility_notices(
+            &mut self.reported.compatibility_notices,
+            &other.reported.compatibility_notices,
+        );
     }
 
     pub fn for_session(
@@ -1334,7 +1384,9 @@ impl ReplyUsage {
             }
         }
         (count > 0
-            && (total.effective_total_tokens() > 0 || !total.reported.cache_anomalies.is_empty()))
+            && (total.effective_total_tokens() > 0
+                || !total.reported.cache_anomalies.is_empty()
+                || !total.reported.compatibility_notices.is_empty()))
             .then_some(total)
     }
 
@@ -2182,6 +2234,20 @@ fn usage_details(reply_usage: &ReplyUsage) -> String {
             .collect();
         details.push_str(&format!(" · ⚠ 缓存异常：{}", summaries.join("；")));
     }
+    if !usage.compatibility_notices.is_empty() {
+        let summaries: Vec<&str> = usage
+            .compatibility_notices
+            .iter()
+            .map(|n| {
+                if n.summary.trim().is_empty() {
+                    n.code.as_str()
+                } else {
+                    n.summary.as_str()
+                }
+            })
+            .collect();
+        details.push_str(&format!(" · ⚠ 参数已降级：{}", summaries.join("；")));
+    }
     details
 }
 
@@ -2194,6 +2260,7 @@ struct UsageInlineDisplay {
     cached: String,
     cache_hit_badge: Option<(String, bool)>,
     cache_anomaly_badge: Option<(String, String)>,
+    compatibility_notice_badge: Option<(String, String)>,
     aria_label: String,
 }
 
@@ -2218,6 +2285,9 @@ impl UsageInlineDisplay {
         };
         let cache_anomaly_badge = cache_anomaly_badge_text(&usage.cache_anomalies)
             .zip(cache_anomaly_tooltip_text(&usage.cache_anomalies));
+        let compatibility_notice_badge =
+            compatibility_notice_badge_text(&usage.compatibility_notices)
+                .zip(compatibility_notice_tooltip_text(&usage.compatibility_notices));
         Self {
             total: show_total.then(|| format!("{} tok", format_compact_tokens(total_tokens))),
             input: format!("↑ {}", format_compact_tokens(usage.input_tokens)),
@@ -2227,6 +2297,7 @@ impl UsageInlineDisplay {
             cached: format!("缓存 {}", format_compact_tokens(usage.cached_tokens)),
             cache_hit_badge: reply_usage.cache_hit_badge(),
             cache_anomaly_badge,
+            compatibility_notice_badge,
             aria_label,
         }
     }
@@ -2321,6 +2392,23 @@ fn render_usage_inline_inner(
                 .child(badge_text),
         );
     }
+    if let Some((badge_text, tooltip_text)) = display.compatibility_notice_badge {
+        cache_group = cache_group.child(
+            div()
+                .id(named_id(format!("{id_shared}:compat-notice")))
+                .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
+                .px_1p5()
+                .py_px()
+                .rounded_full()
+                .border_1()
+                .border_color(theme.warning.opacity(0.32))
+                .bg(theme.warning.opacity(if is_dark { 0.16 } else { 0.10 }))
+                .text_size(rems(11. / typography::REM_BASE_PX))
+                .font_medium()
+                .text_color(theme.warning)
+                .child(badge_text),
+        );
+    }
     row = row.child(sep()).child(cache_group);
     row.into_any_element()
 }
@@ -2382,8 +2470,13 @@ pub fn render_usage_compact_pill(
         tooltip_text.push_str("\n\n");
         tooltip_text.push_str(anomaly_tip);
     }
+    if let Some((_, notice_tip)) = &display.compatibility_notice_badge {
+        tooltip_text.push_str("\n\n");
+        tooltip_text.push_str(notice_tip);
+    }
 
-    let has_anomaly = display.cache_anomaly_badge.is_some();
+    let has_anomaly =
+        display.cache_anomaly_badge.is_some() || display.compatibility_notice_badge.is_some();
     let mut pill = h_flex()
         .id(named_id(id.into()))
         .role(Role::Status)
@@ -2428,6 +2521,21 @@ pub fn render_usage_compact_pill(
         );
     }
     if let Some((badge_text, _)) = display.cache_anomaly_badge {
+        pill = pill.child(
+            div()
+                .px_1p5()
+                .py_px()
+                .rounded_full()
+                .border_1()
+                .border_color(theme.warning.opacity(0.32))
+                .bg(theme.warning.opacity(if is_dark { 0.16 } else { 0.10 }))
+                .text_size(rems(11. / typography::REM_BASE_PX))
+                .font_medium()
+                .text_color(theme.warning)
+                .child(badge_text),
+        );
+    }
+    if let Some((badge_text, _)) = display.compatibility_notice_badge {
         pill = pill.child(
             div()
                 .px_1p5()
@@ -3283,6 +3391,21 @@ fn render_activity_group(
             );
         }
         if let Some(badge_text) = cache_anomaly_badge_text(&usage.reported.cache_anomalies) {
+            chip = chip.child(
+                div()
+                    .px_1p5()
+                    .py_px()
+                    .rounded_full()
+                    .bg(theme.warning.opacity(0.14))
+                    .text_size(rems(11. / typography::REM_BASE_PX))
+                    .font_medium()
+                    .text_color(theme.warning)
+                    .child(badge_text),
+            );
+        }
+        if let Some(badge_text) =
+            compatibility_notice_badge_text(&usage.reported.compatibility_notices)
+        {
             chip = chip.child(
                 div()
                     .px_1p5()
@@ -7465,6 +7588,42 @@ mod tests {
 
         let session = ReplyUsage::for_session(&vm.turns, &HashMap::new()).unwrap();
         assert_eq!(session.reported.cache_anomalies.len(), 1);
+    }
+
+    #[test]
+    fn compatibility_notices_aggregate_across_reply_and_session() {
+        use serde_json::json;
+        let vm = replay(json!([
+            {"id":"u1","author":"user","parts":[{"type":"text","text":"查一下"}]},
+            {"id":"a1","author":"assistant","parts":[
+                {"type":"tool_call","callId":"c1","name":"Read","args":{"path":"a.go"}},
+                {"type":"tool_result","callId":"c1","name":"Read","result":{"ok":true}}
+            ],"usage":{"compatibilityNotices":[
+                {"code":"gateway_params_downgraded","summary":"上游网关拒绝部分可选参数，已自动降级并省略：缓存路由键 (prompt_cache_key)"}
+            ]}},
+            {"id":"a2","author":"assistant","parts":[
+                {"type":"text","text":"查完了"}
+            ],"usage":{"inputTokens":6500,"outputTokens":100,"cachedTokens":0,"totalTokens":6600}}
+        ]));
+        let reply_turns: Vec<DisplayTurn> = vm.turns.iter().skip(1).cloned().collect();
+        let reply = ReplyUsage::for_reply(&reply_turns).unwrap();
+        assert_eq!(reply.reported.compatibility_notices.len(), 1);
+        assert_eq!(
+            reply.reported.compatibility_notices[0].code,
+            "gateway_params_downgraded"
+        );
+        let display = UsageInlineDisplay::from_usage(&reply, false, None);
+        assert_eq!(
+            display
+                .compatibility_notice_badge
+                .as_ref()
+                .map(|(b, _)| b.as_str()),
+            Some("⚠ 参数已降级")
+        );
+        assert!(display.aria_label.contains("已自动降级"));
+
+        let session = ReplyUsage::for_session(&vm.turns, &HashMap::new()).unwrap();
+        assert_eq!(session.reported.compatibility_notices.len(), 1);
     }
 
     #[test]

@@ -19,6 +19,11 @@ export interface CacheAnomaly {
   summary: string;
 }
 
+export interface CompatibilityNotice {
+  code: string;
+  summary: string;
+}
+
 export interface ParsedUsage {
   totalTokens: number;
   inputTokens: number;
@@ -31,12 +36,32 @@ export interface ParsedUsage {
   estimatedInputTokens?: number;
   providerWindowTokens?: number;
   cacheAnomalies?: CacheAnomaly[];
+  compatibilityNotices?: CompatibilityNotice[];
 }
 
 function mergeCacheAnomalies(
   existing: CacheAnomaly[] | undefined,
   incoming: CacheAnomaly[] | undefined
 ): CacheAnomaly[] | undefined {
+  if (!incoming?.length) return existing;
+  const merged = existing ? [...existing] : [];
+  for (const item of incoming) {
+    if (!item.code && !item.summary) continue;
+    if (
+      !merged.some(
+        (seen) => seen.code === item.code && seen.summary === item.summary
+      )
+    ) {
+      merged.push(item);
+    }
+  }
+  return merged.length > 0 ? merged : undefined;
+}
+
+function mergeCompatibilityNotices(
+  existing: CompatibilityNotice[] | undefined,
+  incoming: CompatibilityNotice[] | undefined
+): CompatibilityNotice[] | undefined {
   if (!incoming?.length) return existing;
   const merged = existing ? [...existing] : [];
   for (const item of incoming) {
@@ -481,13 +506,27 @@ export function parseUsage(event: AgentEvent): ParsedUsage | null {
     if (!code && !summary) continue;
     cacheAnomalies.push({ code, summary });
   }
+  const rawNotices = Array.isArray(record.compatibilityNotices)
+    ? record.compatibilityNotices
+    : [];
+  const compatibilityNotices: CompatibilityNotice[] = [];
+  for (const item of rawNotices) {
+    const entry = asRecord(item);
+    if (!entry) continue;
+    const code = typeof entry.code === "string" ? entry.code.trim() : "";
+    const summary =
+      typeof entry.summary === "string" ? entry.summary.trim() : "";
+    if (!code && !summary) continue;
+    compatibilityNotices.push({ code, summary });
+  }
   if (
     input === undefined &&
     output === undefined &&
     total === undefined &&
     !estimated &&
     !window &&
-    cacheAnomalies.length === 0
+    cacheAnomalies.length === 0 &&
+    compatibilityNotices.length === 0
   ) {
     return null;
   }
@@ -525,6 +564,7 @@ export function parseUsage(event: AgentEvent): ParsedUsage | null {
     ...(estimated ? { estimatedInputTokens: estimated } : {}),
     ...(window ? { providerWindowTokens: window } : {}),
     ...(cacheAnomalies.length > 0 ? { cacheAnomalies } : {}),
+    ...(compatibilityNotices.length > 0 ? { compatibilityNotices } : {}),
   };
 }
 
@@ -677,9 +717,15 @@ export function buildAgentTimeline(
           assistantUsage?.cacheAnomalies,
           eventUsage.cacheAnomalies
         );
-        assistantUsage = mergedAnomalies
-          ? { ...eventUsage, cacheAnomalies: mergedAnomalies }
-          : eventUsage;
+        const mergedNotices = mergeCompatibilityNotices(
+          assistantUsage?.compatibilityNotices,
+          eventUsage.compatibilityNotices
+        );
+        assistantUsage = {
+          ...eventUsage,
+          ...(mergedAnomalies ? { cacheAnomalies: mergedAnomalies } : {}),
+          ...(mergedNotices ? { compatibilityNotices: mergedNotices } : {}),
+        };
       }
     }
     if (event.partial) {

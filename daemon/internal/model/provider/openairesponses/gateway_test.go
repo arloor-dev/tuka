@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/arloor/tuka/daemon/internal/contracts"
 	"github.com/arloor/tuka/daemon/internal/model"
 )
 
@@ -147,6 +148,9 @@ func TestGatewayEncryptedIncludeNegotiation(t *testing.T) {
 		t.Run(p.ID, func(t *testing.T) {
 			var attempts []string
 			client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.Header.Get("User-Agent") != model.DefaultUserAgent {
+					t.Errorf("User-Agent = %q, want %q", r.Header.Get("User-Agent"), model.DefaultUserAgent)
+				}
 				var req struct {
 					Model   string
 					Include []string
@@ -161,10 +165,11 @@ func TestGatewayEncryptedIncludeNegotiation(t *testing.T) {
 				attempts = append(attempts, req.Model+":"+strings.Join(req.Include, ","))
 				w := httptest.NewRecorder()
 				switch {
-				case req.Model == "other":
-					http.Error(w, `{"error":{"param":"reasoning.effort","code":"unsupported_value","message":"unsupported effort"}}`, 400)
+				case req.Model == "overflow":
+					http.Error(w, `{"error":{"message":"maximum context length exceeded"}}`, 400)
 				case req.Model == "reject" || len(req.Include) > 0:
-					http.Error(w, `{"error":{"param":"include[0]","code":"unsupported_value","message":"unknown include"}}`, 400)
+					// Even opaque 400 bodies trigger the relaxed fallback.
+					http.Error(w, `{"error":{"message":"Invalid request"}}`, 400)
 				default:
 					w.Header().Set("Content-Type", "text/event-stream")
 					emitSSE(t, w, "response.completed", map[string]any{"response": map[string]any{"status": "completed", "output": []any{}}})
@@ -172,7 +177,7 @@ func TestGatewayEncryptedIncludeNegotiation(t *testing.T) {
 				return w.Result(), nil
 			})}
 			b := mustBackend(t, Config{Profile: &p, BaseURL: "https://gateway.invalid/v1", Model: "fixture", HTTPClient: client, APIKey: func(context.Context) (string, error) { return "fixture", nil }})
-			for _, id := range []string{"fixture", "fixture", "other", "reject"} {
+			for i, id := range []string{"fixture", "fixture", "overflow", "reject"} {
 				req := model.Request{Model: id, Thinking: model.ThinkingRequest{PreserveItems: true}, Messages: []model.Message{
 					{Role: "assistant", ReplayProvider: p.ID, RawItems: json.RawMessage(`[{"type":"reasoning","encrypted_content":"replayed-signature"}]`)},
 					{Role: "user", Content: "continue"},
@@ -182,37 +187,32 @@ func TestGatewayEncryptedIncludeNegotiation(t *testing.T) {
 					t.Fatalf("model=%s error=%v", id, err)
 				}
 				if err == nil {
-					for _, err := range stream {
-						if err != nil {
-							t.Fatal(err)
+					var notices []contracts.CompatibilityNoticeRecord
+					for ev, streamErr := range stream {
+						if streamErr != nil {
+							t.Fatal(streamErr)
 						}
+						if ev.Type == model.EventResponseDone {
+							notices = ev.CompatibilityNotices
+						}
+					}
+					if i == 0 && (len(notices) != 1 || notices[0].Code != contracts.CompatibilityNoticeGatewayParamsDowngraded || !strings.Contains(notices[0].Summary, "include")) {
+						t.Fatalf("expected downgrade notice on first fallback, got %+v", notices)
+					}
+					if i == 1 && len(notices) != 0 {
+						t.Fatalf("unexpected repeat downgrade notice on cached downgrade: %+v", notices)
 					}
 				}
 			}
-			want := []string{"fixture:reasoning.encrypted_content", "fixture:", "fixture:", "other:reasoning.encrypted_content", "reject:reasoning.encrypted_content", "reject:"}
+			want := []string{
+				"fixture:reasoning.encrypted_content", "fixture:", "fixture:",
+				"overflow:reasoning.encrypted_content",
+				"reject:reasoning.encrypted_content", "reject:",
+			}
 			if !slices.Equal(attempts, want) {
 				t.Fatalf("attempts=%q want=%q", attempts, want)
 			}
 		})
-	}
-}
-
-func TestRejectsEncryptedInclude(t *testing.T) {
-	for _, tc := range []struct {
-		body   string
-		reject bool
-	}{
-		{`{"error":{"message":"Unknown parameter: 'include'."}}`, true},
-		{`{"error":{"param":"include","code":"unsupported_parameter"}}`, true},
-		{`{"detail":[{"type":"extra_forbidden","loc":["body","include"]}]}`, true},
-		{`{"error":{"message":"Unsupported values include max and high"}}`, false},
-		{`{"error":{"param":"input","message":"Unsupported 'include' in input message"}}`, false},
-		{`{"error":{"message":"Invalid request"}}`, false},
-		{`{"detail":[{"type":"extra_forbidden","loc":["body","tools",0,"include"]}]}`, false},
-	} {
-		if rejectsGatewayParameter([]byte(tc.body), "include") != tc.reject {
-			t.Errorf("wrong include negotiation for %s", tc.body)
-		}
 	}
 }
 
@@ -294,12 +294,10 @@ func TestGatewaySummaryNegotiation(t *testing.T) {
 				switch {
 				case req.Model == "bad-effort":
 					http.Error(w, `{"error":{"param":"reasoning.effort","code":"unsupported_value"}}`, 400)
-				case req.Model == "both" && len(req.Include) > 0:
-					http.Error(w, `{"error":{"param":"include","code":"unsupported_parameter"}}`, 400)
-				case req.Model == "both" && req.Reasoning.Summary != "":
-					http.Error(w, `{"detail":[{"loc":["body","reasoning","summary"],"type":"extra_forbidden"}]}`, 422)
+				case req.Model == "both" && (len(req.Include) > 0 || req.Reasoning.Summary != ""):
+					http.Error(w, `{"error":{"message":"bad optional fields"}}`, 422)
 				case req.Model == "always" || req.Reasoning.Summary != "":
-					http.Error(w, `{"error":{"param":"reasoning.summary","code":"unsupported_parameter"}}`, 400)
+					http.Error(w, `{"error":{"message":"summary rejected"}}`, 400)
 				default:
 					w.Header().Set("Content-Type", "text/event-stream")
 					emitSSE(t, w, "response.reasoning_text.delta", map[string]any{"delta": "visible"})
@@ -345,7 +343,14 @@ func TestGatewaySummaryNegotiation(t *testing.T) {
 					t.Fatalf("lost plaintext after fallback: %q", text)
 				}
 			}
-			want := []string{"fixture/auto/1", "fixture//1", "fixture//1", "both/auto/1", "both/auto/0", "both//0", "bad-effort/auto/1", "always/auto/1", "always//1"}
+			// Relaxed fallback drops all sent optional fields together in one retry;
+			// failed retries (bad-effort, always) do not persist omit flags.
+			want := []string{
+				"fixture/auto/1", "fixture//0", "fixture//0",
+				"both/auto/1", "both//0",
+				"bad-effort/auto/1", "bad-effort//0",
+				"always/auto/1", "always//0",
+			}
 			if !slices.Equal(attempts, want) {
 				t.Fatalf("requests=%q want=%q", attempts, want)
 			}
@@ -375,21 +380,12 @@ func TestThirdPartyPromptCacheKeyNegotiation(t *testing.T) {
 			w.Header().Set("Content-Type", "text/event-stream")
 			emitSSE(t, w, "response.completed", map[string]any{"response": map[string]any{"status": "completed", "output": []any{}}})
 		case req.Model == "volcengine" && req.PromptCacheKey != "":
-			http.Error(w, `{"error":{"code":"InvalidParameter","message":"unknown field \"prompt_cache_key\""}}`, 400)
+			http.Error(w, `{"error":{"code":"InvalidParameter","message":"bad field"}}`, 400)
 		case req.Model == "fastapi" && (len(req.Include) > 0 || req.PromptCacheKey != ""):
-			var detail []map[string]any
-			if len(req.Include) > 0 {
-				detail = append(detail, map[string]any{"type": "extra_forbidden", "loc": []any{"body", "include"}})
-			}
-			if req.PromptCacheKey != "" {
-				detail = append(detail, map[string]any{"type": "extra_forbidden", "loc": []any{"body", "prompt_cache_key"}})
-			}
 			w.WriteHeader(http.StatusUnprocessableEntity)
-			_ = json.NewEncoder(w).Encode(map[string]any{"detail": detail})
-		case req.Model == "other":
-			http.Error(w, `{"error":{"param":"reasoning.effort","code":"unsupported_value","message":"unsupported effort"}}`, 400)
+			_ = json.NewEncoder(w).Encode(map[string]any{"detail": "validation error"})
 		case req.Model == "reject":
-			http.Error(w, `{"error":{"param":"prompt_cache_key","code":"unknown_parameter","message":"Unknown parameter: 'prompt_cache_key'."}}`, 400)
+			http.Error(w, `{"error":{"message":"unrelated 400"}}`, 400)
 		default:
 			w.Header().Set("Content-Type", "text/event-stream")
 			emitSSE(t, w, "response.completed", map[string]any{"response": map[string]any{"status": "completed", "output": []any{}}})
@@ -398,7 +394,7 @@ func TestThirdPartyPromptCacheKeyNegotiation(t *testing.T) {
 	})}
 	p := ThirdPartyResponsesProfile(testConnection)
 	b := mustBackend(t, Config{Profile: &p, BaseURL: "https://gateway.invalid/v1", Model: "supported", HTTPClient: client, APIKey: func(context.Context) (string, error) { return "fixture", nil }})
-	for _, id := range []string{"supported", "volcengine", "volcengine", "fastapi", "fastapi", "other", "reject"} {
+	for _, id := range []string{"supported", "volcengine", "volcengine", "fastapi", "fastapi", "reject", "reject"} {
 		req := model.Request{
 			Model:          id,
 			PromptCacheKey: "sess-key",
@@ -414,19 +410,28 @@ func TestThirdPartyPromptCacheKeyNegotiation(t *testing.T) {
 			t.Fatalf("model=%s error=%v", id, err)
 		}
 		if err == nil {
-			for _, err := range stream {
-				if err != nil {
-					t.Fatal(err)
+			var notices []contracts.CompatibilityNoticeRecord
+			for ev, streamErr := range stream {
+				if streamErr != nil {
+					t.Fatal(streamErr)
+				}
+				if ev.Type == model.EventResponseDone {
+					notices = ev.CompatibilityNotices
+				}
+			}
+			if (id == "volcengine" || id == "fastapi") && len(notices) > 0 {
+				if !strings.Contains(notices[0].Summary, "prompt_cache_key") || !strings.Contains(notices[0].Summary, "include") {
+					t.Fatalf("unexpected downgrade notice for %s: %+v", id, notices)
 				}
 			}
 		}
 	}
 	want := []string{
 		"supported:sess-key:1",
-		"volcengine:sess-key:1", "volcengine::1", "volcengine::1",
-		"fastapi:sess-key:1", "fastapi:sess-key:0", "fastapi::0", "fastapi::0",
-		"other:sess-key:1",
-		"reject:sess-key:1", "reject::1",
+		"volcengine:sess-key:1", "volcengine::0", "volcengine::0",
+		"fastapi:sess-key:1", "fastapi::0", "fastapi::0",
+		// Failed retries must not cache omit flags, so a second reject attempt starts fresh.
+		"reject:sess-key:1", "reject::0", "reject:sess-key:1", "reject::0",
 	}
 	if !slices.Equal(attempts, want) {
 		t.Fatalf("attempts=%q want=%q", attempts, want)
@@ -445,27 +450,5 @@ func TestThirdPartyPromptCacheKeyNegotiation(t *testing.T) {
 	}
 	if wire.PromptCacheKey.Value != "" {
 		t.Fatalf("opencode-go sent prompt_cache_key = %q", wire.PromptCacheKey.Value)
-	}
-}
-
-func TestRejectsPromptCacheKey(t *testing.T) {
-	for _, tc := range []struct {
-		body   string
-		reject bool
-	}{
-		{`{"error":{"message":"Unknown parameter: 'prompt_cache_key'."}}`, true},
-		{`{"error":{"code":"InvalidParameter","message":"unknown field \"prompt_cache_key\""}}`, true},
-		{`{"error":{"param":"prompt_cache_key","code":"unsupported_parameter"}}`, true},
-		{`{"error":{"param":"prompt_cache_key","code":"unknown_field"}}`, true},
-		{`{"detail":[{"type":"extra_forbidden","loc":["body","prompt_cache_key"]}]}`, true},
-		{`{"detail":[{"type":"extra_forbidden","loc":["body","include"]},{"type":"extra_forbidden","loc":["body","prompt_cache_key"]}]}`, true},
-		{`{"error":{"message":"Invalid prompt_cache_key format"}}`, false},
-		{`{"error":{"param":"input","message":"Unsupported 'prompt_cache_key' in input message"}}`, false},
-		{`{"error":{"message":"Invalid request"}}`, false},
-		{`{"detail":[{"type":"extra_forbidden","loc":["body","tools",0,"prompt_cache_key"]}]}`, false},
-	} {
-		if rejectsGatewayParameter([]byte(tc.body), "prompt_cache_key") != tc.reject {
-			t.Errorf("wrong prompt_cache_key negotiation for %s", tc.body)
-		}
 	}
 }

@@ -83,8 +83,9 @@ type UsageView struct {
 	CacheWriteTokens     int64                                `json:"cacheWriteTokens,omitempty"`
 	TotalTokens          int32                                `json:"totalTokens,omitempty"`
 	EstimatedInputTokens int32                                `json:"estimatedInputTokens,omitempty"`
-	ProviderWindowTokens int32                                `json:"providerWindowTokens,omitempty"`
-	CacheAnomalies       []contracts.PromptCacheAnomalyRecord `json:"cacheAnomalies,omitempty"`
+	ProviderWindowTokens int32                                 `json:"providerWindowTokens,omitempty"`
+	CacheAnomalies       []contracts.PromptCacheAnomalyRecord  `json:"cacheAnomalies,omitempty"`
+	CompatibilityNotices []contracts.CompatibilityNoticeRecord `json:"compatibilityNotices,omitempty"`
 }
 
 type EventView struct {
@@ -477,6 +478,12 @@ func (p *projector) project(event *session.Event) EventView {
 		}
 		view.Usage.CacheAnomalies = anomalies
 	}
+	if notices := extractCompatibilityNotices(event.CustomMetadata); len(notices) > 0 {
+		if view.Usage == nil {
+			view.Usage = &UsageView{}
+		}
+		view.Usage.CompatibilityNotices = notices
+	}
 	if hasResponsePart || view.Reset {
 		view.ResponseID = responseID
 		if !event.Partial {
@@ -521,6 +528,42 @@ func extractPromptCacheAnomalies(metadata map[string]any) []contracts.PromptCach
 				continue
 			}
 			out = append(out, contracts.PromptCacheAnomalyRecord{Code: code, Summary: strings.TrimSpace(summary)})
+		}
+	}
+	return out
+}
+
+func extractCompatibilityNotices(metadata map[string]any) []contracts.CompatibilityNoticeRecord {
+	if metadata == nil {
+		return nil
+	}
+	raw := metadata[contracts.CompatibilityNoticesMetadataKey]
+	if raw == nil {
+		return nil
+	}
+	var out []contracts.CompatibilityNoticeRecord
+	switch typed := raw.(type) {
+	case []contracts.CompatibilityNoticeRecord:
+		for _, item := range typed {
+			if strings.TrimSpace(item.Code) == "" && strings.TrimSpace(item.Summary) == "" {
+				continue
+			}
+			out = append(out, item)
+		}
+	case []any:
+		for _, item := range typed {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			code, _ := m["code"].(string)
+			summary, _ := m["summary"].(string)
+			code = strings.TrimSpace(code)
+			summary = strings.TrimSpace(summary)
+			if code == "" && summary == "" {
+				continue
+			}
+			out = append(out, contracts.CompatibilityNoticeRecord{Code: code, Summary: summary})
 		}
 	}
 	return out

@@ -1,6 +1,7 @@
 package com.arloor.tuka.feature.agent
 
 import com.arloor.tuka.core.agent.AgentCacheAnomaly
+import com.arloor.tuka.core.agent.AgentCompatibilityNotice
 import com.arloor.tuka.core.agent.AgentEarlyToolResult
 import com.arloor.tuka.core.agent.AgentEvent
 import com.arloor.tuka.core.agent.AgentPart
@@ -858,5 +859,41 @@ class AgentTimelineTest {
         )
         assertEquals(listOf(updated), upsertEarlyToolResult(listOf(first), updated))
         assertEquals(listOf(first), upsertEarlyToolResult(emptyList(), first))
+    }
+
+    @Test
+    fun compatibilityNoticesAggregateAcrossAssistantEventsAndFormatMetrics() {
+        val events = listOf(
+            AgentEvent(id = "u1", author = "user", parts = listOf(AgentPart(type = "text", text = "查一下"))),
+            AgentEvent(
+                id = "a1",
+                author = "assistant",
+                parts = listOf(AgentPart(type = "tool_call", callId = "c1", name = "Read")),
+                usage = AgentUsage(
+                    compatibilityNotices = listOf(
+                        AgentCompatibilityNotice(
+                            code = "gateway_params_downgraded",
+                            summary = "上游网关拒绝部分可选参数，已自动降级并省略：缓存路由键 (prompt_cache_key)",
+                        ),
+                    ),
+                ),
+            ),
+            AgentEvent(
+                id = "a2",
+                author = "assistant",
+                parts = listOf(AgentPart(type = "text", text = "完成")),
+                usage = AgentUsage(inputTokens = 1200, outputTokens = 80, totalTokens = 1280),
+            ),
+        )
+        val timeline = buildAgentTimeline(events, buildToolExecutionIndex(events), running = false)
+        val message = timeline.filterIsInstance<AgentTimelineItem.AssistantMessage>().single()
+        val usage = message.aggregatedUsage
+        assertNotNull(usage)
+        assertEquals(1, usage!!.compatibilityNotices.size)
+        assertEquals("gateway_params_downgraded", usage.compatibilityNotices[0].code)
+        val metrics = buildFormattedUsageMetrics(usage)
+        assertNotNull(metrics)
+        assertEquals(1, metrics!!.compatibilityNotices.size)
+        assertTrue(metrics.summaryText.contains("参数已降级"))
     }
 }
