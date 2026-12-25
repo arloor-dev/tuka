@@ -12,6 +12,18 @@ class SubagentSupportTest {
     private val json = Json { ignoreUnknownKeys = true }
 
     @Test
+    fun backgroundReceiptsAcceptBothFormats() {
+        for (result in listOf(
+            """{"task_id":"t","background":true,"completed":false}""",
+            """{"task_id":"t","notification":"automatic"}""",
+        )) {
+            assertEquals("t", backgroundTaskId(json.parseToJsonElement(result)))
+        }
+        assertEquals(null, backgroundTaskId(json.parseToJsonElement("""{"task_id":"t","background":true,"completed":true}""")))
+        assertEquals(null, backgroundTaskId(json.parseToJsonElement("""{"task_id":"t","background":true}""")))
+    }
+
+    @Test
     fun recordProgressPreservesScreenshotStepOnCrop() {
         var steps = emptyMap<Int, SubagentStep>()
         steps = recordSubagentProgressStep(steps, 1, "open https://www.xiaohongshu.com/")

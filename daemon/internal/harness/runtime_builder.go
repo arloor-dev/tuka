@@ -64,28 +64,27 @@ type generation struct {
 }
 
 type runtimeBuilder struct {
-	app                                *App
-	cfg                                Config
-	services                           tukaruntime.Services
-	media                              *localmedia.Store
-	modelClient                        *http.Client
-	catalogs                           *api.ModelCatalogs
-	oauth                              *openaioauth.Manager
-	questions                          *hitl.Broker
-	steer                              *hitl.SteerBroker
-	images                             *webtools.FetchService
-	workerExecutable, sandbox, dataDir string
-	denied, screenshots                []string
-	builtin                            skill.Source
-	recordEarlyToolResult              func(userID, sessionID, invocationID, callID, name string, result any)
+	app                       *App
+	cfg                       Config
+	services                  tukaruntime.Services
+	media                     *localmedia.Store
+	modelClient               *http.Client
+	catalogs                  *api.ModelCatalogs
+	oauth                     *openaioauth.Manager
+	questions                 *hitl.Broker
+	steer                     *hitl.SteerBroker
+	images                    *webtools.FetchService
+	workerExecutable, dataDir string
+	screenshots               []string
+	builtin                   skill.Source
+	recordEarlyToolResult     func(userID, sessionID, invocationID, callID, name string, result any)
 }
 
 func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Config, candidate localsettings.Candidate) (*generation, error) {
 	cfg := b.cfg
 	workspaceDir := options.Isolation.WorkspaceDir
-	toolDeniedDirectories := b.denied
 	if old != nil && workspaceDir != old.WorkspaceDir {
-		if _, err := workspace.NormalizeRoots([]string{workspaceDir}, toolDeniedDirectories); err != nil {
+		if _, err := workspace.NormalizeRoots([]string{workspaceDir}, nil); err != nil {
 			return nil, err
 		}
 		if err := ValidateWorkspaceIsolation(cfg.Isolation.DatabasePath, workspaceDir); err != nil {
@@ -156,7 +155,7 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 	if sameWorkspace {
 		next.files = old.files
 	} else {
-		files, err := webtools.NewFileService(webtools.FileServiceConfig{WorkingDirectory: workspaceDir, DeniedDirectories: toolDeniedDirectories})
+		files, err := webtools.NewFileService(webtools.FileServiceConfig{WorkingDirectory: workspaceDir})
 		if err != nil {
 			return nil, err
 		}
@@ -215,7 +214,7 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 		stack.SubagentLLM.ResolveBudget = stack.LLM.ResolveBudget
 	}
 	home, _ := os.UserHomeDir()
-	workspaceLoader := workspace.Loader{Home: home, Fallback: workspaceDir, Denied: toolDeniedDirectories}
+	workspaceLoader := workspace.Loader{Home: home, Fallback: workspaceDir}
 	var runnerPlugins []*plugin.Plugin
 	workspacePlugin, wsPluginErr := workspaceLoader.Plugin(services.Sessions)
 	if wsPluginErr != nil {
@@ -242,7 +241,7 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 	if old != nil {
 		cfg.Tools.SkillsDir = ""
 	}
-	agentTools, builtinSkills, err := assembleTools(ctx, cfg, workspaceDir, toolDeniedDirectories, b.sandbox, b.questions, logger, next.OpenAIOAuthActive)
+	agentTools, builtinSkills, err := assembleTools(ctx, cfg, workspaceDir, b.questions, logger, next.OpenAIOAuthActive)
 	if err != nil {
 		return nil, err
 	}
@@ -365,8 +364,7 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 			inspectTool, inspectErr = webtools.NewInspectImageTool(webtools.InspectImageConfig{
 				Enqueue: images.Enqueue, Remote: remoteImageFetcher,
 				Files: webtools.FileServiceConfig{
-					WorkingDirectory:  workspaceDir,
-					DeniedDirectories: toolDeniedDirectories,
+					WorkingDirectory: workspaceDir,
 				},
 				MediaReader: mediaStore.ReadByURI,
 				RunDirs:     runScreenshotDirs,

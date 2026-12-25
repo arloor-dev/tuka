@@ -70,12 +70,11 @@ type Config struct {
 }
 
 type IsolationConfig struct {
-	DatabaseKey    []byte `json:"-"`
-	KeyFile        string `json:"-"`
-	DatabasePath   string
-	WorkspaceDir   string
-	MediaDir       string
-	EnableLandlock bool
+	DatabaseKey  []byte `json:"-"`
+	KeyFile      string `json:"-"`
+	DatabasePath string
+	WorkspaceDir string
+	MediaDir     string
 }
 
 // ModelConfig describes one locked conversation provider.

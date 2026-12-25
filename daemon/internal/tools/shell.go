@@ -16,10 +16,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/arloor/tuka/daemon/internal/asynctask"
-
 	"github.com/arloor/tuka/daemon/internal/hitl"
 	"github.com/arloor/tuka/daemon/internal/hostenv"
-	"github.com/arloor/tuka/daemon/internal/processsandbox"
 	"google.golang.org/adk/v2/agent"
 	adktool "google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/functiontool"
@@ -49,11 +47,10 @@ const (
 
 // ShellInput is the public input contract for the cross-platform shell tool.
 type ShellInput struct {
-	Yield            *int                    `json:"yield_time_ms,omitempty" jsonschema:"Optional: omit for synchronous execution; 0-60000 waits up to this many ms then returns a background receipt, not success. Await dependencies."`
-	Notify           *asynctask.Subscription `json:"notify_on,omitempty" jsonschema:"Optional first-hit notification. Requires yield_time_ms."`
-	Command          string                  `json:"command" jsonschema:"Shell command to execute on the local computer."`
-	WorkingDirectory string                  `json:"working_directory,omitempty" jsonschema:"Optional permitted working directory on the local computer. Relative paths are resolved from the default working directory."`
-	TimeoutSeconds   *int                    `json:"timeout_seconds,omitempty" jsonschema:"Optional execution timeout in seconds, from 1 to 900; defaults to 180."`
+	Background       bool   `json:"background,omitempty" jsonschema:"Optional: set true to start immediately in the background (e.g. dev servers or long-running jobs) and return a task receipt with log file paths. Otherwise waits up to 30s synchronously and promotes to a background task if still running."`
+	Command          string `json:"command" jsonschema:"Shell command to execute on the local computer."`
+	WorkingDirectory string `json:"working_directory,omitempty" jsonschema:"Optional permitted working directory on the local computer. Relative paths are resolved from the default working directory."`
+	TimeoutSeconds   *int   `json:"timeout_seconds,omitempty" jsonschema:"Optional execution timeout in seconds, from 1 to 900; defaults to 180."`
 }
 
 // ShellOutput contains bounded process output. A non-zero exit status is a
@@ -76,36 +73,24 @@ type ShellServiceConfig struct {
 	// prefers zsh on macOS, pwsh on Windows, and bash on other platforms.
 	Executable       string
 	WorkingDirectory string
-	// SandboxExecutable re-executes Tuka as a Landlock launcher. When it is
-	// empty, shell retains the original unsandboxed cross-platform behavior.
-	SandboxExecutable string
-	DeniedDirectories []string
-	// AllowedDirectoriesForUser maps the invoking user to directories that
-	// are re-allowed inside denied hierarchies for that execution only, e.g.
-	// the user's own materialized skill directory. Optional; only consulted
-	// when the sandbox is active.
-	AllowedDirectoriesForUser func(userID string) []string
-	DefaultTimeout            time.Duration
-	MaxTimeout                time.Duration
-	MaxOutputBytes            int
+	DefaultTimeout   time.Duration
+	MaxTimeout       time.Duration
+	MaxOutputBytes   int
 	// MaxConcurrent limits bounded one-shot shell executions.
 	MaxConcurrent int
 }
 
 type ShellService struct {
-	localEnvironment          bool
-	executable                string
-	shellKind                 shellKind
-	shellLabel                string
-	workingDirectory          string
-	sandboxExecutable         string
-	deniedDirectories         []string
-	allowedDirectoriesForUser func(userID string) []string
-	defaultTimeout            time.Duration
-	maxTimeout                time.Duration
-	maxOutputBytes            int
-	processWaitDelay          time.Duration
-	commandSemaphore          chan struct{}
+	localEnvironment bool
+	executable       string
+	shellKind        shellKind
+	shellLabel       string
+	workingDirectory string
+	defaultTimeout   time.Duration
+	maxTimeout       time.Duration
+	maxOutputBytes   int
+	processWaitDelay time.Duration
+	commandSemaphore chan struct{}
 }
 
 func NewShellService(cfg ShellServiceConfig) (*ShellService, error) {
@@ -128,38 +113,6 @@ func NewShellService(cfg ShellServiceConfig) (*ShellService, error) {
 	}
 	if !info.IsDir() {
 		return nil, toolError(ErrorInvalidArgument, "shell", "working directory is not a directory", nil)
-	}
-	sandboxExecutable := strings.TrimSpace(cfg.SandboxExecutable)
-	deniedDirectories := append([]string(nil), cfg.DeniedDirectories...)
-	if sandboxExecutable == "" && len(deniedDirectories) > 0 {
-		return nil, toolError(ErrorInvalidArgument, "shell", "sandbox executable is required with denied directories", nil)
-	}
-	if sandboxExecutable != "" {
-		if len(deniedDirectories) == 0 {
-			return nil, toolError(ErrorInvalidArgument, "shell", "sandbox denied directories are required", nil)
-		}
-		sandboxExecutable, err = exec.LookPath(sandboxExecutable)
-		if err != nil {
-			return nil, toolError(ErrorUnavailable, "shell", "sandbox executable is not available", err)
-		}
-		for index, directory := range deniedDirectories {
-			directory = strings.TrimSpace(directory)
-			if directory == "" {
-				return nil, toolError(ErrorInvalidArgument, "shell", "sandbox denied directory is empty", nil)
-			}
-			directory, err = filepath.Abs(directory)
-			if err != nil {
-				return nil, toolError(ErrorInvalidArgument, "shell", "sandbox denied directory is invalid", err)
-			}
-			if directory == filepath.VolumeName(directory)+string(filepath.Separator) {
-				return nil, toolError(ErrorInvalidArgument, "shell", "filesystem root cannot be denied", nil)
-			}
-			info, err = os.Stat(directory)
-			if err != nil || !info.IsDir() {
-				return nil, toolError(ErrorInvalidArgument, "shell", "sandbox denied directory is unavailable", err)
-			}
-			deniedDirectories[index] = directory
-		}
 	}
 
 	defaultTimeout := cfg.DefaultTimeout
@@ -190,19 +143,16 @@ func NewShellService(cfg ShellServiceConfig) (*ShellService, error) {
 	}
 
 	return &ShellService{
-		localEnvironment:          cfg.LocalEnvironment,
-		executable:                resolvedExecutable,
-		shellKind:                 kind,
-		shellLabel:                label,
-		workingDirectory:          workingDirectory,
-		sandboxExecutable:         sandboxExecutable,
-		deniedDirectories:         deniedDirectories,
-		allowedDirectoriesForUser: cfg.AllowedDirectoriesForUser,
-		defaultTimeout:            defaultTimeout,
-		maxTimeout:                maxTimeout,
-		maxOutputBytes:            maxOutputBytes,
-		processWaitDelay:          defaultShellWaitDelay,
-		commandSemaphore:          make(chan struct{}, maxConcurrent),
+		localEnvironment: cfg.LocalEnvironment,
+		executable:       resolvedExecutable,
+		shellKind:        kind,
+		shellLabel:       label,
+		workingDirectory: workingDirectory,
+		defaultTimeout:   defaultTimeout,
+		maxTimeout:       maxTimeout,
+		maxOutputBytes:   maxOutputBytes,
+		processWaitDelay: defaultShellWaitDelay,
+		commandSemaphore: make(chan struct{}, maxConcurrent),
 	}, nil
 }
 
@@ -232,21 +182,21 @@ func NewShellTool(cfg ShellServiceConfig) (adktool.Tool, error) {
 		),
 	}, func(ctx agent.Context, input ShellInput) (map[string]any, error) {
 		env := []string{"AGENT_BROWSER_SESSION=" + browserSessionName(ctx.UserID(), ctx.SessionID())}
-		dirs := service.allowedDirectories(ctx.UserID())
-		if input.Yield == nil {
-			if input.Notify != nil {
-				return nil, errors.New("notify_on requires yield_time_ms")
+		if !asynctask.CanStart(ctx) {
+			if input.Background {
+				return nil, asynctask.ErrDenied
 			}
-			out, err := service.run(ctx, input, env, dirs)
+			out, err := service.run(ctx, input, env)
 			return asynctask.Encode(out), err
 		}
 		command, cwd, timeout, err := service.validateInput(input)
 		if err != nil {
 			return nil, err
 		}
-		cmd := service.commandContext(ctx, command, cwd, env, dirs)
-		return asynctask.Start(ctx, "shell", input, *input.Yield, input.Notify, func(bg context.Context, c *asynctask.Capture) (asynctask.Result, error) {
-			out, err := service.execute(bg, cmd, timeout, c)
+		cmd := service.commandContext(ctx, command, cwd, env)
+		steerCtx := ctx
+		return asynctask.Start(ctx, "shell", input, asynctask.StartOptions{Background: input.Background}, func(bg context.Context, c *asynctask.Capture) (asynctask.Result, error) {
+			out, err := service.execute(bg, steerCtx, cmd, timeout, c)
 			res := asynctask.Result{Export: asynctask.Encode(out)}
 			if err == nil {
 				res.Exit = &out.ExitCode
@@ -266,7 +216,7 @@ func NewShellTool(cfg ShellServiceConfig) (adktool.Tool, error) {
 }
 
 func (s *ShellService) Run(ctx context.Context, input ShellInput) (ShellOutput, error) {
-	return s.run(ctx, input, nil, nil)
+	return s.run(ctx, input, nil)
 }
 
 func resolveShell(goos, configured string, lookPath func(string) (string, error), getenv func(string) string) (string, shellKind, string, error) {
@@ -370,24 +320,14 @@ func shellArguments(kind shellKind, command string) []string {
 	}
 }
 
-// allowedDirectories resolves the per-user re-allowed directories for one
-// sandboxed execution. Without an active sandbox the extra rules would be
-// meaningless, so none are computed.
-func (s *ShellService) allowedDirectories(userID string) []string {
-	if s.sandboxExecutable == "" || s.allowedDirectoriesForUser == nil {
-		return nil
-	}
-	return s.allowedDirectoriesForUser(userID)
-}
-
-func (s *ShellService) run(ctx context.Context, input ShellInput, additionalEnvironment, allowedDirectories []string) (ShellOutput, error) {
+func (s *ShellService) run(ctx context.Context, input ShellInput, additionalEnvironment []string) (ShellOutput, error) {
 	command, workingDirectory, timeout, err := s.validateInput(input)
 	if err != nil {
 		return ShellOutput{}, err
 	}
-	return s.execute(ctx, s.commandContext(ctx, command, workingDirectory, additionalEnvironment, allowedDirectories), timeout, nil)
+	return s.execute(ctx, ctx, s.commandContext(ctx, command, workingDirectory, additionalEnvironment), timeout, nil)
 }
-func (s *ShellService) execute(ctx context.Context, cmd *exec.Cmd, timeout time.Duration, capture *asynctask.Capture) (ShellOutput, error) {
+func (s *ShellService) execute(ctx, steerCtx context.Context, cmd *exec.Cmd, timeout time.Duration, capture *asynctask.Capture) (ShellOutput, error) {
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	select {
@@ -430,7 +370,7 @@ func (s *ShellService) execute(ctx context.Context, cmd *exec.Cmd, timeout time.
 		}
 		if ctx.Err() != nil {
 			if errors.Is(context.Cause(ctx), hitl.ErrSteerInterrupted) {
-				if ac, ok := ctx.(agent.Context); ok {
+				if ac, ok := steerCtx.(agent.Context); ok {
 					partialOut := shellOutput(stdout, stderr, commandExitCode(waitErr), false)
 					if partialOut.Stdout != "" || partialOut.Stderr != "" {
 						recorded := map[string]any{
@@ -447,7 +387,7 @@ func (s *ShellService) execute(ctx context.Context, cmd *exec.Cmd, timeout time.
 						if partialOut.Truncated {
 							recorded["truncated"] = true
 						}
-						hitl.RecordTurnToolResult(ctx, ac.FunctionCallID(), recorded)
+						hitl.RecordTurnToolResult(steerCtx, ac.FunctionCallID(), recorded)
 					}
 				}
 			}
@@ -457,18 +397,13 @@ func (s *ShellService) execute(ctx context.Context, cmd *exec.Cmd, timeout time.
 	}
 }
 
-func (s *ShellService) command(command, workingDirectory string, additionalEnvironment, allowedDirectories []string) *exec.Cmd {
-	return s.commandContext(context.Background(), command, workingDirectory, additionalEnvironment, allowedDirectories)
+func (s *ShellService) command(command, workingDirectory string, additionalEnvironment []string) *exec.Cmd {
+	return s.commandContext(context.Background(), command, workingDirectory, additionalEnvironment)
 }
 
-func (s *ShellService) commandContext(ctx context.Context, command, workingDirectory string, additionalEnvironment, allowedDirectories []string) *exec.Cmd {
+func (s *ShellService) commandContext(ctx context.Context, command, workingDirectory string, additionalEnvironment []string) *exec.Cmd {
 	arguments := shellArguments(s.shellKind, command)
-	commandExecutable := s.executable
-	if s.sandboxExecutable != "" {
-		arguments = processsandbox.WrapCommand(s.deniedDirectories, allowedDirectories, s.executable, arguments...)
-		commandExecutable = s.sandboxExecutable
-	}
-	cmd := exec.Command(commandExecutable, arguments...)
+	cmd := exec.Command(s.executable, arguments...)
 	cmd.Dir = workingDirectory
 	if s.localEnvironment {
 		cmd.Env = localShellEnvironmentForOS(runtime.GOOS, s.workingDirectory, hostenv.LocalEnviron(ctx))

@@ -1,70 +1,20 @@
 package asynctask
 
 import (
-	"bytes"
 	"errors"
 	"io"
-	"regexp"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode"
 	"unicode/utf8"
 )
 
-type Subscription struct {
-	Matches []string `json:"output_matches" jsonschema:"One to eight literal strings. Notify once per string on either stdout or stderr."`
-}
-
-func (s *Subscription) Validate() error {
-	if s == nil {
-		return nil
-	}
-	seen := map[string]bool{}
-	if len(s.Matches) == 0 || len(s.Matches) > 8 {
-		return errors.New("expected 1..8 output matches")
-	}
-	for _, p := range s.Matches {
-		if len(p) == 0 || len(p) > 128 || !utf8.ValidString(p) || seen[p] {
-			return errors.New("output matches must be distinct nonempty UTF-8 literals of at most 128 bytes")
-		}
-		seen[p] = true
-	}
-	return nil
-}
-
-type Hit struct {
-	Rule    int    `json:"rule"`
-	Stream  string `json:"stream"`
-	Offset  int64  `json:"offset"`
-	Preview string `json:"preview,omitempty"`
-}
-
-// Don't copy credential-looking lines into the model transcript. This is a
-// best-effort filter for previews, not a replacement for shell access control.
-var sensitiveLine = regexp.MustCompile(`(?i)authorization|bearer\s|cookie|token|secret|passw(or)?d|api[_-]?key|private key|://[^/\s]+@|[A-Za-z0-9_+/=-]{32,}`)
-
-func matchPreview(block []byte, start, size int) string {
-	left := block[max(0, start-128):start]
-	left = left[bytes.LastIndexByte(left, '\n')+1:]
-	right := block[start+size : min(len(block), start+size+64)]
-	if i := bytes.IndexByte(right, '\n'); i >= 0 {
-		right = right[:i]
-	}
-	if sensitiveLine.Match(block[start-len(left) : start+size+len(right)]) {
-		return "[redacted]"
-	}
-	raw := block[start-min(48, len(left)) : start+size+min(48, len(right))]
-	if !utf8.Valid(raw) {
-		raw = bytes.ToValidUTF8(raw, []byte(" "))
-	}
-	return strings.TrimSpace(strings.Map(func(r rune) rune {
-		if !unicode.IsPrint(r) {
-			return ' '
-		}
-		return r
-	}, string(raw)))
-}
+const maxLogFileBytes int64 = 16 << 20
+const logDiskBudget int64 = 256 << 20
 
 type Buffer struct {
 	Bytes []byte
@@ -90,6 +40,17 @@ func (b *Buffer) write(p []byte, capacity int) {
 		copy(b.Bytes, p[n:])
 		b.Head = (b.Head + len(p)) % capacity
 	}
+}
+
+// orderedBytes returns the ring buffer contents in chronological order.
+func (b Buffer) orderedBytes() []byte {
+	if len(b.Bytes) == 0 {
+		return nil
+	}
+	if b.Head == 0 {
+		return b.Bytes
+	}
+	return slices.Concat(b.Bytes[b.Head:], b.Bytes[:b.Head])
 }
 
 type Chunk struct {
@@ -148,26 +109,37 @@ func (b Buffer) read(cursor *int64, limit int, final bool) (Chunk, error) {
 	}
 	return Chunk{From: from, Next: from + int64(n), AvailableFrom: base, Total: b.Total, Gap: gap, Truncated: base > 0 || from+int64(n) < b.Total, Text: strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) && r != '\n' && r != '\r' && r != '\t' && r != '\x1b' {
-			return '�'
+			return '\uFFFD'
 		}
 		return r
 	}, string(data[:n]))}, nil
 }
 
-// Capture never waits for the database, UI or model. Rules share a first-hit
-// bitmap but not stream overlap. A hit remains available even after eviction.
+// Capture never waits for the database, UI or model.
 type Capture struct {
 	evidence
 	mu             sync.Mutex
 	streams        [2]Buffer
-	patterns       []string
-	overlap        [2][]byte
-	hits           []Hit
+	logFiles       [2]*os.File
+	logPaths       [2]string
+	logWritten     [2]int64
+	logTruncated   [2]bool
+	diskBytes      *atomic.Int64 // shared across all active and retained logs
 	dirty, started bool
 	step           int
 	action         string
 	signal         chan struct{}
+	inlineDone     chan struct{}
 	limit          int
+}
+
+// InlineDone closes before a background receipt is issued or the parent
+// stops waiting. A synchronous-only caller has no capture and never detaches.
+func (c *Capture) InlineDone() <-chan struct{} {
+	if c == nil {
+		return nil
+	}
+	return c.inlineDone
 }
 
 func (c *Capture) Limit(n int) { c.mu.Lock(); defer c.mu.Unlock(); c.limit = min(n, 64<<10) }
@@ -188,47 +160,104 @@ func (w streamWriter) Write(p []byte) (int, error) {
 	c, i := w.c, w.i
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	b := &c.streams[i]
-	if len(c.patterns) > 0 {
-		block := append(c.overlap[i], p...)
-		prefix := len(c.overlap[i])
-		keep := 0
-		for j, pat := range c.patterns {
-			if pat == "" {
-				continue
-			}
-			begin := max(0, prefix-len(pat)+1)
-			if k := bytes.Index(block[begin:], []byte(pat)); k >= 0 {
-				k += begin
-				name := "stdout"
-				if i == 1 {
-					name = "stderr"
-				}
-				c.hits = append(c.hits, Hit{j, name, b.Total - int64(prefix) + int64(k), matchPreview(block, k, len(pat))})
-				c.patterns[j] = ""
-				select {
-				case c.signal <- struct{}{}:
-				default:
-				}
-			} else {
-				keep = max(keep, 128+len(pat)-1)
-			}
-		}
-		if keep == 0 {
-			c.patterns = nil
-			c.overlap = [2][]byte{}
-		} else {
-			c.overlap[i] = append(c.overlap[i][:0], block[max(0, len(block)-keep):]...)
-		}
-	}
 	capBytes := c.limit
 	if capBytes <= 0 {
 		capBytes = 64 << 10
 	}
-	b.write(p, capBytes)
+	c.streams[i].write(p, capBytes)
+	c.writeLogLocked(i, p)
 	c.dirty = true
 	return len(p), nil
 }
+
+func (c *Capture) writeLogLocked(i int, p []byte) {
+	f := c.logFiles[i]
+	if f == nil || len(p) == 0 {
+		return
+	}
+	// A missed prefix (ring rollover) is not a reason to stop appending.
+	size := min(int64(len(p)), maxLogFileBytes-c.logWritten[i])
+	if c.diskBytes != nil {
+		for {
+			used := c.diskBytes.Load()
+			allowed := min(size, max(0, logDiskBudget-used))
+			if allowed == 0 || c.diskBytes.CompareAndSwap(used, used+allowed) {
+				size = allowed
+				break
+			}
+		}
+	}
+	if size < int64(len(p)) {
+		c.logTruncated[i] = true
+	}
+	if size == 0 {
+		return
+	}
+	n, err := f.Write(p[:size])
+	c.logWritten[i] += int64(n)
+	if err != nil || int64(n) != size {
+		c.logTruncated[i] = true
+		if c.diskBytes != nil {
+			c.diskBytes.Add(int64(n) - size)
+		}
+	}
+}
+
+// PromoteLogs opens real-time log files for stdout and stderr, flushes any
+// bytes already captured during the initial sync window, and enables dual-write.
+func (c *Capture) PromoteLogs(dir, taskID string) (string, string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.logPaths[0] != "" || c.logPaths[1] != "" {
+		return c.logPaths[0], c.logPaths[1], nil
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", "", err
+	}
+	names := [2]string{
+		filepath.Join(dir, taskID+".stdout.log"),
+		filepath.Join(dir, taskID+".stderr.log"),
+	}
+	for i, path := range names {
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		if err != nil {
+			for j := 0; j < i; j++ {
+				if c.logFiles[j] != nil {
+					_ = c.logFiles[j].Close()
+					c.logFiles[j] = nil
+				}
+				_ = os.Remove(c.logPaths[j])
+				c.logPaths[j] = ""
+			}
+			return "", "", err
+		}
+		c.logFiles[i] = f
+		c.logPaths[i] = path
+	}
+	// Open both streams before charging any bytes to the shared budget.
+	for i := range c.streams {
+		if c.streams[i].Total > int64(len(c.streams[i].Bytes)) {
+			c.logTruncated[i] = true
+		}
+		c.writeLogLocked(i, c.streams[i].orderedBytes())
+	}
+	return c.logPaths[0], c.logPaths[1], nil
+}
+
+func (c *Capture) CloseLogs() [2]bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for i := range c.logFiles {
+		if c.logFiles[i] != nil {
+			if err := c.logFiles[i].Close(); err != nil {
+				c.logTruncated[i] = true
+			}
+			c.logFiles[i] = nil
+		}
+	}
+	return c.logTruncated
+}
+
 func (c *Capture) Progress(step int, action string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -236,7 +265,7 @@ func (c *Capture) Progress(step int, action string) {
 	c.action = clip(publicText(action, c.dir), 256)
 	c.dirty = true
 }
-func clip(s string, n int) string { return strings.ToValidUTF8(s[:min(len(s), n)], "�") }
+func clip(s string, n int) string { return strings.ToValidUTF8(s[:min(len(s), n)], "\uFFFD") }
 
 func (c *Capture) Started() {
 	c.mu.Lock()

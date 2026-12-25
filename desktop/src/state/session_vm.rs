@@ -182,6 +182,17 @@ pub struct ToolCallItem {
 }
 
 impl ToolCallItem {
+    pub fn background_task_id(&self) -> Option<&str> {
+        let result = self.result.as_ref()?;
+        if result["notification"] == "automatic"
+            || (result["background"] == true && result["completed"] == false)
+        {
+            result["task_id"].as_str().filter(|id| !id.is_empty())
+        } else {
+            None
+        }
+    }
+
     fn from_part(invocation_id: &str, part: &EventPart) -> Self {
         let patch_files = if part.name == "apply_patch" {
             part.args
@@ -1115,9 +1126,11 @@ impl SessionViewModel {
         let Some(&(turn_idx, tool_idx)) = self.tool_index.get(&key) else { return false };
         let turn = &mut self.turns[turn_idx];
         let tool = &mut turn.tool_calls[tool_idx];
-        if tool.background_status == Some(task.label()) || !tool.result.as_ref().is_some_and(|r| {
-            r["notification"] == "automatic" && r["task_id"].as_str() == Some(task.task_id.as_str())
-        }) { return false; }
+        if tool.background_status == Some(task.label())
+            || tool.background_task_id() != Some(task.task_id.as_str())
+        {
+            return false;
+        }
         tool.background_status = Some(task.label());
         turn.activity_revision = self.revision.wrapping_add(1);
         self.bump_revision();
@@ -2049,6 +2062,20 @@ mod tests {
         );
         vm.apply_event(&resp_ev);
         assert_ne!(vm.active_status_label(), "正在等待你的回复…");
+    }
+
+    #[test]
+    fn background_badges_accept_both_receipt_formats() {
+        let mut call = ToolCallItem::from_part("inv", &text_part(""));
+        for receipt in [
+            json!({"task_id":"t", "notification":"automatic"}),
+            json!({"task_id":"t", "background":true, "completed":false}),
+        ] {
+            call.result = Some(receipt);
+            assert_eq!(call.background_task_id(), Some("t"));
+        }
+        call.result = Some(json!({"task_id":"t", "background":true, "completed":true}));
+        assert_eq!(call.background_task_id(), None);
     }
 
     #[test]

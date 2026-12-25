@@ -25,7 +25,6 @@ import (
 	"github.com/arloor/tuka/daemon/internal/harness"
 	"github.com/arloor/tuka/daemon/internal/hostenv"
 	"github.com/arloor/tuka/daemon/internal/localdb"
-	"github.com/arloor/tuka/daemon/internal/processsandbox"
 	"github.com/arloor/tuka/daemon/internal/telemetry"
 )
 
@@ -73,13 +72,6 @@ func main() {
 		if err := agentworker.Serve(); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
-		}
-		return
-	}
-	if handled, err := processsandbox.HandleInvocation(os.Args); handled {
-		if err != nil {
-			_, _ = fmt.Fprintln(os.Stderr, err)
-			os.Exit(125)
 		}
 		return
 	}

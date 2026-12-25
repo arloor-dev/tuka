@@ -155,7 +155,7 @@ func (s *Server) StartAsync(ctx context.Context) (func(), error) {
 	}
 	bg, stop := context.WithCancel(ctx)
 	done := make(chan struct{})
-	go func() { defer close(done); s.dispatchAsync(bg) }()
+	go func() { defer close(done); m.PrunePeriodic(bg) }()
 	return func() {
 		stop()
 		<-done

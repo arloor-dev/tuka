@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
-	"errors"
 	"slices"
 	"strings"
 	"time"
@@ -16,8 +15,6 @@ import (
 
 const metadata = "tuka_async_delivery"
 const ackKey = "tuka_async_ack"
-
-var ErrNoPendingNotice = errors.New("no pending async notice")
 
 func Internal(e *session.Event) bool {
 	return e != nil && strings.HasPrefix(e.InvocationID, "metadata-async-")
@@ -44,13 +41,12 @@ func Stored(ctx context.Context, s session.Session, e *session.Event) {
 	if r == nil || e == nil || e.Partial || e.ErrorCode != "" || e.Content == nil || e.Branch != r.Owner.Branch || e.IsolationScope != r.Owner.IsolationScope || s.AppName() != r.Owner.App || s.ID() != r.Owner.Session || s.UserID() != r.Owner.User {
 		return
 	}
-	input := userInput(e)
-	if !input && e.Author != r.Owner.Agent {
+	if e.Author != r.Owner.Agent {
 		return
 	}
 	// Called under the session writer lock. Ordinary model text and tool
 	// calls can't advance any task, so don't wait on another session's save.
-	if !input && !Internal(e) && e.CustomMetadata[ackKey] == nil && e.CustomMetadata[metadata] == nil &&
+	if !Internal(e) && e.CustomMetadata[ackKey] == nil && e.CustomMetadata[metadata] == nil &&
 		!slices.ContainsFunc(e.Content.Parts, func(p *genai.Part) bool {
 			return p != nil && p.FunctionResponse != nil &&
 				(p.FunctionResponse.Name == "await_task" || IsReceipt(p.FunctionResponse.Response))
@@ -60,9 +56,9 @@ func Stored(ctx context.Context, s session.Session, e *session.Event) {
 	m := r.M
 	m.lock("Stored")
 	defer m.mu.Unlock()
-	m.stored(r.Owner, e, input)
+	m.stored(r.Owner, e)
 }
-func (m *Manager) stored(o Owner, e *session.Event, input bool) {
+func (m *Manager) stored(o Owner, e *session.Event) {
 	ids := stringsOf(e.CustomMetadata[metadata])
 	ack := stringsOf(e.CustomMetadata[ackKey])
 	var awaits []string
@@ -77,26 +73,18 @@ func (m *Manager) stored(o Owner, e *session.Event, input bool) {
 		if id, ok := fr.Response["task_id"].(string); ok && IsReceipt(fr.Response) {
 			if t := m.tasks[id]; t != nil && t.Owner == o && t.CallID == fr.ID && t.Tool == fr.Name && t.Receipt == "" && t.InvocationID == e.InvocationID {
 				t.Receipt = e.ID
-				// A first hit included in a durable receipt is already visible.
-				var hits []Hit
-				data, _ := json.Marshal(fr.Response["matches"])
-				_ = json.Unmarshal(data, &hits)
-				for i, n := range t.Notices {
-					if n.Match != nil && slices.ContainsFunc(hits, func(h Hit) bool {
-						return h.Rule == n.Match.Rule && h.Stream == n.Match.Stream && h.Offset == n.Match.Offset
-					}) {
-						t.Notices[i].Delivery = e.ID
-					}
-				}
 				_ = m.commit(t)
 			}
 		}
 	}
-	var snapshots []string
+	var snapshots, reminded []string
+	var remindedInput string
 	if Internal(e) {
 		snapshots = stringsOf(e.CustomMetadata["tasks"])
+		reminded = stringsOf(e.CustomMetadata["reminded_tasks"])
+		remindedInput, _ = e.CustomMetadata["reminded_input"].(string)
 	}
-	if !input && len(ids)+len(ack)+len(awaits)+len(snapshots) == 0 {
+	if len(ids)+len(ack)+len(awaits)+len(snapshots)+len(reminded) == 0 {
 		return
 	}
 	for _, t := range m.tasks {
@@ -105,11 +93,13 @@ func (m *Manager) stored(o Owner, e *session.Event, input bool) {
 		}
 		dirty := false
 		if slices.Contains(snapshots, t.ID) {
-			t.Checkpoint, _ = e.CustomMetadata["checkpoint"].(string)
-			dirty = true
+			if cp, _ := e.CustomMetadata["checkpoint"].(string); cp != "" && t.Checkpoint != cp {
+				t.Checkpoint = cp
+				dirty = true
+			}
 		}
-		if input && t.UserEvent != e.ID && !t.Passive {
-			t.Passive = true
+		if remindedInput != "" && slices.Contains(reminded, t.ID) && t.RemindedInput != remindedInput {
+			t.RemindedInput = remindedInput
 			dirty = true
 		}
 		for i := range t.Notices {
@@ -129,7 +119,6 @@ func (m *Manager) stored(o Owner, e *session.Event, input bool) {
 		}
 		if dirty {
 			if err := m.save(t); err != nil {
-				t.Passive = true
 				t.Action = "storage_error"
 			}
 		}
@@ -166,7 +155,7 @@ func (m *Manager) reconcile(o Owner, s session.Session) {
 	}
 	for e := range events.All() {
 		if e != nil && keep[e.ID] && e.Content != nil && e.Author == o.Agent {
-			m.stored(o, e, false)
+			m.stored(o, e)
 		}
 	}
 	for _, t := range m.tasks {
@@ -182,6 +171,9 @@ func (t *task) retain(keep map[string]bool) {
 	if !keep[t.Receipt] {
 		t.Receipt = ""
 	}
+	if !keep[t.RemindedInput] {
+		t.RemindedInput = ""
+	}
 	for i := range t.Notices {
 		n := &t.Notices[i]
 		if !keep[n.Delivery] {
@@ -195,9 +187,9 @@ func (t *task) retain(keep map[string]bool) {
 }
 
 type Batch struct {
-	Content         *genai.Content
-	ids, ack, tasks []string
-	mark            string
+	Content                   *genai.Content
+	ids, ack, tasks, reminded []string
+	mark, remindedInput       string
 }
 
 func (b Batch) Mark(meta map[string]any) map[string]any {
@@ -210,6 +202,7 @@ func (b Batch) Mark(meta map[string]any) map[string]any {
 	meta[ackKey] = b.ack
 	return meta
 }
+
 func (r *Run) Peek(ic agent.InvocationContext, limit int) Batch {
 	var b Batch
 	if !r.Allows(ic) || !r.Enabled {
@@ -230,9 +223,10 @@ func (r *Run) Peek(ic agent.InvocationContext, limit int) Batch {
 	}
 	b.mark = r.history.mark
 	slices.SortFunc(list, func(a, b *task) int { return cmp.Compare(b.Started, a.Started) })
-	var rows []map[string]any
+	var rows, shellRows []map[string]any
 	for _, t := range list {
-		snapshot := b.mark != "" && t.Checkpoint != b.mark && (t.active() || !t.Expired && t.UserEvent == r.history.input)
+		compactionSnapshot := b.mark != "" && t.Checkpoint != b.mark && (t.active() || !t.Expired && t.UserEvent == r.history.input)
+		newTurnActive := t.active() && r.history.input != "" && t.UserEvent != r.history.input && t.RemindedInput != r.history.input
 		var pending []Notice
 		for _, n := range t.Notices {
 			if n.Ack {
@@ -240,44 +234,28 @@ func (r *Run) Peek(ic agent.InvocationContext, limit int) Batch {
 			}
 			if n.Delivery != "" && (b.mark == "" || r.history.visible[n.Delivery]) {
 				b.ack = append(b.ack, n.ID)
-				snapshot = false
+				compactionSnapshot = false
 				continue
 			}
 			n.Delivery = ""
 			pending = append(pending, n)
 		}
-		if len(pending) == 0 && !snapshot || len(rows) >= limit {
+		if len(pending) == 0 && !compactionSnapshot && !newTurnActive || len(rows) >= limit {
 			continue
 		}
-		row := map[string]any{"task_id": t.ID, "tool": t.Tool, "origin": t.UserEvent, "status": t.Status, "revision": t.Revision, "output_available": !t.Expired, "notices": pending}
-		if t.StopReason != "" {
-			row["stop_reason"] = t.StopReason
-		}
-		if t.Exit != nil {
-			row["exit_code"] = *t.Exit
-		}
-		if t.Summary != "" && limit >= 4 {
-			row["summary"] = clip(t.Summary, 192)
-		}
-		next, _ := json.Marshal(append(rows, row))
-		if limit < 4 || len(next) > 8000 {
-			// A heavily escaped preview can exceed the entire batch. Keep
-			// match identities deliverable without mutating the saved notices.
-			delete(row, "summary")
-			for i, n := range pending {
-				if n.Match != nil {
-					h := *n.Match
-					h.Preview = ""
-					pending[i].Match = &h
-				}
-			}
-			next, _ = json.Marshal(append(rows, row))
-		}
-		if len(next) > 8000 {
+		row := fitBatchRow(shellRows, t, pending, limit)
+		if row == nil {
 			continue
+		}
+		if t.Tool == "shell" {
+			shellRows = append(shellRows, row)
 		}
 		rows = append(rows, row)
 		b.tasks = append(b.tasks, t.ID)
+		if newTurnActive {
+			b.reminded = append(b.reminded, t.ID)
+			b.remindedInput = r.history.input
+		}
 		for _, n := range pending {
 			b.ids = append(b.ids, n.ID)
 			b.ack = append(b.ack, n.ID)
@@ -290,26 +268,55 @@ func (r *Run) Peek(ic agent.InvocationContext, limit int) Batch {
 	}
 	return b
 }
+
+// Only shell previews share the byte budget. A subagent's final answer and
+// evidence must be delivered together, regardless of their serialized size.
+func fitBatchRow(shellRows []map[string]any, t *task, pending []Notice, limit int) map[string]any {
+	type tier struct{ stdout, stderr int }
+	tiers := []tier{{0, 0}}
+	if t.Tool == "shell" {
+		if t.active() {
+			tiers = []tier{{512, 512}, {0, 0}}
+		} else if limit >= 4 {
+			tiers = []tier{{3072, 1536}, {512, 512}, {0, 0}}
+		}
+	}
+	for _, tr := range tiers {
+		row := t.modelPayload(tr.stdout, tr.stderr)
+		row["origin"] = t.UserEvent
+		if len(pending) > 0 {
+			row["notices"] = pending
+		}
+		if t.Tool != "shell" {
+			return row
+		}
+		next, _ := json.Marshal(append(shellRows, row))
+		if len(next) <= 8000 {
+			return row
+		}
+	}
+	return nil
+}
+
 func (r *Run) Append(ic agent.InvocationContext, b Batch) error {
 	if !r.Allows(ic) {
 		return nil
 	}
-	m := r.M
-	if r.Auto && !r.sent {
-		if !m.eligible(r.Owner, r.UserEvent, b.ids) || len(b.ids) == 0 {
-			return ErrNoPendingNotice
-		}
-		r.sent = true
-	}
 	if b.Content == nil {
 		return nil
 	}
+	m := r.M
 	e := session.NewEvent(ic, "metadata-async-"+ic.InvocationID())
 	e.Author = r.Owner.Agent
 	e.Branch = r.Owner.Branch
 	e.IsolationScope = r.Owner.IsolationScope
 	e.Content = b.Content
-	e.CustomMetadata = map[string]any{metadata: b.ids, "checkpoint": b.mark, "tasks": b.tasks}
+	meta := map[string]any{metadata: b.ids, "checkpoint": b.mark, "tasks": b.tasks}
+	if len(b.reminded) > 0 && b.remindedInput != "" {
+		meta["reminded_tasks"] = b.reminded
+		meta["reminded_input"] = b.remindedInput
+	}
+	e.CustomMetadata = meta
 	// The history event itself is the delivery record. Stored mirrors a
 	// successful commit; Reconcile repairs a crash between the two writes.
 	m.lock("Append")

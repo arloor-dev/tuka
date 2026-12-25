@@ -15,8 +15,6 @@ import (
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
-	"google.golang.org/adk/v2/session"
-	"google.golang.org/genai"
 )
 
 func TestAsyncSlowWriterDiagnostics(t *testing.T) {
@@ -39,8 +37,14 @@ func TestAsyncSlowWriterDiagnostics(t *testing.T) {
 	defer conn.Close()
 	owner := Owner{Session: "first"}
 	_, r := m.Bind(t.Context(), owner, Origin{}, true, false)
-	m.tasks["test"] = &task{record: record{Owner: owner, RunID: r.ID, Receipt: "receipt",
-		View: View{ID: "test", Finished: time.Now().UnixMilli(), Status: "succeeded", Command: "private command"}}}
+	_, cancel := context.WithCancelCause(context.Background())
+	m.tasks["test"] = &task{
+		cancel: cancel,
+		record: record{
+			Owner: owner, RunID: r.ID, Receipt: "receipt", Background: true,
+			View: View{ID: "test", Status: "running", Command: "private command"},
+		},
+	}
 	done := make(chan struct{})
 	go func() { r.Finish(true); close(done) }()
 	deadline := time.Now().Add(time.Second)
@@ -65,9 +69,8 @@ func TestAsyncLegacyPreparationIsNotDelivery(t *testing.T) {
 	if err := json.Unmarshal([]byte(`{"id":"n","kind":"terminal","prepared":"old-intent"}`), &n); err != nil {
 		t.Fatal(err)
 	}
-	task := &task{record: record{Notices: []Notice{n}, Background: true, Receipt: "receipt"}}
 	data, err := json.Marshal(n)
-	if err != nil || !task.pending() || bytes.Contains(data, []byte("prepared")) {
+	if err != nil || n.Delivery != "" || n.Ack || bytes.Contains(data, []byte("prepared")) {
 		t.Fatalf("legacy intent consumed or persisted: %s %v", data, err)
 	}
 }
@@ -113,8 +116,8 @@ func TestAsyncCrashRecovery(t *testing.T) {
 	}
 	defer m.Close(t.Context())
 	views := m.Snapshot(o)
-	if len(views) != 4 || len(m.Due()) != 0 {
-		t.Fatal("missing or rescheduled interrupted task")
+	if len(views) != 4 {
+		t.Fatal("missing interrupted task")
 	}
 	for _, v := range views {
 		if v.Status != "interrupted" || !v.Expired || len(m.tasks[v.ID].Notices) != 1 {
@@ -123,52 +126,18 @@ func TestAsyncCrashRecovery(t *testing.T) {
 	}
 }
 
-func TestAsyncClaimBoundAndNewIntent(t *testing.T) {
-	ctx := t.Context()
-	m := New(nil, nil, nil)
-	_ = m.Recover(ctx)
-	o := Owner{App: "a", Session: "s", User: "u", Agent: "main"}
-	v := &task{record: record{Owner: o, View: View{ID: "t", Status: "succeeded", Finished: time.Now().UnixMilli()}, UserEvent: "first", Background: true, Receipt: "fr"}}
-	m.tasks[v.ID] = v
-	for i := range 5 {
-		v.notice("output_match", nil)
-		v.wakeAt = time.Time{}
-		_ = m.commit(v)
-		batch := m.Due()
-		if i == 4 {
-			if len(batch) != 0 {
-				t.Fatal("fifth automatic turn")
-			}
-			break
-		}
-		if len(batch) != 1 || !m.Claim(batch[0]) || m.Claim(batch[0]) || !m.eligible(o, "first", []string{v.Notices[i].ID}) {
-			t.Fatalf("bad wake %d", i+1)
-		}
-		v.Notices[i].Ack = true
-	}
-	v.Wakes = 0
-	v.wakeAt = time.Time{}
-	_ = m.commit(v)
-	e := session.NewEvent(ctx, "next")
-	e.Author = "user"
-	e.Content = genai.NewContentFromText("new intent", genai.RoleUser)
-	m.stored(o, e, true)
-	if len(m.Due()) != 0 || len(m.Snapshot(o)) != 1 {
-		t.Fatal("passive tasks should remain visible")
-	}
-}
-
 func TestAsyncRevokedWhileQueued(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	m := New(nil, nil, nil)
+	m.LogRoot = t.TempDir()
 	_ = m.Recover(ctx)
 	defer m.Close(ctx)
 	o := Owner{Session: "test"}
 	ch := make(chan struct{})
 	rec := record{Owner: o, View: View{ID: "queued", Status: "reserved"}, Background: true, Origin: Origin{Remote: true, Revoked: ch}}
 	execute := func(ctx context.Context, _ *Capture) (Result, error) { <-ctx.Done(); return Result{}, ctx.Err() }
-	if _, err := m.start(ctx, rec, 0, nil, execute); err != nil {
+	if _, err := m.start(ctx, rec, true, execute); err != nil {
 		t.Fatal(err)
 	}
 	close(ch)
@@ -179,7 +148,7 @@ func TestAsyncRevokedWhileQueued(t *testing.T) {
 	if v := m.Snapshot(o)[0]; v.Status != "cancelled" || v.StopReason != "permission_revoked" {
 		t.Fatal(v)
 	}
-	if _, err := m.start(ctx, rec, 0, nil, execute); err == nil {
+	if _, err := m.start(ctx, rec, true, execute); err == nil {
 		t.Fatal("revoked lease started a task")
 	}
 }

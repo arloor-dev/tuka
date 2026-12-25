@@ -5991,6 +5991,7 @@ export default function AgentPage() {
         {activeSubagentExecution && (
           <SubagentDetailSidebar
             execution={activeSubagentExecution}
+            taskLabels={taskLabels}
             liveSteps={activeSubagentLiveSteps}
             sessionRunning={running}
             onClose={() => setSelectedSubagent(null)}

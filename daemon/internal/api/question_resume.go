@@ -261,7 +261,7 @@ func (s *Server) continueQuestion(parent context.Context, old hitl.Record) (bool
 	}
 	if m := s.cfg.Async; m != nil && r.Origin.Channel == "desktop" && r.Origin.Async && sessioncatalog.ReducedToolSource(stored) == "" {
 		h := r.Origin
-		origin := asynctask.Origin{Provider: h.Provider, Model: h.Model, Thinking: h.Thinking, LocalAdmin: h.LocalAdmin, LocalMCP: h.LocalMCP, Remote: h.Remote, Roots: workspace.SessionRoots(stored.State(), live.WorkspaceDir)}
+		origin := asynctask.Origin{Remote: h.Remote}
 		if h.Remote {
 			origin.Lease, origin.Revoked = h.AsyncLease, s.asyncRevocation(h.AsyncLease)
 		}

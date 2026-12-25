@@ -3,38 +3,32 @@ package asynctask
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
-	"slices"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
 
+	"github.com/arloor/tuka/daemon/internal/contracts"
+	"github.com/arloor/tuka/daemon/internal/hitl"
 	"github.com/google/uuid"
+	_ "github.com/mattn/go-sqlite3"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/genai"
 )
 
-func TestAsyncMatchesAndCursors(t *testing.T) {
-	for _, patterns := range [][]string{nil, {""}, {"a", "a"}, {strings.Repeat("x", 129)}, {"\xff"}} {
-		if (&Subscription{patterns}).Validate() == nil {
-			t.Fatal("accepted invalid pattern")
-		}
-	}
-	c := &Capture{patterns: []string{"已就绪", "XY", "!"}}
-	out, stderr := c.Writer(false), c.Writer(true)
+func TestAsyncOutputCursorsAndSanitization(t *testing.T) {
+	c := &Capture{}
+	out := c.Writer(false)
 	out.Write(bytes.Repeat([]byte{'q'}, 1<<20))
-	io.WriteString(out, "X")
-	io.WriteString(stderr, "Y")
 	for _, b := range []byte("已就绪") {
 		out.Write([]byte{b})
-	}
-	io.WriteString(stderr, "!已就绪!")
-	if !slices.EqualFunc(c.hits, []Hit{{Rule: 0, Stream: "stdout", Offset: (1 << 20) + 1}, {Rule: 2, Stream: "stderr", Offset: 1}}, func(a, b Hit) bool { a.Preview = ""; return a == b }) {
-		t.Fatalf("hits: %+v", c.hits)
 	}
 	b := c.streams[0]
 	var cursor int64
@@ -90,10 +84,105 @@ func TestAsyncOutputRingRecovery(t *testing.T) {
 	}
 }
 
+func TestAsyncLiveTailDuringRollover(t *testing.T) {
+	c := &Capture{}
+	writer := c.Writer(false)
+	block := bytes.Repeat([]byte("a"), 64<<10)
+	writer.Write(block)
+	job := &task{record: record{View: View{Tool: "shell", Stdout: int64(len(block))}}, capture: c}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 128 {
+			writer.Write(block)
+		}
+	}()
+	for range 128 {
+		if text, _, truncated := job.tailText(0, 1024); len(text) != 1024 || !truncated {
+			t.Fatalf("bad tail: size=%d truncated=%v", len(text), truncated)
+		}
+	}
+	<-done
+}
+
+func TestAsyncPromotionAfterRolloverKeepsAppending(t *testing.T) {
+	c := &Capture{}
+	w := c.Writer(false)
+	w.Write(bytes.Repeat([]byte("a"), 64<<10))
+	io.WriteString(w, "FIRST")
+	path, _, err := c.PromoteLogs(t.TempDir(), "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := &task{record: record{View: View{Tool: "shell"}, StdoutPath: path}, capture: c}
+	if job.receipt("timeout_30s")["stdout_log_truncated"] != true {
+		t.Error("receipt did not flag the missing prefix")
+	}
+	io.WriteString(w, "AFTER")
+	if truncated := c.CloseLogs(); !truncated[0] || truncated[1] {
+		t.Fatalf("truncation flags: %v", truncated)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || len(data) != (64<<10)+5 || !bytes.HasSuffix(data, []byte("FIRSTAFTER")) {
+		t.Fatalf("lost data after promotion: len=%d err=%v", len(data), err)
+	}
+}
+
+func TestAsyncLogDiskBudget(t *testing.T) {
+	m := New(nil, nil, nil)
+	m.LogRoot = t.TempDir()
+	// Simulate other active logs without allocating hundreds of MiB.
+	m.diskBytes.Store(logDiskBudget - 5)
+	c := &Capture{diskBytes: &m.diskBytes}
+	path, stderr, err := c.PromoteLogs(m.LogRoot, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.WriteString(c.Writer(false), "123456")
+	io.WriteString(c.Writer(true), "stderr")
+	if m.diskBytes.Load() != logDiskBudget {
+		t.Fatal("active log budget not enforced")
+	}
+	m.diskBytes.Add(-10)
+	io.WriteString(c.Writer(false), "end")
+	job := &task{record: record{
+		View:       View{ID: "test", Tool: "shell", Finished: time.Now().UnixMilli(), Stdout: 9},
+		Background: true, StdoutPath: path, StderrPath: stderr, Saved: c.streams,
+	}}
+	job.closeLogs(c)
+	if data, err := os.ReadFile(path); err != nil || string(data) != "12345end" || !job.StdoutLogTruncated || !job.StderrLogTruncated {
+		t.Fatalf("budget rollover: data=%q err=%v", data, err)
+	}
+	m.tasks[job.ID] = job
+	m.prune()
+	row := job.modelPayload(1024, 1024)
+	if row["logs_expired"] != true || row["stdout_path"] != nil || row["stdout_tail"] != "123456end" || job.Expired {
+		t.Fatalf("disk pressure must retain the UI/model tail: %v", row)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) || m.diskBytes.Load() != logDiskBudget-15 {
+		t.Fatalf("disk budget not released: %v, %d", err, m.diskBytes.Load())
+	}
+}
+
+func TestAsyncLogWriteFailureReleasesReservation(t *testing.T) {
+	m := New(nil, nil, nil)
+	c := &Capture{diskBytes: &m.diskBytes}
+	if _, _, err := c.PromoteLogs(t.TempDir(), "test"); err != nil {
+		t.Fatal(err)
+	}
+	defer c.CloseLogs()
+	c.logFiles[0].Close()
+	io.WriteString(c.Writer(false), "failed")
+	if !c.logTruncated[0] || c.logWritten[0] != 0 || m.diskBytes.Load() != 0 {
+		t.Fatal("failed write silently lost or charged")
+	}
+}
+
 func TestAsyncSingleOwnerMultipleWaitersAndCancel(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	m := New(nil, nil, nil)
+	m.LogRoot = t.TempDir()
 	if err := m.Recover(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -106,24 +195,28 @@ func TestAsyncSingleOwnerMultipleWaitersAndCancel(t *testing.T) {
 	exec := func(ctx context.Context, c *Capture) (Result, error) {
 		count.Add(1)
 		c.Started()
+		io.WriteString(c.Writer(false), "ready\n")
 		select {
 		case <-gate:
-			io.WriteString(c.Writer(false), "ready")
+			code := 0
+			return Result{Exit: &code}, nil
 		case <-ctx.Done():
+			return Result{}, ctx.Err()
 		}
-		<-ctx.Done()
-		return Result{}, ctx.Err()
 	}
-	receipt, err := m.start(ctx, rec, 0, &Subscription{[]string{"ready"}}, exec)
-	if err != nil || !IsReceipt(receipt) {
-		t.Fatal(err)
+	receipt, err := m.start(ctx, rec, true, exec)
+	if err != nil || !IsReceipt(receipt) || receipt["reason"] != "background_requested" || receipt["completed"] != false {
+		t.Fatalf("receipt=%v err=%v", receipt, err)
 	}
-	other, err := m.start(ctx, rec, 0, nil, exec)
+	if p, _ := receipt["stdout_path"].(string); p == "" {
+		t.Fatalf("missing stdout_path in receipt: %v", receipt)
+	}
+	other, err := m.start(ctx, rec, true, exec)
 	if err != nil || other["task_id"] != rec.ID {
 		t.Fatal("bad duplicate")
 	}
 	rec.Fingerprint = "different"
-	if _, err = m.start(ctx, rec, 0, nil, exec); err == nil {
+	if _, err = m.start(ctx, rec, true, exec); err == nil {
 		t.Fatal("allowed collision")
 	}
 	for _, foreign := range []Owner{{"x", "u", "s", "a", "", ""}, {"app", "v", "s", "a", "", ""}, {"app", "u", "child", "a", "", ""}, {"app", "u", "s", "b", "", ""}, {"app", "u", "s", "a", "branch", ""}, {"app", "u", "s", "a", "", "secret"}} {
@@ -134,81 +227,227 @@ func TestAsyncSingleOwnerMultipleWaitersAndCancel(t *testing.T) {
 			t.Fatal("output leak")
 		}
 	}
-	replies := make(chan error, 8)
-	for range 8 {
+	replies := make(chan map[string]any, 4)
+	errs := make(chan error, 4)
+	for range 4 {
 		go func() {
-			r, err := run.Wait(ctx, []string{rec.ID}, false, 4*time.Second)
-			if err == nil && r["timed_out"] == true {
-				err = errors.New("lost wake")
+			r, err := run.Wait(ctx, []string{rec.ID}, true, 4*time.Second)
+			if err != nil {
+				errs <- err
+				return
 			}
-			replies <- err
+			replies <- r
 		}()
 	}
 	close(gate)
-	for range 8 {
-		if err := <-replies; err != nil {
+	for range 4 {
+		select {
+		case err := <-errs:
 			t.Fatal(err)
+		case r := <-replies:
+			if r["timed_out"] == true {
+				t.Fatal("lost wake")
+			}
+			tasks := r["tasks"].([]map[string]any)
+			if len(tasks) != 1 || tasks[0]["stdout_tail"] != "ready\n" || tasks[0]["exit_code"] != 0 {
+				t.Fatalf("expected inline terminal payload: %+v", tasks)
+			}
 		}
 	}
 	if count.Load() != 1 {
 		t.Fatal("executed twice")
 	}
-	m.mu.Lock()
-	task := m.tasks[rec.ID]
-	task.wakeAt = time.Time{}
-	m.mu.Unlock()
-	if len(m.Due()) != 0 {
-		t.Fatal("notification before receipt commit")
-	}
-	e := session.NewEvent(ctx, "inv")
-	e.Author = o.Agent
-	e.Content = &genai.Content{Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{ID: "call", Name: "shell", Response: receipt}}}}
-	m.mu.Lock()
-	m.stored(o, e, false)
-	m.mu.Unlock()
-	if len(m.Due()) != 1 {
-		t.Fatal("lost committed match")
-	}
-	if _, err = m.Cancel(o, rec.ID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = run.Wait(ctx, []string{rec.ID}, true, time.Second); err != nil {
-		t.Fatal(err)
-	}
-	if v, err := m.Cancel(o, rec.ID); err != nil || v.Status != "cancelled" || len(m.Due()) != 0 {
+	if v, err := m.Cancel(o, rec.ID); err != nil || v.Status != "succeeded" {
 		t.Fatal(v, err)
 	}
 }
-func TestAsyncInline(t *testing.T) {
+
+func TestAsyncInlineSteerPreservesPartialResult(t *testing.T) {
+	parent, interrupt := context.WithCancelCause(hitl.WithTurnInterruptSteer(t.Context()))
+	defer interrupt(nil)
 	m := New(nil, nil, nil)
-	ctx := t.Context()
-	_ = m.Recover(ctx)
-	defer m.Close(ctx)
-	o := Owner{Session: "s"}
-	rec := record{View: View{ID: "id", Tool: "shell", Status: "reserved"}, Owner: o, Anchor: "a"}
-	out, err := m.start(ctx, rec, time.Second, nil, func(context.Context, *Capture) (Result, error) {
-		return Result{Export: map[string]any{"exit_code": 1}, Status: "failed"}, nil
+	m.LogRoot = t.TempDir()
+	if err := m.Recover(parent); err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close(t.Context())
+	rec := record{View: View{ID: "child", CallID: "call", Tool: "browser_agent"}}
+	_, err := m.start(parent, rec, false, func(ctx context.Context, c *Capture) (Result, error) {
+		interrupt(hitl.ErrSteerInterrupted)
+		<-ctx.Done()
+		select {
+		case <-c.InlineDone():
+		default:
+			t.Error("cancelled worker still attached")
+		}
+		return Result{Export: map[string]any{"partial": true, "steps": 2}}, nil
 	})
-	if err != nil || out["exit_code"] != 1 || len(m.Snapshot(o)) != 0 || len(m.Due()) != 0 {
-		t.Fatal(out, err)
+	if !errors.Is(err, context.Canceled) || hitl.TurnToolResult(parent, "call")["steps"] != 2 {
+		t.Fatalf("partial result lost: %v, %v", err, hitl.TurnToolResult(parent, "call"))
 	}
 }
 
-func TestAsyncMatchPreviewAndQuota(t *testing.T) {
-	c := &Capture{patterns: []string{"就绪", "error"}, limit: 8}
-	out := c.Writer(false)
-	for _, part := range []string{"old line\n服务 ", "就", "绪 :8080\n", "password=fixture ", "error\n", strings.Repeat("x", 1024)} {
-		io.WriteString(out, part)
+func TestAsyncLazyPromotionAndZeroDBForFastSync(t *testing.T) {
+	ctx := t.Context()
+	db, err := sql.Open("sqlite3", filepath.Join(t.TempDir(), "tasks.db"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if len(c.hits) != 2 || c.hits[0].Preview != "服务 就绪 :8080" || c.hits[1].Preview != "[redacted]" {
-		t.Fatal(c.hits)
+	defer db.Close()
+	if err := Migrate(ctx, db); err != nil {
+		t.Fatal(err)
 	}
+	logRoot := t.TempDir()
+	m := New(db, nil, nil)
+	m.SyncWait = 60 * time.Millisecond
+	m.LogRoot = logRoot
+	if err := m.Recover(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close(ctx)
+	o := Owner{App: "tuka", User: "u", Session: "s", Agent: "main"}
+
+	// Fast task completes within SyncWait: zero SQLite rows, zero log files.
+	fastRec := record{View: View{ID: "fast", Tool: "shell", Status: "reserved", CallID: "c1"}, Owner: o, Anchor: "a1"}
+	out, err := m.start(ctx, fastRec, false, func(_ context.Context, c *Capture) (Result, error) {
+		io.WriteString(c.Writer(false), "quick")
+		code := 0
+		return Result{Export: map[string]any{"exit_code": 0, "stdout": "quick"}, Exit: &code}, nil
+	})
+	if err != nil || out["stdout"] != "quick" || len(m.Snapshot(o)) != 0 {
+		t.Fatalf("fast inline failed: out=%v err=%v snap=%v", out, err, m.Snapshot(o))
+	}
+	var rowCount int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM tuka_async_tasks`).Scan(&rowCount); err != nil || rowCount != 0 {
+		t.Fatalf("fast inline wrote to SQLite: rows=%d err=%v", rowCount, err)
+	}
+	if entries, _ := os.ReadDir(logRoot); len(entries) != 0 {
+		t.Fatalf("fast inline created log files: %v", entries)
+	}
+
+	// Slow task exceeds SyncWait: promotes to background with pre-promotion output flushed to log file.
+	gate := make(chan struct{})
+	slowRec := record{View: View{ID: "slow", Tool: "shell", Status: "reserved", CallID: "c2", InvocationID: "inv"}, Owner: o, Anchor: "a2", UserEvent: "u1"}
+	receipt, err := m.start(ctx, slowRec, false, func(bg context.Context, c *Capture) (Result, error) {
+		select {
+		case <-c.InlineDone():
+			t.Error("detached before promotion")
+		default:
+		}
+		c.Started()
+		io.WriteString(c.Writer(false), "before-promote\n")
+		select {
+		case <-gate:
+			select {
+			case <-c.InlineDone():
+			default:
+				t.Error("promoted worker still attached")
+			}
+			io.WriteString(c.Writer(false), "after-promote\n")
+			code := 0
+			return Result{Exit: &code}, nil
+		case <-bg.Done():
+			return Result{}, bg.Err()
+		}
+	})
+	if err != nil || !IsReceipt(receipt) || receipt["reason"] != "timeout_30s" {
+		t.Fatalf("slow promote failed: receipt=%v err=%v", receipt, err)
+	}
+	if !strings.Contains(receipt["stdout_tail"].(string), "before-promote") {
+		t.Fatalf("receipt missing pre-promotion tail: %v", receipt)
+	}
+	stdoutPath, _ := receipt["stdout_path"].(string)
+	if stdoutPath == "" {
+		t.Fatalf("missing stdout_path: %v", receipt)
+	}
+	close(gate)
+	_, run := m.Bind(ctx, o, Origin{}, true, false)
+	waited, err := run.Wait(ctx, []string{"slow"}, true, 3*time.Second)
+	if err != nil || waited["timed_out"] == true {
+		t.Fatalf("wait failed: %v %v", waited, err)
+	}
+	logBytes, err := os.ReadFile(stdoutPath)
+	if err != nil || string(logBytes) != "before-promote\nafter-promote\n" {
+		t.Fatalf("log file mismatch: %q err=%v", string(logBytes), err)
+	}
+	m.Close(ctx)
+	restarted := New(db, nil, nil)
+	restarted.LogRoot = logRoot
+	if err := restarted.Recover(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if restarted.diskBytes.Load() != int64(len(logBytes)) {
+		t.Fatalf("incorrect disk usage after restart: %d", restarted.diskBytes.Load())
+	}
+	if err := restarted.Retire(ctx, o, nil, true); err != nil {
+		t.Fatal(err)
+	}
+	if restarted.diskBytes.Load() != 0 {
+		t.Fatal("retained log quota not released")
+	}
+	if _, err := os.Stat(stdoutPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected log file removed on retire, err=%v", err)
+	}
+}
+
+func TestAsyncNoConcurrencyQuotaLimit(t *testing.T) {
+	ctx := t.Context()
 	m := New(nil, nil, nil)
+	m.LogRoot = t.TempDir()
+	if err := m.Recover(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close(ctx)
+	o := Owner{App: "tuka", User: "u", Session: "s", Agent: "main"}
+	gate := make(chan struct{})
+	defer close(gate)
+	for i := range 6 {
+		rec := record{
+			View:      View{ID: uuid.NewString(), Tool: "shell", Status: "reserved", CallID: uuid.NewString()},
+			Owner:     o,
+			Anchor:    "anchor",
+			UserEvent: "u1",
+		}
+		receipt, err := m.start(ctx, rec, true, func(bg context.Context, _ *Capture) (Result, error) {
+			select {
+			case <-gate:
+				return Result{}, nil
+			case <-bg.Done():
+				return Result{}, bg.Err()
+			}
+		})
+		if err != nil || !IsReceipt(receipt) {
+			t.Fatalf("task %d rejected unexpectedly: receipt=%v err=%v", i, receipt, err)
+		}
+	}
+	if got := len(m.Snapshot(o)); got != 6 {
+		t.Fatalf("expected 6 active background tasks without quota cap, got %d", got)
+	}
+}
+
+func TestAsyncOutputBudgetAndLogCleanup(t *testing.T) {
+	m := New(nil, nil, nil)
+	logRoot := t.TempDir()
+	m.LogRoot = logRoot
 	now := time.Now().UnixMilli()
 	buf := make([]byte, 64<<10)
+	var oldestLog string
 	for i := range userOutputBudget/len(buf) + 1 {
 		id := uuid.NewString()
-		m.tasks[id] = &task{record: record{View: View{ID: id, Finished: now - int64(i)}, Owner: Owner{User: "one"}, Background: true, Notices: []Notice{{Ack: true}}, Saved: [2]Buffer{{Bytes: buf}}}}
+		lp := filepath.Join(logRoot, "s", id+".stdout.log")
+		if i == userOutputBudget/len(buf) {
+			_ = os.MkdirAll(filepath.Dir(lp), 0o700)
+			_ = os.WriteFile(lp, []byte("log"), 0o600)
+			oldestLog = lp
+		}
+		m.tasks[id] = &task{record: record{
+			View:       View{ID: id, Finished: now - int64(i)},
+			Owner:      Owner{User: "one"},
+			Background: true,
+			Notices:    []Notice{{Ack: true}},
+			Saved:      [2]Buffer{{Bytes: buf}},
+			StdoutPath: lp,
+		}}
 	}
 	for _, task := range m.tasks {
 		if task.Finished == now-userOutputBudget/int64(len(buf)) {
@@ -220,76 +459,86 @@ func TestAsyncMatchPreviewAndQuota(t *testing.T) {
 	for _, task := range m.tasks {
 		if task.Expired {
 			expired++
-			if !task.Notices[0].Ack || len(task.Saved[0].Bytes) > 0 {
-				t.Fatal("unread detail evicted or bytes retained")
+			if !task.Notices[0].Ack || len(task.Saved[0].Bytes) > 0 || task.StdoutPath != "" {
+				t.Fatal("unread detail evicted or bytes/log retained")
 			}
 		}
 	}
 	if expired != 1 {
 		t.Fatal(expired)
 	}
+	// The unread task was protected from eviction, so its log should still exist.
+	if _, err := os.Stat(oldestLog); err != nil {
+		t.Fatalf("protected unread log was removed: %v", err)
+	}
 }
 
-// A full unread backlog can evict a newly completed inline result. The
-// original caller must still receive it; retrying must never re-execute it.
-func TestAsyncInlineReturnWithFullOutputBudget(t *testing.T) {
-	m := New(nil, nil, nil)
+func TestAsyncSubagentDeliveryIgnoresShellBudget(t *testing.T) {
+	job := &task{record: record{
+		View:   View{ID: uuid.NewString(), SessionID: strings.Repeat("s", 160), Tool: "computer_agent", Status: "succeeded", Finished: 1},
+		Export: map[string]any{"summary": "done"},
+	}}
+	for range 32 {
+		job.Shots = append(job.Shots, shot{ID: uuid.NewString() + ".png"})
+	}
+	job.notice("terminal")
+	// The references alone exceed 8000 bytes, even without a summary.
+	shellRows := []map[string]any{{"stdout_tail": strings.Repeat("x", 7900)}}
+	for _, limit := range []int{8, 2} {
+		row := fitBatchRow(shellRows, job, job.Notices, limit)
+		result, _ := row["result"].(map[string]any)
+		shots, _ := result["screenshots"].([]string)
+		if row["notices"] == nil || result["summary"] != "done" || len(shots) != len(job.Shots) {
+			t.Fatalf("limit=%d: lost terminal data, got %d screenshots", limit, len(shots))
+		}
+	}
+}
+
+func TestAsyncSubagentWaitPayloadIncludesResultAndShots(t *testing.T) {
 	ctx := t.Context()
+	m := New(nil, nil, nil)
 	if err := m.Recover(ctx); err != nil {
 		t.Fatal(err)
 	}
 	defer m.Close(ctx)
-	o := Owner{User: "u", Session: "chat"}
-	buf := make([]byte, 64<<10)
-	for range userOutputBudget / len(buf) {
-		id := uuid.NewString()
-		m.tasks[id] = &task{record: record{View: View{ID: id, Finished: time.Now().UnixMilli()}, Owner: o, Background: true, Notices: []Notice{{Kind: "terminal"}}, Saved: [2]Buffer{{Bytes: buf}}}}
-	}
-	rec := record{View: View{ID: "inline", Tool: "shell", Status: "reserved", CallID: "one"}, Owner: o, Anchor: "anchor"}
-	var calls atomic.Int32
-	exec := func(context.Context, *Capture) (Result, error) {
-		calls.Add(1)
-		return Result{Export: map[string]any{"stdout": "original"}}, nil
-	}
-	out, err := m.start(ctx, rec, time.Second, nil, exec)
-	if err != nil || out["stdout"] != "original" {
-		t.Fatalf("original result: %v, %v", out, err)
-	}
-	if !m.tasks[rec.ID].Expired {
-		t.Fatal("dedup payload still retained over quota")
-	}
-	if _, err = m.start(ctx, rec, time.Second, nil, exec); err == nil || calls.Load() != 1 {
-		t.Fatalf("duplicate after eviction: calls=%d, err=%v", calls.Load(), err)
-	}
-}
-
-func TestAsyncInlineDedupPreservesErrorAndClearsMatchedPatterns(t *testing.T) {
-	m := New(nil, nil, nil)
-	ctx := t.Context()
-	if err := m.Recover(ctx); err != nil {
+	o := Owner{App: "tuka", User: "u", Session: "s", Agent: "main"}
+	rec := record{View: View{ID: "sub-1", SessionID: "s", Tool: "browser_agent", Status: "reserved", CallID: "c1"}, Owner: o, Anchor: "a1", UserEvent: "u1"}
+	shotDir := t.TempDir()
+	shotPath := filepath.Join(shotDir, "shot-01.png")
+	_ = os.WriteFile(shotPath, []byte("png"), 0o600)
+	if _, err := m.start(ctx, rec, true, func(_ context.Context, c *Capture) (Result, error) {
+		c.BindJournal(shotDir)
+		c.Progress(2, "clicking")
+		c.Screenshot("s", "inv", "c1", 2, "snap", shotPath)
+		c.Usage("s", "inv", "c1", contracts.SubagentUsage{TotalTokens: 42})
+		return Result{
+			Status:  "succeeded",
+			Summary: "done browsing",
+			Public:  map[string]any{"summary": "done browsing", "steps": 2},
+		}, nil
+	}); err != nil {
 		t.Fatal(err)
 	}
-	defer m.Close(ctx)
-	o := Owner{User: "u", Session: "chat"}
-	rec := record{View: View{ID: "inline-err", Tool: "shell", Status: "reserved", CallID: "err-call"}, Owner: o, Anchor: "anchor"}
-	boom := errors.New("inline boom")
-	var calls atomic.Int32
-	exec := func(context.Context, *Capture) (Result, error) {
-		calls.Add(1)
-		return Result{Export: map[string]any{"exit_code": 0}}, boom
+	_, run := m.Bind(ctx, o, Origin{}, true, false)
+	waited, err := run.Wait(ctx, []string{"sub-1"}, true, 2*time.Second)
+	if err != nil || waited["timed_out"] == true {
+		t.Fatalf("wait: %v %v", waited, err)
 	}
-	if _, err := m.start(ctx, rec, time.Second, nil, exec); !errors.Is(err, boom) {
-		t.Fatalf("first inline error: %v", err)
+	rows := waited["tasks"].([]map[string]any)
+	res, _ := rows[0]["result"].(map[string]any)
+	shots, _ := res["screenshots"].([]string)
+	if res["summary"] != "done browsing" || len(shots) != 1 || !strings.HasPrefix(shots[0], EvidencePrefix+"s/sub-1/") {
+		t.Fatalf("unexpected subagent wait result: %+v", rows[0])
 	}
-	if _, err := m.start(ctx, rec, time.Second, nil, exec); !errors.Is(err, boom) || calls.Load() != 1 {
-		t.Fatalf("dedup inline error: calls=%d, err=%v", calls.Load(), err)
-	}
-
-	c := &Capture{patterns: []string{"READY"}, signal: make(chan struct{}, 1)}
-	if _, err := c.Writer(false).Write([]byte("READY\n")); err != nil {
-		t.Fatal(err)
-	}
-	if c.patterns != nil || len(c.overlap[0]) != 0 || len(c.hits) != 1 {
-		t.Fatalf("expected patterns and overlap cleared after final match: patterns=%v overlap=%d hits=%d", c.patterns, len(c.overlap[0]), len(c.hits))
+	// Stored receipt/notice wiring sanity check
+	e := session.NewEvent(ctx, "inv")
+	e.Author = o.Agent
+	e.Content = &genai.Content{Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{ID: "c2", Name: "await_task", Response: waited}}}}
+	m.mu.Lock()
+	m.stored(o, e)
+	delivered := m.tasks["sub-1"].Notices[0].Delivery
+	m.mu.Unlock()
+	if delivered != e.ID {
+		t.Fatalf("await_task did not mark notice delivered: %q", delivered)
 	}
 }

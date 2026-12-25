@@ -53,9 +53,9 @@ func RecoverToolError(ctx agent.Context, fn adktool.Tool, args map[string]any, e
 			return nil, nil
 		}
 		switch fn.Name() {
-		case "await_task", "task_output", "cancel_task":
+		case "await_task", "cancel_task":
 		case "shell", "computer_agent", "browser_agent":
-			if args["yield_time_ms"] == nil && args["notify_on"] == nil {
+			if bg, _ := args["background"].(bool); !bg {
 				return nil, nil
 			}
 		default:

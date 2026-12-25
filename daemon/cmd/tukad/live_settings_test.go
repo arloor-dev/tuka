@@ -47,7 +47,6 @@ func (f *settingsFixture) start(env map[string]string, transport http.RoundTripp
 	}
 	cfg.Tools.BrowserAgent, cfg.Tools.ComputerAgent = false, false
 	cfg.Tools.SkillsDir = ""
-	cfg.Isolation.EnableLandlock = false
 	if transport != nil {
 		cfg.HTTPClient = &http.Client{Transport: transport}
 	}

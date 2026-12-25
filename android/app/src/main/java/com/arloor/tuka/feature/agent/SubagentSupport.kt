@@ -321,10 +321,19 @@ internal data class SubagentExecutionView(
     val galleryImages: List<ViewerImage>,
 )
 
+internal fun backgroundTaskId(result: JsonElement?): String? {
+    val obj = result as? JsonObject ?: return null
+    if (obj["notification"] != JsonPrimitive("automatic") &&
+        !(obj["background"] == JsonPrimitive(true) && obj["completed"] == JsonPrimitive(false))
+    ) return null
+    return (obj["task_id"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()?.ifEmpty { null }
+}
+
 internal fun buildSubagentExecutionView(
     execution: ToolExecution,
     liveSteps: Map<Int, SubagentStep>?,
     sessionRunning: Boolean,
+    taskLabels: Map<String, String> = emptyMap(),
 ): SubagentExecutionView {
     val toolName = execution.call?.name ?: execution.result?.name ?: "browser_agent"
     val isComputer = toolName == "computer_agent"
@@ -346,8 +355,9 @@ internal fun buildSubagentExecutionView(
     val isError = !interrupted && errorText != null
     val isPartial = resObj?.boolField("partial") == true
 
+    val taskId = backgroundTaskId(resObj)
     val status = when {
-        resObj?.stringField("notification") == "automatic" -> SubagentStatus.SUBMITTED
+        taskId != null -> SubagentStatus.SUBMITTED
         !done -> SubagentStatus.RUNNING
         interrupted -> SubagentStatus.INTERRUPTED
         isError -> SubagentStatus.ERROR
@@ -355,7 +365,7 @@ internal fun buildSubagentExecutionView(
         else -> SubagentStatus.COMPLETED
     }
     val statusLabel = when (status) {
-        SubagentStatus.SUBMITTED -> "已提交后台 ${resObj?.stringField("task_id")?.take(6).orEmpty()}"
+        SubagentStatus.SUBMITTED -> "${taskLabels[taskId] ?: "已提交后台"} ${taskId.orEmpty().take(6)}"
         SubagentStatus.RUNNING -> "运行中"
         SubagentStatus.INTERRUPTED -> "已停止"
         SubagentStatus.ERROR -> "执行失败"
@@ -519,8 +529,9 @@ internal fun SubagentCallCard(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val view = remember(execution, liveSteps, sessionRunning) {
-        buildSubagentExecutionView(execution, liveSteps, sessionRunning)
+    val taskLabels = LocalTaskLabels.current
+    val view = remember(execution, liveSteps, sessionRunning, taskLabels) {
+        buildSubagentExecutionView(execution, liveSteps, sessionRunning, taskLabels)
     }
     val shape = RoundedCornerShape(14.dp)
     val borderColor = if (selected) Primary.copy(alpha = 0.65f) else Border
@@ -725,8 +736,9 @@ internal fun SubagentDetailFullScreen(
     onDismiss: () -> Unit,
     onOpenGallery: (List<ViewerImage>, Int) -> Unit,
 ) {
-    val view = remember(execution, liveSteps, sessionRunning) {
-        buildSubagentExecutionView(execution, liveSteps, sessionRunning)
+    val taskLabels = LocalTaskLabels.current
+    val view = remember(execution, liveSteps, sessionRunning, taskLabels) {
+        buildSubagentExecutionView(execution, liveSteps, sessionRunning, taskLabels)
     }
     val lightSystemBars = !LocalStockColors.current.isDark
     Dialog(

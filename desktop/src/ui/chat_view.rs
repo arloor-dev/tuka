@@ -4105,14 +4105,8 @@ fn render_turn_activity(
     card.into_any_element()
 }
 
-fn background_receipt(tc: &ToolCallItem) -> Option<&str> {
-    let result = tc.result.as_ref()?;
-    if result["notification"] != "automatic" { return None; }
-    result["task_id"].as_str()
-}
-
 fn tool_status_spoken(tc: &ToolCallItem, is_error: bool) -> &'static str {
-    if background_receipt(tc).is_some() {
+    if tc.background_task_id().is_some() {
         tc.background_status.unwrap_or("已提交后台")
     } else if !tc.completed {
         "运行中"
@@ -4338,7 +4332,7 @@ fn render_subagent_card(
         .and_then(|r| r.get("partial"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let status_pill = if background_receipt(tc).is_some() {
+    let status_pill = if tc.background_task_id().is_some() {
         render_tool_status_badge(tc, false, running, cx)
     } else if !done {
         h_flex()
@@ -5013,7 +5007,7 @@ fn render_tool_status_badge(
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
-    if let Some(id) = background_receipt(tc) {
+    if let Some(id) = tc.background_task_id() {
         let label = tool_status_spoken(tc, false);
         let short_id = id.get(..6).unwrap_or(id);
         let is_running = matches!(label, "后台运行" | "排队中" | "已提交后台");
@@ -5963,8 +5957,9 @@ fn render_shell_tool_card(
     let ring = theme.ring;
     let cmd = arg_str(tc, "command");
     let cwd = arg_str(tc, "working_directory");
-    let stdout = res_str(tc, "stdout");
-    let stderr = res_str(tc, "stderr");
+    let background = tc.background_task_id().is_some();
+    let stdout = res_str(tc, if background { "stdout_tail" } else { "stdout" });
+    let stderr = res_str(tc, if background { "stderr_tail" } else { "stderr" });
     let exit_code = tc
         .result
         .as_ref()
@@ -6168,7 +6163,7 @@ fn render_shell_tool_card(
         );
     }
 
-    if tc.completed {
+    if tc.completed && (!background || !stdout.is_empty() || !stderr.is_empty()) {
         let output_key = format!("{tool_key}:full-output");
         let full = callbacks.expanded_tools.contains(&output_key);
         let toggle_output = callbacks.on_toggle_tool.clone();

@@ -68,6 +68,7 @@ import {
   type TimelineBlock,
 } from "~/components/agent/agent-timeline";
 import {
+  backgroundTaskId,
   browserDisplayName,
   buildSubagentExecutionView,
   extractUnembeddedSubagentScreenshots,
@@ -2928,9 +2929,10 @@ export const SubagentCard = memo(function SubagentCard({
   selected: boolean;
   onOpen?: (execution: ToolExecution) => void;
 }) {
+  const taskLabels = useContext(AsyncStatusContext);
   const view = useMemo(
-    () => buildSubagentExecutionView(execution, liveSteps, sessionRunning),
-    [execution, liveSteps, sessionRunning]
+    () => buildSubagentExecutionView(execution, liveSteps, sessionRunning, taskLabels),
+    [execution, liveSteps, sessionRunning, taskLabels]
   );
   const bodyPreview =
     view.status === "running"
@@ -4096,10 +4098,9 @@ const CompactToolCallStep = memo(function CompactToolCallStep({
   running: boolean;
 }) {
   const rawName = execution.call?.name || execution.result?.name || "工具";
-  const receipt = asRecord(execution.result?.result);
-  const submitted = receipt?.notification === "automatic" && typeof receipt?.task_id === "string";
+  const taskId = backgroundTaskId(execution.result?.result);
+  const submitted = !!taskId;
   const taskLabels = useContext(AsyncStatusContext);
-  const taskId = submitted ? String(receipt?.task_id) : "";
   const label = activityToolLabel(rawName, execution) + (submitted ? ` · ${taskLabels[taskId] ?? "已提交后台"} ${taskId.slice(0,6)}` : "");
   const preview = useMemo(() => toolCallPreview(execution, 72), [execution]);
   const completed = execution.result !== null;

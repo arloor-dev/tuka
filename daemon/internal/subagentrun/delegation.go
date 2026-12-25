@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"iter"
-	"strings"
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/asynctask"
@@ -19,6 +18,52 @@ import (
 type Delegation struct {
 	app, user, sid, name, invocation, call string
 	bind                                   func(context.Context) context.Context
+}
+
+// LiveEvents collects evidence from the start, but only the inline phase
+// publishes to the parent call. Background tasks have their own event stream.
+type LiveEvents struct {
+	Capture      *asynctask.Capture
+	OnProgress   func(string, string, string, int, string)
+	OnScreenshot func(string, string, string, int, string, string)
+	OnUsage      func(string, string, string, UsageSummary)
+	OnCompaction func(string, string, string, CompactionSummary)
+}
+
+func (e LiveEvents) inline() bool {
+	select {
+	case <-e.Capture.InlineDone():
+		return false
+	default:
+		return true
+	}
+}
+
+func (e LiveEvents) Progress(sid, inv, call string, step int, action string) {
+	e.Capture.Progress(step, action)
+	if e.OnProgress != nil && e.inline() {
+		e.OnProgress(sid, inv, call, step, action)
+	}
+}
+
+func (e LiveEvents) Screenshot(sid, inv, call string, step int, action, path string) {
+	e.Capture.Screenshot(sid, inv, call, step, action, path)
+	if e.OnScreenshot != nil && e.inline() {
+		e.OnScreenshot(sid, inv, call, step, action, path)
+	}
+}
+
+func (e LiveEvents) Usage(sid, inv, call string, usage UsageSummary) {
+	e.Capture.Usage(sid, inv, call, usage)
+	if e.OnUsage != nil && e.inline() {
+		e.OnUsage(sid, inv, call, usage)
+	}
+}
+
+func (e LiveEvents) Compaction(sid, inv, call string, info CompactionSummary) {
+	if e.OnCompaction != nil && e.inline() {
+		e.OnCompaction(sid, inv, call, info)
+	}
 }
 
 func Freeze(c agent.Context, model any) Delegation {
@@ -73,9 +118,6 @@ func (d Delegation) Run(ctx context.Context, timeout time.Duration, dispatch fun
 	return out, runErr
 }
 func Export(value any, summary, reason, child string, steps int, partial bool, err error) (asynctask.Result, error) {
-	if len(summary) > 16384 {
-		summary = strings.ToValidUTF8(summary[:16384], "�")
-	}
 	r := asynctask.Result{Export: asynctask.Encode(value), Summary: summary, StopReason: reason, Public: map[string]any{"summary": summary, "stop_reason": reason, "steps": steps, "partial": partial, "subagent_session_id": child}}
 	switch {
 	case reason == "cancelled" || reason == "human_takeover" || errors.Is(err, context.Canceled):

@@ -65,12 +65,14 @@ function SubagentCopyButton({ text, label = "复制" }: { text: string; label?: 
 
 export function SubagentDetailSidebar({
   execution,
+  taskLabels,
   liveSteps,
   sessionRunning,
   onClose,
   onOpenGallery,
 }: {
   execution: ToolExecution;
+  taskLabels: Record<string, string>;
   liveSteps: Map<number, SubagentStep> | undefined;
   sessionRunning: boolean;
   onClose: () => void;
@@ -78,8 +80,8 @@ export function SubagentDetailSidebar({
 }) {
   const { target, sessionId } = useContext(TukaAssetContext);
   const view = useMemo(
-    () => buildSubagentExecutionView(execution, liveSteps, sessionRunning),
-    [execution, liveSteps, sessionRunning]
+    () => buildSubagentExecutionView(execution, liveSteps, sessionRunning, taskLabels),
+    [execution, liveSteps, sessionRunning, taskLabels]
   );
 
   useEffect(() => {

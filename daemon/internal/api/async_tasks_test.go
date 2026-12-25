@@ -12,23 +12,23 @@ import (
 	"testing"
 	"time"
 
+	"github.com/arloor/tuka/daemon/internal/agentapp"
 	"github.com/arloor/tuka/daemon/internal/asynctask"
 	"github.com/arloor/tuka/daemon/internal/browseragent"
 	"github.com/arloor/tuka/daemon/internal/computeragent"
 	"github.com/arloor/tuka/daemon/internal/hitl"
 	pm "github.com/arloor/tuka/daemon/internal/model"
+	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
 	"github.com/arloor/tuka/daemon/internal/model/provider/deepseek"
 	"github.com/arloor/tuka/daemon/internal/model/provider/gemini"
 	"github.com/arloor/tuka/daemon/internal/model/provider/openaichat"
 	"github.com/arloor/tuka/daemon/internal/model/provider/openairesponses"
-	"github.com/arloor/tuka/daemon/internal/tools"
-	"google.golang.org/adk/v2/session"
-
-	"github.com/arloor/tuka/daemon/internal/agentapp"
-	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
 	rt "github.com/arloor/tuka/daemon/internal/runtime"
+	"github.com/arloor/tuka/daemon/internal/subagentrun"
+	"github.com/arloor/tuka/daemon/internal/tools"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/runner"
+	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/functiontool"
 	"google.golang.org/genai"
@@ -80,7 +80,7 @@ func TestAsyncRunnerScopeAndNilInput(t *testing.T) {
 	}
 }
 
-func TestAsyncReceiptAndIdleResume(t *testing.T) {
+func TestAsyncReceiptInTurnDeliveryAndFork(t *testing.T) {
 	ctx := t.Context()
 	svc, err := rt.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "async.db"))
 	if err != nil {
@@ -88,26 +88,23 @@ func TestAsyncReceiptAndIdleResume(t *testing.T) {
 	}
 	defer svc.Close()
 	m := asynctask.New(svc.DB(), svc.Sessions, nil)
-	gate := make(chan struct{})
+	m.LogRoot = t.TempDir()
 	finish := make(chan struct{})
 	started := make(chan struct{})
+	// Exceed both the old export limit and the shell preview budget.
+	summary := strings.Repeat("子代理结果", 3000) + "finished fixture"
+	shotDir := t.TempDir()
 	testTool, err := functiontool.New(functiontool.Config{Name: "inspect", Description: "test"}, func(c agent.Context, in struct{}) (map[string]any, error) {
-		return asynctask.Start(c, "inspect", in, 0, &asynctask.Subscription{Matches: []string{"READY", "warn"}}, func(bg context.Context, capture *asynctask.Capture) (asynctask.Result, error) {
+		return asynctask.Start(c, "inspect", in, asynctask.StartOptions{Background: true}, func(bg context.Context, capture *asynctask.Capture) (asynctask.Result, error) {
 			capture.Started()
 			close(started)
 			select {
 			case <-bg.Done():
 				return asynctask.Result{}, bg.Err()
-			case <-gate:
-				io.WriteString(capture.Writer(false), "service RE")
-				io.WriteString(capture.Writer(false), "ADY :8080\nREADY\n")
-				io.WriteString(capture.Writer(true), "password=fixture warn\nREADY\n")
-			}
-			select {
-			case <-bg.Done():
-				return asynctask.Result{}, bg.Err()
 			case <-finish:
-				return asynctask.Result{Summary: "finished fixture"}, nil
+				capture.BindJournal(shotDir)
+				capture.Screenshot("test", "", "", 1, "snap", filepath.Join(shotDir, "shot-1.png"))
+				return subagentrun.Export(nil, summary, "", "child", 1, false, nil)
 			}
 		})
 	})
@@ -142,7 +139,7 @@ func TestAsyncReceiptAndIdleResume(t *testing.T) {
 	}()
 	select {
 	case w := <-reply:
-		if w.Code != 200 || b.calls != 2 || !strings.Contains(w.Body.String(), "automatic") {
+		if w.Code != 200 || b.calls != 2 || !strings.Contains(w.Body.String(), "background_requested") || !strings.Contains(w.Body.String(), `"notification":"automatic"`) {
 			t.Fatalf("run: %d %s", b.calls, w.Body.String())
 		}
 	case <-time.After(5 * time.Second):
@@ -160,60 +157,56 @@ func TestAsyncReceiptAndIdleResume(t *testing.T) {
 	if w := request("GET", "sessions/test/async-tasks", ""); w.Code != 200 || !strings.Contains(w.Body.String(), views[0].ID) {
 		t.Fatal(w.Body.String())
 	}
-	close(gate)
-	want := 1
-	deadline := time.Now().Add(8 * time.Second)
-	for {
-		stored, err := s.storedSession(ctx, "owner", "test")
-		if err != nil {
-			t.Fatal(err)
-		}
-		users, notices, acks, receipts := 0, 0, 0, 0
-		var blocks string
-		for e := range stored.Events().All() {
-			if e.Author == "user" {
-				users++
-			}
-			if asynctask.Internal(e) {
-				notices++
-				blocks += e.Content.Parts[0].Text
-			}
-			if e.CustomMetadata["tuka_async_ack"] != nil {
-				acks++
-			}
-			if e.Content != nil {
-				for _, p := range e.Content.Parts {
-					if p.FunctionResponse != nil {
-						receipts++
-					}
-				}
-			}
-		}
-		if acks == want && users == 1 && notices == want && receipts == 1 {
-			if strings.Count(blocks, `"kind":"output_match"`) != 2 || !strings.Contains(blocks, "service READY :8080") || !strings.Contains(blocks, "[redacted]") || strings.Contains(blocks, "password=") {
-				t.Fatal("missing, duplicated or unredacted match")
-			}
-			if want == 1 {
-				if m.Snapshot(s.asyncOwner("owner", "test"))[0].Finished != 0 {
-					t.Fatal("match notification waited for terminal")
-				}
-				close(finish)
-				want++
-				continue
-			}
-			if strings.Count(blocks, `"kind":"terminal"`) != 1 {
-				t.Fatal("missing terminal")
-			}
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("users=%d notices=%d acks=%d receipts=%d views=%+v due=%+v", users, notices, acks, receipts, m.Snapshot(s.asyncOwner("owner", "test")), m.Due())
-		}
-		time.Sleep(25 * time.Millisecond)
+
+	// Finish the task while idle: must NOT auto-wake the session.
+	close(finish)
+	o := s.asyncOwner("owner", "test")
+	_, ar := m.Bind(ctx, o, asynctask.Origin{}, true, false)
+	waited, err := ar.Wait(ctx, []string{views[0].ID}, true, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, _ := waited["tasks"].([]map[string]any)[0]["result"].(map[string]any)
+	shots, _ := result["screenshots"].([]string)
+	if result["summary"] != summary || len(shots) != 1 {
+		t.Fatal("await_task lost the full subagent answer or screenshot")
+	}
+	time.Sleep(150 * time.Millisecond)
+	if b.calls != 2 {
+		t.Fatalf("idle session unexpectedly auto-woke: calls=%d", b.calls)
 	}
 
-	// The two automatic responses would be adjacent to the previous
-	// assistant responses if either fork path dropped the triggering data.
+	// On the next user turn, the terminal result is delivered inline once.
+	if w := request("POST", "run_sse", `{"sessionId":"test","message":"status","asyncTasksV1":true}`); w.Code != 200 {
+		t.Fatalf("followup run: %d %s", w.Code, w.Body.String())
+	}
+	stored, err := s.storedSession(ctx, "owner", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	notices, acks := 0, 0
+	var blocks string
+	for e := range stored.Events().All() {
+		if e.Content != nil {
+			for _, p := range e.Content.Parts {
+				if p.FunctionResponse != nil && p.FunctionResponse.Response["notification"] != nil {
+					t.Fatal("legacy UI marker leaked into model history")
+				}
+			}
+		}
+		if asynctask.Internal(e) {
+			notices++
+			blocks += e.Content.Parts[0].Text
+		}
+		if e.CustomMetadata["tuka_async_ack"] != nil {
+			acks++
+		}
+	}
+	if notices != 1 || acks != 1 || !strings.Contains(blocks, `"kind":"terminal"`) || !strings.Contains(blocks, summary) || !strings.Contains(blocks, shots[0]) {
+		t.Fatalf("incomplete delivery: notices=%d acks=%d bytes=%d", notices, acks, len(blocks))
+	}
+
+	// Verify both SQLite and generic fork paths preserve read-only history and isolate task access.
 	for _, child := range []string{"sqlite", "generic"} {
 		t.Run(child, func(t *testing.T) {
 			var sessions session.Service = svc.Sessions
@@ -221,27 +214,27 @@ func TestAsyncReceiptAndIdleResume(t *testing.T) {
 				sessions = struct{ session.Service }{sessions}
 			}
 			fork, err := rt.ForkSession(ctx, sessions, "tuka", "owner", "test", child, "side", "fixture")
-			if err != nil || fork.ForkTurnCount != 1 {
+			if err != nil || fork.ForkTurnCount != 2 {
 				t.Fatalf("fork: %+v, %v", fork, err)
 			}
 			history, err := s.storedSession(ctx, "owner", child)
 			if err != nil {
 				t.Fatal(err)
 			}
-			notices := 0
+			childNotices := 0
 			for e := range history.Events().All() {
 				if e.CustomMetadata["tuka_async_ack"] != nil || e.CustomMetadata["tuka_async_delivery"] != nil {
 					t.Fatal("fork inherited mailbox metadata")
 				}
 				if asynctask.Internal(e) {
-					notices++
-					if !isInternalEvent(e) || e.CustomMetadata["tasks"] != nil || e.CustomMetadata["checkpoint"] != nil {
+					childNotices++
+					if !isInternalEvent(e) || e.CustomMetadata["tasks"] != nil || e.CustomMetadata["checkpoint"] != nil || e.CustomMetadata["reminded_input"] != nil {
 						t.Fatal("fork exposed a live notice")
 					}
 				}
 			}
-			if notices != 2 || len(m.Snapshot(s.asyncOwner("owner", child))) != 0 {
-				t.Fatal("expected two historical notices and no live tasks")
+			if childNotices != 1 || len(m.Snapshot(s.asyncOwner("owner", child))) != 0 {
+				t.Fatal("expected one historical notice and no live tasks")
 			}
 			base := "sessions/" + child + "/async-tasks/" + views[0].ID
 			if request("GET", base+"/output", "").Code != 404 || request("POST", base+"/cancel", "").Code != 404 {
@@ -252,15 +245,12 @@ func TestAsyncReceiptAndIdleResume(t *testing.T) {
 				t.Fatalf("child run: %s", w.Body.String())
 			}
 			count := 0
-			for i, msg := range b.last.Messages {
-				if strings.Contains(msg.Content, "Background tool data") {
+			for _, msg := range b.last.Messages {
+				if strings.Contains(msg.Content, "Background tool data") && strings.Contains(msg.Content, summary) {
 					count++
-					if msg.Role != "user" || i == 0 || i+1 >= len(b.last.Messages) || b.last.Messages[i-1].Role != "assistant" || b.last.Messages[i+1].Role != "assistant" {
-						t.Fatal("notice no longer separates model responses")
-					}
 				}
 			}
-			if count != 2 {
+			if count != 1 {
 				t.Fatalf("model received %d historical notices", count)
 			}
 		})
@@ -279,6 +269,7 @@ func TestAsyncQuestionSingleStop(t *testing.T) {
 				}
 				defer svc.Close()
 				m := asynctask.New(svc.DB(), svc.Sessions, nil)
+				m.LogRoot = t.TempDir()
 				if err = m.Recover(ctx); err != nil {
 					t.Fatal(err)
 				}
@@ -291,10 +282,10 @@ func TestAsyncQuestionSingleStop(t *testing.T) {
 				}
 				gate := make(chan struct{})
 				slow, err := functiontool.New(functiontool.Config{Name: "slow_sibling", Description: "test"}, func(c agent.Context, in struct{}) (map[string]any, error) {
-					return asynctask.Start(c, "slow_sibling", in, 0, nil, func(bg context.Context, capture *asynctask.Capture) (asynctask.Result, error) {
+					return asynctask.Start(c, "slow_sibling", in, asynctask.StartOptions{Background: true}, func(bg context.Context, capture *asynctask.Capture) (asynctask.Result, error) {
 						select {
 						case <-gate:
-							return asynctask.Result{Summary: "completed"}, nil
+							return asynctask.Result{Summary: "completed", Public: map[string]any{"summary": "completed"}}, nil
 						case <-bg.Done():
 							return asynctask.Result{}, bg.Err()
 						}
@@ -478,13 +469,18 @@ func checkAsyncWire(t *testing.T, provider string, req pm.Request) {
 		schema, _ := json.Marshal(payload["tools"])
 		history, _ := json.Marshal([]any{payload["input"], payload["messages"], payload["contents"]})
 		text := string(history)
-		for _, field := range []string{"browser_agent", "computer_agent", "tab_group", "window_id", "notify_on", "await_task", "task_output", "cancel_task"} {
+		for _, field := range []string{"browser_agent", "computer_agent", "tab_group", "window_id", "await_task", "cancel_task"} {
 			if !strings.Contains(string(schema), field) {
 				t.Errorf("%s: missing %s", provider, field)
 			}
 		}
-		if strings.Count(string(schema), `"yield_time_ms"`) != 3 || strings.Count(text, "Background tool data") != 1 || strings.Count(text, "automatic") != 1 {
-			t.Errorf("%s: wrong wire counts yield=%d notices=%d receipts=%d", provider, strings.Count(string(schema), `"yield_time_ms"`), strings.Count(text, "Background tool data"), strings.Count(text, "automatic"))
+		for _, removed := range []string{"task_output", "yield_time_ms", "notify_on"} {
+			if strings.Contains(string(schema), removed) {
+				t.Errorf("%s: unexpected legacy declaration %s", provider, removed)
+			}
+		}
+		if strings.Count(string(schema), `"background"`) != 3 || strings.Count(text, "Background tool data") != 1 || strings.Count(text, "background_requested") != 1 {
+			t.Errorf("%s: wrong wire counts background=%d notices=%d receipts=%d", provider, strings.Count(string(schema), `"background"`), strings.Count(text, "Background tool data"), strings.Count(text, "background_requested"))
 		}
 	default:
 		t.Fatalf("%s adapter produced no request: %v", provider, err)

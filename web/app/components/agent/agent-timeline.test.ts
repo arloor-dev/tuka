@@ -20,8 +20,23 @@ import {
   formatUsageTokens,
   type AgentEvent,
 } from "~/components/agent/agent-view";
-import { buildSubagentExecutionView } from "~/components/agent/subagent-utils";
+import { backgroundTaskId, buildSubagentExecutionView } from "~/components/agent/subagent-utils";
 import { workCards } from "~/components/agent/work-panel";
+
+it("tracks new and legacy background tool receipts without treating them as completion", () => {
+  for (const result of [
+    { task_id: "abc1234", background: true, completed: false },
+    { task_id: "abc1234", notification: "automatic" },
+  ]) {
+    const view = buildSubagentExecutionView({
+      call: { name: "browser_agent" }, result: { result }, callLocation: null, resultLocation: null,
+    }, undefined, false, { abc1234: "后台运行" });
+    assert.equal(view.status, "submitted");
+    assert.equal(view.statusLabel, "后台运行 abc123");
+  }
+  assert.equal(backgroundTaskId({ task_id: "t", background: true, completed: true }), "");
+  assert.equal(backgroundTaskId({ task_id: "t", background: true }), "");
+});
 
 it("labels artifact reads and previews the requested document type", () => {
   assert.equal(activityToolLabel("read_artifact"), "读取工作产物");

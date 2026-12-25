@@ -6,13 +6,16 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"google.golang.org/adk/v2/session"
 )
 
-// Each task is a bounded aggregate. Its <=9 notices (including delivery and
+// Each task is a bounded aggregate. Its notices (including delivery and
 // ack IDs) commit atomically with the state, never in a session transaction.
 func Migrate(ctx context.Context, db *sql.DB) error {
 	_, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS tuka_async_tasks(
@@ -56,6 +59,72 @@ func (m *Manager) save(t *task) (err error) {
 	return err
 }
 
+func (t *task) closeLogs(c *Capture) {
+	truncated := c.CloseLogs()
+	t.StdoutLogTruncated, t.StderrLogTruncated = truncated[0], truncated[1]
+	t.logBytes = c.logWritten
+}
+
+func (m *Manager) removeTaskLogs(t *task) {
+	var dirs []string
+	for i, p := range []string{t.StdoutPath, t.StderrPath} {
+		if p == "" {
+			continue
+		}
+		if err := os.Remove(p); err == nil || errors.Is(err, os.ErrNotExist) {
+			m.diskBytes.Add(-t.logBytes[i])
+			t.logBytes[i] = 0
+		} else {
+			m.Logger.Warn("async log cleanup failed", "task_id", t.ID, "error", err)
+		}
+		dirs = append(dirs, filepath.Dir(p))
+	}
+	t.StdoutPath = ""
+	t.StderrPath = ""
+	for _, d := range dirs {
+		_ = os.Remove(d) // removes only if empty
+	}
+}
+
+func (m *Manager) pruneOrphanLogs() {
+	root := m.logRoot()
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return
+	}
+	keep := map[string]bool{}
+	for _, t := range m.tasks {
+		if !t.Expired {
+			if t.StdoutPath != "" {
+				keep[filepath.Clean(t.StdoutPath)] = true
+			}
+			if t.StderrPath != "" {
+				keep[filepath.Clean(t.StderrPath)] = true
+			}
+		}
+	}
+	for _, ent := range entries {
+		if !ent.IsDir() {
+			continue
+		}
+		dir := filepath.Join(root, ent.Name())
+		files, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, f := range files {
+			if f.IsDir() || !strings.HasSuffix(f.Name(), ".log") {
+				continue
+			}
+			full := filepath.Clean(filepath.Join(dir, f.Name()))
+			if !keep[full] {
+				_ = os.Remove(full)
+			}
+		}
+		_ = os.Remove(dir)
+	}
+}
+
 // Recover is only called after acquiring the instance's dispatcher lease.
 func (m *Manager) Recover(ctx context.Context) error {
 	m.lock("Recover")
@@ -78,7 +147,6 @@ func (m *Manager) Recover(ctx context.Context) error {
 			if err = json.Unmarshal(b, &t.record); err != nil {
 				return err
 			}
-			t.Passive = true
 			m.tasks[t.ID] = t
 		}
 		if err = rows.Err(); err != nil {
@@ -95,9 +163,10 @@ func (m *Manager) Recover(ctx context.Context) error {
 				t.ScreenshotCount = 0
 				t.StopReason = "daemon_restarted"
 				t.Finished = time.Now().UnixMilli()
+				m.removeTaskLogs(t)
 				t.update()
 				if t.Background {
-					t.notice("terminal", nil)
+					t.notice("terminal")
 				}
 				if err = m.save(t); err != nil {
 					return err
@@ -124,7 +193,22 @@ func (m *Manager) Recover(ctx context.Context) error {
 			}
 		}
 	}
+	// Account for pre-upgrade logs too, without stat calls on the hot path.
+	var retained int64
+	for _, t := range m.tasks {
+		for i, path := range []string{t.StdoutPath, t.StderrPath} {
+			if path == "" {
+				continue
+			}
+			if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() {
+				t.logBytes[i] = info.Size()
+				retained += info.Size()
+			}
+		}
+	}
+	m.diskBytes.Store(retained)
 	m.prune()
+	m.pruneOrphanLogs()
 	m.ready = true
 	return nil
 }
@@ -134,15 +218,31 @@ func (m *Manager) remove(t *task) error {
 			return err
 		}
 	}
+	m.removeTaskLogs(t)
 	delete(m.tasks, t.ID)
-	delete(m.pending, t.ID)
 	return nil
 }
 
 const userOutputBudget = 32 << 20
 
+func (m *Manager) PrunePeriodic(ctx context.Context) {
+	tick := time.NewTicker(time.Minute)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			m.lock("PrunePeriodic")
+			if !m.frozen {
+				m.prune()
+			}
+			m.mu.Unlock()
+		}
+	}
+}
+
 func (m *Manager) prune() {
-	m.nextPrune = time.Now().Add(time.Minute)
 	var done []*task
 	for _, t := range m.tasks {
 		if !t.active() && !t.waitingInline {
@@ -188,18 +288,22 @@ func (m *Manager) prune() {
 			t.ScreenshotCount = 0
 			t.Saved = [2]Buffer{}
 			t.Export = nil
-			for i := range t.Hits {
-				t.Hits[i].Preview = ""
-			}
-			for _, n := range t.Notices {
-				if n.Match != nil {
-					n.Match.Preview = ""
-				}
-			}
+			m.removeTaskLogs(t)
 			_ = m.commit(t)
 		} else {
 			used[t.Owner.User] += size
 		}
+	}
+	// Leave room for one full pair of streams. Discard files, not task
+	// details, starting with the oldest acknowledged results.
+	for i := len(done) - 1; i >= 0 && m.diskBytes.Load() > logDiskBudget-2*maxLogFileBytes; i-- {
+		t := done[i]
+		if t.logBytes == [2]int64{} || (t.StdoutPath == "" && t.StderrPath == "") {
+			continue
+		}
+		m.removeTaskLogs(t)
+		t.LogsExpired = true
+		_ = m.commit(t)
 	}
 }
 func (m *Manager) Freeze() bool {
@@ -249,13 +353,6 @@ func (r *Run) Finish(stopped bool) {
 			}
 			m.stop(t)
 		}
-		if stopped && (t.RunID == r.ID || r.Auto && t.UserEvent == r.UserEvent) {
-			t.Passive = true
-			_ = m.save(t)
-		}
-		if !t.Passive {
-			t.wakeAt = time.Now().Add(time.Second)
-		}
 	}
 }
 
@@ -271,7 +368,6 @@ func (m *Manager) Retire(ctx context.Context, o Owner, keep map[string]bool, rem
 		if t.Owner != o {
 			continue
 		}
-		t.Passive = true
 		if keep[t.Anchor] {
 			if remove {
 				t.retain(keep)

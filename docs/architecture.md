@@ -153,7 +153,7 @@ MCP 的 `tools/list` 会随工具定义一起返回 `inputSchema`。守护进程
 
 ### 按需后台工具
 
-每个持有 `.runner.lock` 的 daemon 实例管理一套 `asynctask.Manager`。Shell、浏览器和电脑工具可提前交还回执；后台执行不持有会话运行预约，不自行追加父历史。`api/async_resume.go` 在会话空闲且原指令仍有效时重新申请预约，沿用主 Runner。SQLite 记录任务与通知，但不保存可重放的执行队列。详见[后台任务协议与恢复边界](async-tasks.md)。
+每个持有 `.runner.lock` 的 daemon 实例管理一套 `asynctask.Manager`。启用后台能力后，Shell、浏览器和电脑工具默认同步等待最多 30 秒，超时转后台；`background: true` 立即返回后台回执。后台执行不持有会话运行预约，不自行追加父历史，也不唤醒空闲会话。主 Agent 可用 `await_task` 等待结果；未取走的终态结果在后续主模型请求前投递。SQLite 记录任务与通知，但不保存可重放的执行队列。详见[后台任务协议与恢复边界](async-tasks.md)。
 
 ## 3. 本地数据目录结构（`<data_dir>`）
 

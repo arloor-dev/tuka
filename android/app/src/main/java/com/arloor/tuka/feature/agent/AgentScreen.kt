@@ -4641,8 +4641,7 @@ internal fun CompactToolCallStepRow(
     onToggle: () -> Unit,
 ) {
     val rawName = execution.call?.name ?: execution.result?.name ?: "工具"
-    val receipt = execution.result?.result as? kotlinx.serialization.json.JsonObject
-    val taskId = if (receipt?.get("notification")?.jsonPrimitive?.contentOrNull == "automatic") receipt["task_id"]?.jsonPrimitive?.contentOrNull else null
+    val taskId = backgroundTaskId(execution.result?.result)
     val taskLabel = taskId?.let { LocalTaskLabels.current[it] ?: "已提交后台" }
     val label = activityToolLabel(rawName, execution) + (taskId?.let { " · $taskLabel ${it.take(6)}" } ?: "")
     val preview = remember(execution.call?.args, execution.result) { toolCallPreview(execution, maxChars = 64) }

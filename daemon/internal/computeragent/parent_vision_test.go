@@ -17,7 +17,9 @@ import (
 
 	"github.com/arloor/tuka/daemon/internal/asynctask"
 	"github.com/arloor/tuka/daemon/internal/controlrun"
+	"github.com/arloor/tuka/daemon/internal/hitl"
 	tukaruntime "github.com/arloor/tuka/daemon/internal/runtime"
+	"github.com/arloor/tuka/daemon/internal/subagentrun"
 	"github.com/arloor/tuka/daemon/internal/subagentvision"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
@@ -66,7 +68,7 @@ func (m *parentDesktopVisionModel) GenerateContent(_ context.Context, req *adkmo
 		if call == 1 {
 			args := map[string]any{"task": "Capture the Finder window screenshot", "app": "Finder"}
 			if m.async {
-				args["yield_time_ms"] = 0
+				args["background"] = true
 			}
 			yield(&adkmodel.LLMResponse{
 				Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{
@@ -87,12 +89,14 @@ func (m *parentDesktopVisionModel) GenerateContent(_ context.Context, req *adkmo
 }
 
 func TestComputerSubagentReturnsPathsWithoutAutomaticImages(t *testing.T) {
-	t.Run("sync", func(t *testing.T) { testParentVision(t, false, false) })
-	t.Run("async", func(t *testing.T) { testParentVision(t, true, false) })
-	t.Run("async-queued-cancel", func(t *testing.T) { testParentVision(t, true, true) })
+	for _, mode := range []string{"sync", "inline", "inline-turn-steer", "async", "async-queued-cancel"} {
+		t.Run(mode, func(t *testing.T) { testParentVision(t, mode) })
+	}
 }
 
-func testParentVision(t *testing.T, async, queued bool) {
+func testParentVision(t *testing.T, mode string) {
+	queued := mode == "async-queued-cancel"
+	async := mode == "async" || queued
 	t.Parallel()
 
 	binDir := t.TempDir()
@@ -158,8 +162,23 @@ func testParentVision(t *testing.T, async, queued bool) {
 		}
 		defer holder.Finish(nil)
 	}
+	steer := hitl.NewSteerBroker()
+	if _, err := steer.Enqueue("u1", "sess-desktop-vision", "check the title"); err != nil {
+		t.Fatal(err)
+	}
+	var progress, screenshots int
+	var tokens int64
 	parentVision := subagentvision.NewImageBroker()
 	compTool, err := NewTool(ToolConfig{
+		Steer: steer,
+		OnProgress: func(sid, inv, id string, _ int, action string) {
+			if sid != "sess-desktop-vision" || inv == "" || id != "call-comp-1" || action == "" {
+				t.Errorf("wrong live progress: %s %s %s %s", sid, inv, id, action)
+			}
+			progress++
+		},
+		OnScreenshot:   func(_, _, _ string, _ int, _, _ string) { screenshots++ },
+		OnUsage:        func(_, _, _ string, usage subagentrun.UsageSummary) { tokens = usage.TotalTokens },
 		ControlRuns:    controls,
 		SessionService: persistent.Sessions,
 		RunLogDir:      t.TempDir(),
@@ -194,7 +213,10 @@ func testParentVision(t *testing.T, async, queued bool) {
 	ctx := context.Background()
 	var run *asynctask.Run
 	var receipt map[string]any
-	if async {
+	if mode == "inline-turn-steer" {
+		ctx = hitl.WithTurnInterruptSteer(ctx)
+	}
+	if mode != "sync" {
 		tasks := asynctask.New(persistent.DB(), persistent.Sessions, nil)
 		if err := tasks.Recover(ctx); err != nil {
 			t.Fatal(err)
@@ -249,6 +271,9 @@ func testParentVision(t *testing.T, async, queued bool) {
 			t.Fatal(err)
 		}
 		task := out["task"].(asynctask.View)
+		if progress != 0 || screenshots != 0 || tokens != 0 {
+			t.Fatalf("background leaked parent events: %d/%d/%d", progress, screenshots, tokens)
+		}
 		if queued {
 			if task.Status != "cancelled" || task.Usage != nil || task.ScreenshotCount != 0 || holder.Context().Err() != nil {
 				t.Fatalf("queue cancel affected lease holder or ran worker: %+v", task)
@@ -284,6 +309,13 @@ func testParentVision(t *testing.T, async, queued bool) {
 				t.Fatal("private screenshot directory exposed")
 			}
 		}
+	}
+	if !async && (progress == 0 || screenshots != 1 || tokens != 28) {
+		t.Fatalf("missing inline events: %d/%d/%d", progress, screenshots, tokens)
+	}
+	wantPending := async || mode == "inline-turn-steer"
+	if pending := steer.Pending("u1", "sess-desktop-vision"); (len(pending) != 0) != wantPending {
+		t.Fatalf("wrong steer owner: mode=%s pending=%v", mode, pending)
 	}
 	if len(toolOutput.Screenshots) != 1 {
 		t.Fatalf("screenshots=%v", toolOutput.Screenshots)

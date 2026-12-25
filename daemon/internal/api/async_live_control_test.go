@@ -81,7 +81,7 @@ func TestAsyncLiveControl(t *testing.T) {
 			controls := controlrun.New()
 			child := &liveControlBackend{metadataLoopBackend: metadataLoopBackend{rounds: 1}, observed: make(chan bool, 1)}
 			llm := &adkbridge.Bridge{Backend: child, DefaultModel: "fixture"}
-			args := map[string]any{"task": "Read the isolated fixture title", "yield_time_ms": 0}
+			args := map[string]any{"task": "Read the isolated fixture title", "background": true}
 			timeout := 45 * time.Second
 			if outcome == "timeout" {
 				timeout = 8 * time.Second

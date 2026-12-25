@@ -469,10 +469,9 @@ func resolveConfig(opts launchOptions, getenv func(string) string, logger *slog.
 		Headless:             headless,
 		PauseArtifactWrites:  pauseWrites,
 		Isolation: harness.IsolationConfig{
-			DatabasePath:   filepath.Join(absDataDir, "sessions", "tuka.db"),
-			WorkspaceDir:   absWorkspaceDir,
-			MediaDir:       filepath.Join(absDataDir, "media"),
-			EnableLandlock: true,
+			DatabasePath: filepath.Join(absDataDir, "sessions", "tuka.db"),
+			WorkspaceDir: absWorkspaceDir,
+			MediaDir:     filepath.Join(absDataDir, "media"),
 		},
 		Models: models,
 		Memory: harness.MemoryConfig{

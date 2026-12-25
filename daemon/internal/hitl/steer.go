@@ -284,6 +284,12 @@ func (b *SteerBroker) Drain(userID, sessionID, target string) []SteerMessage {
 // and returns all steers accumulated for that invocation so far, plus the newly
 // drained messages from this call.
 func (b *SteerBroker) ConsumeForInvocation(userID, sessionID, invocationID, target string) (all []SteerMessage, newlyDelivered []SteerMessage) {
+	return b.ConsumeForInvocationUntil(userID, sessionID, invocationID, target, nil)
+}
+
+// ConsumeForInvocationUntil checks detachment under the queue lock so a
+// promoted worker cannot drain guidance enqueued for the next turn.
+func (b *SteerBroker) ConsumeForInvocationUntil(userID, sessionID, invocationID, target string, detached <-chan struct{}) (all []SteerMessage, newlyDelivered []SteerMessage) {
 	if b == nil {
 		return nil, nil
 	}
@@ -297,6 +303,12 @@ func (b *SteerBroker) ConsumeForInvocation(userID, sessionID, invocationID, targ
 	iKey := invocationKey{userID: uid, sessionID: sid, invocationID: inv}
 
 	b.mu.Lock()
+	select {
+	case <-detached:
+		b.mu.Unlock()
+		return nil, nil
+	default:
+	}
 	queued := b.queued[sKey]
 	if len(queued) > 0 {
 		delete(b.queued, sKey)

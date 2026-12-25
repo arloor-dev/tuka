@@ -1,7 +1,9 @@
 package api
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -9,19 +11,352 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/agentapp"
 	"github.com/arloor/tuka/daemon/internal/asynctask"
+	"github.com/arloor/tuka/daemon/internal/contextcompact"
+	pm "github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
 	rt "github.com/arloor/tuka/daemon/internal/runtime"
+	"github.com/arloor/tuka/daemon/internal/tools"
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/session/compaction"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/functiontool"
+	"google.golang.org/adk/v2/tuka/compactionbridge"
+	"google.golang.org/genai"
 )
+
+type shellTaskBackend struct {
+	metadataLoopBackend
+	args string
+}
+
+func (b *shellTaskBackend) Stream(ctx context.Context, req pm.Request) (pm.EventStream, error) {
+	stream, err := b.metadataLoopBackend.Stream(ctx, req)
+	return func(yield func(pm.StreamEvent, error) bool) {
+		for e, err := range stream {
+			if e.ToolCall != nil {
+				e.ToolCall.Name = "shell"
+				e.ToolCall.Arguments = []byte(b.args)
+			}
+			if !yield(e, err) {
+				return
+			}
+		}
+	}, err
+}
+
+func TestAsyncShellCrossTurnAndCompaction(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture uses POSIX shell")
+	}
+	for _, retention := range []int{0, 1} {
+		t.Run([]string{"zero", "tail"}[retention], func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			dir := t.TempDir()
+			svc, err := rt.NewPersistentServices(ctx, filepath.Join(dir, "async.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer svc.Close()
+			m := asynctask.New(svc.DB(), svc.Sessions, nil)
+			m.SyncWait = 80 * time.Millisecond
+			m.LogRoot = filepath.Join(dir, "task-logs")
+			if err = m.Recover(ctx); err != nil {
+				t.Fatal(err)
+			}
+			defer m.Close(ctx)
+			sh, err := tools.NewShellTool(tools.ShellServiceConfig{WorkingDirectory: dir, MaxOutputBytes: 64})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Omit background so it tests automatic promotion after SyncWait.
+			b := &shellTaskBackend{metadataLoopBackend: metadataLoopBackend{rounds: 1}, args: `{"command":"printf ready; while [ ! -f release ]; do sleep 0.03; done; printf done; exit 7"}`}
+			a, err := agentapp.New(agentapp.Config{Model: &adkbridge.Bridge{Backend: b, DefaultModel: "fixture"}, Tools: []tool.Tool{sh}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			runner_, err := runner.New(runner.Config{AppName: "app", SessionService: svc.Sessions, Agent: a, AutoCreateSession: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			o := asynctask.Owner{App: "app", User: "u", Session: "s", Agent: a.Name()}
+			run := func(msg string) {
+				bound, r := m.Bind(ctx, o, asynctask.Origin{}, true, false)
+				var content *genai.Content
+				if msg != "" {
+					content = genai.NewContentFromText(msg, genai.RoleUser)
+				}
+				for _, err := range runner_.Run(bound, "u", "s", content, agent.RunConfig{}) {
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				r.Finish(false)
+			}
+			load := func() session.Session {
+				v, err := svc.Sessions.Get(ctx, &session.GetRequest{AppName: o.App, UserID: o.User, SessionID: o.Session})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return v.Session
+			}
+			run("first")
+			views := m.Snapshot(o)
+			if len(views) != 1 || views[0].Finished != 0 {
+				t.Fatalf("lazy promotion failed: %+v", views)
+			}
+			id := views[0].ID
+			for _, msg := range b.last.Messages {
+				if strings.Contains(msg.Content, "Background tool data") {
+					t.Fatal("unexpected background data on initial receipt turn")
+				}
+			}
+			schema, _ := json.Marshal(b.last.Tools)
+			if !strings.Contains(string(schema), `"background"`) || strings.Contains(string(schema), "yield_time_ms") {
+				t.Fatalf("unexpected shell declaration: %s", schema)
+			}
+
+			// New user turn while task is still active should inject one active reminder.
+			run("new intent")
+			if m.Snapshot(o)[0].Finished != 0 {
+				t.Fatal("second turn cancelled previous task")
+			}
+			reminders := 0
+			for _, msg := range b.last.Messages {
+				if strings.Contains(msg.Content, "Background tool data") && strings.Contains(msg.Content, id) {
+					reminders++
+				}
+			}
+			if reminders != 1 {
+				t.Fatalf("expected 1 active-task reminder on new turn, got %d", reminders)
+			}
+			// Another model call within the same user turn must not repeat the active reminder.
+			run("")
+			reminders = 0
+			for _, msg := range b.last.Messages {
+				if strings.Contains(msg.Content, "Background tool data") && strings.Contains(msg.Content, id) {
+					reminders++
+				}
+			}
+			if reminders != 1 {
+				t.Fatalf("active-task reminder repeated within same user turn: %d", reminders)
+			}
+
+			mode := contextcompact.ModeLegacy
+			if retention == 0 {
+				mode = contextcompact.ModeCacheSafeFork
+			}
+			summaryModel := &titleFixtureModel{text: "checkpoint", fail: 1}
+			summarizer, err := contextcompact.NewSummarizer(contextcompact.Config{Mode: mode, Model: summaryModel})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for round := range 2 {
+				sum := stubManualSummarizer{fn: func(ctx context.Context, events []*session.Event) (compaction.SummarizeResult, error) {
+					if round == 0 {
+						if err := os.WriteFile(filepath.Join(dir, "release"), nil, 0600); err != nil {
+							t.Fatal(err)
+						}
+						_, r := m.Bind(ctx, o, asynctask.Origin{}, true, false)
+						if v, err := r.Wait(ctx, []string{id}, true, 3*time.Second); err != nil || v["timed_out"] == true {
+							t.Fatal("no terminal", err)
+						}
+					}
+					return summarizer.SummarizeEvents(ctx, events)
+				}}
+				result := compactionbridge.CompactIdle(ctx, compactionbridge.IdleOptions{Sessions: svc.Sessions, Session: load(), Summarizer: sum, EventRetentionSize: retention})
+				if round == 0 {
+					if result.Compacted || summaryModel.callCount() != 1 {
+						t.Fatalf("failed summary committed: %+v", result)
+					}
+					result = compactionbridge.CompactIdle(ctx, compactionbridge.IdleOptions{Sessions: svc.Sessions, Session: load(), Summarizer: summarizer, EventRetentionSize: retention})
+				}
+				if !result.Compacted {
+					t.Fatalf("round %d: %+v", round, result)
+				}
+				run("")
+				terminalBlocks := 0
+				var lastBlock string
+				for _, msg := range b.last.Messages {
+					if strings.Contains(msg.Content, "Background tool data") {
+						lastBlock = msg.Content
+						if strings.Contains(msg.Content, `"kind":"terminal"`) {
+							terminalBlocks++
+						}
+					}
+				}
+				if !strings.Contains(lastBlock, `"status":"failed"`) || !strings.Contains(lastBlock, `"exit_code":7`) || !strings.Contains(lastBlock, "done") {
+					t.Fatalf("round %d expected latest background block to have inline terminal failed payload with exit_code=7 and output tail: %s", round, lastBlock)
+				}
+				if round == 0 && terminalBlocks != 1 {
+					t.Fatalf("round 0 expected 1 terminal block after compaction, got %d", terminalBlocks)
+				}
+			}
+		})
+	}
+}
+
+func TestAsyncClientsReconnectAndStop(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture uses POSIX shell")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	svc, err := rt.NewPersistentServices(ctx, filepath.Join(dir, "async.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+	hub := NewEventHub()
+	defer hub.Close()
+	m := asynctask.New(svc.DB(), svc.Sessions, hub.PublishAsyncTask)
+	m.LogRoot = filepath.Join(dir, "task-logs")
+	if err = m.Recover(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close(ctx)
+	sh, err := tools.NewShellTool(tools.ShellServiceConfig{WorkingDirectory: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend := &shellTaskBackend{metadataLoopBackend: metadataLoopBackend{rounds: 1}, args: `{"command":"printf 'READY: 本地'; while [ ! -f advance ]; do sleep 0.03; done; printf '第二段'; while :; do sleep 1; done","background":true}`}
+	a, err := agentapp.New(agentapp.Config{Model: &adkbridge.Bridge{Backend: backend, DefaultModel: "fixture"}, Tools: []tool.Tool{sh}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := serverWithAgent(t, a, svc.Sessions, func(c *Config) {
+		c.Async = m
+		c.Events = hub
+		c.DefaultModel = "fixture"
+		c.WorkspaceDir = dir
+	})
+	if _, err = svc.Sessions.Create(ctx, &session.CreateRequest{AppName: "tuka", UserID: "owner", SessionID: "chat"}); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(s)
+	defer server.Close()
+	send := func(user, method, path, body string, status int) *http.Response {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, method, server.URL+"/api/chat/"+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		setTestIdentity(req, user)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := server.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode != status {
+			resp.Body.Close()
+			t.Fatalf("%s status %d", path, resp.StatusCode)
+		}
+		return resp
+	}
+	call := func(user, method, path, body string, status int) string {
+		t.Helper()
+		resp := send(user, method, path, body, status)
+		defer resp.Body.Close()
+		data, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	next := func(sub *bufio.Scanner, kind string) asynctask.View {
+		t.Helper()
+		for sub.Scan() {
+			line, ok := strings.CutPrefix(sub.Text(), "data: ")
+			if !ok {
+				continue
+			}
+			var frame struct {
+				Type    string
+				Payload struct {
+					SessionID string
+					Task      asynctask.View
+				}
+			}
+			if err := json.Unmarshal([]byte(line), &frame); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.HasPrefix(frame.Type, "async_task_") {
+				continue
+			}
+			if frame.Payload.SessionID != "chat" || strings.Contains(line, "本地") || strings.Contains(line, "第二段") {
+				t.Fatal("wrong scope or raw output in SSE")
+			}
+			if kind == "" || frame.Type == kind {
+				return frame.Payload.Task
+			}
+		}
+		t.Fatalf("missing %s: %v", kind, sub.Err())
+		return asynctask.View{}
+	}
+	foreign := send("other", "GET", "events", "", 200)
+	defer foreign.Body.Close()
+	live := send("owner", "GET", "events", "", 200)
+	defer live.Body.Close()
+	call("owner", "POST", "run_sse", `{"sessionId":"chat","message":"work","asyncTasksV1":true}`, 200)
+	scan := bufio.NewScanner(live.Body)
+	var task asynctask.View
+	for task.Stdout < int64(len("READY: 本地")) {
+		task = next(scan, "")
+	}
+	base := "sessions/chat/async-tasks/" + task.ID
+	call("other", "GET", base+"/output", "", 404)
+	call("other", "POST", base+"/cancel", "", 404)
+	var chunk asynctask.Chunk
+	if err := json.Unmarshal([]byte(call("owner", "GET", base+"/output", "", 200)), &chunk); err != nil || chunk.Text != "READY: 本地" || chunk.Next != int64(len(chunk.Text)) {
+		t.Fatal("bad initial byte cursor", err)
+	}
+	observer := send("owner", "GET", "events", "", 200)
+	defer observer.Body.Close()
+	live.Body.Close()
+	if err = os.WriteFile(filepath.Join(dir, "advance"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	// The other client sees the frame missed by the offline subscriber.
+	update := next(bufio.NewScanner(observer.Body), "async_task_output_available")
+	if update.ID != task.ID || update.Stdout != chunk.Next+int64(len("第二段")) {
+		t.Fatal("bad incremental output notification")
+	}
+	reconnect := send("owner", "GET", "events", "", 200)
+	defer reconnect.Body.Close()
+	if !strings.Contains(call("owner", "GET", base+"/output?cursor="+strconv.FormatInt(chunk.Next, 10), "", 200), `"text":"第二段"`) {
+		t.Fatal("missed output not repaired")
+	}
+	call("owner", "POST", base+"/cancel", "", 202)
+	scan = bufio.NewScanner(reconnect.Body)
+	for task.Finished == 0 {
+		task = next(scan, "async_task_updated")
+	}
+	if task.Status != "cancelled" {
+		t.Fatal("cancel lost")
+	}
+	hub.PublishForUser("other", "fixture_end", nil)
+	scan = bufio.NewScanner(foreign.Body)
+	for scan.Scan() {
+		if strings.HasPrefix(scan.Text(), "event: async_task_") {
+			t.Fatal("foreign task SSE")
+		}
+		if scan.Text() == "event: fixture_end" {
+			return
+		}
+	}
+	t.Fatal("foreign stream missing barrier", scan.Err())
+}
 
 // One offline runner shared by the platform UI tests. Its shell-named fixture
 // only writes fixed bytes and waits for cancellation; it cannot run commands.
@@ -40,12 +375,13 @@ func TestAsyncNativeClientFixture(t *testing.T) {
 	hub := NewEventHub()
 	defer hub.Close()
 	m := asynctask.New(svc.DB(), svc.Sessions, hub.PublishAsyncTask)
+	m.LogRoot = filepath.Join(t.TempDir(), "task-logs")
 	if err = m.Recover(ctx); err != nil {
 		t.Fatal(err)
 	}
 	defer m.Close(context.Background())
 	sh, err := functiontool.New(functiontool.Config{Name: "shell", Description: "fixture"}, func(c agent.Context, in struct{}) (map[string]any, error) {
-		return asynctask.Start(c, "shell", in, 0, nil, func(bg context.Context, capture *asynctask.Capture) (asynctask.Result, error) {
+		return asynctask.Start(c, "shell", in, asynctask.StartOptions{Background: true}, func(bg context.Context, capture *asynctask.Capture) (asynctask.Result, error) {
 			capture.Limit(4096)
 			capture.Started()
 			io.WriteString(capture.Writer(false), "READY-native")

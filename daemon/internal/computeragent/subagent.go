@@ -48,7 +48,6 @@ const (
 	finalizeSummaryTimeout   = 30 * time.Second
 	maxRecentStepRecords     = 30
 	maxTaskRunes             = 8000
-	maxSummaryBytes          = 32 << 10
 )
 
 const desktopInstruction = `你是 Tuka 桌面子代理，通过 computer_ctl 操控原生应用（控制器自动选路）。聚焦委派目标，单一动作连续五次无效时换有依据的方法或报告阻塞。
@@ -156,9 +155,12 @@ func NewTool(cfg ToolConfig) (adktool.Tool, error) {
 		Description: "Delegate native desktop app control (windows, UIA/AX trees, background screenshots, clicks, scrolling, typing) to an isolated background-first win-ctl/mac-ctl subagent. Use browser_agent for web tasks. Returns a concise summary and screenshot paths.",
 	}, func(ctx agent.Context, input struct {
 		ComputerAgentInput
-		Yield *int `json:"yield_time_ms,omitempty" jsonschema:"Omit for synchronous delegation; 0-60000 waits at most this many ms before returning a background task receipt, not success. Await dependencies."`
+		Background bool `json:"background,omitempty" jsonschema:"Optional: set true to start immediately in the background and return a task receipt. Otherwise waits up to 30s synchronously and promotes to a background task if still running."`
 	}) (map[string]any, error) {
-		if input.Yield == nil {
+		if !asynctask.CanStart(ctx) {
+			if input.Background {
+				return nil, asynctask.ErrDenied
+			}
 			out, err := svc.Run(ctx, input.ComputerAgentInput)
 			return asynctask.Encode(out), err
 		}
@@ -166,14 +168,19 @@ func NewTool(cfg ToolConfig) (adktool.Tool, error) {
 			return nil, fmt.Errorf("invalid delegation task")
 		}
 		d := subagentrun.Freeze(ctx, svc.model)
-		return asynctask.Start(ctx, ToolName, input, *input.Yield, nil, func(bg context.Context, c *asynctask.Capture) (asynctask.Result, error) {
+		turnOwnsSteer := hitl.TurnInterruptSteer(ctx)
+		return asynctask.Start(ctx, ToolName, input, asynctask.StartOptions{Background: input.Background}, func(bg context.Context, c *asynctask.Capture) (asynctask.Result, error) {
 			worker := *svc
-			worker.steer = nil
-			worker.onScreenshot = c.Screenshot
-			worker.onUsage = c.Usage
-			worker.onCompaction = nil
+			if turnOwnsSteer {
+				worker.steer = nil
+			}
+			events := subagentrun.LiveEvents{
+				Capture: c, OnProgress: svc.onProgress, OnScreenshot: svc.onScreenshot,
+				OnUsage: svc.onUsage, OnCompaction: svc.onCompaction,
+			}
 			worker.capture = c
-			worker.onProgress = func(_, _, _ string, step int, action string) { c.Progress(step, action) }
+			worker.onProgress, worker.onScreenshot = events.Progress, events.Screenshot
+			worker.onUsage, worker.onCompaction = events.Usage, events.Compaction
 			return d.Run(bg, worker.timeout, func(child agent.Context) (asynctask.Result, error) {
 				out, err := worker.Run(child, input.ComputerAgentInput)
 				return subagentrun.Export(out, out.Summary, out.StopReason, out.SubagentSessionID, out.Steps, out.Partial, err)
@@ -618,7 +625,7 @@ func (s *subagentService) Run(toolCtx agent.Context, input ComputerAgentInput) (
 			return nil, contextErr(ToolName, ctx.Err())
 		}
 		if s.steer != nil && !hitl.TurnInterruptSteer(toolCtx) {
-			allSteers, freshSteers := s.steer.ConsumeForInvocation(userID, parentSessionID, subSteerKey, ToolName)
+			allSteers, freshSteers := s.steer.ConsumeForInvocationUntil(userID, parentSessionID, subSteerKey, ToolName, s.capture.InlineDone())
 			if len(freshSteers) > 0 {
 				journal.Record("user_steer", map[string]any{"messages": freshSteers})
 				if err := journal.Input(ctx, "user_steer", freshSteers); err != nil {
@@ -821,7 +828,6 @@ func (s *subagentService) Run(toolCtx agent.Context, input ComputerAgentInput) (
 			}
 		}
 	}
-	summary = truncateUTF8(summary, maxSummaryBytes)
 
 	return ComputerAgentOutput{
 		Summary:           summary,

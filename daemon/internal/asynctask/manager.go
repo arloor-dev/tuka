@@ -9,31 +9,60 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/arloor/tuka/daemon/internal/hitl"
 	"github.com/google/uuid"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/session"
 )
 
+const DefaultSyncWait = 30 * time.Second
+
 type Manager struct {
 	Logger        *slog.Logger
+	SyncWait      time.Duration
+	LogRoot       string
 	mu            sync.Mutex
 	db            *sql.DB
 	sessions      session.Service
 	tasks         map[string]*task
 	signals       map[Owner]chan struct{}
-	pending       map[string]*task
-	nextPrune     time.Time
+	diskBytes     atomic.Int64
 	publish       func(string, string, View)
 	frozen, ready bool
 	jobs          sync.WaitGroup
 }
 
 func New(db *sql.DB, sessions session.Service, publish func(string, string, View)) *Manager {
-	return &Manager{Logger: slog.Default(), db: db, sessions: sessions, tasks: map[string]*task{}, pending: map[string]*task{}, signals: map[Owner]chan struct{}{}, publish: publish}
+	return &Manager{
+		Logger:   slog.Default(),
+		SyncWait: DefaultSyncWait,
+		db:       db,
+		sessions: sessions,
+		tasks:    map[string]*task{},
+		signals:  map[Owner]chan struct{}{},
+		publish:  publish,
+	}
+}
+
+func (m *Manager) syncWait() time.Duration {
+	if m.SyncWait > 0 {
+		return m.SyncWait
+	}
+	return DefaultSyncWait
+}
+
+func (m *Manager) logRoot() string {
+	if m.LogRoot != "" {
+		return m.LogRoot
+	}
+	return filepath.Join(os.TempDir(), "tuka-task-logs")
 }
 
 const slowTaskOperation = 250 * time.Millisecond
@@ -61,9 +90,6 @@ func (m *Manager) changed(t *task, event string) {
 		v := t.public()
 		v.Command = ""
 		v.WorkingDirectory = ""
-		for i := range v.Hits {
-			v.Hits[i].Preview = ""
-		}
 		m.publish(t.Owner.User, event, v)
 	}
 }
@@ -71,16 +97,10 @@ func (m *Manager) commit(t *task) error {
 	t.update()
 	err := m.save(t)
 	if err != nil {
-		t.Passive = true
 		t.Action = "storage_error"
 		if t.active() {
-			t.cancel()
+			t.cancel(err)
 		}
-	}
-	if err == nil && t.pending() {
-		m.pending[t.ID] = t
-	} else {
-		delete(m.pending, t.ID)
 	}
 	m.changed(t, "async_task_updated")
 	return err
@@ -92,17 +112,15 @@ func Encode(v any) map[string]any {
 	return result
 }
 
+type StartOptions struct {
+	Background bool
+}
+
 type Execute func(context.Context, *Capture) (Result, error)
 
-func Start(c agent.Context, tool string, input any, yield int, sub *Subscription, execute Execute) (map[string]any, error) {
+func Start(c agent.Context, tool string, input any, opts StartOptions, execute Execute) (map[string]any, error) {
 	r, err := Caller(c, true)
 	if err != nil {
-		return nil, err
-	}
-	if yield < 0 || yield > 60000 {
-		return nil, errors.New("yield_time_ms must be 0..60000")
-	}
-	if err = sub.Validate(); err != nil {
 		return nil, err
 	}
 	event, user := anchor(c, tool)
@@ -120,10 +138,46 @@ func Start(c agent.Context, tool string, input any, yield int, sub *Subscription
 	if tool == "shell" {
 		_ = json.Unmarshal(raw, &shellMeta)
 	}
-	rec := record{View: View{ID: uuid.NewString(), SessionID: r.Owner.Session, InvocationID: c.InvocationID(), CallID: c.FunctionCallID(), Tool: tool, Started: time.Now().UnixMilli(), Status: "reserved", Command: clip(shellMeta.Command, 8192), WorkingDirectory: clip(shellMeta.WorkingDirectory, 512)}, Owner: r.Owner, Lineage: FirstInput(c.WithICDelta(nil).Session().Events()), Origin: r.Origin, UserEvent: user, Anchor: event, Fingerprint: fmt.Sprintf("%x", sha256.Sum256(raw)), RunID: r.ID, Wakes: r.Wakes, Background: yield == 0}
-	return r.M.start(c, rec, time.Duration(yield)*time.Millisecond, sub, execute)
+	rec := record{
+		View: View{
+			ID:               uuid.NewString(),
+			SessionID:        r.Owner.Session,
+			InvocationID:     c.InvocationID(),
+			CallID:           c.FunctionCallID(),
+			Tool:             tool,
+			Started:          time.Now().UnixMilli(),
+			Status:           "reserved",
+			Command:          clip(shellMeta.Command, 8192),
+			WorkingDirectory: clip(shellMeta.WorkingDirectory, 512),
+		},
+		Owner:       r.Owner,
+		Lineage:     FirstInput(c.WithICDelta(nil).Session().Events()),
+		Origin:      r.Origin,
+		UserEvent:   user,
+		Anchor:      event,
+		Fingerprint: fmt.Sprintf("%x", sha256.Sum256(raw)),
+		RunID:       r.ID,
+		Background:  opts.Background,
+	}
+	return r.M.start(c, rec, opts.Background, execute)
 }
-func (m *Manager) start(parent context.Context, rec record, wait time.Duration, sub *Subscription, execute Execute) (map[string]any, error) {
+
+func (m *Manager) promoteLogs(t *task) {
+	if t.Tool != "shell" || t.capture == nil {
+		return
+	}
+	dir := filepath.Join(m.logRoot(), t.Owner.Session)
+	stdoutPath, stderrPath, err := t.capture.PromoteLogs(dir, t.ID)
+	if err != nil {
+		m.Logger.Warn("async task log file creation failed", "task_id", t.ID, "error", err)
+		return
+	}
+	t.StdoutPath = stdoutPath
+	t.StderrPath = stderrPath
+}
+
+func (m *Manager) start(parent context.Context, rec record, immediateBackground bool, execute Execute) (map[string]any, error) {
+	wait := m.syncWait()
 	deadline := time.Now().Add(wait)
 	m.lock("start")
 	defer m.mu.Unlock()
@@ -140,7 +194,6 @@ func (m *Manager) start(parent context.Context, rec record, wait time.Duration, 
 	if m.frozen || !m.ready || parent.Err() != nil {
 		return nil, errors.New("async execution unavailable")
 	}
-	var total, user, chat int
 	for _, t := range m.tasks {
 		if t.Owner == rec.Owner && t.Anchor == rec.Anchor && t.CallID == rec.CallID {
 			if t.Lineage != rec.Lineage {
@@ -149,58 +202,34 @@ func (m *Manager) start(parent context.Context, rec record, wait time.Duration, 
 			if t.Tool != rec.Tool || t.Fingerprint != rec.Fingerprint {
 				return nil, errors.New("conflicting task call")
 			}
-			if !t.Background && t.active() {
-				t.Background = true
-				if err := m.commit(t); err != nil {
-					return nil, err
-				}
-			}
-			if t.Background {
-				return t.receipt(), nil
-			}
-			if t.err != nil {
-				return t.Export, t.err
-			}
-			if t.Export == nil {
-				return nil, errors.New("task already executed")
-			}
-			return t.Export, nil
-		}
-		if t.active() {
-			total++
-			if t.Owner.User == rec.Owner.User {
-				user++
-				if t.Owner.Session == rec.Owner.Session {
-					chat++
-				}
-			}
+			return t.receipt("background_requested"), nil
 		}
 	}
-	if total >= 16 || user >= 8 || chat >= 4 {
-		return map[string]any{"error_code": "busy", "error": "background task capacity exhausted"}, nil
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	capture := &Capture{signal: make(chan struct{}, 1)}
-	if sub != nil {
-		capture.patterns = slices.Clone(sub.Matches)
-	}
+
+	ctx, cancel := context.WithCancelCause(context.Background())
+	capture := &Capture{signal: make(chan struct{}, 1), inlineDone: make(chan struct{}), diskBytes: &m.diskBytes}
 	t := &task{record: rec, cancel: cancel, capture: capture, done: make(chan struct{})}
-	if err := m.commit(t); err != nil {
-		cancel()
-		return nil, err
-	}
-	m.tasks[t.ID] = t
-	if !t.Background {
+	if immediateBackground {
+		close(capture.inlineDone)
+		t.Background = true
+		m.promoteLogs(t)
+		if err := m.commit(t); err != nil {
+			cancel(err)
+			t.closeLogs(capture)
+			m.removeTaskLogs(t)
+			return nil, err
+		}
+		m.tasks[t.ID] = t
+	} else {
 		t.waitingInline = true
 		defer func() {
 			t.waitingInline = false
-			if !t.active() && !t.Background {
-				// Return values have been captured. Only the dedup copy
-				// may now be evicted, even when the user's quota is full.
+			if !t.active() && t.Background {
 				m.prune()
 			}
 		}()
 	}
+
 	m.jobs.Add(1)
 	if ch := rec.Origin.Revoked; ch != nil {
 		go func() {
@@ -217,41 +246,84 @@ func (m *Manager) start(parent context.Context, rec record, wait time.Duration, 
 		}()
 	}
 	go m.worker(ctx, t, capture, execute)
+
+	if immediateBackground {
+		return t.receipt("background_requested"), nil
+	}
+
+	// Lazy promotion: wait up to SyncWait in memory without touching SQLite.
 	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
-	for !t.Background && t.active() && len(t.Hits) == 0 && time.Now().Before(deadline) && parent.Err() == nil {
-		ch := m.signal(t.Owner)
-		m.mu.Unlock()
-		select {
-		case <-ch:
-		case <-timer.C:
-		case <-parent.Done():
-		}
-		m.lock("start")
+	m.mu.Unlock()
+	select {
+	case <-t.done:
+	case <-timer.C:
+	case <-parent.Done():
 	}
-	if parent.Err() != nil && !t.Background && t.active() {
-		t.StopReason = "unconfirmed_receipt"
-		m.stop(t)
-		return nil, parent.Err()
-	}
-	if !t.Background && !t.active() {
+	close(capture.inlineDone)
+	m.lock("start")
+
+	if !t.active() {
 		return t.Export, t.err
 	}
-	if !t.Background {
-		t.Background = true
-		if err := m.commit(t); err != nil {
-			return nil, err
+	if parent.Err() != nil {
+		t.StopReason = "unconfirmed_receipt"
+		t.cancel(context.Cause(parent))
+		// Wait briefly so inline workers (e.g. steer-interrupted shell) can
+		// flush partial output before returning.
+		m.mu.Unlock()
+		select {
+		case <-t.done:
+		case <-time.After(2 * time.Second):
 		}
+		m.lock("start")
+		// The detached child cannot write to the parent turn's repair cache.
+		// Preserve its partial steps and screenshots even when ADK skips emit.
+		if !t.active() && t.Export["partial"] == true && errors.Is(context.Cause(parent), hitl.ErrSteerInterrupted) {
+			hitl.RecordTurnToolResult(parent, rec.CallID, t.Export)
+		}
+		if !t.active() && t.err != nil {
+			return t.Export, t.err
+		}
+		return nil, parent.Err()
 	}
-	return t.receipt(), nil
+
+	// Still running after SyncWait: promote to durable background task.
+	t.Background = true
+	if t.capture != nil {
+		t.capture.mu.Lock()
+		t.Stdout, t.Stderr = t.capture.streams[0].Total, t.capture.streams[1].Total
+		t.Step, t.Action = t.capture.step, t.capture.action
+		t.Usage = t.capture.usage
+		t.Shots = slices.Clone(t.capture.shots)
+		t.ScreenshotCount = len(t.Shots)
+		t.shotSeq = t.capture.shotSeq
+		if t.Status == "queued" && t.capture.started {
+			t.Status = "running"
+		}
+		t.capture.mu.Unlock()
+	}
+	m.promoteLogs(t)
+	if err := m.commit(t); err != nil {
+		t.cancel(err)
+		t.closeLogs(capture)
+		m.removeTaskLogs(t)
+		t.Background = false // the worker must not publish a rejected promotion
+		return nil, err
+	}
+	m.tasks[t.ID] = t
+	return t.receipt("timeout_30s"), nil
 }
+
 func (m *Manager) worker(ctx context.Context, t *task, c *Capture, execute Execute) {
 	defer m.jobs.Done()
-	defer t.cancel()
+	defer t.cancel(nil)
 	m.lock("worker")
 	if ctx.Err() == nil {
 		t.Status = "queued"
-		_ = m.commit(t)
+		if t.Background {
+			_ = m.commit(t)
+		}
 	}
 	m.mu.Unlock()
 	done := make(chan struct{})
@@ -296,13 +368,9 @@ func (m *Manager) worker(ctx context.Context, t *task, c *Capture, execute Execu
 			t.Status = "running"
 			transition = true
 		}
-		for _, h := range c.hits[len(t.Hits):] {
-			t.Hits = append(t.Hits, h)
-			t.notice("output_match", &h)
-			transition = true
-		}
 		if final {
 			t.Saved = c.streams
+			c.streams = [2]Buffer{} // A late pipe write must not mutate the saved rings.
 			t.capture = nil
 			if t.Background && c.dir != "" {
 				res.Summary = publicText(res.Summary, c.dir)
@@ -313,14 +381,17 @@ func (m *Manager) worker(ctx context.Context, t *task, c *Capture, execute Execu
 		}
 		c.mu.Unlock()
 		if !final {
-			if transition {
-				_ = m.commit(t)
-			} else if dirty {
-				m.changed(t, "async_task_output_available")
+			if t.Background {
+				if transition {
+					_ = m.commit(t)
+				} else if dirty {
+					m.changed(t, "async_task_output_available")
+				}
 			}
 			m.mu.Unlock()
 			continue
 		}
+		t.closeLogs(c)
 		t.Status = res.Status
 		t.Exit = res.Exit
 		t.Summary = clip(res.Summary, 512)
@@ -342,9 +413,6 @@ func (m *Manager) worker(ctx context.Context, t *task, c *Capture, execute Execu
 		if ctx.Err() != nil && t.Status != "interrupted" {
 			t.Status = "cancelled"
 		}
-		if t.Status == "cancelled" || t.Status == "interrupted" {
-			t.Passive = true
-		}
 		if t.Background && t.Tool == "shell" {
 			t.Export = nil
 		}
@@ -353,20 +421,21 @@ func (m *Manager) worker(ctx context.Context, t *task, c *Capture, execute Execu
 		}
 		t.Finished = time.Now().UnixMilli()
 		if t.Background {
-			t.notice("terminal", nil)
+			t.notice("terminal")
+			_ = m.commit(t)
 		} else {
 			t.Notices = nil
 			t.Saved = [2]Buffer{}
 		}
-		_ = m.commit(t)
 		close(t.done)
-		if !t.waitingInline || t.Background {
+		if t.Background && !t.waitingInline {
 			m.prune()
 		}
 		m.mu.Unlock()
 		return
 	}
 }
+
 func (m *Manager) Snapshot(o Owner) []View {
 	m.lock("Snapshot")
 	defer m.mu.Unlock()
@@ -408,18 +477,19 @@ func (m *Manager) Cancel(o Owner, id string) (View, error) {
 }
 func (m *Manager) stop(t *task) {
 	if t.active() && t.Status != "cancelling" {
-		t.Passive = true
 		if t.StopReason == "" {
 			t.StopReason = "cancelled"
 		}
 		t.Status = "cancelling"
-		t.cancel()
-		_ = m.commit(t)
+		t.cancel(context.Canceled)
+		if t.Background {
+			_ = m.commit(t)
+		}
 	}
 }
 func (r *Run) Wait(ctx context.Context, ids []string, all bool, timeout time.Duration) (map[string]any, error) {
-	if len(ids) < 1 || len(ids) > 8 || timeout < 0 || timeout > 120*time.Second {
-		return nil, errors.New("expected 1..8 tasks and 0..120 seconds")
+	if len(ids) < 1 || len(ids) > 8 || timeout < 0 || timeout > 300*time.Second {
+		return nil, errors.New("expected 1..8 tasks and 0..300 seconds")
 	}
 	seen := map[string]bool{}
 	for _, id := range ids {
@@ -434,7 +504,7 @@ func (r *Run) Wait(ctx context.Context, ids []string, all bool, timeout time.Dur
 	expired := false
 	for {
 		m.lock("Wait")
-		views := []View{}
+		payloads := make([]map[string]any, 0, len(ids))
 		notices := []string{}
 		finished := 0
 		stopping := false
@@ -444,7 +514,6 @@ func (r *Run) Wait(ctx context.Context, ids []string, all bool, timeout time.Dur
 				m.mu.Unlock()
 				return nil, ErrMissing
 			}
-			views = append(views, t.public())
 			if !t.active() {
 				finished++
 			}
@@ -456,8 +525,16 @@ func (r *Run) Wait(ctx context.Context, ids []string, all bool, timeout time.Dur
 			}
 		}
 		if expired || finished == len(ids) || !all && (finished > 0 || len(notices) > 0 || stopping) {
+			for _, id := range ids {
+				t := m.tasks[id]
+				if t.active() {
+					payloads = append(payloads, t.modelPayload(1024, 1024))
+				} else {
+					payloads = append(payloads, t.modelPayload(4096, 2048))
+				}
+			}
 			m.mu.Unlock()
-			return map[string]any{"tasks": views, "notice_ids": notices, "timed_out": expired}, nil
+			return map[string]any{"tasks": payloads, "notice_ids": notices, "timed_out": expired}, nil
 		}
 		ch := m.signal(r.Owner)
 		m.mu.Unlock()

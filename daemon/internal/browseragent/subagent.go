@@ -47,7 +47,6 @@ const (
 	finalizeSummaryTimeout   = 30 * time.Second
 	maxRecentStepRecords     = 30
 	maxTaskRunes             = 8000
-	maxSummaryBytes          = 32 << 10
 )
 
 const browserSubagentInstruction = `你是 Tuka 的独立浏览器子代理，通过 agent_browser 操作本地浏览器并将精炼事实回报主代理（中间快照与操作上下文隔离）。
@@ -174,9 +173,12 @@ func NewTool(cfg ToolConfig) (adktool.Tool, error) {
 		Description: "Delegate browser automation (live pages, JS-rendered content, forms, authenticated browsing, frontend debugging, screenshots) to an isolated agent-browser subagent. Returns a concise summary, metadata, and screenshot paths.",
 	}, func(ctx agent.Context, input struct {
 		BrowserAgentInput
-		Yield *int `json:"yield_time_ms,omitempty" jsonschema:"Omit for synchronous delegation; 0-60000 waits at most this many ms before returning a background task receipt, not success. Await dependencies."`
+		Background bool `json:"background,omitempty" jsonschema:"Optional: set true to start immediately in the background and return a task receipt. Otherwise waits up to 30s synchronously and promotes to a background task if still running."`
 	}) (map[string]any, error) {
-		if input.Yield == nil {
+		if !asynctask.CanStart(ctx) {
+			if input.Background {
+				return nil, asynctask.ErrDenied
+			}
 			out, err := svc.Run(ctx, input.BrowserAgentInput)
 			return asynctask.Encode(out), err
 		}
@@ -184,14 +186,19 @@ func NewTool(cfg ToolConfig) (adktool.Tool, error) {
 			return nil, fmt.Errorf("invalid delegation task")
 		}
 		d := subagentrun.Freeze(ctx, svc.model)
-		return asynctask.Start(ctx, ToolName, input, *input.Yield, nil, func(bg context.Context, c *asynctask.Capture) (asynctask.Result, error) {
+		turnOwnsSteer := hitl.TurnInterruptSteer(ctx)
+		return asynctask.Start(ctx, ToolName, input, asynctask.StartOptions{Background: input.Background}, func(bg context.Context, c *asynctask.Capture) (asynctask.Result, error) {
 			worker := *svc
-			worker.steer = nil
-			worker.onScreenshot = c.Screenshot
-			worker.onUsage = c.Usage
-			worker.onCompaction = nil
+			if turnOwnsSteer {
+				worker.steer = nil
+			}
+			events := subagentrun.LiveEvents{
+				Capture: c, OnProgress: svc.onProgress, OnScreenshot: svc.onScreenshot,
+				OnUsage: svc.onUsage, OnCompaction: svc.onCompaction,
+			}
 			worker.capture = c
-			worker.onProgress = func(_, _, _ string, step int, action string) { c.Progress(step, action) }
+			worker.onProgress, worker.onScreenshot = events.Progress, events.Screenshot
+			worker.onUsage, worker.onCompaction = events.Usage, events.Compaction
 			return d.Run(bg, worker.timeout, func(child agent.Context) (asynctask.Result, error) {
 				out, err := worker.Run(child, input.BrowserAgentInput)
 				return subagentrun.Export(out, out.Summary, out.StopReason, out.SubagentSessionID, out.Steps, out.Partial, err)
@@ -742,7 +749,7 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 			return nil, contextErr(ToolName, ctx.Err())
 		}
 		if s.steer != nil && !hitl.TurnInterruptSteer(toolCtx) {
-			allSteers, freshSteers := s.steer.ConsumeForInvocation(userID, parentSessionID, subSteerKey, ToolName)
+			allSteers, freshSteers := s.steer.ConsumeForInvocationUntil(userID, parentSessionID, subSteerKey, ToolName, s.capture.InlineDone())
 			if len(freshSteers) > 0 {
 				if err := journal.Input(ctx, "user_steer", freshSteers); err != nil {
 					return nil, err
@@ -957,7 +964,6 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 			}
 		}
 	}
-	summary = truncateUTF8(summary, maxSummaryBytes)
 
 	closed := false
 	if input.CloseAfter && !partial {

@@ -203,9 +203,6 @@ type ModelRuntime struct {
 }
 
 type Server struct {
-	autoMu               sync.Mutex
-	inputs               map[asynctask.Owner]int
-	automatic            map[asynctask.Owner]*autoRun
 	questionWake         chan struct{}
 	writes               sync.RWMutex
 	bootID, instanceID   string
@@ -1000,9 +997,6 @@ func (s *Server) patchSessionNavigation(w http.ResponseWriter, request *http.Req
 		s.internalError(w, "update session navigation", err)
 		return
 	}
-	if patch.Archived != nil && *patch.Archived && s.cfg.Async != nil {
-		s.cfg.Async.Passive(s.asyncOwner(user, id), "")
-	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -1346,7 +1340,7 @@ func (s *Server) deleteSession(w http.ResponseWriter, request *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "会话不存在")
 		return
 	}
-	release, acquired := s.acquireForeground(request.Context(), userID, sessionID)
+	release, acquired := s.turns.tryAcquire(userID, sessionID)
 	if !acquired {
 		writeError(w, http.StatusConflict, "session_busy", "会话正在处理另一项请求")
 		return
@@ -1640,6 +1634,8 @@ func (s *Server) cancelRun(w http.ResponseWriter, request *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+const interruptedToolCleanupTimeout = 10 * time.Second
+
 // closeInterruptedToolCalls must run while this request holds the session's run
 // reservation. Failure only leaves ADK to drop the open calls per prompt.
 func (s *Server) closeInterruptedToolCalls(ctx context.Context, userID, sessionID string) {
@@ -1744,7 +1740,7 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 		}
 	}
 	defer publishFinish()
-	release, acquired := s.acquireForeground(request.Context(), userID, sessionID)
+	release, acquired := s.turns.tryAcquire(userID, sessionID)
 	if !acquired {
 		writeError(w, http.StatusConflict, "session_busy", "会话正在处理另一条消息")
 		return
@@ -2186,16 +2182,13 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 	runContext = hitl.WithOrigin(runContext, hitl.Origin{AsyncLease: lease.ref, Async: input.Async && reducedSource == "", Remote: AuthScopeFromContext(request.Context()) == ScopeRemoteClient, Channel: "desktop", Provider: selectedModel, Model: turnChoice.ID, Thinking: string(turnChoice.ThinkingLevel), Plan: planMode, LocalAdmin: s.allowWorkPaths(request.Context(), userID), LocalMCP: reducedSource == "" && s.canUseMCP(request, userID)})
 	if m := s.cfg.Async; m != nil && reducedSource == "" {
 		h, _ := hitl.TurnOrigin(runContext)
-		origin := asynctask.Origin{Provider: selectedModel, Model: h.Model, Thinking: h.Thinking, LocalAdmin: h.LocalAdmin, LocalMCP: h.LocalMCP, Roots: roots, Remote: h.Remote}
+		origin := asynctask.Origin{Remote: h.Remote}
 		if origin.Remote {
 			origin.Revoked, origin.Lease = lease.done, lease.ref
 		}
 		var ar *asynctask.Run
 		runContext, ar = m.Bind(runContext, s.asyncOwner(userID, sessionID), origin, input.Async, planMode)
 		defer func() {
-			if runFinishStatus == "error" {
-				m.Passive(ar.Owner, "")
-			}
 			ar.Finish(runContext.Err() != nil)
 		}()
 	}

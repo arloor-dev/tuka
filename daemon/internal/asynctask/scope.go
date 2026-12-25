@@ -65,6 +65,8 @@ func ForkEvent(parent session.Session, childID, first string, e *session.Event) 
 		delete(copy.CustomMetadata, metadata)
 		delete(copy.CustomMetadata, "tasks")
 		delete(copy.CustomMetadata, "checkpoint")
+		delete(copy.CustomMetadata, "reminded_tasks")
+		delete(copy.CustomMetadata, "reminded_input")
 	}
 	return &copy
 }

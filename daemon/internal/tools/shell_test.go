@@ -5,7 +5,6 @@ import (
 	"errors"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
@@ -518,36 +517,6 @@ func TestShellConcurrencyHardLimits(t *testing.T) {
 		MaxConcurrent:    26,
 	}); err == nil {
 		t.Fatal("NewShellService with MaxConcurrent=26 unexpectedly succeeded")
-	}
-}
-
-func TestShellCommandPassesPerUserAllowedDirectories(t *testing.T) {
-	workspace := t.TempDir()
-	denied := t.TempDir()
-	userDirectory := filepath.Join(denied, "users", "u1")
-	service, err := NewShellService(ShellServiceConfig{
-		WorkingDirectory:  workspace,
-		SandboxExecutable: os.Args[0],
-		DeniedDirectories: []string{denied},
-		AllowedDirectoriesForUser: func(userID string) []string {
-			if userID == "alice@example.com" {
-				return []string{userDirectory}
-			}
-			return nil
-		},
-	})
-	if err != nil {
-		t.Fatalf("NewShellService: %v", err)
-	}
-
-	withAllow := service.command("true", workspace, nil, service.allowedDirectories("alice@example.com"))
-	joined := strings.Join(withAllow.Args, " ")
-	if !strings.Contains(joined, "--allow-dir "+userDirectory) {
-		t.Fatalf("sandbox arguments missing --allow-dir: %q", joined)
-	}
-	withoutAllow := service.command("true", workspace, nil, service.allowedDirectories("bob@example.com"))
-	if strings.Contains(strings.Join(withoutAllow.Args, " "), "--allow-dir") {
-		t.Fatalf("unexpected --allow-dir for another user: %q", withoutAllow.Args)
 	}
 }
 

@@ -33,7 +33,7 @@ func (c *Capture) BindJournal(dir string) {
 }
 
 // Child models may echo journal paths in their natural-language summary.
-// Keep the opaque references in task_output as the only exported locations.
+// Keep the opaque references in await_task / Background tool data as the only exported locations.
 func publicText(text, dir string) string {
 	if dir == "" {
 		return text

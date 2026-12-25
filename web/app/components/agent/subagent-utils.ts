@@ -139,6 +139,13 @@ function readStr(obj: Record<string, unknown> | null, key: string): string {
   return typeof val === "string" ? val.trim() : "";
 }
 
+export function backgroundTaskId(result: unknown): string {
+  const obj = asObj(result);
+  return obj?.notification === "automatic" || (obj?.background === true && obj.completed === false)
+    ? readStr(obj, "task_id")
+    : "";
+}
+
 function readNum(obj: Record<string, unknown> | null, key: string): number | null {
   if (!obj) return null;
   const val = obj[key];
@@ -544,7 +551,8 @@ export function platformDisplayName(raw: string): string {
 export function buildSubagentExecutionView(
   execution: SubagentExecutionLike,
   liveSteps: Map<number, SubagentStep> | undefined,
-  sessionRunning: boolean
+  sessionRunning: boolean,
+  taskLabels?: Record<string, string>
 ): SubagentExecutionView {
   const toolName = execution.call?.name || execution.result?.name || "browser_agent";
   const isComputer = toolName === "computer_agent";
@@ -575,7 +583,8 @@ export function buildSubagentExecutionView(
   const isError = !interrupted && Boolean(errorText);
   const isPartial = resObj?.partial === true;
 
-  const status: SubagentStatus = resObj?.notification === "automatic" ? "submitted" : !done
+  const taskId = backgroundTaskId(resObj);
+  const status: SubagentStatus = taskId ? "submitted" : !done
     ? "running"
     : interrupted
       ? "interrupted"
@@ -584,7 +593,7 @@ export function buildSubagentExecutionView(
         : isPartial
           ? "partial"
           : "completed";
-  const statusLabel = status === "submitted" ? `已提交后台 ${readStr(resObj, "task_id").slice(0,6)}` :
+  const statusLabel = status === "submitted" ? `${taskLabels?.[taskId] ?? "已提交后台"} ${taskId.slice(0,6)}` :
     status === "running"
       ? "运行中"
       : status === "interrupted"
