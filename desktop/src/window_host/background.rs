@@ -157,6 +157,9 @@ impl Activity {
             "run_started" if !sid.is_empty() => {
                 self.runs.insert(sid.to_owned());
             }
+            "run_finished" if payload["status"] == "waiting_for_user" => {
+                self.runs.remove(sid);
+            }
             "run_finished" | "session_deleted" => {
                 self.runs.remove(sid);
                 self.questions.remove(sid);
@@ -301,6 +304,8 @@ mod tests {
                 now,
             );
         }
+        state.apply(&event("run_finished", json!({"sessionId":"s", "status":"waiting_for_user"})), now);
+        assert_eq!(state.questions.get("s").map(String::as_str), Some("new"));
         state.apply(
             &event(
                 "user_question_resolved",

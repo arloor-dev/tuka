@@ -181,6 +181,7 @@ export const headers: HeadersFunction = ({ loaderHeaders }) => loaderHeaders;
 import {
   AgentConversationTimeline,
   AgentModelLogo,
+  SessionActivityLabel,
   EMPTY_SESSION_TITLE,
   ImageViewer,
   SESSION_PAGE_SIZE,
@@ -295,12 +296,21 @@ export default function AgentPage() {
     new Map<string, { catalog: TukaModelCatalog; expiresAt: number }>()
   );
   const modelCatalogAbortRef = useRef<AbortController | null>(null);
-  const [pendingQuestion, setPendingQuestion] =
-    useState<TukaPendingQuestion | null>(null);
-  const pendingQuestionRef = useRef(pendingQuestion);
-  const updatePendingQuestion = useCallback((question: TukaPendingQuestion | null) => {
-    pendingQuestionRef.current = question;
-    setPendingQuestion(question);
+  const [pendingBySession, setPendingBySession] = useState(() => new Map<string, TukaPendingQuestion>());
+  const pendingBySessionRef = useRef(pendingBySession);
+  const questionRevision = useRef(0);
+  const questionFetchSeq = useRef(0);
+  const updatePendingQuestion = useCallback((question: TukaPendingQuestion | null, sid = question?.sessionId, expectedId?: string) => {
+    if (!sid) return;
+    const current = pendingBySessionRef.current;
+    // Even a resolution missing locally can invalidate an in-flight snapshot.
+    if (question || expectedId || current.has(sid)) questionRevision.current++;
+    const previous = current.get(sid);
+    if (!question && (!previous || (expectedId && previous.requestId !== expectedId))) return;
+    const next = new Map(current);
+    if (question) next.set(sid, question); else next.delete(sid);
+    pendingBySessionRef.current = next;
+    setPendingBySession(next);
   }, []);
   const [earlyToolResultsBySession, setEarlyToolResultsBySession] = useState(
     () => new Map<string, EarlyToolResult[]>()
@@ -389,6 +399,7 @@ export default function AgentPage() {
   const initialDraftKeyRef = useRef(makeDraftKey());
   const [sessions, setSessions] = useState<ChatSession[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const pendingQuestion = pendingBySession.get(activeSessionId ?? "") ?? null;
   const [events, setEvents] = useState<AgentEvent[]>([]);
   const [canCompact, setCanCompact] = useState<boolean>();
   const [compacting, setCompacting] = useState(false);
@@ -1383,40 +1394,36 @@ export default function AgentPage() {
 
   const refreshPendingQuestions = useCallback(async (sessionId?: string | null) => {
     const targetSessionId = sessionId ?? activeSessionIdRef.current;
-    if (!targetSessionId) {
-      updatePendingQuestion(null);
-      return null;
-    }
     const epoch = targetEpochRef.current;
+    const seq = ++questionFetchSeq.current;
     try {
-      const response = await tukaFetch(
-        activeTargetRef.current,
-        `questions?sessionId=${encodeURIComponent(targetSessionId)}`,
-        { headers: { Accept: "application/json" } }
-      );
-      if (!response.ok) return null;
-      const payload = (await response.json().catch(() => null)) as
-        | { questions?: unknown[] }
-        | null;
-      const list = Array.isArray(payload?.questions) ? payload.questions : [];
-      const first =
-        list
-          .map((item) => normalizePendingQuestion(item))
-          .find((item) => item && item.sessionId === targetSessionId) ?? null;
-      if (epoch !== targetEpochRef.current) return null;
-      if (activeSessionIdRef.current === targetSessionId) {
-        updatePendingQuestion(first);
+      // The same per-instance snapshot serves the drawer and the open card.
+      for (;;) {
+        const revision = questionRevision.current;
+        const response = await tukaFetch(activeTargetRef.current, "questions", { headers: { Accept: "application/json" } });
+        if (!response.ok) return null;
+        const payload = await response.json();
+        if (epoch !== targetEpochRef.current || !Array.isArray(payload?.questions)) return null;
+        if (seq !== questionFetchSeq.current) return pendingBySessionRef.current.get(targetSessionId ?? "") ?? null;
+        if (revision !== questionRevision.current) continue;
+        const next = new Map<string, TukaPendingQuestion>();
+        for (const raw of payload.questions) {
+          const q = normalizePendingQuestion(raw);
+          if (q) next.set(q.sessionId, q);
+        }
+        pendingBySessionRef.current = next;
+        setPendingBySession(next);
+        return next.get(targetSessionId ?? "") ?? null;
       }
-      return first;
     } catch {
       // Non-fatal; global SSE and session detail also deliver pending questions.
       return null;
     }
-  }, [updatePendingQuestion]);
+  }, []);
 
   const submitPendingQuestion = useCallback(
     async (answers: TukaQuestionAnswer[]) => {
-      const question = pendingQuestionRef.current;
+      const question = pendingBySessionRef.current.get(activeSessionIdRef.current ?? "");
       if (!question || submittingQuestionRef.current) return false;
       submittingQuestionRef.current = true;
       setSubmittingQuestion(true);
@@ -1445,10 +1452,7 @@ export default function AgentPage() {
           name: "ask_user",
           result: { status: "answered", answers },
         }]);
-        if (pendingQuestionRef.current?.requestId === question.requestId &&
-            pendingQuestionRef.current.sessionId === question.sessionId) {
-          updatePendingQuestion(null);
-        }
+        updatePendingQuestion(null, question.sessionId, question.requestId);
         return true;
       } catch (error) {
         setQuestionError(
@@ -1467,13 +1471,13 @@ export default function AgentPage() {
     async (sessionId: string, text: string): Promise<"no_question" | "answered" | "failed"> => {
       const trimmed = text.trim();
       if (!trimmed) return "no_question";
-      let pending = pendingQuestionRef.current;
+      let pending = pendingBySessionRef.current.get(sessionId) ?? null;
       if (!pending || pending.sessionId !== sessionId) {
         pending = await refreshPendingQuestions(sessionId);
       }
       const item = pending?.questions[0];
       if (pending?.sessionId !== sessionId || !item) return "no_question";
-      if (pendingQuestionRef.current !== pending) return "failed";
+      if (activeSessionIdRef.current !== sessionId || pendingBySessionRef.current.get(sessionId) !== pending) return "failed";
       const answered = await submitPendingQuestion([{
         questionId: item.id,
         question: item.question,
@@ -1486,7 +1490,7 @@ export default function AgentPage() {
   );
 
   const dismissPendingQuestion = useCallback(async () => {
-    const question = pendingQuestionRef.current;
+    const question = pendingBySessionRef.current.get(activeSessionIdRef.current ?? "");
     if (!question || submittingQuestionRef.current) return;
     submittingQuestionRef.current = true;
     setSubmittingQuestion(true);
@@ -1515,10 +1519,7 @@ export default function AgentPage() {
         name: "ask_user",
         result: { status: "dismissed", note: "用户跳过" },
       }]);
-      if (pendingQuestionRef.current?.requestId === question.requestId &&
-          pendingQuestionRef.current.sessionId === question.sessionId) {
-        updatePendingQuestion(null);
-      }
+      updatePendingQuestion(null, question.sessionId, question.requestId);
     } catch (error) {
       setQuestionError(
         error instanceof Error ? error.message : "跳过失败，请重试。"
@@ -1835,7 +1836,8 @@ export default function AgentPage() {
           ? readStoredProjectName(activeTarget.id)
           : "",
       });
-      updatePendingQuestion(null);
+      pendingBySessionRef.current = new Map();
+      setPendingBySession(pendingBySessionRef.current);
       setQuestionError(null);
       setPendingImages([]);
       setPendingFiles([]);
@@ -2091,9 +2093,9 @@ export default function AgentPage() {
                 if (sessionId && item) updateEarlyToolResults(sessionId, [item]);
               } else if (event.type === "user_question_requested") {
                 const q = normalizePendingQuestion(event.payload);
-                if (q && q.sessionId === activeSessionIdRef.current) {
+                if (q) {
                   updatePendingQuestion(q);
-                  setQuestionError(null);
+                  if (q.sessionId === activeSessionIdRef.current) setQuestionError(null);
                 }
               } else if (event.type === "user_question_resolved") {
                 const rec = asRecord(event.payload);
@@ -2112,11 +2114,9 @@ export default function AgentPage() {
                     result: { status: firstString(rec, ["status"]) || "answered" },
                   }], true);
                 }
-                const current = pendingQuestionRef.current;
-                if (current && (!resolvedSid || current.sessionId === resolvedSid) &&
-                    (resolvedReqId ? current.requestId === resolvedReqId : resolvedSid)) {
-                  updatePendingQuestion(null);
-                }
+                if (resolvedSid && resolvedReqId) updatePendingQuestion(null, resolvedSid, resolvedReqId);
+              } else if (event.type === "session_deleted") {
+                updatePendingQuestion(null, firstString(asRecord(event.payload), ["sessionId", "session_id"]));
               } else if (
                 event.type === "browser_agent_progress" ||
                 event.type === "computer_agent_progress"
@@ -2226,6 +2226,8 @@ export default function AgentPage() {
                     mergeSessionRunStates(current, [{ id: sid, running: started }])
                   );
                   if (!started) updateEarlyToolResults(sid, null);
+                  const reason = firstString(asRecord(asRecord(event.payload)?.error), ["message"]);
+                  if (!started && reason) updateConversationView(sessionKey(sid), (view) => ({ ...view, error: reason }));
                 }
                 void loadSessions(true);
                 if (started && sid && activeSessionIdRef.current === sid) {
@@ -2320,10 +2322,8 @@ export default function AgentPage() {
                 if (reconnecting) {
                   void loadSessions(true);
                   void refreshModels(activeTargetRef.current, expectedEpoch);
-                  if (activeSessionIdRef.current) {
-                    void refreshPendingQuestions(activeSessionIdRef.current);
-                  }
                 }
+                void refreshPendingQuestions(activeSessionIdRef.current);
                 hadConnectedOnce = true;
               },
             },
@@ -2784,7 +2784,7 @@ export default function AgentPage() {
             if (controller.signal.aborted) return;
             updateEarlyToolResults(sessionId, detail.running ? detail.earlyToolResults : null);
             if (activeSessionIdRef.current === sessionId) {
-              updatePendingQuestion(detail.pendingQuestion);
+              updatePendingQuestion(detail.pendingQuestion, sessionId);
             }
             const replayFromStart = cursor === 0;
             cursor = detail.nextCursor;
@@ -2819,7 +2819,7 @@ export default function AgentPage() {
               if (activeSessionIdRef.current === sessionId) syncSessionChatModelFromDetail(key, finalDetail);
               updateEarlyToolResults(sessionId, finalDetail.running ? finalDetail.earlyToolResults : null);
               if (activeSessionIdRef.current === sessionId) {
-                updatePendingQuestion(finalDetail.pendingQuestion);
+                updatePendingQuestion(finalDetail.pendingQuestion, sessionId);
               }
               updateConversationView(key, (current) => ({
                 ...current,
@@ -2829,7 +2829,7 @@ export default function AgentPage() {
                 imageDimensions: finalDetail.imageDimensions,
                 running: finalDetail.running,
                 shareUrl: finalDetail.shareUrl,
-                error: !finalDetail.running && detail.error ? detail.error : null,
+                error: finalDetail.lastRunError ?? (!finalDetail.running && detail.error ? detail.error : null),
                 announcement: finalDetail.running ? "AI 仍在后台生成回答" : "",
               }));
               setSessionRunning(sessionId, finalDetail.running);
@@ -2843,7 +2843,7 @@ export default function AgentPage() {
                 );
               }
               if (!finalDetail.running) {
-                drainQueuedMessagesRef.current(key);
+                if (!finalDetail.questionContinuationStatus && !finalDetail.pendingQuestion && !finalDetail.lastRunError) drainQueuedMessagesRef.current(key);
                 break;
               }
               cursor = 0;
@@ -2959,7 +2959,6 @@ export default function AgentPage() {
     activeSessionIdRef.current = null;
     setActiveSessionId(null);
     setPlanMode(false);
-    updatePendingQuestion(null);
     setQuestionError(null);
     applyActiveView(view);
     setConversationLoading(false);
@@ -3130,7 +3129,6 @@ export default function AgentPage() {
       const key = sessionKey(sessionId);
       activeConversationKeyRef.current = key;
       activeSessionIdRef.current = sessionId;
-      updatePendingQuestion(null);
       setQuestionError(null);
       pendingExternalRunSessionIdRef.current = null;
       setActiveSessionId(sessionId);
@@ -3231,7 +3229,7 @@ export default function AgentPage() {
           applySelectedProject(detail.session.projectId || "");
         }
         if (activeSessionIdRef.current === sessionId) {
-          updatePendingQuestion(detail.pendingQuestion);
+          updatePendingQuestion(detail.pendingQuestion, sessionId);
           setQuestionError(null);
         }
         const currentView =
@@ -3258,7 +3256,7 @@ export default function AgentPage() {
           imageDimensions: detail.imageDimensions,
           running: detail.running,
           shareUrl: detail.shareUrl,
-          error: null,
+          error: detail.lastRunError ?? null,
           announcement: detail.running ? "AI 仍在后台生成回答" : "",
         }));
         setSessionRunning(sessionId, detail.running);
@@ -3764,6 +3762,7 @@ export default function AgentPage() {
       runsRef.current.set(initialKey, run);
       let streamAccepted = false;
       let completedSuccessfully = false;
+      let waitingForUser = false;
       let needsRecovery = false;
       let modelRejected = false;
       let modelSwitchError: {
@@ -3791,7 +3790,10 @@ export default function AgentPage() {
         let streamReportedError = false;
         await consumeEventStream(response, (packet) => {
           if (runsRef.current.get(run.key) !== run) return;
-          if (packet.type === "done") completed = true;
+          if (packet.type === "done") {
+            completed = true;
+            waitingForUser = asRecord(packet.data)?.status === "waiting_for_user";
+          }
           if (packet.type === "error") {
             streamReportedError = true;
             const rec = asRecord(packet.data);
@@ -3977,7 +3979,7 @@ export default function AgentPage() {
           updateConversationView(run.key, (current) => ({
             ...current,
             running: needsRecovery,
-            announcement: completedSuccessfully
+            announcement: waitingForUser ? "等待你的回复" : completedSuccessfully
               ? "AI 回答已完成"
               : needsRecovery
               ? "AI 仍在后台生成回答"
@@ -3985,7 +3987,7 @@ export default function AgentPage() {
           }));
           setSessionRunning(run.sessionId, needsRecovery);
           void loadSessions(true);
-          if (needsRecovery && run.sessionId) {
+          if ((needsRecovery || waitingForUser) && run.sessionId) {
             void recoverConversation(run.sessionId, run.key);
           } else if (!modelRejected) {
             window.setTimeout(
@@ -4280,7 +4282,7 @@ export default function AgentPage() {
           parseWorkCommand(message) === null &&
           images.length === 0 &&
           files.length === 0 &&
-          (pendingQuestionRef.current?.sessionId === sessionId ||
+          (pendingBySessionRef.current.has(sessionId) ||
             Array.from(buildToolExecutionIndex(view.events, earlyToolResultsBySession.get(sessionId)).byCallLocation.values())
               .some((execution) => execution.call?.name === "ask_user" && execution.result === null))
         ) {
@@ -5005,7 +5007,7 @@ export default function AgentPage() {
                     key={session.id}
                     className={`agent-session-row ${
                       activeSessionId === session.id ? "is-active" : ""
-                    } ${runningSessionIds.has(session.id) ? "is-running" : ""}${
+                    } ${pendingBySession.has(session.id) ? "is-waiting" : runningSessionIds.has(session.id) ? "is-running" : ""}${
                       session.starred ? " is-starred" : ""
                     }`}
                   >
@@ -5067,9 +5069,7 @@ export default function AgentPage() {
                               <span>
                                 {projectDisplayName(projects, session.projectId)}
                               </span>
-                              {runningSessionIds.has(session.id) ? (
-                                <small>正在生成…</small>
-                              ) : null}
+                              <SessionActivityLabel waiting={pendingBySession.has(session.id)} running={runningSessionIds.has(session.id)} />
                             </span>
                           </span>
                           <time>{formatSessionTime(session.updatedAt)}</time>

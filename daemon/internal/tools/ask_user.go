@@ -106,11 +106,52 @@ func executeAskUser(ctx agent.Context, broker *hitl.Broker, input AskUserInput) 
 		Questions:    questions,
 	}
 
-	res, err := broker.Ask(ctx, pending)
+	var res hitl.Resolution
+	if origin, ok := hitl.TurnOrigin(ctx); ok && broker.Store != nil && hitl.ModeFromContext(ctx) != hitl.ModeNonInteractive {
+		if c := ctx.ToolConfirmation(); c != nil {
+			r, ok := hitl.Resume(ctx)
+			payload, _ := c.Payload.(map[string]any)
+			if !ok || !c.Confirmed || payload["type"] != hitl.ReceiptVersion || payload["requestId"] != r.RequestID || r.SessionID != pending.SessionID || r.UserID != pending.UserID || r.InvocationID != pending.InvocationID || r.CallID != callID {
+				return AskUserOutput{}, fmt.Errorf("invalid question continuation")
+			}
+			stored, err := broker.Store.Lookup(ctx, r.UserID, r.SessionID, r.RequestID)
+			if err != nil {
+				return AskUserOutput{}, err
+			}
+			if stored.Phase != hitl.Resuming || stored.ConfirmationID != r.ConfirmationID {
+				return AskUserOutput{}, fmt.Errorf("question is no longer resumable")
+			}
+			res = stored.Resolution
+		} else {
+			anchor, early, err := broker.Store.Anchor(ctx, pending)
+			if err != nil {
+				return AskUserOutput{}, err
+			}
+			r, err := broker.Store.Create(ctx, pending, origin, anchor, early)
+			if err != nil {
+				return AskUserOutput{}, err
+			}
+			if err = ctx.RequestConfirmation("Answer the pending question", map[string]any{"type": hitl.ReceiptVersion, "requestId": r.RequestID}); err != nil {
+				_ = broker.Store.Transition(ctx, r, hitl.StatusCancelled, "confirmation_failed")
+				return AskUserOutput{}, err
+			}
+			if early {
+				broker.NotifyRequested(r.PendingQuestion)
+			}
+			return AskUserOutput{Status: hitl.WaitingForUser}, nil
+		}
+	} else {
+		res, err = broker.Ask(ctx, pending)
+	}
 	if err != nil {
 		return AskUserOutput{}, contextToolError(AskUserToolName, err)
 	}
 
+	return QuestionOutput(res), nil
+}
+
+// QuestionOutput keeps early UI receipts and the eventual model response identical.
+func QuestionOutput(res hitl.Resolution) AskUserOutput {
 	out := AskUserOutput{
 		Status: res.Status,
 		Note:   res.Reason,
@@ -126,7 +167,7 @@ func executeAskUser(ctx agent.Context, broker *hitl.Broker, input AskUserInput) 
 			})
 		}
 	}
-	return out, nil
+	return out
 }
 
 func validateAskUserInput(input AskUserInput) ([]hitl.QuestionItem, error) {

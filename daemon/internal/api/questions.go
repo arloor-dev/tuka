@@ -83,6 +83,8 @@ func (s *Server) answerQuestion(w http.ResponseWriter, request *http.Request) {
 		switch {
 		case errors.Is(err, hitl.ErrNotFound):
 			writeError(w, http.StatusNotFound, "not_found", "该提问已失效或已回答")
+		case errors.Is(err, hitl.ErrAnswerConflict):
+			writeError(w, 409, "answer_conflict", "此题已有不同答复")
 		case errors.Is(err, hitl.ErrInvalidAnswer):
 			writeError(w, http.StatusBadRequest, "invalid_argument", "请至少填写或选择一项回答")
 		default:

@@ -109,6 +109,7 @@ data class AgentUiState(
     val starredOnly: Boolean = false,
     /** 本端流式生成或后台恢复的会话，不受列表快照覆盖。 */
     val runningSessionIds: Set<String> = emptySet(),
+    val waitingSessionIds: Set<String> = emptySet(),
     /** 列表和全局 SSE 提供的运行状态，不为未打开的会话创建详情或同步任务。 */
     val remoteRunningSessionIds: Set<String> = emptySet(),
     val defaultModel: String = AGENT_MODEL_DEEPSEEK,
@@ -358,6 +359,8 @@ class AgentViewModel(
     private var lastAppliedHealthKey: String? = null
     private var lastAppliedHealthState: TukaConnectionState? = null
     private var lastAppliedHealthCheckedAtMs: Long? = null
+    private var questionFetchGeneration = 0L
+    private var questionRevision = 0L
     private var sessionListGeneration = 0L
     private var sessionListCursor: String? = null
     private var sessionsLoadedSignature: String? = null
@@ -669,6 +672,7 @@ class AgentViewModel(
                 backgroundSyncing = false,
                 streamError = null,
                 runningSessionIds = emptySet(),
+                waitingSessionIds = emptySet(),
                 remoteRunningSessionIds = emptySet(),
                 defaultModel = AGENT_MODEL_DEEPSEEK,
                 selectedModel = AGENT_MODEL_DEEPSEEK,
@@ -937,6 +941,7 @@ class AgentViewModel(
                         if (lastTargetSignature != expectedSig) return@collect
                         if (evt.type == "stream_connected") {
                             if (reconnecting) loadSessions(quiet = true)
+                            refreshPendingQuestions()
                             return@collect
                         }
                         consecutiveErrors = 0
@@ -953,13 +958,20 @@ class AgentViewModel(
                                     updateConversation(key) { it.copy(pendingQuestion = question) }
                                 }
                             }
+                            "session_deleted" -> {
+                                payloadObj?.get("sessionId")?.jsonPrimitive?.contentOrNull?.let { sid ->
+                                    questionRevision++
+                                    updateConversation(sessionKey(sid)) { it.copy(pendingQuestion = null) }
+                                }
+                            }
                             "user_question_resolved" -> {
+                                questionRevision++
                                 val sid = payloadObj?.get("sessionId")?.jsonPrimitive?.contentOrNull.orEmpty()
                                 val reqId = payloadObj?.get("requestId")?.jsonPrimitive?.contentOrNull.orEmpty()
                                 if (sid.isNotBlank()) {
                                     val key = sessionKey(sid)
                                     updateConversation(key) { view ->
-                                        if (reqId.isBlank() || view.pendingQuestion?.requestId == reqId) {
+                                        if (reqId.isNotBlank() && view.pendingQuestion?.requestId == reqId) {
                                             view.copy(pendingQuestion = null)
                                         } else {
                                             view
@@ -1103,27 +1115,26 @@ class AgentViewModel(
         }
     }
 
-    fun refreshPendingQuestions(sessionIdFilter: String? = null) {
+    fun refreshPendingQuestions() {
         if (!hasTargetConfigured()) return
         val expectedSig = lastTargetSignature
+        val generation = ++questionFetchGeneration
         viewModelScope.launch {
-            runCatching { agentRepository.listPendingQuestions() }
-                .onSuccess { questions ->
-                    if (lastTargetSignature != expectedSig) return@onSuccess
-                    val bySession = questions.associateBy { it.sessionId }
-                    if (sessionIdFilter != null) {
-                        val key = sessionKey(sessionIdFilter)
-                        updateConversation(key) { it.copy(pendingQuestion = bySession[sessionIdFilter]) }
-                    } else {
-                        bySession.forEach { (sid, q) ->
-                            updateConversation(sessionKey(sid)) { it.copy(pendingQuestion = q) }
-                        }
-                        val activeSid = _uiState.value.activeSessionId
-                        if (activeSid != null && activeSid !in bySession) {
-                            updateConversation(sessionKey(activeSid)) { it.copy(pendingQuestion = null) }
-                        }
+            while (generation == questionFetchGeneration && expectedSig == lastTargetSignature) {
+                val revision = questionRevision
+                val questions = runCatching { agentRepository.listPendingQuestions() }.getOrNull() ?: return@launch
+                if (generation != questionFetchGeneration || expectedSig != lastTargetSignature) return@launch
+                if (revision != questionRevision) continue
+                val bySession = questions.associateBy { it.sessionId }
+                // Reconcile inactive sessions too: another client may have answered while offline.
+                for (sid in _uiState.value.waitingSessionIds + bySession.keys) {
+                    val key = sessionKey(sid)
+                    if (conversationStore.get(key).pendingQuestion != bySession[sid]) {
+                        updateConversation(key) { it.copy(pendingQuestion = bySession[sid]) }
                     }
                 }
+                break
+            }
         }
     }
 
@@ -1160,7 +1171,9 @@ class AgentViewModel(
                 if (lastTargetSignature != expectedSig) return@onFailure
                 if ((error as? ApiException)?.statusCode == 404) {
                     // 提问已在服务端结束或过期，清掉本地卡片。
-                    updateConversation(sessionKey(question.sessionId)) { it.copy(pendingQuestion = null) }
+                    updateConversation(sessionKey(question.sessionId)) { view ->
+                        if (view.pendingQuestion?.requestId == question.requestId) view.copy(pendingQuestion = null) else view
+                    }
                     _uiState.update { it.copy(answeringQuestion = false, questionError = null) }
                 } else {
                     _uiState.update {
@@ -1634,7 +1647,9 @@ class AgentViewModel(
         key: String,
         transform: (ConversationView) -> ConversationView,
     ): ConversationView {
+        val previousQuestion = conversationStore.get(key).pendingQuestion
         val next = conversationStore.update(key, transform)
+        if (next.pendingQuestion != previousQuestion) questionRevision++
         val sessionId = sessionIdFromKey(key)
         _uiState.update { current ->
             // 仅本端运行结束时清除对应快照；未打开会话收到提问或工具结果时不能误清。
@@ -1646,8 +1661,14 @@ class AgentViewModel(
                 next.running -> state.runningSessionIds + sessionId
                 else -> state.runningSessionIds - sessionId
             }
+            val waitingIds = when {
+                sessionId == null -> state.waitingSessionIds
+                next.pendingQuestion != null && sessionId !in state.waitingSessionIds -> state.waitingSessionIds + sessionId
+                next.pendingQuestion == null && sessionId in state.waitingSessionIds -> state.waitingSessionIds - sessionId
+                else -> state.waitingSessionIds
+            }
             if (activeConversationKey != key) {
-                state.copy(runningSessionIds = runningIds)
+                state.copy(runningSessionIds = runningIds, waitingSessionIds = waitingIds)
             } else {
                 state.copy(
                     events = next.events,
@@ -1661,6 +1682,7 @@ class AgentViewModel(
                     backgroundSyncing = next.backgroundSyncing,
                     streamError = next.streamError,
                     runningSessionIds = runningIds,
+                    waitingSessionIds = waitingIds,
                 )
             }
         }
@@ -2099,6 +2121,7 @@ class AgentViewModel(
         sessionStreams[key] = stream
         stopSessionSync(key)
         var completed = false
+        var waitingForUser = false
         var streamAccepted = false
         var streamReportedFailure = false
         var failureMessage: String? = null
@@ -2136,11 +2159,9 @@ class AgentViewModel(
                             coalescer.enqueue(packet.event)
                             // 当模型发出 ask_user 工具调用时，主动补拉一次挂起问题，与全局 SSE 形成双保险。
                             if (packet.event.parts.any { it.isToolCall && it.name == "ask_user" }) {
-                                stream.sessionId?.let { sid ->
-                                    viewModelScope.launch {
-                                        delay(150)
-                                        refreshPendingQuestions(sid)
-                                    }
+                                if (stream.sessionId != null) viewModelScope.launch {
+                                    delay(150)
+                                    refreshPendingQuestions()
                                 }
                             }
                         }
@@ -2173,6 +2194,7 @@ class AgentViewModel(
                         is AgentStreamPacket.Done -> {
                             coalescer.flush()
                             completed = true
+                            waitingForUser = packet.waitingForUser
                             if (resetChatModel) {
                                 val sid = packet.sessionId ?: stream.sessionId ?: sessionId
                                 if (sid != null) sessionChatModelResets.remove(sid)
@@ -2325,10 +2347,12 @@ class AgentViewModel(
                                     running = false,
                                     backgroundSyncing = false,
                                     earlyToolResults = emptyList(),
-                                    pendingQuestion = null,
+                                    pendingQuestion = if (waitingForUser) it.pendingQuestion else null,
                                 )
                             }
-                            drainQueuedMessage(stream.key)
+                            if (waitingForUser) {
+                                stream.sessionId?.let { startSessionSync(it, pollImmediately = true) }
+                            } else drainQueuedMessage(stream.key)
                         }
                     }
                     loadSessions(quiet = true)
@@ -2341,7 +2365,7 @@ class AgentViewModel(
     private fun drainQueuedMessage(key: String) {
         if (rollbackSessionId != null && sessionIdFromKey(key) == rollbackSessionId) return
         val view = conversationStore.get(key)
-        if (view.compacting || view.running || sessionStreams.containsKey(key) || syncJobs[key]?.isActive == true) return
+        if (view.pendingQuestion != null || view.compacting || view.running || sessionStreams.containsKey(key) || syncJobs[key]?.isActive == true) return
         val next = view.queuedMessages.firstOrNull() ?: return
         if (next.isEditing) return
         updateConversation(key) { it.copy(queuedMessages = it.queuedMessages.drop(1)) }
@@ -2398,10 +2422,7 @@ class AgentViewModel(
                 startSessionSync(sessionId, pollImmediately = true)
             }
         }
-        val activeSid = _uiState.value.activeSessionId
-        if (activeSid != null && _uiState.value.running) {
-            refreshPendingQuestions(activeSid)
-        }
+        refreshPendingQuestions()
     }
 
     /** 切出 AI 助手页或应用退后台时停止前台健康心跳，避免无谓耗电。 */
@@ -2684,7 +2705,7 @@ class AgentViewModel(
                 running = detail.running,
                 backgroundSyncing = detail.running,
                 pendingQuestion = detail.pendingQuestion,
-                streamError = if (clearErrorOnSuccess) null else view.streamError,
+                streamError = detail.lastRunError?.message ?: if (clearErrorOnSuccess) null else view.streamError,
             )
         }
         _uiState.update { state ->
@@ -2720,7 +2741,7 @@ class AgentViewModel(
                 } ?: state.selectedProjectName,
             )
         }
-        if (!detail.running && drainQueue) drainQueuedMessage(key)
+        if (!detail.running && drainQueue && detail.questionContinuation == null) drainQueuedMessage(key)
     }
 
     /**

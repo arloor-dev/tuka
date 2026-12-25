@@ -3865,6 +3865,7 @@ impl TukaApp {
                             changed = true;
                         }
                         "run_finished" | "session_updated" => {
+                            let waiting = evt.payload["status"] == "waiting_for_user";
                             let side_parent = evt
                                 .payload
                                 .get("parentSessionId")
@@ -3873,7 +3874,7 @@ impl TukaApp {
                             if let Some(parent_id) = side_parent {
                                 if let Some(sid) = evt.payload.get("sessionId").and_then(|v| v.as_str())
                                 {
-                                    if evt.event_type == "run_finished" {
+                                    if evt.event_type == "run_finished" && !waiting {
                                         this.clear_side_question(sid);
                                     }
                                     if let Some(st) = this.right_wb.side_chat_tabs.get_mut(sid)
@@ -3898,17 +3899,17 @@ impl TukaApp {
                                         this.cancelling_sessions.remove(sid);
                                         this.pending_steers.remove(sid);
                                         this.action_banners.retain(|(_, action)| {
-                                            !matches!(action, BannerAction::Reply(session) if session == sid)
+                                            waiting || !matches!(action, BannerAction::Reply(session) if session == sid)
                                         });
                                         let (failed, error) = run_finished_error(&evt.payload);
                                         let manual = evt.payload["source"] == "manual_compaction";
                                         if manual {
                                             this.compacting_sessions.remove(sid);
                                         }
-                                        if !failed || manual {
+                                        if !waiting && (!failed || manual) {
                                             this.send_next_queued_message(sid.to_string(), cx);
                                         }
-                                        if let Some(old) = this.pending_questions.remove(sid) {
+                                        if !waiting && let Some(old) = this.pending_questions.remove(sid) {
                                             this.question_drafts.remove(&old.request_id);
                                         }
                                         if let Some(error) = error.filter(|e| failed && !e.message.trim().is_empty()) {
@@ -6575,10 +6576,8 @@ impl TukaApp {
                                 this.running_sessions.remove(&sid);
                                 this.cancelling_sessions.remove(&sid);
                                 this.pending_steers.remove(&sid);
-                                if let Some(old) = this.pending_questions.remove(&sid) {
-                                    this.question_drafts.remove(&old.request_id);
-                                }
-                                clear_reply_banner(&mut this.action_banners, &sid);
+                                // The stream can finish at a durable question. Reconcile from
+                                // the snapshot rather than dismissing the card or its draft.
                                 if !sid.is_empty() && !this.session_loading {
                                     this.reload_session(sid, None, cx);
                                 }

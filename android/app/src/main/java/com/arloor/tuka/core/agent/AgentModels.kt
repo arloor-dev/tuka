@@ -303,7 +303,15 @@ data class AgentEarlyToolResult(
 )
 
 @Serializable
+data class AgentRunNotice(val message: String = "")
+
+@Serializable
+data class AgentQuestionContinuation(val status: String = "")
+
+@Serializable
 data class SessionDetailResponse(
+    val lastRunError: AgentRunNotice? = null,
+    val questionContinuation: AgentQuestionContinuation? = null,
     val canCompact: Boolean? = null,
     val chatModel: AgentChatModel? = null,
     val session: ChatSession? = null,
@@ -710,5 +718,5 @@ sealed interface AgentStreamPacket {
         val previousThinkingLevel: String? = null,
     ) : AgentStreamPacket
 
-    data class Done(val sessionId: String?) : AgentStreamPacket
+    data class Done(val sessionId: String?, val waitingForUser: Boolean = false) : AgentStreamPacket
 }

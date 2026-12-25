@@ -12,6 +12,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
 	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tool/toolconfirmation"
 )
 
 var ErrCannotForkSideChat = errors.New("side chat session cannot be forked")
@@ -274,6 +275,7 @@ func safeForkCut(events session.Events) (cut int, lastEventID string, userTurns 
 		}
 
 		unclosedByID := map[string]int{}
+		askCalls := map[string]int{}
 		unclosedAnon := []struct {
 			name string
 			idx  int
@@ -291,7 +293,18 @@ func safeForkCut(events session.Events) (cut int, lastEventID string, userTurns 
 					callID := strings.TrimSpace(part.FunctionCall.ID)
 					if callID != "" {
 						if _, exists := unclosedByID[callID]; !exists {
-							unclosedByID[callID] = i
+							at := i
+							if part.FunctionCall.Name == "ask_user" {
+								askCalls[callID] = i
+							}
+							if part.FunctionCall.Name == toolconfirmation.FunctionCallName {
+								if orig, err := toolconfirmation.OriginalCallFrom(part.FunctionCall); err == nil && orig.Name == "ask_user" {
+									if index, ok := askCalls[orig.ID]; ok {
+										at = index
+									}
+								}
+							}
+							unclosedByID[callID] = at
 						}
 					} else {
 						unclosedAnon = append(unclosedAnon, struct {

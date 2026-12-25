@@ -71,7 +71,7 @@ func (s *Server) compactSession(w http.ResponseWriter, request *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "unavailable", "当前服务未启用上下文压缩")
 		return
 	}
-	if s.cfg.Questions != nil && s.cfg.Questions.PendingForSession(userID, sessionID) != nil {
+	if blocked, err := s.cfg.Questions.Blocked(request.Context(), userID, sessionID); err != nil || blocked || s.cfg.Questions != nil && s.cfg.Questions.PendingForSession(userID, sessionID) != nil {
 		writeError(w, http.StatusConflict, "session_busy", "当前会话正在等待你的确认，请先处理后再压缩上下文")
 		return
 	}
@@ -126,6 +126,14 @@ func (s *Server) compactSession(w http.ResponseWriter, request *http.Request) {
 		releaseRun = release
 	}
 
+	if blocked, err := s.cfg.Questions.Blocked(runCtx, userID, sessionID); err != nil || blocked {
+		releaseRun()
+		cancel()
+		releaseSlot()
+		releaseTurn()
+		writeError(w, 409, "session_busy", "请先处理当前提问")
+		return
+	}
 	unregister, appendEvent := s.runs.registerStream(userID, sessionID, &activeRun{cancel: cancel, disallowSteer: true})
 	attemptID := "compaction:manual:" + platform.NewUUID(runCtx)
 	appendEvent(manualCompactionEventView(

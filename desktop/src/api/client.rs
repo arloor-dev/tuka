@@ -2285,3 +2285,24 @@ mod tests {
         assert!(requests[2].contains("cursor=cur-100"));
     }
 }
+
+// Run only against TestQuestionClientFixture. No real daemon or user settings.
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "requires isolated cross-client question fixture"]
+async fn start_cross_client_question_fixture() -> Result<()> {
+    let port = std::env::var("TUKA_HITL_FIXTURE_PORT")?.parse::<u16>()?;
+    let api = ApiClient::new(DaemonEndpoint {
+        base_url: format!("http://127.0.0.1:{port}"), token: "q".repeat(32),
+        data_dir: String::new(), managed: false,
+    });
+    let (tx, _rx) = async_channel::unbounded();
+    api.run_sse(RunSSERequest {
+        message: "fixture: choose storage".into(), project_id: None, session_id: None,
+        mode: None, model: None, chat_model: None, images: vec![], files: vec![],
+    }, tx).await?;
+    let questions = api.list_pending_questions().await?;
+    assert_eq!(questions.len(), 1);
+    assert_eq!(questions[0].questions[0].id, "q_db");
+    Ok(())
+}

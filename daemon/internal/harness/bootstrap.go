@@ -48,13 +48,15 @@ import (
 // App is a running local Tuka daemon: loopback HTTP/SSE handler, Feishu
 // long-connection worker, and scheduled task worker.
 type App struct {
-	controlRuns  *controlrun.Registry
-	terminals    *terminal.Manager
-	Handler      http.Handler
-	Addr         string
-	AppName      string
-	DefaultModel string
-	Providers    []string
+	questionDBPath string
+	questionServer *api.Server
+	controlRuns    *controlrun.Registry
+	terminals      *terminal.Manager
+	Handler        http.Handler
+	Addr           string
+	AppName        string
+	DefaultModel   string
+	Providers      []string
 
 	logger          *slog.Logger
 	feishu          *feishuManager
@@ -215,6 +217,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		return app, err
 	}
 	questionBroker := hitl.NewBroker()
+	questionBroker.Store = hitl.NewStore(services.DB(), services.ReadDB(), cfg.AppName, services.Sessions)
 	questionBroker.AddHooks(hitl.Hooks{
 		OnRequested: func(q hitl.PendingQuestion) {
 			eventHub.PublishForUser(q.UserID, "user_question_requested", map[string]any{
@@ -224,6 +227,9 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 			})
 		},
 		OnResolved: func(q hitl.PendingQuestion, res hitl.Resolution) {
+			if res.Status == hitl.StatusAnswered || res.Status == hitl.StatusDismissed {
+				eventHub.PublishForUser(q.UserID, "tool_completed", map[string]any{"sessionId": q.SessionID, "invocationId": q.InvocationID, "callId": q.CallID, "name": "ask_user", "result": webtools.QuestionOutput(res)})
+			}
 			eventHub.PublishForUser(q.UserID, "user_question_resolved", map[string]any{
 				"sessionId": q.SessionID,
 				"requestId": q.RequestID,
@@ -585,7 +591,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 				}); ok && guard.RunActive(cfg.AppName, userID, sessionID) {
 					return true
 				}
-				if questionBroker != nil && questionBroker.PendingForSession(userID, sessionID) != nil {
+				if blocked, err := questionBroker.Blocked(context.Background(), userID, sessionID); err != nil || blocked {
 					return true
 				}
 				return false
@@ -688,10 +694,24 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		apiConfig.ComputerTasks = first.ComputerTasks
 		apiConfig.OpenAIOAuthActive = first.OpenAIOAuthActive
 	}
+	apiConfig.QuestionChannel = func(ctx context.Context, r hitl.Record, text *string) error {
+		switch r.Origin.Channel {
+		case "feishu":
+			if bot := app.live.Load().feishu; bot != nil {
+				return bot.QuestionDelivery(ctx, r, text)
+			}
+		case "weixin":
+			if app.weixin != nil {
+				return app.weixin.QuestionDelivery(ctx, r, text)
+			}
+		}
+		return errors.New("question channel is unavailable")
+	}
 	productAPI, err = api.NewServer(apiConfig)
 	if err != nil {
 		return app, err
 	}
+	app.questionDBPath, app.questionServer = databasePath, productAPI
 	builder.recordEarlyToolResult = productAPI.RecordEarlyToolResult
 	app.feishu.observe = productAPI.ObserveChannelRun
 	if first.feishu != nil {
@@ -975,6 +995,25 @@ func (a *App) Run(ctx context.Context) error {
 	ln, err := net.Listen("tcp", a.Addr)
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", a.Addr, err)
+	}
+	// Do not dispatch an abandoned receipt during Bootstrap, or in a second
+	// listener using the same SQLite file. Kernel ownership ends even on SIGKILL.
+	if a.questionServer != nil {
+		lease, e := os.OpenFile(a.questionDBPath+".runner.lock", os.O_CREATE|os.O_RDWR, 0600)
+		if e != nil {
+			ln.Close()
+			return e
+		}
+		if e = lockQuestionDispatcher(lease); e != nil {
+			lease.Close()
+			ln.Close()
+			return fmt.Errorf("reserve question dispatcher: %w", e)
+		}
+		defer lease.Close()
+		resumeCtx, stop := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() { defer close(done); a.questionServer.RunQuestionContinuations(resumeCtx) }()
+		defer func() { stop(); <-done }()
 	}
 	boundAddr := ln.Addr().String()
 	a.Addr = boundAddr

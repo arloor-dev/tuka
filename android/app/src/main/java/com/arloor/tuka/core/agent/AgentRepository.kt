@@ -1060,7 +1060,7 @@ internal fun readAgentSse(
             "done" -> {
                 val sessionId = payload?.get("sessionId")?.jsonPrimitive?.contentOrNull
                     ?: payload?.get("session_id")?.jsonPrimitive?.contentOrNull
-                onPacket(AgentStreamPacket.Done(sessionId))
+                onPacket(AgentStreamPacket.Done(sessionId, payload?.get("status")?.jsonPrimitive?.contentOrNull == "waiting_for_user"))
             }
         }
     }

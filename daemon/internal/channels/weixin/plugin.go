@@ -706,7 +706,7 @@ func (p *Plugin) handleInboundMessage(ctx context.Context, acct weixinstate.Acco
 		return
 	}
 
-	if handled, err := p.tryAnswerPendingQuestion(ctx, acct, from, contextToken, text); handled {
+	if handled, err := p.tryAnswerPendingQuestion(ctx, acct, from, contextToken, text, msgID); handled {
 		if err != nil {
 			p.cfg.Logger.Warn("answer pending question from weixin", "error", err)
 		}
@@ -920,6 +920,9 @@ func (p *Plugin) executeAgentTurn(ctx context.Context, acct weixinstate.Account,
 	defer stopTyping()
 
 	answer, err := p.runAgent(ctx, acct, prompt, images, run)
+	if errors.Is(err, errQuestionPaused) {
+		return
+	}
 	if ctx.Err() != nil || !p.isAccountActive(context.Background(), acct.AccountID) {
 		return
 	}
@@ -1023,6 +1026,10 @@ func (p *Plugin) runAgent(ctx context.Context, acct weixinstate.Account, prompt 
 		titleDone = p.startAsyncTitleRewrite(ctx, acct.OwnerUserID, sessionID, initialTitle, rt.TitleGenerator, prompt)
 	}
 
+	turn.Context = hitl.WithOrigin(turn.Context, hitl.Origin{Channel: "weixin", Provider: modelName, Account: acct.AccountID, Peer: run.peerUserID})
+	if blocked, err := p.cfg.Questions.Blocked(ctx, acct.OwnerUserID, sessionID); err != nil || blocked {
+		return "", errors.New("请先处理当前提问")
+	}
 	answer, runErr := p.executeRunner(turn, rt, modelName, acct.OwnerUserID, prompt, imageParts, options...)
 	if runErr == nil {
 		p.waitForAsyncTitle(titleDone, titleApplyWait)
@@ -1037,7 +1044,13 @@ func (p *Plugin) executeRunner(turn *tukaruntime.ChannelRun, rt ModelRuntime, mo
 	if observer := p.runObserver(); observer != nil {
 		var finish func(error)
 		appendLive, finish = observer(userID, sessionSourceWeixin, turn)
-		defer func() { finish(runErr) }()
+		defer func() {
+			if errors.Is(runErr, errQuestionPaused) {
+				finish(nil)
+			} else {
+				finish(runErr)
+			}
+		}()
 	} else {
 		defer turn.Close()
 	}
@@ -1066,6 +1079,7 @@ func (p *Plugin) executeRunner(turn *tukaruntime.ChannelRun, rt ModelRuntime, mo
 		MaxLLMCalls:   defaultMainTurnMaxLLMCalls,
 	}, runOptions...)
 
+	var parked bool
 	var lastNonEmptyText string
 	for event, err := range events {
 		if err != nil {
@@ -1073,6 +1087,11 @@ func (p *Plugin) executeRunner(turn *tukaruntime.ChannelRun, rt ModelRuntime, mo
 		}
 		if event == nil {
 			continue
+		}
+		if pending, err := p.cfg.Questions.Park(ctx, userID, sessionID, event); err != nil {
+			return "", err
+		} else if pending {
+			parked = true
 		}
 		if appendLive != nil {
 			appendLive(event)
@@ -1089,6 +1108,9 @@ func (p *Plugin) executeRunner(turn *tukaruntime.ChannelRun, rt ModelRuntime, mo
 				finalAnswer = text
 			}
 		}
+	}
+	if parked {
+		return "", errQuestionPaused
 	}
 	if finalAnswer == "" {
 		finalAnswer = lastNonEmptyText
@@ -1408,6 +1430,22 @@ func (p *Plugin) resolveTypingTicket(ctx context.Context, acct weixinstate.Accou
 }
 
 func (p *Plugin) onQuestionRequested(q hitl.PendingQuestion) {
+	if p.cfg.Questions != nil && p.cfg.Questions.Store != nil {
+		r, err := p.cfg.Questions.Store.Lookup(context.Background(), q.UserID, q.SessionID, q.RequestID)
+		if err == nil {
+			if r.Origin.Channel == "weixin" {
+				notice := formatWeixinQuestionNotice(q)
+				go func() {
+					ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+					defer cancel()
+					if err := p.QuestionDelivery(ctx, r, &notice); err != nil {
+						p.cfg.Logger.Warn("deliver Weixin question", "session", q.SessionID)
+					}
+				}()
+			}
+			return
+		}
+	}
 	p.runMu.Lock()
 	run := p.runs[q.UserID]
 	if run == nil || run.sessionID != q.SessionID {
@@ -1429,9 +1467,15 @@ func (p *Plugin) onQuestionRequested(q hitl.PendingQuestion) {
 	}()
 }
 
-func (p *Plugin) tryAnswerPendingQuestion(ctx context.Context, acct weixinstate.Account, peerUserID, contextToken, content string) (bool, error) {
+func (p *Plugin) tryAnswerPendingQuestion(ctx context.Context, acct weixinstate.Account, peerUserID, contextToken, content, msgID string) (bool, error) {
 	if p.cfg.Questions == nil || strings.TrimSpace(content) == "" {
 		return false, nil
+	}
+	if st := p.cfg.Questions.Store; st != nil && msgID != "" {
+		seen, err := st.SeenMessage(ctx, "weixin:"+acct.AccountID, msgID)
+		if seen || err != nil {
+			return true, err
+		}
 	}
 	sessionID := p.activeSessionIDForUser(acct.OwnerUserID)
 	if sessionID == "" {
@@ -1442,7 +1486,7 @@ func (p *Plugin) tryAnswerPendingQuestion(ctx context.Context, acct weixinstate.
 	if sessionID == "" || p.cfg.Questions.PendingForSession(acct.OwnerUserID, sessionID) == nil {
 		return false, nil
 	}
-	_, res, err := p.cfg.Questions.AnswerByText(acct.OwnerUserID, sessionID, content)
+	_, res, err := p.cfg.Questions.AnswerMessage(ctx, acct.OwnerUserID, sessionID, content, "weixin:"+acct.AccountID, msgID, hitl.Origin{Channel: "weixin", Account: acct.AccountID, Peer: peerUserID})
 	if err != nil {
 		if errors.Is(err, hitl.ErrNotFound) {
 			return false, nil
@@ -2013,3 +2057,27 @@ func userFacingError(err error) string {
 	}
 	return "处理消息失败，请稍后重试。"
 }
+
+func (p *Plugin) QuestionDelivery(ctx context.Context, r hitl.Record, text *string) error {
+	o := r.Origin
+	acct, err := p.cfg.State.ActiveAccount(ctx)
+	if err != nil {
+		return err
+	}
+	if o.Channel != "weixin" || acct.AccountID != o.Account || acct.OwnerUserID != r.UserID || o.Peer == "" || (acct.ILinkUserID != "" && acct.ILinkUserID != o.Peer) {
+		return errors.New("Weixin question target no longer authorized")
+	}
+	tok, ok, err := p.cfg.State.GetContextToken(ctx, o.Account, o.Peer)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return errors.New("Weixin conversation is unavailable")
+	}
+	if text == nil {
+		return nil
+	}
+	return p.deliverMarkdownAndImages(ctx, acct, o.Peer, tok, *text, "")
+}
+
+var errQuestionPaused = errors.New("waiting for question answer")

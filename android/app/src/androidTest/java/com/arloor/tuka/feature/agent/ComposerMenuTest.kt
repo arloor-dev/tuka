@@ -1,10 +1,19 @@
 package com.arloor.tuka.feature.agent
 
+import androidx.test.platform.app.InstrumentationRegistry
+import com.arloor.tuka.core.agent.AgentRepository
+import com.arloor.tuka.core.agent.TukaTargetStore
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import okhttp3.OkHttpClient
+import org.junit.Assume.assumeTrue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
 import com.arloor.tuka.core.agent.AgentEvent
+import com.arloor.tuka.core.agent.AgentPendingQuestion
+import com.arloor.tuka.core.agent.AgentQuestionItem
 import com.arloor.tuka.core.agent.AgentPart
 import com.arloor.tuka.core.agent.AgentProject
 import com.arloor.tuka.core.agent.TukaCapabilitiesFeatures
@@ -41,11 +50,48 @@ class ComposerMenuTest {
                     onAttachFile = { picked = "file" }, onAttachCamera = { picked = "camera" },
                     onCompact = { picked = "compact" },
                     onRemoveImage = {}, onRemoveFile = {}, onOpenFile = { _, _, _ -> },
-                    onAnswerQuestion = {}, onDismissQuestion = {}, onBeginQueuedMessageEdit = {},
+                    onAnswerQuestion = { picked = it.single().customText }, onDismissQuestion = {}, onBeginQueuedMessageEdit = {},
                     onCancelQueuedMessageEdit = {}, onUpdateQueuedMessage = { _, _ -> }, onDeleteQueuedMessage = {},
                 )
             }
         }
+    }
+
+    @Test fun restoredQuestionCanBeAnsweredWithoutAnActiveRun() {
+        val target = TukaTarget(id = "fixture", name = "Fixture", baseUrl = "http://127.0.0.1", token = "")
+        show(AgentUiState(targets = listOf(target), activeTarget = target, activeSessionId = "s", pendingQuestion = AgentPendingQuestion(
+            requestId = "persisted-question", sessionId = "s",
+            questions = listOf(AgentQuestionItem(id = "q1", question = "Which report?")),
+        )))
+        rule.onNodeWithTag("agent.askUser.card").assertIsDisplayed()
+        rule.onNodeWithTag("agent.askUser.custom.0").performTextInput("team")
+        rule.onNodeWithTag("agent.askUser.submit").performClick()
+        rule.runOnIdle { assertEquals("team", picked) }
+    }
+
+    @Test fun answerQuestionFromRestartedFixture() {
+        val port = InstrumentationRegistry.getArguments().getString("hitlPort")?.toIntOrNull()
+        assumeTrue("requires isolated cross-client question fixture", port != null && port in 1..65535)
+        val json = Json { ignoreUnknownKeys = true }
+        // Use separate test preferences; never select a target in the user's store.
+        val fixtureContext = object : android.content.ContextWrapper(InstrumentationRegistry.getInstrumentation().targetContext) {
+            override fun getApplicationContext(): android.content.Context = this
+            override fun getSharedPreferences(name: String, mode: Int): android.content.SharedPreferences =
+                baseContext.getSharedPreferences("hitl_fixture_$name", mode)
+        }
+        val store = TukaTargetStore(fixtureContext, json)
+        val target = store.upsertTarget("fixture", "http://127.0.0.1:$port", "q".repeat(32))
+        val repo = AgentRepository(OkHttpClient(), json, store)
+        val pending = runBlocking { repo.listPendingQuestions().single() }
+        val detail = runBlocking { repo.getSession(pending.sessionId) }
+        assertTrue(!detail.running && detail.pendingQuestion?.requestId == pending.requestId)
+        var submitted = emptyList<com.arloor.tuka.core.agent.AgentQuestionAnswer>()
+        rule.setContent { TukaTheme { AskUserPanel(pending, false, null, { submitted = it }, {}) } }
+        rule.onNodeWithTag("agent.askUser.custom.0").performTextInput("android-fixture-choice")
+        rule.onNodeWithTag("agent.askUser.submit").performClick()
+        rule.runOnIdle { assertEquals("android-fixture-choice", submitted.single().customText) }
+        runBlocking { repo.answerQuestion(pending.sessionId, pending.requestId, "answered", submitted) }
+        store.deleteTarget(target.id)
     }
 
     @Test fun attachmentsAreDirectActionsAndPlanKeepsDraft() {

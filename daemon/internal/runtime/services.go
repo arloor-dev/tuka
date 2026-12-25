@@ -102,6 +102,9 @@ func OpenPersistentServices(ctx context.Context, databasePath string, key []byte
 	if err := database.AutoMigrate(service); err != nil {
 		return Services{}, fmt.Errorf("migrate ADK session service: %w", err)
 	}
+	if err := hitl.Migrate(ctx, rawDB); err != nil {
+		return Services{}, fmt.Errorf("migrate durable questions: %w", err)
+	}
 	if err := retireLegacyEventsIndex(ctx, rawDB); err != nil {
 		return Services{}, fmt.Errorf("check legacy event index: %w", err)
 	}
@@ -289,6 +292,9 @@ func (s *serializedSessionService) AppendEvent(ctx context.Context, current sess
 			return nil
 		}
 		current = preview.Session
+	}
+	if reused, err := reuseConfirmation(ctx, current, event); err != nil || reused {
+		return err
 	}
 	trackSessionActivity(current, event)
 	return s.next.AppendEvent(ctx, current, event)

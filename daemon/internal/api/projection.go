@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/contracts"
+	"github.com/arloor/tuka/daemon/internal/hitl"
 	"github.com/arloor/tuka/daemon/internal/localmedia"
 	"github.com/arloor/tuka/daemon/internal/mcpclient"
 	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
@@ -25,6 +26,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/work"
 	"github.com/arloor/tuka/daemon/internal/workspace"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tool/toolconfirmation"
 	"google.golang.org/genai"
 )
 
@@ -174,7 +176,7 @@ func isCompactionEvent(event *session.Event) bool {
 }
 
 func isInternalEvent(event *session.Event) bool {
-	return mcpclient.IsSnapshot(event) || usermemory.IsSnapshot(event) || workspace.IsSnapshot(event)
+	return event != nil && hitl.IsControlInput(event.Content) || mcpclient.IsSnapshot(event) || usermemory.IsSnapshot(event) || workspace.IsSnapshot(event)
 }
 
 func compactionStatusMetadata(event *session.Event) (map[string]any, bool) {
@@ -419,12 +421,18 @@ func (p *projector) project(event *session.Event) EventView {
 					Name: part.FileData.DisplayName, MIMEType: part.FileData.MIMEType,
 				})
 			case part.FunctionCall != nil:
+				if part.FunctionCall.Name == toolconfirmation.FunctionCallName {
+					continue
+				}
 				hasResponsePart = true
 				view.Parts = append(view.Parts, EventPart{
 					Type: "tool_call", Name: part.FunctionCall.Name,
 					CallID: part.FunctionCall.ID, Args: mcpclient.DisplayArgs(part.FunctionCall.Name, part.FunctionCall.Args),
 				})
 			case part.FunctionResponse != nil:
+				if part.FunctionResponse.Name == toolconfirmation.FunctionCallName || part.FunctionResponse.Name == "ask_user" && part.FunctionResponse.Response["status"] == hitl.WaitingForUser {
+					continue
+				}
 				view.Parts = append(view.Parts, EventPart{
 					Type: "tool_result", Name: part.FunctionResponse.Name,
 					CallID: part.FunctionResponse.ID, Result: part.FunctionResponse.Response,

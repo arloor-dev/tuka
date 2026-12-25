@@ -1112,3 +1112,38 @@ func TestWeixinBusyPlaceholderRejectsFirstMessageAndModelChanges(t *testing.T) {
 		t.Fatalf("retry changed the other turn or leaked its reservation: calls=%d session=%v err=%v", calls, current, err)
 	}
 }
+
+func TestQuestionDeliveryReloadsPeerContext(t *testing.T) {
+	ctx := t.Context()
+	sv, err := tukaruntime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sv.Close()
+	srv, sent, mu := startFakeILinkServer(t)
+	acct := weixinstate.Account{AccountID: "fixture", OwnerUserID: "owner", ILinkUserID: "peer", BotToken: "fixture-token", BaseURL: srv.URL}
+	if err = sv.WeixinState.SaveAccount(ctx, acct); err != nil {
+		t.Fatal(err)
+	}
+	if err = sv.WeixinState.SaveContextToken(ctx, acct.AccountID, "peer", "new-context"); err != nil {
+		t.Fatal(err)
+	}
+	p, err := New(Config{AppName: "test", State: sv.WeixinState, Sessions: sv.Sessions, Logger: slog.Default()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := hitl.Record{PendingQuestion: hitl.PendingQuestion{UserID: "owner"}, Origin: hitl.Origin{Channel: "weixin", Account: "fixture", Peer: "peer"}}
+	text := "answer"
+	if err = p.QuestionDelivery(ctx, r, &text); err != nil {
+		t.Fatal(err)
+	}
+	r.Origin.Peer = "other"
+	if err = p.QuestionDelivery(ctx, r, &text); err == nil {
+		t.Fatal("accepted wrong peer")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(*sent) != 1 || (*sent)[0].ContextToken != "new-context" || (*sent)[0].ToUserID != "peer" {
+		t.Fatal("did not use latest authorized destination")
+	}
+}

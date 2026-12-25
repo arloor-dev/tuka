@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"github.com/arloor/tuka/daemon/internal/hitl"
 
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/genai"
@@ -100,7 +101,7 @@ func (s *Store) IsRollbackTarget(ctx context.Context, app, user, sid, eventID st
 			return false, err
 		}
 	}
-	return body != nil && a.Compaction == nil, nil
+	return body != nil && !hitl.IsControlInput(body) && a.Compaction == nil, nil
 }
 
 type readSourceKey struct{}
