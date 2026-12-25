@@ -53,6 +53,7 @@ pub struct OpenCodeUsageSnapshot {
 pub struct ApiClient {
     pub remote: Option<Arc<crate::targets::Remote>>,
     endpoint: Arc<RwLock<DaemonEndpoint>>,
+    local_async: Arc<RwLock<Option<(String, String, bool)>>>,
 }
 
 impl ApiClient {
@@ -60,6 +61,7 @@ impl ApiClient {
         Self {
             remote: None,
             endpoint: Arc::new(RwLock::new(endpoint)),
+            local_async: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -68,6 +70,7 @@ impl ApiClient {
             return;
         }
         *self.endpoint.write().unwrap() = endpoint;
+        *self.local_async.write().unwrap() = None;
     }
 
     pub fn is_managed_local(&self) -> bool {
@@ -951,8 +954,27 @@ impl ApiClient {
     }
 
     pub async fn async_enabled(&self) -> bool {
-        if self.remote.is_some() { return self.caps().features.get("asyncTasksV1") == Some(&true); }
-        self.capabilities(false).await.is_ok_and(|c| c.features.get("asyncTasksV1") == Some(&true))
+        if self.remote.is_some() {
+            return self.caps().features.get("asyncTasksV1") == Some(&true);
+        }
+        let ep = self.endpoint();
+        if ep.base_url.is_empty() {
+            return false;
+        }
+        if let Some((url, token, enabled)) = self.local_async.read().unwrap().as_ref()
+            && *url == ep.base_url
+            && *token == ep.token
+        {
+            return *enabled;
+        }
+        match self.capabilities(false).await {
+            Ok(caps) => {
+                let enabled = caps.features.get("asyncTasksV1") == Some(&true);
+                *self.local_async.write().unwrap() = Some((ep.base_url, ep.token, enabled));
+                enabled
+            }
+            Err(_) => false,
+        }
     }
 
     pub async fn async_tasks(&self, sid: &str) -> Result<Vec<AsyncTaskView>> {
@@ -961,10 +983,26 @@ impl ApiClient {
         Ok(Self::check_json::<AsyncTaskPage>(resp, None).await?.tasks)
     }
 
-    pub async fn async_output(&self, sid: &str, id: &str, stderr: bool, cursor: Option<u64>) -> Result<Value> {
-        let stream = if stderr { "stderr" } else { "stdout" };
-        let mut path = format!("/api/chat/sessions/{}/async-tasks/{}/output?stream={stream}", url_encode(sid), url_encode(id));
-        if let Some(cursor) = cursor {path.push_str(&format!("&cursor={cursor}"));}
+    pub async fn async_output(
+        &self,
+        sid: &str,
+        id: &str,
+        shell: bool,
+        stderr: bool,
+        cursor: Option<u64>,
+    ) -> Result<Value> {
+        let mut path = format!(
+            "/api/chat/sessions/{}/async-tasks/{}/output",
+            url_encode(sid),
+            url_encode(id)
+        );
+        if shell {
+            let stream = if stderr { "stderr" } else { "stdout" };
+            path.push_str(&format!("?stream={stream}"));
+            if let Some(cursor) = cursor {
+                path.push_str(&format!("&cursor={cursor}"));
+            }
+        }
         let resp = self.request(Method::GET, &path).await?.send().await?;
         Self::check_json(resp, None).await
     }

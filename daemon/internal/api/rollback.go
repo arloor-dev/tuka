@@ -94,11 +94,17 @@ func (s *Server) rollbackSession(w http.ResponseWriter, r *http.Request) {
 			s.writeSessionLookupError(w, "rollback", err)
 			return
 		}
+		found := false
 		for e := range stored.Events().All() {
 			if e.ID == input.EventID {
+				found = true
 				break
 			}
 			keep[e.ID] = true
+		}
+		if !found {
+			writeError(w, 400, "invalid_argument", "回滚目标不是已保存的用户消息")
+			return
 		}
 		if err := m.Retire(ctx, s.asyncOwner(user, id), keep, false); err != nil {
 			writeError(w, 409, "session_busy", "后台任务尚未完成清理")

@@ -90,32 +90,38 @@ export function AsyncTasks({
     void refresh();
     const timer = window.setInterval(refresh, 15000);
     window.addEventListener("tuka-async", event);
+    window.addEventListener("tuka-async-reconnect", refresh);
     document.addEventListener("visibilitychange", refresh);
     return () => {
       controller.abort();
       window.clearInterval(timer);
       window.removeEventListener("tuka-async", event);
+      window.removeEventListener("tuka-async-reconnect", refresh);
       document.removeEventListener("visibilitychange", refresh);
     };
   }, [target, path, sessionId]);
   const showing = !!selected && (more || !selected.finishedAt);
+  const selectedTool = selected?.tool;
   useEffect(() => {
     if (!open || !showing) return;
+    const isShell = selectedTool === "shell";
     const controller = new AbortController();
     let cursor: number | undefined;
     let tail = "";
     let busy = false;
-    let timer: number | undefined;
+    let dirty = false;
+    let seenBytes = -1;
+    let seenRev = -1;
     const read = async () => {
       if (busy || document.hidden || controller.signal.aborted) return;
       busy = true;
-      window.clearTimeout(timer);
       try {
-        const query = new URLSearchParams({ stream });
-        if (cursor !== undefined) query.set("cursor", String(cursor));
+        const query = isShell ? new URLSearchParams({ stream }) : null;
+        if (query && cursor !== undefined) query.set("cursor", String(cursor));
+        const suffix = query ? `?${query}` : "";
         const response = await tukaFetch(
           target,
-          `${path}/${encodeURIComponent(open)}/output?${query}`,
+          `${path}/${encodeURIComponent(open)}/output${suffix}`,
           { signal: controller.signal, timeoutMs: 8000 },
         );
         if (!response.ok)
@@ -134,24 +140,55 @@ export function AsyncTasks({
           .slice(-8192)
           .replace(/^[\uDC00-\uDFFF]/, "");
         setText(tail || data.result?.summary || "暂无输出");
-        if (selected?.tool !== "shell") setShots(taskScreenshots(data.result?.screenshots, sessionId, open));
-        cursor = data.totalBytes - data.next > 4096 ? undefined : data.next;
+        if (!isShell) setShots(taskScreenshots(data.result?.screenshots, sessionId, open));
+        const prevCursor = cursor;
+        cursor = isShell && data.totalBytes - data.next <= 4096 ? data.next : undefined;
+        if (isShell && prevCursor !== undefined && data.next < data.totalBytes && data.next > data.from) {
+          dirty = true;
+        }
       } catch (e) {
         if (!controller.signal.aborted) { setShots([]); setText(String(e)); }
       } finally {
         busy = false;
-        if (!selected?.finishedAt && !controller.signal.aborted)
-          timer = window.setTimeout(read, 500);
+        if (dirty && !controller.signal.aborted) {
+          dirty = false;
+          void read();
+        }
+      }
+    };
+    const trigger = () => {
+      if (document.hidden || controller.signal.aborted) return;
+      if (busy) {
+        dirty = true;
+        return;
+      }
+      void read();
+    };
+    const onTask = (e: Event) => {
+      const task = (e as CustomEvent<AsyncTask>).detail;
+      if (!task || task.sessionId !== sessionId || task.taskId !== open) return;
+      const offset = stream === "stderr" ? task.stderrBytes : task.stdoutBytes;
+      if (offset > seenBytes || task.revision > seenRev) {
+        seenBytes = Math.max(seenBytes, offset);
+        seenRev = Math.max(seenRev, task.revision);
+        trigger();
       }
     };
     void read();
-    document.addEventListener("visibilitychange", read);
+    const timer = selected?.finishedAt ? undefined : window.setInterval(trigger, 15000);
+    if (!selected?.finishedAt) {
+      window.addEventListener("tuka-async", onTask);
+      window.addEventListener("tuka-async-reconnect", trigger);
+    }
+    document.addEventListener("visibilitychange", trigger);
     return () => {
       controller.abort();
-      window.clearTimeout(timer);
-      document.removeEventListener("visibilitychange", read);
+      if (timer !== undefined) window.clearInterval(timer);
+      window.removeEventListener("tuka-async", onTask);
+      window.removeEventListener("tuka-async-reconnect", trigger);
+      document.removeEventListener("visibilitychange", trigger);
     };
-  }, [target, path, sessionId, open, showing, stream, selected?.finishedAt]);
+  }, [target, path, sessionId, open, showing, stream, selectedTool, selected?.finishedAt]);
   const cancel = async (id: string) => {
     setError("");
     try {

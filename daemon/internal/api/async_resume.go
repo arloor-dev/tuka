@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"sync"
 	"time"
@@ -201,12 +202,22 @@ func (s *Server) resumeAsync(ctx context.Context, cancel context.CancelFunc, w a
 	observe, unregister := s.ObserveExternalRun(user, id, cancel)
 	notify := func(name, status string) {
 		if s.cfg.Events != nil {
-			s.cfg.Events.PublishForUser(user, name, map[string]any{"sessionId": id, "source": "async_task", "runId": r.ID, "status": status})
+			payload := map[string]any{"sessionId": id, "source": "async_task", "runId": r.ID, "status": status}
+			if side := extractSideChatInfo(stored); side != nil {
+				payload["parentSessionId"] = side.ParentSessionID
+			}
+			s.cfg.Events.PublishForUser(user, name, payload)
 		}
 	}
 	notify("run_started", "running")
 	status := "completed"
 	for e, err := range mr.Runner.Run(ctx, user, id, nil, agent.RunConfig{StreamingMode: agent.StreamingModeSSE, MaxLLMCalls: min(32, defaultMainTurnMaxLLMCalls)}, runner.WithYieldUserMessage()) {
+		if errors.Is(err, asynctask.ErrNoPendingNotice) {
+			if status == "completed" {
+				status = "cancelled"
+			}
+			continue
+		}
 		if err != nil || e != nil && e.ErrorCode != "" {
 			status = "failed"
 			continue

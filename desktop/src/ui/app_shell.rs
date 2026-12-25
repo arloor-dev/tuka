@@ -3471,6 +3471,11 @@ impl TukaApp {
                     let reconnected = (evt.event_type == "global_connected"
                         && (this.global_reconnecting || this.projects_generation != this.api.generation()))
                         || evt.event_type == "global_events_lagged";
+                    if reconnected
+                        && let Some(cards) = &this.task_cards
+                    {
+                        cards.update(cx, |cards, cx| cards.refresh(cx));
+                    }
                     if evt.event_type == "instance_settings_changed"
                         || (this.api.remote.is_some() && (reconnected
                             || matches!(evt.event_type.as_str(), "oauth_callback" | "chat_model_updated")))

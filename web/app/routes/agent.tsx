@@ -2330,6 +2330,7 @@ export default function AgentPage() {
                 if (reconnecting) {
                   void loadSessions(true);
                   void refreshModels(activeTargetRef.current, expectedEpoch);
+                  window.dispatchEvent(new CustomEvent("tuka-async-reconnect"));
                 }
                 void refreshPendingQuestions(activeSessionIdRef.current);
                 hadConnectedOnce = true;

@@ -88,6 +88,7 @@ impl ApiClient {
                     let api = ApiClient {
                         remote: Some(remote.clone()),
                         endpoint,
+                        local_async: Default::default(),
                     };
                     let outcome = async {
                         api.request(Method::POST, "/api/chat/auth/openai/complete")

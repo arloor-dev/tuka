@@ -1,6 +1,7 @@
 package asynctask
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -151,7 +152,7 @@ func (m *Manager) prune() {
 			}
 			return 1
 		}
-		return int(b.Finished - a.Finished)
+		return cmp.Compare(b.Finished, a.Finished)
 	})
 	used := map[string]int{}
 	now := time.Now().UnixMilli()

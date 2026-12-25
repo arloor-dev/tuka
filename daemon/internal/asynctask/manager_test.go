@@ -250,3 +250,34 @@ func TestAsyncInlineReturnWithFullOutputBudget(t *testing.T) {
 		t.Fatalf("duplicate after eviction: calls=%d, err=%v", calls.Load(), err)
 	}
 }
+
+func TestAsyncInlineDedupPreservesErrorAndClearsMatchedPatterns(t *testing.T) {
+	m := New(nil, nil, nil)
+	ctx := t.Context()
+	if err := m.Recover(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close(ctx)
+	o := Owner{User: "u", Session: "chat"}
+	rec := record{View: View{ID: "inline-err", Tool: "shell", Status: "reserved", CallID: "err-call"}, Owner: o, Anchor: "anchor"}
+	boom := errors.New("inline boom")
+	var calls atomic.Int32
+	exec := func(context.Context, *Capture) (Result, error) {
+		calls.Add(1)
+		return Result{Export: map[string]any{"exit_code": 0}}, boom
+	}
+	if _, err := m.start(ctx, rec, time.Second, nil, exec); !errors.Is(err, boom) {
+		t.Fatalf("first inline error: %v", err)
+	}
+	if _, err := m.start(ctx, rec, time.Second, nil, exec); !errors.Is(err, boom) || calls.Load() != 1 {
+		t.Fatalf("dedup inline error: calls=%d, err=%v", calls.Load(), err)
+	}
+
+	c := &Capture{patterns: []string{"READY"}, signal: make(chan struct{}, 1)}
+	if _, err := c.Writer(false).Write([]byte("READY\n")); err != nil {
+		t.Fatal(err)
+	}
+	if c.patterns != nil || len(c.overlap[0]) != 0 || len(c.hits) != 1 {
+		t.Fatalf("expected patterns and overlap cleared after final match: patterns=%v overlap=%d hits=%d", c.patterns, len(c.overlap[0]), len(c.hits))
+	}
+}

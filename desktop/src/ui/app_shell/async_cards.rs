@@ -183,7 +183,7 @@ impl Cards {
             self.fetch(false, cx);
         }
     }
-    fn refresh(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn refresh(&mut self, cx: &mut Context<Self>) {
         self.fetch(true, cx);
     }
     fn fetch(&mut self, snapshot: bool, cx: &mut Context<Self>) {
@@ -218,9 +218,14 @@ impl Cards {
         let rt = self.rt.clone();
         let sid = self.sid.clone();
         let open = self.open.clone();
+        let open_is_shell = self
+            .rows
+            .iter()
+            .find(|r| r.task_id == open)
+            .is_some_and(|r| r.tool == "shell");
         let stderr = self.stderr;
         let request_id = open.clone();
-        let cursor = self.cursor;
+        let cursor = open_is_shell.then_some(self.cursor).flatten();
         let job = rt.spawn(async move {
             let rows = if snapshot {
                 if !api.async_enabled().await {
@@ -233,7 +238,10 @@ impl Cards {
             let tail = if request_id.is_empty() {
                 None
             } else {
-                Some(api.async_output(&sid, &request_id, stderr, cursor).await)
+                Some(
+                    api.async_output(&sid, &request_id, open_is_shell, stderr, cursor)
+                        .await,
+                )
             };
             Ok((rows, tail))
         });

@@ -1,6 +1,7 @@
 package asynctask
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,6 +16,8 @@ import (
 
 const metadata = "tuka_async_delivery"
 const ackKey = "tuka_async_ack"
+
+var ErrNoPendingNotice = errors.New("no pending async notice")
 
 func Internal(e *session.Event) bool {
 	return e != nil && strings.HasPrefix(e.InvocationID, "metadata-async-")
@@ -220,7 +223,7 @@ func (r *Run) Peek(ic agent.InvocationContext, limit int) Batch {
 		return b
 	}
 	b.mark = r.history.mark
-	slices.SortFunc(list, func(a, b *task) int { return int(b.Started - a.Started) })
+	slices.SortFunc(list, func(a, b *task) int { return cmp.Compare(b.Started, a.Started) })
 	var rows []map[string]any
 	for _, t := range list {
 		snapshot := b.mark != "" && t.Checkpoint != b.mark && (t.active() || !t.Expired && t.UserEvent == r.history.input)
@@ -288,7 +291,7 @@ func (r *Run) Append(ic agent.InvocationContext, b Batch) error {
 	m := r.M
 	if r.Auto && !r.sent {
 		if !m.eligible(r.Owner, r.UserEvent, b.ids) || len(b.ids) == 0 {
-			return context.Canceled
+			return ErrNoPendingNotice
 		}
 		r.sent = true
 	}

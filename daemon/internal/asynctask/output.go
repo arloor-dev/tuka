@@ -214,7 +214,12 @@ func (w streamWriter) Write(p []byte) (int, error) {
 				keep = max(keep, 128+len(pat)-1)
 			}
 		}
-		c.overlap[i] = append(c.overlap[i][:0], block[max(0, len(block)-keep):]...)
+		if keep == 0 {
+			c.patterns = nil
+			c.overlap = [2][]byte{}
+		} else {
+			c.overlap[i] = append(c.overlap[i][:0], block[max(0, len(block)-keep):]...)
+		}
 	}
 	capBytes := c.limit
 	if capBytes <= 0 {

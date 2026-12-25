@@ -1,6 +1,7 @@
 package asynctask
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -134,6 +135,9 @@ func (m *Manager) start(parent context.Context, rec record, wait time.Duration, 
 			}
 			if t.Background {
 				return t.receipt(), nil
+			}
+			if t.err != nil {
+				return t.Export, t.err
 			}
 			if t.Export == nil {
 				return nil, errors.New("task already executed")
@@ -357,7 +361,7 @@ func (m *Manager) Snapshot(o Owner) []View {
 			}
 			return 1
 		}
-		return int(b.Started - a.Started)
+		return cmp.Compare(b.Started, a.Started)
 	})
 	return out
 }
