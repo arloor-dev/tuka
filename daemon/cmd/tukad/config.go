@@ -534,9 +534,9 @@ func detectBuiltinSkillsDir() string {
 
 func presentationModels(models []harness.ModelConfig) []harness.ModelConfig {
 	order := []string{
-		harness.ProviderOpenCodeGo,
 		harness.ProviderOpenAI,
 		harness.ProviderDeepSeek,
+		harness.ProviderOpenCodeGo,
 		harness.ProviderGemini,
 		harness.ProviderGrok,
 	}
