@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/arloor/tuka/daemon/internal/harness"
 	"github.com/arloor/tuka/daemon/internal/localsettings"
+	tukamodel "github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/openaioauth"
 )
 
@@ -447,5 +449,74 @@ func TestLiveResponsesSearchRebind(t *testing.T) {
 		if want := [...][3]int{{1, 0, 0}, {1, 1, 0}, {1, 1, 1}, {1, 1, 1}}[i]; counts != want || w.Code != 200 || !strings.Contains(w.Body.String(), "finished") {
 			t.Fatalf("stage %d: HTTP %d; requests %v want %v", i, w.Code, counts, want)
 		}
+	}
+}
+
+func TestLiveResponsesHostedWebSearch(t *testing.T) {
+	f := newSettingsFixture(t)
+	var mu sync.Mutex
+	var seenTools [][]map[string]any
+	f.start(nil, liveTransport(func(r *http.Request) (*http.Response, error) {
+		w := httptest.NewRecorder()
+		if r.URL.Path == "/v1/models" {
+			fmt.Fprint(w, `{"data":[{"id":"kimi-code"}]}`)
+			resp := w.Result()
+			resp.Request = r
+			return resp, nil
+		}
+		var body struct {
+			Tools []map[string]any `json:"tools"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			return nil, err
+		}
+		if len(body.Tools) > 0 {
+			mu.Lock()
+			seenTools = append(seenTools, body.Tools)
+			mu.Unlock()
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp\",\"model\":\"kimi-code\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"id\":\"reply\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]}}\n\n")
+		resp := w.Result()
+		resp.Request = r
+		return resp, nil
+	}))
+	f.save(`{"thirdPartyResponses":{"create":[{"name":"Kimi Code","model":"kimi-code","baseUrl":"https://gateway.test/v1","apiKey":"fixture-kimi","hostedTools":["web_search"]}]}}`, false)
+	var v struct{ Settings localsettings.PublicView }
+	if err := json.Unmarshal(f.request("GET", "settings", "").Body.Bytes(), &v); err != nil || len(v.Settings.ThirdPartyResponses) != 1 {
+		t.Fatal("missing connection")
+	}
+	id := v.Settings.ThirdPartyResponses[0].ID
+	if !slices.Equal(v.Settings.ThirdPartyResponses[0].HostedTools, []tukamodel.HostedToolType{tukamodel.HostedToolWebSearch}) {
+		t.Fatalf("hostedTools = %v", v.Settings.ThirdPartyResponses[0].HostedTools)
+	}
+	if w := f.request("POST", "run_sse", fmt.Sprintf(`{"model":%q,"message":"first"}`, id)); w.Code != 200 {
+		t.Fatalf("hosted run HTTP %d: %s", w.Code, w.Body.String())
+	}
+
+	// Clearing hostedTools switches back to local web_search function tool.
+	f.save(fmt.Sprintf(`{"thirdPartyResponses":{"update":[{"id":%q,"hostedTools":[]}]}}`, id), false)
+	if w := f.request("POST", "run_sse", fmt.Sprintf(`{"model":%q,"message":"second"}`, id)); w.Code != 200 {
+		t.Fatalf("local run HTTP %d: %s", w.Code, w.Body.String())
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenTools) != 2 {
+		t.Fatalf("captured %d tool lists, want 2", len(seenTools))
+	}
+	hasHostedWebSearch := func(tools []map[string]any) bool {
+		return slices.ContainsFunc(tools, func(tool map[string]any) bool { return tool["type"] == "web_search" })
+	}
+	hasFunctionWebSearch := func(tools []map[string]any) bool {
+		return slices.ContainsFunc(tools, func(tool map[string]any) bool {
+			return tool["type"] == "function" && tool["name"] == "web_search"
+		})
+	}
+	if !hasHostedWebSearch(seenTools[0]) || hasFunctionWebSearch(seenTools[0]) {
+		t.Fatalf("stage 0 should expose only hosted web_search, got %#v", seenTools[0])
+	}
+	if hasHostedWebSearch(seenTools[1]) || !hasFunctionWebSearch(seenTools[1]) {
+		t.Fatalf("stage 1 should expose only local function web_search, got %#v", seenTools[1])
 	}
 }

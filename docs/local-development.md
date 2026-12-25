@@ -139,7 +139,8 @@ python3 scripts/build-tukad.py build --debug --output desktop/target/debug/tukad
 1. 填写唯一名称和该端点自己的 Bearer API Key。点击「拉取模型」只请求 `GET {根地址}/models`，不会保存草稿或测试推理。按名称或 ID 筛选模型；目录不可用时可手填完整 ID，按纯文本、自动强度和配置预算使用。目录可见不代表账户有权限调用流式 `POST {根地址}/responses` 或工具；不降级为 Chat Completions。
    选中模型后自动显示目录声明的共享上下文、最大输入和最大输出。共享上下文由输入与输出共用，不等同于独立输入上限。显示值不会写入连接配置，也不代表单次请求的实际预算。如需限制该连接的用量，点击「设置本地上限」；本地限制不能放宽模型上限，点击「恢复自动」并保存即可清除。
 2. 「自动」不发送 `reasoning`，服务端默认提示不是显式选择。「关闭」发送 `none`。只有目录声明了推理参数但缺少档位枚举时才推断低、中、高；部分模型可能不支持，遇参数错误可改回自动。显式空枚举、无声明时只提供自动；仅明确声明 `image` 才允许图片。
-3. 保存后可设为默认，桌面、Web 和 Android 按连接名称选择。管理界面只显示是否有密钥，留空保留原值；Web 和 Android 不管理密钥。改名或同地址换钥保留会话绑定。更换地址须新建并重新填密钥，旧会话不会迁移。停用或删除后旧会话可查看、不能续聊；若还有其他可用连接，请先或同时指定另一默认。删除最后一个连接后仍可打开设置。
+3. 如上游网关原生支持服务端联网搜索（如 Kimi Code Responses API），可在该连接中开启「服务端工具：`web_search`」（对应 `config.json` 中连接的 `hostedTools: ["web_search"]`），开启后直接发送托管 `{"type":"web_search"}` 并跳过本地统一搜索函数，避免同名工具冲突。
+4. 保存后可设为默认，桌面、Web 和 Android 按连接名称选择。管理界面只显示是否有密钥，留空保留原值；Web 和 Android 不管理密钥。改名或同地址换钥保留会话绑定。更换地址须新建并重新填密钥，旧会话不会迁移。停用或删除后旧会话可查看、不能续聊；若还有其他可用连接，请先或同时指定另一默认。删除最后一个连接后仍可打开设置。
 
 ### OpenCode Go 与三方连接的思考展示
 
@@ -149,7 +150,7 @@ python3 scripts/build-tukad.py build --debug --output desktop/target/debug/tukad
 
 ### 统一联网搜索
 
-DeepSeek、OpenCode Go 和所有三方连接共用「设置 → 模型 → 联网搜索」。新配置按 **DeepSeek 独立搜索 → Grok → OpenAI → Gemini** 依次选择首个启用且已配置的来源。可调整顺序或逐项禁用；全部禁用或未配置时仍能聊天。查询由选中服务处理，可能消耗该账户额度；单次调用失败不会把查询再发给下一家。DeepSeek 独立搜索用 DeepSeek 自己的地址和密钥请求 `/v1/tools/search`，其余使用对应内置连接（包括当前 OpenAI 登录或 Gemini 模式）。内置 Grok、OpenAI、Gemini 对话自己的搜索不受此顺序影响。
+DeepSeek、OpenCode Go 和未启用服务端 `web_search` 的三方连接共用「设置 → 模型 → 联网搜索」。新配置按 **DeepSeek 独立搜索 → Grok → OpenAI → Gemini** 依次选择首个启用且已配置的来源。可调整顺序或逐项禁用；全部禁用或未配置时仍能聊天。查询由选中服务处理，可能消耗该账户额度；单次调用失败不会把查询再发给下一家。DeepSeek 独立搜索用 DeepSeek 自己的地址和密钥请求 `/v1/tools/search`，其余使用对应内置连接（包括当前 OpenAI 登录或 Gemini 模式）。内置 Grok、OpenAI、Gemini 以及开启了服务端 `web_search` 的三方连接不受此顺序影响。
 
 `config.json` 的 `webSearch.sources` 按优先级包含 `deepseek_native`、`openai`、`gemini`、`grok` 各一次，每项为 `{"id":"openai","enabled":true}` 这样的对象。未保存统一设置时，单份或一致的旧偏好会沿用：`deepseek_native` 仅启用独立搜索，`hosted_model` 仅启用原顺序的三项托管搜索。若两份偏好冲突，原连接各自沿用旧策略，三方连接用新默认；可在设置中采用任一旧方案或新顺序。首次显式保存统一策略后，旧 `webSearchMode`、`webSearchPriority` 及 `DEEPSEEK_WEB_SEARCH_MODE`、`DEEPSEEK_WEB_SEARCH_PRIORITY` 环境变量不再生效，旧客户端写旧策略会收到冲突提示。
 

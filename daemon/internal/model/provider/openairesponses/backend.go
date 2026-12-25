@@ -707,9 +707,6 @@ func (b *Backend) toWireRequestContext(ctx context.Context, req tukamodel.Reques
 	if len(wire.Input.OfInputItemList) == 0 {
 		return responses.ResponseNewParams{}, contracts.E(contracts.ErrInvalidArgument, b.profile.DisplayName+" input is empty", nil)
 	}
-	if b.profile.ThirdParty && len(req.HostedTools) > 0 {
-		return wire, contracts.E(contracts.ErrUnsupportedCapability, "三方 Responses API 不支持托管工具", nil)
-	}
 	for _, tool := range req.HostedTools {
 		switch tool.Type {
 		case tukamodel.HostedToolWebSearch:
@@ -717,6 +714,13 @@ func (b *Backend) toWireRequestContext(ctx context.Context, req tukamodel.Reques
 				return responses.ResponseNewParams{}, contracts.E(
 					contracts.ErrInvalidArgument,
 					"enable_video_understanding is only valid for x_search",
+					nil,
+				)
+			}
+			if b.profile.ThirdParty && (tool.EnableImageUnderstanding || tool.EnableImageSearch) {
+				return responses.ResponseNewParams{}, contracts.E(
+					contracts.ErrUnsupportedCapability,
+					fmt.Sprintf("unsupported %s hosted tool option for %q", b.profile.DisplayName, tool.Type),
 					nil,
 				)
 			}

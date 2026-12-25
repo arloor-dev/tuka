@@ -4,11 +4,33 @@ import (
 	"errors"
 	"net"
 	"net/url"
+	"slices"
 	"strings"
 	"unicode"
 )
 
 const ProviderThirdPartyResponses = "third-party-responses"
+
+// NormalizeThirdPartyHostedTools validates and deduplicates hosted tool types
+// enabled on a third-party Responses API connection.
+func NormalizeThirdPartyHostedTools(tools []HostedToolType) ([]HostedToolType, bool) {
+	if len(tools) == 0 {
+		return nil, true
+	}
+	out := make([]HostedToolType, 0, len(tools))
+	for _, raw := range tools {
+		tool := HostedToolType(strings.TrimSpace(string(raw)))
+		switch tool {
+		case HostedToolWebSearch:
+		default:
+			return nil, false
+		}
+		if !slices.Contains(out, tool) {
+			out = append(out, tool)
+		}
+	}
+	return out, true
+}
 
 func IsResponsesConnection(id string) bool {
 	suffix, ok := strings.CutPrefix(id, "responses-")

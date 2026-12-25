@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -1119,7 +1120,7 @@ func (s *Store) UpdatePrepared(ctx context.Context, req UpdateRequest, available
 
 func providerConnectionChanged(provider string, before, after FileConfig) bool {
 	if model.IsResponsesConnection(provider) {
-		return before.Connection(provider) != after.Connection(provider)
+		return !reflect.DeepEqual(before.Connection(provider), after.Connection(provider))
 	}
 	type providerConnection struct {
 		AuthMode        string

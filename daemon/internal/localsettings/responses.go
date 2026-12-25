@@ -12,13 +12,14 @@ import (
 var ErrConnection = errors.New("三方 Responses API 配置无效：请检查名称、地址、模型、密钥和限制；变更地址请新建连接，停用默认连接前请另选默认")
 
 type ConnectionFields struct {
-	ID              string              `json:"id"`
-	Name            string              `json:"name"`
-	BaseURL         string              `json:"baseUrl"`
-	Model           string              `json:"model"`
-	ThinkingLevel   model.ThinkingLevel `json:"thinkingLevel"`
-	MaxInputTokens  int64               `json:"maxInputTokens,omitempty"`
-	MaxOutputTokens int32               `json:"maxOutputTokens,omitempty"`
+	ID              string                 `json:"id"`
+	Name            string                 `json:"name"`
+	BaseURL         string                 `json:"baseUrl"`
+	Model           string                 `json:"model"`
+	ThinkingLevel   model.ThinkingLevel    `json:"thinkingLevel"`
+	MaxInputTokens  int64                  `json:"maxInputTokens,omitempty"`
+	MaxOutputTokens int32                  `json:"maxOutputTokens,omitempty"`
+	HostedTools     []model.HostedToolType `json:"hostedTools,omitempty"`
 }
 type ResponsesConnection struct {
 	ConnectionFields
@@ -29,15 +30,16 @@ type ConnectionView struct {
 	HasAPIKey bool `json:"hasApiKey"`
 }
 type ConnectionPatch struct {
-	ID              string               `json:"id"`
-	Name            *string              `json:"name,omitempty"`
-	BaseURL         *string              `json:"baseUrl,omitempty"`
-	APIKey          *string              `json:"apiKey,omitempty"`
-	ClearAPIKey     bool                 `json:"clearApiKey,omitempty"`
-	Model           *string              `json:"model,omitempty"`
-	ThinkingLevel   *model.ThinkingLevel `json:"thinkingLevel,omitempty"`
-	MaxInputTokens  *int64               `json:"maxInputTokens,omitempty"`
-	MaxOutputTokens *int32               `json:"maxOutputTokens,omitempty"`
+	ID              string                  `json:"id"`
+	Name            *string                 `json:"name,omitempty"`
+	BaseURL         *string                 `json:"baseUrl,omitempty"`
+	APIKey          *string                 `json:"apiKey,omitempty"`
+	ClearAPIKey     bool                    `json:"clearApiKey,omitempty"`
+	Model           *string                 `json:"model,omitempty"`
+	ThinkingLevel   *model.ThinkingLevel    `json:"thinkingLevel,omitempty"`
+	MaxInputTokens  *int64                  `json:"maxInputTokens,omitempty"`
+	MaxOutputTokens *int32                  `json:"maxOutputTokens,omitempty"`
+	HostedTools     *[]model.HostedToolType `json:"hostedTools,omitempty"`
 }
 type ConnectionEdits struct {
 	Create []ResponsesConnection `json:"create"`
@@ -56,7 +58,9 @@ func (cfg FileConfig) Connection(id string) ResponsesConnection {
 func (cfg FileConfig) connectionViews() []ConnectionView {
 	out := make([]ConnectionView, 0, len(cfg.ThirdPartyResponses))
 	for _, c := range cfg.ThirdPartyResponses {
-		out = append(out, ConnectionView{c.ConnectionFields, c.APIKey != ""})
+		fields := c.ConnectionFields
+		fields.HostedTools = slices.Clone(c.HostedTools)
+		out = append(out, ConnectionView{fields, c.APIKey != ""})
 	}
 	return out
 }
@@ -83,6 +87,11 @@ func (cfg *FileConfig) validateConnections() error {
 		if _, err := model.MapThinking("openai", c.ThinkingLevel, false); err != nil && c.ThinkingLevel != model.ThinkingAuto {
 			return ErrInvalidThinking
 		}
+		hostedTools, ok := model.NormalizeThirdPartyHostedTools(c.HostedTools)
+		if !ok {
+			return ErrConnection
+		}
+		c.HostedTools = hostedTools
 	}
 	return nil
 }
@@ -123,6 +132,9 @@ func (cfg *FileConfig) editConnections(edits ConnectionEdits) error {
 		}
 		if p.MaxOutputTokens != nil {
 			c.MaxOutputTokens = *p.MaxOutputTokens
+		}
+		if p.HostedTools != nil {
+			c.HostedTools = slices.Clone(*p.HostedTools)
 		}
 		if p.APIKey != nil && strings.TrimSpace(*p.APIKey) != "" {
 			if p.ClearAPIKey {

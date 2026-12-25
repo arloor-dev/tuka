@@ -310,19 +310,26 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 		}
 		// A borrowed search service must use its own endpoint and credentials,
 		// never the calling model's (in particular, not the OpenCode Go key).
+		// Connections with server-side hosted web_search skip the local function
+		// tool so both declarations never coexist under the same name.
 		var searchTool tool.Tool
 		var searchErr error
-		if stack.DeepSeekNativeSearch {
-			if ds, ok := modelStacks[ProviderDeepSeek]; ok {
-				searchTool, searchErr = webtools.NewDeepSeekSearchTool(webtools.DeepSeekSearchConfig{
-					HTTPClient: modelClient, BaseURL: ds.BaseURL, APIKey: ds.APIKey,
-				})
+		hasHostedWebSearch := stack.LLM != nil && slices.ContainsFunc(stack.LLM.HostedTools, func(t model.HostedToolDefinition) bool {
+			return t.Type == model.HostedToolWebSearch
+		})
+		if !hasHostedWebSearch {
+			if stack.DeepSeekNativeSearch {
+				if ds, ok := modelStacks[ProviderDeepSeek]; ok {
+					searchTool, searchErr = webtools.NewDeepSeekSearchTool(webtools.DeepSeekSearchConfig{
+						HTTPClient: modelClient, BaseURL: ds.BaseURL, APIKey: ds.APIKey,
+					})
+				}
+			} else if searchStack, ok := modelStacks[stack.WebSearchModel]; stack.WebSearchModel != "" && ok {
+				searchTool, searchErr = webtools.NewModelSearchTool(searchStack.SearchLLM)
 			}
-		} else if searchStack, ok := modelStacks[stack.WebSearchModel]; stack.WebSearchModel != "" && ok {
-			searchTool, searchErr = webtools.NewModelSearchTool(searchStack.SearchLLM)
-		}
-		if searchErr == nil && searchTool == nil && (provider == ProviderOpenCodeGo || provider == ProviderDeepSeek || model.IsResponsesConnection(provider)) {
-			searchTool, searchErr = webtools.NewUnavailableSearchTool()
+			if searchErr == nil && searchTool == nil && (provider == ProviderOpenCodeGo || provider == ProviderDeepSeek || model.IsResponsesConnection(provider)) {
+				searchTool, searchErr = webtools.NewUnavailableSearchTool()
+			}
 		}
 		if searchErr != nil {
 			return nil, searchErr

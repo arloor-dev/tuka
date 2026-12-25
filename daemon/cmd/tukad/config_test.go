@@ -11,6 +11,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/contextcompact"
 	"github.com/arloor/tuka/daemon/internal/harness"
 	"github.com/arloor/tuka/daemon/internal/localsettings"
+	tukamodel "github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/model/provider/gemini"
 	"github.com/arloor/tuka/daemon/internal/model/provider/openairesponses"
 	"github.com/arloor/tuka/daemon/internal/openaioauth"
@@ -827,4 +828,42 @@ func TestUnifiedSearchBorrowers(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestThirdPartyHostedWebSearchSkipsUnifiedSearch(t *testing.T) {
+	const id = "responses-abcdef0123456789abcdef0123456789"
+	dir := t.TempDir()
+	c := localsettings.ResponsesConnection{
+		ConnectionFields: localsettings.ConnectionFields{
+			ID:          id,
+			Name:        "Kimi Code",
+			Model:       "kimi-k3.1-pro",
+			BaseURL:     "https://api.kimi.ai/coding/v1",
+			HostedTools: []tukamodel.HostedToolType{tukamodel.HostedToolWebSearch},
+		},
+		APIKey: "kimi-fixture",
+	}
+	if err := localsettings.SaveFile(filepath.Join(dir, "config.json"), localsettings.FileConfig{
+		ThirdPartyResponses: []localsettings.ResponsesConnection{c},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{"DEEPSEEK_API_KEY": "ds-fixture", "OPENAI_API_KEY": "oa-fixture"}
+	cfg, _, err := loadConfig(launchOptions{DataDir: dir, WorkspaceDir: dir, Token: "fixture"}, func(k string) string { return env[k] }, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range cfg.Models {
+		if m.ID != id {
+			continue
+		}
+		if len(m.HostedTools) != 1 || m.HostedTools[0].Type != tukamodel.HostedToolWebSearch {
+			t.Fatalf("HostedTools = %#v", m.HostedTools)
+		}
+		if m.WebSearchModel != "" || m.DeepSeekNativeSearch {
+			t.Fatalf("hosted web_search connection should not borrow unified search: %+v", m)
+		}
+		return
+	}
+	t.Fatal("third-party connection missing from resolved models")
 }
