@@ -530,7 +530,7 @@ func (r *Run) Wait(ctx context.Context, ids []string, all bool, timeout time.Dur
 				if t.active() {
 					payloads = append(payloads, t.modelPayload(1024, 1024))
 				} else {
-					payloads = append(payloads, t.modelPayload(4096, 2048))
+					payloads = append(payloads, t.modelPayload(8<<10, 8<<10))
 				}
 			}
 			m.mu.Unlock()

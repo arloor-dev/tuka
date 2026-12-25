@@ -243,7 +243,7 @@ func (r *Run) Peek(ic agent.InvocationContext, limit int) Batch {
 		if len(pending) == 0 && !compactionSnapshot && !newTurnActive || len(rows) >= limit {
 			continue
 		}
-		row := fitBatchRow(shellRows, t, pending, limit)
+		row := fitBatchRow(shellRows, t, pending, limit, compactionSnapshot)
 		if row == nil {
 			continue
 		}
@@ -271,18 +271,17 @@ func (r *Run) Peek(ic agent.InvocationContext, limit int) Batch {
 
 // Only shell previews share the byte budget. A subagent's final answer and
 // evidence must be delivered together, regardless of their serialized size.
-func fitBatchRow(shellRows []map[string]any, t *task, pending []Notice, limit int) map[string]any {
+func fitBatchRow(shellRows []map[string]any, t *task, pending []Notice, limit int, compactionSnapshot bool) map[string]any {
 	type tier struct{ stdout, stderr int }
 	tiers := []tier{{0, 0}}
-	if t.Tool == "shell" {
-		if t.active() {
-			tiers = []tier{{512, 512}, {0, 0}}
-		} else if limit >= 4 {
-			tiers = []tier{{3072, 1536}, {512, 512}, {0, 0}}
-		}
+	if t.Tool == "shell" && !t.active() && limit >= 4 {
+		tiers = []tier{{3072, 1536}, {512, 512}, {0, 0}}
 	}
 	for _, tr := range tiers {
 		row := t.modelPayload(tr.stdout, tr.stderr)
+		if compactionSnapshot && t.active() && t.Tool == "shell" {
+			t.addLogFields(row, true, true)
+		}
 		row["origin"] = t.UserEvent
 		if len(pending) > 0 {
 			row["notices"] = pending

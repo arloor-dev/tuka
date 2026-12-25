@@ -197,7 +197,7 @@ func (t *task) receipt(reason string) map[string]any {
 		if tail, _, _ := t.tailText(1, 1024); tail != "" {
 			out["stderr_tail"] = tail
 		}
-		t.addLogFields(out)
+		t.addLogFields(out, true, true)
 		out["note"] = "Command is still running in background. It will NOT wake an idle session after your turn ends. Call await_task(task_ids=[...]) when you need its final result, inspect the log files for a long-running service, or call cancel_task(task_id=...) to stop it."
 		return out
 	}
@@ -213,7 +213,7 @@ func (t *task) receipt(reason string) map[string]any {
 	out["note"] = "Subagent is still running in background. It will NOT wake an idle session after your turn ends. Call await_task(task_ids=[...]) when you need its final result and screenshots, or call cancel_task(task_id=...) to stop it."
 	return out
 }
-func (t *task) addLogFields(row map[string]any) {
+func (t *task) addLogFields(row map[string]any, stdout, stderr bool) {
 	if t.LogsExpired {
 		row["logs_expired"] = true
 		return
@@ -224,13 +224,13 @@ func (t *task) addLogFields(row map[string]any) {
 		truncated = t.capture.logTruncated
 		t.capture.mu.Unlock()
 	}
-	if t.StdoutPath != "" {
+	if stdout && t.StdoutPath != "" {
 		row["stdout_path"] = t.StdoutPath
 		if truncated[0] {
 			row["stdout_log_truncated"] = true
 		}
 	}
-	if t.StderrPath != "" {
+	if stderr && t.StderrPath != "" {
 		row["stderr_path"] = t.StderrPath
 		if truncated[1] {
 			row["stderr_log_truncated"] = true
@@ -300,23 +300,34 @@ func (t *task) modelPayload(stdoutLimit, stderrLimit int) map[string]any {
 			row["output_expired"] = true
 			return row
 		}
-		if stdoutLimit > 0 && t.Stdout > 0 {
-			if tail, _, trunc := t.tailText(0, stdoutLimit); tail != "" {
-				row["stdout_tail"] = tail
-				if trunc {
-					row["stdout_truncated"] = true
-				}
+		active := t.active()
+		var truncated [2]bool
+		for i, stream := range []struct {
+			name  string
+			limit int
+			size  int64
+		}{{"stdout", stdoutLimit, t.Stdout}, {"stderr", stderrLimit, t.Stderr}} {
+			if active && stream.limit == 0 {
+				continue // Activity reminders carry counts only.
+			}
+			text, total, partial := t.tailText(i, stream.limit)
+			// A zero preview budget or a missing saved ring is not empty output.
+			truncated[i] = partial || total < stream.size || (stream.size > 0 && text == "")
+			if !active && !truncated[i] {
+				row[stream.name] = text
+			} else if text != "" {
+				row[stream.name+"_tail"] = text
+			}
+			if truncated[i] {
+				row[stream.name+"_truncated"] = true
 			}
 		}
-		if stderrLimit > 0 && t.Stderr > 0 {
-			if tail, _, trunc := t.tailText(1, stderrLimit); tail != "" {
-				row["stderr_tail"] = tail
-				if trunc {
-					row["stderr_truncated"] = true
-				}
+		if !active {
+			row["truncated"] = truncated[0] || truncated[1]
+			if truncated[0] || truncated[1] {
+				t.addLogFields(row, truncated[0], truncated[1])
 			}
 		}
-		t.addLogFields(row)
 		return row
 	}
 	if t.active() {

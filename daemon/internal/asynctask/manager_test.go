@@ -155,8 +155,8 @@ func TestAsyncLogDiskBudget(t *testing.T) {
 	}
 	m.tasks[job.ID] = job
 	m.prune()
-	row := job.modelPayload(1024, 1024)
-	if row["logs_expired"] != true || row["stdout_path"] != nil || row["stdout_tail"] != "123456end" || job.Expired {
+	row := job.modelPayload(5, 1024)
+	if row["logs_expired"] != true || row["stdout_path"] != nil || row["stdout_tail"] != "56end" || job.Expired {
 		t.Fatalf("disk pressure must retain the UI/model tail: %v", row)
 	}
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) || m.diskBytes.Load() != logDiskBudget-15 {
@@ -249,7 +249,7 @@ func TestAsyncSingleOwnerMultipleWaitersAndCancel(t *testing.T) {
 				t.Fatal("lost wake")
 			}
 			tasks := r["tasks"].([]map[string]any)
-			if len(tasks) != 1 || tasks[0]["stdout_tail"] != "ready\n" || tasks[0]["exit_code"] != 0 {
+			if len(tasks) != 1 || tasks[0]["stdout"] != "ready\n" || tasks[0]["stdout_path"] != nil || tasks[0]["truncated"] != false || tasks[0]["exit_code"] != 0 {
 				t.Fatalf("expected inline terminal payload: %+v", tasks)
 			}
 		}
@@ -485,7 +485,7 @@ func TestAsyncSubagentDeliveryIgnoresShellBudget(t *testing.T) {
 	// The references alone exceed 8000 bytes, even without a summary.
 	shellRows := []map[string]any{{"stdout_tail": strings.Repeat("x", 7900)}}
 	for _, limit := range []int{8, 2} {
-		row := fitBatchRow(shellRows, job, job.Notices, limit)
+		row := fitBatchRow(shellRows, job, job.Notices, limit, false)
 		result, _ := row["result"].(map[string]any)
 		shots, _ := result["screenshots"].([]string)
 		if row["notices"] == nil || result["summary"] != "done" || len(shots) != len(job.Shots) {
@@ -540,5 +540,56 @@ func TestAsyncSubagentWaitPayloadIncludesResultAndShots(t *testing.T) {
 	m.mu.Unlock()
 	if delivered != e.ID {
 		t.Fatalf("await_task did not mark notice delivered: %q", delivered)
+	}
+}
+
+func TestAsyncShellModelLogVisibility(t *testing.T) {
+	m := New(nil, nil, nil)
+	job := &task{record: record{View: View{ID: "id", Tool: "shell", Status: "failed", Finished: 1}, Background: true, StdoutPath: "out.log", StderrPath: "err.log", StdoutLogTruncated: true}}
+	m.tasks[job.ID] = job
+	run := &Run{M: m}
+	for _, tc := range []struct{ out, err int }{{0, 0}, {8192, 8192}, {8193, 10}, {0, 8193}, {9000, 9000}} {
+		job.Stdout, job.Stderr = int64(tc.out), int64(tc.err)
+		job.Saved = [2]Buffer{}
+		job.Saved[0].write(bytes.Repeat([]byte("o"), tc.out), 64<<10)
+		job.Saved[1].write(bytes.Repeat([]byte("e"), tc.err), 64<<10)
+		result, err := run.Wait(t.Context(), []string{job.ID}, true, time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		row := result["tasks"].([]map[string]any)[0]
+		if row["truncated"] != (tc.out > 8192 || tc.err > 8192) {
+			t.Fatalf("wrong truncation for %+v", tc)
+		}
+		for name, n := range map[string]int{"stdout": tc.out, "stderr": tc.err} {
+			if n <= 8192 {
+				if text, ok := row[name].(string); !ok || len(text) != n || row[name+"_tail"] != nil || row[name+"_path"] != nil || row[name+"_log_truncated"] != nil {
+					t.Fatalf("%s: expected complete stream for %+v", name, tc)
+				}
+			} else if tail, ok := row[name+"_tail"].(string); !ok || len(tail) != 8192 || row[name] != nil || row[name+"_path"] == nil || row[name+"_truncated"] != true {
+				t.Fatalf("%s: missing truncation fallback for %+v", name, tc)
+			}
+		}
+	}
+	job.Saved = [2]Buffer{{Bytes: []byte("done"), Total: 4}}
+	job.Stdout, job.Stderr = 4, 0
+	full := fitBatchRow(nil, job, nil, 8, false)
+	if full["stdout"] != "done" || full["stderr"] != "" || full["stdout_path"] != nil || full["stderr_path"] != nil {
+		t.Fatalf("full injection: %v", full)
+	}
+	reduced := fitBatchRow(nil, job, nil, 2, false)
+	if reduced["stdout_truncated"] != true || reduced["stdout_path"] != "out.log" || reduced["stdout_log_truncated"] != true || reduced["stderr_path"] != nil {
+		t.Fatalf("zero preview: %v", reduced)
+	}
+	job.Finished, job.Status = 0, "running"
+	live := job.modelPayload(1024, 1024)
+	if live["stdout_tail"] != "done" || live["stdout_path"] != nil || live["stderr_path"] != nil || live["stdout"] != nil {
+		t.Fatalf("live wait: %v", live)
+	}
+	for _, restore := range []bool{false, true} {
+		row := fitBatchRow(nil, job, nil, 8, restore)
+		if (row["stdout_path"] != nil) != restore || (row["stderr_path"] != nil) != restore || row["stdout_tail"] != nil {
+			t.Fatalf("restore=%v: %v", restore, row)
+		}
 	}
 }

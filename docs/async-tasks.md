@@ -27,8 +27,14 @@
 
 | 模型工具 | 行为 |
 | --- | --- |
-| `await_task` | `task_ids` 为 1–8 个不同的同域 ID。`wait_for` 默认 `any`（等待任一任务到达终态或停止中），`all` 等全部终态。`timeout_seconds` 默认 **60**，允许 `0–300`。到达终态直接内联返回完整结果（`shell` 含 `exit_code`、尾部输出与日志路径；子 Agent 含 `result`、`usage` 与 `screenshots` 引用）；超时返回 `timed_out: true` 及最新进度，不杀任务。 |
+| `await_task` | `task_ids` 为 1–8 个不同的同域 ID。`wait_for` 默认 `any`（等待任一任务到达终态或停止中），`all` 等全部终态。`timeout_seconds` 默认 **60**，允许 `0–300`。终态内联返回结果（Shell 每流最多 8 KiB；子 Agent 含 `result`、`usage` 与 `screenshots` 引用）；超时返回 `timed_out: true` 及最新进度，不杀任务。 |
 | `cancel_task` | 指定一个 `task_id`，幂等。先进入 `cancelling`，清理完成后报告终态。 |
+
+`await_task` 与自动注入的 Shell 终态结果按流判断是否完整，不依赖退出码：
+
+- 完整的流直接返回 `stdout` 或 `stderr`（空输出为 `""`），不附路径。两流都完整时 `truncated: false`。
+- 未能完整内联的流返回 `*_truncated: true`、可用的 `*_tail` 和对应的 `*_path`，整体 `truncated: true`。即使自动注入预算降至零，非空流也会标记截断并保留可用路径。`*_log_truncated` 单独表示磁盘日志本身不完整。
+- 仍在运行时，`await_task` 每流最多返回 1 KiB 尾部，不重复附路径。新回合的活动提醒只带状态、耗时和字节数等元数据；压缩后恢复活动任务时补回可用路径。
 
 三端 UI 卡片继续使用同一套 daemon HTTP 接口（前缀 `/api/chat/sessions/{sessionID}`），用户仍可实时展开查看滚动日志或一键单停。Web 同源代理仅转发约定路径和方法；Android 不经过 Android BFF。
 
