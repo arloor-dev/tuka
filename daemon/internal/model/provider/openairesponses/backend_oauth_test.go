@@ -3,6 +3,7 @@ package openairesponses
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -135,6 +136,68 @@ func TestSIWCUsageLimitExceededIsNotRetryable(t *testing.T) {
 		return false
 	}(); !ok || ce.Retryable {
 		t.Fatalf("SIWC usage limit error must not be retryable: %+v", err)
+	}
+	if msg, _ := ce.Details[contracts.ErrorDetailUserMessage].(string); !strings.Contains(msg, "订阅共享用量上限") {
+		t.Fatalf("expected user-facing SIWC message in Details, got %#v", ce.Details)
+	}
+}
+
+func TestSIWCUsageLimitExceededInSSEStreamIsNotRetryable(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "stream_error_event",
+			body: "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"code\":\"subscription_sharing_usage_limit_exceeded\",\"message\":\"limit reached\"}}\n\n",
+		},
+		{
+			name: "response_failed_event",
+			body: "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_1\",\"status\":\"failed\",\"error\":{\"code\":\"subscription_sharing_usage_limit_exceeded\",\"message\":\"limit reached\"}}}\n\n",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			profile := OpenAIOAuthProfile()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			t.Cleanup(srv.Close)
+
+			backend, err := New(Config{
+				BaseURL: srv.URL,
+				Model:   "gpt-6.3-astra",
+				APIKey:  func(context.Context) (string, error) { return "tok", nil },
+				Profile: &profile,
+			})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			stream, err := backend.Stream(context.Background(), tukamodel.Request{
+				Model:    "gpt-6.3-astra",
+				Messages: []tukamodel.Message{{Role: "user", Content: "hi"}},
+			})
+			if err != nil {
+				t.Fatalf("Stream: %v", err)
+			}
+			var gotErr error
+			for _, streamErr := range stream {
+				if streamErr != nil {
+					gotErr = streamErr
+				}
+			}
+			var ce *contracts.Error
+			if !errors.As(gotErr, &ce) {
+				t.Fatalf("expected contracts.Error, got %v", gotErr)
+			}
+			if ce.Code != contracts.ErrRateLimited || ce.Retryable {
+				t.Fatalf("code=%s retryable=%t, want rate_limited / false (err=%v)", ce.Code, ce.Retryable, ce)
+			}
+			if msg, _ := ce.Details[contracts.ErrorDetailUserMessage].(string); !strings.Contains(msg, "订阅共享用量上限") {
+				t.Fatalf("expected user-facing SIWC message in Details, got %#v", ce.Details)
+			}
+		})
 	}
 }
 

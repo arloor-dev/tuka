@@ -2555,6 +2555,10 @@ func classifyError(err error) ErrorView {
 		var providerError *contracts.Error
 		if errors.As(err, &providerError) {
 			view.Retryable = providerError.Retryable
+			if userMsg, _ := providerError.Details[contracts.ErrorDetailUserMessage].(string); strings.TrimSpace(userMsg) != "" {
+				view.Message = userMsg
+				return view
+			}
 		}
 		switch code {
 		case contracts.ErrUnavailable:
