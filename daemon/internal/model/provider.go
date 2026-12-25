@@ -14,6 +14,9 @@ type BackendKind string
 
 const BackendLLM BackendKind = "llm"
 
+// DefaultUserAgent identifies tukad across all outbound LLM provider requests.
+const DefaultUserAgent = "Tuka/tukad"
+
 type Protocol string
 
 const (
@@ -325,9 +328,10 @@ type StreamEvent struct {
 	Delta         string                `json:"delta,omitempty"`
 	ToolCall      *ToolCall             `json:"tool_call,omitempty"`
 	HostedTool    *HostedToolStatus     `json:"hosted_tool,omitempty"`
-	SearchSources SearchSources         `json:"search_sources,omitempty"`
-	Citations     []Citation            `json:"citations,omitempty"`
-	Usage         *contracts.TokenUsage `json:"usage,omitempty"`
+	SearchSources          SearchSources                         `json:"search_sources,omitempty"`
+	Citations              []Citation                            `json:"citations,omitempty"`
+	Usage                  *contracts.TokenUsage                 `json:"usage,omitempty"`
+	CompatibilityNotices   []contracts.CompatibilityNoticeRecord `json:"compatibility_notices,omitempty"`
 	// ModelVersion is the provider-reported model on response_done, without
 	// the configured fallback that Model may use for display and telemetry.
 	ModelVersion string `json:"model_version,omitempty"`

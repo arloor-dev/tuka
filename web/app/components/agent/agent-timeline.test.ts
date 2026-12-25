@@ -127,6 +127,44 @@ describe("cache hit rate", () => {
       { code: "system_mutated", summary: "系统提示词发生变化（100B → 120B）" },
     ]);
   });
+
+  it("parses and aggregates compatibility notices across multi-call assistant blocks", () => {
+    const downgradedStep: AgentEvent = {
+      id: "compat-1",
+      author: "assistant",
+      partial: false,
+      parts: [{ type: "tool_call", callId: "c1", name: "Read", args: { path: "a.go" } }],
+      usage: {
+        compatibilityNotices: [
+          {
+            code: "gateway_params_downgraded",
+            summary: "上游网关拒绝部分可选参数，已自动降级并省略：缓存路由键 (prompt_cache_key)",
+          },
+        ],
+      },
+    };
+    const finalStep: AgentEvent = {
+      id: "compat-2",
+      author: "assistant",
+      partial: false,
+      parts: [{ type: "text", text: "完成" }],
+      usage: {
+        inputTokens: 1_200,
+        outputTokens: 60,
+        cachedTokens: 0,
+        totalTokens: 1_260,
+      },
+    };
+    const events = [downgradedStep, finalStep];
+    const [block] = buildAgentTimeline(events, buildToolExecutionIndex(events), false);
+    assert.equal(block?.kind, "assistant");
+    assert.deepEqual(block.aggregatedUsage?.compatibilityNotices, [
+      {
+        code: "gateway_params_downgraded",
+        summary: "上游网关拒绝部分可选参数，已自动降级并省略：缓存路由键 (prompt_cache_key)",
+      },
+    ]);
+  });
 });
 
 describe("agent-timeline activity running state", () => {

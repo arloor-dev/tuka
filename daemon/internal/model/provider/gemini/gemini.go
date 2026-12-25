@@ -428,6 +428,7 @@ func (b *Backend) getClient(ctx context.Context) (*genai.Client, error) {
 		)
 	}
 
+	cc.HTTPClient = providerhttp.WithUserAgent(cc.HTTPClient, tukamodel.DefaultUserAgent)
 	client, err := genai.NewClient(ctx, cc)
 	if err != nil {
 		return nil, contracts.E(contracts.ErrAuthRequired, "initialize Gemini client: "+err.Error(), err)
@@ -865,6 +866,7 @@ func (b *Backend) downloadInputBytes(ctx context.Context, rawURL string) ([]byte
 	if err != nil {
 		return nil, "", contracts.E(contracts.ErrInvalidArgument, "build attachment download request", err)
 	}
+	req.Header.Set("User-Agent", tukamodel.DefaultUserAgent)
 	client := b.cfg.HTTPClient
 	if client == nil {
 		client = http.DefaultClient

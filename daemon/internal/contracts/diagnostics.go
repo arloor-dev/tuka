@@ -40,6 +40,22 @@ type PromptCacheAnomalyRecord struct {
 	Summary string `json:"summary"`
 }
 
+// CompatibilityNoticesMetadataKey carries non-fatal provider compatibility
+// notices (such as automatic optional parameter downgrades on third-party
+// gateways) on canonical model responses so UIs can inform the user.
+const CompatibilityNoticesMetadataKey = "tuka.compatibility.notices"
+
+// CompatibilityNoticeRecord is a privacy-safe UI/persistence projection of a
+// single runtime provider compatibility notice.
+type CompatibilityNoticeRecord struct {
+	Code    string `json:"code"`
+	Summary string `json:"summary"`
+}
+
+const (
+	CompatibilityNoticeGatewayParamsDowngraded = "gateway_params_downgraded"
+)
+
 // CompactionStatusMetadataKey carries a display-only local context compaction
 // lifecycle update ("compacting" -> "completed" / "failed") through ADK
 // partial events. SessionService does not persist these partial previews;

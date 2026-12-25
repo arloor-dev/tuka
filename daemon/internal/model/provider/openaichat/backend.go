@@ -110,6 +110,7 @@ func (b *Backend) DiscoverModels(ctx context.Context) ([]tukamodel.ModelDescript
 		return fallback(contracts.E(contracts.ErrInvalidArgument, "create model discovery request", err))
 	}
 	request.Header.Set("Authorization", "Bearer "+key)
+	request.Header.Set("User-Agent", tukamodel.DefaultUserAgent)
 	copyHeaders(request.Header, b.cfg.ExtraHeader)
 	response, err := b.cfg.HTTPClient.Do(request)
 	if err != nil {
@@ -359,6 +360,7 @@ func (b *Backend) Stream(ctx context.Context, req tukamodel.Request) (tukamodel.
 	httpRequest.Header.Set("Authorization", "Bearer "+key)
 	httpRequest.Header.Set("Content-Type", "application/json")
 	httpRequest.Header.Set("Accept", "text/event-stream")
+	httpRequest.Header.Set("User-Agent", tukamodel.DefaultUserAgent)
 	if req.RequestID != "" {
 		httpRequest.Header.Set("X-Request-ID", req.RequestID)
 	}

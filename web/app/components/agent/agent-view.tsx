@@ -63,6 +63,7 @@ import {
   type ActivityStep,
   type AssistantSegment,
   type CacheAnomaly,
+  type CompatibilityNotice,
   type ParsedUsage,
   type TimelineBlock,
 } from "~/components/agent/agent-timeline";
@@ -3828,6 +3829,7 @@ export const EventMessage = memo(function EventMessage({
   const parsedUsage = parseUsage(event);
   const usageLabel = formatUsageTokens(parsedUsage);
   const eventCacheAnomalies = parsedUsage?.cacheAnomalies;
+  const eventCompatibilityNotices = parsedUsage?.compatibilityNotices;
   const renderedParts: ReactNode[] = [];
   let partIndex = 0;
   while (partIndex < event.parts.length) {
@@ -3984,7 +3986,11 @@ export const EventMessage = memo(function EventMessage({
             <span>{formatAgentError(event.error)}</span>
           </div>
         )}
-        {!event.partial && (copyableText || usageLabel || Boolean(eventCacheAnomalies?.length)) && (
+        {!event.partial &&
+          (copyableText ||
+            usageLabel ||
+            Boolean(eventCacheAnomalies?.length) ||
+            Boolean(eventCompatibilityNotices?.length)) && (
           <div className="agent-message-tools">
             {copyableText && (
               <button
@@ -4008,6 +4014,7 @@ export const EventMessage = memo(function EventMessage({
               <span className="agent-usage-label">{usageLabel}</span>
             )}
             <CacheAnomalyBadge anomalies={eventCacheAnomalies} />
+            <CompatibilityNoticeBadge notices={eventCompatibilityNotices} />
           </div>
         )}
       </div>
@@ -4490,16 +4497,52 @@ const CacheAnomalyBadge = memo(function CacheAnomalyBadge({
   );
 });
 
+const CompatibilityNoticeBadge = memo(function CompatibilityNoticeBadge({
+  notices,
+}: {
+  notices?: CompatibilityNotice[] | null;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  if (!notices || notices.length === 0) return null;
+  const details = notices.map((item) => item.summary || item.code);
+  const label =
+    notices.length === 1
+      ? "⚠ 参数已降级"
+      : `⚠ 参数已降级 · ${notices.length}`;
+  const title = `兼容降级提示：\n${details.map((line) => `• ${line}`).join("\n")}`;
+
+  return (
+    <span className="agent-cache-anomaly-wrap">
+      <button
+        type="button"
+        className="agent-cache-anomaly-badge"
+        title={title}
+        aria-expanded={expanded}
+        onClick={() => setExpanded((open) => !open)}
+      >
+        {label}
+      </button>
+      {expanded && (
+        <span className="agent-cache-anomaly-detail" role="status">
+          {details.join("；")}
+        </span>
+      )}
+    </span>
+  );
+});
+
 const AssistantBodySegmentView = memo(function AssistantBodySegmentView({
   event,
   onImageOpen,
   footerUsageLabel,
   footerCacheAnomalies,
+  footerCompatibilityNotices,
 }: {
   event: AgentEvent;
   onImageOpen: (images: ViewedImage[], initialIndex: number) => void;
   footerUsageLabel: string | null;
   footerCacheAnomalies?: CacheAnomaly[] | null;
+  footerCompatibilityNotices?: CompatibilityNotice[] | null;
 }) {
   const { target: activeTukaTarget, sessionId: activeAssetSessionId } =
     useContext(TukaAssetContext);
@@ -4584,7 +4627,8 @@ const AssistantBodySegmentView = memo(function AssistantBodySegmentView({
     Boolean(
       copyableText ||
         footerUsageLabel ||
-        (footerCacheAnomalies && footerCacheAnomalies.length > 0)
+        (footerCacheAnomalies && footerCacheAnomalies.length > 0) ||
+        (footerCompatibilityNotices && footerCompatibilityNotices.length > 0)
     );
 
   return (
@@ -4627,6 +4671,7 @@ const AssistantBodySegmentView = memo(function AssistantBodySegmentView({
             <span className="agent-usage-label">{footerUsageLabel}</span>
           )}
           <CacheAnomalyBadge anomalies={footerCacheAnomalies} />
+          <CompatibilityNoticeBadge notices={footerCompatibilityNotices} />
         </div>
       )}
     </div>
@@ -4667,9 +4712,12 @@ const AssistantTimelineBlockView = memo(function AssistantTimelineBlockView({
     [block.aggregatedUsage]
   );
   const cacheAnomalies = block.aggregatedUsage?.cacheAnomalies;
+  const compatibilityNotices = block.aggregatedUsage?.compatibilityNotices;
   const lastSegment = block.segments[block.segments.length - 1];
   const usageAttachedToLastBody =
-    (Boolean(usageLabel) || Boolean(cacheAnomalies?.length)) &&
+    (Boolean(usageLabel) ||
+      Boolean(cacheAnomalies?.length) ||
+      Boolean(compatibilityNotices?.length)) &&
     lastSegment?.kind === "body" &&
     !lastSegment.event.partial;
 
@@ -4759,6 +4807,9 @@ const AssistantTimelineBlockView = memo(function AssistantTimelineBlockView({
               footerCacheAnomalies={
                 isLast && usageAttachedToLastBody ? cacheAnomalies : null
               }
+              footerCompatibilityNotices={
+                isLast && usageAttachedToLastBody ? compatibilityNotices : null
+              }
             />
           );
         })}
@@ -4769,12 +4820,16 @@ const AssistantTimelineBlockView = memo(function AssistantTimelineBlockView({
             <span />
           </div>
         )}
-        {(usageLabel || Boolean(cacheAnomalies?.length)) && !usageAttachedToLastBody && (
+        {(usageLabel ||
+          Boolean(cacheAnomalies?.length) ||
+          Boolean(compatibilityNotices?.length)) &&
+          !usageAttachedToLastBody && (
           <div className="agent-message-tools">
             {usageLabel && (
               <span className="agent-usage-label">{usageLabel}</span>
             )}
             <CacheAnomalyBadge anomalies={cacheAnomalies} />
+            <CompatibilityNoticeBadge notices={compatibilityNotices} />
           </div>
         )}
       </div>

@@ -206,6 +206,7 @@ import coil.request.SuccessResult
 import coil.size.Size
 import com.arloor.tuka.core.agent.AgentAttachmentDownloader
 import com.arloor.tuka.core.agent.AgentCacheAnomaly
+import com.arloor.tuka.core.agent.AgentCompatibilityNotice
 import com.arloor.tuka.core.agent.AgentChatModel
 import com.arloor.tuka.core.agent.AgentEarlyToolResult
 import com.arloor.tuka.core.agent.AgentEvent
@@ -4893,6 +4894,7 @@ private fun UsageMetricsRow(
     val warningColor = if (isDark) Color(0xFFF59E0B) else Color(0xFFD97706)
     val warningBg = warningColor.copy(alpha = if (isDark) 0.16f else 0.11f)
     var showAnomalyDetails by remember(metrics.cacheAnomalies) { mutableStateOf(false) }
+    var showCompatDetails by remember(metrics.compatibilityNotices) { mutableStateOf(false) }
 
     Column(
         modifier = modifier,
@@ -4961,10 +4963,43 @@ private fun UsageMetricsRow(
                     )
                 }
             }
+            if (metrics.compatibilityNotices.isNotEmpty()) {
+                val badgeLabel = if (metrics.compatibilityNotices.size == 1) {
+                    "⚠ 参数已降级"
+                } else {
+                    "⚠ 参数已降级·${metrics.compatibilityNotices.size}"
+                }
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(warningBg)
+                        .border(0.5.dp, warningColor.copy(alpha = 0.4f), RoundedCornerShape(999.dp))
+                        .clickable { showCompatDetails = !showCompatDetails }
+                        .padding(horizontal = 6.dp, vertical = 1.dp),
+                ) {
+                    Text(
+                        text = badgeLabel,
+                        style = ChatUsageBadgeTextStyle,
+                        color = warningColor,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
         }
         if (showAnomalyDetails && metrics.cacheAnomalies.isNotEmpty()) {
             Text(
                 text = metrics.cacheAnomalies.joinToString("；") { item ->
+                    item.summary.ifBlank { item.code }
+                },
+                style = ChatUsageTextStyle,
+                color = warningColor,
+            )
+        }
+        if (showCompatDetails && metrics.compatibilityNotices.isNotEmpty()) {
+            Text(
+                text = metrics.compatibilityNotices.joinToString("；") { item ->
                     item.summary.ifBlank { item.code }
                 },
                 style = ChatUsageTextStyle,
@@ -5095,6 +5130,7 @@ internal data class FormattedUsageMetrics(
     val cacheHitPercent: Int,
     val cacheHitBadge: String,
     val cacheAnomalies: List<AgentCacheAnomaly> = emptyList(),
+    val compatibilityNotices: List<AgentCompatibilityNotice> = emptyList(),
     val summaryText: String,
 )
 
@@ -5102,12 +5138,14 @@ internal data class FormattedUsageMetrics(
 internal fun buildFormattedUsageMetrics(replyUsage: ReplyUsage?): FormattedUsageMetrics? {
     val usage = replyUsage?.reported ?: return null
     val anomalies = replyUsage.cacheAnomalies
+    val notices = replyUsage.compatibilityNotices
     if (
         usage.inputTokens <= 0 &&
         usage.outputTokens <= 0 &&
         usage.thinkingTokens <= 0 &&
         usage.cachedTokens <= 0 &&
-        anomalies.isEmpty()
+        anomalies.isEmpty() &&
+        notices.isEmpty()
     ) return null
     val cacheHitPercent = if (replyUsage.cacheHitInputTokens > 0) {
         ((replyUsage.cacheHitCachedTokens * 100L + replyUsage.cacheHitInputTokens / 2) / replyUsage.cacheHitInputTokens)
@@ -5130,6 +5168,9 @@ internal fun buildFormattedUsageMetrics(replyUsage: ReplyUsage?): FormattedUsage
         if (anomalies.isNotEmpty()) {
             add("⚠ 缓存异常：${anomalies.joinToString("；") { it.summary.ifBlank { it.code } }}")
         }
+        if (notices.isNotEmpty()) {
+            add("⚠ 参数已降级：${notices.joinToString("；") { it.summary.ifBlank { it.code } }}")
+        }
     }.joinToString(" · ")
     return FormattedUsageMetrics(
         inputLabel = inputLabel,
@@ -5139,6 +5180,7 @@ internal fun buildFormattedUsageMetrics(replyUsage: ReplyUsage?): FormattedUsage
         cacheHitPercent = cacheHitPercent,
         cacheHitBadge = cacheHitBadge,
         cacheAnomalies = anomalies,
+        compatibilityNotices = notices,
         summaryText = summaryText,
     )
 }

@@ -59,8 +59,13 @@ func (b *Backend) listModels(ctx context.Context) ([]model.ModelDescriptor, erro
 		return nil, errors.New("missing model catalog credential")
 	}
 	endpoint := b.cfg.BaseURL + "/models"
+	dialect := CatalogDialectGeneric
 	if b.profile.ID == "opencode-go" {
 		endpoint = OpenCodeGoEndpoint + "/v1/models"
+		dialect = CatalogDialectOpenCodeGo
+	} else if b.profile.ThirdParty {
+		dialect = DetectCatalogDialect(b.cfg.BaseURL)
+		endpoint = catalogEndpoint(b.cfg.BaseURL, dialect)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
@@ -68,15 +73,33 @@ func (b *Backend) listModels(ctx context.Context) ([]model.ModelDescriptor, erro
 	}
 	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(key))
 	req.Header.Set("Accept", "application/json")
-	if b.profile.ID == "opencode-go" {
-		req.Header.Set("User-Agent", OpenCodeUserAgent)
-	}
+	req.Header.Set("User-Agent", model.DefaultUserAgent)
 	resp, err := b.cfg.HTTPClient.Do(req)
 	if err != nil {
+		if b.profile.ThirdParty {
+			b.logger().WarnContext(ctx, "third-party Responses model catalog request failed",
+				"provider", b.profile.ID,
+				"base_url", b.cfg.BaseURL,
+				"endpoint", endpoint,
+				"dialect", string(dialect),
+				"error", err,
+			)
+		}
 		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
+		if b.profile.ThirdParty {
+			errBody, _ := io.ReadAll(io.LimitReader(resp.Body, errorBodyBytes+1))
+			b.logger().WarnContext(ctx, "third-party Responses model catalog HTTP error",
+				"provider", b.profile.ID,
+				"base_url", b.cfg.BaseURL,
+				"endpoint", endpoint,
+				"dialect", string(dialect),
+				"status", resp.StatusCode,
+				"body_snippet", logField(sanitize(errBody, strings.TrimSpace(key))),
+			)
+		}
 		return nil, &CatalogHTTPError{StatusCode: resp.StatusCode}
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, b.cfg.MaxBody+1))
@@ -90,7 +113,20 @@ func (b *Backend) listModels(ctx context.Context) ([]model.ModelDescriptor, erro
 		return b.openCodeModels(raw)
 	}
 	if b.profile.ThirdParty {
-		return thirdPartyModels(raw)
+		models, parseErr := thirdPartyModelsForDialect(raw, dialect)
+		if parseErr != nil {
+			b.logger().WarnContext(ctx, "third-party Responses model catalog parse failed",
+				"provider", b.profile.ID,
+				"base_url", b.cfg.BaseURL,
+				"endpoint", endpoint,
+				"dialect", string(dialect),
+				"body_bytes", len(raw),
+				"body_snippet", logField(sanitize(raw, strings.TrimSpace(key))),
+				"error", parseErr,
+			)
+			return nil, parseErr
+		}
+		return models, nil
 	}
 	var catalog struct {
 		Models []catalogEntry `json:"models"`
@@ -269,6 +305,10 @@ func InferredLevels(provider, id string) []model.ThinkingLevel {
 // The Go directory also contains free-only, embedding and decision endpoints.
 // Only include chat models usable by a third-party coding agent.
 func (b *Backend) openCodeModels(raw []byte) ([]model.ModelDescriptor, error) {
+	return parseOpenCodeGoModels(raw, b.models[0].Capabilities, false)
+}
+
+func parseOpenCodeGoModels(raw []byte, baseCaps model.Capabilities, thirdParty bool) ([]model.ModelDescriptor, error) {
 	var catalog struct {
 		Data []struct {
 			ID, Name, Type string
@@ -299,9 +339,9 @@ func (b *Backend) openCodeModels(raw []byte) ([]model.ModelDescriptor, error) {
 			continue
 		}
 		seen[m.ID] = true
-		caps := b.models[0].Capabilities
+		caps := baseCaps
 		caps.ModelDiscovery = "remote"
-		caps.ThinkingLevels = nil
+		caps.ThinkingLevels = []model.ThinkingLevel{}
 		for _, effort := range m.Capabilities.Reasoning.Effort {
 			level := catalogLevel(effort)
 			if _, err := model.MapThinking("openai", level, false); err == nil && level != "" && !slices.Contains(caps.ThinkingLevels, level) {
@@ -309,20 +349,26 @@ func (b *Backend) openCodeModels(raw []byte) ([]model.ModelDescriptor, error) {
 			}
 		}
 		def := model.ThinkingAuto
+		var hint model.ThinkingLevel
 		if d := m.Capabilities.Reasoning.Default; d.Type == "effort" && slices.Contains(caps.ThinkingLevels, catalogLevel(d.Value)) {
-			def = catalogLevel(d.Value)
+			if thirdParty {
+				hint = catalogLevel(d.Value)
+			} else {
+				def = catalogLevel(d.Value)
+			}
 		}
 		caps.MaxContextTokens = max(0, m.Limit.Context)
 		caps.MaxOutputTokens = max(0, m.Limit.Output)
 		var images *bool
-		if len(m.Modalities.Input) > 0 {
+		if len(m.Modalities.Input) > 0 || thirdParty {
 			supported := slices.ContainsFunc(m.Modalities.Input, func(mime string) bool {
 				return mime == "image" || strings.HasPrefix(mime, "image/")
 			})
 			images = &supported
 		}
 		out = append(out, model.ModelDescriptor{
-			ID: m.ID, DisplayName: m.Name, DefaultThinking: def, Capabilities: caps, SupportsImages: images,
+			ID: m.ID, DisplayName: m.Name, DefaultThinking: def, AdvertisedDefaultThinking: hint,
+			Capabilities: caps, SupportsImages: images,
 			TokenLimits: model.TokenLimits{Context: caps.MaxContextTokens, Input: max(0, m.Limit.Input), Output: caps.MaxOutputTokens},
 		})
 	}

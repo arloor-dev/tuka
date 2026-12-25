@@ -40,7 +40,7 @@ const (
 	DefaultModel            = "gpt-5.6-terra"
 	OpenCodeGoEndpoint      = "https://opencode.ai/inference/go"
 	OpenCodeGoBaseURL       = OpenCodeGoEndpoint + "/openai/v1"
-	OpenCodeUserAgent       = "Tuka/tukad"
+	OpenCodeUserAgent       = tukamodel.DefaultUserAgent
 	OpenCodeGoModel         = "deepseek-v4.1-flash"
 	DeepSeekFlashModel      = "deepseek-flash"
 	DefaultMaxContextTokens = 270_000
@@ -336,6 +336,13 @@ func validateBaseURL(raw, provider string) (string, error) {
 func (b *Backend) ID() string                  { return b.profile.ID }
 func (b *Backend) Kind() tukamodel.BackendKind { return tukamodel.BackendLLM }
 
+func (b *Backend) logger() *slog.Logger {
+	if b.cfg.Logger != nil {
+		return b.cfg.Logger
+	}
+	return slog.Default()
+}
+
 func (b *Backend) DiscoverModels(ctx context.Context) ([]tukamodel.ModelDescriptor, error) {
 	if b.profile.FixedModel == "" || b.profile.ID == "deepseek" {
 		return b.listModels(ctx)
@@ -401,8 +408,11 @@ func (b *Backend) Stream(ctx context.Context, req tukamodel.Request) (tukamodel.
 		}
 	}
 	authRetried := false
+	downgradeAttempted := false
+	var localOmit gatewayOptionalOmit
+	var droppedParams []string
 	for {
-		wire, err := b.toWireRequestContext(requestCtx, req)
+		wire, err := b.toWireRequestContextWithOmit(requestCtx, req, localOmit)
 		if err != nil {
 			stop()
 			return nil, err
@@ -422,6 +432,7 @@ func (b *Backend) Stream(ctx context.Context, req tukamodel.Request) (tukamodel.
 		httpRequest.Header.Set("Authorization", "Bearer "+key)
 		httpRequest.Header.Set("Content-Type", "application/json")
 		httpRequest.Header.Set("Accept", "text/event-stream")
+		httpRequest.Header.Set("User-Agent", tukamodel.DefaultUserAgent)
 		if !b.profile.ThirdParty && req.RequestID != "" {
 			httpRequest.Header.Set("X-Client-Request-Id", req.RequestID)
 		}
@@ -430,12 +441,19 @@ func (b *Backend) Stream(ctx context.Context, req tukamodel.Request) (tukamodel.
 		}
 		copyHeaders(httpRequest.Header, b.cfg.ExtraHeader)
 		if b.profile.ID == "opencode-go" {
-			httpRequest.Header.Set("User-Agent", OpenCodeUserAgent)
 			httpRequest.Header.Set("x-opencode-session", req.PromptCacheKey)
 		}
 
 		response, err := b.cfg.HTTPClient.Do(httpRequest)
 		if err != nil {
+			if b.profile.ThirdParty {
+				b.logger().WarnContext(requestCtx, "third-party Responses request failed",
+					"provider", b.profile.ID,
+					"base_url", b.cfg.BaseURL,
+					"model", req.Model,
+					"error", err,
+				)
+			}
 			contextErr := requestCtx.Err()
 			stop()
 			if contextErr != nil {
@@ -455,7 +473,7 @@ func (b *Backend) Stream(ctx context.Context, req tukamodel.Request) (tukamodel.
 				if refreshErr == nil && strings.TrimSpace(refreshedKey) != "" {
 					key = strings.TrimSpace(refreshedKey)
 					touch()
-					b.cfg.Logger.Info("refreshed OAuth token after 401; retrying OpenAI Responses request", "model", req.Model)
+					b.logger().Info("refreshed OAuth token after 401; retrying OpenAI Responses request", "model", req.Model)
 					continue
 				}
 				if refreshErr != nil {
@@ -467,20 +485,38 @@ func (b *Backend) Stream(ctx context.Context, req tukamodel.Request) (tukamodel.
 					return nil, contracts.E(contracts.ErrAuthRequired, "ChatGPT 登录授权刷新失败，请在设置中重新登录", refreshErr)
 				}
 			}
-			// Each optional field can be removed once, only before streaming.
-			if b.profile.isGateway() && (response.StatusCode == http.StatusBadRequest || response.StatusCode == http.StatusUnprocessableEntity) {
-				if wire.Reasoning.Summary != "" && rejectsGatewayParameter(raw, "reasoning.summary") {
-					b.omitReasoningSummary.Store(req.Model, struct{}{})
-					touch()
-					continue
-				}
-				if len(wire.Include) == 1 && wire.Include[0] == responses.ResponseIncludableReasoningEncryptedContent && rejectsGatewayParameter(raw, "include") {
-					b.omitEncryptedInclude.Store(req.Model, struct{}{})
-					touch()
-					continue
-				}
-				if wire.PromptCacheKey.Value != "" && rejectsGatewayParameter(raw, "prompt_cache_key") {
-					b.omitPromptCacheKey.Store(req.Model, struct{}{})
+			// Relaxed gateway fallback: on any non-overflow 400/422 before
+			// streaming, strip all sent optional compatibility fields once and
+			// retry. Only persist the downgrade if the retry succeeds.
+			if b.profile.isGateway() && !downgradeAttempted &&
+				(response.StatusCode == http.StatusBadRequest || response.StatusCode == http.StatusUnprocessableEntity) &&
+				!isContextOverflowMessage("", string(raw)) {
+				hasSummary := wire.Reasoning.Summary != ""
+				hasInclude := len(wire.Include) == 1 && wire.Include[0] == responses.ResponseIncludableReasoningEncryptedContent
+				hasCacheKey := wire.PromptCacheKey.Value != ""
+				if hasSummary || hasInclude || hasCacheKey {
+					downgradeAttempted = true
+					droppedParams = nil
+					if hasSummary {
+						localOmit.reasoningSummary = true
+						droppedParams = append(droppedParams, "reasoning.summary")
+					}
+					if hasInclude {
+						localOmit.encryptedInclude = true
+						droppedParams = append(droppedParams, "include")
+					}
+					if hasCacheKey {
+						localOmit.promptCacheKey = true
+						droppedParams = append(droppedParams, "prompt_cache_key")
+					}
+					b.logger().WarnContext(requestCtx, "gateway rejected Responses request; retrying with optional parameters downgraded",
+						"provider", b.profile.ID,
+						"base_url", b.cfg.BaseURL,
+						"model", req.Model,
+						"status", response.StatusCode,
+						"dropped_params", droppedParams,
+						"body_snippet", logField(sanitize(raw, key)),
+					)
 					touch()
 					continue
 				}
@@ -489,7 +525,7 @@ func (b *Backend) Stream(ctx context.Context, req tukamodel.Request) (tukamodel.
 				req.Thinking.Level == tukamodel.ThinkingOff && req.Thinking.AllowEnable {
 				if level := minimumEffortFromRejection(raw); level != "" {
 					b.minimumThinking.Store(req.Model, level)
-					b.cfg.Logger.Info("model cannot disable reasoning; using minimum effort", "model", req.Model, "effort", level)
+					b.logger().Info("model cannot disable reasoning; using minimum effort", "model", req.Model, "effort", level)
 					// Changing the level makes this branch ineligible on the
 					// next attempt, so negotiation retries at most once.
 					req.Thinking.Level = level
@@ -501,6 +537,18 @@ func (b *Backend) Stream(ctx context.Context, req tukamodel.Request) (tukamodel.
 			code, retryable := classifyStatus(response.StatusCode)
 			message := sanitize(raw, key)
 			var details map[string]any
+			if b.profile.ThirdParty {
+				b.logger().WarnContext(requestCtx, "third-party Responses HTTP error",
+					"provider", b.profile.ID,
+					"base_url", b.cfg.BaseURL,
+					"model", req.Model,
+					"status", response.StatusCode,
+					"thinking_level", string(req.Thinking.Level),
+					"downgrade_attempted", downgradeAttempted,
+					"retry_after", response.Header.Get("Retry-After"),
+					"body_snippet", logField(message),
+				)
+			}
 			if isContextOverflowMessage(string(code), message) {
 				code = contracts.ErrBudgetExceeded
 				retryable = false
@@ -539,25 +587,40 @@ func (b *Backend) Stream(ctx context.Context, req tukamodel.Request) (tukamodel.
 				raw, _ := io.ReadAll(io.LimitReader(response.Body, errorBodyBytes+1))
 				_ = response.Body.Close()
 				stop()
-				if b.profile.ThirdParty {
-					return nil, contracts.E(contracts.ErrProviderProtocol, provider+" did not return an event stream", nil)
-				}
-				b.cfg.Logger.ErrorContext(requestCtx, provider+" did not return an event stream",
+				b.logger().ErrorContext(requestCtx, provider+" did not return an event stream",
+					"provider", b.profile.ID,
+					"base_url", b.cfg.BaseURL,
 					"status", response.StatusCode,
 					"content_type", contentType,
 					"body_snippet", logField(sanitize(raw, key)),
 					"model", req.Model,
 				)
+				if b.profile.ThirdParty {
+					return nil, contracts.E(contracts.ErrProviderProtocol, provider+" did not return an event stream", nil)
+				}
 				return nil, contracts.E(contracts.ErrProviderProtocol, provider+" did not return an event stream", parseErr)
 			}
+		}
+		var compatibilityNotices []contracts.CompatibilityNoticeRecord
+		if downgradeAttempted {
+			if localOmit.reasoningSummary {
+				b.omitReasoningSummary.Store(req.Model, struct{}{})
+			}
+			if localOmit.encryptedInclude {
+				b.omitEncryptedInclude.Store(req.Model, struct{}{})
+			}
+			if localOmit.promptCacheKey {
+				b.omitPromptCacheKey.Store(req.Model, struct{}{})
+			}
+			compatibilityNotices = gatewayDowngradeNotice(droppedParams)
 		}
 		touch()
 		response.Body = &boundedReadCloser{source: providerhttp.WrapActivityReadCloser(response.Body, touch), remaining: b.cfg.MaxBody}
 		allowApplyPatch := b.profile.SupportsCodexApplyPatch && slices.ContainsFunc(req.Tools, func(tool tukamodel.ToolDefinition) bool {
 			return tool.Name == codexApplyPatchName
 		})
-		return b.decode(requestCtx, stop, response, key, req.PromptCacheKey, comparisonResponseID,
-			req.Continuation.ProviderResponseID == "", allowApplyPatch), nil
+		return b.decodeWithNotices(requestCtx, stop, response, key, req.PromptCacheKey, comparisonResponseID,
+			req.Continuation.ProviderResponseID == "", allowApplyPatch, compatibilityNotices), nil
 	}
 }
 
@@ -625,11 +688,21 @@ func classifySIWCErrorCode(code string) (contracts.ErrorCode, string, bool, bool
 	}
 }
 
+type gatewayOptionalOmit struct {
+	reasoningSummary bool
+	encryptedInclude bool
+	promptCacheKey   bool
+}
+
 func (b *Backend) toWireRequest(req tukamodel.Request) (responses.ResponseNewParams, error) {
-	return b.toWireRequestContext(context.Background(), req)
+	return b.toWireRequestContextWithOmit(context.Background(), req, gatewayOptionalOmit{})
 }
 
 func (b *Backend) toWireRequestContext(ctx context.Context, req tukamodel.Request) (responses.ResponseNewParams, error) {
+	return b.toWireRequestContextWithOmit(ctx, req, gatewayOptionalOmit{})
+}
+
+func (b *Backend) toWireRequestContextWithOmit(ctx context.Context, req tukamodel.Request, localOmit gatewayOptionalOmit) (responses.ResponseNewParams, error) {
 	wire := responses.ResponseNewParams{Model: shared.ResponsesModel(req.Model)}
 	if b.profile.SupportsJSONObjectFormat && req.ResponseMIMEType == "application/json" {
 		wire.Text.Format.OfJSONObject = &shared.ResponseFormatJSONObjectParam{}
@@ -638,7 +711,7 @@ func (b *Backend) toWireRequestContext(ctx context.Context, req tukamodel.Reques
 	if b.profile.SupportsStore {
 		wire.Store = openai.Bool(effectiveStore)
 	}
-	if _, omit := b.omitPromptCacheKey.Load(req.Model); !omit && req.PromptCacheKey != "" && b.profile.SupportsPromptCacheKey {
+	if _, omit := b.omitPromptCacheKey.Load(req.Model); !omit && !localOmit.promptCacheKey && req.PromptCacheKey != "" && b.profile.SupportsPromptCacheKey {
 		wire.PromptCacheKey = openai.String(req.PromptCacheKey)
 	}
 	if req.PromptCacheComparisonResponseID != "" && b.profile.SupportsPromptCacheDiagnostics {
@@ -824,7 +897,7 @@ func (b *Backend) toWireRequestContext(ctx context.Context, req tukamodel.Reques
 			return responses.ResponseNewParams{}, err
 		}
 		wire.Reasoning.Effort = shared.ReasoningEffort(effort)
-		if _, omit := b.omitReasoningSummary.Load(req.Model); !omit && b.profile.SupportsReasoningSummary && req.Thinking.Summary && effort != "none" {
+		if _, omit := b.omitReasoningSummary.Load(req.Model); !omit && !localOmit.reasoningSummary && b.profile.SupportsReasoningSummary && req.Thinking.Summary && effort != "none" {
 			summary := b.profile.ReasoningSummary
 			if summary == "" {
 				summary = shared.ReasoningSummaryAuto
@@ -839,7 +912,7 @@ func (b *Backend) toWireRequestContext(ctx context.Context, req tukamodel.Reques
 	if req.Temperature != nil && temperatureAllowed && !b.profile.OmitTemperature {
 		wire.Temperature = openai.Float(float64(*req.Temperature))
 	}
-	if _, omit := b.omitEncryptedInclude.Load(req.Model); !omit && b.profile.SupportsEncryptedItems && !effectiveStore && req.Thinking.PreserveItems {
+	if _, omit := b.omitEncryptedInclude.Load(req.Model); !omit && !localOmit.encryptedInclude && b.profile.SupportsEncryptedItems && !effectiveStore && req.Thinking.PreserveItems {
 		wire.Include = []responses.ResponseIncludable{responses.ResponseIncludableReasoningEncryptedContent}
 	}
 	if b.profile.ID == "openai" {
@@ -1175,6 +1248,7 @@ func (b *Backend) downloadInputFile(ctx context.Context, rawURL string) ([]byte,
 	if err != nil {
 		return nil, contracts.E(contracts.ErrInvalidArgument, "build OpenAI file download request", err)
 	}
+	request.Header.Set("User-Agent", tukamodel.DefaultUserAgent)
 	response, err := b.cfg.HTTPClient.Do(request)
 	if err != nil {
 		return nil, contracts.E(contracts.ErrUnavailable, "download OpenAI file input", err)
@@ -1555,6 +1629,10 @@ func (c *responseCitationCollector) normalized(resp responses.Response) ([]tukam
 }
 
 func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, response *http.Response, secret, promptCacheKey, comparisonResponseID string, allowInitialCount, allowApplyPatch bool) tukamodel.EventStream {
+	return b.decodeWithNotices(ctx, cancel, response, secret, promptCacheKey, comparisonResponseID, allowInitialCount, allowApplyPatch, nil)
+}
+
+func (b *Backend) decodeWithNotices(ctx context.Context, cancel context.CancelFunc, response *http.Response, secret, promptCacheKey, comparisonResponseID string, allowInitialCount, allowApplyPatch bool, compatibilityNotices []contracts.CompatibilityNoticeRecord) tukamodel.EventStream {
 	return func(yield func(tukamodel.StreamEvent, error) bool) {
 		defer cancel()
 		provider := b.profile.DisplayName
@@ -2057,6 +2135,7 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 				ModelVersion: string(resp.Model),
 				Finish:       &tukamodel.Finish{Reason: reason}, Citations: normalizedCitations, SearchSources: sources,
 				PromptCacheDiagnostics: cacheDiagnostics,
+				CompatibilityNotices:   slices.Clone(compatibilityNotices),
 				OpaqueItems:            opaque, RawType: "response.completed",
 			}, nil)
 		}
@@ -2103,16 +2182,18 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 			}
 			var payload responses.ResponseStreamEventUnion
 			if err := json.Unmarshal(event.Data, &payload); err != nil {
-				if b.profile.ThirdParty {
-					fail(contracts.ErrProviderProtocol, "invalid Responses stream event", nil)
-					return
-				}
-				b.cfg.Logger.ErrorContext(ctx, "decode "+provider+" stream event failed",
+				b.logger().ErrorContext(ctx, "decode "+provider+" stream event failed",
+					"provider", b.profile.ID,
+					"base_url", b.cfg.BaseURL,
 					"sse_event", logField(event.Type),
 					"payload_snippet", logField(sanitize(event.Data, secret)),
 					"error", err,
 					"model", b.cfg.Model,
 				)
+				if b.profile.ThirdParty {
+					fail(contracts.ErrProviderProtocol, "invalid Responses stream event", nil)
+					return
+				}
 				fail(contracts.ErrProviderProtocol, "decode "+provider+" stream event", err)
 				return
 			}
@@ -2407,23 +2488,25 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 				}
 				return
 			case "response.failed":
+				errorCode := sanitize([]byte(string(payload.Response.Error.Code)), secret)
+				errorMessage := sanitize([]byte(payload.Response.Error.Message), secret)
+				b.logger().ErrorContext(ctx, provider+" response failed",
+					"provider", b.profile.ID,
+					"base_url", b.cfg.BaseURL,
+					"error_code", logField(errorCode),
+					"error_message", logField(errorMessage),
+					"model", b.cfg.Model,
+				)
 				if b.profile.ThirdParty {
 					failProvider(classifyEventCode(payload.Response.Error), provider+" response failed")
 					return
 				}
-				errorCode := sanitize([]byte(string(payload.Response.Error.Code)), secret)
-				errorMessage := sanitize([]byte(payload.Response.Error.Message), secret)
 				message := provider + " response failed"
 				if errorMessage != "" {
 					message += ": " + errorMessage
 				} else {
 					message += ": provider omitted error details"
 				}
-				b.cfg.Logger.ErrorContext(ctx, provider+" response failed",
-					"error_code", logField(errorCode),
-					"error_message", logField(errorMessage),
-					"model", b.cfg.Model,
-				)
 				if siwcCode, siwcMsg, siwcRetryable, matched := classifySIWCErrorCode(string(payload.Response.Error.Code)); matched {
 					yield(tukamodel.StreamEvent{}, &contracts.Error{
 						Code:      siwcCode,
@@ -2437,12 +2520,20 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 				return
 			case "error":
 				code, detail := streamErrorDetails(event.Data, payload.Code, payload.Message)
+				safeCode := sanitize([]byte(code), secret)
+				safeDetail := sanitize([]byte(detail), secret)
+				b.logger().ErrorContext(ctx, provider+" stream reported an error",
+					"provider", b.profile.ID,
+					"base_url", b.cfg.BaseURL,
+					"error_code", logField(safeCode),
+					"error_message", logField(safeDetail),
+					"payload_snippet", logField(sanitize(event.Data, secret)),
+					"model", b.cfg.Model,
+				)
 				if b.profile.ThirdParty {
 					failProvider(classifyErrorCode(code), provider+" stream error")
 					return
 				}
-				safeCode := sanitize([]byte(code), secret)
-				safeDetail := sanitize([]byte(detail), secret)
 				message := provider + " stream error"
 				if safeCode != "" {
 					message += " (" + safeCode + ")"
@@ -2452,11 +2543,6 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 				} else {
 					message += ": provider omitted error details"
 				}
-				b.cfg.Logger.ErrorContext(ctx, provider+" stream reported an error",
-					"error_code", logField(safeCode),
-					"error_message", logField(safeDetail),
-					"model", b.cfg.Model,
-				)
 				if siwcCode, siwcMsg, siwcRetryable, matched := classifySIWCErrorCode(code); matched {
 					yield(tukamodel.StreamEvent{}, &contracts.Error{
 						Code:      siwcCode,
