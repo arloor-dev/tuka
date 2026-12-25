@@ -266,10 +266,10 @@ try {
     # Each regression test launches a separate process whose PATH has no external installation.
     $env:PATH = "$DistDir;$OriginalPath"
     $env:TUKA_REQUIRE_BUNDLED_AGENT_BROWSER = "1"
-    go test -gcflags="all=-N -l" ./internal/tools -run '^TestFileServiceUsesBundledRipgrepWithoutPATH$' -count=1
+    python (Join-Path $RootDir "scripts/build-tukad.py") test --target windows-amd64 '--' ./internal/tools -run '^TestFileServiceUsesBundledRipgrepWithoutPATH$' -count=1
     if ($LASTEXITCODE -ne 0) { throw "Bundled ripgrep regression test failed (exit $LASTEXITCODE)" }
 
-    go test -gcflags="all=-N -l" ./internal/browseragent -run '^TestManagerUsesBundledAgentBrowserWithoutPATH$' -count=1
+    python (Join-Path $RootDir "scripts/build-tukad.py") test --target windows-amd64 '--' ./internal/browseragent -run '^TestManagerUsesBundledAgentBrowserWithoutPATH$' -count=1
     if ($LASTEXITCODE -ne 0) { throw "Bundled agent-browser regression test failed (exit $LASTEXITCODE)" }
 
     $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"

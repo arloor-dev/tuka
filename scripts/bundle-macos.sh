@@ -423,7 +423,7 @@ for signed_path in "$APP_DIR" "$APP_DIR/Contents/MacOS/tukad" "$APP_DIR/Contents
   fi
 done
 
-(cd "$ROOT_DIR/daemon" && PATH="$APP_DIR/Contents/MacOS:$PATH" TUKA_REQUIRE_BUNDLED_AGENT_BROWSER=1 go test -gcflags="all=-N -l" ./internal/browseragent -run '^TestManagerUsesBundledAgentBrowserWithoutPATH$' -count=1)
+(cd "$ROOT_DIR/daemon" && GOTOOLCHAIN="$TUKAD_TOOLCHAIN" PATH="$APP_DIR/Contents/MacOS:$PATH" TUKA_REQUIRE_BUNDLED_AGENT_BROWSER=1 python3 "$ROOT_DIR/scripts/build-tukad.py" test -- ./internal/browseragent -run '^TestManagerUsesBundledAgentBrowserWithoutPATH$' -count=1)
 env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin "$APP_DIR/Contents/MacOS/rg" --version
 env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin "$APP_DIR/Contents/MacOS/agent-browser" --version
 env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin "$APP_DIR/Contents/Helpers/mac-ctl" --help >/dev/null

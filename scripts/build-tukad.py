@@ -229,12 +229,23 @@ def inspect_binary(path, target):
 
 
 def main():
+    argv = sys.argv[1:]
+    if "--" in argv:
+        split = argv.index("--")
+        own_argv, extra = argv[:split], argv[split + 1:]
+    else:
+        own_argv, extra = argv, []
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("action", choices=["prepare", "build", "test"])
     p.add_argument("--target", choices=TARGETS, default=output("go","env","GOHOSTOS")+"-"+output("go","env","GOHOSTARCH"))
     p.add_argument("--output", type=Path)
     p.add_argument("--debug", action="store_true")
-    args = p.parse_args()
+    if own_argv and own_argv[0] == "test" and not extra:
+        args, extra = p.parse_known_args(own_argv)
+    else:
+        args = p.parse_args(own_argv)
+    if args.action != "test" and extra:
+        p.error("unexpected arguments: " + " ".join(extra))
     target = args.target
     if target not in TARGETS:
         p.error("unsupported target " + target)
@@ -243,7 +254,7 @@ def main():
     osname, arch = target.split("-")
     env = dict(os.environ, GOOS=osname, GOARCH=arch, CGO_ENABLED="1", CC=" ".join(cc))
     if args.action == "test":
-        run("go","test","-gcflags=all=-N -l","./...",env=env)
+        run("go", "test", "-gcflags=all=-N -l", *(extra or ["./..."]), env=env)
     if args.action == "build":
         path = (args.output or CACHE/target/("tukad.exe" if osname=="windows" else "tukad")).resolve()
         flags = [] if args.debug else ["-trimpath", "-ldflags=-linkmode=external -s -w"]
