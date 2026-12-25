@@ -1739,6 +1739,8 @@ pub struct ResponsesConnection {
     pub has_api_key: bool,
     pub max_input_tokens: u64,
     pub max_output_tokens: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hosted_tools: Vec<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SearchSource {

@@ -100,6 +100,11 @@ impl TukaApp {
                     d.toggle_limits(window, cx)
                 }
             }
+            ConnectionAction::ToggleHostedTool(id, tool) => {
+                if let Some(d) = editor.drafts.iter_mut().find(|d| d.id == id) {
+                    d.toggle_hosted_tool(&tool)
+                }
+            }
             ConnectionAction::Search(sources) => {
                 editor.search = (!self.settings.web_search.unified
                     || sources != self.settings.web_search.sources)

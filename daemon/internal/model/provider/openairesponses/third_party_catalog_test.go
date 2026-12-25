@@ -131,3 +131,128 @@ func TestThirdPartyLargeMixedCatalog(t *testing.T) {
 		t.Fatal("unexpected capability projection")
 	}
 }
+
+func TestThirdPartyHostedWebSearch(t *testing.T) {
+	webSearchItem := json.RawMessage(`{"id":"ws_tp_1","type":"web_search_call","status":"completed","action":{"type":"search","query":"kimi code","sources":[{"type":"url","url":"https://example.com/kimi"}]}}`)
+	var captured struct {
+		Include []string         `json:"include"`
+		Tools   []map[string]any `json:"tools"`
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&captured); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		emitSSE(t, w, "response.created", map[string]any{
+			"response": map[string]any{"id": "resp_tp_search", "model": "kimi-code"},
+		})
+		emitSSE(t, w, "response.output_item.added", map[string]any{
+			"output_index": 0,
+			"item":         map[string]any{"id": "ws_tp_1", "type": "web_search_call", "status": "in_progress"},
+		})
+		emitSSE(t, w, "response.web_search_call.in_progress", map[string]any{
+			"item_id": "ws_tp_1", "output_index": 0,
+		})
+		emitSSE(t, w, "response.web_search_call.searching", map[string]any{
+			"item_id": "ws_tp_1", "output_index": 0,
+		})
+		emitSSE(t, w, "response.web_search_call.completed", map[string]any{
+			"item_id": "ws_tp_1", "output_index": 0,
+		})
+		emitSSE(t, w, "response.output_item.done", map[string]any{
+			"output_index": 0, "item": webSearchItem,
+		})
+		emitSSE(t, w, "response.output_text.delta", map[string]any{
+			"item_id": "msg_tp_1", "output_index": 1, "delta": "Kimi result.",
+		})
+		emitSSE(t, w, "response.completed", map[string]any{
+			"response": map[string]any{
+				"id": "resp_tp_search", "model": "kimi-code", "status": "completed",
+				"output": []any{
+					webSearchItem,
+					map[string]any{
+						"id": "msg_tp_1", "type": "message", "role": "assistant", "status": "completed",
+						"content": []any{map[string]any{"type": "output_text", "text": "Kimi result.", "annotations": []any{}}},
+					},
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	p := ThirdPartyResponsesProfile(testConnection)
+	b := mustBackend(t, Config{
+		Profile: &p, BaseURL: srv.URL + "/v1", Model: "kimi-code",
+		APIKey: func(context.Context) (string, error) { return "fixture", nil },
+	})
+	stream, err := b.Stream(t.Context(), model.Request{
+		Model:       "kimi-code",
+		Messages:    []model.Message{{Role: "user", Content: "search kimi"}},
+		Thinking:    model.ThinkingRequest{PreserveItems: true},
+		HostedTools: []model.HostedToolDefinition{{Type: model.HostedToolWebSearch}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var done *model.StreamEvent
+	var statuses []string
+	for event, streamErr := range stream {
+		if streamErr != nil {
+			t.Fatal(streamErr)
+		}
+		if event.Type == model.EventHostedToolStatus && event.HostedTool != nil {
+			statuses = append(statuses, event.HostedTool.Name+":"+event.HostedTool.Status)
+		}
+		if event.Type == model.EventResponseDone {
+			copy := event
+			done = &copy
+		}
+	}
+	if len(captured.Tools) != 1 || captured.Tools[0]["type"] != "web_search" {
+		t.Fatalf("tools = %#v", captured.Tools)
+	}
+	if slices.Contains(captured.Include, "web_search_call.action.sources") {
+		t.Fatalf("third-party should not force web_search_call.action.sources include: %v", captured.Include)
+	}
+	if !slices.Equal(statuses, []string{"web_search:in_progress", "web_search:searching", "web_search:completed"}) {
+		t.Fatalf("statuses = %v", statuses)
+	}
+	if done == nil || len(done.SearchSources) != 1 || done.SearchSources[0].URL != "https://example.com/kimi" {
+		t.Fatalf("done = %#v", done)
+	}
+	rawItems, err := json.Marshal(done.OpaqueItems)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire, err := b.toWireRequest(model.Request{
+		Model: "kimi-code",
+		Messages: []model.Message{
+			{Role: "assistant", ReplayProvider: testConnection, Content: "Kimi result.", RawItems: rawItems},
+			{Role: "user", Content: "follow up"},
+		},
+		HostedTools: []model.HostedToolDefinition{{Type: model.HostedToolWebSearch}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawWire, err := json.Marshal(wire)
+	if err != nil || strings.Count(string(rawWire), `"type":"web_search_call"`) != 1 {
+		t.Fatalf("replay wire = %s err = %v", string(rawWire), err)
+	}
+
+	for _, bad := range []model.HostedToolDefinition{
+		{Type: model.HostedToolXSearch},
+		{Type: model.HostedToolCode},
+		{Type: "unknown"},
+		{Type: model.HostedToolWebSearch, EnableImageSearch: true},
+		{Type: model.HostedToolWebSearch, EnableImageUnderstanding: true},
+	} {
+		if _, err := b.toWireRequest(model.Request{
+			Model:       "kimi-code",
+			Messages:    []model.Message{{Role: "user", Content: "hi"}},
+			HostedTools: []model.HostedToolDefinition{bad},
+		}); err == nil {
+			t.Fatalf("expected error for unsupported third-party hosted tool %+v", bad)
+		}
+	}
+}

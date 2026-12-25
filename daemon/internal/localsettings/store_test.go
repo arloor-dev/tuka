@@ -8,9 +8,11 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/arloor/tuka/daemon/internal/model"
 	"gorm.io/driver/sqlite"
 )
 
@@ -565,7 +567,7 @@ func TestResponsesEditsAndSearchMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	var req UpdateRequest
-	if err = json.Unmarshal([]byte(`{"thirdPartyResponses":{"create":[{"name":"Alpha","model":"a/b:free","apiKey":"test-only-a","baseUrl":"http://127.0.0.1:12345/v1/"},{"name":"Beta","model":"a/b:free","apiKey":"test-only-b","baseUrl":"https://gateway.invalid/api/v1"}]}}`), &req); err != nil {
+	if err = json.Unmarshal([]byte(`{"thirdPartyResponses":{"create":[{"name":"Alpha","model":"a/b:free","apiKey":"test-only-a","baseUrl":"http://127.0.0.1:12345/v1/","hostedTools":[" web_search ","web_search"]},{"name":"Beta","model":"a/b:free","apiKey":"test-only-b","baseUrl":"https://gateway.invalid/api/v1"}]}}`), &req); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = store.Update(ctx, req); err != nil {
@@ -577,7 +579,7 @@ func TestResponsesEditsAndSearchMigration(t *testing.T) {
 	}
 	a, b := v.ThirdPartyResponses[0], v.ThirdPartyResponses[1]
 	raw, _ := json.Marshal(v)
-	if a.ID == b.ID || a.ThinkingLevel != "auto" || strings.Contains(string(raw), "test-only") {
+	if a.ID == b.ID || a.ThinkingLevel != "auto" || strings.Contains(string(raw), "test-only") || !slices.Equal(a.HostedTools, []model.HostedToolType{model.HostedToolWebSearch}) || len(b.HostedTools) != 0 {
 		t.Fatal("invalid public view")
 	}
 	endpoint := "https://different.invalid/v1"
@@ -603,9 +605,11 @@ func TestResponsesEditsAndSearchMigration(t *testing.T) {
 	if _, err = store.Update(ctx, UpdateRequest{ThirdPartyResponses: &ConnectionEdits{Remove: []string{a.ID}}}); err != ErrInvalidDefaultModel {
 		t.Fatal("removed default without replacement")
 	}
+	badTools := []model.HostedToolType{"code_interpreter"}
 	for _, invalid := range []ConnectionEdits{
 		{Update: []ConnectionPatch{{ID: a.ID}, {ID: a.ID}}},
 		{Update: []ConnectionPatch{{ID: a.ID, ClearAPIKey: true}}, Remove: []string{a.ID}},
+		{Update: []ConnectionPatch{{ID: a.ID, HostedTools: &badTools}}},
 		{Remove: []string{"responses-../invalid"}},
 	} {
 		if _, err = store.Update(ctx, UpdateRequest{ThirdPartyResponses: &invalid}); err != ErrConnection {
@@ -613,12 +617,14 @@ func TestResponsesEditsAndSearchMigration(t *testing.T) {
 		}
 	}
 	name, key := "renamed", "test-only-c"
-	if _, err = store.Update(ctx, UpdateRequest{ThirdPartyResponses: &ConnectionEdits{Update: []ConnectionPatch{{ID: a.ID, Name: &name}, {ID: b.ID, APIKey: &key}}}}); err != nil {
+	emptyTools := []model.HostedToolType{}
+	webSearchTools := []model.HostedToolType{model.HostedToolWebSearch}
+	if _, err = store.Update(ctx, UpdateRequest{ThirdPartyResponses: &ConnectionEdits{Update: []ConnectionPatch{{ID: a.ID, Name: &name, HostedTools: &emptyTools}, {ID: b.ID, APIKey: &key, HostedTools: &webSearchTools}}}}); err != nil {
 		t.Fatal(err)
 	}
 	cfg, _ := store.Load(ctx)
 	file, _ := LoadFile(path)
-	if cfg.Connection(a.ID).Model != "changed" || file.Connection(a.ID).Model != "a/b:free" || file.Connection(b.ID).APIKey != key || cfg.Connection(a.ID).Name != name {
+	if cfg.Connection(a.ID).Model != "changed" || file.Connection(a.ID).Model != "a/b:free" || file.Connection(b.ID).APIKey != key || cfg.Connection(a.ID).Name != name || len(cfg.Connection(a.ID).HostedTools) != 0 || !slices.Equal(cfg.Connection(b.ID).HostedTools, webSearchTools) {
 		t.Fatal("overrides leaked")
 	}
 	cfg.DeepSeek.WebSearchMode = "hosted_model"

@@ -303,6 +303,16 @@ func resolveConfig(opts launchOptions, getenv func(string) string, logger *slog.
 		if maxInput <= 0 {
 			maxInput = openairesponses.DefaultMaxContextTokens
 		}
+		var hostedTools []tukamodel.HostedToolDefinition
+		hasHostedWebSearch := false
+		if normalizedTools, ok := tukamodel.NormalizeThirdPartyHostedTools(c.HostedTools); ok {
+			for _, toolType := range normalizedTools {
+				hostedTools = append(hostedTools, tukamodel.HostedToolDefinition{Type: toolType})
+				if toolType == tukamodel.HostedToolWebSearch {
+					hasHostedWebSearch = true
+				}
+			}
+		}
 		cfg := harness.ModelConfig{
 			ID: c.ID, Provider: harness.ProviderThirdPartyResponses, DisplayName: c.Name,
 			BaseURL: c.BaseURL, Model: c.Model, APIKey: c.APIKey,
@@ -310,12 +320,15 @@ func resolveConfig(opts launchOptions, getenv func(string) string, logger *slog.
 			MaxInputTokens:  maxInput, InputLimitOverride: c.MaxInputTokens,
 			TriggerRatio: triggerRatio, CompactionMode: compactionMode,
 			EventRetentionSize: retentionOverride, EnableLocalCompaction: true,
-			Thinking: tukamodel.ThinkingRequest{Level: c.ThinkingLevel, PreserveItems: true, Summary: true},
+			Thinking:    tukamodel.ThinkingRequest{Level: c.ThinkingLevel, PreserveItems: true, Summary: true},
+			HostedTools: hostedTools,
 		}
 		if cfg.Thinking.Level == "" {
 			cfg.Thinking.Level = tukamodel.ThinkingAuto
 		}
-		configureSearch(&cfg)
+		if !hasHostedWebSearch {
+			configureSearch(&cfg)
+		}
 		models = append(models, cfg)
 	}
 	models = presentationModels(models)

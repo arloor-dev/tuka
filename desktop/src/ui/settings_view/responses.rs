@@ -25,6 +25,7 @@ pub enum ConnectionAction {
     Fetch(String),
     Level(String, String),
     ToggleLimits(String),
+    ToggleHostedTool(String, String),
     Search(Vec<SearchSource>),
     ResetSearch,
 }
@@ -39,6 +40,7 @@ pub struct ConnectionDraft {
     input: Entity<InputState>,
     output: Entity<InputState>,
     show_limits: bool,
+    hosted_tools: Vec<String>,
     pub remove: bool,
     pub clear: bool,
     pub level: Option<(String, String)>,
@@ -89,6 +91,7 @@ impl ConnectionDraft {
             input: field(&limit(original.max_input_tokens), "自动", false),
             output: field(&limit(original.max_output_tokens), "自动", false),
             show_limits: original.max_input_tokens > 0 || original.max_output_tokens > 0,
+            hosted_tools: original.hosted_tools.clone(),
             original,
             remove: false,
             clear: false,
@@ -157,6 +160,18 @@ impl ConnectionDraft {
         self.level = Some((text(&self.model, cx), level))
     }
 
+    pub fn has_hosted_tool(&self, tool: &str) -> bool {
+        self.hosted_tools.iter().any(|item| item == tool)
+    }
+
+    pub fn toggle_hosted_tool(&mut self, tool: &str) {
+        if let Some(pos) = self.hosted_tools.iter().position(|item| item == tool) {
+            self.hosted_tools.remove(pos);
+        } else {
+            self.hosted_tools.push(tool.to_owned());
+        }
+    }
+
     fn effort(&self, cx: &App) -> String {
         let id = text(&self.model, cx);
         if let Some((m, l)) = &self.level
@@ -209,6 +224,9 @@ impl ConnectionDraft {
             if next != n {
                 v[key] = json!(next)
             }
+        }
+        if (create && !self.hosted_tools.is_empty()) || self.hosted_tools != old.hosted_tools {
+            v["hostedTools"] = json!(self.hosted_tools);
         }
         if v == json!({}) {
             return Ok(None);
@@ -628,6 +646,9 @@ pub(super) fn connections_panel<T: 'static>(
         let expanded = editor.active == id && !removed && !disabled;
         let is_dirty = draft.is_some_and(|d| d.is_dirty(cx));
         let is_default = id == default && !removed && !disabled && !is_new;
+        let has_hosted_web_search = draft
+            .map(|d| d.has_hosted_tool("web_search"))
+            .unwrap_or_else(|| c.hosted_tools.iter().any(|t| t == "web_search"));
 
         let display_name = draft
             .map(|d| text(&d.name, cx))
@@ -694,6 +715,14 @@ pub(super) fn connections_panel<T: 'static>(
                 theme.primary.opacity(soft_alpha),
                 theme.primary,
                 theme.primary.opacity(0.28),
+            ));
+        }
+        if has_hosted_web_search && !removed && !disabled {
+            title_line = title_line.child(render_pill(
+                "服务端搜索",
+                theme.muted,
+                theme.muted_foreground,
+                card_border,
             ));
         }
         if removed {
@@ -1135,6 +1164,54 @@ pub(super) fn connections_panel<T: 'static>(
             }
             body = body.child(limits_box);
 
+            // Row 5.5: Server-side hosted tools (extensible per-connection list)
+            let id_for_web_search = id.clone();
+            let hosted_web_search = d.has_hosted_tool("web_search");
+            let hosted_tools_box = h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .px_3()
+                .py_2()
+                .rounded(px(8.))
+                .bg(theme.muted.opacity(if is_dark { 0.40 } else { 0.55 }))
+                .border_1()
+                .border_color(card_border)
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .text_color(theme.foreground)
+                                .child("服务端工具：web_search"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(quiet)
+                                .child("开启后直接向该服务注册托管 web_search，不再使用下方统一联网搜索。"),
+                        ),
+                )
+                .child(
+                    Switch::new(named_id(format!("hosted-tool:{id}:web_search")))
+                        .accessibility_label("启用服务端 web_search")
+                        .checked(hosted_web_search)
+                        .on_click(cx.listener(move |t, _, w, cx| {
+                            handle(
+                                t,
+                                ToggleHostedTool(id_for_web_search.clone(), "web_search".into()),
+                                w,
+                                cx,
+                            )
+                        })),
+                );
+            body = body.child(hosted_tools_box);
+
             // Row 6: Danger actions footer (saved connections only)
             if !is_new {
                 let confirming = editor
@@ -1282,7 +1359,7 @@ pub(super) fn search_panel<T: 'static>(
     let mut card = render_section_card_with_header(
         "models.search",
         "联网搜索",
-        "DeepSeek、OpenCode Go 和三方 Responses API 共用。按优先级自动选用首个已启用且已配置的来源（未配置时自动顺延），可能消耗对应模型额度；单次查询失败不切换来源。",
+        "DeepSeek、OpenCode Go 和未启用服务端搜索的三方 Responses API 共用。按优先级自动选用首个已启用且已配置的来源（未配置时自动顺延），可能消耗对应模型额度；单次查询失败不切换来源。",
         Some(leading_icon),
         Some(header_badge),
         cx,
@@ -1679,6 +1756,28 @@ mod tests {
         );
         assert_eq!(label("partial"), "模型上限（tokens）  最大输入 8,192");
         assert_eq!(label("unknown"), "模型未声明 token 上限");
+    }
+
+    #[test]
+    fn responses_connection_deserializes_hosted_tools_with_default_empty() {
+        let plain: ResponsesConnection = serde_json::from_value(json!({
+            "id": "responses-0123456789abcdef0123456789abcdef",
+            "name": "Gateway",
+            "baseUrl": "https://gateway.invalid/v1",
+            "model": "kimi-code"
+        }))
+        .unwrap();
+        assert!(plain.hosted_tools.is_empty());
+
+        let with_search: ResponsesConnection = serde_json::from_value(json!({
+            "id": "responses-0123456789abcdef0123456789abcdef",
+            "name": "Kimi Code",
+            "baseUrl": "https://api.kimi.ai/coding/v1",
+            "model": "kimi-k3.1-pro",
+            "hostedTools": ["web_search"]
+        }))
+        .unwrap();
+        assert_eq!(with_search.hosted_tools, vec!["web_search"]);
     }
 
     #[test]

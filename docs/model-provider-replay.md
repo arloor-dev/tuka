@@ -115,7 +115,7 @@
 
 ## 4. 工具调用与结果回放
 
-先检查发给主模型的工具声明、首轮输出类型和实际执行方。同一个 `web_search` 在不同连接上走不同协议。三方 Responses 和 OpenCode Go 通过 Tuka 的函数调用搜索，即使用另一家模型执行搜索，主模型也只收到这次函数的结果。内置 OpenAI、Grok 的主模型可以直接使用托管搜索。见[搜索装配](../daemon/internal/harness/runtime_builder.go)和[模型配置](../daemon/cmd/tukad/config.go)。
+先检查发给主模型的工具声明、首轮输出类型和实际执行方。同一个 `web_search` 在不同连接上走不同协议。OpenCode Go 与未启用服务端搜索的三方 Responses 通过 Tuka 的函数调用搜索，即使用另一家模型执行搜索，主模型也只收到这次函数的结果；启用了连接级 `hostedTools: ["web_search"]` 的三方 Responses 与内置 OpenAI、Grok 的主模型可以直接使用托管搜索。见[搜索装配](../daemon/internal/harness/runtime_builder.go)和[模型配置](../daemon/cmd/tukad/config.go)。
 
 | 执行方与类型 | 首轮记录 | 后续请求 |
 | --- | --- | --- |
