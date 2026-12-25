@@ -436,7 +436,7 @@ func (p *projector) project(event *session.Event) EventView {
 					continue
 				}
 				result := part.FunctionResponse.Response
-				if asynctask.IsReceipt(result) && result["notification"] == nil {
+				if asynctask.IsReceipt(result) && result["notification"] == nil && !asynctask.IsSubagentTool(part.FunctionResponse.Name) {
 					// Legacy clients use this badge marker. Never put it in model history.
 					result = maps.Clone(result)
 					result["notification"] = "automatic"

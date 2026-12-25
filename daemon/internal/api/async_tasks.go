@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/asynctask"
@@ -84,6 +86,21 @@ func (s *Server) asyncTask(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	invalid := func() { writeError(w, 400, "invalid_argument", "任务查询参数无效") }
 	if tid == "" {
+		if q.Has("subagentIds") {
+			ids := strings.Split(q.Get("subagentIds"), ",")
+			if len(ids) > 32 {
+				invalid()
+				return
+			}
+			for _, id := range ids {
+				if _, err := uuid.Parse(id); err != nil || len(id) != 36 {
+					invalid()
+					return
+				}
+			}
+			writeJSON(w, 200, map[string]any{"updates": m.SubagentUpdates(o, ids)})
+			return
+		}
 		offset := 0
 		if q.Has("offset") {
 			var err error
@@ -145,6 +162,43 @@ func (s *Server) asyncTask(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, out)
 }
+func (s *Server) projectSubagentReceipts(userID, sessionID string, events []EventView) {
+	if s.cfg.Async == nil {
+		return
+	}
+	owner := s.asyncOwner(userID, sessionID)
+	for i := range events {
+		cloned := false
+		for j, p := range events[i].Parts {
+			if p.Type != "tool_result" || !asynctask.IsSubagentTool(p.Name) {
+				continue
+			}
+			raw, ok := p.Result.(map[string]any)
+			if !ok || !asynctask.IsReceipt(raw) {
+				continue
+			}
+			taskID, _ := raw["task_id"].(string)
+			if taskID == "" {
+				continue
+			}
+			var replacement map[string]any
+			if projected, found := s.cfg.Async.SubagentToolResult(owner, taskID); found {
+				replacement = projected
+			} else {
+				replacement = asynctask.ExpiredSubagentResult(taskID)
+				if step, ok := raw["step"]; ok {
+					replacement["steps"] = step
+				}
+			}
+			if !cloned {
+				events[i].Parts = slices.Clone(events[i].Parts)
+				cloned = true
+			}
+			events[i].Parts[j].Result = replacement
+		}
+	}
+}
+
 func (s *Server) StartAsync(ctx context.Context) (func(), error) {
 	m := s.cfg.Async
 	if m == nil {

@@ -175,6 +175,7 @@ data class TukaCapabilitiesFeatures(
     val askUser: Boolean = false,
     val steer: Boolean = false,
     val asyncTasksV1: Boolean = false,
+    val subagentTaskEventsV1: Boolean = false,
     val manualCompaction: Boolean = false,
     val memories: Boolean = false,
     val schedules: Boolean = false,
@@ -735,6 +736,8 @@ data class AsyncTaskView(
     val stdoutBytes: Long = 0,
     val stderrBytes: Long = 0,
     val usage: AsyncTaskUsage? = null,
+    val step: Int = 0,
+    val stopReason: String = "",
     val screenshotCount: Int = 0,
     val matches: List<AsyncMatch> = emptyList(),
 )

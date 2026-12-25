@@ -39,6 +39,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -285,7 +286,7 @@ internal fun extractSubagentScreenshotPathsFromText(text: String): List<String> 
 
 internal enum class SubagentStatus {
     RUNNING,
-    SUBMITTED,
+    EXPIRED,
     COMPLETED,
     PARTIAL,
     INTERRUPTED,
@@ -315,6 +316,8 @@ internal data class SubagentExecutionView(
     val windowId: Long?,
     val summary: String?,
     val errorText: String?,
+    val activeBackgroundTaskId: String? = null,
+    val activeBackgroundStatus: String = "",
     val resolvedSteps: List<SubagentStep>,
     val remainingScreenshots: List<String>,
     val totalScreenshotCount: Int,
@@ -323,10 +326,181 @@ internal data class SubagentExecutionView(
 
 internal fun backgroundTaskId(result: JsonElement?): String? {
     val obj = result as? JsonObject ?: return null
-    if (obj["notification"] != JsonPrimitive("automatic") &&
-        !(obj["background"] == JsonPrimitive(true) && obj["completed"] == JsonPrimitive(false))
-    ) return null
+    val active = (obj["background"] == JsonPrimitive(true) && obj["completed"] == JsonPrimitive(false)) ||
+        (obj["notification"] == JsonPrimitive("automatic") && obj["completed"] != JsonPrimitive(true))
+    if (!active) return null
     return (obj["task_id"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()?.ifEmpty { null }
+}
+
+internal fun activeBackgroundSubagentTaskId(result: JsonElement?): String? = backgroundTaskId(result)
+
+internal fun activeBackgroundSubagentStatus(result: JsonElement?): String {
+    if (activeBackgroundSubagentTaskId(result) == null) return ""
+    return (result as? JsonObject)?.stringField("status").orEmpty()
+}
+
+data class SubagentTaskUpdate(
+    val invocationId: String? = null,
+    val callId: String = "",
+    val taskId: String? = null,
+    val status: String,
+    val completed: Boolean,
+    val result: JsonElement? = null,
+    val revision: Long = 0,
+)
+
+internal fun lookupSubagentTaskUpdate(
+    cache: Map<String, SubagentTaskUpdate>,
+    invocationId: String?,
+    callId: String?,
+    taskId: String?,
+): SubagentTaskUpdate? {
+    if (cache.isEmpty()) return null
+    val tid = taskId?.trim().orEmpty()
+    if (tid.isNotEmpty()) {
+        cache["task:$tid"]?.let { return it }
+    }
+    val cid = callId?.trim().orEmpty()
+    val inv = invocationId?.trim().orEmpty()
+    if (cid.isNotEmpty()) {
+        if (inv.isNotEmpty()) {
+            cache["call:$inv::$cid"]?.let { return it }
+        }
+        val byCall = cache["call::$cid"]
+        if (byCall != null && (inv.isEmpty() || byCall.invocationId.isNullOrBlank() || byCall.invocationId == inv)) {
+            return byCall
+        }
+    }
+    return null
+}
+
+internal fun recordSubagentTaskUpdate(
+    existing: Map<String, SubagentTaskUpdate>,
+    update: SubagentTaskUpdate,
+): Map<String, SubagentTaskUpdate> {
+    val cid = update.callId.trim()
+    val tid = update.taskId?.trim().orEmpty()
+    val inv = update.invocationId?.trim().orEmpty()
+    if (cid.isEmpty() && tid.isEmpty()) return existing
+    val prior = lookupSubagentTaskUpdate(existing, inv.ifEmpty { null }, cid.ifEmpty { null }, tid.ifEmpty { null })
+    if (!update.completed && prior != null && (prior.completed || prior.revision > update.revision)) {
+        return existing
+    }
+    val normalized = update.copy(
+        invocationId = inv.ifEmpty { prior?.invocationId },
+        callId = cid.ifEmpty { prior?.callId.orEmpty() },
+        taskId = tid.ifEmpty { prior?.taskId },
+    )
+    val next = existing.toMutableMap()
+    normalized.taskId?.takeIf { it.isNotEmpty() }?.let { next["task:$it"] = normalized }
+    if (normalized.callId.isNotEmpty()) {
+        normalized.invocationId?.takeIf { it.isNotEmpty() }?.let {
+            next["call:$it::${normalized.callId}"] = normalized
+        }
+        next["call::${normalized.callId}"] = normalized
+    }
+    return next
+}
+
+internal fun materializeSubagentTaskResult(
+    existingResult: JsonElement?,
+    update: SubagentTaskUpdate,
+): JsonElement {
+    if (update.completed) {
+        return update.result ?: run {
+            val prev = existingResult as? JsonObject
+            val map = prev?.toMutableMap() ?: mutableMapOf()
+            map.remove("notification")
+            update.taskId?.takeIf { it.isNotBlank() }?.let { tid ->
+                if ("task_id" !in map) map["task_id"] = JsonPrimitive(tid)
+            }
+            map["background"] = JsonPrimitive(true)
+            map["completed"] = JsonPrimitive(true)
+            map["status"] = JsonPrimitive(update.status)
+            JsonObject(map)
+        }
+    }
+    val prev = existingResult as? JsonObject ?: return existingResult ?: JsonObject(emptyMap())
+    val revision = prev.longField("revision") ?: 0
+    if (activeBackgroundSubagentTaskId(prev) == null || revision > update.revision) return prev
+    val incoming = update.result as? JsonObject
+    if (incoming != null && revision == update.revision &&
+        (prev.intField("steps") ?: 0) > (incoming.intField("steps") ?: 0)
+    ) return prev
+    val map = prev.toMutableMap()
+    if (incoming != null) map.putAll(incoming)
+    map["revision"] = JsonPrimitive(update.revision)
+    map["status"] = JsonPrimitive(update.status)
+    update.taskId?.takeIf { it.isNotBlank() }?.let { tid ->
+        if ("task_id" !in map) map["task_id"] = JsonPrimitive(tid)
+    }
+    return JsonObject(map)
+}
+
+internal fun activeBackgroundSubagentIds(
+    events: List<AgentEvent>,
+    cachedUpdates: Map<String, SubagentTaskUpdate> = emptyMap(),
+): Set<String> = buildSet {
+    for (event in events) {
+        for (part in event.parts) {
+            if (!part.isToolResult || !isSubagentToolName(part.name)) continue
+            val taskId = activeBackgroundSubagentTaskId(part.result) ?: continue
+            if (lookupSubagentTaskUpdate(cachedUpdates, event.invocationId, part.callId, taskId)?.completed != true) add(taskId)
+        }
+    }
+}
+
+internal fun applySubagentTaskUpdateToEvents(
+    events: List<AgentEvent>,
+    invocationId: String?,
+    callId: String,
+    taskId: String?,
+    status: String,
+    completed: Boolean,
+    result: JsonElement?,
+    revision: Long = 0,
+): List<AgentEvent> {
+    if (callId.isBlank() && taskId.isNullOrBlank()) return events
+    val update = SubagentTaskUpdate(
+        invocationId = invocationId,
+        callId = callId,
+        taskId = taskId,
+        status = status,
+        completed = completed,
+        result = result,
+        revision = revision,
+    )
+    var changed = false
+    val updated = events.map { event ->
+        if (!invocationId.isNullOrBlank() &&
+            !event.invocationId.isNullOrBlank() &&
+            event.invocationId != invocationId
+        ) {
+            return@map event
+        }
+        var eventChanged = false
+        val nextParts = event.parts.map { part ->
+            if (!part.isToolResult || !isSubagentToolName(part.name)) {
+                return@map part
+            }
+            val matchedCall = callId.isNotBlank() && part.callId == callId
+            val matchedTask = !taskId.isNullOrBlank() && activeBackgroundSubagentTaskId(part.result) == taskId
+            if (!matchedCall && !matchedTask) {
+                return@map part
+            }
+            val next = materializeSubagentTaskResult(part.result, update)
+            if (next == part.result) return@map part
+            eventChanged = true
+            part.copy(result = next)
+        }
+        if (!eventChanged) {
+            event
+        } else {
+            changed = true
+            event.copy(parts = nextParts)
+        }
+    }
+    return if (changed) updated else events
 }
 
 internal fun buildSubagentExecutionView(
@@ -341,23 +515,51 @@ internal fun buildSubagentExecutionView(
     val argsObj = execution.call?.args as? JsonObject
     val resObj = execution.result?.result as? JsonObject
 
-    val completed = execution.result != null
-    val done = completed || !sessionRunning
-    val errorText = resObj?.get("error")?.let { elem ->
-        (elem as? JsonPrimitive)?.contentOrNull ?: elem.toString()
-    }?.takeIf { it.isNotBlank() }
-    val stopReason = resObj?.stringField("stop_reason").orEmpty()
-    val interrupted = (done && !completed) ||
-        stopReason.equals("cancelled", ignoreCase = true) ||
-        stopReason.equals("user_steer", ignoreCase = true) ||
-        stopReason.equals("human_takeover", ignoreCase = true) ||
-        (errorText != null && (errorText.contains("cancelled", ignoreCase = true) || errorText.contains("canceled", ignoreCase = true)))
-    val isError = !interrupted && errorText != null
-    val isPartial = resObj?.boolField("partial") == true
+    val bgTaskId = activeBackgroundSubagentTaskId(resObj)
+    val bgActive = bgTaskId != null
+    val bgStatus = if (bgActive) activeBackgroundSubagentStatus(resObj) else ""
 
-    val taskId = backgroundTaskId(resObj)
+    val completed = execution.result != null
+    val done = !bgActive && (completed || !sessionRunning)
+    val resStatus = if (bgActive) "" else resObj?.stringField("status").orEmpty()
+    val rawErrorText = if (bgActive) {
+        null
+    } else {
+        resObj?.get("error")?.let { elem ->
+            (elem as? JsonPrimitive)?.contentOrNull ?: elem.toString()
+        }?.takeIf { it.isNotBlank() }
+    }
+    val stopReason = if (bgActive) "" else resObj?.stringField("stop_reason").orEmpty()
+    val interrupted = !bgActive && (
+        (done && !completed) ||
+            resStatus.equals("cancelled", ignoreCase = true) ||
+            resStatus.equals("interrupted", ignoreCase = true) ||
+            stopReason.equals("cancelled", ignoreCase = true) ||
+            stopReason.equals("user_steer", ignoreCase = true) ||
+            stopReason.equals("human_takeover", ignoreCase = true) ||
+            stopReason.equals("run_stopped", ignoreCase = true) ||
+            stopReason.equals("permission_revoked", ignoreCase = true) ||
+            stopReason.equals("daemon_restarted", ignoreCase = true) ||
+            stopReason.equals("daemon_shutdown", ignoreCase = true) ||
+            stopReason.equals("unconfirmed_receipt", ignoreCase = true) ||
+            (rawErrorText != null && (rawErrorText.contains("cancelled", ignoreCase = true) || rawErrorText.contains("canceled", ignoreCase = true)))
+        )
+    val isError = !bgActive && !interrupted && (rawErrorText != null || resStatus.equals("failed", ignoreCase = true))
+    val errorText = if (isError && rawErrorText == null) {
+        resObj?.stringField("summary")?.takeIf { it.isNotBlank() } ?: "子代理执行失败"
+    } else {
+        rawErrorText
+    }
+    val isPartial = !bgActive && (
+        resObj?.boolField("partial") == true ||
+            resStatus.equals("partial", ignoreCase = true) ||
+            resStatus.equals("timed_out", ignoreCase = true)
+        )
+
+    @Suppress("UNUSED_VARIABLE")
+    val unusedLabels = taskLabels
     val status = when {
-        taskId != null -> SubagentStatus.SUBMITTED
+        resStatus == "expired" -> SubagentStatus.EXPIRED
         !done -> SubagentStatus.RUNNING
         interrupted -> SubagentStatus.INTERRUPTED
         isError -> SubagentStatus.ERROR
@@ -365,8 +567,12 @@ internal fun buildSubagentExecutionView(
         else -> SubagentStatus.COMPLETED
     }
     val statusLabel = when (status) {
-        SubagentStatus.SUBMITTED -> "${taskLabels[taskId] ?: "已提交后台"} ${taskId.orEmpty().take(6)}"
-        SubagentStatus.RUNNING -> "运行中"
+        SubagentStatus.EXPIRED -> "记录已过期"
+        SubagentStatus.RUNNING -> when (bgStatus) {
+            "queued" -> "排队中"
+            "cancelling" -> "正在停止"
+            else -> "运行中"
+        }
         SubagentStatus.INTERRUPTED -> "已停止"
         SubagentStatus.ERROR -> "执行失败"
         SubagentStatus.PARTIAL -> "部分完成"
@@ -377,11 +583,18 @@ internal fun buildSubagentExecutionView(
     val taskPreview = task.lineSequence().firstOrNull()?.trim()?.take(120).orEmpty()
 
     val resolvedSteps = resolveSubagentSteps(liveSteps, execution.result?.result)
-    val latestStepLabel = liveSteps?.maxByOrNull { it.key }?.let { (n, s) ->
-        "第 ${n.toString().padStart(2, '0')} 步 · ${s.action}"
+    val latest = resolvedSteps.lastOrNull()
+    val stepsFromRes = resObj?.intField("steps") ?: resObj?.intField("step") ?: 0
+    val maxSteps = maxOf(stepsFromRes, latest?.step ?: 0)
+    val action = when {
+        latest != null && latest.step >= stepsFromRes -> latest.action
+        bgActive -> resObj?.stringField("action")?.takeIf { it.isNotEmpty() }
+        else -> null
     }
-    val stepsCount = resObj?.intField("steps")?.takeIf { it > 0 }
-        ?: resolvedSteps.size.takeIf { it > 0 }
+    val latestStepLabel = if (action != null && maxSteps > 0) {
+        "第 ${maxSteps.toString().padStart(2, '0')} 步 · $action"
+    } else action
+    val stepsCount = maxSteps.takeIf { it > 0 }
 
     val browser = resObj?.stringField("browser").orEmpty()
     val profile = resObj?.stringField("profile").orEmpty()
@@ -398,7 +611,7 @@ internal fun buildSubagentExecutionView(
     val targetTitle = argsObj?.stringField("title").orEmpty()
     val windowId = argsObj?.longField("window_id")
 
-    val summary = if (resObj != null && errorText == null) {
+    val summary = if (!bgActive && resObj != null && errorText == null) {
         resObj.stringField("summary").ifEmpty { formatStructured(resObj) }.takeIf { it.isNotBlank() }
     } else {
         null
@@ -448,6 +661,8 @@ internal fun buildSubagentExecutionView(
         windowId = windowId,
         summary = summary,
         errorText = errorText,
+        activeBackgroundTaskId = bgTaskId,
+        activeBackgroundStatus = bgStatus,
         resolvedSteps = resolvedSteps,
         remainingScreenshots = remainingScreenshots,
         totalScreenshotCount = gallery.size,
@@ -537,7 +752,7 @@ internal fun SubagentCallCard(
     val borderColor = if (selected) Primary.copy(alpha = 0.65f) else Border
     val iconTint = when (view.status) {
         SubagentStatus.ERROR -> Danger
-        SubagentStatus.INTERRUPTED, SubagentStatus.PARTIAL -> WarningColor
+        SubagentStatus.EXPIRED, SubagentStatus.INTERRUPTED, SubagentStatus.PARTIAL -> WarningColor
         else -> Primary
     }
     val iconBg = iconTint.copy(alpha = 0.12f)
@@ -676,9 +891,9 @@ private fun SubagentStatusPill(
     label: String,
 ) {
     val tint = when (status) {
-        SubagentStatus.SUBMITTED, SubagentStatus.RUNNING -> Primary
+        SubagentStatus.RUNNING -> Primary
         SubagentStatus.COMPLETED -> Success
-        SubagentStatus.PARTIAL, SubagentStatus.INTERRUPTED -> WarningColor
+        SubagentStatus.EXPIRED, SubagentStatus.PARTIAL, SubagentStatus.INTERRUPTED -> WarningColor
         SubagentStatus.ERROR -> Danger
     }
     Row(
@@ -690,7 +905,6 @@ private fun SubagentStatusPill(
         horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         when (status) {
-            SubagentStatus.SUBMITTED -> Text("↗", color = Primary)
             SubagentStatus.RUNNING -> LoadingSpinner(
                 modifier = Modifier.size(10.dp),
                 strokeWidth = 1.5.dp,
@@ -708,7 +922,7 @@ private fun SubagentStatusPill(
                 tint = tint,
                 modifier = Modifier.size(12.dp),
             )
-            SubagentStatus.PARTIAL, SubagentStatus.ERROR -> Icon(
+            SubagentStatus.EXPIRED, SubagentStatus.PARTIAL, SubagentStatus.ERROR -> Icon(
                 imageVector = Icons.Default.ErrorOutline,
                 contentDescription = null,
                 tint = tint,
@@ -735,6 +949,7 @@ internal fun SubagentDetailFullScreen(
     imageDimensions: Map<String, ImageDimension>,
     onDismiss: () -> Unit,
     onOpenGallery: (List<ViewerImage>, Int) -> Unit,
+    onStopBackgroundTask: ((String) -> Unit)? = null,
 ) {
     val taskLabels = LocalTaskLabels.current
     val view = remember(execution, liveSteps, sessionRunning, taskLabels) {
@@ -759,6 +974,7 @@ internal fun SubagentDetailFullScreen(
             SubagentDetailTopBar(
                 view = view,
                 onBack = onDismiss,
+                onStopBackgroundTask = onStopBackgroundTask,
             )
             HorizontalDivider(color = Border)
             Column(
@@ -833,6 +1049,7 @@ internal fun SubagentDetailFullScreen(
 private fun SubagentDetailTopBar(
     view: SubagentExecutionView,
     onBack: () -> Unit,
+    onStopBackgroundTask: ((String) -> Unit)? = null,
 ) {
     Row(
         modifier = Modifier
@@ -889,6 +1106,15 @@ private fun SubagentDetailTopBar(
                     .background(CardVariant)
                     .padding(horizontal = 6.dp, vertical = 2.dp),
             )
+        }
+        val bgTaskId = view.activeBackgroundTaskId
+        if (bgTaskId != null && onStopBackgroundTask != null) {
+            TextButton(
+                onClick = { onStopBackgroundTask(bgTaskId) },
+                enabled = view.activeBackgroundStatus != "cancelling",
+            ) {
+                Text(if (view.activeBackgroundStatus == "cancelling") "停止中…" else "停止")
+            }
         }
     }
 }

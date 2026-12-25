@@ -660,11 +660,20 @@ class AgentRepository(
             json.decodeFromString<SessionDetailResponse>(execute(request))
         }
 
-    suspend fun asyncTasks(target: TukaTarget, sid: String, id: String? = null, stop: Boolean = false, stderr: Boolean = false, cursor: Long? = null): String =
+    suspend fun asyncTasks(
+        target: TukaTarget,
+        sid: String,
+        id: String? = null,
+        stop: Boolean = false,
+        stderr: Boolean = false,
+        cursor: Long? = null,
+        subagentIds: List<String>? = null,
+    ): String =
         withContext(Dispatchers.IO) {
             check(target == requireTarget())
             val url = "${target.baseUrl}/api/chat/sessions".toHttpUrl().newBuilder()
                 .addPathSegment(sid).addPathSegment("async-tasks")
+            if (subagentIds != null) url.addQueryParameter("subagentIds", subagentIds.joinToString(","))
             if (id != null) {
                 url.addPathSegment(id).addPathSegment(if (stop) "cancel" else "output")
                 if (stderr) url.addQueryParameter("stream", "stderr")

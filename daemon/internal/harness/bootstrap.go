@@ -600,6 +600,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 
 	app.terminals = terminal.NewManager(terminal.Options{Logger: logger})
 	tasks := asynctask.New(services.DB(), services.Sessions, eventHub.PublishAsyncTask)
+	tasks.OnSubagentTask = eventHub.PublishSubagentTask
 	tasks.Logger = logger
 	tasks.LogRoot = filepath.Join(dataDir, "task-logs")
 	apiConfig := api.Config{

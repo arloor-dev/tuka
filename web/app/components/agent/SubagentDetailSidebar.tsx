@@ -17,6 +17,7 @@ import {
   type ViewedImage,
 } from "~/components/agent/agent-view";
 import { TukaAssetImage } from "~/components/agent/TukaAssetImage";
+import { tukaFetch } from "~/lib/tuka-client";
 import {
   browserDisplayName,
   browserModeDisplayName,
@@ -79,10 +80,37 @@ export function SubagentDetailSidebar({
   onOpenGallery: (images: ViewedImage[], initialIndex: number) => void;
 }) {
   const { target, sessionId } = useContext(TukaAssetContext);
+  const [stopping, setStopping] = useState(false);
+  const [stopError, setStopError] = useState<string | null>(null);
   const view = useMemo(
     () => buildSubagentExecutionView(execution, liveSteps, sessionRunning, taskLabels),
     [execution, liveSteps, sessionRunning, taskLabels]
   );
+
+  useEffect(() => {
+    setStopping(false);
+    setStopError(null);
+  }, [view.activeBackgroundTaskId, view.status]);
+
+  const handleStopBackground = async () => {
+    if (!target || !sessionId || !view.activeBackgroundTaskId || stopping) return;
+    setStopping(true);
+    setStopError(null);
+    try {
+      const response = await tukaFetch(
+        target,
+        `sessions/${encodeURIComponent(sessionId)}/async-tasks/${encodeURIComponent(view.activeBackgroundTaskId)}/cancel`,
+        { method: "POST" }
+      );
+      if (!response.ok) {
+        setStopping(false);
+        setStopError("停止失败，请重试");
+      }
+    } catch {
+      setStopping(false);
+      setStopError("停止失败，请重试");
+    }
+  };
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -131,7 +159,7 @@ export function SubagentDetailSidebar({
               )}
               {view.status === "completed" && <CheckIcon aria-hidden="true" />}
               {view.status === "interrupted" && <StopIcon aria-hidden="true" />}
-              {(view.status === "error" || view.status === "partial") && (
+              {(view.status === "expired" || view.status === "error" || view.status === "partial") && (
                 <ExclamationTriangleIcon aria-hidden="true" />
               )}
               <span>{view.statusLabel}</span>
@@ -140,18 +168,44 @@ export function SubagentDetailSidebar({
               <span className="agent-subagent-step-chip">{view.stepsCount} 步</span>
             )}
           </div>
-          <button
-            type="button"
-            className="agent-subagent-close-btn"
-            onClick={onClose}
-            aria-label="关闭子代理详情"
-            title="关闭（Esc）"
-          >
-            <XMarkIcon aria-hidden="true" />
-          </button>
+          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            {view.activeBackgroundTaskId && target && sessionId && (
+              <button
+                type="button"
+                className="agent-subagent-copy-btn"
+                disabled={stopping || view.activeBackgroundStatus === "cancelling"}
+                onClick={() => void handleStopBackground()}
+                title="停止后台子代理"
+              >
+                <StopIcon aria-hidden="true" />
+                <span>
+                  {stopping || view.activeBackgroundStatus === "cancelling"
+                    ? "停止中…"
+                    : "停止"}
+                </span>
+              </button>
+            )}
+            <button
+              type="button"
+              className="agent-subagent-close-btn"
+              onClick={onClose}
+              aria-label="关闭子代理详情"
+              title="关闭（Esc）"
+            >
+              <XMarkIcon aria-hidden="true" />
+            </button>
+          </div>
         </header>
 
         <div className="agent-subagent-sidebar-body">
+          {stopError && (
+            <section className="agent-subagent-banner is-danger" role="alert">
+              <div className="agent-subagent-banner-head">
+                <ExclamationTriangleIcon aria-hidden="true" />
+                <span>{stopError}</span>
+              </div>
+            </section>
+          )}
           {view.task && (
             <section className="agent-subagent-section">
               <div className="agent-subagent-section-head">

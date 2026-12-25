@@ -38,6 +38,7 @@ export interface SelectedSubagentRef {
 export type SubagentStatus =
   | "submitted"
   | "running"
+  | "expired"
   | "completed"
   | "partial"
   | "interrupted"
@@ -71,6 +72,8 @@ export interface SubagentExecutionView {
   windowId: number | null;
   summary: string | null;
   errorText: string | null;
+  activeBackgroundTaskId: string | null;
+  activeBackgroundStatus: string;
   resolvedSteps: SubagentStep[];
   remainingScreenshots: string[];
   totalScreenshotCount: number;
@@ -141,9 +144,201 @@ function readStr(obj: Record<string, unknown> | null, key: string): string {
 
 export function backgroundTaskId(result: unknown): string {
   const obj = asObj(result);
-  return obj?.notification === "automatic" || (obj?.background === true && obj.completed === false)
+  return (obj?.background === true && obj.completed === false) ||
+    (obj?.notification === "automatic" && obj.completed !== true)
     ? readStr(obj, "task_id")
     : "";
+}
+
+export function activeBackgroundSubagentTaskId(result: unknown): string {
+  return backgroundTaskId(result);
+}
+
+export function activeBackgroundSubagentStatus(result: unknown): string {
+  if (!activeBackgroundSubagentTaskId(result)) return "";
+  return readStr(asObj(result), "status");
+}
+
+export interface SubagentTaskUpdate {
+  invocationId?: string;
+  callId: string;
+  taskId?: string;
+  revision?: number;
+  status: string;
+  completed: boolean;
+  result?: unknown;
+}
+
+export function recordSubagentTaskUpdate(
+  existing: ReadonlyMap<string, SubagentTaskUpdate> | undefined,
+  update: SubagentTaskUpdate
+): Map<string, SubagentTaskUpdate> {
+  const next = new Map(existing ?? []);
+  const callId = update.callId?.trim() || "";
+  const taskId = update.taskId?.trim() || "";
+  const invId = update.invocationId?.trim() || "";
+  if (!callId && !taskId) return next;
+  const prior = lookupSubagentTaskUpdate(next, invId, callId, taskId);
+  // Terminal state is monotonic: never let a late non-terminal event revert completion.
+  if (!update.completed && prior && (prior.completed || (prior.revision ?? 0) > (update.revision ?? 0))) {
+    return next;
+  }
+  const normalized: SubagentTaskUpdate = {
+    ...update,
+    invocationId: invId || prior?.invocationId || undefined,
+    callId: callId || prior?.callId || "",
+    taskId: taskId || prior?.taskId || undefined,
+  };
+  if (normalized.taskId) {
+    next.set(`task:${normalized.taskId}`, normalized);
+  }
+  if (normalized.callId) {
+    if (normalized.invocationId) {
+      next.set(`call:${normalized.invocationId}::${normalized.callId}`, normalized);
+    }
+    next.set(`call::${normalized.callId}`, normalized);
+  }
+  return next;
+}
+
+export function lookupSubagentTaskUpdate(
+  cache: ReadonlyMap<string, SubagentTaskUpdate> | undefined,
+  invocationId?: string | null,
+  callId?: string | null,
+  taskId?: string | null
+): SubagentTaskUpdate | undefined {
+  if (!cache || cache.size === 0) return undefined;
+  const tid = taskId?.trim() || "";
+  if (tid) {
+    const byTask = cache.get(`task:${tid}`);
+    if (byTask) return byTask;
+  }
+  const cid = callId?.trim() || "";
+  const inv = invocationId?.trim() || "";
+  if (cid) {
+    if (inv) {
+      const exact = cache.get(`call:${inv}::${cid}`);
+      if (exact) return exact;
+    }
+    const byCall = cache.get(`call::${cid}`);
+    if (byCall && (!inv || !byCall.invocationId || byCall.invocationId === inv)) {
+      return byCall;
+    }
+  }
+  return undefined;
+}
+
+export function materializeSubagentTaskResult(
+  existingResult: unknown,
+  update: SubagentTaskUpdate
+): unknown {
+  const prev = asObj(existingResult);
+  if (update.completed) {
+    if (update.result !== undefined) return update.result;
+    const cloned: Record<string, unknown> = prev ? { ...prev } : {};
+    delete cloned.notification;
+    if (update.taskId && !cloned.task_id) cloned.task_id = update.taskId;
+    cloned.background = true;
+    cloned.completed = true;
+    cloned.status = update.status;
+    return cloned;
+  }
+  if (!prev || !activeBackgroundSubagentTaskId(prev)) return existingResult;
+  const revision = readNum(prev, "revision") ?? 0;
+  const incoming = asObj(update.result);
+  if (revision > (update.revision ?? 0)) return existingResult;
+  if (incoming && revision === (update.revision ?? 0) &&
+      (readNum(prev, "steps") ?? 0) > (readNum(incoming, "steps") ?? 0)) return existingResult;
+  return {
+    ...prev,
+    ...incoming,
+    revision: update.revision ?? revision,
+    status: update.status,
+    ...(update.taskId && !prev.task_id ? { task_id: update.taskId } : {}),
+  };
+}
+
+export function applySubagentTaskUpdateToEvents<
+  TEvent extends {
+    invocationId?: string;
+    parts: Array<{
+      type?: string;
+      name?: string;
+      callId?: string;
+      result?: unknown;
+    }>;
+  },
+>(
+  events: TEvent[],
+  update: SubagentTaskUpdate
+): TEvent[] {
+  if (!update.callId && !update.taskId) return events;
+  let changed = false;
+  const nextEvents = events.map((event) => {
+    if (
+      update.invocationId &&
+      event.invocationId &&
+      event.invocationId !== update.invocationId
+    ) {
+      return event;
+    }
+    let eventChanged = false;
+    const nextParts = event.parts.map((part) => {
+      if (part.type !== "tool_result" || !isSubagentToolName(part.name)) {
+        return part;
+      }
+      const matchedCall = Boolean(update.callId) && part.callId === update.callId;
+      const matchedTask =
+        Boolean(update.taskId) &&
+        activeBackgroundSubagentTaskId(part.result) === update.taskId;
+      if (!matchedCall && !matchedTask) {
+        return part;
+      }
+      const result = materializeSubagentTaskResult(part.result, update);
+      if (result === part.result) return part;
+      eventChanged = true;
+      return { ...part, result };
+    });
+    if (!eventChanged) return event;
+    changed = true;
+    return { ...event, parts: nextParts };
+  });
+  return changed ? nextEvents : events;
+}
+
+export function activeBackgroundSubagentIds<
+  TEvent extends {
+    invocationId?: string;
+    parts: Array<{
+      type?: string;
+      name?: string;
+      callId?: string;
+      result?: unknown;
+    }>;
+  },
+>(
+  events: readonly TEvent[],
+  cachedUpdates?: ReadonlyMap<string, SubagentTaskUpdate>
+): string[] {
+  const ids = new Set<string>();
+  for (const event of events) {
+    for (const part of event.parts) {
+      if (part.type !== "tool_result" || !isSubagentToolName(part.name)) {
+        continue;
+      }
+      const taskId = activeBackgroundSubagentTaskId(part.result);
+      if (!taskId) continue;
+      const cached = lookupSubagentTaskUpdate(
+        cachedUpdates,
+        event.invocationId,
+        part.callId,
+        taskId
+      );
+      if (cached?.completed) continue;
+      ids.add(taskId);
+    }
+  }
+  return [...ids];
 }
 
 function readNum(obj: Record<string, unknown> | null, key: string): number | null {
@@ -560,31 +755,49 @@ export function buildSubagentExecutionView(
   const argsObj = asObj(execution.call?.args);
   const resObj = asObj(execution.result?.result);
 
+  const bgTaskId = activeBackgroundSubagentTaskId(resObj);
+  const bgActive = Boolean(bgTaskId);
+  const bgStatus = bgActive ? activeBackgroundSubagentStatus(resObj) : "";
+
   const completed = execution.result !== null;
-  const done = completed || !sessionRunning;
-  const rawError = resObj?.error;
-  const errorText =
+  const done = !bgActive && (completed || !sessionRunning);
+  const resStatus = bgActive ? "" : readStr(resObj, "status").toLowerCase();
+  const rawError = bgActive ? null : resObj?.error;
+  let errorText =
     typeof rawError === "string"
       ? rawError.trim() || null
       : rawError != null
         ? JSON.stringify(rawError)
         : null;
-  const stopReason = readStr(resObj, "stop_reason").toLowerCase();
+  const stopReason = bgActive ? "" : readStr(resObj, "stop_reason").toLowerCase();
   const interrupted =
-    (done && !completed) ||
-    stopReason === "cancelled" ||
-    stopReason === "user_steer" ||
-    stopReason === "human_takeover" ||
-    Boolean(
-      errorText &&
-        (errorText.toLowerCase().includes("cancelled") ||
-          errorText.toLowerCase().includes("canceled"))
-    );
-  const isError = !interrupted && Boolean(errorText);
-  const isPartial = resObj?.partial === true;
+    !bgActive &&
+    ((done && !completed) ||
+      resStatus === "cancelled" ||
+      resStatus === "interrupted" ||
+      stopReason === "cancelled" ||
+      stopReason === "user_steer" ||
+      stopReason === "human_takeover" ||
+      stopReason === "run_stopped" ||
+      stopReason === "permission_revoked" ||
+      stopReason === "daemon_restarted" ||
+      stopReason === "daemon_shutdown" ||
+      stopReason === "unconfirmed_receipt" ||
+      Boolean(
+        errorText &&
+          (errorText.toLowerCase().includes("cancelled") ||
+            errorText.toLowerCase().includes("canceled"))
+      ));
+  const isError = !bgActive && !interrupted && (Boolean(errorText) || resStatus === "failed");
+  if (isError && !errorText) {
+    errorText = readStr(resObj, "summary") || "子代理执行失败";
+  }
+  const isPartial =
+    !bgActive &&
+    (resObj?.partial === true || resStatus === "partial" || resStatus === "timed_out");
 
-  const taskId = backgroundTaskId(resObj);
-  const status: SubagentStatus = taskId ? "submitted" : !done
+  void taskLabels;
+  const status: SubagentStatus = resStatus === "expired" ? "expired" : !done
     ? "running"
     : interrupted
       ? "interrupted"
@@ -593,9 +806,13 @@ export function buildSubagentExecutionView(
         : isPartial
           ? "partial"
           : "completed";
-  const statusLabel = status === "submitted" ? `${taskLabels?.[taskId] ?? "已提交后台"} ${taskId.slice(0,6)}` :
+  const statusLabel = status === "expired" ? "记录已过期" :
     status === "running"
-      ? "运行中"
+      ? bgStatus === "queued"
+        ? "排队中"
+        : bgStatus === "cancelling"
+          ? "正在停止"
+          : "运行中"
       : status === "interrupted"
         ? "已停止"
         : status === "error"
@@ -608,27 +825,16 @@ export function buildSubagentExecutionView(
   const taskPreview = (task.split(/\r?\n/)[0] || "").trim().slice(0, 120);
 
   const resolvedSteps = resolveSubagentSteps(liveSteps, execution.result?.result);
-  let latestStepLabel: string | null = null;
-  if (liveSteps && liveSteps.size > 0) {
-    let maxStep = -1;
-    let latest: SubagentStep | null = null;
-    for (const [n, entry] of liveSteps.entries()) {
-      if (n > maxStep) {
-        maxStep = n;
-        latest = entry;
-      }
-    }
-    if (latest) {
-      latestStepLabel = `第 ${String(latest.step).padStart(2, "0")} 步 · ${latest.action}`;
-    }
-  }
-  const stepsFromRes = readNum(resObj, "steps");
-  const stepsCount =
-    stepsFromRes && stepsFromRes > 0
-      ? stepsFromRes
-      : resolvedSteps.length > 0
-        ? resolvedSteps.length
-        : null;
+  const latest = resolvedSteps.at(-1);
+  const stepsFromRes = readNum(resObj, "steps") ?? readNum(resObj, "step") ?? 0;
+  const maxSteps = Math.max(stepsFromRes, latest?.step ?? 0);
+  const action = latest && latest.step >= stepsFromRes
+    ? latest.action
+    : bgActive ? readStr(resObj, "action") : "";
+  const latestStepLabel = action && maxSteps > 0
+    ? `第 ${String(maxSteps).padStart(2, "0")} 步 · ${action}`
+    : action || null;
+  const stepsCount = maxSteps > 0 ? maxSteps : null;
 
   const browser = readStr(resObj, "browser");
   const profile = readStr(resObj, "profile");
@@ -644,7 +850,7 @@ export function buildSubagentExecutionView(
   const windowId = readNum(argsObj, "window_id");
 
   const summary =
-    resObj && !errorText
+    !bgActive && resObj && !errorText
       ? readStr(resObj, "summary") || JSON.stringify(resObj, null, 2)
       : null;
 
@@ -693,6 +899,8 @@ export function buildSubagentExecutionView(
     windowId,
     summary,
     errorText,
+    activeBackgroundTaskId: bgTaskId || null,
+    activeBackgroundStatus: bgStatus,
     resolvedSteps,
     remainingScreenshots,
     totalScreenshotCount: galleryImages.length,

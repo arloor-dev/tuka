@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"maps"
+	"slices"
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/contracts"
@@ -14,6 +15,10 @@ import (
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/session"
 )
+
+func IsSubagentTool(tool string) bool {
+	return tool == "browser_agent" || tool == "computer_agent"
+}
 
 type Owner struct{ App, User, Session, Agent, Branch, IsolationScope string }
 type Origin struct {
@@ -57,7 +62,10 @@ type Notice struct {
 	Ack      bool   `json:"acked,omitempty"`
 }
 type record struct {
-	Shots []shot
+	Shots       []shot
+	StepRecords []contracts.SubagentStepRecord `json:"stepRecords,omitempty"`
+	Compaction  *contracts.SubagentCompaction  `json:"compaction,omitempty"`
+	UIResult    map[string]any                 `json:"uiResult,omitempty"`
 	View
 	Owner                                                   Owner
 	Origin                                                  Origin
@@ -275,6 +283,244 @@ func (t *task) subagentResult() map[string]any {
 		result["screenshots"] = refs
 	}
 	return result
+}
+
+func (t *task) buildSubagentUIResult(res Result, runErr error) map[string]any {
+	out := maps.Clone(res.Export)
+	if out == nil {
+		out = map[string]any{}
+	}
+	delete(out, "notification")
+	out["task_id"] = t.ID
+	out["revision"] = t.Revision
+	out["background"] = true
+	out["completed"] = true
+	out["status"] = t.Status
+	if t.Step > 0 {
+		if existing, ok := out["steps"].(float64); !ok || int(existing) < t.Step {
+			out["steps"] = t.Step
+		}
+	}
+	if _, ok := out["step_records"]; !ok && len(t.StepRecords) > 0 {
+		out["step_records"] = slices.Clone(t.StepRecords)
+	}
+	if _, ok := out["screenshots"]; !ok && len(t.Shots) > 0 {
+		paths := make([]string, 0, len(t.Shots))
+		for _, s := range t.Shots {
+			if s.Path != "" {
+				paths = append(paths, s.Path)
+			}
+		}
+		if len(paths) > 0 {
+			out["screenshots"] = paths
+		}
+	}
+	if _, ok := out["usage"]; !ok && t.Usage != nil {
+		out["usage"] = *t.Usage
+	}
+	if _, ok := out["compaction"]; !ok && t.Compaction != nil {
+		out["compaction"] = *t.Compaction
+	}
+	if s, _ := out["stop_reason"].(string); s == "" && t.StopReason != "" {
+		out["stop_reason"] = t.StopReason
+	}
+	if t.Status == "cancelled" {
+		if s, _ := out["stop_reason"].(string); s == "" {
+			out["stop_reason"] = "cancelled"
+		}
+	}
+	if t.Status == "timed_out" {
+		if _, ok := out["partial"]; !ok {
+			out["partial"] = true
+		}
+		if s, _ := out["stop_reason"].(string); s == "" {
+			out["stop_reason"] = "timeout"
+		}
+	}
+	if t.Status == "partial" {
+		out["partial"] = true
+	}
+	if t.Status == "failed" || (runErr != nil && t.Status != "cancelled" && t.Status != "partial" && t.Status != "timed_out" && t.StopReason != "human_takeover") {
+		if errText, _ := out["error"].(string); errText == "" {
+			if runErr != nil {
+				out["error"] = runErr.Error()
+			} else if t.Summary != "" {
+				out["error"] = t.Summary
+			} else {
+				out["error"] = "子代理执行失败"
+			}
+		}
+	}
+	if t.Status == "interrupted" {
+		if errText, _ := out["error"].(string); errText == "" {
+			if sumText, _ := out["summary"].(string); sumText == "" {
+				if t.StopReason == "daemon_restarted" {
+					out["error"] = "服务重启导致后台子代理中断"
+				} else {
+					out["error"] = "后台子代理已中断"
+				}
+			}
+		}
+	}
+	return out
+}
+
+func (t *task) activeSubagentUIResult() map[string]any {
+	status := t.Status
+	if status == "reserved" {
+		status = "queued"
+	}
+	step := t.Step
+	action := t.Action
+	steps := slices.Clone(t.StepRecords)
+	shots := slices.Clone(t.Shots)
+	usage := t.Usage
+	compaction := cloneCompaction(t.Compaction)
+	if t.capture != nil {
+		t.capture.mu.Lock()
+		step = t.capture.step
+		action = t.capture.action
+		steps = slices.Clone(t.capture.stepRecords)
+		shots = slices.Clone(t.capture.shots)
+		if t.capture.usage != nil {
+			u := *t.capture.usage
+			usage = &u
+		}
+		if t.capture.compaction != nil {
+			compaction = cloneCompaction(t.capture.compaction)
+		}
+		t.capture.mu.Unlock()
+	}
+	out := map[string]any{
+		"task_id":    t.ID,
+		"background": true,
+		"completed":  false,
+		"revision":   t.Revision,
+		"status":     status,
+	}
+	if step > 0 {
+		out["steps"] = step
+	}
+	if action != "" {
+		out["action"] = action
+	}
+	if len(steps) > 0 {
+		out["step_records"] = steps
+	}
+	if len(shots) > 0 {
+		paths := make([]string, 0, len(shots))
+		for _, s := range shots {
+			if s.Path != "" {
+				paths = append(paths, s.Path)
+			}
+		}
+		if len(paths) > 0 {
+			out["screenshots"] = paths
+			out["screenshot_count"] = len(paths)
+		}
+	}
+	if usage != nil {
+		out["usage"] = *usage
+	}
+	if compaction != nil {
+		out["compaction"] = *compaction
+	}
+	return out
+}
+
+func (t *task) projectedSubagentUIResult() map[string]any {
+	var out map[string]any
+	if t.UIResult != nil {
+		out = maps.Clone(t.UIResult)
+	} else {
+		// Legacy tasks persisted before UIResult reuse t.subagentResult() so full
+		// Export summary, usage, and /__tuka_async__/ screenshot refs stay intact.
+		out = t.subagentResult()
+	}
+	delete(out, "notification")
+	out["task_id"] = t.ID
+	out["revision"] = t.Revision
+	out["background"] = true
+	out["completed"] = true
+	out["status"] = t.Status
+	if t.Step > 0 {
+		existing := 0
+		switch v := out["steps"].(type) {
+		case float64:
+			existing = int(v)
+		case int:
+			existing = v
+		}
+		if existing < t.Step {
+			out["steps"] = t.Step
+		}
+	}
+	if _, ok := out["step_records"]; !ok && len(t.StepRecords) > 0 {
+		out["step_records"] = slices.Clone(t.StepRecords)
+	}
+	if _, ok := out["usage"]; !ok && t.Usage != nil {
+		out["usage"] = *t.Usage
+	}
+	if _, ok := out["compaction"]; !ok && t.Compaction != nil {
+		out["compaction"] = *t.Compaction
+	}
+	if s, _ := out["stop_reason"].(string); s == "" && t.StopReason != "" {
+		out["stop_reason"] = t.StopReason
+	}
+	if s, _ := out["summary"].(string); s == "" && t.Summary != "" {
+		out["summary"] = t.Summary
+	}
+	switch t.Status {
+	case "cancelled":
+		if s, _ := out["stop_reason"].(string); s == "" {
+			out["stop_reason"] = "cancelled"
+		}
+	case "partial":
+		out["partial"] = true
+	case "timed_out":
+		out["partial"] = true
+		if s, _ := out["stop_reason"].(string); s == "" {
+			out["stop_reason"] = "timeout"
+		}
+	case "failed":
+		if errText, _ := out["error"].(string); errText == "" {
+			if s, _ := out["summary"].(string); s != "" {
+				out["error"] = s
+			} else {
+				out["error"] = "子代理执行失败"
+			}
+		}
+	case "interrupted":
+		if errText, _ := out["error"].(string); errText == "" {
+			if t.StopReason == "daemon_restarted" {
+				out["error"] = "服务重启导致后台子代理中断"
+			} else if s, _ := out["summary"].(string); s == "" {
+				out["error"] = "后台子代理已中断"
+			}
+		}
+	}
+	return out
+}
+
+func (t *task) subagentTaskEvent() map[string]any {
+	status := t.Status
+	if status == "reserved" {
+		status = "queued"
+	}
+	payload := map[string]any{
+		"sessionId":    t.SessionID,
+		"invocationId": t.InvocationID,
+		"callId":       t.CallID,
+		"tool":         t.Tool,
+		"taskId":       t.ID,
+		"status":       status,
+		"completed":    !t.active(),
+		"revision":     t.Revision,
+	}
+	if !t.active() {
+		payload["result"] = t.projectedSubagentUIResult()
+	}
+	return payload
 }
 
 // modelPayload returns the model-facing representation used by both await_task

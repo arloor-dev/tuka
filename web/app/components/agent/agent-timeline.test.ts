@@ -20,22 +20,182 @@ import {
   formatUsageTokens,
   type AgentEvent,
 } from "~/components/agent/agent-view";
-import { backgroundTaskId, buildSubagentExecutionView } from "~/components/agent/subagent-utils";
+import {
+  applySubagentTaskUpdateToEvents,
+  backgroundTaskId,
+  buildSubagentExecutionView,
+  activeBackgroundSubagentIds,
+  recordSubagentTaskUpdate,
+} from "~/components/agent/subagent-utils";
 import { workCards } from "~/components/agent/work-panel";
 
-it("tracks new and legacy background tool receipts without treating them as completion", () => {
+it("keeps background subagent receipts in running subagent view and updates them in place", () => {
   for (const result of [
-    { task_id: "abc1234", background: true, completed: false },
+    { task_id: "abc1234", background: true, completed: false, status: "running", step: 5, action: "wait" },
     { task_id: "abc1234", notification: "automatic" },
   ]) {
     const view = buildSubagentExecutionView({
       call: { name: "browser_agent" }, result: { result }, callLocation: null, resultLocation: null,
     }, undefined, false, { abc1234: "后台运行" });
-    assert.equal(view.status, "submitted");
-    assert.equal(view.statusLabel, "后台运行 abc123");
+    assert.equal(view.status, "running");
+    assert.equal(view.statusLabel, "运行中");
+    assert.equal(view.summary, null);
+    assert.equal(view.activeBackgroundTaskId, "abc1234");
   }
   assert.equal(backgroundTaskId({ task_id: "t", background: true, completed: true }), "");
   assert.equal(backgroundTaskId({ task_id: "t", background: true }), "");
+
+  const events: AgentEvent[] = [
+    {
+      id: "e1",
+      invocationId: "inv1",
+      author: "assistant",
+      partial: false,
+      parts: [{ type: "tool_call", name: "browser_agent", callId: "c1", args: { task: "speedtest" } }],
+    },
+    {
+      id: "e2",
+      invocationId: "inv1",
+      author: "assistant",
+      partial: false,
+      parts: [
+        {
+          type: "tool_result",
+          name: "browser_agent",
+          callId: "c1",
+          result: { task_id: "abc1234", background: true, completed: false, status: "running", step: 5 },
+        },
+      ],
+    },
+  ];
+  assert.deepEqual(activeBackgroundSubagentIds(events), ["abc1234"]);
+
+  const queued = recordSubagentTaskUpdate(undefined, {
+    invocationId: "inv1", callId: "c1", taskId: "abc1234", revision: 1, status: "queued", completed: false,
+  });
+  const snapshot = {
+    background: true, task_id: "abc1234", completed: false, revision: 3, status: "running",
+    steps: 5, step_records: [{step: 5, action: "click"}],
+  };
+  const repaired = applySubagentTaskUpdateToEvents(events, {
+    invocationId: "inv1", callId: "c1", taskId: "abc1234", revision: 3, status: "running", completed: false, result: snapshot,
+  });
+  const latest = buildSubagentExecutionView(buildToolExecutionIndex(repaired, undefined, queued).byCallLocation.get("0:0")!,
+    new Map([[2, {step: 2, action: "open"}]]), false);
+  assert.equal(latest.statusLabel, "运行中");
+  assert.equal(latest.latestStepLabel, "第 05 步 · click");
+  assert.equal(applySubagentTaskUpdateToEvents(repaired, {
+    callId: "c1", taskId: "abc1234", revision: 3, status: "running", completed: false,
+    result: { ...snapshot, steps: 2 },
+  }), repaired);
+  const expired = applySubagentTaskUpdateToEvents(repaired, {
+    callId: "", taskId: "abc1234", status: "expired", completed: true,
+    result: { ...snapshot, status: "expired", completed: true },
+  });
+  assert.equal(buildSubagentExecutionView(buildToolExecutionIndex(expired).byCallLocation.get("0:0")!, undefined, false).statusLabel, "记录已过期");
+
+  const cancelling = applySubagentTaskUpdateToEvents(events, {
+    invocationId: "inv1",
+    callId: "c1",
+    taskId: "abc1234",
+    status: "cancelling",
+    completed: false,
+  });
+  const cancellingView = buildSubagentExecutionView(
+    { call: cancelling[0].parts[0], result: cancelling[1].parts[0], callLocation: null, resultLocation: null },
+    undefined,
+    false,
+  );
+  assert.equal(cancellingView.status, "running");
+  assert.equal(cancellingView.statusLabel, "正在停止");
+  assert.equal(cancellingView.summary, null);
+
+  const finished = applySubagentTaskUpdateToEvents(cancelling, {
+    invocationId: "inv1",
+    callId: "c1",
+    taskId: "abc1234",
+    status: "succeeded",
+    completed: true,
+    result: {
+      task_id: "abc1234",
+      background: true,
+      completed: true,
+      status: "succeeded",
+      summary: "测速完成：500 Mbps",
+      steps: 12,
+    },
+  });
+  assert.deepEqual(activeBackgroundSubagentIds(finished), []);
+  const finishedView = buildSubagentExecutionView(
+    { call: finished[0].parts[0], result: finished[1].parts[0], callLocation: null, resultLocation: null },
+    undefined,
+    false,
+  );
+  assert.equal(finishedView.status, "completed");
+  assert.equal(finishedView.statusLabel, "已完成");
+  assert.equal(finishedView.summary, "测速完成：500 Mbps");
+  assert.equal(finishedView.stepsCount, 12);
+  assert.equal(finishedView.activeBackgroundTaskId, null);
+
+  // Out-of-order: terminal update arrives BEFORE the tool_result receipt.
+  let cache = recordSubagentTaskUpdate(undefined, {
+    invocationId: "inv1",
+    callId: "c1",
+    taskId: "abc1234",
+    status: "succeeded",
+    completed: true,
+    result: {
+      task_id: "abc1234",
+      background: true,
+      completed: true,
+      status: "succeeded",
+      summary: "乱序到达的最终摘要",
+      steps: 9,
+    },
+  });
+  // Late non-terminal update must not overwrite terminal state.
+  cache = recordSubagentTaskUpdate(cache, {
+    invocationId: "inv1",
+    callId: "c1",
+    taskId: "abc1234",
+    status: "running",
+    completed: false,
+  });
+  // Before tool_result arrives:
+  const earlyIndex = buildToolExecutionIndex([events[0]], undefined, cache);
+  const earlyView = buildSubagentExecutionView(earlyIndex.byCallLocation.get("0:0")!, undefined, true);
+  assert.equal(earlyView.status, "completed");
+  assert.equal(earlyView.summary, "乱序到达的最终摘要");
+  // After stale receipt arrives: terminal result still wins.
+  const lateReceiptIndex = buildToolExecutionIndex(events, undefined, cache);
+  const lateReceiptView = buildSubagentExecutionView(lateReceiptIndex.byCallLocation.get("0:0")!, undefined, false);
+  assert.equal(lateReceiptView.status, "completed");
+  assert.equal(lateReceiptView.summary, "乱序到达的最终摘要");
+  assert.deepEqual(activeBackgroundSubagentIds(events, cache), []);
+
+  // Cancelled tasks with explicit stop_reason (run_stopped / permission_revoked) must show 已停止.
+  for (const stopReason of ["run_stopped", "permission_revoked", "daemon_restarted"]) {
+    const view = buildSubagentExecutionView(
+      {
+        call: { name: "browser_agent" },
+        result: {
+          result: {
+            task_id: "t-stop",
+            background: true,
+            completed: true,
+            status: "cancelled",
+            stop_reason: stopReason,
+          },
+        },
+        callLocation: null,
+        resultLocation: null,
+      },
+      undefined,
+      false,
+    );
+    assert.equal(view.status, "interrupted", `expected interrupted for ${stopReason}`);
+    assert.equal(view.statusLabel, "已停止");
+  }
 });
 
 it("labels artifact reads and previews the requested document type", () => {

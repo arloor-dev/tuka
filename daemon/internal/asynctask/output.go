@@ -263,6 +263,7 @@ func (c *Capture) Progress(step int, action string) {
 	defer c.mu.Unlock()
 	c.step = step
 	c.action = clip(publicText(action, c.dir), 256)
+	c.recordStepLocked(step, c.action, "")
 	c.dirty = true
 }
 func clip(s string, n int) string { return strings.ToValidUTF8(s[:min(len(s), n)], "\uFFFD") }

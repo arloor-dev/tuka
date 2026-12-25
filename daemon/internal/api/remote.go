@@ -274,6 +274,7 @@ func (s *Server) getCapabilities(w http.ResponseWriter, r *http.Request) {
 		"features": map[string]bool{
 			"remoteTerminal":       terminalEnabled,
 			"asyncTasksV1":         s.cfg.Async != nil,
+			"subagentTaskEventsV1": s.cfg.Async != nil,
 			"remoteTerminalV2":     true,
 			"mcpTools":             s.canUseMCP(r, user),
 			"instanceManagementV1": true,

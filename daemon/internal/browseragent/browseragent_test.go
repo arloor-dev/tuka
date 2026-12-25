@@ -465,7 +465,7 @@ func TestSubagentContextIsolationAndBrowserReuse(t *testing.T) {
 		Manager:   m,
 		Model:     subModel,
 		RunLogDir: t.TempDir(),
-		OnProgress: func(sid, inv, call string, step int, action string) {
+		OnProgress: func(_, sid, inv, call string, step int, action string) {
 			if sid != "conv-1" || inv == "" || call != "parent-br-call" || step != len(actions)+1 {
 				t.Errorf("unexpected progress identity or sequence: %q %q %q %d", sid, inv, call, step)
 			}
@@ -2386,14 +2386,14 @@ func testSubagentEphemeralVisionWorkflow(t *testing.T, limit int, compact bool) 
 			}
 			return 24, nil
 		},
-		OnScreenshot: func(_, _, _ string, step int, _, _ string) {
+		OnScreenshot: func(_, _, _, _ string, step int, _, _ string) {
 			if compact && step == 2 {
 				if _, err := steer.Enqueue("alice", "conv-vision", steering); err != nil {
 					t.Errorf("enqueue steering: %v", err)
 				}
 			}
 		},
-		OnCompaction: func(sid, invocation, call string, summary subagentrun.CompactionSummary) {
+		OnCompaction: func(_, sid, invocation, call string, summary subagentrun.CompactionSummary) {
 			if sid != "conv-vision" || invocation == "" || call != "parent-br-call" {
 				t.Errorf("unexpected callback identity: %s %s %s", sid, invocation, call)
 			}
@@ -2746,7 +2746,7 @@ func TestBrowserSubagentStepRecordsAttachScreenshotPaths(t *testing.T) {
 		Manager:        m,
 		Model:          subModel,
 		RunLogDir:      t.TempDir(),
-		OnScreenshot: func(_, _, _ string, step int, action, screenshotPath string) {
+		OnScreenshot: func(_, _, _, _ string, step int, action, screenshotPath string) {
 			shotEvts = append(shotEvts, shotEvt{step: step, action: action, path: screenshotPath})
 		},
 	})
@@ -2979,10 +2979,10 @@ func TestBrowserSubagentSummaryPreservesActionAndPushesRelayNote(t *testing.T) {
 		Manager:        m,
 		Model:          subModel,
 		RunLogDir:      t.TempDir(),
-		OnProgress: func(_, _, _ string, _ int, action string) {
+		OnProgress: func(_, _, _, _ string, _ int, action string) {
 			progressActions = append(progressActions, action)
 		},
-		OnScreenshot: func(_, _, _ string, _ int, action, _ string) {
+		OnScreenshot: func(_, _, _, _ string, _ int, action, _ string) {
 			shotActions = append(shotActions, action)
 		},
 	})

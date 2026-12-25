@@ -161,6 +161,7 @@ func (m *Manager) Recover(ctx context.Context) error {
 				t.Expired = true
 				t.Shots = nil
 				t.ScreenshotCount = 0
+				t.UIResult = nil
 				t.StopReason = "daemon_restarted"
 				t.Finished = time.Now().UnixMilli()
 				m.removeTaskLogs(t)
@@ -282,12 +283,18 @@ func (m *Manager) prune() {
 			data, _ := json.Marshal(t.Export)
 			size += len(data)
 		}
+		if t.UIResult != nil {
+			data, _ := json.Marshal(t.UIResult)
+			size += len(data)
+		}
 		if age > 24*time.Hour || used[t.Owner.User]+size > userOutputBudget {
 			t.Expired = true
 			t.Shots = nil
 			t.ScreenshotCount = 0
+			t.StepRecords = nil
 			t.Saved = [2]Buffer{}
 			t.Export = nil
+			t.UIResult = nil
 			m.removeTaskLogs(t)
 			_ = m.commit(t)
 		} else {

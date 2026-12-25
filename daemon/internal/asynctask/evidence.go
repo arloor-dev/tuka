@@ -17,10 +17,57 @@ const EvidencePrefix = "/__tuka_async__/"
 
 type shot struct{ ID, Path string }
 type evidence struct {
-	dir     string
-	shotSeq int
-	shots   []shot
-	usage   *contracts.SubagentUsage
+	dir         string
+	shotSeq     int
+	shots       []shot
+	stepRecords []contracts.SubagentStepRecord
+	usage       *contracts.SubagentUsage
+	compaction  *contracts.SubagentCompaction
+}
+
+func cloneCompaction(src *contracts.SubagentCompaction) *contracts.SubagentCompaction {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	return &cp
+}
+
+func (c *Capture) recordStepLocked(step int, action, screenshotPath string) {
+	if step <= 0 {
+		return
+	}
+	action = strings.TrimSpace(action)
+	screenshotPath = strings.TrimSpace(screenshotPath)
+	if action == "" && screenshotPath == "" {
+		return
+	}
+	for i := range c.stepRecords {
+		if c.stepRecords[i].Step != step {
+			continue
+		}
+		if strings.EqualFold(action, "crop_screenshot") && !strings.EqualFold(c.stepRecords[i].Action, "crop_screenshot") {
+			return
+		}
+		if action != "" {
+			c.stepRecords[i].Action = action
+		}
+		if screenshotPath != "" {
+			c.stepRecords[i].ScreenshotPath = screenshotPath
+		}
+		return
+	}
+	if action == "" {
+		action = "screenshot"
+	}
+	if len(c.stepRecords) >= 256 {
+		return
+	}
+	c.stepRecords = append(c.stepRecords, contracts.SubagentStepRecord{
+		Step:           step,
+		Action:         action,
+		ScreenshotPath: screenshotPath,
+	})
 }
 
 func (c *Capture) BindJournal(dir string) {
@@ -43,7 +90,7 @@ func publicText(text, dir string) string {
 	return strings.ReplaceAll(text, filepath.ToSlash(run), "[subagent]")
 }
 
-func (c *Capture) Screenshot(_, _, _ string, _ int, _, path string) {
+func (c *Capture) Screenshot(_, _, _ string, step int, action, path string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !filepath.IsAbs(path) || filepath.Dir(path) != c.dir || filepath.Clean(path) != path {
@@ -58,6 +105,9 @@ func (c *Capture) Screenshot(_, _, _ string, _ int, _, path string) {
 	case ".jpg", ".jpeg", ".png", ".webp", ".gif":
 	default:
 		return
+	}
+	if step > 0 {
+		c.recordStepLocked(step, clip(publicText(action, c.dir), 256), path)
 	}
 	for _, s := range c.shots {
 		if path == s.Path {
@@ -80,6 +130,14 @@ func (c *Capture) Usage(_, _, _ string, u contracts.SubagentUsage) {
 		return
 	}
 	c.usage = &u
+}
+
+func (c *Capture) Compaction(info contracts.SubagentCompaction) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	cp := info
+	c.compaction = &cp
+	c.dirty = true
 }
 
 func (t *task) shotRef(s shot) string { return EvidencePrefix + t.SessionID + "/" + t.ID + "/" + s.ID }

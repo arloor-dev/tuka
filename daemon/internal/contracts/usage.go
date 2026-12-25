@@ -92,3 +92,23 @@ type SubagentUsage struct {
 	CacheHitCachedTokens int64 `json:"cacheHitCachedTokens,omitempty"`
 	CacheHitEstimated    bool  `json:"cacheHitEstimated,omitempty"`
 }
+
+// SubagentCompaction captures cumulative local context compaction state for one
+// subagent run so both live SSE and persisted/background UI projections agree.
+type SubagentCompaction struct {
+	Count        int    `json:"count"`
+	Status       string `json:"status,omitempty"`
+	BudgetBefore int    `json:"budgetBefore,omitempty"`
+	BudgetAfter  int    `json:"budgetAfter,omitempty"`
+	Threshold    int    `json:"threshold,omitempty"`
+	EventCount   int    `json:"eventCount,omitempty"`
+	Error        string `json:"error,omitempty"`
+}
+
+// SubagentStepRecord captures one executed subagent CLI step so desktop/web/mobile
+// clients can render both live and historical step timelines, including screenshots.
+type SubagentStepRecord struct {
+	Step           int    `json:"step"`
+	Action         string `json:"action"`
+	ScreenshotPath string `json:"screenshot_path,omitempty"`
+}

@@ -70,13 +70,13 @@ const computerSubagentInstruction = desktopInstruction + `Windows：遮挡及 [o
 type ToolConfig struct {
 	Compaction       *compaction.Config
 	EstimateBudget   func(context.Context, *adkmodel.LLMRequest) (int, error)
-	OnCompaction     func(sessionID, invocationID, callID string, info subagentrun.CompactionSummary)
+	OnCompaction     func(userID, sessionID, invocationID, callID string, info subagentrun.CompactionSummary)
 	WorkerExecutable string
 	ControlRuns      *controlrun.Registry
 	SessionService   session.Service
-	OnProgress       func(sessionID, invocationID, callID string, step int, action string)
-	OnScreenshot     func(sessionID, invocationID, callID string, step int, action, screenshotPath string)
-	OnUsage          func(sessionID, invocationID, callID string, usage subagentrun.UsageSummary)
+	OnProgress       func(userID, sessionID, invocationID, callID string, step int, action string)
+	OnScreenshot     func(userID, sessionID, invocationID, callID string, step int, action, screenshotPath string)
+	OnUsage          func(userID, sessionID, invocationID, callID string, usage subagentrun.UsageSummary)
 	Manager          *Manager
 	Model            adkmodel.LLM
 	ModelName        string
@@ -123,13 +123,13 @@ type subagentService struct {
 	capture          *asynctask.Capture
 	compaction       *compaction.Config
 	estimateBudget   func(context.Context, *adkmodel.LLMRequest) (int, error)
-	onCompaction     func(sessionID, invocationID, callID string, info subagentrun.CompactionSummary)
+	onCompaction     func(userID, sessionID, invocationID, callID string, info subagentrun.CompactionSummary)
 	workerExecutable string
 	controlRuns      *controlrun.Registry
 	sessions         session.Service
-	onProgress       func(sessionID, invocationID, callID string, step int, action string)
-	onScreenshot     func(sessionID, invocationID, callID string, step int, action, screenshotPath string)
-	onUsage          func(sessionID, invocationID, callID string, usage subagentrun.UsageSummary)
+	onProgress       func(userID, sessionID, invocationID, callID string, step int, action string)
+	onScreenshot     func(userID, sessionID, invocationID, callID string, step int, action, screenshotPath string)
+	onUsage          func(userID, sessionID, invocationID, callID string, usage subagentrun.UsageSummary)
 	manager          *Manager
 	model            adkmodel.LLM
 	modelName        string
@@ -283,6 +283,10 @@ func (s *subagentService) Run(toolCtx agent.Context, input ComputerAgentInput) (
 	if parentSessionID == "" {
 		parentSessionID = "default"
 	}
+	userID := strings.TrimSpace(toolCtx.UserID())
+	if userID == "" {
+		userID = "local"
+	}
 
 	var lease *controlrun.Lease
 	if s.controlRuns != nil {
@@ -299,13 +303,13 @@ func (s *subagentService) Run(toolCtx agent.Context, input ComputerAgentInput) (
 			case "computer_agent":
 				action = "排队中 · 等待上一个桌面操控任务完成"
 			}
-			s.onProgress(parentSessionID, toolCtx.InvocationID(), toolCtx.FunctionCallID(), 0, action)
+			s.onProgress(userID, parentSessionID, toolCtx.InvocationID(), toolCtx.FunctionCallID(), 0, action)
 		})
 		if err != nil {
 			return output, err
 		}
 		if wasQueued && s.onProgress != nil {
-			s.onProgress(parentSessionID, toolCtx.InvocationID(), toolCtx.FunctionCallID(), 0, "正在准备")
+			s.onProgress(userID, parentSessionID, toolCtx.InvocationID(), toolCtx.FunctionCallID(), 0, "正在准备")
 		}
 		defer func() {
 			finishErr := err
@@ -343,11 +347,6 @@ func (s *subagentService) Run(toolCtx agent.Context, input ComputerAgentInput) (
 		return output, contextErr(ToolName, lockErr)
 	}
 	defer releaseRunSlot()
-
-	userID := strings.TrimSpace(toolCtx.UserID())
-	if userID == "" {
-		userID = "local"
-	}
 
 	span.SetAttributes(
 		attribute.String("computer.platform", s.manager.Platform()),
@@ -389,7 +388,7 @@ func (s *subagentService) Run(toolCtx agent.Context, input ComputerAgentInput) (
 	if s.onUsage != nil {
 		invID, callID := toolCtx.InvocationID(), toolCtx.FunctionCallID()
 		journal.SetOnUsage(func(usage subagentrun.UsageSummary) {
-			s.onUsage(parentSessionID, invID, callID, usage)
+			s.onUsage(userID, parentSessionID, invID, callID, usage)
 		})
 	}
 	modelName := subagentrun.ModelName(runCtx, s.model, s.modelName)
@@ -502,7 +501,7 @@ func (s *subagentService) Run(toolCtx agent.Context, input ComputerAgentInput) (
 			lease.Progress(shotSeq, actLabel, target)
 		}
 		if s.onProgress != nil && actLabel != "" {
-			s.onProgress(parentSessionID, toolCtx.InvocationID(), toolCtx.FunctionCallID(), shotSeq, actLabel)
+			s.onProgress(userID, parentSessionID, toolCtx.InvocationID(), toolCtx.FunctionCallID(), shotSeq, actLabel)
 		}
 		execCtx := context.Context(ctx)
 		if addr := overlay.AddrForArgs(runCtx, cliInput.Args); addr != "" {
@@ -568,7 +567,7 @@ func (s *subagentService) Run(toolCtx agent.Context, input ComputerAgentInput) (
 			if actLabel != "" {
 				act = actLabel
 			}
-			s.onScreenshot(parentSessionID, toolCtx.InvocationID(), toolCtx.FunctionCallID(), shotSeq, act, res.ScreenshotPath)
+			s.onScreenshot(userID, parentSessionID, toolCtx.InvocationID(), toolCtx.FunctionCallID(), shotSeq, act, res.ScreenshotPath)
 		}
 		if cliErr != nil {
 			return SubagentCLIOutput{}, cliErr
@@ -600,7 +599,7 @@ func (s *subagentService) Run(toolCtx agent.Context, input ComputerAgentInput) (
 			})
 			stepMu.Unlock()
 			if s.onScreenshot != nil {
-				s.onScreenshot(parentSessionID, toolCtx.InvocationID(), toolCtx.FunctionCallID(), curStep, "crop_screenshot", cropPath)
+				s.onScreenshot(userID, parentSessionID, toolCtx.InvocationID(), toolCtx.FunctionCallID(), curStep, "crop_screenshot", cropPath)
 			}
 		})
 		if cropErr != nil {
@@ -686,7 +685,7 @@ func (s *subagentService) Run(toolCtx agent.Context, input ComputerAgentInput) (
 				lease.Progress(step, "正在压缩上下文", "")
 			}
 			if s.onCompaction != nil {
-				s.onCompaction(parentSessionID, toolCtx.InvocationID(), toolCtx.FunctionCallID(), summary)
+				s.onCompaction(userID, parentSessionID, toolCtx.InvocationID(), toolCtx.FunctionCallID(), summary)
 			}
 		},
 		OnUsage: func(usage *genai.GenerateContentResponseUsageMetadata) {

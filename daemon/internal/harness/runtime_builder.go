@@ -380,11 +380,11 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 				ControlRuns:      controlRuns,
 				SessionService:   services.Sessions,
 				Manager:          app.browserSessions,
-				OnProgress: func(sessionID, invocationID, callID string, step int, action string) {
-					eventHub.Publish("browser_agent_progress", map[string]any{"sessionId": sessionID, "invocationId": invocationID, "callId": callID, "step": step, "action": action})
+				OnProgress: func(userID, sessionID, invocationID, callID string, step int, action string) {
+					eventHub.PublishForUser(userID, "browser_agent_progress", map[string]any{"sessionId": sessionID, "invocationId": invocationID, "callId": callID, "step": step, "action": action})
 				},
-				OnScreenshot: func(sessionID, invocationID, callID string, step int, action, screenshotPath string) {
-					eventHub.Publish("browser_agent_progress", map[string]any{
+				OnScreenshot: func(userID, sessionID, invocationID, callID string, step int, action, screenshotPath string) {
+					eventHub.PublishForUser(userID, "browser_agent_progress", map[string]any{
 						"sessionId":      sessionID,
 						"invocationId":   invocationID,
 						"callId":         callID,
@@ -393,16 +393,16 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 						"screenshotPath": screenshotPath,
 					})
 				},
-				OnUsage: func(sessionID, invocationID, callID string, usage subagentrun.UsageSummary) {
-					eventHub.Publish("browser_agent_usage", map[string]any{
+				OnUsage: func(userID, sessionID, invocationID, callID string, usage subagentrun.UsageSummary) {
+					eventHub.PublishForUser(userID, "browser_agent_usage", map[string]any{
 						"sessionId":    sessionID,
 						"invocationId": invocationID,
 						"callId":       callID,
 						"usage":        usage,
 					})
 				},
-				OnCompaction: func(sessionID, invocationID, callID string, info subagentrun.CompactionSummary) {
-					eventHub.Publish("browser_agent_compaction", map[string]any{
+				OnCompaction: func(userID, sessionID, invocationID, callID string, info subagentrun.CompactionSummary) {
+					eventHub.PublishForUser(userID, "browser_agent_compaction", map[string]any{
 						"sessionId": sessionID, "invocationId": invocationID, "callId": callID, "compaction": info,
 					})
 				},
@@ -434,11 +434,11 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 				SessionService:   services.Sessions,
 				RunLogDir:        filepath.Join(dataDir, "computer-runs"),
 				Manager:          app.computerCtl,
-				OnProgress: func(sessionID, invocationID, callID string, step int, action string) {
-					eventHub.Publish("computer_agent_progress", map[string]any{"sessionId": sessionID, "invocationId": invocationID, "callId": callID, "step": step, "action": action})
+				OnProgress: func(userID, sessionID, invocationID, callID string, step int, action string) {
+					eventHub.PublishForUser(userID, "computer_agent_progress", map[string]any{"sessionId": sessionID, "invocationId": invocationID, "callId": callID, "step": step, "action": action})
 				},
-				OnScreenshot: func(sessionID, invocationID, callID string, step int, action, screenshotPath string) {
-					eventHub.Publish("computer_agent_progress", map[string]any{
+				OnScreenshot: func(userID, sessionID, invocationID, callID string, step int, action, screenshotPath string) {
+					eventHub.PublishForUser(userID, "computer_agent_progress", map[string]any{
 						"sessionId":      sessionID,
 						"invocationId":   invocationID,
 						"callId":         callID,
@@ -447,16 +447,16 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 						"screenshotPath": screenshotPath,
 					})
 				},
-				OnUsage: func(sessionID, invocationID, callID string, usage subagentrun.UsageSummary) {
-					eventHub.Publish("computer_agent_usage", map[string]any{
+				OnUsage: func(userID, sessionID, invocationID, callID string, usage subagentrun.UsageSummary) {
+					eventHub.PublishForUser(userID, "computer_agent_usage", map[string]any{
 						"sessionId":    sessionID,
 						"invocationId": invocationID,
 						"callId":       callID,
 						"usage":        usage,
 					})
 				},
-				OnCompaction: func(sessionID, invocationID, callID string, info subagentrun.CompactionSummary) {
-					eventHub.Publish("computer_agent_compaction", map[string]any{
+				OnCompaction: func(userID, sessionID, invocationID, callID string, info subagentrun.CompactionSummary) {
+					eventHub.PublishForUser(userID, "computer_agent_compaction", map[string]any{
 						"sessionId": sessionID, "invocationId": invocationID, "callId": callID, "compaction": info,
 					})
 				},

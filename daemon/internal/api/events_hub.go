@@ -62,6 +62,10 @@ func (h *EventHub) PublishAsyncTask(user, event string, v asynctask.View) {
 	h.PublishForUser(user, event, map[string]any{"sessionId": v.SessionID, "task": v})
 }
 
+func (h *EventHub) PublishSubagentTask(user string, payload map[string]any) {
+	h.PublishForUser(user, "subagent_task_updated", payload)
+}
+
 func (h *EventHub) publish(eventType string, payload map[string]any, localAdminOnly bool, userID string) {
 	if h == nil {
 		return

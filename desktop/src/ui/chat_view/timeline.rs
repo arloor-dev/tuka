@@ -359,23 +359,26 @@ fn build_rows(
             add(Part::Activity(header), None, header_version);
             // A request slice belongs to exactly one response. A new thinking
             // delta must not discard measurements for unrelated tool cards.
-            let request_version = |start: usize| {
-                if tail {
-                    vm.turns[segments[start].turn_idx].activity_revision
-                } else {
-                    0
-                }
-            };
+            // Frozen historical turns never bump activity_revision; a late
+            // background subagent update in an earlier turn bumps only that turn.
+            let request_version = |start: usize| vm.turns[segments[start].turn_idx].activity_revision;
             match expansion {
                 ActivityExpansion::Collapsed => {
                     for (turn_idx, tool_idx, tc) in activity_tools(&vm.turns, segments) {
                         if activity_tool_visible_when_collapsed(tc) {
                             // Keep even parallel calls independently virtualized. Completed cards
                             // don't change height when new thinking deltas arrive at the tail.
+                            let row_version = if tc.active_background_subagent_task_id().is_some() {
+                                vm.revision().max(1)
+                            } else if tc.completed {
+                                vm.turns[turn_idx].activity_revision
+                            } else {
+                                version
+                            };
                             add(
                                 Part::Activity(ActivityPart::Interactive { turn_idx, tool_idx }),
                                 None,
-                                if tc.completed { 0 } else { version },
+                                row_version,
                             );
                         }
                     }
@@ -392,13 +395,20 @@ fn build_rows(
                             activity_tools(&vm.turns, &segments[..hidden_segment_end])
                         {
                             if activity_tool_visible_when_collapsed(tc) {
+                                let row_version = if tc.active_background_subagent_task_id().is_some() {
+                                    vm.revision().max(1)
+                                } else if tc.completed {
+                                    vm.turns[turn_idx].activity_revision
+                                } else {
+                                    version
+                                };
                                 add(
                                     Part::Activity(ActivityPart::Interactive {
                                         turn_idx,
                                         tool_idx,
                                     }),
                                     None,
-                                    if tc.completed { 0 } else { version },
+                                    row_version,
                                 );
                             }
                         }

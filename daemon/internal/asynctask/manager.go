@@ -25,18 +25,19 @@ import (
 const DefaultSyncWait = 30 * time.Second
 
 type Manager struct {
-	Logger        *slog.Logger
-	SyncWait      time.Duration
-	LogRoot       string
-	mu            sync.Mutex
-	db            *sql.DB
-	sessions      session.Service
-	tasks         map[string]*task
-	signals       map[Owner]chan struct{}
-	diskBytes     atomic.Int64
-	publish       func(string, string, View)
-	frozen, ready bool
-	jobs          sync.WaitGroup
+	Logger         *slog.Logger
+	SyncWait       time.Duration
+	LogRoot        string
+	OnSubagentTask func(user string, payload map[string]any)
+	mu             sync.Mutex
+	db             *sql.DB
+	sessions       session.Service
+	tasks          map[string]*task
+	signals        map[Owner]chan struct{}
+	diskBytes      atomic.Int64
+	publish        func(string, string, View)
+	frozen, ready  bool
+	jobs           sync.WaitGroup
 }
 
 func New(db *sql.DB, sessions session.Service, publish func(string, string, View)) *Manager {
@@ -91,6 +92,9 @@ func (m *Manager) changed(t *task, event string) {
 		v.Command = ""
 		v.WorkingDirectory = ""
 		m.publish(t.Owner.User, event, v)
+	}
+	if t.Background && IsSubagentTool(t.Tool) && event == "async_task_updated" && m.OnSubagentTask != nil {
+		m.OnSubagentTask(t.Owner.User, t.subagentTaskEvent())
 	}
 }
 func (m *Manager) commit(t *task) error {
@@ -294,7 +298,9 @@ func (m *Manager) start(parent context.Context, rec record, immediateBackground 
 		t.capture.mu.Lock()
 		t.Stdout, t.Stderr = t.capture.streams[0].Total, t.capture.streams[1].Total
 		t.Step, t.Action = t.capture.step, t.capture.action
+		t.StepRecords = slices.Clone(t.capture.stepRecords)
 		t.Usage = t.capture.usage
+		t.Compaction = cloneCompaction(t.capture.compaction)
 		t.Shots = slices.Clone(t.capture.shots)
 		t.ScreenshotCount = len(t.Shots)
 		t.shotSeq = t.capture.shotSeq
@@ -357,6 +363,12 @@ func (m *Manager) worker(ctx context.Context, t *task, c *Capture, execute Execu
 		c.dirty = false
 		t.Stdout, t.Stderr = c.streams[0].Total, c.streams[1].Total
 		t.Step, t.Action = c.step, c.action
+		if dirty || final || len(c.stepRecords) != len(t.StepRecords) {
+			t.StepRecords = slices.Clone(c.stepRecords)
+		}
+		if c.compaction != nil {
+			t.Compaction = cloneCompaction(c.compaction)
+		}
 		transition := c.usage != t.Usage || c.shotSeq != t.shotSeq
 		if transition {
 			t.Usage = c.usage
@@ -417,6 +429,9 @@ func (m *Manager) worker(ctx context.Context, t *task, c *Capture, execute Execu
 			t.Export = nil
 		}
 		if t.Background && t.Tool != "shell" {
+			if IsSubagentTool(t.Tool) {
+				t.UIResult = t.buildSubagentUIResult(res, err)
+			}
 			t.Export = res.Public
 		}
 		t.Finished = time.Now().UnixMilli()
@@ -455,6 +470,53 @@ func (m *Manager) Snapshot(o Owner) []View {
 		return cmp.Compare(b.Started, a.Started)
 	})
 	return out
+}
+
+// SubagentUpdates returns the same envelope as the global event, including
+// a full active snapshot to repair missing progress without replaying a turn.
+func (m *Manager) SubagentUpdates(o Owner, ids []string) []map[string]any {
+	m.lock("SubagentUpdates")
+	defer m.mu.Unlock()
+	updates := make([]map[string]any, 0, len(ids))
+	for _, id := range ids {
+		t := m.tasks[id]
+		if t == nil || t.Owner != o || !t.Background || !IsSubagentTool(t.Tool) {
+			// Do not distinguish absent tasks from tasks outside this session.
+			updates = append(updates, map[string]any{
+				"sessionId": o.Session, "taskId": id, "status": "expired",
+				"completed": true, "result": ExpiredSubagentResult(id),
+			})
+			continue
+		}
+		update := t.subagentTaskEvent()
+		if t.active() {
+			update["result"] = t.activeSubagentUIResult()
+		}
+		updates = append(updates, update)
+	}
+	return updates
+}
+
+func ExpiredSubagentResult(id string) map[string]any {
+	return map[string]any{
+		"task_id": id, "background": true, "completed": true,
+		"status": "expired", "summary": "后台子代理执行记录已过期。",
+	}
+}
+
+// SubagentToolResult projects a background browser_agent/computer_agent task
+// into the tool_result shape consumed by subagent cards across all clients.
+func (m *Manager) SubagentToolResult(o Owner, id string) (map[string]any, bool) {
+	m.lock("SubagentToolResult")
+	defer m.mu.Unlock()
+	t := m.tasks[id]
+	if t == nil || t.Owner != o || !t.Background || !IsSubagentTool(t.Tool) {
+		return nil, false
+	}
+	if t.active() {
+		return t.activeSubagentUIResult(), true
+	}
+	return t.projectedSubagentUIResult(), true
 }
 func (m *Manager) Output(o Owner, id, stream string, cursor *int64, limit int) (map[string]any, error) {
 	m.lock("Output")

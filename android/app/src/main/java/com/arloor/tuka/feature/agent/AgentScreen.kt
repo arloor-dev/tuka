@@ -541,6 +541,14 @@ fun AgentScreen(
         onConsumePendingPrompt = viewModel::consumePendingComposerPrompt,
         onSend = viewModel::send,
         onStop = viewModel::stopGeneration,
+        onStopBackgroundTask = { taskId ->
+            val sid = uiState.activeSessionId
+            if (!sid.isNullOrBlank()) {
+                scope.launch {
+                    runCatching { viewModel.stopTask(uiState.activeTarget, sid, taskId) }
+                }
+            }
+        },
         asyncCards = { showShots ->
             val sid = uiState.activeSessionId
             if (sid != null && uiState.capabilities?.features?.asyncTasksV1 == true) {
@@ -1202,6 +1210,7 @@ internal fun AgentChatContent(
     onConsumePendingPrompt: () -> Unit,
     onSend: (String, String?) -> Boolean,
     onStop: () -> Unit,
+    onStopBackgroundTask: (String) -> Unit = {},
     asyncCards: @Composable ((List<ViewerImage>) -> Unit) -> Unit = {},
     onRollback: (AgentEvent, (Result<Unit>) -> Unit) -> Unit,
     onDismissError: () -> Unit,
@@ -1284,8 +1293,8 @@ internal fun AgentChatContent(
     var selectedSubagent by remember(conversationKey) {
         mutableStateOf<SelectedSubagentRef?>(null)
     }
-    val toolExecutions = remember(uiState.events, uiState.earlyToolResults) {
-        buildToolExecutionIndex(uiState.events, uiState.earlyToolResults)
+    val toolExecutions = remember(uiState.events, uiState.earlyToolResults, uiState.subagentTaskUpdates) {
+        buildToolExecutionIndex(uiState.events, uiState.earlyToolResults, uiState.subagentTaskUpdates)
     }
     val cards = remember(toolExecutions, uiState.events) { workCards(uiState.events, toolExecutions) }
     val documents = remember(cards) { cards.associateBy { it.location } }
@@ -2261,6 +2270,7 @@ internal fun AgentChatContent(
             onOpenGallery = { images, initialIndex ->
                 viewedImages = ImageViewerSelection(images, initialIndex)
             },
+            onStopBackgroundTask = onStopBackgroundTask,
         )
     }
 
@@ -3234,6 +3244,7 @@ private data class MutableToolExecution(
 internal fun buildToolExecutionIndex(
     events: List<AgentEvent>,
     earlyToolResults: List<AgentEarlyToolResult> = emptyList(),
+    subagentTaskUpdates: Map<String, SubagentTaskUpdate> = emptyMap(),
 ): ToolExecutionIndex {
     val calls = mutableMapOf<ToolPartLocation, MutableToolExecution>()
     val pending = mutableMapOf<Pair<String, String>, MutableList<MutableToolExecution>>()
@@ -3298,6 +3309,36 @@ internal fun buildToolExecutionIndex(
                 callId = callId,
                 result = early.result,
             )
+        }
+    }
+
+    if (subagentTaskUpdates.isNotEmpty()) {
+        for (execution in calls.values) {
+            val toolName = execution.call.name ?: execution.result?.name
+            if (!isSubagentToolName(toolName)) continue
+            val callId = execution.call.callId ?: execution.result?.callId
+            val existingResult = execution.result?.result
+            val activeTaskId = activeBackgroundSubagentTaskId(existingResult)
+            val update = lookupSubagentTaskUpdate(
+                cache = subagentTaskUpdates,
+                invocationId = execution.invocationId,
+                callId = callId,
+                taskId = activeTaskId,
+            ) ?: continue
+            if (update.completed) {
+                if (execution.result == null || activeTaskId != null) {
+                    execution.result = AgentPart(
+                        type = "tool_result",
+                        name = toolName,
+                        callId = callId ?: update.callId,
+                        result = materializeSubagentTaskResult(existingResult, update),
+                    )
+                }
+            } else if (activeTaskId != null) {
+                execution.result = execution.result?.copy(
+                    result = materializeSubagentTaskResult(existingResult, update),
+                )
+            }
         }
     }
 

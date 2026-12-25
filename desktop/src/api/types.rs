@@ -1848,6 +1848,22 @@ pub struct McpTool {
     pub input_schema: Option<Value>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentTaskUpdate {
+    pub session_id: String,
+    #[serde(default)]
+    pub invocation_id: String,
+    #[serde(default)]
+    pub call_id: String,
+    pub task_id: String,
+    pub status: String,
+    pub completed: bool,
+    #[serde(default)]
+    pub revision: u64,
+    pub result: Option<Value>,
+}
+
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AsyncTaskView {

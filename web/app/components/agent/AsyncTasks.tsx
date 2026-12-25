@@ -52,7 +52,7 @@ export function AsyncTasks({
         if (!signal.aborted && before === revision)
           setRows((old) =>
             tasks
-              .filter((t) => t.sessionId === sessionId)
+              .filter((t) => t.sessionId === sessionId && t.tool === "shell")
               .map((t) =>
                 mergeTask(
                   old.find((x) => x.taskId === t.taskId),
@@ -68,7 +68,12 @@ export function AsyncTasks({
     };
     const event = (e: Event) => {
       const task = (e as CustomEvent<AsyncTask>).detail;
-      if (document.hidden || task?.sessionId !== sessionId || !task?.taskId)
+      if (
+        document.hidden ||
+        task?.sessionId !== sessionId ||
+        !task?.taskId ||
+        task.tool !== "shell"
+      )
         return;
       revision++;
       setRows((old) =>

@@ -20,49 +20,42 @@ type Delegation struct {
 	bind                                   func(context.Context) context.Context
 }
 
-// LiveEvents collects evidence from the start, but only the inline phase
-// publishes to the parent call. Background tasks have their own event stream.
+// LiveEvents collects evidence for the async task manager while continuing to
+// publish progress, screenshots, usage, and compaction to the original subagent
+// card even after background promotion.
 type LiveEvents struct {
 	Capture      *asynctask.Capture
-	OnProgress   func(string, string, string, int, string)
-	OnScreenshot func(string, string, string, int, string, string)
-	OnUsage      func(string, string, string, UsageSummary)
-	OnCompaction func(string, string, string, CompactionSummary)
+	OnProgress   func(string, string, string, string, int, string)
+	OnScreenshot func(string, string, string, string, int, string, string)
+	OnUsage      func(string, string, string, string, UsageSummary)
+	OnCompaction func(string, string, string, string, CompactionSummary)
 }
 
-func (e LiveEvents) inline() bool {
-	select {
-	case <-e.Capture.InlineDone():
-		return false
-	default:
-		return true
-	}
-}
-
-func (e LiveEvents) Progress(sid, inv, call string, step int, action string) {
+func (e LiveEvents) Progress(user, sid, inv, call string, step int, action string) {
 	e.Capture.Progress(step, action)
-	if e.OnProgress != nil && e.inline() {
-		e.OnProgress(sid, inv, call, step, action)
+	if e.OnProgress != nil {
+		e.OnProgress(user, sid, inv, call, step, action)
 	}
 }
 
-func (e LiveEvents) Screenshot(sid, inv, call string, step int, action, path string) {
+func (e LiveEvents) Screenshot(user, sid, inv, call string, step int, action, path string) {
 	e.Capture.Screenshot(sid, inv, call, step, action, path)
-	if e.OnScreenshot != nil && e.inline() {
-		e.OnScreenshot(sid, inv, call, step, action, path)
+	if e.OnScreenshot != nil {
+		e.OnScreenshot(user, sid, inv, call, step, action, path)
 	}
 }
 
-func (e LiveEvents) Usage(sid, inv, call string, usage UsageSummary) {
+func (e LiveEvents) Usage(user, sid, inv, call string, usage UsageSummary) {
 	e.Capture.Usage(sid, inv, call, usage)
-	if e.OnUsage != nil && e.inline() {
-		e.OnUsage(sid, inv, call, usage)
+	if e.OnUsage != nil {
+		e.OnUsage(user, sid, inv, call, usage)
 	}
 }
 
-func (e LiveEvents) Compaction(sid, inv, call string, info CompactionSummary) {
-	if e.OnCompaction != nil && e.inline() {
-		e.OnCompaction(sid, inv, call, info)
+func (e LiveEvents) Compaction(user, sid, inv, call string, info CompactionSummary) {
+	e.Capture.Compaction(info)
+	if e.OnCompaction != nil {
+		e.OnCompaction(user, sid, inv, call, info)
 	}
 }
 

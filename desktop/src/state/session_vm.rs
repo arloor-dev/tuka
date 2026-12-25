@@ -1,4 +1,4 @@
-use crate::api::types::{ErrorView, EventPart, EventView, UsageView};
+use crate::api::types::{ErrorView, EventPart, EventView, SubagentTaskUpdate, UsageView};
 use crate::markdown::incremental::IncrementalMarkdownDoc;
 use crate::state::patch::{FileOp, PatchFile, applied_change};
 use serde_json::Value;
@@ -181,16 +181,71 @@ pub struct ToolCallItem {
     pub completed: bool,
 }
 
+fn is_active_background_receipt(result: &Value) -> bool {
+    (result["background"] == true && result["completed"] == false)
+        || (result["notification"] == "automatic" && result["completed"] != true)
+}
+
+fn extract_receipt_task_id(result: &Value) -> Option<&str> {
+    is_active_background_receipt(result)
+        .then(|| result["task_id"].as_str())
+        .flatten()
+        .filter(|id| !id.is_empty())
+}
+
 impl ToolCallItem {
+    pub fn is_subagent(&self) -> bool {
+        matches!(self.name.as_str(), "browser_agent" | "computer_agent")
+    }
+
     pub fn background_task_id(&self) -> Option<&str> {
         let result = self.result.as_ref()?;
-        if result["notification"] == "automatic"
-            || (result["background"] == true && result["completed"] == false)
-        {
-            result["task_id"].as_str().filter(|id| !id.is_empty())
-        } else {
-            None
+        extract_receipt_task_id(result)
+    }
+
+    pub fn active_background_subagent_task_id(&self) -> Option<&str> {
+        self.is_subagent()
+            .then(|| self.background_task_id())
+            .flatten()
+    }
+
+    pub fn active_background_subagent_status(&self) -> Option<&str> {
+        self.active_background_subagent_task_id()?;
+        self.result
+            .as_ref()
+            .and_then(|r| r.get("status"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn is_expired_subagent(&self) -> bool {
+        self.is_subagent() && self.result.as_ref().is_some_and(|r| r["status"] == "expired")
+    }
+
+    pub fn is_failed_subagent_status(&self) -> bool {
+        if self.active_background_subagent_task_id().is_some() {
+            return false;
         }
+        self.result
+            .as_ref()
+            .and_then(|r| r.get("status"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("failed"))
+    }
+
+    pub fn is_partial_subagent_status(&self) -> bool {
+        if self.active_background_subagent_task_id().is_some() {
+            return false;
+        }
+        let Some(res) = self.result.as_ref() else {
+            return false;
+        };
+        res.get("partial").and_then(Value::as_bool).unwrap_or(false)
+            || res
+                .get("status")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.eq_ignore_ascii_case("partial") || s.eq_ignore_ascii_case("timed_out"))
     }
 
     fn from_part(invocation_id: &str, part: &EventPart) -> Self {
@@ -220,9 +275,19 @@ impl ToolCallItem {
     /// Returns true when the recorded tool result indicates a user-initiated
     /// stop/interruption rather than an unexpected tool execution error.
     pub fn is_interrupted_result(&self) -> bool {
+        if self.active_background_subagent_task_id().is_some() {
+            return false;
+        }
         let Some(res) = &self.result else {
             return false;
         };
+        if res
+            .get("status")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("cancelled") || s.eq_ignore_ascii_case("interrupted"))
+        {
+            return true;
+        }
         if res
             .get("error_code")
             .and_then(|v| v.as_str())
@@ -237,6 +302,11 @@ impl ToolCallItem {
                 reason.eq_ignore_ascii_case("cancelled")
                     || reason.eq_ignore_ascii_case("user_steer")
                     || reason.eq_ignore_ascii_case("human_takeover")
+                    || reason.eq_ignore_ascii_case("run_stopped")
+                    || reason.eq_ignore_ascii_case("permission_revoked")
+                    || reason.eq_ignore_ascii_case("daemon_restarted")
+                    || reason.eq_ignore_ascii_case("daemon_shutdown")
+                    || reason.eq_ignore_ascii_case("unconfirmed_receipt")
             })
         {
             return true;
@@ -486,6 +556,10 @@ pub struct SessionViewModel {
     seen_event_ids: HashSet<String>,
     /// Maps `(invocation_id, call_id)` -> `(turn_index, tool_index)` for pairing tool results.
     tool_index: HashMap<(String, String), (usize, usize)>,
+    /// Cached background subagent lifecycle updates keyed by `(invocation_id, call_id)` and `task_id`
+    /// so early terminal SSE frames survive out-of-order receipts and stale snapshots.
+    subagent_updates_by_call: HashMap<(String, String), SubagentTaskUpdate>,
+    subagent_updates_by_task: HashMap<String, SubagentTaskUpdate>,
     /// Maps `response_id` -> index in `turns` of the active partial preview.
     partial_by_response: HashMap<String, usize>,
     /// Monotonic revision bumped on every mutation to `turns` or tool results.
@@ -536,7 +610,6 @@ impl SessionViewModel {
         self.last_structural_revision <= revision && revision < self.revision
     }
 
-    #[cfg(test)]
     pub fn new(session_id: impl Into<String>) -> Self {
         Self {
             session_id: session_id.into(),
@@ -1126,7 +1199,8 @@ impl SessionViewModel {
         let Some(&(turn_idx, tool_idx)) = self.tool_index.get(&key) else { return false };
         let turn = &mut self.turns[turn_idx];
         let tool = &mut turn.tool_calls[tool_idx];
-        if tool.background_status == Some(task.label())
+        if tool.is_subagent()
+            || tool.background_status == Some(task.label())
             || tool.background_task_id() != Some(task.task_id.as_str())
         {
             return false;
@@ -1135,6 +1209,169 @@ impl SessionViewModel {
         turn.activity_revision = self.revision.wrapping_add(1);
         self.bump_revision();
         true
+    }
+
+    pub fn active_subagent_ids(&self) -> Vec<String> {
+        self.turns
+            .iter()
+            .flat_map(|turn| &turn.tool_calls)
+            .filter_map(ToolCallItem::active_background_subagent_task_id)
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn find_subagent_update(
+        &self,
+        invocation_id: &str,
+        call_id: &str,
+        task_id: Option<&str>,
+    ) -> Option<&SubagentTaskUpdate> {
+        if let Some(tid) = task_id.filter(|s| !s.is_empty())
+            && let Some(u) = self.subagent_updates_by_task.get(tid)
+        {
+            return Some(u);
+        }
+        if !call_id.is_empty() {
+            if !invocation_id.is_empty()
+                && let Some(u) = self
+                    .subagent_updates_by_call
+                    .get(&(invocation_id.to_string(), call_id.to_string()))
+            {
+                return Some(u);
+            }
+            if let Some(u) = self.subagent_updates_by_call.values().find(|u| {
+                u.call_id == call_id
+                    && (invocation_id.is_empty()
+                        || u.invocation_id.is_empty()
+                        || u.invocation_id == invocation_id)
+            }) {
+                return Some(u);
+            }
+        }
+        None
+    }
+
+    fn apply_cached_update_to_tool(tool: &mut ToolCallItem, update: &SubagentTaskUpdate) -> bool {
+        if !tool.is_subagent() {
+            return false;
+        }
+        let current = tool.result.as_ref();
+        if current
+            .and_then(|r| r["task_id"].as_str())
+            .is_some_and(|id| id != update.task_id)
+            || (!update.completed && tool.active_background_subagent_task_id().is_none())
+        {
+            return false;
+        }
+        // A replay with a terminal result is authoritative, including expiration.
+        if current.is_some_and(|r| r["completed"] == true) {
+            return false;
+        }
+        let revision = current.and_then(|r| r["revision"].as_u64()).unwrap_or(0);
+        if !update.completed {
+            if revision > update.revision {
+                return false;
+            }
+            // Progress may advance between two commits of the task status.
+            if revision == update.revision
+                && let (Some(prev), Some(incoming)) = (current, update.result.as_ref())
+                && prev["steps"].as_u64().unwrap_or_default()
+                    > incoming["steps"].as_u64().unwrap_or_default()
+            {
+                return false;
+            }
+        }
+        let mut next = update
+            .result
+            .clone()
+            .or_else(|| tool.result.clone())
+            .unwrap_or_else(|| serde_json::json!({}));
+        let Some(map) = next.as_object_mut() else {
+            return false;
+        };
+        map.remove("notification");
+        map.insert("task_id".into(), Value::String(update.task_id.clone()));
+        map.insert("status".into(), Value::String(update.status.clone()));
+        map.insert("background".into(), Value::Bool(true));
+        map.insert("completed".into(), Value::Bool(update.completed));
+        map.insert("revision".into(), Value::from(update.revision));
+        if tool.completed && current == Some(&next) && tool.background_status.is_none() {
+            return false;
+        }
+        tool.result = Some(next);
+        tool.completed = true;
+        tool.background_status = None;
+        true
+    }
+
+    /// Preserves fresher live subagent updates (especially terminal completions)
+    /// when a session replay snapshot arrives for the same session.
+    pub fn merge_subagent_task_updates_from(&mut self, previous: &Self) {
+        if self.session_id.is_empty() || self.session_id != previous.session_id {
+            return;
+        }
+        for update in previous.subagent_updates_by_task.values() {
+            self.apply_subagent_task_update(update.clone());
+        }
+    }
+
+    pub fn apply_subagent_task_update(&mut self, update: SubagentTaskUpdate) -> bool {
+        if update.session_id != self.session_id || update.task_id.is_empty() {
+            return false;
+        }
+        let invocation_id = update.invocation_id.as_str();
+        let call_id = update.call_id.as_str();
+        let task_id = update.task_id.as_str();
+        if self
+            .subagent_updates_by_task
+            .get(task_id)
+            .is_some_and(|previous| {
+                !update.completed && (previous.completed || previous.revision > update.revision)
+            })
+        {
+            return false;
+        }
+        if !call_id.is_empty() {
+            self.subagent_updates_by_call.insert(
+                (invocation_id.to_string(), call_id.to_string()),
+                update.clone(),
+            );
+        }
+        self.subagent_updates_by_task
+            .insert(task_id.to_string(), update.clone());
+        let target = if !invocation_id.is_empty() && !call_id.is_empty() {
+            self.tool_index
+                .get(&(invocation_id.to_string(), call_id.to_string()))
+                .copied()
+        } else {
+            None
+        }
+        .or_else(|| {
+            self.turns.iter().enumerate().rev().find_map(|(ti, turn)| {
+                turn.tool_calls
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find_map(|(ci, tc)| {
+                        let by_call = !call_id.is_empty()
+                            && tc.call_id == call_id
+                            && (invocation_id.is_empty() || tc.invocation_id == invocation_id);
+                        let by_task = tc.active_background_subagent_task_id() == Some(task_id);
+                        (by_call || by_task).then_some((ti, ci))
+                    })
+            })
+        });
+        let Some((turn_idx, tool_idx)) = target else {
+            return false;
+        };
+        let turn = &mut self.turns[turn_idx];
+        let tool = &mut turn.tool_calls[tool_idx];
+        if Self::apply_cached_update_to_tool(tool, &update) {
+            turn.activity_revision = self.revision.wrapping_add(1);
+            self.bump_revision();
+            return true;
+        }
+        false
     }
 
     /// Applies an early per-tool completion notification emitted while sibling
@@ -1192,31 +1429,65 @@ impl SessionViewModel {
                 continue;
             }
             let key = (invocation_id.to_string(), part.call_id.clone());
-            if let Some(&(turn_idx, tool_idx)) = self.tool_index.get(&key) {
-                if let Some(turn) = self.turns.get_mut(turn_idx)
-                    && let Some(tool) = turn.tool_calls.get_mut(tool_idx)
+            let target = self.tool_index.get(&key).copied().or_else(|| {
+                self.turns.iter().enumerate().rev().find_map(|(ti, turn)| {
+                    turn.tool_calls
+                        .iter()
+                        .enumerate()
+                        .find_map(|(ci, tool)| {
+                            (!part.call_id.is_empty() && tool.call_id == part.call_id)
+                                .then_some((ti, ci))
+                        })
+                })
+            });
+            let Some((turn_idx, tool_idx)) = target else {
+                continue;
+            };
+            let incoming_receipt = part
+                .result
+                .as_ref()
+                .is_some_and(is_active_background_receipt);
+            let incoming_task_id = part
+                .result
+                .as_ref()
+                .and_then(extract_receipt_task_id)
+                .map(str::to_owned);
+            let cached = {
+                let tool = &self.turns[turn_idx].tool_calls[tool_idx];
+                if tool.is_subagent() && incoming_receipt {
+                    self.find_subagent_update(
+                        &tool.invocation_id,
+                        &tool.call_id,
+                        incoming_task_id.as_deref(),
+                    )
+                    .cloned()
+                } else {
+                    None
+                }
+            };
+            if let Some(turn) = self.turns.get_mut(turn_idx)
+                && let Some(tool) = turn.tool_calls.get_mut(tool_idx)
+            {
+                // Never let a late receipt overwrite an already-applied terminal subagent result.
+                if tool.is_subagent()
+                    && incoming_receipt
+                    && tool.completed
+                    && tool.active_background_subagent_task_id().is_none()
                 {
-                    tool.result = part.result.clone();
-                    tool.completed = true;
-                    turn.activity_revision = self.revision;
+                    continue;
                 }
-            } else {
-                // Fallback scan by call_id if invocation_id was omitted in a fixture.
-                'outer: for turn in self.turns.iter_mut().rev() {
-                    for tool in turn.tool_calls.iter_mut() {
-                        if !part.call_id.is_empty() && tool.call_id == part.call_id {
-                            tool.result = part.result.clone();
-                            tool.completed = true;
-                            turn.activity_revision = self.revision;
-                            break 'outer;
-                        }
-                    }
+                tool.result = part.result.clone();
+                tool.completed = true;
+                if let Some(update) = cached.as_ref() {
+                    Self::apply_cached_update_to_tool(tool, update);
                 }
+                turn.activity_revision = self.revision;
             }
         }
     }
 
     fn register_turn_tools(&mut self, turn_idx: usize) {
+        let mut pending_updates: Vec<(usize, SubagentTaskUpdate)> = Vec::new();
         if let Some(turn) = self.turns.get(turn_idx) {
             for (tool_idx, tool) in turn.tool_calls.iter().enumerate() {
                 if !tool.call_id.is_empty() {
@@ -1224,8 +1495,25 @@ impl SessionViewModel {
                         (tool.invocation_id.clone(), tool.call_id.clone()),
                         (turn_idx, tool_idx),
                     );
+                    if tool.is_subagent()
+                        && let Some(update) =
+                            self.find_subagent_update(&tool.invocation_id, &tool.call_id, None)
+                        && update.completed
+                    {
+                        pending_updates.push((tool_idx, update.clone()));
+                    }
                 }
             }
+        }
+        if !pending_updates.is_empty()
+            && let Some(turn) = self.turns.get_mut(turn_idx)
+        {
+            for (tool_idx, update) in pending_updates {
+                if let Some(tool) = turn.tool_calls.get_mut(tool_idx) {
+                    Self::apply_cached_update_to_tool(tool, &update);
+                }
+            }
+            turn.activity_revision = self.revision;
         }
     }
 
@@ -2076,6 +2364,279 @@ mod tests {
         }
         call.result = Some(json!({"task_id":"t", "background":true, "completed":true}));
         assert_eq!(call.background_task_id(), None);
+    }
+
+    #[test]
+    fn background_subagent_updates_in_place_and_ignores_async_badge_downgrade() {
+        let mut vm = SessionViewModel::new("s-sub");
+        let call_ev = make_event(
+            "e1",
+            "r1",
+            "inv1",
+            "tuka_general_agent",
+            false,
+            false,
+            vec![EventPart {
+                part_type: "tool_call".into(),
+                name: "browser_agent".into(),
+                call_id: "c1".into(),
+                args: Some(json!({"task": "speedtest"})),
+                ..text_part("")
+            }],
+        );
+        vm.apply_event(&call_ev);
+        let receipt_ev = make_event(
+            "e2",
+            "r2",
+            "inv1",
+            "tuka_general_agent",
+            false,
+            false,
+            vec![EventPart {
+                part_type: "tool_result".into(),
+                name: "browser_agent".into(),
+                call_id: "c1".into(),
+                result: Some(json!({
+                    "task_id": "t-sub",
+                    "background": true,
+                    "completed": false,
+                    "status": "running",
+                    "step": 5,
+                    "action": "wait"
+                })),
+                ..text_part("")
+            }],
+        );
+        vm.apply_event(&receipt_ev);
+        assert_eq!(vm.active_subagent_ids(), ["t-sub"]);
+        let tc = vm.tool_call("inv1", "c1").unwrap();
+        assert_eq!(tc.active_background_subagent_task_id(), Some("t-sub"));
+        assert_eq!(tc.active_background_subagent_status(), Some("running"));
+
+        // Shell background badge updater must never downgrade subagents.
+        let async_view: crate::api::types::AsyncTaskView = serde_json::from_value(json!({
+            "sessionId": "s-sub",
+            "taskId": "t-sub",
+            "invocationId": "inv1",
+            "callId": "c1",
+            "tool": "browser_agent",
+            "status": "running",
+            "revision": 2
+        }))
+        .unwrap();
+        assert!(!vm.apply_background_status(&async_view));
+
+        // Status transition while still running in background.
+        let queued: SubagentTaskUpdate = serde_json::from_value(json!({
+            "sessionId":"s-sub", "taskId":"t-sub", "invocationId":"inv1", "callId":"c1",
+            "status":"queued", "completed":false, "revision":1
+        }))
+        .unwrap();
+        let mut earlier = SessionViewModel::new("s-sub");
+        earlier.apply_subagent_task_update(queued.clone());
+
+        let mut snapshot = SessionViewModel::new("s-sub");
+        snapshot.apply_event(&call_ev);
+        let mut newer_receipt = receipt_ev.clone();
+        let result = newer_receipt.parts[0].result.as_mut().unwrap();
+        result["revision"] = json!(3);
+        result["steps"] = json!(5);
+        snapshot.apply_event(&newer_receipt);
+        snapshot.merge_subagent_task_updates_from(&earlier);
+        assert_eq!(
+            snapshot
+                .tool_call("inv1", "c1")
+                .unwrap()
+                .active_background_subagent_status(),
+            Some("running")
+        );
+        assert!(!snapshot.apply_subagent_task_update(SubagentTaskUpdate {
+            status: "running".into(),
+            revision: 3,
+            result: Some(json!({"steps": 2})),
+            ..queued.clone()
+        }));
+
+        assert!(vm.apply_subagent_task_update(SubagentTaskUpdate {
+            status: "cancelling".into(),
+            revision: 3,
+            ..queued.clone()
+        }));
+        vm.merge_subagent_task_updates_from(&earlier);
+        assert!(!vm.apply_subagent_task_update(queued.clone()));
+        assert_eq!(
+            vm.tool_call("inv1", "c1")
+                .unwrap()
+                .active_background_subagent_status(),
+            Some("cancelling")
+        );
+
+        // Final terminal result replaces receipt in place.
+        assert!(vm.apply_subagent_task_update(SubagentTaskUpdate {
+            session_id: "s-sub".into(),
+            invocation_id: "inv1".into(),
+            call_id: "c1".into(),
+            task_id: "t-sub".into(),
+            status: "succeeded".into(),
+            revision: 4,
+            completed: true,
+            result: Some(json!({
+                "task_id": "t-sub",
+                "background": true,
+                "completed": true,
+                "status": "succeeded",
+                "summary": "两轮测速完成",
+                "steps": 12
+            })),
+        }));
+        assert!(vm.active_subagent_ids().is_empty());
+        let final_tc = vm.tool_call("inv1", "c1").unwrap();
+        assert_eq!(final_tc.active_background_subagent_task_id(), None);
+        assert_eq!(
+            final_tc.result.as_ref().unwrap()["summary"],
+            json!("两轮测速完成")
+        );
+
+        // A side chat may receive the completion before its initial replay has any turns.
+        let mut loading = SessionViewModel::new("s-sub");
+        loading.merge_subagent_task_updates_from(&vm);
+        snapshot.merge_subagent_task_updates_from(&loading);
+        assert!(snapshot.active_subagent_ids().is_empty());
+        assert_eq!(
+            snapshot.tool_call("inv1", "c1").unwrap().result,
+            final_tc.result
+        );
+
+        let mut expired = SessionViewModel::new("s-sub");
+        expired.apply_event(&call_ev);
+        let mut expired_result = receipt_ev.clone();
+        expired_result.parts[0].result = Some(json!({
+            "task_id": "t-sub", "background": true, "completed": true, "status": "expired"
+        }));
+        expired.apply_event(&expired_result);
+        expired.merge_subagent_task_updates_from(&loading);
+        assert!(expired.tool_call("inv1", "c1").unwrap().is_expired_subagent());
+
+        // Out-of-order: terminal subagent_task_updated arrives BEFORE tool_result receipt.
+        let mut ooo = SessionViewModel::new("s-ooo");
+        ooo.apply_event(&make_event(
+            "e1",
+            "r1",
+            "inv2",
+            "tuka_general_agent",
+            false,
+            false,
+            vec![EventPart {
+                part_type: "tool_call".into(),
+                name: "browser_agent".into(),
+                call_id: "c2".into(),
+                args: Some(json!({"task": "parallel"})),
+                ..text_part("")
+            }],
+        ));
+        assert!(ooo.apply_subagent_task_update(SubagentTaskUpdate {
+            session_id: "s-ooo".into(),
+            invocation_id: "inv2".into(),
+            call_id: "c2".into(),
+            task_id: "t-ooo".into(),
+            status: "succeeded".into(),
+            revision: 4,
+            completed: true,
+            result: Some(json!({
+                "task_id": "t-ooo",
+                "background": true,
+                "completed": true,
+                "status": "succeeded",
+                "summary": "提前到达的最终结果",
+                "steps": 6
+            })),
+        }));
+        // Late receipt arrives after terminal update: must NOT revert to running!
+        ooo.apply_event(&make_event(
+            "e2",
+            "r2",
+            "inv2",
+            "tuka_general_agent",
+            false,
+            false,
+            vec![EventPart {
+                part_type: "tool_result".into(),
+                name: "browser_agent".into(),
+                call_id: "c2".into(),
+                result: Some(json!({
+                    "task_id": "t-ooo",
+                    "background": true,
+                    "completed": false,
+                    "status": "running",
+                    "step": 2
+                })),
+                ..text_part("")
+            }],
+        ));
+        assert!(ooo.active_subagent_ids().is_empty());
+        let ooo_tc = ooo.tool_call("inv2", "c2").unwrap();
+        assert_eq!(
+            ooo_tc.result.as_ref().unwrap()["summary"],
+            json!("提前到达的最终结果")
+        );
+
+        // Stale replay snapshot with active receipt must preserve live terminal completion.
+        let mut stale_replay = SessionViewModel::new("s-ooo");
+        stale_replay.apply_event(&make_event(
+            "e1",
+            "r1",
+            "inv2",
+            "tuka_general_agent",
+            false,
+            false,
+            vec![EventPart {
+                part_type: "tool_call".into(),
+                name: "browser_agent".into(),
+                call_id: "c2".into(),
+                ..text_part("")
+            }],
+        ));
+        stale_replay.apply_event(&make_event(
+            "e2",
+            "r2",
+            "inv2",
+            "tuka_general_agent",
+            false,
+            false,
+            vec![EventPart {
+                part_type: "tool_result".into(),
+                name: "browser_agent".into(),
+                call_id: "c2".into(),
+                result: Some(json!({
+                    "task_id": "t-ooo",
+                    "background": true,
+                    "completed": false,
+                    "status": "running"
+                })),
+                ..text_part("")
+            }],
+        ));
+        stale_replay.merge_subagent_task_updates_from(&ooo);
+        assert!(stale_replay.active_subagent_ids().is_empty());
+        assert_eq!(
+            stale_replay.tool_call("inv2", "c2").unwrap().result.as_ref().unwrap()["summary"],
+            json!("提前到达的最终结果")
+        );
+
+        // Cancelled background tasks with run_stopped / permission_revoked must be interrupted.
+        for reason in ["run_stopped", "permission_revoked", "daemon_restarted"] {
+            let mut tc = ToolCallItem::from_part("inv3", &text_part(""));
+            tc.name = "browser_agent".into();
+            tc.completed = true;
+            tc.result = Some(json!({
+                "task_id": "t-cancel",
+                "background": true,
+                "completed": true,
+                "status": "cancelled",
+                "stop_reason": reason
+            }));
+            assert!(tc.is_interrupted_result(), "expected interrupted for {reason}");
+        }
     }
 
     #[test]

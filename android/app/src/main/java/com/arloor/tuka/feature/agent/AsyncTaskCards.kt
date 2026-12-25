@@ -86,7 +86,7 @@ internal fun AsyncTaskCards(vm: AgentViewModel, target: TukaTarget, sid: String,
         while (visible && isActive) {
             val result = runCatching { vm.readTasks(target, sid) }.getOrNull()
             if (result != null && isActive) {
-                rows = result.filter { it.sessionId == sid }.map { task ->
+                rows = result.filter { it.sessionId == sid && it.tool == "shell" }.map { task ->
                     val old = rows.find { it.taskId == task.taskId }
                     if (old != null && (old.revision > task.revision || (old.finishedAt != null && task.finishedAt == null))) old else task
                 }

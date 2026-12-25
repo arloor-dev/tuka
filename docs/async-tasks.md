@@ -19,7 +19,7 @@
 
 后台任务不再设置单会话/单用户/单实例的数量配额限制；底层资源并发仍由 `shell` 并发信号量、子 Agent 控制租约以及已完成输出 32 MiB 淘汰预算约束。
 
-同步等待期间，浏览器和电脑子 Agent 仍写自身会话和运行日志，并通过原调用的 SSE 发送进度、截图、累计用量与压缩事件。主回合接管实时引导时，子 Agent 不自行消费引导。转后台后只更新后台任务，不再向原调用推送实时事件，也不读取主会话的新引导。
+同步等待与转入后台期间，浏览器和电脑子 Agent 均持续写自身会话和运行日志，并通过按用户隔离的 SSE（`PublishForUser`）向原调用子代理卡片推送实时进度、截图、累计用量与压缩事件，并在终态时通过 `subagent_task_updated` 及会话回放投影（不改写模型历史）把最终结果原位回填到原子代理卡片。主回合接管实时引导时，子 Agent 不自行消费引导；转后台后不再读取主会话的新引导。
 
 ## 等待、取消与三端卡片接口
 
@@ -36,15 +36,20 @@
 - 未能完整内联的流返回 `*_truncated: true`、可用的 `*_tail` 和对应的 `*_path`，整体 `truncated: true`。即使自动注入预算降至零，非空流也会标记截断并保留可用路径。`*_log_truncated` 单独表示磁盘日志本身不完整。
 - 仍在运行时，`await_task` 每流最多返回 1 KiB 尾部，不重复附路径。新回合的活动提醒只带状态、耗时和字节数等元数据；压缩后恢复活动任务时补回可用路径。
 
-三端 UI 卡片继续使用同一套 daemon HTTP 接口（前缀 `/api/chat/sessions/{sessionID}`），用户仍可实时展开查看滚动日志或一键单停。Web 同源代理仅转发约定路径和方法；Android 不经过 Android BFF。
+三端后台任务列表、横幅与详情页仅展示 `shell` 类型的后台任务（浏览器/桌面操控子代理始终留在原子代理卡片与子代理详情页中实时更新并支持单停）。三端 UI 卡片继续使用同一套 daemon HTTP 接口（前缀 `/api/chat/sessions/{sessionID}`），用户仍可实时展开查看滚动日志或一键单停。Web 同源代理仅转发约定路径和方法；Android 不经过 Android BFF。
 
 | 方法与相对路径 | 返回 |
 | --- | --- |
 | `GET /async-tasks?offset=0` | `tasks`、`nextOffset`、`hasMore`，每页最多 64 项，活动任务优先 |
+| `GET /async-tasks?subagentIds=<uuid>,<uuid>` | 每批 1–32 个后台子代理 ID，按请求顺序返回 `updates`，字段与 `subagent_task_updated` 一致，运行中的任务也附带 `result` 快照 |
 | `GET /async-tasks/{taskID}/output?stream=stdout&cursor=0&limit=4096` | `task` 与 Shell 输出片段；子 Agent 不带查询参数，读 `task` 和 `result` |
 | `POST /async-tasks/{taskID}/cancel` | 当前任务视图。202 表示仍在清理；200 表示已有终态，不保证终态是 `cancelled` |
 
-身份从请求和会话解析，不接受客户端指定 Owner。任务不存在或不属于本域返回 404，非法参数返回 400，详情已淘汰返回 410 `output_expired`。
+身份从请求和会话解析，不接受客户端指定 Owner。单任务接口中，任务不存在或不属于本域返回 404，非法参数返回 400，详情已淘汰返回 410 `output_expired`。
+
+批量查询仅返回当前用户、当前会话的后台子代理。记录已淘汰、任务不存在或不属于本会话时，该项统一返回 `completed: true` 和 `status: expired`，卡片显示“记录已过期”。
+
+三端优先接收 SSE。连接恢复、应用回到前台以及前台每 15 秒，仅查询仍在运行的后台子代理，桌面端也检查侧边会话。按任务 ID 原位更新卡片，用 `revision` 排除旧状态，同版本优先保留最新步骤。补拉不重放主回合，不改写对话历史。
 
 Shell 内存双流各自保留最近最多 64 KiB 供 UI 实时查看与模型尾部内联；无游标默认读末尾 4096 字节，显式非零 `limit` 为 4–16384。`text` 保留换行、回车、制表符与 ANSI 转义序列（`\x1b`），其余控制字符替换为 `\uFFFD`。
 
@@ -82,7 +87,7 @@ Shell 内存双流各自保留最近最多 64 KiB 供 UI 实时查看与模型�
 | --- | --- |
 | `TestAsyncLazyPromotionAndZeroDBForFastSync`、`TestAsyncNoConcurrencyQuotaLimit` | 同步不建后台记录或 Shell 日志、升级刷盘、重启恢复日志计数、无 4/8/16 配额限制 |
 | `TestAsyncLiveTailDuringRollover`、`TestAsyncPromotionAfterRolloverKeepsAppending`、`TestAsyncLogDiskBudget`、`TestAsyncLogWriteFailureReleasesReservation` | 并发读取、滚动后追加、日志独立淘汰和写入失败退还配额 |
-| `TestBrowserSubagentReturnsPathsWithoutAutomaticImages`、`TestComputerSubagentReturnsPathsWithoutAutomaticImages`、`TestAsyncInlineSteerPreservesPartialResult` | 同步实时事件、后台事件隔离、引导归属与中断后部分结果保留 |
+| `TestBrowserSubagentReturnsPathsWithoutAutomaticImages`、`TestComputerSubagentReturnsPathsWithoutAutomaticImages`、`TestAsyncInlineSteerPreservesPartialResult`、`TestAsyncSubagentLiveEventsAndSessionProjection` | 同步与后台子代理事件持续推送（按用户隔离）、会话回放原位投影、引导归属与中断后部分结果保留 |
 | `TestAsyncDeliveryCrashMatrix`、`TestAsyncCrashRecovery` | 回执/通知/确认落库前后与首 Token 处中断子进程后的重启对账与恢复 |
 | `TestAsyncReceiptInTurnDeliveryAndFork` | 新回执、空闲不自动唤醒、新回合终态内联交付，以及 SQLite 与通用分叉的通知顺序和权限隔离 |
 | `TestAsyncSlowWriterDiagnostics`、`TestAsyncLegacyPreparationIsNotDelivery` | 写连接竞争下的慢锁/慢保存日志与旧版预写字段兼容 |

@@ -593,3 +593,58 @@ func TestAsyncShellModelLogVisibility(t *testing.T) {
 		}
 	}
 }
+
+func TestSubagentToolResultPreservesLegacyExportAndShots(t *testing.T) {
+	m := New(nil, nil, nil)
+	o := Owner{App: "tuka", User: "owner", Session: "sess-legacy", Agent: "main"}
+	longSummary := strings.Repeat("测速结果详情", 200) // > 512 bytes
+	shots := make([]shot, 0, 7)
+	for i := range 7 {
+		shots = append(shots, shot{
+			ID:   uuid.NewString() + ".png",
+			Path: filepath.Join("/tmp/browser-runs/u/r/screenshots", "shot-"+string(rune('1'+i))+".png"),
+		})
+	}
+	m.tasks["legacy-1"] = &task{
+		record: record{
+			Owner:      o,
+			Background: true,
+			Shots:      shots,
+			View: View{
+				ID:        "legacy-1",
+				SessionID: "sess-legacy",
+				Tool:      "browser_agent",
+				Status:    "succeeded",
+				Step:      31,
+				Summary:   clip(longSummary, 512),
+				Finished:  time.Now().UnixMilli(),
+				Usage:     &contracts.SubagentUsage{InputTokens: 100, OutputTokens: 20, TotalTokens: 120},
+			},
+			Export: map[string]any{
+				"summary":             longSummary,
+				"steps":               31,
+				"partial":             false,
+				"subagent_session_id": "sub-legacy",
+			},
+		},
+	}
+	res, ok := m.SubagentToolResult(o, "legacy-1")
+	if !ok {
+		t.Fatal("expected legacy subagent task projection")
+	}
+	if res["summary"] != longSummary {
+		t.Fatalf("legacy summary truncated: got len=%d want len=%d", len(res["summary"].(string)), len(longSummary))
+	}
+	gotShots, _ := res["screenshots"].([]string)
+	if len(gotShots) != 7 {
+		t.Fatalf("expected 7 legacy screenshots, got %d (%v)", len(gotShots), res["screenshots"])
+	}
+	for _, ref := range gotShots {
+		if !strings.HasPrefix(ref, EvidencePrefix+"sess-legacy/legacy-1/") {
+			t.Fatalf("unexpected screenshot ref: %q", ref)
+		}
+	}
+	if res["completed"] != true || res["status"] != "succeeded" {
+		t.Fatalf("unexpected legacy terminal fields: %+v", res)
+	}
+}

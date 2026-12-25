@@ -291,7 +291,8 @@ impl SideChatTabState {
         }
     }
 
-    fn apply_replay(&mut self, vm: SessionViewModel) {
+    fn apply_replay(&mut self, mut vm: SessionViewModel) {
+        vm.merge_subagent_task_updates_from(&self.vm);
         self.timeline_plan_cache.invalidate_replay();
         self.vm = vm;
         self.pending_user_message = None;
@@ -2700,9 +2701,10 @@ impl TukaApp {
                 },
                 generation: 0,
             },
+            // Cache live updates even while the initial replay is in flight.
+            vm: SessionViewModel::new(draft.session_id.as_deref().unwrap_or_default()),
             session_id: draft.session_id,
             fork_turn_count: draft.fork_turn_count,
-            vm: SessionViewModel::default(),
             timeline_plan_cache: TimelinePlanCache::default(),
             expanded_thinking: HashSet::new(),
             expanded_tools: HashSet::new(),
@@ -4613,6 +4615,19 @@ impl TukaApp {
                     .get(key)
                     .filter(|s| s.vm.running)
                     .map(|_| success),
+                WorkbenchTabKind::Subagent {
+                    session_id,
+                    invocation_id,
+                    call_id,
+                    ..
+                } => self
+                    .chat_vm(session_id)
+                    .and_then(|vm| {
+                        let tc = vm.tool_call(invocation_id, call_id)?;
+                        let active = tc.active_background_subagent_task_id().is_some()
+                            || (!tc.completed && vm.running);
+                        active.then_some(primary)
+                    }),
                 WorkbenchTabKind::AsyncTasks => {
                     (self.active_async_task_count(cx) > 0).then_some(primary)
                 }

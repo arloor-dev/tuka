@@ -170,9 +170,9 @@ impl ApiClient {
     }
 
     pub fn screenshot(&self, path: &Path) -> gpui::ImageSource {
-        if self.remote.is_some() {
-            self.authenticated_workspace_file_url(&path.to_string_lossy())
-                .into()
+        let raw = path.to_string_lossy();
+        if self.remote.is_some() || raw.starts_with("/__tuka_async__/") {
+            self.authenticated_workspace_file_url(&raw).into()
         } else {
             path.to_owned().into()
         }
@@ -975,6 +975,33 @@ impl ApiClient {
             }
             Err(_) => false,
         }
+    }
+
+    pub async fn subagent_updates(
+        &self,
+        sid: &str,
+        ids: &[String],
+    ) -> Result<Vec<SubagentTaskUpdate>> {
+        #[derive(Deserialize)]
+        struct Batch {
+            updates: Vec<SubagentTaskUpdate>,
+        }
+        let path = format!(
+            "/api/chat/sessions/{}/async-tasks?subagentIds={}",
+            url_encode(sid),
+            url_encode(&ids.join(","))
+        );
+        let response = self
+            .request(Method::GET, &path)
+            .await?
+            .timeout(SESSION_RPC_TIMEOUT)
+            .send()
+            .await?;
+        let mut batch = Self::check_json::<Batch>(response, None).await?;
+        batch
+            .updates
+            .retain(|u| u.session_id == sid && ids.contains(&u.task_id));
+        Ok(batch.updates)
     }
 
     pub async fn async_tasks(&self, sid: &str) -> Result<Vec<AsyncTaskView>> {

@@ -4385,6 +4385,7 @@
 }
 
 .agent-subagent-icon-badge.is-interrupted,
+.agent-subagent-icon-badge.is-expired,
 .agent-subagent-icon-badge.is-partial {
   background: #fef3dc;
   color: #b4690e;
@@ -4437,6 +4438,7 @@
   color: #15803d;
 }
 
+.agent-subagent-pill.is-expired,
 .agent-subagent-pill.is-partial,
 .agent-subagent-pill.is-interrupted {
   background: rgba(217, 119, 6, 0.14);

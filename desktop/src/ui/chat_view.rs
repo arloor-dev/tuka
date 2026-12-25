@@ -1473,14 +1473,21 @@ fn resolve_subagent_usage(
     tc: &ToolCallItem,
     live: &HashMap<(String, String), ReplyUsage>,
 ) -> Option<ReplyUsage> {
-    tc.result
+    let snapshot = tc
+        .result
         .as_ref()
         .and_then(|r| r.get("usage"))
-        .and_then(ReplyUsage::from_subagent_usage_json)
-        .or_else(|| {
-            live.get(&(tc.invocation_id.clone(), tc.call_id.clone()))
-                .cloned()
-        })
+        .and_then(ReplyUsage::from_subagent_usage_json);
+    let latest = live.get(&(tc.invocation_id.clone(), tc.call_id.clone()));
+    if tc.active_background_subagent_task_id().is_some()
+        && let Some(live) = latest
+        && snapshot
+            .as_ref()
+            .is_none_or(|u| live.effective_total_tokens() >= u.effective_total_tokens())
+    {
+        return Some(live.clone());
+    }
+    snapshot.or_else(|| latest.cloned())
 }
 
 struct ReplyFooterData {
@@ -4106,7 +4113,15 @@ fn render_turn_activity(
 }
 
 fn tool_status_spoken(tc: &ToolCallItem, is_error: bool) -> &'static str {
-    if tc.background_task_id().is_some() {
+    if tc.active_background_subagent_task_id().is_some() {
+        match tc.active_background_subagent_status() {
+            Some("queued") => "排队中",
+            Some("cancelling") => "正在停止",
+            _ => "运行中",
+        }
+    } else if tc.is_expired_subagent() {
+        "记录已过期"
+    } else if tc.background_task_id().is_some() {
         tc.background_status.unwrap_or("已提交后台")
     } else if !tc.completed {
         "运行中"
@@ -4231,12 +4246,13 @@ fn resolve_subagent_card_counts(
     let steps_from_res = tc
         .result
         .as_ref()
-        .and_then(|r| r.get("steps"))
+        .and_then(|r| r.get("steps").or_else(|| r.get("step")))
         .and_then(|v| v.as_u64())
         .filter(|n| *n > 0);
     let live_steps_count = live.map(|s| s.steps_count).unwrap_or(0);
     let fallback_steps = (merged_step_numbers.len() as u64).max(live_steps_count);
-    let steps_count = steps_from_res.or_else(|| (fallback_steps > 0).then_some(fallback_steps));
+    let max_steps = steps_from_res.unwrap_or(0).max(fallback_steps);
+    let steps_count = (max_steps > 0).then_some(max_steps);
 
     (steps_count, screenshot_keys.len())
 }
@@ -4260,9 +4276,11 @@ fn render_subagent_card(
         .selected_agent
         .as_ref()
         .is_some_and(|(inv, call)| inv == &tc.invocation_id && call == &tc.call_id);
-    let done = tc.completed || !running;
-    let interrupted = (done && !tc.completed) || tc.is_interrupted_result();
-    let is_err = !interrupted && tool_result_has_error(tc);
+    let bg_active = tc.active_background_subagent_task_id().is_some();
+    let bg_status = tc.active_background_subagent_status();
+    let done = !bg_active && (tc.completed || !running);
+    let interrupted = !bg_active && ((done && !tc.completed) || tc.is_interrupted_result());
+    let is_err = !bg_active && !interrupted && (tool_result_has_error(tc) || tc.is_failed_subagent_status());
     let status_text = if interrupted {
         "已停止"
     } else {
@@ -4278,12 +4296,25 @@ fn render_subagent_card(
         .chars()
         .take(120)
         .collect();
-    let latest_step = callbacks
-        .latest_steps
-        .get(&(tc.invocation_id.clone(), tc.call_id.clone()));
+    let key = (tc.invocation_id.clone(), tc.call_id.clone());
+    let latest_step = callbacks.latest_steps.get(&key);
+    let bg_action = res_str(tc, "action");
+    let snapshot_step = tc
+        .result
+        .as_ref()
+        .and_then(|r| r.get("steps").or_else(|| r.get("step")))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let live_stats = callbacks.subagent_live_stats.get(&key);
+    let snapshot_label = (bg_active
+        && !bg_action.is_empty()
+        && snapshot_step > live_stats.map_or(0, |s| s.steps_count))
+    .then(|| format!("第 {snapshot_step} 步 · {bg_action}"));
     let body_preview = if !done {
-        latest_step
-            .map(String::as_str)
+        snapshot_label
+            .as_deref()
+            .or_else(|| latest_step.map(String::as_str))
+            .or_else(|| (!bg_action.is_empty()).then_some(bg_action))
             .unwrap_or(if task_preview.is_empty() {
                 if is_computer {
                     "正在执行桌面操控…"
@@ -4301,9 +4332,6 @@ fn render_subagent_card(
         "浏览器自动化任务"
     };
 
-    let live_stats = callbacks
-        .subagent_live_stats
-        .get(&(tc.invocation_id.clone(), tc.call_id.clone()));
     let (steps_count, screenshot_count) = resolve_subagent_card_counts(tc, live_stats);
     let browser_name = res_str(tc, "browser");
     let page_title = res_str(tc, "page_title");
@@ -4326,26 +4354,29 @@ fn render_subagent_card(
     let activate = move |cx: &mut App| inspect(inv.clone(), call.clone(), cx);
     let key_activate = activate.clone();
 
-    let is_partial = tc
-        .result
-        .as_ref()
-        .and_then(|r| r.get("partial"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let status_pill = if tc.background_task_id().is_some() {
-        render_tool_status_badge(tc, false, running, cx)
-    } else if !done {
+    let is_partial = !bg_active && tc.is_partial_subagent_status();
+    let status_pill = if !done {
+        let running_label = match bg_status {
+            Some("queued") => "排队中",
+            Some("cancelling") => "正在停止",
+            _ => "运行中",
+        };
+        let running_color = if bg_status == Some("cancelling") {
+            theme.warning
+        } else {
+            theme.primary
+        };
         h_flex()
             .items_center()
             .gap_1()
             .px_2()
             .py_0p5()
             .rounded_full()
-            .bg(theme.primary.opacity(0.14))
+            .bg(running_color.opacity(0.14))
             .text_xs()
-            .text_color(theme.primary)
-            .child(Spinner::new().xsmall().color(theme.primary))
-            .child("运行中")
+            .text_color(running_color)
+            .child(Spinner::new().xsmall().color(running_color))
+            .child(running_label)
             .into_any_element()
     } else if interrupted {
         h_flex()
@@ -4373,7 +4404,7 @@ fn render_subagent_card(
             .child(Icon::new(IconName::CircleAlert).xsmall())
             .child("执行失败")
             .into_any_element()
-    } else if is_partial {
+    } else if tc.is_expired_subagent() || is_partial {
         h_flex()
             .items_center()
             .gap_1()
@@ -4384,7 +4415,7 @@ fn render_subagent_card(
             .text_xs()
             .text_color(theme.warning)
             .child(Icon::new(IconName::CircleAlert).xsmall())
-            .child("部分完成")
+            .child(if tc.is_expired_subagent() { "记录已过期" } else { "部分完成" })
             .into_any_element()
     } else {
         h_flex()
@@ -8089,6 +8120,41 @@ mod tests {
         assert_eq!(failed.label(false), "压缩失败");
         assert!(SubagentCompactionStatus::from_json(&json!({"status": ""})).is_none());
         assert!(SubagentCompactionStatus::from_json(&json!(null)).is_none());
+    }
+
+    #[test]
+    fn background_subagent_usage_tracks_live_totals_until_terminal() {
+        use serde_json::json;
+        let vm = replay(json!([
+            {"id":"a","invocationId":"i","author":"assistant","parts":[
+                {"type":"tool_call","callId":"c","name":"browser_agent","args":{}}
+            ]},
+            {"id":"r","invocationId":"i","author":"assistant","parts":[
+                {"type":"tool_result","callId":"c","name":"browser_agent","result":{
+                    "task_id":"t","background":true,"completed":false,"usage":{"totalTokens":120}
+                }}
+            ]}
+        ]));
+        let mut tc = vm.tool_call("i", "c").unwrap().clone();
+        for (tokens, expected) in [(100, 120), (250, 250)] {
+            let usage =
+                ReplyUsage::from_subagent_usage_json(&json!({"totalTokens":tokens})).unwrap();
+            let live = HashMap::from([(("i".into(), "c".into()), usage)]);
+            assert_eq!(
+                resolve_subagent_usage(&tc, &live)
+                    .unwrap()
+                    .effective_total_tokens(),
+                expected
+            );
+            assert_eq!(
+                ReplyUsage::for_session(&vm.turns, &live)
+                    .unwrap()
+                    .effective_total_tokens(),
+                expected
+            );
+        }
+        tc.result = Some(json!({"status":"expired","completed":true,"task_id":"t"}));
+        assert_eq!(tool_status_spoken(&tc, false), "记录已过期");
     }
 
     #[test]

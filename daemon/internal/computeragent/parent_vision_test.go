@@ -171,14 +171,14 @@ func testParentVision(t *testing.T, mode string) {
 	parentVision := subagentvision.NewImageBroker()
 	compTool, err := NewTool(ToolConfig{
 		Steer: steer,
-		OnProgress: func(sid, inv, id string, _ int, action string) {
-			if sid != "sess-desktop-vision" || inv == "" || id != "call-comp-1" || action == "" {
-				t.Errorf("wrong live progress: %s %s %s %s", sid, inv, id, action)
+		OnProgress: func(user, sid, inv, id string, _ int, action string) {
+			if user != "u1" || sid != "sess-desktop-vision" || inv == "" || id != "call-comp-1" || action == "" {
+				t.Errorf("wrong live progress: %s %s %s %s %s", user, sid, inv, id, action)
 			}
 			progress++
 		},
-		OnScreenshot:   func(_, _, _ string, _ int, _, _ string) { screenshots++ },
-		OnUsage:        func(_, _, _ string, usage subagentrun.UsageSummary) { tokens = usage.TotalTokens },
+		OnScreenshot:   func(_, _, _, _ string, _ int, _, _ string) { screenshots++ },
+		OnUsage:        func(_, _, _, _ string, usage subagentrun.UsageSummary) { tokens = usage.TotalTokens },
 		ControlRuns:    controls,
 		SessionService: persistent.Sessions,
 		RunLogDir:      t.TempDir(),
@@ -271,14 +271,14 @@ func testParentVision(t *testing.T, mode string) {
 			t.Fatal(err)
 		}
 		task := out["task"].(asynctask.View)
-		if progress != 0 || screenshots != 0 || tokens != 0 {
-			t.Fatalf("background leaked parent events: %d/%d/%d", progress, screenshots, tokens)
-		}
 		if queued {
-			if task.Status != "cancelled" || task.Usage != nil || task.ScreenshotCount != 0 || holder.Context().Err() != nil {
-				t.Fatalf("queue cancel affected lease holder or ran worker: %+v", task)
+			if screenshots != 0 || tokens != 0 || task.Status != "cancelled" || task.Usage != nil || task.ScreenshotCount != 0 || holder.Context().Err() != nil {
+				t.Fatalf("queue cancel affected lease holder or ran worker: %+v (%d/%d/%d)", task, progress, screenshots, tokens)
 			}
 			return
+		}
+		if progress == 0 || screenshots == 0 || tokens != 28 {
+			t.Fatalf("background subagent did not keep updating original subagent card: %d/%d/%d", progress, screenshots, tokens)
 		}
 		if task.Status != "succeeded" || task.Usage == nil || task.Usage.TotalTokens != 28 {
 			t.Fatalf("unexpected status or cumulative usage: %s %+v", task.Status, task.Usage)

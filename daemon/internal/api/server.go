@@ -1134,6 +1134,7 @@ func (s *Server) getSession(w http.ResponseWriter, request *http.Request) {
 			events = append(events, view)
 		}
 	}
+	s.projectSubagentReceipts(userID, stored.ID(), events)
 	visibleEvents = len(events)
 	projectionTime = time.Since(projectionStarted)
 	window, windowErr := sliceSessionEvents(events, request.URL.Query())
@@ -1253,6 +1254,7 @@ func (s *Server) getRunEvents(w http.ResponseWriter, request *http.Request) {
 			hideWorkPaths(&events[i])
 		}
 	}
+	s.projectSubagentReceipts(userID, sessionID, events)
 	running = running || s.sessionRunning(userID, sessionID)
 	if !running {
 		var err error

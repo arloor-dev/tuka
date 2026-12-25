@@ -7,6 +7,10 @@ use std::cell::Cell;
 
 const TAIL_WINDOW_BYTES: usize = 32 * 1024;
 
+fn is_shell_async_task(task: &AsyncTaskView) -> bool {
+    task.tool == "shell"
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum AsyncStreamFilter {
     #[default]
@@ -138,21 +142,6 @@ impl TukaApp {
                 || this.active_async_task_id_for(&cards.sid).is_some();
             for task in &cards.rows {
                 changed |= this.current_vm.apply_background_status(task);
-                if let Some(usage) = task
-                    .usage
-                    .as_ref()
-                    .and_then(ReplyUsage::from_subagent_usage_json)
-                {
-                    let key = (
-                        task.session_id.clone(),
-                        task.invocation_id.clone(),
-                        task.call_id.clone(),
-                    );
-                    if this.agent_usage.get(&key) != Some(&usage) {
-                        this.agent_usage.insert(key, usage);
-                        changed = true;
-                    }
-                }
             }
             // Top-right overview badge & live indicator depend on active count.
             changed |= !cards.rows.is_empty();
@@ -696,7 +685,7 @@ impl TukaApp {
                         div()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child("连接服务并进入会话后，可在此查看后台运行的命令与子代理任务。"),
+                            .child("连接服务并进入会话后，可在此查看后台运行的终端命令任务。"),
                     ),
             );
         } else if rows.is_empty() {
@@ -741,7 +730,7 @@ impl TukaApp {
                             div()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
-                                .child("当 Agent 在后台运行终端命令或子代理任务时，会在此处实时展示进度与输出。"),
+                                .child("当 Agent 在后台运行终端命令时，会在此处实时展示进度与输出。"),
                         ),
                 );
             }
@@ -2117,7 +2106,10 @@ impl Cards {
     }
 
     pub(super) fn receive(&mut self, task: AsyncTaskView, cx: &mut Context<Self>) {
-        if task.session_id != self.sid || self.generation != self.api.generation() {
+        if task.session_id != self.sid
+            || self.generation != self.api.generation()
+            || !is_shell_async_task(&task)
+        {
             return;
         }
         let show = self.open == task.task_id;
@@ -2224,7 +2216,7 @@ impl Cards {
                 let mut changed = false;
                 if let Ok(Ok((rows, fetched))) = result {
                     if let (Some(mut rows), Some(known_ids)) = (rows, known_ids) {
-                        rows.retain(|r| r.session_id == this.sid);
+                        rows.retain(|r| r.session_id == this.sid && is_shell_async_task(r));
                         for row in &mut rows {
                             if let Some(old) = this.rows.iter().find(|v| v.task_id == row.task_id) {
                                 *row = merge_view(old, row.clone());
@@ -2562,6 +2554,25 @@ mod tests {
         let mut tail = "line1\n\x1b[31merr2\x1b[0m\nline3\n".to_string();
         trim_tail_window(&mut tail, 16);
         assert_eq!(tail, "line3\n");
+    }
+
+    #[test]
+    fn async_task_list_only_includes_shell_tasks() {
+        let make = |tool: &str| -> AsyncTaskView {
+            serde_json::from_value(serde_json::json!({
+                "sessionId": "s",
+                "taskId": format!("id-{tool}"),
+                "invocationId": "inv",
+                "callId": "call",
+                "tool": tool,
+                "status": "running",
+                "revision": 1
+            }))
+            .unwrap()
+        };
+        assert!(is_shell_async_task(&make("shell")));
+        assert!(!is_shell_async_task(&make("browser_agent")));
+        assert!(!is_shell_async_task(&make("computer_agent")));
     }
 }
 

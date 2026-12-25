@@ -486,3 +486,277 @@ func checkAsyncWire(t *testing.T, provider string, req pm.Request) {
 		t.Fatalf("%s adapter produced no request: %v", provider, err)
 	}
 }
+
+func TestAsyncSubagentLiveEventsAndSessionProjection(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	svc, err := rt.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "subagent-bg.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+
+	hub := NewEventHub()
+	defer hub.Close()
+	m := asynctask.New(svc.DB(), svc.Sessions, hub.PublishAsyncTask)
+	m.LogRoot = t.TempDir()
+	var subagentEvents []map[string]any
+	doneEvt := make(chan map[string]any, 4)
+	m.OnSubagentTask = func(user string, payload map[string]any) {
+		hub.PublishSubagentTask(user, payload)
+		subagentEvents = append(subagentEvents, payload)
+		if done, _ := payload["completed"].(bool); done {
+			doneEvt <- payload
+		}
+	}
+
+	shotsRoot := t.TempDir()
+	journal, err := subagentrun.New(shotsRoot, "owner", "chat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer journal.Close()
+	shotPath := filepath.Join(journal.ScreenshotDir, "shot-2.png")
+
+	var bgSteps []int
+	stepReady := make(chan struct{})
+	finish := make(chan struct{})
+	ownerSubID, ownerSub := hub.subscribeWithScope(ScopeLocalAdmin, "owner")
+	defer hub.unsubscribe(ownerSubID)
+	foreignSubID, foreignSub := hub.subscribeWithScope(ScopeLocalAdmin, "other")
+	defer hub.unsubscribe(foreignSubID)
+	browserTool, err := functiontool.New(functiontool.Config{Name: "browser_agent", Description: "fixture"}, func(c agent.Context, in struct{}) (map[string]any, error) {
+		return asynctask.Start(c, "browser_agent", in, asynctask.StartOptions{Background: true}, func(bg context.Context, capture *asynctask.Capture) (asynctask.Result, error) {
+			events := subagentrun.LiveEvents{
+				Capture: capture,
+				OnProgress: func(user, sid, inv, call string, step int, action string) {
+					bgSteps = append(bgSteps, step)
+					hub.PublishForUser(user, "browser_agent_progress", map[string]any{
+						"sessionId": sid, "invocationId": inv, "callId": call, "step": step, "action": action,
+					})
+				},
+				OnScreenshot: func(user, sid, inv, call string, step int, action, path string) {
+					hub.PublishForUser(user, "browser_agent_progress", map[string]any{
+						"sessionId": sid, "invocationId": inv, "callId": call, "step": step, "action": action, "screenshotPath": path,
+					})
+				},
+				OnUsage: func(user, sid, inv, call string, usage subagentrun.UsageSummary) {
+					hub.PublishForUser(user, "browser_agent_usage", map[string]any{
+						"sessionId": sid, "invocationId": inv, "callId": call, "usage": usage,
+					})
+				},
+			}
+			capture.Started()
+			capture.BindJournal(journal.ScreenshotDir)
+			// Even though background:true closed InlineDone immediately, LiveEvents must keep forwarding.
+			events.Progress("owner", "chat", c.InvocationID(), c.FunctionCallID(), 1, "open")
+			events.Progress("owner", "chat", c.InvocationID(), c.FunctionCallID(), 2, "screenshot")
+			events.Screenshot("owner", "chat", c.InvocationID(), c.FunctionCallID(), 2, "screenshot", shotPath)
+			events.Usage("owner", "chat", c.InvocationID(), c.FunctionCallID(), subagentrun.UsageSummary{InputTokens: 100, OutputTokens: 20, TotalTokens: 120})
+			close(stepReady)
+			select {
+			case <-bg.Done():
+				return asynctask.Result{}, bg.Err()
+			case <-finish:
+				out := browseragent.BrowserAgentOutput{
+					Summary:     "两轮测速已完成：下载 500 Mbps",
+					Browser:     "edge",
+					Mode:        "extension_bridge",
+					CurrentURL:  "https://www.speedtest.net/result/123",
+					PageTitle:   "Speedtest",
+					Steps:       3,
+					StepRecords: []subagentrun.StepRecord{{Step: 1, Action: "open"}, {Step: 2, Action: "screenshot", ScreenshotPath: shotPath}, {Step: 3, Action: "click"}},
+					Screenshots: []string{shotPath},
+					Usage:       &subagentrun.UsageSummary{InputTokens: 200, OutputTokens: 50, TotalTokens: 250},
+				}
+				return subagentrun.Export(out, out.Summary, "", "sub-1", out.Steps, false, nil)
+			}
+		})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &boundaryBackend{tool: "browser_agent", metadataLoopBackend: metadataLoopBackend{rounds: 1}}
+	a, err := agentapp.New(agentapp.Config{Model: &adkbridge.Bridge{Backend: b, DefaultModel: "fixture"}, Tools: []tool.Tool{browserTool}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := serverWithAgent(t, a, svc.Sessions, func(cfg *Config) {
+		cfg.Async = m
+		cfg.Events = hub
+		cfg.SubagentRunDirs = []string{shotsRoot}
+		cfg.DefaultModel = "fixture"
+		cfg.WorkspaceDir = t.TempDir()
+	})
+	stop, err := s.StartAsync(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	if _, err = svc.Sessions.Create(ctx, &session.CreateRequest{AppName: "tuka", UserID: "owner", SessionID: "chat"}); err != nil {
+		t.Fatal(err)
+	}
+	request := func(method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "/api/chat/"+path, strings.NewReader(body))
+		setTestIdentity(req, "owner")
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, req)
+		return w
+	}
+	if w := request("POST", "run_sse", `{"sessionId":"chat","message":"speedtest","asyncTasksV1":true}`); w.Code != 200 {
+		t.Fatalf("run_sse failed: %d %s", w.Code, w.Body.String())
+	}
+	<-stepReady
+	if !reflect.DeepEqual(bgSteps, []int{1, 2}) {
+		t.Fatalf("expected LiveEvents to keep forwarding in background, got steps=%v", bgSteps)
+	}
+
+	// While running in background, GET /sessions/chat must project active running state with live steps.
+	loadResult := func() map[string]any {
+		t.Helper()
+		w := request("GET", "sessions/chat", "")
+		if w.Code != 200 {
+			t.Fatalf("GET session failed: %d %s", w.Code, w.Body.String())
+		}
+		var detail struct {
+			Events []EventView `json:"events"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &detail); err != nil {
+			t.Fatal(err)
+		}
+		for _, ev := range detail.Events {
+			for _, p := range ev.Parts {
+				if p.Type == "tool_result" && p.Name == "browser_agent" {
+					m, _ := p.Result.(map[string]any)
+					return m
+				}
+			}
+		}
+		t.Fatal("missing browser_agent tool_result in session projection")
+		return nil
+	}
+
+	if w := request("GET", "capabilities", ""); !strings.Contains(w.Body.String(), `"subagentTaskEventsV1":true`) {
+		t.Fatalf("missing subagent event capability: %s", w.Body.String())
+	}
+	activeRes := loadResult()
+	if rev, _ := activeRes["revision"].(float64); rev <= 0 {
+		t.Fatalf("active projection missing revision: %v", activeRes)
+	}
+	if activeRes["completed"] != false || activeRes["background"] != true || activeRes["status"] != "running" {
+		t.Fatalf("unexpected active projection: %+v", activeRes)
+	}
+	if steps, _ := activeRes["step_records"].([]any); len(steps) != 2 {
+		t.Fatalf("expected 2 live step_records while active, got %+v", activeRes["step_records"])
+	}
+
+	id := activeRes["task_id"].(string)
+	var batch struct {
+		Updates []struct {
+			TaskID string         `json:"taskId"`
+			Result map[string]any `json:"result"`
+		} `json:"updates"`
+	}
+	w := request("GET", "sessions/chat/async-tasks?subagentIds="+id, "")
+	if err := json.Unmarshal(w.Body.Bytes(), &batch); err != nil || len(batch.Updates) != 1 ||
+		batch.Updates[0].TaskID != id || !reflect.DeepEqual(batch.Updates[0].Result, activeRes) {
+		t.Fatalf("unexpected active repair response: %s", w.Body)
+	}
+	for _, owner := range []asynctask.Owner{s.asyncOwner("other", "chat"), s.asyncOwner("owner", "other")} {
+		foreign := m.SubagentUpdates(owner, []string{id})[0]
+		if foreign["status"] != "expired" || foreign["callId"] != nil ||
+			!reflect.DeepEqual(foreign["result"], asynctask.ExpiredSubagentResult(id)) {
+			t.Fatalf("foreign task disclosed: %v", foreign)
+		}
+	}
+
+	// Finish background subagent and verify live subagent_task_updated event + completed session projection.
+	close(finish)
+	select {
+	case evt := <-doneEvt:
+		if evt["completed"] != true || evt["status"] != "succeeded" {
+			t.Fatalf("unexpected subagent_task_updated terminal payload: %+v", evt)
+		}
+		resMap, _ := evt["result"].(map[string]any)
+		if rev, _ := evt["revision"].(int64); rev <= int64(activeRes["revision"].(float64)) || resMap["revision"] != rev {
+			t.Fatalf("terminal event revision mismatch: %v", evt)
+		}
+		if resMap["summary"] != "两轮测速已完成：下载 500 Mbps" || resMap["browser"] != "edge" {
+			t.Fatalf("missing full subagent result in live event: %+v", resMap)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for subagent_task_updated")
+	}
+
+	finalRes := loadResult()
+	if finalRes["completed"] != true || finalRes["summary"] != "两轮测速已完成：下载 500 Mbps" || finalRes["current_url"] != "https://www.speedtest.net/result/123" {
+		t.Fatalf("unexpected final session projection: %+v", finalRes)
+	}
+	if steps, _ := finalRes["step_records"].([]any); len(steps) != 3 {
+		t.Fatalf("expected 3 final step_records, got %+v", finalRes["step_records"])
+	}
+	// A client that missed the terminal frame can repair just this call.
+	missing := "00000000-0000-0000-0000-000000000001"
+	batch.Updates = nil
+	w = request("GET", "sessions/chat/async-tasks?subagentIds="+id+","+missing, "")
+	if err := json.Unmarshal(w.Body.Bytes(), &batch); err != nil || len(batch.Updates) != 2 ||
+		batch.Updates[0].TaskID != id || !reflect.DeepEqual(batch.Updates[0].Result, finalRes) ||
+		batch.Updates[1].Result["status"] != "expired" {
+		t.Fatalf("unexpected repair response: %s", w.Body)
+	}
+	for _, invalid := range []string{"bad", strings.Repeat(id+",", 32) + id} {
+		if w := request("GET", "sessions/chat/async-tasks?subagentIds="+invalid, ""); w.Code != 400 {
+			t.Fatalf("invalid repair request accepted: %d", w.Code)
+		}
+	}
+	// Stored ADK history must remain immutable (still the original receipt).
+	stored, err := s.storedSession(ctx, "owner", "chat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundReceipt := false
+	for e := range stored.Events().All() {
+		if e.Content == nil {
+			continue
+		}
+		for _, p := range e.Content.Parts {
+			if p.FunctionResponse != nil && p.FunctionResponse.Name == "browser_agent" {
+				foundReceipt = asynctask.IsReceipt(p.FunctionResponse.Response)
+			}
+		}
+	}
+	if !foundReceipt {
+		t.Fatal("stored ADK history receipt was mutated")
+	}
+
+	// Verify user isolation: owner receives progress/usage/terminal events, other user receives none.
+	hub.PublishForUser("owner", "fixture_barrier", nil)
+	hub.PublishForUser("other", "fixture_barrier", nil)
+	seenProgress, seenUsage, seenTerminal := false, false, false
+	for evt := range ownerSub {
+		switch evt.Type {
+		case "browser_agent_progress":
+			seenProgress = true
+		case "browser_agent_usage":
+			seenUsage = true
+		case "subagent_task_updated":
+			if evt.Payload["completed"] == true {
+				seenTerminal = true
+			}
+		case "fixture_barrier":
+			goto checkForeign
+		}
+	}
+checkForeign:
+	if !seenProgress || !seenUsage || !seenTerminal {
+		t.Fatalf("owner missing live subagent events: progress=%v usage=%v terminal=%v", seenProgress, seenUsage, seenTerminal)
+	}
+	for evt := range foreignSub {
+		if evt.Type == "fixture_barrier" {
+			break
+		}
+		if strings.HasPrefix(evt.Type, "browser_agent_") || evt.Type == "subagent_task_updated" || strings.HasPrefix(evt.Type, "async_task_") {
+			t.Fatalf("cross-user event leak to other user: %+v", evt)
+		}
+	}
+}
