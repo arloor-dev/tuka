@@ -1116,13 +1116,13 @@ pub(super) fn active_model_sources(
     use_google_ai_studio: bool,
 ) -> [&'static str; 5] {
     [
-        "opencode-go",
         if use_openai_oauth {
             "openaiOAuth"
         } else {
             "openai"
         },
         "deepseek",
+        "opencode-go",
         if use_google_ai_studio {
             "googleAiStudio"
         } else {
@@ -1534,9 +1534,9 @@ pub fn render_models_panel<T: 'static>(
 
     let sources = active_model_sources(use_openai_oauth, use_google_ai_studio);
     let providers = [
-        ("opencode-go", "OpenCode Go"),
         ("openai", "OpenAI"),
         ("deepseek", "DeepSeek"),
+        ("opencode-go", "OpenCode Go"),
         ("gemini", "Gemini"),
         ("grok", "Grok"),
     ];
@@ -1958,13 +1958,13 @@ pub fn render_models_panel<T: 'static>(
     let search_configured = [
         (
             "deepseek_native",
-            configured_flags[2],
+            configured_flags[1],
             inputs.provider_fields_dirty("deepseek", settings, keys_to_clear, cx),
         ),
         (
             "openai",
-            configured_flags[1],
-            inputs.provider_fields_dirty(sources[1], settings, keys_to_clear, cx)
+            configured_flags[0],
+            inputs.provider_fields_dirty(sources[0], settings, keys_to_clear, cx)
                 || (settings.openai.auth_mode == "chatgpt_oauth") != use_openai_oauth,
         ),
         (
@@ -1994,51 +1994,6 @@ pub fn render_models_panel<T: 'static>(
             .when(!default_summary.is_empty(), |card| {
                 card.child(div().text_sm().text_color(quiet).child(default_summary))
             }),
-        )
-        .child(
-            render_section_card_with_header(
-                "models.opencode-go",
-                "OpenCode Go",
-                "填写订阅工作区的 API Key。使用 DeepSeek 时，请在 OpenCode 隐私设置中开启「允许使用托管在中国的模型」。",
-                Some(model_logo_badge("opencode-go", cx)),
-                Some(render_config_badge(
-                    configured_flags[0],
-                    if configured_flags[0] { "已配置" } else { "未配置" },
-                    cx,
-                )),
-                cx,
-            )
-            .child(
-                h_flex().gap_3().items_end()
-                    .child(render_labeled_input(
-                        "models.opencode-go.key",
-                        "API Key",
-                        "OpenCode Go API Key",
-                        &inputs.opencode_key,
-                        Some(InputContentType::Password),
-                        cx,
-                    ))
-                    .child(clear_key("opencode-go", settings.opencode_go.has_api_key))
-                    .child(render_labeled_input(
-                        "models.opencode-go.model",
-                        &format!("模型名（留空默认 {}）", settings.opencode_go.default_model("opencode-go")),
-                        "OpenCode Go 模型名",
-                        &inputs.opencode_model,
-                        None,
-                        cx,
-                    )),
-            )
-            .child(render_picker("opencode-go", settings, inputs, cx, refresh, choose))
-            .when(
-                configured_flags[0] && !inputs.provider_connection_dirty("opencode-go", settings, cx),
-                |card| {
-                    card.child(render_opencode_usage_panel(
-                        &inputs.opencode_usage,
-                        cx,
-                        on_query_usage,
-                    ))
-                },
-            ),
         )
         .child(
             render_section_card_with_header(
@@ -3051,6 +3006,51 @@ pub fn render_models_panel<T: 'static>(
                 cx,
             ))
             .child(render_picker("deepseek", settings, inputs, cx, refresh, choose)),
+        )
+        .child(
+            render_section_card_with_header(
+                "models.opencode-go",
+                "OpenCode Go",
+                "填写订阅工作区的 API Key。使用 DeepSeek 时，请在 OpenCode 隐私设置中开启「允许使用托管在中国的模型」。",
+                Some(model_logo_badge("opencode-go", cx)),
+                Some(render_config_badge(
+                    configured_flags[2],
+                    if configured_flags[2] { "已配置" } else { "未配置" },
+                    cx,
+                )),
+                cx,
+            )
+            .child(
+                h_flex().gap_3().items_end()
+                    .child(render_labeled_input(
+                        "models.opencode-go.key",
+                        "API Key",
+                        "OpenCode Go API Key",
+                        &inputs.opencode_key,
+                        Some(InputContentType::Password),
+                        cx,
+                    ))
+                    .child(clear_key("opencode-go", settings.opencode_go.has_api_key))
+                    .child(render_labeled_input(
+                        "models.opencode-go.model",
+                        &format!("模型名（留空默认 {}）", settings.opencode_go.default_model("opencode-go")),
+                        "OpenCode Go 模型名",
+                        &inputs.opencode_model,
+                        None,
+                        cx,
+                    )),
+            )
+            .child(render_picker("opencode-go", settings, inputs, cx, refresh, choose))
+            .when(
+                configured_flags[2] && !inputs.provider_connection_dirty("opencode-go", settings, cx),
+                |card| {
+                    card.child(render_opencode_usage_panel(
+                        &inputs.opencode_usage,
+                        cx,
+                        on_query_usage,
+                    ))
+                },
+            ),
         )
         .child(
             render_section_card_with_header(

@@ -749,9 +749,9 @@ func TestPresentationModelsOrder(t *testing.T) {
 	}
 	ordered := presentationModels(models)
 	want := []string{
-		harness.ProviderOpenCodeGo,
 		harness.ProviderOpenAI,
 		harness.ProviderDeepSeek,
+		harness.ProviderOpenCodeGo,
 		harness.ProviderGemini,
 		harness.ProviderGrok,
 	}

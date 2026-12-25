@@ -754,20 +754,22 @@ mod tests {
     #[test]
     fn dirty_check_only_visits_active_modes() {
         let hidden_drafts = ["openaiOAuth", "googleAiStudio"];
+        assert_eq!(
+            active_model_sources(false, false),
+            ["openai", "deepseek", "opencode-go", "gemini", "grok"]
+        );
         assert!(
             !active_model_sources(false, false)
                 .into_iter()
                 .any(|source| hidden_drafts.contains(&source))
         );
-        assert!(
-            active_model_sources(true, false)
-                .into_iter()
-                .any(|source| hidden_drafts.contains(&source))
+        assert_eq!(
+            active_model_sources(true, false),
+            ["openaiOAuth", "deepseek", "opencode-go", "gemini", "grok"]
         );
-        assert!(
-            active_model_sources(false, true)
-                .into_iter()
-                .any(|source| hidden_drafts.contains(&source))
+        assert_eq!(
+            active_model_sources(false, true),
+            ["openai", "deepseek", "opencode-go", "googleAiStudio", "grok"]
         );
     }
 

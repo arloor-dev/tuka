@@ -8181,7 +8181,7 @@ impl TukaApp {
         let sources = self.model_sources();
         self.settings_inputs.models_dirty(
             &self.settings,
-            sources[1] == "openaiOAuth",
+            sources[0] == "openaiOAuth",
             sources[3] == "googleAiStudio",
             &self.keys_to_clear,
             cx,
@@ -8420,7 +8420,7 @@ impl TukaApp {
         }
         let sources = self.model_sources();
         let inputs = &self.settings_inputs;
-        let providers = ["opencode-go", "openai", "deepseek", "gemini", "grok"];
+        let providers = ["openai", "deepseek", "opencode-go", "gemini", "grok"];
         let available = std::array::from_fn::<_, 5, _>(|index| {
             let source = sources[index];
             let running = self
