@@ -166,15 +166,22 @@ func rejectsGatewayParameter(raw []byte, parameter string) bool {
 		return false
 	}
 	// FastAPI reports unknown top-level fields as a 422 validation error.
-	if len(body.Detail) == 1 {
-		d := body.Detail[0]
-		if d.Type != "extra_forbidden" || len(d.Loc) < 2 || d.Loc[0] != "body" {
-			return false
+	if len(body.Detail) > 0 {
+		for _, d := range body.Detail {
+			if d.Type != "extra_forbidden" || len(d.Loc) < 2 || d.Loc[0] != "body" {
+				continue
+			}
+			if parameter == "reasoning.summary" {
+				if len(d.Loc) == 3 && d.Loc[1] == "reasoning" && d.Loc[2] == "summary" {
+					return true
+				}
+				continue
+			}
+			if len(d.Loc) == 2 && d.Loc[1] == parameter {
+				return true
+			}
 		}
-		if parameter == "reasoning.summary" {
-			return len(d.Loc) == 3 && d.Loc[1] == "reasoning" && d.Loc[2] == "summary"
-		}
-		return len(d.Loc) == 2 && d.Loc[1] == parameter
+		return false
 	}
 	e := body.Error
 	message := strings.ToLower(e.Message)
@@ -185,19 +192,28 @@ func rejectsGatewayParameter(raw []byte, parameter string) bool {
 	switch param {
 	case parameter:
 		switch e.Code {
-		case "unsupported_parameter", "unknown_parameter", "unsupported_value", "invalid_value", "invalid_enum_value":
+		case "unsupported_parameter", "unknown_parameter", "unknown_field", "unsupported_value", "invalid_value", "invalid_enum_value":
 			return true
 		}
 	case "":
 		// Require the full parameter path. Avoid matching unrelated errors
 		// such as "unsupported values include ...".
-		if parameter == "reasoning.summary" {
+		switch parameter {
+		case "reasoning.summary":
 			if !strings.Contains(message, "reasoning.summary") {
 				return false
 			}
-		} else if !strings.Contains(message, "reasoning.encrypted_content") &&
-			!strings.Contains(message, "'include'") && !strings.Contains(message, `"include"`) &&
-			!strings.HasPrefix(message, "include ") && !strings.Contains(message, "parameter: include") {
+		case "prompt_cache_key":
+			if !strings.Contains(message, "prompt_cache_key") {
+				return false
+			}
+		case "include":
+			if !strings.Contains(message, "reasoning.encrypted_content") &&
+				!strings.Contains(message, "'include'") && !strings.Contains(message, `"include"`) &&
+				!strings.HasPrefix(message, "include ") && !strings.Contains(message, "parameter: include") {
+				return false
+			}
+		default:
 			return false
 		}
 	default:

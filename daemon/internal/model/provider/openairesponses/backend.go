@@ -116,6 +116,7 @@ func ThirdPartyResponsesProfile(connectionID string) ProviderProfile {
 	return ProviderProfile{
 		ID: connectionID, ThirdParty: true, DisplayName: "三方 Responses API",
 		ThinkingProvider: "openai", ThinkingReplay: "mixed_items", StrictToolSchema: tukamodel.Conditional,
+		SupportsPromptCacheKey: true,
 		SupportsEncryptedItems: true, ReplayReasoningText: true, ExposeReasoningText: true,
 		SupportsReasoningSummary: true, OrderedReplay: true, OmitReasoningStatusReplay: true,
 		OmitTemperature: true, SupportsStore: true, ForceStoreFalse: true, SystemAsDeveloper: true,
@@ -218,6 +219,7 @@ type Backend struct {
 	minimumThinking      sync.Map // model ID -> tukamodel.ThinkingLevel
 	omitEncryptedInclude sync.Map // model ID -> struct{}
 	omitReasoningSummary sync.Map // model ID -> struct{}
+	omitPromptCacheKey   sync.Map // model ID -> struct{}
 
 	cacheDiagMu         sync.Mutex
 	lastResponseByCache map[string]string
@@ -477,6 +479,11 @@ func (b *Backend) Stream(ctx context.Context, req tukamodel.Request) (tukamodel.
 					touch()
 					continue
 				}
+				if wire.PromptCacheKey.Value != "" && rejectsGatewayParameter(raw, "prompt_cache_key") {
+					b.omitPromptCacheKey.Store(req.Model, struct{}{})
+					touch()
+					continue
+				}
 			}
 			if !b.profile.ThirdParty && response.StatusCode == http.StatusBadRequest && b.profile.ThinkingProvider == "openai" &&
 				req.Thinking.Level == tukamodel.ThinkingOff && req.Thinking.AllowEnable {
@@ -631,7 +638,7 @@ func (b *Backend) toWireRequestContext(ctx context.Context, req tukamodel.Reques
 	if b.profile.SupportsStore {
 		wire.Store = openai.Bool(effectiveStore)
 	}
-	if req.PromptCacheKey != "" && b.profile.SupportsPromptCacheKey {
+	if _, omit := b.omitPromptCacheKey.Load(req.Model); !omit && req.PromptCacheKey != "" && b.profile.SupportsPromptCacheKey {
 		wire.PromptCacheKey = openai.String(req.PromptCacheKey)
 	}
 	if req.PromptCacheComparisonResponseID != "" && b.profile.SupportsPromptCacheDiagnostics {
