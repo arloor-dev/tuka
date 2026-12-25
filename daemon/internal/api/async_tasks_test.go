@@ -211,6 +211,60 @@ func TestAsyncReceiptAndIdleResume(t *testing.T) {
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
+
+	// The two automatic responses would be adjacent to the previous
+	// assistant responses if either fork path dropped the triggering data.
+	for _, child := range []string{"sqlite", "generic"} {
+		t.Run(child, func(t *testing.T) {
+			var sessions session.Service = svc.Sessions
+			if child == "generic" {
+				sessions = struct{ session.Service }{sessions}
+			}
+			fork, err := rt.ForkSession(ctx, sessions, "tuka", "owner", "test", child, "side", "fixture")
+			if err != nil || fork.ForkTurnCount != 1 {
+				t.Fatalf("fork: %+v, %v", fork, err)
+			}
+			history, err := s.storedSession(ctx, "owner", child)
+			if err != nil {
+				t.Fatal(err)
+			}
+			notices := 0
+			for e := range history.Events().All() {
+				if e.CustomMetadata["tuka_async_ack"] != nil || e.CustomMetadata["tuka_async_delivery"] != nil {
+					t.Fatal("fork inherited mailbox metadata")
+				}
+				if asynctask.Internal(e) {
+					notices++
+					if !isInternalEvent(e) || e.CustomMetadata["tasks"] != nil || e.CustomMetadata["checkpoint"] != nil {
+						t.Fatal("fork exposed a live notice")
+					}
+				}
+			}
+			if notices != 2 || len(m.Snapshot(s.asyncOwner("owner", child))) != 0 {
+				t.Fatal("expected two historical notices and no live tasks")
+			}
+			base := "sessions/" + child + "/async-tasks/" + views[0].ID
+			if request("GET", base+"/output", "").Code != 404 || request("POST", base+"/cancel", "").Code != 404 {
+				t.Fatal("fork can access parent's task")
+			}
+			w := request("POST", "run_sse", `{"sessionId":"`+child+`","message":"follow up","asyncTasksV1":true}`)
+			if w.Code != 200 || !strings.Contains(w.Body.String(), "event: done") {
+				t.Fatalf("child run: %s", w.Body.String())
+			}
+			count := 0
+			for i, msg := range b.last.Messages {
+				if strings.Contains(msg.Content, "Background tool data") {
+					count++
+					if msg.Role != "user" || i == 0 || i+1 >= len(b.last.Messages) || b.last.Messages[i-1].Role != "assistant" || b.last.Messages[i+1].Role != "assistant" {
+						t.Fatal("notice no longer separates model responses")
+					}
+				}
+			}
+			if count != 2 {
+				t.Fatalf("model received %d historical notices", count)
+			}
+		})
+	}
 }
 
 func TestAsyncQuestionSingleStop(t *testing.T) {

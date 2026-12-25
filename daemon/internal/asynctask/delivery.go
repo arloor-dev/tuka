@@ -48,8 +48,17 @@ func Stored(ctx context.Context, s session.Session, e *session.Event) {
 	if !input && e.Author != r.Owner.Agent {
 		return
 	}
+	// Called under the session writer lock. Ordinary model text and tool
+	// calls can't advance any task, so don't wait on another session's save.
+	if !input && !Internal(e) && e.CustomMetadata[ackKey] == nil && e.CustomMetadata[metadata] == nil &&
+		!slices.ContainsFunc(e.Content.Parts, func(p *genai.Part) bool {
+			return p != nil && p.FunctionResponse != nil &&
+				(p.FunctionResponse.Name == "await_task" || IsReceipt(p.FunctionResponse.Response))
+		}) {
+		return
+	}
 	m := r.M
-	m.mu.Lock()
+	m.lock("Stored")
 	defer m.mu.Unlock()
 	m.stored(r.Owner, e, input)
 }
@@ -110,7 +119,6 @@ func (m *Manager) stored(o Owner, e *session.Event, input bool) {
 			}
 			if slices.Contains(ids, n.ID) || slices.Contains(awaits, n.ID) {
 				n.Delivery = e.ID
-				n.Prepared = ""
 				dirty = true
 			}
 			if n.Delivery != "" && slices.Contains(ack, n.ID) {
@@ -133,14 +141,15 @@ func (m *Manager) Reconcile(o Owner, s session.Session) {
 	if s == nil || s.AppName() != o.App || s.UserID() != o.User || s.ID() != o.Session {
 		return
 	}
-	m.mu.Lock()
+	m.lock("Reconcile")
 	defer m.mu.Unlock()
 	m.reconcile(o, s)
 }
 func (m *Manager) reconcile(o Owner, s session.Session) {
-	first := lineage(s)
+	events := s.Events()
+	first := FirstInput(events)
 	keep := map[string]bool{}
-	for e := range s.Events().All() {
+	for e := range events.All() {
 		if e != nil && !e.Partial && e.ErrorCode == "" && e.Branch == o.Branch && e.IsolationScope == o.IsolationScope {
 			keep[e.ID] = true
 		}
@@ -155,7 +164,7 @@ func (m *Manager) reconcile(o Owner, s session.Session) {
 		}
 		t.retain(keep)
 	}
-	for e := range s.Events().All() {
+	for e := range events.All() {
 		if e != nil && keep[e.ID] && e.Content != nil && e.Author == o.Agent {
 			m.stored(o, e, false)
 		}
@@ -175,9 +184,6 @@ func (t *task) retain(keep map[string]bool) {
 	}
 	for i := range t.Notices {
 		n := &t.Notices[i]
-		if !keep[n.Prepared] {
-			n.Prepared = ""
-		}
 		if !keep[n.Delivery] {
 			n.Delivery = ""
 		}
@@ -211,7 +217,7 @@ func (r *Run) Peek(ic agent.InvocationContext, limit int) Batch {
 	}
 	m := r.M
 	r.history.refresh(ic.Session(), r.Owner)
-	m.mu.Lock()
+	m.lock("Peek")
 	defer m.mu.Unlock()
 	var list []*task
 	for _, t := range m.tasks {
@@ -237,7 +243,7 @@ func (r *Run) Peek(ic agent.InvocationContext, limit int) Batch {
 				snapshot = false
 				continue
 			}
-			n.Delivery, n.Prepared = "", ""
+			n.Delivery = ""
 			pending = append(pending, n)
 		}
 		if len(pending) == 0 && !snapshot || len(rows) >= limit {
@@ -304,23 +310,13 @@ func (r *Run) Append(ic agent.InvocationContext, b Batch) error {
 	e.IsolationScope = r.Owner.IsolationScope
 	e.Content = b.Content
 	e.CustomMetadata = map[string]any{metadata: b.ids, "checkpoint": b.mark, "tasks": b.tasks}
-	// Persist intent before crossing the independent ADK commit boundary.
-	// The event ID is the delivery ID. Stored advances only actual commits.
-	m.mu.Lock()
+	// The history event itself is the delivery record. Stored mirrors a
+	// successful commit; Reconcile repairs a crash between the two writes.
+	m.lock("Append")
 	for _, id := range b.tasks {
-		t := m.tasks[id]
-		if t == nil || t.Owner != r.Owner {
+		if t := m.tasks[id]; t == nil || t.Owner != r.Owner || t.Lineage != r.history.first {
 			m.mu.Unlock()
 			return ErrMissing
-		}
-		for i, n := range t.Notices {
-			if slices.Contains(b.ids, n.ID) {
-				t.Notices[i].Prepared = e.ID
-			}
-		}
-		if err := m.save(t); err != nil {
-			m.mu.Unlock()
-			return errors.New("async delivery preparation failed")
 		}
 	}
 	m.mu.Unlock()

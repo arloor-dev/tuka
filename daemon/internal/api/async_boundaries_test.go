@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"iter"
 	"net/http/httptest"
 	"net/url"
 	"os"
@@ -12,10 +13,12 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/agentapp"
 	"github.com/arloor/tuka/daemon/internal/asynctask"
+	"github.com/arloor/tuka/daemon/internal/contracts"
 	pm "github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
 	rt "github.com/arloor/tuka/daemon/internal/runtime"
@@ -85,6 +88,9 @@ func (b *boundaryBackend) Stream(ctx context.Context, req pm.Request) (pm.EventS
 	}
 	if b.calls != 3 {
 		return stream, err
+	}
+	if b.point == "failure" {
+		return nil, contracts.E(contracts.ErrUnavailable, "fixture unavailable", nil)
 	}
 	if b.point == "first-token" {
 		return func(yield func(pm.StreamEvent, error) bool) {
@@ -222,8 +228,56 @@ func checkDeliveryBoundary(t *testing.T, dir, point string, child bool) {
 	}
 }
 
+func TestAsyncForegroundWait(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		cleanup, deadline time.Duration
+		acquired          bool
+	}{
+		{"slow-cleanup", 11 * time.Second, 20 * time.Second, true},
+		{"request-cancelled", 11 * time.Second, time.Second, false},
+		{"stuck-run", 20 * time.Second, 30 * time.Second, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s := &Server{cfg: Config{Async: asynctask.New(nil, nil, nil)}}
+				o := s.asyncOwner("owner", "chat")
+				release, _ := s.turns.tryAcquire(o.User, o.Session)
+				bg, stop := context.WithCancel(t.Context())
+				defer stop()
+				run := &autoRun{cancel: stop, done: make(chan struct{})}
+				s.automatic = map[asynctask.Owner]*autoRun{o: run}
+				go func() {
+					<-bg.Done()
+					time.Sleep(tc.cleanup)
+					release()
+					close(run.done)
+				}()
+				ctx, cancel := context.WithTimeout(t.Context(), tc.deadline)
+				defer cancel()
+				end, ok := s.acquireForeground(ctx, o.User, o.Session)
+				if ok != tc.acquired {
+					t.Fatalf("acquired=%t", ok)
+				}
+				if ok {
+					if s.inputs[o] != 1 {
+						t.Fatal("wake not blocked")
+					}
+					end()
+				} else if _, free := s.turns.tryAcquire(o.User, o.Session); free {
+					t.Fatal("released automatic run before cleanup")
+				}
+				if len(s.inputs) != 0 {
+					t.Fatal("foreground reservation leaked")
+				}
+				<-run.done
+			})
+		})
+	}
+}
+
 func TestAsyncSessionBoundaries(t *testing.T) {
-	for _, mode := range []string{"foreground", "archive", "rollback", "delete", "switch-provider", "cross-client", "browser_agent", "computer_agent"} {
+	for _, mode := range []string{"foreground", "delete-resume", "failure", "error-event", "deadline", "archive", "rollback", "delete", "switch-provider", "cross-client", "browser_agent", "computer_agent"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
 			defer cancel()
@@ -279,19 +333,20 @@ func TestAsyncSessionBoundaries(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			b := &boundaryBackend{tool: toolName, metadataLoopBackend: metadataLoopBackend{rounds: 1}, entered: make(chan struct{}), released: make(chan struct{})}
+			b := &boundaryBackend{point: mode, tool: toolName, metadataLoopBackend: metadataLoopBackend{rounds: 1}, entered: make(chan struct{}), released: make(chan struct{})}
 			a, err := agentapp.New(agentapp.Config{Model: &adkbridge.Bridge{Backend: b, DefaultModel: "fixture"}, Tools: []tool.Tool{inspect}})
 			if err != nil {
 				t.Fatal(err)
 			}
 			s := serverWithAgent(t, a, svc.Sessions, func(c *Config) {
 				c.Async = m
+				c.Events = NewEventHub()
 				c.SubagentRunDirs = []string{shots}
 				c.SessionCatalog = svc.Catalog
 				c.DefaultModel = "fixture"
 				c.WorkspaceDir = t.TempDir()
 			})
-			if mode == "foreground" {
+			if mode == "foreground" || mode == "delete-resume" {
 				stop, err := s.StartAsync(ctx)
 				if err != nil {
 					t.Fatal(err)
@@ -332,6 +387,20 @@ func TestAsyncSessionBoundaries(t *testing.T) {
 				t.Fatal("restart admitted with active task")
 			}
 			const path = "sessions/chat"
+			_, events := s.cfg.Events.subscribeWithScope(ScopeLocalAdmin, "owner")
+			finishEvent := func() map[string]any {
+				t.Helper()
+				for {
+					select {
+					case e := <-events:
+						if e.Type == "run_finished" && e.Payload["source"] == "async_task" {
+							return e.Payload
+						}
+					case <-ctx.Done():
+						t.Fatal("missing automatic finish")
+					}
+				}
+			}
 			switch mode {
 			case "rollback":
 				stored, err := s.storedSession(ctx, "owner", "chat")
@@ -345,14 +414,131 @@ func TestAsyncSessionBoundaries(t *testing.T) {
 				request("PATCH", path+"/navigation", `{"archived":true}`, 204)
 				request("PATCH", path+"/navigation", `{"archived":false}`, 204)
 				close(gate)
-			case "foreground":
+			case "foreground", "delete-resume":
 				close(gate)
 				wait(b.entered)
+				if mode == "delete-resume" {
+					request("DELETE", path, "", 204)
+					wait(b.released)
+					if len(m.Snapshot(o)) != 0 {
+						t.Fatal("deleted session kept tasks")
+					}
+					return
+				}
 				body := request("POST", "run_sse", `{"sessionId":"chat","message":"new intent","asyncTasksV1":true}`, 200)
 				wait(b.released)
+				if e := finishEvent(); e["status"] != "cancelled" || e["error"] != nil {
+					t.Fatalf("preemption reported as failure: %v", e)
+				}
 				if !strings.Contains(body, "done") || b.calls != 4 {
 					t.Fatalf("input lost: %s", body)
 				}
+			case "failure", "error-event", "deadline":
+				close(gate)
+				var due []asynctask.Wake
+				for len(due) == 0 && ctx.Err() == nil {
+					time.Sleep(20 * time.Millisecond)
+					due = m.Due()
+				}
+				if len(due) == 0 {
+					t.Fatal("missing wake")
+				}
+				wakeCtx, stop := context.WithTimeout(ctx, time.Second)
+				defer stop()
+				want := "unavailable"
+				if mode == "error-event" {
+					// ADK can yield an error event with no Go error. Keep the
+					// runner alive until we have checked the live cursor as well.
+					fake, err := agent.New(agent.Config{Name: o.Agent, Run: func(ic agent.InvocationContext) iter.Seq2[*session.Event, error] {
+						return func(yield func(*session.Event, error) bool) {
+							e := session.NewEvent(ic, ic.InvocationID())
+							e.Author, e.ErrorCode, e.ErrorMessage = o.Agent, "rate_limited", "fixture limit"
+							yield(e, nil)
+							close(b.entered)
+							select {
+							case <-b.released:
+							case <-ic.Done():
+							}
+						}
+					}})
+					if err != nil {
+						t.Fatal(err)
+					}
+					rr, err := runner.New(runner.Config{Agent: fake, AppName: o.App, SessionService: svc.Sessions})
+					if err != nil {
+						t.Fatal(err)
+					}
+					s.cfg.Runtimes["fixture"] = ModelRuntime{Runner: rr}
+					done := make(chan struct{})
+					go func() { defer close(done); s.resumeAsync(wakeCtx, stop, due[0]) }()
+					wait(b.entered)
+					var live struct {
+						Events []EventView `json:"events"`
+					}
+					for {
+						body := request("GET", path+"/run_events", "", 200)
+						if err := json.Unmarshal([]byte(body), &live); err != nil {
+							t.Fatal(err)
+						}
+						if len(live.Events) > 0 {
+							break
+						}
+						if wakeCtx.Err() != nil {
+							t.Fatal("missing live error event")
+						}
+						time.Sleep(time.Millisecond)
+					}
+					close(b.released)
+					wait(done)
+					if e := live.Events[0].Error; e == nil || e.Message != "fixture limit" {
+						t.Fatalf("unexpected live error: %v", e)
+					}
+					want = "rate_limited"
+				} else {
+					s.resumeAsync(wakeCtx, stop, due[0])
+				}
+				if mode == "deadline" {
+					want = "timeout"
+					wait(b.entered)
+					wait(b.released)
+				}
+				event := finishEvent()
+				view, ok := event["error"].(*ErrorView)
+				if !ok || event["status"] != "error" || view.Code != want || !view.Retryable || view.Message == "" {
+					t.Fatalf("bad error event: %v %+v", event, view)
+				}
+				for endpoint, field := range map[string]string{path: "lastRunError", path + "/run_events": "error"} {
+					body := request("GET", endpoint, "", 200)
+					var response map[string]json.RawMessage
+					var got ErrorView
+					if json.Unmarshal([]byte(body), &response) != nil || json.Unmarshal(response[field], &got) != nil || got != *view {
+						t.Fatalf("%s: missing recoverable error: %s", endpoint, body)
+					}
+				}
+				if mode == "error-event" {
+					if view.Message != "fixture limit" {
+						t.Fatal("error detail lost")
+					}
+					return
+				}
+				request("POST", "run_sse", `{"sessionId":"chat","message":"follow up","asyncTasksV1":true}`, 200)
+				history, err := s.storedSession(ctx, "owner", "chat")
+				if err != nil {
+					t.Fatal(err)
+				}
+				notices, acks := 0, 0
+				for e := range history.Events().All() {
+					if asynctask.Internal(e) {
+						notices++
+					}
+					if e.CustomMetadata["tuka_async_ack"] != nil {
+						acks++
+					}
+				}
+				if notices != 1 || acks != 1 || b.calls != 4 || s.runs.lastError("owner", "chat") != nil {
+					t.Fatalf("bad recovery: notices=%d acks=%d calls=%d", notices, acks, b.calls)
+				}
+				return
 			case "browser_agent", "computer_agent", "switch-provider":
 				close(gate)
 			case "cross-client":

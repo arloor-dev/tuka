@@ -626,8 +626,10 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 	}
 
 	app.terminals = terminal.NewManager(terminal.Options{Logger: logger})
+	tasks := asynctask.New(services.DB(), services.Sessions, eventHub.PublishAsyncTask)
+	tasks.Logger = logger
 	apiConfig := api.Config{
-		Async:               asynctask.New(services.DB(), services.Sessions, eventHub.PublishAsyncTask),
+		Async:               tasks,
 		Terminals:           app.terminals,
 		AllowRemoteTerminal: cfg.HTTP.RemoteAccess.AllowRemoteTerminal,
 		RestartEngine:       cfg.RestartEngine, EnvironmentOverrides: cfg.EnvironmentOverrides,

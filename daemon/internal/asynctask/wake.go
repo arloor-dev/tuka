@@ -25,7 +25,7 @@ func (t *task) pending() bool {
 	return false
 }
 func (m *Manager) Due() []Wake {
-	m.mu.Lock()
+	m.lock("Due")
 	defer m.mu.Unlock()
 	if m.frozen {
 		return nil
@@ -51,7 +51,7 @@ func (m *Manager) Due() []Wake {
 	return out
 }
 func (m *Manager) eligible(o Owner, event string, ids []string) bool {
-	m.mu.Lock()
+	m.lock("eligible")
 	defer m.mu.Unlock()
 	for _, t := range m.pending {
 		if t.Owner == o && t.UserEvent == event && t.pending() {
@@ -65,7 +65,7 @@ func (m *Manager) eligible(o Owner, event string, ids []string) bool {
 	return false
 }
 func (m *Manager) Claim(w Wake) bool {
-	m.mu.Lock()
+	m.lock("Claim")
 	defer m.mu.Unlock()
 	if m.frozen {
 		return false
@@ -87,7 +87,7 @@ func (m *Manager) Claim(w Wake) bool {
 	return found
 }
 func (m *Manager) Passive(o Owner, event string) {
-	m.mu.Lock()
+	m.lock("Passive")
 	defer m.mu.Unlock()
 	for _, t := range m.tasks {
 		if t.Owner == o && (event == "" || t.UserEvent == event) {

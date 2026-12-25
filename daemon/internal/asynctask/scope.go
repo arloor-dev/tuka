@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 
 	"google.golang.org/adk/v2/agent"
@@ -18,8 +20,10 @@ import (
 func userInput(e *session.Event) bool {
 	return e != nil && !e.Partial && e.Author == "user" && e.Branch == "" && e.IsolationScope == "" && e.Actions.Compaction == nil && !strings.HasPrefix(e.InvocationID, "metadata-") && e.Content != nil && len(e.Content.Parts) > 0 && e.Content.Parts[0] != nil && e.Content.Parts[0].FunctionResponse == nil
 }
-func lineage(s session.Session) string {
-	for e := range s.Events().All() {
+
+// FirstInput identifies the history lineage from a single event snapshot.
+func FirstInput(events session.Events) string {
+	for e := range events.All() {
 		if userInput(e) {
 			return e.ID
 		}
@@ -29,6 +33,40 @@ func lineage(s session.Session) string {
 func (o Owner) marker(first string) string {
 	raw, _ := json.Marshal(o)
 	return fmt.Sprintf("%x", sha256.Sum256(append(raw, first...)))
+}
+
+// ForkEvent preserves the model-visible history, not the parent's mailbox.
+// Unchanged events are returned by reference for the SQLite bulk copy. Never
+// rebind content that wasn't visible in the original owner and lineage.
+func ForkEvent(parent session.Session, childID, first string, e *session.Event) *session.Event {
+	if e == nil || !Internal(e) && e.CustomMetadata[ackKey] == nil {
+		return e
+	}
+	copy := *e
+	copy.CustomMetadata = maps.Clone(e.CustomMetadata)
+	delete(copy.CustomMetadata, ackKey)
+	if Internal(e) {
+		if e.Content == nil || len(e.Content.Parts) == 0 || e.Content.Parts[0] == nil {
+			return nil
+		}
+		owner := Owner{parent.AppName(), parent.UserID(), parent.ID(), e.Author, e.Branch, e.IsolationScope}
+		part := *e.Content.Parts[0]
+		if part.PartMetadata[metadata] != owner.marker(first) {
+			return nil
+		}
+		// Keep the visibility fence for delegated agents in the child.
+		owner.Session = childID
+		part.PartMetadata = maps.Clone(part.PartMetadata)
+		part.PartMetadata[metadata] = owner.marker(first)
+		content := *e.Content
+		content.Parts = slices.Clone(content.Parts)
+		content.Parts[0] = &part
+		copy.Content = &content
+		delete(copy.CustomMetadata, metadata)
+		delete(copy.CustomMetadata, "tasks")
+		delete(copy.CustomMetadata, "checkpoint")
+	}
+	return &copy
 }
 
 // Updated only by the main model while holding the session run reservation.
@@ -90,7 +128,7 @@ func VisibleContents(ctx context.Context, contents []*genai.Content) []*genai.Co
 					if ic, ok := ctx.(agent.InvocationContext); ok && ic.Agent() != nil && ic.Session() != nil {
 						s := ic.Session()
 						o := Owner{s.AppName(), s.UserID(), s.ID(), ic.Agent().Name(), ic.Branch(), ic.IsolationScope()}
-						marker = o.marker(lineage(s))
+						marker = o.marker(FirstInput(s.Events()))
 					} else if r := Current(ctx); r != nil {
 						marker = r.Owner.marker(r.history.first)
 					}

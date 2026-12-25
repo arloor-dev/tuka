@@ -1346,7 +1346,7 @@ func (s *Server) deleteSession(w http.ResponseWriter, request *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "会话不存在")
 		return
 	}
-	release, acquired := s.turns.tryAcquire(userID, sessionID)
+	release, acquired := s.acquireForeground(request.Context(), userID, sessionID)
 	if !acquired {
 		writeError(w, http.StatusConflict, "session_busy", "会话正在处理另一项请求")
 		return
@@ -1643,7 +1643,7 @@ func (s *Server) cancelRun(w http.ResponseWriter, request *http.Request) {
 // closeInterruptedToolCalls must run while this request holds the session's run
 // reservation. Failure only leaves ADK to drop the open calls per prompt.
 func (s *Server) closeInterruptedToolCalls(ctx context.Context, userID, sessionID string) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), interruptedToolCleanupTimeout)
 	defer cancel()
 	closed, err := tukaruntime.CloseInterruptedToolCalls(ctx, s.cfg.Sessions, s.cfg.AppName, userID, sessionID)
 	if err != nil {
@@ -1744,10 +1744,7 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 		}
 	}
 	defer publishFinish()
-	if s.cfg.Async != nil {
-		defer s.foreground(request.Context(), s.asyncOwner(userID, sessionID))()
-	}
-	release, acquired := s.turns.tryAcquire(userID, sessionID)
+	release, acquired := s.acquireForeground(request.Context(), userID, sessionID)
 	if !acquired {
 		writeError(w, http.StatusConflict, "session_busy", "会话正在处理另一条消息")
 		return
@@ -2578,13 +2575,17 @@ func finalAnswerText(content *genai.Content) string {
 }
 
 func classifyError(err error) ErrorView {
+	return classifyRunError(err, defaultMainTurnMaxLLMCalls)
+}
+
+func classifyRunError(err error, maxCalls int) ErrorView {
 	view := ErrorView{Code: "internal", Message: "Agent 运行失败"}
 	if errors.Is(err, context.DeadlineExceeded) {
 		view.Code, view.Message, view.Retryable = "timeout", "模型响应超时，请稍后重试。", true
 	} else if errors.Is(err, context.Canceled) {
 		view.Code, view.Message = "cancelled", "请求已取消。"
 	} else if isMaxLLMCallsError(err) {
-		view.Code, view.Message = string(contracts.ErrBudgetExceeded), fmt.Sprintf("本轮对话已达到单轮最多 %d 次模型调用上限，请继续发送消息以接着执行。", defaultMainTurnMaxLLMCalls)
+		view.Code, view.Message = string(contracts.ErrBudgetExceeded), fmt.Sprintf("本轮对话已达到单轮最多 %d 次模型调用上限，请继续发送消息以接着执行。", maxCalls)
 	} else if err != nil {
 		code := contracts.CodeOf(err)
 		if code != contracts.ErrInternal {

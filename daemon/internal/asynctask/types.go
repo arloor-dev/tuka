@@ -58,7 +58,6 @@ type Notice struct {
 	ID       string `json:"id"`
 	Kind     string `json:"kind"`
 	Match    *Hit   `json:"match,omitempty"`
-	Prepared string `json:"prepared,omitempty"`
 	AckEvent string `json:"ackEvent,omitempty"`
 	Delivery string `json:"delivery,omitempty"`
 	Ack      bool   `json:"acked,omitempty"`

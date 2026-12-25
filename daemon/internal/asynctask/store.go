@@ -6,7 +6,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"log/slog"
 	"slices"
 	"time"
 
@@ -22,10 +21,20 @@ func Migrate(ctx context.Context, db *sql.DB) error {
  CREATE INDEX IF NOT EXISTS async_finished ON tuka_async_tasks(finished)`)
 	return err
 }
-func (m *Manager) save(t *task) error {
+func (m *Manager) save(t *task) (err error) {
 	if m.db == nil {
 		return nil
 	}
+	started := time.Now()
+	attempts := 0
+	defer func() {
+		elapsed := time.Since(started)
+		if err != nil {
+			m.Logger.Error("async task persistence failed", "task_id", t.ID, "attempts", attempts, "elapsed_ms", elapsed.Milliseconds())
+		} else if elapsed >= slowTaskOperation {
+			m.Logger.Warn("slow_async_save", "task_id", t.ID, "attempts", attempts, "elapsed_ms", elapsed.Milliseconds())
+		}
+	}()
 	rec := t.record
 	if !rec.Background {
 		rec.Export = nil
@@ -38,18 +47,18 @@ func (m *Manager) save(t *task) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	for range 3 {
+		attempts++
 		_, err = m.db.ExecContext(ctx, `INSERT INTO tuka_async_tasks VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET finished=excluded.finished,body=excluded.body`, t.ID, string(o), t.Anchor, t.CallID, t.Finished, data)
-		if err == nil {
-			return nil
+		if err == nil || ctx.Err() != nil {
+			break
 		}
 	}
-	slog.Error("async task persistence failed", "task_id", t.ID)
 	return err
 }
 
 // Recover is only called after acquiring the instance's dispatcher lease.
 func (m *Manager) Recover(ctx context.Context) error {
-	m.mu.Lock()
+	m.lock("Recover")
 	defer m.mu.Unlock()
 	if m.ready {
 		return nil
@@ -194,7 +203,7 @@ func (m *Manager) prune() {
 	}
 }
 func (m *Manager) Freeze() bool {
-	m.mu.Lock()
+	m.lock("Freeze")
 	defer m.mu.Unlock()
 	for _, t := range m.tasks {
 		if t.active() {
@@ -204,9 +213,9 @@ func (m *Manager) Freeze() bool {
 	m.frozen = true
 	return true
 }
-func (m *Manager) Thaw() { m.mu.Lock(); defer m.mu.Unlock(); m.frozen = false }
+func (m *Manager) Thaw() { m.lock("Thaw"); defer m.mu.Unlock(); m.frozen = false }
 func (m *Manager) Close(ctx context.Context) {
-	m.mu.Lock()
+	m.lock("Close")
 	m.frozen = true
 	for _, t := range m.tasks {
 		if t.active() && t.StopReason == "" {
@@ -224,7 +233,7 @@ func (m *Manager) Close(ctx context.Context) {
 }
 func (r *Run) Finish(stopped bool) {
 	m := r.M
-	m.mu.Lock()
+	m.lock("Finish")
 	defer m.mu.Unlock()
 	for _, t := range m.tasks {
 		if t.Owner != r.Owner {
@@ -255,7 +264,7 @@ func (r *Run) Finish(stopped bool) {
 func (m *Manager) Retire(ctx context.Context, o Owner, keep map[string]bool, remove bool) error {
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	m.mu.Lock()
+	m.lock("Retire")
 	defer m.mu.Unlock()
 	var retiring []*task
 	for _, t := range m.tasks {
@@ -280,11 +289,11 @@ func (m *Manager) Retire(ctx context.Context, o Owner, keep map[string]bool, rem
 			m.mu.Unlock()
 			select {
 			case <-ctx.Done():
-				m.mu.Lock()
+				m.lock("Retire")
 				return errors.New("task cleanup incomplete")
 			case <-t.done:
 			}
-			m.mu.Lock()
+			m.lock("Retire")
 		}
 		if remove {
 			if err := m.remove(t); err != nil {

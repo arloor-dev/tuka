@@ -1,12 +1,16 @@
 package asynctask
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -14,6 +18,59 @@ import (
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/genai"
 )
+
+func TestAsyncSlowWriterDiagnostics(t *testing.T) {
+	db, err := sql.Open("sqlite3", filepath.Join(t.TempDir(), "tasks.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if err := Migrate(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
+	m := New(db, nil, nil)
+	var logs bytes.Buffer
+	m.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+	conn, err := db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	owner := Owner{Session: "first"}
+	_, r := m.Bind(t.Context(), owner, Origin{}, true, false)
+	m.tasks["test"] = &task{record: record{Owner: owner, RunID: r.ID, Receipt: "receipt",
+		View: View{ID: "test", Finished: time.Now().UnixMilli(), Status: "succeeded", Command: "private command"}}}
+	done := make(chan struct{})
+	go func() { r.Finish(true); close(done) }()
+	deadline := time.Now().Add(time.Second)
+	for db.Stats().WaitCount == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("task writer did not wait for the connection")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	time.AfterFunc(slowTaskOperation+50*time.Millisecond, func() { _ = conn.Close() })
+	m.Snapshot(Owner{Session: "other"})
+	<-done
+	output := logs.String()
+	if !strings.Contains(output, "slow_async_save") || !strings.Contains(output, "slow_async_lock_wait") ||
+		!strings.Contains(output, "operation=Snapshot") || strings.Contains(output, "private command") {
+		t.Fatalf("unexpected diagnostics: %s", output)
+	}
+}
+
+func TestAsyncLegacyPreparationIsNotDelivery(t *testing.T) {
+	var n Notice
+	if err := json.Unmarshal([]byte(`{"id":"n","kind":"terminal","prepared":"old-intent"}`), &n); err != nil {
+		t.Fatal(err)
+	}
+	task := &task{record: record{Notices: []Notice{n}, Background: true, Receipt: "receipt"}}
+	data, err := json.Marshal(n)
+	if err != nil || !task.pending() || bytes.Contains(data, []byte("prepared")) {
+		t.Fatalf("legacy intent consumed or persisted: %s %v", data, err)
+	}
+}
 
 // A real subprocess exits without closing the DB or running worker cleanup.
 // No PID or frozen input is needed to recover; even a committed receipt cannot

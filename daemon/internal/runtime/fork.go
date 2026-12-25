@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/arloor/tuka/daemon/internal/asynctask"
 	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
 	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
 	"google.golang.org/adk/v2/session"
@@ -86,6 +87,7 @@ func (s *serializedSessionService) ForkSession(ctx context.Context, app, user, p
 			return ForkResult{}, err
 		}
 		colList := strings.Join(cols, ", ")
+		first := asynctask.FirstInput(events)
 		for start := 0; start < cut; start += 256 {
 			end := min(start+256, cut)
 			args := make([]any, 4, 4+end-start)
@@ -93,9 +95,16 @@ func (s *serializedSessionService) ForkSession(ctx context.Context, app, user, p
 			args[1] = app
 			args[2] = user
 			args[3] = parentSessionID
+			var detached []*session.Event
 			for i := start; i < end; i++ {
-				if !strings.HasPrefix(events.At(i).InvocationID, "metadata-async-") {
-					args = append(args, events.At(i).ID)
+				original := events.At(i)
+				ev := asynctask.ForkEvent(parent, newSessionID, first, original)
+				if ev == nil {
+					continue
+				}
+				args = append(args, ev.ID)
+				if ev != original {
+					detached = append(detached, ev)
 				}
 			}
 			if len(args) == 4 {
@@ -106,6 +115,25 @@ func (s *serializedSessionService) ForkSession(ctx context.Context, app, user, p
 				strings.Repeat(",?", len(args)-5) + `)`
 			if _, err := tx.ExecContext(ctx, stmt, args...); err != nil {
 				return ForkResult{}, fmt.Errorf("clone forked events: %w", err)
+			}
+			// Patch only the child rows inside the clone transaction. An ACK
+			// on a model response must not re-encode its signed content.
+			for _, ev := range detached {
+				meta, err := json.Marshal(ev.CustomMetadata)
+				if err != nil {
+					return ForkResult{}, err
+				}
+				var content []byte
+				if asynctask.Internal(ev) {
+					content, err = json.Marshal(ev.Content)
+					if err != nil {
+						return ForkResult{}, err
+					}
+				}
+				if _, err := tx.ExecContext(ctx, `UPDATE events SET custom_metadata=?, content=COALESCE(?,content)
+					WHERE app_name=? AND user_id=? AND session_id=? AND id=?`, meta, content, app, user, newSessionID, ev.ID); err != nil {
+					return ForkResult{}, fmt.Errorf("detach forked async history: %w", err)
+				}
 			}
 		}
 		if err := cloneCommittedArtifactsTx(ctx, tx, app, user, parentSessionID, newSessionID); err != nil {
@@ -156,12 +184,10 @@ func forkGenericSession(ctx context.Context, sessions session.Service, app, user
 		return ForkResult{}, err
 	}
 	child := created.Session
+	first := asynctask.FirstInput(events)
 	for i := 0; i < cut; i++ {
-		ev := events.At(i)
+		ev := asynctask.ForkEvent(parent, newSessionID, first, events.At(i))
 		if ev == nil {
-			continue
-		}
-		if strings.HasPrefix(ev.InvocationID, "metadata-async-") {
 			continue
 		}
 		cloned := *ev

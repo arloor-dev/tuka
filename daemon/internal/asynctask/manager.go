@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"sync"
 	"time"
@@ -18,6 +19,7 @@ import (
 )
 
 type Manager struct {
+	Logger        *slog.Logger
 	mu            sync.Mutex
 	db            *sql.DB
 	sessions      session.Service
@@ -31,8 +33,19 @@ type Manager struct {
 }
 
 func New(db *sql.DB, sessions session.Service, publish func(string, string, View)) *Manager {
-	return &Manager{db: db, sessions: sessions, tasks: map[string]*task{}, pending: map[string]*task{}, signals: map[Owner]chan struct{}{}, publish: publish}
+	return &Manager{Logger: slog.Default(), db: db, sessions: sessions, tasks: map[string]*task{}, pending: map[string]*task{}, signals: map[Owner]chan struct{}{}, publish: publish}
 }
+
+const slowTaskOperation = 250 * time.Millisecond
+
+func (m *Manager) lock(operation string) {
+	started := time.Now()
+	m.mu.Lock()
+	if elapsed := time.Since(started); elapsed >= slowTaskOperation {
+		m.Logger.Warn("slow_async_lock_wait", "operation", operation, "elapsed_ms", elapsed.Milliseconds())
+	}
+}
+
 func (m *Manager) signal(o Owner) chan struct{} {
 	if m.signals[o] == nil {
 		m.signals[o] = make(chan struct{})
@@ -107,12 +120,12 @@ func Start(c agent.Context, tool string, input any, yield int, sub *Subscription
 	if tool == "shell" {
 		_ = json.Unmarshal(raw, &shellMeta)
 	}
-	rec := record{View: View{ID: uuid.NewString(), SessionID: r.Owner.Session, InvocationID: c.InvocationID(), CallID: c.FunctionCallID(), Tool: tool, Started: time.Now().UnixMilli(), Status: "reserved", Command: clip(shellMeta.Command, 8192), WorkingDirectory: clip(shellMeta.WorkingDirectory, 512)}, Owner: r.Owner, Lineage: lineage(c.WithICDelta(nil).Session()), Origin: r.Origin, UserEvent: user, Anchor: event, Fingerprint: fmt.Sprintf("%x", sha256.Sum256(raw)), RunID: r.ID, Wakes: r.Wakes, Background: yield == 0}
+	rec := record{View: View{ID: uuid.NewString(), SessionID: r.Owner.Session, InvocationID: c.InvocationID(), CallID: c.FunctionCallID(), Tool: tool, Started: time.Now().UnixMilli(), Status: "reserved", Command: clip(shellMeta.Command, 8192), WorkingDirectory: clip(shellMeta.WorkingDirectory, 512)}, Owner: r.Owner, Lineage: FirstInput(c.WithICDelta(nil).Session().Events()), Origin: r.Origin, UserEvent: user, Anchor: event, Fingerprint: fmt.Sprintf("%x", sha256.Sum256(raw)), RunID: r.ID, Wakes: r.Wakes, Background: yield == 0}
 	return r.M.start(c, rec, time.Duration(yield)*time.Millisecond, sub, execute)
 }
 func (m *Manager) start(parent context.Context, rec record, wait time.Duration, sub *Subscription, execute Execute) (map[string]any, error) {
 	deadline := time.Now().Add(wait)
-	m.mu.Lock()
+	m.lock("start")
 	defer m.mu.Unlock()
 	if rec.Origin.Remote {
 		if rec.Origin.Revoked == nil {
@@ -194,7 +207,7 @@ func (m *Manager) start(parent context.Context, rec record, wait time.Duration, 
 			select {
 			case <-ctx.Done():
 			case <-ch:
-				m.mu.Lock()
+				m.lock("start")
 				if t.active() {
 					t.StopReason = "permission_revoked"
 				}
@@ -214,7 +227,7 @@ func (m *Manager) start(parent context.Context, rec record, wait time.Duration, 
 		case <-timer.C:
 		case <-parent.Done():
 		}
-		m.mu.Lock()
+		m.lock("start")
 	}
 	if parent.Err() != nil && !t.Background && t.active() {
 		t.StopReason = "unconfirmed_receipt"
@@ -235,7 +248,7 @@ func (m *Manager) start(parent context.Context, rec record, wait time.Duration, 
 func (m *Manager) worker(ctx context.Context, t *task, c *Capture, execute Execute) {
 	defer m.jobs.Done()
 	defer t.cancel()
-	m.mu.Lock()
+	m.lock("worker")
 	if ctx.Err() == nil {
 		t.Status = "queued"
 		_ = m.commit(t)
@@ -266,7 +279,7 @@ func (m *Manager) worker(ctx context.Context, t *task, c *Capture, execute Execu
 		case <-tick.C:
 		case <-c.signal:
 		}
-		m.mu.Lock()
+		m.lock("worker")
 		c.mu.Lock()
 		dirty := c.dirty
 		c.dirty = false
@@ -355,7 +368,7 @@ func (m *Manager) worker(ctx context.Context, t *task, c *Capture, execute Execu
 	}
 }
 func (m *Manager) Snapshot(o Owner) []View {
-	m.mu.Lock()
+	m.lock("Snapshot")
 	defer m.mu.Unlock()
 	out := []View{}
 	for _, t := range m.tasks {
@@ -375,7 +388,7 @@ func (m *Manager) Snapshot(o Owner) []View {
 	return out
 }
 func (m *Manager) Output(o Owner, id, stream string, cursor *int64, limit int) (map[string]any, error) {
-	m.mu.Lock()
+	m.lock("Output")
 	defer m.mu.Unlock()
 	t := m.tasks[id]
 	if t == nil || t.Owner != o || !t.Background {
@@ -384,7 +397,7 @@ func (m *Manager) Output(o Owner, id, stream string, cursor *int64, limit int) (
 	return t.output(stream, cursor, limit)
 }
 func (m *Manager) Cancel(o Owner, id string) (View, error) {
-	m.mu.Lock()
+	m.lock("Cancel")
 	defer m.mu.Unlock()
 	t := m.tasks[id]
 	if t == nil || t.Owner != o || !t.Background {
@@ -420,7 +433,7 @@ func (r *Run) Wait(ctx context.Context, ids []string, all bool, timeout time.Dur
 	defer deadline.Stop()
 	expired := false
 	for {
-		m.mu.Lock()
+		m.lock("Wait")
 		views := []View{}
 		notices := []string{}
 		finished := 0

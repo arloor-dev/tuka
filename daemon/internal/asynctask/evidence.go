@@ -91,7 +91,7 @@ func (m *Manager) EvidencePath(o Owner, ref string) (string, error) {
 	if len(parts) != 3 || parts[0] != o.Session {
 		return "", ErrMissing
 	}
-	m.mu.Lock()
+	m.lock("EvidencePath")
 	t := m.tasks[parts[1]]
 	path := ""
 	if t != nil && t.Owner == o && t.Background && !t.Expired {

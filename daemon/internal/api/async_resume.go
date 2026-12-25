@@ -1,6 +1,7 @@
 package api
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"slices"
@@ -8,6 +9,7 @@ import (
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/asynctask"
+	"github.com/arloor/tuka/daemon/internal/contracts"
 	"github.com/arloor/tuka/daemon/internal/hitl"
 	"github.com/arloor/tuka/daemon/internal/mcpclient"
 	"github.com/arloor/tuka/daemon/internal/model"
@@ -22,7 +24,18 @@ type autoRun struct {
 	done   chan struct{}
 }
 
-func (s *Server) foreground(ctx context.Context, o asynctask.Owner) func() {
+const interruptedToolCleanupTimeout = 10 * time.Second
+
+// Block new wakes until the foreground turn releases its reservation. Only
+// preempt automatic runs; another foreground request still conflicts immediately.
+func (s *Server) acquireForeground(ctx context.Context, user, id string) (func(), bool) {
+	if ctx.Err() != nil {
+		return nil, false
+	}
+	if s.cfg.Async == nil {
+		return s.turns.tryAcquire(user, id)
+	}
+	o := s.asyncOwner(user, id)
 	s.autoMu.Lock()
 	if s.inputs == nil {
 		s.inputs = map[asynctask.Owner]int{}
@@ -30,15 +43,7 @@ func (s *Server) foreground(ctx context.Context, o asynctask.Owner) func() {
 	s.inputs[o]++
 	run := s.automatic[o]
 	s.autoMu.Unlock()
-	if run != nil {
-		run.cancel()
-		select {
-		case <-ctx.Done():
-		case <-run.done:
-		case <-time.After(5 * time.Second):
-		}
-	}
-	return func() {
+	leave := func() {
 		s.autoMu.Lock()
 		defer s.autoMu.Unlock()
 		s.inputs[o]--
@@ -46,6 +51,25 @@ func (s *Server) foreground(ctx context.Context, o asynctask.Owner) func() {
 			delete(s.inputs, o)
 		}
 	}
+	if run != nil {
+		run.cancel()
+		// Allow the runner to drain in addition to the detached cleanup write.
+		wait, cancel := context.WithTimeout(ctx, interruptedToolCleanupTimeout+5*time.Second)
+		defer cancel()
+		select {
+		case <-run.done:
+		case <-wait.Done():
+			leave()
+			return nil, false
+		}
+	}
+	if ctx.Err() == nil {
+		if release, ok := s.turns.tryAcquire(user, id); ok {
+			return func() { release(); leave() }, true
+		}
+	}
+	leave()
+	return nil, false
 }
 func (s *Server) dispatchAsync(ctx context.Context) {
 	tick := time.NewTicker(500 * time.Millisecond)
@@ -101,6 +125,7 @@ func (s *Server) resumeAsync(ctx context.Context, cancel context.CancelFunc, w a
 	if !ok {
 		return
 	}
+	unlock = sync.OnceFunc(unlock)
 	defer unlock()
 	if blocked, err := s.cfg.Questions.Blocked(ctx, user, id); err != nil || blocked {
 		return
@@ -200,43 +225,76 @@ func (s *Server) resumeAsync(ctx context.Context, cancel context.CancelFunc, w a
 	r.UserEvent = w.UserEvent
 	r.Wakes = w.Wakes + 1
 	observe, unregister := s.ObserveExternalRun(user, id, cancel)
-	notify := func(name, status string) {
+	started := time.Now()
+	logger := s.cfg.Logger.With("session_id", id, "run_id", r.ID, "provider", origin.Provider, "wake", r.Wakes)
+	logger.InfoContext(ctx, "async_resume_started")
+	notify := func(name, status string, failure *ErrorView) {
 		if s.cfg.Events != nil {
 			payload := map[string]any{"sessionId": id, "source": "async_task", "runId": r.ID, "status": status}
+			if failure != nil {
+				payload["error"] = failure
+			}
 			if side := extractSideChatInfo(stored); side != nil {
 				payload["parentSessionId"] = side.ParentSessionID
 			}
 			s.cfg.Events.PublishForUser(user, name, payload)
 		}
 	}
-	notify("run_started", "running")
+	notify("run_started", "running", nil)
 	status := "completed"
-	for e, err := range mr.Runner.Run(ctx, user, id, nil, agent.RunConfig{StreamingMode: agent.StreamingModeSSE, MaxLLMCalls: min(32, defaultMainTurnMaxLLMCalls)}, runner.WithYieldUserMessage()) {
+	var failure *ErrorView
+	const maxCalls = min(32, defaultMainTurnMaxLLMCalls)
+	for e, err := range mr.Runner.Run(ctx, user, id, nil, agent.RunConfig{StreamingMode: agent.StreamingModeSSE, MaxLLMCalls: maxCalls}, runner.WithYieldUserMessage()) {
 		if errors.Is(err, asynctask.ErrNoPendingNotice) {
-			if status == "completed" {
-				status = "cancelled"
+			status = "cancelled"
+			continue
+		}
+		// Drain the iterator even after failure, retaining the first error.
+		if failure == nil {
+			if err != nil {
+				view := classifyRunError(err, maxCalls)
+				failure = &view
+			} else if e != nil && (e.ErrorCode != "" || e.ErrorMessage != "") {
+				code := cmp.Or(contracts.ErrorCode(e.ErrorCode), contracts.ErrInternal)
+				view := classifyError(contracts.E(code, e.ErrorMessage, nil))
+				view.Message = cmp.Or(e.ErrorMessage, view.Message)
+				failure = &view
+			} else if parked, parkErr := s.cfg.Questions.Park(ctx, user, id, e); parkErr != nil {
+				view := classifyError(parkErr)
+				failure = &view
+			} else if parked {
+				status = hitl.WaitingForUser
 			}
-			continue
-		}
-		if err != nil || e != nil && e.ErrorCode != "" {
-			status = "failed"
-			continue
-		}
-		if parked, err := s.cfg.Questions.Park(ctx, user, id, e); err != nil {
-			status = "failed"
-		} else if parked && status != "failed" {
-			status = "waiting_for_user"
 		}
 		observe(e)
 	}
-	if ctx.Err() != nil {
-		status = "cancelled"
+	if ctx.Err() == context.DeadlineExceeded {
+		view := classifyError(ctx.Err())
+		failure = &view
 	}
-	if status == "failed" || status == "cancelled" {
+	if ctx.Err() == context.Canceled || failure != nil && failure.Code == string(contracts.ErrCancelled) {
+		status = "cancelled"
+		failure = nil
+	} else if failure != nil {
+		status = "error"
+		s.runs.setLastError(user, id, *failure)
+	}
+	if failure != nil || status == "cancelled" {
 		passive()
 		s.closeInterruptedToolCalls(ctx, user, id)
 	}
 	r.Finish(ctx.Err() != nil)
 	unregister()
-	notify("run_finished", status)
+	// Make lastRunError readable immediately on receipt of run_finished.
+	// A pending answer must not resume before the pause has been published.
+	if status != hitl.WaitingForUser {
+		unlock()
+	}
+	logger = logger.With("status", status, "elapsed_ms", time.Since(started).Milliseconds())
+	if failure != nil {
+		logger.ErrorContext(ctx, "async_resume_finished", "error_code", failure.Code, "retryable", failure.Retryable, "message", failure.Message)
+	} else {
+		logger.InfoContext(ctx, "async_resume_finished")
+	}
+	notify("run_finished", status, failure)
 }
