@@ -217,6 +217,7 @@ import com.arloor.tuka.core.agent.ImageDimension
 import com.arloor.tuka.core.agent.ResolvedAgentAssetKind
 import com.arloor.tuka.core.agent.AgentPart
 import com.arloor.tuka.core.agent.AgentQuestionAnswer
+import com.arloor.tuka.core.agent.AsyncTaskView
 import com.arloor.tuka.core.agent.HostedToolKind
 import com.arloor.tuka.core.agent.TukaTarget
 import com.arloor.tuka.core.agent.agentHostedToolKind
@@ -269,7 +270,9 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.JsonPrimitive
 import kotlin.math.abs
 import java.io.File
@@ -532,10 +535,15 @@ fun AgentScreen(
     }
 
     val taskLabels = remember(uiState.activeTarget, uiState.activeSessionId) { mutableStateMapOf<String, String>() }
+    val knownTasks = remember(uiState.activeTarget, uiState.activeSessionId) { mutableStateMapOf<String, AsyncTaskView>() }
     var requestedBackgroundTaskId by remember(uiState.activeTarget, uiState.activeSessionId) { mutableStateOf<String?>(null) }
+    var requestedForegroundShell by remember(uiState.activeTarget, uiState.activeSessionId) { mutableStateOf<ForegroundShellRequest?>(null) }
+    var backgroundTaskCount by remember(uiState.activeTarget, uiState.activeSessionId) { mutableIntStateOf(0) }
     androidx.compose.runtime.CompositionLocalProvider(
         LocalTaskLabels provides taskLabels,
+        LocalKnownTasksById provides knownTasks,
         LocalOpenBackgroundTask provides { taskId -> requestedBackgroundTaskId = taskId },
+        LocalOpenForegroundShell provides { req -> requestedForegroundShell = req },
     ) {
     AgentChatContent(
         uiState = uiState,
@@ -555,6 +563,8 @@ fun AgentScreen(
                 }
             }
         },
+        backgroundTaskCount = backgroundTaskCount,
+        onOpenBackgroundTasks = { requestedBackgroundTaskId = OPEN_BACKGROUND_TASK_LIST },
         asyncCards = { showShots ->
             val sid = uiState.activeSessionId
             if (sid != null && uiState.capabilities?.features?.asyncTasksV1 == true) {
@@ -564,9 +574,13 @@ fun AgentScreen(
                         target = uiState.activeTarget,
                         sid = sid,
                         labels = taskLabels,
+                        knownTasks = knownTasks,
                         showShots = showShots,
                         requestedTaskId = requestedBackgroundTaskId,
                         onConsumeRequestedTask = { requestedBackgroundTaskId = null },
+                        foregroundShell = requestedForegroundShell,
+                        onConsumeForegroundShell = { requestedForegroundShell = null },
+                        onTaskCountChanged = { total, _ -> backgroundTaskCount = total },
                     )
                 }
             }
@@ -1228,6 +1242,8 @@ internal fun AgentChatContent(
     onStop: () -> Unit,
     codingSession: CodingSessionSource? = null,
     onStopBackgroundTask: (String) -> Unit = {},
+    backgroundTaskCount: Int = 0,
+    onOpenBackgroundTasks: (() -> Unit)? = null,
     asyncCards: @Composable ((List<ViewerImage>) -> Unit) -> Unit = {},
     onRollback: (AgentEvent, (Result<Unit>) -> Unit) -> Unit,
     onDismissError: () -> Unit,
@@ -1355,6 +1371,22 @@ internal fun AgentChatContent(
                 "按实施方案《${card.title}》(v${card.revision}, artifact_id: ${card.artifactId})开始执行。"
             } else {
                 "按实施方案《${card.title}》(v${card.revision})开始执行。"
+            }
+            val text = if (note.isEmpty()) targetRef else "$targetRef\n\n补充说明：$note"
+            if (onSend(text, null)) {
+                planMode = false
+                inputState.clearText()
+                readerKey = null
+            }
+        }
+    }
+    val executePlanWithCoding: (WorkCard) -> Unit = { card ->
+        if (reviewEnabled) {
+            val note = inputState.text.toString().trim()
+            val targetRef = if (card.artifactId.isNotEmpty()) {
+                "/coding 按实施方案《${card.title}》(v${card.revision}, artifact_id: ${card.artifactId})开始执行。"
+            } else {
+                "/coding 按实施方案《${card.title}》(v${card.revision})开始执行。"
             }
             val text = if (note.isEmpty()) targetRef else "$targetRef\n\n补充说明：$note"
             if (onSend(text, null)) {
@@ -1750,6 +1782,30 @@ internal fun AgentChatContent(
                         }
                         ConversationImageGallery(images, offsets)
                     }
+                    val currentToolExecutions by rememberUpdatedState(toolExecutions)
+                    val openSubagentByTaskId = remember {
+                        { targetTaskId: String ->
+                            val matched = currentToolExecutions.byCallLocation.values.firstOrNull { exec ->
+                                val toolName = exec.call?.name ?: exec.result?.name
+                                if (!isSubagentToolName(toolName)) return@firstOrNull false
+                                val resObj = exec.result?.result as? kotlinx.serialization.json.JsonObject
+                                val tid = (resObj?.get("task_id") as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull
+                                tid == targetTaskId
+                            }
+                            if (matched != null) {
+                                selectedSubagent = SelectedSubagentRef(
+                                    invocationId = matched.invocationId,
+                                    callId = matched.call?.callId ?: matched.result?.callId,
+                                    callLocation = matched.callLocation,
+                                    resultLocation = matched.resultLocation,
+                                    fallbackExecution = matched,
+                                )
+                            }
+                        }
+                    }
+                    androidx.compose.runtime.CompositionLocalProvider(
+                        LocalOpenSubagentByTaskId provides openSubagentByTaskId,
+                    ) {
                     LazyColumn(
                         state = listState,
                         modifier = Modifier.fillMaxSize().testTag("agent.timeline"),
@@ -1910,6 +1966,7 @@ internal fun AgentChatContent(
                             Spacer(modifier = Modifier.height(1.dp))
                         }
                     }
+                    }
                 }
             }
 
@@ -2063,6 +2120,7 @@ internal fun AgentChatContent(
                 draft = input.toString().trim(),
                 close = { readerKey = null },
                 execute = { executePlan(selectedWork) },
+                executeWithCoding = { executePlanWithCoding(selectedWork) },
                 revise = { revisePlan(selectedWork) },
             ) {
                 MarkdownText(selectedWork.markdown, markdownRenderer, uiState.activeTarget, uiState.activeSessionId)
@@ -2129,6 +2187,10 @@ internal fun AgentChatContent(
                         plan = planMode,
                         planEnabled = !uiState.conversationLoading && !rollbackBusy,
                         compactEnabled = compactEnabled,
+                        showBackgroundTasks = uiState.activeSessionId != null &&
+                            uiState.capabilities?.features?.asyncTasksV1 == true &&
+                            onOpenBackgroundTasks != null,
+                        backgroundTaskCount = backgroundTaskCount,
                         onCamera = onAttachCamera,
                         onPhotos = onAttachImage,
                         onFiles = onAttachFile,
@@ -2137,6 +2199,7 @@ internal fun AgentChatContent(
                             focusComposer = true
                         },
                         onCompact = onCompact,
+                        onOpenBackgroundTasks = { onOpenBackgroundTasks?.invoke() },
                     )
                 }
             },
@@ -2495,11 +2558,14 @@ private fun ComposerMenu(
     plan: Boolean,
     planEnabled: Boolean,
     compactEnabled: Boolean,
+    showBackgroundTasks: Boolean = false,
+    backgroundTaskCount: Int = 0,
     onCamera: () -> Unit,
     onPhotos: () -> Unit,
     onFiles: () -> Unit,
     onTogglePlan: () -> Unit,
     onCompact: () -> Unit,
+    onOpenBackgroundTasks: () -> Unit = {},
 ) {
     var expanded by remember { mutableStateOf(false) }
     val keyboard = LocalSoftwareKeyboardController.current
@@ -2523,7 +2589,7 @@ private fun ComposerMenu(
                 properties = PopupProperties(focusable = true),
             ) {
                 Column(
-                    modifier = Modifier.padding(bottom = 12.dp).width(188.dp)
+                    modifier = Modifier.padding(bottom = 12.dp).width(196.dp)
                         .heightIn(max = (LocalConfiguration.current.screenHeightDp * 0.55f).dp)
                         .shadow(10.dp, RoundedCornerShape(18.dp))
                         .background(Card)
@@ -2554,6 +2620,13 @@ private fun ComposerMenu(
                     ComposerMenuItem(Icons.Outlined.Compress, "压缩上下文", "agent.compact", compactEnabled) {
                         expanded = false
                         onCompact()
+                    }
+                    if (showBackgroundTasks) {
+                        val bgLabel = if (backgroundTaskCount > 0) "后台任务 ($backgroundTaskCount)" else "后台任务"
+                        ComposerMenuItem(Icons.Default.Terminal, bgLabel, "agent.background-tasks", true) {
+                            expanded = false
+                            onOpenBackgroundTasks()
+                        }
                     }
                 }
             }
@@ -3441,8 +3514,8 @@ internal fun buildToolExecutionIndex(
                 callLocation = execution.callLocation,
                 resultLocation = execution.resultLocation,
                 invocationId = execution.invocationId,
-                coding = if (execution.call?.name == "coding_agent" && sessionId != null) {
-                    codingProgress[SubagentProgressKey(sessionId, execution.invocationId.orEmpty(), execution.call?.callId.orEmpty())]
+                coding = if (isSubagentToolName(execution.call?.name ?: execution.result?.name) && sessionId != null) {
+                    codingProgress[SubagentProgressKey(sessionId, execution.invocationId.orEmpty(), (execution.call?.callId ?: execution.result?.callId).orEmpty())]
                 } else null,
             )
         },
@@ -3966,19 +4039,24 @@ internal fun ActivityGroupItem(
         }
 
         if (!expanded) {
-            // 折叠时仍保留非报错的子代理卡片与已回答的问答卡片，方便直接查看关键结果。
+            // 折叠时仍保留所有子代理卡片（含失败/中断态）与已回答的问答卡片，避免关键异常被隐藏。
             item.steps.forEach { step ->
                 if (step is ActivityStep.ToolCall) {
                     val toolName = step.execution.call?.name ?: step.execution.result?.name
                     val answered = parseAnsweredAskUser(step.execution)
                     if (answered != null) {
                         AskUserAnsweredCard(view = answered)
-                    } else if (isSubagentToolName(toolName) && !toolExecutionHasError(step.execution)) {
+                    } else if (isSubagentToolName(toolName)) {
                         RenderSubagent(step.execution)
                     }
                 }
             }
         } else {
+            val recentStepLimit = 5
+            val showAllKey = "${item.key}:all"
+            val showAllSteps = item.steps.size <= recentStepLimit + 1 || expandedSections[showAllKey] == true
+            val hiddenStepCount = if (showAllSteps) 0 else item.steps.size - recentStepLimit
+            val visibleSteps = if (showAllSteps) item.steps else item.steps.takeLast(recentStepLimit)
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -3994,7 +4072,31 @@ internal fun ActivityGroupItem(
                     .padding(start = 10.dp, top = 2.dp, bottom = 2.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                item.steps.forEach { step ->
+                if (hiddenStepCount > 0) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(CardVariant.copy(alpha = 0.6f))
+                            .clickable { expandedSections[showAllKey] = true }
+                            .padding(horizontal = 8.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = "展开更早 $hiddenStepCount 步（共 ${item.steps.size} 步）",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                            color = Primary,
+                        )
+                        Icon(
+                            imageVector = Icons.Default.KeyboardArrowDown,
+                            contentDescription = "展开更早步骤",
+                            tint = Primary,
+                            modifier = Modifier.size(14.dp),
+                        )
+                    }
+                }
+                visibleSteps.forEach { step ->
                     when (step) {
                         is ActivityStep.Thinking -> {
                             CompactThinkingStepRow(
@@ -4728,8 +4830,12 @@ private fun CompactThinkingStepRow(
     onToggle: () -> Unit,
 ) {
     val charCount = step.text?.length ?: 0
-    val label = when {
-        step.streaming -> "思考分析中…"
+    val preview = remember(step.text, expanded) {
+        if (expanded) "" else thinkingPreviewLine(step.text, maxChars = 48)
+    }
+    val prefixLabel = when {
+        step.streaming -> "思考中"
+        preview.isNotEmpty() -> "思考"
         charCount > 0 -> "思考过程 · $charCount 字"
         else -> "思考过程"
     }
@@ -4750,13 +4856,33 @@ private fun CompactThinkingStepRow(
                 modifier = Modifier.size(12.dp),
             )
             Text(
-                text = label,
-                style = MaterialTheme.typography.labelSmall,
-                color = TextSubtle,
+                text = prefixLabel,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontWeight = if (step.streaming) FontWeight.Medium else FontWeight.Normal,
+                ),
+                color = if (step.streaming) TextPrimary else TextSubtle,
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
             )
+            if (preview.isNotEmpty()) {
+                Text(
+                    text = preview,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextSubtle,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (charCount > 0) {
+                    Text(
+                        text = "$charCount 字",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextSubtle.copy(alpha = 0.8f),
+                        maxLines = 1,
+                    )
+                }
+            } else {
+                Spacer(modifier = Modifier.weight(1f))
+            }
             if (step.streaming) {
                 LiveDot()
             }
@@ -4794,7 +4920,12 @@ internal fun CompactToolCallStepRow(
     val taskId = backgroundTaskId(execution.result?.result)
     val taskLabel = taskId?.let { LocalTaskLabels.current[it] ?: "已提交后台" }
     val openBackgroundTask = LocalOpenBackgroundTask.current
-    val canOpenBackgroundOutput = taskId != null && rawName == "shell" && openBackgroundTask != null
+    val openForegroundShell = LocalOpenForegroundShell.current
+    val isShellTool = rawName == "shell" || rawName == "bash" || rawName == "bash_session"
+    val canOpenBackgroundOutput = taskId != null && isShellTool && openBackgroundTask != null
+    val canOpenForegroundOutput = taskId == null && isShellTool && openForegroundShell != null &&
+        !execution.invocationId.isNullOrBlank() &&
+        !(execution.call?.callId ?: execution.result?.callId).isNullOrBlank()
     val label = activityToolLabel(rawName, execution) + (taskId?.let { " · $taskLabel ${it.take(6)}" } ?: "")
     val preview = remember(execution.call?.args, execution.result) { toolCallPreview(execution, maxChars = 64) }
     val completed = execution.result != null
@@ -4895,6 +5026,45 @@ internal fun CompactToolCallStepRow(
                         .clickable { openBackgroundTask?.invoke(taskId!!) }
                         .padding(horizontal = 6.dp, vertical = 2.dp),
                 )
+            } else if (canOpenForegroundOutput) {
+                Text(
+                    text = if (inProgress) "实时" else "终端",
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                    color = Primary,
+                    maxLines = 1,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(PrimaryContainer.copy(alpha = 0.55f))
+                        .semantics { testTagsAsResourceId = true }
+                        .testTag("agent.tool.openForegroundShell")
+                        .clickable {
+                            val argsObj = execution.call?.args as? kotlinx.serialization.json.JsonObject
+                            val resObj = execution.result?.result as? kotlinx.serialization.json.JsonObject
+                            val cmd = (argsObj?.get("command") as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull
+                                ?: (argsObj?.get("cmd") as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull
+                                ?: ""
+                            val cwd = (argsObj?.get("working_directory") as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull ?: ""
+                            val exitCode = (resObj?.get("exit_code") as? kotlinx.serialization.json.JsonPrimitive)?.intOrNull
+                            val timedOut = (resObj?.get("timed_out") as? kotlinx.serialization.json.JsonPrimitive)?.booleanOrNull == true
+                            val stdout = (resObj?.get("stdout") as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull ?: ""
+                            val stderr = (resObj?.get("stderr") as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull ?: ""
+                            openForegroundShell?.invoke(
+                                ForegroundShellRequest(
+                                    invocationId = execution.invocationId.orEmpty(),
+                                    callId = (execution.call?.callId ?: execution.result?.callId).orEmpty(),
+                                    command = cmd.trim(),
+                                    workingDirectory = cwd.trim(),
+                                    completed = completed,
+                                    running = inProgress,
+                                    exitCode = exitCode,
+                                    timedOut = timedOut,
+                                    stdout = stdout,
+                                    stderr = stderr,
+                                ),
+                            )
+                        }
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                )
             }
             Icon(
                 imageVector = if (expanded) Icons.Default.KeyboardArrowDown else Icons.AutoMirrored.Filled.KeyboardArrowRight,
@@ -4908,24 +5078,27 @@ internal fun CompactToolCallStepRow(
                 modifier = Modifier.padding(start = 17.dp, top = 3.dp, bottom = 5.dp),
                 verticalArrangement = Arrangement.spacedBy(SpacingXs),
             ) {
-                if (rawName != label && rawName != "read_artifact") {
-                    Text(
-                        text = rawName,
-                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                        color = TextSubtle,
-                    )
+                val handled = SemanticToolDetailBody(execution = execution, running = inProgress)
+                if (!handled) {
+                    if (rawName != label && rawName != "read_artifact") {
+                        Text(
+                            text = rawName,
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                            color = TextSubtle,
+                        )
+                    }
+                    execution.call?.let { call ->
+                        ToolDetailSection(label = "参数", content = formatStructured(call.args).ifBlank { "无参数" })
+                    }
+                    val resultText = execution.result?.let { result ->
+                        formatStructured(result.result).ifBlank { "无可展示结果" }
+                    } ?: if (inProgress) {
+                        "等待工具返回…"
+                    } else {
+                        "未返回可展示结果"
+                    }
+                    ToolDetailSection(label = "结果", content = resultText)
                 }
-                execution.call?.let { call ->
-                    ToolDetailSection(label = "参数", content = formatStructured(call.args).ifBlank { "无参数" })
-                }
-                val resultText = execution.result?.let { result ->
-                    formatStructured(result.result).ifBlank { "无可展示结果" }
-                } ?: if (inProgress) {
-                    "等待工具返回…"
-                } else {
-                    "未返回可展示结果"
-                }
-                ToolDetailSection(label = "结果", content = resultText)
             }
         }
     }

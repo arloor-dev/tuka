@@ -66,6 +66,7 @@ import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonArray
@@ -342,14 +343,65 @@ class AgentViewModel(
         ),
     )
     private val automaticSessions = mutableSetOf<String>()
+    internal data class InlineShellSignal(
+        val sessionId: String,
+        val invocationId: String,
+        val callId: String,
+        val status: String,
+        val stdoutBytes: Long,
+        val stderrBytes: Long,
+    )
+
     internal val asyncUpdates = MutableStateFlow(0L)
     internal val asyncOutput = MutableSharedFlow<AsyncTaskView?>(
         extraBufferCapacity = 16, onBufferOverflow = BufferOverflow.DROP_OLDEST,
     )
+    internal val inlineShellOutput = MutableSharedFlow<InlineShellSignal?>(
+        extraBufferCapacity = 16, onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
     internal suspend fun readTasks(target: TukaTarget, sid: String) =
         json.decodeFromString<com.arloor.tuka.core.agent.AsyncTaskPage>(agentRepository.asyncTasks(target, sid)).tasks
-    internal suspend fun readTaskTail(target: TukaTarget, sid: String, id: String, stderr: Boolean, cursor: Long?) =
-        json.decodeFromString<com.arloor.tuka.core.agent.AsyncTaskTail>(agentRepository.asyncTasks(target, sid, id, stderr = stderr, cursor = cursor))
+    internal suspend fun readTaskTail(
+        target: TukaTarget,
+        sid: String,
+        id: String,
+        stderr: Boolean,
+        cursor: Long? = null,
+        before: Long? = null,
+        limit: Int? = null,
+        alignLine: Boolean = false,
+    ) =
+        json.decodeFromString<com.arloor.tuka.core.agent.AsyncTaskTail>(
+            agentRepository.asyncTasks(
+                target = target,
+                sid = sid,
+                id = id,
+                stderr = stderr,
+                cursor = cursor,
+                before = before,
+                limit = limit,
+                alignLine = alignLine,
+            ),
+        )
+    internal suspend fun readInlineShellOutput(
+        target: TukaTarget,
+        sid: String,
+        invocationId: String,
+        callId: String,
+        stderr: Boolean,
+        cursor: Long? = null,
+        limit: Int = 65_536,
+        alignLine: Boolean = true,
+    ) = agentRepository.inlineShellOutput(
+        target = target,
+        sid = sid,
+        invocationId = invocationId,
+        callId = callId,
+        stderr = stderr,
+        cursor = cursor,
+        limit = limit,
+        alignLine = alignLine,
+    )
     internal suspend fun stopTask(target: TukaTarget, sid: String, id: String) {
         agentRepository.asyncTasks(target, sid, id, stop = true)
         asyncUpdates.update { it + 1 }
@@ -947,7 +999,7 @@ class AgentViewModel(
 
     // Subscribe before loading history so deltas arriving during the GET are replayed in order.
     internal fun codingSession(target: TukaTarget, parentId: String, childId: String) =
-        channelFlow<Result<List<AgentEvent>>> {
+        channelFlow<Result<CodingSessionSnapshot>> {
             val pending = Channel<AgentEvent?>(Channel.BUFFERED)
             launch(start = CoroutineStart.UNDISPATCHED) {
                 codingDeltas.collect { delta ->
@@ -956,16 +1008,69 @@ class AgentViewModel(
                     }
                 }
             }
-            var events = emptyList<AgentEvent>()
+            var snapshot = CodingSessionSnapshot()
             var delta: AgentEvent? = null
             while (isActive) {
                 try {
-                    events = if (delta == null) {
-                        agentRepository.getSubagentSession(target, parentId, childId).events
+                    if (delta == null) {
+                        val detail = agentRepository.getSubagentSession(target, parentId, childId)
+                        var events = detail.events
+                        // Drain any deltas that arrived while the GET was in flight.
+                        while (true) {
+                            val buffered = pending.tryReceive().getOrNull() ?: break
+                            events = mergeIncomingEvent(events, buffered)
+                        }
+                        snapshot = CodingSessionSnapshot(
+                            events = events,
+                            model = detail.session?.model?.takeIf { it.isNotBlank() && it != "selected" }.orEmpty(),
+                            changedFiles = detail.subagent?.changedFiles.orEmpty(),
+                            usage = detail.usage,
+                            status = detail.subagent?.status.orEmpty(),
+                            taskId = detail.subagent?.taskId,
+                            running = detail.running,
+                        )
+                        send(Result.success(snapshot))
                     } else {
-                        mergeIncomingEvent(events, delta)
+                        var events = mergeIncomingEvent(snapshot.events, delta)
+                        var shouldCoalesce = delta.partial && !delta.reset
+                        var reconnectRequested = false
+                        if (shouldCoalesce) {
+                            val deadline = System.currentTimeMillis() + 64L
+                            while (shouldCoalesce) {
+                                val remaining = deadline - System.currentTimeMillis()
+                                if (remaining <= 0L) break
+                                val received = withTimeoutOrNull(remaining) { pending.receiveCatching() } ?: break
+                                if (!received.isSuccess) break
+                                val nextEvent = received.getOrNull()
+                                if (nextEvent == null) {
+                                    reconnectRequested = true
+                                    break
+                                }
+                                events = mergeIncomingEvent(events, nextEvent)
+                                if (!nextEvent.partial || nextEvent.reset) {
+                                    shouldCoalesce = false
+                                }
+                            }
+                        } else {
+                            // Still drain already-queued immediate deltas to avoid redundant snapshots.
+                            while (true) {
+                                val received = pending.tryReceive()
+                                if (!received.isSuccess) break
+                                val queued = received.getOrNull()
+                                if (queued == null) {
+                                    reconnectRequested = true
+                                    break
+                                }
+                                events = mergeIncomingEvent(events, queued)
+                            }
+                        }
+                        snapshot = snapshot.copy(events = events)
+                        send(Result.success(snapshot))
+                        if (reconnectRequested) {
+                            delta = null
+                            continue
+                        }
                     }
-                    send(Result.success(events))
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -1064,6 +1169,7 @@ class AgentViewModel(
                         if (evt.type == "stream_connected") {
                             asyncUpdates.update { it + 1 }
                             asyncOutput.tryEmit(null)
+                            inlineShellOutput.tryEmit(null)
                             if (reconnecting) loadSessions(quiet = true)
                             codingDeltas.emit(null)
                             startSubagentSync()
@@ -1114,7 +1220,8 @@ class AgentViewModel(
                                 codingDeltas.emit(CodingDelta(parent, child, event))
                             }
                             "coding_agent_usage", "coding_agent_compaction", "coding_agent_progress",
-                            "browser_agent_progress", "computer_agent_progress" -> {
+                            "browser_agent_usage", "browser_agent_compaction", "browser_agent_progress",
+                            "computer_agent_usage", "computer_agent_compaction", "computer_agent_progress" -> {
                                 val sid = payloadObj?.get("sessionId")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
                                 val invId = payloadObj?.get("invocationId")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
                                 val callId = payloadObj?.get("callId")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
@@ -1123,16 +1230,23 @@ class AgentViewModel(
                                 val shotPath = payloadObj?.get("screenshotPath")?.jsonPrimitive?.contentOrNull
                                     ?: payloadObj?.get("screenshot_path")?.jsonPrimitive?.contentOrNull
                                 if (sid.isBlank() || invId.isBlank() || callId.isBlank()) return@collect
-                                val child = payloadObj?.get("subagentSessionId")?.jsonPrimitive?.contentOrNull
-                                if (evt.type.startsWith("coding_agent_") && !child.isNullOrBlank()) {
+                                val child = payloadObj?.get("subagentSessionId")?.jsonPrimitive?.contentOrNull.orEmpty()
+                                val incomingUsage = payloadObj?.get("usage") as? JsonObject
+                                val incomingCompaction = payloadObj?.get("compaction") as? JsonObject
+                                val incomingModel = payloadObj?.get("model")?.jsonPrimitive?.contentOrNull?.trim()
+                                    ?.takeIf { it.isNotEmpty() && it != "selected" }
+                                val shouldStoreProgress = (evt.type.startsWith("coding_agent_") && child.isNotBlank()) ||
+                                    incomingUsage != null || incomingCompaction != null || incomingModel != null
+                                if (shouldStoreProgress) {
                                     val key = SubagentProgressKey(sid, invId, callId)
                                     _uiState.update { state ->
                                         val previous = state.codingProgress[key]
                                         val progress = CodingProgress(
-                                            child,
-                                            payloadObj["usage"] as? JsonObject ?: previous?.usage,
-                                            payloadObj["compaction"] as? JsonObject ?: previous?.compaction,
-                                            action.ifBlank { previous?.action.orEmpty() },
+                                            subagentSessionId = child.ifBlank { previous?.subagentSessionId.orEmpty() },
+                                            usage = incomingUsage ?: previous?.usage,
+                                            compaction = incomingCompaction ?: previous?.compaction,
+                                            action = action.ifBlank { previous?.action.orEmpty() },
+                                            model = incomingModel ?: previous?.model.orEmpty(),
                                         )
                                         state.copy(codingProgress = state.codingProgress + (key to progress))
                                     }
@@ -1244,6 +1358,26 @@ class AgentViewModel(
                                 if (task.sessionId != _uiState.value.activeSessionId || target != _uiState.value.activeTarget) return@collect
                                 asyncOutput.tryEmit(task)
                                 if (evt.type == "async_task_updated") asyncUpdates.update { it + 1 }
+                            }
+                            "shell_task_output_available" -> {
+                                val sid = payloadObj?.get("sessionId")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                                val invId = payloadObj?.get("invocationId")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                                val callId = payloadObj?.get("callId")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                                if (sid.isEmpty() || invId.isEmpty() || callId.isEmpty()) return@collect
+                                if (sid != _uiState.value.activeSessionId || target != _uiState.value.activeTarget) return@collect
+                                val status = payloadObj?.get("status")?.jsonPrimitive?.contentOrNull?.trim().orEmpty().ifEmpty { "running" }
+                                val stdoutBytes = payloadObj?.get("stdoutBytes")?.jsonPrimitive?.longOrNull ?: 0L
+                                val stderrBytes = payloadObj?.get("stderrBytes")?.jsonPrimitive?.longOrNull ?: 0L
+                                inlineShellOutput.tryEmit(
+                                    InlineShellSignal(
+                                        sessionId = sid,
+                                        invocationId = invId,
+                                        callId = callId,
+                                        status = status,
+                                        stdoutBytes = stdoutBytes,
+                                        stderrBytes = stderrBytes,
+                                    ),
+                                )
                             }
                             "run_started", "run_finished" -> {
                                 val sid = payloadObj?.get("sessionId")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()

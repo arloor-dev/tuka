@@ -7,16 +7,18 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -24,10 +26,12 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material3.BottomSheetDefaults
@@ -43,8 +47,10 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
@@ -98,6 +104,10 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.Locale
 
+internal const val OPEN_BACKGROUND_TASK_LIST = "__list__"
+private const val INITIAL_LOG_PAGE_BYTES = 65_536
+private const val MAX_DISPLAY_LOG_CHARS = 131_072
+
 internal val LocalTaskLabels = compositionLocalOf<Map<String, String>> { emptyMap() }
 internal val LocalOpenBackgroundTask = compositionLocalOf<((String) -> Unit)?> { null }
 
@@ -118,6 +128,7 @@ private val TerminalSurfaceLight = Color(0xFF141821)
 private val TerminalSurfaceDark = Color(0xFF0B0E14)
 private val TerminalTextPrimary = Color(0xFFE6EAF2)
 private val TerminalTextMuted = Color(0xFF8C96AA)
+private val TerminalWarningColor = Color(0xFFF59E0B)
 
 // Collect before the initial fetch. Conflation leaves one pending read if SSE
 // advances during a request, without cancelling it or resetting its cursor.
@@ -141,6 +152,32 @@ internal fun Flow<AsyncTaskView?>.tailSignals(sid: String, id: String, stderr: B
     while (isActive) {
         send(Unit)
         delay(15_000) // dropped SSE frame fallback only
+    }
+}.conflate()
+
+internal fun Flow<AgentViewModel.InlineShellSignal?>.inlineShellSignals(
+    sid: String,
+    invocationId: String,
+    callId: String,
+    stderr: Boolean,
+) = channelFlow {
+    var bytes = 0L
+    launch(start = CoroutineStart.UNDISPATCHED) {
+        collect { sig ->
+            if (sig == null) {
+                trySend(Unit)
+            } else if (sig.sessionId == sid && sig.invocationId == invocationId && sig.callId == callId) {
+                val offset = if (stderr) sig.stderrBytes else sig.stdoutBytes
+                if (offset > bytes) {
+                    bytes = offset
+                    trySend(Unit)
+                }
+            }
+        }
+    }
+    while (isActive) {
+        send(Unit)
+        delay(3_000)
     }
 }.conflate()
 
@@ -193,6 +230,13 @@ internal fun formatTaskByteCount(bytes: Long): String {
 
 private fun statusLabelOf(status: String): String = statuses[status] ?: status
 
+private fun formatTaskElapsed(task: AsyncTaskView, nowMs: Long): String {
+    if (task.startedAt <= 0L) return ""
+    val end = task.finishedAt ?: nowMs
+    val elapsed = (end - task.startedAt).coerceAtLeast(0L)
+    return formatElapsedMs(elapsed)
+}
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalComposeUiApi::class)
 @Composable
 internal fun AsyncTaskCards(
@@ -200,10 +244,15 @@ internal fun AsyncTaskCards(
     target: TukaTarget,
     sid: String,
     labels: MutableMap<String, String>,
+    knownTasks: MutableMap<String, AsyncTaskView> = remember { mutableMapOf() },
     showShots: (List<ViewerImage>) -> Unit,
     requestedTaskId: String? = null,
     onConsumeRequestedTask: () -> Unit = {},
+    foregroundShell: ForegroundShellRequest? = null,
+    onConsumeForegroundShell: () -> Unit = {},
+    onTaskCountChanged: (total: Int, active: Int) -> Unit = { _, _ -> },
 ) {
+    val scope = rememberCoroutineScope()
     var rows by remember { mutableStateOf(emptyList<AsyncTaskView>()) }
     var sheetOpen by remember { mutableStateOf(false) }
     var selectedId by remember { mutableStateOf("") }
@@ -211,11 +260,25 @@ internal fun AsyncTaskCards(
     var detail by remember(selectedId, sheetOpen) { mutableStateOf<AsyncTaskView?>(null) }
     var shots by remember(selectedId, stderr, sheetOpen) { mutableStateOf(emptyList<ViewerImage>()) }
     var text by remember(selectedId, stderr, sheetOpen) { mutableStateOf("") }
+    var loadedFrom by remember(selectedId, stderr, sheetOpen) { mutableLongStateOf(0L) }
+    var availableFrom by remember(selectedId, stderr, sheetOpen) { mutableLongStateOf(0L) }
+    var logTruncated by remember(selectedId, stderr, sheetOpen) { mutableStateOf(false) }
+    var logsExpired by remember(selectedId, stderr, sheetOpen) { mutableStateOf(false) }
+    var loadingEarlier by remember(selectedId, stderr, sheetOpen) { mutableStateOf(false) }
     var loadingOutput by remember(selectedId, stderr, sheetOpen) { mutableStateOf(sheetOpen) }
     var outputError by remember(selectedId, stderr, sheetOpen) { mutableStateOf(false) }
     var visible by remember { mutableStateOf(false) }
     var refreshNonce by remember { mutableStateOf(0) }
     val updates by vm.asyncUpdates.collectAsStateWithLifecycle()
+
+    // Foreground inline shell sheet state
+    var activeForegroundShell by remember { mutableStateOf<ForegroundShellRequest?>(null) }
+    var fgStderr by remember(activeForegroundShell?.invocationId, activeForegroundShell?.callId) { mutableStateOf(false) }
+    var fgText by remember(activeForegroundShell?.invocationId, activeForegroundShell?.callId, fgStderr) { mutableStateOf("") }
+    var fgStdoutBytes by remember(activeForegroundShell?.invocationId, activeForegroundShell?.callId) { mutableLongStateOf(0L) }
+    var fgStderrBytes by remember(activeForegroundShell?.invocationId, activeForegroundShell?.callId) { mutableLongStateOf(0L) }
+    var fgLoadedFrom by remember(activeForegroundShell?.invocationId, activeForegroundShell?.callId, fgStderr) { mutableLongStateOf(0L) }
+    var fgLoading by remember(activeForegroundShell?.invocationId, activeForegroundShell?.callId, fgStderr) { mutableStateOf(false) }
 
     LifecycleStartEffect(Unit) {
         visible = true
@@ -225,12 +288,30 @@ internal fun AsyncTaskCards(
     LaunchedEffect(requestedTaskId) {
         val targetId = requestedTaskId?.trim().orEmpty()
         if (targetId.isNotEmpty()) {
-            selectedId = targetId
+            activeForegroundShell = null
+            if (targetId == OPEN_BACKGROUND_TASK_LIST) {
+                selectedId = rows.firstOrNull()?.taskId.orEmpty()
+            } else {
+                selectedId = targetId
+            }
             stderr = false
             sheetOpen = true
             refreshNonce += 1
             onConsumeRequestedTask()
         }
+    }
+
+    LaunchedEffect(foregroundShell) {
+        val req = foregroundShell ?: return@LaunchedEffect
+        sheetOpen = false
+        activeForegroundShell = req
+        fgStderr = false
+        fgStdoutBytes = req.stdout.toByteArray().size.toLong()
+        fgStderrBytes = req.stderr.toByteArray().size.toLong()
+        fgText = req.stdout
+        fgLoadedFrom = 0L
+        fgLoading = req.running && !req.completed
+        onConsumeForegroundShell()
     }
 
     LaunchedEffect(visible, updates, refreshNonce) {
@@ -245,9 +326,20 @@ internal fun AsyncTaskCards(
                         task
                     }
                 }
-                rows = sortBackgroundTasks(merged)
-                labels.keys.retainAll(rows.map { it.taskId }.toSet())
-                for (row in rows) labels[row.taskId] = statusLabelOf(row.status)
+                val sorted = sortBackgroundTasks(merged)
+                rows = sorted
+                if (sheetOpen && selectedId.isEmpty() && sorted.isNotEmpty()) {
+                    selectedId = sorted.first().taskId
+                }
+                val validIds = sorted.mapTo(HashSet(sorted.size)) { it.taskId }
+                labels.keys.filter { it !in validIds }.forEach { labels.remove(it) }
+                knownTasks.keys.filter { it !in validIds }.forEach { knownTasks.remove(it) }
+                for (row in sorted) {
+                    val nextLabel = statusLabelOf(row.status)
+                    if (labels[row.taskId] != nextLabel) labels[row.taskId] = nextLabel
+                    if (knownTasks[row.taskId] != row) knownTasks[row.taskId] = row
+                }
+                onTaskCountChanged(sorted.size, sorted.count { it.finishedAt == null })
             }
             delay(15_000)
         }
@@ -284,20 +376,35 @@ internal fun AsyncTaskCards(
         }
         signals.first {
             val chunk = runCatching {
-                val data = vm.readTaskTail(target, sid, id, readStderr, cursor)
+                val data = vm.readTaskTail(
+                    target = target,
+                    sid = sid,
+                    id = id,
+                    stderr = readStderr,
+                    cursor = cursor,
+                    limit = INITIAL_LOG_PAGE_BYTES,
+                    alignLine = cursor == null,
+                )
                 check(data.task.taskId == id && data.task.sessionId == sid && data.task.tool == "shell")
                 // A burst may have produced a single SSE frame. Catch up once
                 // instead of waiting for another frame that might never arrive.
                 if (cursor != null && data.next < data.totalBytes && data.next > data.from) {
-                    vm.readTaskTail(target, sid, id, readStderr, data.resumeCursor)
-                        .let { last ->
-                            check(last.task.taskId == id && last.task.sessionId == sid && last.task.tool == "shell")
-                            if (last.from == data.next && !last.gap) {
-                                last.copy(from = data.from, gap = data.gap, text = data.text + last.text)
-                            } else {
-                                last
-                            }
+                    vm.readTaskTail(
+                        target = target,
+                        sid = sid,
+                        id = id,
+                        stderr = readStderr,
+                        cursor = data.resumeCursor,
+                        limit = INITIAL_LOG_PAGE_BYTES,
+                        alignLine = false,
+                    ).let { last ->
+                        check(last.task.taskId == id && last.task.sessionId == sid && last.task.tool == "shell")
+                        if (last.from == data.next && !last.gap) {
+                            last.copy(from = data.from, gap = data.gap, text = data.text + last.text)
+                        } else {
+                            last
                         }
+                    }
                 } else {
                     data
                 }
@@ -310,9 +417,20 @@ internal fun AsyncTaskCards(
                 shots = emptyList()
             } else {
                 detail = chunk.task
+                knownTasks[chunk.task.taskId] = chunk.task
                 outputError = false
-                if (chunk.gap || cursor != chunk.from) tail = if (chunk.from > 0) "…\n" else ""
-                tail = (tail + chunk.text).takeLast(8192).dropWhile { it.isLowSurrogate() }
+                availableFrom = chunk.availableFrom
+                logTruncated = chunk.logTruncated
+                logsExpired = chunk.logsExpired
+                if (chunk.gap || cursor == null || cursor != chunk.from) {
+                    loadedFrom = chunk.from
+                    tail = chunk.text
+                } else {
+                    tail += chunk.text
+                    if (tail.length > MAX_DISPLAY_LOG_CHARS) {
+                        tail = tail.takeLast(MAX_DISPLAY_LOG_CHARS).dropWhile { it.isLowSurrogate() }
+                    }
+                }
                 text = tail.ifBlank { chunk.result?.summary.orEmpty() }
                 shots = chunk.gallery()
                 cursor = chunk.resumeCursor
@@ -320,6 +438,54 @@ internal fun AsyncTaskCards(
             // Terminal tasks need one read. Don't poll a missing historical link forever.
             selected?.finishedAt != null || chunk?.task?.finishedAt != null ||
                 (chunk == null && listed == null && detail == null)
+        }
+    }
+
+    // Foreground inline shell streaming
+    LaunchedEffect(visible, activeForegroundShell?.invocationId, activeForegroundShell?.callId, activeForegroundShell?.completed, fgStderr) {
+        val req = activeForegroundShell ?: return@LaunchedEffect
+        if (!req.running || req.completed) {
+            fgLoading = false
+            fgText = if (fgStderr) req.stderr else req.stdout
+            fgLoadedFrom = 0L
+            return@LaunchedEffect
+        }
+        if (!visible) return@LaunchedEffect
+        fgLoading = true
+        val readStderr = fgStderr
+        val signals = vm.inlineShellOutput.inlineShellSignals(sid, req.invocationId, req.callId, readStderr)
+        signals.first {
+            val res = runCatching {
+                vm.readInlineShellOutput(
+                    target = target,
+                    sid = sid,
+                    invocationId = req.invocationId,
+                    callId = req.callId,
+                    stderr = readStderr,
+                    cursor = null,
+                    limit = INITIAL_LOG_PAGE_BYTES,
+                    alignLine = true,
+                )
+            }.getOrNull()
+            if (!isActive || activeForegroundShell?.callId != req.callId || fgStderr != readStderr) return@first true
+            fgLoading = false
+            if (res != null) {
+                if (res.promoted && res.task != null) {
+                    activeForegroundShell = null
+                    selectedId = res.task.taskId
+                    stderr = readStderr
+                    sheetOpen = true
+                    refreshNonce += 1
+                    return@first true
+                }
+                fgText = res.text
+                fgLoadedFrom = res.from
+                if (readStderr) fgStderrBytes = maxOf(fgStderrBytes, res.totalBytes)
+                else fgStdoutBytes = maxOf(fgStdoutBytes, res.totalBytes)
+                val terminal = res.status in setOf("succeeded", "failed", "cancelled", "timed_out", "interrupted")
+                if (terminal) return@first true
+            }
+            false
         }
     }
 
@@ -411,6 +577,11 @@ internal fun AsyncTaskCards(
                     selected = selected,
                     stderr = stderr,
                     outputText = text,
+                    loadedFrom = loadedFrom,
+                    availableFrom = availableFrom,
+                    logTruncated = logTruncated,
+                    logsExpired = logsExpired,
+                    loadingEarlier = loadingEarlier,
                     loadingOutput = loadingOutput,
                     outputError = outputError,
                     shots = shots,
@@ -425,8 +596,75 @@ internal fun AsyncTaskCards(
                             stderr = useStderr
                         }
                     },
+                    onLoadEarlier = {
+                        val id = selectedId
+                        val before = loadedFrom
+                        val readStderr = stderr
+                        if (id.isNotBlank() && before > availableFrom && !loadingEarlier) {
+                            loadingEarlier = true
+                            scope.launch {
+                                val earlier = runCatching {
+                                    vm.readTaskTail(
+                                        target = target,
+                                        sid = sid,
+                                        id = id,
+                                        stderr = readStderr,
+                                        before = before,
+                                        limit = INITIAL_LOG_PAGE_BYTES,
+                                        alignLine = true,
+                                    )
+                                }.getOrNull()
+                                loadingEarlier = false
+                                if (earlier != null && id == selectedId && readStderr == stderr) {
+                                    availableFrom = earlier.availableFrom
+                                    loadedFrom = earlier.from
+                                    val prefix = earlier.text
+                                    val separator = if (earlier.next < before) "\n…（中间存在日志缺口）…\n" else ""
+                                    text = (prefix + separator + text).take(MAX_DISPLAY_LOG_CHARS * 2)
+                                }
+                            }
+                        }
+                    },
                     onShowShots = showShots,
                     onClose = { sheetOpen = false },
+                )
+            }
+        }
+    }
+
+    activeForegroundShell?.let { fgReq ->
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        var contentHeightPx by remember { mutableIntStateOf(0) }
+        SyncExpandedBottomSheetOnHeightChange(
+            sheetState = sheetState,
+            contentHeightPx = contentHeightPx,
+            onUnexpectedHidden = { activeForegroundShell = null },
+        )
+        ModalBottomSheet(
+            onDismissRequest = { activeForegroundShell = null },
+            sheetState = sheetState,
+            containerColor = Card,
+            dragHandle = { BottomSheetDefaults.DragHandle(color = Border) },
+            contentWindowInsets = { WindowInsets(0, 0, 0, 0) },
+        ) {
+            Box(modifier = Modifier.fillMaxWidth().onSizeChanged { contentHeightPx = it.height }) {
+                ForegroundShellSheetContent(
+                    request = fgReq,
+                    stderr = fgStderr,
+                    stdoutBytes = fgStdoutBytes,
+                    stderrBytes = fgStderrBytes,
+                    outputText = fgText,
+                    loadedFrom = fgLoadedFrom,
+                    loadingOutput = fgLoading,
+                    onSelectStream = { useStderr ->
+                        if (fgStderr != useStderr) {
+                            fgStderr = useStderr
+                            if (!fgReq.running || fgReq.completed) {
+                                fgText = if (useStderr) fgReq.stderr else fgReq.stdout
+                            }
+                        }
+                    },
+                    onClose = { activeForegroundShell = null },
                 )
             }
         }
@@ -441,11 +679,17 @@ private fun AsyncTaskDetailSheetContent(
     selected: AsyncTaskView?,
     stderr: Boolean,
     outputText: String,
+    loadedFrom: Long,
+    availableFrom: Long,
+    logTruncated: Boolean,
+    logsExpired: Boolean,
+    loadingEarlier: Boolean,
     loadingOutput: Boolean,
     outputError: Boolean,
     shots: List<ViewerImage>,
     onSelectTask: (String) -> Unit,
     onSelectStream: (Boolean) -> Unit,
+    onLoadEarlier: () -> Unit,
     onShowShots: (List<ViewerImage>) -> Unit,
     onClose: () -> Unit,
 ) {
@@ -453,6 +697,15 @@ private fun AsyncTaskDetailSheetContent(
     val clipboard = LocalClipboardManager.current
     var copied by remember(selected?.taskId, stderr) { mutableStateOf(false) }
     var copyTick by remember { mutableStateOf(0) }
+    var nowMs by remember(selected?.taskId) { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(selected?.taskId, selected?.finishedAt) {
+        if (selected != null && selected.finishedAt == null && selected.startedAt > 0L) {
+            while (isActive) {
+                nowMs = System.currentTimeMillis()
+                delay(1_000)
+            }
+        }
+    }
     LaunchedEffect(copyTick) {
         if (copyTick > 0) {
             delay(1_800)
@@ -529,7 +782,7 @@ private fun AsyncTaskDetailSheetContent(
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    text = if (loadingOutput) "正在读取后台任务…" else "未找到对应的后台任务或输出已过期",
+                    text = if (loadingOutput) "正在读取后台任务…" else "当前会话暂无可查看的后台任务",
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSubtle,
                 )
@@ -592,6 +845,7 @@ private fun AsyncTaskDetailSheetContent(
 
         // 任务元信息与命令卡片
         val infoShape = RoundedCornerShape(12.dp)
+        val elapsedText = formatTaskElapsed(selected, nowMs)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -602,7 +856,9 @@ private fun AsyncTaskDetailSheetContent(
             verticalArrangement = Arrangement.spacedBy(SpacingSm),
         ) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
@@ -627,6 +883,20 @@ private fun AsyncTaskDetailSheetContent(
                             .clip(RoundedCornerShape(6.dp))
                             .background(if (ok) SuccessBg else DangerBg)
                             .padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                }
+                if (elapsedText.isNotEmpty()) {
+                    Text(
+                        text = "耗时 $elapsedText",
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                        color = TextSubtle,
+                    )
+                }
+                selected.timeoutSeconds?.takeIf { it > 0L }?.let { timeout ->
+                    Text(
+                        text = "超时 ${timeout}s",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextSubtle,
                     )
                 }
                 if (selected.matches.isNotEmpty()) {
@@ -747,7 +1017,7 @@ private fun AsyncTaskDetailSheetContent(
                 modifier = Modifier
                     .clip(RoundedCornerShape(SmallCornerRadius))
                     .clickable(enabled = canCopy) {
-                        clipboard.setText(AnnotatedString(outputText))
+                        clipboard.setText(AnnotatedString(stripAnsi(outputText)))
                         copied = true
                         copyTick += 1
                     }
@@ -777,65 +1047,426 @@ private fun AsyncTaskDetailSheetContent(
             }
         }
 
-        // 终端输出区域
-        val outputScroll = rememberScrollState()
-        LaunchedEffect(outputText, selected.taskId, stderr) {
-            if (outputText.isNotEmpty() && outputScroll.maxValue > 0) {
-                outputScroll.scrollTo(outputScroll.maxValue)
-            }
+        // 向前分页 / 日志截断提示条
+        val canLoadEarlier = loadedFrom > availableFrom && !outputError
+        val noticeText = when {
+            canLoadEarlier -> "已省略前面 ${formatTaskByteCount(loadedFrom)}"
+            logsExpired -> "磁盘日志已清理，当前仅展示内存保留的末尾输出"
+            loadedFrom > 0L -> "更早内容（前 ${formatTaskByteCount(loadedFrom)}）未保留"
+            logTruncated -> "磁盘日志不完整，仅展示可用部分"
+            else -> null
         }
-        val terminalBg = if (isDark) TerminalSurfaceDark else TerminalSurfaceLight
-        val terminalShape = RoundedCornerShape(12.dp)
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 140.dp, max = 340.dp)
-                .clip(terminalShape)
-                .background(terminalBg)
-                .border(1.dp, if (isDark) Border else Color.Transparent, terminalShape)
-                .verticalScroll(outputScroll)
-                .padding(SpacingMd)
-                .semantics { testTagsAsResourceId = true }
-                .testTag("agent.asyncTasks.output"),
-        ) {
-            when {
-                loadingOutput && outputText.isEmpty() -> {
+        if (noticeText != null) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(CardVariant.copy(alpha = 0.7f))
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = noticeText,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextMuted,
+                    modifier = Modifier.weight(1f),
+                )
+                if (canLoadEarlier) {
                     Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(PrimaryContainer.copy(alpha = 0.6f))
+                            .clickable(enabled = !loadingEarlier, onClick = onLoadEarlier)
+                            .padding(horizontal = 8.dp, vertical = 3.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(SpacingSm),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        LoadingSpinner(
-                            modifier = Modifier.size(13.dp),
-                            color = TerminalTextMuted,
-                            strokeWidth = 1.6.dp,
-                        )
+                        if (loadingEarlier) {
+                            LoadingSpinner(modifier = Modifier.size(10.dp), color = Primary, strokeWidth = 1.4.dp)
+                        } else {
+                            Icon(Icons.Default.History, contentDescription = null, tint = Primary, modifier = Modifier.size(12.dp))
+                        }
                         Text(
-                            text = "正在读取输出…",
-                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                            color = TerminalTextMuted,
+                            text = if (loadingEarlier) "加载中…" else "加载更早日志",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                            color = Primary,
                         )
                     }
                 }
-                outputText.isBlank() -> {
+            }
+        }
+
+        // 终端输出区域（支持 ANSI 色彩 + 智能跟随滚动）
+        TerminalOutputBox(
+            outputText = outputText,
+            loadingOutput = loadingOutput,
+            outputError = outputError,
+            stderr = stderr,
+            isDark = isDark,
+            autoFollowKey = "${selected.taskId}:$stderr",
+            active = selected.finishedAt == null,
+            testTag = "agent.asyncTasks.output",
+        )
+    }
+}
+
+@OptIn(ExperimentalComposeUiApi::class)
+@Composable
+private fun ForegroundShellSheetContent(
+    request: ForegroundShellRequest,
+    stderr: Boolean,
+    stdoutBytes: Long,
+    stderrBytes: Long,
+    outputText: String,
+    loadedFrom: Long,
+    loadingOutput: Boolean,
+    onSelectStream: (Boolean) -> Unit,
+    onClose: () -> Unit,
+) {
+    val isDark = LocalStockColors.current.isDark
+    val clipboard = LocalClipboardManager.current
+    var copied by remember(request.callId, stderr) { mutableStateOf(false) }
+    var copyTick by remember { mutableStateOf(0) }
+    LaunchedEffect(copyTick) {
+        if (copyTick > 0) {
+            delay(1_800)
+            copied = false
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .padding(horizontal = PageHorizontalPadding)
+            .padding(bottom = 16.dp)
+            .semantics { testTagsAsResourceId = true }
+            .testTag("agent.foregroundShell.sheet"),
+        verticalArrangement = Arrangement.spacedBy(SpacingMd),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(SpacingSm),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(30.dp)
+                    .clip(RoundedCornerShape(SmallCornerRadius))
+                    .background(PrimaryContainer),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Terminal,
+                    contentDescription = null,
+                    tint = Primary,
+                    modifier = Modifier.size(17.dp),
+                )
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "终端命令",
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = TextPrimary,
+                )
+                Text(
+                    text = when {
+                        request.running && !request.completed -> "前台实时输出中"
+                        request.timedOut -> "命令执行超时"
+                        request.exitCode != null -> "已结束 · exit ${request.exitCode}"
+                        else -> "已结束"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextSubtle,
+                )
+            }
+            IconButton(
+                onClick = onClose,
+                modifier = Modifier.size(36.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Close,
+                    contentDescription = "关闭终端命令",
+                    tint = TextSubtle,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+        }
+
+        val infoShape = RoundedCornerShape(12.dp)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(infoShape)
+                .background(CardVariant.copy(alpha = 0.55f))
+                .border(1.dp, Border, infoShape)
+                .padding(SpacingMd),
+            verticalArrangement = Arrangement.spacedBy(SpacingSm),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                val status = when {
+                    request.running && !request.completed -> "running"
+                    request.timedOut -> "timed_out"
+                    request.exitCode != null && request.exitCode != 0 -> "failed"
+                    else -> "succeeded"
+                }
+                TaskStatusBadge(status = status, running = request.running && !request.completed)
+                request.exitCode?.let { code ->
+                    val ok = code == 0
                     Text(
-                        text = if (stderr) "暂无 stderr 输出" else "暂无 stdout 输出",
+                        text = "exit $code",
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                        color = if (ok) Success else Danger,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (ok) SuccessBg else DangerBg)
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                }
+            }
+            if (request.command.isNotBlank()) {
+                SelectionContainer {
+                    Text(
+                        text = "$ ${request.command}",
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontFamily = FontFamily.Monospace,
+                            lineHeight = 18.sp,
+                        ),
+                        color = TextPrimary,
+                        maxLines = 5,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            if (request.workingDirectory.isNotBlank()) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Icon(Icons.Default.FolderOpen, contentDescription = null, tint = TextSubtle, modifier = Modifier.size(13.dp))
+                    Text(
+                        text = request.workingDirectory,
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                        color = TextSubtle,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(CardVariant)
+                    .padding(3.dp),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                StreamSegmentTab(
+                    label = "stdout",
+                    bytes = stdoutBytes,
+                    selected = !stderr,
+                    testTag = "agent.foregroundShell.stream.stdout",
+                    onClick = { onSelectStream(false) },
+                )
+                StreamSegmentTab(
+                    label = "stderr",
+                    bytes = stderrBytes,
+                    selected = stderr,
+                    highlightDot = stderrBytes > 0 && !stderr,
+                    testTag = "agent.foregroundShell.stream.stderr",
+                    onClick = { onSelectStream(true) },
+                )
+            }
+            val canCopy = outputText.isNotBlank() && !loadingOutput
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(SmallCornerRadius))
+                    .clickable(enabled = canCopy) {
+                        clipboard.setText(AnnotatedString(stripAnsi(outputText)))
+                        copied = true
+                        copyTick += 1
+                    }
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Icon(
+                    imageVector = if (copied) Icons.Default.Check else Icons.Default.ContentCopy,
+                    contentDescription = "复制输出",
+                    tint = if (copied) Success else if (canCopy) TextMuted else TextSubtle.copy(alpha = 0.45f),
+                    modifier = Modifier.size(14.dp),
+                )
+                Text(
+                    text = if (copied) "已复制" else "复制",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (copied) Success else if (canCopy) TextMuted else TextSubtle.copy(alpha = 0.45f),
+                )
+            }
+        }
+
+        if (loadedFrom > 0L) {
+            Text(
+                text = "前台实时缓冲已省略前面 ${formatTaskByteCount(loadedFrom)}（仅保留末尾 64K）",
+                style = MaterialTheme.typography.labelSmall,
+                color = TextSubtle,
+            )
+        }
+
+        TerminalOutputBox(
+            outputText = outputText,
+            loadingOutput = loadingOutput,
+            outputError = false,
+            stderr = stderr,
+            isDark = isDark,
+            autoFollowKey = "fg:${request.callId}:$stderr",
+            active = request.running && !request.completed,
+            testTag = "agent.foregroundShell.output",
+        )
+    }
+}
+
+@OptIn(ExperimentalComposeUiApi::class)
+@Composable
+private fun TerminalOutputBox(
+    outputText: String,
+    loadingOutput: Boolean,
+    outputError: Boolean,
+    stderr: Boolean,
+    isDark: Boolean,
+    autoFollowKey: String,
+    active: Boolean,
+    testTag: String,
+) {
+    val scope = rememberCoroutineScope()
+    val listState = rememberLazyListState()
+    var autoFollow by remember(autoFollowKey) { mutableStateOf(true) }
+    val atBottom = !listState.canScrollForward
+
+    val chunker = remember(autoFollowKey) {
+        IncrementalAnsiLogChunker(linesPerChunk = 36, isDark = true, defaultColor = TerminalTextPrimary)
+    }
+    val chunks = remember(chunker, outputText, outputError) {
+        if (outputError || outputText.isBlank()) {
+            emptyList()
+        } else {
+            chunker.update(outputText)
+        }
+    }
+
+    LaunchedEffect(listState.isScrollInProgress, atBottom) {
+        if (listState.isScrollInProgress) {
+            autoFollow = atBottom
+        }
+    }
+    LaunchedEffect(chunks.size, outputText.length, autoFollowKey) {
+        if (autoFollow && chunks.isNotEmpty()) {
+            listState.scrollToItem(chunks.lastIndex, scrollOffset = Int.MAX_VALUE / 2)
+        }
+    }
+
+    val terminalBg = if (isDark) TerminalSurfaceDark else TerminalSurfaceLight
+    val terminalShape = RoundedCornerShape(12.dp)
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 140.dp, max = 360.dp)
+            .clip(terminalShape)
+            .background(terminalBg)
+            .border(1.dp, if (isDark) Border else Color.Transparent, terminalShape)
+            .semantics { testTagsAsResourceId = true }
+            .testTag(testTag),
+    ) {
+        when {
+            loadingOutput && outputText.isEmpty() -> {
+                Row(
+                    modifier = Modifier.padding(SpacingMd),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(SpacingSm),
+                ) {
+                    LoadingSpinner(
+                        modifier = Modifier.size(13.dp),
+                        color = TerminalTextMuted,
+                        strokeWidth = 1.6.dp,
+                    )
+                    Text(
+                        text = "正在读取输出…",
                         style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
                         color = TerminalTextMuted,
                     )
                 }
-                else -> {
-                    SelectionContainer {
-                        Text(
-                            text = outputText,
-                            style = MaterialTheme.typography.bodySmall.copy(
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 12.sp,
-                                lineHeight = 18.sp,
-                            ),
-                            color = if (outputError) Danger else TerminalTextPrimary,
-                        )
+            }
+            outputText.isBlank() -> {
+                Text(
+                    text = if (stderr) "暂无 stderr 输出" else "暂无 stdout 输出",
+                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                    color = TerminalTextMuted,
+                    modifier = Modifier.padding(SpacingMd),
+                )
+            }
+            outputError -> {
+                SelectionContainer {
+                    Text(
+                        text = outputText,
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 12.sp,
+                            lineHeight = 18.sp,
+                        ),
+                        color = Danger,
+                        modifier = Modifier.padding(SpacingMd),
+                    )
+                }
+            }
+            else -> {
+                SelectionContainer {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier.fillMaxWidth(),
+                        contentPadding = PaddingValues(SpacingMd),
+                    ) {
+                        items(chunks, key = { it.id }) { chunk ->
+                            Text(
+                                text = chunk.text,
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 12.sp,
+                                    lineHeight = 18.sp,
+                                ),
+                                color = TerminalTextPrimary,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
                     }
                 }
+            }
+        }
+        if (active && !autoFollow && !atBottom && chunks.isNotEmpty()) {
+            Row(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(10.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(Primary)
+                    .clickable {
+                        autoFollow = true
+                        scope.launch { listState.animateScrollToItem(chunks.lastIndex) }
+                    }
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Icon(Icons.Default.ArrowDownward, contentDescription = null, tint = Color.White, modifier = Modifier.size(12.dp))
+                Text("回到底部", style = MaterialTheme.typography.labelSmall, color = Color.White)
             }
         }
     }
@@ -897,6 +1528,7 @@ private fun TaskStatusBadge(status: String, running: Boolean) {
         "running", "queued", "reserved" -> Primary to PrimaryContainer.copy(alpha = 0.7f)
         "succeeded" -> Success to SuccessBg
         "failed", "timed_out" -> Danger to DangerBg
+        "cancelling", "partial", "interrupted" -> TerminalWarningColor to TerminalWarningColor.copy(alpha = 0.14f)
         else -> TextMuted to Card
     }
     Row(
@@ -934,5 +1566,6 @@ private fun taskStatusTint(status: String): Color = when (status) {
     "running", "queued", "reserved" -> Primary
     "succeeded" -> Success
     "failed", "timed_out" -> Danger
+    "cancelling", "partial", "interrupted" -> TerminalWarningColor
     else -> TextSubtle
 }

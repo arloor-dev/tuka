@@ -112,12 +112,17 @@ internal fun activityToolLabel(name: String?, execution: ToolExecution? = null):
     "mcp_search" -> if (execution != null && toolCallPreview(execution).isEmpty()) "查看 MCP 服务" else "搜索 MCP 工具"
     "mcp_call" -> "调用 MCP"
     "read_artifact" -> "读取工作产物"
+    "write_artifact" -> "写入工作产物"
     "update_todos" -> "更新任务清单"
     "Read" -> "读取文件"
     "Write" -> "写入文件"
     "Edit" -> "编辑文件"
+    "apply_patch" -> "应用补丁"
     "Grep", "Glob" -> "搜索文件"
     "shell", "bash", "bash_session" -> "执行命令"
+    "await_task" -> "等待后台任务"
+    "cancel_task" -> "停止后台任务"
+    "task_output" -> "读取任务输出"
     "inspect_image" -> "查看图片"
     "load_skill" -> "加载技能"
     "browser_agent" -> "浏览器任务"
@@ -228,20 +233,78 @@ internal fun cleanShellPreview(raw: String): String {
     return firstLine.ifEmpty { raw.lineSequence().firstOrNull()?.trim().orEmpty() }
 }
 
+internal fun thinkingPreviewLine(text: String?, maxChars: Int = 56): String {
+    if (text.isNullOrBlank()) return ""
+    val firstLine = text.lineSequence()
+        .map { it.trim().trimStart('#', '-', '>', ' ').trim('*', '_', '`', ' ') }
+        .firstOrNull { it.isNotEmpty() }
+        ?: return ""
+    return if (firstLine.length <= maxChars) firstLine else firstLine.take(maxChars - 1) + "…"
+}
+
 internal fun toolCallPreview(execution: ToolExecution, maxChars: Int = 64): String {
     val argsObj = execution.call?.args.asObject()
+    val resObj = execution.result?.result.asObject()
     val name = execution.call?.name ?: execution.result?.name
     if (name == "mcp_call" || name == "mcp_search") {
-        val result = execution.result?.result.asObject()
         val keys = if (name == "mcp_call") listOf("server", "name") else listOf("server", "query", "name")
-        val values = keys.mapNotNull { argsObj?.stringField(it) ?: result?.stringField(it) }
+        val values = keys.mapNotNull { argsObj?.stringField(it) ?: resObj?.stringField(it) }
             .filter { it.isNotBlank() }
-        val parts = if (result?.stringField("error_code") == "outcome_unknown") {
+        val parts = if (resObj?.stringField("error_code") == "outcome_unknown") {
             listOf("结果未知") + values
         } else {
             values
         }
         return parts.joinToString(" · ").replace(Regex("\\s+"), " ").trim().take(maxChars)
+    }
+    if (name == "await_task") {
+        val ids = (argsObj?.get("task_ids") as? JsonArray)
+            ?.mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content?.trim()?.takeIf { s -> s.isNotEmpty() } }
+            .orEmpty()
+        val first = ids.firstOrNull()
+        val parts = mutableListOf<String>()
+        if (first != null) {
+            val short = first.take(6)
+            parts += if (ids.size > 1) "#$short 等 ${ids.size} 项" else "#$short"
+        }
+        when (argsObj?.stringField("wait_for")) {
+            "all" -> parts += "全部完成"
+            "any" -> parts += "任意完成"
+        }
+        val secs = (argsObj?.get("timeout_seconds") as? JsonPrimitive)?.intOrNull ?: 60
+        parts += "超时 ${secs}s"
+        if ((resObj?.get("timed_out") as? JsonPrimitive)?.booleanOrNull == true) {
+            parts += "等待超时"
+        }
+        val joined = parts.joinToString(" · ")
+        return if (joined.length <= maxChars) joined else joined.take(maxChars - 1) + "…"
+    }
+    if (name == "cancel_task") {
+        val tid = argsObj?.stringField("task_id")?.trim().orEmpty()
+            .ifEmpty { resObj?.stringField("task_id")?.trim().orEmpty() }
+        return if (tid.isNotEmpty()) "#${tid.take(6)}" else ""
+    }
+    if (name == "task_output") {
+        val tid = argsObj?.stringField("task_id")?.trim().orEmpty()
+        val stream = argsObj?.stringField("stream")?.trim().orEmpty().ifEmpty { "stdout" }
+        return if (tid.isNotEmpty()) "#${tid.take(6)} · $stream" else stream
+    }
+    if (name == "apply_patch") {
+        val summary = quickApplyPatchPreview(argsObj?.stringField("patch").orEmpty())
+        if (summary.isNotEmpty()) {
+            return if (summary.length <= maxChars) summary else summary.take(maxChars - 1) + "…"
+        }
+    }
+    if (name == "Edit") {
+        val path = argsObj?.stringField("path").orEmpty().ifEmpty { argsObj?.stringField("file_path").orEmpty() }
+        val summary = quickEditPreview(
+            path = path,
+            oldText = argsObj?.stringField("old_string").orEmpty(),
+            newText = argsObj?.stringField("new_string").orEmpty(),
+        )
+        if (summary.isNotEmpty()) {
+            return if (summary.length <= maxChars) summary else summary.take(maxChars - 1) + "…"
+        }
     }
     if (name == "read_artifact") {
         return if (argsObj?.stringField("type")?.trim() == "walkthrough") "完工说明" else "实施方案"

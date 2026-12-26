@@ -675,6 +675,9 @@ class AgentRepository(
         stop: Boolean = false,
         stderr: Boolean = false,
         cursor: Long? = null,
+        before: Long? = null,
+        limit: Int? = null,
+        alignLine: Boolean = false,
         subagentIds: List<String>? = null,
     ): String =
         withContext(Dispatchers.IO) {
@@ -684,12 +687,45 @@ class AgentRepository(
             if (subagentIds != null) url.addQueryParameter("subagentIds", subagentIds.joinToString(","))
             if (id != null) {
                 url.addPathSegment(id).addPathSegment(if (stop) "cancel" else "output")
-                if (stderr) url.addQueryParameter("stream", "stderr")
-                if (cursor != null) url.addQueryParameter("cursor", cursor.toString())
+                if (!stop) {
+                    if (stderr) url.addQueryParameter("stream", "stderr")
+                    if (cursor != null) url.addQueryParameter("cursor", cursor.toString())
+                    else if (before != null) url.addQueryParameter("before", before.toString())
+                    if (limit != null && limit > 0) url.addQueryParameter("limit", limit.toString())
+                    if (alignLine) url.addQueryParameter("alignLine", "1")
+                }
             }
             val request = Request.Builder().url(url.build()).withTukaAuth(target)
             if (stop) request.post("".toRequestBody(null))
             execute(request.build())
+        }
+
+    suspend fun inlineShellOutput(
+        target: TukaTarget,
+        sid: String,
+        invocationId: String,
+        callId: String,
+        stderr: Boolean = false,
+        cursor: Long? = null,
+        limit: Int = 65_536,
+        alignLine: Boolean = true,
+    ): InlineShellOutputResponse =
+        withContext(Dispatchers.IO) {
+            check(target == requireTarget())
+            val url = "${target.baseUrl}/api/chat/sessions".toHttpUrl().newBuilder()
+                .addPathSegment(sid)
+                .addPathSegment("shell-output")
+                .addQueryParameter("invocationId", invocationId)
+                .addQueryParameter("callId", callId)
+                .apply {
+                    if (stderr) addQueryParameter("stream", "stderr")
+                    if (cursor != null) addQueryParameter("cursor", cursor.toString())
+                    if (limit > 0) addQueryParameter("limit", limit.toString())
+                    if (alignLine) addQueryParameter("alignLine", "1")
+                }
+                .build()
+            val request = Request.Builder().url(url).withTukaAuth(target).get().build()
+            json.decodeFromString<InlineShellOutputResponse>(execute(request))
         }
 
     suspend fun cancelRun(sessionId: String) = withContext(Dispatchers.IO) {

@@ -30,14 +30,21 @@ import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Language
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Stop
+import com.arloor.tuka.core.agent.AgentUsage
+import kotlinx.coroutines.launch
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -45,6 +52,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -104,14 +112,25 @@ private val WarningColor = Color(0xFFD97706)
 internal fun isSubagentToolName(name: String?): Boolean =
     name == "browser_agent" || name == "computer_agent" || name == "coding_agent"
 
+internal data class CodingSessionSnapshot(
+    val events: List<AgentEvent> = emptyList(),
+    val model: String = "",
+    val changedFiles: List<String> = emptyList(),
+    val usage: AgentUsage? = null,
+    val status: String = "",
+    val taskId: String? = null,
+    val running: Boolean = false,
+)
+
 internal typealias CodingSessionSource =
-    (TukaTarget, String, String) -> kotlinx.coroutines.flow.Flow<Result<List<AgentEvent>>>
+    (TukaTarget, String, String) -> kotlinx.coroutines.flow.Flow<Result<CodingSessionSnapshot>>
 
 data class CodingProgress(
-    val subagentSessionId: String,
+    val subagentSessionId: String = "",
     val usage: JsonObject? = null,
     val compaction: JsonObject? = null,
     val action: String = "",
+    val model: String = "",
 )
 
 data class SubagentStep(
@@ -312,6 +331,13 @@ internal data class SubagentExecutionView(
     val isComputer: Boolean,
     val isCoding: Boolean,
     val subagentSessionId: String?,
+    val model: String,
+    val changedFiles: List<String>,
+    val usageSummary: String?,
+    val cacheHitPercent: Int?,
+    val compactionLabel: String?,
+    val compactionIsError: Boolean,
+    val codingStepPreview: String?,
     val codingDetails: List<String>,
     val title: String,
     val status: SubagentStatus,
@@ -529,6 +555,55 @@ internal fun applySubagentTaskUpdateToEvents(
     return if (changed) updated else events
 }
 
+private fun formatCompactTokenNumber(tokens: Long): String = when {
+    tokens >= 1_000_000L -> String.format(java.util.Locale.US, "%.2fM", tokens / 1_000_000.0)
+    tokens >= 1_000L -> String.format(java.util.Locale.US, "%.1fk", tokens / 1_000.0).removeSuffix(".0k").let {
+        if (it.endsWith("k")) it else "${it}k"
+    }
+    else -> tokens.toString()
+}
+
+internal fun formatSubagentUsageSummary(usageObj: JsonObject?): Pair<String, Int?>? {
+    if (usageObj == null) return null
+    val input = usageObj.longField("inputTokens") ?: usageObj.longField("input_tokens") ?: 0L
+    val output = usageObj.longField("outputTokens") ?: usageObj.longField("output_tokens") ?: 0L
+    val thinking = usageObj.longField("thinkingTokens") ?: usageObj.longField("thinking_tokens") ?: 0L
+    val cached = usageObj.longField("cachedTokens") ?: usageObj.longField("cached_tokens") ?: 0L
+    val total = usageObj.longField("totalTokens") ?: usageObj.longField("total_tokens") ?: 0L
+    if (input <= 0L && output <= 0L && thinking <= 0L && cached <= 0L && total <= 0L) return null
+    val parts = mutableListOf<String>()
+    if (input > 0L) parts += "↑ ${formatCompactTokenNumber(input)}"
+    if (output > 0L) parts += "↓ ${formatCompactTokenNumber(output)}"
+    if (thinking > 0L) parts += "思考 ${formatCompactTokenNumber(thinking)}"
+    if (parts.isEmpty() && total > 0L) parts += "${formatCompactTokenNumber(total)} tok"
+    val cachePct = if (input > 0L && cached > 0L) {
+        ((cached * 100.0) / input).toInt().coerceIn(0, 100)
+    } else null
+    if (cached > 0L) parts += "缓存 ${formatCompactTokenNumber(cached)}"
+    return parts.joinToString(" ") to cachePct
+}
+
+internal fun formatSubagentCompactionLabel(compactionObj: JsonObject?, running: Boolean): Pair<String, Boolean>? {
+    if (compactionObj == null) return null
+    val status = compactionObj.stringField("status")
+    if (status !in setOf("compacting", "completed", "failed")) return null
+    val count = compactionObj.intField("count")?.coerceAtLeast(1) ?: 1
+    val before = compactionObj.longField("budgetBefore") ?: 0L
+    val after = compactionObj.longField("budgetAfter") ?: 0L
+    return when (status) {
+        "compacting" -> (if (running) "压缩上下文中…" else "上下文压缩已中断") to false
+        "failed" -> "压缩失败" to true
+        else -> {
+            val label = if (before > 0L && after > 0L) {
+                "已压缩 $count 次 · ${formatCompactTokenNumber(before)}→${formatCompactTokenNumber(after)}"
+            } else {
+                "已压缩 $count 次"
+            }
+            label to false
+        }
+    }
+}
+
 internal fun buildSubagentExecutionView(
     execution: ToolExecution,
     liveSteps: Map<Int, SubagentStep>?,
@@ -547,25 +622,34 @@ internal fun buildSubagentExecutionView(
     val coding = execution.coding
     val childId = resObj?.stringField("subagent_session_id")?.takeIf { it.isNotBlank() }
         ?: resObj?.stringField("subagentSessionId")?.takeIf { it.isNotBlank() }
-        ?: coding?.subagentSessionId
+        ?: coding?.subagentSessionId?.takeIf { it.isNotBlank() }
     val bgStatus = if (bgActive) activeBackgroundSubagentStatus(resObj) else coding?.action.orEmpty()
-    val codingDetails = buildList {
-        if (isCoding) {
-            (resObj?.get("changed_files") as? JsonArray)?.let { add("修改 ${it.size} 个文件") }
-            val live = coding.takeIf { bgActive || execution.result == null }
-            val usage = live?.usage ?: (resObj?.get("usage") as? JsonObject) ?: coding?.usage
-            usage?.longField("totalTokens")?.let { add("$it tokens") }
-            val compact = live?.compaction ?: (resObj?.get("compaction") as? JsonObject) ?: coding?.compaction
-            when (compact?.stringField("status")) {
-                "compacting" -> add("压缩中")
-                "failed" -> add("压缩失败")
-                "completed" -> add("已压缩 ${compact.intField("count") ?: 1} 次")
-            }
-        }
-    }
+    val model = resObj?.stringField("model")?.takeIf { it.isNotBlank() && it != "selected" }
+        ?: coding?.model?.takeIf { it.isNotBlank() && it != "selected" }
+        ?: ""
+    val changedFiles = (resObj?.get("changed_files") as? JsonArray)
+        ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { s -> s.isNotEmpty() } }
+        .orEmpty()
 
     val completed = execution.result != null
     val done = !bgActive && (completed || !sessionRunning)
+    val liveMetrics = coding.takeIf { bgActive || !completed }
+    val usageObj = liveMetrics?.usage ?: (resObj?.get("usage") as? JsonObject) ?: coding?.usage
+    val formattedUsage = formatSubagentUsageSummary(usageObj)
+    val compactionObj = if (done) {
+        (resObj?.get("compaction") as? JsonObject) ?: coding?.compaction
+    } else {
+        liveMetrics?.compaction ?: (resObj?.get("compaction") as? JsonObject) ?: coding?.compaction
+    }
+    val formattedCompaction = formatSubagentCompactionLabel(compactionObj, running = !done)
+
+    val codingDetails = buildList {
+        if (isCoding) {
+            if (changedFiles.isNotEmpty()) add("修改 ${changedFiles.size} 个文件")
+            usageObj?.longField("totalTokens")?.takeIf { it > 0L }?.let { add("$it tokens") }
+            formattedCompaction?.first?.let { add(it) }
+        }
+    }
     val resStatus = if (bgActive) "" else resObj?.stringField("status").orEmpty()
     val rawErrorText = if (bgActive) {
         null
@@ -683,11 +767,34 @@ internal fun buildSubagentExecutionView(
         gallery += ViewerImage(url = shot, contentDescription = fileName)
     }
 
+    val codingStepPreview = if (isCoding) {
+        val lastRecordAction = (resObj?.get("step_records") as? JsonArray)
+            ?.lastOrNull()?.let { (it as? JsonObject)?.stringField("action") }
+            ?.takeIf { it.isNotBlank() }
+        val rawStep = if (done) {
+            lastRecordAction ?: latest?.action
+        } else {
+            latest?.action ?: resObj?.stringField("action")?.takeIf { it.isNotBlank() } ?: lastRecordAction
+        }
+        when (rawStep) {
+            "queued", "running" -> if (done) null else if (rawStep == "queued") "排队中" else "正在后台运行编码子代理"
+            null -> if (!done) "正在后台运行编码子代理" else null
+            else -> rawStep
+        }
+    } else null
+
     return SubagentExecutionView(
         toolName = toolName,
         isComputer = isComputer,
         isCoding = isCoding,
         subagentSessionId = childId,
+        model = model,
+        changedFiles = changedFiles,
+        usageSummary = formattedUsage?.first,
+        cacheHitPercent = formattedUsage?.second,
+        compactionLabel = formattedCompaction?.first,
+        compactionIsError = formattedCompaction?.second == true,
+        codingStepPreview = codingStepPreview,
         codingDetails = codingDetails,
         title = title,
         status = status,
@@ -805,12 +912,12 @@ internal fun SubagentCallCard(
     }
     val iconBg = iconTint.copy(alpha = 0.12f)
     val bodyPreview = when {
+        view.isCoding -> view.taskPreview.ifEmpty { "编码任务" }
         view.status == SubagentStatus.RUNNING -> view.latestStepLabel
             ?: view.taskPreview.ifEmpty {
-                if (view.isCoding) "正在执行编码任务…" else if (view.isComputer) "正在执行桌面操控…" else "正在执行浏览器操作…"
+                if (view.isComputer) "正在执行桌面操控…" else "正在执行浏览器操作…"
             }
         view.taskPreview.isNotEmpty() -> view.taskPreview
-        view.isCoding -> "编码任务"
         view.isComputer -> "桌面应用操控任务"
         else -> "浏览器自动化任务"
     }
@@ -830,7 +937,7 @@ internal fun SubagentCallCard(
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Box(
                 modifier = Modifier
@@ -846,15 +953,34 @@ internal fun SubagentCallCard(
                     modifier = Modifier.size(15.dp),
                 )
             }
-            Text(
-                text = view.title,
-                style = MaterialTheme.typography.labelLarge,
-                fontWeight = FontWeight.SemiBold,
-                color = TextPrimary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+            Row(
                 modifier = Modifier.weight(1f),
-            )
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = view.title,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (view.model.isNotEmpty()) {
+                    val shortModel = if (view.model.length > 20) view.model.take(19) + "…" else view.model
+                    Text(
+                        text = shortModel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextSubtle,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(CardVariant)
+                            .padding(horizontal = 6.dp, vertical = 1.dp),
+                    )
+                }
+            }
             SubagentStatusPill(status = view.status, label = view.statusLabel)
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -883,27 +1009,75 @@ internal fun SubagentCallCard(
             overflow = TextOverflow.Ellipsis,
         )
 
+        if (view.usageSummary != null || view.compactionLabel != null) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                view.usageSummary?.let { summary ->
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = summary,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextSubtle,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        view.cacheHitPercent?.let { pct ->
+                            val high = pct >= 50
+                            Text(
+                                text = "$pct%",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                                color = if (high) Success else TextSubtle,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(if (high) Success.copy(alpha = 0.12f) else CardVariant)
+                                    .padding(horizontal = 5.dp, vertical = 1.dp),
+                            )
+                        }
+                    }
+                }
+                view.compactionLabel?.let { label ->
+                    val tint = if (view.compactionIsError) WarningColor else TextSubtle
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = tint,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(tint.copy(alpha = 0.10f))
+                            .padding(horizontal = 6.dp, vertical = 1.dp),
+                    )
+                }
+            }
+        }
+
         val metaPills = buildList {
-            addAll(view.codingDetails)
             view.stepsCount?.let { add("${it} 步") }
+            if (view.isCoding && view.changedFiles.isNotEmpty()) {
+                add("改动 ${view.changedFiles.size} 个文件")
+            }
             if (view.totalScreenshotCount > 0) add("${view.totalScreenshotCount} 张截图")
             if (view.isComputer) {
                 if (view.targetApp.isNotEmpty()) add(view.targetApp)
                 else if (view.platform.isNotEmpty()) add(platformDisplayName(view.platform))
                 if (view.targetTitle.isNotEmpty()) add(view.targetTitle)
-            } else {
+            } else if (!view.isCoding) {
                 if (view.browser.isNotEmpty()) add(browserDisplayName(view.browser))
                 if (view.tabGroup.isNotEmpty()) add(view.tabGroup)
                 if (view.pageTitle.isNotEmpty()) add(view.pageTitle)
                 else if (view.shortUrl.isNotEmpty()) add(view.shortUrl)
             }
         }
-        if (metaPills.isNotEmpty()) {
+        if (metaPills.isNotEmpty() || !view.codingStepPreview.isNullOrBlank()) {
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                metaPills.forEachIndexed { idx, label ->
+                metaPills.forEach { label ->
                     val isShotChip = label.endsWith("张截图")
                     Row(
                         modifier = Modifier
@@ -929,6 +1103,16 @@ internal fun SubagentCallCard(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
+                }
+                view.codingStepPreview?.takeIf { it.isNotBlank() }?.let { stepText ->
+                    Text(
+                        text = stepText,
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                        color = TextSubtle,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(vertical = 2.dp),
+                    )
                 }
             }
         }
@@ -1621,6 +1805,7 @@ private fun SubagentScreenshotsGalleryCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun CodingTimeline(
     view: SubagentExecutionView,
@@ -1633,59 +1818,253 @@ private fun CodingTimeline(
     onOpenGallery: (List<ViewerImage>, Int) -> Unit,
     onOpenFile: (String, String, String) -> Unit,
 ) {
+    val scope = rememberCoroutineScope()
     val running = view.status == SubagentStatus.RUNNING
-    var events by remember(target, parentId, childId) { mutableStateOf(emptyList<AgentEvent>()) }
+    var snapshot by remember(target, parentId, childId) { mutableStateOf(CodingSessionSnapshot()) }
+    var loading by remember(target, parentId, childId) { mutableStateOf(true) }
     var failed by remember(childId) { mutableStateOf(false) }
     var retry by remember(childId) { mutableStateOf(0) }
+    var showChangedFiles by remember(childId) { mutableStateOf(false) }
     LaunchedEffect(target, parentId, childId, running, retry) {
         failed = false
+        loading = true
         source(target, parentId, childId).collect { result ->
-            result.onSuccess { events = it }.onFailure { failed = true }
+            loading = false
+            result.onSuccess { snapshot = it }.onFailure { failed = true }
         }
     }
+    val events = snapshot.events
+    val partial = events.lastOrNull()?.takeIf { it.partial && !it.isUser }
+    val stableEvents = if (partial == null) events else {
+        val prefix = (events as? StreamingEvents)?.history ?: events.subList(0, events.lastIndex)
+        remember(prefix) { prefix }
+    }
+    val tailTools = partial?.parts?.withIndex()?.filter { it.value.isToolCall || it.value.isToolResult }
+    val toolExecutions = remember(stableEvents, partial?.invocationId, tailTools) {
+        buildToolExecutionIndex(events)
+    }
+    val markdownCache = remember(markdownRenderer, childId, target.id) {
+        ChatMarkdownCache(markdownRenderer)
+    }
+    DisposableEffect(markdownCache) {
+        onDispose { markdownCache.trim() }
+    }
+    val chatWindow = remember(markdownCache) { ChatWindow() }
+    val listState = rememberLazyListState()
+    val timelineRows = rememberChatRows(events, stableEvents, toolExecutions, running, chatWindow.layouts)
+    IndexVisibleReplies(
+        window = chatWindow,
+        events = stableEvents,
+        rows = timelineRows,
+        state = listState,
+        cache = markdownCache,
+        initialEvent = stableEvents.size,
+        restored = true,
+    )
     val expanded = remember(childId) { mutableStateMapOf<String, Boolean>() }
-    val timeline = remember(events, running) {
-        buildAgentTimeline(events, buildToolExecutionIndex(events), running)
+    var followBottom by remember(childId) { mutableStateOf(true) }
+    val isAtBottom = !listState.canScrollForward
+    LaunchedEffect(listState.isScrollInProgress, isAtBottom) {
+        if (listState.isScrollInProgress) {
+            followBottom = isAtBottom
+        }
     }
-    LazyColumn(
-        modifier = Modifier.fillMaxSize().navigationBarsPadding().padding(horizontal = SpacingMd),
-        verticalArrangement = Arrangement.spacedBy(SpacingSm),
-    ) {
-        item {
-            Text(
-                (listOfNotNull(view.taskPreview.takeIf { it.isNotBlank() }, view.latestStepLabel) +
-                    view.codingDetails).joinToString(" · "),
-                style = MaterialTheme.typography.bodySmall, color = TextMuted,
-            )
+    LaunchedEffect(timelineRows.size, events.lastOrNull()?.parts?.size, running) {
+        if (running && followBottom && timelineRows.isNotEmpty()) {
+            listState.scrollToItem(timelineRows.size)
         }
-        view.errorText?.let { error ->
-            item { SubagentErrorBanner(view.status == SubagentStatus.INTERRUPTED, error) }
+    }
+
+    val effectiveModel = view.model.ifBlank { snapshot.model }
+    val effectiveChangedFiles = view.changedFiles.ifEmpty { snapshot.changedFiles }
+    val effectiveUsage = view.usageSummary ?: snapshot.usage?.let { u ->
+        val parts = buildList {
+            if (u.inputTokens > 0) add("↑ ${formatCompactTokenNumber(u.inputTokens.toLong())}")
+            if (u.outputTokens > 0) add("↓ ${formatCompactTokenNumber(u.outputTokens.toLong())}")
+            if (u.thinkingTokens > 0) add("思考 ${formatCompactTokenNumber(u.thinkingTokens.toLong())}")
+            if (u.cachedTokens > 0) add("缓存 ${formatCompactTokenNumber(u.cachedTokens.toLong())}")
+            if (isEmpty() && u.totalTokens > 0) add("${formatCompactTokenNumber(u.totalTokens.toLong())} tok")
         }
-        if (failed) item {
-            Text("加载编码子会话失败，点击重试", color = Danger, modifier = Modifier.clickable { retry++ })
+        parts.takeIf { it.isNotEmpty() }?.joinToString(" ")
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.fillMaxSize().navigationBarsPadding().padding(horizontal = SpacingMd),
+            verticalArrangement = Arrangement.spacedBy(SpacingSm),
+        ) {
+            item(key = "coding:header") {
+                val cardShape = RoundedCornerShape(12.dp)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = SpacingSm)
+                        .clip(cardShape)
+                        .background(Card)
+                        .border(1.dp, Border, cardShape)
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = view.taskPreview.ifBlank { "编码子会话" },
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TextPrimary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        IconButton(
+                            onClick = { retry++ },
+                            modifier = Modifier.size(28.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Refresh,
+                                contentDescription = "刷新编码子会话",
+                                tint = TextSubtle,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    }
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        if (effectiveModel.isNotEmpty()) {
+                            MetaTag(effectiveModel, primary = true)
+                        }
+                        view.stepsCount?.let { MetaTag("$it 步") }
+                        if (effectiveChangedFiles.isNotEmpty()) {
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(PrimaryContainer.copy(alpha = 0.55f))
+                                    .clickable { showChangedFiles = !showChangedFiles }
+                                    .padding(horizontal = 7.dp, vertical = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = "改动 ${effectiveChangedFiles.size} 个文件",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Primary,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                                Icon(
+                                    imageVector = if (showChangedFiles) Icons.Default.KeyboardArrowDown else Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                    contentDescription = null,
+                                    tint = Primary,
+                                    modifier = Modifier.size(13.dp),
+                                )
+                            }
+                        }
+                        if (!effectiveUsage.isNullOrBlank()) {
+                            MetaTag(effectiveUsage, mono = true)
+                        }
+                        view.compactionLabel?.let { MetaTag(it) }
+                    }
+                    if (showChangedFiles && effectiveChangedFiles.isNotEmpty()) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(CardVariant)
+                                .padding(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            effectiveChangedFiles.forEach { filePath ->
+                                Text(
+                                    text = filePath,
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                    color = TextMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            view.errorText?.let { error ->
+                item(key = "coding:error") { SubagentErrorBanner(view.status == SubagentStatus.INTERRUPTED, error) }
+            }
+            if (failed) item(key = "coding:retry") {
+                Text("加载编码子会话失败，点击重试", color = Danger, modifier = Modifier.clickable { retry++ })
+            }
+            if (loading && events.isEmpty()) item(key = "coding:loading") {
+                Row(
+                    modifier = Modifier.padding(vertical = SpacingSm),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(SpacingSm),
+                ) {
+                    LoadingSpinner(modifier = Modifier.size(14.dp), color = Primary, strokeWidth = 1.6.dp)
+                    Text("正在加载编码子会话…", style = MaterialTheme.typography.bodySmall, color = TextMuted)
+                }
+            }
+            items(
+                items = timelineRows,
+                key = { it.key },
+                contentType = { it.item.javaClass },
+            ) { chatRow ->
+                val item = chatRow.item
+                val toggle = { expanded[item.key] = expanded[item.key] != true }
+                when (item) {
+                    is AgentTimelineItem.UserMessage -> UserEventMessage(
+                        item.event, item.eventIndex, target, childId,
+                        onImageOpen = onOpenGallery, onFileOpen = onOpenFile,
+                    )
+                    is AgentTimelineItem.ActivityGroup -> ActivityGroupItem(
+                        nestedTodos = null, item = item, sessionId = childId, subagentSteps = emptyMap(),
+                        sessionRunning = running, selectedSubagent = null, expandedSections = expanded,
+                        onOpenSubagent = {},
+                    )
+                    is AgentTimelineItem.ThinkingGroup ->
+                        ThinkingGroupItem(item, running, expanded[item.key] == true, toggle)
+                    is AgentTimelineItem.AssistantMessage -> AssistantMessageItem(
+                        item = item,
+                        activeTarget = target,
+                        sessionId = childId,
+                        markdownRenderer = markdownRenderer,
+                        imageDimensions = imageDimensions,
+                        onAnswerImageOpen = { onOpenGallery(listOf(it), 0) },
+                        onFileOpen = onOpenFile,
+                        cache = markdownCache,
+                        row = chatRow,
+                    )
+                    is AgentTimelineItem.Compaction ->
+                        CompactionStatusItem(item, running, expanded[item.key] == true, toggle)
+                }
+            }
+            if (running && events.none { it.partial }) item(key = "coding:typing") { TypingIndicator() }
+            item(key = "coding:spacer") { Spacer(modifier = Modifier.height(SpacingMd)) }
         }
-        items(timeline, key = { it.key }) { item ->
-            val toggle = { expanded[item.key] = expanded[item.key] != true }
-            when (item) {
-                is AgentTimelineItem.UserMessage -> UserEventMessage(
-                    item.event, item.eventIndex, target, childId,
-                    onImageOpen = onOpenGallery, onFileOpen = onOpenFile,
-                )
-                is AgentTimelineItem.ActivityGroup -> ActivityGroupItem(
-                    nestedTodos = null, item = item, sessionId = childId, subagentSteps = emptyMap(),
-                    sessionRunning = running, selectedSubagent = null, expandedSections = expanded,
-                    onOpenSubagent = {},
-                )
-                is AgentTimelineItem.ThinkingGroup ->
-                    ThinkingGroupItem(item, running, expanded[item.key] == true, toggle)
-                is AgentTimelineItem.AssistantMessage -> AssistantMessageItem(
-                    item, target, childId, markdownRenderer, imageDimensions,
-                    onAnswerImageOpen = { onOpenGallery(listOf(it), 0) }, onFileOpen = onOpenFile,
-                )
-                is AgentTimelineItem.Compaction ->
-                    CompactionStatusItem(item, running, expanded[item.key] == true, toggle)
+        if (running && !followBottom && !isAtBottom) {
+            Row(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .navigationBarsPadding()
+                    .padding(16.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(Primary)
+                    .clickable {
+                        followBottom = true
+                        scope.launch {
+                            if (timelineRows.isNotEmpty()) listState.animateScrollToItem(timelineRows.size)
+                        }
+                    }
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Icon(Icons.Default.ArrowDownward, contentDescription = null, tint = Color.White, modifier = Modifier.size(14.dp))
+                Text("回到底部", style = MaterialTheme.typography.labelSmall, color = Color.White)
             }
         }
-        if (running && events.none { it.partial }) item { TypingIndicator() }
     }
 }

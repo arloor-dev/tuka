@@ -311,12 +311,22 @@ data class AgentRunNotice(val message: String = "")
 data class AgentQuestionContinuation(val status: String = "")
 
 @Serializable
+data class SubagentSessionMeta(
+    val parentSessionId: String = "",
+    val taskId: String? = null,
+    val status: String? = null,
+    val changedFiles: List<String> = emptyList(),
+)
+
+@Serializable
 data class SessionDetailResponse(
     val lastRunError: AgentRunNotice? = null,
     val questionContinuation: AgentQuestionContinuation? = null,
     val canCompact: Boolean? = null,
     val chatModel: AgentChatModel? = null,
     val session: ChatSession? = null,
+    val subagent: SubagentSessionMeta? = null,
+    val usage: AgentUsage? = null,
     val events: List<AgentEvent> = emptyList(),
     val imageDimensions: Map<String, ImageDimension> = emptyMap(),
     /** 瞬时运行态，由 Tuka 活动 run 注册表提供。 */
@@ -730,8 +740,11 @@ data class AsyncTaskView(
     val tool: String,
     val status: String,
     val revision: Long,
+    val invocationId: String = "",
+    val callId: String = "",
     val startedAt: Long = 0L,
     val finishedAt: Long? = null,
+    val timeoutSeconds: Long? = null,
     val action: String = "",
     val command: String = "",
     val workingDirectory: String = "",
@@ -762,13 +775,29 @@ data class AsyncTaskTail(
     val from: Long = 0,
     val next: Long = 0,
     val totalBytes: Long = 0,
+    val availableFrom: Long = 0,
     val gap: Boolean = false,
+    val logTruncated: Boolean = false,
+    val logsExpired: Boolean = false,
     val text: String = "",
     val result: AsyncResult? = null,
 ) {
     // Delegation results are snapshots, never cursor-based streams.
     val resumeCursor: Long? get() = next.takeIf { task.tool == "shell" && totalBytes - next <= 4096 }
 }
+
+@Serializable
+data class InlineShellOutputResponse(
+    val promoted: Boolean = false,
+    val task: AsyncTaskView? = null,
+    val status: String = "",
+    val from: Long = 0,
+    val next: Long = 0,
+    val totalBytes: Long = 0,
+    val availableFrom: Long = 0,
+    val gap: Boolean = false,
+    val text: String = "",
+)
 
 @Serializable
 data class AsyncResult(val summary: String = "", val screenshots: List<String> = emptyList())

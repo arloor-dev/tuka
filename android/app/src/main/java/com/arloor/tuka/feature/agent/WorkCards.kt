@@ -306,6 +306,7 @@ internal fun WorkReader(
     draft: String,
     close: () -> Unit,
     execute: () -> Unit,
+    executeWithCoding: (() -> Unit)? = null,
     revise: () -> Unit,
     body: @Composable () -> Unit,
 ) {
@@ -344,9 +345,46 @@ internal fun WorkReader(
                     HorizontalDivider()
                     if (draft.isNotBlank()) Text("执行附注：$draft", Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
                         style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    Row(Modifier.fillMaxWidth().padding(8.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
-                        TextButton(onClick = revise) { Text("提出修改") }
-                        Button(enabled = enabled, onClick = execute) { Text(if (draft.isBlank()) "按此方案执行" else "附注并执行") }
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            OutlinedButton(
+                                onClick = revise,
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text("提出修改", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            Button(
+                                enabled = enabled,
+                                onClick = execute,
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text(
+                                    if (draft.isBlank()) "按此方案执行" else "附注并执行",
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        if (executeWithCoding != null) {
+                            FilledTonalButton(
+                                enabled = enabled,
+                                onClick = executeWithCoding,
+                                modifier = Modifier.fillMaxWidth().testTag("agent.plan.executeWithCoding"),
+                            ) {
+                                Text(
+                                    if (draft.isBlank()) "编码子代理执行" else "附注交由编码子代理",
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
                     }
                 }
             }
