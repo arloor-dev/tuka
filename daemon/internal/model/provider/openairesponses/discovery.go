@@ -137,7 +137,7 @@ func (b *Backend) listModels(ctx context.Context) ([]model.ModelDescriptor, erro
 		return b.openCodeModels(raw)
 	}
 	if b.profile.ThirdParty {
-		models, parseErr := thirdPartyModelsForDialect(raw, dialect)
+		models, parseErr := thirdPartyModelsForDialect(raw, dialect, b.cfg.CatalogURL != "")
 		if parseErr != nil {
 			b.logger().WarnContext(ctx, "third-party Responses model catalog parse failed",
 				"provider", b.profile.ID,
@@ -329,13 +329,14 @@ func InferredLevels(provider, id string) []model.ThinkingLevel {
 // The Go directory also contains free-only, embedding and decision endpoints.
 // Only include chat models usable by a third-party coding agent.
 func (b *Backend) openCodeModels(raw []byte) ([]model.ModelDescriptor, error) {
-	return parseOpenCodeGoModels(raw, b.models[0].Capabilities, false)
+	return parseOpenCodeGoModels(raw, b.models[0].Capabilities, false, false)
 }
 
-func parseOpenCodeGoModels(raw []byte, baseCaps model.Capabilities, thirdParty bool) ([]model.ModelDescriptor, error) {
+func parseOpenCodeGoModels(raw []byte, baseCaps model.Capabilities, thirdParty, custom bool) ([]model.ModelDescriptor, error) {
 	var catalog struct {
 		Data []struct {
 			ID, Name, Type string
+			HostedTools    json.RawMessage `json:"hosted_tools"`
 			Modalities     struct{ Input []string }
 			Limit          struct{ Context, Input, Output int64 }
 			Capabilities   struct {
@@ -390,8 +391,13 @@ func parseOpenCodeGoModels(raw []byte, baseCaps model.Capabilities, thirdParty b
 			})
 			images = &supported
 		}
+		tools, err := catalogTools(m.HostedTools, custom)
+		if err != nil {
+			return nil, err
+		}
 		out = append(out, model.ModelDescriptor{
-			ID: m.ID, DisplayName: m.Name, DefaultThinking: def, AdvertisedDefaultThinking: hint,
+			CatalogTools: tools,
+			ID:           m.ID, DisplayName: m.Name, DefaultThinking: def, AdvertisedDefaultThinking: hint,
 			Capabilities: caps, SupportsImages: images,
 			TokenLimits: model.TokenLimits{Context: caps.MaxContextTokens, Input: max(0, m.Limit.Input), Output: caps.MaxOutputTokens},
 		})

@@ -213,7 +213,14 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 			copy.Contents = append(slices.Clone(candidate.Contents), batch.Content)
 			candidate = &copy
 		}
-		normalized, canonical, err := b.prepare(ctx, candidate)
+		prepareCtx := ctx
+		budget, _ := ctx.Value(turnBudgetKey{b}).(*TurnBudget)
+		if budget == nil && b.ResolveBudget != nil {
+			resolved := b.ResolveBudget(ctx, b.EffectiveModel(ctx, candidate.Model))
+			budget = &resolved
+			prepareCtx = context.WithValue(ctx, turnBudgetKey{b}, budget)
+		}
+		normalized, canonical, err := b.prepare(prepareCtx, candidate)
 		if err != nil {
 			yield(nil, err)
 			return
@@ -224,11 +231,6 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 		var compactionAttemptID string
 		var compactionStreamStopped bool
 		threshold := b.CompactionThreshold
-		budget, _ := ctx.Value(turnBudgetKey{b}).(*TurnBudget)
-		if budget == nil && b.ResolveBudget != nil {
-			resolved := b.ResolveBudget(ctx, canonical.Model)
-			budget = &resolved
-		}
 		var effective tukamodel.ModelBudget
 		if budget != nil {
 			effective = b.resolve(budget.Limits, canonical.MaxOutputTokens, b.CompactionThreshold)
@@ -303,7 +305,7 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 				}
 				// Only the preview contributes to the decision. The stored history
 				// and untouched request don't include these unpersisted messages.
-				compactCtx := WithHostedToolsOverride(ctx, b.HostedTools)
+				compactCtx := WithHostedToolsOverride(ctx, canonical.HostedTools)
 				if key := promptCacheKey(ctx, canonical.Model); key != "" {
 					compactCtx = WithPromptCacheKey(compactCtx, key)
 				}
@@ -350,7 +352,7 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 				if batch.Content != nil {
 					actual.Contents = append(slices.Clone(request.Contents), batch.Content)
 				}
-				normalized, canonical, err = b.prepare(ctx, &actual)
+				normalized, canonical, err = b.prepare(prepareCtx, &actual)
 				if err != nil {
 					yield(nil, err)
 					return
@@ -370,7 +372,7 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 			sentContents = actual.Contents
 			if len(batch.SelectedScreenshots) > 0 && b.AttachScreenshots != nil && (budget == nil || !budget.TextOnly) {
 				b.AttachScreenshots(agent.NewContext(ic), &actual, batch.SelectedScreenshots)
-				withImages, candidate, err := b.prepare(ctx, &actual)
+				withImages, candidate, err := b.prepare(prepareCtx, &actual)
 				var measured contextusage.Estimate
 				if err == nil && b.ContextEstimator != nil {
 					measured, err = b.measure(ctx, candidate)
@@ -1228,6 +1230,7 @@ type SwitchRejection struct {
 // TurnBudget snapshots catalog limits for one run. A switch is checked on its
 // first fully assembled prompt, before history can be compacted.
 type TurnBudget struct {
+	CatalogTools   tukamodel.CatalogTools
 	logged         *atomic.Bool
 	Rejection      *SwitchRejection
 	Limits         tukamodel.TokenLimits
@@ -1401,8 +1404,14 @@ func (b *Bridge) prepare(ctx context.Context, request *model.LLMRequest) (*model
 	canonical, err := toRequest(&normalized, defaultModel, thinking)
 	if override, ok := ctx.Value(hostedToolsContextKey{}).(hostedToolsOverride); ok {
 		canonical.HostedTools = override.tools
+	} else if budget, _ := ctx.Value(turnBudgetKey{b}).(*TurnBudget); b.Role == "main" && budget != nil && budget.CatalogTools != nil {
+		canonical.HostedTools = budget.CatalogTools.Merge(b.HostedTools)
 	} else {
 		canonical.HostedTools = b.HostedTools
+	}
+	// toRequest owns the slice. Leave ADK declarations and shared history intact.
+	if b.Backend != nil && tukamodel.IsResponsesConnection(b.Backend.ID()) && slices.ContainsFunc(canonical.HostedTools, func(t tukamodel.HostedToolDefinition) bool { return t.Type == tukamodel.HostedToolWebSearch }) {
+		canonical.Tools = slices.DeleteFunc(canonical.Tools, func(t tukamodel.ToolDefinition) bool { return t.Name == "web_search" })
 	}
 	return &normalized, canonical, err
 }

@@ -31,6 +31,7 @@ import (
 )
 
 type catalogOption struct {
+	CatalogTools              model.CatalogTools    `json:"hostedTools,omitzero"`
 	AdvertisedDefaultThinking model.ThinkingLevel   `json:"advertisedDefaultThinking,omitempty"`
 	SupportsImages            *bool                 `json:"supportsImages,omitempty"`
 	Aliases                   []string              `json:"aliases,omitempty"`
@@ -143,7 +144,7 @@ func (p CatalogProfile) WithCatalogURL(catalogURL string, sendKey bool) CatalogP
 	if p.identity == "" || catalogURL == "" || !model.IsResponsesConnection(p.source) {
 		return p
 	}
-	key, _ := json.Marshal([]any{p.identity, catalogURL, sendKey})
+	key, _ := json.Marshal([]any{p.identity, catalogURL, sendKey, "hosted_tools_v1"})
 	p.identity = fmt.Sprintf("%x", sha256.Sum256(key))
 	return p
 }
@@ -245,7 +246,7 @@ func projectCatalog(source, defaultID string, models []model.ModelDescriptor) mo
 		options = append(options, catalogOption{
 			ID: m.ID, Aliases: m.Aliases, Name: m.DisplayName, Levels: m.Capabilities.ThinkingLevels,
 			AdvertisedDefaultThinking: m.AdvertisedDefaultThinking, Default: cmp.Or(m.DefaultThinking, model.ThinkingHigh), Inferred: m.InferredLevels,
-			Limits: m.TokenLimits, SupportsImages: m.SupportsImages,
+			Limits: m.TokenLimits, SupportsImages: m.SupportsImages, CatalogTools: m.CatalogTools,
 		})
 	}
 	return modelCatalog{Models: options, Source: source, Default: defaultID, RefreshAfter: int64(catalogTTL / time.Second)}
@@ -264,6 +265,7 @@ func (catalog modelCatalog) budgetFor(runtime ModelRuntime, id string) adkbridge
 		budget.TextOnly = true
 		budget.ThinkingLevels = []model.ThinkingLevel{}
 		if opt := catalog.lookup(id); opt != nil {
+			budget.CatalogTools = opt.CatalogTools
 			budget.TextOnly = opt.SupportsImages == nil || !*opt.SupportsImages
 			budget.ThinkingLevels = append(budget.ThinkingLevels, opt.Levels...)
 		}
@@ -583,6 +585,7 @@ func catalogModelRank(id string) (family, major, minor int, snapshot bool) {
 func (catalog modelCatalog) forPicker(p CatalogProfile) modelCatalog {
 	catalog.Models = append([]catalogOption(nil), catalog.Models...)
 	for i, m := range catalog.Models {
+		catalog.Models[i].CatalogTools = nil // Provider parameters are private to the runtime cache.
 		catalog.Models[i].Limits = p.fallback(m.ID, m.Limits)
 	}
 	slices.SortStableFunc(catalog.Models, func(a, b catalogOption) int {

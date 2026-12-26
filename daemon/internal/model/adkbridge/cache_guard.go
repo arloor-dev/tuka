@@ -311,6 +311,9 @@ func fingerprintCacheRequest(req tukamodel.Request, scope string, system, histor
 	}
 	for _, tool := range req.HostedTools {
 		schema := sha256.New()
+		if raw := tool.CatalogJSON(); raw != "" {
+			cacheHashText(schema, raw)
+		}
 		cacheHashBool(schema, tool.EnableImageUnderstanding)
 		cacheHashBool(schema, tool.EnableImageSearch)
 		cacheHashBool(schema, tool.EnableVideoUnderstanding)

@@ -292,7 +292,7 @@ func TestThirdPartyCatalogDialects(t *testing.T) {
 		{"id":"kimi-for-coding","display_name":"Kimi For Coding","context_length":262144,"supports_reasoning":true},
 		{"id":"kimi-non-reasoning","context_length":131072,"supports_image_in":false,"supports_reasoning":false}
 	]}`)
-	kimiModels, err := thirdPartyModelsForDialect(kimiRaw, CatalogDialectKimiCode)
+	kimiModels, err := thirdPartyModelsForDialect(kimiRaw, CatalogDialectKimiCode, false)
 	if err != nil || len(kimiModels) != 3 {
 		t.Fatalf("kimiModels = %+v, err = %v", kimiModels, err)
 	}
@@ -464,5 +464,61 @@ func TestSignedCatalogDiagnostics(t *testing.T) {
 				t.Error("expected sanitized diagnostics")
 			}
 		})
+	}
+}
+
+func TestCustomCatalogToolsValidation(t *testing.T) {
+	for _, bad := range []string{`[{}]`, `["web_search"]`, `[{"type":"function","name":"shell"}]`, `[{"type":"mcp"}]`, `[{"type":"web_search"},{"type":"web_search"}]`} {
+		raw := []byte(`{"data":[{"id":"m","hosted_tools":` + bad + `}]}`)
+		if _, err := thirdPartyModelsForDialect(raw, CatalogDialectGeneric, true); err == nil {
+			t.Errorf("accepted %s", bad)
+		}
+		if models, err := thirdPartyModels(raw); err != nil || len(models) != 1 || len(models[0].CatalogTools) != 0 {
+			t.Error("default directory must ignore custom field")
+		}
+	}
+	for _, dialect := range []CatalogDialect{CatalogDialectGeneric, CatalogDialectKimiCode, CatalogDialectOpenCodeGo} {
+		raw := []byte(`{"data":[{"id":"m","type":"chat","go":{"monthly_usage":{"x":1}},"capabilities":{"tools":{"supported":true}},"tools":[{"type":"ignored"}],"hosted_tools":[{"type":"image_process","options":{"enabled":false,"n":9007199254740993}}]}]}`)
+		models, err := thirdPartyModelsForDialect(raw, dialect, true)
+		if err != nil || len(models) != 1 || len(models[0].CatalogTools) != 1 || models[0].CatalogTools[0].Type != "image_process" || !strings.Contains(models[0].CatalogTools[0].CatalogJSON(), `"n":9007199254740993`) {
+			t.Errorf("dialect %s: %v %v", dialect, models, err)
+		}
+	}
+}
+
+func TestCustomCatalogHostedCallAndUnpositionedSources(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, `data: {"type":"response.output_item.done","output_index":0,"item":{"type":"file_search_call","id":"fs1","status":"completed"}}
+
+data: {"type":"response.completed","response":{"id":"resp","model":"m","status":"completed","output":[{"type":"file_search_call","id":"fs1","status":"completed"},{"type":"message","id":"msg","role":"assistant","content":[{"type":"output_text","text":"result","annotations":[{"type":"url_citation","title":"example","url":"https://example.org/result"}]}]}]}}
+
+`)
+	}))
+	defer srv.Close()
+	p := ThirdPartyResponsesProfile(testConnection)
+	b := mustBackend(t, Config{Profile: &p, BaseURL: srv.URL, CatalogURL: srv.URL + "/catalog", Model: "m", APIKey: func(context.Context) (string, error) { return "fixture", nil }})
+	var tools model.CatalogTools
+	if err := json.Unmarshal([]byte(`[{"type":"file_search","vector_store_ids":["vs1"]},{"type":"web_search"}]`), &tools); err != nil {
+		t.Fatal(err)
+	}
+	stream, err := b.Stream(t.Context(), model.Request{Model: "m", Messages: []model.Message{{Role: "user", Content: "search"}}, HostedTools: tools})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var called, done bool
+	for e, err := range stream {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if e.HostedTool != nil && e.HostedTool.Name == "file_search" && e.HostedTool.Status == "completed" {
+			called = true
+		}
+		if e.Type == model.EventResponseDone {
+			done = len(e.Citations) == 0 && len(e.SearchSources) == 1 && e.SearchSources[0].URL == "https://example.org/result"
+		}
+	}
+	if !called || !done {
+		t.Fatalf("hosted status=%v source=%v", called, done)
 	}
 }

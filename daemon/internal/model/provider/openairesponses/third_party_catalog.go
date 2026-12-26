@@ -55,21 +55,22 @@ func catalogEndpoint(baseURL string, dialect CatalogDialect) string {
 
 // Normalize extensions per model. A single catalog can mix field formats.
 type gatewayModel struct {
-	ID         string   `json:"id"`
-	Slug       string   `json:"slug"`
-	Display    string   `json:"display_name"`
-	Name       string   `json:"name"`
-	Visibility string   `json:"visibility"`
-	Inputs     []string `json:"input_modalities"`
-	Outputs    []string `json:"output_modalities"`
-	Tools      *bool    `json:"supports_tools"`
-	Parameters []string `json:"supported_parameters"`
-	Window     int64    `json:"context_window"`
-	Length     int64    `json:"context_length"`
-	MaxInput   int64    `json:"max_input_tokens"`
-	Input      int64    `json:"input_token_limit"`
-	Output     int64    `json:"max_output_tokens"`
-	Top        struct {
+	HostedTools json.RawMessage `json:"hosted_tools"`
+	ID          string          `json:"id"`
+	Slug        string          `json:"slug"`
+	Display     string          `json:"display_name"`
+	Name        string          `json:"name"`
+	Visibility  string          `json:"visibility"`
+	Inputs      []string        `json:"input_modalities"`
+	Outputs     []string        `json:"output_modalities"`
+	Tools       *bool           `json:"supports_tools"`
+	Parameters  []string        `json:"supported_parameters"`
+	Window      int64           `json:"context_window"`
+	Length      int64           `json:"context_length"`
+	MaxInput    int64           `json:"max_input_tokens"`
+	Input       int64           `json:"input_token_limit"`
+	Output      int64           `json:"max_output_tokens"`
+	Top         struct {
 		Length int64 `json:"context_length"`
 		Output int64 `json:"max_completion_tokens"`
 	} `json:"top_provider"`
@@ -143,23 +144,32 @@ func (g gatewayModel) thinking() ([]model.ThinkingLevel, model.ThinkingLevel, bo
 }
 
 func thirdPartyModels(raw []byte) ([]model.ModelDescriptor, error) {
-	return thirdPartyModelsForDialect(raw, CatalogDialectGeneric)
+	return thirdPartyModelsForDialect(raw, CatalogDialectGeneric, false)
 }
 
-func thirdPartyModelsForDialect(raw []byte, dialect CatalogDialect) ([]model.ModelDescriptor, error) {
+func catalogTools(raw json.RawMessage, custom bool) (model.CatalogTools, error) {
+	if !custom || len(raw) == 0 {
+		return nil, nil
+	}
+	var tools model.CatalogTools
+	err := json.Unmarshal(raw, &tools)
+	return tools, err
+}
+
+func thirdPartyModelsForDialect(raw []byte, dialect CatalogDialect, custom bool) ([]model.ModelDescriptor, error) {
 	switch dialect {
 	case CatalogDialectOpenCodeGo:
 		return parseOpenCodeGoModels(raw, model.Capabilities{
 			Protocol: model.ProtocolOpenAIResponses, Streaming: true, ToolCalls: true, ModelDiscovery: "remote",
-		}, true)
+		}, true, custom)
 	case CatalogDialectKimiCode:
-		return kimiCodeModels(raw)
+		return kimiCodeModels(raw, custom)
 	default:
-		return genericThirdPartyModels(raw)
+		return genericThirdPartyModels(raw, custom)
 	}
 }
 
-func kimiCodeModels(raw []byte) ([]model.ModelDescriptor, error) {
+func kimiCodeModels(raw []byte, custom bool) ([]model.ModelDescriptor, error) {
 	var list struct{ Data, Models []json.RawMessage }
 	if json.Unmarshal(raw, &list) != nil {
 		return nil, model.ErrNoCatalogModels
@@ -207,8 +217,13 @@ func kimiCodeModels(raw []byte) ([]model.ModelDescriptor, error) {
 			}
 		}
 		limits := model.TokenLimits{Context: max(0, cmp.Or(g.Window, g.Length, g.Top.Length)), Input: max(0, cmp.Or(g.MaxInput, g.Input)), Output: max(0, cmp.Or(g.Output, g.Top.Output))}
+		tools, err := catalogTools(g.HostedTools, custom)
+		if err != nil {
+			return nil, err
+		}
 		out = append(out, model.ModelDescriptor{
-			ID: id, DisplayName: cmp.Or(g.Display, g.Name), SupportsImages: &images, TokenLimits: limits,
+			CatalogTools: tools,
+			ID:           id, DisplayName: cmp.Or(g.Display, g.Name), SupportsImages: &images, TokenLimits: limits,
 			DefaultThinking: model.ThinkingAuto, AdvertisedDefaultThinking: hint, InferredLevels: inferred,
 			Capabilities: model.Capabilities{
 				Protocol: model.ProtocolOpenAIResponses, Streaming: true, ToolCalls: true, ModelDiscovery: "remote",
@@ -222,7 +237,7 @@ func kimiCodeModels(raw []byte) ([]model.ModelDescriptor, error) {
 	return out, nil
 }
 
-func genericThirdPartyModels(raw []byte) ([]model.ModelDescriptor, error) {
+func genericThirdPartyModels(raw []byte, custom bool) ([]model.ModelDescriptor, error) {
 	var list struct{ Data, Models []json.RawMessage }
 	if json.Unmarshal(raw, &list) != nil {
 		return nil, model.ErrNoCatalogModels
@@ -256,8 +271,13 @@ func genericThirdPartyModels(raw []byte) ([]model.ModelDescriptor, error) {
 		images := slices.Contains(inputs, "image")
 		levels, hint, inferred := g.thinking()
 		limits := model.TokenLimits{Context: max(0, cmp.Or(g.Window, g.Length, g.Top.Length)), Input: max(0, cmp.Or(g.MaxInput, g.Input)), Output: max(0, cmp.Or(g.Output, g.Top.Output))}
+		tools, err := catalogTools(g.HostedTools, custom)
+		if err != nil {
+			return nil, err
+		}
 		out = append(out, model.ModelDescriptor{
-			ID: id, DisplayName: cmp.Or(g.Display, g.Name), SupportsImages: &images, TokenLimits: limits,
+			CatalogTools: tools,
+			ID:           id, DisplayName: cmp.Or(g.Display, g.Name), SupportsImages: &images, TokenLimits: limits,
 			DefaultThinking: model.ThinkingAuto, AdvertisedDefaultThinking: hint, InferredLevels: inferred,
 			Capabilities: model.Capabilities{
 				Protocol: model.ProtocolOpenAIResponses, Streaming: true, ToolCalls: true, ModelDiscovery: "remote",

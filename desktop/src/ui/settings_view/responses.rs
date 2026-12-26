@@ -1309,7 +1309,7 @@ pub(super) fn connections_panel<T: 'static>(
                             div()
                                 .text_xs()
                                 .text_color(quiet)
-                                .child("开启后直接向该服务注册托管 web_search，不再使用下方统一联网搜索。"),
+                                .child("模型目录声明的 web_search 优先；未声明时，开启使用服务端搜索，关闭使用下方统一搜索。"),
                         ),
                 )
                 .child(

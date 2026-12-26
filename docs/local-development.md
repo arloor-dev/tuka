@@ -150,6 +150,9 @@ python3 scripts/build-tukad.py build --debug --output desktop/target/debug/tukad
    - **草稿和远程管理**：匿名目录可直接预览；鉴权草稿预览需手动填写 Key，不读取已保存的密钥。远程管理已有密钥的连接时，新增鉴权目录（包括给原匿名目录开启授权）须同时换用不同的新密钥或清空旧密钥；关闭授权、换成匿名目录或恢复默认目录不要求换钥。
 2. 「自动」不发送 `reasoning`，服务端默认提示不是显式选择。「关闭」发送 `none`。只有目录声明了推理参数但缺少档位枚举时才推断低、中、高；部分模型可能不支持，遇参数错误可改回自动。显式空枚举、无声明时只提供自动；仅明确声明 `image` 才允许图片。
 3. 如上游网关原生支持服务端联网搜索（如 Kimi Code Responses API），可在该连接中开启「服务端工具：`web_search`」（对应 `config.json` 中连接的 `hostedTools: ["web_search"]`），开启后直接发送托管 `{"type":"web_search"}` 并跳过本地统一搜索函数，避免同名工具冲突。
+   - **按模型合并服务端工具**：仅自定义 `catalogUrl` 中每个模型的 `hosted_tools` 数组生效。例如 `{"id":"example","hosted_tools":[{"type":"web_search","sources":["doubao"]},{"type":"code_interpreter","container":{"type":"auto"}}]}`。各对象按目录顺序进入主对话的 Responses `tools`，参数由客户端随请求发送，不需要模型填写。请只使用可信目录；参数会保存在本地目录缓存并传给推理服务，不要写入密钥。
+   - 模型声明了 `web_search` 时，使用该完整对象，不受连接开关影响。字段缺失、空数组、仅声明其他工具时，连接开关开启则追加默认 `{"type":"web_search"}`，关闭则保留本地统一搜索。不会同时声明同名本地和服务端搜索。不会改动其他模型或子代理的工具权限。
+   - `type` 不可重复。仅用于服务端工具，不支持添加本地函数、客户端执行工具或远程 MCP。除已支持的搜索外，其他类型按上游协议透传声明并识别标准 `<type>_call` 状态；不自动实现特定工具的文件下载、产物展示或私有回放协议。模型目录内容更改后，手动「拉取模型」可刷新缓存。
 4. 保存后可设为默认，桌面和 Android 按连接名称选择。管理界面只显示是否有密钥，留空保留原值；Android 不管理密钥。改名或同地址换钥保留会话绑定。更换地址须新建并重新填密钥，旧会话不会迁移。停用或删除后旧会话可查看、不能续聊；若还有其他可用连接，请先或同时指定另一默认。删除最后一个连接后仍可打开设置。
 
 ### OpenCode Go 与三方连接的思考展示
@@ -160,7 +163,7 @@ python3 scripts/build-tukad.py build --debug --output desktop/target/debug/tukad
 
 ### 统一联网搜索
 
-DeepSeek、OpenCode Go 和未启用服务端 `web_search` 的三方连接共用「设置 → 模型 → 联网搜索」。新配置按 **DeepSeek 独立搜索 → Grok → OpenAI → Gemini** 依次选择首个启用且已配置的来源。可调整顺序或逐项禁用；全部禁用或未配置时仍能聊天。查询由选中服务处理，可能消耗该账户额度；单次调用失败不会把查询再发给下一家。DeepSeek 独立搜索用 DeepSeek 自己的地址和密钥请求 `/v1/tools/search`，其余使用对应内置连接（包括当前 OpenAI 登录或 Gemini 模式）。内置 Grok、OpenAI、Gemini 以及开启了服务端 `web_search` 的三方连接不受此顺序影响。
+DeepSeek、OpenCode Go 和合并后未启用服务端 `web_search` 的三方模型共用「设置 → 模型 → 联网搜索」。新配置按 **DeepSeek 独立搜索 → Grok → OpenAI → Gemini** 依次选择首个启用且已配置的来源。可调整顺序或逐项禁用；全部禁用或未配置时仍能聊天。查询由选中服务处理，可能消耗该账户额度；单次调用失败不会把查询再发给下一家。DeepSeek 独立搜索用 DeepSeek 自己的地址和密钥请求 `/v1/tools/search`，其余使用对应内置连接（包括当前 OpenAI 登录或 Gemini 模式）。内置 Grok、OpenAI、Gemini 以及开启了服务端 `web_search` 的三方连接不受此顺序影响。
 
 `config.json` 的 `webSearch.sources` 按优先级包含 `deepseek_native`、`openai`、`gemini`、`grok` 各一次，每项为 `{"id":"openai","enabled":true}` 这样的对象。未保存统一设置时，单份或一致的旧偏好会沿用：`deepseek_native` 仅启用独立搜索，`hosted_model` 仅启用原顺序的三项托管搜索。若两份偏好冲突，原连接各自沿用旧策略，三方连接用新默认；可在设置中采用任一旧方案或新顺序。首次显式保存统一策略后，旧 `webSearchMode`、`webSearchPriority` 及 `DEEPSEEK_WEB_SEARCH_MODE`、`DEEPSEEK_WEB_SEARCH_PRIORITY` 环境变量不再生效，旧客户端写旧策略会收到冲突提示。
 

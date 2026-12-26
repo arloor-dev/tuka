@@ -4,6 +4,7 @@ package openairesponses
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	_ "embed"
 	"encoding/base64"
@@ -629,7 +630,7 @@ func (b *Backend) Stream(ctx context.Context, req tukamodel.Request) (tukamodel.
 			return tool.Name == codexApplyPatchName
 		})
 		return b.decodeWithNotices(requestCtx, stop, response, key, req.PromptCacheKey, comparisonResponseID,
-			req.Continuation.ProviderResponseID == "", allowApplyPatch, compatibilityNotices), nil
+			req.Continuation.ProviderResponseID == "", allowApplyPatch, compatibilityNotices, req.HostedTools), nil
 	}
 }
 
@@ -790,6 +791,10 @@ func (b *Backend) toWireRequestContextWithOmit(ctx context.Context, req tukamode
 		return responses.ResponseNewParams{}, contracts.E(contracts.ErrInvalidArgument, b.profile.DisplayName+" input is empty", nil)
 	}
 	for _, tool := range req.HostedTools {
+		if raw := tool.CatalogJSON(); raw != "" && b.profile.ThirdParty && b.cfg.CatalogURL != "" {
+			wire.Tools = append(wire.Tools, param.Override[responses.ToolUnionParam](json.RawMessage(raw)))
+			continue
+		}
 		switch tool.Type {
 		case tukamodel.HostedToolWebSearch:
 			if tool.EnableVideoUnderstanding {
@@ -1496,10 +1501,11 @@ type responseCitationSlot struct {
 }
 
 type responseCitationCollector struct {
-	citations  map[responseCitationSlot]tukamodel.Citation
-	order      []responseCitationSlot
-	textLength map[responseContentLocation]int64
-	textOrder  []responseContentLocation
+	unpositioned *tukamodel.SearchSources
+	citations    map[responseCitationSlot]tukamodel.Citation
+	order        []responseCitationSlot
+	textLength   map[responseContentLocation]int64
+	textOrder    []responseContentLocation
 }
 
 func newResponseCitationCollector() *responseCitationCollector {
@@ -1522,6 +1528,12 @@ func (c *responseCitationCollector) add(
 	annotation responses.ResponseOutputTextAnnotationUnion,
 ) (dropped bool) {
 	if annotation.Type != "url_citation" {
+		return false
+	}
+	// Ark returns URL annotations without offsets. Keep the source but do
+	// not invent a span in the assistant text.
+	if c.unpositioned != nil && !annotation.JSON.StartIndex.Valid() && !annotation.JSON.EndIndex.Valid() {
+		c.unpositioned.Add(annotation.URL, annotation.Title)
 		return false
 	}
 	if location.outputIndex < 0 || location.contentIndex < 0 || annotationIndex < 0 ||
@@ -1638,10 +1650,24 @@ func (c *responseCitationCollector) normalized(resp responses.Response) ([]tukam
 }
 
 func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, response *http.Response, secret, promptCacheKey, comparisonResponseID string, allowInitialCount, allowApplyPatch bool) tukamodel.EventStream {
-	return b.decodeWithNotices(ctx, cancel, response, secret, promptCacheKey, comparisonResponseID, allowInitialCount, allowApplyPatch, nil)
+	return b.decodeWithNotices(ctx, cancel, response, secret, promptCacheKey, comparisonResponseID, allowInitialCount, allowApplyPatch, nil, nil)
 }
 
-func (b *Backend) decodeWithNotices(ctx context.Context, cancel context.CancelFunc, response *http.Response, secret, promptCacheKey, comparisonResponseID string, allowInitialCount, allowApplyPatch bool, compatibilityNotices []contracts.CompatibilityNoticeRecord) tukamodel.EventStream {
+func (b *Backend) decodeWithNotices(ctx context.Context, cancel context.CancelFunc, response *http.Response, secret, promptCacheKey, comparisonResponseID string, allowInitialCount, allowApplyPatch bool, compatibilityNotices []contracts.CompatibilityNoticeRecord, hosted []tukamodel.HostedToolDefinition) tukamodel.EventStream {
+	// Accept opaque server-executed outputs only for this request's declarations.
+	// They are not ADK calls or replay items. web_search keeps its richer decoder.
+	var catalogCalls map[string]string
+	if b.profile.ThirdParty && b.cfg.CatalogURL != "" {
+		for _, tool := range hosted {
+			if tool.CatalogJSON() == "" || tool.Type == tukamodel.HostedToolWebSearch {
+				continue
+			}
+			if catalogCalls == nil {
+				catalogCalls = make(map[string]string)
+			}
+			catalogCalls[string(tool.Type)+"_call"] = string(tool.Type)
+		}
+	}
 	return func(yield func(tukamodel.StreamEvent, error) bool) {
 		defer cancel()
 		provider := b.profile.DisplayName
@@ -1719,11 +1745,18 @@ func (b *Backend) decodeWithNotices(ctx context.Context, cancel context.CancelFu
 			return allowApplyPatch && item.Type == "custom_tool_call" && item.Name == codexApplyPatchName
 		}
 		var sources tukamodel.SearchSources
+		if b.profile.ThirdParty {
+			citations.unpositioned = &sources
+		}
 		ranHostedTool := false
 		captureItem := func(index int, item responses.ResponseOutputItemUnion) (responses.ResponseOutputItemUnion, error) {
 			raw := json.RawMessage(item.RawJSON())
 			if item.Type == "" || !json.Valid(raw) {
 				return item, fmt.Errorf("invalid %s output item", provider)
+			}
+			if catalogCalls[item.Type] != "" {
+				ranHostedTool = true
+				return item, nil
 			}
 			// Grok can omit both the name and call_id in its compact terminal
 			// snapshot. Restore them before checking the hosted-tool allowlist.
@@ -2216,6 +2249,30 @@ func (b *Backend) decodeWithNotices(ctx context.Context, cancel context.CancelFu
 			if payload.OutputIndex < 0 || int64(index) != payload.OutputIndex {
 				fail(contracts.ErrProviderProtocol, provider+" output index is out of range", nil)
 				return
+			}
+			if len(catalogCalls) > 0 {
+				if payload.Type == "response.output_item.done" {
+					if name := catalogCalls[payload.Item.Type]; name != "" {
+						index, payload.Item.ID = resolveOutputItem(index, payload.Item.ID)
+						if !emitHostedStatus(index, name, payload.Item.ID, cmp.Or(payload.Item.Status, "completed"), payload.Type) {
+							return
+						}
+						continue
+					}
+				}
+				if event, ok := strings.CutPrefix(payload.Type, "response."); ok {
+					call, status, _ := strings.Cut(event, ".")
+					if name := catalogCalls[call]; name != "" {
+						index, payload.ItemID = resolveOutputItem(index, payload.ItemID)
+						if !emitHostedStatus(index, name, payload.ItemID, status, payload.Type) {
+							return
+						}
+						continue
+					}
+					if call == "code_interpreter_call_code" && catalogCalls["code_interpreter_call"] != "" {
+						continue
+					}
+				}
 			}
 			switch payload.Type {
 			case "response.created":

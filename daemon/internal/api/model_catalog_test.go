@@ -718,3 +718,26 @@ func TestThirdPartyDraftCustomCatalogURLDiscovery(t *testing.T) {
 		t.Fatal("WithCatalogURL must ignore non-connection sources")
 	}
 }
+
+func TestCatalogToolsCacheRoundTrip(t *testing.T) {
+	var tools model.CatalogTools
+	if err := json.Unmarshal([]byte(`[{"type":"web_search","sources":["doubao"]}]`), &tools); err != nil {
+		t.Fatal(err)
+	}
+	cat := projectCatalog("responses-0123456789abcdef0123456789abcdef", "m", []model.ModelDescriptor{{ID: "m", CatalogTools: tools}})
+	raw, err := json.Marshal(cat.forPicker(CatalogProfile{}))
+	if err != nil || bytes.Contains(raw, []byte("doubao")) {
+		t.Fatal("picker disclosed provider parameters")
+	}
+	raw, err = json.Marshal(cachedCatalog{Catalog: cat})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cached cachedCatalog
+	if err := json.Unmarshal(raw, &cached); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(cached.Catalog.Models[0].CatalogTools, tools) {
+		t.Fatal("lost provider parameters across cache reload")
+	}
+}

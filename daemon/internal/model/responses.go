@@ -1,9 +1,11 @@
 package model
 
 import (
+	"encoding/json"
 	"errors"
 	"net"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"unicode"
@@ -110,4 +112,73 @@ func CatalogUsesKey(base, catalog string, sendCrossOrigin bool) bool {
 		return "80"
 	}
 	return port(a) == port(b)
+}
+
+// CatalogTools takes precedence by type, never disabling connection defaults.
+// Preserve provider options (including nested objects and large numbers) without
+// projecting them into the provider-neutral options used by built-in profiles.
+type CatalogTools []HostedToolDefinition
+
+var catalogToolType = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,63}$`)
+
+func (tools *CatalogTools) UnmarshalJSON(data []byte) error {
+	var entries []map[string]json.RawMessage
+	if err := json.Unmarshal(data, &entries); err != nil || len(entries) > 32 {
+		return errors.New("invalid hosted_tools array")
+	}
+	if entries == nil {
+		*tools = nil
+		return nil
+	}
+	result := make(CatalogTools, 0, len(entries))
+	seen := map[string]bool{}
+	for _, fields := range entries {
+		var name string
+		if json.Unmarshal(fields["type"], &name) != nil || !catalogToolType.MatchString(name) || seen[name] {
+			return errors.New("invalid or duplicate hosted tool type")
+		}
+		// Catalogs cannot register executable client tools or remote MCP servers.
+		switch name {
+		case "function", "custom", "custom_tool", "namespace", "mcp", "remote_mcp", "computer", "computer_use_preview", "apply_patch", "shell", "local_shell", "tool_search":
+			return errors.New("unsupported client or MCP tool in hosted_tools")
+		}
+		for k := range fields {
+			if k != "type" && strings.EqualFold(k, "type") {
+				return errors.New("ambiguous hosted tool type")
+			}
+		}
+		seen[name] = true
+		raw, err := json.Marshal(fields)
+		if err != nil || len(raw) > 16384 {
+			return errors.New("invalid hosted tool options")
+		}
+		result = append(result, HostedToolDefinition{Type: HostedToolType(name), catalogJSON: string(raw)})
+	}
+	*tools = result
+	return nil
+}
+
+// Merge keeps catalog order, then appends only missing connection defaults.
+// Both inputs belong to shared snapshots and must remain immutable.
+func (tools CatalogTools) Merge(defaults []HostedToolDefinition) []HostedToolDefinition {
+	if len(tools) == 0 {
+		return defaults
+	}
+	merged := slices.Clip(tools)
+	for _, d := range defaults {
+		if !slices.ContainsFunc(merged, func(t HostedToolDefinition) bool { return t.Type == d.Type }) {
+			merged = append(merged, d)
+		}
+	}
+	return merged
+}
+
+func (t HostedToolDefinition) CatalogJSON() string { return t.catalogJSON }
+
+func (t HostedToolDefinition) MarshalJSON() ([]byte, error) {
+	if t.catalogJSON != "" {
+		return []byte(t.catalogJSON), nil
+	}
+	type plain HostedToolDefinition
+	return json.Marshal(plain(t))
 }

@@ -637,3 +637,91 @@ func TestLiveResponsesCustomCatalogURL(t *testing.T) {
 		t.Fatalf("catalogUrl was not cleared on disk: %q %v", persisted.Connection(id).CatalogURL, err)
 	}
 }
+
+func TestLiveCatalogHostedToolMerge(t *testing.T) {
+	f := newSettingsFixture(t)
+	const catalog = `{"data":[{"id":"missing"},{"id":"empty","hosted_tools":[]},{"id":"other","hosted_tools":[{"type":"file_search","vector_store_ids":["vs1"]}]},{"id":"explicit","hosted_tools":[{"type":"web_search","sources":["doubao"]}]}]}`
+	type declaration struct {
+		Type, Name   string
+		Sources      []string
+		VectorStores []string `json:"vector_store_ids"`
+	}
+	type wire struct {
+		Model string
+		Tools []declaration
+	}
+	requests := make(chan wire, 12)
+	f.start(nil, liveTransport(func(r *http.Request) (*http.Response, error) {
+		w := httptest.NewRecorder()
+		switch r.URL.Path {
+		case "/catalog":
+			fmt.Fprint(w, catalog)
+		case "/v1/responses":
+			var body wire
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				return nil, err
+			}
+			if len(body.Tools) > 0 {
+				requests <- body
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprintf(w, `data: {"type":"response.completed","response":{"id":"resp","model":%q,"status":"completed","output":[{"type":"message","id":"msg","role":"assistant","status":"completed","content":[{"type":"output_text","text":"ok"}]}]}}`+"\n\n", body.Model)
+		default:
+			return nil, fmt.Errorf("unexpected upstream path %s", r.URL.Path)
+		}
+		resp := w.Result()
+		resp.Request = r
+		return resp, nil
+	}))
+	f.save(`{"thirdPartyResponses":{"create":[{"name":"Custom","model":"missing","baseUrl":"https://gateway.test/v1","apiKey":"fixture","catalogUrl":"https://catalog.test/catalog"}]}}`, false)
+	var view struct{ Settings localsettings.PublicView }
+	if json.Unmarshal(f.request("GET", "settings", "").Body.Bytes(), &view) != nil || len(view.Settings.ThirdPartyResponses) != 1 {
+		t.Fatal("missing connection")
+	}
+	id := view.Settings.ThirdPartyResponses[0].ID
+	for _, enabled := range []bool{false, true} {
+		if enabled {
+			f.save(fmt.Sprintf(`{"thirdPartyResponses":{"update":[{"id":%q,"hostedTools":["web_search"]}]}}`, id), false)
+		}
+		for _, name := range []string{"explicit", "other", "empty", "missing"} {
+			w := f.request("POST", "run_sse", fmt.Sprintf(`{"model":%q,"chatModel":{"id":%q,"thinkingLevel":"auto"},"message":"hi"}`, id, name))
+			if w.Code != 200 {
+				t.Fatalf("%s status %d", name, w.Code)
+			}
+			var body wire
+			select {
+			case body = <-requests:
+			default:
+				t.Fatalf("no upstream call: %s", name)
+			}
+			var got []string
+			for _, tool := range body.Tools {
+				switch tool.Type {
+				case "web_search":
+					got = append(got, "web_search:"+strings.Join(tool.Sources, ","))
+				case "file_search":
+					got = append(got, "file_search:"+strings.Join(tool.VectorStores, ","))
+				case "function":
+					if tool.Name == "web_search" {
+						got = append(got, "local")
+					}
+				}
+			}
+			var want []string
+			if name == "other" {
+				want = append(want, "file_search:vs1")
+			}
+			switch {
+			case name == "explicit":
+				want = append(want, "web_search:doubao")
+			case enabled:
+				want = append(want, "web_search:")
+			default:
+				want = append(want, "local")
+			}
+			if body.Model != name || !slices.Equal(got, want) {
+				t.Fatalf("connection=%t model=%s: %s %v want %v", enabled, name, body.Model, got, want)
+			}
+		}
+	}
+}

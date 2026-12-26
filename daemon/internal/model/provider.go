@@ -72,6 +72,7 @@ type Capabilities struct {
 }
 
 type ModelDescriptor struct {
+	CatalogTools              CatalogTools  `json:"-"`
 	AdvertisedDefaultThinking ThinkingLevel `json:"advertised_default_thinking,omitempty"`
 	SupportsImages            *bool         `json:"supports_images,omitempty"` // nil if the directory does not specify input modalities.
 	Aliases                   []string      `json:"aliases,omitempty"`
@@ -205,6 +206,8 @@ const (
 // HostedToolDefinition describes a provider-executed tool. Unlike function
 // tools, hosted tools never enter the ADK function-call execution loop.
 type HostedToolDefinition struct {
+	// Only populated by the validated custom directory decoder.
+	catalogJSON              string
 	Type                     HostedToolType `json:"type"`
 	EnableImageUnderstanding bool           `json:"enable_image_understanding,omitempty"`
 	EnableImageSearch        bool           `json:"enable_image_search,omitempty"`
