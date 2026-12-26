@@ -588,10 +588,6 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 		}
 		modelRuntimes[provider] = modelRuntime
 		if stack.Compaction != nil && stack.Compaction.Summarizer != nil && stack.LLM != nil {
-			idleRetention := min(stack.Compaction.EventRetentionSize, contextcompact.MaxIdleEventRetentionSize)
-			if stack.LLM.CacheSafeForkCompaction {
-				idleRetention = 0
-			}
 			toolDecls := buildIdleToolDeclarations(append(providerTools, workTools...))
 			idleTargets[provider] = func(ctx context.Context, sess session.Session) contextcompact.IdleModelTarget {
 				choice := api.SessionChatModel(sess)
@@ -611,9 +607,8 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 						}
 						return stack.LLM.WithTurnBudget(ctx, budget)
 					},
-					Summarizer:         stack.Compaction.Summarizer,
-					HardThreshold:      stack.LLM.CompactionThresholdFor(budget.Limits),
-					EventRetentionSize: idleRetention,
+					Summarizer:    stack.Compaction.Summarizer,
+					HardThreshold: stack.LLM.CompactionThresholdFor(budget.Limits),
 					Estimate: func(estCtx context.Context, events []*session.Event) (int, error) {
 						if modelName != "" {
 							estCtx = stack.LLM.WithTurnModel(estCtx, modelName, thinkingLevel)

@@ -16,7 +16,6 @@ import (
 
 const (
 	DefaultIdleScanInterval   = 30 * time.Second
-	MaxIdleEventRetentionSize = 4
 	DefaultIdleMinTokens      = 85_000
 	idleCandidatePageSize     = 32
 	maxIdleCandidatesPerRun   = 256
@@ -33,12 +32,11 @@ type IdleCursor = sessioncatalog.IdleCursor
 
 // IdleModelTarget provides the summarizer and prompt estimator bound to a session's model.
 type IdleModelTarget struct {
-	BindSummary        func(context.Context) context.Context
-	Provider           string
-	Summarizer         compaction.Summarizer
-	HardThreshold      int
-	EventRetentionSize int
-	Estimate           func(ctx context.Context, events []*session.Event) (int, error)
+	BindSummary   func(context.Context) context.Context
+	Provider      string
+	Summarizer    compaction.Summarizer
+	HardThreshold int
+	Estimate      func(ctx context.Context, events []*session.Event) (int, error)
 }
 
 // IdleCompactedEvent reports one completed background idle compaction.
@@ -343,9 +341,6 @@ func (w *IdleWorker) processCandidate(
 		w.recordAttempt(gen, key, actualActivityMs)
 		return false
 	}
-	if target.EventRetentionSize < 0 {
-		target.EventRetentionSize = MaxIdleEventRetentionSize
-	}
 
 	effectiveBefore := compactionbridge.EffectiveEvents(sess)
 	estBefore, err := target.Estimate(ctx, effectiveBefore)
@@ -393,11 +388,10 @@ func (w *IdleWorker) processCandidate(
 		ctx = target.BindSummary(ctx)
 	}
 	res := compactionbridge.CompactIdle(ctx, compactionbridge.IdleOptions{
-		Sessions:           w.cfg.Sessions,
-		Session:            sess,
-		Summarizer:         target.Summarizer,
-		EventRetentionSize: target.EventRetentionSize,
-		ShouldSkipEvent:    w.cfg.ShouldSkipEvent,
+		Sessions:        w.cfg.Sessions,
+		Session:         sess,
+		Summarizer:      target.Summarizer,
+		ShouldSkipEvent: w.cfg.ShouldSkipEvent,
 		ShouldSummarize: func(_ []*session.Event, uncovered []*session.Event) bool {
 			uncoveredCount = len(uncovered)
 			if uncoveredCount < 2 {

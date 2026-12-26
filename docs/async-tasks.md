@@ -43,6 +43,8 @@
 | `GET /async-tasks?offset=0` | `tasks`、`nextOffset`、`hasMore`，每页最多 64 项，活动任务优先 |
 | `GET /async-tasks?subagentIds=<uuid>,<uuid>` | 每批 1–32 个后台子代理 ID，按请求顺序返回 `updates`，字段与 `subagent_task_updated` 一致，运行中的任务也附带 `result` 快照 |
 | `GET /async-tasks/{taskID}/output?stream=stdout&cursor=0&limit=4096` | `task` 与 Shell 输出片段；子 Agent 不带查询参数，读 `task` 和 `result` |
+| `GET /async-tasks/{taskID}/output/raw?stream=stdout&stripAnsi=1` | 流式导出 Shell 的可用输出，非 Shell 任务返回 400 |
+| `GET /shell-output?invocationId=…&callId=…&limit=65536` | 前台 Shell 内存输出，转后台后返回 `promoted: true` 和对应任务 |
 | `POST /async-tasks/{taskID}/cancel` | 当前任务视图。202 表示仍在清理；200 表示已有终态，不保证终态是 `cancelled` |
 
 身份从请求和会话解析，不接受客户端指定 Owner。单任务接口中，任务不存在或不属于本域返回 404，非法参数返回 400，详情已淘汰返回 410 `output_expired`。
@@ -51,7 +53,21 @@
 
 三端优先接收 SSE。连接恢复、应用回到前台以及前台每 15 秒，仅查询仍在运行的后台子代理，桌面端也检查侧边会话。按任务 ID 原位更新卡片，用 `revision` 排除旧状态，同版本优先保留最新步骤。补拉不重放主回合，不改写对话历史。
 
-Shell 内存双流各自保留最近最多 64 KiB 供 UI 实时查看与模型尾部内联；无游标默认读末尾 4096 字节，显式非零 `limit` 为 4–16384。`text` 保留换行、回车、制表符与 ANSI 转义序列（`\x1b`），其余控制字符替换为 `\uFFFD`。
+### Shell 输出分页
+
+`stdout`（默认）和 `stderr` 各自保留最近最多 64 KiB 内存输出。后台任务还可读取每流最多 16 MiB 的磁盘日志。偏移均按所选流从命令启动起的原始字节数计算，不能用净化后的字符串长度推算游标。
+
+- 不传游标时读末尾一页。`limit` 缺省或为 0 时取 4096，显式非零值范围为 4–262144，前台 `/shell-output` 上限为 65536。
+- `cursor` 从指定位置向后读，`before` 从指定位置向前读，二者互斥。返回区间是 `[from, next)`，正常补页时 `next == before`。越界、没有更早可读数据或 `before` 切开 UTF-8 字符时返回 400。
+- 首屏可请求 `?limit=262144&alignLine=1`，将返回的 `from` 作为下一次的 `before`，增量跟读则用 `cursor=上次的 next`。`alignLine=1` 或 `true` 仅在起点晚于 `availableFrom` 时向后扫描最多 `min(4096, limit/4)` 字节。遇到首个换行且仍有内容时从下一行开始，否则仅对齐 UTF-8 边界。
+- `totalBytes` 为快照时的流总长度，`availableFrom` 为磁盘与内存中最早可读的位置。跨缺失区间时 `gap: true`，每页只返回一段连续数据。向前补读可能跳到缺口前，返回 `next < before`。当 `from == availableFrom` 时停止补页。
+- `logTruncated` 表示升级前发生滚动、落盘达到上限或写入失败。`logsExpired` 表示日志已按 256 MiB 预算清理或文件无法打开，此时仅能读内存环。两个字段为假时省略。`text` 保留换行、回车、制表符与 ANSI 转义符（`\x1b`），其余控制字符替换为 `\uFFFD`。
+
+### Shell 原始导出
+
+`/output/raw` 按 64 KiB 分块发送快照中所有可读区间，按偏移顺序跳过缺口，重叠部分只发送一次。默认保留原始字节。`stripAnsi=1` 或 `true` 去除 CSI、OSC 序列，将 CRLF 规范为 LF，并保留同行回车覆盖后的内容。可选 `maxBytes` 为 1–33554432，从最早可读处限制处理的原始字节数，在去 ANSI 前计数。
+
+响应为 `text/plain; charset=utf-8`，设置 `Cache-Control: no-store`。`X-Tuka-Total-Bytes` 和 `X-Tuka-From-Bytes` 分别标明原始流总长度和导出起点，`X-Tuka-Log-Truncated` 和 `X-Tuka-Logs-Expired` 显式返回 `true` 或 `false`。
 
 转后台时，Shell 将内存中仍保留的字节按时间顺序写入日志，之后继续追加。升级前丢过前缀、写入失败或达到预算时，相应的 `stdout_log_truncated` / `stderr_log_truncated` 为 `true`，不应把该文件当作完整输出。只要仍有可用配额，后续输出仍会追加。
 

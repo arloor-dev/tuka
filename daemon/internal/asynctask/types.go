@@ -4,7 +4,6 @@ package asynctask
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"maps"
 	"slices"
@@ -76,12 +75,14 @@ type record struct {
 	Export                                                  map[string]any
 	Saved                                                   [2]Buffer
 	Checkpoint                                              string
-	RemindedInput                                           string `json:"remindedInput,omitempty"`
-	StdoutPath                                              string `json:"stdoutPath,omitempty"`
-	StderrPath                                              string `json:"stderrPath,omitempty"`
-	StdoutLogTruncated                                      bool   `json:"stdoutLogTruncated,omitempty"`
-	StderrLogTruncated                                      bool   `json:"stderrLogTruncated,omitempty"`
-	LogsExpired                                             bool   `json:"logsExpired,omitempty"`
+	RemindedInput                                           string         `json:"remindedInput,omitempty"`
+	StdoutPath                                              string         `json:"stdoutPath,omitempty"`
+	StderrPath                                              string         `json:"stderrPath,omitempty"`
+	StdoutLogTruncated                                      bool           `json:"stdoutLogTruncated,omitempty"`
+	StderrLogTruncated                                      bool           `json:"stderrLogTruncated,omitempty"`
+	LogStartOffset                                          [2]int64       `json:"logStartOffset,omitempty"`
+	LogResumes                                              [2][]logResume `json:"logResumes,omitempty"`
+	LogsExpired                                             bool           `json:"logsExpired,omitempty"`
 }
 type task struct {
 	logBytes      [2]int64 // rebuilt from disk on recovery
@@ -598,35 +599,3 @@ func (t *task) notice(kind string) {
 func (t *task) active() bool { return t.Finished == 0 }
 func (t *task) public() View { return t.View }
 func (t *task) update()      { t.Revision++ }
-func (t *task) output(stream string, cursor *int64, limit int) (map[string]any, error) {
-	out := map[string]any{"task": t.public()}
-	if t.Expired {
-		return out, ErrOutputExpired
-	}
-	if t.Tool != "shell" {
-		if cursor != nil || stream != "" && stream != "stdout" || limit != 0 {
-			return nil, errors.New("stream options are only available for shell")
-		}
-		out["result"] = t.subagentResult()
-		return out, nil
-	}
-	i := 0
-	if stream == "stderr" {
-		i = 1
-	} else if stream != "stdout" && stream != "" {
-		return nil, errors.New("invalid stream")
-	}
-	b := t.Saved[i]
-	if t.capture != nil {
-		t.capture.mu.Lock()
-		defer t.capture.mu.Unlock()
-		b = t.capture.streams[i]
-	}
-	chunk, err := b.read(cursor, limit, !t.active())
-	if err != nil {
-		return nil, err
-	}
-	raw, _ := json.Marshal(chunk)
-	_ = json.Unmarshal(raw, &out)
-	return out, nil
-}

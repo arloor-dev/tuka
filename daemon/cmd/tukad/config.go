@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/agentapp"
-	"github.com/arloor/tuka/daemon/internal/contextcompact"
 	"github.com/arloor/tuka/daemon/internal/harness"
 	"github.com/arloor/tuka/daemon/internal/localsettings"
 	tukamodel "github.com/arloor/tuka/daemon/internal/model"
@@ -69,19 +68,7 @@ func resolveConfig(opts launchOptions, getenv func(string) string, logger *slog.
 
 	triggerRatio := fileCfg.Context.TriggerRatio
 	if triggerRatio <= 0 || triggerRatio > 0.95 {
-		triggerRatio = 0 // Let the compaction mode choose its own default.
-	}
-	fork := fileCfg.Context.UseCacheSafeFork()
-	if parsed, err := strconv.ParseBool(strings.TrimSpace(getenv("TUKA_COMPACTION_CACHE_SAFE_FORK"))); err == nil {
-		fork = parsed
-	}
-	compactionMode := contextcompact.ModeLegacy
-	if fork {
-		compactionMode = contextcompact.ModeCacheSafeFork
-	}
-	var retentionOverride *int
-	if retention := fileCfg.Context.EventRetentionSize; retention > 0 {
-		retentionOverride = &retention
+		triggerRatio = 0 // Use the default trigger ratio.
 	}
 
 	pauseWrites := false
@@ -170,8 +157,6 @@ func resolveConfig(opts launchOptions, getenv func(string) string, logger *slog.
 			MaxInputTokens:        maxInput,
 			InputLimitOverride:    fileCfg.DeepSeek.MaxInputTokens,
 			TriggerRatio:          triggerRatio,
-			CompactionMode:        compactionMode,
-			EventRetentionSize:    retentionOverride,
 			EnableLocalCompaction: true,
 			Thinking:              tukamodel.ThinkingRequest{Level: fileCfg.DeepSeek.MainThinking(), PreserveItems: true},
 		}
@@ -207,8 +192,6 @@ func resolveConfig(opts launchOptions, getenv func(string) string, logger *slog.
 			MaxInputTokens:         maxInput,
 			InputLimitOverride:     fileCfg.OpenAI.MaxInputTokens,
 			TriggerRatio:           triggerRatio,
-			CompactionMode:         compactionMode,
-			EventRetentionSize:     retentionOverride,
 			EnableLocalCompaction:  true,
 			Thinking:               tukamodel.ThinkingRequest{Level: oaThinking, PreserveItems: true, Summary: true},
 			HostedTools:            []tukamodel.HostedToolDefinition{{Type: tukamodel.HostedToolWebSearch}},
@@ -229,8 +212,6 @@ func resolveConfig(opts launchOptions, getenv func(string) string, logger *slog.
 			MaxInputTokens:        maxInput,
 			InputLimitOverride:    fileCfg.Grok.MaxInputTokens,
 			TriggerRatio:          triggerRatio,
-			CompactionMode:        compactionMode,
-			EventRetentionSize:    retentionOverride,
 			EnableLocalCompaction: true,
 			Thinking:              tukamodel.ThinkingRequest{Level: fileCfg.Grok.MainThinking(), PreserveItems: true, Summary: true},
 			HostedTools: []tukamodel.HostedToolDefinition{
@@ -259,8 +240,6 @@ func resolveConfig(opts launchOptions, getenv func(string) string, logger *slog.
 			MaxInputTokens:        maxInput,
 			InputLimitOverride:    gmConfig.MaxInputTokens,
 			TriggerRatio:          triggerRatio,
-			CompactionMode:        compactionMode,
-			EventRetentionSize:    retentionOverride,
 			EnableLocalCompaction: true,
 			Thinking:              tukamodel.ThinkingRequest{Level: gmConfig.MainThinking(), PreserveItems: true, Summary: true},
 			WebSearchModel:        harness.ProviderGemini,
@@ -286,8 +265,6 @@ func resolveConfig(opts launchOptions, getenv func(string) string, logger *slog.
 			MaxInputTokens:        maxInput,
 			InputLimitOverride:    oc.MaxInputTokens,
 			TriggerRatio:          triggerRatio,
-			CompactionMode:        compactionMode,
-			EventRetentionSize:    retentionOverride,
 			EnableLocalCompaction: true,
 			Thinking:              tukamodel.ThinkingRequest{Level: oc.MainThinking(), PreserveItems: true, Summary: true},
 		}
@@ -318,10 +295,10 @@ func resolveConfig(opts launchOptions, getenv func(string) string, logger *slog.
 			BaseURL: c.BaseURL, Model: c.Model, APIKey: c.APIKey,
 			MaxOutputTokens: positiveOrDefault32(c.MaxOutputTokens, agentapp.DefaultMaxOutputTokens),
 			MaxInputTokens:  maxInput, InputLimitOverride: c.MaxInputTokens,
-			TriggerRatio: triggerRatio, CompactionMode: compactionMode,
-			EventRetentionSize: retentionOverride, EnableLocalCompaction: true,
-			Thinking:    tukamodel.ThinkingRequest{Level: c.ThinkingLevel, PreserveItems: true, Summary: true},
-			HostedTools: hostedTools,
+			TriggerRatio:          triggerRatio,
+			EnableLocalCompaction: true,
+			Thinking:              tukamodel.ThinkingRequest{Level: c.ThinkingLevel, PreserveItems: true, Summary: true},
+			HostedTools:           hostedTools,
 		}
 		if cfg.Thinking.Level == "" {
 			cfg.Thinking.Level = tukamodel.ThinkingAuto
@@ -446,7 +423,6 @@ func resolveConfig(opts launchOptions, getenv func(string) string, logger *slog.
 		"FEISHU_APP_ID",
 		"FEISHU_APP_SECRET",
 		"TUKA_MEMORY_ENABLED",
-		"TUKA_COMPACTION_CACHE_SAFE_FORK",
 		"TUKA_IDLE_COMPACTION_ENABLED",
 		"TUKA_IDLE_COMPACTION_MINUTES",
 		"TUKA_IDLE_COMPACTION_MIN_TOKENS",

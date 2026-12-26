@@ -600,7 +600,7 @@ func TestComputerSubagentEphemeralVisionAttachment(t *testing.T) {
 		WorkerExecutable: exe,
 		MaxLLMCalls:      3,
 		Steer:            steer,
-		Compaction:       &compaction.Config{TokenThreshold: 100, EventRetentionSize: 2, Summarizer: desktopVisionSummarizer{}},
+		Compaction:       &compaction.Config{TokenThreshold: 100, Summarizer: desktopVisionSummarizer{}},
 		EstimateBudget: func(_ context.Context, req *adkmodel.LLMRequest) (int, error) {
 			if subModel.calls == 2 {
 				for _, content := range req.Contents {

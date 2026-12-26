@@ -159,7 +159,7 @@ fn callbacks() -> ChatTimelineCallbacks {
         subagent_live_stats: Default::default(),
         subagent_usage: Default::default(),
         subagent_compaction: Default::default(),
-        background_task_tools: Default::default(),
+        background_tasks: Default::default(),
         selected_agent: None,
         selected_shell: None,
         running: false,

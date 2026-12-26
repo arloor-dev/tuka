@@ -8229,6 +8229,7 @@ dependencies = [
  "sha2 0.10.9",
  "smallvec",
  "system-configuration",
+ "tempfile",
  "tokio",
  "tokio-tungstenite",
  "tracing",

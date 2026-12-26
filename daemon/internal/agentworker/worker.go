@@ -61,8 +61,7 @@ type start struct {
 	Tools                                                    []*genai.FunctionDeclaration
 	Content                                                  *genai.Content
 	MaxLLMCalls                                              int
-	CacheSafeFork                                            bool
-	CompactionThreshold, CompactionRetention                 int
+	CompactionThreshold                                      int
 }
 
 type message struct {
@@ -117,7 +116,7 @@ func (o *CompactionOptions) BindWorker(ctx context.Context, cfg llmagent.Config)
 
 func NewWithOptions(cfg llmagent.Config, executable string, _ agent.Context, sessions session.Service, onPID func(int), opts *CompactionOptions) (*Runner, error) {
 	if opts != nil && (opts.Config == nil || opts.Config.Summarizer == nil || opts.Estimate == nil ||
-		opts.Config.TokenThreshold <= 0 || opts.Config.EventRetentionSize < 0) {
+		opts.Config.TokenThreshold <= 0) {
 		opts = nil
 	}
 	r := &Runner{cfg: cfg, executable: executable, sessions: sessions, onPID: onPID, compaction: opts}
@@ -201,8 +200,6 @@ func (r *Runner) run(ctx context.Context, userID, sessionID string, content *gen
 		init := start{Name: r.cfg.Name, Description: r.cfg.Description, Instruction: r.cfg.Instruction, Model: r.cfg.Model.Name(), Config: r.cfg.GenerateContentConfig, UserID: userID, SessionID: sessionID, Content: content, MaxLLMCalls: rc.MaxLLMCalls}
 		if r.compaction != nil {
 			init.CompactionThreshold = r.compaction.Config.TokenThreshold
-			init.CacheSafeFork = usageSummarizer{Summarizer: r.compaction.Config.Summarizer}.UsesCacheSafeFork()
-			init.CompactionRetention = r.compaction.Config.EventRetentionSize
 		}
 		registered := map[string]runnable{}
 		for _, t := range r.cfg.Tools {
@@ -249,7 +246,7 @@ func (r *Runner) run(ctx context.Context, userID, sessionID string, content *gen
 				if req.Kind != "estimate" {
 					history = nil
 				}
-				if req.Kind == "summarize" && init.CacheSafeFork {
+				if req.Kind == "summarize" {
 					if stored, getErr := r.sessions.Get(readCtx, &get); getErr == nil && stored != nil && stored.Session != nil {
 						rpcCtx = workerModelContext{
 							Context: ctx,
@@ -387,7 +384,7 @@ func (r *Runner) handleCompactionRPC(ctx context.Context, req message) (reply me
 	case "summarize":
 		summarizer := usageSummarizer{Summarizer: r.compaction.Config.Summarizer, onUsage: r.compaction.OnUsage}
 		summarizeCtx := ctx
-		if summarizer.UsesCacheSafeFork() && req.Prefix != nil {
+		if req.Prefix != nil {
 			summarizeCtx = compactionbridge.WithPrefix(summarizeCtx, *req.Prefix)
 			if identity, ok := ctx.(workerModelContext); ok {
 				identity.Context = summarizeCtx
@@ -463,11 +460,6 @@ func maybeCompactBeforeModel(
 type usageSummarizer struct {
 	compaction.Summarizer
 	onUsage func(*genai.GenerateContentResponseUsageMetadata)
-}
-
-func (s usageSummarizer) UsesCacheSafeFork() bool {
-	aware, ok := s.Summarizer.(interface{ UsesCacheSafeFork() bool })
-	return !ok || aware.UsesCacheSafeFork()
 }
 
 func (s usageSummarizer) SummarizeEvents(ctx context.Context, events []*session.Event) (compaction.SummarizeResult, error) {
@@ -666,15 +658,12 @@ func (m *remoteModel) GenerateContent(ctx context.Context, req *model.LLMRequest
 }
 
 type remoteSummarizer struct {
-	c             *client
-	cacheSafeFork bool
+	c *client
 }
-
-func (s remoteSummarizer) UsesCacheSafeFork() bool { return s.cacheSafeFork }
 
 func (s remoteSummarizer) SummarizeEvents(ctx context.Context, events []*session.Event) (compaction.SummarizeResult, error) {
 	msg := message{Kind: "summarize", Events: events}
-	if prefix, ok := compactionbridge.PrefixFromContext(ctx); ok && s.cacheSafeFork {
+	if prefix, ok := compactionbridge.PrefixFromContext(ctx); ok {
 		msg.Prefix = &prefix
 	}
 	reply, err := s.c.call(msg)
@@ -742,11 +731,11 @@ func Serve() error {
 	c := &client{enc: json.NewEncoder(os.Stdout), in: incoming}
 	m := &remoteModel{name: init.Model, c: c}
 	var compactionCfg *compaction.Config
-	if init.CompactionThreshold > 0 && init.CompactionRetention >= 0 {
+	if init.CompactionThreshold > 0 {
 		m.threshold = init.CompactionThreshold
 		compactionCfg = compactionbridge.RunnerConfig(&compaction.Config{
-			TokenThreshold: init.CompactionThreshold, EventRetentionSize: init.CompactionRetention,
-			Summarizer: remoteSummarizer{c: c, cacheSafeFork: init.CacheSafeFork},
+			TokenThreshold: init.CompactionThreshold,
+			Summarizer:     remoteSummarizer{c: c},
 		})
 	}
 	var ts []tool.Tool

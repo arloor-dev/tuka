@@ -2543,15 +2543,53 @@ impl TukaApp {
 
     // ==================== Async Background Task Tab ====================
 
-    pub(super) fn background_task_tool_map(&self, sid: &str, cx: &App) -> HashMap<String, String> {
+    pub(super) fn background_task_brief_map(
+        &self,
+        sid: &str,
+        cx: &App,
+    ) -> HashMap<String, crate::state::session_vm::BackgroundTaskBrief> {
         let mut map = self
             .chat_vm(sid)
-            .map(SessionViewModel::background_task_tool_names)
+            .map(SessionViewModel::background_task_briefs)
             .unwrap_or_default();
         if let Some(cards) = self.cards_for_session(sid, cx).map(|e| e.read(cx)) {
             for row in &cards.rows {
+                let fallback_title = if !row.command.trim().is_empty() {
+                    crate::ui::chat_view::clean_shell_preview(&row.command)
+                        .lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty())
+                        .unwrap_or("")
+                        .chars()
+                        .take(120)
+                        .collect::<String>()
+                } else if !row.action.trim().is_empty() {
+                    row.action.trim().chars().take(120).collect::<String>()
+                } else if !row.summary.trim().is_empty() {
+                    row.summary
+                        .lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty())
+                        .unwrap_or("")
+                        .chars()
+                        .take(120)
+                        .collect::<String>()
+                } else {
+                    String::new()
+                };
                 map.entry(row.task_id.clone())
-                    .or_insert_with(|| row.tool.clone());
+                    .and_modify(|brief| {
+                        if brief.tool.is_empty() {
+                            brief.tool = row.tool.clone();
+                        }
+                        if brief.title.is_empty() {
+                            brief.title = fallback_title.clone();
+                        }
+                    })
+                    .or_insert_with(|| crate::state::session_vm::BackgroundTaskBrief {
+                        tool: row.tool.clone(),
+                        title: fallback_title,
+                    });
             }
         }
         map
@@ -2572,7 +2610,6 @@ impl TukaApp {
             .map(|tc| (tc.name.clone(), tc.invocation_id.clone(), tc.call_id.clone()))
         {
             if matches!(tool_name.as_str(), "browser_agent" | "computer_agent") {
-                self.open_subagent_workbench_tab(session_id, inv, call, cx);
                 return;
             }
             if matches!(tool_name.as_str(), "shell" | "bash" | "bash_session") {
@@ -2582,12 +2619,7 @@ impl TukaApp {
         }
         if let Some(row) = self.async_task_view(&session_id, &task_id, cx)
             && matches!(row.tool.as_str(), "browser_agent" | "computer_agent")
-            && self
-                .chat_vm(&session_id)
-                .and_then(|vm| vm.tool_call(&row.invocation_id, &row.call_id))
-                .is_some()
         {
-            self.open_subagent_workbench_tab(session_id, row.invocation_id, row.call_id, cx);
             return;
         }
         self.open_async_task_workbench_tab(session_id, task_id, cx);
@@ -6000,7 +6032,7 @@ impl TukaApp {
         let e_shell = entity.clone();
         let e_bg_task = entity.clone();
         let selected_shell = self.active_shell_call_for(sid, cx);
-        let background_task_tools = self.background_task_tool_map(sid, cx);
+        let background_tasks = self.background_task_brief_map(sid, cx);
 
         Rc::new(ChatTimelineCallbacks {
             on_stage_terminal: self.stage_callback_for(sid, cx),
@@ -6009,7 +6041,7 @@ impl TukaApp {
             subagent_live_stats,
             subagent_usage,
             subagent_compaction,
-            background_task_tools,
+            background_tasks,
             selected_agent,
             selected_shell,
             running,

@@ -1,7 +1,6 @@
 package asynctask
 
 import (
-	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -9,8 +8,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"unicode"
-	"unicode/utf8"
 )
 
 const maxLogFileBytes int64 = 16 << 20
@@ -61,58 +58,17 @@ type Chunk struct {
 	Text          string `json:"text"`
 	Gap           bool   `json:"gap"`
 	Truncated     bool   `json:"truncated"`
+	LogTruncated  bool   `json:"logTruncated,omitempty"`
+	LogsExpired   bool   `json:"logsExpired,omitempty"`
 }
 
 func (b Buffer) read(cursor *int64, limit int, final bool) (Chunk, error) {
-	if limit == 0 {
-		limit = 4096
-	}
-	if limit < 4 || limit > 16384 {
-		return Chunk{}, errors.New("limit must be 4..16384")
-	}
-	base := b.Total - int64(len(b.Bytes))
-	from := max(base, b.Total-int64(limit))
-	gap := false
-	if cursor != nil {
-		if *cursor < 0 || *cursor > b.Total {
-			return Chunk{}, errors.New("invalid cursor")
-		}
-		from = max(base, *cursor)
-		gap = from != *cursor
-	}
-	data := b.Bytes[from-base:]
-	if b.Head != 0 && from < b.Total {
-		start := (b.Head + int(from-base)) % len(b.Bytes)
-		if start < b.Head {
-			data = b.Bytes[start:b.Head]
-		} else {
-			data = slices.Concat(b.Bytes[start:], b.Bytes[:b.Head])
-		}
-	}
-	if from > 0 {
-		for len(data) > 0 && !utf8.RuneStart(data[0]) {
-			data = data[1:]
-			from++
-			gap = true
-		}
-	}
-	n := 0
-	for n < len(data) && n < limit {
-		if !final && !utf8.FullRune(data[n:]) {
-			break
-		}
-		_, size := utf8.DecodeRune(data[n:])
-		if n+size > limit {
-			break
-		}
-		n += size
-	}
-	return Chunk{From: from, Next: from + int64(n), AvailableFrom: base, Total: b.Total, Gap: gap, Truncated: base > 0 || from+int64(n) < b.Total, Text: strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) && r != '\n' && r != '\r' && r != '\t' && r != '\x1b' {
-			return '\uFFFD'
-		}
-		return r
-	}, string(data[:n]))}, nil
+	return (&outputSnapshot{ring: b, final: final}).page(OutputQuery{Cursor: cursor, Limit: limit})
+}
+
+// A budget or write failure can interrupt an otherwise append-only log.
+type logResume struct {
+	File, Stream int64
 }
 
 // Capture never waits for the database, UI or model.
@@ -123,6 +79,8 @@ type Capture struct {
 	logFiles       [2]*os.File
 	logPaths       [2]string
 	logWritten     [2]int64
+	logStartOffset [2]int64
+	logResumes     [2][]logResume
 	logTruncated   [2]bool
 	diskBytes      *atomic.Int64 // shared across all active and retained logs
 	dirty, started bool
@@ -194,7 +152,18 @@ func (c *Capture) writeLogLocked(i int, p []byte) {
 		return
 	}
 	n, err := f.Write(p[:size])
-	c.logWritten[i] += int64(n)
+	if n > 0 {
+		start := c.streams[i].Total - int64(len(p))
+		expected := c.logStartOffset[i] + c.logWritten[i]
+		if points := c.logResumes[i]; len(points) > 0 {
+			last := points[len(points)-1]
+			expected = last.Stream + c.logWritten[i] - last.File
+		}
+		if start != expected {
+			c.logResumes[i] = append(c.logResumes[i], logResume{c.logWritten[i], start})
+		}
+		c.logWritten[i] += int64(n)
+	}
 	if err != nil || int64(n) != size {
 		c.logTruncated[i] = true
 		if c.diskBytes != nil {
@@ -236,7 +205,8 @@ func (c *Capture) PromoteLogs(dir, taskID string) (string, string, error) {
 	}
 	// Open both streams before charging any bytes to the shared budget.
 	for i := range c.streams {
-		if c.streams[i].Total > int64(len(c.streams[i].Bytes)) {
+		c.logStartOffset[i] = c.streams[i].Total - int64(len(c.streams[i].Bytes))
+		if c.logStartOffset[i] > 0 {
 			c.logTruncated[i] = true
 		}
 		c.writeLogLocked(i, c.streams[i].orderedBytes())

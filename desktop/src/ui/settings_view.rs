@@ -1484,7 +1484,6 @@ pub fn render_models_panel<T: 'static>(
     use_openai_oauth: bool,
     openai_oauth_busy: bool,
     openai_oauth_authorize_url: Option<&str>,
-    cache_safe_fork_compaction_enabled: bool,
     idle_compaction_enabled: bool,
     keys_to_clear: &std::collections::HashSet<String>,
     cx: &mut Context<T>,
@@ -1504,7 +1503,6 @@ pub fn render_models_panel<T: 'static>(
     on_logout_openai_oauth: impl Fn(&mut T, Option<String>, &mut Window, &mut Context<T>)
     + Copy
     + 'static,
-    on_toggle_cache_safe_fork_compaction: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
     on_toggle_idle_compaction: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
     on_apply_idle_compaction: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
     on_clear_key: impl Fn(&mut T, &str, &mut Window, &mut Context<T>) + Copy + 'static,
@@ -3263,46 +3261,6 @@ pub fn render_models_panel<T: 'static>(
                 cx,
             ))
         })
-        .child(
-            render_section_card_with_header(
-                "models.cache-safe-fork-compaction",
-                "同上下文全量压缩（Cache-Safe Fork）",
-                "默认启用实验性模式，复用主请求前缀与工具声明以提高 Prompt Cache 命中率，默认全量重写，尾留 0 条。关闭后回退到传统压缩（将对话转录为文本后独立生成摘要，前台默认保留最近 10 条事件，闲时最多保留 4 条）。",
-                None,
-                Some(render_config_badge(
-                    cache_safe_fork_compaction_enabled,
-                    if cache_safe_fork_compaction_enabled {
-                        "实验性 · 已启用"
-                    } else {
-                        "实验性 · 未启用"
-                    },
-                    cx,
-                )),
-                cx,
-            )
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        a11y_label(
-                            "cache-safe-fork-compaction-enabled-label",
-                            "保存后从下一轮生效，不中断当前任务",
-                        )
-                        .text_sm()
-                        .font_medium(),
-                    )
-                    .child(
-                        Switch::new("cache-safe-fork-compaction-switch")
-                            .accessibility_label("启用同上下文全量压缩（实验性）")
-                            .checked(cache_safe_fork_compaction_enabled)
-                            .on_click(cx.listener(move |this, checked: &bool, window, cx| {
-                                on_toggle_cache_safe_fork_compaction(this, *checked, window, cx);
-                            })),
-                    ),
-            ),
-        )
         .child(
             render_section_card_with_header(
                 "models.idle-compaction",

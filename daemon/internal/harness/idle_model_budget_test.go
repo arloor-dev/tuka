@@ -35,18 +35,6 @@ func (f idleModelTransport) RoundTrip(req *http.Request) (*http.Response, error)
 }
 
 func TestIdleCompactionUsesSwitchedModelAndSharedCatalog(t *testing.T) {
-	for _, tt := range []struct {
-		mode            contextcompact.Mode
-		retention, want int
-	}{{contextcompact.ModeLegacy, 0, 4}, {contextcompact.ModeLegacy, 2, 2}, {contextcompact.ModeLegacy, 10, 4}, {contextcompact.ModeCacheSafeFork, 0, 0}, {contextcompact.ModeCacheSafeFork, 10, 0}} {
-		t.Run(fmt.Sprintf("%s_retention_%d", tt.mode, tt.retention), func(t *testing.T) {
-			testIdleCompactionWithRetention(t, tt.mode, tt.retention, tt.want)
-		})
-	}
-}
-
-func testIdleCompactionWithRetention(t *testing.T, mode contextcompact.Mode, retention, wantRetained int) {
-	t.Helper()
 	ctx := t.Context()
 	var catalogCalls, summaryCalls, chatCalls atomic.Int32
 	const upstream = "https://idle-model.test"
@@ -138,7 +126,6 @@ func testIdleCompactionWithRetention(t *testing.T, mode contextcompact.Mode, ret
 		Models: []ModelConfig{{
 			Provider: ProviderOpenAI, Model: "gpt-large", BaseURL: upstream + "/v1", APIKey: "fixture",
 			MaxInputTokens: 100000, MaxOutputTokens: 2000, EnableLocalCompaction: true,
-			CompactionMode: mode, EventRetentionSize: &retention,
 		}},
 		IdleCompaction: IdleCompactionConfig{Enabled: true, IdleAfter: 20 * time.Minute, MinTokens: 50000},
 		HTTP:           HTTPConfig{InternalAPIKey: token, DefaultUserID: "local", DefaultModel: ProviderOpenAI},
@@ -206,10 +193,7 @@ func testIdleCompactionWithRetention(t *testing.T, mode contextcompact.Mode, ret
 		}
 	}
 	manual := contextcompact.NewManualCompactor(contextcompact.ManualCompactorConfig{Sessions: services.Sessions})
-	if manual.HasCompactableHistory(stored.Session) != (wantRetained > 0) {
-		t.Fatalf("manual compaction availability disagrees with %d retained raw events", wantRetained)
-	}
-	if retained != wantRetained {
-		t.Fatalf("retention %d left %d raw events, want %d", retention, retained, wantRetained)
+	if manual.HasCompactableHistory(stored.Session) || retained != 0 {
+		t.Fatalf("expected a full idle rewrite with no further manual compaction, retained %d raw events", retained)
 	}
 }

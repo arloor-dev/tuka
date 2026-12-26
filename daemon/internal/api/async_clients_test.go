@@ -58,151 +58,143 @@ func TestAsyncShellCrossTurnAndCompaction(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("fixture uses POSIX shell")
 	}
-	for _, retention := range []int{0, 1} {
-		t.Run([]string{"zero", "tail"}[retention], func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
-			defer cancel()
-			dir := t.TempDir()
-			svc, err := rt.NewPersistentServices(ctx, filepath.Join(dir, "async.db"))
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	svc, err := rt.NewPersistentServices(ctx, filepath.Join(dir, "async.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+	m := asynctask.New(svc.DB(), svc.Sessions, nil)
+	m.SyncWait = 80 * time.Millisecond
+	m.LogRoot = filepath.Join(dir, "task-logs")
+	if err = m.Recover(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close(ctx)
+	sh, err := tools.NewShellTool(tools.ShellServiceConfig{WorkingDirectory: dir, MaxOutputBytes: 64})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Omit background so it tests automatic promotion after SyncWait.
+	b := &shellTaskBackend{metadataLoopBackend: metadataLoopBackend{rounds: 1}, args: `{"command":"printf ready; while [ ! -f release ]; do sleep 0.03; done; printf done; exit 7"}`}
+	a, err := agentapp.New(agentapp.Config{Model: &adkbridge.Bridge{Backend: b, DefaultModel: "fixture"}, Tools: []tool.Tool{sh}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner_, err := runner.New(runner.Config{AppName: "app", SessionService: svc.Sessions, Agent: a, AutoCreateSession: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := asynctask.Owner{App: "app", User: "u", Session: "s", Agent: a.Name()}
+	run := func(msg string) {
+		bound, r := m.Bind(ctx, o, asynctask.Origin{}, true, false)
+		var content *genai.Content
+		if msg != "" {
+			content = genai.NewContentFromText(msg, genai.RoleUser)
+		}
+		for _, err := range runner_.Run(bound, "u", "s", content, agent.RunConfig{}) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer svc.Close()
-			m := asynctask.New(svc.DB(), svc.Sessions, nil)
-			m.SyncWait = 80 * time.Millisecond
-			m.LogRoot = filepath.Join(dir, "task-logs")
-			if err = m.Recover(ctx); err != nil {
-				t.Fatal(err)
-			}
-			defer m.Close(ctx)
-			sh, err := tools.NewShellTool(tools.ShellServiceConfig{WorkingDirectory: dir, MaxOutputBytes: 64})
-			if err != nil {
-				t.Fatal(err)
-			}
-			// Omit background so it tests automatic promotion after SyncWait.
-			b := &shellTaskBackend{metadataLoopBackend: metadataLoopBackend{rounds: 1}, args: `{"command":"printf ready; while [ ! -f release ]; do sleep 0.03; done; printf done; exit 7"}`}
-			a, err := agentapp.New(agentapp.Config{Model: &adkbridge.Bridge{Backend: b, DefaultModel: "fixture"}, Tools: []tool.Tool{sh}})
-			if err != nil {
-				t.Fatal(err)
-			}
-			runner_, err := runner.New(runner.Config{AppName: "app", SessionService: svc.Sessions, Agent: a, AutoCreateSession: true})
-			if err != nil {
-				t.Fatal(err)
-			}
-			o := asynctask.Owner{App: "app", User: "u", Session: "s", Agent: a.Name()}
-			run := func(msg string) {
-				bound, r := m.Bind(ctx, o, asynctask.Origin{}, true, false)
-				var content *genai.Content
-				if msg != "" {
-					content = genai.NewContentFromText(msg, genai.RoleUser)
-				}
-				for _, err := range runner_.Run(bound, "u", "s", content, agent.RunConfig{}) {
-					if err != nil {
-						t.Fatal(err)
-					}
-				}
-				r.Finish(false)
-			}
-			load := func() session.Session {
-				v, err := svc.Sessions.Get(ctx, &session.GetRequest{AppName: o.App, UserID: o.User, SessionID: o.Session})
-				if err != nil {
+		}
+		r.Finish(false)
+	}
+	load := func() session.Session {
+		v, err := svc.Sessions.Get(ctx, &session.GetRequest{AppName: o.App, UserID: o.User, SessionID: o.Session})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v.Session
+	}
+	run("first")
+	views := m.Snapshot(o)
+	if len(views) != 1 || views[0].Finished != 0 {
+		t.Fatalf("lazy promotion failed: %+v", views)
+	}
+	id := views[0].ID
+	for _, msg := range b.last.Messages {
+		if strings.Contains(msg.Content, "Background tool data") {
+			t.Fatal("unexpected background data on initial receipt turn")
+		}
+	}
+	schema, _ := json.Marshal(b.last.Tools)
+	if !strings.Contains(string(schema), `"background"`) || strings.Contains(string(schema), "yield_time_ms") {
+		t.Fatalf("unexpected shell declaration: %s", schema)
+	}
+
+	// New user turn while task is still active should inject one active reminder.
+	run("new intent")
+	if m.Snapshot(o)[0].Finished != 0 {
+		t.Fatal("second turn cancelled previous task")
+	}
+	reminders := 0
+	for _, msg := range b.last.Messages {
+		if strings.Contains(msg.Content, "Background tool data") && strings.Contains(msg.Content, id) {
+			reminders++
+		}
+	}
+	if reminders != 1 {
+		t.Fatalf("expected 1 active-task reminder on new turn, got %d", reminders)
+	}
+	// Another model call within the same user turn must not repeat the active reminder.
+	run("")
+	reminders = 0
+	for _, msg := range b.last.Messages {
+		if strings.Contains(msg.Content, "Background tool data") && strings.Contains(msg.Content, id) {
+			reminders++
+		}
+	}
+	if reminders != 1 {
+		t.Fatalf("active-task reminder repeated within same user turn: %d", reminders)
+	}
+
+	summaryModel := &titleFixtureModel{text: "checkpoint", fail: 1}
+	summarizer, err := contextcompact.NewSummarizer(contextcompact.Config{Model: summaryModel})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for round := range 2 {
+		sum := stubManualSummarizer{fn: func(ctx context.Context, events []*session.Event) (compaction.SummarizeResult, error) {
+			if round == 0 {
+				if err := os.WriteFile(filepath.Join(dir, "release"), nil, 0600); err != nil {
 					t.Fatal(err)
 				}
-				return v.Session
-			}
-			run("first")
-			views := m.Snapshot(o)
-			if len(views) != 1 || views[0].Finished != 0 {
-				t.Fatalf("lazy promotion failed: %+v", views)
-			}
-			id := views[0].ID
-			for _, msg := range b.last.Messages {
-				if strings.Contains(msg.Content, "Background tool data") {
-					t.Fatal("unexpected background data on initial receipt turn")
+				_, r := m.Bind(ctx, o, asynctask.Origin{}, true, false)
+				if v, err := r.Wait(ctx, []string{id}, true, 3*time.Second); err != nil || v["timed_out"] == true {
+					t.Fatal("no terminal", err)
 				}
 			}
-			schema, _ := json.Marshal(b.last.Tools)
-			if !strings.Contains(string(schema), `"background"`) || strings.Contains(string(schema), "yield_time_ms") {
-				t.Fatalf("unexpected shell declaration: %s", schema)
+			return summarizer.SummarizeEvents(ctx, events)
+		}}
+		result := compactionbridge.CompactIdle(ctx, compactionbridge.IdleOptions{Sessions: svc.Sessions, Session: load(), Summarizer: sum})
+		if round == 0 {
+			if result.Compacted || summaryModel.callCount() != 1 {
+				t.Fatalf("failed summary committed: %+v", result)
 			}
-
-			// New user turn while task is still active should inject one active reminder.
-			run("new intent")
-			if m.Snapshot(o)[0].Finished != 0 {
-				t.Fatal("second turn cancelled previous task")
-			}
-			reminders := 0
-			for _, msg := range b.last.Messages {
-				if strings.Contains(msg.Content, "Background tool data") && strings.Contains(msg.Content, id) {
-					reminders++
+			result = compactionbridge.CompactIdle(ctx, compactionbridge.IdleOptions{Sessions: svc.Sessions, Session: load(), Summarizer: summarizer})
+		}
+		if !result.Compacted {
+			t.Fatalf("round %d: %+v", round, result)
+		}
+		run("")
+		terminalBlocks := 0
+		var lastBlock string
+		for _, msg := range b.last.Messages {
+			if strings.Contains(msg.Content, "Background tool data") {
+				lastBlock = msg.Content
+				if strings.Contains(msg.Content, `"kind":"terminal"`) {
+					terminalBlocks++
 				}
 			}
-			if reminders != 1 {
-				t.Fatalf("expected 1 active-task reminder on new turn, got %d", reminders)
-			}
-			// Another model call within the same user turn must not repeat the active reminder.
-			run("")
-			reminders = 0
-			for _, msg := range b.last.Messages {
-				if strings.Contains(msg.Content, "Background tool data") && strings.Contains(msg.Content, id) {
-					reminders++
-				}
-			}
-			if reminders != 1 {
-				t.Fatalf("active-task reminder repeated within same user turn: %d", reminders)
-			}
-
-			mode := contextcompact.ModeLegacy
-			if retention == 0 {
-				mode = contextcompact.ModeCacheSafeFork
-			}
-			summaryModel := &titleFixtureModel{text: "checkpoint", fail: 1}
-			summarizer, err := contextcompact.NewSummarizer(contextcompact.Config{Mode: mode, Model: summaryModel})
-			if err != nil {
-				t.Fatal(err)
-			}
-			for round := range 2 {
-				sum := stubManualSummarizer{fn: func(ctx context.Context, events []*session.Event) (compaction.SummarizeResult, error) {
-					if round == 0 {
-						if err := os.WriteFile(filepath.Join(dir, "release"), nil, 0600); err != nil {
-							t.Fatal(err)
-						}
-						_, r := m.Bind(ctx, o, asynctask.Origin{}, true, false)
-						if v, err := r.Wait(ctx, []string{id}, true, 3*time.Second); err != nil || v["timed_out"] == true {
-							t.Fatal("no terminal", err)
-						}
-					}
-					return summarizer.SummarizeEvents(ctx, events)
-				}}
-				result := compactionbridge.CompactIdle(ctx, compactionbridge.IdleOptions{Sessions: svc.Sessions, Session: load(), Summarizer: sum, EventRetentionSize: retention})
-				if round == 0 {
-					if result.Compacted || summaryModel.callCount() != 1 {
-						t.Fatalf("failed summary committed: %+v", result)
-					}
-					result = compactionbridge.CompactIdle(ctx, compactionbridge.IdleOptions{Sessions: svc.Sessions, Session: load(), Summarizer: summarizer, EventRetentionSize: retention})
-				}
-				if !result.Compacted {
-					t.Fatalf("round %d: %+v", round, result)
-				}
-				run("")
-				terminalBlocks := 0
-				var lastBlock string
-				for _, msg := range b.last.Messages {
-					if strings.Contains(msg.Content, "Background tool data") {
-						lastBlock = msg.Content
-						if strings.Contains(msg.Content, `"kind":"terminal"`) {
-							terminalBlocks++
-						}
-					}
-				}
-				if !strings.Contains(lastBlock, `"status":"failed"`) || !strings.Contains(lastBlock, `"exit_code":7`) || !strings.Contains(lastBlock, "done") {
-					t.Fatalf("round %d expected latest background block to have inline terminal failed payload with exit_code=7 and output tail: %s", round, lastBlock)
-				}
-				if round == 0 && terminalBlocks != 1 {
-					t.Fatalf("round 0 expected 1 terminal block after compaction, got %d", terminalBlocks)
-				}
-			}
-		})
+		}
+		if !strings.Contains(lastBlock, `"status":"failed"`) || !strings.Contains(lastBlock, `"exit_code":7`) || !strings.Contains(lastBlock, "done") {
+			t.Fatalf("round %d expected latest background block to have inline terminal failed payload with exit_code=7 and output tail: %s", round, lastBlock)
+		}
+		if round == 0 && terminalBlocks != 1 {
+			t.Fatalf("round 0 expected 1 terminal block after compaction, got %d", terminalBlocks)
+		}
 	}
 }
 

@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/agentapp"
-	"github.com/arloor/tuka/daemon/internal/contextcompact"
 	"github.com/arloor/tuka/daemon/internal/localsettings"
 	tukamodel "github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/telemetry"
@@ -97,8 +96,6 @@ type ModelConfig struct {
 	MaxInputTokens         int64
 	InputLimitOverride     int64   // Explicit local input cap; MaxInputTokens also includes default budgets.
 	TriggerRatio           float64 // Local compaction ratio; zero uses the common default.
-	CompactionMode         contextcompact.Mode
-	EventRetentionSize     *int
 	EnableLocalCompaction  bool
 	Thinking               tukamodel.ThinkingRequest
 	HostedTools            []tukamodel.HostedToolDefinition

@@ -15,10 +15,9 @@ import (
 // IdleOptions controls one background idle compaction attempt on a stored
 // session when no turn is currently active.
 type IdleOptions struct {
-	Sessions           session.Service
-	Session            session.Session
-	Summarizer         compaction.Summarizer
-	EventRetentionSize int
+	Sessions   session.Service
+	Session    session.Session
+	Summarizer compaction.Summarizer
 
 	// ShouldSkipEvent optionally excludes internal bookkeeping events (such as
 	// memory snapshots) from uncovered-event counting.
@@ -62,18 +61,14 @@ func EffectiveEvents(sess session.Session) []*session.Event {
 	return compactioninternal.Apply(collectSessionEvents(sess))
 }
 
-// CompactIdle runs ADK tail-retention compaction outside an active turn,
-// summarizing uncovered history (with optional EventRetentionSize=0 for full
-// idle handoff) while never holding a session lock across the LLM call.
+// CompactIdle summarizes the full eligible history outside an active turn.
+// Never hold a session lock across the LLM call.
 func CompactIdle(ctx context.Context, opts IdleOptions) IdleResult {
 	if ctx.Err() != nil {
 		return IdleResult{Err: ctx.Err()}
 	}
 	if opts.Sessions == nil || opts.Session == nil || opts.Summarizer == nil {
 		return IdleResult{Err: fmt.Errorf("idle compaction requires sessions, session, and summarizer")}
-	}
-	if opts.EventRetentionSize < 0 {
-		return IdleResult{Err: fmt.Errorf("idle compaction event retention size must be non-negative")}
 	}
 	if HasPendingInteractiveRequest(EffectiveEvents(opts.Session)) {
 		return IdleResult{Declined: true}
@@ -100,9 +95,8 @@ func CompactIdle(ctx context.Context, opts IdleOptions) IdleResult {
 	}
 
 	cfg := &compaction.Config{
-		TokenThreshold:     1,
-		EventRetentionSize: opts.EventRetentionSize,
-		Summarizer:         gated,
+		TokenThreshold: 1,
+		Summarizer:     gated,
 	}
 	summary, finish, err := compactioninternal.TailRetention(
 		ctx,
@@ -184,8 +178,6 @@ func CompactIdle(ctx context.Context, opts IdleOptions) IdleResult {
 	}
 }
 
-func (s idleGateSummarizer) UsesCacheSafeFork() bool { return usesCacheSafeFork(s.inner) }
-
 type idleGateSummarizer struct {
 	inner           compaction.Summarizer
 	session         session.Session
@@ -219,9 +211,6 @@ func (s *idleGateSummarizer) SummarizeEvents(ctx context.Context, events []*sess
 	}
 	if s.onEvaluated != nil {
 		s.onEvaluated(len(uncovered), false)
-	}
-	if !s.UsesCacheSafeFork() {
-		return s.inner.SummarizeEvents(ctx, events)
 	}
 	return s.inner.SummarizeEvents(WithPrefix(ctx, Prefix{Contents: resolveWindowContents(s.session, events)}), events)
 }

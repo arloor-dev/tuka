@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -129,38 +130,104 @@ func (s *Server) asyncTask(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, status, v)
 		return
 	}
-	var cursor *int64
-	limit := 0
-	if q.Has("cursor") {
-		n, err := strconv.ParseInt(q.Get("cursor"), 10, 64)
-		if err != nil {
+	if strings.HasSuffix(r.URL.Path, "/output/raw") {
+		strip, ok := outputFlag(q, "stripAnsi")
+		var maxBytes int64
+		if q.Has("maxBytes") {
+			n, err := strconv.ParseInt(q.Get("maxBytes"), 10, 64)
+			if err != nil || n <= 0 || n > 32<<20 {
+				invalid()
+				return
+			}
+			maxBytes = n
+		}
+		if !ok {
 			invalid()
 			return
 		}
-		cursor = &n
-	}
-	if q.Has("limit") {
-		var err error
-		limit, err = strconv.Atoi(q.Get("limit"))
+		raw, err := m.OpenOutputRaw(o, tid, q.Get("stream"), strip, maxBytes)
 		if err != nil {
-			invalid()
+			writeOutputError(w, err)
 			return
 		}
-	}
-	out, err := m.Output(o, tid, q.Get("stream"), cursor, limit)
-	if errors.Is(err, asynctask.ErrMissing) {
-		missing()
+		defer raw.Close()
+		h := w.Header()
+		h.Set("Content-Type", "text/plain; charset=utf-8")
+		h.Set("Cache-Control", "no-store")
+		h.Set("X-Tuka-Total-Bytes", strconv.FormatInt(raw.TotalBytes, 10))
+		h.Set("X-Tuka-From-Bytes", strconv.FormatInt(raw.FromBytes, 10))
+		h.Set("X-Tuka-Log-Truncated", strconv.FormatBool(raw.LogTruncated))
+		h.Set("X-Tuka-Logs-Expired", strconv.FormatBool(raw.LogsExpired))
+		if err := m.StreamOutputRaw(w, raw); err != nil {
+			panic(http.ErrAbortHandler)
+		}
 		return
 	}
-	if err != nil {
-		if errors.Is(err, asynctask.ErrOutputExpired) {
-			writeError(w, 410, "output_expired", "输出已过期")
-			return
-		}
+	page, ok := parseOutputQuery(q)
+	if !ok {
 		invalid()
 		return
 	}
+	out, err := m.OutputPage(o, tid, q.Get("stream"), page)
+	if err != nil {
+		writeOutputError(w, err)
+		return
+	}
 	writeJSON(w, 200, out)
+}
+
+func outputFlag(q url.Values, key string) (bool, bool) {
+	switch q.Get(key) {
+	case "1", "true":
+		return true, true
+	case "0", "false":
+		return false, true
+	default:
+		return false, !q.Has(key)
+	}
+}
+
+func parseOutputQuery(q url.Values) (asynctask.OutputQuery, bool) {
+	var page asynctask.OutputQuery
+	var ok bool
+	page.AlignLine, ok = outputFlag(q, "alignLine")
+	if !ok || q.Has("cursor") && q.Has("before") {
+		return page, false
+	}
+	if q.Has("cursor") || q.Has("before") {
+		key := "cursor"
+		if q.Has("before") {
+			key = "before"
+		}
+		n, err := strconv.ParseInt(q.Get(key), 10, 64)
+		if err != nil {
+			return page, false
+		}
+		if key == "cursor" {
+			page.Cursor = &n
+		} else {
+			page.Before = &n
+		}
+	}
+	if q.Has("limit") {
+		n, err := strconv.Atoi(q.Get("limit"))
+		if err != nil {
+			return page, false
+		}
+		page.Limit = n
+	}
+	return page, true
+}
+
+func writeOutputError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, asynctask.ErrMissing):
+		writeError(w, 404, "not_found", "任务不存在")
+	case errors.Is(err, asynctask.ErrOutputExpired):
+		writeError(w, 410, "output_expired", "输出已过期")
+	default:
+		writeError(w, 400, "invalid_argument", "任务查询参数无效")
+	}
 }
 
 func (s *Server) inlineShellOutput(w http.ResponseWriter, r *http.Request) {
@@ -187,35 +254,14 @@ func (s *Server) inlineShellOutput(w http.ResponseWriter, r *http.Request) {
 		invalid()
 		return
 	}
-	var cursor *int64
-	limit := 0
-	if q.Has("cursor") {
-		n, err := strconv.ParseInt(q.Get("cursor"), 10, 64)
-		if err != nil {
-			invalid()
-			return
-		}
-		cursor = &n
-	}
-	if q.Has("limit") {
-		var err error
-		limit, err = strconv.Atoi(q.Get("limit"))
-		if err != nil {
-			invalid()
-			return
-		}
-	}
-	out, err := m.InlineShellOutput(s.asyncOwner(user, id), invocationID, callID, q.Get("stream"), cursor, limit)
-	if errors.Is(err, asynctask.ErrMissing) {
-		missing()
+	page, ok := parseOutputQuery(q)
+	if !ok {
+		invalid()
 		return
 	}
+	out, err := m.InlineShellPage(s.asyncOwner(user, id), invocationID, callID, q.Get("stream"), page)
 	if err != nil {
-		if errors.Is(err, asynctask.ErrOutputExpired) {
-			writeError(w, 410, "output_expired", "输出已过期")
-			return
-		}
-		invalid()
+		writeOutputError(w, err)
 		return
 	}
 	writeJSON(w, 200, out)

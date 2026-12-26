@@ -8680,19 +8680,6 @@ impl TukaApp {
         }
     }
 
-    fn save_cache_safe_fork_compaction(
-        &mut self,
-        enabled: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.confirm_remote_settings(
-            json!({"context": {"cacheSafeForkEnabled": enabled}}),
-            window,
-            cx,
-        );
-    }
-
     fn confirm_remote_settings(
         &mut self,
         payload: serde_json::Value,
@@ -14330,7 +14317,7 @@ impl TukaApp {
             selected_agent,
         ) = self.collect_subagent_timeline_state(&self.current_vm.session_id);
         let selected_shell = self.active_shell_call_for(&self.current_vm.session_id, cx);
-        let background_task_tools = self.background_task_tool_map(&self.current_vm.session_id, cx);
+        let background_tasks = self.background_task_brief_map(&self.current_vm.session_id, cx);
         let copy_entity = entity.clone();
         Rc::new(ChatTimelineCallbacks {
             on_stage_terminal: self.stage_callback(cx),
@@ -14339,7 +14326,7 @@ impl TukaApp {
             subagent_live_stats,
             subagent_usage,
             subagent_compaction,
-            background_task_tools,
+            background_tasks,
             selected_agent,
             selected_shell,
             running: self.current_vm.running,
@@ -19069,7 +19056,6 @@ impl TukaApp {
                     .unwrap_or_else(|| self.default_use_openai_oauth()),
                 self.openai_oauth_busy,
                 self.openai_oauth_authorize_url.as_deref(),
-                self.settings.context.cache_safe_fork_enabled,
                 self.settings.context.idle_compaction_enabled,
                 &self.keys_to_clear,
                 cx,
@@ -19116,9 +19102,6 @@ impl TukaApp {
                 },
                 |this, account_id, window, cx| {
                     this.logout_openai_oauth(account_id, window, cx);
-                },
-                |this, enabled, window, cx| {
-                    this.save_cache_safe_fork_compaction(enabled, window, cx);
                 },
                 |this, enabled, window, cx| {
                     this.save_idle_compaction_settings(Some(enabled), window, cx);

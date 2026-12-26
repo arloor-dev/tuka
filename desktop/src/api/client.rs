@@ -16,6 +16,45 @@ use std::time::Instant;
 pub(crate) const MAX_MEDIA_BYTES: usize = 50 << 20;
 const SESSION_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
+#[derive(Clone, Copy, Default)]
+pub struct AsyncOutputQuery {
+    pub cursor: Option<u64>,
+    pub before: Option<u64>,
+    pub limit: Option<usize>,
+    pub align_line: bool,
+}
+
+impl AsyncOutputQuery {
+    fn append(self, path: &mut String) -> Result<()> {
+        anyhow::ensure!(
+            self.cursor.is_none() || self.before.is_none(),
+            "cursor and before are mutually exclusive"
+        );
+        if let Some(cursor) = self.cursor {
+            path.push_str(&format!("&cursor={cursor}"));
+        }
+        if let Some(before) = self.before {
+            path.push_str(&format!("&before={before}"));
+        }
+        if let Some(limit) = self.limit {
+            path.push_str(&format!("&limit={limit}"));
+        }
+        if self.align_line {
+            path.push_str("&alignLine=1");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct RawAsyncOutput {
+    pub text: String,
+    pub total_bytes: u64,
+    pub from_bytes: u64,
+    pub log_truncated: bool,
+    pub logs_expired: bool,
+}
+
 pub(crate) struct PreviewImage {
     format: gpui::ImageFormat,
     pub bytes: Vec<u8>,
@@ -1016,7 +1055,7 @@ impl ApiClient {
         id: &str,
         shell: bool,
         stderr: bool,
-        cursor: Option<u64>,
+        query: AsyncOutputQuery,
     ) -> Result<Value> {
         let mut path = format!(
             "/api/chat/sessions/{}/async-tasks/{}/output",
@@ -1026,12 +1065,10 @@ impl ApiClient {
         if shell {
             let stream = if stderr { "stderr" } else { "stdout" };
             path.push_str(&format!("?stream={stream}"));
-            if let Some(cursor) = cursor {
-                path.push_str(&format!("&cursor={cursor}"));
-            }
+            query.append(&mut path)?;
         }
         let resp = self.request(Method::GET, &path).await?.send().await?;
-        Self::check_json(resp, None).await
+        Self::check_json(resp.error_for_status()?, None).await
     }
 
     pub async fn inline_shell_output(
@@ -1041,6 +1078,8 @@ impl ApiClient {
         call_id: &str,
         stderr: bool,
         cursor: Option<u64>,
+        limit: Option<usize>,
+        align_line: bool,
     ) -> Result<Value> {
         let stream = if stderr { "stderr" } else { "stdout" };
         let mut path = format!(
@@ -1049,11 +1088,92 @@ impl ApiClient {
             url_encode(invocation_id),
             url_encode(call_id),
         );
-        if let Some(cursor) = cursor {
-            path.push_str(&format!("&cursor={cursor}"));
+        AsyncOutputQuery {
+            cursor,
+            limit,
+            align_line,
+            before: None,
         }
+        .append(&mut path)?;
         let resp = self.request(Method::GET, &path).await?.send().await?;
         Self::check_json(resp, None).await
+    }
+
+    async fn raw_response(
+        &self,
+        sid: &str,
+        id: &str,
+        stderr: bool,
+        strip_ansi: bool,
+        max_bytes: Option<u64>,
+    ) -> Result<(reqwest::Response, RawAsyncOutput)> {
+        let stream = if stderr { "stderr" } else { "stdout" };
+        let mut path = format!(
+            "/api/chat/sessions/{}/async-tasks/{}/output/raw?stream={stream}&stripAnsi={}",
+            url_encode(sid),
+            url_encode(id),
+            u8::from(strip_ansi)
+        );
+        if let Some(max) = max_bytes {
+            path.push_str(&format!("&maxBytes={max}"));
+        }
+        let response = self
+            .request(Method::GET, &path)
+            .await?
+            .send()
+            .await?
+            .error_for_status()?;
+        let header = |key: &str| -> Result<&str> {
+            Ok(response
+                .headers()
+                .get(key)
+                .with_context(|| format!("missing {key}"))?
+                .to_str()?)
+        };
+        let meta = RawAsyncOutput {
+            total_bytes: header("X-Tuka-Total-Bytes")?.parse()?,
+            from_bytes: header("X-Tuka-From-Bytes")?.parse()?,
+            log_truncated: header("X-Tuka-Log-Truncated")?.parse()?,
+            logs_expired: header("X-Tuka-Logs-Expired")?.parse()?,
+            text: String::new(),
+        };
+        Ok((response, meta))
+    }
+
+    pub async fn async_output_raw(
+        &self,
+        sid: &str,
+        id: &str,
+        stderr: bool,
+        strip_ansi: bool,
+        max_bytes: Option<u64>,
+    ) -> Result<RawAsyncOutput> {
+        let (response, mut output) = self
+            .raw_response(sid, id, stderr, strip_ansi, max_bytes)
+            .await?;
+        output.text = response.text().await?;
+        Ok(output)
+    }
+
+    pub async fn export_async_output(
+        &self,
+        sid: &str,
+        id: &str,
+        stderr: bool,
+        path: &Path,
+    ) -> Result<RawAsyncOutput> {
+        use tokio::io::AsyncWriteExt;
+        let (mut response, meta) = self.raw_response(sid, id, stderr, true, None).await?;
+        // Publish only a completed transfer, preserving an existing destination on failure.
+        let temp = tempfile::NamedTempFile::new_in(path.parent().context("无效的导出目录")?)?;
+        let mut file = tokio::fs::File::from_std(temp.reopen()?);
+        while let Some(chunk) = response.chunk().await? {
+            file.write_all(&chunk).await?;
+        }
+        file.flush().await?;
+        drop(file);
+        temp.persist(path)?;
+        Ok(meta)
     }
 
     pub async fn cancel_task(&self, sid: &str, id: &str) -> Result<()> {
@@ -1971,6 +2091,108 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
+
+    #[tokio::test]
+    async fn shell_output_queries_raw_headers_and_streamed_export() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = ApiClient::new(DaemonEndpoint {
+            base_url: format!("http://{}", listener.local_addr().unwrap()),
+            token: String::new(),
+            data_dir: String::new(),
+            managed: false,
+        });
+        let server = tokio::spawn(async move {
+            for path in [
+                "async-tasks/t/output?stream=stdout&limit=262144&alignLine=1",
+                "async-tasks/t/output?stream=stderr&before=300000&limit=262144&alignLine=1",
+                "async-tasks/t/output?stream=stdout&cursor=42&limit=262144",
+                "async-tasks/t/output",
+                "shell-output?invocationId=i&callId=c&stream=stderr&limit=65536&alignLine=1",
+                "async-tasks/t/output/raw?stream=stdout&stripAnsi=1&maxBytes=8388608",
+                "async-tasks/t/output/raw?stream=stderr&stripAnsi=1",
+            ] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                assert!(
+                    line.starts_with(&format!("GET /api/chat/sessions/s/{path} ")),
+                    "{line}"
+                );
+                while line != "\r\n" {
+                    line.clear();
+                    assert!(reader.read_line(&mut line).await.unwrap() > 0);
+                }
+                let text = if path.contains("/raw?") {
+                    "你好\n"
+                } else {
+                    "{}"
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\
+                     X-Tuka-Total-Bytes: 123\r\nX-Tuka-From-Bytes: 116\r\n\
+                     X-Tuka-Log-Truncated: true\r\nX-Tuka-Logs-Expired: false\r\n\r\n{text}",
+                    text.len()
+                );
+                reader
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        let mut query = AsyncOutputQuery {
+            limit: Some(262144),
+            align_line: true,
+            ..Default::default()
+        };
+        client
+            .async_output("s", "t", true, false, query)
+            .await
+            .unwrap();
+        query.before = Some(300000);
+        client
+            .async_output("s", "t", true, true, query)
+            .await
+            .unwrap();
+        query.cursor = Some(42);
+        assert!(
+            client
+                .async_output("s", "t", true, false, query)
+                .await
+                .is_err()
+        );
+        query.before = None;
+        query.align_line = false;
+        client
+            .async_output("s", "t", true, false, query)
+            .await
+            .unwrap();
+        client
+            .async_output("s", "t", false, true, query)
+            .await
+            .unwrap();
+        client
+            .inline_shell_output("s", "i", "c", true, None, Some(65536), true)
+            .await
+            .unwrap();
+        let raw = client
+            .async_output_raw("s", "t", false, true, Some(8388608))
+            .await
+            .unwrap();
+        assert_eq!(raw.text, "你好\n");
+        assert_eq!((raw.total_bytes, raw.from_bytes), (123, 116));
+        assert!(raw.log_truncated && !raw.logs_expired);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stderr.log");
+        client
+            .export_async_output("s", "t", true, &path)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "你好\n");
+        server.await.unwrap();
+    }
 
     #[test]
     fn external_loopback_is_not_a_managed_terminal_target() {

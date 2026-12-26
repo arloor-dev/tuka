@@ -1,19 +1,12 @@
 # 上下文压缩机制与配置
 
-## 1. 选择压缩机制
+## 1. 压缩策略与配置
 
-默认启用实验性 Cache-Safe Fork（`cache_safe_fork`），也可关闭并回退到传统压缩（`legacy`）。两者共用 ADK 选窗、持久化和回放流程。前台默认在估算输入达到预算的 90% 时触发，`context.triggerRatio` 可调整阈值。
+主对话、子代理、闲时和手动压缩统一使用同上下文全量压缩（Cache-Safe Fork）。模型读取原生多轮历史并生成交接检查点。压缩覆盖全部符合条件的历史，不额外保留末尾事件。前台仍保护当前轮首条用户消息 `liveHead`。ADK 负责选窗、并发校验、持久化和回放，原始会话记录不会被删除。
 
-| 模式 | 前台和子代理默认尾留 | 闲时尾留 | 摘要输入与输出 |
-| --- | ---: | ---: | --- |
-| 传统压缩 | 10 条 | 前台尾留与 4 的较小值 | 独立单轮文本转录，直接返回模型的 `response.Content` |
-| Cache-Safe Fork（实验性） | 0 条 | 固定 0 条 | 原生多轮历史，生成带交接提示的 `RoleUser` 检查点 |
+前台默认在估算输入达到预算的 90% 时触发，`context.triggerRatio` 可调整阈值。桌面端「设置 → 模型与密钥」仍可独立配置闲时自动压缩。通过设置 API 保存的阈值和模型预算从下一轮生效，不中断当前任务。
 
-`context.eventRetentionSize` 为正数时覆盖两种模式的前台和子代理默认值。缺省、零或负值使用模式默认值。零尾留时 ADK 仍保护当前轮首条用户消息 `liveHead`。
-
-在桌面端「设置 → 模型与密钥 → 上下文策略」切换「同上下文全量压缩（Cache-Safe Fork）」。通过设置 API 保存后，压缩模式、阈值、尾留量和模型预算从下一轮开始生效，不会重启引擎或中断前台任务。闲时自动压缩有独立开关；替换压缩配置时会取消旧扫描，按新参数重新调度。
-
-也可在 `config.json` 的 `context` 对象中显式设置 `"cacheSafeForkEnabled": false` 关闭（缺省视为 `true`），重启后生效。环境变量 `TUKA_COMPACTION_CACHE_SAFE_FORK` 优先于文件和桌面设置，按 Go 的 `strconv.ParseBool` 解析。设为 `false` 可强制使用传统模式，未设置或无效时沿用文件值（文件未设置时默认启用）。日志字段 `compaction_mode` 和前台 OTel 属性 `tuka.compaction.mode` 可用于核对实际模式。
+旧版配置文件中的 `context.cacheSafeForkEnabled`、`context.eventRetentionSize` 和环境变量 `TUKA_COMPACTION_CACHE_SAFE_FORK` 已失效。日志字段 `compaction_mode` 和前台 OTel 属性 `tuka.compaction.mode` 固定为 `cache_safe_fork`。
 
 ### 运行中写入与并发保护
 
@@ -23,15 +16,9 @@ ADK 会比较选窗前的内存事件和摘要生成后的持久化历史。若�
 - 前台和子代理在同一轮、同一代理及分支和隔离范围内最多允许 3 次摘要丢弃，另有 3 次失败额度。任一额度耗尽后本轮停止尝试，下一轮重新计数。没有可压缩窗口不占额度。
 - `context compaction summary generated` 仅表示模型生成了摘要。主代理日志 `context compaction not applied` 中的 `outcome=discarded` 表示摘要被丢弃，`outcome=failed` 表示压缩失败，可按 `session_id`、`invocation_id` 和 `retry_limit_reached` 排查。
 
-### 传统压缩怎样保留历史
+## 2. Cache-Safe Fork 的数据流
 
-`legacy.go` 以旁观者视角将上次摘要放入 `<previous_compaction_summary>`，将本次选中的早期事件写入 `<recent_events>`。转录跳过思考内容，转义事件文本中的边界标签，以附件说明代替二进制内容。默认不对单条消息或工具字段做固定字符截断，完整保留工具输出原文；仅在总转录超过字符上限（默认 400000 字符，模型栈将其设为输入预算限制在 100000 到 600000 之间后的两倍）或实测 Token 预算时，才由 `sharedCap` 在长字段间按比例缩容（优先保留短字段与上一份摘要，最多缩容 6 轮），无法容纳时返回错误。
-
-主 Agent 和子代理各有六节模板，均通过 `{conversation_history}` 插入转录，仅描述切片内的事实，避免把旧进度当成最新状态。传统请求不继承主请求的工具声明、托管工具或缓存键覆盖，Worker 也不通过 IPC 发送 `Prefix`。返回结果不加交接前缀。
-
-## 2. 实验性 Cache-Safe Fork 的数据流
-
-第 2 至 6 节描述实验性模式。它通过复用前台请求前缀提高缓存命中机会。实际命中率取决于模型、缓存有效期和选窗范围。全量重写后，原文细节能否保留取决于摘要质量。
+复用前台请求前缀可以提高缓存命中机会。实际命中率取决于模型、缓存有效期和选窗范围。全量重写后，原文细节能否保留取决于摘要质量。
 
 ```mermaid
 flowchart TD
@@ -47,7 +34,7 @@ flowchart TD
 
 ### 2.1 前缀对齐关系
 
-当默认尾留为 `0`，且选窗与可见对话都属于当前调用的分支和隔离域时，前缀对齐如下。
+当选窗与可见对话都属于当前调用的分支和隔离域时，前缀对齐如下。
 
 ```text
 主循环待发送请求:
@@ -59,19 +46,19 @@ flowchart TD
 ```
 
 - 不修改 `Tools` 与 `HostedTools` 声明列表与顺序；
-- 构造压缩请求时不修改原请求的 `SystemInstruction`（含工作区指导文件与 Skill 元数据）。记忆快照是历史中的 `RoleUser` 事件，不是系统指令。压缩落库后，下一次 `BeforeRun` 再检查[工作区快照](workbench-and-context.md#工作区快照何时更新)和[记忆快照](feishu-and-schedules.md#存储结构与格式)；
-- 前台满足完整复用条件时，`liveHead` 保持在 `original.Contents` 中的原位置，压缩指令作为独立 `RoleUser` 消息追加到末尾。跨分支选窗或尾留大于 `0` 时，按事件 ID 从会话恢复 ADK 选窗中的内容和原始工具签名。
+- 构造压缩请求时不修改原请求的 `SystemInstruction`（含工作区指导文件与 Skill 元数据）。记忆快照是历史中的 `RoleUser` 事件，不是系统指令。前台压缩成功后，续写前刷新[工作区快照](workbench-and-context.md#工作区快照何时更新)。闲时和手动压缩后的工作区快照、各入口的[记忆快照](feishu-and-schedules.md#存储结构与格式)在下一次 `BeforeRun` 检查；
+- 前台满足完整复用条件时，`liveHead` 保持在 `original.Contents` 中的原位置，压缩指令作为独立 `RoleUser` 消息追加到末尾。跨分支选窗时，按事件 ID 从会话恢复 ADK 选窗中的内容和原始工具签名。
 - 复用主请求的 `PromptCacheKey`（OpenAI OAuth 同步复用 `session_id` 请求头）。独立 Worker 的宿主机在附加 IPC 前缀后保留子会话和 Agent 身份。
 
 ---
 
-## 3. 三路压缩入口的行为边界
+## 3. 各压缩入口的行为边界
 
 | 入口 | 触发路径 | 尾留策略 | 前缀策略 | `HostedTools` | `ToolChoice` |
 | --- | --- | --- | --- | --- | --- |
-| **主对话前台压缩** | `adkbridge.Bridge.GenerateContent` → `compactionbridge.CompactWithHooks` → `Summarizer` | 默认 `0`（全量重写，ADK 保留 `liveHead`） | 继承静态前缀与缓存键，按选窗决定复用完整历史或按事件 ID 恢复内容 | 继承 `mainLLM.HostedTools`（原样声明） | `none` |
-| **子代理压缩（进程内 & 独立 Worker）** | 进程内走 `adkbridge`，独立 Worker 走 `agentworker` IPC (`summarize`) → 宿主机 `Summarizer` | 默认 `0`（全量重写，ADK 保留 `liveHead`） | 沿用前台选窗规则，独立 Worker 经 IPC 传入前缀并由宿主机恢复缓存身份 | 继承子代理自身配置（当前为空） | `none` |
-| **后台闲时压缩（Idle Compaction）** | `contextcompact.IdleWorker` → `compactionbridge.CompactIdle` → `Summarizer` | 固定 `0`（全量收口，不留原生 event） | 按事件 ID 恢复选中窗口的原生多轮内容及工具签名，再追加 `RoleUser` 压缩指令 | 空 | `none` |
+| **主对话前台压缩** | `adkbridge.Bridge.GenerateContent` → `compactionbridge.CompactWithHooks` → `Summarizer` | 固定 `0`（全量重写，ADK 保留 `liveHead`） | 继承静态前缀与缓存键，按选窗决定复用完整历史或按事件 ID 恢复内容 | 继承 `mainLLM.HostedTools`（原样声明） | `none` |
+| **子代理压缩（进程内 & 独立 Worker）** | 进程内走 `adkbridge`，独立 Worker 走 `agentworker` IPC (`summarize`) → 宿主机 `Summarizer` | 固定 `0`（全量重写，ADK 保留 `liveHead`） | 沿用前台选窗规则，独立 Worker 经 IPC 传入前缀并由宿主机恢复缓存身份 | 继承子代理自身配置（当前为空） | `none` |
+| **闲时和手动压缩** | `IdleWorker` 或 `ManualCompactor` → `compactionbridge.CompactIdle` → `Summarizer` | 固定 `0`（全量重写） | 按事件 ID 恢复选中窗口的原生多轮内容及工具签名，再追加 `RoleUser` 压缩指令 | 空 | `none` |
 
 ---
 
@@ -141,9 +128,9 @@ const (
 
 ### 5.2 单一路径发送与输出预算控制
 
-- 实验性模式跳过传统转录，直接基于原生多轮 `Contents` + 末尾 `RoleUser` 压缩指令单次发送。
+- 基于原生多轮 `Contents` + 末尾 `RoleUser` 压缩指令单次发送。
 - 若后端支持 `SummaryLimit(ctx, 0)`，将摘要 `MaxOutputTokens` 设为 `min(8192, available/8)`（OpenAI OAuth 保持不发 `max_output_tokens`），避免输出预留反向挤占 10% 触发余量。
-- 摘要落盘时前置简短交接提示，ADK 回放时自动将其作为前序 `model` 上下文注入，若首轮长工具循环压缩后末尾落在摘要消息上，ADK `ContentsRequestProcessor` 会自动追加 `user` 续跑消息，四家 Provider 均可无缝续跑。
+- 摘要落盘时前置简短交接提示，ADK 回放时自动将其作为前序 `model` 上下文注入，若首轮长工具循环压缩后末尾落在摘要消息上，`Bridge.prepare` 会在请求副本中追加一次 `user` 续写消息。
 
 ---
 
@@ -189,15 +176,15 @@ const (
 
 | 位置 | 职责 |
 | --- | --- |
-| `daemon/internal/localsettings/store.go`、`daemon/cmd/tukad/config.go` | 保存开关、判断重启、解析环境变量并配置各 Provider |
-| `daemon/internal/harness/` | 根据模式配置主模型、子代理和闲时尾留，设置转录上限 |
-| `daemon/internal/contextcompact/` | `summarizer.go` 选择模板和模式，`legacy.go` 与 `cache_safe_fork.go` 分别构造请求并处理结果 |
-| `daemon/adkcontextcompact/`、`daemon/internal/model/adkbridge/` | 仅实验模式恢复窗口内容、附加前缀和前台缓存身份 |
-| `daemon/internal/agentworker/worker.go` | 启动时同步模式，仅实验模式在摘要 RPC 中传输前缀 |
+| `daemon/internal/localsettings/store.go`、`daemon/cmd/tukad/config.go` | 解析触发比例及闲时压缩参数 |
+| `daemon/internal/harness/` | 配置主模型和子代理的压缩阈值、摘要模型及模板 |
+| `daemon/internal/contextcompact/` | `summarizer.go` 定义模板和默认值，`cache_safe_fork.go` 构造请求并处理结果 |
+| `daemon/adkcontextcompact/`、`daemon/internal/model/adkbridge/` | 恢复窗口内容、附加前缀和前台缓存身份 |
+| `daemon/internal/agentworker/worker.go` | 在摘要 RPC 中传输前缀，保留子会话与 Agent 身份 |
 
 ## 8. 风险与验证策略
 
-1. **Gemini 连续 `RoleUser` 合法性**：验证压缩请求末尾追加独立 `RoleUser` 压缩指令，以及压缩后 `[liveHead(user), summary(user)]` 续跑均由 `gemini.go` 正确编码且无 400。
+1. **Gemini 连续 `RoleUser` 合法性**：验证压缩请求末尾追加独立 `RoleUser` 压缩指令，以及压缩后的检查点与续写消息均由 `gemini.go` 正确编码且无 400。
 2. **OpenAI OAuth（SIWC / GPT-6.2）缓存命中验证**：确认压缩请求与主请求拥有完全一致的 `PromptCacheKey`、`session_id` 请求头、`developer` 系统消息序列、`tools`（含 `HostedTools`）和完整 `input` 前缀。
 3. **零破坏回归**：全量运行 `cd daemon && go test -gcflags="all=-N -l" ./...` 确认全仓通过。
 
@@ -207,9 +194,9 @@ const (
 
 仓库内置离线评估命令行工具 `daemon/cmd/compact-eval`，用于基于本地真实历史会话横向对比不同模型或不同提示词的压缩效果。工具通过 SQLite `VACUUM INTO` 自动创建临时只读快照并复制临时 `openai-oauth.json`，**不会修改线上数据库或凭据**。
 
-评估默认使用 `--mode cache-safe-fork`（也接受 `cache_safe_fork`），传统模式使用 `--mode legacy`。Markdown 和 JSON 报告记录规范化的模式名。`--slice-mode` 单独控制历史切片，`--subagent` 选择对应模式的子代理模板。使用 `--prompt-file` 时，传统模板必须包含 `{conversation_history}`。
+评估统一使用 Cache-Safe Fork，Markdown 和 JSON 报告保留 `cache_safe_fork` 标识。`--slice-mode` 控制历史切片，`--subagent` 选择子代理模板，`--prompt-file` 指定追加在历史末尾的自定义压缩指令。
 
-评估会调用选定模型，可能产生费用。实验模式从会话事件重建多轮内容，无法重现实时请求的完整缓存状态。在 `daemon/` 目录运行以下示例。
+评估会调用选定模型，可能产生费用。工具从会话事件重建多轮内容，无法重现实时请求的完整缓存状态。在 `daemon/` 目录运行以下示例。
 
 ```bash
 # 1. 列出最近的会话（含事件数与压缩次数）
@@ -221,14 +208,14 @@ go run ./cmd/compact-eval --list --session <session-id>
 # 3. 复现第 1 次压缩前的完整输入切片，并发跑所有已配置模型并输出 Markdown + JSON 报告
 go run ./cmd/compact-eval \
   --session <session-id> \
-  --mode legacy --compaction-index 1 \
+  --compaction-index 1 \
   --out /tmp/compaction-report.md \
   --json /tmp/compaction-report.json
 
 # 4. 指定模型子集、自定义提示词文件（A/B 对比）或模拟轮中压缩（--max-events）
 go run ./cmd/compact-eval \
   --session <session-id> \
-  --mode cache-safe-fork --compaction-index 2 \
+  --compaction-index 2 \
   --slice-mode effective \
   --models openai,gemini,grok \
   --prompt-file /tmp/custom-prompt.txt

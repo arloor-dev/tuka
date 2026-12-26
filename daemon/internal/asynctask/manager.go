@@ -229,6 +229,7 @@ func (m *Manager) promoteLogs(t *task) {
 		m.Logger.Warn("async task log file creation failed", "task_id", t.ID, "error", err)
 		return
 	}
+	t.LogStartOffset = t.capture.logStartOffset
 	t.StdoutPath = stdoutPath
 	t.StderrPath = stderrPath
 }
@@ -575,13 +576,7 @@ func (m *Manager) SubagentToolResult(o Owner, id string) (map[string]any, bool) 
 	return t.projectedSubagentUIResult(), true
 }
 func (m *Manager) Output(o Owner, id, stream string, cursor *int64, limit int) (map[string]any, error) {
-	m.lock("Output")
-	defer m.mu.Unlock()
-	t := m.tasks[id]
-	if t == nil || t.Owner != o || !t.Background {
-		return nil, ErrMissing
-	}
-	return t.output(stream, cursor, limit)
+	return m.OutputPage(o, id, stream, OutputQuery{Cursor: cursor, Limit: limit})
 }
 
 // CanObserveInline reports whether an inline shell execution can be observed
@@ -681,30 +676,37 @@ func ObserveInlineShell(c agent.Context, input any, execute func(*Capture) (Resu
 // task, it transparently returns that task's output with promoted=true so the
 // client can hand off to the background task tab.
 func (m *Manager) InlineShellOutput(o Owner, invocationID, callID, stream string, cursor *int64, limit int) (map[string]any, error) {
+	return m.InlineShellPage(o, invocationID, callID, stream, OutputQuery{Cursor: cursor, Limit: limit})
+}
+
+func (m *Manager) InlineShellPage(o Owner, invocationID, callID, stream string, q OutputQuery) (map[string]any, error) {
 	if invocationID == "" || callID == "" {
 		return nil, ErrMissing
 	}
+	if q.Limit > 65536 {
+		return nil, errors.New("invalid inline limit")
+	}
 	m.lock("InlineShellOutput")
-	defer m.mu.Unlock()
-	if t := m.inlineShells[inlineShellKey{Owner: o, InvocationID: invocationID, CallID: callID}]; t != nil {
-		out, err := t.output(stream, cursor, limit)
-		if err != nil {
-			return nil, err
-		}
-		out["promoted"] = false
-		return out, nil
-	}
-	for _, t := range m.tasks {
-		if t.Owner == o && t.Background && t.Tool == "shell" && t.InvocationID == invocationID && t.CallID == callID {
-			out, err := t.output(stream, cursor, limit)
-			if err != nil {
-				return nil, err
+	t := m.inlineShells[inlineShellKey{Owner: o, InvocationID: invocationID, CallID: callID}]
+	promoted := t == nil
+	if promoted {
+		for _, candidate := range m.tasks {
+			if candidate.Owner == o && candidate.Background && candidate.Tool == "shell" && candidate.InvocationID == invocationID && candidate.CallID == callID {
+				t = candidate
+				break
 			}
-			out["promoted"] = true
-			return out, nil
 		}
 	}
-	return nil, ErrMissing
+	s, err := t.outputSnapshot(stream)
+	m.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	out, err := s.output(q)
+	if err == nil {
+		out["promoted"] = promoted
+	}
+	return out, err
 }
 func (m *Manager) Cancel(o Owner, id string) (View, error) {
 	m.lock("Cancel")

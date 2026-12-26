@@ -43,7 +43,6 @@ import (
 type cliOptions struct {
 	keyFile         string
 	keyStdin        bool
-	mode            contextcompact.Mode
 	dataDir         string
 	appName         string
 	userID          string
@@ -80,17 +79,17 @@ type evalResult struct {
 }
 
 type evalReport struct {
-	Mode            contextcompact.Mode `json:"mode"`
-	GeneratedAt     string              `json:"generated_at"`
-	SessionID       string              `json:"session_id"`
-	CutoffEventID   string              `json:"cutoff_event_id,omitempty"`
-	CompactionIndex int                 `json:"compaction_index,omitempty"`
-	SliceMode       string              `json:"slice_mode"`
-	PromptKind      string              `json:"prompt_kind"`
-	InputEventCount int                 `json:"input_event_count"`
-	BaselineSummary string              `json:"baseline_summary,omitempty"`
-	BaselineChars   int                 `json:"baseline_chars,omitempty"`
-	Results         []evalResult        `json:"results"`
+	Mode            string       `json:"mode"`
+	GeneratedAt     string       `json:"generated_at"`
+	SessionID       string       `json:"session_id"`
+	CutoffEventID   string       `json:"cutoff_event_id,omitempty"`
+	CompactionIndex int          `json:"compaction_index,omitempty"`
+	SliceMode       string       `json:"slice_mode"`
+	PromptKind      string       `json:"prompt_kind"`
+	InputEventCount int          `json:"input_event_count"`
+	BaselineSummary string       `json:"baseline_summary,omitempty"`
+	BaselineChars   int          `json:"baseline_chars,omitempty"`
+	Results         []evalResult `json:"results"`
 }
 
 type sliceOutcome struct {
@@ -108,7 +107,6 @@ func main() {
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	var opts cliOptions
-	var mode string
 	fs := flag.NewFlagSet("compact-eval", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.StringVar(&opts.keyFile, "db-key-file", os.Getenv("TUKA_DB_KEY_FILE"), "Private SQLCipher key file")
@@ -121,11 +119,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs.IntVar(&opts.listLimit, "limit", 20, "Maximum number of sessions to show with --list")
 	fs.StringVar(&opts.beforeEventID, "before-event", "", "Slice events strictly before this event ID")
 	fs.IntVar(&opts.compactionIndex, "compaction-index", 0, "1-based compaction event index in the session to use as cutoff and baseline")
-	fs.StringVar(&mode, "mode", "cache-safe-fork", "Compaction mode: experimental cache-safe-fork (default, cache_safe_fork) or legacy")
 	fs.StringVar(&opts.sliceMode, "slice-mode", "effective", "Event slice mode before cutoff: effective (apply earlier compactions) or raw")
 	fs.IntVar(&opts.maxEvents, "max-events", 0, "Optional cap on number of events kept in the slice (simulates mid-turn compaction)")
 	fs.StringVar(&opts.models, "models", "", "Comma-separated provider IDs to run (default: all configured in config.json, e.g. openai,gemini,grok,deepseek)")
-	fs.BoolVar(&opts.subagent, "subagent", false, "Use the subagent prompt for the selected mode")
+	fs.BoolVar(&opts.subagent, "subagent", false, "Use the subagent compaction prompt")
 	fs.StringVar(&opts.promptFile, "prompt-file", "", "Optional path to a custom prompt template file for A/B testing")
 	fs.DurationVar(&opts.timeout, "timeout", contextcompact.DefaultTimeout, "Per-model compaction timeout")
 	fs.StringVar(&opts.outMarkdown, "out", "", "Write Markdown report to this file (otherwise prints to stdout)")
@@ -135,11 +132,6 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 
-	parsedMode, ok := contextcompact.ParseMode(mode)
-	if !ok {
-		return fmt.Errorf("invalid --mode %q: want legacy or cache-safe-fork", mode)
-	}
-	opts.mode = parsedMode
 	if !opts.list && strings.TrimSpace(opts.sessionID) == "" {
 		return fmt.Errorf("specify --list to browse sessions or --session <id> to run compaction evaluation")
 	}
@@ -264,7 +256,6 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	results := make([]evalResult, len(modelCfgs))
 	var wg sync.WaitGroup
 	for i, mc := range modelCfgs {
-		mc.CompactionMode = opts.mode
 		wg.Add(1)
 		go func(idx int, cfg harness.ModelConfig) {
 			defer wg.Done()
@@ -307,7 +298,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	wg.Wait()
 
 	report := evalReport{
-		Mode:            opts.mode,
+		Mode:            contextcompact.ModeCacheSafeFork,
 		GeneratedAt:     time.Now().Format(time.RFC3339),
 		SessionID:       opts.sessionID,
 		CutoffEventID:   sliced.CutoffEventID,
@@ -512,9 +503,9 @@ func resolvePromptTemplate(opts cliOptions) (string, string, error) {
 		return text, "file:" + opts.promptFile, nil
 	}
 	if opts.subagent {
-		return contextcompact.PromptTemplateForMode(opts.mode, true), "subagent", nil
+		return contextcompact.CacheSafeForkSubagentPromptTemplate, "subagent", nil
 	}
-	return contextcompact.PromptTemplateForMode(opts.mode, false), "default", nil
+	return contextcompact.CacheSafeForkPromptTemplate, "default", nil
 }
 
 func buildEventSlice(sess session.Session, beforeEventID string, compactionIndex int, sliceMode string, maxEvents int) (sliceOutcome, error) {

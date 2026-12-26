@@ -65,8 +65,8 @@ pub fn has_ansi(input: &str) -> bool {
     input.as_bytes().contains(&0x1b) || input.contains('\u{009b}')
 }
 
-#[derive(Clone, Copy, Default, PartialEq)]
-struct SgrState {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AnsiSgrState {
     fg: Option<Hsla>,
     bg: Option<Hsla>,
     bold: bool,
@@ -77,7 +77,7 @@ struct SgrState {
     inverse: bool,
 }
 
-impl SgrState {
+impl AnsiSgrState {
     fn reset(&mut self) {
         *self = Self::default();
     }
@@ -302,10 +302,27 @@ fn xterm_256_color(index: u8, is_dark: bool) -> Hsla {
 /// Parses `input` into plain UTF-8 text and sorted, non-overlapping GPUI
 /// `HighlightStyle` byte ranges.
 pub fn parse_ansi(input: &str, is_dark: bool, default_fg: Hsla, default_bg: Hsla) -> AnsiParsed {
+    parse_ansi_with_state(
+        input,
+        AnsiSgrState::default(),
+        is_dark,
+        default_fg,
+        default_bg,
+    )
+    .0
+}
+
+pub fn parse_ansi_with_state(
+    input: &str,
+    initial_state: AnsiSgrState,
+    is_dark: bool,
+    default_fg: Hsla,
+    default_bg: Hsla,
+) -> (AnsiParsed, AnsiSgrState) {
     let bytes = input.as_bytes();
     let mut text = String::with_capacity(input.len());
     let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
-    let mut state = SgrState::default();
+    let mut state = initial_state;
     let mut line_start = 0usize;
     let mut pending_cr = false;
     let mut i = 0usize;
@@ -389,7 +406,7 @@ pub fn parse_ansi(input: &str, is_dark: bool, default_fg: Hsla, default_bg: Hsla
         }
     }
 
-    AnsiParsed { text, highlights }
+    (AnsiParsed { text, highlights }, state)
 }
 
 /// Returns clean plain text with all ANSI escape sequences removed and line
@@ -521,6 +538,18 @@ fn consume_csi(input: &str, start: usize) -> Option<(usize, Option<&str>)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sgr_continues_across_blocks_until_reset() {
+        let c = Hsla::default();
+        let (_, red) = parse_ansi_with_state("\x1b[31;1mhello\n", Default::default(), true, c, c);
+        let (next, end) = parse_ansi_with_state("世界\x1b[0m!", red, true, c, c);
+        assert_ne!(red, end);
+        assert_eq!(end, AnsiSgrState::default());
+        assert_eq!(next.highlights.len(), 1);
+        assert_eq!(next.highlights[0].0, 0..6);
+        assert_eq!(next.text, "世界!");
+    }
+
     use super::*;
 
     #[test]

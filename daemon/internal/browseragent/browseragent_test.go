@@ -2359,7 +2359,7 @@ func testSubagentEphemeralVisionWorkflow(t *testing.T, limit int, compact bool) 
 	const steering = "Use the cropped screenshot to confirm the label."
 	var compactCfg *compaction.Config
 	if compact {
-		compactCfg = &compaction.Config{TokenThreshold: 100, EventRetentionSize: 2, Summarizer: browserVisionSummarizer{}}
+		compactCfg = &compaction.Config{TokenThreshold: 100, Summarizer: browserVisionSummarizer{}}
 	}
 	browserTool, err := NewTool(ToolConfig{SessionService: parentSessions,
 		Manager:     m,

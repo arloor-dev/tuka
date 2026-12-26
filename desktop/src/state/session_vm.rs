@@ -584,6 +584,12 @@ pub struct SessionViewModel {
 // (turn, segment) -> byte length before the first delta in this batch.
 type PendingMarkdown = HashMap<(usize, usize), usize>;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackgroundTaskBrief {
+    pub tool: String,
+    pub title: String,
+}
+
 impl SessionViewModel {
     pub fn tool_call(&self, invocation_id: &str, call_id: &str) -> Option<&ToolCallItem> {
         self.turns
@@ -603,13 +609,40 @@ impl SessionViewModel {
             .find(|call| call.background_task_link_id() == Some(task_id))
     }
 
-    pub fn background_task_tool_names(&self) -> HashMap<String, String> {
+    pub fn background_task_briefs(&self) -> HashMap<String, BackgroundTaskBrief> {
         let mut map = HashMap::new();
         for turn in &self.turns {
             for call in &turn.tool_calls {
-                if let Some(tid) = call.background_task_link_id() {
-                    map.insert(tid.to_string(), call.name.clone());
-                }
+                let Some(tid) = call.background_task_link_id() else {
+                    continue;
+                };
+                let title = call
+                    .args
+                    .as_ref()
+                    .and_then(|args| match call.name.as_str() {
+                        "shell" | "bash" | "bash_session" => args
+                            .get("command")
+                            .and_then(|v| v.as_str())
+                            .map(crate::ui::chat_view::clean_shell_preview),
+                        "browser_agent" | "computer_agent" => ["task", "prompt", "goal"]
+                            .into_iter()
+                            .find_map(|k| args.get(k).and_then(|v| v.as_str()))
+                            .map(str::trim),
+                        _ => ["command", "task", "prompt"]
+                            .into_iter()
+                            .find_map(|k| args.get(k).and_then(|v| v.as_str()))
+                            .map(str::trim),
+                    })
+                    .and_then(|raw| raw.lines().map(str::trim).find(|l| !l.is_empty()))
+                    .map(|line| line.chars().take(120).collect::<String>())
+                    .unwrap_or_default();
+                map.insert(
+                    tid.to_string(),
+                    BackgroundTaskBrief {
+                        tool: call.name.clone(),
+                        title,
+                    },
+                );
             }
         }
         map
@@ -2454,8 +2487,11 @@ mod tests {
             Some("browser_agent")
         );
         assert_eq!(
-            vm.background_task_tool_names().get("t-sub").map(String::as_str),
-            Some("browser_agent")
+            vm.background_task_briefs().get("t-sub"),
+            Some(&BackgroundTaskBrief {
+                tool: "browser_agent".into(),
+                title: "speedtest".into(),
+            })
         );
 
         // Shell background badge updater must never downgrade subagents.
@@ -2542,8 +2578,11 @@ mod tests {
             Some(("inv1", "c1"))
         );
         assert_eq!(
-            vm.background_task_tool_names().get("t-sub").map(String::as_str),
-            Some("browser_agent")
+            vm.background_task_briefs().get("t-sub"),
+            Some(&BackgroundTaskBrief {
+                tool: "browser_agent".into(),
+                title: "speedtest".into(),
+            })
         );
         assert_eq!(final_tc.active_background_subagent_task_id(), None);
         assert_eq!(

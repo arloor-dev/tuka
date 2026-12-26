@@ -210,6 +210,7 @@ export function stripInternalProxyParams(search: string): string {
 const allowedRoutes: Record<string, RegExp[]> = {
   GET: [
     /^sessions\/[A-Za-z0-9@._:+-]{1,160}\/async-tasks(\/[a-f0-9-]{36}\/output)?$/,
+    /^sessions\/[A-Za-z0-9@._:+-]{1,160}\/async-tasks\/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\/output\/raw$/,
     /^(healthz|capabilities|events|models|model-catalog|projects|questions|memories)$/,
     /^sessions(\/[^/]+(\/(run_events|export))?)?$/,
     /^(media\/[^/]+|image_proxy|workspace\/file|feishu\/bind)$/,
@@ -321,7 +322,9 @@ function makeAbortSafeStream(
 
 async function handleTukaProxy(request: Request, splat: string): Promise<Response> {
   const method = request.method.toUpperCase();
-  if (!allowedRoutes[method === "HEAD" ? "GET" : method]?.some((path) => path.test(splat))) {
+  const rawOutput = splat.endsWith("/output/raw");
+  const routeMethod = method === "HEAD" && !rawOutput ? "GET" : method;
+  if (!allowedRoutes[routeMethod]?.some((path) => path.test(splat))) {
     return Response.json({ error: "不支持的 Tuka 接口或请求方法。" }, { status: 400 });
   }
   const resolved = resolveUpstreamTarget(request);
@@ -397,6 +400,13 @@ async function handleTukaProxy(request: Request, splat: string): Promise<Respons
     responseHeaders.set("Content-Security-Policy", "default-src 'none'; sandbox");
     if (upstreamContentType) {
       responseHeaders.set("Content-Type", upstreamContentType);
+    }
+
+    if (rawOutput) {
+      for (const name of ["X-Tuka-Total-Bytes", "X-Tuka-From-Bytes", "X-Tuka-Log-Truncated", "X-Tuka-Logs-Expired"]) {
+        const value = upstream.headers.get(name);
+        if (value !== null) responseHeaders.set(name, value);
+      }
     }
 
     if (isEventStream) {

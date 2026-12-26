@@ -1,12 +1,31 @@
 use super::right_workbench::WorkbenchTabKind;
 use super::*;
-use crate::ui::ansi::{has_ansi, selectable_ansi_text, strip_ansi};
 use crate::ui::chat_view::{clean_shell_preview, format_elapsed_ms};
 use crate::ui::theme::{composer_shell_bg, quiet_text, subtle_card_border, subtle_pill_bg};
 #[cfg(feature = "timeline-bench")]
 use std::cell::Cell;
 
-const TAIL_WINDOW_BYTES: usize = 32 * 1024;
+mod log_requests;
+mod log_stream;
+mod log_view;
+use crate::api::client::AsyncOutputQuery;
+use log_stream::*;
+type Stream = Rc<std::cell::RefCell<LogStreamModel>>;
+
+fn log_theme(cx: &App) -> ThemeKey {
+    let t = cx.theme();
+    (t.mode.is_dark(), t.foreground, t.sidebar)
+}
+
+fn tail_query(cursor: Option<u64>) -> AsyncOutputQuery {
+    AsyncOutputQuery {
+        cursor,
+        before: None,
+        limit: Some(INITIAL_PAGE_BYTES),
+        // The daemon also aligns forward cursors, which would skip new lines.
+        align_line: cursor.is_none(),
+    }
+}
 
 fn is_shell_async_task(task: &AsyncTaskView) -> bool {
     task.tool == "shell"
@@ -23,10 +42,10 @@ enum CopySlot {
 #[derive(Default)]
 pub(super) struct ShellTaskInspectorState {
     pub(super) target: Option<(String, String, String)>,
-    pub(super) stdout: String,
+    streams: [Stream; 2],
+    completed_cached: bool,
     pub(super) stdout_cursor: Option<u64>,
     pub(super) stdout_total: u64,
-    pub(super) stderr: String,
     pub(super) stderr_cursor: Option<u64>,
     pub(super) stderr_total: u64,
     pub(super) live_status: String,
@@ -40,6 +59,7 @@ pub(super) struct ShellTaskInspectorState {
 impl ShellTaskInspectorState {
     pub(super) fn reconnect(&mut self) {
         if self.target.is_some() {
+            self.completed_cached = false;
             // The target may be unchanged, but its in-flight read can no longer
             // satisfy this connection. Resume from the last accepted cursors.
             self.request_gen = self.request_gen.wrapping_add(1);
@@ -67,10 +87,10 @@ impl ShellTaskInspectorState {
         }
         self.request_gen = self.request_gen.wrapping_add(1);
         self.target = next;
-        self.stdout.clear();
+        self.streams = Default::default();
+        self.completed_cached = false;
         self.stdout_cursor = None;
         self.stdout_total = 0;
-        self.stderr.clear();
         self.stderr_cursor = None;
         self.stderr_total = 0;
         self.live_status.clear();
@@ -87,23 +107,15 @@ impl ShellTaskInspectorState {
         requested: Option<u64>,
         chunk: &serde_json::Value,
     ) -> bool {
-        let (buf, cursor, total) = if stderr {
-            (
-                &mut self.stderr,
-                &mut self.stderr_cursor,
-                &mut self.stderr_total,
-            )
+        let (cursor, total) = if stderr {
+            (&mut self.stderr_cursor, &mut self.stderr_total)
         } else {
-            (
-                &mut self.stdout,
-                &mut self.stdout_cursor,
-                &mut self.stdout_total,
-            )
+            (&mut self.stdout_cursor, &mut self.stdout_total)
         };
         if *cursor != requested {
             return false;
         }
-        let before = (buf.len(), *cursor, *total);
+        let before = (*cursor, *total);
         let mut changed = false;
         if let Some(status) = chunk["task"]["status"].as_str()
             && !status.is_empty()
@@ -112,8 +124,13 @@ impl ShellTaskInspectorState {
             self.live_status = status.to_owned();
             changed = true;
         }
-        self.dirty |= apply_shell_chunk(buf, cursor, total, requested, chunk);
-        changed || before != (buf.len(), *cursor, *total)
+        let mut stream = self.streams[stderr as usize].borrow_mut();
+        let key = stream.theme_key;
+        let more = stream.append_inline(chunk, key);
+        *total = (*total).max(stream.total_bytes);
+        *cursor = Some(stream.loaded_end).filter(|p| p.saturating_add(65_536) >= *total);
+        self.dirty |= requested.is_some() && more;
+        changed || before != (*cursor, *total)
     }
 
     pub(super) fn clear(&mut self) {
@@ -121,20 +138,14 @@ impl ShellTaskInspectorState {
     }
 }
 
-#[derive(Clone, Default, PartialEq)]
+#[derive(Default)]
 pub(super) struct TaskOutputState {
-    // The open task can fall outside the bounded list, even while it is visible.
     task: Option<AsyncTaskView>,
-    pub(super) stdout: String,
-    pub(super) stdout_cursor: Option<u64>,
-    pub(super) stdout_total: u64,
-    pub(super) stderr: String,
-    pub(super) stderr_cursor: Option<u64>,
-    pub(super) stderr_total: u64,
-    pub(super) summary: String,
+    streams: [Stream; 2],
+    filter: Option<bool>,
+    request_gen: u64,
     pub(super) shots: Vec<String>,
     pub(super) error: Option<String>,
-    pub(super) loaded: bool,
 }
 
 impl TaskOutputState {
@@ -147,7 +158,13 @@ impl TaskOutputState {
         }
     }
 
-    fn remember_task(&mut self, chunk: &serde_json::Value, sid: &str, id: &str, shell: bool) -> bool {
+    fn remember_task(
+        &mut self,
+        chunk: &serde_json::Value,
+        sid: &str,
+        id: &str,
+        shell: bool,
+    ) -> bool {
         let Ok(task) = serde_json::from_value::<AsyncTaskView>(chunk["task"].clone()) else {
             return false;
         };
@@ -162,7 +179,10 @@ impl TaskOutputState {
     }
 
     fn clear(&mut self) {
-        *self = Self::default();
+        *self = Self {
+            request_gen: self.request_gen.wrapping_add(1),
+            ..Default::default()
+        };
     }
 }
 
@@ -521,9 +541,11 @@ impl TukaApp {
         if self.right_wb.shell_inspector.target.as_ref()
             != Some(&(sid.clone(), inv.clone(), call.clone()))
         {
-            self.right_wb
-                .shell_inspector
-                .set_target(Some((sid.clone(), inv.clone(), call.clone())));
+            self.right_wb.shell_inspector.set_target(Some((
+                sid.clone(),
+                inv.clone(),
+                call.clone(),
+            )));
         }
         if let Some(vm) = self.chat_vm(&sid)
             && let Some(tc) = vm.tool_call(&inv, &call)
@@ -550,17 +572,41 @@ impl TukaApp {
         let sid_req = sid.clone();
         let inv_req = inv.clone();
         let call_req = call.clone();
+        // alignLine applies to cursor reads as well. Request the bounded ring
+        // and let append_inline consume just the new suffix when it overlaps.
         let job = self.rt.spawn(async move {
             tokio::join!(
-                api.inline_shell_output(&sid_req, &inv_req, &call_req, false, stdout_cursor),
-                api.inline_shell_output(&sid_req, &inv_req, &call_req, true, stderr_cursor),
+                api.inline_shell_output(
+                    &sid_req,
+                    &inv_req,
+                    &call_req,
+                    false,
+                    None,
+                    Some(65_536),
+                    true
+                ),
+                api.inline_shell_output(
+                    &sid_req,
+                    &inv_req,
+                    &call_req,
+                    true,
+                    None,
+                    Some(65_536),
+                    true
+                ),
             )
         });
         cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ = this.update(cx, |this, cx| {
                 let same_connection = this.api.generation() == api_gen;
-                if !this.right_wb.shell_inspector.finish_request(req_gen, same_connection) {
+                if this.right_wb.shell_inspector.target.as_ref()
+                    != Some(&(sid.clone(), inv.clone(), call.clone()))
+                    || !this
+                        .right_wb
+                        .shell_inspector
+                        .finish_request(req_gen, same_connection)
+                {
                     return;
                 }
                 let mut changed = false;
@@ -577,7 +623,14 @@ impl TukaApp {
                         this.promote_shell_tab_to_async(&sid, &inv, &call, &task_id, cx);
                         return;
                     }
+                    let key = log_theme(cx);
                     let st = &mut this.right_wb.shell_inspector;
+                    if st.completed_cached {
+                        return;
+                    }
+                    for stream in &st.streams {
+                        stream.borrow_mut().recolor(key);
+                    }
                     if let Ok(chunk) = stdout_res {
                         changed |= st.apply_chunk(false, stdout_cursor, &chunk);
                     }
@@ -1359,47 +1412,48 @@ impl TukaApp {
         } else {
             "关闭详情"
         };
-        let make_fallback = |this: &Self, msg: &'static str, loading: bool, cx: &mut Context<Self>| {
-            let theme = cx.theme();
-            let back_id = tab_id_back.clone();
-            let toolbar = h_flex()
-                .h(px(36.))
-                .px_3()
-                .flex_shrink_0()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .border_b_1()
-                .border_color(theme.border.opacity(0.75))
-                .child(
-                    Button::new(named_id(format!("wb-async-back:{tab_id}")))
-                        .ghost()
-                        .xsmall()
-                        .icon(Icon::new(IconName::ArrowLeft).xsmall())
-                        .label(back_label)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.return_to_async_tasks_list(&back_id, window, cx);
-                        })),
-                );
-            let _ = this;
-            v_flex()
-                .id(named_id(format!("wb-async-body-empty:{tab_id}")))
-                .size_full()
-                .min_h_0()
-                .bg(theme.background)
-                .child(toolbar)
-                .child(
-                    h_flex()
-                        .p_6()
-                        .gap_2()
-                        .items_center()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .when(loading, |el| el.child(Spinner::new().small()))
-                        .child(msg),
-                )
-                .into_any_element()
-        };
+        let make_fallback =
+            |this: &Self, msg: &'static str, loading: bool, cx: &mut Context<Self>| {
+                let theme = cx.theme();
+                let back_id = tab_id_back.clone();
+                let toolbar = h_flex()
+                    .h(px(36.))
+                    .px_3()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .border_b_1()
+                    .border_color(theme.border.opacity(0.75))
+                    .child(
+                        Button::new(named_id(format!("wb-async-back:{tab_id}")))
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(IconName::ArrowLeft).xsmall())
+                            .label(back_label)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.return_to_async_tasks_list(&back_id, window, cx);
+                            })),
+                    );
+                let _ = this;
+                v_flex()
+                    .id(named_id(format!("wb-async-body-empty:{tab_id}")))
+                    .size_full()
+                    .min_h_0()
+                    .bg(theme.background)
+                    .child(toolbar)
+                    .child(
+                        h_flex()
+                            .p_6()
+                            .gap_2()
+                            .items_center()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .when(loading, |el| el.child(Spinner::new().small()))
+                            .child(msg),
+                    )
+                    .into_any_element()
+            };
 
         let Some(cards_entity) = self.async_cards_for(sid, cx) else {
             return make_fallback(self, "后台任务服务当前不可用", false, cx);
@@ -1429,15 +1483,16 @@ impl TukaApp {
                 (target.session_id.clone(), target.task_id.clone())
             })
         });
-        let task_counter = cur_idx.and_then(|i| {
-            (total_tasks > 1).then(|| format!("{}/{}", i + 1, total_tasks))
-        });
+        let task_counter =
+            cur_idx.and_then(|i| (total_tasks > 1).then(|| format!("{}/{}", i + 1, total_tasks)));
 
-        let Some(row) = cards.output.task_view(&cards.rows, task_id).cloned() else {
+        let Some(row) = cards.output.task_view(&cards.rows, task_id) else {
             let pending = cards.pending;
             return make_fallback(
                 self,
-                if pending {
+                if cards.output.error.is_some() {
+                    "读取输出失败或输出已过期"
+                } else if pending {
                     "正在加载后台任务详情…"
                 } else {
                     "未找到对应的后台任务记录"
@@ -1452,26 +1507,17 @@ impl TukaApp {
         let (tool_title, tool_icon) = async_tool_display(&row.tool);
         let (badge_bg, badge_fg) = status_badge_colors(&row.status, theme);
         let short_id = row.task_id.get(..6).unwrap_or(&row.task_id).to_string();
-        let (command, cwd, timeout_seconds) = self.resolve_async_task_meta(&row);
+        let (command, cwd, timeout_seconds) = self.resolve_async_task_meta(row);
         let copied_slot = cards.copied.map(|(slot, _)| slot);
-        let stdout_bytes = row.stdout_bytes.max(cards.output.stdout_total);
-        let stderr_bytes = row.stderr_bytes.max(cards.output.stderr_total);
-        let has_stdout = !cards.output.stdout.is_empty();
-        let has_stderr = !cards.output.stderr.is_empty();
-        let output_loaded = cards.output.loaded;
+        let filter = cards.output.filter;
+        let sizes = [row.stdout_bytes, row.stderr_bytes];
         let output_error = cards.output.error.clone();
         let shots_len = cards.output.shots.len();
-        let summary_text = if !cards.output.summary.is_empty() {
-            cards.output.summary.clone()
-        } else {
-            row.summary.clone()
-        };
+        let has_summary = !is_shell && !cards.output.streams[0].borrow().blocks.is_empty();
 
         let cards_for_stop = cards_entity.clone();
         let cards_for_refresh = cards_entity.clone();
         let cards_for_copy_cmd = cards_entity.clone();
-        let cards_for_copy_out = cards_entity.clone();
-        let cards_for_copy_err = cards_entity.clone();
         let cards_for_copy_sum = cards_entity.clone();
         let stop_id = row.task_id.clone();
 
@@ -1503,7 +1549,10 @@ impl TukaApp {
                     .mx_0p5(),
             )
             .child(if is_active {
-                Spinner::new().xsmall().color(theme.primary).into_any_element()
+                Spinner::new()
+                    .xsmall()
+                    .color(theme.primary)
+                    .into_any_element()
             } else {
                 Icon::new(tool_icon)
                     .xsmall()
@@ -1692,126 +1741,10 @@ impl TukaApp {
         }
 
         if is_shell {
-            // 1. Command content card
-            let cmd_for_copy = command.clone();
-            let mut cmd_card = v_flex()
-                .w_full()
-                .rounded_lg()
-                .border_1()
-                .border_color(subtle_card_border(is_dark))
-                .bg(theme.sidebar)
-                .overflow_hidden()
-                .child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .px_3()
-                        .py_1p5()
-                        .border_b_1()
-                        .border_color(theme.border.opacity(0.6))
-                        .bg(theme.secondary.opacity(0.45))
-                        .child(
-                            h_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    Icon::new(IconName::Terminal)
-                                        .xsmall()
-                                        .text_color(theme.primary),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_medium()
-                                        .text_color(theme.foreground)
-                                        .child("命令内容"),
-                                )
-                                .when(!cwd.is_empty(), |el| {
-                                    el.child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .font_family(theme.mono_font_family.clone())
-                                            .text_xs()
-                                            .text_color(quiet)
-                                            .child(abbreviate_home(&cwd)),
-                                    )
-                                })
-                                .when_some(timeout_seconds, |el, secs| {
-                                    el.child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .px_1p5()
-                                            .py_px()
-                                            .rounded_sm()
-                                            .bg(subtle_pill_bg(is_dark))
-                                            .font_family(theme.mono_font_family.clone())
-                                            .text_xs()
-                                            .text_color(quiet)
-                                            .child(format!("超时 {secs}s")),
-                                    )
-                                }),
-                        )
-                        .when(!command.is_empty(), |el| {
-                            let copied = copied_slot == Some(CopySlot::Command);
-                            el.child(
-                                Button::new("async-cmd-copy")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(
-                                        Icon::new(if copied {
-                                            IconName::Check
-                                        } else {
-                                            IconName::Copy
-                                        })
-                                        .xsmall(),
-                                    )
-                                    .label(if copied { "已复制" } else { "复制" })
-                                    .on_click(move |_, _, cx| {
-                                        let text = cmd_for_copy.clone();
-                                        cards_for_copy_cmd.update(cx, |c, cx| {
-                                            c.copy_text(CopySlot::Command, text, cx);
-                                        });
-                                    }),
-                            )
-                        }),
-                );
-
-            cmd_card = cmd_card.child(
-                div()
-                    .id(named_id(format!("async-cmd-body:{task_id}")))
-                    .w_full()
-                    .max_h(px(160.))
-                    .px_3()
-                    .py_2()
-                    .font_family(theme.mono_font_family.clone())
-                    .text_xs()
-                    .line_height(px(19.))
-                    .text_color(if command.is_empty() {
-                        theme.muted_foreground
-                    } else {
-                        theme.foreground
-                    })
-                    .restrict_scroll_to_axis()
-                    .overflow_y_scrollbar()
-                    .child(if command.is_empty() {
-                        div().child("（未记录命令原文）").into_any_element()
-                    } else {
-                        selectable_text(named_id(format!("async-cmd-sel:{task_id}")), command)
-                            .into_any_element()
-                    }),
-            );
-            content = content.child(cmd_card);
-
-            // 2. Standard Output card
-            {
-                let copied = copied_slot == Some(CopySlot::Stdout);
-                let mut stdout_card = v_flex()
+            if filter.is_none() {
+                // 1. Command content card
+                let cmd_for_copy = command.clone();
+                let mut cmd_card = v_flex()
                     .w_full()
                     .rounded_lg()
                     .border_1()
@@ -1831,30 +1764,53 @@ impl TukaApp {
                             .bg(theme.secondary.opacity(0.45))
                             .child(
                                 h_flex()
+                                    .flex_1()
+                                    .min_w_0()
                                     .items_center()
                                     .gap_2()
+                                    .child(
+                                        Icon::new(IconName::Terminal)
+                                            .xsmall()
+                                            .text_color(theme.primary),
+                                    )
                                     .child(
                                         div()
                                             .text_xs()
                                             .font_medium()
                                             .text_color(theme.foreground)
-                                            .child("标准输出"),
+                                            .child("命令内容"),
                                     )
-                                    .child(
-                                        div()
-                                            .px_1p5()
-                                            .py_px()
-                                            .rounded_sm()
-                                            .bg(subtle_pill_bg(is_dark))
-                                            .font_family(theme.mono_font_family.clone())
-                                            .text_xs()
-                                            .text_color(quiet)
-                                            .child(format_stream_bytes(stdout_bytes)),
-                                    ),
+                                    .when(!cwd.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .font_family(theme.mono_font_family.clone())
+                                                .text_xs()
+                                                .text_color(quiet)
+                                                .child(abbreviate_home(&cwd)),
+                                        )
+                                    })
+                                    .when_some(timeout_seconds, |el, secs| {
+                                        el.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px_1p5()
+                                                .py_px()
+                                                .rounded_sm()
+                                                .bg(subtle_pill_bg(is_dark))
+                                                .font_family(theme.mono_font_family.clone())
+                                                .text_xs()
+                                                .text_color(quiet)
+                                                .child(format!("超时 {secs}s")),
+                                        )
+                                    }),
                             )
-                            .when(has_stdout, |el| {
+                            .when(!command.is_empty(), |el| {
+                                let copied = copied_slot == Some(CopySlot::Command);
                                 el.child(
-                                    Button::new("async-stdout-copy")
+                                    Button::new("async-cmd-copy")
                                         .ghost()
                                         .xsmall()
                                         .icon(
@@ -1867,168 +1823,55 @@ impl TukaApp {
                                         )
                                         .label(if copied { "已复制" } else { "复制" })
                                         .on_click(move |_, _, cx| {
-                                            cards_for_copy_out.update(cx, |c, cx| {
-                                                let clean = strip_ansi(&c.output.stdout);
-                                                c.copy_text(CopySlot::Stdout, clean, cx);
+                                            let text = cmd_for_copy.clone();
+                                            cards_for_copy_cmd.update(cx, |c, cx| {
+                                                c.copy_text(CopySlot::Command, text, cx);
                                             });
                                         }),
                                 )
                             }),
                     );
 
-                let body: gpui::AnyElement = if !has_stdout {
+                cmd_card = cmd_card.child(
                     div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(if !output_loaded {
-                            "正在读取标准输出…"
-                        } else if is_active {
-                            "等待标准输出…"
-                        } else {
-                            "暂无标准输出"
-                        })
-                        .into_any_element()
-                } else {
-                    selectable_ansi_text(
-                        named_id(format!("async-wb-stdout:{task_id}")),
-                        &cards.output.stdout,
-                        is_dark,
-                        theme.foreground,
-                        theme.sidebar,
-                    )
-                    .into_any_element()
-                };
-
-                stdout_card = stdout_card.child(
-                    div()
+                        .id(named_id(format!("async-cmd-body:{task_id}")))
                         .w_full()
+                        .max_h(px(160.))
                         .px_3()
                         .py_2()
                         .font_family(theme.mono_font_family.clone())
                         .text_xs()
                         .line_height(px(19.))
-                        .text_color(theme.foreground)
-                        .child(body),
+                        .text_color(if command.is_empty() {
+                            theme.muted_foreground
+                        } else {
+                            theme.foreground
+                        })
+                        .restrict_scroll_to_axis()
+                        .overflow_y_scrollbar()
+                        .child(if command.is_empty() {
+                            div().child("（未记录命令原文）").into_any_element()
+                        } else {
+                            selectable_text(named_id(format!("async-cmd-sel:{task_id}")), command)
+                                .into_any_element()
+                        }),
                 );
-                content = content.child(stdout_card);
+                content = content.child(cmd_card);
+            } else {
+                content = content.flex_1().min_h_0();
             }
-
-            // 3. Standard Error card
-            {
-                let copied = copied_slot == Some(CopySlot::Stderr);
-                let stderr_label_color = if row.status == "failed" {
-                    theme.danger
-                } else if row.status == "timed_out" || stderr_bytes > 0 {
-                    theme.warning
-                } else {
-                    theme.muted_foreground
-                };
-                let stderr_body_color = if has_stderr && !has_ansi(&cards.output.stderr) && row.status == "failed" {
-                    theme.danger
-                } else {
-                    theme.foreground
-                };
-
-                let mut stderr_card = v_flex()
-                    .w_full()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(subtle_card_border(is_dark))
-                    .bg(theme.sidebar)
-                    .overflow_hidden()
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .px_3()
-                            .py_1p5()
-                            .border_b_1()
-                            .border_color(theme.border.opacity(0.6))
-                            .bg(theme.secondary.opacity(0.45))
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_medium()
-                                            .text_color(stderr_label_color)
-                                            .child("标准错误"),
-                                    )
-                                    .child(
-                                        div()
-                                            .px_1p5()
-                                            .py_px()
-                                            .rounded_sm()
-                                            .bg(subtle_pill_bg(is_dark))
-                                            .font_family(theme.mono_font_family.clone())
-                                            .text_xs()
-                                            .text_color(quiet)
-                                            .child(format_stream_bytes(stderr_bytes)),
-                                    ),
-                            )
-                            .when(has_stderr, |el| {
-                                el.child(
-                                    Button::new("async-stderr-copy")
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(
-                                            Icon::new(if copied {
-                                                IconName::Check
-                                            } else {
-                                                IconName::Copy
-                                            })
-                                            .xsmall(),
-                                        )
-                                        .label(if copied { "已复制" } else { "复制" })
-                                        .on_click(move |_, _, cx| {
-                                            cards_for_copy_err.update(cx, |c, cx| {
-                                                let clean = strip_ansi(&c.output.stderr);
-                                                c.copy_text(CopySlot::Stderr, clean, cx);
-                                            });
-                                        }),
-                                )
-                            }),
-                    );
-
-                let body: gpui::AnyElement = if !has_stderr {
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(if !output_loaded {
-                            "正在读取标准错误…"
-                        } else if is_active {
-                            "等待标准错误输出…"
-                        } else {
-                            "暂无标准错误输出"
-                        })
-                        .into_any_element()
-                } else {
-                    selectable_ansi_text(
-                        named_id(format!("async-wb-stderr:{task_id}")),
-                        &cards.output.stderr,
-                        is_dark,
-                        stderr_body_color,
-                        theme.sidebar,
-                    )
-                    .into_any_element()
-                };
-
-                stderr_card = stderr_card.child(
-                    div()
-                        .w_full()
-                        .px_3()
-                        .py_2()
-                        .font_family(theme.mono_font_family.clone())
-                        .text_xs()
-                        .line_height(px(19.))
-                        .text_color(stderr_body_color)
-                        .child(body),
-                );
-                content = content.child(stderr_card);
+            for stderr in [false, true] {
+                if filter.is_none_or(|f| f == stderr) {
+                    content = content.child(log_view::card(
+                        &cards.output.streams[stderr as usize],
+                        Some(&cards_entity),
+                        stderr,
+                        filter.is_some(),
+                        is_active,
+                        false,
+                        cx,
+                    ));
+                }
             }
         } else {
             // Non-shell background task (e.g. browser_agent / computer_agent)
@@ -2080,9 +1923,7 @@ impl TukaApp {
                             div()
                                 .font_family(theme.mono_font_family.clone())
                                 .text_color(theme.foreground)
-                                .child(format!(
-                                    "{total} tokens（输入 {input} / 输出 {output}）"
-                                )),
+                                .child(format!("{total} tokens（输入 {input} / 输出 {output}）")),
                         ),
                 );
             }
@@ -2146,7 +1987,7 @@ impl TukaApp {
                                     .text_color(theme.foreground)
                                     .child("执行输出"),
                             )
-                            .when(!summary_text.is_empty(), |el| {
+                            .when(has_summary, |el| {
                                 el.child(
                                     Button::new("async-summary-copy")
                                         .ghost()
@@ -2162,7 +2003,9 @@ impl TukaApp {
                                         .label(if copied { "已复制" } else { "复制" })
                                         .on_click(move |_, _, cx| {
                                             cards_for_copy_sum.update(cx, |c, cx| {
-                                                let clean = strip_ansi(&c.output.summary);
+                                                let clean = c.output.streams[0]
+                                                    .borrow()
+                                                    .plain(0..usize::MAX);
                                                 c.copy_text(CopySlot::Summary, clean, cx);
                                             });
                                         }),
@@ -2178,7 +2021,7 @@ impl TukaApp {
                             .text_xs()
                             .line_height(px(19.))
                             .text_color(theme.foreground)
-                            .child(if summary_text.is_empty() {
+                            .child(if !has_summary {
                                 div()
                                     .text_color(theme.muted_foreground)
                                     .child(if is_active {
@@ -2188,14 +2031,8 @@ impl TukaApp {
                                     })
                                     .into_any_element()
                             } else {
-                                selectable_ansi_text(
-                                    named_id(format!("async-wb-summary:{task_id}")),
-                                    &summary_text,
-                                    is_dark,
-                                    theme.foreground,
-                                    theme.sidebar,
-                                )
-                                .into_any_element()
+                                log_view::viewport(&cards.output.streams[0], false, false, false, cx)
+                                    .into_any_element()
                             }),
                     ),
             );
@@ -2207,15 +2044,21 @@ impl TukaApp {
             .min_h_0()
             .bg(theme.background)
             .child(header)
-            .child(
+            .when(is_shell, |el| {
+                el.child(log_view::filters(&cards_entity, sizes, is_active, cx))
+            })
+            .child(if filter.is_some() {
+                content.p_3().into_any_element()
+            } else {
                 div()
                     .id(named_id(format!("wb-async-scroll:{task_id}")))
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scrollbar()
                     .p_3p5()
-                    .child(content),
-            )
+                    .child(content)
+                    .into_any_element()
+            })
             .into_any_element()
     }
 
@@ -2227,7 +2070,11 @@ impl TukaApp {
         call_id: &str,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let target_key = (sid.to_string(), invocation_id.to_string(), call_id.to_string());
+        let target_key = (
+            sid.to_string(),
+            invocation_id.to_string(),
+            call_id.to_string(),
+        );
         if self.right_wb.shell_inspector.target.as_ref() != Some(&target_key) {
             self.right_wb.shell_inspector.set_target(Some(target_key));
         }
@@ -2249,7 +2096,7 @@ impl TukaApp {
                 .into_any_element();
         };
         let vm_running = vm.running;
-        let Some(tc) = vm.tool_call(invocation_id, call_id).cloned() else {
+        let Some(tc) = vm.tool_call(invocation_id, call_id) else {
             let theme = cx.theme();
             return v_flex()
                 .id(named_id(format!("wb-shell-missing:{tab_id}")))
@@ -2268,16 +2115,9 @@ impl TukaApp {
 
         let is_running = !tc.completed && vm_running;
         let is_interrupted = tc.is_interrupted_result() || (!tc.completed && !vm_running);
-        if is_running
-            && !self.right_wb.shell_inspector.pending
-            && (!self.right_wb.shell_inspector.loaded || self.right_wb.shell_inspector.dirty)
-        {
-            self.fetch_inline_shell_output(cx);
-        }
-
-        let theme = cx.theme();
+        let tool_name = tc.name.clone();
+        let completed = tc.completed;
         let is_dark = self.is_dark;
-        let quiet = quiet_text(is_dark);
         let card_border = subtle_card_border(is_dark);
 
         let args = tc.args.as_ref();
@@ -2294,7 +2134,9 @@ impl TukaApp {
         let timeout_seconds = args
             .and_then(|a| a.get("timeout_seconds"))
             .and_then(|v| v.as_u64());
-        let background_arg = args.and_then(|a| a.get("background")).and_then(|v| v.as_bool());
+        let background_arg = args
+            .and_then(|a| a.get("background"))
+            .and_then(|v| v.as_bool());
         let extra_params: Vec<(String, String)> = args
             .and_then(|a| a.as_object())
             .map(|obj| {
@@ -2317,7 +2159,9 @@ impl TukaApp {
             .unwrap_or_default();
 
         let result = tc.result.as_ref();
-        let exit_code = result.and_then(|r| r.get("exit_code")).and_then(|v| v.as_i64());
+        let exit_code = result
+            .and_then(|r| r.get("exit_code"))
+            .and_then(|v| v.as_i64());
         let timed_out = result
             .and_then(|r| r.get("timed_out"))
             .and_then(|v| v.as_bool())
@@ -2337,53 +2181,49 @@ impl TukaApp {
             .and_then(|v| v.as_str())
             .map(str::to_owned);
 
-        let result_stdout = result
-            .and_then(|r| r.get("stdout").or_else(|| r.get("stdout_tail")))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let result_stderr = result
-            .and_then(|r| r.get("stderr").or_else(|| r.get("stderr_tail")))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-
+        if is_running
+            && !self.right_wb.shell_inspector.pending
+            && (!self.right_wb.shell_inspector.loaded || self.right_wb.shell_inspector.dirty)
+        {
+            self.fetch_inline_shell_output(cx);
+        }
+        if completed && !self.right_wb.shell_inspector.completed_cached {
+            self.right_wb.shell_inspector.completed_cached = true;
+            let owner = cx.weak_entity();
+            let generation = self.right_wb.shell_inspector.request_gen;
+            cx.defer(move |cx| {
+                let _ = owner.update(cx, |app, cx| {
+                    let inspector = &app.right_wb.shell_inspector;
+                    if inspector.request_gen != generation {
+                        return;
+                    }
+                    let Some((sid, inv, call)) = &inspector.target else {
+                        return;
+                    };
+                    let Some(tc) = app.chat_vm(sid).and_then(|vm| vm.tool_call(inv, call)) else {
+                        return;
+                    };
+                    for (i, name) in ["stdout", "stderr"].into_iter().enumerate() {
+                        let mut stream = inspector.streams[i].borrow_mut();
+                        let text = tc
+                            .result
+                            .as_ref()
+                            .and_then(|r| r.get(name).or_else(|| r.get(format!("{name}_tail"))))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default();
+                        if text.is_empty() && is_interrupted {
+                            continue;
+                        }
+                        stream.replace(text, log_theme(cx));
+                    }
+                    cx.notify();
+                });
+            });
+        }
         let inspector = &self.right_wb.shell_inspector;
-        let live_stdout = if tc.completed {
-            if !result_stdout.is_empty() {
-                result_stdout
-            } else if is_interrupted {
-                inspector.stdout.as_str()
-            } else {
-                ""
-            }
-        } else {
-            inspector.stdout.as_str()
-        };
-        let live_stderr = if tc.completed {
-            if !result_stderr.is_empty() {
-                result_stderr
-            } else if is_interrupted {
-                inspector.stderr.as_str()
-            } else {
-                ""
-            }
-        } else {
-            inspector.stderr.as_str()
-        };
-        let stdout_bytes = if tc.completed {
-            live_stdout.len() as u64
-        } else {
-            inspector.stdout_total.max(live_stdout.len() as u64)
-        };
-        let stderr_bytes = if tc.completed {
-            live_stderr.len() as u64
-        } else {
-            inspector.stderr_total.max(live_stderr.len() as u64)
-        };
-        let has_stdout = !live_stdout.is_empty();
-        let has_stderr = !live_stderr.is_empty();
-        let output_loaded = tc.completed || inspector.loaded;
         let copied_slot = inspector.copied.map(|(slot, _)| slot);
         let live_status = inspector.live_status.as_str();
+        let theme = cx.theme();
 
         let (status_label, status_key) = if is_running {
             if live_status == "queued" {
@@ -2404,7 +2244,11 @@ impl TukaApp {
 
         // ---- Pinned Header ----
         let is_bg_arg = background_arg == Some(true);
-        let header_title = if is_bg_arg { "后台命令" } else { "前台命令" };
+        let header_title = if is_bg_arg {
+            "后台命令"
+        } else {
+            "前台命令"
+        };
         let header_icon = if is_bg_arg {
             IconName::Clock
         } else {
@@ -2417,7 +2261,10 @@ impl TukaApp {
             .items_center()
             .gap_1p5()
             .child(if is_running {
-                Spinner::new().xsmall().color(theme.primary).into_any_element()
+                Spinner::new()
+                    .xsmall()
+                    .color(theme.primary)
+                    .into_any_element()
             } else {
                 Icon::new(header_icon)
                     .xsmall()
@@ -2575,7 +2422,11 @@ impl TukaApp {
                 .border_1()
                 .border_color(card_border.opacity(0.75))
                 .text_xs()
-                .child(div().text_color(theme.muted_foreground).child(label.to_owned()))
+                .child(
+                    div()
+                        .text_color(theme.muted_foreground)
+                        .child(label.to_owned()),
+                )
                 .child(
                     div()
                         .when(mono, |el| el.font_family(theme.mono_font_family.clone()))
@@ -2597,14 +2448,16 @@ impl TukaApp {
                 },
                 false,
             ));
-        if tc.name != "shell" {
-            param_pills = param_pills.child(make_param_chip("工具", tc.name.clone(), true));
+        if tool_name != "shell" {
+            param_pills = param_pills.child(make_param_chip("工具", tool_name, true));
         }
         if !cwd.is_empty() {
             let full_cwd = cwd.clone();
             param_pills = param_pills.child(
                 h_flex()
-                    .id(named_id(format!("shell-cwd-chip:{invocation_id}:{call_id}")))
+                    .id(named_id(format!(
+                        "shell-cwd-chip:{invocation_id}:{call_id}"
+                    )))
                     .max_w_full()
                     .items_center()
                     .gap_1()
@@ -2616,7 +2469,12 @@ impl TukaApp {
                     .border_color(card_border.opacity(0.75))
                     .text_xs()
                     .tooltip(move |window, cx| Tooltip::new(full_cwd.clone()).build(window, cx))
-                    .child(div().flex_shrink_0().text_color(theme.muted_foreground).child("目录"))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(theme.muted_foreground)
+                            .child("目录"),
+                    )
                     .child(
                         div()
                             .min_w_0()
@@ -2726,271 +2584,21 @@ impl TukaApp {
             );
         content = content.child(cmd_card);
 
-        // 2. Standard Output Card
-        {
-            let copied = copied_slot == Some(CopySlot::Stdout);
-            let sid_copy = sid.to_string();
-            let inv_copy = invocation_id.to_string();
-            let call_copy = call_id.to_string();
-            let body: gpui::AnyElement = if !has_stdout {
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(if !output_loaded {
-                        "正在读取标准输出…"
-                    } else if is_running {
-                        "等待标准输出…"
+        for stderr in [false, true] {
+            content = content.child(log_view::card(
+                &inspector.streams[stderr as usize],
+                None,
+                stderr,
+                false,
+                is_running,
+                copied_slot
+                    == Some(if stderr {
+                        CopySlot::Stderr
                     } else {
-                        "暂无标准输出"
-                    })
-                    .into_any_element()
-            } else {
-                selectable_ansi_text(
-                    named_id(format!("shell-wb-stdout:{invocation_id}:{call_id}")),
-                    live_stdout,
-                    is_dark,
-                    theme.foreground,
-                    theme.sidebar,
-                )
-                .into_any_element()
-            };
-
-            let stdout_card = v_flex()
-                .w_full()
-                .rounded_lg()
-                .border_1()
-                .border_color(card_border)
-                .bg(theme.sidebar)
-                .overflow_hidden()
-                .child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .px_3()
-                        .py_1p5()
-                        .border_b_1()
-                        .border_color(theme.border.opacity(0.6))
-                        .bg(theme.secondary.opacity(0.45))
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_medium()
-                                        .text_color(theme.foreground)
-                                        .child("标准输出"),
-                                )
-                                .child(
-                                    div()
-                                        .px_1p5()
-                                        .py_px()
-                                        .rounded_sm()
-                                        .bg(subtle_pill_bg(is_dark))
-                                        .font_family(theme.mono_font_family.clone())
-                                        .text_xs()
-                                        .text_color(quiet)
-                                        .child(format_stream_bytes(stdout_bytes)),
-                                ),
-                        )
-                        .when(has_stdout, |el| {
-                            el.child(
-                                Button::new("shell-wb-stdout-copy")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(
-                                        Icon::new(if copied {
-                                            IconName::Check
-                                        } else {
-                                            IconName::Copy
-                                        })
-                                        .xsmall(),
-                                    )
-                                    .label(if copied { "已复制" } else { "复制" })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let text = this
-                                            .chat_vm(&sid_copy)
-                                            .and_then(|vm| vm.tool_call(&inv_copy, &call_copy))
-                                            .and_then(|tc| {
-                                                if tc.completed {
-                                                    tc.result
-                                                        .as_ref()?
-                                                        .get("stdout")
-                                                        .or_else(|| {
-                                                            tc.result.as_ref()?.get("stdout_tail")
-                                                        })
-                                                        .and_then(|v| v.as_str())
-                                                        .filter(|s| !s.is_empty())
-                                                        .map(str::to_owned)
-                                                } else {
-                                                    None
-                                                }
-                                            })
-                                            .unwrap_or_else(|| {
-                                                this.right_wb.shell_inspector.stdout.clone()
-                                            });
-                                        let clean = strip_ansi(&text);
-                                        this.copy_shell_inspector_text(CopySlot::Stdout, clean, cx);
-                                    })),
-                            )
-                        }),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .px_3()
-                        .py_2()
-                        .font_family(theme.mono_font_family.clone())
-                        .text_xs()
-                        .line_height(px(19.))
-                        .text_color(theme.foreground)
-                        .child(body),
-                );
-            content = content.child(stdout_card);
-        }
-
-        // 3. Standard Error Card
-        {
-            let copied = copied_slot == Some(CopySlot::Stderr);
-            let sid_copy = sid.to_string();
-            let inv_copy = invocation_id.to_string();
-            let call_copy = call_id.to_string();
-            let failed_status = status_key == "failed";
-            let stderr_label_color = if failed_status {
-                theme.danger
-            } else if timed_out || stderr_bytes > 0 {
-                theme.warning
-            } else {
-                theme.muted_foreground
-            };
-            let stderr_body_color =
-                if has_stderr && !has_ansi(live_stderr) && failed_status {
-                    theme.danger
-                } else {
-                    theme.foreground
-                };
-
-            let body: gpui::AnyElement = if !has_stderr {
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(if !output_loaded {
-                        "正在读取标准错误…"
-                    } else if is_running {
-                        "等待标准错误输出…"
-                    } else {
-                        "暂无标准错误输出"
-                    })
-                    .into_any_element()
-            } else {
-                selectable_ansi_text(
-                    named_id(format!("shell-wb-stderr:{invocation_id}:{call_id}")),
-                    live_stderr,
-                    is_dark,
-                    stderr_body_color,
-                    theme.sidebar,
-                )
-                .into_any_element()
-            };
-
-            let stderr_card = v_flex()
-                .w_full()
-                .rounded_lg()
-                .border_1()
-                .border_color(card_border)
-                .bg(theme.sidebar)
-                .overflow_hidden()
-                .child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .px_3()
-                        .py_1p5()
-                        .border_b_1()
-                        .border_color(theme.border.opacity(0.6))
-                        .bg(theme.secondary.opacity(0.45))
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_medium()
-                                        .text_color(stderr_label_color)
-                                        .child("标准错误"),
-                                )
-                                .child(
-                                    div()
-                                        .px_1p5()
-                                        .py_px()
-                                        .rounded_sm()
-                                        .bg(subtle_pill_bg(is_dark))
-                                        .font_family(theme.mono_font_family.clone())
-                                        .text_xs()
-                                        .text_color(quiet)
-                                        .child(format_stream_bytes(stderr_bytes)),
-                                ),
-                        )
-                        .when(has_stderr, |el| {
-                            el.child(
-                                Button::new("shell-wb-stderr-copy")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(
-                                        Icon::new(if copied {
-                                            IconName::Check
-                                        } else {
-                                            IconName::Copy
-                                        })
-                                        .xsmall(),
-                                    )
-                                    .label(if copied { "已复制" } else { "复制" })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let text = this
-                                            .chat_vm(&sid_copy)
-                                            .and_then(|vm| vm.tool_call(&inv_copy, &call_copy))
-                                            .and_then(|tc| {
-                                                if tc.completed {
-                                                    tc.result
-                                                        .as_ref()?
-                                                        .get("stderr")
-                                                        .or_else(|| {
-                                                            tc.result.as_ref()?.get("stderr_tail")
-                                                        })
-                                                        .and_then(|v| v.as_str())
-                                                        .filter(|s| !s.is_empty())
-                                                        .map(str::to_owned)
-                                                } else {
-                                                    None
-                                                }
-                                            })
-                                            .unwrap_or_else(|| {
-                                                this.right_wb.shell_inspector.stderr.clone()
-                                            });
-                                        let clean = strip_ansi(&text);
-                                        this.copy_shell_inspector_text(CopySlot::Stderr, clean, cx);
-                                    })),
-                            )
-                        }),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .px_3()
-                        .py_2()
-                        .font_family(theme.mono_font_family.clone())
-                        .text_xs()
-                        .line_height(px(19.))
-                        .text_color(stderr_body_color)
-                        .child(body),
-                );
-            content = content.child(stderr_card);
+                        CopySlot::Stdout
+                    }),
+                cx,
+            ));
         }
 
         v_flex()
@@ -3001,7 +2609,9 @@ impl TukaApp {
             .child(header)
             .child(
                 div()
-                    .id(named_id(format!("wb-shell-scroll:{invocation_id}:{call_id}")))
+                    .id(named_id(format!(
+                        "wb-shell-scroll:{invocation_id}:{call_id}"
+                    )))
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scrollbar()
@@ -3063,21 +2673,6 @@ fn valid_shot(path: &str, prefix: &str) -> bool {
     id.len() == 36
         && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
         && matches!(ext, "png" | "jpg" | "jpeg" | "webp" | "gif")
-}
-
-/// Trims a rolling output tail to at most `max_bytes`, preferring a newline
-/// boundary so ANSI escape sequences at the start of a line are not sliced in half.
-fn trim_tail_window(tail: &mut String, max_bytes: usize) {
-    if tail.len() <= max_bytes {
-        return;
-    }
-    let min_cut = tail.ceil_char_boundary(tail.len() - max_bytes);
-    let cut = tail[min_cut..]
-        .find('\n')
-        .map(|rel| min_cut + rel + 1)
-        .filter(|&pos| pos < tail.len())
-        .unwrap_or(min_cut);
-    tail.drain(..cut);
 }
 
 pub(super) fn async_tool_display(tool: &str) -> (&str, IconName) {
@@ -3163,39 +2758,14 @@ fn status_badge_colors(status: &str, theme: &gpui_component::Theme) -> (gpui::Hs
     }
 }
 
-fn apply_shell_chunk(
-    buf: &mut String,
-    cursor: &mut Option<u64>,
-    total: &mut u64,
-    prev_cursor: Option<u64>,
-    chunk: &serde_json::Value,
-) -> bool {
-    let from = chunk["from"].as_u64();
-    if prev_cursor.is_none() || from != prev_cursor || chunk["gap"] == true {
-        *buf = if from.unwrap_or(0) > 0 {
-            "…\n".into()
-        } else {
-            String::new()
-        };
-    }
-    if let Some(text) = chunk["text"].as_str() {
-        buf.push_str(text);
-    }
-    trim_tail_window(buf, TAIL_WINDOW_BYTES);
-    let total_bytes = chunk["totalBytes"].as_u64().unwrap_or(0);
-    *total = (*total).max(total_bytes);
-    let next = chunk["next"].as_u64();
-    *cursor = next.filter(|p| p.saturating_add(4096) >= total_bytes);
-    // One coalesced SSE event may cover many pages. Catch up with the next
-    // page or jump to the tail. Never spin on a partial UTF-8 character.
-    prev_cursor.is_some()
-        && matches!((from, next), (Some(start), Some(end)) if start < end && end < total_bytes)
+fn expired(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<reqwest::Error>().and_then(|e| e.status()) == Some(reqwest::StatusCode::GONE)
 }
 
 enum FetchedOutput {
     Shell {
-        stdout: anyhow::Result<serde_json::Value>,
-        stderr: anyhow::Result<serde_json::Value>,
+        stdout: Option<anyhow::Result<serde_json::Value>>,
+        stderr: Option<anyhow::Result<serde_json::Value>>,
     },
     Generic(anyhow::Result<serde_json::Value>),
 }
@@ -3203,15 +2773,25 @@ enum FetchedOutput {
 impl FetchedOutput {
     async fn fetch_unlisted(api: &ApiClient, sid: &str, id: &str) -> Self {
         // Without a stream parameter the daemon returns stdout for shell tasks.
-        let output = api.async_output(sid, id, false, false, None).await;
+        let output = api
+            .async_output(sid, id, false, false, Default::default())
+            .await;
         if let Ok(chunk) = &output
             && chunk["task"]["sessionId"] == sid
             && chunk["task"]["taskId"] == id
             && chunk["task"]["tool"] == "shell"
         {
             return Self::Shell {
-                stdout: output,
-                stderr: api.async_output(sid, id, true, true, None).await,
+                stdout: Some(if chunk["from"].as_u64().unwrap_or(0) > 0 {
+                    api.async_output(sid, id, true, false, tail_query(None))
+                        .await
+                } else {
+                    output
+                }),
+                stderr: Some(
+                    api.async_output(sid, id, true, true, tail_query(None))
+                        .await,
+                ),
             };
         }
         Self::Generic(output)
@@ -3226,6 +2806,7 @@ impl Cards {
         }
         self.open = next;
         self.output.clear();
+        self.copied = None;
         if !self.open.is_empty() {
             self.fetch(false, cx);
         }
@@ -3233,14 +2814,7 @@ impl Cards {
     }
 
     pub(super) fn ensure_open(&mut self, task_id: String, cx: &mut Context<Self>) {
-        if self.open == task_id {
-            return;
-        }
-        self.open = task_id;
-        self.output.clear();
-        if !self.open.is_empty() {
-            self.fetch(false, cx);
-        }
+        self.set_open(Some(task_id), cx);
     }
 
     pub(super) fn receive(&mut self, task: AsyncTaskView, cx: &mut Context<Self>) {
@@ -3357,8 +2931,10 @@ impl Cards {
             .output
             .task_view(&self.rows, &open)
             .is_some_and(is_shell_async_task);
-        let stdout_cursor = open_is_shell.then_some(self.output.stdout_cursor).flatten();
-        let stderr_cursor = open_is_shell.then_some(self.output.stderr_cursor).flatten();
+        let request_gen = self.output.request_gen;
+        let filter = self.output.filter;
+        let cursors = self.output.streams.each_ref().map(|s| s.borrow().cursor());
+        let browsing = self.output.streams.each_ref().map(|s| s.borrow().browsing);
         let request_id = open.clone();
         let job = rt.spawn(async move {
             let rows = if snapshot {
@@ -3379,10 +2955,23 @@ impl Cards {
             let fetched = if request_id.is_empty() {
                 None
             } else if is_shell {
-                let (stdout, stderr) = tokio::join!(
-                    api.async_output(&sid, &request_id, true, false, stdout_cursor),
-                    api.async_output(&sid, &request_id, true, true, stderr_cursor),
-                );
+                let read = async |stderr: bool| {
+                    let index = stderr as usize;
+                    if filter.is_some_and(|f| f != stderr) || browsing[index] {
+                        return None;
+                    }
+                    Some(
+                        api.async_output(
+                            &sid,
+                            &request_id,
+                            true,
+                            stderr,
+                            tail_query(cursors[index]),
+                        )
+                        .await,
+                    )
+                };
+                let (stdout, stderr) = tokio::join!(read(false), read(true));
                 Some(FetchedOutput::Shell { stdout, stderr })
             } else {
                 Some(FetchedOutput::fetch_unlisted(&api, &sid, &request_id).await)
@@ -3420,55 +3009,49 @@ impl Cards {
                         }
                         this.sync_elapsed_ticker(cx);
                     }
-                    if this.open == open
+                    if this.accepts(&open, request_gen)
                         && let Some(fetched) = fetched
                     {
-                        let mut next = TaskOutputState {
-                            error: None,
-                            loaded: true,
-                            ..this.output.clone()
-                        };
+                        let next = &mut this.output;
+                        let old_error = next.error.take();
+                        let revision = next.task.as_ref().map(|t| t.revision);
                         match fetched {
                             FetchedOutput::Shell { stdout, stderr } => {
-                                if this.output.stdout_cursor == stdout_cursor {
-                                    match stdout {
-                                        Ok(chunk) if next.remember_task(&chunk, &this.sid, &open, true) => {
-                                            apply_shell_chunk(
-                                                &mut next.stdout,
-                                                &mut next.stdout_cursor,
-                                                &mut next.stdout_total,
-                                                stdout_cursor,
-                                                &chunk,
-                                            );
+                                for (i, result) in [stdout, stderr].into_iter().enumerate() {
+                                    let Some(result) = result else {
+                                        continue;
+                                    };
+                                    if next.streams[i].borrow().cursor() != cursors[i] {
+                                        continue;
+                                    }
+                                    match result {
+                                        Ok(chunk)
+                                            if next
+                                                .remember_task(&chunk, &this.sid, &open, true) =>
+                                        {
+                                            let active = next.task_view(&this.rows, &open)
+                                                .is_some_and(|r| r.finished_at.is_none());
+                                            let mut stream = next.streams[i].borrow_mut();
+                                            let before = stream.display_state();
+                                            this.dirty |= stream.append(&chunk, active, log_theme(cx));
+                                            changed |= before != stream.display_state();
+                                        }
+                                        Err(e) if expired(&e) => {
+                                            next.clear();
+                                            next.error = Some("输出已过期".into());
+                                            break;
                                         }
                                         Err(_) => {
-                                            next.error = Some("读取输出失败或输出已过期".into());
-                                            next.stdout_cursor = None;
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                                if this.output.stderr_cursor == stderr_cursor {
-                                    match stderr {
-                                        Ok(chunk) if next.remember_task(&chunk, &this.sid, &open, true) => {
-                                            apply_shell_chunk(
-                                                &mut next.stderr,
-                                                &mut next.stderr_cursor,
-                                                &mut next.stderr_total,
-                                                stderr_cursor,
-                                                &chunk,
-                                            );
-                                        }
-                                        Err(_) if next.error.is_none() => {
-                                            next.error = Some("读取错误流失败或输出已过期".into());
-                                            next.stderr_cursor = None;
+                                            next.error = Some("读取输出失败或输出已过期".into())
                                         }
                                         _ => {}
                                     }
                                 }
                             }
                             FetchedOutput::Generic(res) => match res {
-                                Ok(chunk) if next.remember_task(&chunk, &this.sid, &open, false) => {
+                                Ok(chunk)
+                                    if next.remember_task(&chunk, &this.sid, &open, false) =>
+                                {
                                     let prefix = format!("/__tuka_async__/{}/{open}/", this.sid);
                                     next.shots = chunk["result"]["screenshots"]
                                         .as_array()
@@ -3482,11 +3065,14 @@ impl Cards {
                                                 .collect()
                                         })
                                         .unwrap_or_default();
-                                    next.summary = chunk["result"]["summary"]
+                                    let summary = chunk["result"]["summary"]
                                         .as_str()
                                         .or_else(|| chunk["text"].as_str())
-                                        .unwrap_or_default()
-                                        .to_owned();
+                                        .filter(|s| !s.is_empty())
+                                        .or_else(|| next.task.as_ref().map(|t| t.summary.as_str()))
+                                        .unwrap_or_default();
+                                    next.streams[0].borrow_mut().replace(summary, log_theme(cx));
+                                    changed = true;
                                 }
                                 Err(_) => {
                                     next.error = Some("读取输出失败或输出已过期".into());
@@ -3494,10 +3080,8 @@ impl Cards {
                                 _ => {}
                             },
                         }
-                        if this.output != next {
-                            this.output = next;
-                            changed = true;
-                        }
+                        changed |= next.error != old_error
+                            || revision != next.task.as_ref().map(|t| t.revision);
                     }
                 }
                 if changed {
@@ -3522,6 +3106,7 @@ impl Cards {
         cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ = this.update(cx, |this, cx| {
+                if this.api.generation() != this.generation { return; }
                 this.error = !matches!(result, Ok(Ok(())));
                 this.refresh(cx);
                 cx.notify()
@@ -3680,6 +3265,37 @@ impl Render for Cards {
 mod tests {
     use super::*;
 
+    #[test]
+    fn switching_tasks_invalidates_reads_and_drops_both_streams() {
+        let mut output = TaskOutputState::default();
+        let generation = output.request_gen;
+        let weak = output.streams.each_ref().map(Rc::downgrade);
+        for s in &output.streams {
+            s.borrow_mut().replace("content", Default::default());
+        }
+        output.filter = Some(true);
+        output.clear();
+        assert!(weak.iter().all(|s| s.upgrade().is_none()));
+        assert_ne!(output.request_gen, generation);
+        assert!(output.filter.is_none());
+        assert!(
+            output
+                .streams
+                .iter()
+                .all(|s| s.borrow().list_state.item_count() == 0)
+        );
+    }
+
+    #[test]
+    fn only_non_cursor_pages_align_to_lines() {
+        let tail = tail_query(None);
+        assert_eq!(tail.limit, Some(262144));
+        assert!(tail.align_line);
+        let next = tail_query(Some(88));
+        assert_eq!(next.cursor, Some(88));
+        assert!(!next.align_line && next.before.is_none());
+    }
+
     #[tokio::test]
     async fn unlisted_task_uses_its_own_metadata_and_both_streams() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -3692,12 +3308,17 @@ mod tests {
             managed: false,
         });
         let server = tokio::spawn(async move {
-            for (query, text) in [("", "out"), ("?stream=stderr", "err")] {
+            for (query, text) in [
+                ("", "out"),
+                ("?stream=stderr&limit=262144&alignLine=1", "err"),
+            ] {
                 let (conn, _) = listener.accept().await.unwrap();
                 let mut conn = BufReader::new(conn);
                 let mut line = String::new();
                 conn.read_line(&mut line).await.unwrap();
-                assert!(line.starts_with(&format!("GET /api/chat/sessions/s/async-tasks/old/output{query} ")));
+                assert!(line.starts_with(&format!(
+                    "GET /api/chat/sessions/s/async-tasks/old/output{query} "
+                )));
                 while line != "\r\n" {
                     line.clear();
                     assert!(conn.read_line(&mut line).await.unwrap() > 0);
@@ -3707,7 +3328,8 @@ mod tests {
                              "callId":"call", "tool":"shell", "status":"succeeded",
                              "finishedAt":10, "revision":2, "command":"cargo test"},
                     "from":0, "next":3, "totalBytes":3, "text":text
-                }).to_string();
+                })
+                .to_string();
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -3721,7 +3343,7 @@ mod tests {
             panic!("expected both shell streams");
         };
         server.await.unwrap();
-        let (stdout, stderr) = (stdout.unwrap(), stderr.unwrap());
+        let (stdout, stderr) = (stdout.unwrap().unwrap(), stderr.unwrap().unwrap());
         assert_eq!(stdout["text"], "out");
         assert_eq!(stderr["text"], "err");
         let mut output = TaskOutputState::default();
@@ -3735,7 +3357,10 @@ mod tests {
             row.task_id = format!("recent-{i}");
             row.command.clear();
         }
-        assert_eq!(output.task_view(&page, "old").unwrap().command, "cargo test");
+        assert_eq!(
+            output.task_view(&page, "old").unwrap().command,
+            "cargo test"
+        );
         assert!(output.task_view(&page, "missing").is_none());
         output.clear();
         assert!(output.task_view(&page, "old").is_none());
@@ -3776,18 +3401,18 @@ mod tests {
         let t2 = ("s1".to_string(), "inv1".to_string(), "call2".to_string());
         assert!(st.set_target(Some(t1.clone())));
         let gen1 = st.request_gen;
-        st.stdout = "hello".into();
+        st.apply_chunk(false, None, &serde_json::json!({"text":"hello","next":5}));
         st.stdout_cursor = Some(5);
         st.stdout_total = 5;
         st.loaded = true;
         // Same target should be a no-op and preserve streamed buffer.
         assert!(!st.set_target(Some(t1)));
         assert_eq!(st.request_gen, gen1);
-        assert_eq!(st.stdout, "hello");
+        assert_eq!(st.streams[0].borrow().plain(0..usize::MAX), "hello");
         // Different target overwrites cleanly and bumps request_gen.
         assert!(st.set_target(Some(t2)));
         assert_ne!(st.request_gen, gen1);
-        assert!(st.stdout.is_empty());
+        assert!(st.streams[0].borrow().blocks.is_empty());
         assert_eq!(st.stdout_cursor, None);
         assert!(!st.loaded);
     }
@@ -3801,12 +3426,12 @@ mod tests {
             &serde_json::json!({"from":0,"next":5,"totalBytes":5,"text":"hello"}),
         );
         assert!(!st.dirty);
-        // A single event announces 12 KiB. Skip stale pages and fetch the latest tail.
+        // A burst larger than the ring skips stale pages and fetches the latest tail.
         st.apply_chunk(
             false,
             Some(5),
             &serde_json::json!({
-                "from":5, "next":4101, "totalBytes":12293, "text":page
+                "from":5, "next":4101, "totalBytes":77829, "text":page
             }),
         );
         st.apply_chunk(
@@ -3820,12 +3445,15 @@ mod tests {
             false,
             None,
             &serde_json::json!({
-                "from":8197, "next":12293, "totalBytes":12293, "text":"y".repeat(4096)
+                "from":73733, "next":77829, "totalBytes":77829, "text":"y".repeat(4096)
             }),
         );
         assert!(!st.dirty);
-        assert_eq!(st.stdout, format!("…\n{}", "y".repeat(4096)));
-        assert_eq!(st.stdout_cursor, Some(12293));
+        assert_eq!(
+            st.streams[0].borrow().plain(0..usize::MAX),
+            "y".repeat(4096)
+        );
+        assert_eq!(st.stdout_cursor, Some(77829));
 
         // A smaller backlog is contiguous. A partial UTF-8 suffix must not cause a busy loop.
         st.apply_chunk(
@@ -3844,7 +3472,10 @@ mod tests {
                 "from":4099, "next":4102, "totalBytes":4102, "text":"end"
             }),
         );
-        assert_eq!(st.stderr, format!("err{page}end"));
+        assert_eq!(
+            st.streams[1].borrow().plain(0..usize::MAX),
+            format!("err{page}end")
+        );
         st.apply_chunk(
             true,
             Some(4102),
@@ -3888,13 +3519,6 @@ mod tests {
         assert!(!valid_shot(&path, "/__tuka_async__/s/other/"));
         assert!(!valid_shot(&format!("{path}/../file.png"), prefix));
     }
-    #[test]
-    fn trim_tail_window_prefers_newline_boundary() {
-        let mut tail = "line1\n\x1b[31merr2\x1b[0m\nline3\n".to_string();
-        trim_tail_window(&mut tail, 16);
-        assert_eq!(tail, "line3\n");
-    }
-
     #[test]
     fn async_task_list_only_includes_shell_tasks() {
         let make = |tool: &str| -> AsyncTaskView {
@@ -4041,6 +3665,6 @@ impl TukaApp {
     pub(crate) fn replay_async_tail(&self, cx: &App) -> bool {
         self.task_cards
             .as_ref()
-            .is_some_and(|v| v.read(cx).output.stdout.contains("READY-native"))
+            .is_some_and(|v| v.read(cx).output.streams[0].borrow().plain(0..usize::MAX).contains("READY-native"))
     }
 }

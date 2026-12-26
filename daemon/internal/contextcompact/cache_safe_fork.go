@@ -17,7 +17,7 @@ import (
 	"google.golang.org/genai"
 )
 
-func (s *Summarizer) summarizeCacheSafeFork(ctx context.Context, events []*session.Event) (result compaction.SummarizeResult, err error) {
+func (s *Summarizer) SummarizeEvents(ctx context.Context, events []*session.Event) (result compaction.SummarizeResult, err error) {
 	if len(events) == 0 {
 		return compaction.SummarizeResult{}, nil
 	}
@@ -42,7 +42,7 @@ func (s *Summarizer) summarizeCacheSafeFork(ctx context.Context, events []*sessi
 
 	if s.logger != nil {
 		defer func() {
-			attrs := []any{"compaction_mode", string(s.mode),
+			attrs := []any{"compaction_mode", ModeCacheSafeFork,
 				"events", len(events),
 				"contents", len(contents) - 1,
 				"fork_prefix", hasPrefix,
@@ -100,9 +100,8 @@ func (s *Summarizer) summarizeCacheSafeFork(ctx context.Context, events []*sessi
 		}
 		if parts := proseParts(response.Content); hasProse(parts) {
 			summary := strings.TrimSpace(strings.Join(parts, "\n"))
-			// RoleUser applies only to the summarizer result. ADK v2.8 stores
-			// the summary as RoleModel. If replay ends on that summary,
-			// ContentsRequestProcessor appends a synthetic user turn.
+			// ADK stores the checkpoint as RoleModel. Bridge.prepare adds a
+			// continuation to the outgoing request if replay ends on it.
 			result.Content = genai.NewContentFromText(continuationHeader+summary, genai.RoleUser)
 			return result, nil
 		}

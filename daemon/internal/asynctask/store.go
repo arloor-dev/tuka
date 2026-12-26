@@ -63,6 +63,7 @@ func (t *task) closeLogs(c *Capture) {
 	truncated := c.CloseLogs()
 	t.StdoutLogTruncated, t.StderrLogTruncated = truncated[0], truncated[1]
 	t.logBytes = c.logWritten
+	t.LogStartOffset, t.LogResumes = c.logStartOffset, c.logResumes
 }
 
 func (m *Manager) removeTaskLogs(t *task) {
