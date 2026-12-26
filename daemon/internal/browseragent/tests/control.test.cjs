@@ -44,6 +44,26 @@ test('debugger timeout does not falsely confirm browser stopped',async()=>{
   await new Promise(resolve=>setTimeout(resolve,10));assert.equal(stopped,false);
   release({});await stop;assert.equal(stopped,true);
 });
+test('revoke timeout identifies the pending raw CDP operation without its parameters', async () => {
+  let release;
+  const run = bridge(() => new Promise(resolve => { release = resolve; }));
+  run('var timers = new Map(); setTimeout = (fn, ms) => { timers.set(ms, fn); return ms }; clearTimeout = ms => timers.delete(ms)');
+  const command = run('sendDebuggerCommand(42, "Runtime.evaluate", {expression:"private-page-data"}, 35)');
+  run('timers.get(35)()');
+  await assert.rejects(command, /timed out/);
+  const revoke = run('changeControlLease(false)');
+  run('timers.get(8000)()');
+  await assert.rejects(revoke, err => {
+    assert.match(err.message, /停止浏览器操作 timed out after 8000ms.*debugger=1\[42:Runtime\.evaluate:\d+ms\]/);
+    assert.doesNotMatch(err.message, /private-page-data/);
+    return true;
+  });
+  assert.equal(run('controlAllowed'), false);
+  assert.equal(run('debuggerOperations.size'), 1);
+  release({});
+  await run('changeControlLease(false)');
+  assert.equal(run('debuggerOperations.size'), 0);
+});
 test('setup operations participate in the handover barrier',async()=>{
   const run=bridge();
   run('var releaseSetup; handlePrepareTabGroup=()=>new Promise(resolve=>{releaseSetup=resolve}); sendJSON=()=>{};');
@@ -56,9 +76,9 @@ test('setup operations participate in the handover barrier',async()=>{
 test('retrying handover checks tabs left attached by the previous cleanup', async () => {
   const run = bridge();
   run('var detachWorks = false; var attached = true; attachedTabs.add(37);');
-  run('chrome.debugger.detach = async () => { if (!detachWorks) throw new Error("busy"); attached = false; };');
+  run('chrome.debugger.detach = async () => { if (!detachWorks) throw new Error("busy: private-page-data"); attached = false; };');
   run('chrome.debugger.getTargets = async () => [{ tabId: 37, attached }];');
-  await assert.rejects(run('changeControlLease(false)'), /尚未释放/);
+  await assert.rejects(run('changeControlLease(false)'), {message: '浏览器调试连接尚未释放: tabs=[37:busy]'});
   assert.equal(run('attachedTabs.size'), 0);
   await assert.rejects(run('changeControlLease(false)'), /尚未释放/);
   run('detachWorks = true;');

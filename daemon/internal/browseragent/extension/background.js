@@ -125,8 +125,22 @@ let controlRevocation = null;
 // fails closed on recovery grants.
 let workerLastLeaseId = "";
 const controlOperations = new Set();
-const debuggerOperations = new Set();
-const unconfirmedDetachTabs = new Set();
+const debuggerOperations = new Map(); // raw promise -> diagnostic metadata, never command params
+const unconfirmedDetachTabs = new Map(); // tabId -> bounded detach failure category
+
+function trackDebuggerOperation(promise, tabId, method) {
+  debuggerOperations.set(promise, { tabId, method, started: Date.now() });
+  const done = () => debuggerOperations.delete(promise);
+  promise.then(done, done);
+}
+
+function pendingOperations() {
+  const now = Date.now();
+  const debug = Array.from(debuggerOperations.values()).slice(0, 8).map(({ tabId, method, started }) =>
+    `${tabId}:${method}:${now - started}ms`);
+  const tabs = queue => Array.from(queue.keys()).slice(0, 8).join(",");
+  return `control=${controlOperations.size} debugger=${debuggerOperations.size}[${debug}] input=[${tabs(tabInputQueues)}] attach=[${tabs(pendingAttaches)}]`;
+}
 
 async function changeControlLease(allow, leaseId = "", opts = {}) {
   const internalCleanup = Boolean(!allow && opts && opts.internalCleanup);
@@ -171,17 +185,24 @@ async function changeControlLease(allow, leaseId = "", opts = {}) {
   clientGeneration++;
   controlRevocation = (async () => {
     // Raw debugger promises remain tracked when their timeout wrappers expire.
-    await withTimeout(Promise.allSettled([...controlOperations, ...debuggerOperations, ...tabInputQueues.values(), ...pendingAttaches.values()]), 8000, "停止浏览器操作");
+    try {
+      await withTimeout(Promise.allSettled([...controlOperations, ...debuggerOperations.keys(), ...tabInputQueues.values(), ...pendingAttaches.values()]), 8000, "停止浏览器操作");
+    } catch (err) {
+      throw new Error(`${err.message}: ${pendingOperations()}`);
+    }
     await enqueueLifecycle(async () => {
-      await detachAllTabsLocked(unconfirmedDetachTabs);
-      if (debuggerOperations.size) throw new Error("浏览器调试操作尚未完成");
+      await detachAllTabsLocked(unconfirmedDetachTabs.keys());
+      if (debuggerOperations.size) throw new Error(`浏览器调试操作尚未完成: ${pendingOperations()}`);
       if (unconfirmedDetachTabs.size === 0) return;
       const targets = await chrome.debugger.getTargets();
       const stillAttached = new Set(targets.filter(target => target.attached).map(target => target.tabId));
-      for (const tabId of unconfirmedDetachTabs) {
+      for (const tabId of unconfirmedDetachTabs.keys()) {
         if (!stillAttached.has(tabId)) unconfirmedDetachTabs.delete(tabId);
       }
-      if (unconfirmedDetachTabs.size > 0) throw new Error("浏览器调试连接尚未释放");
+      if (unconfirmedDetachTabs.size > 0) {
+        const tabs = Array.from(unconfirmedDetachTabs).slice(0, 8).map(([id, reason]) => `${id}:${reason}`);
+        throw new Error(`浏览器调试连接尚未释放: tabs=[${tabs}]`);
+      }
     });
   })();
   try {
@@ -283,8 +304,7 @@ function sendDebuggerCommand(tabId, method, params = {}, timeoutMs = DEBUGGER_CO
     return Promise.reject(new Error("用户已接管，浏览器控制权限已撤销"));
   }
   const pending = chrome.debugger.sendCommand({ tabId }, method, params || {});
-  debuggerOperations.add(pending);
-  pending.then(() => debuggerOperations.delete(pending), () => debuggerOperations.delete(pending));
+  trackDebuggerOperation(pending, tabId, /^[A-Za-z]{1,32}\.[A-Za-z]{1,64}$/.test(method) ? method : "unknown");
   return withTimeout(
     pending,
     timeoutMs,
@@ -1448,16 +1468,16 @@ async function detachDebugger(tabId, immediate) {
   await destroyOverlayOnTab(tabId, immediate);
   attachedTabs.delete(tabId);
   clearTabOverlayTracking(tabId);
-  unconfirmedDetachTabs.add(tabId);
+  unconfirmedDetachTabs.set(tabId, "pending");
   try {
     const detach = Promise.resolve(chrome.debugger.detach({ tabId }));
-    debuggerOperations.add(detach);
-    const dropPending = () => debuggerOperations.delete(detach);
-    detach.then(dropPending, dropPending);
+    trackDebuggerOperation(detach, tabId, "debugger.detach");
     await withTimeout(detach, DEBUGGER_DETACH_TIMEOUT_MS, `chrome.debugger.detach(${tabId})`);
     unconfirmedDetachTabs.delete(tabId);
-  } catch (_) {
-    // Keep the tab until a revocation attempt can verify whether it detached.
+  } catch (err) {
+    // Browser errors may contain URLs; never forward arbitrary exception text.
+    const reason = /timed out|not attached|no tab|cannot attach|busy|access denied/i.exec(err?.message)?.[0];
+    if (unconfirmedDetachTabs.has(tabId)) unconfirmedDetachTabs.set(tabId, reason || "detach failed");
   }
 }
 

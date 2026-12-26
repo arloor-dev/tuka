@@ -1610,6 +1610,7 @@ func (m *scriptedSubagentModel) GenerateContent(_ context.Context, _ *adkmodel.L
 type scriptedParentModel struct {
 	calls           int
 	closeAfter      bool
+	background      bool
 	seenPromptTexts []string
 }
 
@@ -1634,6 +1635,7 @@ func (m *scriptedParentModel) GenerateContent(_ context.Context, req *adkmodel.L
 							"task":        "Open example.com and read the heading",
 							"url":         "https://example.com",
 							"close_after": closeAfter,
+							"background":  m.background,
 						},
 					},
 				}}},

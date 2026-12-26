@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/arloor/tuka/daemon/internal/asynctask"
 	"github.com/arloor/tuka/daemon/internal/controlrun"
 	"github.com/gorilla/websocket"
 	"google.golang.org/adk/v2/agent"
@@ -161,6 +162,27 @@ func TestCloseDoesNotTreatNonzeroExitAsSuccessfulHandover(t *testing.T) {
 }
 
 func TestBrowserPageHandoverReturnsToParentConversation(t *testing.T) {
+	testBrowserControlReturn(t, "handover", "")
+}
+
+func TestBrowserUnconfirmedHandoverStillFails(t *testing.T) {
+	testBrowserControlReturn(t, "handover", "浏览器调试连接尚未释放")
+}
+
+func TestBrowserResultSurvivesControlCleanup(t *testing.T) {
+	t.Run("confirmed", func(t *testing.T) { testBrowserControlReturn(t, "inline", "") })
+	t.Run("detach", func(t *testing.T) { testBrowserControlReturn(t, "inline", "浏览器调试连接尚未释放") })
+	t.Run("drain", func(t *testing.T) {
+		testBrowserControlReturn(t, "inline", "停止浏览器操作 timed out after 8000ms")
+	})
+	t.Run("background", func(t *testing.T) {
+		testBrowserControlReturn(t, "background", "浏览器调试连接尚未释放: tabs=[37:busy]")
+	})
+}
+
+func testBrowserControlReturn(t *testing.T, mode, revokeError string) {
+	t.Helper()
+	handover := mode == "handover"
 	controls := controlrun.New()
 	home := t.TempDir()
 	if err := os.Mkdir(filepath.Join(home, "Default"), 0o700); err != nil {
@@ -180,6 +202,9 @@ func TestBrowserPageHandoverReturnsToParentConversation(t *testing.T) {
 		AgentBrowserBin:  exe,
 		connectSession:   func(context.Context, string, string, string, bool, []string) error { return nil },
 		closeABSession:   func(context.Context, string, string, []string) error { return nil },
+		runCLICommandFn: func(context.Context, string, []string, string, []string) (cliExecResult, error) {
+			return cliExecResult{Stdout: "ok"}, nil
+		},
 	})
 	defer manager.Close(context.Background())
 	relay := manager.relay
@@ -222,27 +247,39 @@ func TestBrowserPageHandoverReturnsToParentConversation(t *testing.T) {
 			}
 			switch message.Type {
 			case "control_lease":
-				if message.Allow {
-					leaseID = message.ID
+				if !message.Allow {
+					extensionResult <- ext.WriteJSON(map[string]any{"type": "control_result", "id": message.ID, "error": revokeError})
+					return
 				}
+				leaseID = message.ID
 				if err := ext.WriteJSON(map[string]any{"type": "control_result", "id": message.ID}); err != nil {
 					extensionResult <- err
 					return
 				}
 			case "prepare_tab_group":
-				extensionResult <- ext.WriteJSON(map[string]any{"type": "human_takeover", "id": leaseID})
-				return
+				if handover {
+					err := ext.WriteJSON(map[string]any{"type": "human_takeover", "id": leaseID, "error": revokeError})
+					if err != nil || revokeError == "" {
+						extensionResult <- err
+						return
+					}
+					continue
+				}
+				if err := ext.WriteJSON(map[string]any{"type": "tab_group_result", "id": message.ID}); err != nil {
+					extensionResult <- err
+					return
+				}
 			}
 		}
 	}()
 
 	sessions := session.InMemoryService()
-	subModel := &loopingSubagentModel{}
+	subModel := &scriptedSubagentModel{}
 	delegate, err := NewTool(ToolConfig{Manager: manager, ControlRuns: controls, SessionService: sessions, Model: subModel, RunLogDir: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	parentModel := &scriptedParentModel{}
+	parentModel := &scriptedParentModel{background: mode == "background"}
 	parent, err := llmagent.New(llmagent.Config{Name: "parent", Model: parentModel, Tools: []tool.Tool{delegate}})
 	if err != nil {
 		t.Fatal(err)
@@ -251,13 +288,96 @@ func TestBrowserPageHandoverReturnsToParentConversation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, err := range r.Run(ctx, "user", "conversation", genai.NewContentFromText("Read the page", genai.RoleUser), agent.RunConfig{}) {
-		if err != nil {
+	if !handover {
+		tasks := asynctask.New(nil, sessions, nil)
+		tasks.LogRoot = t.TempDir()
+		if err := tasks.Recover(ctx); err != nil {
 			t.Fatal(err)
+		}
+		defer tasks.Close(context.Background())
+		ctx, _ = tasks.Bind(ctx, asynctask.Owner{App: "handover_test", User: "user", Session: "conversation", Agent: "parent"}, asynctask.Origin{}, true, false)
+	}
+	var result BrowserAgentOutput
+	var receipt string
+	for event, err := range r.Run(ctx, "user", "conversation", genai.NewContentFromText("Read the page", genai.RoleUser), agent.RunConfig{}) {
+		if err != nil {
+			if handover && revokeError != "" && strings.Contains(err.Error(), "尚未确认调试连接释放") {
+				break
+			}
+			t.Fatal(err)
+		}
+		if event != nil && event.Content != nil {
+			for _, part := range event.Content.Parts {
+				if part.FunctionResponse != nil && part.FunctionResponse.Name == ToolName {
+					receipt, _ = part.FunctionResponse.Response["task_id"].(string)
+					raw, _ := json.Marshal(part.FunctionResponse.Response)
+					if err := json.Unmarshal(raw, &result); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
 		}
 	}
 	if err := <-extensionResult; err != nil {
 		t.Fatal(err)
+	}
+	if parentModel.background {
+		run := asynctask.Current(ctx)
+		response, err := run.Wait(ctx, []string{receipt}, true, 3*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		row := response["tasks"].([]map[string]any)[0]
+		public, _ := row["result"].(map[string]any)
+		ui, ok := run.M.SubagentToolResult(run.Owner, receipt)
+		if !ok || row["status"] != "succeeded" || public["summary"] != ui["summary"] || public["cleanup_error"] != ui["cleanup_error"] {
+			t.Fatalf("background receipt lost result: %v", row)
+		}
+		raw, _ := json.Marshal(ui)
+		if err := json.Unmarshal(raw, &result); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runs := controls.Snapshot("user").Runs
+	if !handover {
+		if parentModel.calls != 2 || subModel.calls != 3 || result.Summary != "Page heading is Example Domain." ||
+			result.Partial || result.RunID == "" || result.Steps != 2 || len(result.StepRecords) != 2 {
+			t.Fatalf("missing or repeated browser result: %+v", result)
+		}
+		wantStatus := "completed"
+		if revokeError != "" {
+			wantStatus = "failed"
+			label, _, _ := strings.Cut(revokeError, ": ")
+			if !strings.Contains(result.CleanupError, label) || !strings.Contains(result.CleanupError, "请勿") || strings.Contains(result.CleanupError, "tabs=") {
+				t.Fatalf("missing cleanup warning: %+v", result)
+			}
+			if !parentModel.background && !strings.Contains(parentModel.seenPromptTexts[1], "cleanup_error") {
+				t.Fatal("inline parent lost cleanup warning")
+			}
+			if conn, _, err := dialer.DialContext(ctx, relay.CDPWebSocketURL(), nil); err == nil {
+				conn.Close()
+				t.Fatal("unconfirmed cleanup allowed further CDP commands")
+			}
+		} else if result.CleanupError != "" {
+			t.Fatal(result.CleanupError)
+		}
+		if len(runs) != 1 || runs[0].Status != wantStatus {
+			t.Fatal(runs)
+		}
+		events := readRunLog(t, result.TracePath)
+		end := events[len(events)-1]
+		out, _ := end.Data["output"].(map[string]any)
+		warning, _ := out["cleanup_error"].(string)
+		if end.Type != "run_end" || end.Data["status"] != "completed" || out["summary"] != result.Summary || warning != result.CleanupError {
+			t.Fatalf("journal disagrees with parent: %+v", end)
+		}
+		return
+	}
+	if revokeError != "" {
+		if len(runs) != 1 || runs[0].Status != "failed" || !strings.Contains(runs[0].Error, "尚未确认调试连接释放") || subModel.calls != 0 {
+			t.Fatalf("unconfirmed handover must fail closed: %+v", runs)
+		}
+		return
 	}
 	if ctx.Err() != nil || subModel.calls != 0 || parentModel.calls != 2 {
 		t.Fatalf("unexpected execution after handover: context=%v, subagent calls=%d, parent calls=%d", ctx.Err(), subModel.calls, parentModel.calls)
@@ -266,7 +386,6 @@ func TestBrowserPageHandoverReturnsToParentConversation(t *testing.T) {
 	if !strings.Contains(parentPrompt, "human_takeover") || !strings.Contains(parentPrompt, "已停止当前浏览器操作") {
 		t.Fatal(parentPrompt)
 	}
-	runs := controls.Snapshot("user").Runs
 	if len(runs) != 1 || runs[0].Status != "handed_over" {
 		t.Fatal(runs)
 	}

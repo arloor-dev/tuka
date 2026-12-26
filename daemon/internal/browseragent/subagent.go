@@ -126,6 +126,7 @@ type BrowserAgentOutput struct {
 	Screenshots       []string                          `json:"screenshots,omitempty"`
 	ScreenshotDetails []subagentvision.ScreenshotRecord `json:"screenshot_details,omitempty"`
 	Closed            bool                              `json:"closed,omitempty"`
+	CleanupError      string                            `json:"cleanup_error,omitempty"`
 	Partial           bool                              `json:"partial,omitempty"`
 	StopReason        string                            `json:"stop_reason,omitempty"`
 	RunID             string                            `json:"run_id,omitempty"`
@@ -201,7 +202,11 @@ func NewTool(cfg ToolConfig) (adktool.Tool, error) {
 			worker.onUsage, worker.onCompaction = events.Usage, events.Compaction
 			return d.Run(bg, worker.timeout, func(child agent.Context) (asynctask.Result, error) {
 				out, err := worker.Run(child, input.BrowserAgentInput)
-				return subagentrun.Export(out, out.Summary, out.StopReason, out.SubagentSessionID, out.Steps, out.Partial, err)
+				result, err := subagentrun.Export(out, out.Summary, out.StopReason, out.SubagentSessionID, out.Steps, out.Partial, err)
+				if out.CleanupError != "" {
+					result.Public["cleanup_error"] = out.CleanupError
+				}
+				return result, err
 			})
 		})
 	})
@@ -347,6 +352,10 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 		}
 		defer func() {
 			finishErr := err
+			if finishErr == nil && output.CleanupError != "" {
+				// The control registry tracks release, not the task's business result.
+				finishErr = errors.New(output.CleanupError)
+			}
 			if finishErr == nil && output.Partial && output.StopReason != "human_takeover" {
 				finishErr = controlrun.ErrPartial
 				if output.StopReason == "timeout" {
@@ -387,56 +396,65 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 			return output, err
 		}
 		defer root.closeRun(relay)
-		// Revoke control before closing this run's agent-browser process.
-		defer func() {
-			if sess != nil {
-				err = errors.Join(err, s.manager.closeRunSession(abBin, sess))
-			}
-		}()
 	}
 	extensionControlled := false
 	var releaseExtension func() error
-	finishHandover := func() bool {
-		if lease == nil || !errors.Is(context.Cause(lease.Context()), controlrun.ErrBrowserHandedOver) {
-			return false
+	var stopRevoke func() bool
+	// Finalize before recording run_end, with a fallback for pre-journal exits.
+	// A failed release must not turn a completed action into a retryable failure.
+	finishControl := sync.OnceFunc(func() {
+		var revokeErr, closeErr error
+		if releaseExtension != nil {
+			stopRevoke()
+			revokeErr = releaseExtension()
 		}
-		if output.StopReason != "human_takeover" {
-			output.Partial = true
-			output.StopReason = "human_takeover"
+		if parallelGroup != "" && sess != nil {
+			closeErr = s.manager.closeRunSession(abBin, sess)
+		}
+		if lease != nil && errors.Is(context.Cause(lease.Context()), controlrun.ErrBrowserHandedOver) {
+			output.Partial, output.StopReason = true, "human_takeover"
 			output.Summary = "用户在浏览器页面点击了「我要接管」，已停止当前浏览器操作。不要重试，等待用户后续指示。"
-			err = nil
-			if releaseExtension != nil {
-				err = releaseExtension()
-			}
+			err = errors.Join(revokeErr, closeErr)
 			if err != nil {
 				output.Summary = "用户在浏览器页面点击了「我要接管」，当前浏览器任务已取消，尚未确认调试连接释放。不要重试，等待用户后续指示。"
 				err = fmt.Errorf("%s %w", output.Summary, err)
 			}
+			return
 		}
-		return true
-	}
+		if revokeErr == nil && closeErr == nil {
+			return
+		}
+		if err != nil || output.Summary == "" || toolCtx.Err() != nil || output.StopReason == "cancelled" {
+			err = errors.Join(err, revokeErr, closeErr)
+			return
+		}
+		output.Closed = false
+		reason := "浏览器会话清理未确认"
+		var detail string
+		if revokeErr != nil {
+			reason = "浏览器控制权释放未确认"
+			// Only the bridge's bounded diagnostics belong in the log. Do not
+			// propagate arbitrary transport errors into model-visible results.
+			label, diagnostics, _ := strings.Cut(revokeErr.Error(), ": ")
+			switch label {
+			case "浏览器调试连接尚未释放", "停止浏览器操作 timed out after 8000ms", "浏览器调试操作尚未完成":
+				reason = label
+				detail = truncateUTF8(diagnostics, 1024)
+			}
+		}
+		output.CleanupError = reason + "，请勿因此重复已执行的操作。"
+		s.logger.Warn("browser cleanup unconfirmed", "run_id", output.RunID, "reason", reason, "detail", detail, "close_failed", closeErr != nil)
+	})
+	defer finishControl()
 	// Lease control before session setup so a previously revoked relay cannot
 	// reconnect silently, and all exit paths confirm cleanup before Finish.
 	if lease != nil && (parallelGroup != "" || relay.Connected()) {
-		var revokeOnce sync.Once
-		var revokeErr error
-		releaseExtension = func() error {
-			revokeOnce.Do(func() {
-				cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
-				defer cleanupCancel()
-				revokeErr = relay.SetControl(cleanupCtx, false)
-			})
-			return revokeErr
-		}
-		stopRevoke := context.AfterFunc(runCtx, func() { _ = releaseExtension() })
-		defer func() {
-			stopRevoke()
-			if !finishHandover() {
-				if revokeErr := releaseExtension(); revokeErr != nil {
-					err = errors.Join(err, revokeErr)
-				}
-			}
-		}()
+		releaseExtension = sync.OnceValue(func() error {
+			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cleanupCancel()
+			return relay.SetControl(cleanupCtx, false)
+		})
+		stopRevoke = context.AfterFunc(runCtx, func() { _ = releaseExtension() })
 		grantCtx, grantCancel := context.WithTimeout(runCtx, 8*time.Second)
 		grantErr := relay.SetControl(grantCtx, true)
 		grantCancel()
@@ -444,9 +462,6 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 			return output, grantErr
 		}
 		extensionControlled = true
-	} else if lease != nil {
-		// A staged/direct session can lose its control lease without an extension grant.
-		defer finishHandover()
 	}
 	headless := input.Headed != nil && !*input.Headed
 	req := SessionRequest{
@@ -548,6 +563,7 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 		output.Screenshots = append([]string(nil), screenshots...)
 		output.ScreenshotDetails = append([]subagentvision.ScreenshotRecord(nil), screenshotDetails...)
 		stepMu.Unlock()
+		finishControl()
 		status := "completed"
 		if output.Partial {
 			status = "partial"
@@ -561,7 +577,7 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 				status = "timeout"
 			}
 		}
-		if finishHandover() {
+		if output.StopReason == "human_takeover" {
 			status = "handed_over"
 			if err != nil {
 				status = "failed"
