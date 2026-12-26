@@ -14,9 +14,13 @@ fi
 xcrun lipo "$prebuilt" -verify_arch "$arch"
 id=com.arloor.tuka.credentials
 exe=Contents/MacOS/tuka-credentials
+# Pin CodeDirectory page size across macOS versions (macOS 15 defaults to 4096,
+# macOS 26 defaults to 16384 on arm64) so every build machine produces the same
+# CDHash and macOS Keychain partition_id stays stable across upgrades.
+page_size=4096
 cache="${TUKA_CREDENTIAL_CACHE:-$HOME/Library/Application Support/Tuka/credential-helper}"
 inputs="$(cd "$src" && {
-  printf '%s\n' "$arch" "$identity" "${TUKA_CODESIGN_HARDENED_RUNTIME:-0}"
+  printf '%s\n' "$arch" "$identity" "${TUKA_CODESIGN_HARDENED_RUNTIME:-0}" "pagesize=$page_size"
   shasum -a 256 "prebuilt/$arch/tuka-credentials" Info.plist
 } | shasum -a 256 | awk '{print $1}')"
 dir="$cache/$inputs"
@@ -44,7 +48,7 @@ if [[ ! -d "$dir" ]]; then
   mkdir -p "$bundle/Contents/MacOS"
   cp "$src/Info.plist" "$bundle/Contents/"
   install -m 755 "$prebuilt" "$bundle/$exe"
-  args=(--force --sign "$identity" --options runtime)
+  args=(--force --sign "$identity" --options runtime --pagesize "$page_size")
   if [[ -n "${TUKA_CODESIGN_KEYCHAIN:-}" ]]; then args+=(--keychain "$TUKA_CODESIGN_KEYCHAIN"); fi
   if [[ "${TUKA_CODESIGN_HARDENED_RUNTIME:-0}" == 1 ]]; then
     args+=(--timestamp)
