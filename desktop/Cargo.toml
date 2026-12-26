@@ -23,11 +23,11 @@ async-channel = "2"
 dirs = "6"
 futures-util = { version = "0.3", features = ["sink"] }
 gpui = "=0.3.0"
-gpui-base = "=1.0.0"
+gpui-base = "=1.1.0"
 gpui_platform = { version = "=0.3.0", features = ["font-kit", "runtime_shaders"] }
-gpui-component = "=1.0.0"
-gpui-kit = { version = "=1.0.0", optional = true, default-features = false, features = ["gpui-pre", "component"] }
-gpui-kit-assets = "=1.0.0"
+gpui-component = "=1.1.0"
+gpui-kit = { version = "=1.1.0", optional = true, default-features = false, features = ["gpui-pre", "component"] }
+gpui-kit-assets = "=1.1.0"
 hashlink = "0.12"
 image = { version = "0.25", default-features = false, features = ["bmp", "dds", "exr", "ff", "gif", "hdr", "ico", "jpeg", "png", "pnm", "qoi", "tga", "tiff", "webp"] }
 mermaid-rs-renderer = { version = "0.3.1", default-features = false }
