@@ -52,7 +52,9 @@ XPC 只入库未签名的 Mach-O，签名私钥和缓存留在构建机。首份
 
 ### macOS 可选界面字体
 
-`scripts/bundle-macos.sh` 在签名前将 10 个静态 TTF 和三份许可文件放入 `Tuka.app/Contents/Resources/fonts/`。默认使用系统字体；选中「设置 → 通用与存储 → 外观 → 界面字体 → Windows 同款」后，Tuka 才通过 CoreText 为当前进程注册系统缺少的字体家族。切回系统字体立即生效，注册随进程退出而释放。
+`scripts/bundle-macos.sh` 在签名前将 16 个静态 TTF 和四份许可文件放入 `Tuka.app/Contents/Resources/fonts/`。默认使用系统字体，不注册随包字体。首次在「设置 → 通用与存储 → 外观 → 界面字体」选择「Windows 同款」或「荣耀黑体」时，Tuka 通过 CoreText 为当前进程注册 Inter、JetBrains Mono 和所选中文字体，切换时再补另一套中文字体。切回系统字体立即生效，注册随进程退出而释放。
+
+「荣耀黑体」使用 HONOR Sans CN。中英文正文均为 Light 300，普通界面 400，正文强调 500，标题和表头 600，标题和表头内的粗体 700。即使先选「Windows 同款」，也要在 GPUI 首次匹配 Inter 前注册 Light，否则后续切换时可能仍以 400 显示正文。
 
 开发态在仓库根目录运行一次 `python3 scripts/bundle-macos-fonts.py`，再运行 `./scripts/dev.sh`。脚本将校验过 SHA-256 的官方压缩包缓存到 `desktop/target/bundle-tools/`，并将字体和许可提取到其 `fonts/` 子目录。自定义 Cargo 输出目录时，传入对应的目标路径，例如 `python3 scripts/bundle-macos-fonts.py "$CARGO_TARGET_DIR/bundle-tools/fonts"`。缺少字体时，未匹配的部分回退到系统字体。
 

@@ -43,6 +43,7 @@ impl NotificationPreferences {
 #[serde(rename_all = "snake_case")]
 pub enum UiFontPreset {
     Harmony,
+    Honor,
     // Older releases also wrote "auto", "mi_sans" and "noto".
     #[default]
     #[serde(other)]
@@ -393,15 +394,21 @@ mod tests {
     fn macos_font_preset_is_shared_and_legacy_values_preserve_other_settings() {
         let mut local = DesktopPreferences::default();
         assert_eq!(local.ui_font_preset, UiFontPreset::System);
-        let shared: DesktopPreferences =
-            serde_json::from_str(r#"{"ui_font_preset":"harmony"}"#).unwrap();
-        assert!(local.merge_global(&shared));
-        assert_eq!(local.ui_font_preset, UiFontPreset::Harmony);
-        assert_eq!(
-            serde_json::to_value(&local).unwrap()["ui_font_preset"],
-            "harmony"
-        );
-        assert!(!local.merge_global(&shared));
+        for (name, preset) in [
+            ("harmony", UiFontPreset::Harmony),
+            ("honor", UiFontPreset::Honor),
+            ("system", UiFontPreset::System),
+        ] {
+            let shared: DesktopPreferences =
+                serde_json::from_value(serde_json::json!({"ui_font_preset": name})).unwrap();
+            assert!(local.merge_global(&shared));
+            assert_eq!(local.ui_font_preset, preset);
+            assert_eq!(
+                serde_json::to_value(&local).unwrap()["ui_font_preset"],
+                name
+            );
+            assert!(!local.merge_global(&shared));
+        }
         for preset in ["auto", "mi_sans", "noto", "system"] {
             let prefs: DesktopPreferences =
                 serde_json::from_value(serde_json::json!({"dark":true,"ui_font_preset":preset}))

@@ -38,6 +38,10 @@ pub mod typography {
 
     pub const BODY: Rems = rems(16. / REM_BASE_PX);
     pub const BODY_LINE_HEIGHT: Rems = rems(26. / REM_BASE_PX);
+    pub fn prose_weight(cx: &gpui::App) -> Option<gpui::FontWeight> {
+        super::uses_honor_fonts(cx).then_some(gpui::FontWeight::LIGHT)
+    }
+
     pub const USER_BUBBLE: Rems = rems(16. / REM_BASE_PX);
     pub const USER_BUBBLE_LINE_HEIGHT: Rems = rems(25. / REM_BASE_PX);
     pub const COMPOSER: Rems = rems(15.5 / REM_BASE_PX);
@@ -90,6 +94,7 @@ const WINDOWS_MONO_FONT_CANDIDATES: &[&str] = &[
 ];
 
 const MACOS_MONO_FONT_CANDIDATES: &[&str] = &["SF Mono", "Menlo", "Monaco"];
+const HONOR_CANDIDATES: &[&str] = &["HONOR Sans CN", "荣耀黑体"];
 
 const LINUX_UI_FONT_CANDIDATES: &[&str] = &["Inter", "Noto Sans", "DejaVu Sans"];
 const LINUX_CJK_FALLBACK_CANDIDATES: &[&str] = &[
@@ -122,6 +127,7 @@ fn pick_installed_fallbacks(candidates: &[&str], installed: &[String]) -> Option
 }
 
 static SYSTEM_FONT_NAMES: OnceLock<Vec<String>> = OnceLock::new();
+#[cfg(not(target_os = "macos"))]
 static ALL_FONT_NAMES: OnceLock<Vec<String>> = OnceLock::new();
 
 #[cfg(target_os = "windows")]
@@ -270,25 +276,53 @@ fn macos_font_dir(exe: &Path) -> Option<PathBuf> {
     }
 }
 
-/// GPUI's memory source alone doesn't make Chinese fallback descriptors visible to CoreText.
-/// Register file URLs once, for this process only, without retaining entire TTFs in Rust.
 #[cfg(target_os = "macos")]
-fn register_macos_fonts(cx: &App) {
+#[derive(Default)]
+struct RegisteredMacFonts {
+    presets: Vec<UiFontPreset>,
+    names: Vec<String>,
+}
+
+#[cfg(target_os = "macos")]
+impl gpui::Global for RegisteredMacFonts {}
+
+/// Register file URLs for this process only. CoreText resolves individual faces, so an
+/// installed Regular must not prevent us from supplying the other weights in that family.
+#[cfg(target_os = "macos")]
+fn register_macos_fonts(cx: &mut App, preset: UiFontPreset) {
     use objc2_core_foundation::CFURL;
     use objc2_core_text::{CTFontManagerRegisterFontsForURL, CTFontManagerScope};
 
-    ALL_FONT_NAMES.get_or_init(|| {
-        let system = system_font_names(cx);
-        let dir = std::env::current_exe()
-            .ok()
-            .and_then(|exe| macos_font_dir(&exe));
-        let Some(entries) = dir.as_ref().and_then(|dir| std::fs::read_dir(dir).ok()) else {
-            tracing::warn!(?dir, "bundled UI fonts not found; using installed fonts");
-            return system.to_vec();
-        };
+    let cjk_prefix = match preset {
+        UiFontPreset::System => return,
+        UiFontPreset::Harmony => "HarmonyOS_SansSC_",
+        UiFontPreset::Honor => "HONORSansCN-",
+    };
+    let previous = cx.try_global::<RegisteredMacFonts>();
+    if previous.is_some_and(|fonts| fonts.presets.contains(&preset)) {
+        return;
+    }
+    system_font_names(cx);
+    let mut presets = previous
+        .map(|fonts| fonts.presets.clone())
+        .unwrap_or_default();
+    let dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| macos_font_dir(&exe));
+    if let Some(entries) = dir.as_ref().and_then(|dir| std::fs::read_dir(dir).ok()) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if !should_load_bundled_font(&path, system) || !path.is_file() {
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            // GPUI caches family members on first use. Include Inter Light even if
+            // Harmony is selected first, otherwise switching to Honor can clamp 300 to 400.
+            let shared = presets.is_empty()
+                && (name.starts_with("Inter-") || name.starts_with("JetBrainsMono-"));
+            if !name.ends_with(".ttf")
+                || !(shared || name.starts_with(cjk_prefix))
+                || !path.is_file()
+            {
                 continue;
             }
             let Some(url) = CFURL::from_file_path(&path) else {
@@ -302,10 +336,16 @@ fn register_macos_fonts(cx: &App) {
                     std::ptr::null_mut(),
                 )
             } {
-                tracing::warn!(path = %path.display(), "failed to register bundled UI font");
+                tracing::debug!(path = %path.display(), "font already installed or registration failed");
             }
         }
-        cx.text_system().all_font_names()
+    } else {
+        tracing::warn!(?dir, "bundled UI fonts not found; using installed fonts");
+    }
+    presets.push(preset);
+    cx.set_global(RegisteredMacFonts {
+        presets,
+        names: cx.text_system().all_font_names(),
     });
 }
 
@@ -315,9 +355,14 @@ fn system_font_names(cx: &App) -> &'static [String] {
         .as_slice()
 }
 
-pub(super) fn installed_font_names(cx: &App) -> &'static [String] {
-    ALL_FONT_NAMES
-        .get()
+pub(super) fn installed_font_names(cx: &App) -> &[String] {
+    #[cfg(target_os = "macos")]
+    let names = cx
+        .try_global::<RegisteredMacFonts>()
+        .map(|fonts| &fonts.names);
+    #[cfg(not(target_os = "macos"))]
+    let names = ALL_FONT_NAMES.get();
+    names
         .map(Vec::as_slice)
         .unwrap_or_else(|| system_font_names(cx))
 }
@@ -334,14 +379,16 @@ fn resolve_default_fonts(
 ) {
     if let Some(preset) = macos_preset {
         let mono = pick_installed_font(MACOS_MONO_FONT_CANDIDATES, system_fonts);
-        if preset == UiFontPreset::Harmony {
-            return (
-                pick_installed_font(&["Inter"], all_fonts),
-                pick_installed_font(&["JetBrains Mono"], all_fonts).or(mono),
-                pick_installed_fallbacks(HARMONY_CANDIDATES, all_fonts),
-            );
-        }
-        return (None, mono, None);
+        let cjk = match preset {
+            UiFontPreset::System => return (None, mono, None),
+            UiFontPreset::Harmony => HARMONY_CANDIDATES,
+            UiFontPreset::Honor => HONOR_CANDIDATES,
+        };
+        return (
+            pick_installed_font(&["Inter"], all_fonts),
+            pick_installed_font(&["JetBrains Mono"], all_fonts).or(mono),
+            pick_installed_fallbacks(cjk, all_fonts),
+        );
     }
 
     if is_windows {
@@ -375,12 +422,19 @@ fn resolve_default_fonts(
     )
 }
 
-struct UiFontFallbacks(Option<FontFallbacks>);
-impl gpui::Global for UiFontFallbacks {}
+struct UiFonts {
+    fallbacks: Option<FontFallbacks>,
+    honor: bool,
+}
+impl gpui::Global for UiFonts {}
 
 pub fn ui_font_fallbacks(cx: &App) -> Option<FontFallbacks> {
-    cx.try_global::<UiFontFallbacks>()
-        .and_then(|fonts| fonts.0.clone())
+    cx.try_global::<UiFonts>()
+        .and_then(|fonts| fonts.fallbacks.clone())
+}
+
+pub(super) fn uses_honor_fonts(cx: &App) -> bool {
+    cx.try_global::<UiFonts>().is_some_and(|fonts| fonts.honor)
 }
 
 pub fn to_gpui_text_rendering_mode(smoothing: UiTextSmoothing) -> TextRenderingMode {
@@ -450,16 +504,19 @@ pub fn apply(
     cx: &mut App,
 ) {
     #[cfg(target_os = "macos")]
-    if ui_font_preset == UiFontPreset::Harmony {
-        register_macos_fonts(cx);
-    }
+    register_macos_fonts(cx, ui_font_preset);
     let (ui_font, mono_font, fallbacks) = resolve_default_fonts(
         system_font_names(cx),
         installed_font_names(cx),
         cfg!(target_os = "windows"),
         cfg!(target_os = "macos").then_some(ui_font_preset),
     );
-    cx.set_global(UiFontFallbacks(fallbacks));
+    cx.set_global(UiFonts {
+        honor: cfg!(target_os = "macos")
+            && ui_font_preset == UiFontPreset::Honor
+            && fallbacks.is_some(),
+        fallbacks,
+    });
     let rem_size = typography::scaled_rem_base(ui_scale_pct);
     let mono_size = typography::scaled_mono_base(ui_scale_pct);
     cx.set_text_rendering_mode(to_gpui_text_rendering_mode(ui_text_smoothing));
@@ -728,6 +785,7 @@ mod tests {
             "Inter".to_string(),
             "HarmonyOS Sans SC".to_string(),
             "JetBrains Mono".to_string(),
+            "HONOR Sans CN".to_string(),
         ];
         let (mac_ui, mac_mono, mac_fb) = resolve_default_fonts(
             &mac_fonts[..2],
@@ -745,6 +803,18 @@ mod tests {
         assert_eq!(
             fb,
             Some(FontFallbacks::from_fonts(vec!["HarmonyOS Sans SC".into()]))
+        );
+        let honor = Some(UiFontPreset::Honor);
+        let (ui, mono, fb) = resolve_default_fonts(&mac_fonts[..2], &mac_fonts, false, honor);
+        assert_eq!(ui.as_deref(), Some("Inter"));
+        assert_eq!(mono.as_deref(), Some("JetBrains Mono"));
+        assert_eq!(
+            fb,
+            Some(FontFallbacks::from_fonts(vec!["HONOR Sans CN".into()]))
+        );
+        assert_eq!(
+            resolve_default_fonts(&mac_fonts[..2], &mac_fonts[..5], false, honor).2,
+            None
         );
         assert_eq!(
             resolve_default_fonts(&mac_fonts[..2], &mac_fonts[..2], false, harmony),

@@ -19951,6 +19951,7 @@ impl TukaApp {
                                 let choices = [
                                     (UiFontPreset::System, "settings-font-system", "系统默认"),
                                     (UiFontPreset::Harmony, "settings-font-harmony", "Windows 同款"),
+                                    (UiFontPreset::Honor, "settings-font-honor", "荣耀黑体"),
                                 ];
                                 col.child(
                                     v_flex().gap_1p5()
@@ -19974,7 +19975,7 @@ impl TukaApp {
                                             }),
                                         ))
                                         .child(div().text_xs().text_color(cx.theme().muted_foreground)
-                                            .child("Windows 同款使用 Inter、鸿蒙黑体（HarmonyOS Sans SC）和 JetBrains Mono。")),
+                                            .child("「Windows 同款」使用鸿蒙黑体，「荣耀黑体」使用 HONOR Sans CN，正文更细。两者的西文和数字均用 Inter，代码用 JetBrains Mono。")),
                                 )
                             })
                             .child(self.render_terminal_settings(cx))

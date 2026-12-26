@@ -2872,6 +2872,9 @@ fn render_turn(
                         .w_full()
                         .min_w_0()
                         .text_size(typography::USER_BUBBLE)
+                        .when_some(typography::prose_weight(cx), |el, weight| {
+                            el.font_weight(weight)
+                        })
                         .line_height(typography::USER_BUBBLE_LINE_HEIGHT)
                         .text_color(theme.foreground)
                         .child(selectable_text(

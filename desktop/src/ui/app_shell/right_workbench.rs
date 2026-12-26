@@ -6538,6 +6538,9 @@ impl TukaApp {
                         .px_4()
                         .py_3()
                         .text_size(typography::USER_BUBBLE)
+                        .when_some(typography::prose_weight(cx), |el, weight| {
+                            el.font_weight(weight)
+                        })
                         .line_height(typography::USER_BUBBLE_LINE_HEIGHT)
                         .text_color(theme.foreground)
                         .child(pending_msg.clone()),

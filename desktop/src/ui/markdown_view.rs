@@ -506,7 +506,9 @@ fn render_piece(
                 .child(render_inline_spans(
                     &id,
                     spans,
-                    has_interactive_or_media,
+                    InlineRole::Header {
+                        expose_text_nodes: has_interactive_or_media,
+                    },
                     None,
                     workspace_root,
                     base_dir,
@@ -522,12 +524,15 @@ fn render_piece(
             .w_full()
             .min_w_0()
             .text_size(body_size)
+            .when_some(typography::prose_weight(cx), |el, weight| {
+                el.font_weight(weight)
+            })
             .line_height(body_line_height)
             .text_color(theme.foreground)
             .child(render_inline_spans(
                 &id,
                 spans,
-                true,
+                InlineRole::Body,
                 None,
                 workspace_root,
                 base_dir,
@@ -625,6 +630,9 @@ fn render_piece(
                         .child(
                             div()
                                 .flex_shrink_0()
+                                .when_some(typography::prose_weight(cx), |el, weight| {
+                                    el.font_weight(weight)
+                                })
                                 .text_color(theme.muted_foreground)
                                 .min_w(if start.is_some() { px(18.) } else { px(12.) })
                                 .child(bullet),
@@ -947,7 +955,9 @@ fn render_native_table(
                 .child(render_inline_spans(
                     &cell_id,
                     spans,
-                    true,
+                    InlineRole::Header {
+                        expose_text_nodes: true,
+                    },
                     Some((col_align, &clicks)),
                     workspace_root,
                     base_dir,
@@ -1013,12 +1023,15 @@ fn render_native_table(
                 .py(cell_py)
                 .line_height(cell_line_h)
                 .text_size(cell_text_size)
+                .when_some(typography::prose_weight(cx), |el, weight| {
+                    el.font_weight(weight)
+                })
                 .text_color(theme.foreground)
                 .overflow_hidden()
                 .child(render_inline_spans(
                     &cell_id,
                     spans,
-                    true,
+                    InlineRole::Body,
                     Some((col_align, &clicks)),
                     workspace_root,
                     base_dir,
@@ -2096,8 +2109,28 @@ struct RichInlineRun {
     links: Vec<(Range<usize>, String)>,
 }
 
-fn build_rich_inline_run(spans: &[InlineSpan], cx: &App) -> RichInlineRun {
+#[derive(Clone, Copy)]
+enum InlineRole {
+    Body,
+    Header { expose_text_nodes: bool },
+}
+
+impl InlineRole {
+    fn highlight_weight(self, style: InlineStyle, honor: bool) -> Option<FontWeight> {
+        match (style, honor, self) {
+            (InlineStyle::Strong, false, _) => Some(FontWeight::SEMIBOLD),
+            (InlineStyle::Strong | InlineStyle::Emphasis, true, Self::Body) => {
+                Some(FontWeight::MEDIUM)
+            }
+            (InlineStyle::Strong, true, Self::Header { .. }) => Some(FontWeight::BOLD),
+            _ => None,
+        }
+    }
+}
+
+fn build_rich_inline_run(spans: &[InlineSpan], role: InlineRole, cx: &App) -> RichInlineRun {
     let theme = cx.theme();
+    let honor = crate::ui::theme::uses_honor_fonts(cx);
     let mut text = String::new();
     let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
     let mut links: Vec<(Range<usize>, String)> = Vec::new();
@@ -2112,7 +2145,7 @@ fn build_rich_inline_run(spans: &[InlineSpan], cx: &App) -> RichInlineRun {
                     highlights.push((
                         start..text.len(),
                         HighlightStyle {
-                            font_weight: Some(FontWeight::SEMIBOLD),
+                            font_weight: role.highlight_weight(InlineStyle::Strong, honor),
                             ..Default::default()
                         },
                     ));
@@ -2125,6 +2158,7 @@ fn build_rich_inline_run(spans: &[InlineSpan], cx: &App) -> RichInlineRun {
                     highlights.push((
                         start..text.len(),
                         HighlightStyle {
+                            font_weight: role.highlight_weight(InlineStyle::Emphasis, honor),
                             font_style: Some(FontStyle::Italic),
                             ..Default::default()
                         },
@@ -2157,6 +2191,8 @@ fn build_rich_inline_run(spans: &[InlineSpan], cx: &App) -> RichInlineRun {
                     highlights.push((
                         start..text.len(),
                         HighlightStyle {
+                            font_weight: (honor && matches!(role, InlineRole::Body))
+                                .then_some(FontWeight::NORMAL),
                             color: Some(theme.accent_foreground),
                             background_color: Some(crate::ui::theme::inline_code_bg(
                                 theme.mode.is_dark(),
@@ -2176,8 +2212,7 @@ fn build_rich_inline_run(spans: &[InlineSpan], cx: &App) -> RichInlineRun {
                         range.clone(),
                         HighlightStyle {
                             color: Some(theme.link),
-                            font_weight: (*style == InlineStyle::Strong)
-                                .then_some(FontWeight::SEMIBOLD),
+                            font_weight: role.highlight_weight(*style, honor),
                             font_style: (*style == InlineStyle::Emphasis)
                                 .then_some(FontStyle::Italic),
                             strikethrough: (*style == InlineStyle::Strikethrough).then_some(
@@ -2214,13 +2249,13 @@ fn build_rich_inline_run(spans: &[InlineSpan], cx: &App) -> RichInlineRun {
 fn render_inline_text_segment(
     seg_id: &str,
     spans: &[InlineSpan],
-    expose_text_nodes: bool,
+    role: InlineRole,
     cell: Option<(CellSurface, &TableClicks)>,
     workspace_root: &str,
     base_dir: Option<&str>,
     cx: &App,
 ) -> AnyElement {
-    let run = build_rich_inline_run(spans, cx);
+    let run = build_rich_inline_run(spans, role, cx);
     let spoken = run.text.replace('\u{2009}', "");
     let mut selectable = SelectableRichText::new(named_id(format!("{seg_id}:sel")), run.text);
     if let Some((surface, clicks)) = cell {
@@ -2239,7 +2274,12 @@ fn render_inline_text_segment(
     let content = selectable.into_any_element();
     // Keep the selection surface full width even when the glyphs are centered or right-aligned.
     let container = div().w_full().min_w_0();
-    if expose_text_nodes {
+    if !matches!(
+        role,
+        InlineRole::Header {
+            expose_text_nodes: false
+        }
+    ) {
         container
             .id(named_id(format!("{seg_id}:text")))
             .role(Role::Label)
@@ -2397,7 +2437,7 @@ fn render_image_frame(
 fn render_inline_spans(
     block_id: &str,
     spans: &[InlineSpan],
-    expose_text_nodes: bool,
+    role: InlineRole,
     cell: Option<(CellAlign, &TableClicks)>,
     workspace_root: &str,
     base_dir: Option<&str>,
@@ -2416,7 +2456,7 @@ fn render_inline_spans(
         return render_inline_text_segment(
             block_id,
             spans,
-            expose_text_nodes,
+            role,
             cell.map(|(_, clicks)| (CellSurface::Whole, clicks)),
             workspace_root,
             base_dir,
@@ -2439,7 +2479,7 @@ fn render_inline_spans(
                 stack = stack.child(render_inline_text_segment(
                     &seg_id,
                     &spans[seg_start..idx],
-                    expose_text_nodes,
+                    role,
                     cell.map(|(_, clicks)| (CellSurface::TextSegment, clicks)),
                     workspace_root,
                     base_dir,
@@ -2463,7 +2503,7 @@ fn render_inline_spans(
         stack = stack.child(render_inline_text_segment(
             &seg_id,
             &spans[seg_start..],
-            expose_text_nodes,
+            role,
             cell.map(|(_, clicks)| (CellSurface::TextSegment, clicks)),
             workspace_root,
             base_dir,
@@ -2476,6 +2516,30 @@ fn render_inline_spans(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn honor_emphasis_is_medium_in_prose_and_bold_in_headers() {
+        let body = InlineRole::Body;
+        let header = InlineRole::Header {
+            expose_text_nodes: false,
+        };
+        for style in [InlineStyle::Strong, InlineStyle::Emphasis] {
+            assert_eq!(body.highlight_weight(style, true), Some(FontWeight(500.)));
+        }
+        assert_eq!(
+            header.highlight_weight(InlineStyle::Strong, true),
+            Some(FontWeight(700.))
+        );
+        assert_eq!(header.highlight_weight(InlineStyle::Emphasis, true), None);
+        for role in [body, header] {
+            assert_eq!(role.highlight_weight(InlineStyle::Plain, true), None);
+            assert_eq!(
+                role.highlight_weight(InlineStyle::Strong, false),
+                Some(FontWeight(600.))
+            );
+            assert_eq!(role.highlight_weight(InlineStyle::Emphasis, false), None);
+        }
+    }
 
     #[test]
     fn parenthesized_citations_wrap_as_one_item() {
