@@ -336,6 +336,7 @@ type activeRun struct {
 	turnCancel       context.CancelCauseFunc
 	events           []EventView
 	disallowSteer    bool
+	steerClosed      bool
 }
 
 func (r *runRegistry) register(userID, sessionID string, cancel context.CancelFunc) (unregister func()) {
@@ -1589,9 +1590,10 @@ func (s *Server) steerRun(w http.ResponseWriter, request *http.Request) {
 	// the turn we actually queued it for.
 	s.runs.mu.Lock()
 	run := s.runs.runs[userID+"\x00"+sessionID]
-	if run == nil || run.disallowSteer {
+	if run == nil || run.steerClosed || run.disallowSteer {
+		compacting := run != nil && run.disallowSteer
 		s.runs.mu.Unlock()
-		if run == nil {
+		if !compacting {
 			writeError(w, http.StatusConflict, "not_running", "当前会话未在运行")
 		} else {
 			writeError(w, http.StatusConflict, "compacting", "当前正在压缩上下文，请等待压缩完成后再发送消息")
@@ -2205,181 +2207,54 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 			ar.Finish(runContext.Err() != nil)
 		}()
 	}
-	currentContent := content
-	currentOptions := options
-	turnIdx := 0
-	for {
-		turnCtx, turnCancel := context.WithCancelCause(hitl.WithTurnInterruptSteer(runContext))
-		s.runs.setTurnCancel(userID, sessionID, turnCancel)
-		if turnIdx > 0 && s.cfg.Steer != nil {
-			if extra := s.cfg.Steer.Drain(userID, sessionID, "main"); len(extra) > 0 {
-				var merged []string
-				for _, p := range currentContent.Parts {
-					if p != nil && p.Text != "" {
-						merged = append(merged, p.Text)
-					}
-				}
-				for _, item := range extra {
-					merged = append(merged, item.Text)
-				}
-				currentContent = genai.NewContentFromText(strings.Join(merged, "\n\n"), genai.RoleUser)
+	turn := desktopTurn{
+		server: s, userID: userID, sessionID: sessionID, plan: planMode,
+		projection: projection, files: s.workFiles(request.Context(), userID, sessionID), stream: stream,
+	}
+	for event, err := range turn.events(runContext, modelRuntime.Runner, content, options...) {
+		if err != nil {
+			runErr = err
+			view := classifyError(err)
+			if view.Code == string(contracts.ErrModelSwitchContext) {
+				view.PreviousThinkingLevel = string(cmp.Or(previous.ThinkingLevel, bridgeChatDefaults(llm).ThinkingLevel))
+				view.PreviousModel = rejection.Previous
+				view.TargetModel = rejection.Target
+				view.EstimatedInputTokens = rejection.Estimated
+				view.MaxInputTokens = rejection.Limit
 			}
-		}
-		// ADK persists the user input once and retains it as the live head
-		// during compaction. Steer starts another invocation in the same turn.
-		// Keep the original parts intact for interrupted, uncommitted retries.
-		inputContent := currentContent
-		if planMode && !work.IsPlanMessage(currentContent.Parts[0].Text) {
-			inputContent = genai.NewContentFromText(planCommandPrefix, genai.RoleUser)
-			inputContent.Parts = append(inputContent.Parts, currentContent.Parts...)
-		}
-		events := modelRuntime.Runner.Run(turnCtx, userID, sessionID, inputContent, agent.RunConfig{
-			StreamingMode: agent.StreamingModeSSE, MaxLLMCalls: defaultMainTurnMaxLLMCalls,
-		}, currentOptions...)
-		openPartials := make(map[string]EventView)
-		turnInterruptedBySteer := false
-		sawAnyEvent := false
-		for event, err := range events {
-			if err != nil {
-				if runContext.Err() == nil && errors.Is(context.Cause(turnCtx), hitl.ErrSteerInterrupted) {
-					turnInterruptedBySteer = true
-					break
-				}
-				s.runs.setTurnCancel(userID, sessionID, nil)
-				turnCancel(nil)
-				runErr = err
-				view := classifyError(err)
-				if view.Code == string(contracts.ErrModelSwitchContext) {
-					view.PreviousThinkingLevel = string(cmp.Or(previous.ThinkingLevel, bridgeChatDefaults(llm).ThinkingLevel))
-					view.PreviousModel = rejection.Previous
-					view.TargetModel = rejection.Target
-					view.EstimatedInputTokens = rejection.Estimated
-					view.MaxInputTokens = rejection.Limit
-				}
-				if view.Code == string(contracts.ErrCancelled) {
-					runFinishStatus = "cancelled"
-					s.runs.clearLastError(userID, sessionID)
-				} else {
-					runFinishStatus = "error"
-					runFinishErr = &view
-					s.runs.setLastError(userID, sessionID, view)
-				}
-				s.cfg.Logger.ErrorContext(runContext, "Agent run failed",
-					"session_id", sessionID,
-					"error_code", view.Code,
-					"retryable", view.Retryable,
-					"error", err,
-				)
-				stopKeepalive()
-				if stream.isGone() {
-					return
-				}
-				_ = stream.writeFinalEvent("error", view)
+			if view.Code == string(contracts.ErrCancelled) {
+				runFinishStatus = "cancelled"
+				s.runs.clearLastError(userID, sessionID)
+			} else {
+				runFinishStatus = "error"
+				runFinishErr = &view
+				s.runs.setLastError(userID, sessionID, view)
+			}
+			s.cfg.Logger.ErrorContext(runContext, "Agent run failed",
+				"session_id", sessionID,
+				"error_code", view.Code,
+				"retryable", view.Retryable,
+				"error", err,
+			)
+			stopKeepalive()
+			if stream.isGone() {
 				return
 			}
-			if event != nil {
-				if parked, err := s.cfg.Questions.Park(turnCtx, userID, sessionID, event); err != nil {
-					s.cfg.Logger.Error("persist question checkpoint", "error", err)
-				} else if parked {
-					runFinishStatus = hitl.WaitingForUser
-				}
-				sawAnyEvent = true
-				if usage := event.UsageMetadata; usage != nil {
-					runTokens += int64(usage.TotalTokenCount)
-				}
-				if !event.Partial && event.Content != nil && event.Content.Role == genai.RoleModel {
-					runOutput = finalAnswerText(event.Content)
-				}
-			}
-			if event == nil || isInternalEvent(event) {
-				continue
-			}
-			view := projection.project(event)
-			projectWork(s.workFiles(request.Context(), userID, sessionID), event, &view)
-			if len(view.Parts) == 0 && view.Error == nil && view.Usage == nil && !view.Reset {
-				continue
-			}
-			respKey := view.ResponseID
-			if respKey == "" {
-				respKey = view.InvocationID + "|" + view.Author
-			}
-			if view.Partial {
-				if view.Reset {
-					delete(openPartials, respKey)
-				} else {
-					openPartials[respKey] = view
-				}
-			} else {
-				delete(openPartials, respKey)
-			}
-			s.runs.appendEvent(userID, sessionID, view)
-			if !stream.isGone() {
-				_ = stream.writeEvent("event", view)
-			}
-			if event.Author == "user" && !event.Partial && s.cfg.Steer != nil && len(s.cfg.Steer.Pending(userID, sessionID)) > 0 {
-				turnCancel(hitl.ErrSteerInterrupted)
-			}
+			_ = stream.writeFinalEvent("error", view)
+			return
 		}
-		s.runs.setTurnCancel(userID, sessionID, nil)
-		if !turnInterruptedBySteer && runContext.Err() == nil && errors.Is(context.Cause(turnCtx), hitl.ErrSteerInterrupted) {
-			turnInterruptedBySteer = true
+		if parked, err := s.cfg.Questions.Park(runContext, userID, sessionID, event); err != nil {
+			s.cfg.Logger.Error("persist question checkpoint", "error", err)
+		} else if parked {
+			turn.paused = true
+			runFinishStatus = hitl.WaitingForUser
 		}
-		turnCancel(nil)
-		if runFinishStatus == hitl.WaitingForUser || runContext.Err() != nil || s.cfg.Steer == nil {
-			break
+		if usage := event.UsageMetadata; usage != nil {
+			runTokens += int64(usage.TotalTokenCount)
 		}
-		if turnInterruptedBySteer {
-			for _, partialView := range openPartials {
-				resetView := EventView{
-					ID:           "reset-" + platform.NewUUID(runContext),
-					ResponseID:   partialView.ResponseID,
-					InvocationID: partialView.InvocationID,
-					Author:       partialView.Author,
-					Partial:      true,
-					Reset:        true,
-					Timestamp:    time.Now().UTC().Format(time.RFC3339Nano),
-					Parts:        []EventPart{},
-				}
-				s.runs.appendEvent(userID, sessionID, resetView)
-				if !stream.isGone() {
-					_ = stream.writeEvent("event", resetView)
-				}
-			}
-			if closedEvent := s.closeSteerInterruptedToolCalls(runContext, userID, sessionID, hitl.TakeTurnToolResults(turnCtx)); closedEvent != nil {
-				closedView := projection.project(closedEvent)
-				projectWork(s.workFiles(request.Context(), userID, sessionID), closedEvent, &closedView)
-				if len(closedView.Parts) > 0 {
-					s.runs.appendEvent(userID, sessionID, closedView)
-					if !stream.isGone() {
-						_ = stream.writeEvent("event", closedView)
-					}
-				}
-			}
+		if !event.Partial && event.Content != nil && event.Content.Role == genai.RoleModel {
+			runOutput = finalAnswerText(event.Content)
 		}
-		followups := s.cfg.Steer.Drain(userID, sessionID, "main")
-		if len(followups) == 0 {
-			break
-		}
-		parts := make([]string, 0, len(followups))
-		for _, item := range followups {
-			parts = append(parts, item.Text)
-		}
-		currentOptions = []runner.RunOption{runner.WithYieldUserMessage()}
-		if planMode {
-			currentOptions = append(currentOptions, runner.WithStateDelta(turnDelta))
-		}
-		if turnInterruptedBySteer && !sawAnyEvent {
-			// Keep user parts when steer interrupts the turn before it can persist them.
-			cloned := &genai.Content{Role: genai.RoleUser, Parts: append([]*genai.Part(nil), currentContent.Parts...)}
-			cloned.Parts = append(cloned.Parts, genai.NewPartFromText(strings.Join(parts, "\n\n")))
-			currentContent = cloned
-			if turnIdx == 0 {
-				currentOptions = options
-			}
-		} else {
-			currentContent = genai.NewContentFromText(strings.Join(parts, "\n\n"), genai.RoleUser)
-		}
-		turnIdx++
 	}
 	if runContext.Err() == context.Canceled {
 		runFinishStatus = "cancelled"

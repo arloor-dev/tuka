@@ -5,20 +5,25 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/agentapp"
+	"github.com/arloor/tuka/daemon/internal/asynctask"
 	"github.com/arloor/tuka/daemon/internal/hitl"
 	pm "github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
 	rt "github.com/arloor/tuka/daemon/internal/runtime"
 	"github.com/arloor/tuka/daemon/internal/tools"
+	"github.com/arloor/tuka/daemon/internal/work"
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/functiontool"
@@ -28,6 +33,7 @@ type questionBackend struct {
 	id       string
 	protocol pm.Protocol
 	requests chan pm.Request
+	steps    [][]pm.ToolCall
 	n        atomic.Int32
 }
 
@@ -46,8 +52,15 @@ func (b *questionBackend) Stream(_ context.Context, r pm.Request) (pm.EventStrea
 		if !yield(pm.StreamEvent{Type: pm.EventResponseStart, ResponseID: fmt.Sprintf("r%d", n)}, nil) {
 			return
 		}
-		if n == 1 {
-			for _, call := range []pm.ToolCall{{ID: "q", Name: "ask_user", Arguments: json.RawMessage(`{"questions":[{"id":"q1","question":"Which report?"}]}`)}, {ID: "w", Name: "slow_sibling", Arguments: json.RawMessage(`{}`)}} {
+		steps := b.steps
+		if steps == nil {
+			steps = [][]pm.ToolCall{{
+				{ID: "q", Name: "ask_user", Arguments: json.RawMessage(`{"questions":[{"id":"q1","question":"Which report?"}]}`)},
+				{ID: "w", Name: "slow_sibling", Arguments: json.RawMessage(`{}`)},
+			}}
+		}
+		if int(n) <= len(steps) {
+			for _, call := range steps[n-1] {
 				if !yield(pm.StreamEvent{Type: pm.EventToolCallEnd, ToolCall: &call}, nil) {
 					return
 				}
@@ -156,6 +169,190 @@ func TestQuestionResumeParallelBridge(t *testing.T) {
 			}
 			if counts["q"] != 1 || counts["w"] != 1 || len(counts) != 2 {
 				t.Fatalf("unexpected provider tool responses: %v", counts)
+			}
+		})
+	}
+}
+
+func TestQuestionResumeSteer(t *testing.T) {
+	for _, early := range []bool{true, false} {
+		name := "interrupt foreground with two pending shells"
+		if early {
+			name = "queued before delivery in plan mode"
+		} else if runtime.GOOS == "windows" {
+			continue // POSIX shell fixture
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			dir := t.TempDir()
+			svc, err := rt.NewPersistentServices(ctx, filepath.Join(dir, "test.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer svc.Close()
+			b := hitl.NewBroker()
+			b.Store = hitl.NewStore(svc.DB(), svc.ReadDB(), "tuka", svc.Sessions)
+			ask, err := tools.NewAskUserTool(b)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m := asynctask.New(svc.DB(), svc.Sessions, nil)
+			m.LogRoot = t.TempDir()
+			steer := hitl.NewSteerBroker()
+			backend := &questionBackend{id: "fixture", protocol: pm.ProtocolOpenAIResponses, requests: make(chan pm.Request, 16), steps: [][]pm.ToolCall{
+				{{ID: "q", Name: "ask_user", Arguments: []byte(`{"questions":[{"id":"q1","question":"Which report?"}]}`)}},
+			}}
+			message := "/plan choose report"
+			if early {
+				// The steered invocation can itself park a new question.
+				backend.steps = append(backend.steps, []pm.ToolCall{{
+					ID: "next", Name: "ask_user", Arguments: []byte(`{"questions":[{"id":"q2","question":"Which date?"}]}`),
+				}})
+			} else {
+				message = "choose report"
+				backend.steps = append(backend.steps,
+					[]pm.ToolCall{
+						{ID: "a", Name: "shell", Arguments: []byte(`{"background":true,"command":"while [ ! -f release-a ]; do sleep 0.03; done; printf done-a"}`)},
+						{ID: "b", Name: "shell", Arguments: []byte(`{"background":true,"command":"while [ ! -f release-b ]; do sleep 0.03; done; printf done-b"}`)},
+					})
+				for _, id := range []string{"interrupt", "release-a", "release-b", "replay"} {
+					backend.steps = append(backend.steps, []pm.ToolCall{{ID: id, Name: "inspect", Arguments: []byte(`{}`)}})
+				}
+			}
+			var s *Server
+			before := func(tc agent.Context, _ tool.Tool, _ map[string]any) (map[string]any, error) {
+				if early && tc.ToolConfirmation() != nil || tc.FunctionCallID() == "interrupt" {
+					req := httptest.NewRequestWithContext(ctx, "POST", "/api/chat/sessions/"+tc.SessionID()+"/steer", strings.NewReader(`{"message":"use revised scope"}`))
+					setTestIdentity(req, "local")
+					out := httptest.NewRecorder()
+					s.ServeHTTP(out, req)
+					if out.Code != 202 || early && tc.Err() != nil {
+						t.Errorf("steer: status=%d tool error=%v", out.Code, tc.Err())
+					}
+				}
+				return nil, nil
+			}
+			shell, err := tools.NewShellTool(tools.ShellServiceConfig{WorkingDirectory: dir, LocalEnvironment: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			inspect, err := functiontool.New(functiontool.Config{Name: "inspect", Description: "release one shell"}, func(tc agent.Context, _ struct{}) (map[string]any, error) {
+				id := tc.FunctionCallID()
+				if key, ok := strings.CutPrefix(id, "release-"); ok {
+					if err := os.WriteFile(filepath.Join(dir, id), nil, 0600); err != nil {
+						return nil, err
+					}
+					run := asynctask.Current(tc)
+					for _, task := range m.Snapshot(run.Owner) {
+						if task.CallID == key {
+							_, err := run.Wait(tc, []string{task.ID}, true, 5*time.Second)
+							return map[string]any{"released": key}, err
+						}
+					}
+					return nil, fmt.Errorf("missing shell %s", key)
+				}
+				return map[string]any{"ok": true}, tc.Err()
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			a, err := agentapp.New(agentapp.Config{
+				Model:               &adkbridge.Bridge{Backend: backend, DefaultModel: "fixture", Steering: steer},
+				Tools:               []tool.Tool{ask, shell, inspect},
+				BeforeToolCallbacks: []llmagent.BeforeToolCallback{before},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			s = serverWithAgent(t, a, svc.Sessions, func(c *Config) {
+				c.DefaultModel, c.WorkspaceDir, c.Questions, c.Steer, c.Async = "fixture", dir, b, steer, m
+			})
+			stop, err := s.StartAsync(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stop()
+			req := httptest.NewRequestWithContext(ctx, "POST", "/api/chat/run_sse", strings.NewReader(fmt.Sprintf(`{"message":%q,"asyncTasksV1":true}`, message)))
+			setTestIdentity(req, "local")
+			out := httptest.NewRecorder()
+			s.ServeHTTP(out, req)
+			qs := b.PendingForUser("local")
+			if len(qs) != 1 {
+				t.Fatalf("expected question: %s", out.Body.String())
+			}
+			q := qs[0]
+			if err := b.Accept(ctx, q.UserID, q.SessionID, q.RequestID, hitl.Resolution{Status: hitl.StatusAnswered, Answers: []hitl.QuestionAnswer{{QuestionID: "q1", CustomText: "this-answer"}}}, "", ""); err != nil {
+				t.Fatal(err)
+			}
+			r, err := b.Store.Lookup(ctx, q.UserID, q.SessionID, q.RequestID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if again, err := s.continueQuestion(ctx, r); again || err != nil {
+				t.Fatalf("resume: again=%t error=%v", again, err)
+			}
+			r, err = b.Store.Lookup(ctx, q.UserID, q.SessionID, q.RequestID)
+			if err != nil || r.Phase != hitl.Closed || r.Reason != "" {
+				t.Fatalf("phase=%s reason=%s error=%v", r.Phase, r.Reason, err)
+			}
+			stored, err := s.storedSession(ctx, q.UserID, q.SessionID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var receipts, steers int
+			for e := range stored.Events().All() {
+				if e.Author != "user" || e.Content == nil {
+					continue
+				}
+				if hitl.IsControlInput(e.Content) {
+					receipts++
+				}
+				for _, p := range e.Content.Parts {
+					if p.Text == "use revised scope" {
+						steers++
+						if e.InvocationID == q.InvocationID || early && (e.Actions.StateDelta[work.TurnModeKey] != "plan" || e.Content.Parts[0].Text != planCommandPrefix) {
+							t.Fatal("steer did not start a fresh invocation in the original mode")
+						}
+					}
+				}
+			}
+			wantRequests := len(backend.steps) + 1
+			if early {
+				wantRequests-- // The final step parks instead of asking the model again.
+				next := b.PendingForSession(q.UserID, q.SessionID)
+				if next == nil || next.CallID != "next" || next.InvocationID == q.InvocationID {
+					t.Fatal("expected a new pending question after steering")
+				}
+			}
+			if receipts != 1 || steers != 1 || len(backend.requests) != wantRequests {
+				t.Fatalf("confirmations=%d steers=%d requests=%d", receipts, steers, len(backend.requests))
+			}
+			var prev pm.Request
+			for i := range wantRequests {
+				cur := <-backend.requests
+				if i > 0 && (len(cur.Messages) < len(prev.Messages) || !reflect.DeepEqual(prev.Messages, cur.Messages[:len(prev.Messages)]) || cur.PromptCacheKey != prev.PromptCacheKey || !reflect.DeepEqual(cur.Tools, prev.Tools)) {
+					t.Fatalf("request %d changed prefix", i)
+				}
+				prev = cur
+			}
+			var answers, guidance, completedA, completedB, repaired int
+			for _, msg := range prev.Messages {
+				if msg.Role == "tool" && msg.ToolCallID == "q" && strings.Contains(msg.Content, "this-answer") {
+					answers++
+				}
+				if msg.Role == "tool" && msg.ToolCallID == "interrupt" && strings.Contains(msg.Content, "interrupted_by") {
+					repaired++
+				}
+				if msg.Role != "user" {
+					continue
+				}
+				guidance += strings.Count(msg.Content, "use revised scope")
+				completedA += strings.Count(msg.Content, "done-a")
+				completedB += strings.Count(msg.Content, "done-b")
+			}
+			if answers != 1 || guidance != 1 || !early && (completedA != 1 || completedB != 1 || repaired != 1) {
+				t.Fatalf("answers=%d guidance=%d completions=%d/%d repaired=%d", answers, guidance, completedA, completedB, repaired)
 			}
 		})
 	}

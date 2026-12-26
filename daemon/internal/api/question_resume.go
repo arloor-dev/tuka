@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"errors"
+	"iter"
 	"strings"
 	"sync"
 	"time"
@@ -269,7 +270,23 @@ func (s *Server) continueQuestion(parent context.Context, old hitl.Record) (bool
 		ctx, ar = m.Bind(ctx, s.asyncOwner(r.UserID, r.SessionID), origin, true, h.Plan)
 		defer func() { ar.Finish(ctx.Err() != nil) }()
 	}
-	observe, unregister := s.ObserveExternalRun(r.UserID, r.SessionID, cancel)
+	var events iter.Seq2[*session.Event, error]
+	var observe func(*session.Event)
+	var unregister func()
+	var turn desktopTurn
+	if r.Origin.Channel == "desktop" {
+		defer s.cfg.Steer.ClearSession(r.UserID, r.SessionID)
+		unregister = s.runs.register(r.UserID, r.SessionID, cancel)
+		turn = desktopTurn{
+			server: s, userID: r.UserID, sessionID: r.SessionID, plan: r.Origin.Plan,
+			projection: s.projector(), awaitingAnswer: true,
+			files: s.workFiles(WithAuthScope(ctx, ScopeRemoteClient), r.UserID, r.SessionID),
+		}
+		events = turn.events(ctx, mr.Runner, r.Input(), runner.WithYieldUserMessage())
+	} else {
+		observe, unregister = s.ObserveExternalRun(r.UserID, r.SessionID, cancel)
+		events = mr.Runner.Run(ctx, r.UserID, r.SessionID, r.Input(), agent.RunConfig{StreamingMode: agent.StreamingModeSSE, MaxLLMCalls: defaultMainTurnMaxLLMCalls}, runner.WithYieldUserMessage())
+	}
 	doneObserve = sync.OnceFunc(unregister)
 	defer doneObserve()
 	notify := func(name, status string, errView *ErrorView) {
@@ -286,8 +303,7 @@ func (s *Server) continueQuestion(parent context.Context, old hitl.Record) (bool
 	}
 	notify("run_started", "running", nil)
 	var answer string
-	var paused bool
-	for e, err := range mr.Runner.Run(ctx, r.UserID, r.SessionID, r.Input(), agent.RunConfig{StreamingMode: agent.StreamingModeSSE, MaxLLMCalls: defaultMainTurnMaxLLMCalls}, runner.WithYieldUserMessage()) {
+	for e, err := range events {
 		if err != nil {
 			if ctx.Err() != nil {
 				return false, ctx.Err()
@@ -326,8 +342,10 @@ func (s *Server) continueQuestion(parent context.Context, old hitl.Record) (bool
 		if err != nil {
 			return false, err
 		}
-		paused = paused || p
-		observe(e)
+		turn.paused = turn.paused || p
+		if observe != nil {
+			observe(e)
+		}
 		if e.Partial || e.Content == nil {
 			continue
 		}
@@ -340,6 +358,7 @@ func (s *Server) continueQuestion(parent context.Context, old hitl.Record) (bool
 					return false, err
 				}
 				r.Phase = hitl.Delivered
+				turn.awaitingAnswer = false
 			}
 		}
 		if text := finalAnswerText(e.Content); e.Content.Role == "model" && text != "" {
@@ -352,7 +371,7 @@ func (s *Server) continueQuestion(parent context.Context, old hitl.Record) (bool
 	if r.Phase != hitl.Delivered {
 		return review("answer_not_delivered")
 	}
-	if r.Origin.Channel != "desktop" && answer != "" && !paused {
+	if r.Origin.Channel != "desktop" && answer != "" && !turn.paused {
 		if err = s.cfg.QuestionChannel(ctx, r, &answer); err != nil {
 			return review("channel_delivery_unknown")
 		}
@@ -363,7 +382,7 @@ func (s *Server) continueQuestion(parent context.Context, old hitl.Record) (bool
 	s.runs.clearLastError(r.UserID, r.SessionID)
 	doneObserve()
 	status := "completed"
-	if paused {
+	if turn.paused {
 		status = hitl.WaitingForUser
 	}
 	notify("run_finished", status, nil)
