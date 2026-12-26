@@ -129,8 +129,7 @@ func (cfg ToolConfig) start(ctx agent.Context, in CodingAgentInput) (map[string]
 		}
 	}
 	roots := workspace.SessionRoots(ctx.ReadonlyState(), cfg.Workspace.Fallback)
-	resolved, err := workspace.ResolveRoots(roots, cfg.Workspace.Denied)
-	if err != nil {
+	if _, err := workspace.ResolveRoots(roots, cfg.Workspace.Denied); err != nil {
 		return nil, err
 	}
 	journal, err := subagentrun.New(cfg.RunLogDir, ctx.UserID(), ctx.SessionID())
@@ -141,7 +140,7 @@ func (cfg ToolConfig) start(ctx agent.Context, in CodingAgentInput) (map[string]
 	if hitl.TurnInterruptSteer(ctx) {
 		cfg.Steer = nil
 	}
-	// Bind before publishing the first receipt, including while queued.
+	// Bind before publishing the first receipt.
 	details := map[string]any{"tool": ToolName, "task": in.Task, "model": subagentrun.ModelName(ctx, cfg.Model, cfg.Model.Name()), "task_id": ""}
 	if async {
 		details["task_id"] = journal.ID
@@ -180,7 +179,7 @@ func (cfg ToolConfig) start(ctx agent.Context, in CodingAgentInput) (map[string]
 		}
 		return d.Run(bg, 0, func(child agent.Context) (asynctask.Result, error) {
 			dispatched = true
-			out, err := cfg.run(child, parent, journal, c, resolved.Active[0], prompt)
+			out, err := cfg.run(child, parent, journal, c, prompt)
 			res, err := subagentrun.Export(out, out.Summary, out.StopReason, journal.ID, out.Steps, out.Partial, err)
 			if out.StopReason == "error" {
 				res.Status = "failed"

@@ -32,6 +32,8 @@ import (
 type script struct {
 	input          map[string]any
 	requestTimeout bool
+	started        chan struct{}
+	parallel       bool
 	hasDeadline    bool
 	requests       []string
 	systems        []string
@@ -42,6 +44,12 @@ func (*script) Name() string                     { return "fixture" }
 func (*script) Capabilities() model.Capabilities { return model.Capabilities{} }
 func (m *script) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
 	return func(yield func(*model.LLMResponse, error) bool) {
+		if m.started != nil {
+			m.started <- struct{}{}
+			<-ctx.Done()
+			yield(nil, ctx.Err())
+			return
+		}
 		raw, _ := json.Marshal(req.Contents)
 		m.requests = append(m.requests, string(raw))
 		sys, _ := json.Marshal(req.Config.SystemInstruction)
@@ -64,6 +72,9 @@ func (m *script) GenerateContent(ctx context.Context, req *model.LLMRequest, str
 				call = &genai.FunctionCall{ID: "write", Name: "Write", Args: map[string]any{"path": "AGENTS.md", "content": "changed rules"}}
 			}
 			res.Content = &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{FunctionCall: call}}}
+			if m.parallel {
+				res.Content.Parts = append(res.Content.Parts, &genai.Part{FunctionCall: &genai.FunctionCall{ID: "second", Name: ToolName, Args: map[string]any{"task": "second task"}}})
+			}
 			if m.input == nil {
 				res.Content.Parts = append(res.Content.Parts, &genai.Part{FunctionCall: &genai.FunctionCall{ID: "test", Name: "shell", Args: map[string]any{"command": "exit 3"}}})
 			}
@@ -74,7 +85,7 @@ func (m *script) GenerateContent(ctx context.Context, req *model.LLMRequest, str
 }
 
 func TestNativeCodingDelegation(t *testing.T) {
-	for _, mode := range []string{"default", "sync", "legacy", "plan", "denied", "limit", "timeout", "queued", "unavailable"} {
+	for _, mode := range []string{"default", "sync", "legacy", "plan", "denied", "limit", "timeout", "parallel", "unavailable"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 			defer cancel()
@@ -134,18 +145,6 @@ func TestNativeCodingDelegation(t *testing.T) {
 				t.Fatal(err)
 			}
 			list = append(list, shell)
-			queued := make(chan struct{})
-			if mode == "queued" {
-				real, err := filepath.EvalSymlinks(root)
-				if err != nil {
-					t.Fatal(err)
-				}
-				unlock, err := acquire(ctx, real, nil)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer unlock()
-			}
 			if mode == "unavailable" {
 				mgr.Freeze()
 			}
@@ -153,14 +152,14 @@ func TestNativeCodingDelegation(t *testing.T) {
 			var live, usage, compactions int
 			cfg := ToolConfig{Model: child, Sessions: svc, Workspace: workspace.Loader{Fallback: root}, Tools: list, RunLogDir: t.TempDir(),
 				NewEventStream: func(p Parent) func(*session.Event) { return func(e *session.Event) { live++ } },
-				OnProgress: func(p Parent, _ int, action string) {
-					progress = append(progress, p)
-					if action == "queued" {
-						close(queued)
-					}
-				},
-				OnUsage:      func(p Parent, u subagentrun.UsageSummary) { usage = int(u.TotalTokens) },
-				OnCompaction: func(p Parent, c subagentrun.CompactionSummary) { compactions = c.Count },
+				OnProgress:     func(p Parent, _ int, _ string) { progress = append(progress, p) },
+				OnUsage:        func(p Parent, u subagentrun.UsageSummary) { usage = int(u.TotalTokens) },
+				OnCompaction:   func(p Parent, c subagentrun.CompactionSummary) { compactions = c.Count },
+			}
+			if mode == "parallel" {
+				parent.parallel = true
+				child.started = make(chan struct{}, 2)
+				cfg.OnProgress, cfg.OnUsage, cfg.OnCompaction, cfg.NewEventStream = nil, nil, nil, nil
 			}
 			if mode == "limit" {
 				cfg.MaxLLMCalls = 1
@@ -181,6 +180,7 @@ func TestNativeCodingDelegation(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			var ids []string
 			var result map[string]any
 			var failure error
 			for ev, e := range r.Run(ctx, "owner", "parent", genai.NewContentFromText("/coding task", genai.RoleUser), agent.RunConfig{}) {
@@ -190,6 +190,12 @@ func TestNativeCodingDelegation(t *testing.T) {
 				}
 				for part := range ev.FunctionResponses() {
 					result = part.Response
+					if mode == "parallel" || mode == "default" {
+						if result["status"] != "running" || result["background"] != true || result["completed"] != false {
+							t.Fatal(result)
+						}
+						ids = append(ids, result["task_id"].(string))
+					}
 				}
 			}
 			if mode == "plan" || mode == "denied" {
@@ -223,37 +229,42 @@ func TestNativeCodingDelegation(t *testing.T) {
 			if id == "" {
 				t.Fatal(result)
 			}
-			if mode == "default" || mode == "queued" {
-				if result["background"] != true || result["completed"] != false {
-					t.Fatal(result)
+			if mode == "parallel" {
+				if len(ids) != 2 || ids[0] == ids[1] {
+					t.Fatal(ids)
 				}
-				if first := <-updates; first["subagentSessionId"] != id {
-					t.Fatal(first)
-				}
-				if mode == "queued" {
+				// Both model calls must start before either releases the workspace.
+				for range ids {
 					select {
-					case <-queued:
+					case <-child.started:
 					case <-ctx.Done():
 						t.Fatal(ctx.Err())
 					}
-					if _, err := svc.Get(ctx, &session.GetRequest{AppName: SubagentName, UserID: "owner", SessionID: id}); err != nil {
+				}
+				for _, taskID := range ids {
+					if _, err := mgr.Cancel(owner, taskID); err != nil {
 						t.Fatal(err)
 					}
-					if _, err := mgr.Cancel(owner, result["task_id"].(string)); err != nil {
-						t.Fatal(err)
+					waited, err := run.Wait(ctx, []string{taskID}, true, 4*time.Second)
+					if err != nil || waited["timed_out"] == true {
+						t.Fatal(waited, err)
 					}
+					res := waited["tasks"].([]map[string]any)[0]["result"].(map[string]any)
+					if res["partial"] != true || res["stop_reason"] != "cancelled" {
+						t.Fatal(res)
+					}
+				}
+				return
+			}
+			if mode == "default" {
+				if first := <-updates; first["subagentSessionId"] != id || first["status"] != "running" {
+					t.Fatal(first)
 				}
 				waited, err := run.Wait(ctx, []string{result["task_id"].(string)}, true, 4*time.Second)
 				if err != nil || waited["timed_out"] == true {
 					t.Fatal(waited, err)
 				}
 				result = waited["tasks"].([]map[string]any)[0]["result"].(map[string]any)
-			}
-			if mode == "queued" {
-				if len(child.requests) != 0 || result["partial"] != true || result["stop_reason"] != "cancelled" {
-					t.Fatal(result)
-				}
-				return
 			}
 			if mode != "legacy" && child.hasDeadline {
 				t.Fatal("detached coding worker has a wall-clock deadline")
@@ -284,26 +295,6 @@ func TestNativeCodingDelegation(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestWorkspaceQueueCancellation(t *testing.T) {
-	root := t.TempDir()
-	release, err := acquire(t.Context(), root, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	_, err = acquire(ctx, root, cancel)
-	if !errors.Is(err, context.Canceled) {
-		t.Fatal(err)
-	}
-	release()
-	unlock, err := acquire(t.Context(), root, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	unlock()
 }
 
 func TestTrackPatchAndVerification(t *testing.T) {

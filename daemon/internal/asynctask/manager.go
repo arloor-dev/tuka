@@ -208,8 +208,11 @@ func Start(c agent.Context, tool string, input any, opts StartOptions, execute E
 		Background:  opts.Background,
 	}
 	// A pre-bound coding run uses its generated UUID for both durable links.
-	if tool == "coding_agent" && opts.SubagentSessionID != "" {
-		rec.ID = opts.SubagentSessionID
+	if tool == "coding_agent" {
+		rec.Status = "running"
+		if opts.SubagentSessionID != "" {
+			rec.ID = opts.SubagentSessionID
+		}
 	}
 	return r.M.start(c, rec, opts.Background, execute)
 }
@@ -332,7 +335,7 @@ func (m *Manager) worker(ctx context.Context, t *task, c *Capture, execute Execu
 	defer m.jobs.Done()
 	defer t.cancel(nil)
 	m.lock("worker")
-	if ctx.Err() == nil {
+	if ctx.Err() == nil && t.Status == "reserved" {
 		t.Status = "queued"
 		if t.Background {
 			_ = m.commit(t)

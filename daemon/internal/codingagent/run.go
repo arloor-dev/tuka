@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -28,35 +27,7 @@ import (
 	"google.golang.org/genai"
 )
 
-// Shared across providers and runtime reloads. Only the owner removes a key.
-var busy sync.Map
-
-func acquire(ctx context.Context, root string, queued func()) (func(), error) {
-	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
-		root = strings.ToLower(root)
-	}
-	done := make(chan struct{})
-	for {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		other, loaded := busy.LoadOrStore(root, done)
-		if !loaded {
-			return func() { busy.Delete(root); close(done) }, nil
-		}
-		if queued != nil {
-			queued()
-			queued = nil
-		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-other.(chan struct{}):
-		}
-	}
-}
-
-func (cfg ToolConfig) run(parent agent.Context, p Parent, j *subagentrun.Run, c *asynctask.Capture, root, prompt string) (out CodingAgentOutput, err error) {
+func (cfg ToolConfig) run(parent agent.Context, p Parent, j *subagentrun.Run, c *asynctask.Capture, prompt string) (out CodingAgentOutput, err error) {
 	out = CodingAgentOutput{
 		Model: subagentrun.ModelName(parent, cfg.Model, cfg.Model.Name()),
 		RunID: j.ID, SubagentSessionID: j.ID, SubagentAppName: SubagentName,
@@ -115,11 +86,9 @@ func (cfg ToolConfig) run(parent agent.Context, p Parent, j *subagentrun.Run, c 
 			cfg.OnProgress(p, step, action)
 		}
 	}
-	release, err := acquire(ctx, root, func() { progress(0, "queued") })
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return out, err
 	}
-	defer release()
 	if c != nil {
 		c.BindJournal(j.ScreenshotDir)
 		c.Started()
