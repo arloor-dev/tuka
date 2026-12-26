@@ -1,6 +1,7 @@
 package subagentvision
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"fmt"
@@ -166,6 +167,99 @@ func TestConcurrentInspectionOrderIsolationAndLifetime(t *testing.T) {
 	}
 	if len(b.pending) != 0 {
 		t.Fatal("run cleanup")
+	}
+}
+
+type inspectAgainModel struct{ stubVisionModel }
+
+func (*inspectAgainModel) GenerateContent(_ context.Context, _ *adkmodel.LLMRequest, stream bool) iter.Seq2[*adkmodel.LLMResponse, error] {
+	return func(yield func(*adkmodel.LLMResponse, error) bool) {
+		if stream && !yield(&adkmodel.LLMResponse{Partial: true}, nil) {
+			return
+		}
+		call := &genai.FunctionCall{ID: "next", Name: "inspect_image"}
+		yield(&adkmodel.LLMResponse{Content: &genai.Content{
+			Role: genai.RoleModel, Parts: []*genai.Part{{FunctionCall: call}},
+		}}, nil)
+	}
+}
+
+func TestConsecutiveInspections(t *testing.T) {
+	first := []tools.ImageSourceData{source(t, "a.png", 2), source(t, "b.png", 3)}
+	next := []tools.ImageSourceData{source(t, "c.png", 4), source(t, "d.png", 5)}
+	for _, tc := range []struct {
+		from, to int
+		stream   bool
+	}{
+		{1, 1, true}, {1, 2, true}, {2, 1, false}, {2, 2, true},
+	} {
+		t.Run(fmt.Sprintf("%d_to_%d", tc.from, tc.to), func(t *testing.T) {
+			b := NewImageBroker()
+			ctx := imageContext{session: "chat", call: "first"}
+			defer b.AfterAgent(ctx)
+			if _, err := b.Enqueue(ctx, first[:tc.from], ""); err != nil {
+				t.Fatal(err)
+			}
+			req := imageRequest(ctx.call)
+			if got := b.Inject(ctx, req, nil); len(got) != tc.from {
+				t.Fatalf("first request got %d images, want %d", len(got), tc.from)
+			}
+			wrapped := FallbackModel{Inner: &inspectAgainModel{}, Images: b}
+			for resp, err := range wrapped.GenerateContent(t.Context(), req, tc.stream) {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if resp.Partial {
+					if len(b.pending) == 0 {
+						t.Fatal("partial response released the active images")
+					}
+					continue
+				}
+				// ADK runs tools inside yield, before GenerateContent returns.
+				ctx.call = resp.Content.Parts[0].FunctionCall.ID
+				if _, err := b.Enqueue(ctx, next[:tc.to], ""); err != nil {
+					t.Fatal(err)
+				}
+			}
+			nextReq := imageRequest("next")
+			if _, err := b.BeforeModel(ctx, nextReq); err != nil {
+				t.Fatal(err)
+			}
+			var got [][]byte
+			for _, part := range nextReq.Contents[len(nextReq.Contents)-1].Parts {
+				if part.InlineData != nil {
+					got = append(got, part.InlineData.Data)
+				}
+			}
+			if len(got) != tc.to {
+				t.Fatalf("next request got %d images, want %d", len(got), tc.to)
+			}
+			for i, img := range got {
+				if !bytes.Equal(img, next[i].Data) {
+					t.Fatalf("image %d does not match %s", i, next[i].Source)
+				}
+			}
+		})
+	}
+}
+
+func TestInspectionReleasedOnEarlyStreamExit(t *testing.T) {
+	b := NewImageBroker()
+	ctx := imageContext{session: "chat", call: "first"}
+	if _, err := b.Enqueue(ctx, []tools.ImageSourceData{source(t, "a.png", 2)}, ""); err != nil {
+		t.Fatal(err)
+	}
+	req := imageRequest(ctx.call)
+	b.Inject(ctx, req, nil)
+	wrapped := FallbackModel{Inner: &inspectAgainModel{}, Images: b}
+	for resp, err := range wrapped.GenerateContent(t.Context(), req, true) {
+		if err != nil || !resp.Partial {
+			t.Fatalf("expected a partial response, got %v, %v", resp, err)
+		}
+		break
+	}
+	if len(b.pending) != 0 {
+		t.Fatal("stopping on a partial response retained images")
 	}
 }
 

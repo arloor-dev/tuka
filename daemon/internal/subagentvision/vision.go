@@ -517,19 +517,22 @@ func (m *FallbackModel) GenerateContent(ctx context.Context, req *adkmodel.LLMRe
 			yield(nil, contracts.E(contracts.ErrInvalidArgument, "inner model is required", nil))
 			return
 		}
-		// The bridge can attach a background result during generation.
-		if m.Images != nil {
-			defer m.Images.finish(req, false)
+		// Look up the lease at release time: the bridge can attach images mid-stream.
+		images := m.Images
+		finishImages := func(unsupported bool) {
+			if images != nil {
+				images.finish(req, unsupported)
+				images = nil
+			}
 		}
+		defer finishImages(false) // Early exit or stream without a final response.
 		emitted := false
 		for resp, err := range m.Inner.GenerateContent(ctx, req, stream) {
 			if err != nil && !emitted && unsupportedImage(err) && requestHasEphemeralVision(req) {
 				if m.Queue != nil {
 					m.Queue.Disable()
 				}
-				if m.Images != nil {
-					m.Images.finish(req, true)
-				}
+				finishImages(true)
 				fallbackReq := stripEphemeralVision(req)
 				for fbResp, fbErr := range m.Inner.GenerateContent(ctx, fallbackReq, stream) {
 					if !yield(fbResp, fbErr) {
@@ -540,6 +543,11 @@ func (m *FallbackModel) GenerateContent(ctx context.Context, req *adkmodel.LLMRe
 			}
 			if hasModelOutput(resp) {
 				emitted = true
+			}
+			// ADK executes tools inside yield. Release this batch before a new
+			// inspect_image call can enqueue images in the same invocation.
+			if err != nil || (resp != nil && !resp.Partial) {
+				finishImages(false)
 			}
 			if !yield(resp, err) {
 				return
