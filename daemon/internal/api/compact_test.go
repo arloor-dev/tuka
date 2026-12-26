@@ -442,3 +442,59 @@ func TestManualCompactionRejectsNonShrinkingCheckpoints(t *testing.T) {
 		})
 	}
 }
+
+func TestI3ManualCompactionSingleEventAndMissingEstimator(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		estimate func(context.Context, []*session.Event) (int, error)
+	}{
+		{"nil estimator", nil},
+		{"error estimator", func(context.Context, []*session.Event) (int, error) { return 0, errors.New("est down") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			services, err := runtime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "s.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer services.Close()
+			c, err := services.Sessions.Create(ctx, &session.CreateRequest{AppName: "tuka", UserID: "owner", SessionID: "chat"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ev := session.NewEvent(ctx, "inv-1")
+			ev.Author = "user"
+			ev.Content = genai.NewContentFromText("only one event", genai.RoleUser)
+			if err := services.Sessions.AppendEvent(ctx, c.Session, ev); err != nil {
+				t.Fatal(err)
+			}
+			compactor := contextcompact.NewManualCompactor(contextcompact.ManualCompactorConfig{
+				Sessions: services.Sessions,
+				ResolveModel: func(context.Context, session.Session) (contextcompact.IdleModelTarget, bool) {
+					return contextcompact.IdleModelTarget{
+						Provider: "openai",
+						Summarizer: stubManualSummarizer{fn: func(context.Context, []*session.Event) (compaction.SummarizeResult, error) {
+							return compaction.SummarizeResult{Content: genai.NewContentFromText("manual single summary", genai.RoleUser)}, nil
+						}},
+						Estimate: tc.estimate,
+					}, true
+				},
+			})
+			stored, err := services.Sessions.Get(ctx, &session.GetRequest{AppName: "tuka", UserID: "owner", SessionID: "chat"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			plan, err := compactor.Prepare(ctx, stored.Session)
+			if err != nil {
+				t.Fatalf("Prepare failed: %v", err)
+			}
+			if plan.EventCount != 1 {
+				t.Fatalf("EventCount=%d want 1", plan.EventCount)
+			}
+			res := compactor.Execute(ctx, plan)
+			if !res.Compacted || res.Err != nil || res.EventID == "" {
+				t.Fatalf("Execute failed: %+v", res)
+			}
+		})
+	}
+}

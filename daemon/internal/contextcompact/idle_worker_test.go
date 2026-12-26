@@ -822,3 +822,100 @@ func TestIdleWorkerDoesNotBlacklistOnContextCancellation(t *testing.T) {
 		t.Fatalf("subsequent RunOnce compacted %d sessions with %d calls, want 1 and 2", n, summarizer.calls.Load())
 	}
 }
+
+func TestI4IdleWorkerEventCountAndSavingsBoundaries(t *testing.T) {
+	runCase := func(t *testing.T, events int, estUncovered, estBase, estAfter int) (int, int32) {
+		t.Helper()
+		ctx := t.Context()
+		services, err := tukaruntime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "tuka.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = services.Close() }()
+		now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+		idleAt := now.Add(-25 * time.Minute)
+		created, err := services.Sessions.Create(ctx, &session.CreateRequest{
+			AppName: "tuka", UserID: "local", SessionID: "s",
+			State: map[string]any{"modelProvider": "openai"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range events {
+			role, author := genai.Role(genai.RoleUser), "user"
+			if i%2 == 1 {
+				role, author = genai.RoleModel, "tuka"
+			}
+			appendTextEvent(t, services.Sessions, created.Session, fmt.Sprintf("inv-%d", i), author, role, "msg", idleAt.Add(time.Duration(i)*time.Second))
+		}
+		sum := &stubIdleSummarizer{}
+		worker := NewIdleWorker(IdleWorkerConfig{
+			AppName: "tuka", Enabled: true, IdleAfter: 20 * time.Minute, MinTokens: 1000,
+			Sessions: services.Sessions,
+			ListCandidates: func(listCtx context.Context, minAt, maxAt time.Time, after *IdleCursor, limit int) ([]IdleSessionCandidate, error) {
+				return services.Catalog.ListIdleCandidates(listCtx, "tuka", minAt, maxAt, after, limit)
+			},
+			ResolveModel: func(context.Context, session.Session) (IdleModelTarget, bool) {
+				return IdleModelTarget{
+					Provider: "openai", Summarizer: sum,
+					Estimate: func(_ context.Context, evs []*session.Event) (int, error) {
+						if len(evs) == 0 {
+							return estBase, nil
+						}
+						if len(evs) == 1 && evs[0].Actions.Compaction != nil {
+							return estAfter, nil
+						}
+						return estUncovered, nil
+					},
+				}, true
+			},
+			Now: func() time.Time { return now },
+		})
+		return worker.RunOnce(ctx), sum.calls.Load()
+	}
+
+	// MinTokens=1000 -> minNewTokens = max(1, min(1000/4, 10000)) = 250 (since <2000 -> min(2000, 1000/2) = 500).
+	// Specifically: 1000/4=250 < 2000 -> minNewTokens = min(2000, 500) = 500.
+	t.Run("event count 1 rejected", func(t *testing.T) {
+		n, calls := runCase(t, 1, 1000, 0, 100)
+		if n != 0 || calls != 0 {
+			t.Fatalf("got compacted=%d calls=%d, want 0/0", n, calls)
+		}
+	})
+	t.Run("event count 2 allowed", func(t *testing.T) {
+		n, calls := runCase(t, 2, 1000, 0, 100)
+		if n != 1 || calls != 1 {
+			t.Fatalf("got compacted=%d calls=%d, want 1/1", n, calls)
+		}
+	})
+	t.Run("delta below minNewTokens rejected", func(t *testing.T) {
+		n, calls := runCase(t, 2, 1000, 501, 100) // delta = 499 < 500
+		if n != 0 || calls != 0 {
+			t.Fatalf("got compacted=%d calls=%d, want 0/0", n, calls)
+		}
+	})
+	t.Run("delta equal minNewTokens allowed", func(t *testing.T) {
+		n, calls := runCase(t, 2, 1000, 500, 100) // delta = 500 == 500
+		if n != 1 || calls != 1 {
+			t.Fatalf("got compacted=%d calls=%d, want 1/1", n, calls)
+		}
+	})
+	t.Run("budget 1000 saving 99 rejected", func(t *testing.T) {
+		n, calls := runCase(t, 2, 1000, 0, 901)
+		if n != 0 || calls != 1 {
+			t.Fatalf("got compacted=%d calls=%d, want 0/1", n, calls)
+		}
+	})
+	t.Run("budget 1000 saving 100 allowed", func(t *testing.T) {
+		n, calls := runCase(t, 2, 1000, 0, 900)
+		if n != 1 || calls != 1 {
+			t.Fatalf("got compacted=%d calls=%d, want 1/1", n, calls)
+		}
+	})
+	t.Run("budget 1000 saving 101 allowed", func(t *testing.T) {
+		n, calls := runCase(t, 2, 1000, 0, 899)
+		if n != 1 || calls != 1 {
+			t.Fatalf("got compacted=%d calls=%d, want 1/1", n, calls)
+		}
+	})
+}

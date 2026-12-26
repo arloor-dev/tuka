@@ -362,6 +362,7 @@ func TestSummarizerValidatesResponseAndSetsDeadline(t *testing.T) {
 		{name: "unspecified finish", content: content},
 		{name: "token limit", finish: genai.FinishReasonMaxTokens, content: content, wantError: "MAX_TOKENS"},
 		{name: "no content", finish: genai.FinishReasonStop, wantError: "no non-thought summary text"},
+		{name: "whitespace only", content: genai.NewContentFromText("  \n ", genai.RoleModel), wantError: "no non-thought summary text"},
 		{name: "thought only with blank prose", content: &genai.Content{Parts: []*genai.Part{
 			{Text: "private thought", Thought: true}, {Text: " \n "},
 		}}, wantError: "no non-thought summary text"},
@@ -416,5 +417,53 @@ func TestCompactionPrefixWithoutFunctionDeclarations(t *testing.T) {
 	}
 	if cfg := llm.request.Config; cfg.ToolConfig == nil || cfg.ToolConfig.FunctionCallingConfig.Mode != genai.FunctionCallingConfigModeNone {
 		t.Fatal("fork must disable tool choice even with hosted tools only")
+	}
+}
+
+func TestGenAIv182MultimodalMetadataPreservedInSummarizer(t *testing.T) {
+	startPage, endPage, sheetIdx := int32(1), int32(3), int32(2)
+	docMeta := &genai.DocumentMetadata{StartPage: &startPage, EndPage: &endPage}
+	sheetMeta := &genai.SpreadsheetMetadata{VisibleCells: "A1:D10", SheetIndex: &sheetIdx}
+	audioMeta := &genai.AudioMetadata{StartOffset: 2 * time.Second, EndOffset: 10 * time.Second}
+	imgMeta := &genai.ImageMetadata{ReferenceType: genai.ImageReferenceType("STYLE")}
+
+	cases := []struct {
+		name string
+		part *genai.Part
+	}{
+		{"document with inline data", &genai.Part{InlineData: &genai.Blob{MIMEType: "application/pdf", Data: []byte("pdf")}, DocumentMetadata: docMeta}},
+		{"document metadata only", &genai.Part{DocumentMetadata: docMeta}},
+		{"spreadsheet with inline data", &genai.Part{InlineData: &genai.Blob{MIMEType: "text/csv", Data: []byte("a,b")}, SpreadsheetMetadata: sheetMeta}},
+		{"spreadsheet metadata only", &genai.Part{SpreadsheetMetadata: sheetMeta}},
+		{"audio with inline data", &genai.Part{InlineData: &genai.Blob{MIMEType: "audio/wav", Data: []byte("wav")}, AudioMetadata: audioMeta}},
+		{"audio metadata only", &genai.Part{AudioMetadata: audioMeta}},
+		{"image with inline data", &genai.Part{InlineData: &genai.Blob{MIMEType: "image/png", Data: []byte("png")}, ImageMetadata: imgMeta}},
+		{"image metadata only", &genai.Part{ImageMetadata: imgMeta}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			llm := &recordingModel{responses: []*model.LLMResponse{{Content: genai.NewContentFromText("handoff", genai.RoleModel)}}}
+			s := newTestSummarizer(t, Config{Model: llm})
+			ev := eventWithParts("user", tc.part)
+			if _, err := s.SummarizeEvents(t.Context(), []*session.Event{ev}); err != nil {
+				t.Fatalf("SummarizeEvents failed: %v", err)
+			}
+			if len(llm.request.Contents) != 2 || len(llm.request.Contents[0].Parts) != 1 {
+				t.Fatalf("unexpected contents: %+v", llm.request.Contents)
+			}
+			got := llm.request.Contents[0].Parts[0]
+			if tc.part.DocumentMetadata != nil && got.DocumentMetadata == nil {
+				t.Fatal("DocumentMetadata lost")
+			}
+			if tc.part.SpreadsheetMetadata != nil && got.SpreadsheetMetadata == nil {
+				t.Fatal("SpreadsheetMetadata lost")
+			}
+			if tc.part.AudioMetadata != nil && got.AudioMetadata == nil {
+				t.Fatal("AudioMetadata lost")
+			}
+			if tc.part.ImageMetadata != nil && got.ImageMetadata == nil {
+				t.Fatal("ImageMetadata lost")
+			}
+		})
 	}
 }

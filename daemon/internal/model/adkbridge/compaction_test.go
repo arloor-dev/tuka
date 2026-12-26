@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -155,11 +156,19 @@ func TestCacheGuardCompactionBetweenTurns(t *testing.T) {
 	}
 }
 
+// ADK retains the first global tracer delegate. Reuse its provider across
+// -count runs, but register a fresh recorder for each test.
+var compactionTracer = sync.OnceValue(func() *sdktrace.TracerProvider {
+	provider := sdktrace.NewTracerProvider()
+	otel.SetTracerProvider(provider)
+	return provider
+})
+
 func TestRunnerCompactionUsesOutgoingPromptNotHistoricalUsage(t *testing.T) {
+	provider := compactionTracer()
 	recorder := tracetest.NewSpanRecorder()
-	previous := otel.GetTracerProvider()
-	otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder)))
-	t.Cleanup(func() { otel.SetTracerProvider(previous) })
+	provider.RegisterSpanProcessor(recorder)
+	t.Cleanup(func() { provider.UnregisterSpanProcessor(recorder) })
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "AGENTS.md"), []byte("workspace sentinel"), 0600); err != nil {
 		t.Fatal(err)
@@ -1161,4 +1170,359 @@ func TestWorkerExplicitThinkingOverridesCatalogPreference(t *testing.T) {
 			t.Errorf("%s explicit=%v got %s, want %s", tc.level, tc.explicit, got, tc.want)
 		}
 	}
+}
+
+func TestF2ThresholdBoundaries(t *testing.T) {
+	measureOutgoing := func(t *testing.T, bill int32) int {
+		t.Helper()
+		ctx := t.Context()
+		backend := &recordingBackend{events: []tukamodel.StreamEvent{
+			{Type: tukamodel.EventTextStart},
+			{Type: tukamodel.EventTextDelta, Delta: "ok"},
+			{Type: tukamodel.EventResponseDone, Finish: &tukamodel.Finish{Reason: "stop"}},
+		}}
+		b := &Bridge{Backend: backend, DefaultModel: "fixture", ContextEstimator: &contextusage.Estimator{}, CompactionThreshold: 0}
+		root, err := agentapp.New(agentapp.Config{Name: "agent", Model: b, Instruction: "sys"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		store := session.InMemoryService()
+		c, err := store.Create(ctx, &session.CreateRequest{AppName: "app", UserID: "u", SessionID: "s"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, ev := range []*session.Event{
+			{ID: "u1", InvocationID: "t1", Author: "user", LLMResponse: adkmodel.LLMResponse{Content: genai.NewContentFromText(strings.Repeat("history ", 40), genai.RoleUser)}},
+			{ID: "a1", InvocationID: "t1", Author: "agent", LLMResponse: adkmodel.LLMResponse{Content: genai.NewContentFromText("answer", genai.RoleModel), UsageMetadata: &genai.GenerateContentResponseUsageMetadata{PromptTokenCount: bill}}},
+		} {
+			ev.Timestamp = time.Unix(int64(i+1), 0)
+			if err := store.AppendEvent(ctx, c.Session, ev); err != nil {
+				t.Fatal(err)
+			}
+		}
+		run, err := runner.New(runner.Config{AppName: "app", Agent: root, SessionService: store})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, err := range run.Run(ctx, "u", "s", genai.NewContentFromText("now", genai.RoleUser), agent.RunConfig{}) {
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		est, err := b.measure(ctx, backend.request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if est.BudgetUsed() <= 0 {
+			t.Fatal("failed to measure outgoing budget")
+		}
+		return est.BudgetUsed()
+	}
+
+	budget := measureOutgoing(t, 200_000)
+	for _, tc := range []struct {
+		name      string
+		threshold int
+		bill      int32
+		wantCalls int
+	}{
+		{"disabled threshold", 0, 200_000, 0},
+		{"T-1 triggers (budget > T)", budget - 1, 10, 1},
+		{"T triggers (budget == T)", budget, 10, 1},
+		{"T+1 skips (budget < T)", budget + 1, 200_000, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			backend := &recordingBackend{events: []tukamodel.StreamEvent{
+				{Type: tukamodel.EventTextStart},
+				{Type: tukamodel.EventTextDelta, Delta: "ok"},
+				{Type: tukamodel.EventResponseDone, Finish: &tukamodel.Finish{Reason: "stop"}},
+			}}
+			b := &Bridge{Backend: backend, DefaultModel: "fixture", ContextEstimator: &contextusage.Estimator{}, CompactionThreshold: tc.threshold}
+			root, err := agentapp.New(agentapp.Config{Name: "agent", Model: b, Instruction: "sys"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			store := session.InMemoryService()
+			c, err := store.Create(ctx, &session.CreateRequest{AppName: "app", UserID: "u", SessionID: "s"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i, ev := range []*session.Event{
+				{ID: "u1", InvocationID: "t1", Author: "user", LLMResponse: adkmodel.LLMResponse{Content: genai.NewContentFromText(strings.Repeat("history ", 40), genai.RoleUser)}},
+				{ID: "a1", InvocationID: "t1", Author: "agent", LLMResponse: adkmodel.LLMResponse{Content: genai.NewContentFromText("answer", genai.RoleModel), UsageMetadata: &genai.GenerateContentResponseUsageMetadata{PromptTokenCount: tc.bill}}},
+			} {
+				ev.Timestamp = time.Unix(int64(i+1), 0)
+				if err := store.AppendEvent(ctx, c.Session, ev); err != nil {
+					t.Fatal(err)
+				}
+			}
+			sum := &recordingSummarizer{}
+			cfg := runner.Config{AppName: "app", Agent: root, SessionService: store}
+			if tc.threshold > 0 {
+				cfg.Compaction = compactionbridge.RunnerConfig(&compaction.Config{TokenThreshold: tc.threshold, Summarizer: sum})
+			}
+			run, err := runner.New(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, err := range run.Run(ctx, "u", "s", genai.NewContentFromText("now", genai.RoleUser), agent.RunConfig{}) {
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if sum.calls != tc.wantCalls {
+				t.Fatalf("%s (budget=%d T=%d bill=%d): summary calls=%d, want %d", tc.name, budget, tc.threshold, tc.bill, sum.calls, tc.wantCalls)
+			}
+		})
+	}
+}
+
+func TestF7PostWriteCallbackFailureDoesNotDuplicateCheckpoint(t *testing.T) {
+	ctx := t.Context()
+	backend := &recordingBackend{events: []tukamodel.StreamEvent{
+		{Type: tukamodel.EventTextStart},
+		{Type: tukamodel.EventTextDelta, Delta: "ok"},
+		{Type: tukamodel.EventResponseDone, Finish: &tukamodel.Finish{Reason: "stop"}},
+	}}
+	cbCalls := 0
+	b := &Bridge{
+		Backend:             backend,
+		DefaultModel:        "fixture",
+		ContextEstimator:    &contextusage.Estimator{},
+		CompactionThreshold: 100,
+		AfterCompaction: func(agent.InvocationContext, *adkmodel.LLMRequest) error {
+			cbCalls++
+			return errors.New("refresh boom")
+		},
+	}
+	root, err := agentapp.New(agentapp.Config{Name: "agent", Model: b, Instruction: "sys"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := session.InMemoryService()
+	c, err := store.Create(ctx, &session.CreateRequest{AppName: "app", UserID: "u", SessionID: "s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, ev := range []*session.Event{
+		{ID: "u1", InvocationID: "t1", Author: "user", LLMResponse: adkmodel.LLMResponse{Content: genai.NewContentFromText(strings.Repeat("payload ", 80), genai.RoleUser)}},
+		{ID: "a1", InvocationID: "t1", Author: "agent", LLMResponse: adkmodel.LLMResponse{Content: genai.NewContentFromText("answer", genai.RoleModel)}},
+	} {
+		ev.Timestamp = time.Unix(int64(i+1), 0)
+		if err := store.AppendEvent(ctx, c.Session, ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sum := &recordingSummarizer{}
+	run, err := runner.New(runner.Config{
+		AppName: "app", Agent: root, SessionService: store,
+		Compaction: compactionbridge.RunnerConfig(&compaction.Config{TokenThreshold: 100, Summarizer: sum}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotErr error
+	for _, err := range run.Run(ctx, "u", "s", genai.NewContentFromText("now", genai.RoleUser), agent.RunConfig{}) {
+		if err != nil {
+			gotErr = err
+		}
+	}
+	if gotErr == nil || !strings.Contains(gotErr.Error(), "refresh boom") || cbCalls != 1 || sum.calls != 1 {
+		t.Fatalf("expected post-write callback error once: err=%v cb=%d sum=%d", gotErr, cbCalls, sum.calls)
+	}
+	// Reload confirms the checkpoint was persisted once (not rolled back, not duplicated).
+	stored, err := store.Get(ctx, &session.GetRequest{AppName: "app", UserID: "u", SessionID: "s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkpoints := 0
+	for ev := range stored.Session.Events().All() {
+		if ev.Actions.Compaction != nil {
+			checkpoints++
+		}
+	}
+	if checkpoints != 1 {
+		t.Fatalf("persisted checkpoints = %d, want 1", checkpoints)
+	}
+}
+
+func TestCrossPathCompactionFlows(t *testing.T) {
+	newRunner := func(t *testing.T, store session.Service, threshold int, sum compaction.Summarizer, backend *recordingBackend) *runner.Runner {
+		t.Helper()
+		b := &Bridge{Backend: backend, DefaultModel: "fixture", ContextEstimator: &contextusage.Estimator{}, CompactionThreshold: threshold}
+		root, err := agentapp.New(agentapp.Config{Name: "agent", Model: b, Instruction: "sys"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		run, err := runner.New(runner.Config{
+			AppName: "app", Agent: root, SessionService: store,
+			Compaction: compactionbridge.RunnerConfig(&compaction.Config{TokenThreshold: threshold, Summarizer: sum}),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return run
+	}
+	reply := []tukamodel.StreamEvent{
+		{Type: tukamodel.EventTextStart},
+		{Type: tukamodel.EventTextDelta, Delta: "ok"},
+		{Type: tukamodel.EventResponseDone, Finish: &tukamodel.Finish{Reason: "stop"}},
+	}
+
+	t.Run("foreground then manual then continue", func(t *testing.T) {
+		ctx := t.Context()
+		db, store := openCompatSQLite(t, filepath.Join(t.TempDir(), "s.db"))
+		defer db.Close()
+		c, err := store.Create(ctx, &session.CreateRequest{AppName: "app", UserID: "u", SessionID: "s"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.AppendEvent(ctx, c.Session, &session.Event{ID: "u0", InvocationID: "inv0", Author: "user", Timestamp: time.Unix(1, 0), LLMResponse: adkmodel.LLMResponse{Content: genai.NewContentFromText(strings.Repeat("big ", 120), genai.RoleUser)}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.AppendEvent(ctx, c.Session, &session.Event{ID: "a0", InvocationID: "inv0", Author: "agent", Timestamp: time.Unix(2, 0), LLMResponse: adkmodel.LLMResponse{Content: genai.NewContentFromText("old", genai.RoleModel)}}); err != nil {
+			t.Fatal(err)
+		}
+
+		backend := &recordingBackend{events: reply}
+		sum := &recordingSummarizer{}
+		run := newRunner(t, store, 100, sum, backend)
+		for _, err := range run.Run(ctx, "u", "s", genai.NewContentFromText("turn1", genai.RoleUser), agent.RunConfig{}) {
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if sum.calls != 1 {
+			t.Fatalf("foreground calls=%d want 1", sum.calls)
+		}
+		stored, err := store.Get(ctx, &session.GetRequest{AppName: "app", UserID: "u", SessionID: "s"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		manual := contextcompact.NewManualCompactor(contextcompact.ManualCompactorConfig{
+			Sessions: store,
+			ResolveModel: func(context.Context, session.Session) (contextcompact.IdleModelTarget, bool) {
+				return contextcompact.IdleModelTarget{Summarizer: sum}, true
+			},
+		})
+		plan, err := manual.Prepare(ctx, stored.Session)
+		if err != nil {
+			t.Fatalf("manual prepare: %v", err)
+		}
+		if res := manual.Execute(ctx, plan); !res.Compacted {
+			t.Fatalf("manual execute: %+v", res)
+		}
+		// Continue with high threshold (no extra compaction).
+		run2 := newRunner(t, store, 100_000, sum, backend)
+		for _, err := range run2.Run(ctx, "u", "s", genai.NewContentFromText("turn2", genai.RoleUser), agent.RunConfig{}) {
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if sum.calls != 2 {
+			t.Fatalf("total summary calls=%d want 2", sum.calls)
+		}
+		if !slices.ContainsFunc(backend.request.Messages, func(m tukamodel.Message) bool { return strings.Contains(m.Content, "compacted history") }) {
+			t.Fatal("resumed request missing summary")
+		}
+	})
+
+	t.Run("idle then restart then foreground", func(t *testing.T) {
+		ctx := t.Context()
+		dbPath := filepath.Join(t.TempDir(), "s.db")
+		db1, store1 := openCompatSQLite(t, dbPath)
+		c, err := store1.Create(ctx, &session.CreateRequest{AppName: "app", UserID: "u", SessionID: "s"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store1.AppendEvent(ctx, c.Session, &session.Event{ID: "u0", InvocationID: "inv0", Author: "user", Timestamp: time.Unix(1, 0), LLMResponse: adkmodel.LLMResponse{Content: genai.NewContentFromText(strings.Repeat("big ", 120), genai.RoleUser)}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store1.AppendEvent(ctx, c.Session, &session.Event{ID: "a0", InvocationID: "inv0", Author: "agent", Timestamp: time.Unix(2, 0), LLMResponse: adkmodel.LLMResponse{Content: genai.NewContentFromText("old", genai.RoleModel)}}); err != nil {
+			t.Fatal(err)
+		}
+		stored, err := store1.Get(ctx, &session.GetRequest{AppName: "app", UserID: "u", SessionID: "s"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sum := &recordingSummarizer{}
+		if res := compactionbridge.CompactIdle(ctx, compactionbridge.IdleOptions{Sessions: store1, Session: stored.Session, Summarizer: sum}); !res.Compacted {
+			t.Fatalf("idle compact failed: %+v", res)
+		}
+		if err := db1.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Reopen DB (simulating restart) and trigger foreground compaction after new turn.
+		db2, store2 := openCompatSQLite(t, dbPath)
+		defer db2.Close()
+		backend := &recordingBackend{events: reply}
+		resume := newRunner(t, store2, 100_000, sum, backend)
+		for _, err := range resume.Run(ctx, "u", "s", genai.NewContentFromText(strings.Repeat("resumed ", 120), genai.RoleUser), agent.RunConfig{}) {
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if sum.calls != 1 || !slices.ContainsFunc(backend.request.Messages, func(m tukamodel.Message) bool { return strings.Contains(m.Content, "compacted history") }) {
+			t.Fatal("restarted request did not reuse the idle checkpoint")
+		}
+		run := newRunner(t, store2, 100, sum, backend)
+		for _, err := range run.Run(ctx, "u", "s", genai.NewContentFromText(strings.Repeat("new ", 120), genai.RoleUser), agent.RunConfig{}) {
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		// The completed turn since restart is now eligible for foreground compaction.
+		if sum.calls != 2 {
+			t.Fatalf("unexpected summary calls after restart: %d", sum.calls)
+		}
+		if !slices.ContainsFunc(backend.request.Messages, func(m tukamodel.Message) bool { return strings.Contains(m.Content, "compacted history") }) {
+			t.Fatal("restarted foreground request missing idle summary")
+		}
+	})
+
+	t.Run("manual cancel then continue", func(t *testing.T) {
+		ctx := t.Context()
+		db, store := openCompatSQLite(t, filepath.Join(t.TempDir(), "s.db"))
+		defer db.Close()
+		c, err := store.Create(ctx, &session.CreateRequest{AppName: "app", UserID: "u", SessionID: "s"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.AppendEvent(ctx, c.Session, &session.Event{ID: "u0", InvocationID: "inv0", Author: "user", Timestamp: time.Unix(1, 0), LLMResponse: adkmodel.LLMResponse{Content: genai.NewContentFromText("keep-me", genai.RoleUser)}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.AppendEvent(ctx, c.Session, &session.Event{ID: "a0", InvocationID: "inv0", Author: "agent", Timestamp: time.Unix(2, 0), LLMResponse: adkmodel.LLMResponse{Content: genai.NewContentFromText("old-reply", genai.RoleModel)}}); err != nil {
+			t.Fatal(err)
+		}
+		cctx, cancel := context.WithCancel(ctx)
+		cancel()
+		sum := &recordingSummarizer{}
+		manual := contextcompact.NewManualCompactor(contextcompact.ManualCompactorConfig{
+			Sessions: store,
+			ResolveModel: func(context.Context, session.Session) (contextcompact.IdleModelTarget, bool) {
+				return contextcompact.IdleModelTarget{Summarizer: sum}, true
+			},
+		})
+		stored, _ := store.Get(ctx, &session.GetRequest{AppName: "app", UserID: "u", SessionID: "s"})
+		plan, err := manual.Prepare(ctx, stored.Session)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res := manual.Execute(cctx, plan)
+		if res.Compacted || !errors.Is(res.Err, context.Canceled) {
+			t.Fatalf("expected canceled manual compaction, got %+v", res)
+		}
+		backend := &recordingBackend{events: reply}
+		run := newRunner(t, store, 100_000, sum, backend)
+		for _, err := range run.Run(ctx, "u", "s", genai.NewContentFromText("continue", genai.RoleUser), agent.RunConfig{}) {
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if !slices.ContainsFunc(backend.request.Messages, func(m tukamodel.Message) bool { return strings.Contains(m.Content, "keep-me") }) {
+			t.Fatal("canceled manual compaction dropped original history")
+		}
+	})
 }
