@@ -6,6 +6,7 @@ import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertSame
 import org.junit.Test
 
 /**
@@ -28,6 +29,25 @@ class AgentEventMergeTest {
         reset = reset,
         parts = parts,
     )
+
+    @Test fun verifiedTailSharesHistoryWithoutChangingDuplicateOrResetHandling() {
+        val previous = assistantEvent("old", "past", parts = listOf(AgentPart("text", "history")))
+        val delta = assistantEvent("event", "response", partial = true, parts = listOf(AgentPart("text", "x")))
+        val initial = listOf(previous, delta)
+        val first = mergeIncomingEvent(initial, delta) as StreamingEvents
+        val second = mergeIncomingEvent(first, delta) as StreamingEvents
+        assertSame(first.history, second.history)
+        assertEquals("x", initial.last().text)
+        assertEquals("xx", first.last().text)
+        assertEquals("xxx", second.last().text)
+        assertSame(second, mergeIncomingEvent(second, delta.copy(id = "old")))
+        assertEquals(listOf(previous), mergeIncomingEvent(second, delta.copy(reset = true)))
+        val other = delta.copy(id = "another", invocationId = "different")
+        assertEquals(second.toList() + other, mergeIncomingEvent(second, other))
+        val completed = mergeIncomingEvent(second, delta.copy(partial = false))
+        assertFalse(completed.last().partial)
+        assertEquals("x", completed.last().text)
+    }
 
     @Test
     fun `partial deltas with same response id accumulate text`() {

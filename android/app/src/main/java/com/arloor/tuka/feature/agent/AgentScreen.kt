@@ -141,6 +141,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -1310,11 +1311,23 @@ internal fun AgentChatContent(
     val markdownCache = remember(markdownRenderer, conversationKey, uiState.activeTarget.id) {
         ChatMarkdownCache(markdownRenderer)
     }
+    DisposableEffect(markdownCache, context.applicationContext) {
+        val app = context.applicationContext
+        val callbacks = object : android.content.ComponentCallbacks2 {
+            override fun onConfigurationChanged(newConfig: android.content.res.Configuration) = Unit
+            override fun onLowMemory() = markdownCache.trim()
+            override fun onTrimMemory(level: Int) {
+                if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) markdownCache.trim()
+            }
+        }
+        app.registerComponentCallbacks(callbacks)
+        onDispose { app.unregisterComponentCallbacks(callbacks) }
+    }
     val events = uiState.events
     val partial = events.lastOrNull()?.takeIf { it.partial && !it.isUser }
     // Compare the prefix once per delta, not once for every downstream remember.
     val stableEvents = if (partial == null) events else {
-        val prefix = events.subList(0, events.lastIndex)
+        val prefix = (events as? StreamingEvents)?.history ?: events.subList(0, events.lastIndex)
         remember(prefix) { prefix }
     }
     // Text/thinking deltas cannot affect tool matching unless they shift a tool's
@@ -1368,15 +1381,26 @@ internal fun AgentChatContent(
             focusComposer = false
         }
     }
-    val blockCounts = rememberChatBlockCounts(stableEvents, markdownCache)
-    val timelineItems = rememberChatRows(events, stableEvents, toolExecutions, uiState.running, blockCounts.orEmpty())
-    // A late block index can insert thousands of rows before the viewport, beyond
-    // LazyColumn's nearby-key lookup window. Keep the visible message anchored.
-    DisposableEffect(markdownCache, blockCounts) {
-        if (restoredConversationKey == conversationKey && !followOutput && !blockCounts.isNullOrEmpty()) {
+    val window = remember(markdownCache) { ChatWindow() }
+    val timelineItems = rememberChatRows(events, stableEvents, toolExecutions, uiState.running, window.layouts)
+    val saved = conversationScrollPositions[conversationKey]
+    val initialEvent = remember(conversationKey, stableEvents, uiState.running) {
+        when {
+            saved != null && !saved.followOutput -> saved.eventIndex.coerceIn(0, stableEvents.size)
+            uiState.running -> stableEvents.size
+            else -> lastUserEventIndex(stableEvents) ?: stableEvents.size
+        }
+    }
+    val restored = restoredConversationKey == conversationKey
+    IndexVisibleReplies(window, stableEvents, timelineItems, listState, markdownCache, initialEvent, restored)
+    val indexing = !window.ready && stableEvents.isNotEmpty()
+    // LazyColumn normally preserves the visible key automatically. Don't cancel a
+    // fling with requestScrollToItem while prefetch inserts rows above the viewport.
+    DisposableEffect(window, window.layouts) {
+        if (restoredConversationKey == conversationKey && !followOutput && !listState.isScrollInProgress) {
             val first = listState.firstVisibleItemIndex
-            val key = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == first }?.key
-            val newIndex = timelineItems.indexOfFirst { it.key == key }
+            val anchor = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == first }?.key
+            val newIndex = timelineItems.indexOfFirst { it.key == anchor }
             if (newIndex >= 0 && newIndex != first) {
                 listState.requestScrollToItem(newIndex, listState.firstVisibleItemScrollOffset)
             }
@@ -1397,11 +1421,14 @@ internal fun AgentChatContent(
     }
 
     // 切走会话时保存其可见位置；再次打开时它比默认锚点拥有更高优先级。
+    val sessionRows = key(conversationKey) { rememberUpdatedState(timelineItems) }
     DisposableEffect(conversationKey, listState) {
         onDispose {
             if (restoredConversationKey == conversationKey && listState.layoutInfo.totalItemsCount > 0) {
+                val row = sessionRows.value.getOrNull(listState.firstVisibleItemIndex)
                 conversationScrollPositions[conversationKey] = ConversationScrollPosition(
-                    index = listState.firstVisibleItemIndex,
+                    key = row?.key,
+                    eventIndex = row?.eventIndex ?: Int.MAX_VALUE,
                     offset = listState.firstVisibleItemScrollOffset,
                     followOutput = !listState.canScrollForward,
                 )
@@ -1415,7 +1442,7 @@ internal fun AgentChatContent(
         conversationKey,
         uiState.conversationLoading,
         timelineItems.isEmpty(),
-        blockCounts == null,
+        indexing,
         uiState.running,
     ) {
         if (restoredConversationKey != conversationKey) {
@@ -1424,7 +1451,7 @@ internal fun AgentChatContent(
         }
         if (
             restoredConversationKey == conversationKey ||
-            uiState.conversationLoading ||
+            uiState.conversationLoading || indexing ||
             timelineItems.isEmpty()
         ) {
             return@LaunchedEffect
@@ -1432,11 +1459,14 @@ internal fun AgentChatContent(
 
         val savedPosition = conversationScrollPositions[conversationKey]
         if (savedPosition != null) {
-            if (blockCounts == null) return@LaunchedEffect
             val lastItemIndex = timelineItems.size + if (uiState.running && uiState.events.none { it.partial }) 1 else 0
             followOutput = savedPosition.followOutput
             listState.requestScrollToItem(
-                index = savedPosition.index.coerceIn(0, lastItemIndex),
+                index = if (savedPosition.followOutput) lastItemIndex else {
+                    timelineItems.indexOfFirst { it.key == savedPosition.key }.takeIf { it >= 0 }
+                        ?: timelineItems.indexOfFirst { it.eventIndex >= savedPosition.eventIndex }.takeIf { it >= 0 }
+                        ?: lastItemIndex
+                },
                 // 偏移是单个 item 内部的像素，不可能接近 Int.MAX_VALUE。历史快照若带上
                 // 这个哨兵值，下一次拖动会在 LazyList 测量里溢出成负数并闪退。
                 scrollOffset = savedPosition.offset.coerceIn(0, 1_000_000),
@@ -1485,8 +1515,8 @@ internal fun AgentChatContent(
     // 不能传 Int.MAX_VALUE。该值会原样记进 firstVisibleItemScrollOffset，手指再向上
     // 拖动时 offset - (-delta) 溢出成负数，LazyListMeasure 的 require 直接闪退。
     val showTyping = uiState.running && uiState.events.none { it.partial }
-    LaunchedEffect(timelineItems.size, uiState.events.lastOrNull(), followOutput, uiState.conversationLoading, showTyping) {
-        if (followOutput && timelineItems.isNotEmpty()) {
+    LaunchedEffect(timelineItems.size, uiState.events.lastOrNull(), followOutput, uiState.conversationLoading, showTyping, restored) {
+        if (restored && followOutput && timelineItems.isNotEmpty()) {
             val anchorIndex = timelineItems.size + (if (showTyping) 1 else 0)
             listState.requestScrollToItem(anchorIndex)
         }
@@ -1675,13 +1705,13 @@ internal fun AgentChatContent(
         }
 
         Box(modifier = Modifier.weight(1f)) {
-            val showScrollToBottom by remember {
+            val showScrollToBottom by remember(uiState.events.isNotEmpty()) {
                 derivedStateOf {
                     uiState.events.isNotEmpty() && !followOutput && listState.canScrollForward
                 }
             }
             when {
-                uiState.conversationLoading -> {
+                uiState.conversationLoading || indexing -> {
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
@@ -1733,6 +1763,7 @@ internal fun AgentChatContent(
                         ) { itemIndex, row ->
                             val item = row.item
                             val topPadding = when {
+                                row.insideTable -> 0.dp
                                 row.continuation -> MARKDOWN_BLOCK_SPACING
                                 itemIndex == 0 -> 0.dp
                                 item is AgentTimelineItem.UserMessage -> SpacingLg
@@ -3234,7 +3265,8 @@ private fun AgentProjectSelector(
 }
 
 private data class ConversationScrollPosition(
-    val index: Int,
+    val key: String?,
+    val eventIndex: Int,
     val offset: Int,
     val followOutput: Boolean,
 )
@@ -3750,6 +3782,8 @@ private fun AssistantMessageItem(
                     streaming = event.partial,
                     cache = cache,
                     blockRange = row?.blocks,
+                    tableRows = row?.slice?.tableRows,
+                    tableKey = if (row?.slice?.tableRows != null) "${item.key}:${row.blocks?.first}" else null,
                     onImageClick = { url, alt -> onAnswerImageOpen(ViewerImage(url, alt)) },
                 )
             }

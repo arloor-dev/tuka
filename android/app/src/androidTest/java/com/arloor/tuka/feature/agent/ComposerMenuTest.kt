@@ -79,6 +79,46 @@ class ComposerMenuTest {
         rule.onNodeWithText("问题 1").assertIsDisplayed()
     }
 
+    @Test fun slicedTableCopiesAllRowsAndRestoresTheVisibleSliceAfterSwitching() {
+        val table = "|编号|B|C|D|E|F|\n|---|---|---|---|---|---|\n" +
+            (1..100).joinToString("\n") { "|行$it|b|c|d|e|末列$it|" }
+        val conversation = AgentUiState(activeSessionId = "tables", events = (1..20).flatMap { n -> listOf(
+            AgentEvent(id = "u$n", author = "user", parts = listOf(AgentPart("text", "问题 $n"))),
+            AgentEvent(id = "a$n", parts = listOf(AgentPart("text", table))),
+        ) })
+        val state = mutableStateOf(conversation)
+        show { state.value }
+        val list = rule.onNodeWithTag("agent.timeline")
+        fun awaitText(text: String) = rule.waitUntil(10_000) {
+            rule.onAllNodesWithText(text, useUnmergedTree = true).fetchSemanticsNodes().any { it.boundsInRoot.height > 0 }
+        }
+        awaitText("问题 20")
+        rule.onNodeWithText("编号", useUnmergedTree = true).assertIsDisplayed()
+        rule.onNodeWithContentDescription("复制表格").performClick()
+        rule.runOnIdle {
+            val context = InstrumentationRegistry.getInstrumentation().targetContext
+            val clipboard = context.getSystemService(android.content.ClipboardManager::class.java)
+            val copied = clipboard.primaryClip!!.getItemAt(0).text.toString()
+            assertTrue(copied.contains("行1") && copied.contains("末列100"))
+        }
+        list.performScrollToKey("msg:a20")
+        rule.onNode(
+            SemanticsMatcher.keyIsDefined(SemanticsProperties.HorizontalScrollAxisRange) and
+                hasAnyDescendant(hasText("行1")), useUnmergedTree = true,
+        ).performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.ScrollBy) { it(3000f, 0f) }
+        rule.waitForIdle()
+        list.performScrollToKey("table:0:96:msg:a20")
+        rule.onNodeWithText("末列100", useUnmergedTree = true).assertIsDisplayed()
+        rule.onNodeWithContentDescription("复制表格").assertDoesNotExist()
+        list.performScrollToKey("table:0:48:msg:a20")
+        awaitText("末列49")
+        rule.runOnIdle { state.value = AgentUiState(activeSessionId = "other", events = conversation.events.take(1)) }
+        awaitText("问题 1")
+        rule.runOnIdle { state.value = conversation }
+        awaitText("行49")
+        rule.onNodeWithText("行49", useUnmergedTree = true).assertIsDisplayed()
+    }
+
     @Test fun restoredQuestionCanBeAnsweredWithoutAnActiveRun() {
         val target = TukaTarget(id = "fixture", name = "Fixture", baseUrl = "http://127.0.0.1", token = "")
         show(AgentUiState(targets = listOf(target), activeTarget = target, activeSessionId = "s", pendingQuestion = AgentPendingQuestion(

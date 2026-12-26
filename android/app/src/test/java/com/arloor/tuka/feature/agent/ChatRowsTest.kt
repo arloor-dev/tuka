@@ -22,7 +22,7 @@ class ChatRowsTest {
         val body = (1..17).joinToString("\n\n") { "paragraph $it" }
         val reply = AgentEvent(id = "r", parts = listOf(AgentPart("text", body)))
         val item = AgentTimelineItem.AssistantMessage("msg:r", 1, reply, null, true)
-        val counts = mapOf(body to 17)
+        val counts = mapOf(1 to IndexedReply(reply, chatSlices(List(17) { ChatBlock.Fallback("p$it") })))
         val rows = chatRows(listOf(item), counts)
         assertEquals((0..16).toList(), rows.flatMap { it.blocks!!.toList() })
         assertEquals("msg:r", rows.first().key)
@@ -31,6 +31,23 @@ class ChatRowsTest {
         assertEquals(rows.first(), rows.single { !it.continuation })
         for (event in listOf(reply.copy(partial = true), reply.copy(parts = reply.parts + reply.parts))) {
             assertEquals(null, chatRows(listOf(item.copy(event = event)), counts).single().blocks)
+        }
+    }
+
+    @Test fun tableSlicesKeepBlockOrderAndUniqueStableKeys() {
+        val table = ChatBlock.Table(MarkdownTable(listOf("a"), emptyList(), List(101) { listOf("$it") }))
+        val slices = chatSlices(listOf(ChatBlock.Fallback("intro"), table, table, ChatBlock.Fallback("end")))
+        val reply = AgentEvent(id = "r", parts = listOf(AgentPart("text", "tables")))
+        val item = AgentTimelineItem.AssistantMessage("msg:r", 1, reply, null, true)
+        val rows = chatRows(listOf(item), mapOf(1 to IndexedReply(reply, slices)))
+        assertEquals(rows.size, rows.distinctBy { it.key }.size)
+        assertEquals(rows.last(), rows.single { it.last })
+        assertEquals(0..0, rows.first().blocks)
+        assertEquals(3..3, rows.last().blocks)
+        for (block in 1..2) {
+            val parts = slices.filter { it.blocks.first == block }
+            assertEquals((0..100).toList(), parts.flatMap { it.tableRows!!.toList() })
+            assertTrue(parts.all { it.tableRows!!.count() <= 24 })
         }
     }
 

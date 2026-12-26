@@ -3336,12 +3336,52 @@ private fun completeResponseEvent(current: AgentEvent, incoming: AgentEvent): Ag
     return normalizeCompletedEvent(incoming.copy(id = current.id, parts = parts))
 }
 
+// After a full duplicate/response lookup has verified the tail, subsequent deltas
+// with the same identity share an immutable prefix. Never chain list wrappers.
+internal class StreamingEvents(
+    val history: List<AgentEvent>,
+    private val tail: AgentEvent,
+    private val checkedId: String?,
+    private val checkedInvocation: String?,
+) : AbstractList<AgentEvent>(), RandomAccess {
+    override val size = history.size + 1
+    override fun get(index: Int) = if (index == history.size) tail else history[index]
+
+    fun appendDelta(delta: AgentEvent): StreamingEvents? {
+        if (delta.id != checkedId || delta.invocationId != checkedInvocation || !sameResponse(tail, delta)) return null
+        return StreamingEvents(history, mergePartial(tail, delta), checkedId, checkedInvocation)
+    }
+}
+
+private fun mergePartial(current: AgentEvent, incoming: AgentEvent): AgentEvent {
+    val old = current.parts.singleOrNull()
+    val delta = incoming.parts.singleOrNull()
+    val parts = if (old?.isText == true && delta?.isText == true && delta.callId == null && !delta.text.isNullOrEmpty()) {
+        val body = old.text.orEmpty()
+        listOf(AgentPart(type = "text", text = buildString(body.length + delta.text.length) {
+            append(body)
+            append(delta.text)
+        }))
+    } else mergeParts(current.parts, incoming.parts)
+    return current.copy(
+        parts = parts,
+        partial = true,
+        timestamp = incoming.timestamp ?: current.timestamp,
+        usage = incoming.usage ?: current.usage,
+        error = incoming.error ?: current.error,
+        local = false,
+    )
+}
+
 internal fun mergeIncomingEvent(
     currentEvents: List<AgentEvent>,
     incoming: AgentEvent,
 ): List<AgentEvent> {
     if (incoming.reset) {
         return currentEvents.filterNot { it.partial && sameResponse(it, incoming) }
+    }
+    if (incoming.partial && currentEvents is StreamingEvents) {
+        currentEvents.appendDelta(incoming)?.let { return it }
     }
     val duplicateIndex = currentEvents.indexOfFirst {
         it.id != null && it.id == incoming.id &&
@@ -3388,17 +3428,10 @@ internal fun mergeIncomingEvent(
     if (responseIndex >= 0) {
         val current = currentEvents[responseIndex]
         if (!current.partial && incoming.partial) return currentEvents
-        val merged = if (incoming.partial) {
-            current.copy(
-                parts = mergeParts(current.parts, incoming.parts),
-                partial = true,
-                timestamp = incoming.timestamp ?: current.timestamp,
-                usage = incoming.usage ?: current.usage,
-                error = incoming.error ?: current.error,
-                local = false,
-            )
-        } else {
-            completeResponseEvent(current, incoming)
+        val merged = if (incoming.partial) mergePartial(current, incoming) else completeResponseEvent(current, incoming)
+        if (incoming.partial && responseIndex == currentEvents.lastIndex) {
+            val history = (currentEvents as? StreamingEvents)?.history ?: currentEvents.subList(0, responseIndex)
+            return StreamingEvents(history, merged, incoming.id, incoming.invocationId)
         }
         return currentEvents.toMutableList().also { it[responseIndex] = merged }
     }

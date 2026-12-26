@@ -1,5 +1,6 @@
 package com.arloor.tuka.feature.agent
 
+import androidx.compose.foundation.ScrollState
 import io.noties.markwon.Markwon
 import java.lang.ref.WeakReference
 
@@ -36,6 +37,16 @@ internal class ChatMarkdownCache(private val renderer: Markwon) {
     // of three blocks. Visible rows hold the list; release it once they leave.
     @Volatile private var oversized: Pair<String, WeakReference<List<ChatBlock>>>? = null
 
+    // All vertical slices of one table must pan together. Keep scroll positions
+    // independent of AST eviction, but never retain an unbounded number of them.
+    private val tableScrolls = android.util.LruCache<String, ScrollState>(24)
+    fun tableScroll(key: String): ScrollState = tableScrolls.get(key) ?: ScrollState(0).also { tableScrolls.put(key, it) }
+
+    fun trim() {
+        entries.evictAll()
+        oversized = null
+    }
+
     fun blocks(markdown: String): List<ChatBlock> {
         entries.get(markdown)?.let { return it }
         oversized?.takeIf { it.first == markdown }?.second?.get()?.let { return it }
@@ -58,3 +69,36 @@ internal fun isLiteralCell(text: String): Boolean {
 }
 
 private val orderedMarker = Regex("^\\d{1,9}[.)](?:\\s|$)")
+
+// A blank line is only a safe checkpoint for independent top-level paragraphs.
+// Leave lists, fences, tables, HTML and reference-bearing text to the full parser:
+// later input can change their meaning. The completed event always parses normally.
+internal class StreamingMarkdown(private val renderer: Markwon) {
+    private var prefix = ""
+    private val stable = mutableListOf<ChatBlock>()
+
+    fun update(source: String): List<ChatBlock> {
+        if (!source.startsWith(prefix)) {
+            stable.clear()
+            prefix = ""
+        }
+        var start = prefix.length
+        while (true) {
+            val end = source.indexOf("\n\n", start)
+            if (end <= start) break
+            val line = source.substring(start, end)
+            if (line.any { it in "\n\r[<|" } || line.first().isWhitespace()) break
+            // A single-line paragraph/heading cannot absorb a subsequent block
+            // after a blank line. Test the AST rather than guessing list markers.
+            val parsed = parseChatBlocks(line, renderer, streaming = true).singleOrNull() as? ChatBlock.Body ?: break
+            val node = parsed.block.node
+            if (node !is org.commonmark.node.Paragraph && node !is org.commonmark.node.Heading) break
+            stable += parsed
+            start = end + 2
+        }
+        if (start != prefix.length) prefix = source.substring(0, start)
+        val tail = source.substring(start)
+        if (stable.isEmpty()) return parseChatBlocks(source, renderer, streaming = true)
+        return if (tail.isBlank()) stable.toList() else stable + parseChatBlocks(tail, renderer, streaming = true)
+    }
+}

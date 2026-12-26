@@ -135,16 +135,21 @@ internal fun MarkdownText(
     onImageClick: ((url: String, alt: String) -> Unit)? = null,
     cache: ChatMarkdownCache? = null,
     blockRange: IntRange? = null,
+    tableRows: IntRange? = null,
+    tableKey: String? = null,
 ) {
+    val incremental = if (streaming) remember(renderer) { StreamingMarkdown(renderer) } else null
     val blocks = remember(renderer, cache, markdown, streaming) {
-        if (cache != null && !streaming) cache.blocks(markdown)
-        else parseChatBlocks(markdown, renderer, streaming)
+        incremental?.update(markdown) ?: cache?.blocks(markdown) ?: parseChatBlocks(markdown, renderer, false)
     }
     val range = blockRange ?: blocks.indices
     @Composable
     fun Content(block: ChatBlock, layout: Modifier) {
         when (block) {
-            is ChatBlock.Table -> NativeMarkdownTable(block.table, renderer, layout)
+            is ChatBlock.Table -> NativeMarkdownTable(
+                block.table, renderer, layout, tableRows,
+                if (tableKey != null && cache != null) cache.tableScroll(tableKey) else rememberScrollState(),
+            )
             is ChatBlock.Fallback -> MarkwonText(block.source, renderer, layout)
             is ChatBlock.Body -> MarkdownNodeBlockContent(
                 block.block, renderer, activeTarget, sessionId, imageDimensions, streaming, onImageClick, layout,
@@ -477,6 +482,14 @@ private fun MarkwonNodeText(
     renderer: Markwon,
     modifier: Modifier = Modifier,
 ) {
+    val node = block.node
+    val text = node.firstChild as? org.commonmark.node.Text
+    if (node is org.commonmark.node.Paragraph && text != null && text.next == null) {
+        SelectionContainer(modifier = modifier) {
+            Text(text.literal, style = ChatBodyTextStyle, color = TextPrimary)
+        }
+        return
+    }
     val renderedMarkdown = remember(renderer, block.fingerprint) {
         renderer.render(block.node)
     }
@@ -576,19 +589,21 @@ private fun RenderedMarkwonText(
 private fun NativeMarkdownTable(
     table: MarkdownTable,
     renderer: Markwon,
-    modifier: Modifier = Modifier,
+    modifier: Modifier,
+    rowRange: IntRange?,
+    scrollState: androidx.compose.foundation.ScrollState,
 ) {
-    val scrollState = rememberScrollState()
+    val first = rowRange == null || rowRange.first == 0
+    val last = rowRange == null || rowRange.last == table.rows.lastIndex
     val clipboard = LocalClipboardManager.current
     var copied by remember(table) { mutableStateOf(false) }
     var copyFeedbackTrigger by remember(table) { mutableStateOf(0) }
     val borderColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.72f)
     val headerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f)
     val oddRowColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.035f)
-    val shape = RoundedCornerShape(8.dp)
-    val clipboardText = remember(table) {
-        table.toMarkdownClipboardText()
-    }
+    val top = if (first) 8.dp else 0.dp
+    val bottom = if (last) 8.dp else 0.dp
+    val shape = RoundedCornerShape(top, top, bottom, bottom)
 
     LaunchedEffect(copyFeedbackTrigger) {
         if (copyFeedbackTrigger > 0) {
@@ -615,7 +630,7 @@ private fun NativeMarkdownTable(
             ) {
                 SelectionContainer {
                     Column(modifier = Modifier.width(tableWidth)) {
-                        NativeMarkdownTableRow(
+                        if (first) NativeMarkdownTableRow(
                             cells = table.header,
                             alignments = table.alignments,
                             columnWidth = columnWidth,
@@ -624,7 +639,8 @@ private fun NativeMarkdownTable(
                             borderColor = borderColor,
                             trailingContentPadding = TABLE_COPY_BUTTON_SPACE,
                         )
-                        table.rows.forEachIndexed { rowIndex, cells ->
+                        for (rowIndex in rowRange ?: table.rows.indices) {
+                            val cells = table.rows[rowIndex]
                             key(rowIndex) {
                                 NativeMarkdownTableRow(
                                     cells = cells,
@@ -639,9 +655,9 @@ private fun NativeMarkdownTable(
                     }
                 }
             }
-            IconButton(
+            if (first) IconButton(
                 onClick = {
-                    clipboard.setText(AnnotatedString(clipboardText))
+                    clipboard.setText(AnnotatedString(table.toMarkdownClipboardText()))
                     copied = true
                     copyFeedbackTrigger += 1
                 },

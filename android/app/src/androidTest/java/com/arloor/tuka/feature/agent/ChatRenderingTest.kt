@@ -13,6 +13,7 @@ import com.arloor.tuka.ui.TukaTheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 
@@ -41,6 +42,45 @@ class ChatRenderingTest {
             val visible = cache.blocks(oversized)
             assertSame(visible, cache.blocks(oversized))
         }
+    }
+
+    @Test fun incrementalMarkdownKeepsStableParagraphsAndPreservesAmbiguousSyntax() {
+        lateinit var renderer: io.noties.markwon.Markwon
+        rule.setContent { TukaTheme { renderer = rememberMarkdownRenderer() } }
+        rule.runOnIdle {
+            val stream = StreamingMarkdown(renderer)
+            val prefix = "# Heading\n\nA **stable** paragraph\n\n"
+            val first = stream.update(prefix + "draft")
+            fun signature(blocks: List<ChatBlock>) = blocks.map {
+                if (it is ChatBlock.Body) it.block.fingerprint to it.block.images else it
+            }
+            for (source in listOf(
+                prefix + "draft continued", prefix + "- a\n\n- b", prefix + "```kt\na\n\nb\n```",
+                prefix + "| a | b |\n|---|---|\n|1|2", prefix + "[link][id]\n\n[id]: https://example.org",
+                "rewritten\n\nbody", "first\n===\n\nnext", "<div>\n\ntext", "![image](file.png)",
+            )) {
+                val actual = stream.update(source)
+                assertEquals(source, signature(parseChatBlocks(source, renderer, true)), signature(actual))
+                if (source.startsWith(prefix)) assertSame(first.first(), actual.first())
+            }
+        }
+    }
+
+    @Test fun windowIndexesOnlyNearbyHistoryAndEvictsCachedBlocksOnTrim() {
+        lateinit var cache: ChatMarkdownCache
+        rule.setContent { TukaTheme { cache = ChatMarkdownCache(rememberMarkdownRenderer()) } }
+        rule.waitForIdle()
+        val events = List(500) { AgentEvent(id = "$it", parts = listOf(AgentPart("text", "line $it\n\n".repeat(12)))) }
+        val window = ChatWindow()
+        kotlinx.coroutines.runBlocking {
+            window.index(events, 499, cache)
+            assertEquals((491..499).toSet(), window.layouts.keys)
+            window.index(events, 120, cache)
+            assertTrue(120 in window.layouts && 499 in window.layouts && 240 !in window.layouts)
+        }
+        val blocks = cache.blocks("plain")
+        cache.trim()
+        assertNotSame(blocks, cache.blocks("plain"))
     }
 
     @Test fun mixedTableKeepsPlainCellsAndWholeTableCopyAction() {
