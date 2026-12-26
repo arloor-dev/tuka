@@ -797,3 +797,37 @@ it("labels MCP calls with early results without previewing arguments", () => {
     "查看 MCP 服务"
   );
 });
+
+it("keeps coding child history separate from cancellation and applies progress before the receipt", () => {
+  assert.equal(activityToolLabel("coding_agent"), "编码任务");
+  const events: AgentEvent[] = [{
+    id: "E", invocationId: "I", author: "assistant", partial: false,
+    parts: [{ type: "tool_call", name: "coding_agent", callId: "C", args: { task: "修复" } }],
+  }];
+  const progress = new Map([["S::I::C", {
+    subagentSessionId: "child", action: "queued", usage: { totalTokens: 120 },
+    compaction: { count: 1, status: "completed" },
+  }]]);
+  const index = buildToolExecutionIndex(events, undefined, undefined, progress, "S");
+  const queued = buildSubagentExecutionView(index.byCallLocation.get("0:0")!, undefined, true);
+  assert.equal(queued.title, "编码子代理");
+  assert.equal(queued.subagentSessionId, "child");
+  assert.equal(queued.statusLabel, "排队中");
+  assert.deepEqual(queued.codingDetails, ["120 tokens", "已压缩 1 次"]);
+  assert.equal(queued.activeBackgroundTaskId, null);
+  events[0].parts.push({
+    type: "tool_result", name: "coding_agent", callId: "C",
+    result: { task_id: "task", subagent_session_id: "child", completed: false, background: true, revision: 1 },
+  });
+  const view = (history: AgentEvent[]) =>
+    buildSubagentExecutionView(buildToolExecutionIndex(history).byCallLocation.get("0:0")!, undefined, false);
+  assert.equal(view(events).activeBackgroundTaskId, "task");
+  assert.equal(view(events).subagentSessionId, "child");
+  const finished = applySubagentTaskUpdateToEvents(events, {
+    taskId: "task", invocationId: "I", callId: "C", completed: true, status: "succeeded", revision: 3,
+    result: { completed: true, changed_files: ["a", "b"], revision: 3 },
+  });
+  assert.equal(view(finished).subagentSessionId, "child");
+  assert.equal(view(finished).activeBackgroundTaskId, null);
+  assert.deepEqual(view(finished).codingDetails, ["修改 2 个文件"]);
+});

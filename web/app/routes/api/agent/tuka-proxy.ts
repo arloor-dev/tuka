@@ -209,6 +209,7 @@ export function stripInternalProxyParams(search: string): string {
 // Only forward the routes used by the Web workbench, never a generic HTTP path.
 const allowedRoutes: Record<string, RegExp[]> = {
   GET: [
+    /^sessions\/[A-Za-z0-9@._:+-]{1,160}\/subagent-sessions\/[A-Za-z0-9@._:+-]{1,160}$/,
     /^sessions\/[A-Za-z0-9@._:+-]{1,160}\/async-tasks(\/[a-f0-9-]{36}\/output)?$/,
     /^sessions\/[A-Za-z0-9@._:+-]{1,160}\/async-tasks\/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\/output\/raw$/,
     /^(healthz|capabilities|events|models|model-catalog|projects|questions|memories)$/,

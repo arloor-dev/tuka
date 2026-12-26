@@ -68,6 +68,7 @@ type Bridge struct {
 	Role                string
 	ResolveBudget       func(context.Context, string) TurnBudget
 	Summary             *Bridge
+	CodingWorker        *Bridge
 	Worker              *Bridge // shares the main model, with its own execution effort
 	Steering            *hitl.SteerBroker
 	// AfterCompaction refreshes the assembled request after a foreground
@@ -131,6 +132,9 @@ func (b *Bridge) SetDefaults(id string, level tukamodel.ThinkingLevel) {
 	b.defaultsMu.Unlock()
 	if b.Summary != nil && b.Summary != b {
 		b.Summary.SetDefaults(id, level)
+	}
+	if b.CodingWorker != nil {
+		b.CodingWorker.SetDefaults(id, level)
 	}
 	if b.Worker != nil {
 		b.Worker.SetDefaults(id, "")
@@ -1242,6 +1246,9 @@ func (b *Bridge) WithTurnBudget(ctx context.Context, budget TurnBudget) context.
 	if b.Summary != nil {
 		ctx = b.Summary.WithTurnBudget(ctx, TurnBudget{Limits: budget.Limits, ThinkingLevels: budget.ThinkingLevels})
 	}
+	if b.CodingWorker != nil {
+		ctx = b.CodingWorker.WithTurnBudget(ctx, TurnBudget{Limits: budget.Limits, TextOnly: budget.TextOnly, ThinkingLevels: budget.ThinkingLevels})
+	}
 	if b.Worker != nil {
 		// Reuse the selected model's capabilities without the main session's
 		// pending switch, rejection state or commit callback.
@@ -1320,6 +1327,9 @@ func (b *Bridge) WithTurnModel(ctx context.Context, id string, level tukamodel.T
 			summaryLevel = tukamodel.ThinkingAuto
 		}
 		ctx = b.Summary.WithTurnModel(ctx, id, summaryLevel)
+	}
+	if b.CodingWorker != nil {
+		ctx = b.CodingWorker.WithTurnModel(ctx, id, level)
 	}
 	if b.Worker != nil {
 		_, thinking := b.Worker.Defaults()

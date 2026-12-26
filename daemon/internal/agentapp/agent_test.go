@@ -11,9 +11,11 @@ import (
 	"time"
 
 	webtools "github.com/arloor/tuka/daemon/internal/tools"
+	"github.com/arloor/tuka/daemon/internal/workspace"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/plugin"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool"
@@ -144,9 +146,14 @@ func TestRunCompletesWhenLastModelEventIsPartial(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	run, err := runner.New(runner.Config{
+	sessions := session.InMemoryService()
+	ws, err := (workspace.Loader{Fallback: t.TempDir()}).Plugin(sessions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := runner.New(runner.Config{PluginConfig: runner.PluginConfig{Plugins: []*plugin.Plugin{ws}},
 		AppName: "tuka-test", Agent: agentValue,
-		SessionService: session.InMemoryService(), AutoCreateSession: true,
+		SessionService: sessions, AutoCreateSession: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -376,6 +383,7 @@ func TestBuildInstructionHeadlessOmitsBrowserAndComputerAgents(t *testing.T) {
 		Headless:      false,
 		BrowserAgent:  true,
 		ComputerAgent: true,
+		CodingAgent:   true,
 	})
 	if full != DefaultInstruction {
 		t.Fatal("full desktop options did not return DefaultInstruction")
@@ -440,5 +448,17 @@ func TestStructuredToolFailureContinuesToolLoop(t *testing.T) {
 	}
 	if failures != 1 {
 		t.Fatalf("model did not receive the structured tool failure: %#v", responses)
+	}
+}
+
+func TestCodingInstructionIsExplicitAndAdjacent(t *testing.T) {
+	const clauses = "- 委派子代理时保持用户原始范围并写清停止条件，勿追加全量遍历等无关要求；证据足够即交付，收到 partial 仅在核心目标未满足且有新方法时继续，禁止原样重试。\n- 仅当用户明确要求使用编码子代理，或本轮用户消息以独立命令 `/coding` 开头时，才调用 coding_agent 异步分派编码任务（有已确认方案时可附 plan_artifact_id）；其他任何场景都不得主动调用 coding_agent。\n"
+	for _, s := range []string{DefaultInstruction, BuildInstruction(InstructionOptions{CodingAgent: true})} {
+		if strings.Count(s, clauses) != 1 {
+			t.Fatal("coding delegation clauses changed")
+		}
+	}
+	if strings.Contains(BuildInstruction(InstructionOptions{BrowserAgent: true}), "coding_agent") {
+		t.Fatal("unexpected coding clause")
 	}
 }

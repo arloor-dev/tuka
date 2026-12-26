@@ -1,4 +1,4 @@
-// Shared pure logic for browser_agent / computer_agent subagent cards,
+// Shared pure logic for browser_agent / computer_agent / coding_agent subagent cards,
 // step timelines, screenshot deduplication, and final-reply screenshot detection.
 
 export interface SubagentStep {
@@ -19,7 +19,15 @@ export interface SubagentLocationLike {
   partIndex: number;
 }
 
+export interface CodingProgress {
+  subagentSessionId: string;
+  usage?: unknown;
+  compaction?: unknown;
+  action?: string;
+}
+
 export interface SubagentExecutionLike {
+  coding?: CodingProgress;
   call: SubagentPartLike | null;
   result: SubagentPartLike | null;
   callLocation: SubagentLocationLike | null;
@@ -52,6 +60,9 @@ export interface SubagentGalleryImage {
 export interface SubagentExecutionView {
   toolName: string;
   isComputer: boolean;
+  isCoding: boolean;
+  subagentSessionId: string;
+  codingDetails: string[];
   title: string;
   status: SubagentStatus;
   statusLabel: string;
@@ -81,7 +92,7 @@ export interface SubagentExecutionView {
 }
 
 export function isSubagentToolName(name?: string | null): boolean {
-  return name === "browser_agent" || name === "computer_agent";
+  return name === "browser_agent" || name === "computer_agent" || name === "coding_agent";
 }
 
 export function subagentProgressKey(
@@ -180,7 +191,8 @@ export function recordSubagentTaskUpdate(
   if (!callId && !taskId) return next;
   const prior = lookupSubagentTaskUpdate(next, invId, callId, taskId);
   // Terminal state is monotonic: never let a late non-terminal event revert completion.
-  if (!update.completed && prior && (prior.completed || (prior.revision ?? 0) > (update.revision ?? 0))) {
+  if (prior && ((!update.completed && prior.completed) ||
+      ((prior.revision ?? 0) > (update.revision ?? 0) && (!update.completed || update.revision)))) {
     return next;
   }
   const normalized: SubagentTaskUpdate = {
@@ -233,7 +245,12 @@ export function materializeSubagentTaskResult(
   update: SubagentTaskUpdate
 ): unknown {
   const prev = asObj(existingResult);
+  if (update.revision && (readNum(prev, "revision") ?? 0) > update.revision) return existingResult;
   if (update.completed) {
+    const result = asObj(update.result);
+    if (prev?.subagent_session_id && result && !result.subagent_session_id) {
+      return { ...result, subagent_session_id: prev.subagent_session_id };
+    }
     if (update.result !== undefined) return update.result;
     const cloned: Record<string, unknown> = prev ? { ...prev } : {};
     delete cloned.notification;
@@ -751,9 +768,27 @@ export function buildSubagentExecutionView(
 ): SubagentExecutionView {
   const toolName = execution.call?.name || execution.result?.name || "browser_agent";
   const isComputer = toolName === "computer_agent";
-  const title = isComputer ? "桌面操控子代理" : "浏览器子代理";
+  const isCoding = toolName === "coding_agent";
+  const title = isCoding ? "编码子代理" : isComputer ? "桌面操控子代理" : "浏览器子代理";
   const argsObj = asObj(execution.call?.args);
   const resObj = asObj(execution.result?.result);
+
+  const coding = execution.coding;
+  const subagentSessionId = readStr(resObj, "subagent_session_id") ||
+    readStr(resObj, "subagentSessionId") || coding?.subagentSessionId || "";
+  const codingDetails: string[] = [];
+  if (isCoding) {
+    const files = resObj?.changed_files;
+    if (Array.isArray(files)) codingDetails.push("修改 " + files.length + " 个文件");
+    const live = !execution.result || activeBackgroundSubagentTaskId(resObj);
+    const usage = asObj((live ? coding?.usage : null) ?? resObj?.usage ?? coding?.usage);
+    const tokens = readNum(usage, "totalTokens");
+    if (tokens) codingDetails.push(tokens.toLocaleString() + " tokens");
+    const compact = asObj((live ? coding?.compaction : null) ?? resObj?.compaction ?? coding?.compaction);
+    const status = readStr(compact, "status");
+    if (status) codingDetails.push(status === "compacting" ? "压缩中" :
+      status === "failed" ? "压缩失败" : "已压缩 " + (readNum(compact, "count") ?? 1) + " 次");
+  }
 
   const bgTaskId = activeBackgroundSubagentTaskId(resObj);
   const bgActive = Boolean(bgTaskId);
@@ -808,7 +843,7 @@ export function buildSubagentExecutionView(
           : "completed";
   const statusLabel = status === "expired" ? "记录已过期" :
     status === "running"
-      ? bgStatus === "queued"
+      ? bgStatus === "queued" || (!bgStatus && coding?.action === "queued" && !liveSteps?.size)
         ? "排队中"
         : bgStatus === "cancelling"
           ? "正在停止"
@@ -879,6 +914,9 @@ export function buildSubagentExecutionView(
   return {
     toolName,
     isComputer,
+    isCoding,
+    subagentSessionId,
+    codingDetails,
     title,
     status,
     statusLabel,

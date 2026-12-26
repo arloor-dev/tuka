@@ -2714,6 +2714,7 @@ pub(super) fn async_tool_display(tool: &str) -> (&str, IconName) {
         "shell" | "bash" | "bash_session" => ("后台命令", IconName::Terminal),
         "browser_agent" => ("后台浏览器", IconName::Globe),
         "computer_agent" => ("后台桌面", IconName::Laptop),
+        "coding_agent" => ("后台编码", IconName::Terminal),
         other => (other, IconName::Wrench),
     }
 }
@@ -3570,6 +3571,7 @@ mod tests {
         assert!(is_shell_async_task(&make("shell")));
         assert!(!is_shell_async_task(&make("browser_agent")));
         assert!(!is_shell_async_task(&make("computer_agent")));
+        assert!(!is_shell_async_task(&make("coding_agent")));
     }
 
     #[test]

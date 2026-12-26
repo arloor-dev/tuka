@@ -6,9 +6,12 @@ import {
 } from "./agent-view";
 
 export function parseWorkCommand(text: string) {
-  const match = /^(\/plan)(?:\s+([\s\S]+))?$/.exec(text.trim());
+  const match = /^(\/plan|\/coding)(?:\s+([\s\S]+))?$/.exec(text.trim());
   if (!match) return null;
   const [, , rest = ""] = match;
+  if (match[1] === "/coding") {
+    return { kind: "coding", label: "编码子代理", body: rest } as const;
+  }
   return { kind: "plan", label: "Plan", body: rest || "进入 Plan 模式" } as const;
 }
 

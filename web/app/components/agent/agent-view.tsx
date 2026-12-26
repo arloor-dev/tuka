@@ -80,6 +80,7 @@ import {
   platformDisplayName,
   subagentProgressKey,
   type SelectedSubagentRef,
+  type CodingProgress,
   type SubagentStep,
   type SubagentTaskUpdate,
 } from "~/components/agent/subagent-utils";
@@ -409,6 +410,7 @@ export interface ToolPartLocation {
 }
 
 export interface ToolExecution {
+  coding?: CodingProgress;
   call: AgentPart | null;
   result: AgentPart | null;
   callLocation: ToolPartLocation | null;
@@ -1062,7 +1064,9 @@ export function toolInvocationKey(event: AgentEvent, part: AgentPart): string | 
 export function buildToolExecutionIndex(
   events: AgentEvent[],
   earlyToolResults?: readonly EarlyToolResult[],
-  subagentTaskUpdates?: ReadonlyMap<string, SubagentTaskUpdate>
+  subagentTaskUpdates?: ReadonlyMap<string, SubagentTaskUpdate>,
+  codingProgress?: ReadonlyMap<string, CodingProgress>,
+  sessionId?: string
 ): ToolExecutionIndex {
   const byCallLocation = new Map<string, ToolExecution>();
   const unmatchedResults = new Map<string, ToolExecution>();
@@ -1163,6 +1167,8 @@ export function buildToolExecutionIndex(
             result: materializeSubagentTaskResult(existingResult, update),
           };
         }
+      } else if (!execution.result && toolName === "coding_agent" && update.result) {
+        execution.result = { type: "tool_result", name: toolName, callId, result: update.result };
       } else if (activeTaskId) {
         execution.result = {
           ...execution.result!,
@@ -1172,6 +1178,14 @@ export function buildToolExecutionIndex(
     }
   }
 
+  if (codingProgress?.size && sessionId) {
+    for (const execution of [...byCallLocation.values(), ...unmatchedResults.values()]) {
+      const part = execution.call ?? execution.result;
+      if (part?.name === "coding_agent" && part.callId && execution.invocationId) {
+        execution.coding = codingProgress.get(subagentProgressKey(sessionId, execution.invocationId, part.callId));
+      }
+    }
+  }
   return { byCallLocation, unmatchedResults, matchedResultLocations };
 }
 
@@ -2975,9 +2989,9 @@ export const SubagentCard = memo(function SubagentCard({
     view.status === "running"
       ? view.latestStepLabel ||
         view.taskPreview ||
-        (view.isComputer ? "正在执行桌面操控…" : "正在执行浏览器操作…")
+        (view.isCoding ? "正在执行编码任务…" : view.isComputer ? "正在执行桌面操控…" : "正在执行浏览器操作…")
       : view.taskPreview ||
-        (view.isComputer ? "桌面应用操控任务" : "浏览器自动化任务");
+        (view.isCoding ? "编码任务" : view.isComputer ? "桌面应用操控任务" : "浏览器自动化任务");
 
   const metaPills: { label: string; isShot?: boolean }[] = [];
   if (view.stepsCount !== null) {
@@ -2989,7 +3003,9 @@ export const SubagentCard = memo(function SubagentCard({
       isShot: true,
     });
   }
-  if (view.isComputer) {
+  if (view.isCoding) {
+    for (const label of view.codingDetails) metaPills.push({ label });
+  } else if (view.isComputer) {
     if (view.targetApp) metaPills.push({ label: view.targetApp });
     else if (view.platform)
       metaPills.push({ label: platformDisplayName(view.platform) });
@@ -3018,7 +3034,7 @@ export const SubagentCard = memo(function SubagentCard({
             className={`agent-subagent-icon-badge is-${view.status}`}
             aria-hidden="true"
           >
-            {view.isComputer ? <ComputerDesktopIcon /> : <GlobeAltIcon />}
+            {view.isCoding ? <CodeBracketIcon /> : view.isComputer ? <ComputerDesktopIcon /> : <GlobeAltIcon />}
           </span>
           <strong className="agent-subagent-card-title">{view.title}</strong>
         </div>

@@ -186,6 +186,7 @@ func (c *Config) applyDefaults() {
 			Headless:      c.Headless,
 			BrowserAgent:  c.Tools.BrowserAgent,
 			ComputerAgent: c.Tools.ComputerAgent,
+			CodingAgent:   true,
 		})
 	}
 	if c.HTTP.Addr == "" {

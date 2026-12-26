@@ -124,7 +124,7 @@ func NewWithOptions(cfg llmagent.Config, executable string, _ agent.Context, ses
 		var compactionCfg *compaction.Config
 		if opts != nil {
 			cfgCopy := *opts.Config
-			cfgCopy.Summarizer = usageSummarizer{Summarizer: cfgCopy.Summarizer, onUsage: opts.OnUsage}
+			cfgCopy.Summarizer = WithSummaryUsage(cfgCopy.Summarizer, opts.OnUsage)
 			compactionCfg = compactionbridge.RunnerConfig(&cfgCopy)
 			cfg.Model = &compactingModel{LLM: cfg.Model, options: opts, beforeModel: cfg.BeforeModelCallbacks}
 			cfg.BeforeModelCallbacks = nil
@@ -455,6 +455,11 @@ func maybeCompactBeforeModel(
 	if recovered {
 		compactionbridge.Compact(ctx, req, event.BudgetAfter, threshold)
 	}
+}
+
+// WithSummaryUsage accounts for local compaction calls outside the agent's model stream.
+func WithSummaryUsage(s compaction.Summarizer, record func(*genai.GenerateContentResponseUsageMetadata)) compaction.Summarizer {
+	return usageSummarizer{Summarizer: s, onUsage: record}
 }
 
 type usageSummarizer struct {

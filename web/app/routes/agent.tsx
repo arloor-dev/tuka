@@ -83,6 +83,7 @@ import {
   recordSubagentTaskUpdate,
   subagentProgressKey,
   type SelectedSubagentRef,
+  type CodingProgress,
   type SubagentStep,
   type SubagentTaskUpdate,
 } from "~/components/agent/subagent-utils";
@@ -521,6 +522,7 @@ export default function AgentPage() {
     useState<ViewedImageSelection | null>(null);
   const [selectedSubagent, setSelectedSubagent] =
     useState<SelectedSubagentRef | null>(null);
+  const [codingProgress, setCodingProgress] = useState(new Map<string, CodingProgress>());
   const [subagentSteps, setSubagentSteps] = useState<
     Map<string, Map<number, SubagentStep>>
   >(() => new Map());
@@ -1876,6 +1878,7 @@ export default function AgentPage() {
       setQueuedMessageDraft("");
       setViewedImages(null);
       setSelectedSubagent(null);
+      setCodingProgress(new Map());
       setSubagentSteps(new Map());
       setRenamingId(null);
       setDeleteTarget(null);
@@ -2119,7 +2122,9 @@ export default function AgentPage() {
           status,
           completed,
           revision: typeof rec?.revision === "number" ? rec.revision : undefined,
-          result: rec?.result,
+          result: rec?.subagentSessionId && asRecord(rec.result)
+            ? { ...asRecord(rec.result), subagent_session_id: rec.subagentSessionId }
+            : rec?.result,
         };
         recordSessionSubagentUpdate(sid, update);
         const key = sessionKey(sid);
@@ -2171,6 +2176,27 @@ export default function AgentPage() {
             activeTarget,
             (event) => {
               if (controller.signal.aborted || targetEpochRef.current !== expectedEpoch) return;
+              if (event.type === "coding_agent_event" || event.type === "coding_agent_progress" ||
+                  event.type === "coding_agent_usage" || event.type === "coding_agent_compaction") {
+                const rec = asRecord(event.payload);
+                const sid = firstString(rec, ["sessionId"]);
+                const inv = firstString(rec, ["invocationId"]);
+                const call = firstString(rec, ["callId"]);
+                const subagentSessionId = firstString(rec, ["subagentSessionId"]);
+                if (!sid || !inv || !call || !subagentSessionId) return;
+                const key = subagentProgressKey(sid, inv, call);
+                if (event.type === "coding_agent_event") {
+                  window.dispatchEvent(new CustomEvent("tuka-coding-event", { detail: rec }));
+                  return;
+                }
+                setCodingProgress(current => new Map(current).set(key, {
+                  ...current.get(key),
+                  subagentSessionId,
+                  ...(rec?.usage ? { usage: rec.usage } : {}),
+                  ...(rec?.compaction ? { compaction: rec.compaction } : {}),
+                  ...(rec?.step === 0 ? { action: firstString(rec, ["action"]) } : {}),
+                }));
+              }
               if (event.type === "async_task_updated" || event.type === "async_task_output_available") {
                 window.dispatchEvent(new CustomEvent("tuka-async", {detail: asRecord(event.payload)?.task}));
               } else if (event.type === "subagent_task_updated") {
@@ -2208,7 +2234,8 @@ export default function AgentPage() {
                 updatePendingQuestion(null, firstString(asRecord(event.payload), ["sessionId", "session_id"]));
               } else if (
                 event.type === "browser_agent_progress" ||
-                event.type === "computer_agent_progress"
+                event.type === "computer_agent_progress" ||
+                event.type === "coding_agent_progress"
               ) {
                 const rec = asRecord(event.payload);
                 const sid = firstString(rec, ["sessionId", "session_id"]);
@@ -2589,8 +2616,8 @@ export default function AgentPage() {
   const currentEarlyResults = activeSessionId ? earlyToolResultsBySession.get(activeSessionId) : undefined;
   const currentSubagentUpdates = activeSessionId ? subagentTaskUpdatesBySession.get(activeSessionId) : undefined;
   const toolExecutions = useMemo(
-    () => buildToolExecutionIndex(events, currentEarlyResults, currentSubagentUpdates),
-    [events, currentEarlyResults, currentSubagentUpdates]
+    () => buildToolExecutionIndex(events, currentEarlyResults, currentSubagentUpdates, codingProgress, activeSessionId || undefined),
+    [events, currentEarlyResults, currentSubagentUpdates, codingProgress, activeSessionId]
   );
   const activeSubagentExecution = useMemo(() => {
     if (!selectedSubagent) return null;
@@ -3182,7 +3209,7 @@ export default function AgentPage() {
       if (activeSessionIdRef.current === id) {
         const restoredText = event.parts.filter(p => p.type === "text").map(p => p.text || "").join("");
         setInput(restoredText);
-        setPlanMode(event.mode === "plan" || parseWorkCommand(restoredText) !== null);
+        setPlanMode(event.mode === "plan" || parseWorkCommand(restoredText)?.kind === "plan");
         const attachments = event.parts.filter(p => p.url).map(p => ({
           id: makeLocalId(), name: p.name || "附件", mimeType: p.mimeType || "application/octet-stream", url: p.url!, size: 0,
           type: p.type,
@@ -4305,7 +4332,7 @@ export default function AgentPage() {
       }
 
       const mode: "plan" | undefined =
-        modeOverride === "auto"
+        modeOverride === "auto" || parseWorkCommand(message)?.kind === "coding"
           ? undefined
           : modeOverride === "plan" || planMode
             ? "plan"
@@ -5822,6 +5849,12 @@ export default function AgentPage() {
                 onOpen={() => setModelMenuOpen(false)}
                 onTogglePlan={() => {
                   setPlanMode(current => !current);
+                  textareaRef.current?.focus();
+                }}
+                onCoding={() => {
+                  setPlanMode(false);
+                  composerHistoryRef.current = null;
+                  setInput(draft => "/coding " + draft.replace(/^\s*\/(?:coding|plan)(?:\s+|$)/, ""));
                   textareaRef.current?.focus();
                 }}
                 onCompact={() => void handleCompactContext()}

@@ -14,6 +14,39 @@ class SubagentSupportTest {
     private val json = Json { ignoreUnknownKeys = true }
 
     @Test
+    fun codingCommandAndChildSessionStayDistinctFromTaskId() {
+        assertEquals("编码子代理", parseWorkCommand("/coding")?.label)
+        assertEquals("修复\n验证", parseWorkCommand("/coding 修复\n验证")?.body)
+        assertNull(parseWorkCommand("/codingExtra"))
+        assertEquals("编码任务", activityToolLabel("coding_agent"))
+        assertTrue(isSubagentToolName("coding_agent"))
+        val call = AgentPart(type = "tool_call", name = "coding_agent", callId = "C")
+        val events = listOf(AgentEvent(id = "E", invocationId = "I", parts = listOf(call)))
+        val progress = mapOf(SubagentProgressKey("S", "I", "C") to CodingProgress("child", action = "queued"))
+        val index = buildToolExecutionIndex(events, codingProgress = progress, sessionId = "S")
+        val execution = index.byCallLocation.values.single()
+        val queued = buildSubagentExecutionView(execution, null, true)
+        assertEquals("child", queued.subagentSessionId)
+        assertEquals("排队中", queued.statusLabel)
+        assertNull(queued.activeBackgroundTaskId)
+        val receipt = json.parseToJsonElement(
+            """{"background":true,"completed":false,"subagent_session_id":"child","task_id":"task","revision":1}"""
+        )
+        val result = AgentPart(type = "tool_result", name = "coding_agent", callId = "C", result = receipt)
+        val running = buildSubagentExecutionView(execution.copy(result = result), null, false)
+        assertEquals("task", running.activeBackgroundTaskId)
+        assertEquals("child", running.subagentSessionId)
+        val finished = applySubagentTaskUpdateToEvents(
+            listOf(events.single().copy(parts = listOf(call, result))), "I", "C", "task", "succeeded", true,
+            json.parseToJsonElement("""{"completed":true,"changed_files":["a","b"],"revision":2}"""), 2,
+        )
+        val done = buildSubagentExecutionView(buildToolExecutionIndex(finished).byCallLocation.values.single(), null, false)
+        assertEquals("child", done.subagentSessionId)
+        assertNull(done.activeBackgroundTaskId)
+        assertEquals(listOf("修改 2 个文件"), done.codingDetails)
+    }
+
+    @Test
     fun backgroundReceiptsAcceptBothFormats() {
         for (result in listOf(
             """{"task_id":"t","background":true,"completed":false}""",

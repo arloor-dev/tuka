@@ -34,14 +34,15 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 
-internal enum class WorkCommandKind { Plan }
+internal enum class WorkCommandKind { Plan, Coding }
 
 internal data class WorkCommand(val kind: WorkCommandKind, val label: String, val body: String)
 
-private val workCommandPattern = Regex("""^(/plan)(?:\s+([\s\S]+))?$""")
+private val workCommandPattern = Regex("""^(/plan|/coding)(?:\s+([\s\S]+))?$""")
 
 internal fun parseWorkCommand(text: String): WorkCommand? {
-    val (_, rest) = workCommandPattern.matchEntire(text.trim())?.destructured ?: return null
+    val (command, rest) = workCommandPattern.matchEntire(text.trim())?.destructured ?: return null
+    if (command == "/coding") return WorkCommand(WorkCommandKind.Coding, "编码子代理", rest)
     return WorkCommand(WorkCommandKind.Plan, "Plan", rest.ifBlank { "进入 Plan 模式" })
 }
 

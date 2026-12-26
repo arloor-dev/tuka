@@ -15,8 +15,10 @@ import (
 	"google.golang.org/adk/v2/session"
 )
 
+const CodingSessionApp = "tuka_coding_subagent"
+
 func IsSubagentTool(tool string) bool {
-	return tool == "browser_agent" || tool == "computer_agent"
+	return tool == "browser_agent" || tool == "computer_agent" || tool == "coding_agent"
 }
 
 type Owner struct{ App, User, Session, Agent, Branch, IsolationScope string }
@@ -62,10 +64,11 @@ type Notice struct {
 	Ack      bool   `json:"acked,omitempty"`
 }
 type record struct {
-	Shots       []shot
-	StepRecords []contracts.SubagentStepRecord `json:"stepRecords,omitempty"`
-	Compaction  *contracts.SubagentCompaction  `json:"compaction,omitempty"`
-	UIResult    map[string]any                 `json:"uiResult,omitempty"`
+	SubagentSessionID string `json:"subagentSessionId,omitempty"`
+	Shots             []shot
+	StepRecords       []contracts.SubagentStepRecord `json:"stepRecords,omitempty"`
+	Compaction        *contracts.SubagentCompaction  `json:"compaction,omitempty"`
+	UIResult          map[string]any                 `json:"uiResult,omitempty"`
 	View
 	Owner                                                   Owner
 	Origin                                                  Origin
@@ -195,6 +198,9 @@ func (t *task) receipt(reason string) map[string]any {
 		"reason":     reason,
 		"elapsed_ms": t.elapsedMS(),
 		"revision":   t.Revision,
+	}
+	if t.SubagentSessionID != "" {
+		out["subagent_session_id"] = t.SubagentSessionID
 	}
 	if t.Tool == "shell" {
 		out["stdout_bytes"] = t.Stdout
@@ -392,6 +398,9 @@ func (t *task) activeSubagentUIResult() map[string]any {
 		"revision":   t.Revision,
 		"status":     status,
 	}
+	if t.SubagentSessionID != "" {
+		out["subagent_session_id"] = t.SubagentSessionID
+	}
 	if step > 0 {
 		out["steps"] = step
 	}
@@ -430,6 +439,9 @@ func (t *task) projectedSubagentUIResult() map[string]any {
 		// Legacy tasks persisted before UIResult reuse t.subagentResult() so full
 		// summary, usage, and screenshot paths stay intact.
 		out = t.subagentResult()
+	}
+	if t.SubagentSessionID != "" {
+		out["subagent_session_id"] = t.SubagentSessionID
 	}
 	delete(out, "notification")
 	out["task_id"] = t.ID
@@ -510,6 +522,12 @@ func (t *task) subagentTaskEvent() map[string]any {
 		"status":       status,
 		"completed":    !t.active(),
 		"revision":     t.Revision,
+	}
+	if t.SubagentSessionID != "" {
+		payload["subagentSessionId"] = t.SubagentSessionID
+		if t.active() {
+			payload["result"] = t.activeSubagentUIResult()
+		}
 	}
 	if !t.active() {
 		payload["result"] = t.projectedSubagentUIResult()

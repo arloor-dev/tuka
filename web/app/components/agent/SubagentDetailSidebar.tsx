@@ -3,6 +3,7 @@ import {
   ArrowTopRightOnSquareIcon,
   CheckIcon,
   ClipboardDocumentIcon,
+  CodeBracketIcon,
   ComputerDesktopIcon,
   ExclamationTriangleIcon,
   GlobeAltIcon,
@@ -10,6 +11,13 @@ import {
   XMarkIcon,
 } from "@heroicons/react/24/outline";
 import {
+  AgentConversationTimeline,
+  buildToolExecutionIndex,
+  extractSessionDetail,
+  normalizeEvent,
+  makeLocalId,
+  mergeIncomingEvent,
+  type AgentEvent,
   StreamingMarkdown,
   TukaAssetContext,
   copyTextToClipboard,
@@ -150,7 +158,7 @@ export function SubagentDetailSidebar({
         <header className="agent-subagent-sidebar-head">
           <div className="agent-subagent-sidebar-title-group">
             <span className="agent-subagent-icon-badge" aria-hidden="true">
-              {view.isComputer ? <ComputerDesktopIcon /> : <GlobeAltIcon />}
+              {view.isCoding ? <CodeBracketIcon /> : view.isComputer ? <ComputerDesktopIcon /> : <GlobeAltIcon />}
             </span>
             <h2>{view.title}</h2>
             <span className={`agent-subagent-pill is-${view.status}`}>
@@ -206,6 +214,14 @@ export function SubagentDetailSidebar({
               </div>
             </section>
           )}
+          {view.isCoding && view.subagentSessionId ? (
+            <>
+              <div>{[view.taskPreview, view.latestStepLabel, ...view.codingDetails].filter(Boolean).join(" · ")}</div>
+              {view.errorText && <div role="alert" className="agent-subagent-banner is-danger">{view.errorText}</div>}
+              <CodingTimeline key={view.subagentSessionId} childId={view.subagentSessionId}
+                running={view.status === "running"} onOpenGallery={onOpenGallery} />
+            </>
+          ) : <>
           {view.task && (
             <section className="agent-subagent-section">
               <div className="agent-subagent-section-head">
@@ -409,8 +425,73 @@ export function SubagentDetailSidebar({
               </div>
             </section>
           )}
+          </>}
         </div>
       </aside>
     </>
+  );
+}
+
+function CodingTimeline({ childId, running, onOpenGallery }: {
+  childId: string;
+  running: boolean;
+  onOpenGallery: (images: ViewedImage[], initialIndex: number) => void;
+}) {
+  const assets = useContext(TukaAssetContext);
+  const { target, sessionId } = assets;
+  const [events, setEvents] = useState<AgentEvent[]>([]);
+  const [error, setError] = useState("");
+  const [refresh, setRefresh] = useState(0);
+  useEffect(() => {
+    if (!target || !sessionId) return;
+    const controller = new AbortController();
+    // Buffer deltas during the initial fetch and reconnect reconciliation.
+    let pending: AgentEvent[] | null = [];
+    const receive = (message: Event) => {
+      const data = (message as CustomEvent).detail;
+      if (data.sessionId !== sessionId || data.subagentSessionId !== childId || !data.event) return;
+      const event = normalizeEvent(data.event, makeLocalId());
+      if (!event) return;
+      if (pending) pending.push(event);
+      else setEvents(current => mergeIncomingEvent(current, event));
+    };
+    const reload = () => setRefresh(n => n + 1);
+    window.addEventListener("tuka-coding-event", receive);
+    window.addEventListener("tuka-async-reconnect", reload);
+    setError("");
+    void (async () => {
+      let snapshot: AgentEvent[] | undefined;
+      try {
+        const response = await tukaFetch(target,
+          `sessions/${encodeURIComponent(sessionId)}/subagent-sessions/${encodeURIComponent(childId)}`,
+          { signal: controller.signal });
+        if (!response.ok) throw new Error();
+        const detail = await response.json();
+        if (!Array.isArray(detail.events)) throw new Error();
+        snapshot = extractSessionDetail(detail).events;
+      } catch {
+        if (!controller.signal.aborted) setError("加载编码子会话失败");
+      }
+      if (controller.signal.aborted) return;
+      const buffered = pending ?? [];
+      pending = null;
+      setEvents(current => buffered.reduce(mergeIncomingEvent, snapshot ?? current));
+    })();
+    return () => {
+      controller.abort();
+      window.removeEventListener("tuka-coding-event", receive);
+      window.removeEventListener("tuka-async-reconnect", reload);
+    };
+  }, [target, sessionId, childId, running, refresh]);
+  const index = useMemo(() => buildToolExecutionIndex(events), [events]);
+  return (
+    <div style={{ minWidth: 0, overflowWrap: "anywhere" }}>
+      {error && <button type="button" onClick={() => setRefresh(n => n + 1)}>{error}，点击重试</button>}
+      <TukaAssetContext.Provider value={{ ...assets, sessionId: childId }}>
+        <AgentConversationTimeline events={events} toolExecutions={index} lastUserIndex={-1}
+          sessionRunning={running} showTyping={running && !events.some(event => event.partial)}
+          onImageOpen={(_, images, initialIndex) => onOpenGallery(images, initialIndex)} />
+      </TukaAssetContext.Provider>
+    </div>
   );
 }

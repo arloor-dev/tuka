@@ -97,6 +97,12 @@ func IsSnapshot(event *session.Event) bool {
 func (l Loader) Plugin(sessions session.Service) (*plugin.Plugin, error) {
 	return plugin.New(plugin.Config{
 		Name: "tuke_workspace_snapshot",
+		// ADK 2.10 runner.fromPlugin restores Actions.Compaction while the
+		// producing flow can still be reading IsFinalResponse on the same event.
+		OnEventCallback: func(_ agent.InvocationContext, e *session.Event) (*session.Event, error) {
+			copy := *e
+			return &copy, nil
+		},
 		BeforeRunCallback: func(ctx agent.InvocationContext) (*genai.Content, error) {
 			_, _, err := l.EnsureSessionSnapshot(ctx, sessions, nil)
 			return nil, err

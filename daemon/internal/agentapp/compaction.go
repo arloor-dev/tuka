@@ -61,6 +61,9 @@ func AfterCompaction(loader workspace.Loader, sessions session.Service, skills *
 }
 
 func skillCalendarSuffix(ctx agent.Context, skills *skilltoolset.SkillToolset) (string, error) {
+	if skills == nil {
+		return "", nil
+	}
 	var scratch model.LLMRequest
 	if err := skills.ProcessRequest(ctx, &scratch); err != nil {
 		return "", err

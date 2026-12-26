@@ -312,3 +312,26 @@ test("answered ask_user renders prominent Q&A card outside collapsed activity", 
   assert.match(mixedHtml, /agent-activity-summary/);
   assert.match(mixedHtml, /agent-ask-user-answered/);
 });
+
+test("coding command requires a token boundary and preserves multiline tasks", () => {
+  assert.deepEqual(parseWorkCommand("/coding 修复\n并验证"), {
+    kind: "coding", label: "编码子代理", body: "修复\n并验证",
+  });
+  assert.equal(parseWorkCommand("/coding")?.label, "编码子代理");
+  assert.equal(parseWorkCommand("/codingExtra"), null);
+  const events: AgentEvent[] = [
+    { id: "u", author: "user", partial: false, parts: [{ type: "text", text: "/coding 修复解析器" }] },
+    { id: "a", author: "assistant", partial: false, invocationId: "I", parts: [
+      { type: "tool_call", name: "coding_agent", callId: "C", args: { task: "修复解析器" } },
+      { type: "tool_result", name: "coding_agent", callId: "C",
+        result: { subagent_session_id: "child", changed_files: ["parser.ts"] } },
+    ] },
+  ];
+  const html = renderToStaticMarkup(createElement(AgentConversationTimeline, {
+    events, toolExecutions: buildToolExecutionIndex(events), lastUserIndex: 0, onImageOpen: () => {},
+  }));
+  assert.match(html, /agent-work-command">编码子代理/);
+  assert.match(html, /修复解析器/);
+  assert.match(html, /agent-subagent-card/);
+  assert.match(html, /修改 1 个文件/);
+});

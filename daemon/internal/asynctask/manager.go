@@ -153,7 +153,8 @@ func Encode(v any) map[string]any {
 }
 
 type StartOptions struct {
-	Background bool
+	SubagentSessionID string
+	Background        bool
 }
 
 type Execute func(context.Context, *Capture) (Result, error)
@@ -184,6 +185,7 @@ func Start(c agent.Context, tool string, input any, opts StartOptions, execute E
 		timeoutSeconds = *shellMeta.TimeoutSeconds
 	}
 	rec := record{
+		SubagentSessionID: opts.SubagentSessionID,
 		View: View{
 			ID:               uuid.NewString(),
 			SessionID:        r.Owner.Session,
@@ -204,6 +206,10 @@ func Start(c agent.Context, tool string, input any, opts StartOptions, execute E
 		Fingerprint: fmt.Sprintf("%x", sha256.Sum256(raw)),
 		RunID:       r.ID,
 		Background:  opts.Background,
+	}
+	// A pre-bound coding run uses its generated UUID for both durable links.
+	if tool == "coding_agent" && opts.SubagentSessionID != "" {
+		rec.ID = opts.SubagentSessionID
 	}
 	return r.M.start(c, rec, opts.Background, execute)
 }
@@ -344,7 +350,8 @@ func (m *Manager) worker(ctx context.Context, t *task, c *Capture, execute Execu
 				res.Status = "interrupted"
 			}
 		}()
-		if err = ctx.Err(); err == nil {
+		// Pre-bound children must finalize their journals even on immediate cancellation.
+		if err = ctx.Err(); err == nil || t.SubagentSessionID != "" {
 			res, err = execute(ctx, c)
 		}
 	}()
@@ -507,7 +514,7 @@ func ExpiredSubagentResult(id string) map[string]any {
 	}
 }
 
-// SubagentToolResult projects a background browser_agent/computer_agent task
+// SubagentToolResult projects a background subagent task
 // into the tool_result shape consumed by subagent cards across all clients.
 func (m *Manager) SubagentToolResult(o Owner, id string) (map[string]any, bool) {
 	m.lock("SubagentToolResult")

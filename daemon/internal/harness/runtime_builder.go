@@ -19,6 +19,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/browseragent"
 	"github.com/arloor/tuka/daemon/internal/channels/feishu"
 	"github.com/arloor/tuka/daemon/internal/channels/weixin"
+	"github.com/arloor/tuka/daemon/internal/codingagent"
 	"github.com/arloor/tuka/daemon/internal/computeragent"
 	"github.com/arloor/tuka/daemon/internal/contextcompact"
 	"github.com/arloor/tuka/daemon/internal/hitl"
@@ -212,6 +213,7 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 			return catalogs.RuntimeBudget(ctx, rt, name)
 		}
 		stack.SubagentLLM.ResolveBudget = stack.LLM.ResolveBudget
+		stack.CodingSubagentLLM.ResolveBudget = stack.LLM.ResolveBudget
 	}
 	home, _ := os.UserHomeDir()
 	workspaceLoader := workspace.Loader{Home: home, Fallback: workspaceDir}
@@ -296,6 +298,8 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 		}
 		if changed[provider] {
 			stack.SubagentLLM.ContextEstimator.PDFPages = mediaStore.PDFPages
+			stack.CodingSubagentLLM.ContextEstimator.PDFPages = mediaStore.PDFPages
+			stack.CodingSubagentLLM.AfterCompaction = agentapp.AfterCompaction(workspaceLoader, services.Sessions, nil)
 		}
 		workTools, workErr := work.NewToolset()
 		if workErr != nil {
@@ -482,6 +486,48 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 			}
 			computerTasks[provider] = taskRunner
 		}
+		var codingTools []tool.Tool
+		for _, t := range providerTools {
+			switch t.Name() {
+			case "Read", "Write", "Edit", "apply_patch", "Glob", "Grep", "shell":
+				codingTools = append(codingTools, t)
+			}
+		}
+		publishCoding := func(p codingagent.Parent, kind string, data map[string]any) {
+			data["sessionId"] = p.Session
+			data["invocationId"] = p.Invocation
+			data["callId"] = p.Call
+			data["subagentSessionId"] = p.Child
+			eventHub.PublishForUser(p.User, "coding_agent_"+kind, data)
+		}
+		codingTool, codingErr := codingagent.NewTool(codingagent.ToolConfig{
+			Sessions: services.Sessions, Workspace: workspaceLoader, Tools: codingTools, Model: stack.CodingSubagentLLM,
+			MaxOutputTokens: stack.CodingSubagentMaxOutputTokens, Compaction: stack.SubagentCompaction, Steer: steerBroker,
+			RunLogDir: filepath.Join(dataDir, "coding-runs"),
+			NewEventStream: func(p codingagent.Parent) func(*session.Event) {
+				project := api.NewLiveEventProjector(mediaStore)
+				return func(ev *session.Event) {
+					if view, ok := project(ev); ok {
+						publishCoding(p, "event", map[string]any{"event": view})
+					}
+				}
+			},
+			OnProgress: func(p codingagent.Parent, step int, action string) {
+				publishCoding(p, "progress", map[string]any{"step": step, "action": action})
+			},
+			OnUsage: func(p codingagent.Parent, u subagentrun.UsageSummary) {
+				publishCoding(p, "usage", map[string]any{"usage": u})
+			},
+			OnCompaction: func(p codingagent.Parent, c subagentrun.CompactionSummary) {
+				publishCoding(p, "compaction", map[string]any{"compaction": c})
+			},
+		})
+		if codingErr != nil {
+			return nil, fmt.Errorf("configure coding_agent: %w", codingErr)
+		}
+		// Shared runners also serve channels and schedules. The work toolset is
+		// present for every interactive turn (including Plan) and only those turns.
+		workTools = append(workTools, codingTool)
 		agentSkillToolset, skillErr := newSkillToolset(ctx, skillSource)
 		if skillErr != nil {
 			return nil, skillErr

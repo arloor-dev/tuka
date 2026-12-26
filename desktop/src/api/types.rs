@@ -255,7 +255,25 @@ pub struct CreateSideChatResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SubagentSessionMeta {
+    pub parent_session_id: Option<String>,
+    pub invocation_id: Option<String>,
+    pub call_id: Option<String>,
+    pub tool: Option<String>,
+    pub task_id: Option<String>,
+    pub status: Option<String>,
+    pub stop_reason: Option<String>,
+    pub subagent_app_name: Option<String>,
+    pub changed_files: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionDetailResponse {
+    #[serde(default)]
+    pub subagent: Option<SubagentSessionMeta>,
+    #[serde(default)]
+    pub usage: Option<UsageView>,
     #[serde(default)]
     pub last_run_error: Option<ErrorView>,
     #[serde(default)]
@@ -1827,6 +1845,8 @@ pub struct McpTool {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubagentTaskUpdate {
+    #[serde(default)]
+    pub subagent_session_id: Option<String>,
     pub session_id: String,
     #[serde(default)]
     pub invocation_id: String,

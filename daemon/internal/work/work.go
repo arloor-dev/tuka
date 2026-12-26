@@ -334,6 +334,18 @@ func updateTodos(ctx agent.Context, list List) (todoReceipt, error) {
 	}, nil
 }
 
+// ReadPlan resolves only revisions committed to this interactive turn's catalog.
+func ReadPlan(ctx agent.Context, id string, revision *int64) (ReadResult, error) {
+	if id == "" {
+		return ReadResult{}, errArtifactUnavailable
+	}
+	result, err := readArtifact(ctx, ReadRequest{ID: id, Revision: revision})
+	if result.Modified {
+		return ReadResult{}, errArtifactModified
+	}
+	return result, err
+}
+
 func readArtifact(ctx agent.Context, req ReadRequest) (ReadResult, error) {
 	t := current(ctx)
 	if t == nil {

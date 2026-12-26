@@ -209,6 +209,8 @@ export function activityToolLabel(name?: string, execution?: ToolExecution): str
       return "加载技能";
     case "browser_agent":
       return "浏览器任务";
+    case "coding_agent":
+      return "编码任务";
     case "computer_agent":
       return "桌面任务";
     case "ask_user":

@@ -121,6 +121,7 @@ internal fun activityToolLabel(name: String?, execution: ToolExecution? = null):
     "inspect_image" -> "查看图片"
     "load_skill" -> "加载技能"
     "browser_agent" -> "浏览器任务"
+    "coding_agent" -> "编码任务"
     "computer_agent" -> "桌面任务"
     "ask_user" -> "询问用户"
     "web_search", "x_search" -> "搜索网页"

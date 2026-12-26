@@ -356,3 +356,22 @@ it("streams raw task output and metadata only for GET", async () => {
   }
   assert.equal(calls, 1);
 });
+
+it("allows only bounded GET subagent session paths", async () => {
+  const base = "sessions/parent@1/subagent-sessions/";
+  globalThis.fetch = async () => Response.json({ events: [] });
+  for (const [method, path, expected] of [
+    ["GET", base + "child-1.a_b:+", 200],
+    ["POST", base + "child", 400],
+    ["GET", base + "child/more", 400],
+    ["GET", base + "bad!", 400],
+    ["GET", base + "a".repeat(161), 400],
+    ["GET", "sessions/bad!/subagent-sessions/child", 400],
+  ] as const) {
+    const request = new Request("https://example.com/api/agent/tuka/" + path, {
+      method, headers: { "X-Tuka-Target-URL": "https://93.184.216.34:18789", "X-Tuka-Target-Token": "fixture" },
+    });
+    const response = method === "GET" ? await loader(makeLoaderArgs(request, path)) : await action(makeActionArgs(request, path));
+    assert.equal(response.status, expected);
+  }
+});
