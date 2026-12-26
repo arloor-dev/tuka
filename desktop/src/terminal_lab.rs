@@ -209,7 +209,7 @@ async fn open(cx: &mut AsyncApp) -> WindowHandle<Root> {
             };
             cx.open_window(options, move |w, cx| {
                 w.set_window_title("Tuka · PTY 离线测试");
-                ui::theme::apply(ThemeMode::Light, 100, Default::default(), w, cx);
+                ui::theme::apply(ThemeMode::Light, 100, Default::default(), Default::default(), w, cx);
                 let app = cx.new(|cx| {
                     let mut app =
                         TukaApp::replay_workspace(Default::default(), ScrollHandle::new(), w, cx);

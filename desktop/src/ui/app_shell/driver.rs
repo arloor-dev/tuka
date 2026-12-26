@@ -94,7 +94,7 @@ impl TukaApp {
                 } else {
                     ThemeMode::Dark
                 };
-                crate::ui::theme::apply(mode, 100, Default::default(), w, cx);
+                crate::ui::theme::apply(mode, 100, Default::default(), Default::default(), w, cx);
                 cx.notify();
             }));
         let gallery =

@@ -766,6 +766,7 @@ fn open_target_window(
                 ThemeMode::Light
             },
             preferences.ui_scale_pct,
+            preferences.ui_font_preset,
             preferences.ui_text_smoothing,
             window,
             cx,

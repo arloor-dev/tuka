@@ -24,7 +24,7 @@ pub(crate) fn run() {
                 };
                 let task = gpui_kit::open_window(options, cx, move |w, cx| {
                     w.set_window_title(title);
-                    ui::theme::apply(ThemeMode::Light, 100, Default::default(), w, cx);
+                    ui::theme::apply(ThemeMode::Light, 100, Default::default(), Default::default(), w, cx);
                     cx.new(|cx| {
                         let mut app = ui::app_shell::TukaApp::replay_workspace(
                             fixture("S6"),

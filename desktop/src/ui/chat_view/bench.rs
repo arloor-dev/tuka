@@ -760,7 +760,7 @@ fn open_replay(scene: String, scale: f64, cx: &mut App) {
         ..Default::default()
     };
     let task = cx.open_window(options, move |window, cx| {
-        ui::theme::apply(ThemeMode::Light, 100, Default::default(), window, cx);
+        ui::theme::apply(ThemeMode::Light, 100, Default::default(), Default::default(), window, cx);
         if std::env::var_os("TUKA_BENCH_STEADY_BAR").is_some() {
             // Update the Base projection too, since it owns the scrollbar.
             gpui_component::Theme::set_scrollbar_mode(
@@ -1456,12 +1456,12 @@ async fn verify_workspace(cx: &mut gpui::AsyncWindowContext, view: &gpui::Entity
                 }
                 10 => {
                     assert_eq!(bounds.size.height, height);
-                    ui::theme::apply(ThemeMode::Light, 125, Default::default(), window, cx);
+                    ui::theme::apply(ThemeMode::Light, 125, Default::default(), Default::default(), window, cx);
                 }
                 11 => {
                     assert_eq!(window.rem_size(), ui::theme::typography::scaled_rem_base(125));
                     assert_eq!(list.is_scrolled_to_end(), Some(true));
-                    ui::theme::apply(ThemeMode::Light, 100, Default::default(), window, cx);
+                    ui::theme::apply(ThemeMode::Light, 100, Default::default(), Default::default(), window, cx);
                 }
                 12 => {
                     assert_eq!(window.rem_size(), ui::theme::typography::scaled_rem_base(100));

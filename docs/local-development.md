@@ -50,6 +50,12 @@ caffeinate -diu bash scripts/test-credential-helper.sh
 
 XPC 只入库未签名的 Mach-O，签名私钥和缓存留在构建机。首份 arm64 基线来自已核验签名的 `fab389b` 构建（SDK 15.5），在副本上去掉签名以保留原始机器码；不要为了换机或升级 SDK 重建它。换机仍需迁移原签名身份，详见[架构说明](architecture.md)。
 
+### macOS 可选界面字体
+
+`scripts/bundle-macos.sh` 在签名前将 10 个静态 TTF 和三份许可文件放入 `Tuka.app/Contents/Resources/fonts/`。默认使用系统字体；选中「设置 → 通用与存储 → 外观 → 界面字体 → Windows 同款」后，Tuka 才通过 CoreText 为当前进程注册系统缺少的字体家族。切回系统字体立即生效，注册随进程退出而释放。
+
+开发态在仓库根目录运行一次 `python3 scripts/bundle-macos-fonts.py`，再运行 `./scripts/dev.sh`。脚本将校验过 SHA-256 的官方压缩包缓存到 `desktop/target/bundle-tools/`，并将字体和许可提取到其 `fonts/` 子目录。自定义 Cargo 输出目录时，传入对应的目标路径，例如 `python3 scripts/bundle-macos-fonts.py "$CARGO_TARGET_DIR/bundle-tools/fonts"`。缺少字体时，未匹配的部分回退到系统字体。
+
 ### GPUI 依赖与离线 UI 回归
 
 从仓库根目录运行 `python3 scripts/test-desktop.py smoke`；按模块重测如 `python3 scripts/test-desktop.py regression --suite selection table quote`。环境、全部套件和验收标准见[桌面端测试规范](../desktop/references/desktop-app-testing.md)。macOS 只在 `ssh macmini` 执行，Windows 通过 `ssh windows` 进入交互用户会话。

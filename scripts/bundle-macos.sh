@@ -347,6 +347,7 @@ cp "$ROOT_DIR/daemon/third_party/go-sqlite3/native/darwin-arm64/database-license
 cp "$TOOLS_DIR/bin/rg" "$APP_DIR/Contents/MacOS/rg"
 cp "$TOOLS_DIR/bin/agent-browser" "$APP_DIR/Contents/MacOS/agent-browser"
 cp "$ROOT_DIR/desktop/assets/tuka.icns" "$APP_DIR/Contents/Resources/tuka.icns"
+python3 "$ROOT_DIR/scripts/bundle-macos-fonts.py" "$APP_DIR/Contents/Resources/fonts"
 
 # A bare helper in Contents/Helpers avoids inheriting the Foreground Dock
 # identity of Tuka.app from Contents/MacOS. Without a nested app bundle,

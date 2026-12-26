@@ -46,7 +46,7 @@ use crate::ui::memory_view::{
 use crate::ui::model_icons::{ModelProvider, model_display_name, model_logo_icon};
 use crate::ui::preferences::{
     ConversationStepsMode, DesktopPreferences, SidebarGroupBy, UI_SCALE_PRESETS,
-    UiTextSmoothing, normalize_ui_scale_pct,
+    UiFontPreset, UiTextSmoothing, normalize_ui_scale_pct,
 };
 use crate::ui::qr::encode_qr;
 use crate::ui::question_panel::{QuestionDraft, QuestionPanelCallbacks, render_question_panel};
@@ -349,6 +349,7 @@ pub struct TukaApp {
     settings_tab_focus: Vec<FocusHandle>,
     is_dark: bool,
     ui_scale_pct: u16,
+    ui_font_preset: UiFontPreset,
     ui_text_smoothing: UiTextSmoothing,
     conversation_steps_mode: ConversationStepsMode,
     sidebar_visible: bool,
@@ -872,6 +873,7 @@ impl TukaApp {
                 .collect(),
             is_dark: cx.theme().mode.is_dark(),
             ui_scale_pct: normalize_ui_scale_pct(preferences.ui_scale_pct),
+            ui_font_preset: preferences.ui_font_preset,
             ui_text_smoothing: preferences.ui_text_smoothing,
             conversation_steps_mode: preferences.conversation_steps_mode,
             sidebar_visible: true,
@@ -1241,6 +1243,7 @@ impl TukaApp {
         next.dark = self.is_dark;
         next.right_workbench_ratio = self.effective_workbench_ratio();
         next.ui_scale_pct = self.ui_scale_pct;
+        next.ui_font_preset = self.ui_font_preset;
         next.ui_text_smoothing = self.ui_text_smoothing;
         next.conversation_steps_mode = self.conversation_steps_mode;
         next.auto_check_updates = self.auto_check_updates;
@@ -1342,10 +1345,12 @@ impl TukaApp {
                 let appearance = slot.view.update(cx, |other, cx| {
                     let changed = other.is_dark != next.dark
                         || other.ui_scale_pct != next.ui_scale_pct
+                        || other.ui_font_preset != next.ui_font_preset
                         || other.ui_text_smoothing != next.ui_text_smoothing;
                     other.preferences.merge_global(next);
                     other.is_dark = next.dark;
                     other.ui_scale_pct = next.ui_scale_pct;
+                    other.ui_font_preset = next.ui_font_preset;
                     other.ui_text_smoothing = next.ui_text_smoothing;
                     other.auto_check_updates = next.auto_check_updates;
                     other.auto_download_updates = next.auto_download_updates;
@@ -9514,6 +9519,7 @@ impl TukaApp {
                 ThemeMode::Light
             },
             self.ui_scale_pct,
+            self.ui_font_preset,
             self.ui_text_smoothing,
             window,
             cx,
@@ -19734,7 +19740,7 @@ impl TukaApp {
                         "settings-appearance",
                         "外观",
                         if cfg!(target_os = "macos") {
-                            "主题、执行过程展示与界面缩放实时生效并保存在本机。"
+                            "主题、执行过程展示、界面字体与缩放实时生效并保存在本机。"
                         } else {
                             "主题、执行过程展示、文字平滑与界面缩放实时生效并保存在本机。"
                         },
@@ -19941,6 +19947,36 @@ impl TukaApp {
                                             .child("等比调整全局字号、行高与间距。"),
                                     ),
                             )
+                            .when(cfg!(target_os = "macos"), |col| {
+                                let choices = [
+                                    (UiFontPreset::System, "settings-font-system", "系统默认"),
+                                    (UiFontPreset::Harmony, "settings-font-harmony", "Windows 同款"),
+                                ];
+                                col.child(
+                                    v_flex().gap_1p5()
+                                        .child(div().text_size(typography::SETTINGS_LABEL)
+                                            .font_medium().child("界面字体"))
+                                        .child(h_flex().gap_2().flex_wrap().children(
+                                            choices.into_iter().map(|(preset, id, label)| {
+                                                let btn = Button::new(id).small().label(label)
+                                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                                        if this.ui_font_preset != preset {
+                                                            this.ui_font_preset = preset;
+                                                            this.apply_appearance(window, cx);
+                                                            cx.notify();
+                                                        }
+                                                    }));
+                                                if self.ui_font_preset == preset {
+                                                    btn.primary()
+                                                } else {
+                                                    btn.secondary()
+                                                }
+                                            }),
+                                        ))
+                                        .child(div().text_xs().text_color(cx.theme().muted_foreground)
+                                            .child("Windows 同款使用 Inter、鸿蒙黑体（HarmonyOS Sans SC）和 JetBrains Mono。")),
+                                )
+                            })
                             .child(self.render_terminal_settings(cx))
                             .when(!cfg!(target_os = "macos"), |col| {
                                 col.child(

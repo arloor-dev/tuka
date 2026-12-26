@@ -39,6 +39,16 @@ impl NotificationPreferences {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiFontPreset {
+    Harmony,
+    // Older releases also wrote "auto", "mi_sans" and "noto".
+    #[default]
+    #[serde(other)]
+    System,
+}
+
 pub const DEFAULT_UI_TEXT_SMOOTHING: UiTextSmoothing = if cfg!(target_os = "windows") {
     UiTextSmoothing::Grayscale
 } else {
@@ -136,6 +146,8 @@ pub struct DesktopPreferences {
     #[serde(default = "default_right_workbench_ratio")]
     pub right_workbench_ratio: f32,
     pub ui_scale_pct: u16,
+    #[cfg_attr(not(target_os = "macos"), serde(skip))]
+    pub ui_font_preset: UiFontPreset,
     pub ui_text_smoothing: UiTextSmoothing,
     pub conversation_steps_mode: ConversationStepsMode,
     pub tray_hint_shown: bool,
@@ -170,6 +182,7 @@ impl Default for DesktopPreferences {
             terminal_height_ratio: 1. / 3.,
             right_workbench_ratio: default_right_workbench_ratio(),
             ui_scale_pct: DEFAULT_UI_SCALE_PCT,
+            ui_font_preset: UiFontPreset::default(),
             ui_text_smoothing: DEFAULT_UI_TEXT_SMOOTHING,
             conversation_steps_mode: ConversationStepsMode::default(),
             tray_hint_shown: false,
@@ -197,6 +210,7 @@ impl DesktopPreferences {
         if self.dark == other.dark
             && !notifications_changed
             && self.ui_scale_pct == other.ui_scale_pct
+            && self.ui_font_preset == other.ui_font_preset
             && self.ui_text_smoothing == other.ui_text_smoothing
             && self.auto_check_updates == other.auto_check_updates
             && self.auto_download_updates == other.auto_download_updates
@@ -208,6 +222,7 @@ impl DesktopPreferences {
         }
         self.dark = other.dark;
         self.ui_scale_pct = other.ui_scale_pct;
+        self.ui_font_preset = other.ui_font_preset;
         self.ui_text_smoothing = other.ui_text_smoothing;
         self.auto_check_updates = other.auto_check_updates;
         self.auto_download_updates = other.auto_download_updates;
@@ -373,6 +388,29 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_font_preset_is_shared_and_legacy_values_preserve_other_settings() {
+        let mut local = DesktopPreferences::default();
+        assert_eq!(local.ui_font_preset, UiFontPreset::System);
+        let shared: DesktopPreferences =
+            serde_json::from_str(r#"{"ui_font_preset":"harmony"}"#).unwrap();
+        assert!(local.merge_global(&shared));
+        assert_eq!(local.ui_font_preset, UiFontPreset::Harmony);
+        assert_eq!(
+            serde_json::to_value(&local).unwrap()["ui_font_preset"],
+            "harmony"
+        );
+        assert!(!local.merge_global(&shared));
+        for preset in ["auto", "mi_sans", "noto", "system"] {
+            let prefs: DesktopPreferences =
+                serde_json::from_value(serde_json::json!({"dark":true,"ui_font_preset":preset}))
+                    .unwrap();
+            assert!(prefs.dark);
+            assert_eq!(prefs.ui_font_preset, UiFontPreset::System);
+        }
+    }
+
     #[test]
     fn preferences_round_trip_and_bad_data_falls_back() {
         let dir = std::env::temp_dir().join(format!("tuka-ui-prefs-{}", std::process::id()));
@@ -409,7 +447,10 @@ mod tests {
             1. / 3.
         );
         prefs.terminal_height_ratio = 0.6;
-        assert_eq!(legacy.update_download_source, crate::updater::DownloadSource::Auto);
+        assert_eq!(
+            legacy.update_download_source,
+            crate::updater::DownloadSource::Auto
+        );
         prefs.save(&path).unwrap();
         assert_eq!(DesktopPreferences::load(&path), prefs);
         std::fs::write(&path, b"{invalid").unwrap();
