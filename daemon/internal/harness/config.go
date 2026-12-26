@@ -47,6 +47,7 @@ type Config struct {
 
 	Isolation           IsolationConfig
 	Models              []ModelConfig
+	SubagentModels      localsettings.SubagentModelsConfig
 	Tools               ToolsConfig
 	Memory              MemoryConfig
 	IdleCompaction      IdleCompactionConfig
@@ -186,6 +187,7 @@ func (c *Config) applyDefaults() {
 			Headless:      c.Headless,
 			BrowserAgent:  c.Tools.BrowserAgent,
 			ComputerAgent: c.Tools.ComputerAgent,
+			CodingAgent:   true,
 		})
 	}
 	if c.HTTP.Addr == "" {

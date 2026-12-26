@@ -20,26 +20,30 @@ import (
 	"github.com/arloor/tuka/daemon/internal/model/provider/grok"
 	"github.com/arloor/tuka/daemon/internal/model/provider/openairesponses"
 	"github.com/arloor/tuka/daemon/internal/model/resilience"
+	"github.com/arloor/tuka/daemon/internal/subagentvision"
 	"github.com/arloor/tuka/daemon/internal/telemetry"
 	adkmodel "google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session/compaction"
 )
 
 type configuredModelStack struct {
-	EnableApplyPatch     bool
-	ModelName            string
-	BaseURL              string
-	APIKey               string
-	LLM                  *adkbridge.Bridge
-	CompactionLLM        adkmodel.LLM
-	AuxiliaryLLM         adkmodel.LLM
-	SearchLLM            adkmodel.LLM
-	SubagentLLM          *adkbridge.Bridge
-	WebSearchModel       string
-	DeepSeekNativeSearch bool
-	MaxOutputTokens      int32
-	Compaction           *compaction.Config
-	SubagentCompaction   *compaction.Config
+	mainImages                    *subagentvision.ImageBroker
+	EnableApplyPatch              bool
+	ModelName                     string
+	BaseURL                       string
+	APIKey                        string
+	LLM                           *adkbridge.Bridge
+	CompactionLLM                 adkmodel.LLM
+	AuxiliaryLLM                  adkmodel.LLM
+	SearchLLM                     adkmodel.LLM
+	SubagentLLM                   *adkbridge.Bridge
+	CodingSubagentLLM             *adkbridge.Bridge
+	CodingSubagentMaxOutputTokens int32
+	WebSearchModel                string
+	DeepSeekNativeSearch          bool
+	MaxOutputTokens               int32
+	Compaction                    *compaction.Config
+	SubagentCompaction            *compaction.Config
 }
 
 func buildModelStack(
@@ -271,13 +275,21 @@ func buildModelStack(
 		compactionLLM.Thinking.Level = tukamodel.ThinkingAuto
 	}
 	if providerID == ProviderOpenCodeGo || modelCfg.Provider == ProviderThirdPartyResponses {
-		// Reasoning summaries are for the main conversation only.
+		// The compactor does not display reasoning summaries.
 		compactionLLM.Thinking.Summary = false
 		// Omit effort by default. The worker's catalog snapshot can opt it into low.
 		auxiliaryLLM.Thinking.Level = tukamodel.ThinkingAuto
 		subagentLLM.Thinking.Level = tukamodel.ThinkingAuto
 	}
 	mainLLM.Worker = subagentLLM
+	codingThinking := mainThinking
+	codingThinking.PreserveItems = true
+	mainLLM.CodingWorker = &adkbridge.Bridge{
+		Backend: backend, DefaultModel: modelName, Observer: observer, Enricher: enricher,
+		Thinking: codingThinking, Logger: logger, Role: "coding_subagent", Summary: compactionLLM,
+		ContextEstimator: &contextusage.Estimator{}, InputLimitOverride: mainLLM.InputLimitOverride,
+		CompactionRatio: mainLLM.CompactionRatio, FallbackInput: hardInputTokens,
+	}
 	subagentLLM.Logger = logger
 	subagentLLM.Role = "worker"
 	subagentLLM.CompactionRatio = mainLLM.CompactionRatio
@@ -290,6 +302,7 @@ func buildModelStack(
 	var subagentCompactionCfg *compaction.Config
 	if compactionCfg != nil {
 		mainLLM.CompactionThreshold = compactionCfg.TokenThreshold
+		mainLLM.CodingWorker.CompactionThreshold = compactionCfg.TokenThreshold
 		summarizer, err := contextcompact.NewSummarizer(contextcompact.Config{
 			Model: compactionLLM, Logger: logger, PromptTemplate: contextcompact.CacheSafeForkSubagentPromptTemplate,
 		})
@@ -304,6 +317,7 @@ func buildModelStack(
 		EnableApplyPatch: modelCfg.Provider == ProviderOpenAI && modelCfg.OpenAIOAuth,
 		ModelName:        modelName, BaseURL: serverAddress, APIKey: modelCfg.APIKey,
 		LLM: mainLLM, AuxiliaryLLM: auxiliaryLLM,
+		CodingSubagentLLM: mainLLM.CodingWorker, CodingSubagentMaxOutputTokens: min(maxOutputTokens, 65536),
 		SearchLLM: searchLLM, SubagentLLM: subagentLLM,
 		WebSearchModel: modelCfg.WebSearchModel, DeepSeekNativeSearch: modelCfg.DeepSeekNativeSearch,
 		MaxOutputTokens: maxOutputTokens, Compaction: compactionCfg, CompactionLLM: compactionLLM,

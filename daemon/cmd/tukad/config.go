@@ -449,7 +449,8 @@ func resolveConfig(opts launchOptions, getenv func(string) string, logger *slog.
 			WorkspaceDir: absWorkspaceDir,
 			MediaDir:     filepath.Join(absDataDir, "media"),
 		},
-		Models: models,
+		Models:         models,
+		SubagentModels: fileCfg.SubagentModels,
 		Memory: harness.MemoryConfig{
 			Enabled:   memoryEnabled,
 			Directory: filepath.Join(absDataDir, "sessions", "memory"),

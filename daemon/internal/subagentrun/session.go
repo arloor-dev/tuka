@@ -3,11 +3,13 @@ package subagentrun
 import (
 	"context"
 	"fmt"
+	"maps"
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/agentworker"
 	tukaruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"github.com/arloor/tuka/daemon/internal/subagentvision"
+	"github.com/arloor/tuka/daemon/internal/workspace"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/session"
 )
@@ -15,7 +17,7 @@ import (
 // Bind stores the link with the child before automation starts. The catalog
 // indexes that state even if cancellation prevents a parent FunctionResponse.
 // An out-of-band parent event would invalidate mid-turn compaction snapshots.
-func (r *Run) Bind(ctx agent.Context, sessions session.Service, appName string, details map[string]any) error {
+func (r *Run) Bind(ctx agent.Context, sessions session.Service, appName string, details map[string]any, roots ...string) error {
 	// Preserve the parent existence check before creating a durable child.
 	if _, err := sessions.Get(ctx, &session.GetRequest{AppName: ctx.AppName(), UserID: ctx.UserID(), SessionID: ctx.SessionID(), ExcludeEvents: true}); err != nil {
 		return fmt.Errorf("load parent session: %w", err)
@@ -36,9 +38,13 @@ func (r *Run) Bind(ctx agent.Context, sessions session.Service, appName string, 
 		state[k] = v
 	}
 	state["status"] = "running"
+	initial := map[string]any{"subagent_run": state}
+	if len(roots) > 0 {
+		initial[workspace.RootsKey] = roots
+	}
 	_, err := sessions.Create(ctx, &session.CreateRequest{
 		AppName: appName, UserID: r.userID, SessionID: r.ID,
-		State: map[string]any{"subagent_run": state},
+		State: initial,
 	})
 	if err != nil {
 		return fmt.Errorf("create subagent session: %w", err)
@@ -101,6 +107,7 @@ func (r *Run) Finish(ctx context.Context, data map[string]any) error {
 	if !ok {
 		return fmt.Errorf("invalid subagent_run session state")
 	}
+	metadata = maps.Clone(metadata)
 	for k, v := range data {
 		metadata[k] = v
 	}

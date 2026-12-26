@@ -700,3 +700,53 @@ func TestSubagentToolResultPreservesLegacyExportAndShots(t *testing.T) {
 		t.Fatalf("unexpected legacy terminal fields: %+v", res)
 	}
 }
+
+func TestCodingTaskFirstUpdateAndDelivery(t *testing.T) {
+	ctx := t.Context()
+	m := New(nil, nil, nil)
+	if err := m.Recover(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close(ctx)
+	o := Owner{App: "a", User: "u", Session: "s", Agent: "main"}
+	events := make(chan map[string]any, 8)
+	m.OnSubagentTask = func(user string, p map[string]any) { events <- p }
+	rec := record{View: View{ID: "task", SessionID: "s", Tool: "coding_agent", Status: "reserved", CallID: "call"}, Owner: o, Anchor: "origin", SubagentSessionID: "child"}
+	gate := make(chan struct{})
+	receipt, err := m.start(ctx, rec, true, func(bg context.Context, c *Capture) (Result, error) {
+		select {
+		case <-gate:
+		case <-bg.Done():
+			return Result{}, bg.Err()
+		}
+		out := map[string]any{"subagent_session_id": "child", "changed_files": []string{"main.go"}}
+		return Result{Export: out, Public: out}, nil
+	})
+	if err != nil || receipt["subagent_session_id"] != "child" {
+		t.Fatal(receipt, err)
+	}
+	first := <-events
+	if first["subagentSessionId"] != "child" || first["result"].(map[string]any)["subagent_session_id"] != "child" {
+		t.Fatal(first)
+	}
+	active, ok := m.SubagentToolResult(o, "task")
+	if !ok || active["subagent_session_id"] != "child" {
+		t.Fatal(active)
+	}
+	close(gate)
+	_, run := m.Bind(ctx, o, Origin{}, true, false)
+	waited, err := run.Wait(ctx, []string{"task"}, true, 2*time.Second)
+	if err != nil || waited["timed_out"] == true {
+		t.Fatal(waited, err)
+	}
+	row := waited["tasks"].([]map[string]any)[0]
+	projected, _ := m.SubagentToolResult(o, "task")
+	m.mu.Lock()
+	injected := fitBatchRow(nil, m.tasks["task"], nil, 8, false)
+	m.mu.Unlock()
+	for _, result := range []map[string]any{projected, row["result"].(map[string]any), injected["result"].(map[string]any)} {
+		if result["changed_files"] == nil || result["subagent_session_id"] != "child" {
+			t.Fatal(result)
+		}
+	}
+}

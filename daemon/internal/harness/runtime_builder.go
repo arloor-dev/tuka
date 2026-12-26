@@ -19,6 +19,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/browseragent"
 	"github.com/arloor/tuka/daemon/internal/channels/feishu"
 	"github.com/arloor/tuka/daemon/internal/channels/weixin"
+	"github.com/arloor/tuka/daemon/internal/codingagent"
 	"github.com/arloor/tuka/daemon/internal/computeragent"
 	"github.com/arloor/tuka/daemon/internal/contextcompact"
 	"github.com/arloor/tuka/daemon/internal/hitl"
@@ -26,6 +27,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/localsettings"
 	"github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
+	"github.com/arloor/tuka/daemon/internal/model/contextusage"
 	"github.com/arloor/tuka/daemon/internal/model/provider/openairesponses"
 	"github.com/arloor/tuka/daemon/internal/openaioauth"
 	tukaruntime "github.com/arloor/tuka/daemon/internal/runtime"
@@ -42,6 +44,7 @@ import (
 	"google.golang.org/adk/v2/plugin"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/session/compaction"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/skilltoolset/skill"
 	"google.golang.org/adk/v2/tuka/compactionbridge"
@@ -63,6 +66,16 @@ type generation struct {
 	oauthAccount string
 }
 
+type subagentBinding struct {
+	provider        string
+	modelName       string
+	bridge          *adkbridge.Bridge
+	compaction      *compaction.Config
+	maxOutputTokens int32
+	enablePatch     bool
+	overridden      bool
+}
+
 type runtimeBuilder struct {
 	app                       *App
 	cfg                       Config
@@ -78,6 +91,40 @@ type runtimeBuilder struct {
 	screenshots               []string
 	builtin                   skill.Source
 	recordEarlyToolResult     func(userID, sessionID, invocationID, callID, name string, result any)
+}
+
+// Bind inspection and budget checks to the same bridge as inference, including
+// standalone tasks that explicitly select a different model.
+func (b *runtimeBuilder) imageTools(workspaceDir string, bridge *adkbridge.Bridge, images *subagentvision.ImageBroker) (*subagentvision.ImageBroker, tool.Tool, error) {
+	if !b.cfg.Tools.InspectImage {
+		return nil, nil, nil
+	}
+	if images == nil {
+		images = subagentvision.NewImageBroker()
+		images.RunDirs = b.screenshots
+		images.ModelName = func(ctx agent.Context, name string) string { return bridge.EffectiveModel(ctx, name) }
+		images.Fits = func(ctx agent.Context, req *adkmodel.LLMRequest) bool {
+			var output int64
+			if req.Config != nil {
+				output = int64(req.Config.MaxOutputTokens)
+			}
+			limit := bridge.SummaryLimit(ctx, output)
+			if limit <= 0 {
+				return true
+			}
+			used, err := bridge.EstimateBudget(ctx, req)
+			return err != nil || int64(used) <= limit
+		}
+	}
+	inspect, err := webtools.NewInspectImageTool(webtools.InspectImageConfig{
+		Enqueue: images.Enqueue, Remote: b.images,
+		Files:       webtools.FileServiceConfig{WorkingDirectory: workspaceDir},
+		MediaReader: b.media.ReadByURI, RunDirs: b.screenshots,
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("configure inspect_image: %w", err)
+	}
+	return images, inspect, nil
 }
 
 func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Config, candidate localsettings.Candidate) (*generation, error) {
@@ -98,6 +145,10 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 	next.WorkspaceDir = workspaceDir
 	next.WebSearch = options.WebSearch
 	next.DefaultModel = options.HTTP.DefaultModel
+	next.SubagentModels = options.SubagentModels
+	if candidate.SubagentModels != nil {
+		next.SubagentModels = *candidate.SubagentModels
+	}
 	next.Models = make([]string, 0, len(options.Models))
 	for _, modelCfg := range options.Models {
 		choiceSource := modelCfg.Provider
@@ -142,7 +193,7 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 		next.DefaultModel = next.Models[0]
 	}
 	sameWorkspace := old != nil && old.WorkspaceDir == workspaceDir
-	if sameWorkspace && old.oauthAccount == next.oauthAccount && reflect.DeepEqual(old.specs, next.specs) && slices.Equal(old.Models, next.Models) {
+	if sameWorkspace && old.oauthAccount == next.oauthAccount && reflect.DeepEqual(old.specs, next.specs) && slices.Equal(old.Models, next.Models) && old.SubagentModels == next.SubagentModels {
 		// Preference, idle scheduling and ACL-only edits leave every runner intact.
 		if old.DefaultModel == next.DefaultModel && reflect.DeepEqual(old.channel, next.channel) && old.idle == next.idle && reflect.DeepEqual(old.WebSearch, next.WebSearch) {
 			return old, nil
@@ -150,6 +201,12 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 		reused := *old
 		reused.WebSearch = next.WebSearch
 		reused.DefaultModel, reused.channel, reused.idle = next.DefaultModel, next.channel, next.idle
+		if _, ok := reused.stacks[reused.SubagentModels.Browser.Provider]; !ok {
+			reused.DefaultBrowserTasks = reused.BrowserTasks[reused.DefaultModel]
+		}
+		if _, ok := reused.stacks[reused.SubagentModels.Computer.Provider]; !ok {
+			reused.DefaultComputerTasks = reused.ComputerTasks[reused.DefaultModel]
+		}
 		return &reused, nil
 	}
 	if sameWorkspace {
@@ -212,6 +269,7 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 			return catalogs.RuntimeBudget(ctx, rt, name)
 		}
 		stack.SubagentLLM.ResolveBudget = stack.LLM.ResolveBudget
+		stack.CodingSubagentLLM.ResolveBudget = stack.LLM.ResolveBudget
 	}
 	home, _ := os.UserHomeDir()
 	workspaceLoader := workspace.Loader{Home: home, Fallback: workspaceDir}
@@ -268,11 +326,135 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 		return nil, err
 	}
 	runnerPlugins = append(runnerPlugins, mcpPlugin, workspacePlugin)
-	remoteImageFetcher, runScreenshotDirs := b.images, b.screenshots
 	workerExecutable, controlRuns, eventHub, steerBroker, dataDir := b.workerExecutable, app.controlRuns, app.eventHub, b.steer, b.dataDir
 	browserTasks := make(map[string]*browseragent.TaskRunner)
 	computerTasks := make(map[string]*computeragent.TaskRunner)
 	idleTargets := make(map[string]func(context.Context, session.Session) contextcompact.IdleModelTarget, len(modelStacks))
+	// A removed provider has no entry in changed. Compare the actual dependencies
+	// so disappearance, restoration and credential rotation all invalidate runners.
+	subagentChanged := old == nil || old.SubagentModels != next.SubagentModels
+	if !subagentChanged {
+		for _, spec := range []localsettings.SubagentModelSpec{next.SubagentModels.Coding, next.SubagentModels.Browser, next.SubagentModels.Computer} {
+			if spec.Provider != "" && old.stacks[spec.Provider].LLM != modelStacks[spec.Provider].LLM {
+				subagentChanged = true
+				break
+			}
+		}
+	}
+
+	resolveSubagentBinding := func(role, hostProvider string, spec localsettings.SubagentModelSpec) (subagentBinding, error) {
+		hostStack := modelStacks[hostProvider]
+		defaultBinding := func() subagentBinding {
+			if role == "coding" {
+				return subagentBinding{
+					provider:        hostProvider,
+					modelName:       hostStack.ModelName,
+					bridge:          hostStack.CodingSubagentLLM,
+					compaction:      hostStack.SubagentCompaction,
+					maxOutputTokens: hostStack.CodingSubagentMaxOutputTokens,
+					enablePatch:     hostStack.EnableApplyPatch,
+				}
+			}
+			return subagentBinding{
+				provider:        hostProvider,
+				modelName:       hostStack.ModelName,
+				bridge:          hostStack.SubagentLLM,
+				compaction:      hostStack.SubagentCompaction,
+				maxOutputTokens: hostStack.MaxOutputTokens,
+			}
+		}
+		if spec.Provider == "" {
+			return defaultBinding(), nil
+		}
+		targetStack, ok := modelStacks[spec.Provider]
+		if !ok {
+			if logger != nil {
+				logger.Warn("subagent model provider unavailable; falling back to conversation model",
+					"role", role, "configured_provider", spec.Provider, "fallback_provider", hostProvider)
+			}
+			return defaultBinding(), nil
+		}
+		base := targetStack.SubagentLLM
+		maxOutput := targetStack.MaxOutputTokens
+		if role == "coding" {
+			base = targetStack.CodingSubagentLLM
+			maxOutput = targetStack.CodingSubagentMaxOutputTokens
+		}
+		effectiveModel, thinking := spec.Resolve(base.Defaults())
+
+		var compactionBridge *adkbridge.Bridge
+		var subCompaction *compaction.Config
+		if baseComp, ok := targetStack.CompactionLLM.(*adkbridge.Bridge); ok && baseComp != nil {
+			_, compThinking := baseComp.Defaults()
+			if role == "coding" && spec.ThinkingLevel != "" && spec.Provider != ProviderOpenCodeGo && !model.IsResponsesConnection(spec.Provider) {
+				compThinking.Level = thinking.Level
+			}
+			compactionBridge = &adkbridge.Bridge{
+				Backend:            baseComp.Backend,
+				DefaultModel:       effectiveModel,
+				Observer:           baseComp.Observer,
+				Enricher:           baseComp.Enricher,
+				Thinking:           compThinking,
+				RequestTimeout:     baseComp.RequestTimeout,
+				ContextEstimator:   &contextusage.Estimator{PDFPages: mediaStore.PDFPages},
+				InputLimitOverride: baseComp.InputLimitOverride,
+				Logger:             baseComp.Logger,
+				Role:               baseComp.Role,
+			}
+			if targetStack.SubagentCompaction != nil {
+				summarizer, err := contextcompact.NewSummarizer(contextcompact.Config{
+					Model: compactionBridge, Logger: logger, PromptTemplate: contextcompact.CacheSafeForkSubagentPromptTemplate,
+				})
+				if err != nil {
+					return subagentBinding{}, err
+				}
+				copied := *targetStack.SubagentCompaction
+				copied.Summarizer = summarizer
+				subCompaction = &copied
+			}
+		}
+		overrideBridge := &adkbridge.Bridge{
+			Backend:                base.Backend,
+			DefaultModel:           effectiveModel,
+			Observer:               base.Observer,
+			Enricher:               base.Enricher,
+			Thinking:               thinking,
+			Logger:                 base.Logger,
+			Role:                   base.Role,
+			ExplicitWorkerThinking: spec.ThinkingLevel != "",
+			Summary:                compactionBridge,
+			ContextEstimator:       &contextusage.Estimator{PDFPages: mediaStore.PDFPages},
+			InputLimitOverride:     base.InputLimitOverride,
+			CompactionRatio:        base.CompactionRatio,
+			CompactionThreshold:    base.CompactionThreshold,
+			FallbackInput:          base.FallbackInput,
+			ResolveBudget:          base.ResolveBudget,
+		}
+		if role == "coding" {
+			overrideBridge.AfterCompaction = agentapp.AfterCompaction(workspaceLoader, services.Sessions, nil)
+		}
+		return subagentBinding{
+			provider:        spec.Provider,
+			modelName:       effectiveModel,
+			bridge:          overrideBridge,
+			compaction:      subCompaction,
+			maxOutputTokens: maxOutput,
+			enablePatch:     targetStack.EnableApplyPatch,
+			overridden:      true,
+		}, nil
+	}
+
+	// Ensure newly created stacks have PDFPages & AfterCompaction wired before
+	// any cross-provider subagent binding clones them.
+	for _, provider := range providers {
+		if changed[provider] {
+			st := modelStacks[provider]
+			st.SubagentLLM.ContextEstimator.PDFPages = mediaStore.PDFPages
+			st.CodingSubagentLLM.ContextEstimator.PDFPages = mediaStore.PDFPages
+			st.CodingSubagentLLM.AfterCompaction = agentapp.AfterCompaction(workspaceLoader, services.Sessions, nil)
+		}
+	}
+
 	for _, provider := range providers {
 		stack := modelStacks[provider]
 
@@ -282,9 +464,15 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 		if stack.DeepSeekNativeSearch {
 			borrowed = ProviderDeepSeek
 		}
-		if !changed[provider] && (borrowed == "" || old.stacks[borrowed].LLM == modelStacks[borrowed].LLM) {
+		if !changed[provider] && !subagentChanged && (borrowed == "" || old.stacks[borrowed].LLM == modelStacks[borrowed].LLM) {
+			if provider == next.SubagentModels.Browser.Provider {
+				next.DefaultBrowserTasks = old.DefaultBrowserTasks
+			}
 			if task := old.BrowserTasks[provider]; task != nil {
 				browserTasks[provider] = task
+			}
+			if provider == next.SubagentModels.Computer.Provider {
+				next.DefaultComputerTasks = old.DefaultComputerTasks
 			}
 			if task := old.ComputerTasks[provider]; task != nil {
 				computerTasks[provider] = task
@@ -294,8 +482,17 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 			}
 			continue
 		}
-		if changed[provider] {
-			stack.SubagentLLM.ContextEstimator.PDFPages = mediaStore.PDFPages
+		browserBinding, err := resolveSubagentBinding("browser", provider, next.SubagentModels.Browser)
+		if err != nil {
+			return nil, fmt.Errorf("resolve browser subagent model: %w", err)
+		}
+		computerBinding, err := resolveSubagentBinding("computer", provider, next.SubagentModels.Computer)
+		if err != nil {
+			return nil, fmt.Errorf("resolve computer subagent model: %w", err)
+		}
+		codingBinding, err := resolveSubagentBinding("coding", provider, next.SubagentModels.Coding)
+		if err != nil {
+			return nil, fmt.Errorf("resolve coding subagent model: %w", err)
 		}
 		workTools, workErr := work.NewToolset()
 		if workErr != nil {
@@ -336,47 +533,24 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 		if searchTool != nil {
 			providerTools = append(providerTools, searchTool)
 		}
-		var inspectTool tool.Tool
-		var images *subagentvision.ImageBroker
-		if cfg.Tools.InspectImage {
-			images = subagentvision.NewImageBroker()
-			images.RunDirs = runScreenshotDirs
-			stack.LLM.AttachScreenshots = images.AttachScreenshots
-			bridgeFor := func(ctx agent.Context) *adkbridge.Bridge {
-				if ctx.AgentName() == browseragent.SubagentName || ctx.AgentName() == computeragent.SubagentName {
-					return stack.SubagentLLM
-				}
-				return stack.LLM
-			}
-			images.ModelName = func(ctx agent.Context, name string) string { return bridgeFor(ctx).EffectiveModel(ctx, name) }
-			images.Fits = func(ctx agent.Context, req *adkmodel.LLMRequest) bool {
-				bridge := bridgeFor(ctx)
-				var output int64
-				if req.Config != nil {
-					output = int64(req.Config.MaxOutputTokens)
-				}
-				limit := bridge.SummaryLimit(ctx, output)
-				if limit <= 0 {
-					return true
-				}
-				used, err := bridge.EstimateBudget(ctx, req)
-				return err != nil || int64(used) <= limit
-			}
-			var inspectErr error
-			inspectTool, inspectErr = webtools.NewInspectImageTool(webtools.InspectImageConfig{
-				Enqueue: images.Enqueue, Remote: remoteImageFetcher,
-				Files: webtools.FileServiceConfig{
-					WorkingDirectory: workspaceDir,
-				},
-				MediaReader: mediaStore.ReadByURI,
-				RunDirs:     runScreenshotDirs,
-			})
-			if inspectErr != nil {
-				return nil, fmt.Errorf("configure inspect_image: %w", inspectErr)
+		images, inspectTool, err := b.imageTools(workspaceDir, stack.LLM, stack.mainImages)
+		if err != nil {
+			return nil, err
+		}
+		if images != nil {
+			if changed[provider] {
+				// Published bridges and their pending image queues belong together.
+				stack.LLM.AttachScreenshots = images.AttachScreenshots
+				stack.mainImages = images
+				modelStacks[provider] = stack
 			}
 			providerTools = append(providerTools, inspectTool)
 		}
 		if app.browserSessions != nil {
+			images, inspectTool, err := b.imageTools(workspaceDir, browserBinding.bridge, nil)
+			if err != nil {
+				return nil, err
+			}
 			browserConfig := browseragent.ToolConfig{
 				WorkerExecutable: workerExecutable,
 				ControlRuns:      controlRuns,
@@ -408,10 +582,10 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 						"sessionId": sessionID, "invocationId": invocationID, "callId": callID, "compaction": info,
 					})
 				},
-				Compaction:       stack.SubagentCompaction,
-				EstimateBudget:   stack.SubagentLLM.EstimateBudget,
-				Model:            stack.SubagentLLM,
-				ModelName:        stack.ModelName,
+				Compaction:       browserBinding.compaction,
+				EstimateBudget:   browserBinding.bridge.EstimateBudget,
+				Model:            browserBinding.bridge,
+				ModelName:        browserBinding.modelName,
 				InspectImageTool: inspectTool,
 				Images:           images,
 				Steer:            steerBroker,
@@ -423,13 +597,39 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 				return nil, fmt.Errorf("configure browser_agent: %w", browserErr)
 			}
 			providerTools = append(providerTools, browserTool)
-			taskRunner, err := browseragent.NewTaskRunner(browserConfig)
+			explicitBrowserConfig := browserConfig
+			if browserBinding.overridden {
+				// Without an explicit model, standalone tasks use the same complete
+				// binding as the tool, without publishing parent-conversation events.
+				if provider == browserBinding.provider {
+					standalone := browserConfig
+					standalone.OnProgress, standalone.OnScreenshot = nil, nil
+					standalone.OnUsage, standalone.OnCompaction = nil, nil
+					next.DefaultBrowserTasks, err = browseragent.NewTaskRunner(standalone)
+					if err != nil {
+						return nil, fmt.Errorf("configure default browser tasks: %w", err)
+					}
+				}
+				explicitBrowserConfig.Compaction = stack.SubagentCompaction
+				explicitBrowserConfig.EstimateBudget = stack.SubagentLLM.EstimateBudget
+				explicitBrowserConfig.Model = stack.SubagentLLM
+				explicitBrowserConfig.ModelName = stack.ModelName
+				explicitBrowserConfig.Images, explicitBrowserConfig.InspectImageTool, err = b.imageTools(workspaceDir, stack.SubagentLLM, nil)
+				if err != nil {
+					return nil, err
+				}
+			}
+			taskRunner, err := browseragent.NewTaskRunner(explicitBrowserConfig)
 			if err != nil {
 				return nil, fmt.Errorf("configure external browser tasks: %w", err)
 			}
 			browserTasks[provider] = taskRunner
 		}
 		if app.computerCtl != nil {
+			images, inspectTool, err := b.imageTools(workspaceDir, computerBinding.bridge, nil)
+			if err != nil {
+				return nil, err
+			}
 			computerConfig := computeragent.ToolConfig{
 				WorkerExecutable: workerExecutable,
 				ControlRuns:      controlRuns,
@@ -462,10 +662,10 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 						"sessionId": sessionID, "invocationId": invocationID, "callId": callID, "compaction": info,
 					})
 				},
-				Compaction:       stack.SubagentCompaction,
-				EstimateBudget:   stack.SubagentLLM.EstimateBudget,
-				Model:            stack.SubagentLLM,
-				ModelName:        stack.ModelName,
+				Compaction:       computerBinding.compaction,
+				EstimateBudget:   computerBinding.bridge.EstimateBudget,
+				Model:            computerBinding.bridge,
+				ModelName:        computerBinding.modelName,
 				InspectImageTool: inspectTool,
 				Images:           images,
 				Steer:            steerBroker,
@@ -476,12 +676,80 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 				return nil, fmt.Errorf("configure computer_agent: %w", computerErr)
 			}
 			providerTools = append(providerTools, computerTool)
-			taskRunner, err := computeragent.NewTaskRunner(computerConfig)
+			explicitComputerConfig := computerConfig
+			if computerBinding.overridden {
+				// Without an explicit model, standalone tasks use the same complete
+				// binding as the tool, without publishing parent-conversation events.
+				if provider == computerBinding.provider {
+					standalone := computerConfig
+					standalone.OnProgress, standalone.OnScreenshot = nil, nil
+					standalone.OnUsage, standalone.OnCompaction = nil, nil
+					next.DefaultComputerTasks, err = computeragent.NewTaskRunner(standalone)
+					if err != nil {
+						return nil, fmt.Errorf("configure default computer tasks: %w", err)
+					}
+				}
+				explicitComputerConfig.Compaction = stack.SubagentCompaction
+				explicitComputerConfig.EstimateBudget = stack.SubagentLLM.EstimateBudget
+				explicitComputerConfig.Model = stack.SubagentLLM
+				explicitComputerConfig.ModelName = stack.ModelName
+				explicitComputerConfig.Images, explicitComputerConfig.InspectImageTool, err = b.imageTools(workspaceDir, stack.SubagentLLM, nil)
+				if err != nil {
+					return nil, err
+				}
+			}
+			taskRunner, err := computeragent.NewTaskRunner(explicitComputerConfig)
 			if err != nil {
 				return nil, err
 			}
 			computerTasks[provider] = taskRunner
 		}
+		var codingTools []tool.Tool
+		for _, t := range agentTools {
+			switch t.Name() {
+			case "Read", "Write", "Edit", "Glob", "Grep", "shell":
+				codingTools = append(codingTools, t)
+			case webtools.ApplyPatchToolName:
+				if codingBinding.enablePatch {
+					codingTools = append(codingTools, t)
+				}
+			}
+		}
+		publishCoding := func(p codingagent.Parent, kind string, data map[string]any) {
+			data["sessionId"] = p.Session
+			data["invocationId"] = p.Invocation
+			data["callId"] = p.Call
+			data["subagentSessionId"] = p.Child
+			eventHub.PublishForUser(p.User, "coding_agent_"+kind, data)
+		}
+		codingTool, codingErr := codingagent.NewTool(codingagent.ToolConfig{
+			Sessions: services.Sessions, Workspace: workspaceLoader, Tools: codingTools, Model: codingBinding.bridge,
+			MaxOutputTokens: codingBinding.maxOutputTokens, Compaction: codingBinding.compaction, Steer: steerBroker,
+			RunLogDir: filepath.Join(dataDir, "coding-runs"),
+			NewEventStream: func(p codingagent.Parent) func(*session.Event) {
+				project := api.NewLiveEventProjector(mediaStore)
+				return func(ev *session.Event) {
+					if view, ok := project(ev); ok {
+						publishCoding(p, "event", map[string]any{"event": view})
+					}
+				}
+			},
+			OnProgress: func(p codingagent.Parent, step int, action string) {
+				publishCoding(p, "progress", map[string]any{"step": step, "action": action})
+			},
+			OnUsage: func(p codingagent.Parent, u subagentrun.UsageSummary) {
+				publishCoding(p, "usage", map[string]any{"usage": u})
+			},
+			OnCompaction: func(p codingagent.Parent, c subagentrun.CompactionSummary) {
+				publishCoding(p, "compaction", map[string]any{"compaction": c})
+			},
+		})
+		if codingErr != nil {
+			return nil, fmt.Errorf("configure coding_agent: %w", codingErr)
+		}
+		// Shared runners also serve channels and schedules. The work toolset is
+		// present for every interactive turn (including Plan) and only those turns.
+		workTools = append(workTools, codingTool)
 		agentSkillToolset, skillErr := newSkillToolset(ctx, skillSource)
 		if skillErr != nil {
 			return nil, skillErr
@@ -622,6 +890,12 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 
 	next.Runtimes, next.stacks = modelRuntimes, modelStacks
 	next.BrowserTasks, next.ComputerTasks = browserTasks, computerTasks
+	if next.DefaultBrowserTasks == nil {
+		next.DefaultBrowserTasks = browserTasks[next.DefaultModel]
+	}
+	if next.DefaultComputerTasks == nil {
+		next.DefaultComputerTasks = computerTasks[next.DefaultModel]
+	}
 	next.idleTargets = idleTargets
 	next.feishuModels = make(map[string]feishu.ModelRuntime, len(providers))
 	next.weixinModels = make(map[string]weixin.ModelRuntime, len(providers))
@@ -643,6 +917,7 @@ func (b *runtimeBuilder) prepare(ctx context.Context, candidate localsettings.Ca
 	if candidate.PreferenceOnly {
 		options.Isolation.WorkspaceDir = old.WorkspaceDir
 		options.HTTP.DefaultModel = old.DefaultModel
+		options.SubagentModels = old.SubagentModels
 		options.WebSearch = old.WebSearch
 		options.Feishu, options.IdleCompaction = old.channel, old.idle
 		for _, id := range old.Models {

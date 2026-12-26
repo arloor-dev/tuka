@@ -176,6 +176,18 @@ func (m *Manager) Recover(ctx context.Context) error {
 			}
 		}
 		if m.sessions != nil {
+			// Under the dispatcher lease no coding worker can still be alive.
+			// Include inline and pre-receipt runs, which have no durable task row.
+			// Only patch metadata: preserve terminal reports and ADK history.
+			if _, err := m.db.ExecContext(ctx, `UPDATE sessions SET state=json_set(state,
+				'$.subagent_run.status','interrupted',
+				'$.subagent_run.stop_reason','daemon_restarted',
+				'$.subagent_run.finished_at',?)
+				WHERE app_name=? AND json_extract(state,'$.subagent_run.tool')='coding_agent'
+				AND json_extract(state,'$.subagent_run.status')='running'`,
+				time.Now().UTC().Format(time.RFC3339Nano), CodingSessionApp); err != nil {
+				return err
+			}
 			for o := range owners {
 				resp, err := m.sessions.Get(ctx, &session.GetRequest{AppName: o.App, UserID: o.User, SessionID: o.Session})
 				if errors.Is(err, session.ErrNotFound) {

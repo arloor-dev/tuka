@@ -68,8 +68,11 @@ type Bridge struct {
 	Role                string
 	ResolveBudget       func(context.Context, string) TurnBudget
 	Summary             *Bridge
+	CodingWorker        *Bridge
 	Worker              *Bridge // shares the main model, with its own execution effort
 	Steering            *hitl.SteerBroker
+	// ExplicitWorkerThinking distinguishes an explicit auto from the worker default.
+	ExplicitWorkerThinking bool
 	// AfterCompaction refreshes the assembled request after a foreground
 	// summary commits, before consuming steering and measuring the new prefix.
 	AfterCompaction func(agent.InvocationContext, *model.LLMRequest) error
@@ -131,6 +134,9 @@ func (b *Bridge) SetDefaults(id string, level tukamodel.ThinkingLevel) {
 	b.defaultsMu.Unlock()
 	if b.Summary != nil && b.Summary != b {
 		b.Summary.SetDefaults(id, level)
+	}
+	if b.CodingWorker != nil {
+		b.CodingWorker.SetDefaults(id, level)
 	}
 	if b.Worker != nil {
 		b.Worker.SetDefaults(id, "")
@@ -431,8 +437,8 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 			}
 			canonical.MaxOutputTokens = effective.MaxOutput
 			// Execution effort is independent of the shared summarizer.
-			if b.Role == "worker" && budget.WorkerThinking != "" {
-				canonical.Thinking.Level = budget.WorkerThinking
+			if b.Role == "worker" {
+				canonical.Thinking.Level = budget.WorkerEffort(canonical.Thinking.Level, b.ExplicitWorkerThinking)
 			}
 			// Old defaults and non-interactive runs may predate the current catalog.
 			if !budget.SupportsThinking(canonical.Thinking.Level) {
@@ -1237,10 +1243,21 @@ func (budget TurnBudget) SupportsThinking(level tukamodel.ThinkingLevel) bool {
 	return level == "" || level == tukamodel.ThinkingAuto || budget.ThinkingLevels == nil || slices.Contains(budget.ThinkingLevels, level)
 }
 
+// WorkerEffort only applies the catalog preference when the user didn't choose an effort.
+func (budget TurnBudget) WorkerEffort(level tukamodel.ThinkingLevel, explicit bool) tukamodel.ThinkingLevel {
+	if !explicit && budget.WorkerThinking != "" {
+		return budget.WorkerThinking
+	}
+	return level
+}
+
 func (b *Bridge) WithTurnBudget(ctx context.Context, budget TurnBudget) context.Context {
 	budget.logged = new(atomic.Bool)
 	if b.Summary != nil {
 		ctx = b.Summary.WithTurnBudget(ctx, TurnBudget{Limits: budget.Limits, ThinkingLevels: budget.ThinkingLevels})
+	}
+	if b.CodingWorker != nil {
+		ctx = b.CodingWorker.WithTurnBudget(ctx, TurnBudget{Limits: budget.Limits, TextOnly: budget.TextOnly, ThinkingLevels: budget.ThinkingLevels})
 	}
 	if b.Worker != nil {
 		// Reuse the selected model's capabilities without the main session's
@@ -1320,6 +1337,9 @@ func (b *Bridge) WithTurnModel(ctx context.Context, id string, level tukamodel.T
 			summaryLevel = tukamodel.ThinkingAuto
 		}
 		ctx = b.Summary.WithTurnModel(ctx, id, summaryLevel)
+	}
+	if b.CodingWorker != nil {
+		ctx = b.CodingWorker.WithTurnModel(ctx, id, level)
 	}
 	if b.Worker != nil {
 		_, thinking := b.Worker.Defaults()

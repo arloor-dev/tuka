@@ -27,6 +27,7 @@ type InstructionOptions struct {
 	Headless      bool
 	BrowserAgent  bool
 	ComputerAgent bool
+	CodingAgent   bool
 }
 
 // BuildInstruction constructs the main agent instruction matching the active
@@ -42,8 +43,11 @@ func BuildInstruction(opts InstructionOptions) string {
 	b.WriteString("- 禁止对用户主目录（~/$HOME）、盘符/根目录及 AppData/Library 等宽泛父目录递归搜索（含 Grep/Glob/shell）；查工作区外先列一级目录定位，不确定用 ask_user。\n")
 	b.WriteString("- 禁止打印密钥或鉴权信息。\n")
 
-	if opts.BrowserAgent || opts.ComputerAgent {
+	if opts.BrowserAgent || opts.ComputerAgent || opts.CodingAgent {
 		b.WriteString("- 委派子代理时保持用户原始范围并写清停止条件，勿追加全量遍历等无关要求；证据足够即交付，收到 partial 仅在核心目标未满足且有新方法时继续，禁止原样重试。\n")
+	}
+	if opts.CodingAgent {
+		b.WriteString("- 仅当用户明确要求使用编码子代理，或本轮用户消息以独立命令 `/coding` 开头时，才调用 coding_agent 异步分派编码任务（有已确认方案时可附 plan_artifact_id）；其他任何场景都不得主动调用 coding_agent。\n")
 	}
 	if opts.BrowserAgent {
 		b.WriteString("- 遇影响方案的歧义、高风险越权操作或需人工配合（登录/2FA/验证码）时用 ask_user（给选项并标推荐项）；常规可逆细节按仓库约定自行决定。\n")
@@ -73,6 +77,7 @@ func BuildInstruction(opts InstructionOptions) string {
 var DefaultInstruction = BuildInstruction(InstructionOptions{
 	BrowserAgent:  true,
 	ComputerAgent: true,
+	CodingAgent:   true,
 })
 
 type Config struct {

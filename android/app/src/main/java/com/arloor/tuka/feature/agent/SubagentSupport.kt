@@ -28,6 +28,10 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ErrorOutline
@@ -98,7 +102,17 @@ import java.net.URI
 private val WarningColor = Color(0xFFD97706)
 
 internal fun isSubagentToolName(name: String?): Boolean =
-    name == "browser_agent" || name == "computer_agent"
+    name == "browser_agent" || name == "computer_agent" || name == "coding_agent"
+
+internal typealias CodingSessionSource =
+    (TukaTarget, String, String) -> kotlinx.coroutines.flow.Flow<Result<List<AgentEvent>>>
+
+data class CodingProgress(
+    val subagentSessionId: String,
+    val usage: JsonObject? = null,
+    val compaction: JsonObject? = null,
+    val action: String = "",
+)
 
 data class SubagentStep(
     val step: Int,
@@ -296,6 +310,9 @@ internal enum class SubagentStatus {
 internal data class SubagentExecutionView(
     val toolName: String,
     val isComputer: Boolean,
+    val isCoding: Boolean,
+    val subagentSessionId: String?,
+    val codingDetails: List<String>,
     val title: String,
     val status: SubagentStatus,
     val statusLabel: String,
@@ -383,7 +400,8 @@ internal fun recordSubagentTaskUpdate(
     val inv = update.invocationId?.trim().orEmpty()
     if (cid.isEmpty() && tid.isEmpty()) return existing
     val prior = lookupSubagentTaskUpdate(existing, inv.ifEmpty { null }, cid.ifEmpty { null }, tid.ifEmpty { null })
-    if (!update.completed && prior != null && (prior.completed || prior.revision > update.revision)) {
+    if (prior != null && ((!update.completed && prior.completed) ||
+            (prior.revision > update.revision && (!update.completed || update.revision > 0)))) {
         return existing
     }
     val normalized = update.copy(
@@ -406,7 +424,15 @@ internal fun materializeSubagentTaskResult(
     existingResult: JsonElement?,
     update: SubagentTaskUpdate,
 ): JsonElement {
+    val existing = existingResult as? JsonObject
+    if (existing != null && update.revision > 0 && (existing.longField("revision") ?: 0) > update.revision) {
+        return existing
+    }
     if (update.completed) {
+        val childId = existing?.get("subagent_session_id")
+        if (childId != null && update.result is JsonObject && "subagent_session_id" !in update.result) {
+            return JsonObject(update.result + ("subagent_session_id" to childId))
+        }
         return update.result ?: run {
             val prev = existingResult as? JsonObject
             val map = prev?.toMutableMap() ?: mutableMapOf()
@@ -511,13 +537,32 @@ internal fun buildSubagentExecutionView(
 ): SubagentExecutionView {
     val toolName = execution.call?.name ?: execution.result?.name ?: "browser_agent"
     val isComputer = toolName == "computer_agent"
-    val title = if (isComputer) "桌面操控子代理" else "浏览器子代理"
+    val isCoding = toolName == "coding_agent"
+    val title = if (isCoding) "编码子代理" else if (isComputer) "桌面操控子代理" else "浏览器子代理"
     val argsObj = execution.call?.args as? JsonObject
     val resObj = execution.result?.result as? JsonObject
 
     val bgTaskId = activeBackgroundSubagentTaskId(resObj)
     val bgActive = bgTaskId != null
-    val bgStatus = if (bgActive) activeBackgroundSubagentStatus(resObj) else ""
+    val coding = execution.coding
+    val childId = resObj?.stringField("subagent_session_id")?.takeIf { it.isNotBlank() }
+        ?: resObj?.stringField("subagentSessionId")?.takeIf { it.isNotBlank() }
+        ?: coding?.subagentSessionId
+    val bgStatus = if (bgActive) activeBackgroundSubagentStatus(resObj) else coding?.action.orEmpty()
+    val codingDetails = buildList {
+        if (isCoding) {
+            (resObj?.get("changed_files") as? JsonArray)?.let { add("修改 ${it.size} 个文件") }
+            val live = coding.takeIf { bgActive || execution.result == null }
+            val usage = live?.usage ?: (resObj?.get("usage") as? JsonObject) ?: coding?.usage
+            usage?.longField("totalTokens")?.let { add("$it tokens") }
+            val compact = live?.compaction ?: (resObj?.get("compaction") as? JsonObject) ?: coding?.compaction
+            when (compact?.stringField("status")) {
+                "compacting" -> add("压缩中")
+                "failed" -> add("压缩失败")
+                "completed" -> add("已压缩 ${compact.intField("count") ?: 1} 次")
+            }
+        }
+    }
 
     val completed = execution.result != null
     val done = !bgActive && (completed || !sessionRunning)
@@ -641,6 +686,9 @@ internal fun buildSubagentExecutionView(
     return SubagentExecutionView(
         toolName = toolName,
         isComputer = isComputer,
+        isCoding = isCoding,
+        subagentSessionId = childId,
+        codingDetails = codingDetails,
         title = title,
         status = status,
         statusLabel = statusLabel,
@@ -759,9 +807,10 @@ internal fun SubagentCallCard(
     val bodyPreview = when {
         view.status == SubagentStatus.RUNNING -> view.latestStepLabel
             ?: view.taskPreview.ifEmpty {
-                if (view.isComputer) "正在执行桌面操控…" else "正在执行浏览器操作…"
+                if (view.isCoding) "正在执行编码任务…" else if (view.isComputer) "正在执行桌面操控…" else "正在执行浏览器操作…"
             }
         view.taskPreview.isNotEmpty() -> view.taskPreview
+        view.isCoding -> "编码任务"
         view.isComputer -> "桌面应用操控任务"
         else -> "浏览器自动化任务"
     }
@@ -791,7 +840,7 @@ internal fun SubagentCallCard(
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(
-                    imageVector = if (view.isComputer) Icons.Default.Computer else Icons.Default.Language,
+                    imageVector = if (view.isCoding) Icons.Default.Code else if (view.isComputer) Icons.Default.Computer else Icons.Default.Language,
                     contentDescription = null,
                     tint = iconTint,
                     modifier = Modifier.size(15.dp),
@@ -835,6 +884,7 @@ internal fun SubagentCallCard(
         )
 
         val metaPills = buildList {
+            addAll(view.codingDetails)
             view.stepsCount?.let { add("${it} 步") }
             if (view.totalScreenshotCount > 0) add("${view.totalScreenshotCount} 张截图")
             if (view.isComputer) {
@@ -940,6 +990,8 @@ private fun SubagentStatusPill(
 
 @Composable
 internal fun SubagentDetailFullScreen(
+    codingSession: CodingSessionSource?,
+    onOpenFile: (String, String, String) -> Unit,
     execution: ToolExecution,
     liveSteps: Map<Int, SubagentStep>?,
     sessionRunning: Boolean,
@@ -977,7 +1029,10 @@ internal fun SubagentDetailFullScreen(
                 onStopBackgroundTask = onStopBackgroundTask,
             )
             HorizontalDivider(color = Border)
-            Column(
+            if (view.isCoding && view.subagentSessionId != null && sessionId != null && codingSession != null) {
+                CodingTimeline(view, activeTarget, sessionId, view.subagentSessionId, codingSession,
+                    markdownRenderer, imageDimensions, onOpenGallery, onOpenFile)
+            } else Column(
                 modifier = Modifier
                     .weight(1f)
                     .verticalScroll(rememberScrollState())
@@ -1080,7 +1135,7 @@ private fun SubagentDetailTopBar(
             contentAlignment = Alignment.Center,
         ) {
             Icon(
-                imageVector = if (view.isComputer) Icons.Default.Computer else Icons.Default.Language,
+                imageVector = if (view.isCoding) Icons.Default.Code else if (view.isComputer) Icons.Default.Computer else Icons.Default.Language,
                 contentDescription = null,
                 tint = Primary,
                 modifier = Modifier.size(16.dp),
@@ -1563,5 +1618,74 @@ private fun SubagentScreenshotsGalleryCard(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun CodingTimeline(
+    view: SubagentExecutionView,
+    target: TukaTarget,
+    parentId: String,
+    childId: String,
+    source: CodingSessionSource,
+    markdownRenderer: Markwon,
+    imageDimensions: Map<String, ImageDimension>,
+    onOpenGallery: (List<ViewerImage>, Int) -> Unit,
+    onOpenFile: (String, String, String) -> Unit,
+) {
+    val running = view.status == SubagentStatus.RUNNING
+    var events by remember(target, parentId, childId) { mutableStateOf(emptyList<AgentEvent>()) }
+    var failed by remember(childId) { mutableStateOf(false) }
+    var retry by remember(childId) { mutableStateOf(0) }
+    LaunchedEffect(target, parentId, childId, running, retry) {
+        failed = false
+        source(target, parentId, childId).collect { result ->
+            result.onSuccess { events = it }.onFailure { failed = true }
+        }
+    }
+    val expanded = remember(childId) { mutableStateMapOf<String, Boolean>() }
+    val timeline = remember(events, running) {
+        buildAgentTimeline(events, buildToolExecutionIndex(events), running)
+    }
+    LazyColumn(
+        modifier = Modifier.fillMaxSize().navigationBarsPadding().padding(horizontal = SpacingMd),
+        verticalArrangement = Arrangement.spacedBy(SpacingSm),
+    ) {
+        item {
+            Text(
+                (listOfNotNull(view.taskPreview.takeIf { it.isNotBlank() }, view.latestStepLabel) +
+                    view.codingDetails).joinToString(" · "),
+                style = MaterialTheme.typography.bodySmall, color = TextMuted,
+            )
+        }
+        view.errorText?.let { error ->
+            item { SubagentErrorBanner(view.status == SubagentStatus.INTERRUPTED, error) }
+        }
+        if (failed) item {
+            Text("加载编码子会话失败，点击重试", color = Danger, modifier = Modifier.clickable { retry++ })
+        }
+        items(timeline, key = { it.key }) { item ->
+            val toggle = { expanded[item.key] = expanded[item.key] != true }
+            when (item) {
+                is AgentTimelineItem.UserMessage -> UserEventMessage(
+                    item.event, item.eventIndex, target, childId,
+                    onImageOpen = onOpenGallery, onFileOpen = onOpenFile,
+                )
+                is AgentTimelineItem.ActivityGroup -> ActivityGroupItem(
+                    nestedTodos = null, item = item, sessionId = childId, subagentSteps = emptyMap(),
+                    sessionRunning = running, selectedSubagent = null, expandedSections = expanded,
+                    onOpenSubagent = {},
+                )
+                is AgentTimelineItem.ThinkingGroup ->
+                    ThinkingGroupItem(item, running, expanded[item.key] == true, toggle)
+                is AgentTimelineItem.AssistantMessage -> AssistantMessageItem(
+                    item, target, childId, markdownRenderer, imageDimensions,
+                    onAnswerImageOpen = { onOpenGallery(listOf(it), 0) }, onFileOpen = onOpenFile,
+                )
+                is AgentTimelineItem.Compaction ->
+                    CompactionStatusItem(item, running, expanded[item.key] == true, toggle)
+            }
+        }
+        if (running && events.none { it.partial }) item { TypingIndicator() }
     }
 }

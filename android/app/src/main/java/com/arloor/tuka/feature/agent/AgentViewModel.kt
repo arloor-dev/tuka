@@ -56,6 +56,8 @@ import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import com.arloor.tuka.core.agent.AsyncTaskView
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -140,6 +142,7 @@ data class AgentUiState(
     val imageUploadError: String? = null,
     /** 从其他页面（如人气股票「问 AI」）带入的新对话预填草稿，消费后清空。 */
     val pendingComposerPrompt: ComposerDraft? = null,
+    val codingProgress: Map<SubagentProgressKey, CodingProgress> = emptyMap(),
     val subagentSteps: Map<SubagentProgressKey, Map<Int, SubagentStep>> = emptyMap(),
     val projects: List<AgentProject> = emptyList(),
     val selectedProjectId: String = "",
@@ -714,6 +717,7 @@ class AgentViewModel(
                 pendingFiles = emptyList(),
                 imageUploadsInProgress = 0,
                 imageUploadError = null,
+                codingProgress = emptyMap(),
                 subagentSteps = emptyMap(),
             )
         }
@@ -938,6 +942,39 @@ class AgentViewModel(
         }
     }
 
+    private data class CodingDelta(val parentId: String, val childId: String, val event: AgentEvent)
+    private val codingDeltas = MutableSharedFlow<CodingDelta?>()
+
+    // Subscribe before loading history so deltas arriving during the GET are replayed in order.
+    internal fun codingSession(target: TukaTarget, parentId: String, childId: String) =
+        channelFlow<Result<List<AgentEvent>>> {
+            val pending = Channel<AgentEvent?>(Channel.BUFFERED)
+            launch(start = CoroutineStart.UNDISPATCHED) {
+                codingDeltas.collect { delta ->
+                    if (delta == null || (delta.parentId == parentId && delta.childId == childId)) {
+                        pending.send(delta?.event)
+                    }
+                }
+            }
+            var events = emptyList<AgentEvent>()
+            var delta: AgentEvent? = null
+            while (isActive) {
+                try {
+                    events = if (delta == null) {
+                        agentRepository.getSubagentSession(target, parentId, childId).events
+                    } else {
+                        mergeIncomingEvent(events, delta)
+                    }
+                    send(Result.success(events))
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    send(Result.failure(e))
+                }
+                delta = pending.receive()
+            }
+        }
+
     private fun receiveSubagentUpdate(payload: JsonObject) {
         val sid = payload["sessionId"]?.jsonPrimitive?.contentOrNull ?: return
         val update = SubagentTaskUpdate(
@@ -946,7 +983,9 @@ class AgentViewModel(
             taskId = payload["taskId"]?.jsonPrimitive?.contentOrNull,
             status = payload["status"]?.jsonPrimitive?.contentOrNull ?: return,
             completed = payload["completed"]?.jsonPrimitive?.booleanOrNull == true,
-            result = payload["result"],
+            result = (payload["result"] as? JsonObject)?.let { result ->
+                payload["subagentSessionId"]?.let { JsonObject(result + ("subagent_session_id" to it)) } ?: result
+            } ?: payload["result"],
             revision = payload["revision"]?.jsonPrimitive?.longOrNull ?: 0,
         )
         if (sid.isBlank() || (update.callId.isBlank() && update.taskId.isNullOrBlank())) return
@@ -1026,6 +1065,7 @@ class AgentViewModel(
                             asyncUpdates.update { it + 1 }
                             asyncOutput.tryEmit(null)
                             if (reconnecting) loadSessions(quiet = true)
+                            codingDeltas.emit(null)
                             startSubagentSync()
                             refreshPendingQuestions()
                             return@collect
@@ -1065,6 +1105,15 @@ class AgentViewModel(
                                     }
                                 }
                             }
+                            "coding_agent_event" -> {
+                                val parent = payloadObj?.get("sessionId")?.jsonPrimitive?.contentOrNull ?: return@collect
+                                val child = payloadObj["subagentSessionId"]?.jsonPrimitive?.contentOrNull ?: return@collect
+                                val raw = payloadObj["event"] ?: return@collect
+                                val event = runCatching { json.decodeFromJsonElement<AgentEvent>(raw) }.getOrNull()
+                                    ?: return@collect
+                                codingDeltas.emit(CodingDelta(parent, child, event))
+                            }
+                            "coding_agent_usage", "coding_agent_compaction", "coding_agent_progress",
                             "browser_agent_progress", "computer_agent_progress" -> {
                                 val sid = payloadObj?.get("sessionId")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
                                 val invId = payloadObj?.get("invocationId")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
@@ -1073,7 +1122,22 @@ class AgentViewModel(
                                 val action = payloadObj?.get("action")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
                                 val shotPath = payloadObj?.get("screenshotPath")?.jsonPrimitive?.contentOrNull
                                     ?: payloadObj?.get("screenshot_path")?.jsonPrimitive?.contentOrNull
-                                if (sid.isNotEmpty() && invId.isNotEmpty() && callId.isNotEmpty() && step > 0 && action.isNotEmpty()) {
+                                if (sid.isBlank() || invId.isBlank() || callId.isBlank()) return@collect
+                                val child = payloadObj?.get("subagentSessionId")?.jsonPrimitive?.contentOrNull
+                                if (evt.type.startsWith("coding_agent_") && !child.isNullOrBlank()) {
+                                    val key = SubagentProgressKey(sid, invId, callId)
+                                    _uiState.update { state ->
+                                        val previous = state.codingProgress[key]
+                                        val progress = CodingProgress(
+                                            child,
+                                            payloadObj["usage"] as? JsonObject ?: previous?.usage,
+                                            payloadObj["compaction"] as? JsonObject ?: previous?.compaction,
+                                            action.ifBlank { previous?.action.orEmpty() },
+                                        )
+                                        state.copy(codingProgress = state.codingProgress + (key to progress))
+                                    }
+                                }
+                                if (step > 0 && action.isNotEmpty()) {
                                     val progressKey = SubagentProgressKey(sid, invId, callId)
                                     _uiState.update { current ->
                                         val updated = recordSubagentProgressStep(

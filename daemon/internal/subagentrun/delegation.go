@@ -82,8 +82,12 @@ func (d Delegation) Run(ctx context.Context, timeout time.Duration, dispatch fun
 	if d.bind != nil {
 		ctx = d.bind(ctx)
 	}
-	ctx, cancel := context.WithTimeout(ctx, timeout+3*time.Minute)
-	defer cancel()
+	// Zero keeps caller cancellation without imposing a delegation deadline.
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout+3*time.Minute)
+		defer cancel()
+	}
 	var out asynctask.Result
 	var runErr error
 	called := false

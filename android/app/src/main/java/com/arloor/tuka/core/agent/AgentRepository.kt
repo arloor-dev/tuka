@@ -278,10 +278,18 @@ class AgentRepository(
         )
     }
 
-    suspend fun getSession(sessionId: String): SessionDetailResponse = withContext(Dispatchers.IO) {
-        val target = requireTarget()
+    suspend fun getSession(sessionId: String): SessionDetailResponse =
+        getSessionDetail(requireTarget(), sessionId, null)
+
+    suspend fun getSubagentSession(target: TukaTarget, sessionId: String, subagentSessionId: String): SessionDetailResponse =
+        getSessionDetail(target, sessionId, subagentSessionId)
+
+    private suspend fun getSessionDetail(target: TukaTarget, sessionId: String, childId: String?) = withContext(Dispatchers.IO) {
         val url = "${target.baseUrl}/api/chat/sessions".toHttpUrl().newBuilder()
             .addPathSegment(sessionId)
+            .apply {
+                if (childId != null) addPathSegment("subagent-sessions").addPathSegment(childId)
+            }
             .build()
         val request = Request.Builder()
             .url(url)

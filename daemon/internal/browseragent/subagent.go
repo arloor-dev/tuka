@@ -135,6 +135,7 @@ type BrowserAgentOutput struct {
 	SessionError      string                            `json:"session_error,omitempty"`
 	SubagentAppName   string                            `json:"subagent_app_name,omitempty"`
 	SubagentSessionID string                            `json:"subagent_session_id,omitempty"`
+	Model             string                            `json:"model,omitempty"`
 	TraceError        string                            `json:"trace_error,omitempty"`
 	Usage             *subagentrun.UsageSummary         `json:"usage,omitempty"`
 }
@@ -524,6 +525,7 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 		})
 	}
 	modelName := subagentrun.ModelName(runCtx, s.model, s.modelName)
+	output.Model = modelName
 	journal.Record("run_start", map[string]any{
 		"started_at": started.UTC(), "setup_duration_ms": time.Since(started).Milliseconds(),
 		"run_id": journal.ID, "user_id": userID, "session_id": parentSessionID,

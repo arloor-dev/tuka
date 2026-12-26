@@ -19,6 +19,7 @@ pub(super) struct SlashTrigger {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum SlashCommandKind {
     Plan,
+    Coding,
     SideChat,
     Compact,
     Skill { name: String, path: String },
@@ -63,7 +64,7 @@ impl SlashCommandMenu {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(super) struct SlashContextSnapshot {
     pub(super) plan_mode: bool,
     pub(super) session_loading: bool,
@@ -71,6 +72,7 @@ pub(super) struct SlashContextSnapshot {
     pub(super) can_compact: bool,
     pub(super) is_compacting: bool,
     pub(super) is_running: bool,
+    pub(super) coding_model_badge: Option<String>,
 }
 
 /// Detects an active leading slash command token at the caret.
@@ -118,6 +120,11 @@ pub(super) fn slash_replace_range(
         end += 1;
     }
     start..end
+}
+
+fn coding_edit(text: &str, range: Range<usize>, plan_mode: &mut bool) -> (Range<usize>, &'static str) {
+    *plan_mode = false;
+    (slash_replace_range(text, range, false), "/coding ")
 }
 
 /// Removes the slash command token (and one immediately following ASCII space)
@@ -319,6 +326,26 @@ pub(super) fn build_slash_commands(
     }
     order += 1;
 
+    let coding_desc = "通过编码子代理异步实现编码任务";
+    if let Some(rank) = match_rank(
+        &q, "coding", coding_desc, &["coding", "code", "编码", "编程", "编码子代理"],
+    ) {
+        let has_badge = ctx.coding_model_badge.is_some();
+        scored.push((rank, order, SlashCommandItem {
+            id: "builtin:coding".into(),
+            name: "coding".into(),
+            description: coding_desc.into(),
+            icon: IconName::Terminal,
+            kind: SlashCommandKind::Coding,
+            disabled: ctx.session_loading,
+            disabled_reason: ctx.session_loading.then(|| "会话加载中，请稍候".into()),
+            badge: ctx.coding_model_badge.clone(),
+            badge_accent: has_badge,
+            is_skill: false,
+        }));
+    }
+    order += 1;
+
     for skill in skills {
         let desc = compact_skill_description(skill);
         if let Some(rank) = match_rank(&q, &skill.name, &desc, &["skill", "skills", "技能"]) {
@@ -404,6 +431,7 @@ impl TukaApp {
             is_compacting: !sid.is_empty() && self.compacting_sessions.contains(sid),
             is_running: self.current_vm.running
                 || (!sid.is_empty() && self.running_sessions.contains(sid)),
+            coding_model_badge: self.chat_models.coding_badge(),
         }
     }
 
@@ -530,6 +558,18 @@ impl TukaApp {
         }
         let current_text = self.composer_input.read(cx).value().to_string();
         match item.kind {
+            SlashCommandKind::Coding => {
+                let (range, insertion) = coding_edit(&current_text, trigger.range, &mut self.work.plan_mode);
+                self.composer_input.update(cx, |s, cx| {
+                    s.set_selected_range(range, cx);
+                    s.replace(insertion, window, cx);
+                    let end = s.value().len();
+                    s.set_selected_range(end..end, cx);
+                });
+                self.slash_menu.reset();
+                self.composer_input.focus_handle(cx).focus(window, cx);
+                cx.notify();
+            }
             SlashCommandKind::Plan => {
                 let replace_range = slash_replace_range(&current_text, trigger.range, true);
                 self.composer_input.update(cx, |s, cx| {
@@ -811,6 +851,7 @@ mod tests {
             can_compact: true,
             is_compacting: false,
             is_running: false,
+            coding_model_badge: None,
         }
     }
 
@@ -891,7 +932,7 @@ mod tests {
         let names: Vec<&str> = all.iter().map(|i| i.name.as_str()).collect();
         assert_eq!(
             names,
-            vec!["plan", "btw", "compact", "codebase-mr", "desktop-app-dev"]
+            vec!["plan", "btw", "compact", "coding", "codebase-mr", "desktop-app-dev"]
         );
 
         let filtered_cn = build_slash_commands("侧边", ready_ctx(), &skills);
@@ -911,6 +952,22 @@ mod tests {
     }
 
     #[test]
+    fn coding_aliases_replace_token_and_leave_plan() {
+        for alias in ["coding", "code", "编码", "编程", "编码子代理"] {
+            let mut text = format!("/{alias}");
+            let trigger = detect_slash_trigger(&text, text.len()..text.len()).unwrap();
+            let items = build_slash_commands(&trigger.query, ready_ctx(), &sample_skills());
+            assert_eq!(items[0].kind, SlashCommandKind::Coding);
+            let mut plan = true;
+            let (range, insertion) = coding_edit(&text, trigger.range, &mut plan);
+            text.replace_range(range, insertion);
+            assert_eq!(text, "/coding ");
+            assert!(!plan);
+            assert!(detect_slash_trigger(&text, text.len()..text.len()).is_none());
+        }
+    }
+
+    #[test]
     fn selection_skips_disabled_items_when_enabled_exists() {
         let ctx = SlashContextSnapshot {
             plan_mode: false,
@@ -919,17 +976,20 @@ mod tests {
             can_compact: false,
             is_compacting: false,
             is_running: false,
+            coding_model_badge: Some("gpt-6.3-astra · 高".to_string()),
         };
         let items = build_slash_commands("", ctx, &sample_skills());
         assert!(!items[0].disabled); // plan
         assert!(items[1].disabled); // btw
         assert!(items[2].disabled); // compact
-        assert!(!items[3].disabled); // codebase-mr
+        assert!(!items[3].disabled); // coding
+        assert_eq!(items[3].badge.as_deref(), Some("gpt-6.3-astra · 高"));
+        assert!(items[3].badge_accent);
 
         assert_eq!(resolve_selected_index(&items, None), Some(0));
-        // Stepping down from plan (0) skips disabled btw (1) and compact (2), landing on skill (3).
+        // Stepping down from plan (0) skips disabled btw (1) and compact (2), landing on coding (3).
         assert_eq!(step_selection_index(&items, Some(0), 1), Some(3));
-        // Stepping up from skill (3) lands back on plan (0).
+        // Stepping up from coding (3) lands back on plan (0).
         assert_eq!(step_selection_index(&items, Some(3), -1), Some(0));
     }
 }

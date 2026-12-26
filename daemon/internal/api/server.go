@@ -83,14 +83,17 @@ const MinimumInternalAPIKeyBytes = 32
 // RuntimeSnapshot is immutable after publication. A turn takes one snapshot
 // before selecting a provider and keeps its runner through the entire stream.
 type RuntimeSnapshot struct {
-	WebSearch         localsettings.SearchView
-	Runtimes          map[string]ModelRuntime
-	Models            []string
-	DefaultModel      string
-	WorkspaceDir      string
-	OpenAIOAuthActive bool
-	BrowserTasks      map[string]*browseragent.TaskRunner
-	ComputerTasks     map[string]*computeragent.TaskRunner
+	WebSearch            localsettings.SearchView
+	Runtimes             map[string]ModelRuntime
+	Models               []string
+	DefaultModel         string
+	SubagentModels       localsettings.SubagentModelsConfig
+	WorkspaceDir         string
+	OpenAIOAuthActive    bool
+	BrowserTasks         map[string]*browseragent.TaskRunner
+	ComputerTasks        map[string]*computeragent.TaskRunner
+	DefaultBrowserTasks  *browseragent.TaskRunner
+	DefaultComputerTasks *computeragent.TaskRunner
 }
 
 type Config struct {
@@ -103,6 +106,9 @@ type Config struct {
 	RestartEngine          func()
 	BrowserTasks           map[string]*browseragent.TaskRunner
 	ComputerTasks          map[string]*computeragent.TaskRunner
+	DefaultBrowserTasks    *browseragent.TaskRunner
+	DefaultComputerTasks   *computeragent.TaskRunner
+	SubagentModels         localsettings.SubagentModelsConfig
 	ControlRuns            *controlrun.Registry
 	BrowserBridgeConnected func() bool
 	AppName                string
@@ -680,6 +686,7 @@ func NewServer(cfg Config) (*Server, error) {
 	mux.HandleFunc("GET /api/chat/sessions/{sessionID}/async-tasks/{taskID}/output/raw", server.asyncTask)
 	mux.HandleFunc("POST /api/chat/sessions/{sessionID}/async-tasks/{taskID}/cancel", server.asyncTask)
 	mux.HandleFunc("GET /api/chat/sessions/{sessionID}/shell-output", server.inlineShellOutput)
+	mux.HandleFunc("GET /api/chat/sessions/{sessionID}/subagent-sessions/{subagentSessionID}", server.getSubagentSession)
 	mux.HandleFunc("POST /api/chat/sessions/{sessionID}/steer", server.steerRun)
 	mux.HandleFunc("POST /api/chat/sessions/{sessionID}/cancel", server.cancelRun)
 	mux.HandleFunc("POST /api/computer/tasks", server.computerTask)
@@ -730,8 +737,10 @@ func (s *Server) runtime() RuntimeSnapshot {
 	defer s.defaultModelMu.RUnlock()
 	return RuntimeSnapshot{
 		Runtimes: s.cfg.Runtimes, Models: s.cfg.Models, DefaultModel: s.cfg.DefaultModel,
-		WorkspaceDir: s.cfg.WorkspaceDir, OpenAIOAuthActive: s.cfg.OpenAIOAuthActive,
+		SubagentModels: s.cfg.SubagentModels,
+		WorkspaceDir:   s.cfg.WorkspaceDir, OpenAIOAuthActive: s.cfg.OpenAIOAuthActive,
 		BrowserTasks: s.cfg.BrowserTasks, ComputerTasks: s.cfg.ComputerTasks,
+		DefaultBrowserTasks: s.cfg.DefaultBrowserTasks, DefaultComputerTasks: s.cfg.DefaultComputerTasks,
 	}
 }
 
@@ -2424,9 +2433,60 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 		models = append(models, entry)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"defaultModel": live.DefaultModel,
-		"models":       models,
+		"defaultModel":   live.DefaultModel,
+		"models":         models,
+		"subagentModels": s.subagentModelsView(live),
 	})
+}
+
+type SubagentModelStatus struct {
+	Configured             localsettings.SubagentModelSpec `json:"configured"`
+	EffectiveProvider      string                          `json:"effectiveProvider,omitempty"`
+	EffectiveModel         string                          `json:"effectiveModel,omitempty"`
+	EffectiveThinkingLevel model.ThinkingLevel             `json:"effectiveThinkingLevel,omitempty"`
+	Fallback               bool                            `json:"fallback"`
+}
+
+func (s *Server) subagentModelsView(live RuntimeSnapshot) map[string]SubagentModelStatus {
+	resolve := func(role string, spec localsettings.SubagentModelSpec) SubagentModelStatus {
+		st := SubagentModelStatus{Configured: spec}
+		if spec.Provider == "" {
+			return st
+		}
+		rt, ok := live.Runtimes[spec.Provider]
+		if !ok || rt.MainLLM == nil {
+			st.Fallback = true
+			return st
+		}
+		base := rt.MainLLM.Worker
+		if role == "coding" {
+			base = rt.MainLLM.CodingWorker
+		}
+		if base == nil {
+			base = rt.MainLLM
+		}
+		id, thinking := spec.Resolve(base.Defaults())
+		st.EffectiveProvider, st.EffectiveModel = spec.Provider, id
+		if s.cfg.ModelCatalogs != nil && (spec.Provider == "opencode-go" || model.IsResponsesConnection(spec.Provider)) {
+			catalog := s.cfg.ModelCatalogs.cachedCatalog(rt)
+			if len(catalog.Models) > 0 {
+				budget := catalog.budgetFor(rt, id)
+				if role != "coding" {
+					thinking.Level = budget.WorkerEffort(thinking.Level, spec.ThinkingLevel != "")
+				}
+				if !budget.SupportsThinking(thinking.Level) {
+					thinking.Level = model.ThinkingAuto
+				}
+			}
+		}
+		st.EffectiveThinkingLevel = thinking.Level
+		return st
+	}
+	return map[string]SubagentModelStatus{
+		"coding":   resolve("coding", live.SubagentModels.Coding),
+		"browser":  resolve("browser", live.SubagentModels.Browser),
+		"computer": resolve("computer", live.SubagentModels.Computer),
+	}
 }
 
 func modelSupportsImages(id string) bool {

@@ -301,6 +301,7 @@ type FileConfig struct {
 	ThirdPartyResponses []ResponsesConnection `json:"thirdPartyResponses,omitempty"`
 	WebSearch           *SearchPolicy         `json:"webSearch,omitempty"`
 	DefaultModel        string                `json:"defaultModel,omitempty"`
+	SubagentModels      SubagentModelsConfig  `json:"subagentModels,omitzero"`
 	WorkspaceDir        string                `json:"workspaceDir,omitempty"`
 	DeepSeek            ProviderConfig        `json:"deepseek,omitempty"`
 	OpenAI              ProviderConfig        `json:"openai,omitempty"`
@@ -353,23 +354,24 @@ type FeishuView struct {
 
 // PublicView is the secret-redacted settings snapshot served by GET /api/chat/settings.
 type PublicView struct {
-	ThirdPartyResponses  []ConnectionView `json:"thirdPartyResponses,omitempty"`
-	WebSearch            SearchView       `json:"webSearch,omitempty"`
-	EnvironmentOverrides []string         `json:"environmentOverrides,omitempty"`
-	Revision             string           `json:"revision,omitempty"`
-	DefaultModel         string           `json:"defaultModel"`
-	WorkspaceDir         string           `json:"workspaceDir"`
-	DataDir              string           `json:"dataDir"`
-	DeepSeek             ProviderView     `json:"deepseek"`
-	OpenAI               ProviderView     `json:"openai"`
-	OpenCodeGo           ProviderView     `json:"opencode-go"`
-	Grok                 ProviderView     `json:"grok"`
-	Gemini               ProviderView     `json:"gemini"`
-	Feishu               FeishuView       `json:"feishu"`
-	Memory               MemoryConfig     `json:"memory"`
-	Context              ContextConfig    `json:"context"`
-	Telemetry            TelemetryConfig  `json:"telemetry"`
-	RemoteAccess         RemoteAccessView `json:"remoteAccess"`
+	ThirdPartyResponses  []ConnectionView     `json:"thirdPartyResponses,omitempty"`
+	WebSearch            SearchView           `json:"webSearch,omitempty"`
+	EnvironmentOverrides []string             `json:"environmentOverrides,omitempty"`
+	Revision             string               `json:"revision,omitempty"`
+	DefaultModel         string               `json:"defaultModel"`
+	SubagentModels       SubagentModelsConfig `json:"subagentModels,omitzero"`
+	WorkspaceDir         string               `json:"workspaceDir"`
+	DataDir              string               `json:"dataDir"`
+	DeepSeek             ProviderView         `json:"deepseek"`
+	OpenAI               ProviderView         `json:"openai"`
+	OpenCodeGo           ProviderView         `json:"opencode-go"`
+	Grok                 ProviderView         `json:"grok"`
+	Gemini               ProviderView         `json:"gemini"`
+	Feishu               FeishuView           `json:"feishu"`
+	Memory               MemoryConfig         `json:"memory"`
+	Context              ContextConfig        `json:"context"`
+	Telemetry            TelemetryConfig      `json:"telemetry"`
+	RemoteAccess         RemoteAccessView     `json:"remoteAccess"`
 
 	GoogleAIStudio    ProviderView        `json:"googleAiStudio"`
 	UseGoogleAIStudio bool                `json:"useGoogleAiStudio"`
@@ -380,21 +382,22 @@ type PublicView struct {
 // Empty secret strings keep the existing stored value; set ClearAPIKey/ClearAppSecret
 // to explicitly erase a stored credential.
 type UpdateRequest struct {
-	ThirdPartyResponses *ConnectionEdits           `json:"thirdPartyResponses,omitempty"`
-	WebSearch           *SearchPolicy              `json:"webSearch,omitempty"`
-	ExpectedRevision    string                     `json:"-"`
-	RemoteEdit          bool                       `json:"-"`
-	DefaultModel        *string                    `json:"defaultModel,omitempty"`
-	WorkspaceDir        *string                    `json:"workspaceDir,omitempty"`
-	DeepSeek            *ProviderUpdateRequest     `json:"deepseek,omitempty"`
-	OpenAI              *ProviderUpdateRequest     `json:"openai,omitempty"`
-	OpenCodeGo          *ProviderUpdateRequest     `json:"opencode-go,omitempty"`
-	Grok                *ProviderUpdateRequest     `json:"grok,omitempty"`
-	Gemini              *ProviderUpdateRequest     `json:"gemini,omitempty"`
-	Feishu              *FeishuUpdateRequest       `json:"feishu,omitempty"`
-	Memory              *MemoryUpdateRequest       `json:"memory,omitempty"`
-	Context             *ContextUpdateRequest      `json:"context,omitempty"`
-	RemoteAccess        *RemoteAccessUpdateRequest `json:"remoteAccess,omitempty"`
+	ThirdPartyResponses *ConnectionEdits             `json:"thirdPartyResponses,omitempty"`
+	WebSearch           *SearchPolicy                `json:"webSearch,omitempty"`
+	ExpectedRevision    string                       `json:"-"`
+	RemoteEdit          bool                         `json:"-"`
+	DefaultModel        *string                      `json:"defaultModel,omitempty"`
+	SubagentModels      *SubagentModelsUpdateRequest `json:"subagentModels,omitempty"`
+	WorkspaceDir        *string                      `json:"workspaceDir,omitempty"`
+	DeepSeek            *ProviderUpdateRequest       `json:"deepseek,omitempty"`
+	OpenAI              *ProviderUpdateRequest       `json:"openai,omitempty"`
+	OpenCodeGo          *ProviderUpdateRequest       `json:"opencode-go,omitempty"`
+	Grok                *ProviderUpdateRequest       `json:"grok,omitempty"`
+	Gemini              *ProviderUpdateRequest       `json:"gemini,omitempty"`
+	Feishu              *FeishuUpdateRequest         `json:"feishu,omitempty"`
+	Memory              *MemoryUpdateRequest         `json:"memory,omitempty"`
+	Context             *ContextUpdateRequest        `json:"context,omitempty"`
+	RemoteAccess        *RemoteAccessUpdateRequest   `json:"remoteAccess,omitempty"`
 
 	GoogleAIStudio    *ProviderUpdateRequest `json:"googleAiStudio,omitempty"`
 	UseGoogleAIStudio *bool                  `json:"useGoogleAiStudio,omitempty"`
@@ -404,6 +407,7 @@ type UpdateRequest struct {
 // than the dynamic default model preference.
 func (r UpdateRequest) HasNonDefaultModelFields() bool {
 	return r.WorkspaceDir != nil ||
+		r.SubagentModels != nil ||
 		r.DeepSeek != nil ||
 		r.OpenAI != nil ||
 		r.OpenCodeGo != nil || r.ThirdPartyResponses != nil || r.WebSearch != nil ||
@@ -456,11 +460,12 @@ type ModelChoice struct {
 
 // Store owns <data_dir>/config.json and the tuka_app_settings SQLite table.
 type Store struct {
-	mu                sync.RWMutex
-	configPath        string
-	dataDir           string
-	db                *sql.DB
-	modelChoiceMemory map[string]ModelChoice
+	mu                   sync.RWMutex
+	configPath           string
+	dataDir              string
+	db                   *sql.DB
+	modelChoiceMemory    map[string]ModelChoice
+	subagentModelsMemory *SubagentModelsConfig
 }
 
 const createSettingsTable = `CREATE TABLE IF NOT EXISTS tuka_app_settings (
@@ -517,6 +522,9 @@ func LoadFile(configPath string) (FileConfig, error) {
 		return FileConfig{}, ErrInvalidWebSearch
 	}
 	if err := cfg.validateConnections(); err != nil {
+		return FileConfig{}, err
+	}
+	if cfg.SubagentModels, err = NormalizeSubagentModels(cfg.SubagentModels); err != nil {
 		return FileConfig{}, err
 	}
 	return cfg, nil
@@ -578,6 +586,9 @@ func (next Candidate) merged() FileConfig {
 	cfg := next.File
 	if next.Default != "" {
 		cfg.DefaultModel = next.Default
+	}
+	if next.SubagentModels != nil {
+		cfg.SubagentModels = *next.SubagentModels
 	}
 	applyModelChoices(&cfg, next.Choices)
 	return cfg
@@ -842,6 +853,7 @@ func (s *Store) Public(ctx context.Context, effectiveWorkspace, effectiveDefault
 	return PublicView{
 		Revision:            configRevision(cfg),
 		DefaultModel:        defaultModel,
+		SubagentModels:      cfg.SubagentModels,
 		WorkspaceDir:        workspace,
 		DataDir:             s.dataDir,
 		DeepSeek:            deepSeek,
@@ -948,6 +960,9 @@ func (s *Store) UpdatePrepared(ctx context.Context, req UpdateRequest, available
 		return false, err
 	}
 	cfg := next.File
+	if next.SubagentModels != nil {
+		cfg.SubagentModels = *next.SubagentModels
+	}
 	if req.RemoteEdit {
 		current := next.merged()
 		if req.ExpectedRevision == "" || req.ExpectedRevision != configRevision(current) {
@@ -981,6 +996,24 @@ func (s *Store) UpdatePrepared(ctx context.Context, req UpdateRequest, available
 		if model.IsResponsesConnection(current) && cfg.Connection(current).APIKey == "" && req.DefaultModel == nil {
 			empty := ""
 			req.DefaultModel = &empty
+		}
+	}
+	if req.SubagentModels != nil {
+		subChanged, err := applySubagentModelsUpdate(&cfg.SubagentModels, *req.SubagentModels)
+		if err != nil {
+			return false, err
+		}
+		if subChanged {
+			restartRequired = true
+		}
+	}
+	// Desktop sends all roles together. Clear stale references after applying the
+	// patch so a simultaneous reassignment to another connection survives.
+	if edits := req.ThirdPartyResponses; edits != nil && len(edits.Remove) > 0 {
+		for _, spec := range []*SubagentModelSpec{&cfg.SubagentModels.Coding, &cfg.SubagentModels.Browser, &cfg.SubagentModels.Computer} {
+			if slices.Contains(edits.Remove, spec.Provider) {
+				*spec = SubagentModelSpec{}
+			}
 		}
 	}
 	if req.WorkspaceDir != nil {
@@ -1085,6 +1118,11 @@ func (s *Store) UpdatePrepared(ctx context.Context, req UpdateRequest, available
 		cfg.DefaultModel = dm
 	}
 	next.File = cfg
+	saveSubagents := cfg.SubagentModels != original.SubagentModels
+	if saveSubagents {
+		subCopy := cfg.SubagentModels
+		next.SubagentModels = &subCopy
+	}
 	if req.DefaultModel != nil {
 		next.Default, next.RequireDefault = cfg.DefaultModel, true
 	}
@@ -1096,7 +1134,7 @@ func (s *Store) UpdatePrepared(ctx context.Context, req UpdateRequest, available
 			return false, err
 		}
 	}
-	if err = s.commitLocked(ctx, next, writes{file: true, choices: changed, defaultModel: req.DefaultModel != nil}); err != nil {
+	if err = s.commitLocked(ctx, next, writes{file: true, choices: changed, defaultModel: req.DefaultModel != nil, subagentModels: saveSubagents}); err != nil {
 		return false, err
 	}
 	if publish != nil {

@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 #[derive(Debug, PartialEq, Eq)]
 pub enum WorkCommand<'a> {
     Plan(&'a str),
+    Coding(&'a str),
 }
 
 impl<'a> WorkCommand<'a> {
@@ -16,6 +17,7 @@ impl<'a> WorkCommand<'a> {
         let (command, rest) = (&text[..end], text[end..].trim_start());
         match command {
             "/plan" => Some(Self::Plan(rest)),
+            "/coding" => Some(Self::Coding(rest)),
             _ => None,
         }
     }
@@ -195,7 +197,7 @@ fn extract_receipt_task_id(result: &Value) -> Option<&str> {
 
 impl ToolCallItem {
     pub fn is_subagent(&self) -> bool {
-        matches!(self.name.as_str(), "browser_agent" | "computer_agent")
+        matches!(self.name.as_str(), "browser_agent" | "computer_agent" | "coding_agent")
     }
 
     pub fn background_task_id(&self) -> Option<&str> {
@@ -592,6 +594,9 @@ pub struct BackgroundTaskBrief {
 
 impl SessionViewModel {
     pub fn tool_call(&self, invocation_id: &str, call_id: &str) -> Option<&ToolCallItem> {
+        if let Some(&(turn, tool)) = self.tool_index.get(&(invocation_id.into(), call_id.into())) {
+            return self.turns.get(turn)?.tool_calls.get(tool);
+        }
         self.turns
             .iter()
             .flat_map(|turn| &turn.tool_calls)
@@ -624,7 +629,7 @@ impl SessionViewModel {
                             .get("command")
                             .and_then(|v| v.as_str())
                             .map(crate::ui::chat_view::clean_shell_preview),
-                        "browser_agent" | "computer_agent" => ["task", "prompt", "goal"]
+                        "browser_agent" | "computer_agent" | "coding_agent" => ["task", "prompt", "goal"]
                             .into_iter()
                             .find_map(|k| args.get(k).and_then(|v| v.as_str()))
                             .map(str::trim),
@@ -828,7 +833,6 @@ impl SessionViewModel {
     }
 
     /// Counts total tool invocations across the session.
-    #[cfg(test)]
     pub fn tool_call_count(&self) -> usize {
         self.turns.iter().map(|t| t.tool_calls.len()).sum()
     }
@@ -914,6 +918,7 @@ impl SessionViewModel {
                     "shell" | "bash" | "bash_session" => "正在执行命令",
                     "browser_agent" => "正在使用浏览器子代理",
                     "computer_agent" => "正在使用桌面操控子代理",
+                    "coding_agent" => "正在后台运行编码子代理",
                     "await_task" => "正在等待后台任务",
                     "task_output" => "正在读取任务输出",
                     "cancel_task" => "正在停止后台任务",
@@ -945,7 +950,6 @@ impl SessionViewModel {
         "正在分析任务与仓库上下文…".into()
     }
 
-    #[cfg(any(test, feature = "timeline-bench"))]
     pub fn apply_event(&mut self, event: &EventView) {
         self.apply_events([event]);
     }
@@ -1328,7 +1332,8 @@ impl SessionViewModel {
         if current
             .and_then(|r| r["task_id"].as_str())
             .is_some_and(|id| id != update.task_id)
-            || (!update.completed && tool.active_background_subagent_task_id().is_none())
+            || (!update.completed && tool.active_background_subagent_task_id().is_none()
+                && (tool.name != "coding_agent" || tool.completed))
         {
             return false;
         }
@@ -1358,6 +1363,12 @@ impl SessionViewModel {
         let Some(map) = next.as_object_mut() else {
             return false;
         };
+        if let Some(id) = update.subagent_session_id.as_deref().filter(|id| !id.is_empty())
+            .or_else(|| map.get("subagent_session_id")?.as_str())
+            .or_else(|| current?["subagent_session_id"].as_str())
+        {
+            map.insert("subagent_session_id".into(), Value::String(id.to_owned()));
+        }
         map.remove("notification");
         map.insert("task_id".into(), Value::String(update.task_id.clone()));
         map.insert("status".into(), Value::String(update.status.clone()));
@@ -1567,7 +1578,7 @@ impl SessionViewModel {
                     if tool.is_subagent()
                         && let Some(update) =
                             self.find_subagent_update(&tool.invocation_id, &tool.call_id, None)
-                        && update.completed
+                        && (update.completed || tool.name == "coding_agent")
                     {
                         pending_updates.push((tool_idx, update.clone()));
                     }
@@ -2241,7 +2252,10 @@ mod tests {
     }
 
     #[test]
-    fn work_command_only_parses_plan_prefix() {
+    fn work_command_parses_standalone_plan_and_coding_prefixes() {
+        assert_eq!(WorkCommand::parse("/coding 任务"), Some(WorkCommand::Coding("任务")));
+        assert_eq!(WorkCommand::parse("/coding"), Some(WorkCommand::Coding("")));
+        assert_eq!(WorkCommand::parse("/codingx"), None);
         assert_eq!(WorkCommand::parse("/plan task"), Some(WorkCommand::Plan("task")));
         assert_eq!(WorkCommand::parse("/plan"), Some(WorkCommand::Plan("")));
         assert_eq!(WorkCommand::parse("/planet"), None);
@@ -2436,6 +2450,44 @@ mod tests {
     }
 
     #[test]
+    fn coding_agent_tracks_distinct_task_and_session_ids_across_receipts() {
+        let mut vm = SessionViewModel::new("parent");
+        vm.running = true;
+        let call = serde_json::from_value(json!({
+            "id":"call","invocationId":"I","author":"assistant","parts":[{
+                "type":"tool_call","name":"coding_agent","callId":"C","args":{"task":"修复解析器"}
+            }]
+        })).unwrap();
+        vm.apply_event(&call);
+        assert!(vm.tool_call("I", "C").unwrap().is_subagent());
+        assert!(vm.active_status_label().contains("编码子代理"));
+        let update: SubagentTaskUpdate = serde_json::from_value(json!({
+            "sessionId":"parent","invocationId":"I","callId":"C","taskId":"task",
+            "subagentSessionId":"child","status":"running","completed":false,"revision":2
+        })).unwrap();
+        assert!(vm.apply_subagent_task_update(update.clone()));
+        vm.apply_event(&serde_json::from_value(json!({
+            "id":"receipt","invocationId":"I","author":"assistant","parts":[{
+                "type":"tool_result","name":"coding_agent","callId":"C",
+                "result":{"background":true,"completed":false,"task_id":"task","status":"queued","revision":1}
+            }]
+        })).unwrap());
+        assert_eq!(vm.active_subagent_ids(), ["task"]);
+        assert_eq!(vm.background_task_briefs()["task"].title, "修复解析器");
+        assert_eq!(vm.tool_call("I", "C").unwrap().active_background_subagent_status(), Some("running"));
+        assert!(vm.apply_subagent_task_update(SubagentTaskUpdate {
+            completed: true, revision: 3, status: "succeeded".into(), subagent_session_id: None,
+            result: Some(json!({"partial":true,"changed_files":["lib.rs"],"steps":2})),
+            ..update.clone()
+        }));
+        assert!(!vm.apply_subagent_task_update(update));
+        let tc = vm.tool_call_by_background_task_id("task").unwrap();
+        assert!(tc.is_partial_subagent_status());
+        assert_eq!(tc.result.as_ref().unwrap()["subagent_session_id"], "child");
+        assert!(vm.active_subagent_ids().is_empty());
+    }
+
+    #[test]
     fn background_subagent_updates_in_place_and_ignores_async_badge_downgrade() {
         let mut vm = SessionViewModel::new("s-sub");
         let call_ev = make_event(
@@ -2555,6 +2607,7 @@ mod tests {
         // Final terminal result replaces receipt in place.
         assert!(vm.apply_subagent_task_update(SubagentTaskUpdate {
             session_id: "s-sub".into(),
+            subagent_session_id: None,
             invocation_id: "inv1".into(),
             call_id: "c1".into(),
             task_id: "t-sub".into(),
@@ -2631,6 +2684,7 @@ mod tests {
         ));
         assert!(ooo.apply_subagent_task_update(SubagentTaskUpdate {
             session_id: "s-ooo".into(),
+            subagent_session_id: None,
             invocation_id: "inv2".into(),
             call_id: "c2".into(),
             task_id: "t-ooo".into(),

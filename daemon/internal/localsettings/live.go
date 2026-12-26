@@ -13,6 +13,7 @@ type Candidate struct {
 	File           FileConfig
 	Choices        map[string]ModelChoice
 	Default        string
+	SubagentModels *SubagentModelsConfig
 	RequireDefault bool
 	PreferenceOnly bool // Never apply unrelated disk edits from a non-management request.
 }
@@ -39,7 +40,11 @@ func (s *Store) candidateLocked(ctx context.Context) (Candidate, error) {
 		return Candidate{}, err
 	}
 	choices, err := s.readModelChoicesLocked(ctx)
-	return Candidate{File: cfg, Default: dm, Choices: choices}, err
+	if err != nil {
+		return Candidate{}, err
+	}
+	subagents, err := s.readSubagentModelsLocked(ctx)
+	return Candidate{File: cfg, Default: dm, Choices: choices, SubagentModels: subagents}, err
 }
 
 // Select updates only the narrow preference API's fields. A headless config
@@ -99,7 +104,7 @@ func (s *Store) RefreshOAuth(ctx context.Context, activate bool, prepare Prepare
 	return nil
 }
 
-type writes struct{ file, defaultModel, choices bool }
+type writes struct{ file, defaultModel, choices, subagentModels bool }
 
 // Stage both SQLite preferences in a single transaction before the atomic
 // file replace. A failed file write rolls back both preferences.
@@ -107,7 +112,7 @@ func (s *Store) commitLocked(ctx context.Context, next Candidate, save writes) e
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if s.db == nil || (!save.defaultModel && !save.choices) {
+	if s.db == nil || (!save.defaultModel && !save.choices && !save.subagentModels) {
 		if save.file {
 			if err := SaveFile(s.configPath, next.File); err != nil {
 				return err
@@ -115,6 +120,10 @@ func (s *Store) commitLocked(ctx context.Context, next Candidate, save writes) e
 		}
 		if save.choices {
 			s.modelChoiceMemory = next.Choices
+		}
+		if save.subagentModels && next.SubagentModels != nil {
+			copyVal := *next.SubagentModels
+			s.subagentModelsMemory = &copyVal
 		}
 		return nil
 	}
@@ -135,6 +144,15 @@ func (s *Store) commitLocked(ctx context.Context, next Candidate, save writes) e
 			return err
 		}
 		if _, err = tx.ExecContext(ctx, upsertSetting, KeyModelChoices, string(raw), now); err != nil {
+			return err
+		}
+	}
+	if save.subagentModels && next.SubagentModels != nil {
+		raw, err := json.Marshal(*next.SubagentModels)
+		if err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, upsertSetting, KeySubagentModels, string(raw), now); err != nil {
 			return err
 		}
 	}

@@ -1209,6 +1209,21 @@ impl ApiClient {
         data["file_path"].as_str().map(str::to_owned).ok_or_else(|| anyhow!("缺少恢复路径"))
     }
 
+    pub async fn get_subagent_session(
+        &self,
+        parent_session_id: &str,
+        subagent_session_id: &str,
+    ) -> Result<SessionDetailResponse> {
+        let path = format!(
+            "/api/chat/sessions/{}/subagent-sessions/{}",
+            url_encode(parent_session_id),
+            url_encode(subagent_session_id),
+        );
+        let resp = self.request(Method::GET, &path).await?
+            .timeout(SESSION_RPC_TIMEOUT).send().await?;
+        Self::check_json(resp, None).await
+    }
+
     pub async fn rollback_session(
         &self,
         session_id: &str,

@@ -6,7 +6,16 @@ use crate::ui::selectable_text::{TimelineSelection, selectable_text, with_surfac
 use gpui::{Bounds, MouseMoveEvent, MouseUpEvent, Pixels, canvas};
 use std::cell::{Cell, RefCell};
 
+mod coding;
+use coding::CodingSubagentTabState;
 mod reopen;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SubagentKind {
+    Browser,
+    Computer,
+    Coding,
+}
 pub(super) use reopen::WorkbenchSnapshot;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,7 +37,7 @@ pub(super) enum WorkbenchTabKind {
         session_id: String,
         invocation_id: String,
         call_id: String,
-        is_browser: bool,
+        agent: SubagentKind,
     },
     ShellTask {
         session_id: String,
@@ -51,6 +60,23 @@ pub(super) enum WorkbenchTabKind {
 }
 
 impl WorkbenchTabKind {
+    fn shares_agent_tab(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Subagent { agent: a, .. }, Self::Subagent { agent: b, .. }) => {
+                (*a != SubagentKind::Coding && *b != SubagentKind::Coding) || self == other
+            }
+            _ => false,
+        }
+    }
+
+    fn coding_key(&self) -> Option<AgentProgressKey> {
+        match self {
+            Self::Subagent { session_id, invocation_id, call_id, agent: SubagentKind::Coding } =>
+                Some((session_id.clone(), invocation_id.clone(), call_id.clone())),
+            _ => None,
+        }
+    }
+
     fn shell_promotion(&self, vm: &SessionViewModel) -> Option<(String, String, String)> {
         let Self::ShellTask {
             session_id,
@@ -106,6 +132,7 @@ fn format_async_task_tab_title(tool: Option<&str>, task_id: &str) -> String {
         Some("shell" | "bash" | "bash_session") => "后台命令",
         Some("browser_agent") => "后台浏览器",
         Some("computer_agent") => "后台桌面",
+        Some("coding_agent") => "后台编码",
         _ => "后台任务",
     };
     format!("{prefix} #{short_id}")
@@ -860,6 +887,8 @@ pub(super) struct RightWorkbench {
     pub(super) side_chats: Vec<SideChatListItem>,
     pub(super) side_chats_loading: bool,
     pub(super) side_chats_request: u64,
+    coding_tabs: HashMap<AgentProgressKey, CodingSubagentTabState>,
+    pub(super) coding_ids: HashMap<AgentProgressKey, String>,
     pub(super) side_chat_tabs: HashMap<String, SideChatTabState>,
     pub(super) markdown_tabs: HashMap<String, MarkdownTabState>,
     pub(super) plan_tabs: HashMap<String, PlanTabState>,
@@ -908,6 +937,8 @@ impl RightWorkbench {
             side_chats: Vec::new(),
             side_chats_loading: false,
             side_chats_request: 0,
+            coding_tabs: HashMap::new(),
+            coding_ids: HashMap::new(),
             side_chat_tabs: HashMap::new(),
             markdown_tabs: HashMap::new(),
             plan_tabs: HashMap::new(),
@@ -977,6 +1008,8 @@ impl RightWorkbench {
     }
 
     pub(super) fn purge_side_chat(&mut self, side_chat_id: &str) -> bool {
+        self.coding_tabs.retain(|(sid, _, _), _| sid != side_chat_id);
+        self.coding_ids.retain(|(sid, _, _), _| sid != side_chat_id);
         self.side_chats.retain(|s| s.id != side_chat_id);
         self.side_chat_tabs.remove(side_chat_id);
         let matches_side_chat = |kind: &WorkbenchTabKind| {
@@ -1027,6 +1060,8 @@ impl RightWorkbench {
             self.side_chats.clear();
             self.side_chats_loading = false;
         }
+        self.coding_tabs.retain(|(sid, _, _), _| sid != session_id && !removed_side_chat_ids.contains(sid));
+        self.coding_ids.retain(|(sid, _, _), _| sid != session_id && !removed_side_chat_ids.contains(sid));
         if is_current {
             self.plan_tabs.clear();
         }
@@ -1099,6 +1134,10 @@ impl RightWorkbench {
             self.parked_sessions.remove(&victim);
             evicted.insert(victim);
         }
+        let retained: HashSet<_> = self.tabs.iter()
+            .chain(self.parked_sessions.values().flat_map(|p| &p.tabs))
+            .filter_map(|tab| tab.kind.coding_key()).collect();
+        self.coding_tabs.retain(|key, _| retained.contains(key));
         let referenced_side_chats: HashSet<_> = self
             .tabs
             .iter()
@@ -1496,6 +1535,9 @@ impl TukaApp {
         };
         self.right_wb.active_tab_id = Some(tab_id.to_string());
         self.scroll_active_workbench_tab_into_view();
+        if let WorkbenchTabKind::Subagent { session_id, invocation_id, call_id, .. } = &kind {
+            self.selected_agent = Some((session_id.clone(), invocation_id.clone(), call_id.clone()));
+        }
         match kind {
             WorkbenchTabKind::Terminal { session_id } => {
                 if let (Some(m), Ok(r)) = (Self::terminal_manager(cx), self.terminal_route()) {
@@ -1640,6 +1682,7 @@ impl TukaApp {
                 call_id,
                 ..
             } => {
+                self.right_wb.coding_tabs.remove(&(session_id.clone(), invocation_id.clone(), call_id.clone()));
                 if self.selected_agent.as_ref()
                     == Some(&(
                         session_id.clone(),
@@ -2353,26 +2396,38 @@ impl TukaApp {
         let tc = self
             .chat_vm(&session_id)
             .and_then(|vm| vm.tool_call(&invocation_id, &call_id));
-        let is_browser = tc.is_none_or(|t| t.name == "browser_agent");
-        let label = if is_browser {
-            "浏览器子代理"
-        } else {
-            "桌面控制子代理"
+        let agent = match tc.map(|tc| tc.name.as_str()) {
+            Some("coding_agent") => SubagentKind::Coding,
+            Some("computer_agent") => SubagentKind::Computer,
+            _ => SubagentKind::Browser,
         };
-        self.selected_agent = Some((session_id.clone(), invocation_id.clone(), call_id.clone()));
-        let kind = WorkbenchTabKind::Subagent {
-            session_id,
-            invocation_id,
-            call_id,
-            is_browser,
+        let label = match agent {
+            SubagentKind::Browser => "浏览器子代理",
+            SubagentKind::Computer => "桌面控制子代理",
+            SubagentKind::Coding => "编码子代理",
         };
+        let mut title = label.to_string();
+        if agent == SubagentKind::Coding
+            && let Some(task) = tc.and_then(|tc| tc.args.as_ref()?["task"].as_str())
+                .and_then(|t| t.lines().next()).filter(|t| !t.trim().is_empty())
+        {
+            title.push_str(" · ");
+            title.extend(task.trim().chars().take(28));
+        }
+        let key = (session_id.clone(), invocation_id.clone(), call_id.clone());
+        self.selected_agent = Some(key.clone());
+        let kind = WorkbenchTabKind::Subagent { session_id, invocation_id, call_id, agent };
+        if agent == SubagentKind::Coding {
+            self.right_wb.coding_tabs.entry(key.clone()).or_default();
+            self.sync_coding_tab(&key, true, cx);
+        }
         if let Some(tab) = self
             .right_wb
             .tabs
             .iter_mut()
-            .find(|t| matches!(t.kind, WorkbenchTabKind::Subagent { .. }))
+            .find(|t| t.kind.shares_agent_tab(&kind))
         {
-            tab.title = label.to_string();
+            tab.title = title;
             tab.kind = kind;
             self.right_wb.active_tab_id = Some(tab.id.clone());
             self.ensure_workbench_responsive();
@@ -2381,7 +2436,7 @@ impl TukaApp {
             let id = self.right_wb.alloc_tab_id("agent");
             self.insert_or_replace_new_tab(WorkbenchTab {
                 id,
-                title: label.to_string(),
+                title,
                 kind,
             });
         }
@@ -2609,7 +2664,7 @@ impl TukaApp {
             .and_then(|vm| vm.tool_call_by_background_task_id(&task_id))
             .map(|tc| (tc.name.clone(), tc.invocation_id.clone(), tc.call_id.clone()))
         {
-            if matches!(tool_name.as_str(), "browser_agent" | "computer_agent") {
+            if matches!(tool_name.as_str(), "browser_agent" | "computer_agent" | "coding_agent") {
                 return;
             }
             if matches!(tool_name.as_str(), "shell" | "bash" | "bash_session") {
@@ -2618,7 +2673,7 @@ impl TukaApp {
             }
         }
         if let Some(row) = self.async_task_view(&session_id, &task_id, cx)
-            && matches!(row.tool.as_str(), "browser_agent" | "computer_agent")
+            && matches!(row.tool.as_str(), "browser_agent" | "computer_agent" | "coding_agent")
         {
             return;
         }
@@ -4960,13 +5015,11 @@ impl TukaApp {
                 }
                 WorkbenchTabKind::SideChat { .. } => IconName::MessageSquare,
                 WorkbenchTabKind::Terminal { .. } => IconName::Terminal,
-                WorkbenchTabKind::Subagent { is_browser, .. } => {
-                    if *is_browser {
-                        IconName::Globe
-                    } else {
-                        IconName::Laptop
-                    }
-                }
+                WorkbenchTabKind::Subagent { agent, .. } => match agent {
+                    SubagentKind::Browser => IconName::Globe,
+                    SubagentKind::Computer => IconName::Laptop,
+                    SubagentKind::Coding => IconName::Terminal,
+                },
                 WorkbenchTabKind::ShellTask {
                     session_id,
                     invocation_id,
@@ -4990,6 +5043,7 @@ impl TukaApp {
                 {
                     Some("browser_agent") => IconName::Globe,
                     Some("computer_agent") => IconName::Laptop,
+                    Some("coding_agent") => IconName::Terminal,
                     _ => IconName::Clock,
                 },
                 WorkbenchTabKind::GitChanges | WorkbenchTabKind::GitDiff { .. } => {
@@ -5443,6 +5497,9 @@ impl TukaApp {
                 .is_some_and(|s| s.requests.current == SideChatRequest::Unloaded)
         {
             self.load_side_chat_detail(key, cx);
+        }
+        if let Some(key) = active.kind.coding_key() {
+            return self.render_coding_tab(key, cx);
         }
         match active.kind {
             WorkbenchTabKind::NewTab => self.render_new_tab_launcher(cx).into_any_element(),
@@ -6063,7 +6120,14 @@ impl TukaApp {
                     app.open_subagent_workbench_tab(sid, inv, call, cx);
                 });
             }),
-            on_open_shell: Rc::new(move |inv, call, cx| {
+            on_cancel_subagent: {
+                let app = cx.entity().clone();
+                let parent = sid.to_owned();
+                Rc::new(move |task, cx| app.update(cx, |app, cx| {
+                    app.cancel_background_subagent(parent.clone(), task, cx);
+                }))
+            },
+            on_open_shell: Some(Rc::new(move |inv, call, cx| {
                 let sid = sid_shell.clone();
                 if sid.is_empty() {
                     return;
@@ -6071,7 +6135,7 @@ impl TukaApp {
                 e_shell.update(cx, |app, cx| {
                     app.open_shell_workbench_tab(sid, inv, call, cx);
                 });
-            }),
+            })),
             on_open_background_task: Rc::new(move |task_id, cx| {
                 let sid = sid_bg_task.clone();
                 if sid.is_empty() {
@@ -8150,7 +8214,7 @@ mod tests {
                     session_id: "A1".into(),
                     invocation_id: "inv-1".into(),
                     call_id: "call-1".into(),
-                    is_browser: true,
+                    agent: super::SubagentKind::Browser,
                 },
             },
         ];
@@ -8178,6 +8242,35 @@ mod tests {
         assert!(h.plan_notes.contains("plan-1"));
         assert!(out.visibility_changed);
         assert!(out.scroll_active);
+    }
+
+    #[test]
+    fn coding_tabs_focus_by_parent_call_and_restore_independently() {
+        let mut h = TestWorkbenchHarness {
+            project_scope: "proj".into(),
+            session_id: "A".into(),
+            workbench_open: true,
+            ..Default::default()
+        };
+        for call in ["one", "two", "one"] {
+            let kind = WorkbenchTabKind::Subagent {
+                session_id: "A".into(), invocation_id: "inv".into(), call_id: call.into(),
+                agent: super::SubagentKind::Coding,
+            };
+            if !h.tabs.iter().any(|tab| tab.kind.shares_agent_tab(&kind)) {
+                h.tabs.push(WorkbenchTab { id: call.into(), title: "编码子代理".into(), kind });
+            }
+            h.active_tab_id = Some(call.into());
+        }
+        assert_eq!(h.tabs.len(), 2);
+        let key = h.tabs[0].kind.coding_key().unwrap();
+        h.switch_to("proj", "B");
+        assert!(h.tabs.is_empty());
+        assert_eq!(h.parked_sessions["A"].tabs.len(), 2);
+        let out = h.switch_to("proj", "A");
+        assert_eq!(out.active_subagent, Some(key));
+        assert_eq!(h.tabs.len(), 2);
+        assert_eq!(h.active_tab_id.as_deref(), Some("one"));
     }
 
     #[test]
@@ -8440,7 +8533,7 @@ mod tests {
                     session_id: "sc-1".into(),
                     invocation_id: "inv-1".into(),
                     call_id: "call-1".into(),
-                    is_browser: true,
+                    agent: super::SubagentKind::Browser,
                 },
             },
         ];

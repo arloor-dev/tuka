@@ -290,6 +290,9 @@ func (s *Server) projectSubagentReceipts(userID, sessionID string, events []Even
 				replacement = projected
 			} else {
 				replacement = asynctask.ExpiredSubagentResult(taskID)
+				if child, ok := raw["subagent_session_id"].(string); ok {
+					replacement["subagent_session_id"] = child
+				}
 				if step, ok := raw["step"]; ok {
 					replacement["steps"] = step
 				}

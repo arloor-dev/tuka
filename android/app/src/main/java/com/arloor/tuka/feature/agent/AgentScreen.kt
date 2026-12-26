@@ -546,6 +546,7 @@ fun AgentScreen(
         onConsumePendingPrompt = viewModel::consumePendingComposerPrompt,
         onSend = viewModel::send,
         onStop = viewModel::stopGeneration,
+        codingSession = viewModel::codingSession,
         onStopBackgroundTask = { taskId ->
             val sid = uiState.activeSessionId
             if (!sid.isNullOrBlank()) {
@@ -1225,6 +1226,7 @@ internal fun AgentChatContent(
     onConsumePendingPrompt: () -> Unit,
     onSend: (String, String?) -> Boolean,
     onStop: () -> Unit,
+    codingSession: CodingSessionSource? = null,
     onStopBackgroundTask: (String) -> Unit = {},
     asyncCards: @Composable ((List<ViewerImage>) -> Unit) -> Unit = {},
     onRollback: (AgentEvent, (Result<Unit>) -> Unit) -> Unit,
@@ -1283,7 +1285,7 @@ internal fun AgentChatContent(
                         rollbackBusy = false
                         result.onSuccess {
                             inputState.setTextAndPlaceCursorAtEnd(target.text)
-                            planMode = target.mode == "plan" || parseWorkCommand(target.text) != null
+                            planMode = target.mode == "plan" || parseWorkCommand(target.text)?.kind == WorkCommandKind.Plan
                             rollbackTarget = null
                         }
                             .onFailure { rollbackError = it.message ?: "回滚失败" }
@@ -1334,8 +1336,9 @@ internal fun AgentChatContent(
     // part index. Keep absolute positions, invocation and both call/result payloads.
     val tailTools = partial?.parts?.withIndex()?.filter { it.value.isToolCall || it.value.isToolResult }
     val toolExecutions = remember(stableEvents, partial?.invocationId, tailTools,
-        uiState.earlyToolResults, uiState.subagentTaskUpdates) {
-        buildToolExecutionIndex(events, uiState.earlyToolResults, uiState.subagentTaskUpdates)
+        uiState.earlyToolResults, uiState.subagentTaskUpdates, uiState.codingProgress, uiState.activeSessionId) {
+        buildToolExecutionIndex(events, uiState.earlyToolResults, uiState.subagentTaskUpdates,
+            uiState.codingProgress, uiState.activeSessionId)
     }
     val cards = remember(toolExecutions, stableEvents) { workCards(events, toolExecutions) }
     val documents = remember(cards) { cards.associateBy { it.location } }
@@ -2250,7 +2253,9 @@ internal fun AgentChatContent(
                             .testTag("agent.send")
                             .clickable(enabled = canSend) {
                                 followOutput = true
-                                if (onSend(inputState.text.toString(), if (planMode) "plan" else null)) {
+                                val message = inputState.text.toString()
+                                val plan = planMode && parseWorkCommand(message)?.kind != WorkCommandKind.Coding
+                                if (onSend(message, if (plan) "plan" else null)) {
                                     planMode = false
                                     inputState.clearText()
                                     // 发送后收起键盘,避免遮挡刚到达的回复。
@@ -2337,6 +2342,8 @@ internal fun AgentChatContent(
             }
         }
         SubagentDetailFullScreen(
+            codingSession = codingSession,
+            onOpenFile = onOpenFile,
             execution = activeSubagentExecution,
             liveSteps = activeSubagentLiveSteps,
             sessionRunning = uiState.running,
@@ -3303,6 +3310,7 @@ internal data class ToolExecution(
     val callLocation: ToolPartLocation?,
     val resultLocation: ToolPartLocation?,
     val invocationId: String? = null,
+    val coding: CodingProgress? = null,
 )
 
 internal data class ToolExecutionIndex(
@@ -3324,6 +3332,8 @@ internal fun buildToolExecutionIndex(
     events: List<AgentEvent>,
     earlyToolResults: List<AgentEarlyToolResult> = emptyList(),
     subagentTaskUpdates: Map<String, SubagentTaskUpdate> = emptyMap(),
+    codingProgress: Map<SubagentProgressKey, CodingProgress> = emptyMap(),
+    sessionId: String? = null,
 ): ToolExecutionIndex {
     val calls = mutableMapOf<ToolPartLocation, MutableToolExecution>()
     val pending = mutableMapOf<Pair<String, String>, MutableList<MutableToolExecution>>()
@@ -3413,6 +3423,8 @@ internal fun buildToolExecutionIndex(
                         result = materializeSubagentTaskResult(existingResult, update),
                     )
                 }
+            } else if (execution.result == null && toolName == "coding_agent" && update.result != null) {
+                execution.result = AgentPart(type = "tool_result", name = toolName, callId = callId, result = update.result)
             } else if (activeTaskId != null) {
                 execution.result = execution.result?.copy(
                     result = materializeSubagentTaskResult(existingResult, update),
@@ -3429,6 +3441,9 @@ internal fun buildToolExecutionIndex(
                 callLocation = execution.callLocation,
                 resultLocation = execution.resultLocation,
                 invocationId = execution.invocationId,
+                coding = if (execution.call?.name == "coding_agent" && sessionId != null) {
+                    codingProgress[SubagentProgressKey(sessionId, execution.invocationId.orEmpty(), execution.call?.callId.orEmpty())]
+                } else null,
             )
         },
         unmatchedResults = unmatchedResults,
@@ -3639,7 +3654,7 @@ internal fun StableUrlImage(
 }
 
 @Composable
-private fun UserEventMessage(
+internal fun UserEventMessage(
     event: AgentEvent,
     eventIndex: Int,
     activeTarget: TukaTarget,
@@ -3724,7 +3739,7 @@ private fun UserEventMessage(
 }
 
 @Composable
-private fun AssistantMessageItem(
+internal fun AssistantMessageItem(
     item: AgentTimelineItem.AssistantMessage,
     activeTarget: TukaTarget,
     sessionId: String?,
@@ -3805,7 +3820,7 @@ private fun AssistantMessageItem(
 }
 
 @Composable
-private fun ActivityGroupItem(
+internal fun ActivityGroupItem(
     nestedTodos: (@Composable () -> Unit)?,
     item: AgentTimelineItem.ActivityGroup,
     sessionId: String?,
@@ -4024,7 +4039,7 @@ private fun ActivityGroupItem(
 }
 
 @Composable
-private fun ThinkingGroupItem(
+internal fun ThinkingGroupItem(
     item: AgentTimelineItem.ThinkingGroup,
     sessionRunning: Boolean,
     expanded: Boolean,
@@ -4562,7 +4577,7 @@ private fun HostedToolStatusPart(part: AgentPart) {
 }
 
 @Composable
-private fun CompactionStatusItem(
+internal fun CompactionStatusItem(
     item: AgentTimelineItem.Compaction,
     sessionRunning: Boolean,
     expanded: Boolean,
@@ -5161,7 +5176,7 @@ private fun UsageMetricsRow(
 }
 
 @Composable
-private fun TypingIndicator() {
+internal fun TypingIndicator() {
     val elapsedMillis = rememberContinuousElapsedMillis()
     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
         repeat(3) { index ->

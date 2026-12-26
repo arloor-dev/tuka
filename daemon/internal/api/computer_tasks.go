@@ -32,10 +32,16 @@ func (s *Server) computerTask(w http.ResponseWriter, r *http.Request) {
 	}
 	live := s.runtime()
 	model := strings.TrimSpace(input.Model)
+	var tasks *computeragent.TaskRunner
 	if model == "" {
-		model = live.DefaultModel
+		tasks = live.DefaultComputerTasks
+		if tasks == nil {
+			model = live.DefaultModel
+			tasks = live.ComputerTasks[model]
+		}
+	} else {
+		tasks = live.ComputerTasks[model]
 	}
-	tasks := live.ComputerTasks[model]
 	if tasks == nil {
 		writeError(w, http.StatusServiceUnavailable, "unavailable", "computer tasks unavailable for model: "+model)
 		return

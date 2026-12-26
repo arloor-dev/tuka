@@ -243,7 +243,7 @@ fn rollback_draft_from_turn(turn: &DisplayTurn) -> RollbackComposerDraft {
         });
     }
     let plan_mode =
-        turn.mode.as_deref() == Some("plan") || WorkCommand::parse(&turn.user_text).is_some();
+        turn.mode.as_deref() == Some("plan") || matches!(WorkCommand::parse(&turn.user_text), Some(WorkCommand::Plan(_)));
     RollbackComposerDraft {
         text: turn.user_text.clone(),
         attachments,
@@ -2373,6 +2373,7 @@ impl TukaApp {
                             .iter()
                             .filter_map(|model| Some((model.name.clone(), model.chat_model.clone()?)))
                             .collect();
+                        this.chat_models.subagents = resp.subagent_models;
                         this.refresh_opencode_usage(UsageRefresh::Automatic, cx);
                         this.sync_chat_catalogs(cx);
                         this.attachment_support = resp.models.iter()
@@ -2562,6 +2563,7 @@ impl TukaApp {
         );
         self.agent_steps.retain(|(sid, _, _), _| sid != session_id);
         self.agent_status.retain(|(sid, _, _), _| sid != session_id);
+        self.right_wb.coding_ids.retain(|(sid, _, _), _| sid != session_id);
         self.agent_usage.retain(|(sid, _, _), _| sid != session_id);
         self.agent_compaction
             .retain(|(sid, _, _), _| sid != session_id);
@@ -3553,6 +3555,7 @@ impl TukaApp {
                         this.right_wb.shell_inspector.reconnect();
                         this.sync_inspected_shell_task(cx);
                         this.repair_subagents(cx);
+                        this.sync_coding_tabs(true, cx);
                     }
                     if evt.event_type == "instance_settings_changed"
                         || (this.api.remote.is_some() && (reconnected
@@ -3601,7 +3604,10 @@ impl TukaApp {
                             changed = true;
                         }
 
-                        "browser_agent_progress" | "computer_agent_progress" => {
+                        "coding_agent_event" => {
+                            changed |= this.receive_coding_event(&evt.payload, cx);
+                        }
+                        "browser_agent_progress" | "computer_agent_progress" | "coding_agent_progress" => {
                             let field = |key: &str| {
                                 evt.payload.get(key).and_then(serde_json::Value::as_str)
                             };
@@ -3617,6 +3623,9 @@ impl TukaApp {
                                 evt.payload["step"].as_u64(),
                                 field("action"),
                             ) {
+                                if evt.event_type == "coding_agent_progress" {
+                                    changed |= this.receive_coding_event(&evt.payload, cx);
+                                }
                                 let screenshot_path = field("screenshotPath")
                                     .or_else(|| field("screenshot_path"))
                                     .map(str::trim)
@@ -3637,7 +3646,7 @@ impl TukaApp {
                                 }
                             }
                         }
-                        "browser_agent_usage" | "computer_agent_usage" => {
+                        "browser_agent_usage" | "computer_agent_usage" | "coding_agent_usage" => {
                             let field = |key: &str| {
                                 evt.payload.get(key).and_then(serde_json::Value::as_str)
                             };
@@ -3658,7 +3667,7 @@ impl TukaApp {
                                 }
                             }
                         }
-                        "browser_agent_compaction" | "computer_agent_compaction" => {
+                        "browser_agent_compaction" | "computer_agent_compaction" | "coding_agent_compaction" => {
                             let field = |key: &str| {
                                 evt.payload.get(key).and_then(serde_json::Value::as_str)
                             };
@@ -3713,6 +3722,9 @@ impl TukaApp {
                             }
                         }
                         "subagent_task_updated" => {
+                            if evt.payload["tool"] == "coding_agent" {
+                                changed |= this.receive_coding_event(&evt.payload, cx);
+                            }
                             if let Ok(update) = serde_json::from_value(evt.payload) {
                                 changed |= this.receive_subagent_update(update);
                             }
@@ -6151,9 +6163,9 @@ impl TukaApp {
         }
         let draft = self.composer_input.read(cx).value().to_string();
         let request_is_plan = request.mode.as_deref() == Some("plan")
-            || WorkCommand::parse(&request.message).is_some();
+            || matches!(WorkCommand::parse(&request.message), Some(WorkCommand::Plan(_)));
         let draft_is_plan = !draft.trim().is_empty()
-            && (self.work.plan_mode || WorkCommand::parse(&draft).is_some());
+            && (self.work.plan_mode || matches!(WorkCommand::parse(&draft), Some(WorkCommand::Plan(_))));
         self.work.plan_mode = request_is_plan || draft_is_plan;
         if !request.message.is_empty() {
             let text = if draft.is_empty() {
@@ -6220,7 +6232,7 @@ impl TukaApp {
         let Some(request) = self.message_queue.begin(&sid, id) else {
             return;
         };
-        if request.mode.as_deref() == Some("plan") || WorkCommand::parse(&request.message).is_some() {
+        if request.mode.as_deref() == Some("plan") || matches!(WorkCommand::parse(&request.message), Some(WorkCommand::Plan(_))) {
             self.message_queue.retry(&sid, id);
             self.set_banner(
                 "Plan 模式消息不能作为实时引导；此消息会在当前任务结束后发送",
@@ -9288,8 +9300,10 @@ impl TukaApp {
         .collect();
         let saved_connections = payload.get("thirdPartyResponses").is_some();
         let saved_search = payload.get("webSearch").is_some();
+        let saved_subagent_models = payload.get("subagentModels").is_some();
         let saved_models = saved_connections
             || saved_search
+            || saved_subagent_models
             || !saved_sources.is_empty()
             || openai_mode_changed
             || gemini_mode_changed;
@@ -9368,6 +9382,9 @@ impl TukaApp {
                         }
                         if saved_search {
                             this.settings_inputs.connections.search = None;
+                        }
+                        if saved_subagent_models {
+                            this.settings_inputs.connections.subagent_models = None;
                         }
                         if saved_connections {
                             this.reset_connections();
@@ -14345,12 +14362,19 @@ impl TukaApp {
                     app.open_subagent_workbench_tab(sid, inv, call, cx);
                 })
             }),
-            on_open_shell: Rc::new(move |inv, call, cx| {
+            on_cancel_subagent: {
+                let app = cx.entity().clone();
+                let parent = self.current_vm.session_id.clone();
+                Rc::new(move |task, cx| app.update(cx, |app, cx| {
+                    app.cancel_background_subagent(parent.clone(), task, cx);
+                }))
+            },
+            on_open_shell: Some(Rc::new(move |inv, call, cx| {
                 shell_entity.update(cx, |app, cx| {
                     let sid = app.current_vm.session_id.clone();
                     app.open_shell_workbench_tab(sid, inv, call, cx);
                 })
-            }),
+            })),
             on_open_background_task: Rc::new(move |task_id, cx| {
                 bg_task_entity.update(cx, |app, cx| {
                     let sid = app.current_vm.session_id.clone();
@@ -16215,7 +16239,7 @@ impl TukaApp {
                     .take_while(|t| !t.is_user())
                     .flat_map(|t| t.tool_calls.iter().rev())
                     .find(|tc| {
-                        matches!(tc.name.as_str(), "browser_agent" | "computer_agent")
+                        tc.is_subagent()
                             && !tc.completed
                             && self.current_vm.running
                     })
@@ -16226,7 +16250,9 @@ impl TukaApp {
                 let inv = tc.invocation_id.clone();
                 let call = tc.call_id.clone();
                 let open = callbacks.on_open_agent.clone();
-                let agent_label = if tc.name == "computer_agent" {
+                let agent_label = if tc.name == "coding_agent" {
+                    "编码子代理"
+                } else if tc.name == "computer_agent" {
                     "桌面操控子代理"
                 } else {
                     "浏览器子代理"
@@ -19050,6 +19076,7 @@ impl TukaApp {
                         _ => false,
                     },
                 &self.chat_models.defaults,
+                &self.chat_models.catalogs,
                 self.gemini_mode_draft
                     .unwrap_or_else(|| self.default_use_google_ai_studio()),
                 self.openai_oauth_mode_draft
@@ -20892,6 +20919,7 @@ impl Render for TukaApp {
         }
         self.last_viewport_width = window.viewport_size().width.into();
         self.sync_workbench_context(cx);
+        self.sync_coding_tabs(false, cx);
         // Protect narrow/half-screen windows from crushing the central chat pane
         // when both left sidebar and right inspector/subagent drawer are open.
         if self.is_compact_viewport()

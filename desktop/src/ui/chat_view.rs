@@ -144,7 +144,8 @@ pub struct ChatTimelineCallbacks {
     pub copied_key: Option<String>,
     pub on_copy_text: crate::ui::AppCallback2<String, String>,
     pub on_open_agent: crate::ui::AppCallback2<String, String>,
-    pub on_open_shell: crate::ui::AppCallback2<String, String>,
+    pub on_cancel_subagent: crate::ui::AppCallback<String>,
+    pub on_open_shell: Option<crate::ui::AppCallback2<String, String>>,
     pub on_open_background_task: crate::ui::AppCallback<String>,
     pub on_toggle_thinking: crate::ui::AppCallback<String>,
     pub on_toggle_tool: crate::ui::AppCallback<String>,
@@ -842,6 +843,7 @@ fn activity_tool_label(name: &str) -> &str {
         "load_skill" => "加载技能",
         "browser_agent" => "浏览器任务",
         "computer_agent" => "桌面任务",
+        "coding_agent" => "编码任务",
         "ask_user" => "询问用户",
         "update_todos" => "更新任务清单",
         "write_artifact" => "保存工作产物",
@@ -869,10 +871,7 @@ fn activity_tools<'a>(
 
 /// Keep interactive tools accessible while the activity log is collapsed.
 fn activity_tool_visible_when_collapsed(tc: &ToolCallItem) -> bool {
-    matches!(
-        tc.name.as_str(),
-        "ask_user" | "browser_agent" | "computer_agent"
-    ) && !tool_result_has_error(tc)
+    tc.name == "coding_agent" || ((tc.name == "ask_user" || tc.is_subagent()) && !tool_result_has_error(tc))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -924,6 +923,7 @@ fn activity_live_tool_line(tc: &ToolCallItem, active: bool) -> ActivityLiveLine 
         "load_skill" => ("加载技能", IconName::Sparkles, false),
         "browser_agent" => ("浏览器任务", IconName::Bot, false),
         "computer_agent" => ("桌面任务", IconName::Bot, false),
+        "coding_agent" => ("编码任务", IconName::Terminal, false),
         "ask_user" => ("等待确认", IconName::MessageSquare, false),
         "write_artifact" => ("保存工作产物", IconName::FileText, false),
         "read_artifact" => ("读取产物", IconName::FileText, false),
@@ -1441,7 +1441,7 @@ impl ReplyUsage {
                 count += 1;
             }
             for tc in &turn.tool_calls {
-                if !matches!(tc.name.as_str(), "browser_agent" | "computer_agent") {
+                if !tc.is_subagent() {
                     continue;
                 }
                 let key = (tc.invocation_id.clone(), tc.call_id.clone());
@@ -1461,7 +1461,7 @@ impl ReplyUsage {
             .then_some(total)
     }
 
-    fn effective_total_tokens(&self) -> i32 {
+    pub(crate) fn effective_total_tokens(&self) -> i32 {
         if self.reported.total_tokens > 0 {
             self.reported.total_tokens
         } else {
@@ -4290,7 +4290,10 @@ fn render_subagent_card(
     let theme = cx.theme();
     let ring = theme.ring;
     let is_computer = tc.name == "computer_agent";
-    let agent_title = if is_computer {
+    let coding = tc.name == "coding_agent";
+    let agent_title = if coding {
+        "编码子代理"
+    } else if is_computer {
         "桌面操控子代理"
     } else {
         "浏览器子代理"
@@ -4333,7 +4336,9 @@ fn render_subagent_card(
         && !bg_action.is_empty()
         && snapshot_step > live_stats.map_or(0, |s| s.steps_count))
     .then(|| format!("第 {snapshot_step} 步 · {bg_action}"));
-    let body_preview = if !done {
+    let body_preview = if coding {
+        if task_preview.is_empty() { "编码任务" } else { &task_preview }
+    } else if !done {
         snapshot_label
             .as_deref()
             .or_else(|| latest_step.map(String::as_str))
@@ -4380,8 +4385,10 @@ fn render_subagent_card(
     let is_partial = !bg_active && tc.is_partial_subagent_status();
     let status_pill = if !done {
         let running_label = match bg_status {
-            Some("queued") => "排队中",
             Some("cancelling") => "正在停止",
+            _ if coding && (steps_count.is_some() || latest_step.is_some_and(|s| s == "running")) => "运行中",
+            _ if coding && latest_step.is_some_and(|s| s == "queued") => "排队中",
+            Some("queued") => "排队中",
             _ => "运行中",
         };
         let running_color = if bg_status == Some("cancelling") {
@@ -4479,7 +4486,7 @@ fn render_subagent_card(
                 } else {
                     theme.primary.opacity(0.08)
                 })
-                .child(Icon::new(IconName::Bot).xsmall().text_color(if is_err {
+                .child(Icon::new(if coding { IconName::Terminal } else { IconName::Bot }).xsmall().text_color(if is_err {
                     theme.danger
                 } else if interrupted {
                     theme.warning
@@ -4496,6 +4503,30 @@ fn render_subagent_card(
                 .font_semibold()
                 .text_color(theme.foreground)
                 .child(agent_title),
+        )
+        .when_some(
+            {
+                let m = res_str(tc, "model");
+                (!m.is_empty() && m != "selected").then_some(m)
+            },
+            |row, model| {
+                let short = if model.chars().count() > 24 {
+                    format!("{}…", model.chars().take(23).collect::<String>())
+                } else {
+                    model.to_owned()
+                };
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded(px(5.))
+                        .bg(theme.muted)
+                        .text_size(px(11.))
+                        .text_color(theme.muted_foreground)
+                        .child(short),
+                )
+            },
         );
 
     let subagent_usage = resolve_subagent_usage(tc, &callbacks.subagent_usage);
@@ -4544,6 +4575,19 @@ fn render_subagent_card(
                 .bg(color.opacity(0.10))
                 .text_xs()
                 .text_color(color),
+        );
+    }
+    if coding && bg_status != Some("cancelling")
+        && let Some(task) = tc.active_background_subagent_task_id().map(str::to_owned)
+    {
+        let cancel = callbacks.on_cancel_subagent.clone();
+        header_right = header_right.child(
+            Button::new(named_id(format!("{a11y_key}:stop"))).ghost().xsmall()
+                .label("停止")
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    cancel(task.clone(), cx);
+                }),
         );
     }
     header_right = header_right.child(status_pill).child(
@@ -4664,7 +4708,27 @@ fn render_subagent_card(
         meta
     };
 
-    if is_computer {
+    if coding {
+        let result = tc.result.as_ref();
+        let files = result.and_then(|r| r["changed_files"].as_array());
+        let last = result.and_then(|r| r["step_records"].as_array()?.last()?["action"].as_str());
+        let step = if done {
+            last.or_else(|| latest_step.map(String::as_str))
+        } else {
+            snapshot_label.as_deref().or_else(|| latest_step.map(String::as_str))
+                .or_else(|| (!bg_action.is_empty()).then_some(bg_action)).or(last)
+        };
+        let label = match step {
+            Some("queued" | "running") if done => "",
+            Some("queued") => "排队中",
+            Some("running") | None if !done => "正在后台运行编码子代理",
+            _ => step.unwrap_or(""),
+        };
+        card = card.child(append_count_pills(h_flex().w_full().gap_2().text_xs()
+            .text_color(theme.muted_foreground))
+            .when_some(files, |el, files| el.child(format!("改动 {} 个文件", files.len())))
+            .child(div().flex_1().min_w_0().truncate().child(label.to_owned())));
+    } else if is_computer {
         let has_computer_meta =
             !platform_name.is_empty() || !target_app.is_empty() || !target_title.is_empty();
         if has_computer_meta || steps_count.is_some() || screenshot_count > 0 {
@@ -4813,7 +4877,7 @@ fn render_semantic_tool_card(
     callbacks: &ChatTimelineCallbacks,
     cx: &App,
 ) -> AnyElement {
-    if matches!(tc.name.as_str(), "browser_agent" | "computer_agent") {
+    if tc.is_subagent() {
         return render_subagent_card(a11y_key, tc, running, callbacks, cx);
     }
     if tc.name == "ask_user" {
@@ -4898,7 +4962,7 @@ fn render_semantic_tool_card(
         } else {
             tool_status_spoken(tc, is_err)
         };
-        let is_shell = matches!(tc.name.as_str(), "shell" | "bash" | "bash_session");
+        let is_shell = callbacks.on_open_shell.is_some() && matches!(tc.name.as_str(), "shell" | "bash" | "bash_session");
         let is_selected_shell = is_shell
             && callbacks
                 .selected_shell
@@ -4910,7 +4974,7 @@ fn render_semantic_tool_card(
         let inv_id = tc.invocation_id.clone();
         let call_id = tc.call_id.clone();
         let activate = move |cx: &mut App| {
-            if is_shell {
+            if is_shell && let Some(open_shell) = &open_shell {
                 open_shell(inv_id.clone(), call_id.clone(), cx);
             } else {
                 toggle(key.clone(), cx);
@@ -6198,11 +6262,10 @@ fn render_shell_tool_card(
                         .items_center()
                         .gap_1p5()
                         .child(exit_pill)
-                        .child({
-                            let open_shell = callbacks.on_open_shell.clone();
+                        .when_some(callbacks.on_open_shell.clone(), |row, open_shell| {
                             let inv = tc.invocation_id.clone();
                             let call = tc.call_id.clone();
-                            Button::new(named_id(format!("open-shell-wb:{a11y_key}")))
+                            row.child(Button::new(named_id(format!("open-shell-wb:{a11y_key}")))
                                 .ghost()
                                 .xsmall()
                                 .tooltip("在右侧边栏打开终端命令详情")
@@ -6214,7 +6277,7 @@ fn render_shell_tool_card(
                                 .on_click(move |_, _, cx| {
                                     cx.stop_propagation();
                                     open_shell(inv.clone(), call.clone(), cx);
-                                })
+                                }))
                         })
                         .when_some(
                             callbacks.on_stage_terminal.clone().filter(|_| {
@@ -6399,7 +6462,7 @@ fn render_shell_tool_card(
 }
 
 fn is_subagent_tool(tool: &str) -> bool {
-    matches!(tool, "browser_agent" | "computer_agent")
+    matches!(tool, "browser_agent" | "computer_agent" | "coding_agent")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -6488,6 +6551,7 @@ fn await_task_target_display(tool: &str) -> (&'static str, IconName) {
     match tool {
         "browser_agent" => ("浏览器子代理", IconName::Globe),
         "computer_agent" => ("桌面控制子代理", IconName::Laptop),
+        "coding_agent" => ("编码子代理", IconName::Terminal),
         "shell" | "bash" | "bash_session" => ("后台终端", IconName::Terminal),
         _ => ("后台任务", IconName::Clock),
     }
@@ -8002,6 +8066,8 @@ fn render_ask_user_tool_card(
 
 fn friendly_work_message(text: &str) -> (Option<&'static str>, &str) {
     match WorkCommand::parse(text) {
+        Some(WorkCommand::Coding("")) => (Some("编码子代理"), "使用编码子代理执行"),
+        Some(WorkCommand::Coding(body)) => (Some("编码子代理"), body),
         Some(WorkCommand::Plan("")) => (Some("进入 Plan 模式"), ""),
         Some(WorkCommand::Plan(body)) => (Some("Plan"), body),
         None => (None, text),
@@ -8370,6 +8436,11 @@ mod tests {
             friendly_work_message("/plan 检查接口"),
             (Some("Plan"), "检查接口")
         );
+        assert_eq!(friendly_work_message("/coding"), (Some("编码子代理"), "使用编码子代理执行"));
+        assert_eq!(friendly_work_message("/coding 任务"), (Some("编码子代理"), "任务"));
+        assert_eq!(friendly_work_message("/codingX"), (None, "/codingX"));
+        assert_eq!(activity_tool_label("coding_agent"), "编码任务");
+        assert!(is_subagent_tool("coding_agent"));
         assert_eq!(friendly_work_message("/plan"), (Some("进入 Plan 模式"), ""));
         assert_eq!(
             friendly_work_message("按实施方案开始执行。"),
@@ -10286,7 +10357,8 @@ mod tests {
             copied_key: None,
             on_copy_text: Rc::new(|_, _, _| {}),
             on_open_agent: Rc::new(|_, _, _| {}),
-            on_open_shell: Rc::new(|_, _, _| {}),
+            on_cancel_subagent: Rc::new(|_, _| {}),
+            on_open_shell: None,
             on_open_background_task: Rc::new(|_, _| {}),
             on_toggle_thinking: Rc::new(|_, _| {}),
             on_toggle_tool: Rc::new(|_, _| {}),

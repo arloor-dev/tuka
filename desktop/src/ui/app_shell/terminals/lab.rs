@@ -493,7 +493,7 @@ impl TukaApp {
                 assert_eq!(tab.title, "桌面控制子代理");
                 assert!(matches!(
                     &tab.kind,
-                    WorkbenchTabKind::Subagent { call_id, is_browser: false, .. }
+                    WorkbenchTabKind::Subagent { call_id, agent: super::right_workbench::SubagentKind::Computer, .. }
                         if call_id == "computer"
                 ));
                 self.show_terminal(None, true, w, cx);
