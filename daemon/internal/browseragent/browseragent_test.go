@@ -15,6 +15,7 @@ import (
 	"image/png"
 	"io"
 	"iter"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -3238,5 +3239,87 @@ func TestManagerUsesBundledAgentBrowserWithoutPATH(t *testing.T) {
 	cmd.Env = append(os.Environ(), "TUKA_TEST_BUNDLED_AGENT_BROWSER=1")
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("bundled agent-browser subprocess failed: %v\n%s", err, output)
+	}
+}
+
+type panicOnceBrowserModel struct {
+	scriptedSubagentModel
+	failed bool
+}
+
+func (m *panicOnceBrowserModel) GenerateContent(ctx context.Context, req *adkmodel.LLMRequest, stream bool) iter.Seq2[*adkmodel.LLMResponse, error] {
+	if !m.failed {
+		m.failed = true
+		panic("sensitive model detail")
+	}
+	return m.scriptedSubagentModel.GenerateContent(ctx, req, stream)
+}
+
+func TestStandaloneBrowserRecoversAndReleasesControl(t *testing.T) {
+	cfg := bridgeSessionTestConfig(t)
+	cfg.EnableRelay = false
+	cfg.runCLICommandFn = func(context.Context, string, []string, string, []string) (cliExecResult, error) {
+		return cliExecResult{Stdout: "ok"}, nil
+	}
+	mgr := NewManager(cfg)
+	defer mgr.Close(context.Background())
+	controls := controlrun.New()
+	sessions := session.InMemoryService()
+	var logs bytes.Buffer
+	r, err := NewTaskRunner(ToolConfig{
+		Manager: mgr, Model: &panicOnceBrowserModel{}, ControlRuns: controls,
+		SessionService: sessions, RunLogDir: t.TempDir(), Logger: slog.New(slog.NewJSONHandler(&logs, nil)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	input := BrowserAgentInput{Task: "read heading"}
+	failed, err := r.Run(ctx, "test", input)
+	if err == nil || !strings.Contains(err.Error(), "panicked") || strings.Contains(err.Error(), "sensitive model detail") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(logs.String(), "panicOnceBrowserModel).GenerateContent:") || strings.Contains(logs.String(), "sensitive model detail") {
+		t.Fatal("missing panic origin or unsafe diagnostic log")
+	}
+	trace, err := os.ReadFile(failed.TracePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(trace, []byte("sensitive model detail")) {
+		t.Fatal("panic value leaked into trace")
+	}
+	var ends int
+	for line := range bytes.Lines(trace) {
+		var event subagentrun.Event
+		if err := json.Unmarshal(line, &event); err != nil {
+			t.Fatal(err)
+		}
+		if event.Type == "model_end" {
+			ends++
+			if event.Data["status"] != "error" {
+				t.Errorf("panicked model status: %v", event.Data["status"])
+			}
+		}
+	}
+	if ends != 1 {
+		t.Fatalf("got %d model_end events, want 1", ends)
+	}
+	runs := controls.Snapshot("test").Runs
+	if len(runs) != 1 || runs[0].Status != "failed" {
+		t.Fatalf("control runs: %+v", runs)
+	}
+	stored, err := sessions.Get(ctx, &session.GetRequest{AppName: SubagentName, UserID: "test", SessionID: failed.RunID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := stored.Session.State().Get("subagent_run")
+	if err != nil || state.(map[string]any)["status"] != "error" {
+		t.Fatalf("failed session state: %v %v", state, err)
+	}
+	out, err := r.Run(ctx, "test", input)
+	if err != nil || out.RunID == failed.RunID || !strings.Contains(out.Summary, "Example Domain") {
+		t.Fatalf("next run: %+v %v", out, err)
 	}
 }

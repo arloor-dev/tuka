@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"iter"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -86,8 +88,24 @@ func ModelName(ctx context.Context, llm adkmodel.LLM, fallback string) string {
 // call budget after callbacks, so counting callbacks overstates cutoff runs.
 type Model struct {
 	adkmodel.LLM
-	Run   *Run
-	Phase string
+	Run    *Run
+	Phase  string
+	Logger *slog.Logger
+}
+
+// PanicFrames omits panic values, arguments and local filesystem paths.
+func PanicFrames() []string {
+	var pcs [48]uintptr
+	n := runtime.Callers(2, pcs[:])
+	frames := runtime.CallersFrames(pcs[:n])
+	var stack []string
+	for {
+		frame, more := frames.Next()
+		stack = append(stack, fmt.Sprintf("%s:%d", frame.Function, frame.Line))
+		if !more {
+			return stack
+		}
+	}
 }
 
 func (m *Model) GenerateContent(ctx context.Context, req *adkmodel.LLMRequest, stream bool) iter.Seq2[*adkmodel.LLMResponse, error] {
@@ -100,10 +118,22 @@ func (m *Model) GenerateContent(ctx context.Context, req *adkmodel.LLMRequest, s
 		m.Run.Record("model_start", map[string]any{"model_call": call, "phase": m.Phase, "model": ModelName(ctx, m.LLM, m.Name())})
 		status, errText := "completed", ""
 		defer func() {
-			if ctx.Err() != nil {
+			panicked := recover()
+			if panicked != nil {
+				status, errText = "error", "model call panicked"
+				// ADK may convert a panic to an error before it reaches the outer runner.
+				logger := m.Logger
+				if logger == nil {
+					logger = slog.Default()
+				}
+				logger.Error(errText, "run_id", m.Run.ID, "model_call", call, "stack", PanicFrames())
+			} else if ctx.Err() != nil {
 				status = "cancelled"
 			}
 			m.Run.Record("model_end", map[string]any{"model_call": call, "phase": m.Phase, "status": status, "error": truncateUTF8(errText, 4096), "duration_ms": time.Since(started).Milliseconds()})
+			if panicked != nil {
+				panic(panicked)
+			}
 		}()
 		for response, err := range m.LLM.GenerateContent(ctx, req, stream) {
 			if err != nil {

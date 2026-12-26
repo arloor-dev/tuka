@@ -396,6 +396,7 @@ func (s *subagentService) Run(toolCtx agent.Context, input ComputerAgentInput) (
 	defer func() {
 		if recover() != nil {
 			err = errors.New(ToolName + ": runner panicked")
+			s.logger.Error("automation runner panicked", "tool", ToolName, "run_id", journal.ID, "stack", subagentrun.PanicFrames())
 		}
 		output.RunID, output.TracePath = journal.ID, journal.Path
 		output.SubagentAppName, output.SubagentSessionID = SubagentName, journal.ID
@@ -650,7 +651,7 @@ func (s *subagentService) Run(toolCtx agent.Context, input ComputerAgentInput) (
 		return nil, nil
 	}
 
-	subModel := &subagentvision.FallbackModel{Inner: &subagentrun.Model{LLM: s.model, Run: journal, Phase: "automation"}, Queue: visionQueue, Images: s.images}
+	subModel := &subagentvision.FallbackModel{Inner: &subagentrun.Model{LLM: s.model, Run: journal, Logger: s.logger, Phase: "automation"}, Queue: visionQueue, Images: s.images}
 	subConfig := llmagent.Config{
 		Name:        SubagentName,
 		Description: "Isolated native desktop computer-use subagent using win-ctl / mac-ctl.",
@@ -1146,7 +1147,7 @@ func (s *subagentService) finalizeInterruptedSummary(
 	closeOpenSubagentCalls(finalizeCtx, subSessions, SubagentName, userID, subSessionID)
 	finalizeModel := s.model
 	if journal, ok := parentCtx.Value(subagentrun.ContextKey{}).(*subagentrun.Run); ok {
-		finalizeModel = &subagentrun.Model{LLM: s.model, Run: journal, Phase: "summary"}
+		finalizeModel = &subagentrun.Model{LLM: s.model, Run: journal, Logger: s.logger, Phase: "summary"}
 	}
 
 	finalizeAgent, err := llmagent.New(llmagent.Config{
