@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/arloor/tuka/daemon/internal/asynctask"
 )
 
 // GlobalEvent is one real-time notification pushed over GET /api/chat/events
@@ -54,6 +56,26 @@ func (h *EventHub) PublishForUser(userID, eventType string, payload map[string]a
 		return
 	}
 	h.publish(eventType, payload, false, userID)
+}
+
+func (h *EventHub) PublishAsyncTask(user, event string, v asynctask.View) {
+	h.PublishForUser(user, event, map[string]any{"sessionId": v.SessionID, "task": v})
+}
+
+func (h *EventHub) PublishSubagentTask(user string, payload map[string]any) {
+	h.PublishForUser(user, "subagent_task_updated", payload)
+}
+
+func (h *EventHub) PublishInlineShellOutput(user string, v asynctask.View) {
+	h.PublishForUser(user, "shell_task_output_available", map[string]any{
+		"sessionId":    v.SessionID,
+		"invocationId": v.InvocationID,
+		"callId":       v.CallID,
+		"status":       v.Status,
+		"startedAt":    v.Started,
+		"stdoutBytes":  v.Stdout,
+		"stderrBytes":  v.Stderr,
+	})
 }
 
 func (h *EventHub) publish(eventType string, payload map[string]any, localAdminOnly bool, userID string) {
@@ -133,6 +155,10 @@ func (s *Server) streamGlobalEvents(w http.ResponseWriter, request *http.Request
 		writeError(w, http.StatusInternalServerError, "unavailable", "不支持流式响应")
 		return
 	}
+	// Clients repair their snapshot as soon as headers arrive. Subscribe
+	// first so updates cannot fall between that snapshot and the first frame.
+	id, ch := s.cfg.Events.subscribeWithScope(AuthScopeFromContext(request.Context()), userID)
+	defer s.cfg.Events.unsubscribe(id)
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache, no-transform")
 	w.Header().Set("Connection", "keep-alive")
@@ -149,8 +175,6 @@ func (s *Server) streamGlobalEvents(w http.ResponseWriter, request *http.Request
 		})
 	}
 
-	id, ch := s.cfg.Events.subscribeWithScope(AuthScopeFromContext(request.Context()), userID)
-	defer s.cfg.Events.unsubscribe(id)
 	notificationTitles := request.Header.Get("X-Tuka-Notification-Titles") == "1"
 
 	keepalive := time.NewTicker(25 * time.Second)

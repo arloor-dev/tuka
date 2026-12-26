@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 
+	"github.com/arloor/tuka/daemon/internal/asynctask"
+
 	"github.com/arloor/tuka/daemon/internal/hitl"
 	"google.golang.org/adk/v2/agent"
 	adktool "google.golang.org/adk/v2/tool"
@@ -21,7 +23,7 @@ const SteerInterruptedToolMessage = "interrupted: cancelled by user steering gui
 // Run cancellation is deliberately not recovered unless the cancellation cause
 // is hitl.ErrSteerInterrupted, in which case a structured interrupted response
 // is recorded so the tool call closes cleanly before the user's steering turn.
-func RecoverToolError(ctx agent.Context, _ adktool.Tool, _ map[string]any, err error) (map[string]any, error) {
+func RecoverToolError(ctx agent.Context, fn adktool.Tool, args map[string]any, err error) (map[string]any, error) {
 	if err == nil {
 		return nil, nil
 	}
@@ -47,7 +49,27 @@ func RecoverToolError(ctx agent.Context, _ adktool.Tool, _ map[string]any, err e
 	}
 	var typed *ToolError
 	if !errors.As(err, &typed) {
-		return nil, nil
+		if fn == nil {
+			return nil, nil
+		}
+		switch fn.Name() {
+		case "await_task", "cancel_task":
+		case "shell", "computer_agent", "browser_agent":
+			if bg, _ := args["background"].(bool); !bg {
+				return nil, nil
+			}
+		default:
+			return nil, nil
+		}
+		code := ErrorInvalidArgument
+		if errors.Is(err, asynctask.ErrMissing) {
+			code = ErrorNotFound
+		} else if errors.Is(err, asynctask.ErrDenied) {
+			code = ErrorPermissionDenied
+		} else if errors.Is(err, asynctask.ErrOutputExpired) {
+			code = "output_expired"
+		}
+		typed = toolError(code, fn.Name(), "background operation rejected", err)
 	}
 	result := map[string]any{
 		"error":      typed.Error(),

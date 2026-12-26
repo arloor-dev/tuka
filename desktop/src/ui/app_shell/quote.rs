@@ -320,9 +320,7 @@ impl TukaApp {
                                                 selected, window, cx,
                                             );
                                         } else {
-                                            this.quote_selection_to_side_chat(
-                                                selected, window, cx,
-                                            );
+                                            this.quote_selection_to_side_chat(selected, window, cx);
                                         }
                                     });
                                 }
@@ -334,11 +332,16 @@ impl TukaApp {
                     window,
                     cx,
                 );
-                bar.prepaint_at(
-                    quote_origin(bounds, anchor, measured, QUOTE_TOOLBAR_GAP),
-                    window,
-                    cx,
-                );
+                let origin = quote_origin(bounds, anchor, measured, QUOTE_TOOLBAR_GAP);
+                bar.prepaint_at(origin, window, cx);
+                #[cfg(feature = "timeline-bench")]
+                if scope == "chat" {
+                    // The first action is on the left of the measured two-button bar.
+                    crate::ui::chat_view::bench::QUOTE_POINT.set(Some(point(
+                        origin.x + px(16.),
+                        origin.y + measured.height * 0.5,
+                    )));
+                }
                 Some(bar)
             },
             |_, bar, window, cx| {
@@ -436,13 +439,11 @@ impl TukaApp {
                             }),
                     );
             }
-            menu = menu.item(
-                PopupMenuItem::new("清除选区")
-                    .icon(IconName::X)
-                    .on_click(|_, window, cx| {
-                        TextSelection::clear(window, cx);
-                    }),
-            );
+            menu = menu.item(PopupMenuItem::new("清除选区").icon(IconName::X).on_click(
+                |_, window, cx| {
+                    TextSelection::clear(window, cx);
+                },
+            ));
         }
         menu
     }

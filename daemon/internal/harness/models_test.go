@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/api"
-	"github.com/arloor/tuka/daemon/internal/contextcompact"
 	tukamodel "github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
 	"github.com/arloor/tuka/daemon/internal/model/provider/gemini"
@@ -137,8 +136,7 @@ func TestGeminiSubagentReplaysToolSignatures(t *testing.T) {
 	}
 }
 
-func TestNativeCompactionConfigUsesTailRetentionOnly(t *testing.T) {
-	retention := 10
+func TestNativeCompactionConfigUsesFullRewrite(t *testing.T) {
 	thinking := tukamodel.ThinkingRequest{Level: tukamodel.ThinkingHigh, PreserveItems: true, Summary: true}
 	stack, err := buildModelStack(t.Context(), ModelConfig{
 		Provider:              ProviderOpenAI,
@@ -146,7 +144,6 @@ func TestNativeCompactionConfigUsesTailRetentionOnly(t *testing.T) {
 		APIKey:                "fixture",
 		EnableLocalCompaction: true,
 		MaxInputTokens:        500_000,
-		EventRetentionSize:    &retention,
 		Thinking:              thinking,
 		HostedTools:           []tukamodel.HostedToolDefinition{{Type: tukamodel.HostedToolWebSearch}},
 	}, http.DefaultClient, nil, slog.Default())
@@ -171,8 +168,8 @@ func TestNativeCompactionConfigUsesTailRetentionOnly(t *testing.T) {
 	if cfg.TokenThreshold != 450_000 {
 		t.Fatalf("TokenThreshold = %d, want 450000", cfg.TokenThreshold)
 	}
-	if cfg.EventRetentionSize != 10 {
-		t.Fatalf("EventRetentionSize = %d, want 10", cfg.EventRetentionSize)
+	if cfg.EventRetentionSize != 0 {
+		t.Fatalf("EventRetentionSize = %d, want 0", cfg.EventRetentionSize)
 	}
 	if cfg.CompactionInterval != 0 || cfg.OverlapSize != 0 {
 		t.Fatalf("sliding window unexpectedly enabled: interval=%d overlap=%d", cfg.CompactionInterval, cfg.OverlapSize)
@@ -213,7 +210,7 @@ func TestModelStacksUseSharedLocalCompactionRatio(t *testing.T) {
 					stack.Compaction.TokenThreshold, stack.LLM.CompactionThreshold, tc.want)
 			}
 			if cfg := stack.SubagentCompaction; cfg == nil || cfg.TokenThreshold != tc.want ||
-				cfg.EventRetentionSize != stack.Compaction.EventRetentionSize || cfg.Summarizer == stack.Compaction.Summarizer {
+				cfg.EventRetentionSize != 0 || stack.Compaction.EventRetentionSize != 0 || cfg.Summarizer == stack.Compaction.Summarizer {
 				t.Fatalf("unexpected subagent compaction config: %+v", cfg)
 			}
 			if stack.SubagentLLM.CompactionThreshold != 0 || stack.SubagentLLM.ContextEstimator == nil ||
@@ -232,17 +229,6 @@ func TestNativeCompactionConfigDisabled(t *testing.T) {
 	}
 	if cfg != nil {
 		t.Fatalf("disabled compaction = %#v, want nil", cfg)
-	}
-}
-
-func TestNativeCompactionConfigRejectsNegativeRetention(t *testing.T) {
-	retention := -1
-	if _, err := nativeCompactionConfig(ModelConfig{
-		EnableLocalCompaction: true,
-		MaxInputTokens:        270_000,
-		EventRetentionSize:    &retention,
-	}, nil, nil); err == nil {
-		t.Fatal("negative EventRetentionSize unexpectedly accepted")
 	}
 }
 
@@ -393,7 +379,7 @@ func TestGeminiCompactionAndConversationDeadlines(t *testing.T) {
 		}
 		want := 300
 		for _, part := range req.Contents[0].Parts {
-			if part != nil && strings.Contains(part.Text, "<recent_events>") {
+			if part != nil && strings.Contains(part.Text, "Context Compaction Request") {
 				want = 480
 				break
 			}
@@ -424,30 +410,6 @@ func TestGeminiCompactionAndConversationDeadlines(t *testing.T) {
 	})
 	if err != nil || result.Content == nil {
 		t.Fatalf("compaction result = %+v, err = %v", result, err)
-	}
-}
-
-func TestCompactionModeStack(t *testing.T) {
-	seven := 7
-	for _, tt := range []struct {
-		mode     contextcompact.Mode
-		override *int
-		want     int
-	}{
-		{"", nil, 10}, {contextcompact.ModeLegacy, new(int), 10}, {contextcompact.ModeCacheSafeFork, nil, 0}, {contextcompact.ModeCacheSafeFork, &seven, 7},
-	} {
-		cfg := ModelConfig{Provider: ProviderOpenAI, Model: "fixture", APIKey: "fixture", EnableLocalCompaction: true, MaxInputTokens: 200000, CompactionMode: tt.mode, EventRetentionSize: tt.override}
-		stack, err := buildModelStack(t.Context(), cfg, http.DefaultClient, nil, slog.Default())
-		if err != nil {
-			t.Fatal(err)
-		}
-		fork := tt.mode == contextcompact.ModeCacheSafeFork
-		if stack.LLM.CacheSafeForkCompaction != fork || stack.SubagentLLM.CacheSafeForkCompaction != fork ||
-			stack.Compaction.EventRetentionSize != tt.want || stack.SubagentCompaction.EventRetentionSize != tt.want ||
-			stack.Compaction.Summarizer.(*contextcompact.Summarizer).UsesCacheSafeFork() != fork ||
-			stack.SubagentCompaction.Summarizer.(*contextcompact.Summarizer).UsesCacheSafeFork() != fork {
-			t.Errorf("mode %q: main=%+v subagent=%+v", tt.mode, stack.Compaction, stack.SubagentCompaction)
-		}
 	}
 }
 

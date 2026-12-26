@@ -123,7 +123,10 @@ func (s *Server) restartEngine(w http.ResponseWriter, r *http.Request) {
 		busy()
 		return
 	}
-	if reg := s.cfg.ControlRuns; reg != nil && !reg.FreezeForRestart() {
+	if s.cfg.Async != nil && !s.cfg.Async.Freeze() || s.cfg.ControlRuns != nil && !s.cfg.ControlRuns.FreezeForRestart() {
+		if s.cfg.Async != nil {
+			s.cfg.Async.Thaw()
+		}
 		if g, ok := s.cfg.Sessions.(interface{ ThawAfterBusy() }); ok {
 			g.ThawAfterBusy()
 		}

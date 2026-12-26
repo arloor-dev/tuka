@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/arloor/tuka/daemon/internal/asynctask"
 	"github.com/arloor/tuka/daemon/internal/localmedia"
 	"github.com/arloor/tuka/daemon/internal/workspace"
 )
@@ -45,11 +46,27 @@ func (s *Server) serveWorkspaceFile(w http.ResponseWriter, r *http.Request) {
 		resolvedName string
 	)
 
+	evidence := strings.HasPrefix(rawPath, asynctask.EvidencePrefix)
+	if evidence {
+		sid, _, _ := strings.Cut(strings.TrimPrefix(rawPath, asynctask.EvidencePrefix), "/")
+		requested := r.URL.Query().Get("sessionId")
+		if s.cfg.Async == nil || !safeIdentity.MatchString(sid) || requested != "" && requested != sid {
+			writeError(w, 404, "not_found", "截图不存在")
+			return
+		}
+		path, err := s.cfg.Async.EvidencePath(s.asyncOwner(user, sid), rawPath)
+		if err != nil {
+			writeError(w, 404, "not_found", "截图不存在")
+			return
+		}
+		rawPath = path
+	}
+
 	// Narrow exception matching tools.FileService.ReadLocalImage: allow only
 	// <session>/<run>/screenshots/{shot-,crop-}* images inside configured
 	// browser-runs / computer-runs directories via os.OpenInRoot. Checked
-	// before session workspace lookup so subagent screenshots remain readable
-	// even if sessionId is omitted or stale.
+	// before workspace lookup. For clients without sessionId, recover the
+	// parent from the durable run record.
 	if opened, name, matched, openErr := openSafeSubagentScreenshot(s.cfg.SubagentRunDirs, rawPath); matched {
 		if openErr != nil {
 			if os.IsNotExist(openErr) {
@@ -59,10 +76,32 @@ func (s *Server) serveWorkspaceFile(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusForbidden, "forbidden", "无法读取目标文件")
 			return
 		}
+		if !evidence {
+			sid := r.URL.Query().Get("sessionId")
+			var err error
+			if lookup := s.cfg.SessionLookup; lookup != nil {
+				if sid == "" {
+					runID := filepath.Base(filepath.Dir(filepath.Dir(rawPath)))
+					sid, err = lookup.SubagentParent(r.Context(), s.cfg.AppName, user, runID)
+				} else {
+					err = lookup.CheckSession(r.Context(), s.cfg.AppName, user, sid)
+				}
+			}
+			if err != nil || sid != "" && !s.asyncOwner(user, sid).OwnsScreenshot(rawPath) {
+				_ = opened.Close()
+				writeError(w, http.StatusNotFound, "not_found", "截图不存在")
+				return
+			}
+		}
+		evidence = true
 		file = opened
 		resolvedName = name
 	}
 
+	if evidence && file == nil {
+		writeError(w, 404, "not_found", "截图不存在")
+		return
+	}
 	if file == nil {
 		roots, ok := s.resolveWorkspaceRoots(w, r, user)
 		if !ok {
@@ -124,6 +163,10 @@ func (s *Server) serveWorkspaceFile(w http.ResponseWriter, r *http.Request) {
 	head := make([]byte, 512)
 	n, _ := io.ReadFull(file, head)
 	head = head[:n]
+	if evidence && !strings.HasPrefix(http.DetectContentType(head), "image/") {
+		writeError(w, 404, "not_found", "截图不存在")
+		return
+	}
 	if _, err := file.Seek(0, io.SeekStart); err != nil {
 		s.internalError(w, "seek workspace file", err)
 		return

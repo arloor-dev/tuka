@@ -16,6 +16,7 @@ import (
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/session/compaction"
+	"google.golang.org/adk/v2/tuka/compactionbridge"
 	"google.golang.org/genai"
 )
 
@@ -184,7 +185,8 @@ func (*compactionProbeLLM) Capabilities() model.Capabilities { return model.Capa
 
 func (m *compactionProbeLLM) Name() string { return "probe" }
 
-func (m *compactionProbeLLM) GenerateContent(_ context.Context, request *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
+func (m *compactionProbeLLM) GenerateContent(ctx context.Context, request *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
+	compactionbridge.Compact(ctx, request, 1000, 500)
 	m.requests = append(m.requests, request.Contents)
 	return func(yield func(*model.LLMResponse, error) bool) {
 		yield(&model.LLMResponse{
@@ -232,7 +234,7 @@ func TestClosedInterruptedCallsDoNotBlockCompaction(t *testing.T) {
 	summarizer := &probeSummarizer{}
 	agentRunner, err := runner.New(runner.Config{
 		AppName: "app", Agent: rootAgent, SessionService: f.services.Sessions,
-		Compaction: &compaction.Config{TokenThreshold: 500, EventRetentionSize: 10, Summarizer: summarizer},
+		Compaction: compactionbridge.RunnerConfig(&compaction.Config{TokenThreshold: 500, Summarizer: summarizer}),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -254,7 +256,7 @@ func TestClosedInterruptedCallsDoNotBlockCompaction(t *testing.T) {
 			}
 		}
 	}
-	if !summarized["orphanA"] || !summarized["orphanB"] || !summarized["c0"] {
+	if !summarized["orphanA"] || !summarized["orphanB"] || !summarized["c0"] || !summarized["c14"] {
 		t.Fatalf("first compaction stopped short of the interrupted turn: %v", summarized)
 	}
 	var compactions int
@@ -269,7 +271,7 @@ func TestClosedInterruptedCallsDoNotBlockCompaction(t *testing.T) {
 	if compactions != 1 {
 		t.Fatalf("compaction events = %d, want 1", compactions)
 	}
-	if len(llm.requests) != 1 || len(llm.requests[0]) > 13 {
-		t.Fatalf("model saw %d contents after compaction, want the summary plus the retained tail", len(llm.requests[0]))
+	if len(llm.requests) != 1 || len(llm.requests[0]) != 2 || llm.requests[0][0].Parts[0].Text != "summary 1" || llm.requests[0][1].Parts[0].Text != "q4" {
+		t.Fatalf("expected only the summary and live question after compaction, got %v", llm.requests)
 	}
 }

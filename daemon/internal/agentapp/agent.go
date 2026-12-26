@@ -38,7 +38,6 @@ func BuildInstruction(opts InstructionOptions) string {
 	} else {
 		b.WriteString("你是 Tuka，运行在用户本机的 coding agent。\n\n工作原则：\n")
 	}
-	b.WriteString("- 展示生成的图片请保存在当前工作区内并用 `![说明](路径)` 嵌入。\n")
 	b.WriteString("- 未经授权不提交、推送、部署、对外发送或执行破坏性清理（如 reset --hard / checkout --）。\n")
 	b.WriteString("- 禁止对用户主目录（~/$HOME）、盘符/根目录及 AppData/Library 等宽泛父目录递归搜索（含 Grep/Glob/shell）；查工作区外先列一级目录定位，不确定用 ask_user。\n")
 	b.WriteString("- 禁止打印密钥或鉴权信息。\n")

@@ -54,6 +54,13 @@ func TestPairingIsolationAndRevocation(t *testing.T) {
 	if err != nil || strings.Contains(string(data), pair) {
 		t.Fatal("invalid grant storage")
 	}
+	var deviceLease asyncLease
+	for _, lease := range s.paired.leases {
+		deviceLease = lease
+	}
+	if deviceLease.done == nil || s.asyncRevocation(deviceLease.ref) != deviceLease.done {
+		t.Fatal("missing post-request lease")
+	}
 	s.paired.grants = nil
 	if invoke(auth, true, "capabilities") != 200 || invoke(auth[:len(auth)-1]+"f", true, "capabilities") != 401 {
 		t.Fatal("lost grant or allowed replay")
@@ -69,6 +76,14 @@ func TestPairingIsolationAndRevocation(t *testing.T) {
 	}
 	if invoke(auth, true, "capabilities") != 401 {
 		t.Fatal("revoked device still allowed")
+	}
+	select {
+	case <-deviceLease.done:
+	default:
+		t.Fatal("device tasks outlived revocation")
+	}
+	if s.asyncRevocation(deviceLease.ref) != nil {
+		t.Fatal("stale parked question lease")
 	}
 	s.paired.pending = pin + "." + pair
 	s.paired.expires = time.Now().Add(-time.Second)

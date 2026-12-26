@@ -5,10 +5,11 @@ use crate::markdown::diff::InlineDiff;
 use crate::markdown::incremental::IncrementalMarkdownDoc;
 use crate::state::patch::{FileOp, PatchFile};
 use crate::state::session_vm::{
-    DisplayTurn, HostedToolStatusItem, SessionViewModel, TodoSnapshot, ToolCallItem, TurnSegment,
-    WorkCommand, WorkDocument, todo_progress,
+    BackgroundTaskBrief, DisplayTurn, HostedToolStatusItem, SessionViewModel, TodoSnapshot,
+    ToolCallItem, TurnSegment, WorkCommand, WorkDocument, todo_progress,
 };
 use crate::ui::a11y::{a11y_heading, a11y_label, a11y_label_with, is_activation_key, named_id};
+use crate::ui::ansi::{has_ansi, selectable_ansi_text, strip_ansi};
 use crate::ui::app_shell::{copy_button, work_panel::OnWorkAction};
 use crate::ui::image_cache::{fit_inline_box, lookup_image_dimensions};
 use crate::ui::image_viewer::{ImagePreviewItem, OnPreviewImage};
@@ -18,14 +19,17 @@ use crate::ui::selectable_text::selectable_text;
 use crate::ui::spinner::Spinner;
 use crate::ui::theme::typography;
 use gpui::{
-    AnyElement, App, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Role,
-    SharedString, StatefulInteractiveElement as _, Styled, StyledImage as _, div, img, px, rems,
+    Anchor, AnyElement, App, ElementId, InteractiveElement as _, IntoElement, KeyDownEvent,
+    MouseButton, ParentElement as _, RenderOnce, Role, SharedString,
+    StatefulInteractiveElement as _, StyleRefinement, Styled, StyledImage as _, Window, div, img,
+    px, relative, rems,
 };
 use gpui_base::GlobalState;
 use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::popover::Popover;
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::tooltip::Tooltip;
-use gpui_component::{ActiveTheme, Icon, Sizable as _, StyledExt, h_flex, v_flex};
+use gpui_component::{ActiveTheme, Icon, Selectable, Sizable as _, StyledExt, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 use reqwest::Url;
 use std::collections::{HashMap, HashSet};
@@ -132,12 +136,16 @@ pub struct ChatTimelineCallbacks {
     pub subagent_live_stats: std::collections::HashMap<(String, String), SubagentLiveStats>,
     pub subagent_usage: std::collections::HashMap<(String, String), ReplyUsage>,
     pub subagent_compaction: HashMap<(String, String), SubagentCompactionStatus>,
+    pub background_tasks: HashMap<String, BackgroundTaskBrief>,
     pub selected_agent: Option<(String, String)>,
+    pub selected_shell: Option<(String, String)>,
     pub running: bool,
     pub steps_mode: ConversationStepsMode,
     pub copied_key: Option<String>,
     pub on_copy_text: crate::ui::AppCallback2<String, String>,
     pub on_open_agent: crate::ui::AppCallback2<String, String>,
+    pub on_open_shell: crate::ui::AppCallback2<String, String>,
+    pub on_open_background_task: crate::ui::AppCallback<String>,
     pub on_toggle_thinking: crate::ui::AppCallback<String>,
     pub on_toggle_tool: crate::ui::AppCallback<String>,
     pub on_toggle_activity: OnToggleActivity,
@@ -241,7 +249,7 @@ pub fn format_short_url(raw: &str) -> String {
 
 /// Strips noisy PowerShell UTF-8 encoding boilerplate from collapsed shell command previews
 /// so users immediately see the actual command being executed.
-fn clean_shell_preview(cmd: &str) -> &str {
+pub(crate) fn clean_shell_preview(cmd: &str) -> &str {
     let mut s = cmd.trim();
     loop {
         let before = s;
@@ -764,6 +772,59 @@ fn tool_label(tc: &ToolCallItem) -> &str {
     }
 }
 
+fn async_tool_preview(tc: &ToolCallItem) -> Option<String> {
+    let args = tc.args.as_ref()?;
+    match tc.name.as_str() {
+        "await_task" => {
+            let ids = args.get("task_ids").and_then(|v| v.as_array())?;
+            let first = ids.first().and_then(|v| v.as_str()).filter(|s| !s.is_empty())?;
+            let short = first.get(..6).unwrap_or(first);
+            let mut label = if ids.len() > 1 {
+                format!("#{short} 等 {} 项", ids.len())
+            } else {
+                format!("#{short}")
+            };
+            match args.get("wait_for").and_then(|v| v.as_str()) {
+                Some("all") => label.push_str(" · 全部完成"),
+                Some("any") => label.push_str(" · 任意完成"),
+                _ => {}
+            }
+            if let Some(secs) = args.get("timeout_seconds").and_then(|v| v.as_u64()) {
+                label.push_str(&format!(" · 超时 {secs}s"));
+            } else {
+                label.push_str(" · 超时 60s");
+            }
+            if tc
+                .result
+                .as_ref()
+                .and_then(|r| r.get("timed_out"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                label.push_str(" · 等待超时");
+            }
+            Some(label)
+        }
+        "task_output" => {
+            let id = args.get("task_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty())?;
+            let short = id.get(..6).unwrap_or(id);
+            let stream = args
+                .get("stream")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty());
+            Some(match stream {
+                Some(s) => format!("#{short} · {s}"),
+                None => format!("#{short}"),
+            })
+        }
+        "cancel_task" => {
+            let id = args.get("task_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty())?;
+            Some(format!("#{}", id.get(..6).unwrap_or(id)))
+        }
+        _ => None,
+    }
+}
+
 fn activity_tool_label(name: &str) -> &str {
     match name {
         "mcp_search" => "搜索 MCP 工具",
@@ -774,6 +835,9 @@ fn activity_tool_label(name: &str) -> &str {
         "apply_patch" => "应用补丁",
         "Grep" | "Glob" => "搜索文件",
         "shell" | "bash" | "bash_session" => "执行命令",
+        "await_task" => "等待后台任务",
+        "task_output" => "读取任务输出",
+        "cancel_task" => "停止后台任务",
         "inspect_image" => "查看图片",
         "load_skill" => "加载技能",
         "browser_agent" => "浏览器任务",
@@ -853,6 +917,9 @@ fn activity_live_tool_line(tc: &ToolCallItem, active: bool) -> ActivityLiveLine 
         "Grep" => ("搜索", IconName::Search, true),
         "Glob" => ("查找", IconName::FolderOpen, true),
         "shell" | "bash" | "bash_session" => ("执行", IconName::Terminal, true),
+        "await_task" => ("等待后台任务", IconName::Clock, true),
+        "task_output" => ("读取任务输出", IconName::Terminal, true),
+        "cancel_task" => ("停止后台任务", IconName::Square, true),
         "inspect_image" => ("查看图片", IconName::Image, true),
         "load_skill" => ("加载技能", IconName::Sparkles, false),
         "browser_agent" => ("浏览器任务", IconName::Bot, false),
@@ -863,6 +930,8 @@ fn activity_live_tool_line(tc: &ToolCallItem, active: bool) -> ActivityLiveLine 
         other => (other, IconName::Wrench, true),
     };
     let detail = if let Some(preview) = mcp_preview(tc) {
+        preview
+    } else if let Some(preview) = async_tool_preview(tc) {
         preview
     } else if !tc.patch_files.is_empty() {
         format_patch_files_summary(&tc.patch_files)
@@ -960,6 +1029,8 @@ impl ActivityStep<'_> {
             Self::Tool(tc) => {
                 let label = tool_label(tc);
                 let preview = if let Some(preview) = mcp_preview(tc) {
+                    preview
+                } else if let Some(preview) = async_tool_preview(tc) {
                     preview
                 } else if tc.name == "update_todos" {
                     todo_tool_progress(tc)
@@ -1147,7 +1218,7 @@ impl<'a> ActivitySummary<'a> {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ReplyUsage {
     reported: UsageView,
     cache_hit_input: i64,
@@ -1425,14 +1496,21 @@ fn resolve_subagent_usage(
     tc: &ToolCallItem,
     live: &HashMap<(String, String), ReplyUsage>,
 ) -> Option<ReplyUsage> {
-    tc.result
+    let snapshot = tc
+        .result
         .as_ref()
         .and_then(|r| r.get("usage"))
-        .and_then(ReplyUsage::from_subagent_usage_json)
-        .or_else(|| {
-            live.get(&(tc.invocation_id.clone(), tc.call_id.clone()))
-                .cloned()
-        })
+        .and_then(ReplyUsage::from_subagent_usage_json);
+    let latest = live.get(&(tc.invocation_id.clone(), tc.call_id.clone()));
+    if tc.active_background_subagent_task_id().is_some()
+        && let Some(live) = latest
+        && snapshot
+            .as_ref()
+            .is_none_or(|u| live.effective_total_tokens() >= u.effective_total_tokens())
+    {
+        return Some(live.clone());
+    }
+    snapshot.or_else(|| latest.cloned())
 }
 
 struct ReplyFooterData {
@@ -4058,7 +4136,17 @@ fn render_turn_activity(
 }
 
 fn tool_status_spoken(tc: &ToolCallItem, is_error: bool) -> &'static str {
-    if !tc.completed {
+    if tc.active_background_subagent_task_id().is_some() {
+        match tc.active_background_subagent_status() {
+            Some("queued") => "排队中",
+            Some("cancelling") => "正在停止",
+            _ => "运行中",
+        }
+    } else if tc.is_expired_subagent() {
+        "记录已过期"
+    } else if tc.background_task_id().is_some() {
+        tc.background_status.unwrap_or("已提交后台")
+    } else if !tc.completed {
         "运行中"
     } else if tc.is_interrupted_result() {
         "已停止"
@@ -4181,12 +4269,13 @@ fn resolve_subagent_card_counts(
     let steps_from_res = tc
         .result
         .as_ref()
-        .and_then(|r| r.get("steps"))
+        .and_then(|r| r.get("steps").or_else(|| r.get("step")))
         .and_then(|v| v.as_u64())
         .filter(|n| *n > 0);
     let live_steps_count = live.map(|s| s.steps_count).unwrap_or(0);
     let fallback_steps = (merged_step_numbers.len() as u64).max(live_steps_count);
-    let steps_count = steps_from_res.or_else(|| (fallback_steps > 0).then_some(fallback_steps));
+    let max_steps = steps_from_res.unwrap_or(0).max(fallback_steps);
+    let steps_count = (max_steps > 0).then_some(max_steps);
 
     (steps_count, screenshot_keys.len())
 }
@@ -4210,9 +4299,11 @@ fn render_subagent_card(
         .selected_agent
         .as_ref()
         .is_some_and(|(inv, call)| inv == &tc.invocation_id && call == &tc.call_id);
-    let done = tc.completed || !running;
-    let interrupted = (done && !tc.completed) || tc.is_interrupted_result();
-    let is_err = !interrupted && tool_result_has_error(tc);
+    let bg_active = tc.active_background_subagent_task_id().is_some();
+    let bg_status = tc.active_background_subagent_status();
+    let done = !bg_active && (tc.completed || !running);
+    let interrupted = !bg_active && ((done && !tc.completed) || tc.is_interrupted_result());
+    let is_err = !bg_active && !interrupted && (tool_result_has_error(tc) || tc.is_failed_subagent_status());
     let status_text = if interrupted {
         "已停止"
     } else {
@@ -4228,12 +4319,25 @@ fn render_subagent_card(
         .chars()
         .take(120)
         .collect();
-    let latest_step = callbacks
-        .latest_steps
-        .get(&(tc.invocation_id.clone(), tc.call_id.clone()));
+    let key = (tc.invocation_id.clone(), tc.call_id.clone());
+    let latest_step = callbacks.latest_steps.get(&key);
+    let bg_action = res_str(tc, "action");
+    let snapshot_step = tc
+        .result
+        .as_ref()
+        .and_then(|r| r.get("steps").or_else(|| r.get("step")))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let live_stats = callbacks.subagent_live_stats.get(&key);
+    let snapshot_label = (bg_active
+        && !bg_action.is_empty()
+        && snapshot_step > live_stats.map_or(0, |s| s.steps_count))
+    .then(|| format!("第 {snapshot_step} 步 · {bg_action}"));
     let body_preview = if !done {
-        latest_step
-            .map(String::as_str)
+        snapshot_label
+            .as_deref()
+            .or_else(|| latest_step.map(String::as_str))
+            .or_else(|| (!bg_action.is_empty()).then_some(bg_action))
             .unwrap_or(if task_preview.is_empty() {
                 if is_computer {
                     "正在执行桌面操控…"
@@ -4251,9 +4355,6 @@ fn render_subagent_card(
         "浏览器自动化任务"
     };
 
-    let live_stats = callbacks
-        .subagent_live_stats
-        .get(&(tc.invocation_id.clone(), tc.call_id.clone()));
     let (steps_count, screenshot_count) = resolve_subagent_card_counts(tc, live_stats);
     let browser_name = res_str(tc, "browser");
     let page_title = res_str(tc, "page_title");
@@ -4276,24 +4377,29 @@ fn render_subagent_card(
     let activate = move |cx: &mut App| inspect(inv.clone(), call.clone(), cx);
     let key_activate = activate.clone();
 
-    let is_partial = tc
-        .result
-        .as_ref()
-        .and_then(|r| r.get("partial"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let is_partial = !bg_active && tc.is_partial_subagent_status();
     let status_pill = if !done {
+        let running_label = match bg_status {
+            Some("queued") => "排队中",
+            Some("cancelling") => "正在停止",
+            _ => "运行中",
+        };
+        let running_color = if bg_status == Some("cancelling") {
+            theme.warning
+        } else {
+            theme.primary
+        };
         h_flex()
             .items_center()
             .gap_1()
             .px_2()
             .py_0p5()
             .rounded_full()
-            .bg(theme.primary.opacity(0.14))
+            .bg(running_color.opacity(0.14))
             .text_xs()
-            .text_color(theme.primary)
-            .child(Spinner::new().xsmall().color(theme.primary))
-            .child("运行中")
+            .text_color(running_color)
+            .child(Spinner::new().xsmall().color(running_color))
+            .child(running_label)
             .into_any_element()
     } else if interrupted {
         h_flex()
@@ -4321,7 +4427,7 @@ fn render_subagent_card(
             .child(Icon::new(IconName::CircleAlert).xsmall())
             .child("执行失败")
             .into_any_element()
-    } else if is_partial {
+    } else if tc.is_expired_subagent() || is_partial {
         h_flex()
             .items_center()
             .gap_1()
@@ -4332,7 +4438,7 @@ fn render_subagent_card(
             .text_xs()
             .text_color(theme.warning)
             .child(Icon::new(IconName::CircleAlert).xsmall())
-            .child("部分完成")
+            .child(if tc.is_expired_subagent() { "记录已过期" } else { "部分完成" })
             .into_any_element()
     } else {
         h_flex()
@@ -4713,6 +4819,9 @@ fn render_semantic_tool_card(
     if tc.name == "ask_user" {
         return render_ask_user_tool_card(tool_key, a11y_key, tc, is_open, running, callbacks, cx);
     }
+    if tc.name == "await_task" {
+        return render_await_task_popover(a11y_key, tc, running, callbacks, cx);
+    }
 
     let is_err = tool_result_has_error(tc);
     if !tc.patch_files.is_empty() && !is_err && !tc.is_interrupted_result() {
@@ -4741,6 +4850,8 @@ fn render_semantic_tool_card(
             "Grep" => ("搜索", IconName::Search, theme.info, true),
             "Glob" => ("查找", IconName::FolderOpen, theme.info, true),
             "shell" | "bash" | "bash_session" => ("执行", IconName::Terminal, theme.primary, true),
+            "task_output" => ("读取任务输出", IconName::Terminal, theme.primary, true),
+            "cancel_task" => ("停止后台任务", IconName::Square, theme.warning, true),
             "inspect_image" => ("查看图片", IconName::Image, theme.info, true),
             "load_skill" => ("加载技能", IconName::Sparkles, theme.primary, true),
             "update_todos" | "write_artifact" | "read_artifact" => (
@@ -4757,6 +4868,8 @@ fn render_semantic_tool_card(
             .find(|v| !v.is_empty())
             .unwrap_or("");
         let target: std::borrow::Cow<'_, str> = if let Some(preview) = mcp_preview(tc) {
+            preview.into()
+        } else if let Some(preview) = async_tool_preview(tc) {
             preview.into()
         } else if tc.name == "update_todos" {
             todo_tool_progress(tc).into()
@@ -4785,9 +4898,24 @@ fn render_semantic_tool_card(
         } else {
             tool_status_spoken(tc, is_err)
         };
+        let is_shell = matches!(tc.name.as_str(), "shell" | "bash" | "bash_session");
+        let is_selected_shell = is_shell
+            && callbacks
+                .selected_shell
+                .as_ref()
+                .is_some_and(|(inv, call)| inv == &tc.invocation_id && call == &tc.call_id);
         let key = tool_key.to_string();
         let toggle = callbacks.on_toggle_tool.clone();
-        let activate = move |cx: &mut App| toggle(key.clone(), cx);
+        let open_shell = callbacks.on_open_shell.clone();
+        let inv_id = tc.invocation_id.clone();
+        let call_id = tc.call_id.clone();
+        let activate = move |cx: &mut App| {
+            if is_shell {
+                open_shell(inv_id.clone(), call_id.clone(), cx);
+            } else {
+                toggle(key.clone(), cx);
+            }
+        };
         let key_activate = activate.clone();
         let ring = theme.ring;
         let outcome_unknown = is_mcp_outcome_unknown(tc);
@@ -4796,6 +4924,8 @@ fn render_semantic_tool_card(
             theme.warning.opacity(0.14)
         } else if is_err {
             theme.danger.opacity(0.12)
+        } else if is_selected_shell {
+            theme.primary.opacity(0.10)
         } else {
             theme.secondary.opacity(0.75)
         };
@@ -4820,7 +4950,7 @@ fn render_semantic_tool_card(
             .focusable()
             .tab_stop(true)
             .aria_label(format!("{action} {preview}，{status}，查看详情"))
-            .aria_expanded(false)
+            .aria_expanded(is_selected_shell)
             .w_full()
             .min_w_0()
             .items_center()
@@ -4829,11 +4959,17 @@ fn render_semantic_tool_card(
             .py_1()
             .rounded_md()
             .border_1()
-            .border_color(theme.transparent)
+            .border_color(if is_selected_shell {
+                theme.primary.opacity(0.45)
+            } else {
+                theme.transparent
+            })
             .bg(if outcome_unknown {
                 theme.warning.opacity(0.08)
             } else if is_err {
                 theme.danger.opacity(0.06)
+            } else if is_selected_shell {
+                theme.primary.opacity(0.06)
             } else {
                 theme.transparent
             })
@@ -4847,11 +4983,13 @@ fn render_semantic_tool_card(
                     key_activate(cx);
                 }
             })
-            .child(
-                Icon::new(IconName::ChevronRight)
-                    .xsmall()
-                    .text_color(theme.muted_foreground),
-            )
+            .when(!is_shell, |el| {
+                el.child(
+                    Icon::new(IconName::ChevronRight)
+                        .xsmall()
+                        .text_color(theme.muted_foreground),
+                )
+            })
             .child(Icon::new(icon_name).xsmall().text_color(if outcome_unknown {
                 theme.warning
             } else if is_err {
@@ -4924,6 +5062,23 @@ fn render_semantic_tool_card(
             } else {
                 render_tool_status_badge(tc, false, running, cx)
             })
+            .when(is_shell, |el| {
+                el.child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_0p5()
+                        .text_xs()
+                        .font_medium()
+                        .text_color(if is_selected_shell {
+                            theme.primary
+                        } else {
+                            theme.muted_foreground
+                        })
+                        .child(if is_selected_shell { "已打开" } else { "详情" })
+                        .child(Icon::new(IconName::ChevronRight).xsmall()),
+                )
+            })
             .into_any_element();
     }
     match tc.name.as_str() {
@@ -4936,6 +5091,9 @@ fn render_semantic_tool_card(
         "shell" | "bash" | "bash_session" => {
             render_shell_tool_card(tool_key, a11y_key, tc, running, callbacks, cx)
         }
+        "task_output" => {
+            render_task_output_tool_card(tool_key, a11y_key, tc, running, callbacks, cx)
+        }
         _ => render_generic_tool_card(tool_key, a11y_key, tc, is_open, running, callbacks, cx),
     }
 }
@@ -4947,6 +5105,47 @@ fn render_tool_status_badge(
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
+    if let Some(id) = tc.background_task_id() {
+        let label = tool_status_spoken(tc, false);
+        let short_id = id.get(..6).unwrap_or(id);
+        let is_running = matches!(label, "后台运行" | "排队中" | "已提交后台");
+        let (bg, fg) = match label {
+            "已完成" => (theme.success.opacity(0.14), theme.success),
+            "失败" => (theme.danger.opacity(0.14), theme.danger),
+            "正在停止" | "已超时" | "部分完成" | "已中断，结果未知" => {
+                (theme.warning.opacity(0.15), theme.warning)
+            }
+            "已取消" => (theme.muted, theme.muted_foreground),
+            _ => (theme.primary.opacity(0.12), theme.primary),
+        };
+        let mut pill = h_flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_1()
+            .px_1p5()
+            .py_px()
+            .rounded_full()
+            .bg(bg)
+            .text_xs()
+            .font_medium()
+            .text_color(fg);
+        if is_running {
+            pill = pill.child(Spinner::new().xsmall().color(fg));
+        } else if label == "已完成" {
+            pill = pill.child(Icon::new(IconName::CircleCheck).xsmall());
+        } else if label == "失败" {
+            pill = pill.child(Icon::new(IconName::CircleAlert).xsmall());
+        }
+        return pill
+            .child(label)
+            .child(
+                div()
+                    .font_family(theme.mono_font_family.clone())
+                    .text_color(fg.opacity(0.85))
+                    .child(format!("#{short_id}")),
+            )
+            .into_any_element();
+    }
     if !tc.completed && running {
         return h_flex()
             .items_center()
@@ -5856,8 +6055,9 @@ fn render_shell_tool_card(
     let ring = theme.ring;
     let cmd = arg_str(tc, "command");
     let cwd = arg_str(tc, "working_directory");
-    let stdout = res_str(tc, "stdout");
-    let stderr = res_str(tc, "stderr");
+    let background = tc.background_task_id().is_some();
+    let stdout = res_str(tc, if background { "stdout_tail" } else { "stdout" });
+    let stderr = res_str(tc, if background { "stderr_tail" } else { "stderr" });
     let exit_code = tc
         .result
         .as_ref()
@@ -5998,6 +6198,24 @@ fn render_shell_tool_card(
                         .items_center()
                         .gap_1p5()
                         .child(exit_pill)
+                        .child({
+                            let open_shell = callbacks.on_open_shell.clone();
+                            let inv = tc.invocation_id.clone();
+                            let call = tc.call_id.clone();
+                            Button::new(named_id(format!("open-shell-wb:{a11y_key}")))
+                                .ghost()
+                                .xsmall()
+                                .tooltip("在右侧边栏打开终端命令详情")
+                                .label("侧栏查看")
+                                .icon(Icon::new(IconName::ChevronRight).xsmall())
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    open_shell(inv.clone(), call.clone(), cx);
+                                })
+                        })
                         .when_some(
                             callbacks.on_stage_terminal.clone().filter(|_| {
                                 tc.completed && !tc.is_interrupted_result() && !cmd.is_empty()
@@ -6061,7 +6279,7 @@ fn render_shell_tool_card(
         );
     }
 
-    if tc.completed {
+    if tc.completed && (!background || !stdout.is_empty() || !stderr.is_empty()) {
         let output_key = format!("{tool_key}:full-output");
         let full = callbacks.expanded_tools.contains(&output_key);
         let toggle_output = callbacks.on_toggle_tool.clone();
@@ -6074,9 +6292,10 @@ fn render_shell_tool_card(
             .collect::<Vec<_>>()
             .join("\n");
         if !all_output.is_empty() {
+            let clean_output = strip_ansi(&all_output);
             let mut actions = h_flex().px_3().gap_2().justify_end().child(copy_button(
                 format!("copy-output:{a11y_key}"),
-                all_output,
+                clean_output,
                 "复制输出",
                 Some("复制输出"),
                 cx,
@@ -6102,6 +6321,7 @@ fn render_shell_tool_card(
             .restrict_scroll_to_axis()
             .border_t_1()
             .border_color(theme.border.opacity(0.6));
+        let is_dark = theme.mode.is_dark();
         let stderr_color = match shell_stderr_tone(tc) {
             ShellStderrTone::Danger => theme.danger,
             ShellStderrTone::Warning => theme.warning,
@@ -6117,23 +6337,41 @@ fn render_shell_tool_card(
             } else {
                 truncate_text(text, limit)
             };
+            let label_color = if index == 1 {
+                stderr_color
+            } else {
+                theme.foreground
+            };
+            // When stderr contains ANSI SGR colors (e.g. rustc/cargo/git), keep the
+            // section label semantic while rendering the body on default foreground so
+            // ANSI colors stay faithful rather than tinting plain code lines red.
+            let body_color = if index == 1 && !has_ansi(&visible) {
+                stderr_color
+            } else {
+                theme.foreground
+            };
             output = output.child(
                 v_flex()
                     .gap_1()
-                    .text_color(if index == 1 {
-                        stderr_color
-                    } else {
-                        theme.foreground
-                    })
-                    .child(div().text_xs().font_medium().child(label))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(label_color)
+                            .child(label),
+                    )
                     .child(
                         div()
                             .text_xs()
                             .line_height(px(18.))
                             .font_family(theme.mono_font_family.clone())
-                            .child(selectable_text(
+                            .text_color(body_color)
+                            .child(selectable_ansi_text(
                                 named_id(format!("shell-output:{a11y_key}:{index}")),
-                                visible,
+                                &visible,
+                                is_dark,
+                                body_color,
+                                theme.sidebar,
                             )),
                     ),
             );
@@ -6154,6 +6392,990 @@ fn render_shell_tool_card(
             );
         } else {
             card = card.child(output.overflow_y_scrollbar());
+        }
+    }
+
+    card.into_any_element()
+}
+
+fn is_subagent_tool(tool: &str) -> bool {
+    matches!(tool, "browser_agent" | "computer_agent")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AwaitTaskPopoverRow {
+    task_id: String,
+    tool: String,
+    title: String,
+    summary: String,
+    status: String,
+    exit_code: Option<i64>,
+    meta_line: String,
+    can_open_tab: bool,
+}
+
+fn collect_await_task_targets(
+    tc: &ToolCallItem,
+    known_tasks: &HashMap<String, BackgroundTaskBrief>,
+) -> Vec<(String, String)> {
+    let mut tool_by_id: HashMap<&str, &str> = HashMap::new();
+    if let Some(tasks) = tc
+        .result
+        .as_ref()
+        .and_then(|r| r.get("tasks"))
+        .and_then(|v| v.as_array())
+    {
+        for item in tasks {
+            if let Some(id) = item.get("task_id").and_then(|v| v.as_str())
+                && !id.is_empty()
+            {
+                let tool = item.get("tool").and_then(|v| v.as_str()).unwrap_or("");
+                if !tool.is_empty() {
+                    tool_by_id.insert(id, tool);
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(ids) = tc
+        .args
+        .as_ref()
+        .and_then(|a| a.get("task_ids"))
+        .and_then(|v| v.as_array())
+    {
+        for raw in ids {
+            if let Some(id) = raw.as_str().filter(|s| !s.is_empty())
+                && seen.insert(id.to_string())
+            {
+                let tool = tool_by_id
+                    .get(id)
+                    .copied()
+                    .or_else(|| known_tasks.get(id).map(|b| b.tool.as_str()))
+                    .unwrap_or("")
+                    .to_string();
+                out.push((id.to_string(), tool));
+            }
+        }
+    }
+    if let Some(tasks) = tc
+        .result
+        .as_ref()
+        .and_then(|r| r.get("tasks"))
+        .and_then(|v| v.as_array())
+    {
+        for item in tasks {
+            if let Some(id) = item
+                .get("task_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                && seen.insert(id.to_string())
+            {
+                let tool = item
+                    .get("tool")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| known_tasks.get(id).map(|b| b.tool.as_str()))
+                    .unwrap_or("")
+                    .to_string();
+                out.push((id.to_string(), tool));
+            }
+        }
+    }
+    out
+}
+
+fn await_task_target_display(tool: &str) -> (&'static str, IconName) {
+    match tool {
+        "browser_agent" => ("浏览器子代理", IconName::Globe),
+        "computer_agent" => ("桌面控制子代理", IconName::Laptop),
+        "shell" | "bash" | "bash_session" => ("后台终端", IconName::Terminal),
+        _ => ("后台任务", IconName::Clock),
+    }
+}
+
+fn await_task_status_display(status: &str) -> &'static str {
+    match status {
+        "reserved" | "queued" => "排队中",
+        "running" => "后台运行",
+        "cancelling" => "正在停止",
+        "succeeded" => "已完成",
+        "failed" => "失败",
+        "timed_out" => "已超时",
+        "cancelled" => "已取消",
+        "partial" => "部分完成",
+        "interrupted" => "已中断",
+        _ => "状态未知",
+    }
+}
+
+pub(crate) fn format_elapsed_ms(ms: u64) -> String {
+    if ms < 1000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{:.1}s", ms as f64 / 1000.0)
+    } else {
+        let total_secs = ms / 1000;
+        let mins = total_secs / 60;
+        let secs = total_secs % 60;
+        format!("{mins}m {secs}s")
+    }
+}
+
+fn format_compact_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+fn collect_await_task_popover_rows(
+    tc: &ToolCallItem,
+    running: bool,
+    known_tasks: &HashMap<String, BackgroundTaskBrief>,
+) -> Vec<AwaitTaskPopoverRow> {
+    let targets = collect_await_task_targets(tc, known_tasks);
+    let result_tasks: HashMap<&str, &serde_json::Value> = tc
+        .result
+        .as_ref()
+        .and_then(|r| r.get("tasks"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let id = item.get("task_id").and_then(|v| v.as_str())?;
+                    Some((id, item))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    targets
+        .into_iter()
+        .map(|(task_id, tool)| {
+            let short_id = task_id.get(..6).unwrap_or(&task_id);
+            let (tool_label, _) = await_task_target_display(&tool);
+            let row_info = result_tasks.get(task_id.as_str()).copied();
+            let status = row_info
+                .and_then(|v| v.get("status"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(if !tc.completed && running {
+                    "running"
+                } else {
+                    ""
+                })
+                .to_string();
+            let elapsed_ms = row_info
+                .and_then(|v| v.get("elapsed_ms"))
+                .and_then(|v| v.as_u64());
+            let exit_code = row_info
+                .and_then(|v| v.get("exit_code"))
+                .and_then(|v| v.as_i64());
+            let stdout_bytes = row_info
+                .and_then(|v| v.get("stdout_bytes"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let stderr_bytes = row_info
+                .and_then(|v| v.get("stderr_bytes"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let step = row_info
+                .and_then(|v| v.get("step"))
+                .and_then(|v| v.as_u64())
+                .or_else(|| {
+                    row_info
+                        .and_then(|v| v.get("result"))
+                        .and_then(|r| r.get("steps"))
+                        .and_then(|v| v.as_u64())
+                });
+            let shots = row_info
+                .and_then(|v| v.get("screenshot_count"))
+                .and_then(|v| v.as_u64())
+                .or_else(|| {
+                    row_info
+                        .and_then(|v| v.get("result"))
+                        .and_then(|r| r.get("screenshots"))
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.len() as u64)
+                })
+                .unwrap_or(0);
+            let result_summary = row_info
+                .and_then(|v| {
+                    v.get("action")
+                        .and_then(|s| s.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| {
+                            v.get("result")
+                                .and_then(|r| r.get("summary"))
+                                .and_then(|s| s.as_str())
+                                .filter(|s| !s.trim().is_empty())
+                        })
+                        .or_else(|| {
+                            v.get("summary")
+                                .and_then(|s| s.as_str())
+                                .filter(|s| !s.trim().is_empty())
+                        })
+                })
+                .map(|s| {
+                    s.lines()
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .chars()
+                        .take(100)
+                        .collect::<String>()
+                })
+                .unwrap_or_default();
+
+            let brief_title = known_tasks
+                .get(&task_id)
+                .map(|b| b.title.trim())
+                .filter(|s| !s.is_empty());
+            let (title, summary) = if let Some(bt) = brief_title {
+                let extra = if result_summary.is_empty() || result_summary == bt {
+                    String::new()
+                } else {
+                    result_summary
+                };
+                (bt.to_string(), extra)
+            } else if !result_summary.is_empty() {
+                (result_summary, String::new())
+            } else {
+                (format!("{tool_label} #{short_id}"), String::new())
+            };
+
+            let mut meta_parts: Vec<String> = Vec::new();
+            if is_subagent_tool(&tool) {
+                meta_parts.push(tool_label.to_string());
+            }
+            meta_parts.push(format!("#{short_id}"));
+            if let Some(ms) = elapsed_ms {
+                meta_parts.push(format!("耗时 {}", format_elapsed_ms(ms)));
+            }
+            if let Some(s) = step
+                && s > 0
+            {
+                meta_parts.push(format!("{s} 步"));
+            }
+            if shots > 0 {
+                meta_parts.push(format!("{shots} 张截图"));
+            }
+            if stdout_bytes > 0 {
+                meta_parts.push(format!("out {}", format_compact_bytes(stdout_bytes)));
+            }
+            if stderr_bytes > 0 {
+                meta_parts.push(format!("err {}", format_compact_bytes(stderr_bytes)));
+            }
+            let meta_line = meta_parts.join(" · ");
+            let can_open_tab = !is_subagent_tool(&tool);
+
+            AwaitTaskPopoverRow {
+                task_id,
+                tool,
+                title,
+                summary,
+                status,
+                exit_code,
+                meta_line,
+                can_open_tab,
+            }
+        })
+        .collect()
+}
+
+#[derive(IntoElement)]
+struct AwaitTaskPopoverTrigger {
+    id: ElementId,
+    aria_label: SharedString,
+    preview: String,
+    status_badge: AnyElement,
+    is_err: bool,
+    selected: bool,
+}
+
+impl Selectable for AwaitTaskPopoverTrigger {
+    fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+
+    fn is_selected(&self) -> bool {
+        self.selected
+    }
+}
+
+impl RenderOnce for AwaitTaskPopoverTrigger {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let theme = cx.theme();
+        let ring = theme.ring;
+        let is_open = self.selected;
+        let hover = if self.is_err {
+            theme.danger.opacity(0.12)
+        } else if is_open {
+            theme.primary.opacity(0.10)
+        } else {
+            theme.secondary.opacity(0.75)
+        };
+
+        h_flex()
+            .id(self.id)
+            .role(Role::Button)
+            .focusable()
+            .tab_stop(true)
+            .aria_label(self.aria_label)
+            .aria_expanded(is_open)
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(if is_open {
+                theme.primary.opacity(0.45)
+            } else {
+                theme.transparent
+            })
+            .bg(if self.is_err {
+                theme.danger.opacity(0.06)
+            } else if is_open {
+                theme.primary.opacity(0.06)
+            } else {
+                theme.transparent
+            })
+            .focus_visible(move |s| s.border_color(ring))
+            .hover(move |s| s.bg(hover))
+            .cursor_pointer()
+            .child(Icon::new(IconName::Clock).xsmall().text_color(if self.is_err {
+                theme.danger
+            } else {
+                theme.info
+            }))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .font_medium()
+                    .text_color(theme.foreground)
+                    .child("等待后台任务"),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .font_family(theme.mono_font_family.clone())
+                    .text_color(if self.is_err {
+                        theme.danger.opacity(0.9)
+                    } else {
+                        theme.muted_foreground
+                    })
+                    .child(self.preview),
+            )
+            .child(self.status_badge)
+    }
+}
+
+fn render_await_task_popover(
+    a11y_key: &str,
+    tc: &ToolCallItem,
+    running: bool,
+    callbacks: &ChatTimelineCallbacks,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let is_err = tool_result_has_error(tc);
+    let done = tc.completed || !running;
+    let status = if !tc.completed && done {
+        "已停止"
+    } else {
+        tool_status_spoken(tc, is_err)
+    };
+    let preview: String = async_tool_preview(tc)
+        .unwrap_or_default()
+        .chars()
+        .take(96)
+        .collect();
+
+    let status_badge = if done && !tc.completed {
+        div()
+            .flex_shrink_0()
+            .px_1p5()
+            .py_px()
+            .rounded_sm()
+            .bg(theme.muted)
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child(status)
+            .into_any_element()
+    } else if is_err {
+        h_flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_1()
+            .px_1p5()
+            .py_px()
+            .rounded_sm()
+            .bg(theme.danger.opacity(0.14))
+            .text_xs()
+            .text_color(theme.danger)
+            .child(Icon::new(IconName::CircleAlert).xsmall())
+            .child("失败")
+            .into_any_element()
+    } else {
+        render_tool_status_badge(tc, false, running, cx)
+    };
+
+    let trigger = AwaitTaskPopoverTrigger {
+        id: named_id(format!("{a11y_key}:summary")),
+        aria_label: SharedString::from(format!("等待后台任务 {preview}，{status}，查看任务浮窗")),
+        preview,
+        status_badge,
+        is_err,
+        selected: false,
+    };
+
+    let args = tc.args.as_ref();
+    let wait_for_label = if args
+        .and_then(|a| a.get("wait_for"))
+        .and_then(|v| v.as_str())
+        == Some("all")
+    {
+        "全部完成"
+    } else {
+        "任意完成"
+    };
+    let timeout_label = match args
+        .and_then(|a| a.get("timeout_seconds"))
+        .and_then(|v| v.as_u64())
+    {
+        Some(secs) => format!("{secs}s"),
+        None => "60s".to_string(),
+    };
+    let timed_out = tc
+        .result
+        .as_ref()
+        .and_then(|r| r.get("timed_out"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let error_text = tc
+        .result
+        .as_ref()
+        .and_then(|r| r.get("error"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let rows = collect_await_task_popover_rows(tc, running, &callbacks.background_tasks);
+    let open_bg = callbacks.on_open_background_task.clone();
+    let pop_a11y_key = a11y_key.to_string();
+
+    let mut trigger_style = StyleRefinement::default();
+    trigger_style.size.width = Some(relative(1.).into());
+    trigger_style.min_size.width = Some(px(0.).into());
+
+    Popover::new(named_id(format!("await-popover:{a11y_key}")))
+        .anchor(Anchor::BottomLeft)
+        .offset(px(6.))
+        .trigger_style(trigger_style)
+        .appearance(true)
+        .rounded(px(14.))
+        .p_0()
+        .w(px(360.))
+        .max_w(px(420.))
+        .on_open_change(|_, window, _| {
+            window.refresh();
+        })
+        .trigger(trigger)
+        .content(move |_, _, cx| {
+            let theme = cx.theme();
+            let ring = theme.ring;
+            let hover_bg = theme.accent.opacity(0.65);
+
+            let mut container = v_flex()
+                .id(named_id(format!("await-pop-body:{pop_a11y_key}")))
+                .w_full()
+                .p_3()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .px_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .text_color(theme.muted_foreground)
+                                .child("后台任务"),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(format!("{wait_for_label} · 超时 {timeout_label}")),
+                                )
+                                .when(timed_out, |el| {
+                                    el.child(
+                                        div()
+                                            .px_1p5()
+                                            .py_px()
+                                            .rounded_sm()
+                                            .bg(theme.warning.opacity(0.16))
+                                            .text_xs()
+                                            .font_medium()
+                                            .text_color(theme.warning)
+                                            .child("等待超时"),
+                                    )
+                                }),
+                        ),
+                );
+
+            if let Some(err) = error_text.as_ref() {
+                container = container.child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_1p5()
+                        .px_2()
+                        .py_1p5()
+                        .rounded_md()
+                        .bg(theme.danger.opacity(0.08))
+                        .text_xs()
+                        .text_color(theme.danger)
+                        .child(Icon::new(IconName::CircleAlert).xsmall())
+                        .child(err.clone()),
+                );
+            }
+
+            if rows.is_empty() {
+                container = container.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("暂无关联后台任务"),
+                );
+                return container.into_any_element();
+            }
+
+            let mut list = v_flex().w_full().gap_1();
+            for (idx, row) in rows.iter().enumerate() {
+                let (_, tool_icon) = await_task_target_display(&row.tool);
+                let short_id = row.task_id.get(..6).unwrap_or(&row.task_id);
+                let (badge_bg, badge_fg) = match row.status.as_str() {
+                    "succeeded" => (theme.success.opacity(0.14), theme.success),
+                    "failed" => (theme.danger.opacity(0.14), theme.danger),
+                    "cancelling" | "timed_out" | "partial" | "interrupted" => {
+                        (theme.warning.opacity(0.15), theme.warning)
+                    }
+                    "cancelled" => (theme.muted, theme.muted_foreground),
+                    _ => (theme.primary.opacity(0.12), theme.primary),
+                };
+
+                let header_line = h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Icon::new(tool_icon).xsmall().text_color(if row.can_open_tab {
+                            theme.foreground.opacity(0.75)
+                        } else {
+                            theme.muted_foreground
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .font_medium()
+                            .text_color(theme.foreground)
+                            .child(row.title.clone()),
+                    )
+                    .when(!row.status.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .px_1p5()
+                                .py_px()
+                                .rounded_full()
+                                .bg(badge_bg)
+                                .text_xs()
+                                .font_medium()
+                                .text_color(badge_fg)
+                                .child(await_task_status_display(&row.status)),
+                        )
+                    })
+                    .when(row.can_open_tab, |el| {
+                        el.child(
+                            Icon::new(IconName::ChevronRight)
+                                .xsmall()
+                                .text_color(theme.muted_foreground),
+                        )
+                    });
+
+                let mut body = v_flex().w_full().gap_0p5().child(header_line);
+
+                if !row.summary.is_empty() {
+                    body = body.child(
+                        div()
+                            .w_full()
+                            .pl_5()
+                            .truncate()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(row.summary.clone()),
+                    );
+                }
+
+                if !row.meta_line.is_empty() || row.exit_code.is_some() {
+                    body = body.child(
+                        h_flex()
+                            .w_full()
+                            .pl_5()
+                            .items_center()
+                            .gap_1p5()
+                            .when_some(row.exit_code, |el, code| {
+                                let ok = code == 0;
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px_1()
+                                        .rounded_sm()
+                                        .bg(if ok {
+                                            theme.success.opacity(0.14)
+                                        } else {
+                                            theme.danger.opacity(0.14)
+                                        })
+                                        .font_family(theme.mono_font_family.clone())
+                                        .text_xs()
+                                        .text_color(if ok {
+                                            theme.success
+                                        } else {
+                                            theme.danger
+                                        })
+                                        .child(format!("exit {code}")),
+                                )
+                            })
+                            .when(!row.meta_line.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_family(theme.mono_font_family.clone())
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(row.meta_line.clone()),
+                                )
+                            }),
+                    );
+                }
+
+                if row.can_open_tab {
+                    let tid_click = row.task_id.clone();
+                    let tid_key = row.task_id.clone();
+                    let open_click = open_bg.clone();
+                    let open_key = open_bg.clone();
+                    list = list.child(
+                        body.id(named_id(format!("await-pop-row:{pop_a11y_key}:{idx}")))
+                            .role(Role::Button)
+                            .focusable()
+                            .tab_stop(true)
+                            .aria_label(format!("打开后台任务 #{short_id}"))
+                            .px_2()
+                            .py_1p5()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(theme.transparent)
+                            .focus_visible(move |s| s.border_color(ring))
+                            .hover(move |s| s.bg(hover_bg))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |state, _, window, cx| {
+                                state.dismiss(window, cx);
+                                open_click(tid_click.clone(), cx);
+                            }))
+                            .on_key_down(cx.listener(
+                                move |state, event: &KeyDownEvent, window, cx| {
+                                    if is_activation_key(event) {
+                                        cx.stop_propagation();
+                                        state.dismiss(window, cx);
+                                        open_key(tid_key.clone(), cx);
+                                    }
+                                },
+                            )),
+                    );
+                } else {
+                    list = list.child(body.px_2().py_1p5().rounded(px(8.)));
+                }
+            }
+
+            if rows.len() > 4 {
+                container = container.child(
+                    div()
+                        .id(named_id(format!("await-pop-scroll:{pop_a11y_key}")))
+                        .w_full()
+                        .max_h(px(280.))
+                        .overflow_y_scrollbar()
+                        .child(list),
+                );
+            } else {
+                container = container.child(list);
+            }
+
+            container.into_any_element()
+        })
+        .into_any_element()
+}
+
+fn render_task_output_tool_card(
+    tool_key: &str,
+    a11y_key: &str,
+    tc: &ToolCallItem,
+    running: bool,
+    callbacks: &ChatTimelineCallbacks,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let is_dark = theme.mode.is_dark();
+    let ring = theme.ring;
+    let is_err = tool_result_has_error(tc);
+    let status_word = tool_status_spoken(tc, is_err);
+    let task_id = arg_str(tc, "task_id");
+    let short_id = task_id.get(..6).unwrap_or(task_id);
+    let stream = {
+        let s = arg_str(tc, "stream");
+        if s.is_empty() { "stdout" } else { s }
+    };
+    let toggle_click = tool_key.to_string();
+    let toggle_key = tool_key.to_string();
+    let cb_click = callbacks.on_toggle_tool.clone();
+    let cb_key = callbacks.on_toggle_tool.clone();
+
+    let raw_text = tc
+        .result
+        .as_ref()
+        .and_then(|r| {
+            r.get("text")
+                .and_then(|v| v.as_str())
+                .or_else(|| r.get("result").and_then(|v| v.get("summary")).and_then(|v| v.as_str()))
+        })
+        .unwrap_or("");
+    let byte_range = tc.result.as_ref().and_then(|r| {
+        let from = r.get("from").and_then(|v| v.as_u64())?;
+        let next = r.get("next").and_then(|v| v.as_u64())?;
+        let total = r.get("totalBytes").and_then(|v| v.as_u64())?;
+        Some(format!("{from}–{next} / {total} B"))
+    });
+    let card_summary = format!("读取任务输出 #{short_id} {stream}，{status_word}");
+
+    let mut header_left = h_flex()
+        .items_center()
+        .gap_2()
+        .flex_1()
+        .min_w_0()
+        .child(
+            Icon::new(IconName::ChevronDown)
+                .xsmall()
+                .text_color(theme.muted_foreground),
+        )
+        .child(
+            Icon::new(IconName::Terminal)
+                .xsmall()
+                .text_color(theme.primary),
+        )
+        .child(div().text_xs().font_medium().child("读取任务输出"));
+    if !short_id.is_empty() {
+        header_left = header_left.child(
+            div()
+                .px_1p5()
+                .py_px()
+                .rounded_sm()
+                .bg(crate::ui::theme::subtle_pill_bg(is_dark))
+                .font_family(theme.mono_font_family.clone())
+                .text_xs()
+                .text_color(crate::ui::theme::quiet_text(is_dark))
+                .child(format!("#{short_id}")),
+        );
+    }
+    header_left = header_left.child(
+        div()
+            .px_1p5()
+            .py_px()
+            .rounded_sm()
+            .bg(theme.secondary)
+            .font_family(theme.mono_font_family.clone())
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child(stream.to_string()),
+    );
+    if let Some(range) = byte_range {
+        header_left = header_left.child(
+            div()
+                .font_family(theme.mono_font_family.clone())
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .truncate()
+                .child(range),
+        );
+    }
+
+    let mut header_right = h_flex()
+        .items_center()
+        .gap_1p5()
+        .child(render_tool_status_badge(tc, is_err, running, cx));
+    if !raw_text.is_empty() {
+        header_right = header_right.child(copy_button(
+            format!("copy-task-out:{a11y_key}"),
+            strip_ansi(raw_text),
+            "复制输出",
+            Some("复制输出"),
+            cx,
+        ));
+    }
+
+    let mut card = v_flex()
+        .id(named_id(format!("card:{a11y_key}")))
+        .role(Role::Region)
+        .aria_label(card_summary.clone())
+        .w_full()
+        .rounded_lg()
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.sidebar)
+        .overflow_hidden()
+        .child(
+            h_flex()
+                .id(named_id(SharedString::from(format!("hdr:{a11y_key}"))))
+                .accessibility_id(format!("tuka.tool.{a11y_key}.toggle"))
+                .role(Role::Button)
+                .aria_label(card_summary)
+                .aria_expanded(true)
+                .focusable()
+                .tab_stop(true)
+                .border_b_1()
+                .border_color(theme.transparent)
+                .focus_visible(move |s| s.border_color(ring))
+                .w_full()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_1p5()
+                .bg(theme.secondary.opacity(0.55))
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.secondary.opacity(0.8)))
+                .on_click(move |_, _, cx| cb_click(toggle_click.clone(), cx))
+                .on_key_down(move |event, _, cx| {
+                    if is_activation_key(event) {
+                        cx.stop_propagation();
+                        cb_key(toggle_key.clone(), cx);
+                    }
+                })
+                .child(header_left)
+                .child(header_right),
+        );
+
+    if tc.completed {
+        if is_err && let Some(res) = &tc.result {
+            let err_msg = extract_error_message(res);
+            card = card.child(
+                div()
+                    .id(named_id(format!("err:{a11y_key}")))
+                    .role(Role::Alert)
+                    .px_3()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(theme.border.opacity(0.6))
+                    .bg(theme.danger.opacity(0.08))
+                    .text_xs()
+                    .text_color(theme.danger)
+                    .child(selectable_text(
+                        named_id(format!("err:{a11y_key}:sel")),
+                        err_msg,
+                    )),
+            );
+        } else if !raw_text.is_empty() {
+            let output_key = format!("{tool_key}:full-output");
+            let full = callbacks.expanded_tools.contains(&output_key);
+            let limit = 4500;
+            let truncated = raw_text.chars().count() > limit;
+            let visible = if full {
+                raw_text.to_owned()
+            } else {
+                truncate_text(raw_text, limit)
+            };
+            if truncated {
+                let toggle_output = callbacks.on_toggle_tool.clone();
+                card = card.child(
+                    h_flex().px_3().py_1().justify_end().child(
+                        Button::new(named_id(format!("show-task-out:{a11y_key}")))
+                            .ghost()
+                            .xsmall()
+                            .label(if full { "收起输出" } else { "展开全部" })
+                            .on_click(move |_, _, cx| toggle_output(output_key.clone(), cx)),
+                    ),
+                );
+            }
+            card = card.child(
+                div()
+                    .id(named_id(format!("task-output-body:{a11y_key}")))
+                    .w_full()
+                    .max_h(px(300.))
+                    .px_3()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(theme.border.opacity(0.6))
+                    .font_family(theme.mono_font_family.clone())
+                    .text_xs()
+                    .line_height(px(19.))
+                    .text_color(theme.foreground)
+                    .restrict_scroll_to_axis()
+                    .overflow_y_scrollbar()
+                    .child(selectable_ansi_text(
+                        named_id(format!("task-output-body:{a11y_key}:sel")),
+                        &visible,
+                        is_dark,
+                        theme.foreground,
+                        theme.sidebar,
+                    )),
+            );
+        } else if let Some(res) = &tc.result {
+            let pretty = serde_json::to_string_pretty(res).unwrap_or_default();
+            card = card.child(
+                div()
+                    .id(named_id(format!("task-output-json:{a11y_key}")))
+                    .w_full()
+                    .max_h(px(260.))
+                    .px_3()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(theme.border.opacity(0.6))
+                    .font_family(theme.mono_font_family.clone())
+                    .text_xs()
+                    .line_height(px(18.))
+                    .text_color(theme.muted_foreground)
+                    .restrict_scroll_to_axis()
+                    .overflow_y_scrollbar()
+                    .child(selectable_text(
+                        named_id(format!("task-output-json:{a11y_key}:sel")),
+                        truncate_text(&pretty, 2500),
+                    )),
+            );
         }
     }
 
@@ -6816,13 +8038,13 @@ fn render_generic_tool_card(
     let cb_key = callbacks.on_toggle_tool.clone();
 
     let tool_name = match tc.name.as_str() {
-        "update_todos" | "write_artifact" | "read_artifact" | "mcp_search" | "mcp_call" => {
-            tool_label(tc)
-        }
+        "update_todos" | "write_artifact" | "read_artifact" | "mcp_search" | "mcp_call"
+        | "await_task" | "task_output" | "cancel_task" => tool_label(tc),
         other => other,
     }
     .to_owned();
     let todo_summary = todo_tool_progress(tc);
+    let async_summary = async_tool_preview(tc);
     let summary = tc
         .args
         .as_ref()
@@ -6837,6 +8059,8 @@ fn render_generic_tool_card(
         .unwrap_or("");
     let mcp = mcp_preview(tc);
     let summary = if let Some(ref preview) = mcp {
+        preview.as_str()
+    } else if let Some(ref preview) = async_summary {
         preview.as_str()
     } else if tc.name == "update_todos" {
         &todo_summary
@@ -6950,27 +8174,96 @@ fn render_generic_tool_card(
             );
         }
         if let Some(res) = &tc.result {
-            let pretty = serde_json::to_string_pretty(res).unwrap_or_default();
-            let res_text = format!("结果:\n{}", truncate_text(&pretty, 2500));
-            card = card.child(
-                div()
+            let is_dark = theme.mode.is_dark();
+            // Render text fields containing ANSI SGR sequences (or code_interpreter streams)
+            // directly with ANSI colors instead of JSON-escaped `\u001b` strings.
+            let ansi_fields: Vec<(&str, &str)> = res
+                .as_object()
+                .map(|obj| {
+                    [
+                        ("stdout", "标准输出"),
+                        ("stderr", "标准错误"),
+                        ("output", "输出"),
+                        ("text", "输出"),
+                    ]
+                    .into_iter()
+                    .filter_map(|(k, label)| {
+                        let s = obj.get(k)?.as_str()?;
+                        if !s.is_empty() && (has_ansi(s) || tc.name == "code_interpreter") {
+                            Some((label, s))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+                })
+                .unwrap_or_default();
+            if !ansi_fields.is_empty() {
+                let mut out_box = v_flex()
                     .id(named_id(format!("gres:{a11y_key}")))
                     .role(Role::Code)
                     .aria_label("工具结果")
-                    .aria_value(res_text.clone())
+                    .w_full()
+                    .max_h(px(300.))
                     .px_3()
                     .py_2()
+                    .gap_2()
                     .border_t_1()
                     .border_color(theme.border.opacity(0.6))
                     .bg(theme.sidebar)
-                    .font_family(theme.mono_font_family.clone())
-                    .text_xs()
-                    .text_color(theme.foreground)
-                    .child(selectable_text(
-                        named_id(format!("gres:{a11y_key}:sel")),
-                        res_text,
-                    )),
-            );
+                    .restrict_scroll_to_axis();
+                for (idx, (label, text)) in ansi_fields.iter().enumerate() {
+                    let visible = truncate_text(text, 4500);
+                    out_box = out_box.child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(theme.muted_foreground)
+                                    .child(*label),
+                            )
+                            .child(
+                                div()
+                                    .font_family(theme.mono_font_family.clone())
+                                    .text_xs()
+                                    .line_height(px(18.))
+                                    .text_color(theme.foreground)
+                                    .child(selectable_ansi_text(
+                                        named_id(format!("gres:{a11y_key}:ansi:{idx}")),
+                                        &visible,
+                                        is_dark,
+                                        theme.foreground,
+                                        theme.sidebar,
+                                    )),
+                            ),
+                    );
+                }
+                card = card.child(out_box.overflow_y_scrollbar());
+            } else {
+                let pretty = serde_json::to_string_pretty(res).unwrap_or_default();
+                let res_text = format!("结果:\n{}", truncate_text(&pretty, 2500));
+                card = card.child(
+                    div()
+                        .id(named_id(format!("gres:{a11y_key}")))
+                        .role(Role::Code)
+                        .aria_label("工具结果")
+                        .aria_value(res_text.clone())
+                        .px_3()
+                        .py_2()
+                        .border_t_1()
+                        .border_color(theme.border.opacity(0.6))
+                        .bg(theme.sidebar)
+                        .font_family(theme.mono_font_family.clone())
+                        .text_xs()
+                        .text_color(theme.foreground)
+                        .child(selectable_text(
+                            named_id(format!("gres:{a11y_key}:sel")),
+                            res_text,
+                        )),
+                );
+            }
         }
     }
 
@@ -7049,6 +8342,7 @@ mod tests {
             name: "mcp_call".into(),
             args: None,
             patch_files: vec![],
+            background_status: None,
             edit_preview: Default::default(),
             result: Some(
                 serde_json::json!({"server":"github","name":"list_issues","error_code":"outcome_unknown","error":"unknown"}),
@@ -7655,6 +8949,41 @@ mod tests {
         assert_eq!(failed.label(false), "压缩失败");
         assert!(SubagentCompactionStatus::from_json(&json!({"status": ""})).is_none());
         assert!(SubagentCompactionStatus::from_json(&json!(null)).is_none());
+    }
+
+    #[test]
+    fn background_subagent_usage_tracks_live_totals_until_terminal() {
+        use serde_json::json;
+        let vm = replay(json!([
+            {"id":"a","invocationId":"i","author":"assistant","parts":[
+                {"type":"tool_call","callId":"c","name":"browser_agent","args":{}}
+            ]},
+            {"id":"r","invocationId":"i","author":"assistant","parts":[
+                {"type":"tool_result","callId":"c","name":"browser_agent","result":{
+                    "task_id":"t","background":true,"completed":false,"usage":{"totalTokens":120}
+                }}
+            ]}
+        ]));
+        let mut tc = vm.tool_call("i", "c").unwrap().clone();
+        for (tokens, expected) in [(100, 120), (250, 250)] {
+            let usage =
+                ReplyUsage::from_subagent_usage_json(&json!({"totalTokens":tokens})).unwrap();
+            let live = HashMap::from([(("i".into(), "c".into()), usage)]);
+            assert_eq!(
+                resolve_subagent_usage(&tc, &live)
+                    .unwrap()
+                    .effective_total_tokens(),
+                expected
+            );
+            assert_eq!(
+                ReplyUsage::for_session(&vm.turns, &live)
+                    .unwrap()
+                    .effective_total_tokens(),
+                expected
+            );
+        }
+        tc.result = Some(json!({"status":"expired","completed":true,"task_id":"t"}));
+        assert_eq!(tool_status_spoken(&tc, false), "记录已过期");
     }
 
     #[test]
@@ -8770,6 +10099,7 @@ mod tests {
             name: "browser_agent".into(),
             args: Some(json!({ "task": "check kafka" })),
             patch_files: Vec::new(),
+            background_status: None,
             edit_preview: Default::default(),
             result: None,
             completed: false,
@@ -8793,6 +10123,7 @@ mod tests {
             name: "browser_agent".into(),
             args: Some(json!({ "task": "check kafka" })),
             patch_files: Vec::new(),
+            background_status: None,
             edit_preview: Default::default(),
             result: Some(json!({
                 "steps": 32,
@@ -8828,6 +10159,7 @@ mod tests {
             name: "computer_agent".into(),
             args: None,
             patch_files: Vec::new(),
+            background_status: None,
             edit_preview: Default::default(),
             result: Some(json!({
                 "screenshots": [
@@ -8946,12 +10278,16 @@ mod tests {
             subagent_live_stats: Default::default(),
             subagent_usage: Default::default(),
             subagent_compaction: Default::default(),
+            background_tasks: Default::default(),
             selected_agent: None,
+            selected_shell: None,
             running: false,
             steps_mode: ConversationStepsMode::Default,
             copied_key: None,
             on_copy_text: Rc::new(|_, _, _| {}),
             on_open_agent: Rc::new(|_, _, _| {}),
+            on_open_shell: Rc::new(|_, _, _| {}),
+            on_open_background_task: Rc::new(|_, _| {}),
             on_toggle_thinking: Rc::new(|_, _| {}),
             on_toggle_tool: Rc::new(|_, _| {}),
             on_toggle_activity: Rc::new(|_, _, _, _, _| {}),
@@ -8989,6 +10325,93 @@ mod tests {
         assert_eq!(
             side.scope_a11y("tuka.tool.sc:s1:turn:0:k:tool:0.toggle"),
             "tuka.side-chat.s1.tool.sc:s1:turn:0:k:tool:0.toggle"
+        );
+    }
+
+    #[test]
+    fn await_task_preview_and_popover_rows_disable_subagent_tab_open() {
+        let mut tc = ToolCallItem {
+            invocation_id: "inv1".into(),
+            call_id: "c1".into(),
+            name: "await_task".into(),
+            args: Some(serde_json::json!({
+                "task_ids": [
+                    "be7d0127-727c-4842-9cb7-fd95c3540557",
+                    "aa11bb22-0000-4000-8000-000000000001",
+                    "cc33dd44-0000-4000-8000-000000000002"
+                ],
+                "wait_for": "all",
+                "timeout_seconds": 120
+            })),
+            patch_files: vec![],
+            background_status: None,
+            edit_preview: Default::default(),
+            result: Some(serde_json::json!({
+                "timed_out": true,
+                "tasks": [
+                    {
+                        "task_id": "be7d0127-727c-4842-9cb7-fd95c3540557",
+                        "tool": "browser_agent",
+                        "status": "succeeded",
+                        "elapsed_ms": 288000,
+                        "result": {
+                            "summary": "已完成 2 轮 Speedtest 测速",
+                            "steps": 36,
+                            "screenshots": ["a.png", "b.png"]
+                        }
+                    },
+                    {
+                        "task_id": "cc33dd44-0000-4000-8000-000000000002",
+                        "tool": "computer_agent",
+                        "status": "running"
+                    }
+                ]
+            })),
+            completed: true,
+        };
+        assert_eq!(
+            async_tool_preview(&tc).as_deref(),
+            Some("#be7d01 等 3 项 · 全部完成 · 超时 120s · 等待超时")
+        );
+
+        let mut known = HashMap::new();
+        known.insert(
+            "be7d0127-727c-4842-9cb7-fd95c3540557".to_string(),
+            BackgroundTaskBrief {
+                tool: "browser_agent".to_string(),
+                title: "打开 https://www.speedtest.net/ 执行测速".to_string(),
+            },
+        );
+        known.insert(
+            "aa11bb22-0000-4000-8000-000000000001".to_string(),
+            BackgroundTaskBrief {
+                tool: "shell".to_string(),
+                title: "Codex Phase 2 desktop implementation".to_string(),
+            },
+        );
+
+        let rows = collect_await_task_popover_rows(&tc, false, &known);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].tool, "browser_agent");
+        assert_eq!(rows[0].title, "打开 https://www.speedtest.net/ 执行测速");
+        assert_eq!(rows[0].summary, "已完成 2 轮 Speedtest 测速");
+        assert!(!rows[0].can_open_tab);
+
+        assert_eq!(rows[1].tool, "shell");
+        assert_eq!(rows[1].title, "Codex Phase 2 desktop implementation");
+        assert!(rows[1].can_open_tab);
+
+        assert_eq!(rows[2].tool, "computer_agent");
+        assert!(!rows[2].can_open_tab);
+
+        // Default 60s timeout when omitted.
+        tc.args = Some(serde_json::json!({
+            "task_ids": ["be7d0127-727c-4842-9cb7-fd95c3540557"]
+        }));
+        tc.result = None;
+        assert_eq!(
+            async_tool_preview(&tc).as_deref(),
+            Some("#be7d01 · 超时 60s")
         );
     }
 }

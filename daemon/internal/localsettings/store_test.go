@@ -198,12 +198,7 @@ func TestIdleCompactionSettingsPatchPreservesContextFieldsWithoutRestart(t *test
 	}
 	defer func() { _ = db.Close() }()
 	path := filepath.Join(dir, "config.json")
-	if err := SaveFile(path, FileConfig{
-		Context: ContextConfig{
-			TriggerRatio:       0.85,
-			EventRetentionSize: 12,
-		},
-	}); err != nil {
+	if err := os.WriteFile(path, []byte(`{"context":{"triggerRatio":0.85,"cacheSafeForkEnabled":false,"eventRetentionSize":12}}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	store, err := New(ctx, dir, path, db)
@@ -245,7 +240,14 @@ func TestIdleCompactionSettingsPatchPreservesContextFieldsWithoutRestart(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	if persisted.Context.TriggerRatio != 0.85 || persisted.Context.EventRetentionSize != 12 {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "cacheSafeForkEnabled") || strings.Contains(string(raw), "eventRetentionSize") {
+		t.Fatal("settings save should drop retired compaction fields")
+	}
+	if persisted.Context.TriggerRatio != 0.85 {
 		t.Fatalf("existing context fields were clobbered: %+v", persisted.Context)
 	}
 	if !persisted.Context.IdleCompactionEnabled ||
@@ -383,29 +385,6 @@ func TestOpenAIOAuthSettingsAndOfflineMetadata(t *testing.T) {
 			cfg.OpenAI.Model != "gpt-api" || cfg.OpenAI.ThinkingLevel != "medium" {
 			t.Fatalf("unexpected persisted model settings: model=%q level=%q oauthModel=%q oauthLevel=%q err=%v",
 				cfg.OpenAI.Model, cfg.OpenAI.ThinkingLevel, cfg.OpenAI.OAuthModel, cfg.OpenAI.OAuthThinkingLevel, err)
-		}
-	}
-}
-
-func TestCacheSafeForkUpdateRequiresRestartOnlyOnChange(t *testing.T) {
-	ctx := t.Context()
-	dir := t.TempDir()
-	store, err := New(ctx, dir, filepath.Join(dir, "config.json"), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	initial, err := store.Public(ctx, dir, "fixture")
-	if err != nil || initial.Context.CacheSafeForkEnabled == nil || !*initial.Context.CacheSafeForkEnabled {
-		t.Fatalf("expected default cacheSafeForkEnabled=true, got context=%+v err=%v", initial.Context, err)
-	}
-	for _, tc := range []struct{ enabled, restart bool }{{true, false}, {false, true}, {false, false}, {true, true}} {
-		restart, err := store.Update(ctx, UpdateRequest{Context: &ContextUpdateRequest{CacheSafeForkEnabled: &tc.enabled}})
-		if err != nil || restart != tc.restart {
-			t.Fatalf("enabled=%v restart=%v err=%v", tc.enabled, restart, err)
-		}
-		view, err := store.Public(ctx, dir, "fixture")
-		if err != nil || view.Context.CacheSafeForkEnabled == nil || *view.Context.CacheSafeForkEnabled != tc.enabled || view.Context.UseCacheSafeFork() != tc.enabled {
-			t.Fatalf("context=%+v err=%v", view.Context, err)
 		}
 	}
 }

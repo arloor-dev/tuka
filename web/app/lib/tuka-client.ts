@@ -94,6 +94,8 @@ export interface TukaCapabilities {
   version: string;
   mode: "desktop" | "headless" | string;
   features: {
+    asyncTasksV1?: boolean;
+    subagentTaskEventsV1?: boolean;
     projects?: boolean;
     workspaceFiles?: boolean;
     git?: boolean;

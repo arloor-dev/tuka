@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/arloor/tuka/daemon/internal/contextcompact"
 	"github.com/arloor/tuka/daemon/internal/harness"
 	"github.com/arloor/tuka/daemon/internal/localsettings"
 	tukamodel "github.com/arloor/tuka/daemon/internal/model"
@@ -482,36 +481,19 @@ func TestProviderThinkingSettingsReachMainModels(t *testing.T) {
 	}
 }
 
-func TestCompactionModeFileAndEnv(t *testing.T) {
+func TestRetiredCompactionSettingsIgnored(t *testing.T) {
 	dir := t.TempDir()
-	boolPtr := func(v bool) *bool { return &v }
-	for _, tc := range []struct {
-		file      *bool
-		env       string
-		retention int
-		want      contextcompact.Mode
-	}{
-		{nil, "", 0, contextcompact.ModeCacheSafeFork},
-		{nil, "false", 0, contextcompact.ModeLegacy},
-		{nil, "bad", 0, contextcompact.ModeCacheSafeFork},
-		{boolPtr(false), "", 0, contextcompact.ModeLegacy},
-		{boolPtr(true), "", -1, contextcompact.ModeCacheSafeFork},
-		{boolPtr(true), "false", 8, contextcompact.ModeLegacy},
-		{boolPtr(false), "1", 5, contextcompact.ModeCacheSafeFork},
-		{boolPtr(false), "bad", 0, contextcompact.ModeLegacy},
-	} {
-		env := map[string]string{"TUKA_COMPACTION_CACHE_SAFE_FORK": tc.env, "OPENAI_API_KEY": "fixture", "DEEPSEEK_API_KEY": "fixture", "GROK_API_KEY": "fixture", "VERTEX_API_KEY": "fixture"}
-		if err := localsettings.SaveFile(filepath.Join(dir, "config.json"), localsettings.FileConfig{Context: localsettings.ContextConfig{CacheSafeForkEnabled: tc.file, EventRetentionSize: tc.retention}}); err != nil {
-			t.Fatal(err)
-		}
-		cfg, _, err := loadConfig(launchOptions{DataDir: dir, WorkspaceDir: dir, Token: "fixture"}, func(key string) string { return env[key] }, slog.Default())
-		if err != nil || len(cfg.Models) != 4 {
-			t.Fatalf("models=%d err=%v", len(cfg.Models), err)
-		}
-		for _, m := range cfg.Models {
-			if m.CompactionMode != tc.want || (m.EventRetentionSize != nil) != (tc.retention > 0) || m.EventRetentionSize != nil && *m.EventRetentionSize != tc.retention {
-				t.Errorf("%s mode=%s retention=%v for %+v", m.Provider, m.CompactionMode, m.EventRetentionSize, tc)
-			}
+	env := map[string]string{"TUKA_COMPACTION_CACHE_SAFE_FORK": "false", "OPENAI_API_KEY": "fixture", "DEEPSEEK_API_KEY": "fixture", "GROK_API_KEY": "fixture", "VERTEX_API_KEY": "fixture"}
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{"context":{"cacheSafeForkEnabled":false,"eventRetentionSize":10,"triggerRatio":0.8}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _, err := loadConfig(launchOptions{DataDir: dir, WorkspaceDir: dir, Token: "fixture"}, func(key string) string { return env[key] }, slog.Default())
+	if err != nil || len(cfg.Models) != 4 {
+		t.Fatalf("models=%d err=%v", len(cfg.Models), err)
+	}
+	for _, m := range cfg.Models {
+		if !m.EnableLocalCompaction || m.TriggerRatio != 0.8 {
+			t.Errorf("%s compaction disabled or trigger ratio lost", m.Provider)
 		}
 	}
 }

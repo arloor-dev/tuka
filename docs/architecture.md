@@ -105,16 +105,16 @@ Tuka 在 [harness/models.go](../daemon/internal/harness/models.go) 中构建统�
 - **统一搜索**：DeepSeek、OpenCode Go 和未启用服务端搜索的三方连接按[统一策略与旧配置过渡规则](local-development.md#统一联网搜索)绑定一个 `web_search` 实现。只将搜索参数交给选定来源，使用其自己的凭据，失败不串发。全关时保留工具声明并报告不可用。配置更新后重建受影响的借用者，运行中的轮次沿用原快照。启用了连接级 `hostedTools: ["web_search"]` 的三方连接直接向该服务注册托管 `web_search` 并跳过本地函数工具；内置 OpenAI、Grok、Gemini 保留各自实现。
 - **OpenCode Go 路由**：复用 Responses 适配器，设置 `store=false`。`x-opencode-session` 复用按会话、模型和 Agent 隔离的匿名缓存键；无会话的辅助请求在重试前生成一次随机键。标题生成不指定思考等级。浏览器和电脑子代理仅在当前会话模型的目录条目明确支持 `low` 时使用该档位，否则沿用模型默认。Go 请求省略 `temperature`。输入预算取目录中 `limit.input` 与 `limit.context` 已声明正值的较小者。`web_search` 是本地函数，不给 Go 网关发送托管搜索工具；搜索后端缺失时保留相同的输入声明，在调用时报告配置错误。
 - **DeepSeek 配置**：仍可设置 API Key 和 Base URL；旧的 `DEEPSEEK_MODEL`、`DEEPSEEK_VISION_MODEL`、`deepseek.model`、`deepseek.visionModel` 不再生效。
-- **专用桥接通道**（三方和 OpenCode Go 的强度例外见上文）包括主对话（`ThinkingHigh`）、上下文压缩、辅助任务、联网搜索（`ThinkingLow` + `HostedToolWebSearch`）与自动化子代理（`ThinkingLow`）。所有提供商的浏览器和电脑子代理都使用主对话本轮选中的模型及其目录额度，独立估算各自历史的用量。主代理与子代理的上下文压缩都使用本轮模型和主对话的思考强度。仅实验性 Cache-Safe Fork 在前台触发时继承发起方的 `HostedTools` 以保住缓存前缀，超时为 8 分钟。`AuxiliaryLLM`（`ThinkingOff`）用于标题生成；`inspect_image` 将图片排入下一次模型请求，不调用独立视觉模型。
+- **专用桥接通道**（三方和 OpenCode Go 的强度例外见上文）包括主对话（`ThinkingHigh`）、上下文压缩、辅助任务、联网搜索（`ThinkingLow` + `HostedToolWebSearch`）与自动化子代理（`ThinkingLow`）。所有提供商的浏览器和电脑子代理都使用主对话本轮选中的模型及其目录额度，独立估算各自历史的用量。主代理与子代理的上下文压缩都使用本轮模型和主对话的思考强度。前台压缩时继承发起方的 `HostedTools` 以保住缓存前缀，超时为 8 分钟。`AuxiliaryLLM`（`ThinkingOff`）用于标题生成；`inspect_image` 将图片排入下一次模型请求，不调用独立视觉模型。
 - **长期记忆**由 `memory.enabled` 控制，默认关闭。启用后，[记忆服务](../daemon/internal/usermemory/service.go)独立于模型提供商运行。助手可在会话内主动调用 `memory_write` 和 `memory_delete`，用户可通过各端界面手动管理笔记。会话结束后不再触发模型调用来生成记忆。[记忆插件](../daemon/internal/usermemory/plugin.go)只在符合条件的会话首轮和压缩后的下一轮追加快照。编辑笔记不会改写历史快照、系统指令或工具声明。
 - **弹性重试与退避**：普通瞬态故障最多重试 3 次（1s–4s 退避）；遇到限流（429）自动扩展至最多 6 次指数退避（2s–30s）。
-- **本地上下文压缩（Compaction）**默认启用**实验性 Cache-Safe Fork（`cache_safe_fork`）**，也可切换回传统压缩（`legacy`）。默认触发阈值为输入预算的 90%（`0 < context.triggerRatio <= 0.95`）。
+- **本地上下文压缩（Compaction）**统一使用同上下文全量压缩（Cache-Safe Fork）。默认触发阈值为输入预算的 90%（`0 < context.triggerRatio <= 0.95`）。
   - **工作区快照**：前台压缩发生在 `BeforeModel` 之后。摘要分支仍使用压缩前的前缀；压缩成功后，主对话在重新估算预算、发送首个续写请求前刷新并持久化工作区规则和技能目录。后续工具调用和下一轮沿用同一快照，避免下一轮才读入文件变化而再次打穿缓存。手动和闲时压缩仍由下一次 `BeforeRun` 刷新，压缩失败或摘要被丢弃不触发刷新。
   - ADK v2.10 将续写交给模型适配器。`Bridge.prepare` 只在规范化后的有效尾项为 model 时，在请求副本末尾追加一次官方 user 续写，不落库、不进入压缩前缀比较。若下一次调用带工具结果，两次请求可共享到摘要末尾；实际缓存命中量由提供商决定。`adkcontextcompact` 仍是独立的版本锁定模块，保留组装后预算检查和零尾部保留。
-  - **实验性 Cache-Safe Fork（默认启用）**：可在「设置 → 模型与密钥 → 上下文策略」关闭，或在 `config.json` 中显式设置 `context.cacheSafeForkEnabled=false`（缺省为 `true`）回退到传统压缩。环境变量 `TUKA_COMPACTION_CACHE_SAFE_FORK` 优先。切换需要重启引擎。前台同分支、同隔离域且零尾留时复用 `SystemInstruction`、`Tools`、`HostedTools`、`PromptCacheKey` 和完整 `original.Contents`，末尾追加压缩指令并禁用函数调用。默认全量重写，ADK 保护 `liveHead`。仅实验模式经 Worker IPC 传输压缩前缀。传统压缩（`legacy`）主 Agent 和自动化子代理默认保留最近 10 条事件，将早期历史转录成单轮纯文本独立摘要，不继承主请求的工具声明和缓存键覆盖。正数 `context.eventRetentionSize` 可覆盖两种模式的前台和子代理尾留。详见[上下文压缩机制与配置](context-compaction.md)。
+  - 前台压缩复用 `SystemInstruction`、`Tools`、`HostedTools` 和 `PromptCacheKey`。同分支、同隔离域时复用完整 `original.Contents`，末尾追加压缩指令并禁用函数调用。独立 Worker 经 IPC 传输压缩前缀。所有入口均全量重写可压缩历史，前台仍保护当前轮首条用户消息 `liveHead`。详见[上下文压缩机制与配置](context-compaction.md)。
   - **会话模型额度**：HTTP/SSE 对话和空闲压缩按会话选中的模型查目录。独立输入额度可直接使用，共享上下文窗口扣除请求实际设置的输出预算（ChatGPT OAuth 不发送 `max_output_tokens`）。显式配置的 `maxInputTokens` 仍是上限；同连接刷新失败保留上次成功的额度；缺少数据时仅对已核实的官方端点和精确模型 ID 使用内置规格，再回退到用户配置或 Provider 默认输入预算。设置页与运行时仅复用相同连接的目录，草稿结果不缓存。切到较小窗口时先用已组装的首个请求检查能否放下；预计超限时提示切回刚才的模型，不先压缩历史、不保存切换。ADK 首条用户事件仅在当前调用中预览，检查通过后与会话选模一起落库；拒绝时 SSE 返回 `model_switch_context_exceeded`，桌面端恢复输入和附件，不自动重发。
   - 摘要请求跟随被压缩的实际模型（非 OAuth 通道将 `MaxOutputTokens` 限制在 `min(8192, available/8)` 以保留触发余量）。飞书、定时任务在调用前绑定默认模型预算。
-  - **闲时自动压缩（Idle Compaction）**：可通过桌面端「设置 → 模型与密钥 → 闲时自动压缩上下文」开关实时启停（无需重启引擎），或通过 `config.json` 的 `context.idleCompactionEnabled` / `context.idleCompactionMinutes`（默认 `20` 分钟）/ `context.idleCompactionMinTokens`（默认 `85000`）及环境变量 `TUKA_IDLE_COMPACTION_ENABLED` / `TUKA_IDLE_COMPACTION_MINUTES` / `TUKA_IDLE_COMPACTION_MIN_TOKENS` 配置。开启后，后台调度器仅扫描近期静置超过空闲时长、未归档、非运行且无挂起人工确认的本地压缩会话。传统模式保留前台尾留与 4 条中的较小值，实验模式固定尾留 0 条，按选窗恢复多轮内容。两种模式均在不持锁的情况下生成摘要。提交前原子复核会话未发生并发变化，并校验压缩后 Token 显著下降，以减少 Prompt Cache 过期后的重算量。写入的压缩事件不刷新会话活跃时间与未读状态，并在三端时间线展示「空闲时已压缩上下文 · 压缩前 → 压缩后」。单会话空闲压缩一旦发生错误，会将其加入黑名单并跳过该会话的后续空闲压缩，不影响其他会话。
+  - **闲时自动压缩（Idle Compaction）**：可通过桌面端「设置 → 模型与密钥 → 闲时自动压缩上下文」开关实时启停（无需重启引擎），或通过 `config.json` 的 `context.idleCompactionEnabled` / `context.idleCompactionMinutes`（默认 `20` 分钟）/ `context.idleCompactionMinTokens`（默认 `85000`）及环境变量 `TUKA_IDLE_COMPACTION_ENABLED` / `TUKA_IDLE_COMPACTION_MINUTES` / `TUKA_IDLE_COMPACTION_MIN_TOKENS` 配置。开启后，后台调度器仅扫描近期静置超过空闲时长、未归档、非运行且无挂起人工确认的本地压缩会话。闲时压缩按选窗恢复原生多轮内容，在不持锁的情况下生成交接摘要。提交前原子复核会话未发生并发变化，并校验压缩后 Token 显著下降，以减少 Prompt Cache 过期后的重算量。写入的压缩事件不刷新会话活跃时间与未读状态，并在三端时间线展示「空闲时已压缩上下文 · 压缩前 → 压缩后」。单会话空闲压缩一旦发生错误，会将其加入黑名单并跳过该会话的后续空闲压缩，不影响其他会话。
     - 空闲扫描取 `idleCompactionMinTokens` 与当前模型前台压缩阈值的 **80%** 中较小者作为起点，仍要求有足够多的新历史且压缩后明显缩小。
   - 本地阈值以**本次真实候选请求**为准：对系统指令、摘要、保留历史、工具声明、实际工具回填和明文回放离线分词；图片和不透明回放项估算余量，不把 URL 或密文当作提示词。本地 PDF 按可读取的页数估算，无法读页数则使用固定预留，不为估算下载外链。摘要期间到达的实时引导在发送主模型请求前合并，并计入最终估算。近期开销修正来自同后端、同模型版本、同工具配置下的可信首步输入；没有足够样本则使用本地估算，不另外请求远程分词。托管搜索与工具循环的累计用量不参与本地触发。
   - 「预计输入」和「服务端末步占用」是单次请求的读数，不跨工具步骤相加，也不是运行时上下文峰值。桌面端将末次读数放在整轮用量明细中，Web 和 Android 仍在原有用量栏展示。
@@ -126,16 +126,16 @@ Tuka 在 [harness/models.go](../daemon/internal/harness/models.go) 中构建统�
 - **系统提示词设计原则（面向现代推理 / 编码模型）**：
   - **留边界、砍微操（Less is More）**：现代 GPT（GPT-5+/Codex）与 Gemini 推理模型会高度字面化地遵循指令。主系统提示词（`daemon/internal/agentapp/agent.go`）只写清不可违背的**硬红线**（安全、权限边界、事实性、停止条件）与高层次目标，不编写过程级微操（如“修改前核对 git 状态”、“每步如何切片读文件”），避免字面严格遵循叠加自回归惯性诱发机械重复调用（历史上曾因“修改前核对 git 状态”在并行改动场景下触发上百次重复 `git status --short` 前缀）。
   - **优先做减法而非“补丁叠补丁”**：排查 Agent 异常行为时，优先删减冲突或过细的旧规则、审视工具描述与思考强度配置，而非针对个案继续堆叠反面禁令，防止过度提示（over-prompting）稀释注意力或制造新的死板行为。
-  - **压缩提示词**按模式和 Agent 类型选择六节模板。传统模式注明摘要只覆盖早期切片，直接返回模型内容。实验模式仅要求本次响应生成交接摘要，避免将压缩请求误记为用户暂停任务，并为检查点添加续跑提示。
+  - **压缩提示词**按主代理和子代理分别使用六节模板。仅本次响应生成交接摘要，避免将压缩请求误记为用户暂停任务，并为检查点添加续跑提示。
 - **可选可观测性（Telemetry）**：支持通过环境变量或 `config.json` 的 `telemetry` 字段开启 OpenTelemetry / APMPlus OTLP 上报，记录 LLM Span 与 Token 指标。
 
 ---
 
 ### 临时视觉输入与截图复核
 
-浏览器和电脑子代理主动截图或裁剪后，下一次推理可直接查看。总结可以引用已有截图说明事实，路径和 `screenshot_details` 只用于定位，不触发跨代理传图。主代理按任务需要选择复核对象，推荐和交付截图的数量不受查看额度限制。
+浏览器和电脑子代理主动截图或裁剪后，下一次推理可直接查看。子代理可在最终汇报末行写 `<selected_screenshots>["shot-1.png","crop-2.png"]</selected_screenshots>`，按优先级选择最多两张本次任务的截图。Go 按本次截图清单匹配文件名、相对路径或绝对路径，移除有效尾行，并在主代理首次接收结果时临时附图，覆盖同步返回、`await_task` 和后台通知。普通正文引用和截图列表不会触发传图。主代理仍可按路径复核其他截图，推荐和交付截图的数量不受查看额度限制。
 
-`inspect_image` 读取工作区图片、Run 截图、本地媒体 URI 或公网图片，返回 `queued` 元数据而非视觉结论，不调用独立模型。单图使用 `path` 或 `url`；对比可用 `{"images":[{"path":"before.png","label":"修改前"},{"path":"after.png","label":"修改后"}],"question":"比较顶部留白"}`。GIF 只取首帧。调用方下一次模型请求在历史末尾附加图片和可选关注点，临时图片合计最多两张，显式查看优先于自动截图，普通用户附件不受影响。需要查看更多时可分批调用。
+`inspect_image` 读取工作区图片、Run 截图、本地媒体 URI 或公网图片，返回 `queued` 元数据而非视觉结论，不调用独立模型。图片来源统一使用 `source`，由 Go 自动识别。单图可用 `{"source":"shot.png"}`，对比可用 `{"images":[{"source":"before.png","label":"修改前"},{"source":"after.png","label":"修改后"}],"question":"比较顶部留白"}`。GIF 只取首帧。调用方下一次模型请求在历史末尾附加图片和可选关注点，临时图片合计最多两张，显式查看优先于自动截图，普通用户附件不受影响。需要查看更多时可分批调用。
 
 工具和模型回调在宿主按调用方会话及 invocation 隔离。易失图片不写回会话历史，压缩保留请求尾部，后续推理不会因历史回执重新读图。不支持视觉的模型退回文字提示，不再尝试通过同一工具间接看图。
 
@@ -150,6 +150,10 @@ MCP 的 `tools/list` 会随工具定义一起返回 `inputSchema`。守护进程
 导入原子保存并默认禁用。启用、编辑、删除和黑名单变更均校验 revision。信任绑定命令、参数、工作目录、目标和凭据配置。管理探测使用独立短连接，聊天连接按服务代际、用户与会话隔离，空闲 10 分钟回收。每服务串行调用，同时最多发现 3 个服务。显式环境变量引用的目录不落盘，其他服务缓存脱敏后完整的描述与指导。旧版截断缓存会失效，等待下一次显式刷新或发现。服务返回失败和传输结果未知分别标记为 `tool_error` 与 `outcome_unknown`，后者不会自动重试。
 
 模型调用传入 `server`、`name` 和 `arguments_json`。最后一项是单个 JSON 对象的字符串，空参数传 `"{}"`。这样可以避免 ADK 在校验前把大整数舍入。数字绝对值达到 2^53 时拒绝调用。SDK 收到的是经过本地 Schema 校验的原始对象。搜索和调用各有 48 KiB 回包预算。结果进入模型和会话，已知凭据与常见敏感键会被遮盖，不能保证识别任意业务秘密。服务程序以本机用户权限运行，用户仍需确认具体业务操作的授权。
+
+### 按需后台工具
+
+每个持有 `.runner.lock` 的 daemon 实例管理一套 `asynctask.Manager`。启用后台能力后，Shell、浏览器和电脑工具默认同步等待最多 30 秒，超时转后台；`background: true` 立即返回后台回执。后台执行不持有会话运行预约，不自行追加父历史，也不唤醒空闲会话。主 Agent 可用 `await_task` 等待结果；未取走的终态结果在后续主模型请求前投递。SQLite 记录任务与通知，但不保存可重放的执行队列。详见[后台任务协议与恢复边界](async-tasks.md)。
 
 ## 3. 本地数据目录结构（`<data_dir>`）
 

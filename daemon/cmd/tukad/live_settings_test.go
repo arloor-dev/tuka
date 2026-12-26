@@ -47,7 +47,6 @@ func (f *settingsFixture) start(env map[string]string, transport http.RoundTripp
 	}
 	cfg.Tools.BrowserAgent, cfg.Tools.ComputerAgent = false, false
 	cfg.Tools.SkillsDir = ""
-	cfg.Isolation.EnableLandlock = false
 	if transport != nil {
 		cfg.HTTPClient = &http.Client{Transport: transport}
 	}
@@ -222,7 +221,7 @@ data: {"type":"response.completed","response":{"id":"resp","model":%q,"status":"
 	case <-time.After(10 * time.Second):
 		t.Fatal("first turn did not reach backend")
 	}
-	f.save(`{"openai":{"model":"gpt-new","apiKey":"fixture-new","baseUrl":"https://new.test/v1"},"context":{"cacheSafeForkEnabled":false,"triggerRatio":0.8,"eventRetentionSize":3}}`, false)
+	f.save(`{"openai":{"model":"gpt-new","apiKey":"fixture-new","baseUrl":"https://new.test/v1"},"context":{"triggerRatio":0.8}}`, false)
 	w := f.request("POST", "run_sse", `{"message":"second"}`)
 	unblock()
 	if w.Code != 200 || !strings.Contains(w.Body.String(), "reply-new") {

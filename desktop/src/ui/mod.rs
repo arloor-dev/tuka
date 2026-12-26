@@ -1,4 +1,5 @@
 pub mod a11y;
+pub mod ansi;
 pub mod app_shell;
 pub mod chat_view;
 pub mod clipboard_image;

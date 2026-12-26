@@ -1290,6 +1290,7 @@ mod tests {
             result: Some(json!({"artifact_id":"a","revision":1})),
             completed: true,
             patch_files: vec![],
+            background_status: None,
             edit_preview: Default::default(),
         };
         assert_eq!(

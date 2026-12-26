@@ -52,6 +52,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import com.arloor.tuka.core.agent.AsyncTaskView
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -63,6 +66,9 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.intOrNull
@@ -94,6 +100,7 @@ data class AgentUiState(
     val conversationLoading: Boolean = false,
     val running: Boolean = false,
     val earlyToolResults: List<AgentEarlyToolResult> = emptyList(),
+    val subagentTaskUpdates: Map<String, SubagentTaskUpdate> = emptyMap(),
     val compacting: Boolean = false,
     val canCompact: Boolean? = null,
     /** 当前会话待用户确认的 ask_user 提问。 */
@@ -241,6 +248,7 @@ internal data class ConversationView(
     val events: List<AgentEvent> = emptyList(),
     val imageDimensions: Map<String, ImageDimension> = emptyMap(),
     val earlyToolResults: List<AgentEarlyToolResult> = emptyList(),
+    val subagentTaskUpdates: Map<String, SubagentTaskUpdate> = emptyMap(),
     val running: Boolean = false,
     val backgroundSyncing: Boolean = false,
     val streamError: String? = null,
@@ -330,6 +338,20 @@ class AgentViewModel(
             targets = targetStore.state.value.targets,
         ),
     )
+    private val automaticSessions = mutableSetOf<String>()
+    internal val asyncUpdates = MutableStateFlow(0L)
+    internal val asyncOutput = MutableSharedFlow<AsyncTaskView?>(
+        extraBufferCapacity = 16, onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+    internal suspend fun readTasks(target: TukaTarget, sid: String) =
+        json.decodeFromString<com.arloor.tuka.core.agent.AsyncTaskPage>(agentRepository.asyncTasks(target, sid)).tasks
+    internal suspend fun readTaskTail(target: TukaTarget, sid: String, id: String, stderr: Boolean, cursor: Long?) =
+        json.decodeFromString<com.arloor.tuka.core.agent.AsyncTaskTail>(agentRepository.asyncTasks(target, sid, id, stderr = stderr, cursor = cursor))
+    internal suspend fun stopTask(target: TukaTarget, sid: String, id: String) {
+        agentRepository.asyncTasks(target, sid, id, stop = true)
+        asyncUpdates.update { it + 1 }
+    }
+
     val uiState: StateFlow<AgentUiState> = _uiState.asStateFlow()
 
     private var detailJob: Job? = null
@@ -558,6 +580,7 @@ class AgentViewModel(
         runCatching { agentRepository.testTarget(baseUrl, token) }
 
     private fun resetForTargetSwitch() {
+        automaticSessions.clear()
         sessionStreams.values.toSet().forEach {
             it.suppressRecovery = true
             it.coalescer?.discard()
@@ -915,6 +938,66 @@ class AgentViewModel(
         }
     }
 
+    private fun receiveSubagentUpdate(payload: JsonObject) {
+        val sid = payload["sessionId"]?.jsonPrimitive?.contentOrNull ?: return
+        val update = SubagentTaskUpdate(
+            invocationId = payload["invocationId"]?.jsonPrimitive?.contentOrNull,
+            callId = payload["callId"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            taskId = payload["taskId"]?.jsonPrimitive?.contentOrNull,
+            status = payload["status"]?.jsonPrimitive?.contentOrNull ?: return,
+            completed = payload["completed"]?.jsonPrimitive?.booleanOrNull == true,
+            result = payload["result"],
+            revision = payload["revision"]?.jsonPrimitive?.longOrNull ?: 0,
+        )
+        if (sid.isBlank() || (update.callId.isBlank() && update.taskId.isNullOrBlank())) return
+        updateConversation(sessionKey(sid)) { view ->
+            view.copy(
+                subagentTaskUpdates = recordSubagentTaskUpdate(view.subagentTaskUpdates, update),
+                events = applySubagentTaskUpdateToEvents(
+                    view.events, update.invocationId, update.callId, update.taskId,
+                    update.status, update.completed, update.result, update.revision,
+                ),
+            )
+        }
+    }
+
+    private var subagentSyncJob: Job? = null
+
+    // Reconcile only active receipts, even when run_sse is still streaming.
+    private fun startSubagentSync() {
+        subagentSyncJob?.cancel()
+        if (!isForeground) return
+        subagentSyncJob = viewModelScope.launch {
+            while (isActive && isForeground) {
+                val state = _uiState.value
+                val sid = state.activeSessionId
+                val signature = lastTargetSignature
+                if (sid != null && state.connectionState == TukaConnectionState.ONLINE && rollbackSessionId != sid) {
+                    val ids = activeBackgroundSubagentIds(state.events, state.subagentTaskUpdates)
+                    for (batch in ids.chunked(32)) {
+                        try {
+                            val raw = agentRepository.asyncTasks(state.activeTarget, sid, subagentIds = batch)
+                            if (!isActive || signature != lastTargetSignature ||
+                                sid != _uiState.value.activeSessionId || rollbackSessionId == sid) break
+                            val updates = (json.parseToJsonElement(raw) as? JsonObject)?.get("updates") as? JsonArray ?: break
+                            for (item in updates) {
+                                val obj = item as? JsonObject ?: continue
+                                if (obj["sessionId"]?.jsonPrimitive?.contentOrNull == sid &&
+                                    obj["taskId"]?.jsonPrimitive?.contentOrNull in batch) receiveSubagentUpdate(obj)
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            // Retry on the next foreground tick.
+                            break
+                        }
+                    }
+                }
+                delay(15_000)
+            }
+        }
+    }
+
     private fun startGlobalEventsSync(target: TukaTarget, expectedSig: String) {
         globalEventsJob?.cancel()
         globalEventsJob = viewModelScope.launch {
@@ -940,7 +1023,10 @@ class AgentViewModel(
                     .collect { evt ->
                         if (lastTargetSignature != expectedSig) return@collect
                         if (evt.type == "stream_connected") {
+                            asyncUpdates.update { it + 1 }
+                            asyncOutput.tryEmit(null)
                             if (reconnecting) loadSessions(quiet = true)
+                            startSubagentSync()
                             refreshPendingQuestions()
                             return@collect
                         }
@@ -1085,9 +1171,22 @@ class AgentViewModel(
                                     }
                                 }
                             }
+                            "subagent_task_updated" -> payloadObj?.let { receiveSubagentUpdate(it) }
+                            "async_task_updated", "async_task_output_available" -> {
+                                val task = payloadObj?.get("task")?.let { value ->
+                                    runCatching { json.decodeFromJsonElement<AsyncTaskView>(value) }.getOrNull()
+                                } ?: return@collect
+                                if (task.tool != "shell") return@collect
+                                if (task.sessionId != _uiState.value.activeSessionId || target != _uiState.value.activeTarget) return@collect
+                                asyncOutput.tryEmit(task)
+                                if (evt.type == "async_task_updated") asyncUpdates.update { it + 1 }
+                            }
                             "run_started", "run_finished" -> {
                                 val sid = payloadObj?.get("sessionId")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
                                 val started = evt.type == "run_started"
+                                if (started && payloadObj?.get("source")?.jsonPrimitive?.contentOrNull == "async_task") {
+                                    automaticSessions.add(sid)
+                                } else automaticSessions.remove(sid)
                                 _uiState.update { it.withRemoteRun(sid, started) }
                                 loadSessions(quiet = true)
                                 if (started) {
@@ -1676,6 +1775,7 @@ class AgentViewModel(
                     canCompact = next.canCompact,
                     imageDimensions = next.imageDimensions,
                     earlyToolResults = next.earlyToolResults,
+                    subagentTaskUpdates = next.subagentTaskUpdates,
                     running = next.running,
                     pendingQuestion = next.pendingQuestion,
                     queuedMessages = next.queuedMessages,
@@ -1705,6 +1805,7 @@ class AgentViewModel(
                 events = view.events,
                 imageDimensions = view.imageDimensions,
                 earlyToolResults = view.earlyToolResults,
+                subagentTaskUpdates = view.subagentTaskUpdates,
                 conversationLoading = loading,
                 running = view.running,
                 pendingQuestion = view.pendingQuestion,
@@ -1990,6 +2091,11 @@ class AgentViewModel(
             resetChatModel = state.chatModelResetPending,
         )
         _uiState.update { it.copy(pendingImages = emptyList(), pendingFiles = emptyList(), imageUploadError = null) }
+        if (view.pendingQuestion == null && !sessionStreams.containsKey(key) && automaticSessions.remove(sessionIdFromKey(key).orEmpty())) {
+            syncJobs.remove(key)?.cancel()
+            startMessage(key, queuedMessage)
+            return true
+        }
         if (view.compacting || syncJobs[key]?.isActive == true || view.running || view.queuedMessages.isNotEmpty()) {
             updateConversation(key) {
                 it.copy(queuedMessages = it.queuedMessages + queuedMessage, streamError = null)
@@ -2411,6 +2517,7 @@ class AgentViewModel(
     /** 回前台时对齐服务端与挂起提问，并启动在线态前台健康心跳。 */
     fun onForeground() {
         isForeground = true
+        startSubagentSync()
         onAppResumed()
         if (!hasTargetConfigured()) return
         if (_uiState.value.connectionState == TukaConnectionState.ONLINE) {
@@ -2428,6 +2535,7 @@ class AgentViewModel(
     /** 切出 AI 助手页或应用退后台时停止前台健康心跳，避免无谓耗电。 */
     fun onBackground() {
         isForeground = false
+        subagentSyncJob?.cancel()
         onlineHeartbeatJob?.cancel()
         onlineHeartbeatJob = null
         networkRecheckJob?.cancel()
@@ -2778,7 +2886,7 @@ class AgentViewModel(
      * 补拉一次持久会话详情完成对账；不干扰本端 SSE 正常结束流程。
      */
     private fun refreshSettledExternalRun(sessionId: String, source: String) {
-        if (source != "feishu" && source != "weixin" && source != "schedule" && source != "manual_compaction") return
+        if (source != "feishu" && source != "weixin" && source != "schedule" && source != "manual_compaction" && source != "async_task") return
         refreshIdleUpdatedSession(sessionId)
     }
 

@@ -8189,7 +8189,7 @@ dependencies = [
 
 [[package]]
 name = "tuka-desktop"
-version = "0.1.45"
+version = "0.1.46"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -8229,6 +8229,7 @@ dependencies = [
  "sha2 0.10.9",
  "smallvec",
  "system-configuration",
+ "tempfile",
  "tokio",
  "tokio-tungstenite",
  "tracing",

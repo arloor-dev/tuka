@@ -16,6 +16,7 @@ fn replay_workbench_events(vm: &mut crate::state::session_vm::SessionViewModel) 
         &serde_json::from_value(json!({
             "id":"workbench","author":"assistant","invocationId":"workbench","parts":[
                 {"type":"tool_call","name":"browser_agent","callId":"browser","args":{}},
+                {"type":"tool_call","name":"computer_agent","callId":"computer","args":{}},
                 {"type":"tool_call","name":"write_artifact","callId":"plan",
                     "args":{"title":"Test plan","content":"# Test plan"}},
                 {"type":"tool_result","name":"write_artifact","callId":"plan",
@@ -479,6 +480,22 @@ impl TukaApp {
                     "browser".into(),
                     cx,
                 );
+                let agent_id = self.right_wb.active_tab().unwrap().id.clone();
+                self.open_context_workbench_tab(cx);
+                self.open_subagent_workbench_tab(
+                    "A1".into(),
+                    "workbench".into(),
+                    "computer".into(),
+                    cx,
+                );
+                let tab = self.right_wb.active_tab().unwrap();
+                assert_eq!(tab.id, agent_id);
+                assert_eq!(tab.title, "桌面控制子代理");
+                assert!(matches!(
+                    &tab.kind,
+                    WorkbenchTabKind::Subagent { call_id, is_browser: false, .. }
+                        if call_id == "computer"
+                ));
                 self.show_terminal(None, true, w, cx);
                 self.right_wb.width_ratio = Some(0.42);
                 let dir = home().join("C");

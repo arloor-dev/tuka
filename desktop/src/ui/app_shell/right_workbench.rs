@@ -30,6 +30,17 @@ pub(super) enum WorkbenchTabKind {
         call_id: String,
         is_browser: bool,
     },
+    ShellTask {
+        session_id: String,
+        invocation_id: String,
+        call_id: String,
+    },
+    AsyncTasks,
+    AsyncTask {
+        session_id: String,
+        task_id: String,
+        preview: bool,
+    },
     GitChanges,
     GitDiff {
         repo_root: String,
@@ -40,11 +51,33 @@ pub(super) enum WorkbenchTabKind {
 }
 
 impl WorkbenchTabKind {
+    fn shell_promotion(&self, vm: &SessionViewModel) -> Option<(String, String, String)> {
+        let Self::ShellTask {
+            session_id,
+            invocation_id,
+            call_id,
+        } = self
+        else {
+            return None;
+        };
+        if session_id != &vm.session_id {
+            return None;
+        }
+        let call = vm.tool_call(invocation_id, call_id)?;
+        Some((
+            invocation_id.clone(),
+            call_id.clone(),
+            call.background_task_id()?.to_owned(),
+        ))
+    }
+
     // A subagent can outlive its conversation tab. Both need the same replay.
     fn chat_source(&self) -> Option<&str> {
         match self {
             Self::SideChat { key } => Some(key),
-            Self::Subagent { session_id, .. } => Some(session_id),
+            Self::Subagent { session_id, .. }
+            | Self::ShellTask { session_id, .. }
+            | Self::AsyncTask { session_id, .. } => Some(session_id),
             _ => None,
         }
     }
@@ -65,6 +98,17 @@ impl WorkbenchTab {
             kind: WorkbenchTabKind::Terminal { session_id },
         }
     }
+}
+
+fn format_async_task_tab_title(tool: Option<&str>, task_id: &str) -> String {
+    let short_id = task_id.get(..6).unwrap_or(task_id);
+    let prefix = match tool {
+        Some("shell" | "bash" | "bash_session") => "后台命令",
+        Some("browser_agent") => "后台浏览器",
+        Some("computer_agent") => "后台桌面",
+        _ => "后台任务",
+    };
+    format!("{prefix} #{short_id}")
 }
 
 fn merge_terminal_tabs(
@@ -285,7 +329,8 @@ impl SideChatTabState {
         }
     }
 
-    fn apply_replay(&mut self, vm: SessionViewModel) {
+    fn apply_replay(&mut self, mut vm: SessionViewModel) {
+        vm.merge_subagent_task_updates_from(&self.vm);
         self.timeline_plan_cache.invalidate_replay();
         self.vm = vm;
         self.pending_user_message = None;
@@ -397,6 +442,8 @@ fn is_session_scoped_tab(kind: &WorkbenchTabKind) -> bool {
         WorkbenchTabKind::SideChat { .. }
             | WorkbenchTabKind::PlanArtifact { .. }
             | WorkbenchTabKind::Subagent { .. }
+            | WorkbenchTabKind::ShellTask { .. }
+            | WorkbenchTabKind::AsyncTask { .. }
     )
 }
 
@@ -475,6 +522,8 @@ where
                 WorkbenchTabKind::NewTab
                     | WorkbenchTabKind::SideChat { .. }
                     | WorkbenchTabKind::Subagent { .. }
+                    | WorkbenchTabKind::ShellTask { .. }
+                    | WorkbenchTabKind::AsyncTask { .. }
                     | WorkbenchTabKind::PlanArtifact { .. }
             )
         });
@@ -487,7 +536,9 @@ where
             let mut open_notes = HashSet::new();
             for tab in state.tabs.iter() {
                 let belongs_to_prev = match &tab.kind {
-                    WorkbenchTabKind::Subagent { session_id, .. } => {
+                    WorkbenchTabKind::Subagent { session_id, .. }
+                    | WorkbenchTabKind::ShellTask { session_id, .. }
+                    | WorkbenchTabKind::AsyncTask { session_id, .. } => {
                         session_id == prev_sid || side_chat_belongs_to(session_id, prev_sid)
                     }
                     WorkbenchTabKind::PlanArtifact { .. } => true,
@@ -528,7 +579,9 @@ where
         }
 
         state.tabs.retain(|t| match &t.kind {
-            WorkbenchTabKind::Subagent { session_id, .. } => {
+            WorkbenchTabKind::Subagent { session_id, .. }
+            | WorkbenchTabKind::ShellTask { session_id, .. }
+            | WorkbenchTabKind::AsyncTask { session_id, .. } => {
                 session_id == active_sid || side_chat_belongs_to(session_id, active_sid)
             }
             WorkbenchTabKind::PlanArtifact { .. } => false,
@@ -561,7 +614,9 @@ where
                             .restored_plans
                             .push((key.clone(), parked.open_notes.contains(key)));
                     }
-                    WorkbenchTabKind::Subagent { session_id, .. } => {
+                    WorkbenchTabKind::Subagent { session_id, .. }
+                    | WorkbenchTabKind::ShellTask { session_id, .. }
+                    | WorkbenchTabKind::AsyncTask { session_id, .. } => {
                         if session_id != active_sid
                             && !side_chat_belongs_to(session_id, active_sid)
                         {
@@ -675,6 +730,71 @@ fn rekey_side_chat_in_maps(
     }
 }
 
+fn promote_shell_tab_in_tabs(
+    tabs: &mut Vec<WorkbenchTab>,
+    active_tab_id: &mut Option<String>,
+    session_id: &str,
+    invocation_id: &str,
+    call_id: &str,
+    task_id: &str,
+    title: String,
+) -> bool {
+    let Some(shell_idx) = tabs.iter().position(|t| {
+        matches!(
+            &t.kind,
+            WorkbenchTabKind::ShellTask {
+                session_id: s,
+                invocation_id: inv,
+                call_id: c,
+            } if s == session_id && inv == invocation_id && c == call_id
+        )
+    }) else {
+        return false;
+    };
+    let shell_tab_id = tabs[shell_idx].id.clone();
+    let was_active = active_tab_id.as_deref() == Some(shell_tab_id.as_str());
+
+    if let Some(existing_id) = tabs.iter().find_map(|t| match &t.kind {
+        WorkbenchTabKind::AsyncTask {
+            session_id: s,
+            task_id: tid,
+            ..
+        } if s == session_id && tid == task_id => Some(t.id.clone()),
+        _ => None,
+    }) {
+        tabs.remove(shell_idx);
+        if was_active {
+            *active_tab_id = Some(existing_id);
+        }
+        return true;
+    }
+
+    // An automatic promotion must never change the task under the user's cursor.
+    let preview = tabs.iter().position(|t| {
+        matches!(&t.kind, WorkbenchTabKind::AsyncTask { preview: true, session_id: s, .. } if s == session_id)
+    });
+    if was_active && let Some(preview_idx) = preview {
+        let preview_id = tabs[preview_idx].id.clone();
+        tabs[preview_idx].title = title;
+        tabs[preview_idx].kind = WorkbenchTabKind::AsyncTask {
+            session_id: session_id.to_string(),
+            task_id: task_id.to_string(),
+            preview: true,
+        };
+        tabs.remove(shell_idx);
+        *active_tab_id = Some(preview_id);
+        return true;
+    }
+
+    tabs[shell_idx].title = title;
+    tabs[shell_idx].kind = WorkbenchTabKind::AsyncTask {
+        session_id: session_id.to_string(),
+        task_id: task_id.to_string(),
+        preview: preview.is_none(),
+    };
+    true
+}
+
 fn purge_side_chat_in_parked(
     parked_sessions: &mut HashMap<String, ParkedSessionTabs>,
     side_chat_id: &str,
@@ -688,7 +808,10 @@ fn purge_side_chat_in_parked(
                 WorkbenchTabKind::SideChat { key } if key == side_chat_id
             ) || matches!(
                 &t.kind,
-                WorkbenchTabKind::Subagent { session_id, .. } if session_id == side_chat_id
+                WorkbenchTabKind::Subagent { session_id, .. }
+                    | WorkbenchTabKind::ShellTask { session_id, .. }
+                    | WorkbenchTabKind::AsyncTask { session_id, .. }
+                    if session_id == side_chat_id
             );
             if drop {
                 removed_ids.insert(t.id.clone());
@@ -741,6 +864,7 @@ pub(super) struct RightWorkbench {
     pub(super) markdown_tabs: HashMap<String, MarkdownTabState>,
     pub(super) plan_tabs: HashMap<String, PlanTabState>,
     pub(super) diff_cache: HashMap<(String, String), DiffTabCache>,
+    pub(super) shell_inspector: async_cards::ShellTaskInspectorState,
     pub(super) new_tab_search: Entity<TextareaState>,
     pub(super) quick_files: Vec<WorkspaceFileEntry>,
     pub(super) quick_files_query: String,
@@ -788,6 +912,7 @@ impl RightWorkbench {
             markdown_tabs: HashMap::new(),
             plan_tabs: HashMap::new(),
             diff_cache: HashMap::new(),
+            shell_inspector: async_cards::ShellTaskInspectorState::default(),
             new_tab_search,
             quick_files: Vec::new(),
             quick_files_query: String::new(),
@@ -826,6 +951,20 @@ impl RightWorkbench {
         }
     }
 
+    pub(super) fn active_shell_task_target(&self) -> Option<(String, String, String)> {
+        if !self.workbench_open {
+            return None;
+        }
+        match &self.active_tab()?.kind {
+            WorkbenchTabKind::ShellTask {
+                session_id,
+                invocation_id,
+                call_id,
+            } => Some((session_id.clone(), invocation_id.clone(), call_id.clone())),
+            _ => None,
+        }
+    }
+
     pub(super) fn active_side_chat_key(&self) -> Option<String> {
         match &self.active_tab()?.kind {
             WorkbenchTabKind::SideChat { key } => Some(key.clone()),
@@ -842,7 +981,13 @@ impl RightWorkbench {
         self.side_chat_tabs.remove(side_chat_id);
         let matches_side_chat = |kind: &WorkbenchTabKind| {
             matches!(kind, WorkbenchTabKind::SideChat { key } if key == side_chat_id)
-                || matches!(kind, WorkbenchTabKind::Subagent { session_id, .. } if session_id == side_chat_id)
+                || matches!(
+                    kind,
+                    WorkbenchTabKind::Subagent { session_id, .. }
+                        | WorkbenchTabKind::ShellTask { session_id, .. }
+                        | WorkbenchTabKind::AsyncTask { session_id, .. }
+                        if session_id == side_chat_id
+                )
         };
         let removed_active_tab = self
             .active_tab()
@@ -888,6 +1033,12 @@ impl RightWorkbench {
         let removed_active_tab = self.active_tab().is_some_and(|t| match &t.kind {
             WorkbenchTabKind::Subagent {
                 session_id: sid, ..
+            }
+            | WorkbenchTabKind::ShellTask {
+                session_id: sid, ..
+            }
+            | WorkbenchTabKind::AsyncTask {
+                session_id: sid, ..
             } => sid == session_id || removed_side_chat_ids.contains(sid),
             WorkbenchTabKind::PlanArtifact { .. } => is_current,
             WorkbenchTabKind::SideChat { key } => !self.side_chat_tabs.contains_key(key),
@@ -896,6 +1047,12 @@ impl RightWorkbench {
         let before = self.tabs.len();
         self.tabs.retain(|t| match &t.kind {
             WorkbenchTabKind::Subagent {
+                session_id: sid, ..
+            }
+            | WorkbenchTabKind::ShellTask {
+                session_id: sid, ..
+            }
+            | WorkbenchTabKind::AsyncTask {
                 session_id: sid, ..
             } => sid != session_id && !removed_side_chat_ids.contains(sid),
             WorkbenchTabKind::PlanArtifact { .. } => !is_current,
@@ -1186,6 +1343,9 @@ impl TukaApp {
             }
             self.refresh_git_status(cx);
             self.refresh_side_chats(cx);
+            if let Some(cards) = self.task_cards.clone() {
+                cards.update(cx, |c, cx| c.refresh(cx));
+            }
         } else if !self.right_wb.workbench_open {
             self.right_wb.focus_pending = false;
             self.restore_focus_after_inspector_hide(window, cx);
@@ -1204,6 +1364,8 @@ impl TukaApp {
             self.right_wb.overview_open = false;
             self.right_wb.clear_selection_tracker();
             self.terminal.detach(cx);
+            self.sync_inspected_async_task(cx);
+            self.sync_inspected_shell_task(cx);
             self.sync_inspector_visible_compat();
             self.restore_focus_after_inspector_hide(window, cx);
         } else {
@@ -1228,6 +1390,8 @@ impl TukaApp {
                     }
                 }
             }
+            self.sync_inspected_async_task(cx);
+            self.sync_inspected_shell_task(cx);
             self.refresh_git_status(cx);
         }
         cx.notify();
@@ -1247,6 +1411,8 @@ impl TukaApp {
         self.selected_agent = None;
         self.diff_fullscreen = false;
         self.terminal.detach(cx);
+        self.sync_inspected_async_task(cx);
+        self.sync_inspected_shell_task(cx);
         self.sync_inspector_visible_compat();
         true
     }
@@ -1365,11 +1531,20 @@ impl TukaApp {
                 self.refresh_git_status(cx);
                 self.right_wb.focus_handle.focus(window, cx);
             }
+            WorkbenchTabKind::AsyncTasks => {
+                self.terminal.detach(cx);
+                if let Some(cards) = self.async_cards(cx) {
+                    cards.update(cx, |c, cx| c.refresh(cx));
+                }
+                self.right_wb.focus_handle.focus(window, cx);
+            }
             _ => {
                 self.terminal.detach(cx);
                 self.right_wb.focus_handle.focus(window, cx);
             }
         }
+        self.sync_inspected_async_task(cx);
+        self.sync_inspected_shell_task(cx);
         cx.notify();
     }
 
@@ -1475,6 +1650,9 @@ impl TukaApp {
                     self.selected_agent = None;
                 }
             }
+            WorkbenchTabKind::ShellTask { .. } => {
+                self.right_wb.shell_inspector.clear();
+            }
             _ => {}
         }
         if self.right_wb.tabs.is_empty() {
@@ -1484,6 +1662,8 @@ impl TukaApp {
             self.right_wb.overview_open = false;
             self.right_wb.clear_selection_tracker();
             self.terminal.detach(cx);
+            self.sync_inspected_async_task(cx);
+            self.sync_inspected_shell_task(cx);
             self.sync_inspector_visible_compat();
             self.restore_focus_after_inspector_hide(window, cx);
         } else if self.right_wb.active_tab_id.as_deref() == Some(&removed.id) {
@@ -1492,6 +1672,8 @@ impl TukaApp {
             self.select_workbench_tab(&next_id, window, cx);
             return;
         }
+        self.sync_inspected_async_task(cx);
+        self.sync_inspected_shell_task(cx);
         cx.notify();
     }
 
@@ -2177,37 +2359,544 @@ impl TukaApp {
         } else {
             "桌面控制子代理"
         };
-        let target = (session_id.clone(), invocation_id.clone(), call_id.clone());
-        self.selected_agent = Some(target);
+        self.selected_agent = Some((session_id.clone(), invocation_id.clone(), call_id.clone()));
+        let kind = WorkbenchTabKind::Subagent {
+            session_id,
+            invocation_id,
+            call_id,
+            is_browser,
+        };
+        if let Some(tab) = self
+            .right_wb
+            .tabs
+            .iter_mut()
+            .find(|t| matches!(t.kind, WorkbenchTabKind::Subagent { .. }))
+        {
+            tab.title = label.to_string();
+            tab.kind = kind;
+            self.right_wb.active_tab_id = Some(tab.id.clone());
+            self.ensure_workbench_responsive();
+            self.scroll_active_workbench_tab_into_view();
+        } else {
+            let id = self.right_wb.alloc_tab_id("agent");
+            self.insert_or_replace_new_tab(WorkbenchTab {
+                id,
+                title: label.to_string(),
+                kind,
+            });
+        }
+        cx.notify();
+    }
 
+    fn shell_task_is_background(
+        &self,
+        session_id: &str,
+        invocation_id: &str,
+        call_id: &str,
+    ) -> bool {
+        self.chat_vm(session_id)
+            .and_then(|vm| vm.tool_call(invocation_id, call_id))
+            .and_then(|tc| tc.args.as_ref()?.get("background")?.as_bool())
+            == Some(true)
+    }
+
+    fn shell_task_tab_title(
+        &self,
+        session_id: &str,
+        invocation_id: &str,
+        call_id: &str,
+    ) -> &'static str {
+        if self.shell_task_is_background(session_id, invocation_id, call_id) {
+            "后台命令"
+        } else {
+            "前台命令"
+        }
+    }
+
+    pub(super) fn open_shell_workbench_tab(
+        &mut self,
+        session_id: String,
+        invocation_id: String,
+        call_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(task_id) = self
+            .chat_vm(&session_id)
+            .and_then(|vm| vm.tool_call(&invocation_id, &call_id))
+            .and_then(|tc| tc.background_task_id().map(str::to_owned))
+        {
+            self.promote_shell_tab_to_async(&session_id, &invocation_id, &call_id, &task_id, cx);
+            self.open_async_task_workbench_tab(session_id, task_id, cx);
+            return;
+        }
+        let title = self
+            .shell_task_tab_title(&session_id, &invocation_id, &call_id)
+            .to_string();
+        let kind = WorkbenchTabKind::ShellTask {
+            session_id,
+            invocation_id,
+            call_id,
+        };
+        if let Some(tab) = self
+            .right_wb
+            .tabs
+            .iter_mut()
+            .find(|t| matches!(t.kind, WorkbenchTabKind::ShellTask { .. }))
+        {
+            tab.title = title;
+            tab.kind = kind;
+            self.right_wb.active_tab_id = Some(tab.id.clone());
+            self.ensure_workbench_responsive();
+            self.scroll_active_workbench_tab_into_view();
+        } else {
+            let id = self.right_wb.alloc_tab_id("shell");
+            self.insert_or_replace_new_tab(WorkbenchTab {
+                id,
+                title,
+                kind,
+            });
+        }
+        self.sync_inspected_async_task(cx);
+        self.sync_inspected_shell_task(cx);
+        cx.notify();
+    }
+
+    pub(super) fn active_shell_call_for(&self, sid: &str, cx: &App) -> Option<(String, String)> {
+        if !self.right_wb.workbench_open {
+            return None;
+        }
+        match self.right_wb.active_tab().map(|t| &t.kind) {
+            Some(WorkbenchTabKind::ShellTask {
+                session_id,
+                invocation_id,
+                call_id,
+            }) if session_id == sid => Some((invocation_id.clone(), call_id.clone())),
+            Some(WorkbenchTabKind::AsyncTask {
+                session_id,
+                task_id,
+                ..
+            }) if session_id == sid => self
+                .async_task_view(session_id, task_id, cx)
+                .map(|r| (r.invocation_id, r.call_id)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn promote_shell_tab_to_async(
+        &mut self,
+        session_id: &str,
+        invocation_id: &str,
+        call_id: &str,
+        task_id: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if task_id.trim().is_empty() || self.chat_vm(session_id).is_none() {
+            return false;
+        }
+        let title = self.async_task_tab_title(session_id, task_id, cx);
+        let promoted_active = promote_shell_tab_in_tabs(
+            &mut self.right_wb.tabs,
+            &mut self.right_wb.active_tab_id,
+            session_id,
+            invocation_id,
+            call_id,
+            task_id,
+            title.clone(),
+        );
+        let mut promoted_parked = false;
+        if let Some(parked) = self.right_wb.parked_sessions.get_mut(&self.current_vm.session_id) {
+            promoted_parked = promote_shell_tab_in_tabs(
+                &mut parked.tabs,
+                &mut parked.active_tab_id,
+                session_id,
+                invocation_id,
+                call_id,
+                task_id,
+                title,
+            );
+        }
+        if promoted_active {
+            self.right_wb.shell_inspector.clear();
+            self.scroll_active_workbench_tab_into_view();
+            self.sync_inspected_async_task(cx);
+            if self.active_async_task_id_for(session_id).as_deref() == Some(task_id)
+                && let Some(cards) = self.async_cards_for(session_id, cx)
+            {
+                cards.update(cx, |c, cx| c.refresh(cx));
+            }
+            cx.notify();
+        }
+        promoted_active || promoted_parked
+    }
+
+    pub(super) fn sync_promoted_shell_tab_from_vm(&mut self, sid: &str, cx: &mut Context<Self>) {
+        if let Some(vm) = self.chat_vm(sid)
+            && let Some((inv, call, task)) = self
+                .right_wb
+                .tabs
+                .iter()
+                .find_map(|t| t.kind.shell_promotion(vm))
+        {
+            self.promote_shell_tab_to_async(sid, &inv, &call, &task, cx);
+        }
+    }
+
+    // ==================== Async Background Task Tab ====================
+
+    pub(super) fn background_task_brief_map(
+        &self,
+        sid: &str,
+        cx: &App,
+    ) -> HashMap<String, crate::state::session_vm::BackgroundTaskBrief> {
+        let mut map = self
+            .chat_vm(sid)
+            .map(SessionViewModel::background_task_briefs)
+            .unwrap_or_default();
+        if let Some(cards) = self.cards_for_session(sid, cx).map(|e| e.read(cx)) {
+            for row in &cards.rows {
+                let fallback_title = if !row.command.trim().is_empty() {
+                    crate::ui::chat_view::clean_shell_preview(&row.command)
+                        .lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty())
+                        .unwrap_or("")
+                        .chars()
+                        .take(120)
+                        .collect::<String>()
+                } else if !row.action.trim().is_empty() {
+                    row.action.trim().chars().take(120).collect::<String>()
+                } else if !row.summary.trim().is_empty() {
+                    row.summary
+                        .lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty())
+                        .unwrap_or("")
+                        .chars()
+                        .take(120)
+                        .collect::<String>()
+                } else {
+                    String::new()
+                };
+                map.entry(row.task_id.clone())
+                    .and_modify(|brief| {
+                        if brief.tool.is_empty() {
+                            brief.tool = row.tool.clone();
+                        }
+                        if brief.title.is_empty() {
+                            brief.title = fallback_title.clone();
+                        }
+                    })
+                    .or_insert_with(|| crate::state::session_vm::BackgroundTaskBrief {
+                        tool: row.tool.clone(),
+                        title: fallback_title,
+                    });
+            }
+        }
+        map
+    }
+
+    pub(super) fn open_background_task_workbench_tab(
+        &mut self,
+        session_id: String,
+        task_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if task_id.trim().is_empty() {
+            return;
+        }
+        if let Some((tool_name, inv, call)) = self
+            .chat_vm(&session_id)
+            .and_then(|vm| vm.tool_call_by_background_task_id(&task_id))
+            .map(|tc| (tc.name.clone(), tc.invocation_id.clone(), tc.call_id.clone()))
+        {
+            if matches!(tool_name.as_str(), "browser_agent" | "computer_agent") {
+                return;
+            }
+            if matches!(tool_name.as_str(), "shell" | "bash" | "bash_session") {
+                self.open_shell_workbench_tab(session_id, inv, call, cx);
+                return;
+            }
+        }
+        if let Some(row) = self.async_task_view(&session_id, &task_id, cx)
+            && matches!(row.tool.as_str(), "browser_agent" | "computer_agent")
+        {
+            return;
+        }
+        self.open_async_task_workbench_tab(session_id, task_id, cx);
+    }
+
+    pub(super) fn is_async_tasks_tab_active(&self) -> bool {
+        self.right_wb.workbench_open
+            && matches!(
+                self.right_wb.active_tab().map(|t| &t.kind),
+                Some(WorkbenchTabKind::AsyncTasks)
+            )
+    }
+
+    pub(super) fn active_async_task_id_for(&self, sid: &str) -> Option<String> {
+        if !self.right_wb.workbench_open {
+            return None;
+        }
+        match self.right_wb.active_tab().map(|t| &t.kind) {
+            Some(WorkbenchTabKind::AsyncTask {
+                session_id,
+                task_id,
+                ..
+            }) if session_id == sid => Some(task_id.clone()),
+            _ => None,
+        }
+    }
+
+    fn async_task_tab_title(&self, session_id: &str, task_id: &str, cx: &App) -> String {
+        let tool = self
+            .async_task_view(session_id, task_id, cx)
+            .map(|r| r.tool);
+        format_async_task_tab_title(tool.as_deref(), task_id)
+    }
+
+    pub(super) fn open_async_tasks_tab(&mut self, cx: &mut Context<Self>) {
+        if let Some(existing) = self
+            .right_wb
+            .tabs
+            .iter()
+            .find(|t| matches!(t.kind, WorkbenchTabKind::AsyncTasks))
+        {
+            let id = existing.id.clone();
+            self.ensure_workbench_responsive();
+            self.right_wb.active_tab_id = Some(id);
+            self.scroll_active_workbench_tab_into_view();
+            self.sync_inspected_async_task(cx);
+            if let Some(cards) = self.async_cards(cx) {
+                cards.update(cx, |c, cx| c.refresh(cx));
+            }
+            cx.notify();
+            return;
+        }
+        let tab_id = self.right_wb.alloc_tab_id("tasks");
+        self.insert_or_replace_new_tab(WorkbenchTab {
+            id: tab_id,
+            title: "后台任务".to_string(),
+            kind: WorkbenchTabKind::AsyncTasks,
+        });
+        self.sync_inspected_async_task(cx);
+        if let Some(cards) = self.async_cards(cx) {
+            cards.update(cx, |c, cx| c.refresh(cx));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn open_async_task_from_list_tab(
+        &mut self,
+        tab_id: &str,
+        session_id: String,
+        task_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if task_id.trim().is_empty() {
+            return;
+        }
+        let title = self.async_task_tab_title(&session_id, &task_id, cx);
+
+        // Reuse an already-open tab for the exact same background task.
         if let Some(existing) = self.right_wb.tabs.iter().find(|t| {
             matches!(
                 &t.kind,
-                WorkbenchTabKind::Subagent {
+                WorkbenchTabKind::AsyncTask {
                     session_id: s,
-                    invocation_id: i,
-                    call_id: c,
+                    task_id: tid,
                     ..
-                } if s == &session_id && i == &invocation_id && c == &call_id
+                } if s == &session_id && tid == &task_id
             )
         }) {
             let id = existing.id.clone();
             self.ensure_workbench_responsive();
             self.right_wb.active_tab_id = Some(id);
+            self.scroll_active_workbench_tab_into_view();
+            self.sync_inspected_async_task(cx);
             cx.notify();
             return;
         }
-        let tab_id = self.right_wb.alloc_tab_id("agent");
+
+        // Drill down in-place inside the AsyncTasks list tab.
+        if let Some(tab) = self.right_wb.tabs.iter_mut().find(|t| {
+            t.id == tab_id && matches!(t.kind, WorkbenchTabKind::AsyncTasks)
+        }) {
+            tab.title = title;
+            tab.kind = WorkbenchTabKind::AsyncTask {
+                session_id,
+                task_id,
+                preview: true,
+            };
+            let id = tab.id.clone();
+            self.ensure_workbench_responsive();
+            self.right_wb.active_tab_id = Some(id);
+            self.scroll_active_workbench_tab_into_view();
+            self.sync_inspected_async_task(cx);
+            cx.notify();
+            return;
+        }
+
+        self.open_async_task_workbench_tab(session_id, task_id, cx);
+    }
+
+    pub(super) fn return_to_async_tasks_list(
+        &mut self,
+        tab_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.right_wb.tabs.iter().any(|t| {
+            t.id == tab_id && matches!(&t.kind, WorkbenchTabKind::AsyncTask { session_id, .. }
+                if session_id != &self.current_vm.session_id)
+        }) {
+            self.close_workbench_tab(tab_id, window, cx);
+            return;
+        }
+        let is_preview = self.right_wb.tabs.iter().any(|t| {
+            t.id == tab_id && matches!(t.kind, WorkbenchTabKind::AsyncTask { preview: true, .. })
+        });
+        if is_preview {
+            if let Some(existing) = self
+                .right_wb
+                .tabs
+                .iter()
+                .find(|t| t.id != tab_id && matches!(t.kind, WorkbenchTabKind::AsyncTasks))
+            {
+                let existing_id = existing.id.clone();
+                self.ensure_workbench_responsive();
+                self.right_wb.active_tab_id = Some(existing_id);
+                self.scroll_active_workbench_tab_into_view();
+                self.sync_inspected_async_task(cx);
+                if let Some(cards) = self.async_cards(cx) {
+                    cards.update(cx, |c, cx| c.refresh(cx));
+                }
+                cx.notify();
+                return;
+            }
+            if let Some(tab) = self.right_wb.tabs.iter_mut().find(|t| t.id == tab_id) {
+                tab.title = "后台任务".to_string();
+                tab.kind = WorkbenchTabKind::AsyncTasks;
+                let id = tab.id.clone();
+                self.ensure_workbench_responsive();
+                self.right_wb.active_tab_id = Some(id);
+                self.scroll_active_workbench_tab_into_view();
+                self.sync_inspected_async_task(cx);
+                if let Some(cards) = self.async_cards(cx) {
+                    cards.update(cx, |c, cx| c.refresh(cx));
+                }
+                cx.notify();
+                return;
+            }
+        }
+        self.open_async_tasks_tab(cx);
+    }
+
+    pub(super) fn navigate_async_task_in_tab(
+        &mut self,
+        tab_id: &str,
+        session_id: String,
+        task_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if task_id.trim().is_empty() {
+            return;
+        }
+        if let Some(existing) = self.right_wb.tabs.iter().find(|t| {
+            t.id != tab_id
+                && matches!(
+                    &t.kind,
+                    WorkbenchTabKind::AsyncTask {
+                        session_id: s,
+                        task_id: tid,
+                        ..
+                    } if s == &session_id && tid == &task_id
+                )
+        }) {
+            let id = existing.id.clone();
+            self.ensure_workbench_responsive();
+            self.right_wb.active_tab_id = Some(id);
+            self.scroll_active_workbench_tab_into_view();
+            self.sync_inspected_async_task(cx);
+            cx.notify();
+            return;
+        }
+        let title = self.async_task_tab_title(&session_id, &task_id, cx);
+        if let Some(tab) = self.right_wb.tabs.iter_mut().find(|t| t.id == tab_id) {
+            let preview = matches!(
+                tab.kind,
+                WorkbenchTabKind::AsyncTask { preview: true, .. } | WorkbenchTabKind::AsyncTasks
+            );
+            tab.title = title;
+            tab.kind = WorkbenchTabKind::AsyncTask {
+                session_id,
+                task_id,
+                preview,
+            };
+            let id = tab.id.clone();
+            self.ensure_workbench_responsive();
+            self.right_wb.active_tab_id = Some(id);
+            self.scroll_active_workbench_tab_into_view();
+            self.sync_inspected_async_task(cx);
+            cx.notify();
+            return;
+        }
+        self.open_async_task_workbench_tab(session_id, task_id, cx);
+    }
+
+    pub(super) fn open_async_task_workbench_tab(
+        &mut self,
+        session_id: String,
+        task_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(existing) = self.right_wb.tabs.iter().find(|t| {
+            matches!(
+                &t.kind,
+                WorkbenchTabKind::AsyncTask {
+                    session_id: s,
+                    task_id: tid,
+                    ..
+                } if s == &session_id && tid == &task_id
+            )
+        }) {
+            let id = existing.id.clone();
+            self.ensure_workbench_responsive();
+            self.right_wb.active_tab_id = Some(id);
+            self.scroll_active_workbench_tab_into_view();
+            self.sync_inspected_async_task(cx);
+            cx.notify();
+            return;
+        }
+        let title = self.async_task_tab_title(&session_id, &task_id, cx);
+        // Reuse single preview task tab on click to prevent tab explosion.
+        if let Some(preview_tab) = self.right_wb.tabs.iter_mut().find(|t| {
+            matches!(&t.kind, WorkbenchTabKind::AsyncTask { preview: true, session_id: s, .. } if s == &session_id)
+        }) {
+            preview_tab.title = title;
+            preview_tab.kind = WorkbenchTabKind::AsyncTask {
+                session_id,
+                task_id,
+                preview: true,
+            };
+            let id = preview_tab.id.clone();
+            self.ensure_workbench_responsive();
+            self.right_wb.active_tab_id = Some(id);
+            self.scroll_active_workbench_tab_into_view();
+            self.sync_inspected_async_task(cx);
+            cx.notify();
+            return;
+        }
+        let tab_id = self.right_wb.alloc_tab_id("async");
         self.insert_or_replace_new_tab(WorkbenchTab {
             id: tab_id,
-            title: label.to_string(),
-            kind: WorkbenchTabKind::Subagent {
+            title,
+            kind: WorkbenchTabKind::AsyncTask {
                 session_id,
-                invocation_id,
-                call_id,
-                is_browser,
+                task_id,
+                preview: true,
             },
         });
+        self.sync_inspected_async_task(cx);
         cx.notify();
     }
 
@@ -2390,9 +3079,10 @@ impl TukaApp {
                 },
                 generation: 0,
             },
+            // Cache live updates even while the initial replay is in flight.
+            vm: SessionViewModel::new(draft.session_id.as_deref().unwrap_or_default()),
             session_id: draft.session_id,
             fork_turn_count: draft.fork_turn_count,
-            vm: SessionViewModel::default(),
             timeline_plan_cache: TimelinePlanCache::default(),
             expanded_thinking: HashSet::new(),
             expanded_tools: HashSet::new(),
@@ -2621,6 +3311,7 @@ impl TukaApp {
                             .filter(|e| !e.message.trim().is_empty())
                             .map(|e| e.message);
                         st.apply_replay(vm);
+                        this.sync_promoted_shell_tab_from_vm(&sid, cx);
                         if this.pending_questions.get(&sid).map(|p| &p.request_id)
                             == initial_question.as_ref()
                         {
@@ -2883,6 +3574,7 @@ impl TukaApp {
                         for text in perm_texts {
                             this.maybe_prompt_macos_permissions_for_text(&text, cx);
                         }
+                        this.sync_promoted_shell_tab_from_vm(&state_key, cx);
                         cx.notify();
                         keep
                     })
@@ -3195,6 +3887,7 @@ impl TukaApp {
         {
             self.refresh_quick_files("", cx);
         }
+        self.sync_inspected_shell_task(cx);
     }
 
     // ==================== Rendering: Top Chrome Dual Controls ====================
@@ -3208,13 +3901,14 @@ impl TukaApp {
 
         let repos = normalized_git_repos(&self.git_status);
         let dirty_files: usize = repos.iter().map(repo_change_count).sum();
-        let badge_count = dirty_files + self.right_wb.side_chats.len();
+        let active_async = self.active_async_task_count(cx);
+        let badge_count = dirty_files + self.right_wb.side_chats.len() + active_async;
 
         let overview_open = self.right_wb.overview_open;
         let overview_tip = if cfg!(target_os = "macos") {
-            "概览：Git 变更与侧边会话 (⌘⌥O)"
+            "概览：后台任务、Git 变更与侧边会话 (⌘⌥O)"
         } else {
-            "概览：Git 变更与侧边会话 (Ctrl+Alt+O)"
+            "概览：后台任务、Git 变更与侧边会话 (Ctrl+Alt+O)"
         };
         let mut overview_btn = h_flex()
             .id("top-toggle-overview")
@@ -3287,6 +3981,7 @@ impl TukaApp {
 
         let wb_open = self.right_wb.workbench_open;
         let has_live_bg = Self::live_terminals(cx)
+            || active_async > 0
             || self.right_wb.side_chat_tabs.values().any(|s| s.vm.running);
         let wb_tip = match (wb_open, cfg!(target_os = "macos")) {
             (true, true) => "收起右侧边栏 (⌘⌥B) · 终端 (⌘J) · 侧边会话 (⌘⌥S)",
@@ -3428,11 +4123,14 @@ impl TukaApp {
                                 Button::new("overview-refresh")
                                     .ghost()
                                     .xsmall()
-                                    .tooltip("刷新 Git 状态与侧边会话")
+                                    .tooltip("刷新后台任务、Git 状态与侧边会话")
                                     .icon(Icon::new(IconName::RefreshCw).xsmall())
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.refresh_git_status(cx);
                                         this.refresh_side_chats(cx);
+                                        if let Some(cards) = this.task_cards.clone() {
+                                            cards.update(cx, |c, cx| c.refresh(cx));
+                                        }
                                     })),
                             )
                             .child(
@@ -3523,12 +4221,18 @@ impl TukaApp {
     }
 
     fn render_overview_sections(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let async_section = self.render_overview_async_tasks_section(cx);
         let theme = cx.theme();
         let repos = normalized_git_repos(&self.git_status);
         let total_added: i32 = repos.iter().map(|r| r.total_added).sum();
         let total_removed: i32 = repos.iter().map(|r| r.total_removed).sum();
 
         let mut root = v_flex().w_full().gap_3p5();
+
+        // -------- Section 0: Background Async Tasks --------
+        if let Some(async_section) = async_section {
+            root = root.child(async_section);
+        }
 
         // -------- Section 1: Git Changes (Multi-repo default expanded) --------
         let mut git_section = v_flex().w_full().gap_1p5().child(
@@ -4263,6 +4967,31 @@ impl TukaApp {
                         IconName::Laptop
                     }
                 }
+                WorkbenchTabKind::ShellTask {
+                    session_id,
+                    invocation_id,
+                    call_id,
+                } => {
+                    if self.shell_task_is_background(session_id, invocation_id, call_id) {
+                        IconName::Clock
+                    } else {
+                        IconName::Terminal
+                    }
+                }
+                WorkbenchTabKind::AsyncTasks => IconName::Clock,
+                WorkbenchTabKind::AsyncTask {
+                    session_id,
+                    task_id,
+                    ..
+                } => match self
+                    .async_task_view(session_id, task_id, cx)
+                    .map(|r| r.tool)
+                    .as_deref()
+                {
+                    Some("browser_agent") => IconName::Globe,
+                    Some("computer_agent") => IconName::Laptop,
+                    _ => IconName::Clock,
+                },
                 WorkbenchTabKind::GitChanges | WorkbenchTabKind::GitDiff { .. } => {
                     IconName::FileDiff
                 }
@@ -4271,6 +5000,7 @@ impl TukaApp {
             let is_preview = matches!(
                 tab.kind,
                 WorkbenchTabKind::GitDiff { preview: true, .. }
+                    | WorkbenchTabKind::AsyncTask { preview: true, .. }
             );
             let live_dot_color: Option<gpui::Hsla> = match &tab.kind {
                 WorkbenchTabKind::Terminal { session_id } => {
@@ -4282,6 +5012,38 @@ impl TukaApp {
                     .get(key)
                     .filter(|s| s.vm.running)
                     .map(|_| success),
+                WorkbenchTabKind::Subagent {
+                    session_id,
+                    invocation_id,
+                    call_id,
+                    ..
+                } => self
+                    .chat_vm(session_id)
+                    .and_then(|vm| {
+                        let tc = vm.tool_call(invocation_id, call_id)?;
+                        let active = tc.active_background_subagent_task_id().is_some()
+                            || (!tc.completed && vm.running);
+                        active.then_some(primary)
+                    }),
+                WorkbenchTabKind::ShellTask {
+                    session_id,
+                    invocation_id,
+                    call_id,
+                } => self.chat_vm(session_id).and_then(|vm| {
+                    let tc = vm.tool_call(invocation_id, call_id)?;
+                    (!tc.completed && vm.running).then_some(primary)
+                }),
+                WorkbenchTabKind::AsyncTasks => {
+                    (self.active_async_task_count(cx) > 0).then_some(primary)
+                }
+                WorkbenchTabKind::AsyncTask {
+                    session_id,
+                    task_id,
+                    ..
+                } => self
+                    .async_task_view(session_id, task_id, cx)
+                    .filter(|r| r.finished_at.is_none())
+                    .map(|_| primary),
                 _ => None,
             };
             let display_title = match &tab.kind {
@@ -4299,11 +5061,81 @@ impl TukaApp {
                         "变更".to_string()
                     }
                 }
+                WorkbenchTabKind::AsyncTasks => {
+                    let active = self.active_async_task_count(cx);
+                    let total = self.total_async_task_count(cx);
+                    if active > 0 {
+                        format!("后台任务 ({active})")
+                    } else if total > 0 {
+                        format!("后台任务 ({total})")
+                    } else {
+                        "后台任务".to_string()
+                    }
+                }
+                WorkbenchTabKind::ShellTask {
+                    session_id,
+                    invocation_id,
+                    call_id,
+                } => self
+                    .shell_task_tab_title(session_id, invocation_id, call_id)
+                    .to_string(),
+                WorkbenchTabKind::AsyncTask {
+                    session_id,
+                    task_id,
+                    ..
+                } => self.async_task_tab_title(session_id, task_id, cx),
                 _ => tab.title.clone(),
             };
             let mut tab_tooltip = match &tab.kind {
                 WorkbenchTabKind::Terminal { session_id } => {
                     self.terminal_session_tooltip(*session_id, cx)
+                }
+                WorkbenchTabKind::ShellTask {
+                    session_id,
+                    invocation_id,
+                    call_id,
+                } => {
+                    let title = self.shell_task_tab_title(session_id, invocation_id, call_id);
+                    let preview = self
+                        .chat_vm(session_id)
+                        .and_then(|vm| vm.tool_call(invocation_id, call_id))
+                        .and_then(|tc| tc.args.as_ref()?.get("command")?.as_str())
+                        .map(|cmd| {
+                            crate::ui::chat_view::clean_shell_preview(cmd)
+                                .chars()
+                                .take(120)
+                                .collect::<String>()
+                        })
+                        .filter(|s| !s.is_empty());
+                    Some(match preview {
+                        Some(p) => format!("{title}\n{p}"),
+                        None => title.to_string(),
+                    })
+                }
+                WorkbenchTabKind::AsyncTask {
+                    session_id,
+                    task_id,
+                    ..
+                } => {
+                    let title = self.async_task_tab_title(session_id, task_id, cx);
+                    let preview = self.async_task_view(session_id, task_id, cx).and_then(|row| {
+                        let (cmd, _) = self.resolve_async_task_command_and_cwd(&row);
+                        let text = if !cmd.is_empty() {
+                            crate::ui::chat_view::clean_shell_preview(&cmd)
+                        } else if !row.action.trim().is_empty() {
+                            row.action.trim()
+                        } else if !row.summary.trim().is_empty() {
+                            row.summary.trim()
+                        } else {
+                            ""
+                        };
+                        let clipped: String = text.chars().take(120).collect();
+                        (!clipped.is_empty()).then_some(clipped)
+                    });
+                    Some(match preview {
+                        Some(p) => format!("{title}\n{p}"),
+                        None => title,
+                    })
                 }
                 _ => None,
             };
@@ -4331,7 +5163,7 @@ impl TukaApp {
                 })
                 .child(
                     div()
-                        .max_w(px(124.))
+                        .max_w(px(136.))
                         .truncate()
                         .text_xs()
                         .font_weight(if is_active {
@@ -4642,6 +5474,17 @@ impl TukaApp {
             } => self
                 .render_subagent_tab_body(&session_id, &invocation_id, &call_id, cx)
                 .into_any_element(),
+            WorkbenchTabKind::ShellTask {
+                session_id,
+                invocation_id,
+                call_id,
+            } => self.render_shell_task_tab_body(&active.id, &session_id, &invocation_id, &call_id, cx),
+            WorkbenchTabKind::AsyncTasks => self.render_workbench_async_tasks_tab(&active.id, cx),
+            WorkbenchTabKind::AsyncTask {
+                session_id,
+                task_id,
+                ..
+            } => self.render_async_task_tab_body(&active.id, &session_id, &task_id, cx),
             WorkbenchTabKind::GitChanges => self
                 .render_workbench_git_changes_tab(&active.id, cx)
                 .into_any_element(),
@@ -4673,6 +5516,8 @@ impl TukaApp {
         let hover_bg = theme.accent.opacity(0.75);
         let repos = normalized_git_repos(&self.git_status);
         let dirty_count: usize = repos.iter().map(repo_change_count).sum();
+        let active_async = self.active_async_task_count(cx);
+        let total_async = self.total_async_task_count(cx);
 
         let quick_card = |id: &'static str,
                           icon: IconName,
@@ -4681,7 +5526,7 @@ impl TukaApp {
             v_flex()
                 .id(id)
                 .flex_1()
-                .min_w(px(76.))
+                .min_w(px(92.))
                 .p_3()
                 .gap_2()
                 .rounded(px(14.))
@@ -4699,12 +5544,14 @@ impl TukaApp {
                                 .text_xs()
                                 .font_semibold()
                                 .text_color(theme.foreground)
+                                .truncate()
                                 .child(title),
                         )
                         .child(
                             div()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
+                                .truncate()
                                 .child(subtitle),
                         ),
                 )
@@ -4839,6 +5686,7 @@ impl TukaApp {
                             )
                             .child(
                                 h_flex()
+                                    .flex_wrap()
                                     .w_full()
                                     .gap_2()
                                     .child(
@@ -4871,6 +5719,23 @@ impl TukaApp {
                                         )
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.open_git_changes_tab(cx);
+                                        })),
+                                    )
+                                    .child(
+                                        quick_card(
+                                            "wb-quick-tasks",
+                                            IconName::Clock,
+                                            "后台任务",
+                                            if active_async > 0 {
+                                                format!("{active_async} 进行中")
+                                            } else if total_async > 0 {
+                                                format!("{total_async} 个任务")
+                                            } else {
+                                                "暂无任务".to_string()
+                                            },
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.open_async_tasks_tab(cx);
                                         })),
                                     )
                                     .child(
@@ -5161,7 +6026,13 @@ impl TukaApp {
         let key_activity = key.to_string();
         let key_rollback = key.to_string();
         let sid_agent = sid.to_string();
+        let sid_shell = sid.to_string();
+        let sid_bg_task = sid.to_string();
         let sid_question = sid.to_owned();
+        let e_shell = entity.clone();
+        let e_bg_task = entity.clone();
+        let selected_shell = self.active_shell_call_for(sid, cx);
+        let background_tasks = self.background_task_brief_map(sid, cx);
 
         Rc::new(ChatTimelineCallbacks {
             on_stage_terminal: self.stage_callback_for(sid, cx),
@@ -5170,7 +6041,9 @@ impl TukaApp {
             subagent_live_stats,
             subagent_usage,
             subagent_compaction,
+            background_tasks,
             selected_agent,
+            selected_shell,
             running,
             steps_mode: self.conversation_steps_mode,
             copied_key: cx
@@ -5188,6 +6061,24 @@ impl TukaApp {
                 }
                 e_agent.update(cx, |app, cx| {
                     app.open_subagent_workbench_tab(sid, inv, call, cx);
+                });
+            }),
+            on_open_shell: Rc::new(move |inv, call, cx| {
+                let sid = sid_shell.clone();
+                if sid.is_empty() {
+                    return;
+                }
+                e_shell.update(cx, |app, cx| {
+                    app.open_shell_workbench_tab(sid, inv, call, cx);
+                });
+            }),
+            on_open_background_task: Rc::new(move |task_id, cx| {
+                let sid = sid_bg_task.clone();
+                if sid.is_empty() {
+                    return;
+                }
+                e_bg_task.update(cx, |app, cx| {
+                    app.open_background_task_workbench_tab(sid, task_id, cx);
                 });
             }),
             on_toggle_thinking: Rc::new(move |think_key, cx| {
@@ -6863,8 +7754,9 @@ mod tests {
     use super::{
         ParkedSessionTabs, SideChatRequest, SideChatRequests, WorkbenchContextState, WorkbenchTab,
         WorkbenchTabKind, WorkbenchTransitionOutcome, WorkspaceRootCache, active_terminal_in,
-        markdown_parent_dir, merge_terminal_tabs, purge_side_chat_in_parked,
-        rekey_side_chat_in_maps, transition_workbench_context, workbench_width_basis,
+        markdown_parent_dir, merge_terminal_tabs, promote_shell_tab_in_tabs,
+        purge_side_chat_in_parked, rekey_side_chat_in_maps, transition_workbench_context,
+        workbench_width_basis,
     };
     use crate::terminal::{Group, Manager};
     use std::collections::{HashMap, HashSet};
@@ -7571,5 +8463,326 @@ mod tests {
         h.side_chat_parents.remove("sc-1");
         purge_side_chat_in_parked(&mut h.parked_sessions, "sc-1");
         assert!(!h.parked_sessions.contains_key("A1"));
+    }
+
+    #[test]
+    fn async_task_tab_title_distinguishes_background_tools() {
+        assert_eq!(
+            super::format_async_task_tab_title(Some("shell"), "eac94c1234"),
+            "后台命令 #eac94c"
+        );
+        assert_eq!(
+            super::format_async_task_tab_title(Some("bash_session"), "eac94c1234"),
+            "后台命令 #eac94c"
+        );
+        assert_eq!(
+            super::format_async_task_tab_title(Some("browser_agent"), "eac94c1234"),
+            "后台浏览器 #eac94c"
+        );
+        assert_eq!(
+            super::format_async_task_tab_title(Some("computer_agent"), "eac94c1234"),
+            "后台桌面 #eac94c"
+        );
+        assert_eq!(
+            super::format_async_task_tab_title(None, "eac94c1234"),
+            "后台任务 #eac94c"
+        );
+    }
+
+    #[test]
+    fn async_tasks_landing_tab_follows_project_while_detail_tab_parks_per_session() {
+        let mut h = TestWorkbenchHarness {
+            project_scope: "projA\0/a".into(),
+            session_id: "A1".into(),
+            workbench_open: true,
+            ..Default::default()
+        };
+        h.tabs = vec![
+            WorkbenchTab {
+                id: "wb-tasks-1".into(),
+                title: "后台任务".into(),
+                kind: WorkbenchTabKind::AsyncTasks,
+            },
+            WorkbenchTab {
+                id: "wb-async-2".into(),
+                title: "后台命令 #111111".into(),
+                kind: WorkbenchTabKind::AsyncTask {
+                    session_id: "A1".into(),
+                    task_id: "111111aa".into(),
+                    preview: true,
+                },
+            },
+        ];
+        h.active_tab_id = Some("wb-async-2".into());
+
+        // Switching sessions within the same project keeps the AsyncTasks landing tab
+        // and parks A1's AsyncTask detail tab.
+        h.switch_to("projA\0/a", "A2");
+        assert!(h.workbench_open);
+        assert_eq!(h.tabs.len(), 1);
+        assert_eq!(h.tabs[0].kind, WorkbenchTabKind::AsyncTasks);
+        assert_eq!(h.active_tab_id.as_deref(), Some("wb-tasks-1"));
+        assert_eq!(h.parked_sessions["A1"].tabs.len(), 1);
+
+        // Returning to A1 restores the parked detail tab and makes it active again.
+        h.switch_to("projA\0/a", "A1");
+        assert!(h.workbench_open);
+        assert_eq!(h.tabs.len(), 2);
+        assert_eq!(h.active_tab_id.as_deref(), Some("wb-async-2"));
+
+        // Switching projects drops AsyncTasks (like GitChanges) and parks A1's detail tab.
+        h.switch_to("projB\0/b", "B1");
+        assert!(h.tabs.is_empty());
+        assert!(!h.workbench_open);
+        assert_eq!(h.parked_sessions["A1"].tabs.len(), 1);
+    }
+
+    #[test]
+    fn shell_task_tab_parks_and_restores_per_session() {
+        let mut h = TestWorkbenchHarness {
+            project_scope: "projA\0/a".into(),
+            session_id: "A1".into(),
+            workbench_open: true,
+            ..Default::default()
+        };
+        h.tabs = vec![WorkbenchTab {
+            id: "wb-shell-1".into(),
+            title: "前台命令".into(),
+            kind: WorkbenchTabKind::ShellTask {
+                session_id: "A1".into(),
+                invocation_id: "inv-1".into(),
+                call_id: "call-1".into(),
+            },
+        }];
+        h.active_tab_id = Some("wb-shell-1".into());
+        assert_eq!(h.tabs[0].kind.chat_source(), Some("A1"));
+
+        h.switch_to("projA\0/a", "A2");
+        assert!(h.tabs.is_empty());
+        assert_eq!(h.parked_sessions["A1"].tabs.len(), 1);
+
+        h.switch_to("projA\0/a", "A1");
+        assert_eq!(h.tabs.len(), 1);
+        assert_eq!(h.active_tab_id.as_deref(), Some("wb-shell-1"));
+    }
+
+    #[test]
+    fn inactive_shell_promotion_preserves_the_visible_preview() {
+        let mut tabs = vec![
+            WorkbenchTab {
+                id: "a".into(),
+                title: "Shell".into(),
+                kind: WorkbenchTabKind::ShellTask {
+                    session_id: "main".into(),
+                    invocation_id: "inv".into(),
+                    call_id: "call".into(),
+                },
+            },
+            WorkbenchTab {
+                id: "b".into(),
+                title: "Task B".into(),
+                kind: WorkbenchTabKind::AsyncTask {
+                    session_id: "main".into(),
+                    task_id: "task-b".into(),
+                    preview: true,
+                },
+            },
+        ];
+        let mut active = Some("b".to_string());
+        let visible = tabs[1].clone();
+        assert!(promote_shell_tab_in_tabs(
+            &mut tabs,
+            &mut active,
+            "main",
+            "inv",
+            "call",
+            "task-a",
+            "Task A".into(),
+        ));
+        assert_eq!(active.as_deref(), Some("b"));
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(tabs[1].id, visible.id);
+        assert_eq!(tabs[1].kind, visible.kind);
+        assert_eq!(tabs[1].title, visible.title);
+        assert!(matches!(&tabs[0].kind, WorkbenchTabKind::AsyncTask {
+            task_id, preview: false, ..
+        } if task_id == "task-a"));
+    }
+
+    #[test]
+    fn side_shell_promotion_retains_owner_across_switch_and_purge() {
+        let mut h = TestWorkbenchHarness {
+            project_scope: "projA".into(),
+            session_id: "main".into(),
+            workbench_open: true,
+            ..Default::default()
+        };
+        h.side_chat_parents.insert("side".into(), "main".into());
+        h.tabs.push(WorkbenchTab {
+            id: "shell".into(),
+            title: "Shell".into(),
+            kind: WorkbenchTabKind::ShellTask {
+                session_id: "side".into(),
+                invocation_id: "inv".into(),
+                call_id: "call".into(),
+            },
+        });
+        h.active_tab_id = Some("shell".into());
+        let mut side = super::SessionViewModel::new("side");
+        let events: Vec<crate::api::types::EventView> = serde_json::from_value(serde_json::json!([
+            {"id":"e1", "author":"agent", "invocationId":"inv", "parts":[
+                {"type":"tool_call", "name":"shell", "callId":"call"}
+            ]},
+            {"id":"e2", "author":"agent", "invocationId":"inv", "parts":[
+                {"type":"tool_result", "name":"shell", "callId":"call",
+                 "result":{"task_id":"bg","background":true,"completed":false,"status":"running"}}
+            ]}
+        ]))
+        .unwrap();
+        side.apply_event(&events[0]);
+        assert!(h.tabs[0].kind.shell_promotion(&side).is_none());
+        side.apply_event(&events[1]);
+        // The tool invocation has returned, but its process is still running.
+        assert!(side.tool_call("inv", "call").unwrap().completed);
+        let mut main = super::SessionViewModel::new("main");
+        main.apply_events(&events);
+        assert!(h.tabs[0].kind.shell_promotion(&main).is_none());
+        let (inv, call, task) = h.tabs[0].kind.shell_promotion(&side).unwrap();
+        assert!(promote_shell_tab_in_tabs(
+            &mut h.tabs,
+            &mut h.active_tab_id,
+            &side.session_id,
+            &inv,
+            &call,
+            &task,
+            "Task".into(),
+        ));
+        h.switch_to("projA", "other");
+        assert!(h.tabs.is_empty());
+        h.switch_to("projA", "main");
+        assert_eq!(h.active_tab_id.as_deref(), Some("shell"));
+        assert_eq!(h.tabs[0].kind.chat_source(), Some("side"));
+        assert!(matches!(&h.tabs[0].kind, WorkbenchTabKind::AsyncTask {
+            session_id, task_id, ..
+        } if session_id == "side" && task_id == "bg"));
+        h.switch_to("projA", "other");
+        purge_side_chat_in_parked(&mut h.parked_sessions, "side");
+        assert!(!h.parked_sessions.contains_key("main"));
+    }
+
+    #[test]
+    fn promote_shell_tab_in_tabs_covers_in_place_preview_and_existing_cases() {
+        // Case 1: In-place conversion when no AsyncTask tab exists yet.
+        let mut tabs = vec![WorkbenchTab {
+            id: "wb-shell-1".into(),
+            title: "前台命令".into(),
+            kind: WorkbenchTabKind::ShellTask {
+                session_id: "A1".into(),
+                invocation_id: "inv-1".into(),
+                call_id: "call-1".into(),
+            },
+        }];
+        let mut active = Some("wb-shell-1".to_string());
+        assert!(promote_shell_tab_in_tabs(
+            &mut tabs,
+            &mut active,
+            "A1",
+            "inv-1",
+            "call-1",
+            "abcdef1234",
+            "后台命令 #abcdef".into(),
+        ));
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(active.as_deref(), Some("wb-shell-1"));
+        assert_eq!(tabs[0].title, "后台命令 #abcdef");
+        assert_eq!(
+            tabs[0].kind,
+            WorkbenchTabKind::AsyncTask {
+                session_id: "A1".into(),
+                task_id: "abcdef1234".into(),
+                preview: true,
+            }
+        );
+
+        // Case 2: Reuses existing preview AsyncTask tab instead of duplicating.
+        let mut tabs = vec![
+            WorkbenchTab {
+                id: "wb-async-1".into(),
+                title: "后台命令 #old".into(),
+                kind: WorkbenchTabKind::AsyncTask {
+                    session_id: "A1".into(),
+                    task_id: "old-task".into(),
+                    preview: true,
+                },
+            },
+            WorkbenchTab {
+                id: "wb-shell-2".into(),
+                title: "前台命令".into(),
+                kind: WorkbenchTabKind::ShellTask {
+                    session_id: "A1".into(),
+                    invocation_id: "inv-2".into(),
+                    call_id: "call-2".into(),
+                },
+            },
+        ];
+        let mut active = Some("wb-shell-2".to_string());
+        assert!(promote_shell_tab_in_tabs(
+            &mut tabs,
+            &mut active,
+            "A1",
+            "inv-2",
+            "call-2",
+            "new-task",
+            "后台命令 #new-ta".into(),
+        ));
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(active.as_deref(), Some("wb-async-1"));
+        assert_eq!(
+            tabs[0].kind,
+            WorkbenchTabKind::AsyncTask {
+                session_id: "A1".into(),
+                task_id: "new-task".into(),
+                preview: true,
+            }
+        );
+
+        // Case 3: Exact AsyncTask tab already open; inactive ShellTask closes without stealing focus.
+        let mut tabs = vec![
+            WorkbenchTab {
+                id: "wb-ctx-1".into(),
+                title: "上下文".into(),
+                kind: WorkbenchTabKind::Context,
+            },
+            WorkbenchTab {
+                id: "wb-async-9".into(),
+                title: "后台命令 #999999".into(),
+                kind: WorkbenchTabKind::AsyncTask {
+                    session_id: "A1".into(),
+                    task_id: "999999".into(),
+                    preview: false,
+                },
+            },
+            WorkbenchTab {
+                id: "wb-shell-3".into(),
+                title: "前台命令".into(),
+                kind: WorkbenchTabKind::ShellTask {
+                    session_id: "A1".into(),
+                    invocation_id: "inv-3".into(),
+                    call_id: "call-3".into(),
+                },
+            },
+        ];
+        let mut active = Some("wb-ctx-1".to_string());
+        assert!(promote_shell_tab_in_tabs(
+            &mut tabs,
+            &mut active,
+            "A1",
+            "inv-3",
+            "call-3",
+            "999999",
+            "后台命令 #999999".into(),
+        ));
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(active.as_deref(), Some("wb-ctx-1"));
     }
 }

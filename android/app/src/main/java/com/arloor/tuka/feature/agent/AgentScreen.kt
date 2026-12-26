@@ -267,6 +267,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.JsonPrimitive
 import kotlin.math.abs
 import java.io.File
@@ -528,6 +530,12 @@ fun AgentScreen(
         }
     }
 
+    val taskLabels = remember(uiState.activeTarget, uiState.activeSessionId) { mutableStateMapOf<String, String>() }
+    var requestedBackgroundTaskId by remember(uiState.activeTarget, uiState.activeSessionId) { mutableStateOf<String?>(null) }
+    androidx.compose.runtime.CompositionLocalProvider(
+        LocalTaskLabels provides taskLabels,
+        LocalOpenBackgroundTask provides { taskId -> requestedBackgroundTaskId = taskId },
+    ) {
     AgentChatContent(
         uiState = uiState,
         onOpenDrawer = onOpenDrawer,
@@ -537,6 +545,30 @@ fun AgentScreen(
         onConsumePendingPrompt = viewModel::consumePendingComposerPrompt,
         onSend = viewModel::send,
         onStop = viewModel::stopGeneration,
+        onStopBackgroundTask = { taskId ->
+            val sid = uiState.activeSessionId
+            if (!sid.isNullOrBlank()) {
+                scope.launch {
+                    runCatching { viewModel.stopTask(uiState.activeTarget, sid, taskId) }
+                }
+            }
+        },
+        asyncCards = { showShots ->
+            val sid = uiState.activeSessionId
+            if (sid != null && uiState.capabilities?.features?.asyncTasksV1 == true) {
+                androidx.compose.runtime.key(uiState.activeTarget, sid) {
+                    AsyncTaskCards(
+                        vm = viewModel,
+                        target = uiState.activeTarget,
+                        sid = sid,
+                        labels = taskLabels,
+                        showShots = showShots,
+                        requestedTaskId = requestedBackgroundTaskId,
+                        onConsumeRequestedTask = { requestedBackgroundTaskId = null },
+                    )
+                }
+            }
+        },
         onRollback = viewModel::rollbackTurn,
         onDismissError = viewModel::dismissStreamError,
         onSelectModel = viewModel::selectModel,
@@ -596,6 +628,7 @@ fun AgentScreen(
         onUpdateQueuedMessage = viewModel::updateQueuedMessage,
         onDeleteQueuedMessage = viewModel::deleteQueuedMessage,
     )
+    }
 
     if (galleryPickerVisible) {
         val usedSlots = uiState.pendingImages.size + uiState.pendingFiles.size + uiState.imageUploadsInProgress
@@ -1191,6 +1224,8 @@ internal fun AgentChatContent(
     onConsumePendingPrompt: () -> Unit,
     onSend: (String, String?) -> Boolean,
     onStop: () -> Unit,
+    onStopBackgroundTask: (String) -> Unit = {},
+    asyncCards: @Composable ((List<ViewerImage>) -> Unit) -> Unit = {},
     onRollback: (AgentEvent, (Result<Unit>) -> Unit) -> Unit,
     onDismissError: () -> Unit,
     onSelectModel: (String) -> Unit,
@@ -1272,8 +1307,8 @@ internal fun AgentChatContent(
     var selectedSubagent by remember(conversationKey) {
         mutableStateOf<SelectedSubagentRef?>(null)
     }
-    val toolExecutions = remember(uiState.events, uiState.earlyToolResults) {
-        buildToolExecutionIndex(uiState.events, uiState.earlyToolResults)
+    val toolExecutions = remember(uiState.events, uiState.earlyToolResults, uiState.subagentTaskUpdates) {
+        buildToolExecutionIndex(uiState.events, uiState.earlyToolResults, uiState.subagentTaskUpdates)
     }
     val cards = remember(toolExecutions, uiState.events) { workCards(uiState.events, toolExecutions) }
     val documents = remember(cards) { cards.associateBy { it.location } }
@@ -1936,6 +1971,7 @@ internal fun AgentChatContent(
                 onDelete = onDeleteQueuedMessage,
             )
         }
+        asyncCards { images -> viewedImages = ImageViewerSelection(images, 0) }
         uiState.pendingQuestion?.let { question ->
             AskUserPanel(
                 question = question,
@@ -2248,6 +2284,7 @@ internal fun AgentChatContent(
             onOpenGallery = { images, initialIndex ->
                 viewedImages = ImageViewerSelection(images, initialIndex)
             },
+            onStopBackgroundTask = onStopBackgroundTask,
         )
     }
 
@@ -3221,6 +3258,7 @@ private data class MutableToolExecution(
 internal fun buildToolExecutionIndex(
     events: List<AgentEvent>,
     earlyToolResults: List<AgentEarlyToolResult> = emptyList(),
+    subagentTaskUpdates: Map<String, SubagentTaskUpdate> = emptyMap(),
 ): ToolExecutionIndex {
     val calls = mutableMapOf<ToolPartLocation, MutableToolExecution>()
     val pending = mutableMapOf<Pair<String, String>, MutableList<MutableToolExecution>>()
@@ -3285,6 +3323,36 @@ internal fun buildToolExecutionIndex(
                 callId = callId,
                 result = early.result,
             )
+        }
+    }
+
+    if (subagentTaskUpdates.isNotEmpty()) {
+        for (execution in calls.values) {
+            val toolName = execution.call.name ?: execution.result?.name
+            if (!isSubagentToolName(toolName)) continue
+            val callId = execution.call.callId ?: execution.result?.callId
+            val existingResult = execution.result?.result
+            val activeTaskId = activeBackgroundSubagentTaskId(existingResult)
+            val update = lookupSubagentTaskUpdate(
+                cache = subagentTaskUpdates,
+                invocationId = execution.invocationId,
+                callId = callId,
+                taskId = activeTaskId,
+            ) ?: continue
+            if (update.completed) {
+                if (execution.result == null || activeTaskId != null) {
+                    execution.result = AgentPart(
+                        type = "tool_result",
+                        name = toolName,
+                        callId = callId ?: update.callId,
+                        result = materializeSubagentTaskResult(existingResult, update),
+                    )
+                }
+            } else if (activeTaskId != null) {
+                execution.result = execution.result?.copy(
+                    result = materializeSubagentTaskResult(existingResult, update),
+                )
+            }
         }
     }
 
@@ -4620,6 +4688,7 @@ private fun CompactThinkingStepRow(
 /** 工具参数/结果展开后最多显示的行数，超出滚动查看。 */
 private const val TOOL_DETAIL_MAX_LINES = 8
 
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 internal fun CompactToolCallStepRow(
     execution: ToolExecution,
@@ -4628,7 +4697,11 @@ internal fun CompactToolCallStepRow(
     onToggle: () -> Unit,
 ) {
     val rawName = execution.call?.name ?: execution.result?.name ?: "工具"
-    val label = activityToolLabel(rawName, execution)
+    val taskId = backgroundTaskId(execution.result?.result)
+    val taskLabel = taskId?.let { LocalTaskLabels.current[it] ?: "已提交后台" }
+    val openBackgroundTask = LocalOpenBackgroundTask.current
+    val canOpenBackgroundOutput = taskId != null && rawName == "shell" && openBackgroundTask != null
+    val label = activityToolLabel(rawName, execution) + (taskId?.let { " · $taskLabel ${it.take(6)}" } ?: "")
     val preview = remember(execution.call?.args, execution.result) { toolCallPreview(execution, maxChars = 64) }
     val completed = execution.result != null
     val interrupted = remember(execution.result) { toolExecutionIsInterrupted(execution) }
@@ -4648,6 +4721,7 @@ internal fun CompactToolCallStepRow(
             horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
             when {
+                taskId != null -> Icon(Icons.Default.Build, taskLabel, Modifier.size(13.dp), tint = Primary)
                 inProgress -> LoadingSpinner(
                     modifier = Modifier.size(12.dp),
                     color = Primary,
@@ -4711,6 +4785,21 @@ internal fun CompactToolCallStepRow(
                     style = MaterialTheme.typography.labelSmall,
                     color = Color(0xFFB45309),
                     maxLines = 1,
+                )
+            }
+            if (canOpenBackgroundOutput) {
+                Text(
+                    text = "输出",
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                    color = Primary,
+                    maxLines = 1,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(PrimaryContainer.copy(alpha = 0.55f))
+                        .semantics { testTagsAsResourceId = true }
+                        .testTag("agent.tool.openBackgroundTask")
+                        .clickable { openBackgroundTask?.invoke(taskId!!) }
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
                 )
             }
             Icon(

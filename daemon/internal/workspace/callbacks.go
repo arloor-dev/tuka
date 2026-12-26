@@ -4,6 +4,8 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/arloor/tuka/daemon/internal/asynctask"
+	"github.com/arloor/tuka/daemon/internal/localmedia"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/tool"
@@ -53,8 +55,16 @@ func (l Loader) BeforeTool(ctx agent.Context, t tool.Tool, args map[string]any) 
 	cwd := roots.Active[0]
 	if t.Name() == "inspect_image" {
 		resolve := func(item map[string]any) {
-			if value, _ := item["path"].(string); strings.TrimSpace(value) != "" {
-				l.resolvePath(item, "path", cwd)
+			for _, key := range []string{"source", "path", "url"} {
+				value, _ := item[key].(string)
+				value = strings.TrimSpace(value)
+				if value == "" || strings.HasPrefix(value, asynctask.EvidencePrefix) {
+					continue
+				}
+				if _, kind := localmedia.ParseChannelImage(value); kind == localmedia.LocalImage && !strings.HasPrefix(strings.ToLower(value), "file://") {
+					item[key] = value
+					l.resolvePath(item, key, cwd)
+				}
 			}
 		}
 		resolve(args)

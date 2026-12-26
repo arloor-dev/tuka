@@ -29,10 +29,9 @@ func TestHeadlessBootstrapRestoresPersistedDefaultModelAcrossRestart(t *testing.
 			ConfigPath: filepath.Join(dataDir, "config.json"),
 			Headless:   true,
 			Isolation: IsolationConfig{
-				DatabasePath:   dbPath,
-				WorkspaceDir:   wsDir,
-				MediaDir:       filepath.Join(dataDir, "media"),
-				EnableLandlock: false,
+				DatabasePath: dbPath,
+				WorkspaceDir: wsDir,
+				MediaDir:     filepath.Join(dataDir, "media"),
 			},
 			Models: []ModelConfig{
 				{ID: ProviderDeepSeek, Provider: ProviderDeepSeek, APIKey: "ds-test-key"},

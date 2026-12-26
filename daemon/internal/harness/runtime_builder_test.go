@@ -13,7 +13,6 @@ import (
 	"testing"
 
 	"github.com/arloor/tuka/daemon/internal/agentapp"
-	"github.com/arloor/tuka/daemon/internal/contextcompact"
 	"github.com/arloor/tuka/daemon/internal/hitl"
 	"github.com/arloor/tuka/daemon/internal/localsettings"
 	"google.golang.org/adk/v2/agent"
@@ -31,14 +30,10 @@ func TestRuntimeReuseAndSearchDependencies(t *testing.T) {
 	cfg.ResolveSettings = func(file localsettings.FileConfig) (Config, error) {
 		out := Config{Isolation: cfg.Isolation}
 		out.Feishu = FeishuConfig{AppID: file.Feishu.AppID, AppSecret: file.Feishu.AppSecret, AllowUnboundDM: file.Feishu.AllowUnboundDM, AllowedGroupChatIDs: file.Feishu.AllowedGroupChatIDs}
-		mode := contextcompact.ModeLegacy
-		if file.Context.UseCacheSafeFork() {
-			mode = contextcompact.ModeCacheSafeFork
-		}
 		out.Models = []ModelConfig{
 			{Provider: ProviderDeepSeek, APIKey: "fixture", WebSearchModel: ProviderOpenAI},
 			{Provider: ProviderGrok, APIKey: "fixture", Model: "grok-4.6"},
-			{Provider: ProviderOpenAI, APIKey: file.OpenAI.APIKey, Model: "gpt-test", MaxInputTokens: file.OpenAI.MaxInputTokens, MaxOutputTokens: file.OpenAI.MaxOutputTokens, EnableLocalCompaction: true, CompactionMode: mode, TriggerRatio: file.Context.TriggerRatio, EventRetentionSize: &file.Context.EventRetentionSize},
+			{Provider: ProviderOpenAI, APIKey: file.OpenAI.APIKey, Model: "gpt-test", MaxInputTokens: file.OpenAI.MaxInputTokens, MaxOutputTokens: file.OpenAI.MaxOutputTokens, EnableLocalCompaction: true, TriggerRatio: file.Context.TriggerRatio},
 		}
 		return out, nil
 	}
@@ -86,10 +81,10 @@ func TestRuntimeReuseAndSearchDependencies(t *testing.T) {
 	if third.Runtimes[ProviderOpenAI].MainLLM == first.Runtimes[ProviderOpenAI].MainLLM || third.weixinModels[ProviderOpenAI].Runner != third.Runtimes[ProviderOpenAI].Runner || third.feishuModels[ProviderOpenAI].Runner != third.Runtimes[ProviderOpenAI].Runner {
 		t.Fatal("key rotation not reflected in all channels")
 	}
-	fourth := save(`{"openai":{"maxInputTokens":120000,"maxOutputTokens":2000},"context":{"cacheSafeForkEnabled":false,"eventRetentionSize":3,"triggerRatio":0.8},"feishu":{"appSecret":"second"}}`)
+	fourth := save(`{"openai":{"maxInputTokens":120000,"maxOutputTokens":2000},"context":{"triggerRatio":0.8},"feishu":{"appSecret":"second"}}`)
 	stack := fourth.stacks[ProviderOpenAI]
-	if stack.LLM.CacheSafeForkCompaction || stack.Compaction.EventRetentionSize != 3 || stack.Compaction.TokenThreshold != 96000 || stack.MaxOutputTokens != 2000 || !first.stacks[ProviderOpenAI].LLM.CacheSafeForkCompaction {
-		t.Fatal("compaction mode, limits or retention not isolated by generation")
+	if stack.Compaction.EventRetentionSize != 0 || stack.Compaction.TokenThreshold != 96000 || stack.MaxOutputTokens != 2000 || first.stacks[ProviderOpenAI].Compaction.TokenThreshold != 90000 {
+		t.Fatal("compaction limits not isolated by generation")
 	}
 	if fourth.feishu == nil || fourth.feishu == third.feishu {
 		t.Fatal("credential change did not replace Feishu bot")

@@ -19,6 +19,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/arloor/tuka/daemon/internal/asynctask"
+
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/adk/v2/agent"
@@ -56,22 +58,23 @@ type Bridge struct {
 	RequestTimeout time.Duration
 	// HostedTools are provider-executed tools made available on every request
 	// through this bridge. They are intentionally separate from ADK functions.
-	HostedTools             []tukamodel.HostedToolDefinition
-	ContextEstimator        *contextusage.Estimator
-	CompactionThreshold     int
-	CacheSafeForkCompaction bool
-	CompactionRatio         float64
-	InputLimitOverride      int64
-	FallbackInput           int64
-	Logger                  *slog.Logger
-	Role                    string
-	ResolveBudget           func(context.Context, string) TurnBudget
-	Summary                 *Bridge
-	Worker                  *Bridge // shares the main model, with its own execution effort
-	Steering                *hitl.SteerBroker
+	HostedTools         []tukamodel.HostedToolDefinition
+	ContextEstimator    *contextusage.Estimator
+	CompactionThreshold int
+	CompactionRatio     float64
+	InputLimitOverride  int64
+	FallbackInput       int64
+	Logger              *slog.Logger
+	Role                string
+	ResolveBudget       func(context.Context, string) TurnBudget
+	Summary             *Bridge
+	Worker              *Bridge // shares the main model, with its own execution effort
+	Steering            *hitl.SteerBroker
 	// AfterCompaction refreshes the assembled request after a foreground
 	// summary commits, before consuming steering and measuring the new prefix.
 	AfterCompaction func(agent.InvocationContext, *model.LLMRequest) error
+	// AttachScreenshots appends transient images for newly delivered results.
+	AttachScreenshots func(agent.Context, *model.LLMRequest, []string)
 	// Observer, when set, receives one notification per completed
 	// GenerateContent call for observability. Nil disables reporting.
 	Observer CallObserver
@@ -194,6 +197,16 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 				candidate = &copy
 			}
 		}
+		async := asynctask.Current(ctx)
+		if b.Role == "worker" || b.Role == "summary" || !async.Allows(ic) {
+			async = nil
+		}
+		batch := async.Peek(ic, 8)
+		if batch.Content != nil {
+			copy := *candidate
+			copy.Contents = append(slices.Clone(candidate.Contents), batch.Content)
+			candidate = &copy
+		}
 		normalized, canonical, err := b.prepare(ctx, candidate)
 		if err != nil {
 			yield(nil, err)
@@ -284,15 +297,12 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 				}
 				// Only the preview contributes to the decision. The stored history
 				// and untouched request don't include these unpersisted messages.
-				compactCtx := ctx
-				if b.CacheSafeForkCompaction {
-					compactCtx = WithHostedToolsOverride(ctx, b.HostedTools)
-					if key := promptCacheKey(ctx, canonical.Model); key != "" {
-						compactCtx = WithPromptCacheKey(compactCtx, key)
-					}
-					if ic != nil {
-						compactCtx = ic.WithContext(compactCtx)
-					}
+				compactCtx := WithHostedToolsOverride(ctx, b.HostedTools)
+				if key := promptCacheKey(ctx, canonical.Model); key != "" {
+					compactCtx = WithPromptCacheKey(compactCtx, key)
+				}
+				if ic != nil {
+					compactCtx = ic.WithContext(compactCtx)
 				}
 				compactResult = compactionbridge.CompactWithHooks(compactCtx, request, budgetBefore, threshold, hooks)
 				if b.Logger != nil && compactResult.Started && !compactResult.Compacted && ctx.Err() == nil {
@@ -325,17 +335,43 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 			delivered, _ = b.Steering.ConsumeForInvocation(sess.UserID(), sess.ID(), ic.InvocationID(), "main")
 			hitl.InjectSteeringIntoRequest(request, delivered)
 		}
-		if compactResult.Compacted || !slices.Equal(preview, delivered) {
-			normalized, canonical, err = b.prepare(ctx, request)
-			if err != nil {
-				yield(nil, err)
-				return
-			}
-			if b.ContextEstimator != nil {
-				estimate, err = b.measure(ctx, canonical)
+		sentContents := request.Contents
+		if compactResult.Compacted || !slices.Equal(preview, delivered) || async != nil {
+			var actual model.LLMRequest
+			for limit := 8; ; limit /= 2 {
+				batch = async.Peek(ic, limit)
+				actual = *request
+				if batch.Content != nil {
+					actual.Contents = append(slices.Clone(request.Contents), batch.Content)
+				}
+				normalized, canonical, err = b.prepare(ctx, &actual)
 				if err != nil {
 					yield(nil, err)
 					return
+				}
+				if b.ContextEstimator != nil {
+					estimate, err = b.measure(ctx, canonical)
+					if err != nil {
+						yield(nil, err)
+						return
+					}
+				}
+				if batch.Content == nil || currentLimit <= 0 || int64(estimate.PromptTokens()) <= currentLimit {
+					break
+				}
+			}
+			// Size the text first so optional screenshots never displace a result.
+			sentContents = actual.Contents
+			if len(batch.SelectedScreenshots) > 0 && b.AttachScreenshots != nil && (budget == nil || !budget.TextOnly) {
+				b.AttachScreenshots(agent.NewContext(ic), &actual, batch.SelectedScreenshots)
+				withImages, candidate, err := b.prepare(ctx, &actual)
+				var measured contextusage.Estimate
+				if err == nil && b.ContextEstimator != nil {
+					measured, err = b.measure(ctx, candidate)
+				}
+				if err == nil && (currentLimit <= 0 || int64(measured.PromptTokens()) <= currentLimit) {
+					sentContents = actual.Contents
+					normalized, canonical, estimate = withImages, candidate, measured
 				}
 			}
 		}
@@ -403,6 +439,13 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 				canonical.Thinking.Level = tukamodel.ThinkingAuto
 			}
 		}
+		if err := async.Append(ic, batch); err != nil {
+			yield(nil, err)
+			return
+		}
+		// Peek won't reissue a persisted notice. A text-only retry must retain
+		// its content even when the rejected image came from another tool.
+		request.Contents = sentContents
 		canonical.RequestTimeout = b.RequestTimeout
 		canonical.PromptCacheKey = promptCacheKey(ctx, canonical.Model)
 		// Standalone calls (e.g. title generation) have no ADK session. Allocate
@@ -450,6 +493,9 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 		yield = func(resp *model.LLMResponse, err error) bool {
 			if err != nil && callErr == nil {
 				callErr = err
+			}
+			if err == nil && resp != nil && !resp.Partial && resp.ErrorCode == "" && resp.Content != nil {
+				resp.CustomMetadata = batch.Mark(resp.CustomMetadata)
 			}
 			return innerYield(resp, err)
 		}
@@ -1321,7 +1367,7 @@ func (b *Bridge) prepare(ctx context.Context, request *model.LLMRequest) (*model
 		normalized.Model = defaultModel
 	}
 	// Keep request in ADK storage order for compaction's append-only check.
-	normalized.Contents = normalizeToolHistory(turncontext.ForModel(request.Contents), b.Backend != nil && b.Backend.ID() == "gemini")
+	normalized.Contents = normalizeToolHistory(turncontext.ForModel(asynctask.VisibleContents(ctx, request.Contents)), b.Backend != nil && b.Backend.ID() == "gemini")
 	// ADK 2.10 delegates continuation to providers. Never modify shared history.
 	for _, tail := range slices.Backward(normalized.Contents) {
 		if tail == nil || len(tail.Parts) == 0 {
@@ -1730,5 +1776,27 @@ func compactionStatusMetadata(
 	}
 	return map[string]any{
 		contracts.CompactionStatusMetadataKey: payload,
+	}
+}
+
+// DetachedTurn copies only immutable model selection and limits. In particular
+// no staged input, main agent capability, or parent session crosses this edge.
+func (b *Bridge) DetachedTurn(ctx context.Context) func(context.Context) context.Context {
+	choice, ok := ctx.Value(turnModelKey{b}).(turnModel)
+	if !ok {
+		id, thinking := b.Defaults()
+		choice = turnModel{id, thinking.Level}
+	}
+	var budget TurnBudget
+	source, hasBudget := ctx.Value(turnBudgetKey{b}).(*TurnBudget)
+	if hasBudget && source != nil {
+		budget = TurnBudget{Limits: source.Limits, TextOnly: source.TextOnly, ThinkingLevels: slices.Clone(source.ThinkingLevels), WorkerThinking: source.WorkerThinking}
+	}
+	return func(bg context.Context) context.Context {
+		bg = b.WithTurnModel(bg, choice.id, choice.level)
+		if hasBudget {
+			bg = b.WithTurnBudget(bg, budget)
+		}
+		return bg
 	}
 }

@@ -1,6 +1,6 @@
 [package]
 name = "tuka-desktop"
-version = "0.1.45"
+version = "0.1.46"
 edition = "2024"
 description = "Tuka Desktop - Rust GPUI client for the local Google ADK Go v2 agent daemon"
 
@@ -41,7 +41,8 @@ serde_json = "1"
 sha2 = "0.10"
 zeroize = "1"
 smallvec = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util", "net"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util", "net", "fs"] }
+tempfile = "3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tray-icon = "0.28"

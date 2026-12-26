@@ -10,11 +10,12 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/arloor/tuka/daemon/internal/asynctask"
 
 	"github.com/arloor/tuka/daemon/internal/api"
 	"github.com/arloor/tuka/daemon/internal/browseragent"
@@ -30,7 +31,6 @@ import (
 	"github.com/arloor/tuka/daemon/internal/mcpclient"
 	"github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/openaioauth"
-	"github.com/arloor/tuka/daemon/internal/processsandbox"
 	tukaruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"github.com/arloor/tuka/daemon/internal/scheduletask"
 	"github.com/arloor/tuka/daemon/internal/terminal"
@@ -132,34 +132,9 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 	}
 
 	runScreenshotDirs := []string{filepath.Join(dataDir, "browser-runs"), filepath.Join(dataDir, "computer-runs")}
-	toolDeniedDirectories := []string{filepath.Dir(databasePath)}
 	if keyFile := cfg.Isolation.KeyFile; keyFile != "" {
 		if err := ValidateWorkspaceIsolation(keyFile, workspaceDir); err != nil {
 			return app, fmt.Errorf("keep database key in a dedicated directory outside the workspace: %w", err)
-		}
-		toolDeniedDirectories = append(toolDeniedDirectories, filepath.Dir(keyFile))
-	}
-	if absData, err := filepath.Abs(dataDir); err == nil {
-		if absDBDir, err2 := filepath.Abs(filepath.Dir(databasePath)); err2 == nil && absData != absDBDir {
-			toolDeniedDirectories = append(toolDeniedDirectories, absData)
-		}
-	}
-
-	var shellSandboxExecutable string
-	if cfg.Isolation.EnableLandlock && runtime.GOOS == "linux" {
-		currentExecutable, executableErr := os.Executable()
-		if executableErr != nil {
-			logger.Warn("Landlock unavailable; shell runs without Linux Landlock isolation", "error", executableErr)
-		} else {
-			probeCtx, cancelProbe := context.WithTimeout(ctx, 5*time.Second)
-			landlockABI, probeErr := processsandbox.Probe(probeCtx, currentExecutable, toolDeniedDirectories)
-			cancelProbe()
-			if probeErr != nil {
-				logger.Warn("Landlock unavailable; shell runs without Linux Landlock isolation", "error", probeErr)
-			} else {
-				shellSandboxExecutable = currentExecutable
-				logger.Info("Landlock filesystem isolation enabled", "abi", landlockABI, "denied_directories", toolDeniedDirectories)
-			}
 		}
 	}
 
@@ -202,12 +177,12 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		return app, fmt.Errorf("configure scheduled tasks store: %w", err)
 	}
 
-	projectStore, err := workspace.NewStoreWithReader(ctx, services.DB(), services.ReadDB(), toolDeniedDirectories)
+	projectStore, err := workspace.NewStoreWithReader(ctx, services.DB(), services.ReadDB(), nil)
 	if err != nil {
 		return app, fmt.Errorf("configure projects: %w", err)
 	}
 	home, _ := os.UserHomeDir()
-	workspaceLoader := workspace.Loader{Home: home, Fallback: workspaceDir, Denied: toolDeniedDirectories}
+	workspaceLoader := workspace.Loader{Home: home, Fallback: workspaceDir}
 	eventHub := api.NewEventHub()
 	app.eventHub = eventHub
 	controlRuns := controlrun.New()
@@ -403,8 +378,8 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 	builder := &runtimeBuilder{
 		app: app, cfg: cfg, services: services, media: mediaStore, modelClient: modelClient,
 		catalogs: catalogs, oauth: openAIOAuthMgr, questions: questionBroker, steer: steerBroker,
-		images: remoteImageFetcher, workerExecutable: workerExecutable, sandbox: shellSandboxExecutable,
-		dataDir: dataDir, denied: toolDeniedDirectories, screenshots: runScreenshotDirs,
+		images: remoteImageFetcher, workerExecutable: workerExecutable,
+		dataDir: dataDir, screenshots: runScreenshotDirs,
 	}
 	// Do not keep the initial keys and model objects alive via the factory.
 	builder.cfg.Models = nil
@@ -624,7 +599,13 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 	}
 
 	app.terminals = terminal.NewManager(terminal.Options{Logger: logger})
+	tasks := asynctask.New(services.DB(), services.Sessions, eventHub.PublishAsyncTask)
+	tasks.OnSubagentTask = eventHub.PublishSubagentTask
+	tasks.OnInlineShellOutput = eventHub.PublishInlineShellOutput
+	tasks.Logger = logger
+	tasks.LogRoot = filepath.Join(dataDir, "task-logs")
 	apiConfig := api.Config{
+		Async:               tasks,
 		Terminals:           app.terminals,
 		AllowRemoteTerminal: cfg.HTTP.RemoteAccess.AllowRemoteTerminal,
 		RestartEngine:       cfg.RestartEngine, EnvironmentOverrides: cfg.EnvironmentOverrides,
@@ -814,8 +795,6 @@ func assembleTools(
 	ctx context.Context,
 	cfg Config,
 	workspaceDir string,
-	toolDeniedDirectories []string,
-	shellSandboxExecutable string,
 	questionBroker *hitl.Broker,
 	logger *slog.Logger,
 	enableApplyPatch bool,
@@ -844,9 +823,8 @@ func assembleTools(
 	}
 	if cfg.Tools.Files {
 		fileTools, err := webtools.NewFileTools(webtools.FileServiceConfig{
-			WorkingDirectory:  workspaceDir,
-			DeniedDirectories: toolDeniedDirectories,
-			EnableApplyPatch:  enableApplyPatch,
+			WorkingDirectory: workspaceDir,
+			EnableApplyPatch: enableApplyPatch,
 		})
 		if err != nil {
 			return nil, nil, fmt.Errorf("configure file tools: %w", err)
@@ -877,10 +855,6 @@ func assembleTools(
 
 	if cfg.Tools.Shell {
 		shellConfig := webtools.ShellServiceConfig{WorkingDirectory: workspaceDir, LocalEnvironment: !cfg.Headless}
-		if shellSandboxExecutable != "" {
-			shellConfig.SandboxExecutable = shellSandboxExecutable
-			shellConfig.DeniedDirectories = toolDeniedDirectories
-		}
 		shellTool, err := webtools.NewShellTool(shellConfig)
 		if err != nil {
 			logger.Warn("shell tool unavailable, agent runs without it", "error", err)
@@ -888,6 +862,11 @@ func assembleTools(
 			agentTools = append(agentTools, shellTool)
 		}
 	}
+	asyncTools, err := webtools.AsyncTools()
+	if err != nil {
+		return nil, nil, err
+	}
+	agentTools = append(agentTools, asyncTools...)
 	return agentTools, builtinSkills, nil
 }
 
@@ -1010,6 +989,12 @@ func (a *App) Run(ctx context.Context) error {
 			return fmt.Errorf("reserve question dispatcher: %w", e)
 		}
 		defer lease.Close()
+		closeAsync, err := a.questionServer.StartAsync(ctx)
+		if err != nil {
+			ln.Close()
+			return err
+		}
+		defer closeAsync()
 		resumeCtx, stop := context.WithCancel(ctx)
 		done := make(chan struct{})
 		go func() { defer close(done); a.questionServer.RunQuestionContinuations(resumeCtx) }()

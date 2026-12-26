@@ -6,6 +6,7 @@ SCENES = ('S1', 'S3', 'S5', 'S6', 'S7', 'S8', 'idle')
 SUITES = ('build', 'unit', 'driver', 'selection', 'table', 'highlight', 'quote', 'stream',
           'workspace', 'terminal', 'gallery', 'accessibility', 'isolation')
 MARKERS = {
+    'async-client': 'native task card opened fixture stdout',
     'terminal': 'terminal, focus, workspace, staging, quote, cleanup',
     'panes': 'isolated timeline and subagent selections',
     'cross': 'cross-screen drag, all 300 blocks',
@@ -41,9 +42,9 @@ def plan(args, platform):
 
 def replay_env(case):
     scene = {'highlight': 'S7', 'table': 'S11'}.get(case, 'S6')
-    verify = case if case in ('panes', 'edges', 'highlight', 'quote', 'stream', 'terminal') else '1'
+    verify = case if case in ('panes', 'edges', 'highlight', 'quote', 'stream', 'terminal', 'async-client') else '1'
     env = dict(TUKA_TIMELINE_RENDERER='virtual', TUKA_BENCH_SCENE=scene, TUKA_BENCH_VERIFY=verify)
-    if case in ('workspace', 'quote', 'stream', 'terminal', 'ax', 'isolation'):
+    if case in ('workspace', 'quote', 'stream', 'terminal', 'ax', 'isolation', 'async-client'):
         env['TUKA_BENCH_WORKSPACE'] = '1'
     if case == 'ax':
         env['TUKA_BENCH_AX'] = '1'

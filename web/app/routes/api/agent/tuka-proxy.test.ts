@@ -309,3 +309,50 @@ describe("tuka-proxy with reverse proxy prefix", () => {
     assert.equal(calls[4].duplex, "half");
   });
 });
+
+it('only forwards async snapshot, output with cursor, and single cancel', async () => {
+  const base = 'sessions/session-1/async-tasks';
+  const id = 'f7006114-cdcb-4540-9233-4b7f80b464de';
+  const output = `${base}/${id}/output`;
+  const stop = `${base}/${id}/cancel`;
+  const forwarded: string[] = [];
+  globalThis.fetch = async (input) => { forwarded.push(String(input)); return Response.json({}); };
+  for (const [method, path, expected] of [['GET',base,200],['GET',output,200],['POST',stop,200],['GET',stop,400],['POST',output,400],['POST',base,400],['GET',`${base}/other/output`,400]] as const) {
+    const suffix = path === output ? '?stream=stderr&cursor=12&_tuka_target=ignored'
+      : path === base ? `?subagentIds=${id}%2C${id}` : '';
+    const req = new Request('https://example.com/api/agent/tuka/' + path + suffix, {method, headers: {'X-Tuka-Target-URL':'https://93.184.216.34:18789','X-Tuka-Target-Token':'fixture'}});
+    const resp = method === 'GET' ? await loader(makeLoaderArgs(req,path)) : await action(makeActionArgs(req,path));
+    assert.equal(resp.status, expected);
+  }
+  assert.equal(forwarded.length, 3);
+  assert.equal(new URL(forwarded[0]).searchParams.get('subagentIds'), `${id},${id}`);
+  assert.equal(new URL(forwarded[1]).search,'?stream=stderr&cursor=12');
+});
+
+it("streams raw task output and metadata only for GET", async () => {
+  const path = "sessions/demo/async-tasks/f7006114-cdcb-4540-9233-4b7f80b464de/output/raw";
+  const query = "?stream=stderr&stripAnsi=1&maxBytes=42";
+  const headers = { "X-Tuka-Target-URL": "https://93.184.216.34", "X-Tuka-Target-Token": "fixture" };
+  const metadata = {
+    "X-Tuka-Total-Bytes": "50", "X-Tuka-From-Bytes": "8",
+    "X-Tuka-Log-Truncated": "true", "X-Tuka-Logs-Expired": "false",
+  };
+  let calls = 0;
+  globalThis.fetch = async (input) => {
+    calls++;
+    assert.equal(new URL(String(input)).search, query);
+    return new Response("done", { headers: metadata });
+  };
+  const url = "https://example.com/api/agent/tuka/" + path + query;
+  const resp = await loader(makeLoaderArgs(new Request(url, { headers }), path));
+  assert.equal(await resp.text(), "done");
+  assert.equal(resp.headers.get("Cache-Control"), "no-store");
+  for (const [key, value] of Object.entries(metadata)) assert.equal(resp.headers.get(key), value);
+  const invalid = path.replace(/[-a-f0-9]{36}/, "a".repeat(36));
+  assert.equal((await loader(makeLoaderArgs(new Request(url, { headers }), invalid))).status, 400);
+  for (const method of ["POST", "PUT", "DELETE", "HEAD"]) {
+    const req = new Request(url, { method, headers });
+    assert.equal((await action(makeActionArgs(req, path))).status, 400);
+  }
+  assert.equal(calls, 1);
+});

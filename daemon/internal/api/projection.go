@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"image"
+	"maps"
 	"math"
 	"net/url"
 	"regexp"
@@ -16,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/arloor/tuka/daemon/internal/asynctask"
 	"github.com/arloor/tuka/daemon/internal/contracts"
 	"github.com/arloor/tuka/daemon/internal/hitl"
 	"github.com/arloor/tuka/daemon/internal/localmedia"
@@ -78,13 +80,13 @@ type EventPart struct {
 }
 
 type UsageView struct {
-	InputTokens          int32                                `json:"inputTokens,omitempty"`
-	OutputTokens         int32                                `json:"outputTokens,omitempty"`
-	ThinkingTokens       int32                                `json:"thinkingTokens,omitempty"`
-	CachedTokens         int32                                `json:"cachedTokens,omitempty"`
-	CacheWriteTokens     int64                                `json:"cacheWriteTokens,omitempty"`
-	TotalTokens          int32                                `json:"totalTokens,omitempty"`
-	EstimatedInputTokens int32                                `json:"estimatedInputTokens,omitempty"`
+	InputTokens          int32                                 `json:"inputTokens,omitempty"`
+	OutputTokens         int32                                 `json:"outputTokens,omitempty"`
+	ThinkingTokens       int32                                 `json:"thinkingTokens,omitempty"`
+	CachedTokens         int32                                 `json:"cachedTokens,omitempty"`
+	CacheWriteTokens     int64                                 `json:"cacheWriteTokens,omitempty"`
+	TotalTokens          int32                                 `json:"totalTokens,omitempty"`
+	EstimatedInputTokens int32                                 `json:"estimatedInputTokens,omitempty"`
 	ProviderWindowTokens int32                                 `json:"providerWindowTokens,omitempty"`
 	CacheAnomalies       []contracts.PromptCacheAnomalyRecord  `json:"cacheAnomalies,omitempty"`
 	CompatibilityNotices []contracts.CompatibilityNoticeRecord `json:"compatibilityNotices,omitempty"`
@@ -176,7 +178,7 @@ func isCompactionEvent(event *session.Event) bool {
 }
 
 func isInternalEvent(event *session.Event) bool {
-	return event != nil && hitl.IsControlInput(event.Content) || mcpclient.IsSnapshot(event) || usermemory.IsSnapshot(event) || workspace.IsSnapshot(event)
+	return event != nil && strings.HasPrefix(event.InvocationID, "metadata-async-") || event != nil && hitl.IsControlInput(event.Content) || mcpclient.IsSnapshot(event) || usermemory.IsSnapshot(event) || workspace.IsSnapshot(event)
 }
 
 func compactionStatusMetadata(event *session.Event) (map[string]any, bool) {
@@ -433,9 +435,15 @@ func (p *projector) project(event *session.Event) EventView {
 				if part.FunctionResponse.Name == toolconfirmation.FunctionCallName || part.FunctionResponse.Name == "ask_user" && part.FunctionResponse.Response["status"] == hitl.WaitingForUser {
 					continue
 				}
+				result := part.FunctionResponse.Response
+				if asynctask.IsReceipt(result) && result["notification"] == nil && !asynctask.IsSubagentTool(part.FunctionResponse.Name) {
+					// Legacy clients use this badge marker. Never put it in model history.
+					result = maps.Clone(result)
+					result["notification"] = "automatic"
+				}
 				view.Parts = append(view.Parts, EventPart{
 					Type: "tool_result", Name: part.FunctionResponse.Name,
-					CallID: part.FunctionResponse.ID, Result: part.FunctionResponse.Response,
+					CallID: part.FunctionResponse.ID, Result: result,
 				})
 			case part.Text != "" && part.Thought:
 				if event.Partial || strings.TrimSpace(part.Text) != "" {

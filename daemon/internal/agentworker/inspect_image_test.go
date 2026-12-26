@@ -54,7 +54,7 @@ func (m *inspectModel) GenerateContent(_ context.Context, req *model.LLMRequest,
 			return
 		}
 		if m.calls == 1 {
-			yield(&model.LLMResponse{Content: &genai.Content{Role: "model", Parts: []*genai.Part{genai.NewPartFromFunctionCall("inspect_image", map[string]any{"images": []any{map[string]any{"path": "four.png", "label": "before"}, map[string]any{"path": "two.png", "label": "after"}}, "question": "focus here"})}}}, nil)
+			yield(&model.LLMResponse{Content: &genai.Content{Role: "model", Parts: []*genai.Part{genai.NewPartFromFunctionCall("inspect_image", map[string]any{"images": []any{map[string]any{"source": "four.png", "label": "before"}, map[string]any{"source": "two.png", "label": "after"}}, "question": "focus here"})}}}, nil)
 			return
 		}
 		if m.calls == 2 {

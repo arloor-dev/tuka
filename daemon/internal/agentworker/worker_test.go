@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/arloor/tuka/daemon/internal/asynctask"
+
 	"github.com/arloor/tuka/daemon/internal/contextcompact"
 	"github.com/arloor/tuka/daemon/internal/contracts"
 	tukamodel "github.com/arloor/tuka/daemon/internal/model"
@@ -64,7 +66,7 @@ func (m *workerTestModel) GenerateContent(ctx context.Context, req *model.LLMReq
 		case call == 1 || call <= m.steps:
 			yield(&model.LLMResponse{Content: &genai.Content{Role: "model", Parts: []*genai.Part{genai.NewPartFromFunctionCall("probe", map[string]any{"value": "hello"})}}}, nil)
 		case call == 2 && m.twoSteps:
-			yield(&model.LLMResponse{Content: &genai.Content{Role: "model", Parts: []*genai.Part{genai.NewPartFromFunctionCall("probe", map[string]any{"value": "retained result"})}}}, nil)
+			yield(&model.LLMResponse{Content: &genai.Content{Role: "model", Parts: []*genai.Part{genai.NewPartFromFunctionCall("probe", map[string]any{"value": "second result"})}}}, nil)
 		default:
 			yield(&model.LLMResponse{Content: genai.NewContentFromText("finished", "model")}, nil)
 		}
@@ -139,11 +141,8 @@ func TestWorkerCompaction(t *testing.T) {
 			}
 			llm := &workerTestModel{twoSteps: true}
 			var notifications []CompactionEvent
-			// Retention 2 keeps the last tool call and response. The callback
-			// below also appends a user note after compaction, so this fixture
-			// cannot detect a missing user continuation after a full rewrite.
 			opts := &CompactionOptions{
-				Config: &compaction.Config{TokenThreshold: 100, EventRetentionSize: 2, Summarizer: compactionTestSummarizer{order: &order, fail: tc.fail}},
+				Config: &compaction.Config{TokenThreshold: 100, Summarizer: compactionTestSummarizer{order: &order, fail: tc.fail}},
 				Estimate: func(_ context.Context, req *model.LLMRequest) (int, error) {
 					order = append(order, "estimate")
 					var old, ephemeral bool
@@ -184,19 +183,19 @@ func TestWorkerCompaction(t *testing.T) {
 				BeforeModelCallbacks: []llmagent.BeforeModelCallback{func(_ agent.Context, req *model.LLMRequest) (*model.LLMResponse, error) {
 					order = append(order, "model")
 					if llm.calls.Load() == 2 {
-						var summary, old, retained, task bool
+						var summary, old, second, task bool
 						for _, content := range req.Contents {
 							for _, part := range content.Parts {
 								summary = summary || strings.Contains(part.Text, "compacted handoff")
 								task = task || part.Text == "delegated task"
 								if r := part.FunctionResponse; r != nil {
 									old = old || r.Response["echo"] == "hello"
-									retained = retained || r.Response["echo"] == "retained result"
+									second = second || r.Response["echo"] == "second result"
 								}
 							}
 						}
-						if summary == tc.fail || old != tc.fail || !retained || !task {
-							t.Errorf("model history: summary=%t old=%t retained=%t task=%t", summary, old, retained, task)
+						if summary == tc.fail || old != tc.fail || second != tc.fail || !task {
+							t.Errorf("model history: summary=%t old=%t second=%t task=%t", summary, old, second, task)
 						}
 					}
 					req.Contents = append(req.Contents, genai.NewContentFromText("request-only note", genai.RoleUser))
@@ -220,7 +219,7 @@ func TestWorkerCompaction(t *testing.T) {
 			if !finished || llm.calls.Load() != 3 {
 				t.Fatal("worker did not complete the delegated task")
 			}
-			want := []string{"estimate", "model", "estimate", "model", "estimate", "compacting", "summarize:2", "usage:17"}
+			want := []string{"estimate", "model", "estimate", "model", "estimate", "compacting", "summarize:4", "usage:17"}
 			if tc.fail {
 				want = append(want, "failed", "model")
 			} else {
@@ -231,7 +230,7 @@ func TestWorkerCompaction(t *testing.T) {
 			}
 			start, end := notifications[0], notifications[1]
 			if start.AttemptID == "" || start.AttemptID != end.AttemptID || start.Status != contracts.CompactionStatusCompacting ||
-				start.BudgetBefore != 128 || start.Threshold != 120 || start.EventCount != 2 {
+				start.BudgetBefore != 128 || start.Threshold != 120 || start.EventCount != 4 {
 				t.Fatalf("compaction notifications: %+v", notifications)
 			}
 			if tc.fail {
@@ -267,6 +266,7 @@ func TestWorkerCompaction(t *testing.T) {
 func TestWorkerRoundTripPersistsToolHistory(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	ctx = asynctask.WithRun(ctx, &asynctask.Run{Enabled: true})
 	sessions := session.InMemoryService()
 	_, err := sessions.Create(ctx, &session.CreateRequest{AppName: "worker_test", UserID: "u", SessionID: "s"})
 	if err != nil {
@@ -277,6 +277,10 @@ func TestWorkerRoundTripPersistsToolHistory(t *testing.T) {
 		Value string `json:"value"`
 	}) (map[string]any, error) {
 		called = true
+		ic := ctx.WithICDelta(nil)
+		if ic.Session().ID() != "s" || ic.Agent().Name() != "worker_test" || asynctask.Current(ic) != nil || asynctask.Current(ctx) != nil {
+			t.Error("worker leaked parent identity")
+		}
 		if ctx.AppName() != "worker_test" || ctx.SessionID() != "s" || ctx.UserID() != "u" || ctx.FunctionCallID() == "" {
 			t.Errorf("wrong callback identity: %s %s %s %s", ctx.AppName(), ctx.SessionID(), ctx.UserID(), ctx.FunctionCallID())
 		}
@@ -419,100 +423,90 @@ func (b *cacheKeyRecordingBackend) Stream(_ context.Context, req tukamodel.Reque
 }
 
 func TestWorkerSummarizeRPCPreservesPrefixAndPromptCacheKey(t *testing.T) {
-	for _, mode := range []contextcompact.Mode{contextcompact.ModeLegacy, contextcompact.ModeCacheSafeFork} {
-		t.Run(string(mode), func(t *testing.T) {
-			exe, err := os.Executable()
-			if err != nil {
-				t.Fatal(err)
-			}
-			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-			defer cancel()
-			store := session.InMemoryService()
-			if _, err := store.Create(ctx, &session.CreateRequest{AppName: "worker_summary", UserID: "u", SessionID: "s"}); err != nil {
-				t.Fatal(err)
-			}
-			probe, err := functiontool.New(functiontool.Config{Name: "probe", Description: "probe"}, func(_ agent.Context, args struct {
-				Value string `json:"value"`
-			}) (map[string]any, error) {
-				return map[string]any{"echo": args.Value}, nil
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			backend := &cacheKeyRecordingBackend{}
-			bridge := &adkbridge.Bridge{Backend: backend, DefaultModel: "startup", Thinking: tukamodel.ThinkingRequest{Level: tukamodel.ThinkingLow}}
-			compactor := &adkbridge.Bridge{Backend: backend, DefaultModel: "startup"}
-			parent := &adkbridge.Bridge{Worker: bridge, Summary: compactor}
-			ctx = parent.WithTurnModel(ctx, "gpt-6.2-sol", tukamodel.ThinkingHigh)
-			summarizer, err := contextcompact.NewSummarizer(contextcompact.Config{Mode: mode, Model: compactor})
-			if err != nil {
-				t.Fatal(err)
-			}
-			r, err := NewWithOptions(llmagent.Config{
-				Name: "worker_summary", Instruction: "stable worker instructions", Model: bridge, Tools: []tool.Tool{probe},
-			}, exe, nil, store, nil, &CompactionOptions{
-				Config: &compaction.Config{TokenThreshold: 100, Summarizer: summarizer},
-				Estimate: func(_ context.Context, req *model.LLMRequest) (int, error) {
-					for _, content := range req.Contents {
-						for _, part := range content.Parts {
-							if part.FunctionResponse != nil && part.FunctionResponse.Response["echo"] == "step1" {
-								return 120, nil
-							}
-						}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	store := session.InMemoryService()
+	if _, err := store.Create(ctx, &session.CreateRequest{AppName: "worker_summary", UserID: "u", SessionID: "s"}); err != nil {
+		t.Fatal(err)
+	}
+	probe, err := functiontool.New(functiontool.Config{Name: "probe", Description: "probe"}, func(_ agent.Context, args struct {
+		Value string `json:"value"`
+	}) (map[string]any, error) {
+		return map[string]any{"echo": args.Value}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend := &cacheKeyRecordingBackend{}
+	bridge := &adkbridge.Bridge{Backend: backend, DefaultModel: "startup", Thinking: tukamodel.ThinkingRequest{Level: tukamodel.ThinkingLow}}
+	compactor := &adkbridge.Bridge{Backend: backend, DefaultModel: "startup"}
+	parent := &adkbridge.Bridge{Worker: bridge, Summary: compactor}
+	ctx = parent.WithTurnModel(ctx, "gpt-6.2-sol", tukamodel.ThinkingHigh)
+	summarizer, err := contextcompact.NewSummarizer(contextcompact.Config{Model: compactor})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := NewWithOptions(llmagent.Config{
+		Name: "worker_summary", Instruction: "stable worker instructions", Model: bridge, Tools: []tool.Tool{probe},
+	}, exe, nil, store, nil, &CompactionOptions{
+		Config: &compaction.Config{TokenThreshold: 100, Summarizer: summarizer},
+		Estimate: func(_ context.Context, req *model.LLMRequest) (int, error) {
+			for _, content := range req.Contents {
+				for _, part := range content.Parts {
+					if part.FunctionResponse != nil && part.FunctionResponse.Response["echo"] == "step1" {
+						return 120, nil
 					}
-					return 20, nil
-				},
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, err := range r.RunExclusive(ctx, "u", "s", genai.NewContentFromText("live delegated task", genai.RoleUser), agent.RunConfig{MaxLLMCalls: 4}) {
-				if err != nil {
-					t.Fatal(err)
 				}
 			}
-			if len(backend.requests) != 3 {
-				t.Fatalf("backend requests=%d, want initial model, summary, and resumed model requests", len(backend.requests))
-			}
-			for i, want := range []tukamodel.ThinkingLevel{tukamodel.ThinkingLow, tukamodel.ThinkingHigh, tukamodel.ThinkingLow} {
-				req := backend.requests[i]
-				if req.Model != "gpt-6.2-sol" || req.Thinking.Level != want {
-					t.Fatalf("request %d used %s/%s, want session model with %s", i, req.Model, req.Thinking.Level, want)
-				}
-			}
-			summary, modelReq := backend.requests[1], backend.requests[2]
-			if mode == contextcompact.ModeLegacy {
-				if len(summary.Tools) != 0 || len(summary.HostedTools) != 0 || summary.PromptCacheKey != "" || len(summary.Messages) != 1 || !strings.Contains(summary.Messages[0].Content, "<recent_events>") {
-					t.Fatalf("legacy summary must be an isolated transcript: %+v", summary)
-				}
-				return
-			}
-			if summary.PromptCacheKey == "" || summary.PromptCacheKey != modelReq.PromptCacheKey ||
-				summary.PromptCacheKey != backend.requests[0].PromptCacheKey {
-				t.Fatalf("cache keys: summarize=%q, model=%q", summary.PromptCacheKey, modelReq.PromptCacheKey)
-			}
-			if summary.ToolChoice != tukamodel.ToolChoiceNone || len(summary.Tools) != 1 ||
-				summary.Tools[0].Name != "probe" || len(modelReq.Tools) != 1 || summary.Tools[0].Description != modelReq.Tools[0].Description {
-				t.Fatalf("summary tool prefix=%+v, model tools=%+v, choice=%q", summary.Tools, modelReq.Tools, summary.ToolChoice)
-			}
-			if len(summary.Messages) < 2 || len(modelReq.Messages) == 0 || summary.Messages[0].Role != "system" ||
-				summary.Messages[0].Content != modelReq.Messages[0].Content ||
-				!strings.Contains(summary.Messages[0].Content, "stable worker instructions") {
-				t.Fatalf("summary system prefix was lost: %+v", summary.Messages)
-			}
-			for _, want := range []string{"live delegated task", "Context Compaction Request"} {
-				if !slices.ContainsFunc(summary.Messages, func(m tukamodel.Message) bool { return strings.Contains(m.Content, want) }) {
-					t.Errorf("summary prefix missing %q", want)
-				}
-			}
-			if !slices.ContainsFunc(summary.Messages, func(m tukamodel.Message) bool {
-				return len(m.ToolCalls) == 1 && m.ToolCalls[0].Name == "probe" && strings.Contains(string(m.ToolCalls[0].Arguments), "step1")
-			}) || !slices.ContainsFunc(summary.Messages, func(m tukamodel.Message) bool {
-				return m.Role == "tool" && strings.Contains(m.Content, "step1")
-			}) {
-				t.Fatal("summary prefix lost the original tool exchange")
-			}
-		})
+			return 20, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, err := range r.RunExclusive(ctx, "u", "s", genai.NewContentFromText("live delegated task", genai.RoleUser), agent.RunConfig{MaxLLMCalls: 4}) {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(backend.requests) != 3 {
+		t.Fatalf("backend requests=%d, want initial model, summary, and resumed model requests", len(backend.requests))
+	}
+	for i, want := range []tukamodel.ThinkingLevel{tukamodel.ThinkingLow, tukamodel.ThinkingHigh, tukamodel.ThinkingLow} {
+		req := backend.requests[i]
+		if req.Model != "gpt-6.2-sol" || req.Thinking.Level != want {
+			t.Fatalf("request %d used %s/%s, want session model with %s", i, req.Model, req.Thinking.Level, want)
+		}
+	}
+	summary, modelReq := backend.requests[1], backend.requests[2]
+	if summary.PromptCacheKey == "" || summary.PromptCacheKey != modelReq.PromptCacheKey ||
+		summary.PromptCacheKey != backend.requests[0].PromptCacheKey {
+		t.Fatalf("cache keys: summarize=%q, model=%q", summary.PromptCacheKey, modelReq.PromptCacheKey)
+	}
+	if summary.ToolChoice != tukamodel.ToolChoiceNone || len(summary.Tools) != 1 ||
+		summary.Tools[0].Name != "probe" || len(modelReq.Tools) != 1 || summary.Tools[0].Description != modelReq.Tools[0].Description {
+		t.Fatalf("summary tool prefix=%+v, model tools=%+v, choice=%q", summary.Tools, modelReq.Tools, summary.ToolChoice)
+	}
+	if len(summary.Messages) < 2 || len(modelReq.Messages) == 0 || summary.Messages[0].Role != "system" ||
+		summary.Messages[0].Content != modelReq.Messages[0].Content ||
+		!strings.Contains(summary.Messages[0].Content, "stable worker instructions") {
+		t.Fatalf("summary system prefix was lost: %+v", summary.Messages)
+	}
+	for _, want := range []string{"live delegated task", "Context Compaction Request"} {
+		if !slices.ContainsFunc(summary.Messages, func(m tukamodel.Message) bool { return strings.Contains(m.Content, want) }) {
+			t.Errorf("summary prefix missing %q", want)
+		}
+	}
+	if !slices.ContainsFunc(summary.Messages, func(m tukamodel.Message) bool {
+		return len(m.ToolCalls) == 1 && m.ToolCalls[0].Name == "probe" && strings.Contains(string(m.ToolCalls[0].Arguments), "step1")
+	}) || !slices.ContainsFunc(summary.Messages, func(m tukamodel.Message) bool {
+		return m.Role == "tool" && strings.Contains(m.Content, "step1")
+	}) {
+		t.Fatal("summary prefix lost the original tool exchange")
 	}
 }
 
@@ -570,19 +564,17 @@ func TestWorkerPreservesPromptCacheKeyAcrossSubprocessSteps(t *testing.T) {
 	}
 }
 
-func TestRemoteSummarizerOmitsLegacyPrefix(t *testing.T) {
+func TestRemoteSummarizerForwardsPrefix(t *testing.T) {
 	ctx := compactionbridge.WithPrefix(t.Context(), compactionbridge.Prefix{SystemInstruction: genai.NewContentFromText("worker instruction", genai.RoleUser)})
-	for _, fork := range []bool{false, true} {
-		var wire strings.Builder
-		replies := make(chan message, 1)
-		replies <- message{Summary: &compaction.SummarizeResult{}}
-		remote := remoteSummarizer{c: &client{enc: json.NewEncoder(&wire), in: replies}, cacheSafeFork: fork}
-		if _, err := remote.SummarizeEvents(ctx, nil); err != nil {
-			t.Fatal(err)
-		}
-		if strings.Contains(wire.String(), `"Prefix"`) != fork || strings.Contains(wire.String(), "worker instruction") != fork {
-			t.Errorf("fork=%t: %s", fork, wire.String())
-		}
+	var wire strings.Builder
+	replies := make(chan message, 1)
+	replies <- message{Summary: &compaction.SummarizeResult{}}
+	remote := remoteSummarizer{c: &client{enc: json.NewEncoder(&wire), in: replies}}
+	if _, err := remote.SummarizeEvents(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(wire.String(), `"Prefix"`) || !strings.Contains(wire.String(), "worker instruction") {
+		t.Errorf("missing prefix: %s", wire.String())
 	}
 }
 

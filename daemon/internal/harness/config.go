@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/agentapp"
-	"github.com/arloor/tuka/daemon/internal/contextcompact"
 	"github.com/arloor/tuka/daemon/internal/localsettings"
 	tukamodel "github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/telemetry"
@@ -70,12 +69,11 @@ type Config struct {
 }
 
 type IsolationConfig struct {
-	DatabaseKey    []byte `json:"-"`
-	KeyFile        string `json:"-"`
-	DatabasePath   string
-	WorkspaceDir   string
-	MediaDir       string
-	EnableLandlock bool
+	DatabaseKey  []byte `json:"-"`
+	KeyFile      string `json:"-"`
+	DatabasePath string
+	WorkspaceDir string
+	MediaDir     string
 }
 
 // ModelConfig describes one locked conversation provider.
@@ -98,8 +96,6 @@ type ModelConfig struct {
 	MaxInputTokens         int64
 	InputLimitOverride     int64   // Explicit local input cap; MaxInputTokens also includes default budgets.
 	TriggerRatio           float64 // Local compaction ratio; zero uses the common default.
-	CompactionMode         contextcompact.Mode
-	EventRetentionSize     *int
 	EnableLocalCompaction  bool
 	Thinking               tukamodel.ThinkingRequest
 	HostedTools            []tukamodel.HostedToolDefinition

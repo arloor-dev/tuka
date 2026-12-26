@@ -89,6 +89,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod async_cards;
 mod chat_models;
 mod connections;
 mod directory_picker;
@@ -383,8 +384,12 @@ pub struct TukaApp {
     browser_guide_expanded: bool,
     update_quarantine_tip_expanded: bool,
     global_reconnecting: bool,
+    subagent_sync_pending: bool,
     pending_steers: HashMap<String, Vec<SteerMessage>>,
     message_queue: MessageQueue,
+    task_cards: Option<Entity<async_cards::Cards>>,
+    side_task_cards: Option<Entity<async_cards::Cards>>,
+    automatic_sessions: HashSet<String>,
     pending_questions: HashMap<String, PendingQuestion>,
     question_drafts: HashMap<String, QuestionDraft>,
     question_focus: FocusHandle,
@@ -902,8 +907,12 @@ impl TukaApp {
             browser_guide_expanded: false,
             update_quarantine_tip_expanded: false,
             global_reconnecting: false,
+            subagent_sync_pending: false,
             pending_steers: HashMap::new(),
             message_queue: MessageQueue::default(),
+            task_cards: None,
+            side_task_cards: None,
+            automatic_sessions: HashSet::new(),
             pending_questions: HashMap::new(),
             question_drafts: HashMap::new(),
             question_focus: cx.focus_handle(),
@@ -1199,6 +1208,8 @@ impl TukaApp {
         }
         self.window_visible = visible;
         if !visible {
+            self.task_cards = None;
+            self.side_task_cards = None;
             self.terminal.detach(cx);
         } else {
             cx.notify();
@@ -1206,6 +1217,8 @@ impl TukaApp {
         self.window_visible_flag.store(visible, Ordering::Relaxed);
         if visible {
             self.window_visible_notify.notify_waiters();
+            self.repair_subagents(cx);
+            self.sync_inspected_shell_task(cx);
             self.refresh_opencode_usage(UsageRefresh::PageOpen, cx);
             self.refresh_codex_usage(UsageRefresh::PageOpen, cx);
             if std::mem::take(&mut self.hidden_refresh_sessions) {
@@ -3338,7 +3351,75 @@ impl TukaApp {
         .detach();
     }
 
+    fn receive_subagent_update(&mut self, update: SubagentTaskUpdate) -> bool {
+        if self.current_vm.session_id == update.session_id {
+            self.current_vm.apply_subagent_task_update(update)
+        } else if let Some(st) = self.right_wb.side_chat_tabs.get_mut(&update.session_id) {
+            st.vm.apply_subagent_task_update(update)
+        } else {
+            false
+        }
+    }
+
+    // A missed global frame must not require a full replay or disrupt a live run.
+    fn repair_subagents(&mut self, cx: &mut Context<Self>) {
+        if !self.window_visible || self.subagent_sync_pending {
+            return;
+        }
+        let sessions: Vec<_> = std::iter::once(&self.current_vm)
+            .chain(self.right_wb.side_chat_tabs.values().map(|st| &st.vm))
+            .filter(|vm| !vm.session_id.is_empty())
+            .filter_map(|vm| {
+                let ids = vm.active_subagent_ids();
+                (!ids.is_empty()).then(|| (vm.session_id.clone(), ids))
+            })
+            .collect();
+        if sessions.is_empty() {
+            return;
+        }
+        self.subagent_sync_pending = true;
+        let api = self.api.clone();
+        let generation = api.generation();
+        let job = self.rt.spawn(async move {
+            let mut updates = Vec::new();
+            for (sid, ids) in sessions {
+                for batch in ids.chunks(32) {
+                    if let Ok(results) = api.subagent_updates(&sid, batch).await {
+                        updates.extend(results);
+                    }
+                }
+            }
+            updates
+        });
+        cx.spawn(async move |this, cx| {
+            let updates = job.await.unwrap_or_default();
+            let _ = this.update(cx, |this, cx| {
+                this.subagent_sync_pending = false;
+                if this.api.generation() != generation {
+                    return;
+                }
+                let mut changed = false;
+                for update in updates {
+                    changed |= this.receive_subagent_update(update);
+                }
+                if changed {
+                    this.notify_if_visible(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     fn start_global_event_listener(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(15)).await;
+                if this.update(cx, |this, cx| this.repair_subagents(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         let api = self.api.clone();
         let sidecar = self.sidecar.clone();
         let rt = self.rt.clone();
@@ -3465,6 +3546,14 @@ impl TukaApp {
                     let reconnected = (evt.event_type == "global_connected"
                         && (this.global_reconnecting || this.projects_generation != this.api.generation()))
                         || evt.event_type == "global_events_lagged";
+                    if reconnected {
+                        for cards in this.task_cards.iter().chain(&this.side_task_cards) {
+                            cards.update(cx, |cards, cx| cards.refresh(cx));
+                        }
+                        this.right_wb.shell_inspector.reconnect();
+                        this.sync_inspected_shell_task(cx);
+                        this.repair_subagents(cx);
+                    }
                     if evt.event_type == "instance_settings_changed"
                         || (this.api.remote.is_some() && (reconnected
                             || matches!(evt.event_type.as_str(), "oauth_callback" | "chat_model_updated")))
@@ -3623,6 +3712,11 @@ impl TukaApp {
                                 }
                             }
                         }
+                        "subagent_task_updated" => {
+                            if let Ok(update) = serde_json::from_value(evt.payload) {
+                                changed |= this.receive_subagent_update(update);
+                            }
+                        }
                         "feishu_status" => {
                             let state = evt
                                 .payload
@@ -3760,7 +3854,51 @@ impl TukaApp {
                             this.refresh_management_tabs_if_visible(cx);
                             changed = true;
                         }
+                        "async_task_updated" | "async_task_output_available" => {
+                            if let Ok(task) = serde_json::from_value::<crate::api::types::AsyncTaskView>(
+                                evt.payload["task"].clone(),
+                            ) {
+                                if task.tool == "shell" {
+                                    this.promote_shell_tab_to_async(
+                                        &task.session_id,
+                                        &task.invocation_id,
+                                        &task.call_id,
+                                        &task.task_id,
+                                        cx,
+                                    );
+                                }
+                                if evt.payload["sessionId"].as_str() == Some(&task.session_id)
+                                    && let Some(cards) = this.cards_for_session(&task.session_id, cx)
+                                {
+                                    cards.update(cx, |cards, cx| cards.receive(task, cx));
+                                }
+                            }
+                        }
+                        "shell_task_output_available" => {
+                            if let (Some(sid), Some(inv), Some(call)) = (
+                                evt.payload["sessionId"].as_str(),
+                                evt.payload["invocationId"].as_str(),
+                                evt.payload["callId"].as_str(),
+                            ) {
+                                let status = evt.payload["status"].as_str().unwrap_or("running");
+                                let stdout_bytes = evt.payload["stdoutBytes"].as_u64().unwrap_or(0);
+                                let stderr_bytes = evt.payload["stderrBytes"].as_u64().unwrap_or(0);
+                                this.on_inline_shell_output_event(
+                                    sid,
+                                    inv,
+                                    call,
+                                    status,
+                                    stdout_bytes,
+                                    stderr_bytes,
+                                    cx,
+                                );
+                            }
+                        }
                         "run_started" => {
+                            if let Some(sid) = evt.payload["sessionId"].as_str() {
+                                if evt.payload["source"] == "async_task" { this.automatic_sessions.insert(sid.to_owned()); }
+                                else { this.automatic_sessions.remove(sid); }
+                            }
                             let parent_sid = evt
                                 .payload
                                 .get("parentSessionId")
@@ -3865,6 +4003,9 @@ impl TukaApp {
                             changed = true;
                         }
                         "run_finished" | "session_updated" => {
+                            if evt.event_type == "run_finished" && let Some(sid) = evt.payload["sessionId"].as_str() {
+                                this.automatic_sessions.remove(sid);
+                            }
                             let waiting = evt.payload["status"] == "waiting_for_user";
                             let side_parent = evt
                                 .payload
@@ -5415,7 +5556,11 @@ impl TukaApp {
         self.reload_session(session_id, Some(load_started_at), cx);
     }
 
-    pub(super) fn apply_session_replay(&mut self, vm: SessionViewModel) {
+    pub(super) fn apply_session_replay(&mut self, mut vm: SessionViewModel) {
+        // Preserve any fresher live subagent terminal updates across an in-flight reload.
+        if self.current_vm.session_id == vm.session_id {
+            vm.merge_subagent_task_updates_from(&self.current_vm);
+        }
         // A replay may replace a VM with another at the same revision.
         self.timeline_plan_cache.invalidate_replay();
         self.current_vm = vm;
@@ -5794,6 +5939,8 @@ impl TukaApp {
                                 item.result.clone(),
                             );
                         }
+                        let current_sid = this.current_vm.session_id.clone();
+                        this.sync_promoted_shell_tab_from_vm(&current_sid, cx);
                         if this.current_vm.running != still_running {
                             this.current_vm.running = still_running;
                             changed = true;
@@ -5910,6 +6057,13 @@ impl TukaApp {
         }
         let message = self.composer_input.read(cx).value().trim().to_string();
         let sid = self.current_vm.session_id.clone();
+        if self.current_vm.running && !self.pending_questions.contains_key(&sid)
+            && (!message.is_empty() || !self.pending_attachments.is_empty()) && self.automatic_sessions.remove(&sid)
+        {
+            self.run_stream_gen += 1;
+            self.current_vm.running = false;
+            self.current_vm.drop_partial_previews();
+        }
         if self.current_vm.running
             || self.compacting_sessions.contains(&sid)
             || !self.message_queue.messages(&sid).is_empty()
@@ -6569,6 +6723,8 @@ impl TukaApp {
                                     }
                                 }
                                 this.current_vm.apply_events(events);
+                                let current_sid = this.current_vm.session_id.clone();
+                                this.sync_promoted_shell_tab_from_vm(&current_sid, cx);
                             }
                             RunStreamMessage::Done => {
                                 this.current_vm.running = false;
@@ -8522,19 +8678,6 @@ impl TukaApp {
         } else {
             self.apply_settings_update(payload, window, cx);
         }
-    }
-
-    fn save_cache_safe_fork_compaction(
-        &mut self,
-        enabled: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.confirm_remote_settings(
-            json!({"context": {"cacheSafeForkEnabled": enabled}}),
-            window,
-            cx,
-        );
     }
 
     fn confirm_remote_settings(
@@ -14123,7 +14266,7 @@ impl TukaApp {
                 (
                     (inv.clone(), call.clone()),
                     SubagentLiveStats {
-                        steps_count: steps.len() as u64,
+                        steps_count: steps.keys().next_back().copied().unwrap_or(0),
                         screenshot_paths,
                     },
                 )
@@ -14164,6 +14307,8 @@ impl TukaApp {
         let e7 = entity.clone();
 
         let agent_entity = entity.clone();
+        let shell_entity = entity.clone();
+        let bg_task_entity = entity.clone();
         let (
             latest_steps,
             subagent_live_stats,
@@ -14171,6 +14316,8 @@ impl TukaApp {
             subagent_compaction,
             selected_agent,
         ) = self.collect_subagent_timeline_state(&self.current_vm.session_id);
+        let selected_shell = self.active_shell_call_for(&self.current_vm.session_id, cx);
+        let background_tasks = self.background_task_brief_map(&self.current_vm.session_id, cx);
         let copy_entity = entity.clone();
         Rc::new(ChatTimelineCallbacks {
             on_stage_terminal: self.stage_callback(cx),
@@ -14179,7 +14326,9 @@ impl TukaApp {
             subagent_live_stats,
             subagent_usage,
             subagent_compaction,
+            background_tasks,
             selected_agent,
+            selected_shell,
             running: self.current_vm.running,
             steps_mode: self.conversation_steps_mode,
             copied_key: cx
@@ -14194,6 +14343,18 @@ impl TukaApp {
                 agent_entity.update(cx, |app, cx| {
                     let sid = app.current_vm.session_id.clone();
                     app.open_subagent_workbench_tab(sid, inv, call, cx);
+                })
+            }),
+            on_open_shell: Rc::new(move |inv, call, cx| {
+                shell_entity.update(cx, |app, cx| {
+                    let sid = app.current_vm.session_id.clone();
+                    app.open_shell_workbench_tab(sid, inv, call, cx);
+                })
+            }),
+            on_open_background_task: Rc::new(move |task_id, cx| {
+                bg_task_entity.update(cx, |app, cx| {
+                    let sid = app.current_vm.session_id.clone();
+                    app.open_background_task_workbench_tab(sid, task_id, cx);
                 })
             }),
             on_toggle_thinking: Rc::new(move |key, cx| {
@@ -15490,6 +15651,7 @@ impl TukaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let async_cards = self.async_cards(cx);
         let placeholder = if self.work.plan_mode {
             "Plan 模式：描述需求或修改意见，仅调研并编写方案…"
         } else {
@@ -16332,6 +16494,7 @@ impl TukaApp {
             root = root.child(queue_strip);
         }
 
+        if let Some(cards) = async_cards { root = root.child(chat_content_column().child(cards)); }
         if let Some(panel) = self.question_card(cx) {
             root = root.child(panel);
         }
@@ -16443,6 +16606,34 @@ impl TukaApp {
         self.with_terminal(workspace_row.into_any_element(), window, cx)
     }
 
+    fn cancel_background_subagent(
+        &mut self,
+        session_id: String,
+        task_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if session_id.is_empty() || task_id.is_empty() {
+            return;
+        }
+        let api = self.api.clone();
+        let generation = api.generation();
+        let job = self
+            .rt
+            .spawn(async move { api.cancel_task(&session_id, &task_id).await });
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.api.generation() != generation {
+                    return;
+                }
+                if !matches!(result, Ok(Ok(()))) {
+                    this.set_banner("停止子代理任务失败，请重试".to_string(), true, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     fn render_subagent_detail_panel(
         &self,
         tc: &ToolCallItem,
@@ -16458,19 +16649,31 @@ impl TukaApp {
             .or_else(|| self.workspace_context.roots.first())
             .map(String::as_str)
             .unwrap_or("");
-        let done = tc.completed || !vm.running;
-        let interrupted = (done && !tc.completed) || tc.is_interrupted_result();
-        let is_err = !interrupted && tc.result.as_ref().is_some_and(|r| r.get("error").is_some());
+        let bg_task_id = tc.active_background_subagent_task_id().map(str::to_owned);
+        let bg_active = bg_task_id.is_some();
+        let bg_status = tc.active_background_subagent_status();
+        let done = !bg_active && (tc.completed || !vm.running);
+        let interrupted = !bg_active && ((done && !tc.completed) || tc.is_interrupted_result());
+        let is_err = !bg_active
+            && !interrupted
+            && (tc.result.as_ref().is_some_and(|r| r.get("error").is_some())
+                || tc.is_failed_subagent_status());
         let agent_key = (sid.to_owned(), tc.invocation_id.clone(), tc.call_id.clone());
         let steps_live = self.agent_steps.get(&agent_key);
         let resolved_steps = resolve_subagent_steps(steps_live, tc.result.as_ref());
-        let steps_count = tc
+        let steps_from_res = tc
             .result
             .as_ref()
-            .and_then(|r| r.get("steps"))
+            .and_then(|r| r.get("steps").or_else(|| r.get("step")))
             .and_then(|v| v.as_u64())
-            .filter(|n| *n > 0)
-            .or_else(|| (!resolved_steps.is_empty()).then_some(resolved_steps.len() as u64));
+            .unwrap_or(0);
+        let max_steps = steps_from_res.max(resolved_steps.len() as u64);
+        let steps_count = (max_steps > 0).then_some(max_steps);
+        let path_available = |p: &Path| {
+            self.api.remote.is_some()
+                || p.to_string_lossy().starts_with("/__tuka_async__/")
+                || p.exists()
+        };
         let screenshot_paths: Vec<PathBuf> = tc
             .result
             .as_ref()
@@ -16481,7 +16684,7 @@ impl TukaApp {
                     .iter()
                     .filter_map(|v| v.as_str())
                     .map(PathBuf::from)
-                    .filter(|p| self.api.remote.is_some() || p.exists())
+                    .filter(|p| path_available(p))
                     .collect()
             })
             .unwrap_or_default();
@@ -16492,8 +16695,7 @@ impl TukaApp {
                     return None;
                 }
                 let path = step.screenshot_path.as_ref()?;
-                (self.api.remote.is_some() || path.exists())
-                    .then(|| (*n, step.action.clone(), path.clone()))
+                path_available(path).then(|| (*n, step.action.clone(), path.clone()))
             })
             .collect();
         let inline_shot_keys: HashSet<String> = step_screenshots
@@ -16511,24 +16713,29 @@ impl TukaApp {
             .collect();
         let total_screenshot_count = step_screenshots.len() + remaining_screenshot_paths.len();
 
-        let is_partial = tc
-            .result
-            .as_ref()
-            .and_then(|r| r.get("partial"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+        let is_partial = !bg_active && tc.is_partial_subagent_status();
         let status_badge = if !done {
+            let running_label = match bg_status {
+                Some("queued") => "排队中",
+                Some("cancelling") => "正在停止",
+                _ => "运行中",
+            };
+            let running_color = if bg_status == Some("cancelling") {
+                theme.warning
+            } else {
+                theme.primary
+            };
             h_flex()
                 .items_center()
                 .gap_1()
                 .px_2()
                 .py_0p5()
                 .rounded_full()
-                .bg(theme.primary.opacity(0.14))
+                .bg(running_color.opacity(0.14))
                 .text_xs()
-                .text_color(theme.primary)
-                .child(Spinner::new().xsmall().color(theme.primary))
-                .child("运行中")
+                .text_color(running_color)
+                .child(Spinner::new().xsmall().color(running_color))
+                .child(running_label)
                 .into_any_element()
         } else if interrupted {
             h_flex()
@@ -16556,7 +16763,7 @@ impl TukaApp {
                 .child(Icon::new(IconName::CircleAlert).xsmall())
                 .child("执行失败")
                 .into_any_element()
-        } else if is_partial {
+        } else if tc.is_expired_subagent() || is_partial {
             h_flex()
                 .items_center()
                 .gap_1()
@@ -16567,7 +16774,7 @@ impl TukaApp {
                 .text_xs()
                 .text_color(theme.warning)
                 .child(Icon::new(IconName::CircleAlert).xsmall())
-                .child("部分完成")
+                .child(if tc.is_expired_subagent() { "记录已过期" } else { "部分完成" })
                 .into_any_element()
         } else {
             h_flex()
@@ -17004,7 +17211,7 @@ impl TukaApp {
 
         let agent_prefix = format!("agent:{}:{}", tc.invocation_id, tc.call_id);
 
-        let summary_pair = tc.result.as_ref().and_then(|result| {
+        let summary_pair = (!bg_active).then(|| tc.result.as_ref()).flatten().and_then(|result| {
             if result.get("error").is_none() {
                 let summary_raw = result["summary"]
                     .as_str()
@@ -17105,7 +17312,7 @@ impl TukaApp {
                     && let Some(path) = step
                         .screenshot_path
                         .as_ref()
-                        .filter(|p| self.api.remote.is_some() || p.exists())
+                        .filter(|p| path_available(p))
                 {
                     let shot_key = subagent_step_shot_key(&agent_prefix, *n);
                     let shot_title = format!("第 {n:02} 步 · {}", step.action);
@@ -17223,7 +17430,7 @@ impl TukaApp {
         }
 
         // 4. Rendered Markdown Summary or Error + unified subagent image gallery
-        if let Some(result) = &tc.result {
+        if !bg_active && let Some(result) = &tc.result {
             if let Some(err_val) = result.get("error") {
                 let err_text = err_val
                     .as_str()
@@ -17441,7 +17648,7 @@ impl TukaApp {
                 }
                 body = body.child(gallery);
             }
-        } else if !self.current_vm.running {
+        } else if done {
             body = body.child(
                 h_flex()
                     .w_full()
@@ -17458,6 +17665,26 @@ impl TukaApp {
                     .child("执行已结束，未收到返回结果。"),
             );
         }
+
+        let stop_button = bg_task_id.map(|tid| {
+            let sid_stop = sid.to_owned();
+            Button::new(named_id(format!(
+                "agent-bg-stop:{}:{}",
+                tc.invocation_id, tc.call_id
+            )))
+            .secondary()
+            .xsmall()
+            .icon(Icon::new(IconName::Square).xsmall())
+            .label(if bg_status == Some("cancelling") {
+                "停止中…"
+            } else {
+                "停止"
+            })
+            .disabled(bg_status == Some("cancelling"))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.cancel_background_subagent(sid_stop.clone(), tid.clone(), cx);
+            }))
+        });
 
         v_flex()
             .flex_1()
@@ -17477,7 +17704,8 @@ impl TukaApp {
                     .gap_2()
                     .border_b_1()
                     .border_color(theme.border.opacity(0.75))
-                    .child(header_left),
+                    .child(header_left)
+                    .when_some(stop_button, |h, btn| h.child(btn)),
             )
             .child(
                 div()
@@ -18828,7 +19056,6 @@ impl TukaApp {
                     .unwrap_or_else(|| self.default_use_openai_oauth()),
                 self.openai_oauth_busy,
                 self.openai_oauth_authorize_url.as_deref(),
-                self.settings.context.cache_safe_fork_enabled,
                 self.settings.context.idle_compaction_enabled,
                 &self.keys_to_clear,
                 cx,
@@ -18875,9 +19102,6 @@ impl TukaApp {
                 },
                 |this, account_id, window, cx| {
                     this.logout_openai_oauth(account_id, window, cx);
-                },
-                |this, enabled, window, cx| {
-                    this.save_cache_safe_fork_compaction(enabled, window, cx);
                 },
                 |this, enabled, window, cx| {
                     this.save_idle_compaction_settings(Some(enabled), window, cx);

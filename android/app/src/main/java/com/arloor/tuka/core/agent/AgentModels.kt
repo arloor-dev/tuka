@@ -174,6 +174,8 @@ data class TukaCapabilitiesFeatures(
     val computerAgent: Boolean = false,
     val askUser: Boolean = false,
     val steer: Boolean = false,
+    val asyncTasksV1: Boolean = false,
+    val subagentTaskEventsV1: Boolean = false,
     val manualCompaction: Boolean = false,
     val memories: Boolean = false,
     val schedules: Boolean = false,
@@ -720,3 +722,53 @@ sealed interface AgentStreamPacket {
 
     data class Done(val sessionId: String?, val waitingForUser: Boolean = false) : AgentStreamPacket
 }
+
+@Serializable
+data class AsyncTaskView(
+    val taskId: String,
+    val sessionId: String,
+    val tool: String,
+    val status: String,
+    val revision: Long,
+    val startedAt: Long = 0L,
+    val finishedAt: Long? = null,
+    val action: String = "",
+    val command: String = "",
+    val workingDirectory: String = "",
+    val exitCode: Int? = null,
+    val summary: String = "",
+    val stdoutBytes: Long = 0,
+    val stderrBytes: Long = 0,
+    val usage: AsyncTaskUsage? = null,
+    val step: Int = 0,
+    val stopReason: String = "",
+    val screenshotCount: Int = 0,
+    val outputExpired: Boolean = false,
+    val matches: List<AsyncMatch> = emptyList(),
+)
+
+@Serializable
+data class AsyncMatch(val rule: Int, val stream: String, val offset: Long)
+
+@Serializable
+data class AsyncTaskUsage(val inputTokens: Long = 0, val outputTokens: Long = 0, val totalTokens: Long = 0)
+
+@Serializable
+data class AsyncTaskPage(val tasks: List<AsyncTaskView>)
+
+@Serializable
+data class AsyncTaskTail(
+    val task: AsyncTaskView,
+    val from: Long = 0,
+    val next: Long = 0,
+    val totalBytes: Long = 0,
+    val gap: Boolean = false,
+    val text: String = "",
+    val result: AsyncResult? = null,
+) {
+    // Delegation results are snapshots, never cursor-based streams.
+    val resumeCursor: Long? get() = next.takeIf { task.tool == "shell" && totalBytes - next <= 4096 }
+}
+
+@Serializable
+data class AsyncResult(val summary: String = "", val screenshots: List<String> = emptyList())

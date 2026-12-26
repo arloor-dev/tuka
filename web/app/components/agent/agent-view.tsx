@@ -1,3 +1,4 @@
+import { AsyncStatusContext } from "./AsyncTasks";
 // Conversation normalization, Markdown rendering and event views.
 import { createContext, Fragment, isValidElement, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ComponentPropsWithoutRef, ReactNode, WheelEvent as ReactWheelEvent, PointerEvent as ReactPointerEvent } from "react";
@@ -67,15 +68,20 @@ import {
   type TimelineBlock,
 } from "~/components/agent/agent-timeline";
 import {
+  activeBackgroundSubagentTaskId,
+  backgroundTaskId,
   browserDisplayName,
   buildSubagentExecutionView,
   extractUnembeddedSubagentScreenshots,
+  lookupSubagentTaskUpdate,
+  materializeSubagentTaskResult,
   normalizeMarkdownImageDestinations,
   isSubagentToolName,
   platformDisplayName,
   subagentProgressKey,
   type SelectedSubagentRef,
   type SubagentStep,
+  type SubagentTaskUpdate,
 } from "~/components/agent/subagent-utils";
 import {
   downloadTukaAttachment,
@@ -1055,7 +1061,8 @@ export function toolInvocationKey(event: AgentEvent, part: AgentPart): string | 
 
 export function buildToolExecutionIndex(
   events: AgentEvent[],
-  earlyToolResults?: readonly EarlyToolResult[]
+  earlyToolResults?: readonly EarlyToolResult[],
+  subagentTaskUpdates?: ReadonlyMap<string, SubagentTaskUpdate>
 ): ToolExecutionIndex {
   const byCallLocation = new Map<string, ToolExecution>();
   const unmatchedResults = new Map<string, ToolExecution>();
@@ -1128,6 +1135,38 @@ export function buildToolExecutionIndex(
           name: early.name || execution.call?.name,
           callId: early.callId,
           result: early.result,
+        };
+      }
+    }
+  }
+
+  if (subagentTaskUpdates?.size) {
+    for (const execution of byCallLocation.values()) {
+      const toolName = execution.call?.name || execution.result?.name;
+      if (!isSubagentToolName(toolName)) continue;
+      const callId = execution.call?.callId || execution.result?.callId;
+      const existingResult = execution.result?.result;
+      const activeTaskId = activeBackgroundSubagentTaskId(existingResult);
+      const update = lookupSubagentTaskUpdate(
+        subagentTaskUpdates,
+        execution.invocationId,
+        callId,
+        activeTaskId
+      );
+      if (!update) continue;
+      if (update.completed) {
+        if (execution.result === null || Boolean(activeTaskId)) {
+          execution.result = {
+            type: "tool_result",
+            name: toolName,
+            callId: callId || update.callId,
+            result: materializeSubagentTaskResult(existingResult, update),
+          };
+        }
+      } else if (activeTaskId) {
+        execution.result = {
+          ...execution.result!,
+          result: materializeSubagentTaskResult(existingResult, update),
         };
       }
     }
@@ -2927,9 +2966,10 @@ export const SubagentCard = memo(function SubagentCard({
   selected: boolean;
   onOpen?: (execution: ToolExecution) => void;
 }) {
+  const taskLabels = useContext(AsyncStatusContext);
   const view = useMemo(
-    () => buildSubagentExecutionView(execution, liveSteps, sessionRunning),
-    [execution, liveSteps, sessionRunning]
+    () => buildSubagentExecutionView(execution, liveSteps, sessionRunning, taskLabels),
+    [execution, liveSteps, sessionRunning, taskLabels]
   );
   const bodyPreview =
     view.status === "running"
@@ -2989,7 +3029,7 @@ export const SubagentCard = memo(function SubagentCard({
             )}
             {view.status === "completed" && <CheckIcon aria-hidden="true" />}
             {view.status === "interrupted" && <StopIcon aria-hidden="true" />}
-            {(view.status === "error" || view.status === "partial") && (
+            {(view.status === "expired" || view.status === "error" || view.status === "partial") && (
               <ExclamationTriangleIcon aria-hidden="true" />
             )}
             <span>{view.statusLabel}</span>
@@ -4095,7 +4135,10 @@ const CompactToolCallStep = memo(function CompactToolCallStep({
   running: boolean;
 }) {
   const rawName = execution.call?.name || execution.result?.name || "工具";
-  const label = activityToolLabel(rawName, execution);
+  const taskId = backgroundTaskId(execution.result?.result);
+  const submitted = !!taskId;
+  const taskLabels = useContext(AsyncStatusContext);
+  const label = activityToolLabel(rawName, execution) + (submitted ? ` · ${taskLabels[taskId] ?? "已提交后台"} ${taskId.slice(0,6)}` : "");
   const preview = useMemo(() => toolCallPreview(execution, 72), [execution]);
   const completed = execution.result !== null;
   const interrupted = useMemo(
@@ -4126,7 +4169,7 @@ const CompactToolCallStep = memo(function CompactToolCallStep({
       <summary className="agent-activity-step-summary">
         <span
           className={`agent-activity-step-icon ${
-            inProgress
+            inProgress || submitted
               ? "is-running"
               : outcomeUnknown || hasWarnings
               ? "is-warning"
@@ -4144,7 +4187,7 @@ const CompactToolCallStep = memo(function CompactToolCallStep({
               : undefined
           }
         >
-          {inProgress ? (
+          {inProgress || submitted ? (
             <WrenchScrewdriverIcon aria-hidden="true" />
           ) : outcomeUnknown || hasWarnings ? (
             <ExclamationTriangleIcon aria-hidden="true" />

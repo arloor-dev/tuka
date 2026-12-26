@@ -155,11 +155,10 @@ func (m *ManualCompactor) Execute(ctx context.Context, plan ManualCompactionPlan
 		uncoveredCount = plan.EventCount
 	)
 	res := compactionbridge.CompactIdle(runCtx, compactionbridge.IdleOptions{
-		Sessions:           m.cfg.Sessions,
-		Session:            plan.Session,
-		Summarizer:         plan.Target.Summarizer,
-		EventRetentionSize: 0,
-		ShouldSkipEvent:    m.shouldSkip,
+		Sessions:        m.cfg.Sessions,
+		Session:         plan.Session,
+		Summarizer:      plan.Target.Summarizer,
+		ShouldSkipEvent: m.shouldSkip,
 		ShouldSummarize: func(_ []*session.Event, uncovered []*session.Event) bool {
 			uncoveredCount = len(uncovered)
 			return uncoveredCount > 0

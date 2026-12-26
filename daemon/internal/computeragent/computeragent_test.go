@@ -314,7 +314,7 @@ func TestComputerAgentSubagentEndToEnd(t *testing.T) {
 		WorkerExecutable: workerExecutable,
 		Manager:          mgr,
 		Model:            subModel,
-		OnProgress: func(_, _, _ string, _ int, action string) {
+		OnProgress: func(_, _, _, _ string, _ int, action string) {
 			progressActions = append(progressActions, action)
 		},
 	})
@@ -600,7 +600,7 @@ func TestComputerSubagentEphemeralVisionAttachment(t *testing.T) {
 		WorkerExecutable: exe,
 		MaxLLMCalls:      3,
 		Steer:            steer,
-		Compaction:       &compaction.Config{TokenThreshold: 100, EventRetentionSize: 2, Summarizer: desktopVisionSummarizer{}},
+		Compaction:       &compaction.Config{TokenThreshold: 100, Summarizer: desktopVisionSummarizer{}},
 		EstimateBudget: func(_ context.Context, req *adkmodel.LLMRequest) (int, error) {
 			if subModel.calls == 2 {
 				for _, content := range req.Contents {
@@ -616,7 +616,7 @@ func TestComputerSubagentEphemeralVisionAttachment(t *testing.T) {
 			}
 			return 24, nil
 		},
-		OnCompaction: func(sid, inv, call string, info subagentrun.CompactionSummary) {
+		OnCompaction: func(_, sid, inv, call string, info subagentrun.CompactionSummary) {
 			if sid != "s-vision" || inv == "" || call == "" {
 				t.Errorf("unexpected desktop callback identity: %s %s %s", sid, inv, call)
 			}
@@ -1084,7 +1084,7 @@ func TestComputerSubagentStepRecordsAttachScreenshotPaths(t *testing.T) {
 		Manager:          mgr,
 		Model:            subModel,
 		RunLogDir:        t.TempDir(),
-		OnScreenshot: func(_, _, _ string, step int, action, screenshotPath string) {
+		OnScreenshot: func(_, _, _, _ string, step int, action, screenshotPath string) {
 			shotEvts = append(shotEvts, shotEvt{step: step, action: action, path: screenshotPath})
 		},
 	})

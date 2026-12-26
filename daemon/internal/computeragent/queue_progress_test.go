@@ -47,7 +47,7 @@ func TestQueueProgressBeforeFirstStep(t *testing.T) {
 			service := subagentService{
 				controlRuns: runs,
 				timeout:     time.Second,
-				onProgress: func(sessionID, invocationID, callID string, step int, action string) {
+				onProgress: func(_, sessionID, invocationID, callID string, step int, action string) {
 					if sessionID != "default" || invocationID != "invocation" || callID != "call" || step != 0 {
 						t.Errorf("unexpected progress identity: %q/%q/%q step %d", sessionID, invocationID, callID, step)
 					}

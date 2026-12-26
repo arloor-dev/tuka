@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/arloor/tuka/daemon/internal/asynctask"
+
 	"github.com/arloor/tuka/daemon/internal/agentapp"
 	"github.com/arloor/tuka/daemon/internal/api"
 	"github.com/arloor/tuka/daemon/internal/browseragent"
@@ -62,28 +64,27 @@ type generation struct {
 }
 
 type runtimeBuilder struct {
-	app                                *App
-	cfg                                Config
-	services                           tukaruntime.Services
-	media                              *localmedia.Store
-	modelClient                        *http.Client
-	catalogs                           *api.ModelCatalogs
-	oauth                              *openaioauth.Manager
-	questions                          *hitl.Broker
-	steer                              *hitl.SteerBroker
-	images                             *webtools.FetchService
-	workerExecutable, sandbox, dataDir string
-	denied, screenshots                []string
-	builtin                            skill.Source
-	recordEarlyToolResult              func(userID, sessionID, invocationID, callID, name string, result any)
+	app                       *App
+	cfg                       Config
+	services                  tukaruntime.Services
+	media                     *localmedia.Store
+	modelClient               *http.Client
+	catalogs                  *api.ModelCatalogs
+	oauth                     *openaioauth.Manager
+	questions                 *hitl.Broker
+	steer                     *hitl.SteerBroker
+	images                    *webtools.FetchService
+	workerExecutable, dataDir string
+	screenshots               []string
+	builtin                   skill.Source
+	recordEarlyToolResult     func(userID, sessionID, invocationID, callID, name string, result any)
 }
 
 func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Config, candidate localsettings.Candidate) (*generation, error) {
 	cfg := b.cfg
 	workspaceDir := options.Isolation.WorkspaceDir
-	toolDeniedDirectories := b.denied
 	if old != nil && workspaceDir != old.WorkspaceDir {
-		if _, err := workspace.NormalizeRoots([]string{workspaceDir}, toolDeniedDirectories); err != nil {
+		if _, err := workspace.NormalizeRoots([]string{workspaceDir}, nil); err != nil {
 			return nil, err
 		}
 		if err := ValidateWorkspaceIsolation(cfg.Isolation.DatabasePath, workspaceDir); err != nil {
@@ -154,7 +155,7 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 	if sameWorkspace {
 		next.files = old.files
 	} else {
-		files, err := webtools.NewFileService(webtools.FileServiceConfig{WorkingDirectory: workspaceDir, DeniedDirectories: toolDeniedDirectories})
+		files, err := webtools.NewFileService(webtools.FileServiceConfig{WorkingDirectory: workspaceDir})
 		if err != nil {
 			return nil, err
 		}
@@ -213,7 +214,7 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 		stack.SubagentLLM.ResolveBudget = stack.LLM.ResolveBudget
 	}
 	home, _ := os.UserHomeDir()
-	workspaceLoader := workspace.Loader{Home: home, Fallback: workspaceDir, Denied: toolDeniedDirectories}
+	workspaceLoader := workspace.Loader{Home: home, Fallback: workspaceDir}
 	var runnerPlugins []*plugin.Plugin
 	workspacePlugin, wsPluginErr := workspaceLoader.Plugin(services.Sessions)
 	if wsPluginErr != nil {
@@ -240,7 +241,7 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 	if old != nil {
 		cfg.Tools.SkillsDir = ""
 	}
-	agentTools, builtinSkills, err := assembleTools(ctx, cfg, workspaceDir, toolDeniedDirectories, b.sandbox, b.questions, logger, next.OpenAIOAuthActive)
+	agentTools, builtinSkills, err := assembleTools(ctx, cfg, workspaceDir, b.questions, logger, next.OpenAIOAuthActive)
 	if err != nil {
 		return nil, err
 	}
@@ -339,6 +340,8 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 		var images *subagentvision.ImageBroker
 		if cfg.Tools.InspectImage {
 			images = subagentvision.NewImageBroker()
+			images.RunDirs = runScreenshotDirs
+			stack.LLM.AttachScreenshots = images.AttachScreenshots
 			bridgeFor := func(ctx agent.Context) *adkbridge.Bridge {
 				if ctx.AgentName() == browseragent.SubagentName || ctx.AgentName() == computeragent.SubagentName {
 					return stack.SubagentLLM
@@ -363,8 +366,7 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 			inspectTool, inspectErr = webtools.NewInspectImageTool(webtools.InspectImageConfig{
 				Enqueue: images.Enqueue, Remote: remoteImageFetcher,
 				Files: webtools.FileServiceConfig{
-					WorkingDirectory:  workspaceDir,
-					DeniedDirectories: toolDeniedDirectories,
+					WorkingDirectory: workspaceDir,
 				},
 				MediaReader: mediaStore.ReadByURI,
 				RunDirs:     runScreenshotDirs,
@@ -380,11 +382,11 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 				ControlRuns:      controlRuns,
 				SessionService:   services.Sessions,
 				Manager:          app.browserSessions,
-				OnProgress: func(sessionID, invocationID, callID string, step int, action string) {
-					eventHub.Publish("browser_agent_progress", map[string]any{"sessionId": sessionID, "invocationId": invocationID, "callId": callID, "step": step, "action": action})
+				OnProgress: func(userID, sessionID, invocationID, callID string, step int, action string) {
+					eventHub.PublishForUser(userID, "browser_agent_progress", map[string]any{"sessionId": sessionID, "invocationId": invocationID, "callId": callID, "step": step, "action": action})
 				},
-				OnScreenshot: func(sessionID, invocationID, callID string, step int, action, screenshotPath string) {
-					eventHub.Publish("browser_agent_progress", map[string]any{
+				OnScreenshot: func(userID, sessionID, invocationID, callID string, step int, action, screenshotPath string) {
+					eventHub.PublishForUser(userID, "browser_agent_progress", map[string]any{
 						"sessionId":      sessionID,
 						"invocationId":   invocationID,
 						"callId":         callID,
@@ -393,16 +395,16 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 						"screenshotPath": screenshotPath,
 					})
 				},
-				OnUsage: func(sessionID, invocationID, callID string, usage subagentrun.UsageSummary) {
-					eventHub.Publish("browser_agent_usage", map[string]any{
+				OnUsage: func(userID, sessionID, invocationID, callID string, usage subagentrun.UsageSummary) {
+					eventHub.PublishForUser(userID, "browser_agent_usage", map[string]any{
 						"sessionId":    sessionID,
 						"invocationId": invocationID,
 						"callId":       callID,
 						"usage":        usage,
 					})
 				},
-				OnCompaction: func(sessionID, invocationID, callID string, info subagentrun.CompactionSummary) {
-					eventHub.Publish("browser_agent_compaction", map[string]any{
+				OnCompaction: func(userID, sessionID, invocationID, callID string, info subagentrun.CompactionSummary) {
+					eventHub.PublishForUser(userID, "browser_agent_compaction", map[string]any{
 						"sessionId": sessionID, "invocationId": invocationID, "callId": callID, "compaction": info,
 					})
 				},
@@ -434,11 +436,11 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 				SessionService:   services.Sessions,
 				RunLogDir:        filepath.Join(dataDir, "computer-runs"),
 				Manager:          app.computerCtl,
-				OnProgress: func(sessionID, invocationID, callID string, step int, action string) {
-					eventHub.Publish("computer_agent_progress", map[string]any{"sessionId": sessionID, "invocationId": invocationID, "callId": callID, "step": step, "action": action})
+				OnProgress: func(userID, sessionID, invocationID, callID string, step int, action string) {
+					eventHub.PublishForUser(userID, "computer_agent_progress", map[string]any{"sessionId": sessionID, "invocationId": invocationID, "callId": callID, "step": step, "action": action})
 				},
-				OnScreenshot: func(sessionID, invocationID, callID string, step int, action, screenshotPath string) {
-					eventHub.Publish("computer_agent_progress", map[string]any{
+				OnScreenshot: func(userID, sessionID, invocationID, callID string, step int, action, screenshotPath string) {
+					eventHub.PublishForUser(userID, "computer_agent_progress", map[string]any{
 						"sessionId":      sessionID,
 						"invocationId":   invocationID,
 						"callId":         callID,
@@ -447,16 +449,16 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 						"screenshotPath": screenshotPath,
 					})
 				},
-				OnUsage: func(sessionID, invocationID, callID string, usage subagentrun.UsageSummary) {
-					eventHub.Publish("computer_agent_usage", map[string]any{
+				OnUsage: func(userID, sessionID, invocationID, callID string, usage subagentrun.UsageSummary) {
+					eventHub.PublishForUser(userID, "computer_agent_usage", map[string]any{
 						"sessionId":    sessionID,
 						"invocationId": invocationID,
 						"callId":       callID,
 						"usage":        usage,
 					})
 				},
-				OnCompaction: func(sessionID, invocationID, callID string, info subagentrun.CompactionSummary) {
-					eventHub.Publish("computer_agent_compaction", map[string]any{
+				OnCompaction: func(userID, sessionID, invocationID, callID string, info subagentrun.CompactionSummary) {
+					eventHub.PublishForUser(userID, "computer_agent_compaction", map[string]any{
 						"sessionId": sessionID, "invocationId": invocationID, "callId": callID, "compaction": info,
 					})
 				},
@@ -500,6 +502,9 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 			callID := strings.TrimSpace(ctx.FunctionCallID())
 			if callID != "" && toolErr == nil && len(result) > 0 {
 				hitl.RecordTurnToolResult(ctx, callID, result)
+				if asynctask.IsReceipt(result) {
+					return nil, nil
+				}
 			}
 			sessionID := strings.TrimSpace(ctx.SessionID())
 			if callID == "" || sessionID == "" {
@@ -583,10 +588,6 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 		}
 		modelRuntimes[provider] = modelRuntime
 		if stack.Compaction != nil && stack.Compaction.Summarizer != nil && stack.LLM != nil {
-			idleRetention := min(stack.Compaction.EventRetentionSize, contextcompact.MaxIdleEventRetentionSize)
-			if stack.LLM.CacheSafeForkCompaction {
-				idleRetention = 0
-			}
 			toolDecls := buildIdleToolDeclarations(append(providerTools, workTools...))
 			idleTargets[provider] = func(ctx context.Context, sess session.Session) contextcompact.IdleModelTarget {
 				choice := api.SessionChatModel(sess)
@@ -606,9 +607,8 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 						}
 						return stack.LLM.WithTurnBudget(ctx, budget)
 					},
-					Summarizer:         stack.Compaction.Summarizer,
-					HardThreshold:      stack.LLM.CompactionThresholdFor(budget.Limits),
-					EventRetentionSize: idleRetention,
+					Summarizer:    stack.Compaction.Summarizer,
+					HardThreshold: stack.LLM.CompactionThresholdFor(budget.Limits),
 					Estimate: func(estCtx context.Context, events []*session.Event) (int, error) {
 						if modelName != "" {
 							estCtx = stack.LLM.WithTurnModel(estCtx, modelName, thinkingLevel)

@@ -15,6 +15,8 @@ import (
 // Origin identifies the initiating turn, not the device that submitted its answer.
 // Never persist credentials, raw inbound messages, or request headers here.
 type Origin struct {
+	Async, Remote                                  bool   `json:",omitempty"`
+	AsyncLease                                     string `json:",omitempty"`
 	Channel, Provider, Model, Thinking             string
 	Plan, LocalAdmin, LocalMCP                     bool
 	Account, Peer, Chat, ChatType, Thread, Message string

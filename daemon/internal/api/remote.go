@@ -103,6 +103,12 @@ func (s *Server) SetRemoteRuntime(token string, allowedOrigins []string) {
 			close(s.remoteKeyChanged)
 		}
 		s.remoteKeyChanged = make(chan struct{})
+		s.paired.mu.Lock()
+		for _, lease := range s.paired.leases {
+			close(lease.done)
+		}
+		s.paired.leases = nil
+		s.paired.mu.Unlock()
 	}
 	origins := make(map[string]struct{}, len(allowedOrigins))
 	for _, o := range allowedOrigins {
@@ -176,6 +182,7 @@ func (s *Server) withRemoteAuthentication(next http.Handler) http.Handler {
 				return
 			}
 			ctx = context.WithValue(ctx, managementKey{}, true)
+			ctx = s.bindAsyncLease(ctx, changed, &cancel)
 			defer func() {
 				s.paired.mu.Lock()
 				delete(s.paired.active, &cancel)
@@ -186,11 +193,11 @@ func (s *Server) withRemoteAuthentication(next http.Handler) http.Handler {
 		}
 		if managed, ok := s.authorizeInstance(r, remoteHash); ok {
 			ctx := context.WithValue(managed.Context(), remoteKeyChangedKey{}, changed)
-			next.ServeHTTP(w, managed.WithContext(ctx))
+			next.ServeHTTP(w, managed.WithContext(s.bindAsyncLease(ctx, changed, nil)))
 			return
 		}
 		if s.authenticateRequest(r, remoteHash) {
-			next.ServeHTTP(w, r.WithContext(WithAuthScope(r.Context(), ScopeRemoteClient)))
+			next.ServeHTTP(w, r.WithContext(s.bindAsyncLease(WithAuthScope(r.Context(), ScopeRemoteClient), changed, nil)))
 			return
 		}
 		writeError(w, http.StatusUnauthorized, "unauthorized", "缺少有效的访问凭据")
@@ -266,6 +273,8 @@ func (s *Server) getCapabilities(w http.ResponseWriter, r *http.Request) {
 		"mode":    mode,
 		"features": map[string]bool{
 			"remoteTerminal":       terminalEnabled,
+			"asyncTasksV1":         s.cfg.Async != nil,
+			"subagentTaskEventsV1": s.cfg.Async != nil,
 			"remoteTerminalV2":     true,
 			"mcpTools":             s.canUseMCP(r, user),
 			"instanceManagementV1": true,

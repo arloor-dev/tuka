@@ -68,42 +68,16 @@ func PrefixFromContext(ctx context.Context) (Prefix, bool) {
 	return p, ok
 }
 
-func usesCacheSafeFork(s compaction.Summarizer) bool {
-	aware, ok := s.(interface{ UsesCacheSafeFork() bool })
-	return !ok || aware.UsesCacheSafeFork()
-}
-
-func (s zeroRetentionSummarizer) UsesCacheSafeFork() bool { return usesCacheSafeFork(s.Summarizer) }
-func (s tracedSummarizer) UsesCacheSafeFork() bool        { return usesCacheSafeFork(s.Summarizer) }
-
-type zeroRetentionSummarizer struct {
-	compaction.Summarizer
-}
-
-func (s zeroRetentionSummarizer) GetGoogleLLMVariant() genai.Backend {
-	if summarizer, ok := s.Summarizer.(interface{ GetGoogleLLMVariant() genai.Backend }); ok {
-		return summarizer.GetGoogleLLMVariant()
-	}
-	return genai.BackendUnspecified
-}
-
-// RunnerConfig keeps stored summaries enabled but prevents ADK from triggering
-// on billing usage before the actual prompt has been assembled. When the caller
-// configures EventRetentionSize == 0 (full rewrite), RunnerConfig substitutes a
-// placeholder 1 to satisfy ADK Validate() and marks the summarizer so
-// CompactWithHooks restores 0 at execution time.
+// RunnerConfig enables summary replay but defers triggering to CompactWithHooks.
+// ADK validates a positive retention size at startup. The actual compaction
+// always runs with zero retention, protecting only the live user turn.
 func RunnerConfig(cfg *compaction.Config) *compaction.Config {
 	if cfg == nil {
 		return nil
 	}
 	out := *cfg
 	out.TokenThreshold = math.MaxInt
-	if out.EventRetentionSize == 0 {
-		out.EventRetentionSize = 1
-		if out.Summarizer != nil {
-			out.Summarizer = zeroRetentionSummarizer{Summarizer: out.Summarizer}
-		}
-	}
+	out.EventRetentionSize = 1
 	return &out
 }
 
@@ -151,12 +125,9 @@ func CompactWithHooks(ctx context.Context, req *model.LLMRequest, budgetUsed, th
 	// threshold or progress gate to the rest of the invocation.
 	forced := *rt.Config()
 	forced.TokenThreshold = 1
-	if wrapped, ok := forced.Summarizer.(zeroRetentionSummarizer); ok {
-		forced.EventRetentionSize = 0
-		forced.Summarizer = wrapped.Summarizer
-	}
+	forced.EventRetentionSize = 0
 	var prefix Prefix
-	if usesCacheSafeFork(forced.Summarizer) && req.Config != nil {
+	if req.Config != nil {
 		prefix.SystemInstruction = req.Config.SystemInstruction
 		prefix.Tools = req.Config.Tools
 	}
@@ -167,7 +138,6 @@ func CompactWithHooks(ctx context.Context, req *model.LLMRequest, budgetUsed, th
 		invocation: ic,
 		prefix:     prefix,
 		original:   original.Contents,
-		retention:  forced.EventRetentionSize,
 		onStart: func(eventCount int) {
 			result.Started = true
 			result.EventCount = eventCount
@@ -299,7 +269,6 @@ type tracedSummarizer struct {
 	invocation            agent.InvocationContext
 	prefix                Prefix
 	original              []*genai.Content
-	retention             int
 	onStart               func(eventCount int)
 	onError               func(err error)
 }
@@ -319,20 +288,16 @@ func (s tracedSummarizer) SummarizeEvents(ctx context.Context, events []*session
 		}
 		span.SetAttributes(attribute.String("gen_ai.compaction.summarizer_type", typ.Name()))
 	}
-	mode := "legacy"
-	if s.UsesCacheSafeFork() {
-		mode = "cache_safe_fork"
-		prefix := s.prefix
-		if s.retention == 0 && len(s.original) > 0 && windowMatchesInvocation(s.invocation, events) {
-			// Reuse the verbatim prompt, including the live head, only when the
-			// summary and every visible content event share the invocation's scope.
-			prefix.Contents = s.original
-		} else {
-			prefix.Contents = resolveWindowContents(s.invocation.Session(), events)
-		}
-		ctx = s.invocation.WithContext(WithPrefix(ctx, prefix))
+	prefix := s.prefix
+	if len(s.original) > 0 && windowMatchesInvocation(s.invocation, events) {
+		// Reuse the verbatim prompt, including the live head, only when the
+		// summary and every visible content event share the invocation's scope.
+		prefix.Contents = s.original
+	} else {
+		prefix.Contents = resolveWindowContents(s.invocation.Session(), events)
 	}
-	span.SetAttributes(attribute.String("tuka.compaction.mode", mode))
+	ctx = s.invocation.WithContext(WithPrefix(ctx, prefix))
+	span.SetAttributes(attribute.String("tuka.compaction.mode", "cache_safe_fork"))
 	res, err := s.Summarizer.SummarizeEvents(ctx, events)
 	if err != nil && s.onError != nil {
 		s.onError(err)

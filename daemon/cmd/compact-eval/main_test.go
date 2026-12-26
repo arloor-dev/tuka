@@ -178,20 +178,19 @@ func TestRenderMarkdownReportFencing(t *testing.T) {
 }
 
 func TestCompactionModePromptsAndReports(t *testing.T) {
-	for _, mode := range []contextcompact.Mode{contextcompact.ModeLegacy, contextcompact.ModeCacheSafeFork} {
-		for _, sub := range []bool{false, true} {
-			prompt, _, err := resolvePromptTemplate(cliOptions{mode: mode, subagent: sub})
-			if err != nil || prompt != contextcompact.PromptTemplateForMode(mode, sub) {
-				t.Fatalf("mode=%s subagent=%v err=%v", mode, sub, err)
-			}
-		}
-		report := evalReport{Mode: mode}
-		raw, err := json.Marshal(report)
-		if err != nil || !strings.Contains(string(raw), `"mode":"`+string(mode)+`"`) || !strings.Contains(renderMarkdownReport(report), string(mode)) {
-			t.Errorf("missing report mode %s", mode)
+	for sub, want := range map[bool]string{false: contextcompact.CacheSafeForkPromptTemplate, true: contextcompact.CacheSafeForkSubagentPromptTemplate} {
+		prompt, _, err := resolvePromptTemplate(cliOptions{subagent: sub})
+		if err != nil || prompt != want {
+			t.Fatalf("subagent=%v err=%v", sub, err)
 		}
 	}
-	if err := run(t.Context(), []string{"--mode", "bad", "--session", "test"}, io.Discard, io.Discard); err == nil || !strings.Contains(err.Error(), "invalid --mode") {
-		t.Fatalf("invalid mode: %v", err)
+	const mode = contextcompact.ModeCacheSafeFork
+	report := evalReport{Mode: mode}
+	raw, err := json.Marshal(report)
+	if err != nil || !strings.Contains(string(raw), `"mode":"`+mode+`"`) || !strings.Contains(renderMarkdownReport(report), mode) {
+		t.Errorf("missing report mode %s", mode)
+	}
+	if err := run(t.Context(), []string{"--mode", "legacy", "--session", "test"}, io.Discard, io.Discard); err == nil || !strings.Contains(err.Error(), "flag provided but not defined: -mode") {
+		t.Fatalf("expected retired --mode flag to be rejected, got %v", err)
 	}
 }

@@ -23,28 +23,9 @@ import (
 	"google.golang.org/genai"
 )
 
-// UsageSummary aggregates completed LLM call token usage for one subagent run,
-// matching the main-agent desktop usage metrics and hosted-tool cache-rate estimation.
-type UsageSummary struct {
-	InputTokens          int64 `json:"inputTokens"`
-	OutputTokens         int64 `json:"outputTokens"`
-	ThinkingTokens       int64 `json:"thinkingTokens,omitempty"`
-	CachedTokens         int64 `json:"cachedTokens,omitempty"`
-	TotalTokens          int64 `json:"totalTokens"`
-	CacheHitInputTokens  int64 `json:"cacheHitInputTokens,omitempty"`
-	CacheHitCachedTokens int64 `json:"cacheHitCachedTokens,omitempty"`
-	CacheHitEstimated    bool  `json:"cacheHitEstimated,omitempty"`
-}
+type UsageSummary = contracts.SubagentUsage
 
-type CompactionSummary struct {
-	Count        int    `json:"count"`
-	Status       string `json:"status,omitempty"`
-	BudgetBefore int    `json:"budgetBefore,omitempty"`
-	BudgetAfter  int    `json:"budgetAfter,omitempty"`
-	Threshold    int    `json:"threshold,omitempty"`
-	EventCount   int    `json:"eventCount,omitempty"`
-	Error        string `json:"error,omitempty"`
-}
+type CompactionSummary = contracts.SubagentCompaction
 
 // ContextKey carries run-local artifacts through ADK contexts without
 // mutating the reusable ManagedSession or changing the browser connection.
@@ -52,11 +33,7 @@ type ContextKey struct{}
 
 // StepRecord captures one executed subagent CLI step so desktop/web clients can
 // render both live and historical step timelines, including step screenshots.
-type StepRecord struct {
-	Step           int    `json:"step"`
-	Action         string `json:"action"`
-	ScreenshotPath string `json:"screenshot_path,omitempty"`
-}
+type StepRecord = contracts.SubagentStepRecord
 
 type Event struct {
 	Version   int            `json:"version"`

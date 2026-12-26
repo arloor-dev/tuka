@@ -242,7 +242,7 @@ func buildModelStack(
 	}
 	compactionLLM := &adkbridge.Bridge{
 		Backend: backend, DefaultModel: modelName, Observer: observer, Enricher: enricher,
-		Thinking: mainThinking, RequestTimeout: defaultCompactionTimeout,
+		Thinking: mainThinking, RequestTimeout: contextcompact.DefaultTimeout,
 	}
 	compactionLLM.ContextEstimator = &contextusage.Estimator{}
 	compactionLLM.InputLimitOverride = mainLLM.InputLimitOverride
@@ -277,8 +277,6 @@ func buildModelStack(
 		auxiliaryLLM.Thinking.Level = tukamodel.ThinkingAuto
 		subagentLLM.Thinking.Level = tukamodel.ThinkingAuto
 	}
-	mainLLM.CacheSafeForkCompaction = contextcompact.NormalizeMode(modelCfg.CompactionMode) == contextcompact.ModeCacheSafeFork
-	subagentLLM.CacheSafeForkCompaction = mainLLM.CacheSafeForkCompaction
 	mainLLM.Worker = subagentLLM
 	subagentLLM.Logger = logger
 	subagentLLM.Role = "worker"
@@ -292,7 +290,9 @@ func buildModelStack(
 	var subagentCompactionCfg *compaction.Config
 	if compactionCfg != nil {
 		mainLLM.CompactionThreshold = compactionCfg.TokenThreshold
-		summarizer, err := contextcompact.NewSummarizer(compactionSummarizerConfig(modelCfg, compactionLLM, logger, contextcompact.PromptTemplateForMode(modelCfg.CompactionMode, true)))
+		summarizer, err := contextcompact.NewSummarizer(contextcompact.Config{
+			Model: compactionLLM, Logger: logger, PromptTemplate: contextcompact.CacheSafeForkSubagentPromptTemplate,
+		})
 		if err != nil {
 			return configuredModelStack{}, err
 		}
@@ -311,11 +311,6 @@ func buildModelStack(
 	}, nil
 }
 
-const (
-	defaultEventRetentionSize = 10
-	defaultCompactionTimeout  = contextcompact.DefaultTimeout
-)
-
 func nativeCompactionConfig(modelCfg ModelConfig, compactionLLM adkmodel.LLM, logger *slog.Logger) (*compaction.Config, error) {
 	if !modelCfg.EnableLocalCompaction {
 		return nil, nil
@@ -327,24 +322,13 @@ func nativeCompactionConfig(modelCfg ModelConfig, compactionLLM adkmodel.LLM, lo
 	if threshold <= 0 {
 		return nil, fmt.Errorf("context compaction token threshold must be positive")
 	}
-	retention := defaultEventRetentionSize
-	if contextcompact.NormalizeMode(modelCfg.CompactionMode) == contextcompact.ModeCacheSafeFork {
-		retention = 0
-	}
-	if modelCfg.EventRetentionSize != nil && *modelCfg.EventRetentionSize != 0 {
-		retention = *modelCfg.EventRetentionSize
-	}
-	if retention < 0 {
-		return nil, fmt.Errorf("context compaction EventRetentionSize must be non-negative")
-	}
-	summarizer, err := contextcompact.NewSummarizer(compactionSummarizerConfig(modelCfg, compactionLLM, logger, ""))
+	summarizer, err := contextcompact.NewSummarizer(contextcompact.Config{Model: compactionLLM, Logger: logger})
 	if err != nil {
 		return nil, err
 	}
 	return &compaction.Config{
-		TokenThreshold:     threshold,
-		EventRetentionSize: retention,
-		Summarizer:         summarizer,
+		TokenThreshold: threshold,
+		Summarizer:     summarizer,
 	}, nil
 }
 
@@ -355,18 +339,10 @@ func effectiveTriggerRatio(ratio float64) float64 {
 	return ratio
 }
 
-func compactionSummarizerConfig(modelCfg ModelConfig, llm adkmodel.LLM, logger *slog.Logger, promptTemplate string) contextcompact.Config {
-	return contextcompact.Config{
-		Mode:               contextcompact.NormalizeMode(modelCfg.CompactionMode),
-		MaxTranscriptChars: int(min(max(modelCfg.MaxInputTokens, 100_000), 600_000)) * 2,
-		Model:              llm, Timeout: defaultCompactionTimeout, Logger: logger, PromptTemplate: promptTemplate,
-	}
-}
-
 // NewCompactionSummarizer constructs a standalone context compaction summarizer
 // backed by the same provider adapter, thinking configuration, and output
 // budget limits used by tukad. When promptTemplate is empty,
-// the selected mode's main prompt is used.
+// the main compaction prompt is used.
 func NewCompactionSummarizer(
 	ctx context.Context,
 	modelCfg ModelConfig,
@@ -386,11 +362,9 @@ func NewCompactionSummarizer(
 	if err != nil {
 		return nil, err
 	}
-	cfg := compactionSummarizerConfig(modelCfg, stack.CompactionLLM, logger, promptTemplate)
-	if timeout > 0 {
-		cfg.Timeout = timeout
-	}
-	return contextcompact.NewSummarizer(cfg)
+	return contextcompact.NewSummarizer(contextcompact.Config{
+		Model: stack.CompactionLLM, Logger: logger, PromptTemplate: promptTemplate, Timeout: timeout,
+	})
 }
 
 func newModelHTTPClient() (*http.Client, error) {

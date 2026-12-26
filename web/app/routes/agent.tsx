@@ -1,3 +1,4 @@
+import { AsyncTasks, AsyncStatusContext } from "~/components/agent/AsyncTasks";
 import { parseWorkCommand, workCards, type WorkCard } from "~/components/agent/work-panel";
 import {
   isValidElement,
@@ -76,10 +77,14 @@ import { TukaTargetManagerModal } from "~/components/agent/TukaTargetManagerModa
 import { ComposerMenu } from "~/components/agent/ComposerMenu";
 import { AgentProjectPicker } from "~/components/agent/ProjectPicker";
 import {
+  applySubagentTaskUpdateToEvents,
+  activeBackgroundSubagentIds,
   recordSubagentProgressStep,
+  recordSubagentTaskUpdate,
   subagentProgressKey,
   type SelectedSubagentRef,
   type SubagentStep,
+  type SubagentTaskUpdate,
 } from "~/components/agent/subagent-utils";
 import {
   DOCUMENT_FORMAT_LABEL,
@@ -315,6 +320,21 @@ export default function AgentPage() {
   const [earlyToolResultsBySession, setEarlyToolResultsBySession] = useState(
     () => new Map<string, EarlyToolResult[]>()
   );
+  const [subagentTaskUpdatesBySession, setSubagentTaskUpdatesBySession] = useState(
+    () => new Map<string, Map<string, SubagentTaskUpdate>>()
+  );
+  const subagentTaskUpdatesRef = useRef(subagentTaskUpdatesBySession);
+  subagentTaskUpdatesRef.current = subagentTaskUpdatesBySession;
+  const recordSessionSubagentUpdate = useCallback(
+    (sessionId: string, update: SubagentTaskUpdate) => {
+      setSubagentTaskUpdatesBySession((current) => {
+        const next = new Map(current);
+        next.set(sessionId, recordSubagentTaskUpdate(current.get(sessionId), update));
+        return next;
+      });
+    },
+    []
+  );
   const updateEarlyToolResults = useCallback((
     sessionId: string,
     items: readonly EarlyToolResult[] | null,
@@ -507,6 +527,8 @@ export default function AgentPage() {
 
   const detailAbortRef = useRef<AbortController | null>(null);
   const compactAbortRefs = useRef(new Map<string, AbortController>());
+  const [taskLabels,setTaskLabels] = useState<Record<string,string>>({});
+  const autoSessions = useRef(new Set<string>());
   const recoveryAbortRefs = useRef(new Map<string, AbortController>());
   const activeSessionIdRef = useRef<string | null>(null);
   const activeConversationKeyRef = useRef(initialDraftKeyRef.current);
@@ -1756,6 +1778,7 @@ export default function AgentPage() {
     prevTargetKeyRef.current = targetKey;
 
     const epoch = ++targetEpochRef.current;
+    autoSessions.current.clear();
     targetConnectStartedAtRef.current = Date.now();
     lastAppliedHealthRef.current = null;
     sessionsLoadedEpochRef.current = -1;
@@ -1826,6 +1849,7 @@ export default function AgentPage() {
       setLocalRunningSessionIds(new Set());
       setRemoteRunningSessionIds(new Set());
       setEarlyToolResultsBySession(new Map());
+      setSubagentTaskUpdatesBySession(new Map());
       setCapabilities(null);
       projectsRef.current = [];
       setProjects([]);
@@ -2079,6 +2103,67 @@ export default function AgentPage() {
     let consecutiveErrors = 0;
     let hadConnectedOnce = false;
 
+    const receiveSubagentUpdate = (payload: unknown) => {
+      const rec = asRecord(payload);
+      const sid = firstString(rec, ["sessionId", "session_id"]);
+      const invId = firstString(rec, ["invocationId", "invocation_id"]);
+      const callId = firstString(rec, ["callId", "call_id"]);
+      const taskId = firstString(rec, ["taskId", "task_id"]);
+      const status = firstString(rec, ["status"]);
+      const completed = rec?.completed === true;
+      if (sid && (callId || taskId) && status) {
+        const update: SubagentTaskUpdate = {
+          invocationId: invId || undefined,
+          callId: callId || "",
+          taskId: taskId || undefined,
+          status,
+          completed,
+          revision: typeof rec?.revision === "number" ? rec.revision : undefined,
+          result: rec?.result,
+        };
+        recordSessionSubagentUpdate(sid, update);
+        const key = sessionKey(sid);
+        updateConversationView(key, (current) => ({
+          ...current,
+          events: applySubagentTaskUpdateToEvents(current.events, update),
+        }));
+      }
+    };
+
+    // Patch only task results. A run can still be streaming text when global SSE reconnects.
+    let repairing = false;
+    const repairSubagents = async () => {
+      const sid = activeSessionIdRef.current;
+      if (repairing || !sid || document.hidden || controller.signal.aborted) return;
+      const key = sessionKey(sid);
+      const view = conversationViewsRef.current.get(key);
+      if (!view || rollbackKeyRef.current === key) return;
+      const ids = activeBackgroundSubagentIds(view.events, subagentTaskUpdatesRef.current.get(sid));
+      if (!ids.length) return;
+      repairing = true;
+      try {
+        for (let i = 0; i < ids.length; i += 32) {
+          const query = new URLSearchParams({ subagentIds: ids.slice(i, i + 32).join(",") });
+          const response = await tukaFetch(activeTarget,
+            `sessions/${encodeURIComponent(sid)}/async-tasks?${query}`,
+            { signal: controller.signal, timeoutMs: 8000 });
+          if (!response.ok) return;
+          const { updates } = await response.json();
+          if (controller.signal.aborted || expectedEpoch !== targetEpochRef.current ||
+              sid !== activeSessionIdRef.current || rollbackKeyRef.current === key) return;
+          if (Array.isArray(updates)) {
+            for (const update of updates) {
+              if (update?.sessionId === sid && ids.includes(update.taskId)) receiveSubagentUpdate(update);
+            }
+          }
+        }
+      } catch {
+        // Transient failures retry on the next tick.
+      } finally {
+        repairing = false;
+      }
+    };
+
     const loop = async () => {
       while (!controller.signal.aborted) {
         try {
@@ -2086,7 +2171,11 @@ export default function AgentPage() {
             activeTarget,
             (event) => {
               if (controller.signal.aborted || targetEpochRef.current !== expectedEpoch) return;
-              if (event.type === "tool_completed") {
+              if (event.type === "async_task_updated" || event.type === "async_task_output_available") {
+                window.dispatchEvent(new CustomEvent("tuka-async", {detail: asRecord(event.payload)?.task}));
+              } else if (event.type === "subagent_task_updated") {
+                receiveSubagentUpdate(event.payload);
+              } else if (event.type === "tool_completed") {
                 const rec = asRecord(event.payload);
                 const sessionId = firstString(rec, ["sessionId", "session_id"]);
                 const item = normalizeEarlyToolResult(rec);
@@ -2221,6 +2310,8 @@ export default function AgentPage() {
               } else if (event.type === "run_started" || event.type === "run_finished") {
                 const sid = firstString(asRecord(event.payload), ["sessionId", "session_id"]);
                 const started = event.type === "run_started";
+                if (sid && started && asRecord(event.payload)?.source === "async_task") autoSessions.current.add(sid);
+                else if (sid) autoSessions.current.delete(sid);
                 if (sid) {
                   setRemoteRunningSessionIds((current) =>
                     mergeSessionRunStates(current, [{ id: sid, running: started }])
@@ -2322,7 +2413,9 @@ export default function AgentPage() {
                 if (reconnecting) {
                   void loadSessions(true);
                   void refreshModels(activeTargetRef.current, expectedEpoch);
+                  window.dispatchEvent(new CustomEvent("tuka-async-reconnect"));
                 }
+                void repairSubagents();
                 void refreshPendingQuestions(activeSessionIdRef.current);
                 hadConnectedOnce = true;
               },
@@ -2358,7 +2451,11 @@ export default function AgentPage() {
     };
 
     void loop();
+    const timer = window.setInterval(repairSubagents, 15000);
+    document.addEventListener("visibilitychange", repairSubagents);
     return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", repairSubagents);
       controller.abort();
     };
   }, [
@@ -2490,9 +2587,10 @@ export default function AgentPage() {
 
   const lastUserIndex = useMemo(() => lastUserEventIndex(events), [events]);
   const currentEarlyResults = activeSessionId ? earlyToolResultsBySession.get(activeSessionId) : undefined;
+  const currentSubagentUpdates = activeSessionId ? subagentTaskUpdatesBySession.get(activeSessionId) : undefined;
   const toolExecutions = useMemo(
-    () => buildToolExecutionIndex(events, currentEarlyResults),
-    [events, currentEarlyResults]
+    () => buildToolExecutionIndex(events, currentEarlyResults, currentSubagentUpdates),
+    [events, currentEarlyResults, currentSubagentUpdates]
   );
   const activeSubagentExecution = useMemo(() => {
     if (!selectedSubagent) return null;
@@ -3670,6 +3768,7 @@ export default function AgentPage() {
       }
 
       const requestPayload = {
+        ...(capabilities?.features.asyncTasksV1 ? {asyncTasksV1: true} : {}),
         ...(initialSessionId ? { sessionId: initialSessionId } : {}),
         ...(!initialSessionId ? { model } : {}),
         ...(mode ? { mode } : {}),
@@ -3999,6 +4098,7 @@ export default function AgentPage() {
       }
     },
     [
+      capabilities,
       flushPendingEvents,
       handleStreamPacket,
       loadSessions,
@@ -4274,6 +4374,13 @@ export default function AgentPage() {
       setPendingImages([]);
       setPendingFiles([]);
       setImageError(null);
+      if (sessionId && autoSessions.current.has(sessionId) && !pendingBySessionRef.current.has(sessionId) && !runsRef.current.has(key)) {
+        recoveryAbortRefs.current.get(key)?.abort();
+        recoveryAbortRefs.current.delete(key);
+        autoSessions.current.delete(sessionId);
+        void startMessage(key, queuedMessage);
+        return;
+      }
       if (view.compactPending || recoveryAbortRefs.current.has(key) || view.running || view.queuedMessages.length > 0) {
         if (
           sessionId &&
@@ -5425,6 +5532,7 @@ export default function AgentPage() {
               </section>
             ) : (
               <div className="agent-message-column">
+                <AsyncStatusContext.Provider value={taskLabels}>
                 <AgentConversationTimeline
                   events={events}
                   toolExecutions={toolExecutions}
@@ -5443,6 +5551,7 @@ export default function AgentPage() {
                   showTyping={running && !events.some((event) => event.partial)}
                   onImageOpen={handleTimelineImageOpen}
                 />
+                </AsyncStatusContext.Provider>
               </div>
             )}
 
@@ -5480,6 +5589,7 @@ export default function AgentPage() {
               textareaRef.current?.focus();
             }}
           >
+            {capabilities?.features.asyncTasksV1 && activeSessionId && <AsyncTasks key={`${activeTarget.id}:${activeSessionId}:${targetEpochRef.current}`} target={activeTarget} sessionId={activeSessionId} onStatus={setTaskLabels} onOpenGallery={(images) => setViewedImages({images, initialIndex: 0})} />}
             {pendingQuestion &&
               pendingQuestion.sessionId === activeSessionId && (
                 <AskUserCard
@@ -5970,6 +6080,7 @@ export default function AgentPage() {
         {activeSubagentExecution && (
           <SubagentDetailSidebar
             execution={activeSubagentExecution}
+            taskLabels={taskLabels}
             liveSteps={activeSubagentLiveSteps}
             sessionRunning={running}
             onClose={() => setSelectedSubagent(null)}

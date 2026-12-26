@@ -2,8 +2,11 @@ package subagentvision
 
 import (
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"iter"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -163,6 +166,49 @@ func TestConcurrentInspectionOrderIsolationAndLifetime(t *testing.T) {
 	}
 	if len(b.pending) != 0 {
 		t.Fatal("run cleanup")
+	}
+}
+
+func TestBackgroundScreenshotsShareInspectionBudget(t *testing.T) {
+	ctx := imageContext{session: "chat", call: "inspect"}
+	root := t.TempDir()
+	key := sha256.Sum256([]byte(ctx.UserID() + "\x00" + ctx.SessionID()))
+	dir := filepath.Join(root, fmt.Sprintf("%x", key[:16]), "run", "screenshots")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	duplicate := writeTestPNG(t, dir, "shot-duplicate.png", 2, 2)
+	selected := writeTestPNG(t, dir, "shot-selected.png", 3, 2)
+	extra := writeTestPNG(t, dir, "shot-extra.png", 4, 2)
+	b := NewImageBroker()
+	b.RunDirs = []string{root}
+	if _, err := b.Enqueue(ctx, []tools.ImageSourceData{source(t, "explicit.png", 2)}, "inspect first"); err != nil {
+		t.Fatal(err)
+	}
+	req := imageRequest("inspect")
+	b.Inject(ctx, req, nil)
+	first := header(req)
+	if first == nil || !strings.Contains(first.Text, "inspect first") {
+		t.Fatal("missing explicit image")
+	}
+	notice := genai.NewContentFromText("background result", genai.RoleUser)
+	req.Contents = append(req.Contents, notice)
+	b.Fits = func(agent.Context, *adkmodel.LLMRequest) bool { return false }
+	b.AttachScreenshots(ctx, req, []string{selected})
+	if header(req) != first || req.Contents[2] != notice {
+		t.Fatal("rejected candidate displaced the original inspection or text")
+	}
+	b.Fits = nil
+	b.AttachScreenshots(ctx, req, []string{duplicate, selected, extra})
+	b.AttachScreenshots(ctx, req, []string{extra})
+	parts := req.Contents[2].Parts
+	if len(notice.Parts) != 1 || len(parts) != 3 || !strings.Contains(parts[1].Text, "shot-selected.png") ||
+		parts[2].InlineData == nil || header(req) != first {
+		t.Fatal("expected the first distinct background image only, without mutating the notice")
+	}
+	b.finish(req, true)
+	if len(b.pending) != 0 || len(b.disabled) != 1 {
+		t.Fatal("combined request lost its original image lease")
 	}
 }
 

@@ -177,7 +177,7 @@ def parse(argv=None):
     parser.add_argument('level', choices=['smoke', 'regression', 'performance', 'soak', 'full'])
     parser.add_argument('--platform', choices=['all', *HOSTS], default='all')
     parser.add_argument('--local-macmini', action='store_true', help='Run directly on the Mac mini without SSH')
-    parser.add_argument('--suite', nargs='+', choices=(*SUITES, 'terminal-pty'), help='Select regression modules')
+    parser.add_argument('--suite', nargs='+', choices=(*SUITES, 'terminal-pty', 'async-client'), help='Select regression modules')
     parser.add_argument('--baseline', help='Trusted local Git revision (default HEAD for performance/full)')
     parser.add_argument('--scenes', nargs='+', choices=SCENES)
     parser.add_argument('--quick', action='store_true', help='One short diagnostic pair; never an acceptance run')

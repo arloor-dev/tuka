@@ -201,20 +201,12 @@ type TelemetryConfig struct {
 	TraceContent *bool  `json:"traceContent,omitempty"`
 }
 
-// ContextConfig configures ADK tail-retention and background idle context compaction.
+// ContextConfig configures foreground and background idle context compaction.
 type ContextConfig struct {
-	CacheSafeForkEnabled    *bool   `json:"cacheSafeForkEnabled,omitempty"`
 	TriggerRatio            float64 `json:"triggerRatio,omitempty"`
-	EventRetentionSize      int     `json:"eventRetentionSize,omitempty"`
 	IdleCompactionEnabled   bool    `json:"idleCompactionEnabled,omitempty"`
 	IdleCompactionMinutes   int     `json:"idleCompactionMinutes,omitempty"`
 	IdleCompactionMinTokens int     `json:"idleCompactionMinTokens,omitempty"`
-}
-
-// UseCacheSafeFork reports whether experimental Cache-Safe Fork compaction is
-// enabled, defaulting to true when unset in config.json.
-func (c ContextConfig) UseCacheSafeFork() bool {
-	return c.CacheSafeForkEnabled == nil || *c.CacheSafeForkEnabled
 }
 
 const (
@@ -258,9 +250,7 @@ func NormalizeIdleCompactionMinTokens(tokens int) int {
 
 // ContextUpdateRequest updates context compaction settings via PUT /api/chat/settings.
 type ContextUpdateRequest struct {
-	CacheSafeForkEnabled    *bool    `json:"cacheSafeForkEnabled,omitempty"`
 	TriggerRatio            *float64 `json:"triggerRatio,omitempty"`
-	EventRetentionSize      *int     `json:"eventRetentionSize,omitempty"`
 	IdleCompactionEnabled   *bool    `json:"idleCompactionEnabled,omitempty"`
 	IdleCompactionMinutes   *int     `json:"idleCompactionMinutes,omitempty"`
 	IdleCompactionMinTokens *int     `json:"idleCompactionMinTokens,omitempty"`
@@ -847,8 +837,6 @@ func (s *Store) Public(ctx context.Context, effectiveWorkspace, effectiveDefault
 	studio.ThinkingLevels = gemini.ThinkingLevels(cmp.Or(studio.Model, studio.DefaultModel))
 	deepSeek.ThinkingLevels = openairesponses.DeepSeekProfile().ThinkingLevels
 	contextView := cfg.Context
-	cacheSafeFork := contextView.UseCacheSafeFork()
-	contextView.CacheSafeForkEnabled = &cacheSafeFork
 	contextView.IdleCompactionMinutes = NormalizeIdleCompactionMinutes(contextView.IdleCompactionMinutes)
 	contextView.IdleCompactionMinTokens = NormalizeIdleCompactionMinTokens(contextView.IdleCompactionMinTokens)
 	return PublicView{
@@ -1231,15 +1219,6 @@ func (s *Store) RotateRemoteToken(ctx context.Context) (RemoteAccessConfig, erro
 func applyContextUpdate(dst *ContextConfig, patch ContextUpdateRequest) (restartRequired bool) {
 	if patch.TriggerRatio != nil && *patch.TriggerRatio != dst.TriggerRatio {
 		dst.TriggerRatio = *patch.TriggerRatio
-		restartRequired = true
-	}
-	if patch.CacheSafeForkEnabled != nil && *patch.CacheSafeForkEnabled != dst.UseCacheSafeFork() {
-		enabled := *patch.CacheSafeForkEnabled
-		dst.CacheSafeForkEnabled = &enabled
-		restartRequired = true
-	}
-	if patch.EventRetentionSize != nil && *patch.EventRetentionSize != dst.EventRetentionSize {
-		dst.EventRetentionSize = *patch.EventRetentionSize
 		restartRequired = true
 	}
 	if patch.IdleCompactionEnabled != nil {

@@ -1,15 +1,196 @@
 package com.arloor.tuka.feature.agent
 
+import com.arloor.tuka.core.agent.AgentEvent
 import com.arloor.tuka.core.agent.AgentPart
 import kotlinx.serialization.json.Json
 import org.commonmark.parser.Parser
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SubagentSupportTest {
     private val json = Json { ignoreUnknownKeys = true }
+
+    @Test
+    fun backgroundReceiptsAcceptBothFormats() {
+        for (result in listOf(
+            """{"task_id":"t","background":true,"completed":false}""",
+            """{"task_id":"t","notification":"automatic"}""",
+        )) {
+            assertEquals("t", backgroundTaskId(json.parseToJsonElement(result)))
+        }
+        assertEquals(null, backgroundTaskId(json.parseToJsonElement("""{"task_id":"t","background":true,"completed":true}""")))
+        assertEquals(null, backgroundTaskId(json.parseToJsonElement("""{"task_id":"t","background":true}""")))
+    }
+
+    @Test
+    fun backgroundSubagentStaysInRunningViewAndUpdatesInPlace() {
+        val events = listOf(
+            AgentEvent(
+                id = "e1",
+                invocationId = "inv-1",
+                author = "assistant",
+                parts = listOf(
+                    AgentPart(
+                        type = "tool_call",
+                        name = "browser_agent",
+                        callId = "c1",
+                        args = json.parseToJsonElement("""{"task":"speedtest"}"""),
+                    ),
+                ),
+            ),
+            AgentEvent(
+                id = "e2",
+                invocationId = "inv-1",
+                author = "assistant",
+                parts = listOf(
+                    AgentPart(
+                        type = "tool_result",
+                        name = "browser_agent",
+                        callId = "c1",
+                        result = json.parseToJsonElement(
+                            """{"task_id":"abc1234","background":true,"completed":false,"status":"running","step":5,"action":"wait"}""",
+                        ),
+                    ),
+                ),
+            ),
+        )
+        assertEquals(setOf("abc1234"), activeBackgroundSubagentIds(events))
+        val activeExec = ToolExecution(
+            call = events[0].parts[0],
+            result = events[1].parts[0],
+            callLocation = ToolPartLocation(0, 0),
+            resultLocation = ToolPartLocation(1, 0),
+            invocationId = "inv-1",
+        )
+        val activeView = buildSubagentExecutionView(activeExec, null, sessionRunning = false, taskLabels = mapOf("abc1234" to "后台运行"))
+        assertEquals(SubagentStatus.RUNNING, activeView.status)
+        assertEquals("运行中", activeView.statusLabel)
+        assertNull(activeView.summary)
+        assertEquals("abc1234", activeView.activeBackgroundTaskId)
+        assertEquals(5, activeView.stepsCount)
+
+        val snapshot = json.parseToJsonElement(
+            """{"task_id":"abc1234","background":true,"completed":false,"status":"running","revision":4,"steps":5,"step_records":[{"step":5,"action":"click"}]}""",
+        )
+        val repaired = applySubagentTaskUpdateToEvents(events, "inv-1", "c1", "abc1234", "running", false, snapshot, 4)
+        val stale = SubagentTaskUpdate("inv-1", "c1", "abc1234", "queued", false, revision = 1)
+        val index = buildToolExecutionIndex(repaired, emptyList(), recordSubagentTaskUpdate(emptyMap(), stale))
+        val view = buildSubagentExecutionView(index.byCallLocation.getValue(ToolPartLocation(0, 0)), mapOf(2 to SubagentStep(2, "open")), false)
+        assertEquals("运行中", view.statusLabel)
+        assertEquals("第 05 步 · click", view.latestStepLabel)
+        val older = json.parseToJsonElement("""{"steps":2}""")
+        assertEquals(repaired, applySubagentTaskUpdateToEvents(repaired, "inv-1", "c1", "abc1234", "running", false, older, 4))
+        val expired = applySubagentTaskUpdateToEvents(events, null, "", "abc1234", "expired", true, null)
+        assertEquals("记录已过期", buildSubagentExecutionView(activeExec.copy(result = expired[1].parts[0]), null, false).statusLabel)
+
+        val cancelling = applySubagentTaskUpdateToEvents(
+            events = events,
+            invocationId = "inv-1",
+            callId = "c1",
+            taskId = "abc1234",
+            status = "cancelling",
+            completed = false,
+            result = null,
+        )
+        val cancellingView = buildSubagentExecutionView(
+            activeExec.copy(result = cancelling[1].parts[0]),
+            null,
+            sessionRunning = false,
+        )
+        assertEquals(SubagentStatus.RUNNING, cancellingView.status)
+        assertEquals("正在停止", cancellingView.statusLabel)
+        assertNull(cancellingView.summary)
+
+        val finished = applySubagentTaskUpdateToEvents(
+            events = cancelling,
+            invocationId = "inv-1",
+            callId = "c1",
+            taskId = "abc1234",
+            status = "succeeded",
+            completed = true,
+            result = json.parseToJsonElement(
+                """{"task_id":"abc1234","background":true,"completed":true,"status":"succeeded","summary":"测速完成：500 Mbps","steps":12}""",
+            ),
+        )
+        assertTrue(activeBackgroundSubagentIds(finished).isEmpty())
+        val finishedView = buildSubagentExecutionView(
+            activeExec.copy(result = finished[1].parts[0]),
+            null,
+            sessionRunning = false,
+        )
+        assertEquals(SubagentStatus.COMPLETED, finishedView.status)
+        assertEquals("已完成", finishedView.statusLabel)
+        assertEquals("测速完成：500 Mbps", finishedView.summary)
+        assertEquals(12, finishedView.stepsCount)
+        assertNull(finishedView.activeBackgroundTaskId)
+
+        // Out-of-order: terminal update arrives BEFORE the tool_result receipt.
+        var cache = recordSubagentTaskUpdate(
+            emptyMap(),
+            SubagentTaskUpdate(
+                invocationId = "inv-1",
+                callId = "c1",
+                taskId = "abc1234",
+                status = "succeeded",
+                completed = true,
+                result = json.parseToJsonElement(
+                    """{"task_id":"abc1234","background":true,"completed":true,"status":"succeeded","summary":"乱序到达的最终摘要","steps":9}""",
+                ),
+            ),
+        )
+        // Late non-terminal update must not revert completion.
+        cache = recordSubagentTaskUpdate(
+            cache,
+            SubagentTaskUpdate(
+                invocationId = "inv-1",
+                callId = "c1",
+                taskId = "abc1234",
+                status = "running",
+                completed = false,
+            ),
+        )
+        val beforeReceipt = buildToolExecutionIndex(listOf(events[0]), emptyList(), cache)
+        val beforeReceiptView = buildSubagentExecutionView(
+            beforeReceipt.byCallLocation[ToolPartLocation(0, 0)]!!,
+            null,
+            sessionRunning = true,
+        )
+        assertEquals(SubagentStatus.COMPLETED, beforeReceiptView.status)
+        assertEquals("乱序到达的最终摘要", beforeReceiptView.summary)
+
+        val afterLateReceipt = buildToolExecutionIndex(events, emptyList(), cache)
+        val afterLateReceiptView = buildSubagentExecutionView(
+            afterLateReceipt.byCallLocation[ToolPartLocation(0, 0)]!!,
+            null,
+            sessionRunning = false,
+        )
+        assertEquals(SubagentStatus.COMPLETED, afterLateReceiptView.status)
+        assertEquals("乱序到达的最终摘要", afterLateReceiptView.summary)
+        assertTrue(activeBackgroundSubagentIds(events, cache).isEmpty())
+
+        // Cancelled tasks with run_stopped / permission_revoked must show 已停止.
+        for (reason in listOf("run_stopped", "permission_revoked", "daemon_restarted")) {
+            val view = buildSubagentExecutionView(
+                activeExec.copy(
+                    result = AgentPart(
+                        type = "tool_result",
+                        name = "browser_agent",
+                        callId = "c1",
+                        result = json.parseToJsonElement(
+                            """{"task_id":"t-stop","background":true,"completed":true,"status":"cancelled","stop_reason":"$reason"}""",
+                        ),
+                    ),
+                ),
+                null,
+                sessionRunning = false,
+            )
+            assertEquals("expected INTERRUPTED for $reason", SubagentStatus.INTERRUPTED, view.status)
+            assertEquals("已停止", view.statusLabel)
+        }
+    }
 
     @Test
     fun recordProgressPreservesScreenshotStepOnCrop() {

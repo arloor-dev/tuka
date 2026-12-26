@@ -504,23 +504,34 @@ pub fn resolve_markdown_image_source(
     workspace_root: &str,
     api: &ApiClient,
 ) -> Option<(ImageSource, Option<String>)> {
-    if url.starts_with("tuka-media://") || url.starts_with("/api/chat/media/") {
-        let auth = api.authenticated_media_url(url);
+    let trimmed = url.trim();
+    if trimmed.starts_with("tuka-media://") || trimmed.starts_with("/api/chat/media/") {
+        let auth = api.authenticated_media_url(trimmed);
         Some((auth.into(), None))
-    } else if url.starts_with("http://") || url.starts_with("https://") {
+    } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         Some((
-            api.authenticated_image_proxy_url(url).into(),
-            Some(url.to_string()),
+            api.authenticated_image_proxy_url(trimmed).into(),
+            Some(trimmed.to_string()),
         ))
+    } else if let Some(evidence) = trimmed
+        .starts_with("/__tuka_async__/")
+        .then_some(trimmed)
+        .or_else(|| {
+            trimmed
+                .strip_prefix("file://")
+                .filter(|rest| rest.starts_with("/__tuka_async__/"))
+        })
+    {
+        Some((api.authenticated_workspace_file_url(evidence).into(), None))
     } else if api.remote.is_some() {
-        Some((api.authenticated_workspace_file_url(url).into(), None))
+        Some((api.authenticated_workspace_file_url(trimmed).into(), None))
     } else if let Some(path) =
-        workspace_file_url(workspace_root, url).and_then(|u| u.to_file_path().ok())
+        workspace_file_url(workspace_root, trimmed).and_then(|u| u.to_file_path().ok())
     {
         let target = path.to_string_lossy().into_owned();
         Some((path.into(), Some(target)))
-    } else if is_subagent_screenshot_path(url) {
-        let normalized = normalize_subagent_screenshot_path(url);
+    } else if is_subagent_screenshot_path(trimmed) {
+        let normalized = normalize_subagent_screenshot_path(trimmed);
         let auth = api.authenticated_workspace_file_url(&normalized);
         Some((auth.into(), Some(normalized)))
     } else {
@@ -1782,6 +1793,36 @@ mod tests {
         assert_eq!(items[0].open_target.as_deref(), Some(raw_path));
         assert_eq!(items[1].title, "滚动后的会话列表");
         assert_eq!(items[1].open_target.as_deref(), Some(raw_path));
+    }
+
+    #[test]
+    fn resolves_local_async_evidence_markdown_images() {
+        let api = ApiClient::new(DaemonEndpoint {
+            base_url: "http://127.0.0.1:18080".into(),
+            token: "tok".into(),
+            data_dir: String::new(),
+            managed: false,
+        });
+        let evidence = "/__tuka_async__/afede9b4-4588-43a3-98bb-ca1e6be14a51/ca306c74-8048-4124-b199-82202943c71b/9175bfd5-9a6f-4958-bfe7-99594dd7b8b3.png";
+        for candidate in [evidence, &format!("file://{evidence}")] {
+            let (source, open_target) =
+                resolve_markdown_image_source(candidate, "", &api).expect("should resolve");
+            assert_eq!(open_target, None);
+            let uri = match source {
+                ImageSource::Resource(gpui::Resource::Uri(uri)) => uri.to_string(),
+                _ => panic!("expected uri resource"),
+            };
+            assert!(uri.starts_with("http://127.0.0.1:18080/api/chat/workspace/file?path="));
+            assert!(uri.contains("__tuka_async__"));
+            assert!(uri.ends_with("&token=tok"));
+        }
+
+        let doc = IncrementalMarkdownDoc::from_complete(&format!(
+            "![Speedtest 第 1 轮测速结果]({evidence})"
+        ));
+        let items = collect_markdown_images("turn:1", &doc, "", &api);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "Speedtest 第 1 轮测速结果");
     }
 
     #[test]

@@ -22,6 +22,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/arloor/tuka/daemon/internal/asynctask"
+
 	"github.com/arloor/tuka/daemon/internal/browseragent"
 	"github.com/arloor/tuka/daemon/internal/computeragent"
 	"github.com/arloor/tuka/daemon/internal/contracts"
@@ -92,6 +94,7 @@ type RuntimeSnapshot struct {
 }
 
 type Config struct {
+	Async                  *asynctask.Manager
 	Terminals              *terminal.Manager
 	AllowRemoteTerminal    *bool
 	Runtime                func() RuntimeSnapshot
@@ -672,6 +675,11 @@ func NewServer(cfg Config) (*Server, error) {
 	mux.HandleFunc("PATCH /api/chat/sessions/{sessionID}", server.renameSession)
 	mux.HandleFunc("DELETE /api/chat/sessions/{sessionID}", server.deleteSession)
 	mux.HandleFunc("POST /api/chat/run_sse", server.runSSE)
+	mux.HandleFunc("GET /api/chat/sessions/{sessionID}/async-tasks", server.asyncTask)
+	mux.HandleFunc("GET /api/chat/sessions/{sessionID}/async-tasks/{taskID}/output", server.asyncTask)
+	mux.HandleFunc("GET /api/chat/sessions/{sessionID}/async-tasks/{taskID}/output/raw", server.asyncTask)
+	mux.HandleFunc("POST /api/chat/sessions/{sessionID}/async-tasks/{taskID}/cancel", server.asyncTask)
+	mux.HandleFunc("GET /api/chat/sessions/{sessionID}/shell-output", server.inlineShellOutput)
 	mux.HandleFunc("POST /api/chat/sessions/{sessionID}/steer", server.steerRun)
 	mux.HandleFunc("POST /api/chat/sessions/{sessionID}/cancel", server.cancelRun)
 	mux.HandleFunc("POST /api/computer/tasks", server.computerTask)
@@ -1128,6 +1136,7 @@ func (s *Server) getSession(w http.ResponseWriter, request *http.Request) {
 			events = append(events, view)
 		}
 	}
+	s.projectSubagentReceipts(userID, stored.ID(), events)
 	visibleEvents = len(events)
 	projectionTime = time.Since(projectionStarted)
 	window, windowErr := sliceSessionEvents(events, request.URL.Query())
@@ -1247,6 +1256,7 @@ func (s *Server) getRunEvents(w http.ResponseWriter, request *http.Request) {
 			hideWorkPaths(&events[i])
 		}
 	}
+	s.projectSubagentReceipts(userID, sessionID, events)
 	running = running || s.sessionRunning(userID, sessionID)
 	if !running {
 		var err error
@@ -1359,6 +1369,12 @@ func (s *Server) deleteSession(w http.ResponseWriter, request *http.Request) {
 				return
 			}
 			s.internalError(w, "cascade delete side chats", err)
+			return
+		}
+	}
+	if m := s.cfg.Async; m != nil {
+		if err := m.Retire(request.Context(), s.asyncOwner(userID, sessionID), nil, true); err != nil {
+			writeError(w, 409, "session_busy", "后台任务尚未完成清理")
 			return
 		}
 	}
@@ -1622,10 +1638,12 @@ func (s *Server) cancelRun(w http.ResponseWriter, request *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+const interruptedToolCleanupTimeout = 10 * time.Second
+
 // closeInterruptedToolCalls must run while this request holds the session's run
 // reservation. Failure only leaves ADK to drop the open calls per prompt.
 func (s *Server) closeInterruptedToolCalls(ctx context.Context, userID, sessionID string) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), interruptedToolCleanupTimeout)
 	defer cancel()
 	closed, err := tukaruntime.CloseInterruptedToolCalls(ctx, s.cfg.Sessions, s.cfg.AppName, userID, sessionID)
 	if err != nil {
@@ -1666,6 +1684,7 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 		return
 	}
 	var input struct {
+		Async     bool       `json:"asyncTasksV1,omitempty"`
 		SessionID string     `json:"sessionId"`
 		ProjectID string     `json:"projectId"`
 		Message   string     `json:"message"`
@@ -2163,7 +2182,20 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 	stopKeepalive := stream.startKeepalive(s.cfg.SSEKeepaliveInterval)
 	defer stopKeepalive()
 
-	runContext = hitl.WithOrigin(runContext, hitl.Origin{Channel: "desktop", Provider: selectedModel, Model: turnChoice.ID, Thinking: string(turnChoice.ThinkingLevel), Plan: planMode, LocalAdmin: s.allowWorkPaths(request.Context(), userID), LocalMCP: reducedSource == "" && s.canUseMCP(request, userID)})
+	lease, _ := request.Context().Value(leaseKey{}).(asyncLease)
+	runContext = hitl.WithOrigin(runContext, hitl.Origin{AsyncLease: lease.ref, Async: input.Async && reducedSource == "", Remote: AuthScopeFromContext(request.Context()) == ScopeRemoteClient, Channel: "desktop", Provider: selectedModel, Model: turnChoice.ID, Thinking: string(turnChoice.ThinkingLevel), Plan: planMode, LocalAdmin: s.allowWorkPaths(request.Context(), userID), LocalMCP: reducedSource == "" && s.canUseMCP(request, userID)})
+	if m := s.cfg.Async; m != nil && reducedSource == "" {
+		h, _ := hitl.TurnOrigin(runContext)
+		origin := asynctask.Origin{Remote: h.Remote}
+		if origin.Remote {
+			origin.Revoked, origin.Lease = lease.done, lease.ref
+		}
+		var ar *asynctask.Run
+		runContext, ar = m.Bind(runContext, s.asyncOwner(userID, sessionID), origin, input.Async, planMode)
+		defer func() {
+			ar.Finish(runContext.Err() != nil)
+		}()
+	}
 	currentContent := content
 	currentOptions := options
 	turnIdx := 0
@@ -2540,13 +2572,17 @@ func finalAnswerText(content *genai.Content) string {
 }
 
 func classifyError(err error) ErrorView {
+	return classifyRunError(err, defaultMainTurnMaxLLMCalls)
+}
+
+func classifyRunError(err error, maxCalls int) ErrorView {
 	view := ErrorView{Code: "internal", Message: "Agent 运行失败"}
 	if errors.Is(err, context.DeadlineExceeded) {
 		view.Code, view.Message, view.Retryable = "timeout", "模型响应超时，请稍后重试。", true
 	} else if errors.Is(err, context.Canceled) {
 		view.Code, view.Message = "cancelled", "请求已取消。"
 	} else if isMaxLLMCallsError(err) {
-		view.Code, view.Message = string(contracts.ErrBudgetExceeded), fmt.Sprintf("本轮对话已达到单轮最多 %d 次模型调用上限，请继续发送消息以接着执行。", defaultMainTurnMaxLLMCalls)
+		view.Code, view.Message = string(contracts.ErrBudgetExceeded), fmt.Sprintf("本轮对话已达到单轮最多 %d 次模型调用上限，请继续发送消息以接着执行。", maxCalls)
 	} else if err != nil {
 		code := contracts.CodeOf(err)
 		if code != contracts.ErrInternal {

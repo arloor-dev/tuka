@@ -78,8 +78,8 @@ func TestInlineCompactionDuringMetadataWrites(t *testing.T) {
 			var logs bytes.Buffer
 			main := &adkbridge.Bridge{
 				Backend: backend, DefaultModel: "fixture", ContextEstimator: &contextusage.Estimator{},
-				CompactionThreshold: 1500, CacheSafeForkCompaction: true,
-				Logger: slog.New(slog.NewTextHandler(&logs, nil)),
+				CompactionThreshold: 1500,
+				Logger:              slog.New(slog.NewTextHandler(&logs, nil)),
 			}
 			inspect, err := functiontool.New(functiontool.Config{Name: "inspect", Description: "Inspect a fixture"}, func(tc agent.Context, _ struct{}) (map[string]any, error) {
 				switch mode {

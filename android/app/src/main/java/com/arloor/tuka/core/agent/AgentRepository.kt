@@ -660,6 +660,30 @@ class AgentRepository(
             json.decodeFromString<SessionDetailResponse>(execute(request))
         }
 
+    suspend fun asyncTasks(
+        target: TukaTarget,
+        sid: String,
+        id: String? = null,
+        stop: Boolean = false,
+        stderr: Boolean = false,
+        cursor: Long? = null,
+        subagentIds: List<String>? = null,
+    ): String =
+        withContext(Dispatchers.IO) {
+            check(target == requireTarget())
+            val url = "${target.baseUrl}/api/chat/sessions".toHttpUrl().newBuilder()
+                .addPathSegment(sid).addPathSegment("async-tasks")
+            if (subagentIds != null) url.addQueryParameter("subagentIds", subagentIds.joinToString(","))
+            if (id != null) {
+                url.addPathSegment(id).addPathSegment(if (stop) "cancel" else "output")
+                if (stderr) url.addQueryParameter("stream", "stderr")
+                if (cursor != null) url.addQueryParameter("cursor", cursor.toString())
+            }
+            val request = Request.Builder().url(url.build()).withTukaAuth(target)
+            if (stop) request.post("".toRequestBody(null))
+            execute(request.build())
+        }
+
     suspend fun cancelRun(sessionId: String) = withContext(Dispatchers.IO) {
         val target = requireTarget()
         val url = "${target.baseUrl}/api/chat/sessions".toHttpUrl().newBuilder()
@@ -782,6 +806,7 @@ class AgentRepository(
             return@callbackFlow
         }
         val payload = buildJsonObject {
+            if (getTargetHealth(target)?.capabilities?.features?.asyncTasksV1 == true) put("asyncTasksV1", true)
             sessionId?.let { put("sessionId", it) }
             put("message", message)
             mode?.takeIf { it.isNotBlank() }?.let { put("mode", it) }
