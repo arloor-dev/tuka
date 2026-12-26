@@ -352,6 +352,8 @@ type StreamEvent struct {
 	// opaque thought signature; providers other than the owner never inspect
 	// them.
 	OpaqueItems []json.RawMessage `json:"opaque_items,omitempty"`
+	// 仅供搜索空答后的临时续跑使用，包含完整网页摘要，不进入历史签名或客户端事件。
+	SearchContinuation json.RawMessage `json:"-"`
 	RawType     string            `json:"raw_type,omitempty"`
 	Error       *contracts.Error  `json:"error,omitempty"`
 }

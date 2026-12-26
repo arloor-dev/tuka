@@ -1654,6 +1654,7 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 }
 
 func (b *Backend) decodeWithNotices(ctx context.Context, cancel context.CancelFunc, response *http.Response, secret, promptCacheKey, comparisonResponseID string, allowInitialCount, allowApplyPatch bool, compatibilityNotices []contracts.CompatibilityNoticeRecord, hosted []tukamodel.HostedToolDefinition) tukamodel.EventStream {
+	doubao := b.profile.ThirdParty && b.cfg.CatalogURL != "" && slices.ContainsFunc(hosted, isDoubaoSearch)
 	// Accept opaque server-executed outputs only for this request's declarations.
 	// They are not ADK calls or replay items. web_search keeps its richer decoder.
 	var catalogCalls map[string]string
@@ -1687,6 +1688,7 @@ func (b *Backend) decodeWithNotices(ctx context.Context, cancel context.CancelFu
 		hostedCustomItems := make(map[int]hostedCustomTool)
 		completedTools := make(map[string]int) // call_id -> original output index
 		messages := make(map[int]*streamedMessage)
+		refused := false
 		opaqueItems := make(map[int]json.RawMessage)
 		citations := newResponseCitationCollector()
 		messageAt := func(index int) *streamedMessage {
@@ -2172,10 +2174,15 @@ func (b *Backend) decodeWithNotices(ctx context.Context, cancel context.CancelFu
 					}
 				}
 			}
+			var continuation json.RawMessage
+			if doubao && !refused && eventType == "response.completed" && reason == "stop" {
+				continuation = doubaoContinuation(resp, outputIndexes, messages)
+			}
 			return yield(tukamodel.StreamEvent{
 				Type: tukamodel.EventResponseDone, ResponseID: resp.ID, Model: string(resp.Model),
-				ModelVersion: string(resp.Model),
-				Finish:       &tukamodel.Finish{Reason: reason}, Citations: normalizedCitations, SearchSources: sources,
+				SearchContinuation: continuation,
+				ModelVersion:       string(resp.Model),
+				Finish:             &tukamodel.Finish{Reason: reason}, Citations: normalizedCitations, SearchSources: sources,
 				PromptCacheDiagnostics: cacheDiagnostics,
 				CompatibilityNotices:   slices.Clone(compatibilityNotices),
 				OpaqueItems:            opaque, RawType: "response.completed",
@@ -2288,9 +2295,24 @@ func (b *Backend) decodeWithNotices(ctx context.Context, cancel context.CancelFu
 				// while waiting for model output. They carry no response state and
 				// are not part of the official Responses event schema.
 				continue
-			case "response.queued", "response.in_progress",
-				"response.content_part.added", "response.content_part.done",
-				"response.output_text.done", "response.refusal.done",
+			case "response.refusal.done":
+				refused = true
+			case "response.output_text.done", "response.content_part.done":
+				// 部分兼容端点只在 done 里给正文。沿用按消息去重的补齐路径，
+				// 避免把已返回的答案误判为空，也不能把同一段正文显示两次。
+				if doubao {
+					refused = refused || payload.Part.Type == "refusal"
+					text := cmp.Or(payload.Text, payload.Part.Text)
+					if strings.TrimSpace(text) != "" {
+						index, payload.ItemID = resolveOutputItem(index, payload.ItemID)
+						item := responses.ResponseOutputItemUnion{ID: payload.ItemID, Type: "message",
+							Content: []responses.ResponseOutputMessageContentUnion{{Type: "output_text", Text: text}}}
+						if !finishMessage(index, item, payload.Type) {
+							return
+						}
+					}
+				}
+			case "response.queued", "response.in_progress", "response.content_part.added",
 				"response.reasoning_summary_part.added", "response.reasoning_text.done":
 				// Lifecycle events and raw reasoning snapshots are not display inputs.
 			case "response.reasoning_summary_part.done", "response.reasoning_summary_text.done":
@@ -2350,6 +2372,7 @@ func (b *Backend) decodeWithNotices(ctx context.Context, cancel context.CancelFu
 					return
 				}
 			case "response.output_text.delta", "response.refusal.delta":
+				refused = refused || payload.Type == "response.refusal.delta"
 				index, payload.ItemID = resolveOutputItem(index, payload.ItemID)
 				contentIndex := int(payload.ContentIndex)
 				if payload.ContentIndex < 0 || int64(contentIndex) != payload.ContentIndex {
