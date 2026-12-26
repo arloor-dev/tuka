@@ -29,7 +29,7 @@ const (
 	defaultSSEWriteTimeout = 30 * time.Second
 	defaultTitleTimeout    = 60 * time.Second
 	defaultTitleMaxTokens  = int32(4096)
-	defaultTriggerRatio    = 0.90
+	defaultTriggerRatio    = 0.95
 )
 
 // Config is the product-neutral daemon assembly. Bootstrap does not read

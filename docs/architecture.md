@@ -112,7 +112,7 @@ Tuka 在 [harness/models.go](../daemon/internal/harness/models.go) 中构建统�
 - **专用桥接通道**（三方和 OpenCode Go 的强度例外见上文）包括主对话（`ThinkingHigh`）、上下文压缩、辅助任务、联网搜索（`ThinkingLow` + `HostedToolWebSearch`）与自动化子代理（`ThinkingLow`）。所有提供商的浏览器和电脑子代理都使用主对话本轮选中的模型及其目录额度，独立估算各自历史的用量。主代理与子代理的上下文压缩都使用本轮模型和主对话的思考强度。前台压缩时继承发起方的 `HostedTools` 以保住缓存前缀，超时为 8 分钟。`AuxiliaryLLM`（`ThinkingOff`）用于标题生成；`inspect_image` 将图片排入下一次模型请求，不调用独立视觉模型。
 - **长期记忆**由 `memory.enabled` 控制，默认关闭。启用后，[记忆服务](../daemon/internal/usermemory/service.go)独立于模型提供商运行。助手可在会话内主动调用 `memory_write` 和 `memory_delete`，用户可通过各端界面手动管理笔记。会话结束后不再触发模型调用来生成记忆。[记忆插件](../daemon/internal/usermemory/plugin.go)只在符合条件的会话首轮和压缩后的下一轮追加快照。编辑笔记不会改写历史快照、系统指令或工具声明。
 - **弹性重试与退避**：普通瞬态故障最多重试 3 次（1s–4s 退避）；遇到限流（429）自动扩展至最多 6 次指数退避（2s–30s）。
-- **本地上下文压缩（Compaction）**统一使用同上下文全量压缩（Cache-Safe Fork）。默认触发阈值为输入预算的 90%（`0 < context.triggerRatio <= 0.95`）。
+- **本地上下文压缩（Compaction）**统一使用同上下文全量压缩（Cache-Safe Fork）。默认触发阈值为输入预算的 95%（`0 < context.triggerRatio <= 0.95`）。
   - **工作区快照**：前台压缩发生在 `BeforeModel` 之后。摘要分支仍使用压缩前的前缀；压缩成功后，主对话在重新估算预算、发送首个续写请求前刷新并持久化工作区规则和技能目录。后续工具调用和下一轮沿用同一快照，避免下一轮才读入文件变化而再次打穿缓存。手动和闲时压缩仍由下一次 `BeforeRun` 刷新，压缩失败或摘要被丢弃不触发刷新。
   - ADK v2.10 将续写交给模型适配器。`Bridge.prepare` 只在规范化后的有效尾项为 model 时，在请求副本末尾追加一次官方 user 续写，不落库、不进入压缩前缀比较。若下一次调用带工具结果，两次请求可共享到摘要末尾；实际缓存命中量由提供商决定。`adkcontextcompact` 仍是独立的版本锁定模块，保留组装后预算检查和零尾部保留。
   - 前台压缩复用 `SystemInstruction`、`Tools`、`HostedTools` 和 `PromptCacheKey`。同分支、同隔离域时复用完整 `original.Contents`，末尾追加压缩指令并禁用函数调用。子代理通过自身的 Session 和 Agent 身份保持缓存键稳定。所有入口均全量重写可压缩历史，前台仍保护当前轮首条用户消息 `liveHead`。详见[上下文压缩机制与配置](context-compaction.md)。

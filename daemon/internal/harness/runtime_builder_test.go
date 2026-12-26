@@ -83,7 +83,7 @@ func TestRuntimeReuseAndSearchDependencies(t *testing.T) {
 	}
 	fourth := save(`{"openai":{"maxInputTokens":120000,"maxOutputTokens":2000},"context":{"triggerRatio":0.8},"feishu":{"appSecret":"second"}}`)
 	stack := fourth.stacks[ProviderOpenAI]
-	if stack.Compaction.EventRetentionSize != 0 || stack.Compaction.TokenThreshold != 96000 || stack.MaxOutputTokens != 2000 || first.stacks[ProviderOpenAI].Compaction.TokenThreshold != 90000 {
+	if stack.Compaction.EventRetentionSize != 0 || stack.Compaction.TokenThreshold != 96000 || stack.MaxOutputTokens != 2000 || first.stacks[ProviderOpenAI].Compaction.TokenThreshold != 95000 {
 		t.Fatal("compaction limits not isolated by generation")
 	}
 	if fourth.feishu == nil || fourth.feishu == third.feishu {

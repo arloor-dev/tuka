@@ -165,8 +165,8 @@ func TestNativeCompactionConfigUsesFullRewrite(t *testing.T) {
 	if cfg == nil {
 		t.Fatal("compaction config is nil")
 	}
-	if cfg.TokenThreshold != 450_000 {
-		t.Fatalf("TokenThreshold = %d, want 450000", cfg.TokenThreshold)
+	if cfg.TokenThreshold != 475_000 {
+		t.Fatalf("TokenThreshold = %d, want 475000", cfg.TokenThreshold)
 	}
 	if cfg.EventRetentionSize != 0 {
 		t.Fatalf("EventRetentionSize = %d, want 0", cfg.EventRetentionSize)
@@ -187,11 +187,11 @@ func TestModelStacksUseSharedLocalCompactionRatio(t *testing.T) {
 		ratio          float64
 		want           int
 	}{
-		{name: "OpenAI API key", provider: ProviderOpenAI, budget: 270_000, want: 243_000},
-		{name: "OpenAI OAuth", provider: ProviderOpenAI, budget: 270_000, oauth: true, want: 243_000},
-		{name: "DeepSeek", provider: ProviderDeepSeek, budget: 500_000, want: 450_000},
-		{name: "Grok", provider: ProviderGrok, budget: 500_000, want: 450_000},
-		{name: "Gemini", provider: ProviderGemini, budget: 800_000, want: 720_000},
+		{name: "OpenAI API key", provider: ProviderOpenAI, budget: 270_000, want: 256_500},
+		{name: "OpenAI OAuth", provider: ProviderOpenAI, budget: 270_000, oauth: true, want: 256_500},
+		{name: "DeepSeek", provider: ProviderDeepSeek, budget: 500_000, want: 475_000},
+		{name: "Grok", provider: ProviderGrok, budget: 500_000, want: 475_000},
+		{name: "Gemini", provider: ProviderGemini, budget: 800_000, want: 760_000},
 		{name: "explicit ratio", provider: ProviderOpenAI, budget: 270_000, ratio: 0.80, want: 216_000},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

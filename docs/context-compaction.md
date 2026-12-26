@@ -4,7 +4,7 @@
 
 主对话、子代理、闲时和手动压缩统一使用同上下文全量压缩（Cache-Safe Fork）。模型读取原生多轮历史并生成交接检查点。压缩覆盖全部符合条件的历史，不额外保留末尾事件。前台仍保护当前轮首条用户消息 `liveHead`。ADK 负责选窗、并发校验、持久化和回放，原始会话记录不会被删除。
 
-前台默认在估算输入达到预算的 90% 时触发，`context.triggerRatio` 可调整阈值。桌面端「设置 → 模型与密钥」仍可独立配置闲时自动压缩。通过设置 API 保存的阈值和模型预算从下一轮生效，不中断当前任务。
+前台默认在估算输入达到预算的 95% 时触发，`context.triggerRatio` 可调整阈值。桌面端「设置 → 模型与密钥」仍可独立配置闲时自动压缩。通过设置 API 保存的阈值和模型预算从下一轮生效，不中断当前任务。
 
 旧版配置文件中的 `context.cacheSafeForkEnabled`、`context.eventRetentionSize` 和环境变量 `TUKA_COMPACTION_CACHE_SAFE_FORK` 已失效。日志字段 `compaction_mode` 和前台 OTel 属性 `tuka.compaction.mode` 固定为 `cache_safe_fork`。
 
