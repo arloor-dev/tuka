@@ -401,6 +401,7 @@ internal fun buildAgentTimeline(
     events: List<AgentEvent>,
     toolExecutions: ToolExecutionIndex,
     running: Boolean,
+    startIndex: Int = 0,
 ): List<AgentTimelineItem> {
     val items = mutableListOf<AgentTimelineItem>()
     val pendingSteps = mutableListOf<ActivityStep>()
@@ -447,7 +448,8 @@ internal fun buildAgentTimeline(
         pendingAnchorKey = null
     }
 
-    events.forEachIndexed { eventIndex, event ->
+    for (eventIndex in startIndex until events.size) {
+        val event = events[eventIndex]
         if (event.isUser) {
             // 理论上上一组助手消息已在 groupEnd 处刷新，这里做防御性兜底。
             flushPending(isTailGroup = false)
@@ -458,7 +460,7 @@ internal fun buildAgentTimeline(
             )
             seenAssistantItemInTurn = false
             groupUsage = null
-            return@forEachIndexed
+            continue
         }
 
         val compactionPart = event.parts.firstOrNull { it.isCompaction }
@@ -481,7 +483,7 @@ internal fun buildAgentTimeline(
                 part = compactionPart,
                 isTailItem = isTailOfConversation,
             )
-            return@forEachIndexed
+            continue
         }
 
         if (!event.partial) {
@@ -583,23 +585,21 @@ internal fun buildAgentTimeline(
         }
     }
 
-    val replyStarts = IntArray(events.size)
-    var replyStart = 0
-    events.forEachIndexed { eventIndex, event ->
-        if (event.isUser) replyStart = eventIndex + 1
-        replyStarts[eventIndex] = replyStart
-    }
+    // The incremental projection always starts at a user boundary. Tool calls
+    // already carry their absolute locations; no per-event reply-start array needed.
+    var replyStart = startIndex
     val lastActivity = items.indexOfLast { it is AgentTimelineItem.ActivityGroup }
     val currentTodos = linkedMapOf<String, WorkCard>()
     items.forEachIndexed { itemIndex, item ->
         when (item) {
-            is AgentTimelineItem.UserMessage -> currentTodos.clear()
+            is AgentTimelineItem.UserMessage -> {
+                replyStart = item.eventIndex + 1
+                currentTodos.clear()
+            }
             is AgentTimelineItem.ActivityGroup -> {
                 item.steps.forEach { step ->
                     if (step is ActivityStep.ToolCall) {
-                        val location = step.execution.callLocation
-                        val reply = location?.let { replyStarts.getOrElse(it.eventIndex) { 0 } } ?: 0
-                        todoCardFromExecution(step.execution, reply)?.let { card ->
+                        todoCardFromExecution(step.execution, replyStart)?.let { card ->
                             currentTodos[card.workId] = card
                         }
                     }

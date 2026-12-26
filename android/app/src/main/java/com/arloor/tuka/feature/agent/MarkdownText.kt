@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -132,107 +133,31 @@ internal fun MarkdownText(
     modifier: Modifier = Modifier,
     streaming: Boolean = false,
     onImageClick: ((url: String, alt: String) -> Unit)? = null,
+    cache: ChatMarkdownCache? = null,
+    blockRange: IntRange? = null,
 ) {
-    val segments = remember(markdown, streaming) {
-        splitMarkdownSegments(markdown, streaming)
+    val blocks = remember(renderer, cache, markdown, streaming) {
+        if (cache != null && !streaming) cache.blocks(markdown)
+        else parseChatBlocks(markdown, renderer, streaming)
     }
-    val onlyText = segments.singleOrNull() as? MarkdownSegment.Text
-    if (onlyText != null) {
-        MarkdownBlocksText(
-            markdown = onlyText.markdown,
-            renderer = renderer,
-            activeTarget = activeTarget,
-            sessionId = sessionId,
-            imageDimensions = imageDimensions,
-            modifier = modifier,
-            streaming = streaming,
-            onImageClick = onImageClick,
-        )
-        return
-    }
-
-    Column(
-        modifier = modifier,
-    ) {
-        segments.forEachIndexed { index, segment ->
-            key(index, segment is MarkdownSegment.Table) {
-                if (index > 0) {
-                    Spacer(modifier = Modifier.height(TABLE_BLOCK_SPACING))
-                }
-                when (segment) {
-                    is MarkdownSegment.Text -> MarkdownBlocksText(
-                        markdown = segment.markdown,
-                        renderer = renderer,
-                        activeTarget = activeTarget,
-                        sessionId = sessionId,
-                        imageDimensions = imageDimensions,
-                        modifier = Modifier.fillMaxWidth(),
-                        streaming = streaming,
-                        onImageClick = onImageClick,
-                    )
-                    is MarkdownSegment.Table -> NativeMarkdownTable(
-                        table = segment.table,
-                        renderer = renderer,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-            }
+    val range = blockRange ?: blocks.indices
+    @Composable
+    fun Content(block: ChatBlock, layout: Modifier) {
+        when (block) {
+            is ChatBlock.Table -> NativeMarkdownTable(block.table, renderer, layout)
+            is ChatBlock.Fallback -> MarkwonText(block.source, renderer, layout)
+            is ChatBlock.Body -> MarkdownNodeBlockContent(
+                block.block, renderer, activeTarget, sessionId, imageDimensions, streaming, onImageClick, layout,
+            )
         }
     }
-}
-
-@Composable
-private fun MarkdownBlocksText(
-    markdown: String,
-    renderer: Markwon,
-    activeTarget: TukaTarget?,
-    sessionId: String?,
-    imageDimensions: Map<String, ImageDimension>,
-    modifier: Modifier = Modifier,
-    streaming: Boolean = false,
-    onImageClick: ((url: String, alt: String) -> Unit)? = null,
-) {
-    val blocks = remember(renderer, markdown) {
-        markdownNodeBlocks(renderer.parse(normalizeMarkdownImageDestinations(markdown)))
-    }
-    if (blocks.isEmpty()) {
-        MarkwonText(
-            markdown = markdown,
-            renderer = renderer,
-            modifier = modifier,
-        )
-        return
-    }
-    if (blocks.size == 1) {
-        MarkdownNodeBlockContent(
-            block = blocks.single(),
-            renderer = renderer,
-            activeTarget = activeTarget,
-            sessionId = sessionId,
-            imageDimensions = imageDimensions,
-            streaming = streaming,
-            onImageClick = onImageClick,
-            modifier = modifier,
-        )
-        return
-    }
-
-    Column(modifier = modifier) {
-        blocks.forEachIndexed { index, block ->
-            key(index, block.node.javaClass.name) {
-                if (index > 0) {
-                    Spacer(modifier = Modifier.height(MARKDOWN_BLOCK_SPACING))
-                }
-                MarkdownNodeBlockContent(
-                    block = block,
-                    renderer = renderer,
-                    activeTarget = activeTarget,
-                    sessionId = sessionId,
-                    imageDimensions = imageDimensions,
-                    streaming = streaming,
-                    onImageClick = onImageClick,
-                    modifier = Modifier.fillMaxWidth(),
-                )
+    if (range.first == range.last) {
+        Content(blocks[range.first], modifier)
+    } else {
+        Column(modifier, verticalArrangement = Arrangement.spacedBy(MARKDOWN_BLOCK_SPACING)) {
+            for (index in range) {
+                val block = blocks[index]
+                key(index, block.javaClass) { Content(block, Modifier.fillMaxWidth()) }
             }
         }
     }
@@ -538,6 +463,7 @@ internal fun NativeMarkdownCodeBlock(
         ) {
             AndroidView(
                 factory = { CodeGridView(it).apply { setTextColor(CODE_BLOCK_TEXT.toArgb()) } },
+                onReset = { it.resetForReuse() },
                 update = { it.bind(codeBlock.code, fontPx, linePx) },
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
             )
@@ -607,6 +533,13 @@ private fun RenderedMarkwonText(
                 setTextIsSelectable(true)
                 movementMethod = LinkMovementMethod.getInstance()
             }
+        },
+        onReset = { view ->
+            view.clearFocus()
+            view.scrollTo(0, 0)
+            view.text = null
+            view.appliedContentKey = null
+            view.appliedRenderer = null
         },
         update = { textView ->
             textView.setTextColor(textColor)
@@ -680,26 +613,28 @@ private fun NativeMarkdownTable(
                     .fillMaxWidth()
                     .horizontalScroll(scrollState),
             ) {
-                Column(modifier = Modifier.width(tableWidth)) {
-                    NativeMarkdownTableRow(
-                        cells = table.header,
-                        alignments = table.alignments,
-                        columnWidth = columnWidth,
-                        renderer = renderer,
-                        backgroundColor = headerColor,
-                        borderColor = borderColor,
-                        trailingContentPadding = TABLE_COPY_BUTTON_SPACE,
-                    )
-                    table.rows.forEachIndexed { rowIndex, cells ->
-                        key(rowIndex) {
-                            NativeMarkdownTableRow(
-                                cells = cells,
-                                alignments = table.alignments,
-                                columnWidth = columnWidth,
-                                renderer = renderer,
-                                backgroundColor = if (rowIndex % 2 == 0) Color.Transparent else oddRowColor,
-                                borderColor = borderColor,
-                            )
+                SelectionContainer {
+                    Column(modifier = Modifier.width(tableWidth)) {
+                        NativeMarkdownTableRow(
+                            cells = table.header,
+                            alignments = table.alignments,
+                            columnWidth = columnWidth,
+                            renderer = renderer,
+                            backgroundColor = headerColor,
+                            borderColor = borderColor,
+                            trailingContentPadding = TABLE_COPY_BUTTON_SPACE,
+                        )
+                        table.rows.forEachIndexed { rowIndex, cells ->
+                            key(rowIndex) {
+                                NativeMarkdownTableRow(
+                                    cells = cells,
+                                    alignments = table.alignments,
+                                    columnWidth = columnWidth,
+                                    renderer = renderer,
+                                    backgroundColor = if (rowIndex % 2 == 0) Color.Transparent else oddRowColor,
+                                    borderColor = borderColor,
+                                )
+                            }
                         }
                     }
                 }
@@ -776,6 +711,8 @@ private fun NativeMarkdownTableRow(
             ) {
                 if (cell.isBlank()) {
                     Spacer(modifier = Modifier.height(TABLE_EMPTY_CELL_HEIGHT))
+                } else if (isLiteralCell(cell)) {
+                    Text(cell, style = MaterialTheme.typography.bodySmall, color = TextPrimary)
                 } else {
                     MarkwonText(
                         markdown = cell,
@@ -811,8 +748,7 @@ private class MarkdownTextView(context: Context) : AppCompatTextView(context) {
 private val MIN_TABLE_COLUMN_WIDTH = 112.dp
 private val MIN_TABLE_ROW_HEIGHT = 40.dp
 private val TABLE_EMPTY_CELL_HEIGHT = 18.dp
-private val TABLE_BLOCK_SPACING = 12.dp
-private val MARKDOWN_BLOCK_SPACING = 12.dp
+internal val MARKDOWN_BLOCK_SPACING = 12.dp
 private val MARKDOWN_IMAGE_SPACING = 8.dp
 private val MARKDOWN_IMAGE_PLACEHOLDER_HEIGHT = 160.dp
 private val MARKDOWN_IMAGE_MAX_HEIGHT = 420.dp

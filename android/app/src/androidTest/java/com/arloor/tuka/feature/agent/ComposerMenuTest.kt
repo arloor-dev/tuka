@@ -41,7 +41,8 @@ class ComposerMenuTest {
         rule.setContent {
             TukaTheme {
                 AgentChatContent(
-                    uiState = state(),
+                    // Exercise chat, not the empty-target onboarding screen.
+                    uiState = state().let { if (it.targets.isEmpty()) it.copy(targets = listOf(it.activeTarget)) else it },
                     onOpenDrawer = {}, onOpenTargetManager = {}, onRetryConnection = {},
                     onNewChat = {}, onConsumePendingPrompt = {}, onSend = { _, _ -> error("unexpected send") },
                     onStop = {},
@@ -55,6 +56,27 @@ class ComposerMenuTest {
                 )
             }
         }
+    }
+
+    @Test fun longReplyVirtualizesAndPreservesTheLastQuestionAndFooter() {
+        val answer = (1..36).joinToString("\n\n") { "**段落 $it** " + "内容".repeat(80) }
+        val events = (1..20).flatMap { n -> listOf(
+            AgentEvent(id = "u$n", author = "user", parts = listOf(AgentPart("text", "问题 $n"))),
+            AgentEvent(id = "a$n", parts = listOf(AgentPart("text", answer))),
+        ) }
+        show(AgentUiState(activeSessionId = "long", events = events))
+        val list = rule.onNodeWithTag("agent.timeline")
+        rule.waitUntil(10_000) {
+            list.fetchSemanticsNode().config[SemanticsProperties.IndexForKey]("block:33:msg:a20") >= 0
+        }
+        rule.onNodeWithText("问题 20", substring = true).assertIsDisplayed()
+        val copy = rule.onNodeWithContentDescription("复制回复内容", useUnmergedTree = true)
+        list.performScrollToKey("block:12:msg:a20")
+        copy.assertDoesNotExist()
+        list.performScrollToKey("block:33:msg:a20")
+        copy.performScrollTo().assertIsDisplayed()
+        list.performScrollToKey("user:u1")
+        rule.onNodeWithText("问题 1").assertIsDisplayed()
     }
 
     @Test fun restoredQuestionCanBeAnsweredWithoutAnActiveRun() {

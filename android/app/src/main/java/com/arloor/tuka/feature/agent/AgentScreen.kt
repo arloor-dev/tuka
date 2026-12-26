@@ -1307,10 +1307,24 @@ internal fun AgentChatContent(
     var selectedSubagent by remember(conversationKey) {
         mutableStateOf<SelectedSubagentRef?>(null)
     }
-    val toolExecutions = remember(uiState.events, uiState.earlyToolResults, uiState.subagentTaskUpdates) {
-        buildToolExecutionIndex(uiState.events, uiState.earlyToolResults, uiState.subagentTaskUpdates)
+    val markdownCache = remember(markdownRenderer, conversationKey, uiState.activeTarget.id) {
+        ChatMarkdownCache(markdownRenderer)
     }
-    val cards = remember(toolExecutions, uiState.events) { workCards(uiState.events, toolExecutions) }
+    val events = uiState.events
+    val partial = events.lastOrNull()?.takeIf { it.partial && !it.isUser }
+    // Compare the prefix once per delta, not once for every downstream remember.
+    val stableEvents = if (partial == null) events else {
+        val prefix = events.subList(0, events.lastIndex)
+        remember(prefix) { prefix }
+    }
+    // Text/thinking deltas cannot affect tool matching unless they shift a tool's
+    // part index. Keep absolute positions, invocation and both call/result payloads.
+    val tailTools = partial?.parts?.withIndex()?.filter { it.value.isToolCall || it.value.isToolResult }
+    val toolExecutions = remember(stableEvents, partial?.invocationId, tailTools,
+        uiState.earlyToolResults, uiState.subagentTaskUpdates) {
+        buildToolExecutionIndex(events, uiState.earlyToolResults, uiState.subagentTaskUpdates)
+    }
+    val cards = remember(toolExecutions, stableEvents) { workCards(events, toolExecutions) }
     val documents = remember(cards) { cards.associateBy { it.location } }
     val latestPlan = remember(cards) { cards.firstOrNull { it.kind == "implementation_plan" } }
     var readerKey by remember(conversationKey) { mutableStateOf<String?>(null) }
@@ -1354,8 +1368,20 @@ internal fun AgentChatContent(
             focusComposer = false
         }
     }
-    val timelineItems = remember(uiState.events, toolExecutions, uiState.running) {
-        buildAgentTimeline(uiState.events, toolExecutions, uiState.running)
+    val blockCounts = rememberChatBlockCounts(stableEvents, markdownCache)
+    val timelineItems = rememberChatRows(events, stableEvents, toolExecutions, uiState.running, blockCounts.orEmpty())
+    // A late block index can insert thousands of rows before the viewport, beyond
+    // LazyColumn's nearby-key lookup window. Keep the visible message anchored.
+    DisposableEffect(markdownCache, blockCounts) {
+        if (restoredConversationKey == conversationKey && !followOutput && !blockCounts.isNullOrEmpty()) {
+            val first = listState.firstVisibleItemIndex
+            val key = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == first }?.key
+            val newIndex = timelineItems.indexOfFirst { it.key == key }
+            if (newIndex >= 0 && newIndex != first) {
+                listState.requestScrollToItem(newIndex, listState.firstVisibleItemScrollOffset)
+            }
+        }
+        onDispose { }
     }
     val expandedSections = remember(conversationKey) {
         mutableStateMapOf<String, Boolean>()
@@ -1388,7 +1414,8 @@ internal fun AgentChatContent(
     LaunchedEffect(
         conversationKey,
         uiState.conversationLoading,
-        timelineItems,
+        timelineItems.isEmpty(),
+        blockCounts == null,
         uiState.running,
     ) {
         if (restoredConversationKey != conversationKey) {
@@ -1405,6 +1432,7 @@ internal fun AgentChatContent(
 
         val savedPosition = conversationScrollPositions[conversationKey]
         if (savedPosition != null) {
+            if (blockCounts == null) return@LaunchedEffect
             val lastItemIndex = timelineItems.size + if (uiState.running && uiState.events.none { it.partial }) 1 else 0
             followOutput = savedPosition.followOutput
             listState.requestScrollToItem(
@@ -1419,7 +1447,7 @@ internal fun AgentChatContent(
             listState.requestScrollToItem(anchorIndex)
         } else {
             val lastUserIndex = timelineItems
-                .indexOfLast { it is AgentTimelineItem.UserMessage }
+                .indexOfLast { it.item is AgentTimelineItem.UserMessage }
                 .takeIf { it >= 0 }
             if (lastUserIndex != null) {
                 followOutput = false
@@ -1674,10 +1702,10 @@ internal fun AgentChatContent(
                     )
                 }
                 else -> {
-                    val conversationImageGallery = remember(uiState.events) {
+                    val conversationImageGallery = remember(stableEvents) {
                         val images = mutableListOf<ViewerImage>()
                         val offsets = mutableMapOf<String, Int>()
-                        uiState.events.forEach { event ->
+                        stableEvents.forEach { event ->
                             offsets[event.stableId] = images.size
                             if (event.isUser) {
                                 images += event.parts.filter { it.isImage }.mapNotNull { part ->
@@ -1691,7 +1719,7 @@ internal fun AgentChatContent(
                     }
                     LazyColumn(
                         state = listState,
-                        modifier = Modifier.fillMaxSize(),
+                        modifier = Modifier.fillMaxSize().testTag("agent.timeline"),
                         contentPadding = PaddingValues(
                             horizontal = PageHorizontalPadding,
                             vertical = SpacingMd,
@@ -1700,9 +1728,12 @@ internal fun AgentChatContent(
                     ) {
                         itemsIndexed(
                             items = timelineItems,
-                            key = { _, item -> item.key },
-                        ) { itemIndex, item ->
+                            key = { _, row -> row.key },
+                            contentType = { _, row -> row.item.javaClass },
+                        ) { itemIndex, row ->
+                            val item = row.item
                             val topPadding = when {
+                                row.continuation -> MARKDOWN_BLOCK_SPACING
                                 itemIndex == 0 -> 0.dp
                                 item is AgentTimelineItem.UserMessage -> SpacingLg
                                 item is AgentTimelineItem.ActivityGroup -> if (item.isFirstInAssistantTurn) SpacingMd else 6.dp
@@ -1812,6 +1843,8 @@ internal fun AgentChatContent(
                                             activeTarget = uiState.activeTarget,
                                             sessionId = uiState.activeSessionId,
                                             markdownRenderer = markdownRenderer,
+                                            cache = markdownCache,
+                                            row = row,
                                             imageDimensions = uiState.imageDimensions,
                                             onAnswerImageOpen = { image ->
                                                 viewedImages = ImageViewerSelection(listOf(image), 0)
@@ -3667,6 +3700,8 @@ private fun AssistantMessageItem(
     imageDimensions: Map<String, ImageDimension>,
     onAnswerImageOpen: (ViewerImage) -> Unit,
     onFileOpen: (url: String, name: String, mimeType: String) -> Unit,
+    cache: ChatMarkdownCache? = null,
+    row: ChatRow? = null,
 ) {
     val event = item.event
     Column(
@@ -3676,7 +3711,14 @@ private fun AssistantMessageItem(
         if (event.parts.isEmpty() && event.partial) {
             TypingIndicator()
         }
+        var pastText = false
         event.parts.forEach { part ->
+            if (part.isText) {
+                pastText = true
+            } else if ((pastText && row?.last == false) || (!pastText && row?.continuation == true)) {
+                // Keep attachments before/after the text on the first/last row only.
+                return@forEach
+            }
             when {
                 part.isImage -> {
                     val imgSource = part.url ?: part.data?.let { "data:${part.mimeType ?: "image/png"};base64,$it" }
@@ -3706,10 +3748,13 @@ private fun AssistantMessageItem(
                     sessionId = sessionId,
                     imageDimensions = imageDimensions,
                     streaming = event.partial,
+                    cache = cache,
+                    blockRange = row?.blocks,
                     onImageClick = { url, alt -> onAnswerImageOpen(ViewerImage(url, alt)) },
                 )
             }
         }
+        if (row?.last == false) return@Column
         if (event.error != null) {
             NoticeBanner(
                 text = formatStructured(event.error),
