@@ -98,11 +98,11 @@ Tuka 在 [harness/models.go](../daemon/internal/harness/models.go) 中构建统�
 | **OpenAI** | Responses API（API Key 或 Sign in with ChatGPT OAuth） | 支持自定义 `BaseURL`（OAuth 锁定官方端点）、高思考级别、上下文自动压缩、Prompt Cache 诊断 |
 | **DeepSeek** | Responses 兼容接口 | 固定使用 `deepseek-flash` 处理文字和图片，联网搜索默认使用 DeepSeek 原生独立 Search API（`/v1/tools/search`），也支持按自定义优先级桥接其他模型（Grok / OpenAI / Gemini）内置搜索能力 |
 | **OpenCode Go** | 固定网关 `https://opencode.ai/inference/go/openai/v1/responses` | 独立的 `opencode-go` 配置与目录缓存，默认 `deepseek-v4.1-flash`；搜索复用已有提供商，详见[配置说明](local-development.md#opencode-go) |
-| **三方 Responses API** | 独立 Bearer Key、`GET /models`、流式 `POST /responses` | 多套命名连接共存，按目录声明投影模型、图片、预算与强度；不读取其他客户端凭据 |
+| **三方 Responses API** | 独立 Bearer Key、默认 `GET /models`（可配置自定义模型目录 URL `catalogUrl`）、流式 `POST /responses` | 多套命名连接共存，按目录声明投影模型、图片、预算与强度；不读取其他客户端凭据 |
 | **Grok (xAI)** | Responses API | 内置原生 Hosted Web Search，支持高上下文预算 |
 | **Google Gemini** | Vertex AI（API Key / GCP ADC / 服务账号 JSON）或 Google AI Studio | 支持 Thought Signatures 保留、原生 Web Search、超大上下文窗口 |
 
-- **三方连接身份**：所有连接共用 `third-party-responses` 类型，不按名称或地址划分供应商。`tukad` 逐个模型解析上游目录的扩展字段，只向客户端返回统一的模型能力。`responses-` 加 32 位随机小写十六进制是持久连接 ID。配置文件保存连接，SQLite 以 ID 保存选择覆盖。会话、运行栈、目录、工具续轮均绑定 ID，不按显示名或模型名重绑。`GET /api/chat/models` 的 `name` 仍为路由键，`displayName` 和 `providerType` 用于展示。目录缓存按 ID、地址、凭据指纹隔离；草稿不写缓存，发布新配置时使已删除或换钥的旧缓存失效。
+- **三方连接身份**：所有连接共用 `third-party-responses` 类型，不按名称或地址划分供应商。`tukad` 逐个模型解析上游目录的扩展字段，只向客户端返回统一的模型能力。`responses-` 加 32 位随机小写十六进制是持久连接 ID。配置文件保存连接，SQLite 以 ID 保存选择覆盖。会话、运行栈、目录、工具续轮均绑定 ID，不按显示名或模型名重绑。`GET /api/chat/models` 的 `name` 仍为路由键，`displayName` 和 `providerType` 用于展示。同源目录携带连接密钥，跨源目录默认匿名，仅在显式设置 `catalogSendKey` 后发送密钥。目录缓存按 ID、地址、`catalogUrl`、目录授权状态和凭据指纹隔离；草稿不写缓存，发布新配置时使已删除、换地址或换钥的旧缓存失效。
 - **三方请求**：`store:false`，在 `input` 中发送 developer 指令和完整历史，不发送 `previous_response_id`，拒绝跨连接回放。默认、标题、摘要和辅助任务使用自动强度；显式选择才发 `reasoning.effort`。`advertisedDefaultThinking` 仅作提示；空档位只允许自动。仅明确支持图片时才放行附件和含图片的历史。
 - **OpenCode Go 和三方 Responses 的工具续接**按上游顺序回放推理项、正文与工具调用，保留明文推理、摘要和 `encrypted_content`，去掉推理项的输出态 `status`。工具签名支持 `thought_signature`、`thoughtSignature` 和 `extra_content.google.thought_signature`，仅按 `call_id` 恢复到仍在历史中的调用。主会话和多步子代理请求 `include: ["reasoning.encrypted_content"]`。主会话显式启用思考时还会请求 `reasoning.summary: "auto"`。这两个可选参数可以独立降级，当前连接的运行实例按模型记住结果，已有历史照常回放。
 - **网关思考展示**使用明文或摘要增量，也支持仅在终态返回的摘要。同一输出项只展示一次。思考 Token 数与正文分开传输，密文和工具签名只用于续接。详见[思考展示与用量统计](model-provider-replay.md#思考展示与用量统计)。

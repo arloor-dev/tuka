@@ -9,12 +9,14 @@ import (
 	"github.com/arloor/tuka/daemon/internal/model"
 )
 
-var ErrConnection = errors.New("三方 Responses API 配置无效：请检查名称、地址、模型、密钥和限制；变更地址请新建连接，停用默认连接前请另选默认")
+var ErrConnection = errors.New("三方 Responses API 配置无效：请检查名称、地址、模型目录 URL、模型、密钥和限制；变更地址请新建连接，停用默认连接前请另选默认")
 
 type ConnectionFields struct {
 	ID              string                 `json:"id"`
 	Name            string                 `json:"name"`
 	BaseURL         string                 `json:"baseUrl"`
+	CatalogURL      string                 `json:"catalogUrl,omitempty"`
+	CatalogSendKey  bool                   `json:"catalogSendKey,omitempty"`
 	Model           string                 `json:"model"`
 	ThinkingLevel   model.ThinkingLevel    `json:"thinkingLevel"`
 	MaxInputTokens  int64                  `json:"maxInputTokens,omitempty"`
@@ -33,6 +35,8 @@ type ConnectionPatch struct {
 	ID              string                  `json:"id"`
 	Name            *string                 `json:"name,omitempty"`
 	BaseURL         *string                 `json:"baseUrl,omitempty"`
+	CatalogURL      *string                 `json:"catalogUrl,omitempty"`
+	CatalogSendKey  *bool                   `json:"catalogSendKey,omitempty"`
 	APIKey          *string                 `json:"apiKey,omitempty"`
 	ClearAPIKey     bool                    `json:"clearApiKey,omitempty"`
 	Model           *string                 `json:"model,omitempty"`
@@ -81,6 +85,14 @@ func (cfg *FileConfig) validateConnections() error {
 			return ErrConnection
 		}
 		c.BaseURL = base
+		catalogURL, err := model.ResponsesCatalogURL(c.CatalogURL)
+		if err != nil {
+			return ErrConnection
+		}
+		c.CatalogURL = catalogURL
+		if model.CatalogUsesKey(base, catalogURL, false) {
+			c.CatalogSendKey = false
+		}
 		if c.ThinkingLevel == "" {
 			c.ThinkingLevel = model.ThinkingAuto
 		}
@@ -116,6 +128,19 @@ func (cfg *FileConfig) editConnections(edits ConnectionEdits) error {
 			if base, err := model.ResponsesBaseURL(*p.BaseURL); err != nil || base != c.BaseURL {
 				return ErrConnection
 			}
+		}
+		if p.CatalogURL != nil {
+			catalog, err := model.ResponsesCatalogURL(*p.CatalogURL)
+			if err != nil {
+				return ErrConnection
+			}
+			if catalog != c.CatalogURL {
+				c.CatalogSendKey = false
+			}
+			c.CatalogURL = catalog
+		}
+		if p.CatalogSendKey != nil {
+			c.CatalogSendKey = *p.CatalogSendKey
 		}
 		if p.Name != nil {
 			c.Name = *p.Name

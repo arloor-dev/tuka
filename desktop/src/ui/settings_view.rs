@@ -3247,6 +3247,7 @@ pub fn render_models_panel<T: 'static>(
                 settings,
                 inputs,
                 selected_default_model,
+                is_remote,
                 on_connection,
                 cx,
             ))

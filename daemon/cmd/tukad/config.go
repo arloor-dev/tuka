@@ -292,7 +292,7 @@ func resolveConfig(opts launchOptions, getenv func(string) string, logger *slog.
 		}
 		cfg := harness.ModelConfig{
 			ID: c.ID, Provider: harness.ProviderThirdPartyResponses, DisplayName: c.Name,
-			BaseURL: c.BaseURL, Model: c.Model, APIKey: c.APIKey,
+			BaseURL: c.BaseURL, CatalogURL: c.CatalogURL, CatalogSendKey: c.CatalogSendKey, Model: c.Model, APIKey: c.APIKey,
 			MaxOutputTokens: positiveOrDefault32(c.MaxOutputTokens, agentapp.DefaultMaxOutputTokens),
 			MaxInputTokens:  maxInput, InputLimitOverride: c.MaxInputTokens,
 			TriggerRatio:          triggerRatio,

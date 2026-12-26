@@ -57,6 +57,8 @@ var errResponseTooLarge = errors.New("provider response exceeds configured limit
 
 type Config struct {
 	BaseURL                      string
+	CatalogURL                   string // Optional third-party custom model catalog URL; empty derives from BaseURL.
+	CatalogSendKey               bool
 	APIKey                       func(context.Context) (string, error)
 	OnAuthRejected               func(ctx context.Context, rejectedKey string) (string, error)
 	HTTPClient                   *http.Client
@@ -245,7 +247,14 @@ func New(cfg Config) (*Backend, error) {
 			return nil, err
 		}
 		cfg.BaseURL = base
+		catalogURL, err := tukamodel.ResponsesCatalogURL(cfg.CatalogURL)
+		if err != nil {
+			return nil, err
+		}
+		cfg.CatalogURL = catalogURL
 		cfg.OnAuthRejected = nil
+	} else {
+		cfg.CatalogURL = ""
 	}
 	if cfg.APIKey == nil {
 		return nil, contracts.E(contracts.ErrInvalidArgument, profile.DisplayName+" API key resolver is required", nil)

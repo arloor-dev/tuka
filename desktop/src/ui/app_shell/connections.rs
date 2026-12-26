@@ -95,6 +95,11 @@ impl TukaApp {
                     d.set_effort(level, cx)
                 }
             }
+            ConnectionAction::ToggleCatalogKey(id) => {
+                if let Some(d) = editor.drafts.iter_mut().find(|d| d.id == id) {
+                    d.toggle_catalog_key(cx)
+                }
+            }
             ConnectionAction::ToggleLimits(id) => {
                 if let Some(d) = editor.drafts.iter_mut().find(|d| d.id == id) {
                     d.toggle_limits(window, cx)
@@ -129,16 +134,33 @@ impl TukaApp {
             ConnectionAction::Fetch(id) => {
                 let Some(d) = editor.draft(&id) else { return };
                 let fingerprint = d.fingerprint(cx);
-                let (provider, key, base) = d.probe(cx);
+                let (provider, mut key, base, catalog) = d.probe(cx);
+                let share = d.send_catalog_key(cx);
+                let anonymous = d.cross_origin(cx) && !share;
+                if anonymous {
+                    key.clear();
+                }
+                let catalog_changed = d.catalog_changed(cx);
+                let remote_auth = self.api.remote.is_some()
+                    && catalog.as_ref().is_some_and(|url| !url.is_empty())
+                    && d.has_saved_key();
                 let picker = inputs.pickers.entry(id.clone()).or_default();
                 if picker.pending.is_some() {
                     return;
                 }
                 if base
                     .as_ref()
-                    .is_some_and(|url| url.is_empty() || key.is_empty())
+                    .is_some_and(|url| url.is_empty() || (!anonymous && key.is_empty()))
                 {
-                    picker.error = Some("请先填写根地址和密钥".into());
+                    picker.error = Some(if base.as_deref() == Some("") {
+                        "请先填写 API 根地址".into()
+                    } else if catalog_changed && remote_auth {
+                        "预览鉴权目录请填写 API Key；远程保存新鉴权地址需换用不同的新密钥或清空旧密钥".into()
+                    } else if catalog_changed {
+                        "预览鉴权目录请填写 API Key，或先保存设置再拉取".into()
+                    } else {
+                        "请先填写根地址和密钥".into()
+                    });
                     cx.notify();
                     return;
                 }
@@ -148,8 +170,17 @@ impl TukaApp {
                 picker.error = None;
                 let api = self.api.clone();
                 let task = self.rt.spawn(async move {
-                    api.discover_models(&provider, &key, base.as_deref(), false)
-                        .await
+                    api.discover_models_with_catalog(
+                        &provider,
+                        &key,
+                        base.as_deref(),
+                        catalog
+                            .as_deref()
+                            .filter(|url| !url.is_empty())
+                            .map(|url| (url, share)),
+                        false,
+                    )
+                    .await
                 });
                 cx.spawn(async move |this, cx| {
                     let result = task.await;

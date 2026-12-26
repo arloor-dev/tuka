@@ -249,7 +249,7 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 		if modelCfg.GeminiAIStudio && source == ProviderGemini {
 			source = "googleAiStudio"
 		}
-		profile := api.NewCatalogProfile(source, modelCfg.APIKey, modelCfg.BaseURL, modelCfg.Project, modelCfg.Location, modelCfg.CredentialsFile)
+		profile := api.NewCatalogProfile(source, modelCfg.APIKey, modelCfg.BaseURL, modelCfg.Project, modelCfg.Location, modelCfg.CredentialsFile).WithCatalogURL(modelCfg.CatalogURL, modelCfg.CatalogSendKey)
 		resolveProfile := func() api.CatalogProfile { return profile }
 		if modelCfg.OpenAIOAuth && source == ProviderOpenAI {
 			accountID := next.oauthAccount

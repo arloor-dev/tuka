@@ -89,6 +89,8 @@ type ModelConfig struct {
 	OpenAIOAuth            bool
 	PromptCacheDiagnostics bool
 	BaseURL                string
+	CatalogURL             string // Optional third-party model catalog endpoint override.
+	CatalogSendKey         bool
 	GeminiAIStudio         bool
 	Project                string
 	Location               string

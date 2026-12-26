@@ -1526,7 +1526,7 @@ func maskSecret(secret string) string {
 }
 
 var ErrSettingsConflict = errors.New("配置已被其他客户端修改，请刷新后再保存")
-var ErrRemoteSecret = errors.New("更换服务地址时请重新填写凭据或明确清空旧密钥；环境变量凭据请在目标主机上修改")
+var ErrRemoteSecret = errors.New("远程更换服务地址或新增目录授权时，请换用不同的新密钥或明确清空旧密钥；环境变量凭据请在目标主机上修改")
 var revisionSalt = func() (salt [32]byte) { _, _ = rand.Read(salt[:]); return }()
 
 func configRevision(c FileConfig) string {
@@ -1536,10 +1536,30 @@ func configRevision(c FileConfig) string {
 func validateRemoteSecrets(c FileConfig, r UpdateRequest) error {
 	if r.ThirdPartyResponses != nil {
 		for _, p := range r.ThirdPartyResponses.Update {
+			old := c.Connection(p.ID)
 			if p.BaseURL != nil {
-				if base, err := model.ResponsesBaseURL(*p.BaseURL); err != nil || base != c.Connection(p.ID).BaseURL {
+				if base, err := model.ResponsesBaseURL(*p.BaseURL); err != nil || base != old.BaseURL {
 					return ErrRemoteSecret
 				}
+			}
+			catalog := old.CatalogURL
+			if p.CatalogURL != nil {
+				var err error
+				catalog, err = model.ResponsesCatalogURL(*p.CatalogURL)
+				if err != nil {
+					return ErrConnection
+				}
+			}
+			// A new authenticated destination or enabling sharing on an anonymous
+			// catalog must never redirect the stored credential via a remote edit.
+			sameOrigin := model.CatalogUsesKey(old.BaseURL, catalog, false)
+			sendsKey := sameOrigin || (p.CatalogSendKey != nil && *p.CatalogSendKey)
+			alreadyTrusted := catalog == old.CatalogURL && (sameOrigin || old.CatalogSendKey)
+			if catalog == "" || !sendsKey || alreadyTrusted || old.APIKey == "" || p.ClearAPIKey {
+				continue
+			}
+			if p.APIKey == nil || strings.TrimSpace(*p.APIKey) == "" || strings.TrimSpace(*p.APIKey) == old.APIKey {
+				return ErrRemoteSecret
 			}
 		}
 	}

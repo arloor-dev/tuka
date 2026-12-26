@@ -622,3 +622,99 @@ func TestResponsesConnectionCatalogIsolation(t *testing.T) {
 		}
 	}
 }
+
+func TestThirdPartyDraftCustomCatalogURLDiscovery(t *testing.T) {
+	srv, local, _, _ := newTestPhase1Server(t, false)
+	var customCalls, defaultCalls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/public/catalog":
+			if r.Header.Get("Authorization") != "" {
+				w.WriteHeader(403)
+				return
+			}
+			_, _ = fmt.Fprint(w, `{"data":[{"id":"public-model"}]}`)
+		case "/custom/plan-catalog":
+			customCalls.Add(1)
+			if r.Header.Get("Authorization") != "Bearer draft-plan-key" || r.URL.RawQuery != "tier=pro" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_, _ = fmt.Fprint(w, `{"data":[{"id":"plan-only-model","context_window":1048576}]}`)
+		case "/api/plan/v3/models":
+			defaultCalls.Add(1)
+			w.WriteHeader(http.StatusUnauthorized)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer upstream.Close()
+
+	post := func(body string) (int, string) {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodPost, "/api/chat/settings/models", strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer "+local)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, r)
+		return rec.Code, rec.Body.String()
+	}
+
+	anonymous, _ := json.Marshal(map[string]any{"provider": "third-party-responses", "baseUrl": "https://gateway.example.com/v1", "catalogUrl": upstream.URL + "/public/catalog"})
+	if status, body := post(string(anonymous)); status != 200 || !strings.Contains(body, "public-model") {
+		t.Fatalf("anonymous discovery: %d %s", status, body)
+	}
+	catalogURL := upstream.URL + "/custom/plan-catalog?tier=pro"
+	baseURL := upstream.URL + "/api/plan/v3"
+	body, _ := json.Marshal(map[string]any{
+		"provider": "third-party-responses", "baseUrl": baseURL, "apiKey": "draft-plan-key", "catalogUrl": catalogURL, "preferCache": true,
+	})
+	code, out := post(string(body))
+	if code != http.StatusOK || !strings.Contains(out, "plan-only-model") || strings.Contains(out, "draft-plan-key") {
+		t.Fatalf("draft custom catalog failed: status=%d body=%s", code, out)
+	}
+	if defaultCalls.Load() != 0 {
+		t.Fatalf("draft default /models contacted %d times", defaultCalls.Load())
+	}
+	if files, _ := filepath.Glob(filepath.Join(filepath.Dir(srv.cfg.Settings.ConfigPath()), "model-catalogs", "*.json")); len(files) != 0 {
+		t.Fatalf("draft custom catalog must not write disk cache: %v", files)
+	}
+
+	for _, tc := range []struct {
+		name string
+		body map[string]any
+		want string
+	}{
+		{"missing draft key", map[string]any{"provider": "third-party-responses", "baseUrl": baseURL, "catalogUrl": catalogURL}, "API Key"},
+		{"non-third-party provider", map[string]any{"provider": "openai", "apiKey": "k", "catalogUrl": catalogURL}, "仅三方 Responses"},
+		{"saved connection id", map[string]any{"provider": "responses-00000000000000000000000000000000", "catalogUrl": catalogURL}, "仅三方 Responses"},
+		{"invalid scheme", map[string]any{"provider": "third-party-responses", "baseUrl": baseURL, "apiKey": "draft-plan-key", "catalogUrl": "http://non-loopback.invalid/models"}, "模型目录 URL 无效"},
+		{"userinfo url", map[string]any{"provider": "third-party-responses", "baseUrl": baseURL, "apiKey": "draft-plan-key", "catalogUrl": "https://user@example.com/models"}, "模型目录 URL 无效"},
+	} {
+		raw, _ := json.Marshal(tc.body)
+		before := customCalls.Load()
+		code, out := post(string(raw))
+		if code != http.StatusBadRequest || !strings.Contains(out, tc.want) {
+			t.Errorf("%s: status=%d body=%s, want 400 containing %q", tc.name, code, out, tc.want)
+		}
+		if customCalls.Load() != before {
+			t.Errorf("%s: rejected request still contacted custom catalog", tc.name)
+		}
+	}
+
+	// WithCatalogURL binds only Responses connection cache identities.
+	const connID = "responses-0123456789abcdef0123456789abcdef"
+	baseProfile := NewCatalogProfile(connID, "k", baseURL, "", "", "")
+	if baseProfile.WithCatalogURL(catalogURL, true).identity == baseProfile.WithCatalogURL(catalogURL, false).identity {
+		t.Fatal("anonymous and authenticated snapshots must be isolated")
+	}
+	if baseProfile.WithCatalogURL("", false).identity != baseProfile.identity {
+		t.Fatal("empty CatalogURL must not alter cache identity")
+	}
+	if baseProfile.WithCatalogURL(catalogURL, false).identity == baseProfile.identity {
+		t.Fatal("custom CatalogURL must alter cache identity")
+	}
+	openAIProfile := NewCatalogProfile("openai", "k", "https://api.openai.com/v1", "", "", "")
+	if openAIProfile.WithCatalogURL(catalogURL, false).identity != openAIProfile.identity {
+		t.Fatal("WithCatalogURL must ignore non-connection sources")
+	}
+}

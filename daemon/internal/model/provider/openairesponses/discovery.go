@@ -54,9 +54,13 @@ type catalogEntry struct {
 func (b *Backend) listModels(ctx context.Context) ([]model.ModelDescriptor, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	key, err := b.cfg.APIKey(ctx)
-	if err != nil || strings.TrimSpace(key) == "" {
-		return nil, errors.New("missing model catalog credential")
+	var key string
+	if model.CatalogUsesKey(b.cfg.BaseURL, b.cfg.CatalogURL, b.cfg.CatalogSendKey) {
+		var err error
+		key, err = b.cfg.APIKey(ctx)
+		if err != nil || strings.TrimSpace(key) == "" {
+			return nil, errors.New("missing model catalog credential")
+		}
 	}
 	endpoint := b.cfg.BaseURL + "/models"
 	dialect := CatalogDialectGeneric
@@ -66,21 +70,41 @@ func (b *Backend) listModels(ctx context.Context) ([]model.ModelDescriptor, erro
 	} else if b.profile.ThirdParty {
 		dialect = DetectCatalogDialect(b.cfg.BaseURL)
 		endpoint = catalogEndpoint(b.cfg.BaseURL, dialect)
+		if b.cfg.CatalogURL != "" {
+			endpoint = b.cfg.CatalogURL
+		}
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(key))
+	if key != "" {
+		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(key))
+	}
+	// Signed queries can also be echoed by upstream error pages and url.Error.
+	logEndpoint, _, signed := strings.Cut(endpoint, "?")
+	snippet := func(raw []byte) string {
+		if signed {
+			return "[redacted]"
+		}
+		return sanitize(raw, strings.TrimSpace(key))
+	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", model.DefaultUserAgent)
 	resp, err := b.cfg.HTTPClient.Do(req)
 	if err != nil {
 		if b.profile.ThirdParty {
+			if signed {
+				if ctx.Err() != nil {
+					err = ctx.Err()
+				} else {
+					err = errors.New("model catalog request failed")
+				}
+			}
 			b.logger().WarnContext(ctx, "third-party Responses model catalog request failed",
 				"provider", b.profile.ID,
 				"base_url", b.cfg.BaseURL,
-				"endpoint", endpoint,
+				"endpoint", logEndpoint,
 				"dialect", string(dialect),
 				"error", err,
 			)
@@ -94,10 +118,10 @@ func (b *Backend) listModels(ctx context.Context) ([]model.ModelDescriptor, erro
 			b.logger().WarnContext(ctx, "third-party Responses model catalog HTTP error",
 				"provider", b.profile.ID,
 				"base_url", b.cfg.BaseURL,
-				"endpoint", endpoint,
+				"endpoint", logEndpoint,
 				"dialect", string(dialect),
 				"status", resp.StatusCode,
-				"body_snippet", logField(sanitize(errBody, strings.TrimSpace(key))),
+				"body_snippet", logField(snippet(errBody)),
 			)
 		}
 		return nil, &CatalogHTTPError{StatusCode: resp.StatusCode}
@@ -118,10 +142,10 @@ func (b *Backend) listModels(ctx context.Context) ([]model.ModelDescriptor, erro
 			b.logger().WarnContext(ctx, "third-party Responses model catalog parse failed",
 				"provider", b.profile.ID,
 				"base_url", b.cfg.BaseURL,
-				"endpoint", endpoint,
+				"endpoint", logEndpoint,
 				"dialect", string(dialect),
 				"body_bytes", len(raw),
-				"body_snippet", logField(sanitize(raw, strings.TrimSpace(key))),
+				"body_snippet", logField(snippet(raw)),
 				"error", parseErr,
 			)
 			return nil, parseErr

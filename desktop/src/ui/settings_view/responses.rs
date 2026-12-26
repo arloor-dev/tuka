@@ -33,6 +33,7 @@ pub enum ConnectionAction {
     Fetch(String),
     Level(String, String),
     ToggleLimits(String),
+    ToggleCatalogKey(String),
     ToggleHostedTool(String, String),
     Search(Vec<SearchSource>),
     ResetSearch,
@@ -44,6 +45,8 @@ pub struct ConnectionDraft {
     original: ResponsesConnection,
     name: Entity<InputState>,
     base: Entity<InputState>,
+    catalog_url: Entity<InputState>,
+    authorized_catalog: Option<String>,
     key: Entity<InputState>,
     model: Entity<InputState>,
     input: Entity<InputState>,
@@ -58,6 +61,13 @@ pub struct ConnectionDraft {
 
 fn text(input: &Entity<InputState>, cx: &App) -> String {
     input.read(cx).value().trim().to_owned()
+}
+
+fn cross_origin_catalog(base: &str, catalog: &str) -> bool {
+    let (Ok(base), Ok(catalog)) = (reqwest::Url::parse(base), reqwest::Url::parse(catalog)) else {
+        return false;
+    };
+    base.origin() != catalog.origin()
 }
 
 impl ConnectionDraft {
@@ -87,6 +97,14 @@ impl ConnectionDraft {
             id,
             name: field(&original.name, "如：公司网关 / 本地反代", false),
             base: field(&original.base_url, "https://…/v1", false),
+            authorized_catalog: original
+                .catalog_send_key
+                .then(|| original.catalog_url.clone()),
+            catalog_url: field(
+                &original.catalog_url,
+                "填写完整目录地址，可带查询参数",
+                false,
+            ),
             key: field(
                 "",
                 if original.has_api_key {
@@ -121,6 +139,10 @@ impl ConnectionDraft {
         self.effort(cx)
     }
 
+    pub fn has_saved_key(&self) -> bool {
+        self.original.has_api_key
+    }
+
     pub fn has_new_key(&self, cx: &App) -> bool {
         !text(&self.key, cx).is_empty()
     }
@@ -143,24 +165,43 @@ impl ConnectionDraft {
         }
     }
 
-    pub fn probe(&self, cx: &App) -> (String, String, Option<String>) {
+    pub fn cross_origin(&self, cx: &App) -> bool {
+        cross_origin_catalog(&text(&self.base, cx), &text(&self.catalog_url, cx))
+    }
+    pub fn send_catalog_key(&self, cx: &App) -> bool {
+        self.authorized_catalog
+            .as_ref()
+            .is_some_and(|url| *url == text(&self.catalog_url, cx))
+            && self.cross_origin(cx)
+    }
+    pub fn toggle_catalog_key(&mut self, cx: &App) {
+        self.authorized_catalog = (!self.send_catalog_key(cx)).then(|| text(&self.catalog_url, cx));
+    }
+    pub fn probe(&self, cx: &App) -> (String, String, Option<String>, Option<String>) {
         let key = text(&self.key, cx);
-        if self.original.id.is_empty() || !key.is_empty() {
+        let catalog = text(&self.catalog_url, cx);
+        if self.original.id.is_empty() || !key.is_empty() || self.catalog_changed(cx) {
             (
                 "third-party-responses".into(),
                 key,
                 Some(text(&self.base, cx)),
+                Some(catalog),
             )
         } else {
-            (self.id.clone(), key, None)
+            (self.id.clone(), key, None, None)
         }
     }
 
+    pub fn catalog_changed(&self, cx: &App) -> bool {
+        text(&self.catalog_url, cx) != self.original.catalog_url
+            || self.send_catalog_key(cx) != self.original.catalog_send_key
+    }
+
     pub fn fingerprint(&self, cx: &App) -> Option<u64> {
-        let (source, key, base) = self.probe(cx);
+        let (source, key, base, catalog) = self.probe(cx);
         base.map(|url| {
             let mut hash = DefaultHasher::new();
-            (source, key, url).hash(&mut hash);
+            (source, key, url, catalog, self.send_catalog_key(cx)).hash(&mut hash);
             hash.finish()
         })
     }
@@ -205,6 +246,13 @@ impl ConnectionDraft {
         }
         if create {
             v["baseUrl"] = json!(text(&self.base, cx))
+        }
+        let catalog = text(&self.catalog_url, cx);
+        if catalog != old.catalog_url {
+            v["catalogUrl"] = json!(catalog);
+        }
+        if self.catalog_changed(cx) {
+            v["catalogSendKey"] = json!(self.send_catalog_key(cx));
         }
         if create || id != old.model {
             v["model"] = json!(id)
@@ -584,6 +632,7 @@ pub(super) fn connections_panel<T: 'static>(
     settings: &PublicSettings,
     inputs: &SettingsInputs,
     default: &str,
+    is_remote: bool,
     handle: impl Fn(&mut T, ConnectionAction, &mut Window, &mut Context<T>) + Copy + 'static,
     cx: &Context<T>,
 ) -> AnyElement {
@@ -983,7 +1032,49 @@ pub(super) fn connections_panel<T: 'static>(
                 );
             }
 
-            // Row 3: Model ID (full width, no filter directory input)
+            // Row 3: Custom catalog URL + Model ID
+            body = body.child(field(
+                "catalog-url",
+                "模型目录 URL（可选，留空使用默认目录）",
+                &d.catalog_url,
+                Some(InputContentType::Url),
+            ));
+            let cross_origin = d.cross_origin(cx);
+            let share = d.send_catalog_key(cx);
+            if cross_origin {
+                let target = id.clone();
+                body = body.child(
+                    h_flex()
+                        .w_full()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .child("向此跨源目录发送连接的 API Key（仅限可信地址）"),
+                        )
+                        .child(
+                            Switch::new(named_id(format!("catalog-key:{id}")))
+                                .accessibility_label("向此跨源目录发送 API Key")
+                                .checked(share)
+                                .on_click(cx.listener(move |t, _, w, cx| {
+                                    handle(t, ToggleCatalogKey(target.clone()), w, cx)
+                                })),
+                        ),
+                );
+            }
+            if !text(&d.catalog_url, cx).is_empty() {
+                let hint = if cross_origin && !share {
+                    "匿名拉取，不发送 API Key。"
+                } else if is_remote && d.catalog_changed(cx) && c.has_api_key {
+                    "远程保存新鉴权目录时须换用不同的新密钥，或清空旧密钥。"
+                } else if cross_origin {
+                    "拉取时会向该地址发送密钥。更换目录后需重新授权。"
+                } else {
+                    "同源目录使用连接的 API Key。"
+                };
+                body = body.child(div().text_xs().text_color(quiet).child(hint));
+            }
             body = body.child(field("model", "模型 ID", &d.model, None));
 
             // Row 4: Model catalog + Thinking level toolbar (matching built-in render_picker)
@@ -1802,6 +1893,48 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(with_search.hosted_tools, vec!["web_search"]);
+    }
+
+    #[test]
+    fn catalog_origin_includes_scheme_and_effective_port() {
+        let base = "https://gateway.example.com/v1";
+        assert!(!cross_origin_catalog(base, "https://GATEWAY.example.com:443/models?q=1"));
+        assert!(cross_origin_catalog(base, "https://gateway.example.com:8443/models"));
+        assert!(cross_origin_catalog(base, "https://cdn.example.com/models"));
+        assert!(cross_origin_catalog("https://localhost", "http://localhost/models"));
+    }
+
+    #[test]
+    fn responses_connection_catalog_url_serde_compat() {
+        let legacy: ResponsesConnection = serde_json::from_value(json!({
+            "id": "responses-0123456789abcdef0123456789abcdef",
+            "name": "Agent Plan",
+            "baseUrl": "https://ark.cn-beijing.volces.com/api/plan/v3",
+            "model": "kimi-k3.2-flash"
+        }))
+        .unwrap();
+        assert!(legacy.catalog_url.is_empty());
+        assert!(!legacy.catalog_send_key);
+
+        let custom: ResponsesConnection = serde_json::from_value(json!({
+            "id": "responses-0123456789abcdef0123456789abcdef",
+            "name": "Agent Plan",
+            "baseUrl": "https://ark.cn-beijing.volces.com/api/plan/v3",
+            "catalogUrl": "https://catalog.example.com/plan.json?scope=text",
+            "catalogSendKey": true,
+            "model": "kimi-k3.2-flash"
+        }))
+        .unwrap();
+        assert_eq!(
+            custom.catalog_url,
+            "https://catalog.example.com/plan.json?scope=text"
+        );
+        let encoded = serde_json::to_value(&custom).unwrap();
+        assert_eq!(encoded["catalogSendKey"], true);
+        assert_eq!(
+            encoded.get("catalogUrl").and_then(|v| v.as_str()),
+            Some("https://catalog.example.com/plan.json?scope=text")
+        );
     }
 
     #[test]

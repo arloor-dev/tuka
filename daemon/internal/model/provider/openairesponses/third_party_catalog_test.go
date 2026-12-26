@@ -368,3 +368,101 @@ func TestThirdPartyCatalogErrorLoggingRedactsKey(t *testing.T) {
 		t.Fatalf("expected detailed catalog error log, got: %s", logs.String())
 	}
 }
+
+func TestThirdPartyCustomCatalogURL(t *testing.T) {
+	var defaultCatalogHits, customHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/plan/v3/models":
+			defaultCatalogHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			http.Error(w, `{"error":{"message":"Required authenticated query context is missing."}}`, http.StatusUnauthorized)
+		case "/catalog/plan-models":
+			customHits.Add(1)
+			if r.Method != http.MethodGet || r.URL.RawQuery != "scope=text" ||
+				r.Header.Get("Authorization") != "Bearer fixture-plan-key" ||
+				r.Header.Get("User-Agent") != model.DefaultUserAgent {
+				t.Errorf("unexpected custom catalog request: %s %s headers=%v", r.Method, r.URL.String(), r.Header)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, `{"data":[{"id":"kimi-k3.2-flash","context_window":1048576,"max_output_tokens":65536,"input_modalities":["text","image"]},{"id":"ark-code-latest"}]}`)
+		case "/catalog/redirect":
+			http.Redirect(w, r, "/catalog/plan-models?scope=text", http.StatusFound)
+		case "/api/plan/v3/responses":
+			t.Error("inference endpoint must not be called during discovery")
+			w.WriteHeader(http.StatusInternalServerError)
+		default:
+			t.Errorf("unexpected request path %q", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	p := ThirdPartyResponsesProfile(testConnection)
+	resolve := func(context.Context) (string, error) { return "fixture-plan-key", nil }
+	customURL := srv.URL + "/catalog/plan-models?scope=text"
+	b := mustBackend(t, Config{
+		Profile: &p, BaseURL: srv.URL + "/api/plan/v3", CatalogURL: "  " + customURL + "  ",
+		Model: "kimi-k3.2-flash", APIKey: resolve, HTTPClient: srv.Client(),
+	})
+	models, err := b.DiscoverModels(t.Context())
+	if err != nil || len(models) != 2 || models[0].ID != "kimi-k3.2-flash" || models[0].TokenLimits.Context != 1048576 || models[0].TokenLimits.Output != 65536 {
+		t.Fatalf("models = %+v, err = %v", models, err)
+	}
+	if defaultCatalogHits.Load() != 0 {
+		t.Fatalf("default /models endpoint was contacted %d times", defaultCatalogHits.Load())
+	}
+
+	// Redirects must not be followed, especially to a custom catalog endpoint.
+	bRedirect := mustBackend(t, Config{
+		Profile: &p, BaseURL: srv.URL + "/api/plan/v3", CatalogURL: srv.URL + "/catalog/redirect",
+		Model: "kimi-k3.2-flash", APIKey: resolve, HTTPClient: srv.Client(),
+	})
+	if _, err = bRedirect.DiscoverModels(t.Context()); err == nil {
+		t.Fatal("expected redirect status error from custom catalog")
+	} else {
+		var httpErr *CatalogHTTPError
+		if !errors.As(err, &httpErr) || httpErr.StatusCode != http.StatusFound {
+			t.Fatalf("redirect error = %v, want 302 CatalogHTTPError", err)
+		}
+	}
+	if customHits.Load() != 1 {
+		t.Fatalf("redirect target was fetched; customHits = %d", customHits.Load())
+	}
+
+	for _, bad := range []string{"http://non-loopback.invalid/models", "https://user:pass@example.com/models", "https://example.com/models#frag"} {
+		if _, err := New(Config{Profile: &p, BaseURL: srv.URL + "/api/plan/v3", CatalogURL: bad, Model: "m", APIKey: resolve}); err == nil {
+			t.Fatalf("New accepted invalid CatalogURL %q", bad)
+		}
+	}
+}
+
+func TestSignedCatalogDiagnostics(t *testing.T) {
+	for _, failure := range []string{"network", "http", "parse"} {
+		t.Run(failure, func(t *testing.T) {
+			var logs bytes.Buffer
+			p := ThirdPartyResponsesProfile(testConnection)
+			client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.Header.Get("Authorization") != "" || r.URL.Query().Get("sig") != "private-query" {
+					t.Error("unexpected anonymous request")
+				}
+				if failure == "network" {
+					return nil, errors.New("transport failure")
+				}
+				w := httptest.NewRecorder()
+				if failure == "http" {
+					w.WriteHeader(403)
+				}
+				_, _ = w.WriteString(r.URL.RawQuery)
+				return w.Result(), nil
+			})}
+			b := mustBackend(t, Config{Profile: &p, BaseURL: "https://gateway.example.com/v1", Model: "m", CatalogURL: "https://cdn.example.com/list?sig=private-query", HTTPClient: client, Logger: slog.New(slog.NewTextHandler(&logs, nil)), APIKey: func(context.Context) (string, error) { t.Fatal("anonymous discovery resolved key"); return "", nil }})
+			_, err := b.DiscoverModels(t.Context())
+			if err == nil || !strings.Contains(logs.String(), "cdn.example.com/list") || strings.Contains(logs.String()+err.Error(), "private-query") {
+				t.Error("expected sanitized diagnostics")
+			}
+		})
+	}
+}

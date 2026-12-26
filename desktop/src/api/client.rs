@@ -1547,7 +1547,23 @@ impl ApiClient {
         base_url: Option<&str>,
         prefer_cache: bool,
     ) -> Result<ProviderCatalog> {
-        if self.remote.is_some() && key.trim().is_empty() && base_url.is_none_or(|v| v.is_empty()) {
+        self.discover_models_with_catalog(provider, key, base_url, None, prefer_cache)
+            .await
+    }
+
+    pub async fn discover_models_with_catalog(
+        &self,
+        provider: &str,
+        key: &str,
+        base_url: Option<&str>,
+        catalog: Option<(&str, bool)>,
+        prefer_cache: bool,
+    ) -> Result<ProviderCatalog> {
+        if self.remote.is_some()
+            && key.trim().is_empty()
+            && base_url.is_none_or(|v| v.is_empty())
+            && catalog.is_none()
+        {
             return Self::check_json(
                 self.request(Method::GET, "/api/chat/model-catalog")
                     .await?
@@ -1559,10 +1575,14 @@ impl ApiClient {
             .await;
         }
         let mut payload = json!({"provider":provider,"apiKey":key,"preferCache":prefer_cache});
-        if let Some(base_url) =
-            base_url.filter(|url| !url.trim().is_empty() && !key.trim().is_empty())
+        if let Some(base_url) = base_url
+            .filter(|url| !url.trim().is_empty() && (!key.trim().is_empty() || catalog.is_some()))
         {
             payload["baseUrl"] = json!(base_url);
+        }
+        if let Some((catalog_url, send_key)) = catalog {
+            payload["catalogSendKey"] = json!(send_key);
+            payload["catalogUrl"] = json!(catalog_url);
         }
         let resp = self
             .request(Method::POST, "/api/chat/settings/models")

@@ -84,7 +84,7 @@ func buildModelStack(
 			apiKeyFn = func(context.Context) (string, error) { return staticKey, nil }
 		}
 		openAICfg := openairesponses.Config{
-			BaseURL: modelCfg.BaseURL, Model: modelName,
+			BaseURL: modelCfg.BaseURL, CatalogURL: modelCfg.CatalogURL, CatalogSendKey: modelCfg.CatalogSendKey, Model: modelName,
 			MaxContextTokens: hardInputTokens, Logger: logger,
 			APIKey:                       apiKeyFn,
 			OnAuthRejected:               modelCfg.OnAuthRejected,

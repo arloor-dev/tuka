@@ -1801,6 +1801,8 @@ pub struct ResponsesConnection {
     pub id: String,
     pub name: String,
     pub base_url: String,
+    pub catalog_url: String,
+    pub catalog_send_key: bool,
     pub model: String,
     pub thinking_level: String,
     pub has_api_key: bool,

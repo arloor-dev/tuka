@@ -519,3 +519,121 @@ func TestLiveResponsesHostedWebSearch(t *testing.T) {
 		t.Fatalf("stage 1 should expose only local function web_search, got %#v", seenTools[1])
 	}
 }
+
+func TestLiveResponsesCustomCatalogURL(t *testing.T) {
+	f := newSettingsFixture(t)
+	var defaultCatalogHits, customOneHits, customTwoHits, inferenceHits int
+	var mu sync.Mutex
+	respond := func(r *http.Request, status int, contentType, body string) (*http.Response, error) {
+		w := httptest.NewRecorder()
+		w.Header().Set("Content-Type", contentType)
+		w.WriteHeader(status)
+		_, _ = w.WriteString(body)
+		resp := w.Result()
+		resp.Request = r
+		return resp, nil
+	}
+	f.start(nil, liveTransport(func(r *http.Request) (*http.Response, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if r.URL.Host == "catalog-two.test" {
+			if r.Header.Get("Authorization") != "" {
+				return respond(r, 403, "text/plain", "unexpected credential")
+			}
+		} else if r.Header.Get("Authorization") != "Bearer fixture-plan-key" {
+			return respond(r, 401, "application/json", `{"error":{"message":"unauthorized"}}`)
+		}
+		switch r.URL.String() {
+		case "https://plan-gateway.test/api/plan/v3/models":
+			defaultCatalogHits++
+			return respond(r, 401, "application/json", `{"error":{"message":"Required authenticated query context is missing."}}`)
+		case "https://catalog-one.test/plan/models?edition=text":
+			customOneHits++
+			return respond(r, 200, "application/json", `{"data":[{"id":"kimi-k3.2-flash","context_window":1048576,"reasoning":{"supported_efforts":["low","high"]}}]}`)
+		case "https://catalog-two.test/models.json":
+			customTwoHits++
+			return respond(r, 200, "application/json", `{"data":[{"id":"alternate-model","context_window":131072}]}`)
+		case "https://plan-gateway.test/api/plan/v3/responses":
+			inferenceHits++
+			return respond(r, 200, "text/event-stream", `event: response.completed`+"\n"+`data: {"type":"response.completed","response":{"id":"resp","model":"kimi-k3.2-flash","status":"completed","output":[{"type":"message","id":"m","role":"assistant","status":"completed","content":[{"type":"output_text","text":"ok"}]}]}}`+"\n\n")
+		default:
+			return nil, fmt.Errorf("unexpected upstream URL %s", r.URL.String())
+		}
+	}))
+
+	f.save(`{"thirdPartyResponses":{"create":[{"name":"AgentPlan","model":"kimi-k3.2-flash","baseUrl":"https://plan-gateway.test/api/plan/v3","apiKey":"fixture-plan-key","catalogSendKey":true,"catalogUrl":"https://catalog-one.test/plan/models?edition=text"}]}}`, false)
+	var v struct {
+		Settings localsettings.PublicView
+	}
+	if w := f.request("GET", "settings", ""); json.Unmarshal(w.Body.Bytes(), &v) != nil || len(v.Settings.ThirdPartyResponses) != 1 {
+		t.Fatalf("settings view failed: %s", w.Body.String())
+	}
+	id := v.Settings.ThirdPartyResponses[0].ID
+	if v.Settings.ThirdPartyResponses[0].CatalogURL != "https://catalog-one.test/plan/models?edition=text" {
+		t.Fatalf("CatalogURL = %q", v.Settings.ThirdPartyResponses[0].CatalogURL)
+	}
+
+	modelIDs := func(w *httptest.ResponseRecorder) []string {
+		t.Helper()
+		var cat struct {
+			Models []struct{ ID string }
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &cat); err != nil {
+			t.Fatalf("decode catalog %d %s: %v", w.Code, w.Body.String(), err)
+		}
+		ids := make([]string, 0, len(cat.Models))
+		for _, m := range cat.Models {
+			ids = append(ids, m.ID)
+		}
+		return ids
+	}
+	w := f.request("GET", "model-catalog?provider="+id, "")
+	if w.Code != 200 || !slices.Equal(modelIDs(w), []string{"kimi-k3.2-flash"}) || !strings.Contains(w.Body.String(), `"contextWindow":1048576`) {
+		t.Fatalf("first custom catalog: HTTP %d %s", w.Code, w.Body.String())
+	}
+	// Cached snapshot is reused without hitting the failing default /models URL.
+	if w = f.request("GET", "model-catalog?provider="+id, ""); w.Code != 200 {
+		t.Fatalf("cached custom catalog: HTTP %d %s", w.Code, w.Body.String())
+	}
+	mu.Lock()
+	if defaultCatalogHits != 0 || customOneHits != 1 {
+		t.Fatalf("unexpected fetch counts: default=%d customOne=%d", defaultCatalogHits, customOneHits)
+	}
+	mu.Unlock()
+
+	// Inference still targets BaseURL /responses, never the catalog URL.
+	if w = f.request("POST", "run_sse", fmt.Sprintf(`{"model":%q,"message":"hello"}`, id)); w.Code != 200 || !strings.Contains(w.Body.String(), "ok") {
+		t.Fatalf("inference failed: HTTP %d %s", w.Code, w.Body.String())
+	}
+	mu.Lock()
+	if inferenceHits != 1 {
+		t.Fatalf("inference hits = %d", inferenceHits)
+	}
+	mu.Unlock()
+
+	// Updating catalogUrl retires the previous catalog identity immediately on live apply.
+	f.save(fmt.Sprintf(`{"thirdPartyResponses":{"update":[{"id":%q,"catalogUrl":"https://catalog-two.test/models.json"}]}}`, id), false)
+	if w = f.request("GET", "model-catalog?provider="+id, ""); w.Code != 200 || !slices.Equal(modelIDs(w), []string{"alternate-model"}) {
+		t.Fatalf("updated custom catalog not isolated: HTTP %d %s", w.Code, w.Body.String())
+	}
+
+	// Invalid catalogUrl is rejected without mutating saved settings.
+	if w = f.request("PUT", "settings", fmt.Sprintf(`{"thirdPartyResponses":{"update":[{"id":%q,"catalogUrl":"http://plain-http.test/models"}]}}`, id)); w.Code != 400 {
+		t.Fatalf("invalid catalogUrl status = %d", w.Code)
+	}
+
+	// Clearing catalogUrl falls back to BaseURL /models, which fails with 401 on Plan key.
+	f.save(fmt.Sprintf(`{"thirdPartyResponses":{"update":[{"id":%q,"catalogUrl":""}]}}`, id), false)
+	if w = f.request("GET", "model-catalog?provider="+id, ""); w.Code != 502 {
+		t.Fatalf("cleared catalogUrl should fall back to default /models (401 -> 502), got %d: %s", w.Code, w.Body.String())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if defaultCatalogHits != 1 || customTwoHits != 1 {
+		t.Fatalf("after clear counts: default=%d customTwo=%d", defaultCatalogHits, customTwoHits)
+	}
+	persisted, err := localsettings.LoadFile(filepath.Join(f.dir, "config.json"))
+	if err != nil || persisted.Connection(id).CatalogURL != "" {
+		t.Fatalf("catalogUrl was not cleared on disk: %q %v", persisted.Connection(id).CatalogURL, err)
+	}
+}

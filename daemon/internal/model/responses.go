@@ -66,3 +66,48 @@ func ResponsesBaseURL(raw string) (string, error) {
 	u.Host = strings.ToLower(u.Host)
 	return strings.TrimRight(u.String(), "/"), nil
 }
+
+// ResponsesCatalogURL validates an optional custom model catalog endpoint.
+// Unlike ResponsesBaseURL it points to a full endpoint (may end in /models and
+// carry query parameters), but must not embed credentials, fragments or backslashes.
+func ResponsesCatalogURL(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", nil
+	}
+	u, err := url.Parse(raw)
+	invalid := errors.New("模型目录 URL 无效：请输入 HTTPS 地址（回环可用 HTTP），不要包含账号信息、片段或反斜杠")
+	if err != nil || len(raw) > 2048 || u.Hostname() == "" || u.User != nil || strings.ContainsAny(raw, "#\\") || strings.IndexFunc(raw, unicode.IsControl) >= 0 {
+		return "", invalid
+	}
+	if u.Scheme != "https" && !(u.Scheme == "http" && (strings.EqualFold(u.Hostname(), "localhost") || net.ParseIP(u.Hostname()).IsLoopback())) {
+		return "", invalid
+	}
+	u.Host = strings.ToLower(u.Host)
+	if len(u.String()) > 2048 {
+		return "", invalid
+	}
+	return u.String(), nil
+}
+
+// CatalogUsesKey compares validated URLs by scheme, host and effective port.
+func CatalogUsesKey(base, catalog string, sendCrossOrigin bool) bool {
+	if catalog == "" || sendCrossOrigin {
+		return true
+	}
+	a, e1 := url.Parse(base)
+	b, e2 := url.Parse(catalog)
+	if e1 != nil || e2 != nil || a.Scheme != b.Scheme || a.Hostname() == "" || a.Hostname() != b.Hostname() {
+		return false
+	}
+	port := func(u *url.URL) string {
+		if p := u.Port(); p != "" {
+			return p
+		}
+		if u.Scheme == "https" {
+			return "443"
+		}
+		return "80"
+	}
+	return port(a) == port(b)
+}

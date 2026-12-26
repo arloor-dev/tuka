@@ -136,6 +136,18 @@ func OAuthCatalogProfile(status openaioauth.Status) CatalogProfile {
 	return profile
 }
 
+// WithCatalogURL scopes a connection's catalog cache identity to its custom
+// catalog URL so changing the URL retires snapshots from the previous endpoint.
+func (p CatalogProfile) WithCatalogURL(catalogURL string, sendKey bool) CatalogProfile {
+	catalogURL = strings.TrimSpace(catalogURL)
+	if p.identity == "" || catalogURL == "" || !model.IsResponsesConnection(p.source) {
+		return p
+	}
+	key, _ := json.Marshal([]any{p.identity, catalogURL, sendKey})
+	p.identity = fmt.Sprintf("%x", sha256.Sum256(key))
+	return p
+}
+
 // ModelCatalogs shares validated catalog snapshots between settings, chat and
 // background runs. At most one persisted entry per provider profile is kept.
 type ModelCatalogs struct {
@@ -647,10 +659,12 @@ func (s *Server) discoverModels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Provider    string `json:"provider"`
-		APIKey      string `json:"apiKey"`
-		BaseURL     string `json:"baseUrl"`
-		PreferCache bool   `json:"preferCache"`
+		Provider       string `json:"provider"`
+		APIKey         string `json:"apiKey"`
+		BaseURL        string `json:"baseUrl"`
+		CatalogURL     string `json:"catalogUrl"`
+		CatalogSendKey bool   `json:"catalogSendKey"`
+		PreferCache    bool   `json:"preferCache"`
 	}
 	if decodeJSON(r.Body, 64<<10, &req) != nil {
 		writeError(w, http.StatusBadRequest, "invalid_argument", "模型列表请求格式无效")
@@ -658,7 +672,28 @@ func (s *Server) discoverModels(w http.ResponseWriter, r *http.Request) {
 	}
 	draftBase := strings.TrimSpace(req.BaseURL)
 	draftKey := strings.TrimSpace(req.APIKey)
-	if draftBase != "" && draftKey == "" && req.Provider != "deepseek" {
+	draftCatalog := strings.TrimSpace(req.CatalogURL)
+	if (draftCatalog != "" || req.CatalogSendKey) && req.Provider != model.ProviderThirdPartyResponses {
+		writeError(w, http.StatusBadRequest, "invalid_argument", "仅三方 Responses 草稿连接支持指定模型目录 URL")
+		return
+	}
+	if req.Provider == model.ProviderThirdPartyResponses {
+		var err error
+		draftBase, err = model.ResponsesBaseURL(draftBase)
+		if err != nil {
+			writeError(w, 400, "invalid_argument", "请填写有效 API 根地址和新密钥")
+			return
+		}
+		draftCatalog, err = model.ResponsesCatalogURL(draftCatalog)
+		if err != nil {
+			writeError(w, 400, "invalid_argument", err.Error())
+			return
+		}
+		if draftKey == "" && model.CatalogUsesKey(draftBase, draftCatalog, req.CatalogSendKey) {
+			writeError(w, 400, "invalid_argument", "预览需要鉴权的目录时请填写 API Key")
+			return
+		}
+	} else if draftBase != "" && draftKey == "" && req.Provider != "deepseek" {
 		writeError(w, http.StatusBadRequest, "invalid_argument", "修改 Base URL 后，需填写新 API Key 或先保存设置才能拉取模型")
 		return
 	}
@@ -681,13 +716,9 @@ func (s *Server) discoverModels(w http.ResponseWriter, r *http.Request) {
 	var defaultID string
 	switch req.Provider {
 	case model.ProviderThirdPartyResponses:
-		if _, e := model.ResponsesBaseURL(draftBase); e != nil || draftKey == "" {
-			writeError(w, 400, "invalid_argument", "请填写有效 API 根地址和新密钥")
-			return
-		}
 		// Only the explicit draft type accepts a destination. No cache profile.
 		p := openairesponses.ThirdPartyResponsesProfile("responses-00000000000000000000000000000000")
-		backend, err = openairesponses.New(openairesponses.Config{Profile: &p, BaseURL: draftBase, APIKey: resolve, Model: "discovery", HTTPClient: client})
+		backend, err = openairesponses.New(openairesponses.Config{Profile: &p, BaseURL: draftBase, CatalogURL: draftCatalog, CatalogSendKey: req.CatalogSendKey, APIKey: resolve, Model: "discovery", HTTPClient: client})
 	case "deepseek":
 		defaultID = deepseek.DefaultModel
 		key = cmp.Or(key, env("DEEPSEEK_API_KEY"), cfg.DeepSeek.APIKey)
@@ -750,7 +781,7 @@ func (s *Server) discoverModels(w http.ResponseWriter, r *http.Request) {
 		backend, err = gemini.New(g)
 	default:
 		rt, ok := s.runtime().Runtimes[req.Provider]
-		if !model.IsResponsesConnection(req.Provider) || !ok || rt.MainLLM == nil || rt.CatalogProfile == nil || draftKey != "" || draftBase != "" {
+		if !model.IsResponsesConnection(req.Provider) || !ok || rt.MainLLM == nil || rt.CatalogProfile == nil || draftKey != "" || draftBase != "" || draftCatalog != "" {
 			writeError(w, http.StatusBadRequest, "invalid_argument", "连接不可用；使用新密钥拉取时请使用草稿类型")
 			return
 		}
@@ -761,7 +792,7 @@ func (s *Server) discoverModels(w http.ResponseWriter, r *http.Request) {
 	if req.Provider != "openaiOAuth" && !model.IsResponsesConnection(req.Provider) {
 		profile = NewCatalogProfile(req.Provider, key, baseURL, project, location, credentialsFile)
 	}
-	cacheable := draftKey == "" && draftBase == "" && profile.identity != ""
+	cacheable := draftKey == "" && draftBase == "" && draftCatalog == "" && profile.identity != ""
 	if cacheable && req.PreferCache && err == nil {
 		catalogs := s.cfg.ModelCatalogs
 		catalogs.mu.Lock()
