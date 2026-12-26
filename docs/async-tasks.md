@@ -59,7 +59,7 @@ Shell 内存双流各自保留最近最多 64 KiB 供 UI 实时查看与模型�
 
 ## 结果如何进入对话（无空闲自动唤醒）
 
-1. `daemon/internal/asynctask` 用 App、用户、会话、Agent、Branch 和 IsolationScope 精确匹配所有者。仅开放绑定的根 Agent。首次真实用户事件标识历史代际。委派在独立子上下文执行，不继承父会话的通知消费权，也不把原始内部日志路径泄露给父模型；子 Agent 终态结果返回最近最多 32 张已捕获截图及累计用量。摘要、`screenshots` 和 `screenshot_details[].path` 与同步任务统一使用 daemon 所在机器的真实绝对路径。主模型可将路径直接传给 `inspect_image.source`，图片只进入下一次模型请求。远端客户端仍通过 `workspace/file` 读取。旧会话中的 `/__tuka_async__/...` 仅在原任务记录有效时兼容读取，不再生成新链接。
+1. `daemon/internal/asynctask` 用 App、用户、会话、Agent、Branch 和 IsolationScope 精确匹配所有者。仅开放绑定的根 Agent。首次真实用户事件标识历史代际。委派在独立子上下文执行，不继承父会话的通知消费权，也不把原始内部日志路径泄露给父模型；子 Agent 终态结果按捕获顺序返回全部去重后的截图路径、对应详情和累计用量。子 Agent 可在汇报末行用 `selected_screenshots` 指定最多两张图，主模型首次接收结果时可临时查看。摘要、`screenshots` 和 `screenshot_details[].path` 与同步任务统一使用 daemon 所在机器的真实绝对路径。主模型可将路径直接传给 `inspect_image.source`，图片只进入下一次模型请求。远端客户端仍通过 `workspace/file` 读取。旧会话中的 `/__tuka_async__/...` 仅在原任务记录有效时兼容读取，不再生成新链接。
 2. 30 秒内完成的默认调用纯内存运行，**不写任务表、不建 Shell 日志文件**；仅 `background: true` 或满 30 秒延迟升级的后台任务才持久化到 `tuka_async_tasks`。已登记的后台任务按所有者、调用事件和调用 ID 去重；同步阶段不登记，模型新发起的同内容调用也不会被合并。已交还后台任务的终态**不是第二个 FunctionResponse**。
 3. **彻底移除空闲态自动唤醒**：模型结束本轮回复后，后台任务完成只会更新三端 UI 卡片，**不会**在会话空闲时自动拉起新的 LLM 回合。何时 `await_task`、查日志或 `cancel_task` 完全由 LLM 和用户掌控。
 4. **精准的轮间自动注入（`Background tool data`）**：通过 `metadata-async-*` 内部隐藏事件追加在当次请求末尾（不改写旧前缀、不产生用户气泡），仅在以下 3 种时机触发一次，同一用户回合内绝不对仍在运行的任务重复刷屏：

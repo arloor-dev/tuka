@@ -531,7 +531,11 @@ fun AgentScreen(
     }
 
     val taskLabels = remember(uiState.activeTarget, uiState.activeSessionId) { mutableStateMapOf<String, String>() }
-    androidx.compose.runtime.CompositionLocalProvider(LocalTaskLabels provides taskLabels) {
+    var requestedBackgroundTaskId by remember(uiState.activeTarget, uiState.activeSessionId) { mutableStateOf<String?>(null) }
+    androidx.compose.runtime.CompositionLocalProvider(
+        LocalTaskLabels provides taskLabels,
+        LocalOpenBackgroundTask provides { taskId -> requestedBackgroundTaskId = taskId },
+    ) {
     AgentChatContent(
         uiState = uiState,
         onOpenDrawer = onOpenDrawer,
@@ -552,7 +556,17 @@ fun AgentScreen(
         asyncCards = { showShots ->
             val sid = uiState.activeSessionId
             if (sid != null && uiState.capabilities?.features?.asyncTasksV1 == true) {
-                androidx.compose.runtime.key(uiState.activeTarget, sid) { AsyncTaskCards(viewModel, uiState.activeTarget, sid, taskLabels, showShots) }
+                androidx.compose.runtime.key(uiState.activeTarget, sid) {
+                    AsyncTaskCards(
+                        vm = viewModel,
+                        target = uiState.activeTarget,
+                        sid = sid,
+                        labels = taskLabels,
+                        showShots = showShots,
+                        requestedTaskId = requestedBackgroundTaskId,
+                        onConsumeRequestedTask = { requestedBackgroundTaskId = null },
+                    )
+                }
             }
         },
         onRollback = viewModel::rollbackTurn,
@@ -4674,6 +4688,7 @@ private fun CompactThinkingStepRow(
 /** 工具参数/结果展开后最多显示的行数，超出滚动查看。 */
 private const val TOOL_DETAIL_MAX_LINES = 8
 
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 internal fun CompactToolCallStepRow(
     execution: ToolExecution,
@@ -4684,6 +4699,8 @@ internal fun CompactToolCallStepRow(
     val rawName = execution.call?.name ?: execution.result?.name ?: "工具"
     val taskId = backgroundTaskId(execution.result?.result)
     val taskLabel = taskId?.let { LocalTaskLabels.current[it] ?: "已提交后台" }
+    val openBackgroundTask = LocalOpenBackgroundTask.current
+    val canOpenBackgroundOutput = taskId != null && rawName == "shell" && openBackgroundTask != null
     val label = activityToolLabel(rawName, execution) + (taskId?.let { " · $taskLabel ${it.take(6)}" } ?: "")
     val preview = remember(execution.call?.args, execution.result) { toolCallPreview(execution, maxChars = 64) }
     val completed = execution.result != null
@@ -4768,6 +4785,21 @@ internal fun CompactToolCallStepRow(
                     style = MaterialTheme.typography.labelSmall,
                     color = Color(0xFFB45309),
                     maxLines = 1,
+                )
+            }
+            if (canOpenBackgroundOutput) {
+                Text(
+                    text = "输出",
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                    color = Primary,
+                    maxLines = 1,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(PrimaryContainer.copy(alpha = 0.55f))
+                        .semantics { testTagsAsResourceId = true }
+                        .testTag("agent.tool.openBackgroundTask")
+                        .clickable { openBackgroundTask?.invoke(taskId!!) }
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
                 )
             }
             Icon(

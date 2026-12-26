@@ -1034,6 +1034,28 @@ impl ApiClient {
         Self::check_json(resp, None).await
     }
 
+    pub async fn inline_shell_output(
+        &self,
+        sid: &str,
+        invocation_id: &str,
+        call_id: &str,
+        stderr: bool,
+        cursor: Option<u64>,
+    ) -> Result<Value> {
+        let stream = if stderr { "stderr" } else { "stdout" };
+        let mut path = format!(
+            "/api/chat/sessions/{}/shell-output?invocationId={}&callId={}&stream={stream}",
+            url_encode(sid),
+            url_encode(invocation_id),
+            url_encode(call_id),
+        );
+        if let Some(cursor) = cursor {
+            path.push_str(&format!("&cursor={cursor}"));
+        }
+        let resp = self.request(Method::GET, &path).await?.send().await?;
+        Self::check_json(resp, None).await
+    }
+
     pub async fn cancel_task(&self, sid: &str, id: &str) -> Result<()> {
         let path = format!("/api/chat/sessions/{}/async-tasks/{}/cancel", url_encode(sid), url_encode(id));
         self.request(Method::POST, &path).await?.send().await?.error_for_status()?;

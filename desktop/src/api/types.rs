@@ -1888,6 +1888,8 @@ pub struct AsyncTaskView {
     #[serde(default)]
     pub working_directory: String,
     #[serde(default)]
+    pub timeout_seconds: Option<u64>,
+    #[serde(default)]
     pub started_at: u64,
     #[serde(default)]
     pub exit_code: Option<i64>,

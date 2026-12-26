@@ -358,6 +358,208 @@ func TestAsyncClientsReconnectAndStop(t *testing.T) {
 	t.Fatal("foreign stream missing barrier", scan.Err())
 }
 
+func TestInlineShellLiveStreamingAndPromotion(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture uses POSIX shell")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	svc, err := rt.NewPersistentServices(ctx, filepath.Join(dir, "inline-shell.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+	hub := NewEventHub()
+	defer hub.Close()
+	m := asynctask.New(svc.DB(), svc.Sessions, hub.PublishAsyncTask)
+	m.OnInlineShellOutput = hub.PublishInlineShellOutput
+	m.SyncWait = 4 * time.Second
+	m.LogRoot = filepath.Join(dir, "task-logs")
+	if err = m.Recover(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close(ctx)
+	sh, err := tools.NewShellTool(tools.ShellServiceConfig{WorkingDirectory: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend := &shellTaskBackend{
+		metadataLoopBackend: metadataLoopBackend{rounds: 1},
+		args:                `{"command":"printf 'INLINE_OUT_1'; printf 'INLINE_ERR_1' >&2; while [ ! -f release1 ]; do sleep 0.03; done; printf 'INLINE_OUT_2'","timeout_seconds":42}`,
+	}
+	a, err := agentapp.New(agentapp.Config{Model: &adkbridge.Bridge{Backend: backend, DefaultModel: "fixture"}, Tools: []tool.Tool{sh}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := serverWithAgent(t, a, svc.Sessions, func(c *Config) {
+		c.Async = m
+		c.Events = hub
+		c.DefaultModel = "fixture"
+		c.WorkspaceDir = dir
+	})
+	if _, err = svc.Sessions.Create(ctx, &session.CreateRequest{AppName: "tuka", UserID: "owner", SessionID: "chat"}); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(s)
+	defer server.Close()
+
+	send := func(user, method, path, body string, status int) *http.Response {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, method, server.URL+"/api/chat/"+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		setTestIdentity(req, user)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := server.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode != status {
+			data, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			t.Fatalf("%s status %d: %s", path, resp.StatusCode, string(data))
+		}
+		return resp
+	}
+	call := func(user, method, path, body string, status int) string {
+		t.Helper()
+		resp := send(user, method, path, body, status)
+		defer resp.Body.Close()
+		data, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+
+	// 1. Foreground synchronous shell streams stdout & stderr in memory without DB persistence.
+	foreign := send("other", "GET", "events", "", 200)
+	defer foreign.Body.Close()
+	live := send("owner", "GET", "events", "", 200)
+	defer live.Body.Close()
+
+	runDone := make(chan string, 1)
+	go func() {
+		runDone <- call("owner", "POST", "run_sse", `{"sessionId":"chat","message":"run inline","asyncTasksV1":true}`, 200)
+	}()
+
+	type shellNotice struct {
+		SessionID    string `json:"sessionId"`
+		InvocationID string `json:"invocationId"`
+		CallID       string `json:"callId"`
+		Status       string `json:"status"`
+		StdoutBytes  int64  `json:"stdoutBytes"`
+		StderrBytes  int64  `json:"stderrBytes"`
+	}
+	scan := bufio.NewScanner(live.Body)
+	var notice shellNotice
+	for scan.Scan() {
+		line, ok := strings.CutPrefix(scan.Text(), "data: ")
+		if !ok {
+			continue
+		}
+		var frame struct {
+			Type    string      `json:"type"`
+			Payload shellNotice `json:"payload"`
+		}
+		if err := json.Unmarshal([]byte(line), &frame); err != nil {
+			t.Fatal(err)
+		}
+		if strings.HasPrefix(frame.Type, "async_task_") {
+			t.Fatalf("unexpected background SSE for inline shell: %s", line)
+		}
+		if frame.Type != "shell_task_output_available" {
+			continue
+		}
+		if strings.Contains(line, "INLINE_OUT_1") || strings.Contains(line, "INLINE_ERR_1") {
+			t.Fatalf("raw shell output leaked in SSE: %s", line)
+		}
+		notice = frame.Payload
+		if notice.StdoutBytes >= int64(len("INLINE_OUT_1")) && notice.StderrBytes >= int64(len("INLINE_ERR_1")) {
+			break
+		}
+	}
+	if notice.InvocationID == "" || notice.CallID == "" {
+		t.Fatalf("missing inline shell SSE notice: %+v", notice)
+	}
+
+	query := "sessions/chat/shell-output?invocationId=" + notice.InvocationID + "&callId=" + notice.CallID
+	call("other", "GET", query+"&stream=stdout", "", 404)
+
+	var outResp struct {
+		asynctask.Chunk
+		Promoted bool           `json:"promoted"`
+		Task     asynctask.View `json:"task"`
+	}
+	if err := json.Unmarshal([]byte(call("owner", "GET", query+"&stream=stdout", "", 200)), &outResp); err != nil {
+		t.Fatal(err)
+	}
+	if outResp.Promoted || outResp.Text != "INLINE_OUT_1" || outResp.Task.TimeoutSeconds != 42 {
+		t.Fatalf("unexpected inline stdout response: %+v", outResp)
+	}
+	var errResp struct {
+		asynctask.Chunk
+		Promoted bool `json:"promoted"`
+	}
+	if err := json.Unmarshal([]byte(call("owner", "GET", query+"&stream=stderr", "", 200)), &errResp); err != nil {
+		t.Fatal(err)
+	}
+	if errResp.Promoted || errResp.Text != "INLINE_ERR_1" {
+		t.Fatalf("unexpected inline stderr response: %+v", errResp)
+	}
+	if len(m.Snapshot(asynctask.Owner{App: "tuka", User: "owner", Session: "chat", Agent: a.Name()})) != 0 {
+		t.Fatal("inline shell unexpectedly registered in background task snapshot")
+	}
+
+	// Let inline shell finish synchronously and verify cleanup.
+	if err := os.WriteFile(filepath.Join(dir, "release1"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sseBody := <-runDone
+	if !strings.Contains(sseBody, "INLINE_OUT_2") {
+		t.Fatalf("expected final synchronous output in run_sse: %s", sseBody)
+	}
+	call("owner", "GET", query+"&stream=stdout", "", 404)
+
+	// 2. When an inline shell promotes to background after SyncWait, shell-output reports promoted=true with taskId.
+	m.SyncWait = 200 * time.Millisecond
+	backend.args = `{"command":"printf 'PROMO_OUT'; while [ ! -f release2 ]; do sleep 0.03; done","timeout_seconds":90}`
+	backend.metadataLoopBackend = metadataLoopBackend{rounds: 1}
+	call("owner", "POST", "run_sse", `{"sessionId":"chat","message":"promote","asyncTasksV1":true}`, 200)
+	views := m.Snapshot(asynctask.Owner{App: "tuka", User: "owner", Session: "chat", Agent: a.Name()})
+	if len(views) != 1 || views[0].TimeoutSeconds != 90 {
+		t.Fatalf("expected 1 promoted shell task with timeout 90s, got %+v", views)
+	}
+	promoQuery := "sessions/chat/shell-output?invocationId=" + views[0].InvocationID + "&callId=" + views[0].CallID
+	var promoResp struct {
+		asynctask.Chunk
+		Promoted bool           `json:"promoted"`
+		Task     asynctask.View `json:"task"`
+	}
+	if err := json.Unmarshal([]byte(call("owner", "GET", promoQuery+"&stream=stdout", "", 200)), &promoResp); err != nil {
+		t.Fatal(err)
+	}
+	if !promoResp.Promoted || promoResp.Task.ID != views[0].ID || !strings.Contains(promoResp.Text, "PROMO_OUT") {
+		t.Fatalf("expected promoted=true handoff response, got %+v", promoResp)
+	}
+	_ = os.WriteFile(filepath.Join(dir, "release2"), nil, 0o600)
+
+	// Verify foreign subscriber never received shell_task_output_available.
+	hub.PublishForUser("other", "fixture_end", nil)
+	fscan := bufio.NewScanner(foreign.Body)
+	for fscan.Scan() {
+		if strings.HasPrefix(fscan.Text(), "event: shell_task_") || strings.HasPrefix(fscan.Text(), "event: async_task_") {
+			t.Fatalf("foreign subscriber received leaked event: %s", fscan.Text())
+		}
+		if fscan.Text() == "event: fixture_end" {
+			return
+		}
+	}
+	t.Fatal("foreign stream missing barrier", fscan.Err())
+}
+
 // One offline runner shared by the platform UI tests. Its shell-named fixture
 // only writes fixed bytes and waits for cancellation; it cannot run commands.
 func TestAsyncNativeClientFixture(t *testing.T) {

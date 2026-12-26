@@ -340,6 +340,8 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 		var images *subagentvision.ImageBroker
 		if cfg.Tools.InspectImage {
 			images = subagentvision.NewImageBroker()
+			images.RunDirs = runScreenshotDirs
+			stack.LLM.AttachScreenshots = images.AttachScreenshots
 			bridgeFor := func(ctx agent.Context) *adkbridge.Bridge {
 				if ctx.AgentName() == browseragent.SubagentName || ctx.AgentName() == computeragent.SubagentName {
 					return stack.SubagentLLM

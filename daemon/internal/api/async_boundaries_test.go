@@ -16,11 +16,16 @@ import (
 
 	"github.com/arloor/tuka/daemon/internal/agentapp"
 	"github.com/arloor/tuka/daemon/internal/asynctask"
+	"github.com/arloor/tuka/daemon/internal/contracts"
 	pm "github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
 	rt "github.com/arloor/tuka/daemon/internal/runtime"
 	"github.com/arloor/tuka/daemon/internal/subagentrun"
+	"github.com/arloor/tuka/daemon/internal/subagentvision"
+	"github.com/arloor/tuka/daemon/internal/tools"
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/agent/llmagent"
+	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool"
@@ -63,17 +68,31 @@ func (s crashSessions) AppendEvent(ctx context.Context, cur session.Session, e *
 
 type boundaryBackend struct {
 	metadataLoopBackend
-	tool  string
-	point string
+	tool    string
+	point   string
+	awaitID string
+	gate    chan struct{}
 }
 
 func (b *boundaryBackend) Stream(ctx context.Context, req pm.Request) (pm.EventStream, error) {
 	stream, err := b.metadataLoopBackend.Stream(ctx, req)
-	if b.tool != "" && b.calls == 1 {
+	if b.point == "text-only" {
+		for _, msg := range req.Messages {
+			if len(msg.Images) > 0 {
+				return nil, contracts.E(contracts.ErrUnsupportedCapability, "unsupported image", nil)
+			}
+		}
+	}
+	if (b.tool != "" && b.calls == 1) || (b.awaitID != "" && b.calls == 3) {
 		return func(yield func(pm.StreamEvent, error) bool) {
 			for e, err := range stream {
 				if e.ToolCall != nil {
 					e.ToolCall.Name = b.tool
+					if b.awaitID != "" {
+						close(b.gate)
+						e.ToolCall.Name = "await_task"
+						e.ToolCall.Arguments = []byte(fmt.Sprintf(`{"task_ids":[%q],"timeout_seconds":3}`, b.awaitID))
+					}
 				}
 				if !yield(e, err) {
 					return
@@ -214,7 +233,7 @@ func checkDeliveryBoundary(t *testing.T, dir, point string, child bool) {
 }
 
 func TestAsyncSessionBoundaries(t *testing.T) {
-	for _, mode := range []string{"archive", "rollback", "delete", "cross-client", "browser_agent", "computer_agent"} {
+	for _, mode := range []string{"archive", "rollback", "delete", "cross-client", "browser_agent", "computer_agent", "text-only", "text-only-preloaded", "mixed-images"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
 			defer cancel()
@@ -226,15 +245,19 @@ func TestAsyncSessionBoundaries(t *testing.T) {
 			toolName := "shell"
 			shots := t.TempDir()
 			var shot string
-			if strings.HasSuffix(mode, "_agent") {
+			textOnly := mode == "text-only" || mode == "text-only-preloaded"
+			if strings.HasSuffix(mode, "_agent") || textOnly || mode == "mixed-images" {
 				toolName = mode
+				if textOnly || mode == "mixed-images" {
+					toolName = "browser_agent"
+				}
 				journal, err := subagentrun.New(shots, "owner", "chat")
 				if err != nil {
 					t.Fatal(err)
 				}
 				defer journal.Close()
 				_, err = svc.Sessions.Create(ctx, &session.CreateRequest{
-					AppName: mode, UserID: "owner", SessionID: journal.ID,
+					AppName: toolName, UserID: "owner", SessionID: journal.ID,
 					State: map[string]any{"subagent_run": map[string]any{
 						"parent_app_name": "tuka", "parent_user_id": "owner", "parent_session_id": "chat",
 					}},
@@ -271,7 +294,14 @@ func TestAsyncSessionBoundaries(t *testing.T) {
 					close(started)
 					select {
 					case <-gate:
-						return asynctask.Result{Summary: "ready" + shot, Public: map[string]any{"summary": "ready" + shot}}, nil
+						result := asynctask.Result{Summary: "ready" + shot, Public: map[string]any{"summary": "ready" + shot}}
+						if shot != "" {
+							result.Export = map[string]any{"screenshots": []string{shot}}
+							if mode != "text-only-preloaded" {
+								result.Export["selected_screenshots"] = []string{shot}
+							}
+						}
+						return result, nil
 					case <-bg.Done():
 						return asynctask.Result{}, bg.Err()
 					}
@@ -281,7 +311,32 @@ func TestAsyncSessionBoundaries(t *testing.T) {
 				t.Fatal(err)
 			}
 			b := &boundaryBackend{point: mode, tool: toolName, metadataLoopBackend: metadataLoopBackend{rounds: 1}}
-			a, err := agentapp.New(agentapp.Config{Model: &adkbridge.Bridge{Backend: b, DefaultModel: "fixture"}, Tools: []tool.Tool{inspect}})
+			images := subagentvision.NewImageBroker()
+			images.RunDirs = []string{shots}
+			bridge := &adkbridge.Bridge{Backend: b, DefaultModel: "fixture", AttachScreenshots: images.AttachScreenshots}
+			asyncTools, err := tools.AsyncTools()
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg := agentapp.Config{Model: &subagentvision.FallbackModel{Inner: bridge, Images: images}, Tools: append(asyncTools, inspect)}
+			if textOnly {
+				b.point = "text-only"
+			}
+			if mode == "text-only-preloaded" || mode == "mixed-images" {
+				// A synchronous image is already attached when the background
+				// notice arrives on the next turn.
+				prior := filepath.Join(filepath.Dir(shot), "shot-before.png")
+				if err := os.WriteFile(prior, makeSamplePNG(t, 20, 20), 0600); err != nil {
+					t.Fatal(err)
+				}
+				cfg.BeforeModelCallbacks = []llmagent.BeforeModelCallback{func(ctx agent.Context, req *model.LLMRequest) (*model.LLMResponse, error) {
+					if b.calls == 2 {
+						images.AttachScreenshots(ctx, req, []string{prior})
+					}
+					return nil, nil
+				}}
+			}
+			a, err := agentapp.New(cfg)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -340,8 +395,12 @@ func TestAsyncSessionBoundaries(t *testing.T) {
 				request("PATCH", path+"/navigation", `{"archived":true}`, 204)
 				request("PATCH", path+"/navigation", `{"archived":false}`, 204)
 				close(gate)
-			case "browser_agent", "computer_agent":
+			case "browser_agent", "text-only", "text-only-preloaded", "mixed-images":
 				close(gate)
+			case "computer_agent":
+				// Complete only after the model has requested await_task.
+				b.rounds, b.awaitID, b.gate = 3, id, gate
+				request("POST", "run_sse", `{"sessionId":"chat","message":"wait","asyncTasksV1":true}`, 200)
 			case "cross-client":
 				base := path + "/async-tasks/" + id
 				if !strings.Contains(request("GET", base+"/output?cursor=2", "", 200), `"text":"fore"`) {
@@ -366,6 +425,34 @@ func TestAsyncSessionBoundaries(t *testing.T) {
 				}
 			}
 			if shot != "" {
+				if toolName == "browser_agent" {
+					request("POST", "run_sse", `{"sessionId":"chat","message":"check","asyncTasksV1":true}`, 200)
+				}
+				count := 0
+				var text strings.Builder
+				for _, msg := range b.last.Messages {
+					count += len(msg.Images)
+					text.WriteString(msg.Content)
+				}
+				if textOnly {
+					if b.calls != 4 || count != 0 || !strings.Contains(text.String(), "were not viewed") || strings.Count(text.String(), "ready"+shot) != 1 {
+						t.Fatalf("bad text fallback: images=%d calls=%d messages=%s", count, b.calls, text.String())
+					}
+				} else if mode == "mixed-images" {
+					if count != 2 || !strings.Contains(text.String(), "shot-before.png") ||
+						!strings.Contains(text.String(), fmt.Sprintf("subagent screenshot source=%q", shot)) ||
+						strings.Count(text.String(), "ready"+shot) != 1 {
+						t.Fatalf("expected synchronous and background images with one notice, got %d images", count)
+					}
+				} else if count != 1 || !strings.Contains(text.String(), "subagent screenshot source=") || !strings.Contains(text.String(), shot) {
+					t.Fatalf("missing selected screenshot: images=%d, calls=%d, messages=%s", count, b.calls, text.String())
+				}
+				request("POST", "run_sse", `{"sessionId":"chat","message":"again","asyncTasksV1":true}`, 200)
+				for _, msg := range b.last.Messages {
+					if len(msg.Images) > 0 || strings.Contains(msg.Content, "subagent screenshot source=") {
+						t.Fatal("selected image was replayed after acknowledgement")
+					}
+				}
 				body := request("GET", path+"/async-tasks/"+id+"/output", "", 200)
 				var got struct {
 					Result struct {

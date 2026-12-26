@@ -66,6 +66,18 @@ func (h *EventHub) PublishSubagentTask(user string, payload map[string]any) {
 	h.PublishForUser(user, "subagent_task_updated", payload)
 }
 
+func (h *EventHub) PublishInlineShellOutput(user string, v asynctask.View) {
+	h.PublishForUser(user, "shell_task_output_available", map[string]any{
+		"sessionId":    v.SessionID,
+		"invocationId": v.InvocationID,
+		"callId":       v.CallID,
+		"status":       v.Status,
+		"startedAt":    v.Started,
+		"stdoutBytes":  v.Stdout,
+		"stderrBytes":  v.Stderr,
+	})
+}
+
 func (h *EventHub) publish(eventType string, payload map[string]any, localAdminOnly bool, userID string) {
 	if h == nil {
 		return

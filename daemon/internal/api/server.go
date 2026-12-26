@@ -678,6 +678,7 @@ func NewServer(cfg Config) (*Server, error) {
 	mux.HandleFunc("GET /api/chat/sessions/{sessionID}/async-tasks", server.asyncTask)
 	mux.HandleFunc("GET /api/chat/sessions/{sessionID}/async-tasks/{taskID}/output", server.asyncTask)
 	mux.HandleFunc("POST /api/chat/sessions/{sessionID}/async-tasks/{taskID}/cancel", server.asyncTask)
+	mux.HandleFunc("GET /api/chat/sessions/{sessionID}/shell-output", server.inlineShellOutput)
 	mux.HandleFunc("POST /api/chat/sessions/{sessionID}/steer", server.steerRun)
 	mux.HandleFunc("POST /api/chat/sessions/{sessionID}/cancel", server.cancelRun)
 	mux.HandleFunc("POST /api/computer/tasks", server.computerTask)

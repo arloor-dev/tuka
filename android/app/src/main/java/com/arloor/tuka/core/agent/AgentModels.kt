@@ -730,8 +730,12 @@ data class AsyncTaskView(
     val tool: String,
     val status: String,
     val revision: Long,
+    val startedAt: Long = 0L,
     val finishedAt: Long? = null,
     val action: String = "",
+    val command: String = "",
+    val workingDirectory: String = "",
+    val exitCode: Int? = null,
     val summary: String = "",
     val stdoutBytes: Long = 0,
     val stderrBytes: Long = 0,
@@ -739,6 +743,7 @@ data class AsyncTaskView(
     val step: Int = 0,
     val stopReason: String = "",
     val screenshotCount: Int = 0,
+    val outputExpired: Boolean = false,
     val matches: List<AsyncMatch> = emptyList(),
 )
 

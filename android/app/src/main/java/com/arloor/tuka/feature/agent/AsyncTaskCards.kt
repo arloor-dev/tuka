@@ -1,36 +1,123 @@
 package com.arloor.tuka.feature.agent
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material3.BottomSheetDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTagsAsResourceId
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.arloor.tuka.core.agent.AsyncTaskView
 import com.arloor.tuka.core.agent.AsyncTaskTail
+import com.arloor.tuka.core.agent.AsyncTaskView
 import com.arloor.tuka.core.agent.TukaTarget
+import com.arloor.tuka.ui.Border
+import com.arloor.tuka.ui.Card
+import com.arloor.tuka.ui.CardVariant
+import com.arloor.tuka.ui.Danger
+import com.arloor.tuka.ui.DangerBg
+import com.arloor.tuka.ui.LoadingSpinner
+import com.arloor.tuka.ui.LocalStockColors
+import com.arloor.tuka.ui.PageHorizontalPadding
+import com.arloor.tuka.ui.Primary
+import com.arloor.tuka.ui.PrimaryContainer
+import com.arloor.tuka.ui.SmallCornerRadius
+import com.arloor.tuka.ui.SpacingMd
+import com.arloor.tuka.ui.SpacingSm
+import com.arloor.tuka.ui.SpacingXs
+import com.arloor.tuka.ui.Success
+import com.arloor.tuka.ui.SuccessBg
+import com.arloor.tuka.ui.SyncExpandedBottomSheetOnHeightChange
+import com.arloor.tuka.ui.TextMuted
+import com.arloor.tuka.ui.TextPrimary
+import com.arloor.tuka.ui.TextSubtle
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.conflate
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.Locale
 
 internal val LocalTaskLabels = compositionLocalOf<Map<String, String>> { emptyMap() }
+internal val LocalOpenBackgroundTask = compositionLocalOf<((String) -> Unit)?> { null }
 
 private val statuses = mapOf(
-    "queued" to "排队中", "reserved" to "已提交", "running" to "后台运行", "cancelling" to "正在停止",
-    "cancelled" to "已取消", "partial" to "部分完成", "succeeded" to "已完成", "failed" to "失败",
-    "timed_out" to "已超时", "interrupted" to "已中断，结果未知",
+    "queued" to "排队中",
+    "reserved" to "已提交",
+    "running" to "后台运行",
+    "cancelling" to "正在停止",
+    "cancelled" to "已取消",
+    "partial" to "部分完成",
+    "succeeded" to "已完成",
+    "failed" to "失败",
+    "timed_out" to "已超时",
+    "interrupted" to "已中断",
 )
+
+private val TerminalSurfaceLight = Color(0xFF141821)
+private val TerminalSurfaceDark = Color(0xFF0B0E14)
+private val TerminalTextPrimary = Color(0xFFE6EAF2)
+private val TerminalTextMuted = Color(0xFF8C96AA)
 
 // Collect before the initial fetch. Conflation leaves one pending read if SSE
 // advances during a request, without cancelling it or resetting its cursor.
@@ -66,101 +153,786 @@ internal fun AsyncTaskTail.gallery(): List<ViewerImage> {
     }.takeLast(32).mapIndexed { index, path -> ViewerImage(path, "后台任务截图 ${index + 1}") }
 }
 
+internal fun compactTaskCommandPreview(task: AsyncTaskView, maxChars: Int = 56): String {
+    val raw = task.command.ifBlank { task.action }.replace(Regex("\\s+"), " ").trim()
+    if (raw.isEmpty()) return ""
+    return if (raw.length <= maxChars) raw else raw.take(maxChars - 1) + "…"
+}
+
+internal fun sortBackgroundTasks(tasks: List<AsyncTaskView>): List<AsyncTaskView> =
+    tasks.sortedWith(
+        compareBy<AsyncTaskView> { it.finishedAt != null }
+            .thenByDescending { it.startedAt }
+            .thenByDescending { it.revision },
+    )
+
+// The list is paged. An explicit link can target a task outside the first page.
+internal fun resolveShellTask(
+    rows: List<AsyncTaskView>,
+    sid: String,
+    id: String,
+    detail: AsyncTaskView?,
+): AsyncTaskView? {
+    fun matches(task: AsyncTaskView) = task.sessionId == sid && task.taskId == id && task.tool == "shell"
+    val listed = rows.firstOrNull(::matches)
+    val fetched = detail?.takeIf(::matches) ?: return listed
+    if (listed == null) return fetched
+    if (listed.finishedAt != null && fetched.finishedAt == null) return listed
+    if (fetched.finishedAt != null && listed.finishedAt == null) return fetched
+    return if (listed.revision > fetched.revision) listed else fetched
+}
+
+internal fun formatTaskByteCount(bytes: Long): String {
+    if (bytes <= 0L) return ""
+    return when {
+        bytes < 1024L -> "${bytes}B"
+        bytes < 1024L * 1024L -> String.format(Locale.US, "%.1fK", bytes / 1024.0)
+        else -> String.format(Locale.US, "%.1fM", bytes / (1024.0 * 1024.0))
+    }
+}
+
+private fun statusLabelOf(status: String): String = statuses[status] ?: status
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalComposeUiApi::class)
 @Composable
-internal fun AsyncTaskCards(vm: AgentViewModel, target: TukaTarget, sid: String, labels: MutableMap<String, String>, showShots: (List<ViewerImage>) -> Unit) {
+internal fun AsyncTaskCards(
+    vm: AgentViewModel,
+    target: TukaTarget,
+    sid: String,
+    labels: MutableMap<String, String>,
+    showShots: (List<ViewerImage>) -> Unit,
+    requestedTaskId: String? = null,
+    onConsumeRequestedTask: () -> Unit = {},
+) {
     var rows by remember { mutableStateOf(emptyList<AsyncTaskView>()) }
-    var open by remember { mutableStateOf("") }
-    var more by remember { mutableStateOf(false) }
+    var sheetOpen by remember { mutableStateOf(false) }
+    var selectedId by remember { mutableStateOf("") }
     var stderr by remember { mutableStateOf(false) }
-    var shots by remember { mutableStateOf(emptyList<ViewerImage>()) }
-    var text by remember { mutableStateOf("") }
-    var error by remember { mutableStateOf("") }
+    var detail by remember(selectedId, sheetOpen) { mutableStateOf<AsyncTaskView?>(null) }
+    var shots by remember(selectedId, stderr, sheetOpen) { mutableStateOf(emptyList<ViewerImage>()) }
+    var text by remember(selectedId, stderr, sheetOpen) { mutableStateOf("") }
+    var loadingOutput by remember(selectedId, stderr, sheetOpen) { mutableStateOf(sheetOpen) }
+    var outputError by remember(selectedId, stderr, sheetOpen) { mutableStateOf(false) }
     var visible by remember { mutableStateOf(false) }
-    val scope = rememberCoroutineScope()
+    var refreshNonce by remember { mutableStateOf(0) }
     val updates by vm.asyncUpdates.collectAsStateWithLifecycle()
+
     LifecycleStartEffect(Unit) {
         visible = true
         onStopOrDispose { visible = false }
     }
-    LaunchedEffect(visible, updates) {
+
+    LaunchedEffect(requestedTaskId) {
+        val targetId = requestedTaskId?.trim().orEmpty()
+        if (targetId.isNotEmpty()) {
+            selectedId = targetId
+            stderr = false
+            sheetOpen = true
+            refreshNonce += 1
+            onConsumeRequestedTask()
+        }
+    }
+
+    LaunchedEffect(visible, updates, refreshNonce) {
         while (visible && isActive) {
             val result = runCatching { vm.readTasks(target, sid) }.getOrNull()
             if (result != null && isActive) {
-                rows = result.filter { it.sessionId == sid && it.tool == "shell" }.map { task ->
+                val merged = result.filter { it.sessionId == sid && it.tool == "shell" }.map { task ->
                     val old = rows.find { it.taskId == task.taskId }
-                    if (old != null && (old.revision > task.revision || (old.finishedAt != null && task.finishedAt == null))) old else task
+                    if (old != null && (old.revision > task.revision || (old.finishedAt != null && task.finishedAt == null))) {
+                        old
+                    } else {
+                        task
+                    }
                 }
+                rows = sortBackgroundTasks(merged)
                 labels.keys.retainAll(rows.map { it.taskId }.toSet())
-                for (row in rows) labels[row.taskId] = statuses[row.status] ?: row.status
+                for (row in rows) labels[row.taskId] = statusLabelOf(row.status)
             }
             delay(15_000)
         }
     }
-    val selected = rows.find { it.taskId == open }
-    val showing = selected != null && (more || selected.finishedAt == null)
-    LaunchedEffect(visible, open, stderr, selected?.finishedAt, showing) {
-        text = ""
-        shots = emptyList()
-        if (!visible || !showing) return@LaunchedEffect
-        val id = selected.taskId
+
+    val active = remember(rows) { rows.filter { it.finishedAt == null } }
+    val selected = remember(rows, sid, selectedId, detail) {
+        resolveShellTask(rows, sid, selectedId, detail)
+    }
+    val sheetRows = remember(rows, selected) {
+        when {
+            selected == null -> rows
+            rows.none { it.taskId == selected.taskId } -> listOf(selected) + rows
+            else -> rows.map { if (it.taskId == selected.taskId) selected else it }
+        }
+    }
+
+    // Read by the requested ID even before the list arrives or when it no longer contains the task.
+    val listed = rows.find { it.taskId == selectedId }
+    LaunchedEffect(visible, sheetOpen, selectedId, stderr, listed != null, listed?.finishedAt) {
+        if (!visible || !sheetOpen || selectedId.isBlank()) {
+            loadingOutput = false
+            return@LaunchedEffect
+        }
+        val id = selectedId
         val readStderr = stderr
         var cursor: Long? = null
         var tail = ""
-        val signals = if (selected.finishedAt != null) kotlinx.coroutines.flow.flowOf(Unit)
-            else vm.asyncOutput.tailSignals(sid, id, readStderr)
-        signals.collect {
+        loadingOutput = true
+        val signals = if (selected?.finishedAt != null) {
+            flowOf(Unit)
+        } else {
+            vm.asyncOutput.tailSignals(sid, id, readStderr)
+        }
+        signals.first {
             val chunk = runCatching {
                 val data = vm.readTaskTail(target, sid, id, readStderr, cursor)
-                check(data.task.taskId == id && data.task.sessionId == sid)
+                check(data.task.taskId == id && data.task.sessionId == sid && data.task.tool == "shell")
                 // A burst may have produced a single SSE frame. Catch up once
                 // instead of waiting for another frame that might never arrive.
                 if (cursor != null && data.next < data.totalBytes && data.next > data.from) {
                     vm.readTaskTail(target, sid, id, readStderr, data.resumeCursor)
                         .let { last ->
-                            if (last.from == data.next && !last.gap) last.copy(from = data.from, gap = data.gap, text = data.text + last.text)
-                            else last
+                            check(last.task.taskId == id && last.task.sessionId == sid && last.task.tool == "shell")
+                            if (last.from == data.next && !last.gap) {
+                                last.copy(from = data.from, gap = data.gap, text = data.text + last.text)
+                            } else {
+                                last
+                            }
                         }
-                } else data
+                } else {
+                    data
+                }
             }.getOrNull()
-            if (!isActive || id != open || stderr != readStderr) return@collect
+            if (!isActive || id != selectedId || stderr != readStderr) return@first true
+            loadingOutput = false
             if (chunk == null) {
+                outputError = true
                 text = "读取失败或输出已过期"
                 shots = emptyList()
-            } else if (chunk.task.taskId == id && chunk.task.sessionId == sid) {
+            } else {
+                detail = chunk.task
+                outputError = false
                 if (chunk.gap || cursor != chunk.from) tail = if (chunk.from > 0) "…\n" else ""
                 tail = (tail + chunk.text).takeLast(8192).dropWhile { it.isLowSurrogate() }
-                text = tail.ifBlank { chunk.result?.summary ?: "暂无输出" }
+                text = tail.ifBlank { chunk.result?.summary.orEmpty() }
                 shots = chunk.gallery()
                 cursor = chunk.resumeCursor
             }
+            // Terminal tasks need one read. Don't poll a missing historical link forever.
+            selected?.finishedAt != null || chunk?.task?.finishedAt != null ||
+                (chunk == null && listed == null && detail == null)
         }
     }
-    if (rows.isEmpty()) return
-    val active = rows.filter { it.finishedAt == null }
-    Column(Modifier.fillMaxWidth().heightIn(max = 200.dp).verticalScroll(rememberScrollState()).padding(horizontal = 12.dp)) {
-        Text("后台任务 · ${active.size} 进行中 / ${rows.size} 条 ${if (more) "▴" else "▾"}",
-            Modifier.clickable { more = !more }.padding(vertical = 6.dp), style = MaterialTheme.typography.labelMedium)
-        if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
-        for (task in if (more) rows else active) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                val matches = if (task.matches.isEmpty()) "" else " · 命中 ${task.matches.size}"
-                Text("${task.tool} · ${task.taskId.take(6)} · ${statuses[task.status] ?: task.status}$matches ${task.action}",
-                    Modifier.weight(1f).clickable { open = if (open == task.taskId) "" else task.taskId; stderr = false }.padding(vertical = 8.dp),
-                    style = MaterialTheme.typography.bodySmall, maxLines = 2)
-                if (task.finishedAt == null) TextButton(
-                    modifier = Modifier.testTag("stop-task-${task.taskId}"), enabled = task.status != "cancelling",
-                    onClick = { scope.launch {
-                        error = ""
-                        runCatching { vm.stopTask(target, sid, task.taskId) }.onFailure { error = "停止失败，请重试" }
-                    } },
-                ) { Text("停止") }
+
+    // 输入框上方仅在有运行中任务时显示一行紧凑状态条，全部完成后自动收起。
+    if (active.isNotEmpty()) {
+        val bannerShape = RoundedCornerShape(12.dp)
+        val preview = remember(active) {
+            if (active.size == 1) compactTaskCommandPreview(active.first(), maxChars = 48) else ""
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = PageHorizontalPadding, vertical = SpacingXs)
+                .clip(bannerShape)
+                .background(PrimaryContainer.copy(alpha = 0.38f))
+                .border(1.dp, Primary.copy(alpha = 0.22f), bannerShape)
+                .semantics { testTagsAsResourceId = true }
+                .testTag("agent.asyncTasks.banner")
+                .clickable {
+                    selectedId = active.first().taskId
+                    stderr = false
+                    sheetOpen = true
+                }
+                .padding(horizontal = SpacingMd, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(SpacingSm),
+        ) {
+            LoadingSpinner(
+                modifier = Modifier.size(14.dp),
+                color = Primary,
+                strokeWidth = 1.8.dp,
+            )
+            Text(
+                text = if (active.size == 1) "后台任务进行中" else "${active.size} 个后台任务进行中",
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                color = Primary,
+                maxLines = 1,
+            )
+            if (preview.isNotEmpty()) {
+                Text(
+                    text = preview,
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                    color = TextMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+            } else {
+                Spacer(modifier = Modifier.weight(1f))
             }
-            if (task.taskId == open) {
-                if (task.tool == "shell") TextButton(onClick = { stderr = !stderr }) { Text(if (stderr) "查看 stdout" else "查看 stderr") }
-                task.usage?.let { Text("用量 ${it.totalTokens} tokens · 输入 ${it.inputTokens} / 输出 ${it.outputTokens}", style = MaterialTheme.typography.bodySmall) }
-                if (shots.isNotEmpty()) TextButton(onClick = { showShots(shots) }) { Text("查看截图（${shots.size}）") }
-                Text(text, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = "查看",
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                    color = Primary,
+                )
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                    contentDescription = "查看后台任务",
+                    tint = Primary,
+                    modifier = Modifier.size(16.dp),
+                )
             }
         }
     }
+
+    if (sheetOpen) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        var contentHeightPx by remember { mutableIntStateOf(0) }
+        SyncExpandedBottomSheetOnHeightChange(
+            sheetState = sheetState,
+            contentHeightPx = contentHeightPx,
+            onUnexpectedHidden = { sheetOpen = false },
+        )
+        ModalBottomSheet(
+            onDismissRequest = { sheetOpen = false },
+            sheetState = sheetState,
+            containerColor = Card,
+            dragHandle = { BottomSheetDefaults.DragHandle(color = Border) },
+            contentWindowInsets = { WindowInsets(0, 0, 0, 0) },
+        ) {
+            Box(modifier = Modifier.fillMaxWidth().onSizeChanged { contentHeightPx = it.height }) {
+                AsyncTaskDetailSheetContent(
+                    rows = sheetRows,
+                    activeCount = sheetRows.count { it.finishedAt == null },
+                    selected = selected,
+                    stderr = stderr,
+                    outputText = text,
+                    loadingOutput = loadingOutput,
+                    outputError = outputError,
+                    shots = shots,
+                    onSelectTask = { taskId ->
+                        if (selectedId != taskId) {
+                            selectedId = taskId
+                            stderr = false
+                        }
+                    },
+                    onSelectStream = { useStderr ->
+                        if (stderr != useStderr) {
+                            stderr = useStderr
+                        }
+                    },
+                    onShowShots = showShots,
+                    onClose = { sheetOpen = false },
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalComposeUiApi::class)
+@Composable
+private fun AsyncTaskDetailSheetContent(
+    rows: List<AsyncTaskView>,
+    activeCount: Int,
+    selected: AsyncTaskView?,
+    stderr: Boolean,
+    outputText: String,
+    loadingOutput: Boolean,
+    outputError: Boolean,
+    shots: List<ViewerImage>,
+    onSelectTask: (String) -> Unit,
+    onSelectStream: (Boolean) -> Unit,
+    onShowShots: (List<ViewerImage>) -> Unit,
+    onClose: () -> Unit,
+) {
+    val isDark = LocalStockColors.current.isDark
+    val clipboard = LocalClipboardManager.current
+    var copied by remember(selected?.taskId, stderr) { mutableStateOf(false) }
+    var copyTick by remember { mutableStateOf(0) }
+    LaunchedEffect(copyTick) {
+        if (copyTick > 0) {
+            delay(1_800)
+            copied = false
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .padding(horizontal = PageHorizontalPadding)
+            .padding(bottom = 16.dp)
+            .semantics { testTagsAsResourceId = true }
+            .testTag("agent.asyncTasks.sheet"),
+        verticalArrangement = Arrangement.spacedBy(SpacingMd),
+    ) {
+        // 顶部标题栏
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(SpacingSm),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(30.dp)
+                    .clip(RoundedCornerShape(SmallCornerRadius))
+                    .background(PrimaryContainer),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Terminal,
+                    contentDescription = null,
+                    tint = Primary,
+                    modifier = Modifier.size(17.dp),
+                )
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "后台任务",
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = TextPrimary,
+                )
+                Text(
+                    text = when {
+                        rows.isEmpty() -> "当前会话暂无后台任务"
+                        activeCount > 0 -> "$activeCount 个运行中 · 共 ${rows.size} 条"
+                        else -> "共 ${rows.size} 条（均已结束）"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextSubtle,
+                )
+            }
+            IconButton(
+                onClick = onClose,
+                modifier = Modifier.size(36.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Close,
+                    contentDescription = "关闭后台任务",
+                    tint = TextSubtle,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+        }
+
+        if (selected == null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(CardVariant.copy(alpha = 0.5f))
+                    .padding(vertical = 28.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = if (loadingOutput) "正在读取后台任务…" else "未找到对应的后台任务或输出已过期",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextSubtle,
+                )
+            }
+            return@Column
+        }
+
+        // 多任务切换条
+        if (rows.size > 1) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(SpacingSm),
+            ) {
+                rows.forEach { task ->
+                    val isSelected = task.taskId == selected.taskId
+                    val chipShape = RoundedCornerShape(10.dp)
+                    val dotColor = taskStatusTint(task.status)
+                    val title = compactTaskCommandPreview(task, maxChars = 22).ifBlank { "#${task.taskId.take(6)}" }
+                    Row(
+                        modifier = Modifier
+                            .clip(chipShape)
+                            .background(if (isSelected) PrimaryContainer.copy(alpha = 0.55f) else CardVariant.copy(alpha = 0.7f))
+                            .border(
+                                width = 1.dp,
+                                color = if (isSelected) Primary.copy(alpha = 0.5f) else Border,
+                                shape = chipShape,
+                            )
+                            .clickable { onSelectTask(task.taskId) }
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(dotColor),
+                        )
+                        Text(
+                            text = title,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                            ),
+                            color = if (isSelected) TextPrimary else TextMuted,
+                            maxLines = 1,
+                        )
+                        Text(
+                            text = statusLabelOf(task.status),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (isSelected) Primary else TextSubtle,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+        }
+
+        // 任务元信息与命令卡片
+        val infoShape = RoundedCornerShape(12.dp)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(infoShape)
+                .background(CardVariant.copy(alpha = 0.55f))
+                .border(1.dp, Border, infoShape)
+                .padding(SpacingMd),
+            verticalArrangement = Arrangement.spacedBy(SpacingSm),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                TaskStatusBadge(status = selected.status, running = selected.finishedAt == null)
+                Text(
+                    text = "#${selected.taskId.take(6)}",
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                    color = TextSubtle,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(Card)
+                        .border(1.dp, Border, RoundedCornerShape(6.dp))
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                )
+                selected.exitCode?.let { code ->
+                    val ok = code == 0
+                    Text(
+                        text = "exit $code",
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                        color = if (ok) Success else Danger,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (ok) SuccessBg else DangerBg)
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                }
+                if (selected.matches.isNotEmpty()) {
+                    Text(
+                        text = "命中 ${selected.matches.size}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Primary,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(PrimaryContainer.copy(alpha = 0.5f))
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                }
+            }
+
+            val displayCmd = selected.command.trim().ifEmpty { selected.action.trim() }
+            if (displayCmd.isNotEmpty()) {
+                SelectionContainer {
+                    Text(
+                        text = if (selected.command.isNotBlank()) "$ $displayCmd" else displayCmd,
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontFamily = FontFamily.Monospace,
+                            lineHeight = 18.sp,
+                        ),
+                        color = TextPrimary,
+                        maxLines = 4,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            if (selected.workingDirectory.isNotBlank()) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.FolderOpen,
+                        contentDescription = null,
+                        tint = TextSubtle,
+                        modifier = Modifier.size(13.dp),
+                    )
+                    Text(
+                        text = selected.workingDirectory,
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                        color = TextSubtle,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            selected.usage?.let { usage ->
+                Text(
+                    text = "用量 ${usage.totalTokens} tokens · 输入 ${usage.inputTokens} / 输出 ${usage.outputTokens}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextSubtle,
+                )
+            }
+
+            if (shots.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(SmallCornerRadius))
+                        .background(PrimaryContainer.copy(alpha = 0.5f))
+                        .clickable { onShowShots(shots) }
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Image,
+                        contentDescription = null,
+                        tint = Primary,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Text(
+                        text = "查看截图（${shots.size}）",
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                        color = Primary,
+                    )
+                }
+            }
+        }
+
+        // stdout / stderr 分段切换 + 复制输出
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(CardVariant)
+                    .padding(3.dp),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                StreamSegmentTab(
+                    label = "stdout",
+                    bytes = selected.stdoutBytes,
+                    selected = !stderr,
+                    testTag = "agent.asyncTasks.stream.stdout",
+                    onClick = { onSelectStream(false) },
+                )
+                StreamSegmentTab(
+                    label = "stderr",
+                    bytes = selected.stderrBytes,
+                    selected = stderr,
+                    highlightDot = selected.stderrBytes > 0 && !stderr,
+                    testTag = "agent.asyncTasks.stream.stderr",
+                    onClick = { onSelectStream(true) },
+                )
+            }
+
+            val canCopy = outputText.isNotBlank() && !outputError && !loadingOutput
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(SmallCornerRadius))
+                    .clickable(enabled = canCopy) {
+                        clipboard.setText(AnnotatedString(outputText))
+                        copied = true
+                        copyTick += 1
+                    }
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Icon(
+                    imageVector = if (copied) Icons.Default.Check else Icons.Default.ContentCopy,
+                    contentDescription = "复制输出",
+                    tint = when {
+                        copied -> Success
+                        canCopy -> TextMuted
+                        else -> TextSubtle.copy(alpha = 0.45f)
+                    },
+                    modifier = Modifier.size(14.dp),
+                )
+                Text(
+                    text = if (copied) "已复制" else "复制",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = when {
+                        copied -> Success
+                        canCopy -> TextMuted
+                        else -> TextSubtle.copy(alpha = 0.45f)
+                    },
+                )
+            }
+        }
+
+        // 终端输出区域
+        val outputScroll = rememberScrollState()
+        LaunchedEffect(outputText, selected.taskId, stderr) {
+            if (outputText.isNotEmpty() && outputScroll.maxValue > 0) {
+                outputScroll.scrollTo(outputScroll.maxValue)
+            }
+        }
+        val terminalBg = if (isDark) TerminalSurfaceDark else TerminalSurfaceLight
+        val terminalShape = RoundedCornerShape(12.dp)
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 140.dp, max = 340.dp)
+                .clip(terminalShape)
+                .background(terminalBg)
+                .border(1.dp, if (isDark) Border else Color.Transparent, terminalShape)
+                .verticalScroll(outputScroll)
+                .padding(SpacingMd)
+                .semantics { testTagsAsResourceId = true }
+                .testTag("agent.asyncTasks.output"),
+        ) {
+            when {
+                loadingOutput && outputText.isEmpty() -> {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(SpacingSm),
+                    ) {
+                        LoadingSpinner(
+                            modifier = Modifier.size(13.dp),
+                            color = TerminalTextMuted,
+                            strokeWidth = 1.6.dp,
+                        )
+                        Text(
+                            text = "正在读取输出…",
+                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                            color = TerminalTextMuted,
+                        )
+                    }
+                }
+                outputText.isBlank() -> {
+                    Text(
+                        text = if (stderr) "暂无 stderr 输出" else "暂无 stdout 输出",
+                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                        color = TerminalTextMuted,
+                    )
+                }
+                else -> {
+                    SelectionContainer {
+                        Text(
+                            text = outputText,
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 12.sp,
+                                lineHeight = 18.sp,
+                            ),
+                            color = if (outputError) Danger else TerminalTextPrimary,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalComposeUiApi::class)
+@Composable
+private fun StreamSegmentTab(
+    label: String,
+    bytes: Long,
+    selected: Boolean,
+    highlightDot: Boolean = false,
+    testTag: String,
+    onClick: () -> Unit,
+) {
+    val sizeText = formatTaskByteCount(bytes)
+    val shape = RoundedCornerShape(8.dp)
+    Row(
+        modifier = Modifier
+            .clip(shape)
+            .background(if (selected) Card else Color.Transparent)
+            .then(if (selected) Modifier.border(0.5.dp, Border, shape) else Modifier)
+            .semantics { testTagsAsResourceId = true }
+            .testTag(testTag)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        if (highlightDot) {
+            Box(
+                modifier = Modifier
+                    .size(6.dp)
+                    .clip(CircleShape)
+                    .background(Danger),
+            )
+        }
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontFamily = FontFamily.Monospace,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            ),
+            color = if (selected) TextPrimary else TextMuted,
+        )
+        if (sizeText.isNotEmpty()) {
+            Text(
+                text = sizeText,
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                color = TextSubtle,
+            )
+        }
+    }
+}
+
+@Composable
+private fun TaskStatusBadge(status: String, running: Boolean) {
+    val (fg, bg) = when (status) {
+        "running", "queued", "reserved" -> Primary to PrimaryContainer.copy(alpha = 0.7f)
+        "succeeded" -> Success to SuccessBg
+        "failed", "timed_out" -> Danger to DangerBg
+        else -> TextMuted to Card
+    }
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(bg)
+            .padding(horizontal = 8.dp, vertical = 3.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        if (running) {
+            LoadingSpinner(
+                modifier = Modifier.size(10.dp),
+                color = fg,
+                strokeWidth = 1.4.dp,
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .size(6.dp)
+                    .clip(CircleShape)
+                    .background(fg),
+            )
+        }
+        Text(
+            text = statusLabelOf(status),
+            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+            color = fg,
+        )
+    }
+}
+
+@Composable
+private fun taskStatusTint(status: String): Color = when (status) {
+    "running", "queued", "reserved" -> Primary
+    "succeeded" -> Success
+    "failed", "timed_out" -> Danger
+    else -> TextSubtle
 }

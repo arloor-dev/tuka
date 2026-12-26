@@ -6,9 +6,11 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -549,6 +551,37 @@ func TestAsyncSubagentWaitPayloadIncludesResultAndShots(t *testing.T) {
 	m.mu.Unlock()
 	if delivered != e.ID {
 		t.Fatalf("await_task did not mark notice delivered: %q", delivered)
+	}
+}
+
+func TestAsyncSubagentKeepsAllScreenshots(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "screenshots")
+	c := &Capture{}
+	c.BindJournal(dir)
+	var paths []string
+	var details []any
+	for i := 1; i <= 64; i++ {
+		path := filepath.Join(dir, fmt.Sprintf("shot-%d.png", i))
+		c.Screenshot("", "", "", i, "shot", path)
+		paths = append(paths, path)
+		details = append(details, map[string]any{"path": path, "step": i})
+	}
+	c.Screenshot("", "", "", 1, "shot", paths[0])
+	slices.Reverse(details)
+	job := &task{record: record{Shots: c.shots, UIResult: map[string]any{
+		"screenshots": paths, "selected_screenshots": []any{paths[0], filepath.Join(dir, "shot-foreign.png")},
+		"screenshot_details": details,
+	}}}
+	result := job.subagentResult()
+	got, _ := result["screenshots"].([]string)
+	records, _ := result["screenshot_details"].([]any)
+	if !slices.Equal(got, paths) || len(records) != len(paths) || !slices.Equal(SelectedScreenshots(result), paths[:1]) {
+		t.Fatalf("lost or reordered evidence: %v", result)
+	}
+	for i, record := range records {
+		if record.(map[string]any)["path"] != paths[i] {
+			t.Fatalf("mismatched screenshot at %d: %v", i, record)
+		}
 	}
 }
 

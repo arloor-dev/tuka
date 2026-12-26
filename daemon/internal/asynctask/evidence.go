@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/arloor/tuka/daemon/internal/contracts"
@@ -19,7 +20,6 @@ type shot struct {
 }
 type evidence struct {
 	dir         string
-	shotSeq     int
 	shots       []shot
 	stepRecords []contracts.SubagentStepRecord
 	usage       *contracts.SubagentUsage
@@ -97,14 +97,7 @@ func (c *Capture) Screenshot(_, _, _ string, step int, action, path string) {
 	if !filepath.IsAbs(path) || filepath.Dir(path) != c.dir || filepath.Clean(path) != path {
 		return
 	}
-	name := filepath.Base(path)
-	if !strings.HasPrefix(name, "shot-") && !strings.HasPrefix(name, "crop-") {
-		return
-	}
-	ext := strings.ToLower(filepath.Ext(name))
-	switch ext {
-	case ".jpg", ".jpeg", ".png", ".webp", ".gif":
-	default:
+	if !screenshotName(filepath.Base(path)) {
 		return
 	}
 	if step > 0 {
@@ -115,11 +108,7 @@ func (c *Capture) Screenshot(_, _, _ string, step int, action, path string) {
 			return
 		}
 	}
-	if len(c.shots) == 32 {
-		c.shots = c.shots[1:]
-	}
 	c.shots = append(c.shots, shot{Path: path})
-	c.shotSeq++
 }
 
 // Journal callbacks carry cumulative snapshots, not deltas. Late callbacks
@@ -139,6 +128,33 @@ func (c *Capture) Compaction(info contracts.SubagentCompaction) {
 	cp := info
 	c.compaction = &cp
 	c.dirty = true
+}
+
+func screenshotName(name string) bool {
+	if !strings.HasPrefix(name, "shot-") && !strings.HasPrefix(name, "crop-") {
+		return false
+	}
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".jpg", ".jpeg", ".png", ".webp", ".gif":
+		return true
+	}
+	return false
+}
+
+// SelectedScreenshots resolves a child selection only against the same result's captures.
+func SelectedScreenshots(result map[string]any) []string {
+	paths := stringsOf(result["selected_screenshots"])
+	if len(paths) == 0 {
+		return nil
+	}
+	shots := stringsOf(result["screenshots"])
+	var selected []string
+	for _, path := range paths {
+		if filepath.IsAbs(path) && filepath.Clean(path) == path && screenshotName(filepath.Base(path)) && slices.Contains(shots, path) {
+			selected = append(selected, path)
+		}
+	}
+	return selected
 }
 
 // Restore only captured images in redacted summaries, including persisted
@@ -162,8 +178,10 @@ func (t *task) addScreenshots(result map[string]any) {
 		result["summary"] = summary
 	}
 
-	// UIResult retains the full run. Match only the latest 32 captured paths
-	// and preserve their order even when the journal contains earlier shots.
+	if selected := SelectedScreenshots(t.UIResult); len(selected) != 0 {
+		result["selected_screenshots"] = selected
+	}
+	// Preserve capture order even if the journal records arrive out of order.
 	records, _ := t.UIResult["screenshot_details"].([]any)
 	byPath := make(map[string]any, len(records))
 	for _, record := range records {

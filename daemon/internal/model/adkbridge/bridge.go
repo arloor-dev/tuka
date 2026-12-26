@@ -74,6 +74,8 @@ type Bridge struct {
 	// AfterCompaction refreshes the assembled request after a foreground
 	// summary commits, before consuming steering and measuring the new prefix.
 	AfterCompaction func(agent.InvocationContext, *model.LLMRequest) error
+	// AttachScreenshots appends transient images for newly delivered results.
+	AttachScreenshots func(agent.Context, *model.LLMRequest, []string)
 	// Observer, when set, receives one notification per completed
 	// GenerateContent call for observability. Nil disables reporting.
 	Observer CallObserver
@@ -337,10 +339,12 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 			delivered, _ = b.Steering.ConsumeForInvocation(sess.UserID(), sess.ID(), ic.InvocationID(), "main")
 			hitl.InjectSteeringIntoRequest(request, delivered)
 		}
+		sentContents := request.Contents
 		if compactResult.Compacted || !slices.Equal(preview, delivered) || async != nil {
+			var actual model.LLMRequest
 			for limit := 8; ; limit /= 2 {
 				batch = async.Peek(ic, limit)
-				actual := *request
+				actual = *request
 				if batch.Content != nil {
 					actual.Contents = append(slices.Clone(request.Contents), batch.Content)
 				}
@@ -358,6 +362,20 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 				}
 				if batch.Content == nil || currentLimit <= 0 || int64(estimate.PromptTokens()) <= currentLimit {
 					break
+				}
+			}
+			// Size the text first so optional screenshots never displace a result.
+			sentContents = actual.Contents
+			if len(batch.SelectedScreenshots) > 0 && b.AttachScreenshots != nil && (budget == nil || !budget.TextOnly) {
+				b.AttachScreenshots(agent.NewContext(ic), &actual, batch.SelectedScreenshots)
+				withImages, candidate, err := b.prepare(ctx, &actual)
+				var measured contextusage.Estimate
+				if err == nil && b.ContextEstimator != nil {
+					measured, err = b.measure(ctx, candidate)
+				}
+				if err == nil && (currentLimit <= 0 || int64(measured.PromptTokens()) <= currentLimit) {
+					sentContents = actual.Contents
+					normalized, canonical, estimate = withImages, candidate, measured
 				}
 			}
 		}
@@ -429,6 +447,9 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 			yield(nil, err)
 			return
 		}
+		// Peek won't reissue a persisted notice. A text-only retry must retain
+		// its content even when the rejected image came from another tool.
+		request.Contents = sentContents
 		canonical.RequestTimeout = b.RequestTimeout
 		canonical.PromptCacheKey = promptCacheKey(ctx, canonical.Model)
 		// Standalone calls (e.g. title generation) have no ADK session. Allocate

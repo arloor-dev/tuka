@@ -203,6 +203,19 @@ impl ToolCallItem {
         extract_receipt_task_id(result)
     }
 
+    // A terminal subagent projection replaces the receipt but keeps its identity.
+    // Only navigation should use this ID. Badges and polling require a live receipt.
+    fn background_task_link_id(&self) -> Option<&str> {
+        self.background_task_id().or_else(|| {
+            let result = self.result.as_ref()?;
+            if self.is_subagent() && result["background"] == true && result["completed"] == true {
+                result["task_id"].as_str().filter(|id| !id.is_empty())
+            } else {
+                None
+            }
+        })
+    }
+
     pub fn active_background_subagent_task_id(&self) -> Option<&str> {
         self.is_subagent()
             .then(|| self.background_task_id())
@@ -577,6 +590,29 @@ impl SessionViewModel {
             .iter()
             .flat_map(|turn| &turn.tool_calls)
             .find(|call| call.invocation_id == invocation_id && call.call_id == call_id)
+    }
+
+    pub fn tool_call_by_background_task_id(&self, task_id: &str) -> Option<&ToolCallItem> {
+        if task_id.is_empty() {
+            return None;
+        }
+        self.turns
+            .iter()
+            .rev()
+            .flat_map(|turn| turn.tool_calls.iter().rev())
+            .find(|call| call.background_task_link_id() == Some(task_id))
+    }
+
+    pub fn background_task_tool_names(&self) -> HashMap<String, String> {
+        let mut map = HashMap::new();
+        for turn in &self.turns {
+            for call in &turn.tool_calls {
+                if let Some(tid) = call.background_task_link_id() {
+                    map.insert(tid.to_string(), call.name.clone());
+                }
+            }
+        }
+        map
     }
 
     pub fn revision(&self) -> u64 {
@@ -2412,6 +2448,15 @@ mod tests {
         let tc = vm.tool_call("inv1", "c1").unwrap();
         assert_eq!(tc.active_background_subagent_task_id(), Some("t-sub"));
         assert_eq!(tc.active_background_subagent_status(), Some("running"));
+        assert_eq!(
+            vm.tool_call_by_background_task_id("t-sub")
+                .map(|c| c.name.as_str()),
+            Some("browser_agent")
+        );
+        assert_eq!(
+            vm.background_task_tool_names().get("t-sub").map(String::as_str),
+            Some("browser_agent")
+        );
 
         // Shell background badge updater must never downgrade subagents.
         let async_view: crate::api::types::AsyncTaskView = serde_json::from_value(json!({
@@ -2491,6 +2536,15 @@ mod tests {
         }));
         assert!(vm.active_subagent_ids().is_empty());
         let final_tc = vm.tool_call("inv1", "c1").unwrap();
+        assert_eq!(
+            vm.tool_call_by_background_task_id("t-sub")
+                .map(|tc| (tc.invocation_id.as_str(), tc.call_id.as_str())),
+            Some(("inv1", "c1"))
+        );
+        assert_eq!(
+            vm.background_task_tool_names().get("t-sub").map(String::as_str),
+            Some("browser_agent")
+        );
         assert_eq!(final_tc.active_background_subagent_task_id(), None);
         assert_eq!(
             final_tc.result.as_ref().unwrap()["summary"],
@@ -2514,6 +2568,8 @@ mod tests {
             "task_id": "t-sub", "background": true, "completed": true, "status": "expired"
         }));
         expired.apply_event(&expired_result);
+        assert!(expired.tool_call_by_background_task_id("t-sub").is_some());
+        assert!(expired.active_subagent_ids().is_empty());
         expired.merge_subagent_task_updates_from(&loading);
         assert!(expired.tool_call("inv1", "c1").unwrap().is_expired_subagent());
 

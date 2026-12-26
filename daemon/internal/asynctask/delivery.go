@@ -187,9 +187,19 @@ func (t *task) retain(keep map[string]bool) {
 }
 
 type Batch struct {
+	SelectedScreenshots       []string
 	Content                   *genai.Content
 	ids, ack, tasks, reminded []string
 	mark, remindedInput       string
+}
+
+// Both await_task results already in history and newly appended notices
+// become eligible for vision on the request that acknowledges completion.
+func (b *Batch) acknowledge(t *task, n Notice) {
+	b.ack = append(b.ack, n.ID)
+	if n.Kind == "terminal" && !t.Expired {
+		b.SelectedScreenshots = append(b.SelectedScreenshots, SelectedScreenshots(t.UIResult)...)
+	}
 }
 
 func (b Batch) Mark(meta map[string]any) map[string]any {
@@ -233,7 +243,7 @@ func (r *Run) Peek(ic agent.InvocationContext, limit int) Batch {
 				continue
 			}
 			if n.Delivery != "" && (b.mark == "" || r.history.visible[n.Delivery]) {
-				b.ack = append(b.ack, n.ID)
+				b.acknowledge(t, n)
 				compactionSnapshot = false
 				continue
 			}
@@ -258,7 +268,7 @@ func (r *Run) Peek(ic agent.InvocationContext, limit int) Batch {
 		}
 		for _, n := range pending {
 			b.ids = append(b.ids, n.ID)
-			b.ack = append(b.ack, n.ID)
+			b.acknowledge(t, n)
 		}
 	}
 	if len(rows) > 0 {

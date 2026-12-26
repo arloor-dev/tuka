@@ -43,6 +43,7 @@ type View struct {
 	Action           string                   `json:"action,omitempty"`
 	Command          string                   `json:"command,omitempty"`
 	WorkingDirectory string                   `json:"workingDirectory,omitempty"`
+	TimeoutSeconds   int                      `json:"timeoutSeconds,omitempty"`
 	Step             int                      `json:"step,omitempty"`
 	Exit             *int                     `json:"exitCode,omitempty"`
 	Summary          string                   `json:"summary,omitempty"`
@@ -84,8 +85,7 @@ type record struct {
 }
 type task struct {
 	logBytes      [2]int64 // rebuilt from disk on recovery
-	shotSeq       int
-	waitingInline bool // original caller has not taken its result yet
+	waitingInline bool     // original caller has not taken its result yet
 	record
 	err     error
 	capture *Capture

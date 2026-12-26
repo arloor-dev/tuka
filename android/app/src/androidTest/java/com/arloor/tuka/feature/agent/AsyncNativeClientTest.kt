@@ -34,15 +34,12 @@ class AsyncNativeClientTest {
         val vm = AgentViewModel(store, AgentRepository(OkHttpClient(), json, store), AgentStreamKeepAlive(ctx), json, AppPreferences(ctx))
         fun waitText(text: String) { rule.waitUntil(25_000) { rule.onAllNodesWithText(text, substring = true).fetchSemanticsNodes().isNotEmpty() } }
         try {
-            rule.setContent { TukaTheme { AsyncTaskCards(vm, target, "chat", remember { mutableStateMapOf() }) {} } }
-            waitText("shell ·")
-            rule.onNodeWithText("shell ·", substring = true).performClick()
+            rule.setContent { TukaTheme { AsyncTaskCards(vm, target, "chat", remember { mutableStateMapOf() }, {}) } }
+            waitText("后台任务进行中")
+            rule.onNodeWithTag("agent.asyncTasks.banner").performClick()
             waitText("READY-native")
-            rule.onNodeWithText("查看 stderr").performClick()
+            rule.onNodeWithTag("agent.asyncTasks.stream.stderr").performClick()
             waitText("fixture-stderr")
-            rule.onNodeWithText("后台任务 ·", substring = true).performClick()
-            rule.onNodeWithText("停止").performClick()
-            waitText("已取消")
             rule.onNodeWithText("停止").assertDoesNotExist()
         } finally { vm.viewModelScope.cancel(); store.deleteTarget(target.id) }
     }

@@ -24,31 +24,40 @@ import (
 
 const DefaultSyncWait = 30 * time.Second
 
+type inlineShellKey struct {
+	Owner        Owner
+	InvocationID string
+	CallID       string
+}
+
 type Manager struct {
-	Logger         *slog.Logger
-	SyncWait       time.Duration
-	LogRoot        string
-	OnSubagentTask func(user string, payload map[string]any)
-	mu             sync.Mutex
-	db             *sql.DB
-	sessions       session.Service
-	tasks          map[string]*task
-	signals        map[Owner]chan struct{}
-	diskBytes      atomic.Int64
-	publish        func(string, string, View)
-	frozen, ready  bool
-	jobs           sync.WaitGroup
+	Logger              *slog.Logger
+	SyncWait            time.Duration
+	LogRoot             string
+	OnSubagentTask      func(user string, payload map[string]any)
+	OnInlineShellOutput func(user string, v View)
+	mu                  sync.Mutex
+	db                  *sql.DB
+	sessions            session.Service
+	tasks               map[string]*task
+	inlineShells        map[inlineShellKey]*task
+	signals             map[Owner]chan struct{}
+	diskBytes           atomic.Int64
+	publish             func(string, string, View)
+	frozen, ready       bool
+	jobs                sync.WaitGroup
 }
 
 func New(db *sql.DB, sessions session.Service, publish func(string, string, View)) *Manager {
 	return &Manager{
-		Logger:   slog.Default(),
-		SyncWait: DefaultSyncWait,
-		db:       db,
-		sessions: sessions,
-		tasks:    map[string]*task{},
-		signals:  map[Owner]chan struct{}{},
-		publish:  publish,
+		Logger:       slog.Default(),
+		SyncWait:     DefaultSyncWait,
+		db:           db,
+		sessions:     sessions,
+		tasks:        map[string]*task{},
+		inlineShells: map[inlineShellKey]*task{},
+		signals:      map[Owner]chan struct{}{},
+		publish:      publish,
 	}
 }
 
@@ -82,6 +91,44 @@ func (m *Manager) signal(o Owner) chan struct{} {
 	}
 	return m.signals[o]
 }
+func inlineKey(t *task) inlineShellKey {
+	return inlineShellKey{
+		Owner:        t.Owner,
+		InvocationID: t.InvocationID,
+		CallID:       t.CallID,
+	}
+}
+
+func (m *Manager) registerInlineShellLocked(t *task) {
+	if t.Tool != "shell" || t.InvocationID == "" || t.CallID == "" {
+		return
+	}
+	if m.inlineShells == nil {
+		m.inlineShells = map[inlineShellKey]*task{}
+	}
+	m.inlineShells[inlineKey(t)] = t
+}
+
+func (m *Manager) deleteInlineShellLocked(t *task) {
+	if t.Tool != "shell" || m.inlineShells == nil {
+		return
+	}
+	key := inlineKey(t)
+	if m.inlineShells[key] == t {
+		delete(m.inlineShells, key)
+	}
+}
+
+func (m *Manager) publishInlineShell(t *task) {
+	if m.OnInlineShellOutput == nil || t.Background || t.Tool != "shell" {
+		return
+	}
+	v := t.public()
+	v.Command = ""
+	v.WorkingDirectory = ""
+	m.OnInlineShellOutput(t.Owner.User, v)
+}
+
 func (m *Manager) changed(t *task, event string) {
 	if ch := m.signals[t.Owner]; ch != nil {
 		close(ch)
@@ -138,9 +185,14 @@ func Start(c agent.Context, tool string, input any, opts StartOptions, execute E
 	var shellMeta struct {
 		Command          string `json:"command"`
 		WorkingDirectory string `json:"working_directory"`
+		TimeoutSeconds   *int   `json:"timeout_seconds"`
 	}
 	if tool == "shell" {
 		_ = json.Unmarshal(raw, &shellMeta)
+	}
+	timeoutSeconds := 0
+	if shellMeta.TimeoutSeconds != nil && *shellMeta.TimeoutSeconds > 0 {
+		timeoutSeconds = *shellMeta.TimeoutSeconds
 	}
 	rec := record{
 		View: View{
@@ -153,6 +205,7 @@ func Start(c agent.Context, tool string, input any, opts StartOptions, execute E
 			Status:           "reserved",
 			Command:          clip(shellMeta.Command, 8192),
 			WorkingDirectory: clip(shellMeta.WorkingDirectory, 512),
+			TimeoutSeconds:   timeoutSeconds,
 		},
 		Owner:       r.Owner,
 		Lineage:     FirstInput(c.WithICDelta(nil).Session().Events()),
@@ -226,6 +279,7 @@ func (m *Manager) start(parent context.Context, rec record, immediateBackground 
 		m.tasks[t.ID] = t
 	} else {
 		t.waitingInline = true
+		m.registerInlineShellLocked(t)
 		defer func() {
 			t.waitingInline = false
 			if !t.active() && t.Background {
@@ -303,7 +357,6 @@ func (m *Manager) start(parent context.Context, rec record, immediateBackground 
 		t.Compaction = cloneCompaction(t.capture.compaction)
 		t.Shots = slices.Clone(t.capture.shots)
 		t.ScreenshotCount = len(t.Shots)
-		t.shotSeq = t.capture.shotSeq
 		if t.Status == "queued" && t.capture.started {
 			t.Status = "running"
 		}
@@ -317,6 +370,7 @@ func (m *Manager) start(parent context.Context, rec record, immediateBackground 
 		t.Background = false // the worker must not publish a rejected promotion
 		return nil, err
 	}
+	m.deleteInlineShellLocked(t)
 	m.tasks[t.ID] = t
 	return t.receipt("timeout_30s"), nil
 }
@@ -369,12 +423,11 @@ func (m *Manager) worker(ctx context.Context, t *task, c *Capture, execute Execu
 		if c.compaction != nil {
 			t.Compaction = cloneCompaction(c.compaction)
 		}
-		transition := c.usage != t.Usage || c.shotSeq != t.shotSeq
+		transition := c.usage != t.Usage || len(c.shots) != len(t.Shots)
 		if transition {
 			t.Usage = c.usage
 			t.Shots = slices.Clone(c.shots)
 			t.ScreenshotCount = len(t.Shots)
-			t.shotSeq = c.shotSeq
 		}
 		if t.Status == "queued" && c.started {
 			t.Status = "running"
@@ -399,6 +452,8 @@ func (m *Manager) worker(ctx context.Context, t *task, c *Capture, execute Execu
 				} else if dirty {
 					m.changed(t, "async_task_output_available")
 				}
+			} else if t.Tool == "shell" && (transition || dirty) {
+				m.publishInlineShell(t)
 			}
 			m.mu.Unlock()
 			continue
@@ -439,6 +494,7 @@ func (m *Manager) worker(ctx context.Context, t *task, c *Capture, execute Execu
 			t.notice("terminal")
 			_ = m.commit(t)
 		} else {
+			m.deleteInlineShellLocked(t)
 			t.Notices = nil
 			t.Saved = [2]Buffer{}
 		}
@@ -526,6 +582,129 @@ func (m *Manager) Output(o Owner, id, stream string, cursor *int64, limit int) (
 		return nil, ErrMissing
 	}
 	return t.output(stream, cursor, limit)
+}
+
+// CanObserveInline reports whether an inline shell execution can be observed
+// in memory (even when background promotion is disabled, e.g. in Plan mode).
+func CanObserveInline(c agent.Context) bool {
+	r := Current(c)
+	return r != nil && r.M != nil && r.Allows(c.WithICDelta(nil)) && c.InvocationID() != "" && c.FunctionCallID() != ""
+}
+
+// ObserveInlineShell attaches an in-memory Capture to a synchronous shell call
+// without registering a background task or writing to SQLite.
+func ObserveInlineShell(c agent.Context, input any, execute func(*Capture) (Result, error)) (Result, error) {
+	r := Current(c)
+	if r == nil || r.M == nil || !r.Allows(c.WithICDelta(nil)) || c.InvocationID() == "" || c.FunctionCallID() == "" {
+		return execute(nil)
+	}
+	raw, _ := json.Marshal(input)
+	var shellMeta struct {
+		Command          string `json:"command"`
+		WorkingDirectory string `json:"working_directory"`
+		TimeoutSeconds   *int   `json:"timeout_seconds"`
+	}
+	_ = json.Unmarshal(raw, &shellMeta)
+	timeoutSeconds := 0
+	if shellMeta.TimeoutSeconds != nil && *shellMeta.TimeoutSeconds > 0 {
+		timeoutSeconds = *shellMeta.TimeoutSeconds
+	}
+	m := r.M
+	capture := &Capture{signal: make(chan struct{}, 1), inlineDone: make(chan struct{})}
+	t := &task{
+		record: record{
+			View: View{
+				ID:               uuid.NewString(),
+				SessionID:        r.Owner.Session,
+				InvocationID:     c.InvocationID(),
+				CallID:           c.FunctionCallID(),
+				Tool:             "shell",
+				Started:          time.Now().UnixMilli(),
+				Status:           "queued",
+				Command:          clip(shellMeta.Command, 8192),
+				WorkingDirectory: clip(shellMeta.WorkingDirectory, 512),
+				TimeoutSeconds:   timeoutSeconds,
+			},
+			Owner: r.Owner,
+		},
+		capture: capture,
+	}
+	m.lock("ObserveInlineShell")
+	m.registerInlineShellLocked(t)
+	m.mu.Unlock()
+
+	stopTick := make(chan struct{})
+	tickDone := make(chan struct{})
+	go func() {
+		defer close(tickDone)
+		tick := time.NewTicker(350 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			select {
+			case <-stopTick:
+				return
+			case <-tick.C:
+			case <-capture.signal:
+			}
+			m.lock("ObserveInlineShell.tick")
+			capture.mu.Lock()
+			dirty := capture.dirty
+			capture.dirty = false
+			t.Stdout, t.Stderr = capture.streams[0].Total, capture.streams[1].Total
+			transition := false
+			if t.Status == "queued" && capture.started {
+				t.Status = "running"
+				transition = true
+			}
+			capture.mu.Unlock()
+			if transition || dirty {
+				m.publishInlineShell(t)
+			}
+			m.mu.Unlock()
+		}
+	}()
+
+	res, err := execute(capture)
+	close(stopTick)
+	<-tickDone
+
+	m.lock("ObserveInlineShell.finish")
+	m.deleteInlineShellLocked(t)
+	t.Finished = time.Now().UnixMilli()
+	t.capture = nil
+	m.mu.Unlock()
+	return res, err
+}
+
+// InlineShellOutput reads bounded in-memory stdout/stderr for a currently
+// running foreground shell call. If the call already promoted to a background
+// task, it transparently returns that task's output with promoted=true so the
+// client can hand off to the background task tab.
+func (m *Manager) InlineShellOutput(o Owner, invocationID, callID, stream string, cursor *int64, limit int) (map[string]any, error) {
+	if invocationID == "" || callID == "" {
+		return nil, ErrMissing
+	}
+	m.lock("InlineShellOutput")
+	defer m.mu.Unlock()
+	if t := m.inlineShells[inlineShellKey{Owner: o, InvocationID: invocationID, CallID: callID}]; t != nil {
+		out, err := t.output(stream, cursor, limit)
+		if err != nil {
+			return nil, err
+		}
+		out["promoted"] = false
+		return out, nil
+	}
+	for _, t := range m.tasks {
+		if t.Owner == o && t.Background && t.Tool == "shell" && t.InvocationID == invocationID && t.CallID == callID {
+			out, err := t.output(stream, cursor, limit)
+			if err != nil {
+				return nil, err
+			}
+			out["promoted"] = true
+			return out, nil
+		}
+	}
+	return nil, ErrMissing
 }
 func (m *Manager) Cancel(o Owner, id string) (View, error) {
 	m.lock("Cancel")

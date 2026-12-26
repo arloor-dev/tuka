@@ -36,6 +36,7 @@ type parentVisionCaptureModel struct {
 	calls          int
 	imagesPerCall  []int
 	headersPerCall []string
+	images         [][]byte
 }
 
 func (*parentVisionCaptureModel) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
@@ -57,8 +58,9 @@ func (m *parentVisionCaptureModel) GenerateContent(_ context.Context, req *adkmo
 			}
 			if p.InlineData != nil && len(p.InlineData.Data) > 0 {
 				imgCount++
+				m.images = append(m.images, p.InlineData.Data)
 			}
-			if strings.Contains(p.Text, "[Subagent Screenshot") {
+			if strings.Contains(p.Text, "subagent screenshot source=") {
 				headers = append(headers, p.Text)
 			}
 		}
@@ -95,7 +97,8 @@ func (m *parentVisionCaptureModel) GenerateContent(_ context.Context, req *adkmo
 }
 
 type twoShotBrowserSubagentModel struct {
-	calls int
+	selected bool
+	calls    int
 }
 
 func (*twoShotBrowserSubagentModel) Capabilities() adkmodel.Capabilities {
@@ -104,7 +107,7 @@ func (*twoShotBrowserSubagentModel) Capabilities() adkmodel.Capabilities {
 
 func (*twoShotBrowserSubagentModel) Name() string { return "two-shot-browser-subagent" }
 
-func (m *twoShotBrowserSubagentModel) GenerateContent(_ context.Context, _ *adkmodel.LLMRequest, _ bool) iter.Seq2[*adkmodel.LLMResponse, error] {
+func (m *twoShotBrowserSubagentModel) GenerateContent(_ context.Context, req *adkmodel.LLMRequest, _ bool) iter.Seq2[*adkmodel.LLMResponse, error] {
 	m.calls++
 	call := m.calls
 	return func(yield func(*adkmodel.LLMResponse, error) bool) {
@@ -132,17 +135,30 @@ func (m *twoShotBrowserSubagentModel) GenerateContent(_ context.Context, _ *adkm
 				}}},
 			}, nil)
 		default:
+			summary := "仪表盘见 shot-1.png 和 shot-2.png。"
+			if m.selected {
+				var latest string
+				for _, c := range req.Contents {
+					for _, p := range c.Parts {
+						if fr := p.FunctionResponse; fr != nil && fr.Name == "agent_browser" {
+							latest, _ = fr.Response["screenshot_path"].(string)
+						}
+					}
+				}
+				refs, _ := json.Marshal([]string{latest, "./screenshots/shot-1.png"})
+				summary += "\n<selected_screenshots>" + string(refs) + "</selected_screenshots>"
+			}
 			yield(&adkmodel.LLMResponse{
 				UsageMetadata: &genai.GenerateContentResponseUsageMetadata{PromptTokenCount: 11, CandidatesTokenCount: 3},
-				Content:       genai.NewContentFromText("仪表盘见 shot-1.png 和 shot-2.png。", genai.RoleModel),
+				Content:       genai.NewContentFromText(summary, genai.RoleModel),
 				TurnComplete:  true,
 			}, nil)
 		}
 	}
 }
 
-func TestBrowserSubagentReturnsPathsWithoutAutomaticImages(t *testing.T) {
-	for _, mode := range []string{"sync", "inline", "inline-turn-steer", "async", "async-queued-cancel"} {
+func TestBrowserSubagentScreenshotSelection(t *testing.T) {
+	for _, mode := range []string{"sync", "selected", "inline", "inline-turn-steer", "async", "async-queued-cancel"} {
 		t.Run(mode, func(t *testing.T) { testParentVision(t, mode) })
 	}
 }
@@ -237,6 +253,7 @@ func testParentVision(t *testing.T, mode string) {
 	var progress, screenshots int
 	var tokens int64
 	parentVision := subagentvision.NewImageBroker()
+	parentVision.RunDirs = []string{t.TempDir()}
 	browserTool, err := NewTool(ToolConfig{
 		Steer: steer,
 		OnProgress: func(user, sid, inv, id string, _ int, action string) {
@@ -250,9 +267,9 @@ func testParentVision(t *testing.T, mode string) {
 		ControlRuns:    controls,
 		SessionService: persistent.Sessions,
 		Manager:        m,
-		Model:          &twoShotBrowserSubagentModel{},
+		Model:          &twoShotBrowserSubagentModel{selected: mode == "selected"},
 		Images:         parentVision,
-		RunLogDir:      t.TempDir(),
+		RunLogDir:      parentVision.RunDirs[0],
 	})
 	if err != nil {
 		t.Fatalf("NewTool: %v", err)
@@ -284,7 +301,7 @@ func testParentVision(t *testing.T, mode string) {
 	if mode == "inline-turn-steer" {
 		ctx = hitl.WithTurnInterruptSteer(ctx)
 	}
-	if mode != "sync" {
+	if mode != "sync" && mode != "selected" {
 		tasks := asynctask.New(persistent.DB(), persistent.Sessions, nil)
 		if err := tasks.Recover(ctx); err != nil {
 			t.Fatal(err)
@@ -401,11 +418,27 @@ func testParentVision(t *testing.T, mode string) {
 		t.Fatalf("expected 2 total screenshots, got %v", toolOutput.Screenshots)
 	}
 
-	if !slices.Equal(parentModel.imagesPerCall, []int{0, 0, 0}) {
-		t.Fatalf("parentModel.imagesPerCall = %v, want [0 0 0]", parentModel.imagesPerCall)
+	want := []int{0, 0, 0}
+	if mode == "selected" {
+		want[1] = 2
+		if toolOutput.Summary != "仪表盘见 shot-1.png 和 shot-2.png。" || !slices.Equal(toolOutput.SelectedShots, []string{toolOutput.Screenshots[1], toolOutput.Screenshots[0]}) {
+			t.Fatalf("unexpected selection: %+v", toolOutput)
+		}
+		for i, path := range toolOutput.SelectedShots {
+			expected, err := subagentvision.PrepareImage(path, subagentvision.PrepareOptions{})
+			if err != nil || i >= len(parentModel.images) || !bytes.Equal(expected.Data, parentModel.images[i]) {
+				t.Fatalf("image %d does not match %s: %v", i+1, path, err)
+			}
+		}
+		headers := parentModel.headersPerCall[1]
+		if !strings.Contains(headers, "shot-2.png") || strings.Index(headers, "shot-2.png") >= strings.Index(headers, "shot-1.png") {
+			t.Fatalf("wrong image order: %s", headers)
+		}
+	} else if parentModel.headersPerCall[1] != "" {
+		t.Fatalf("unexpected parent header: %q", parentModel.headersPerCall[1])
 	}
-	if parentModel.headersPerCall[1] != "" {
-		t.Fatalf("unexpected parent header on call 2: %q", parentModel.headersPerCall[1])
+	if !slices.Equal(parentModel.imagesPerCall, want) {
+		t.Fatalf("parentModel.imagesPerCall = %v, want %v", parentModel.imagesPerCall, want)
 	}
 
 	// Persisted parent session history must contain no inline image blobs.

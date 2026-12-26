@@ -63,4 +63,49 @@ class AsyncTaskCardsTest {
         runCurrent()
         assertEquals(0, updates.subscriptionCount.value)
     }
+
+    @Test fun historicalLinkNeverSubstitutesAnotherTasksOutput() {
+        val page = List(64) { AsyncTaskView("new-$it", "chat", "shell", "running", 1) }
+        val target = AsyncTaskView("old", "chat", "shell", "succeeded", 5, finishedAt = 100)
+        assertEquals(null, resolveShellTask(page, "chat", "old", null))
+        assertEquals(null, resolveShellTask(page, "chat", "old", page.first()))
+        assertEquals(null, resolveShellTask(page, "chat", "old", target.copy(sessionId = "other")))
+        assertEquals(null, resolveShellTask(page, "chat", "old", target.copy(tool = "browser_agent")))
+        assertEquals(target, resolveShellTask(page, "chat", "old", target))
+        assertEquals(page[1], resolveShellTask(page, "chat", "new-1", target))
+        val stale = target.copy(status = "running", finishedAt = null, revision = 3)
+        assertEquals(target, resolveShellTask(listOf(stale), "chat", "old", target))
+        assertEquals(target, resolveShellTask(listOf(target), "chat", "old", stale))
+    }
+
+    @Test fun helpersFormatPreviewBytesAndSortActiveFirst() {
+        val finished = AsyncTaskView(
+            taskId = "done-1",
+            sessionId = "chat",
+            tool = "shell",
+            status = "succeeded",
+            revision = 3,
+            startedAt = 200L,
+            finishedAt = 250L,
+            command = "echo   hello\nworld",
+            workingDirectory = "/tmp",
+            exitCode = 0,
+        )
+        val running = AsyncTaskView(
+            taskId = "run-1",
+            sessionId = "chat",
+            tool = "shell",
+            status = "running",
+            revision = 2,
+            startedAt = 100L,
+            command = "for i in 1 2 3; do echo tick; sleep 2; done",
+        )
+        val sorted = sortBackgroundTasks(listOf(finished, running))
+        assertEquals(listOf("run-1", "done-1"), sorted.map { it.taskId })
+        assertEquals("echo hello world", compactTaskCommandPreview(finished, maxChars = 40))
+        assertEquals("for i in 1…", compactTaskCommandPreview(running, maxChars = 11))
+        assertEquals("", formatTaskByteCount(0L))
+        assertEquals("512B", formatTaskByteCount(512L))
+        assertEquals("1.5K", formatTaskByteCount(1536L))
+    }
 }

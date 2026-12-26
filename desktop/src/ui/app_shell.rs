@@ -388,6 +388,7 @@ pub struct TukaApp {
     pending_steers: HashMap<String, Vec<SteerMessage>>,
     message_queue: MessageQueue,
     task_cards: Option<Entity<async_cards::Cards>>,
+    side_task_cards: Option<Entity<async_cards::Cards>>,
     automatic_sessions: HashSet<String>,
     pending_questions: HashMap<String, PendingQuestion>,
     question_drafts: HashMap<String, QuestionDraft>,
@@ -910,6 +911,7 @@ impl TukaApp {
             pending_steers: HashMap::new(),
             message_queue: MessageQueue::default(),
             task_cards: None,
+            side_task_cards: None,
             automatic_sessions: HashSet::new(),
             pending_questions: HashMap::new(),
             question_drafts: HashMap::new(),
@@ -1207,6 +1209,7 @@ impl TukaApp {
         self.window_visible = visible;
         if !visible {
             self.task_cards = None;
+            self.side_task_cards = None;
             self.terminal.detach(cx);
         } else {
             cx.notify();
@@ -1215,6 +1218,7 @@ impl TukaApp {
         if visible {
             self.window_visible_notify.notify_waiters();
             self.repair_subagents(cx);
+            self.sync_inspected_shell_task(cx);
             self.refresh_opencode_usage(UsageRefresh::PageOpen, cx);
             self.refresh_codex_usage(UsageRefresh::PageOpen, cx);
             if std::mem::take(&mut self.hidden_refresh_sessions) {
@@ -3543,9 +3547,11 @@ impl TukaApp {
                         && (this.global_reconnecting || this.projects_generation != this.api.generation()))
                         || evt.event_type == "global_events_lagged";
                     if reconnected {
-                        if let Some(cards) = &this.task_cards {
+                        for cards in this.task_cards.iter().chain(&this.side_task_cards) {
                             cards.update(cx, |cards, cx| cards.refresh(cx));
                         }
+                        this.right_wb.shell_inspector.reconnect();
+                        this.sync_inspected_shell_task(cx);
                         this.repair_subagents(cx);
                     }
                     if evt.event_type == "instance_settings_changed"
@@ -3849,11 +3855,43 @@ impl TukaApp {
                             changed = true;
                         }
                         "async_task_updated" | "async_task_output_available" => {
-                            if evt.payload["sessionId"].as_str() == Some(&this.current_vm.session_id)
-                                && let Some(cards) = &this.task_cards
-                                && let Ok(task) = serde_json::from_value(evt.payload["task"].clone())
-                            {
-                                cards.update(cx, |cards, cx| cards.receive(task, cx));
+                            if let Ok(task) = serde_json::from_value::<crate::api::types::AsyncTaskView>(
+                                evt.payload["task"].clone(),
+                            ) {
+                                if task.tool == "shell" {
+                                    this.promote_shell_tab_to_async(
+                                        &task.session_id,
+                                        &task.invocation_id,
+                                        &task.call_id,
+                                        &task.task_id,
+                                        cx,
+                                    );
+                                }
+                                if evt.payload["sessionId"].as_str() == Some(&task.session_id)
+                                    && let Some(cards) = this.cards_for_session(&task.session_id, cx)
+                                {
+                                    cards.update(cx, |cards, cx| cards.receive(task, cx));
+                                }
+                            }
+                        }
+                        "shell_task_output_available" => {
+                            if let (Some(sid), Some(inv), Some(call)) = (
+                                evt.payload["sessionId"].as_str(),
+                                evt.payload["invocationId"].as_str(),
+                                evt.payload["callId"].as_str(),
+                            ) {
+                                let status = evt.payload["status"].as_str().unwrap_or("running");
+                                let stdout_bytes = evt.payload["stdoutBytes"].as_u64().unwrap_or(0);
+                                let stderr_bytes = evt.payload["stderrBytes"].as_u64().unwrap_or(0);
+                                this.on_inline_shell_output_event(
+                                    sid,
+                                    inv,
+                                    call,
+                                    status,
+                                    stdout_bytes,
+                                    stderr_bytes,
+                                    cx,
+                                );
                             }
                         }
                         "run_started" => {
@@ -5901,6 +5939,8 @@ impl TukaApp {
                                 item.result.clone(),
                             );
                         }
+                        let current_sid = this.current_vm.session_id.clone();
+                        this.sync_promoted_shell_tab_from_vm(&current_sid, cx);
                         if this.current_vm.running != still_running {
                             this.current_vm.running = still_running;
                             changed = true;
@@ -6683,6 +6723,8 @@ impl TukaApp {
                                     }
                                 }
                                 this.current_vm.apply_events(events);
+                                let current_sid = this.current_vm.session_id.clone();
+                                this.sync_promoted_shell_tab_from_vm(&current_sid, cx);
                             }
                             RunStreamMessage::Done => {
                                 this.current_vm.running = false;
@@ -14278,6 +14320,8 @@ impl TukaApp {
         let e7 = entity.clone();
 
         let agent_entity = entity.clone();
+        let shell_entity = entity.clone();
+        let bg_task_entity = entity.clone();
         let (
             latest_steps,
             subagent_live_stats,
@@ -14285,6 +14329,8 @@ impl TukaApp {
             subagent_compaction,
             selected_agent,
         ) = self.collect_subagent_timeline_state(&self.current_vm.session_id);
+        let selected_shell = self.active_shell_call_for(&self.current_vm.session_id, cx);
+        let background_task_tools = self.background_task_tool_map(&self.current_vm.session_id, cx);
         let copy_entity = entity.clone();
         Rc::new(ChatTimelineCallbacks {
             on_stage_terminal: self.stage_callback(cx),
@@ -14293,7 +14339,9 @@ impl TukaApp {
             subagent_live_stats,
             subagent_usage,
             subagent_compaction,
+            background_task_tools,
             selected_agent,
+            selected_shell,
             running: self.current_vm.running,
             steps_mode: self.conversation_steps_mode,
             copied_key: cx
@@ -14308,6 +14356,18 @@ impl TukaApp {
                 agent_entity.update(cx, |app, cx| {
                     let sid = app.current_vm.session_id.clone();
                     app.open_subagent_workbench_tab(sid, inv, call, cx);
+                })
+            }),
+            on_open_shell: Rc::new(move |inv, call, cx| {
+                shell_entity.update(cx, |app, cx| {
+                    let sid = app.current_vm.session_id.clone();
+                    app.open_shell_workbench_tab(sid, inv, call, cx);
+                })
+            }),
+            on_open_background_task: Rc::new(move |task_id, cx| {
+                bg_task_entity.update(cx, |app, cx| {
+                    let sid = app.current_vm.session_id.clone();
+                    app.open_background_task_workbench_tab(sid, task_id, cx);
                 })
             }),
             on_toggle_thinking: Rc::new(move |key, cx| {

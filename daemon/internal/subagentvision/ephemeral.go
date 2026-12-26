@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/arloor/tuka/daemon/internal/asynctask"
 	"github.com/arloor/tuka/daemon/internal/tools"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/model"
@@ -40,6 +41,7 @@ type entry struct {
 // ImageBroker is scoped to one provider. A worker's tool and model RPCs both
 // run on the host, with the worker session and invocation (not the parent's).
 type ImageBroker struct {
+	RunDirs   []string
 	mu        sync.Mutex
 	pending   map[scope]*entry
 	disabled  map[modelKey]time.Time
@@ -203,7 +205,35 @@ func (b *ImageBroker) EndRun(agentName, user, session string) {
 }
 
 func (b *ImageBroker) BeforeModel(ctx agent.Context, req *model.LLMRequest) (*model.LLMResponse, error) {
-	b.Inject(ctx, req, nil)
+	if req == nil {
+		return nil, nil
+	}
+	// Synchronous delegations arrive as ordinary tool results. Never rescan history.
+	var paths []string
+	for i := len(req.Contents) - 1; i >= 0; i-- {
+		c := req.Contents[i]
+		if c == nil || c.Role == genai.RoleModel {
+			break
+		}
+		hasResult := false
+		for _, p := range c.Parts {
+			if p == nil || p.FunctionResponse == nil {
+				continue
+			}
+			hasResult = true
+			if fr := p.FunctionResponse; asynctask.IsSubagentTool(fr.Name) {
+				paths = append(paths, asynctask.SelectedScreenshots(fr.Response)...)
+			}
+		}
+		if !hasResult {
+			break
+		}
+	}
+	if len(paths) == 0 {
+		b.Inject(ctx, req, nil)
+	} else {
+		b.AttachScreenshots(ctx, req, paths)
+	}
 	return nil, nil
 }
 
@@ -331,8 +361,13 @@ func (b *ImageBroker) Inject(ctx agent.Context, req *model.LLMRequest, automatic
 }
 
 func header(req *model.LLMRequest) *genai.Part {
-	for i := len(req.Contents) - 1; i >= 0; i-- {
-		if c := req.Contents[i]; c != nil {
+	if req == nil {
+		return nil
+	}
+	// Later background notifications can append another image in a separate
+	// content. The first header still owns the original lease.
+	for _, c := range req.Contents {
+		if c != nil {
 			for _, p := range c.Parts {
 				if isEphemeralVisionPart(p) && p.Text != "" {
 					return p

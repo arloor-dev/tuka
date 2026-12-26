@@ -162,6 +162,64 @@ func (s *Server) asyncTask(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, out)
 }
+
+func (s *Server) inlineShellOutput(w http.ResponseWriter, r *http.Request) {
+	user, ok := s.userID(w, r)
+	if !ok {
+		return
+	}
+	id := r.PathValue("sessionID")
+	m := s.cfg.Async
+	missing := func() { writeError(w, 404, "not_found", "任务不存在") }
+	if m == nil || !safeIdentity.MatchString(id) {
+		missing()
+		return
+	}
+	if _, err := s.recentSession(r.Context(), user, id, 1); err != nil {
+		missing()
+		return
+	}
+	q := r.URL.Query()
+	invalid := func() { writeError(w, 400, "invalid_argument", "任务查询参数无效") }
+	invocationID := strings.TrimSpace(q.Get("invocationId"))
+	callID := strings.TrimSpace(q.Get("callId"))
+	if invocationID == "" || callID == "" || len(invocationID) > 256 || len(callID) > 256 {
+		invalid()
+		return
+	}
+	var cursor *int64
+	limit := 0
+	if q.Has("cursor") {
+		n, err := strconv.ParseInt(q.Get("cursor"), 10, 64)
+		if err != nil {
+			invalid()
+			return
+		}
+		cursor = &n
+	}
+	if q.Has("limit") {
+		var err error
+		limit, err = strconv.Atoi(q.Get("limit"))
+		if err != nil {
+			invalid()
+			return
+		}
+	}
+	out, err := m.InlineShellOutput(s.asyncOwner(user, id), invocationID, callID, q.Get("stream"), cursor, limit)
+	if errors.Is(err, asynctask.ErrMissing) {
+		missing()
+		return
+	}
+	if err != nil {
+		if errors.Is(err, asynctask.ErrOutputExpired) {
+			writeError(w, 410, "output_expired", "输出已过期")
+			return
+		}
+		invalid()
+		return
+	}
+	writeJSON(w, 200, out)
+}
 func (s *Server) projectSubagentReceipts(userID, sessionID string, events []EventView) {
 	if s.cfg.Async == nil {
 		return

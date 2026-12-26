@@ -56,7 +56,7 @@ func (m *parentDesktopVisionModel) GenerateContent(_ context.Context, req *adkmo
 			if p.InlineData != nil && len(p.InlineData.Data) > 0 {
 				imgCount++
 			}
-			if strings.Contains(p.Text, "[Subagent Screenshot") {
+			if strings.Contains(p.Text, "subagent screenshot source=") {
 				headers = append(headers, p.Text)
 			}
 		}
@@ -88,8 +88,8 @@ func (m *parentDesktopVisionModel) GenerateContent(_ context.Context, req *adkmo
 	}
 }
 
-func TestComputerSubagentReturnsPathsWithoutAutomaticImages(t *testing.T) {
-	for _, mode := range []string{"sync", "inline", "inline-turn-steer", "async", "async-queued-cancel"} {
+func TestComputerSubagentScreenshotSelection(t *testing.T) {
+	for _, mode := range []string{"sync", "selected", "inline", "inline-turn-steer", "async", "async-queued-cancel"} {
 		t.Run(mode, func(t *testing.T) { testParentVision(t, mode) })
 	}
 }
@@ -134,12 +134,17 @@ func testParentVision(t *testing.T, mode string) {
 		},
 	})
 
+	summary := "已截取 Finder 窗口原图。"
+	if mode == "selected" {
+		summary += `
+<selected_screenshots>["shot-1.png"]</selected_screenshots>`
+	}
 	subModel := &scriptedModel{
 		responses: []*adkmodel.LLMResponse{
 			{Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{
 				genai.NewPartFromFunctionCall("computer_ctl", map[string]any{"args": []any{"screenshot", "--window", "88", "--retina"}}),
 			}}},
-			{Content: genai.NewContentFromText("已截取 Finder 窗口原图。", genai.RoleModel)},
+			{Content: genai.NewContentFromText(summary, genai.RoleModel)},
 		},
 	}
 
@@ -169,6 +174,7 @@ func testParentVision(t *testing.T, mode string) {
 	var progress, screenshots int
 	var tokens int64
 	parentVision := subagentvision.NewImageBroker()
+	parentVision.RunDirs = []string{t.TempDir()}
 	compTool, err := NewTool(ToolConfig{
 		Steer: steer,
 		OnProgress: func(user, sid, inv, id string, _ int, action string) {
@@ -181,7 +187,7 @@ func testParentVision(t *testing.T, mode string) {
 		OnUsage:        func(_, _, _, _ string, usage subagentrun.UsageSummary) { tokens = usage.TotalTokens },
 		ControlRuns:    controls,
 		SessionService: persistent.Sessions,
-		RunLogDir:      t.TempDir(),
+		RunLogDir:      parentVision.RunDirs[0],
 		Manager:        mgr,
 		Model:          subModel,
 		Images:         parentVision,
@@ -216,7 +222,7 @@ func testParentVision(t *testing.T, mode string) {
 	if mode == "inline-turn-steer" {
 		ctx = hitl.WithTurnInterruptSteer(ctx)
 	}
-	if mode != "sync" {
+	if mode != "sync" && mode != "selected" {
 		tasks := asynctask.New(persistent.DB(), persistent.Sessions, nil)
 		if err := tasks.Recover(ctx); err != nil {
 			t.Fatal(err)
@@ -318,6 +324,12 @@ func testParentVision(t *testing.T, mode string) {
 	}
 	if len(toolOutput.Screenshots) != 1 {
 		t.Fatalf("screenshots=%v", toolOutput.Screenshots)
+	}
+	if mode == "selected" {
+		if !slices.Equal(parentModel.imagesPerCall, []int{0, 1}) || !strings.Contains(parentModel.headersPerCall[1], "shot-1.png") || toolOutput.Summary != "已截取 Finder 窗口原图。" {
+			t.Fatalf("missing selection: %v %+v", parentModel.imagesPerCall, toolOutput)
+		}
+		return
 	}
 	if !slices.Equal(parentModel.imagesPerCall, []int{0, 0}) {
 		t.Fatalf("parentModel.imagesPerCall = %v, want [0 0]", parentModel.imagesPerCall)

@@ -85,7 +85,7 @@ func NewInspectImageTool(cfg InspectImageConfig) (adktool.Tool, error) {
 	}
 	fn, err := functiontool.New(functiontool.Config{
 		Name:        inspectImageName,
-		Description: "Load JPEG, PNG, WebP or GIF (first frame) into your next model request only, alongside the conversation. Use source for one image, or images for an ordered comparison of up to two. Optional question sets the focus. Returns loading metadata, not a description. Images already visible in this request need no reload.",
+		Description: "Load JPEG, PNG, WebP or GIF (first frame) into your next model request only, alongside the conversation. Use source for one image, or images for an ordered comparison of up to two. Browser and computer subagent screenshot paths can be used directly without copying them into the workspace. Optional question sets the focus. Returns loading metadata, not a description. Images already visible in this request need no reload.",
 	}, s.Inspect)
 	if err != nil {
 		return nil, err

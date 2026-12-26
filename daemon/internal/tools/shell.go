@@ -186,8 +186,20 @@ func NewShellTool(cfg ShellServiceConfig) (adktool.Tool, error) {
 			if input.Background {
 				return nil, asynctask.ErrDenied
 			}
-			out, err := service.run(ctx, input, env)
-			return asynctask.Encode(out), err
+			if !asynctask.CanObserveInline(ctx) {
+				out, err := service.run(ctx, input, env)
+				return asynctask.Encode(out), err
+			}
+			command, cwd, timeout, err := service.validateInput(input)
+			if err != nil {
+				return nil, err
+			}
+			cmd := service.commandContext(ctx, command, cwd, env)
+			res, err := asynctask.ObserveInlineShell(ctx, input, func(c *asynctask.Capture) (asynctask.Result, error) {
+				out, err := service.execute(ctx, ctx, cmd, timeout, c)
+				return asynctask.Result{Export: asynctask.Encode(out)}, err
+			})
+			return res.Export, err
 		}
 		command, cwd, timeout, err := service.validateInput(input)
 		if err != nil {
