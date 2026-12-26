@@ -1,6 +1,6 @@
 # 本地开发与多端联调指南
 
-本文档说明如何在本机搭建和联调 `tuka` Monorepo 内的五个核心模块：`daemon`、`desktop`、`android`、`web` 与 `android-bff`。
+本文档说明如何在本机搭建和联调 `tuka` Monorepo 内的四个核心模块：`daemon`、`desktop`、`android` 与 `android-bff`。
 
 联调时在一个本机会话复制指定版本路径，到同一目标的新会话按路径读取；确认退出 Plan 不触发模型、旧路径不随修订改变。详见[会话工作产物](work-artifacts.md)。
 
@@ -13,7 +13,6 @@
 | `daemon/` | [Go 1.26.12+](../daemon/go.mod) | 本地/无头引擎，[SQLCipher WAL 与 CGO 构建](database-encryption.md)，首次手动编译前先运行 `python3 scripts/build-tukad.py prepare` |
 | `desktop/` | Rust stable + Cargo | Windows 需 MSVC 工具链；macOS 需 Xcode Command Line Tools |
 | `android-bff/` | Rust stable + Cargo | `.cargo/config.toml` 默认开启 `SQLX_OFFLINE=true`，无 MySQL 也可编译测试 |
-| `web/` | Node.js 26+ / npm | React Router 7 + Vite 6 + Tailwind CSS 4 |
 | `android/` | JDK 17 + Android SDK (API 36) + adb | 在 `android/local.properties` 配置 `sdk.dir` |
 | 图标生成 | Python 3 + `Pillow` + `resvg-py` | 运行 `python scripts/generate-icons.py` 同步全平台图标 |
 
@@ -36,7 +35,7 @@ chmod +x scripts/dev.sh
 
 - 桌面端自动通过随机空闲 Loopback 端口 + stdin 32 字节 Bearer Token 托管 `tukad`。
 - 并行调试多实例时，可设置 `TUKA_DATA_DIR` 指向临时目录（或 `TUKA_ALLOW_MULTI_INSTANCE=1`）。
-- 桌面端可在「设置 → 远程访问」开启远程监听并展示 `tuka://connect?...` 二维码，供 Android 或 Web 端扫码直连本机 `tukad`。
+- 桌面端可在「设置 → 远程访问」开启远程监听并展示 `tuka://connect?...` 二维码，供 Android 端扫码直连本机 `tukad`。
 
 ### macOS 预编译依赖
 
@@ -140,7 +139,7 @@ python3 scripts/build-tukad.py build --debug --output desktop/target/debug/tukad
    选中模型后自动显示目录声明的共享上下文、最大输入和最大输出。共享上下文由输入与输出共用，不等同于独立输入上限。显示值不会写入连接配置，也不代表单次请求的实际预算。如需限制该连接的用量，点击「设置本地上限」；本地限制不能放宽模型上限，点击「恢复自动」并保存即可清除。
 2. 「自动」不发送 `reasoning`，服务端默认提示不是显式选择。「关闭」发送 `none`。只有目录声明了推理参数但缺少档位枚举时才推断低、中、高；部分模型可能不支持，遇参数错误可改回自动。显式空枚举、无声明时只提供自动；仅明确声明 `image` 才允许图片。
 3. 如上游网关原生支持服务端联网搜索（如 Kimi Code Responses API），可在该连接中开启「服务端工具：`web_search`」（对应 `config.json` 中连接的 `hostedTools: ["web_search"]`），开启后直接发送托管 `{"type":"web_search"}` 并跳过本地统一搜索函数，避免同名工具冲突。
-4. 保存后可设为默认，桌面、Web 和 Android 按连接名称选择。管理界面只显示是否有密钥，留空保留原值；Web 和 Android 不管理密钥。改名或同地址换钥保留会话绑定。更换地址须新建并重新填密钥，旧会话不会迁移。停用或删除后旧会话可查看、不能续聊；若还有其他可用连接，请先或同时指定另一默认。删除最后一个连接后仍可打开设置。
+4. 保存后可设为默认，桌面和 Android 按连接名称选择。管理界面只显示是否有密钥，留空保留原值；Android 不管理密钥。改名或同地址换钥保留会话绑定。更换地址须新建并重新填密钥，旧会话不会迁移。停用或删除后旧会话可查看、不能续聊；若还有其他可用连接，请先或同时指定另一默认。删除最后一个连接后仍可打开设置。
 
 ### OpenCode Go 与三方连接的思考展示
 
@@ -178,7 +177,7 @@ DeepSeek、OpenCode Go 和未启用服务端 `web_search` 的三方连接共用�
 
 1. 预览、保存。新配置默认禁用。ID 是固定路由键，同名服务要单独编辑或更换 ID。编辑时保留 `keepArgs` 和 `keepEnv`、`keepHeaders` 中的键可沿用已存值。替换参数时设置 `keepArgs: false` 并完整填写 `args`，更换凭据时从保留清单移除该键并在对应对象中赋值。
 2. 选择「管理」，核对命令、参数、目录和目标地址。不确定被隐藏的参数时先完整重填。**仅测试一次也会运行程序或连接目标**，测试完成即断开。只有信任来源后才点击「信任并启用」。该服务已有和以后新增的工具默认都可被普通会话使用，列表中可以逐项禁用。
-3. 在连接同一实例的桌面、Web 或 Android 会话询问「列出 issues 服务的工具」。展开执行记录查看详情。若显示「结果未知」，先向目标服务核实执行状态，避免重复写入。禁用无法撤销已派发的操作，也不会清除历史。
+3. 在连接同一实例的桌面或 Android 会话询问「列出 issues 服务的工具」。展开执行记录查看详情。若显示「结果未知」，先向目标服务核实执行状态，避免重复写入。禁用无法撤销已派发的操作，也不会清除历史。
 4. 启动失败时优先使用可执行文件绝对路径，Windows 可显式指定 node.exe 和脚本参数。HTTP 仅允许 HTTPS 或回环 HTTP，不能包含用户信息、查询参数或重定向。暂不提供 OAuth 登录和独立 SSE 传输。初始化默认 15 秒，调用默认 60 秒，可用 `startupTimeoutSeconds` 和 `timeoutSeconds` 调整。
 5. 变量引用仅支持在 env 和 headers 值内使用。GUI 进程不一定能读取登录 shell 的变量，守护进程和模型的内部凭据不可引用。认证失败时检查启动环境及授权范围。静态值会写入本机受限文件，避免在命令、参数、URL、会话或仓库里填写密钥。
 6. 若配置损坏，请先停止桌面守护进程并备份 `<data_dir>/mcp.json`，修复后重启。Unix 数据目录应为 0700，文件为 0600。目录缓存 `mcp-catalog.json` 可丢弃。
@@ -205,31 +204,7 @@ DeepSeek、OpenCode Go 和未启用服务端 `web_search` 的三方连接共用�
 
 ---
 
-## 3. Web 端本地开发（`web/`）
-
-```bash
-cd web
-cp .env.example .env
-# 编辑 .env，填入 DB_*（MySQL 连接）
-npm ci
-```
-
-在仓库根目录或 `web/` 目录启动开发服务器：
-
-```bash
-# 仓库根目录快捷命令
-npm run web:dev
-npm run web:typecheck
-npm run web:build
-```
-
-- 默认访问 `http://127.0.0.1:5173`，AI 助手在 `/agent`，设置页在 `/settings`。
-- 若 MySQL 要求 TLS，参考 [`web/MYSQL_SSL_CONFIG.md`](../web/MYSQL_SSL_CONFIG.md) 设置 `DB_SSL_MODE`。
-- 生成测试账号密码的 bcrypt hash：`cd web && npm run gen-password <your_password>`。
-
----
-
-## 4. Android BFF 本地开发（`android-bff/`）
+## 3. Android BFF 本地开发（`android-bff/`）
 
 `android-bff` 不会自动读取 `.env` 文件，需先导入到当前 Shell：
 
@@ -246,13 +221,13 @@ cargo run
 ```
 
 - 不设 `DATABASE_URL` 时使用内存仓库（运行时不内置默认 `demo` 账号，需通过 `MOBILE_API_SEED_USERS` 配置本地账号）。
-- 设了 `DATABASE_URL` 时连接 MySQL，与 Web 端共用 `users` / `user_stock` 表。
+- 设了 `DATABASE_URL` 时连接 MySQL，与独立股票站共用 `users` / `user_stock` 表。
 - 默认监听 `HOST=0.0.0.0`、`PORT=4560`（`.env.example`），方便 Android 模拟器经 `http://10.0.2.2:4560` 访问；探活：`GET http://127.0.0.1:4560/healthz`。
 - 修改 SQLx 编译期校验查询后，需连真库执行 `SQLX_OFFLINE=false cargo sqlx prepare -- --all-targets` 刷新 `.sqlx/` 缓存。
 
 ---
 
-## 5. Android 端本地开发（`android/`）
+## 4. Android 端本地开发（`android/`）
 
 ### 配置本地 SDK
 
@@ -289,7 +264,7 @@ npm run android:debug:device
 
 ---
 
-## 6. 全仓测试与校验矩阵
+## 5. 全仓测试与校验矩阵
 
 ```powershell
 # 1. Go 守护进程
@@ -310,12 +285,9 @@ cd ..\android-bff
 $env:HTTP_PROXY=""; $env:HTTPS_PROXY=""; $env:http_proxy=""; $env:https_proxy=""
 cargo test --locked
 
-# 4. Web 类型检查与生产构建
 cd ..
-npm run web:typecheck
-npm run web:build
 
-# 5. Android 单元测试与资源打包校验
+# 4. Android 单元测试与资源打包校验
 cd android
 .\gradlew.bat testProdDebugUnitTest
 ```
@@ -361,9 +333,9 @@ go tool pprof -top -cum "$out/api.test" "$out/cpu"
 
 ---
 
-## 7. 品牌图标更新
+## 6. 品牌图标更新
 
-所有端（Desktop / Web / Android）的品牌图标均源自 [`desktop/assets/tuka.svg`](../desktop/assets/tuka.svg)。修改 SVG 后执行：
+所有端（Desktop / Android）的品牌图标均源自 [`desktop/assets/tuka.svg`](../desktop/assets/tuka.svg)。修改 SVG 后执行：
 
 ```bash
 python scripts/generate-icons.py

@@ -21,7 +21,7 @@
 ## 现有代码能复用到哪里
 
 - [桌面端外部连接](../desktop/src/sidecar.rs#L54)已支持 `TUKA_DAEMON_URL` 和 `TUKA_DAEMON_TOKEN`，启动时跳过本地 sidecar。[单实例锁](../desktop/src/instance.rs#L26)也会跳过。可用独立进程做早期验证，并为该进程设置独立的本机 `TUKA_DATA_DIR`。当前[偏好和更新器](../desktop/src/main.rs#L975)依赖 endpoint 的 data_dir，正式实现应固定在本机。
-- [Web 目标管理](../web/app/lib/tuka-targets.ts)、[Web 请求路由](../web/app/lib/tuka-client.ts)和 [Android 目标管理](../android/app/src/main/java/com/arloor/tuka/core/agent/TukaTargetStore.kt)可参考目标 ID、配对链接、选中状态和健康探测。首版支持粘贴 `tuka://connect`、手填 URL 与 Token、SSH 主机。默认云端目标已移除，客户端均使用用户配置的连接目标；直连鉴权仅以目标实例 Token 或中继配对为准。
+- [Android 目标管理](../android/app/src/main/java/com/arloor/tuka/core/agent/TukaTargetStore.kt)可参考目标 ID、配对链接、选中状态和健康探测。首版支持粘贴 `tuka://connect`、手填 URL 与 Token、SSH 主机。默认云端目标已移除，客户端均使用用户配置的连接目标；直连鉴权仅以目标实例 Token 或中继配对为准。
 - [项目接口](../daemon/internal/api/projects.go)支持创建、列表、修改和删除，工作区和 Git 按 sessionId 优先、projectId 其次解析。[目录校验](../daemon/internal/workspace/store.go#L50)在服务端进行，支持 1 到 32 个已有绝对目录。桌面端当前的[本机目录选择器](../desktop/src/ui/app_shell.rs#L8759)不能浏览远端目录，首版可用路径输入，后续按需增加目录浏览接口。
 - [会话创建](../daemon/internal/api/server.go#L1620)会保存项目及根目录快照。继续已有会话时切换项目返回 409。项目改路径后旧会话仍沿用快照。会话列表支持 `?projectId=`，全局事件和待回答问题仍需客户端按归属筛选。
 - [连接中断](../daemon/internal/api/server.go#L1574)后，运行可在存活的 daemon 上继续。按原目标和会话用 `run_events?cursor=` 补流，结束后重新拉会话。首次发送未拿到 sessionId 就断开时先对账，不自动重发。daemon 重启后不能假定内存事件和执行仍存在。
@@ -38,7 +38,7 @@
 | Provider 密钥、地址、模型探测、OAuth、微信管理、访问令牌和隧道、Artifact 恢复 | 多处要求本机管理员，部分功能在 headless 未初始化 | 需要独立管理授权和服务端实现，不能仅放开设置页。见 [settings](../daemon/internal/api/settings.go#L69)、[模型接口](../daemon/internal/api/model_catalog.go#L579)、[Artifact](../daemon/internal/api/work.go#L37) |
 | 重启、应用更新、系统权限 | 现有重启依赖本机 SidecarManager，部分配置会返回 restartRequired | 区分重连与重启。远端重启需托管服务配合，本机更新、托盘、字体及系统权限始终属于本机 |
 
-若做完整管理，建议新增独立可撤销的管理员配对和明确的读写权限声明。单独设计敏感配置写入、账号登录回调、变更后重启及失败恢复。远程访问配置变更可能切断当前连接，应有恢复途径。headless 禁用浏览器和电脑控制等能力，提升权限也不会自动启用。原有 Web、Android 普通配对权限保持不变。
+若做完整管理，建议新增独立可撤销的管理员配对和明确的读写权限声明。单独设计敏感配置写入、账号登录回调、变更后重启及失败恢复。远程访问配置变更可能切断当前连接，应有恢复途径。headless 禁用浏览器和电脑控制等能力，提升权限也不会自动启用。原有 Android 普通配对权限保持不变。
 
 ## 项目方案的实现顺序
 
@@ -67,4 +67,4 @@
 - 本机与两台远端同时运行同名项目，切换时回答问题、上传附件、取消和查看 Git，确认所有操作落在原目标。
 - 本机 sidecar 重启、SSH 断开重连、休眠再唤醒、关闭窗口后从托盘重开，确认不会串发、重复启动任务或丢失草稿。
 - 对真实 Git 仓库验证 diff，对跨平台路径验证预览、下载和同名文件处理。确认换目标后图片缓存不串用。
-- 旧版 daemon 缺少权限声明时保守隐藏管理操作。复测 Web 与 Android 配对权限及 headless 媒体链路。
+- 旧版 daemon 缺少权限声明时保守隐藏管理操作。复测 Android 配对权限及 headless 媒体链路。

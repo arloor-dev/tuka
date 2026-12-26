@@ -13,7 +13,7 @@
 | 省略或 `false`（默认） | 同步等待任务完成、失败、取消或执行超时，直接返回结果 |
 | `true` | 立即在后台启动并返回回执（`reason: "background_requested"`），适用于常驻进程或明确需要并行派发的长任务 |
 
-后台任务回执包含 `task_id`、`background: true`、`completed: false`、`status`、`elapsed_ms`、`reason` 和管理说明。三端也识别历史回执的 `notification: "automatic"`；daemon 仅在面向 UI 的事件投影中为旧客户端补此标记，不改写模型历史，不代表自动唤醒。
+后台任务回执包含 `task_id`、`background: true`、`completed: false`、`status`、`elapsed_ms`、`reason` 和管理说明。两端也识别历史回执的 `notification: "automatic"`；daemon 仅在面向 UI 的事件投影中为旧客户端补此标记，不改写模型历史，不代表自动唤醒。
 - **`shell`**：附带当前 `stdout_bytes` / `stderr_bytes`、已产生的尾部输出 `stdout_tail` / `stderr_tail`（每流最多约 1 KiB），以及成功创建的日志路径 `stdout_path` / `stderr_path`（位于 `<dataDir>/task-logs/<sessionID>/`，可用 `Read` 或 `shell` 读取）。
 - **`browser_agent` / `computer_agent`**：附带当前 `step`、`action` 与 `screenshot_count`。
 
@@ -21,7 +21,7 @@
 
 同步和后台执行期间，浏览器和电脑子 Agent 均持续写自身会话和运行日志，并通过按用户隔离的 SSE（`PublishForUser`）向原调用子代理卡片推送实时进度、截图、累计用量与压缩事件，并在终态时通过 `subagent_task_updated` 及会话回放投影（不改写模型历史）把最终结果原位回填到原子代理卡片。主回合接管实时引导时，子 Agent 不自行消费引导；后台任务不读取主会话的新引导。
 
-## 等待、取消与三端卡片接口
+## 等待、取消与两端卡片接口
 
 模型侧仅提供两个后台管理工具（已移除 LLM 侧 `task_output`，避免无谓的运行中轮询与二次读取）：
 
@@ -36,7 +36,7 @@
 - 未能完整内联的流返回 `*_truncated: true`、可用的 `*_tail` 和对应的 `*_path`，整体 `truncated: true`。即使自动注入预算降至零，非空流也会标记截断并保留可用路径。`*_log_truncated` 单独表示磁盘日志本身不完整。
 - 仍在运行时，`await_task` 每流最多返回 1 KiB 尾部，不重复附路径。新回合的活动提醒只带状态、耗时和字节数等元数据；压缩后恢复活动任务时补回可用路径。
 
-三端后台任务列表、横幅与详情页仅展示 `shell` 类型的后台任务（浏览器/桌面操控子代理始终留在原子代理卡片与子代理详情页中实时更新并支持单停）。三端 UI 卡片继续使用同一套 daemon HTTP 接口（前缀 `/api/chat/sessions/{sessionID}`），用户仍可实时展开查看滚动日志或一键单停。Web 同源代理仅转发约定路径和方法；Android 不经过 Android BFF。
+两端后台任务列表、横幅与详情页仅展示 `shell` 类型的后台任务（浏览器/桌面操控子代理始终留在原子代理卡片与子代理详情页中实时更新并支持单停）。两端 UI 卡片继续使用同一套 daemon HTTP 接口（前缀 `/api/chat/sessions/{sessionID}`），用户仍可实时展开查看滚动日志或一键单停。Web 同源代理仅转发约定路径和方法；Android 不经过 Android BFF。
 
 | 方法与相对路径 | 返回 |
 | --- | --- |
@@ -51,7 +51,7 @@
 
 批量查询仅返回当前用户、当前会话的后台子代理。记录已淘汰、任务不存在或不属于本会话时，该项统一返回 `completed: true` 和 `status: expired`，卡片显示“记录已过期”。
 
-三端优先接收 SSE。连接恢复、应用回到前台以及前台每 15 秒，仅查询仍在运行的后台子代理，桌面端也检查侧边会话。按任务 ID 原位更新卡片，用 `revision` 排除旧状态，同版本优先保留最新步骤。补拉不重放主回合，不改写对话历史。
+两端优先接收 SSE。连接恢复、应用回到前台以及前台每 15 秒，仅查询仍在运行的后台子代理，桌面端也检查侧边会话。按任务 ID 原位更新卡片，用 `revision` 排除旧状态，同版本优先保留最新步骤。补拉不重放主回合，不改写对话历史。
 
 ### Shell 输出分页
 
@@ -77,7 +77,7 @@
 
 1. `daemon/internal/asynctask` 用 App、用户、会话、Agent、Branch 和 IsolationScope 精确匹配所有者。仅开放绑定的根 Agent。首次真实用户事件标识历史代际。委派在独立子上下文执行，不继承父会话的通知消费权，也不把原始内部日志路径泄露给父模型；子 Agent 终态结果按捕获顺序返回全部去重后的截图路径、对应详情和累计用量。子 Agent 可在汇报末行用 `selected_screenshots` 指定最多两张图，主模型首次接收结果时可临时查看。摘要、`screenshots` 和 `screenshot_details[].path` 与同步任务统一使用 daemon 所在机器的真实绝对路径。主模型可将路径直接传给 `inspect_image.source`，图片只进入下一次模型请求。远端客户端仍通过 `workspace/file` 读取。旧会话中的 `/__tuka_async__/...` 仅在原任务记录有效时兼容读取，不再生成新链接。
 2. 同步调用纯内存运行，**不写任务表、不建 Shell 日志文件**；仅 `background: true` 的后台任务才持久化到 `tuka_async_tasks`。已登记的后台任务按所有者、调用事件和调用 ID 去重；同步阶段不登记，模型新发起的同内容调用也不会被合并。已交还后台任务的终态**不是第二个 FunctionResponse**。
-3. **彻底移除空闲态自动唤醒**：模型结束本轮回复后，后台任务完成只会更新三端 UI 卡片，**不会**在会话空闲时自动拉起新的 LLM 回合。何时 `await_task`、查日志或 `cancel_task` 完全由 LLM 和用户掌控。
+3. **彻底移除空闲态自动唤醒**：模型结束本轮回复后，后台任务完成只会更新两端 UI 卡片，**不会**在会话空闲时自动拉起新的 LLM 回合。何时 `await_task`、查日志或 `cancel_task` 完全由 LLM 和用户掌控。
 4. **精准的轮间自动注入（`Background tool data`）**：通过 `metadata-async-*` 内部隐藏事件追加在当次请求末尾（不改写旧前缀、不产生用户气泡），仅在以下 3 种时机触发一次，同一用户回合内绝不对仍在运行的任务重复刷屏：
    - **终态到达（1 次）**：后台任务进入终态且未被 `await_task` 取走时，在下一次主模型请求前自动注入终态结果；模型正常响应后即标记 `ack`。每批 8000 字节的预算仅用于 Shell 输出预览和日志路径。子 Agent 的公开结果正文与截图引用完整投递，不按字节截断，也不占用 Shell 预算。主模型请求仍受模型上下文窗口限制。
    - **上下文压缩后（1 次）**：压缩标记变化时，为仍在运行或当前轮未过期的任务补注 1 次清单，防止压缩后丢失 `task_id`。

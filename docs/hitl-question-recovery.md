@@ -30,9 +30,8 @@ TMPDIR=/private/tmp go test -gcflags='all=-N -l' ./...
 
 `TestQuestionRecoveryProcessCrashes` 在临时 DB 上启动并强制终止测试子进程，不关闭真实 daemon。检查等待、收答、认领、确认输入、工具结果、最终输出、后续写操作和显式取消。未知结果用跨进程计数文件验证确实没重做。`TestQuestionResumeParallelBridge` 检查并行工具未结束时可答、三类 provider 适配请求里的工具配对、最终答案及提示词前缀。`TestQuestionRecoveryIncompleteBatchAndHistoryMutations` 覆盖缺断点、消息收据、线程隔离、fork 和回滚清理。
 
-### 三端交叉验收（单独运行）
+### 双端交叉验收（单独运行）
 
 1. 在独立临时目录设置 `TUKA_HITL_FIXTURE_DIR`，运行 `go test -gcflags='all=-N -l' ./internal/api -run '^TestQuestionClientFixture$' -timeout 12m`。端口写在目录的 `port` 文件里。夹具只监听 loopback，只装配合成模型和 `ask_user`；不要指向真实数据或凭据。
-2. 在原生桌面测试机将 `TUKA_HITL_FIXTURE_PORT` 设为该端口，于 `desktop/` 单跑 `cargo test --locked start_cross_client_question_fixture -- --ignored`。这是实际 Desktop HTTP 客户端的联调用例，不是离线 Driver 套件。取临时 DB 中 `tuka_hitl_questions.sid` 供末步使用。
+2. 在原生桌面测试机将 `TUKA_HITL_FIXTURE_PORT` 设为该端口，于 `desktop/` 单跑 `cargo test --locked start_cross_client_question_fixture -- --ignored`。这是实际 Desktop HTTP 客户端的联调用例，不是离线 Driver 套件。
 3. 结束**该夹具进程**，用同一目录重启并重新读取端口。仅对隔离模拟器执行 `adb -s <serial> reverse tcp:24685 tcp:<新端口>`；运行 `ComposerMenuTest#answerQuestionFromRestartedFixture`，instrumentation 参数 `hitlPort=24685`。它用 `AgentRepository` 读取原题、Compose 卡片答题并 POST；不改应用本身的目标配置。`ComposerMenuTest#restoredQuestionCanBeAnsweredWithoutAnActiveRun` 可独立测试离线题卡界面。
-4. 在 `web/` 设置 `TUKA_HITL_FIXTURE_PORT`（必要时用 loopback SSH 转发）、`TUKA_HITL_FIXTURE_SESSION`，运行 `node --import tsx --test app/lib/tuka-client-questions.test.ts`。断言 Web 客户端读取到同会话的一份最终正文、无待题、无活动 run。未提供环境变量时跳过联调用例，普通单测无需服务或网络。

@@ -15,9 +15,6 @@
 /android/.kotlin
 /android/dist
 /android/local.properties
-/web/node_modules
-/web/.react-router
-/web/build
 /computer-use/windows/target
 /computer-use/macos/.build
 /computer-use/bin
@@ -29,8 +26,6 @@
 .env
 tuka-tunnel.env
 .DS_Store
-/web/public/tuka-relay.wasm
-/web/public/tuka-wasm-exec.js
 
 # Desktop test scripts
 /scripts/**/__pycache__/

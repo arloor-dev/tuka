@@ -1,4 +1,4 @@
-"""Regenerate Tuka icons for desktop, web, and android from desktop/assets/tuka.svg."""
+"""Regenerate Tuka icons for desktop and android from desktop/assets/tuka.svg."""
 from io import BytesIO
 from pathlib import Path
 import re
@@ -11,7 +11,6 @@ from resvg_py import svg_to_bytes
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DESKTOP_ASSETS = REPO_ROOT / "desktop" / "assets"
-WEB_PUBLIC = REPO_ROOT / "web" / "public"
 ANDROID_RES = REPO_ROOT / "android" / "app" / "src" / "main" / "res"
 
 SVG_PATH = DESKTOP_ASSETS / "tuka.svg"
@@ -121,19 +120,7 @@ def generate_desktop() -> None:
     sizes = [(n, n) for n in (16, 20, 24, 32, 40, 48, 64, 128, 256)]
     logo.save(DESKTOP_ASSETS / "tuka.ico", sizes=sizes)
     (DESKTOP_ASSETS / "tray.rgba").write_bytes(render(SVG_SOURCE, 32).tobytes())
-
-
-def generate_web() -> None:
-    if not WEB_PUBLIC.exists():
-        return
-    shutil.copy2(SVG_PATH, WEB_PUBLIC / "tuka.svg")
-    render(SVG_SOURCE, 192).save(WEB_PUBLIC / "logo.png")
-    render(SVG_SOURCE, 512).save(WEB_PUBLIC / "share-card-logo-v2.png")
-    ico_logo = render(SVG_SOURCE, 256)
-    ico_logo.save(
-        WEB_PUBLIC / "favicon.ico",
-        sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64)],
-    )
+    render(SVG_SOURCE, 192).save(DESKTOP_ASSETS / "notification.png")
 
 
 def generate_android() -> None:
@@ -155,6 +142,5 @@ def generate_android() -> None:
 
 if __name__ == "__main__":
     generate_desktop()
-    generate_web()
     generate_android()
-    print("Generated Tuka icons for desktop, web, and android.")
+    print("Generated Tuka icons for desktop and android.")

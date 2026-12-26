@@ -1,10 +1,10 @@
-# Tuka Web + Android BFF 部署编排模板（对应远端 /opt/tuka-stack/compose.yaml）。
-# 从 stock-vite / stock-mobile-api 迁入 tuka monorepo 后，服务名与镜像已统一为 web / android-bff。
+# 独立股票站 + Android BFF + Relay 部署编排模板（对应远端 /opt/tuka-stack/compose.yaml）。
+# web 由 arloor/stock-vite 独立构建部署，原 env 文件须包含 SESSION_SECRET。
 name: tuka-stack
 
 services:
   web:
-    image: docker.io/arloor/app:tuka-web
+    image: docker.io/arloor/app:stock-vite
     restart: unless-stopped
     network_mode: host
     env_file:

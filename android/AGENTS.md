@@ -8,7 +8,6 @@
 
 - `daemon/`：Go Google ADK v2 引擎（`tukad`）
 - `desktop/`：Rust + GPUI 原生桌面客户端
-- `web/`：React Router 7 Web 端
 - `android-bff/`：Rust 移动端 BFF 后端（登录、自选股、人气榜、版本检查）
 
 ## 依赖关系（客户端）

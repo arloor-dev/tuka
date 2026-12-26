@@ -99,7 +99,7 @@ Release 功能回放必须**退出码为 0 且命中场景专属成功标记**�
 
 普通 `cargo test --locked --bin tuka` 不发系统通知。`notifications::windows::tests` 有两项仅限交互桌面的 ignored 验证，需在 `ssh windows` 的已登录桌面串行运行。只使用独立测试用户、临时 `TUKA_DATA_DIR` 和离线夹具，不能向日常工作台发送测试数据。
 
-1. 在隔离目录用 `cargo test --locked --bin tuka --no-run --message-format=json` 找到测试二进制，复制为 `tuka.exe`，旁置 `web/public/logo.png` 的副本 `notification.png`。用临时 Inno 配置注册 **`Arloor.Tuka.Test`**，另设安装 GUID、安装目录、开始菜单组和卸载名称。不要用生产安装器覆盖真实客户端。检查新装、覆盖安装和最后卸载后的快捷方式、HKCU 注册项与图标。正式版为 `Arloor.Tuka`，调试版为 `Arloor.Tuka.Dev`。
+1. 在隔离目录用 `cargo test --locked --bin tuka --no-run --message-format=json` 找到测试二进制，复制为 `tuka.exe`，旁置 `desktop/assets/notification.png` 的副本 `notification.png`。用临时 Inno 配置注册 **`Arloor.Tuka.Test`**，另设安装 GUID、安装目录、开始菜单组和卸载名称。不要用生产安装器覆盖真实客户端。检查新装、覆盖安装和最后卸载后的快捷方式、HKCU 注册项与图标。正式版为 `Arloor.Tuka`，调试版为 `Arloor.Tuka.Dev`。
 2. 在交互桌面执行 `tuka.exe --ignored interactive_zero_window_toast_click --nocapture`，18 秒内点击测试横幅。只有 GPUI 收到目标才通过。另起进程运行 `tuka.exe --ignored interactive_toast_history --nocapture`，保持不点击，分别记录提交后约 1 秒、13 秒与主动撤回后的 `history`。测试退出码不是历史留存断言；系统 API 返回、通知中心可见、历史点击有效是三件事。
 3. 在有受控服务的完整安装版中，分别验证当前会话、别的会话、设置页、遮挡聊天的弹窗、最小化、托盘零窗口。仅正在阅读时抑制成功，失败与提问仍通知。前台抑制、禁用结果、回答及删除都不能留下失效问题。测试默认声音、静音、系统禁用和勿扰模式；隐藏预览后检查标题、正文与历史无敏感内容。
 4. 对同名会话的两个实例分别检查点击导航、草稿附件恢复与旧通知失效。重复关窗、点击和重开 20 次，服务端每个远端最多一个 SSE；禁用两类提醒不改变连接策略。验证断开后不删除配置、不复用本次凭据、重新启用不自动连接。完全退出后不要求冷启动。只循环订阅/释放事件接收器不能代替这个用例。
