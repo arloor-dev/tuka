@@ -41,7 +41,8 @@ class ComposerMenuTest {
         rule.setContent {
             TukaTheme {
                 AgentChatContent(
-                    uiState = state(),
+                    // Exercise chat, not the empty-target onboarding screen.
+                    uiState = state().let { if (it.targets.isEmpty()) it.copy(targets = listOf(it.activeTarget)) else it },
                     onOpenDrawer = {}, onOpenTargetManager = {}, onRetryConnection = {},
                     onNewChat = {}, onConsumePendingPrompt = {}, onSend = { _, _ -> error("unexpected send") },
                     onStop = {},
@@ -55,6 +56,67 @@ class ComposerMenuTest {
                 )
             }
         }
+    }
+
+    @Test fun longReplyVirtualizesAndPreservesTheLastQuestionAndFooter() {
+        val answer = (1..36).joinToString("\n\n") { "**段落 $it** " + "内容".repeat(80) }
+        val events = (1..20).flatMap { n -> listOf(
+            AgentEvent(id = "u$n", author = "user", parts = listOf(AgentPart("text", "问题 $n"))),
+            AgentEvent(id = "a$n", parts = listOf(AgentPart("text", answer))),
+        ) }
+        show(AgentUiState(activeSessionId = "long", events = events))
+        val list = rule.onNodeWithTag("agent.timeline")
+        rule.waitUntil(10_000) {
+            list.fetchSemanticsNode().config[SemanticsProperties.IndexForKey]("block:33:msg:a20") >= 0
+        }
+        rule.onNodeWithText("问题 20", substring = true).assertIsDisplayed()
+        val copy = rule.onNodeWithContentDescription("复制回复内容", useUnmergedTree = true)
+        list.performScrollToKey("block:12:msg:a20")
+        copy.assertDoesNotExist()
+        list.performScrollToKey("block:33:msg:a20")
+        copy.performScrollTo().assertIsDisplayed()
+        list.performScrollToKey("user:u1")
+        rule.onNodeWithText("问题 1").assertIsDisplayed()
+    }
+
+    @Test fun slicedTableCopiesAllRowsAndRestoresTheVisibleSliceAfterSwitching() {
+        val table = "|编号|B|C|D|E|F|\n|---|---|---|---|---|---|\n" +
+            (1..100).joinToString("\n") { "|行$it|b|c|d|e|末列$it|" }
+        val conversation = AgentUiState(activeSessionId = "tables", events = (1..20).flatMap { n -> listOf(
+            AgentEvent(id = "u$n", author = "user", parts = listOf(AgentPart("text", "问题 $n"))),
+            AgentEvent(id = "a$n", parts = listOf(AgentPart("text", table))),
+        ) })
+        val state = mutableStateOf(conversation)
+        show { state.value }
+        val list = rule.onNodeWithTag("agent.timeline")
+        fun awaitText(text: String) = rule.waitUntil(10_000) {
+            rule.onAllNodesWithText(text, useUnmergedTree = true).fetchSemanticsNodes().any { it.boundsInRoot.height > 0 }
+        }
+        awaitText("问题 20")
+        rule.onNodeWithText("编号", useUnmergedTree = true).assertIsDisplayed()
+        rule.onNodeWithContentDescription("复制表格").performClick()
+        rule.runOnIdle {
+            val context = InstrumentationRegistry.getInstrumentation().targetContext
+            val clipboard = context.getSystemService(android.content.ClipboardManager::class.java)
+            val copied = clipboard.primaryClip!!.getItemAt(0).text.toString()
+            assertTrue(copied.contains("行1") && copied.contains("末列100"))
+        }
+        list.performScrollToKey("msg:a20")
+        rule.onNode(
+            SemanticsMatcher.keyIsDefined(SemanticsProperties.HorizontalScrollAxisRange) and
+                hasAnyDescendant(hasText("行1")), useUnmergedTree = true,
+        ).performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.ScrollBy) { it(3000f, 0f) }
+        rule.waitForIdle()
+        list.performScrollToKey("table:0:96:msg:a20")
+        rule.onNodeWithText("末列100", useUnmergedTree = true).assertIsDisplayed()
+        rule.onNodeWithContentDescription("复制表格").assertDoesNotExist()
+        list.performScrollToKey("table:0:48:msg:a20")
+        awaitText("末列49")
+        rule.runOnIdle { state.value = AgentUiState(activeSessionId = "other", events = conversation.events.take(1)) }
+        awaitText("问题 1")
+        rule.runOnIdle { state.value = conversation }
+        awaitText("行49")
+        rule.onNodeWithText("行49", useUnmergedTree = true).assertIsDisplayed()
     }
 
     @Test fun restoredQuestionCanBeAnsweredWithoutAnActiveRun() {

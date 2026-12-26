@@ -141,6 +141,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -1309,12 +1310,37 @@ internal fun AgentChatContent(
     var selectedSubagent by remember(conversationKey) {
         mutableStateOf<SelectedSubagentRef?>(null)
     }
-    val toolExecutions = remember(uiState.events, uiState.earlyToolResults, uiState.subagentTaskUpdates,
-        uiState.codingProgress, uiState.activeSessionId) {
-        buildToolExecutionIndex(uiState.events, uiState.earlyToolResults, uiState.subagentTaskUpdates,
+    val markdownCache = remember(markdownRenderer, conversationKey, uiState.activeTarget.id) {
+        ChatMarkdownCache(markdownRenderer)
+    }
+    DisposableEffect(markdownCache, context.applicationContext) {
+        val app = context.applicationContext
+        val callbacks = object : android.content.ComponentCallbacks2 {
+            override fun onConfigurationChanged(newConfig: android.content.res.Configuration) = Unit
+            override fun onLowMemory() = markdownCache.trim()
+            override fun onTrimMemory(level: Int) {
+                if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) markdownCache.trim()
+            }
+        }
+        app.registerComponentCallbacks(callbacks)
+        onDispose { app.unregisterComponentCallbacks(callbacks) }
+    }
+    val events = uiState.events
+    val partial = events.lastOrNull()?.takeIf { it.partial && !it.isUser }
+    // Compare the prefix once per delta, not once for every downstream remember.
+    val stableEvents = if (partial == null) events else {
+        val prefix = (events as? StreamingEvents)?.history ?: events.subList(0, events.lastIndex)
+        remember(prefix) { prefix }
+    }
+    // Text/thinking deltas cannot affect tool matching unless they shift a tool's
+    // part index. Keep absolute positions, invocation and both call/result payloads.
+    val tailTools = partial?.parts?.withIndex()?.filter { it.value.isToolCall || it.value.isToolResult }
+    val toolExecutions = remember(stableEvents, partial?.invocationId, tailTools,
+        uiState.earlyToolResults, uiState.subagentTaskUpdates, uiState.codingProgress, uiState.activeSessionId) {
+        buildToolExecutionIndex(events, uiState.earlyToolResults, uiState.subagentTaskUpdates,
             uiState.codingProgress, uiState.activeSessionId)
     }
-    val cards = remember(toolExecutions, uiState.events) { workCards(uiState.events, toolExecutions) }
+    val cards = remember(toolExecutions, stableEvents) { workCards(events, toolExecutions) }
     val documents = remember(cards) { cards.associateBy { it.location } }
     val latestPlan = remember(cards) { cards.firstOrNull { it.kind == "implementation_plan" } }
     var readerKey by remember(conversationKey) { mutableStateOf<String?>(null) }
@@ -1358,8 +1384,31 @@ internal fun AgentChatContent(
             focusComposer = false
         }
     }
-    val timelineItems = remember(uiState.events, toolExecutions, uiState.running) {
-        buildAgentTimeline(uiState.events, toolExecutions, uiState.running)
+    val window = remember(markdownCache) { ChatWindow() }
+    val timelineItems = rememberChatRows(events, stableEvents, toolExecutions, uiState.running, window.layouts)
+    val saved = conversationScrollPositions[conversationKey]
+    val initialEvent = remember(conversationKey, stableEvents, uiState.running) {
+        when {
+            saved != null && !saved.followOutput -> saved.eventIndex.coerceIn(0, stableEvents.size)
+            uiState.running -> stableEvents.size
+            else -> lastUserEventIndex(stableEvents) ?: stableEvents.size
+        }
+    }
+    val restored = restoredConversationKey == conversationKey
+    IndexVisibleReplies(window, stableEvents, timelineItems, listState, markdownCache, initialEvent, restored)
+    val indexing = !window.ready && stableEvents.isNotEmpty()
+    // LazyColumn normally preserves the visible key automatically. Don't cancel a
+    // fling with requestScrollToItem while prefetch inserts rows above the viewport.
+    DisposableEffect(window, window.layouts) {
+        if (restoredConversationKey == conversationKey && !followOutput && !listState.isScrollInProgress) {
+            val first = listState.firstVisibleItemIndex
+            val anchor = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == first }?.key
+            val newIndex = timelineItems.indexOfFirst { it.key == anchor }
+            if (newIndex >= 0 && newIndex != first) {
+                listState.requestScrollToItem(newIndex, listState.firstVisibleItemScrollOffset)
+            }
+        }
+        onDispose { }
     }
     val expandedSections = remember(conversationKey) {
         mutableStateMapOf<String, Boolean>()
@@ -1375,11 +1424,14 @@ internal fun AgentChatContent(
     }
 
     // 切走会话时保存其可见位置；再次打开时它比默认锚点拥有更高优先级。
+    val sessionRows = key(conversationKey) { rememberUpdatedState(timelineItems) }
     DisposableEffect(conversationKey, listState) {
         onDispose {
             if (restoredConversationKey == conversationKey && listState.layoutInfo.totalItemsCount > 0) {
+                val row = sessionRows.value.getOrNull(listState.firstVisibleItemIndex)
                 conversationScrollPositions[conversationKey] = ConversationScrollPosition(
-                    index = listState.firstVisibleItemIndex,
+                    key = row?.key,
+                    eventIndex = row?.eventIndex ?: Int.MAX_VALUE,
                     offset = listState.firstVisibleItemScrollOffset,
                     followOutput = !listState.canScrollForward,
                 )
@@ -1392,7 +1444,8 @@ internal fun AgentChatContent(
     LaunchedEffect(
         conversationKey,
         uiState.conversationLoading,
-        timelineItems,
+        timelineItems.isEmpty(),
+        indexing,
         uiState.running,
     ) {
         if (restoredConversationKey != conversationKey) {
@@ -1401,7 +1454,7 @@ internal fun AgentChatContent(
         }
         if (
             restoredConversationKey == conversationKey ||
-            uiState.conversationLoading ||
+            uiState.conversationLoading || indexing ||
             timelineItems.isEmpty()
         ) {
             return@LaunchedEffect
@@ -1412,7 +1465,11 @@ internal fun AgentChatContent(
             val lastItemIndex = timelineItems.size + if (uiState.running && uiState.events.none { it.partial }) 1 else 0
             followOutput = savedPosition.followOutput
             listState.requestScrollToItem(
-                index = savedPosition.index.coerceIn(0, lastItemIndex),
+                index = if (savedPosition.followOutput) lastItemIndex else {
+                    timelineItems.indexOfFirst { it.key == savedPosition.key }.takeIf { it >= 0 }
+                        ?: timelineItems.indexOfFirst { it.eventIndex >= savedPosition.eventIndex }.takeIf { it >= 0 }
+                        ?: lastItemIndex
+                },
                 // 偏移是单个 item 内部的像素，不可能接近 Int.MAX_VALUE。历史快照若带上
                 // 这个哨兵值，下一次拖动会在 LazyList 测量里溢出成负数并闪退。
                 scrollOffset = savedPosition.offset.coerceIn(0, 1_000_000),
@@ -1423,7 +1480,7 @@ internal fun AgentChatContent(
             listState.requestScrollToItem(anchorIndex)
         } else {
             val lastUserIndex = timelineItems
-                .indexOfLast { it is AgentTimelineItem.UserMessage }
+                .indexOfLast { it.item is AgentTimelineItem.UserMessage }
                 .takeIf { it >= 0 }
             if (lastUserIndex != null) {
                 followOutput = false
@@ -1461,8 +1518,8 @@ internal fun AgentChatContent(
     // 不能传 Int.MAX_VALUE。该值会原样记进 firstVisibleItemScrollOffset，手指再向上
     // 拖动时 offset - (-delta) 溢出成负数，LazyListMeasure 的 require 直接闪退。
     val showTyping = uiState.running && uiState.events.none { it.partial }
-    LaunchedEffect(timelineItems.size, uiState.events.lastOrNull(), followOutput, uiState.conversationLoading, showTyping) {
-        if (followOutput && timelineItems.isNotEmpty()) {
+    LaunchedEffect(timelineItems.size, uiState.events.lastOrNull(), followOutput, uiState.conversationLoading, showTyping, restored) {
+        if (restored && followOutput && timelineItems.isNotEmpty()) {
             val anchorIndex = timelineItems.size + (if (showTyping) 1 else 0)
             listState.requestScrollToItem(anchorIndex)
         }
@@ -1651,13 +1708,13 @@ internal fun AgentChatContent(
         }
 
         Box(modifier = Modifier.weight(1f)) {
-            val showScrollToBottom by remember {
+            val showScrollToBottom by remember(uiState.events.isNotEmpty()) {
                 derivedStateOf {
                     uiState.events.isNotEmpty() && !followOutput && listState.canScrollForward
                 }
             }
             when {
-                uiState.conversationLoading -> {
+                uiState.conversationLoading || indexing -> {
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
@@ -1678,10 +1735,10 @@ internal fun AgentChatContent(
                     )
                 }
                 else -> {
-                    val conversationImageGallery = remember(uiState.events) {
+                    val conversationImageGallery = remember(stableEvents) {
                         val images = mutableListOf<ViewerImage>()
                         val offsets = mutableMapOf<String, Int>()
-                        uiState.events.forEach { event ->
+                        stableEvents.forEach { event ->
                             offsets[event.stableId] = images.size
                             if (event.isUser) {
                                 images += event.parts.filter { it.isImage }.mapNotNull { part ->
@@ -1695,7 +1752,7 @@ internal fun AgentChatContent(
                     }
                     LazyColumn(
                         state = listState,
-                        modifier = Modifier.fillMaxSize(),
+                        modifier = Modifier.fillMaxSize().testTag("agent.timeline"),
                         contentPadding = PaddingValues(
                             horizontal = PageHorizontalPadding,
                             vertical = SpacingMd,
@@ -1704,9 +1761,13 @@ internal fun AgentChatContent(
                     ) {
                         itemsIndexed(
                             items = timelineItems,
-                            key = { _, item -> item.key },
-                        ) { itemIndex, item ->
+                            key = { _, row -> row.key },
+                            contentType = { _, row -> row.item.javaClass },
+                        ) { itemIndex, row ->
+                            val item = row.item
                             val topPadding = when {
+                                row.insideTable -> 0.dp
+                                row.continuation -> MARKDOWN_BLOCK_SPACING
                                 itemIndex == 0 -> 0.dp
                                 item is AgentTimelineItem.UserMessage -> SpacingLg
                                 item is AgentTimelineItem.ActivityGroup -> if (item.isFirstInAssistantTurn) SpacingMd else 6.dp
@@ -1816,6 +1877,8 @@ internal fun AgentChatContent(
                                             activeTarget = uiState.activeTarget,
                                             sessionId = uiState.activeSessionId,
                                             markdownRenderer = markdownRenderer,
+                                            cache = markdownCache,
+                                            row = row,
                                             imageDimensions = uiState.imageDimensions,
                                             onAnswerImageOpen = { image ->
                                                 viewedImages = ImageViewerSelection(listOf(image), 0)
@@ -3209,7 +3272,8 @@ private fun AgentProjectSelector(
 }
 
 private data class ConversationScrollPosition(
-    val index: Int,
+    val key: String?,
+    val eventIndex: Int,
     val offset: Int,
     val followOutput: Boolean,
 )
@@ -3683,6 +3747,8 @@ internal fun AssistantMessageItem(
     imageDimensions: Map<String, ImageDimension>,
     onAnswerImageOpen: (ViewerImage) -> Unit,
     onFileOpen: (url: String, name: String, mimeType: String) -> Unit,
+    cache: ChatMarkdownCache? = null,
+    row: ChatRow? = null,
 ) {
     val event = item.event
     Column(
@@ -3692,7 +3758,14 @@ internal fun AssistantMessageItem(
         if (event.parts.isEmpty() && event.partial) {
             TypingIndicator()
         }
+        var pastText = false
         event.parts.forEach { part ->
+            if (part.isText) {
+                pastText = true
+            } else if ((pastText && row?.last == false) || (!pastText && row?.continuation == true)) {
+                // Keep attachments before/after the text on the first/last row only.
+                return@forEach
+            }
             when {
                 part.isImage -> {
                     val imgSource = part.url ?: part.data?.let { "data:${part.mimeType ?: "image/png"};base64,$it" }
@@ -3722,10 +3795,15 @@ internal fun AssistantMessageItem(
                     sessionId = sessionId,
                     imageDimensions = imageDimensions,
                     streaming = event.partial,
+                    cache = cache,
+                    blockRange = row?.blocks,
+                    tableRows = row?.slice?.tableRows,
+                    tableKey = if (row?.slice?.tableRows != null) "${item.key}:${row.blocks?.first}" else null,
                     onImageClick = { url, alt -> onAnswerImageOpen(ViewerImage(url, alt)) },
                 )
             }
         }
+        if (row?.last == false) return@Column
         if (event.error != null) {
             NoticeBanner(
                 text = formatStructured(event.error),

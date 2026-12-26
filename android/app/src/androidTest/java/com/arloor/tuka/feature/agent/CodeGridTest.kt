@@ -10,6 +10,21 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CodeGridTest {
+    @Test fun reusedViewRebindsEvenWhenTheSourceIsIdentical() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        instrumentation.runOnMainSync {
+            val view = CodeGridView(instrumentation.targetContext)
+            view.bind("中文", 32f, 42f)
+            view.resetForReuse()
+            assertTrue(view.text.isEmpty())
+            view.bind("中文", 32f, 42f)
+            assertEquals("中文", view.text.toString())
+            view.resetForReuse()
+            view.bind("new", 32f, 42f)
+            assertEquals("new", view.text.toString())
+        }
+    }
+
     @Test fun mixedRowsUseTheSameColumnsAfterFontChanges() {
         val rows = listOf(
             "┌────────────┐",

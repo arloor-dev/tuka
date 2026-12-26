@@ -33,6 +33,13 @@ internal class CodeGridView(context: Context) : AppCompatTextView(context) {
         setPadding(0, 0, 0, 0)
     }
 
+    fun resetForReuse() {
+        clearFocus()
+        scrollTo(0, 0)
+        source = null
+        text = null
+    }
+
     fun bind(code: String, fontSize: Float, lineHeight: Float) {
         if (source == code && fontPx == fontSize && linePx == lineHeight) return
         source = code
