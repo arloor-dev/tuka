@@ -25,6 +25,7 @@ struct Reader {
 #[derive(Clone, Copy)]
 pub(crate) enum WorkAction {
     Execute,
+    ExecuteWithCoding,
     ExitPlan,
     CopyPath,
     Reveal,
@@ -157,7 +158,7 @@ impl TukaApp {
                 cx.write_to_clipboard(ClipboardItem::new_string(doc.markdown.to_owned()));
                 self.set_banner("已复制 Markdown", false, cx);
             }
-            WorkAction::Revise | WorkAction::Execute => {
+            WorkAction::Revise | WorkAction::Execute | WorkAction::ExecuteWithCoding => {
                 let Some(doc) = doc.filter(|doc| doc.is_plan()) else {
                     return;
                 };
@@ -211,22 +212,16 @@ impl TukaApp {
                     if !ready {
                         return;
                     }
-                    let target_ref = match artifact_id.as_deref() {
-                        Some(id) if !id.is_empty() => {
-                            format!(
-                                "按实施方案《{title}》(v{revision}, artifact_id: {id})开始执行。"
-                            )
-                        }
-                        _ => format!("按实施方案《{title}》(v{revision})开始执行。"),
-                    };
+                    let via_coding = matches!(action, WorkAction::ExecuteWithCoding);
                     let (message, has_note) = {
                         let draft = composer.read(cx).value();
-                        let note = draft.trim();
-                        if note.is_empty() {
-                            (target_ref, false)
-                        } else {
-                            (format!("{target_ref}\n\n补充说明：{note}"), true)
-                        }
+                        plan_execute_message(
+                            &title,
+                            revision,
+                            artifact_id.as_deref(),
+                            &draft,
+                            via_coding,
+                        )
                     };
                     if side.is_some() {
                         self.close_work_overlay(window, cx);
@@ -311,6 +306,12 @@ impl TukaApp {
         let theme = cx.theme();
         let key = doc.key.clone();
         let read = action.clone();
+        let hover_bg = theme.secondary.opacity(0.38);
+        let hover_border = if pending {
+            theme.primary.opacity(0.45)
+        } else {
+            theme.border
+        };
         v_flex()
             .id(named_id(format!("artifact:{key}")))
             .role(Role::Article)
@@ -323,30 +324,38 @@ impl TukaApp {
             .border_1()
             .border_color(theme.border)
             .bg(theme.secondary.opacity(0.23))
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg).border_color(hover_border))
+            .on_click(move |_, window, cx| {
+                if !TextSelection::has_selection(window, cx) {
+                    read(WorkAction::Read, &key, window, cx);
+                }
+            })
             .child(
                 h_flex()
                     .w_full()
+                    .items_center()
                     .gap_2()
                     .child(Icon::new(IconName::FileText).small())
                     .child(
                         div()
-                            .id(named_id(format!("timeline:{key}:title")))
+                            .id(named_id(format!("timeline:{}:title", doc.key)))
                             .role(Role::Heading)
                             .flex_1()
                             .min_w_0()
                             .text_sm()
                             .font_semibold()
                             .line_clamp(2)
-                            .cursor_pointer()
-                            .child(doc.title.to_owned())
-                            .on_click(move |_, window, cx| {
-                                if !TextSelection::has_selection(window, cx) {
-                                    read(WorkAction::Read, &key, window, cx);
-                                }
-                            }),
+                            .child(doc.title.to_owned()),
                     )
                     .child(status_badge(doc, cx))
-                    .child(more_menu("timeline", doc, action)),
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(more_menu("timeline", doc, action)),
+                    ),
             )
             .children(summary(doc).map(|text| {
                 div()
@@ -359,41 +368,61 @@ impl TukaApp {
             .child(
                 h_flex()
                     .w_full()
+                    .items_center()
                     .flex_wrap()
                     .justify_between()
-                    .gap_1()
+                    .gap_2()
                     .child(
-                        work_button(
-                            "timeline",
-                            &doc.key,
-                            "read",
-                            if pending {
-                                "审阅方案 →"
+                        div()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(if pending {
+                                theme.primary
                             } else {
-                                "查看全文"
-                            },
-                            WorkAction::Read,
-                            action,
-                        )
-                        .when(pending, |b| b.primary())
-                        .when(!pending, |b| b.secondary()),
+                                theme.muted_foreground
+                            })
+                            .child(if pending {
+                                "点击审阅方案 →"
+                            } else {
+                                "点击查看全文 →"
+                            }),
                     )
-                    .when(doc.file_path.is_some(), |row| {
-                        row.child(
-                            work_button(
-                                "timeline",
-                                &doc.key,
-                                "path",
-                                "复制路径",
-                                WorkAction::CopyPath,
-                                action,
-                            )
-                            .ghost(),
-                        )
-                    })
-                    .when(doc.unavailable, |row| {
-                        row.child(div().text_xs().child("文件不可用"))
-                    }),
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .when(doc.unavailable, |row| {
+                                row.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.warning)
+                                        .child("文件不可用"),
+                                )
+                            })
+                            .when(doc.file_path.is_some(), |row| {
+                                row.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_mouse_up(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .child(
+                                            work_button(
+                                                "timeline",
+                                                &doc.key,
+                                                "path",
+                                                "复制路径",
+                                                WorkAction::CopyPath,
+                                                action,
+                                            )
+                                            .ghost(),
+                                        ),
+                                )
+                            }),
+                    ),
             )
             .into_any_element()
     }
@@ -701,12 +730,14 @@ impl TukaApp {
             } else if disabled {
                 "等待会话和模型就绪"
             } else {
-                "边看方案边在左侧对话修订，确认后点击执行"
+                "确认后执行，或在左侧对话修订"
             };
+            let coding_tooltip = coding_execute_tooltip(self.chat_models.coding_badge().as_deref());
             panel = panel.child(
                 footer.child(
                     h_flex()
                         .w_full()
+                        .items_center()
                         .flex_wrap()
                         .gap_2()
                         .child(
@@ -718,31 +749,56 @@ impl TukaApp {
                                 .child(hint),
                         )
                         .child(
-                            work_button(
-                                "reader",
-                                &doc.key,
-                                "revise",
-                                "提出修改",
-                                WorkAction::Revise,
-                                &action,
-                            )
-                            .secondary(),
-                        )
-                        .child(
-                            work_button(
-                                "reader",
-                                &doc.key,
-                                "execute",
-                                if note.is_empty() {
-                                    "按此方案执行"
-                                } else {
-                                    "附注并执行"
-                                },
-                                WorkAction::Execute,
-                                &action,
-                            )
-                            .primary()
-                            .disabled(disabled),
+                            h_flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(
+                                    work_button(
+                                        "reader",
+                                        &doc.key,
+                                        "revise",
+                                        "提出修改",
+                                        WorkAction::Revise,
+                                        &action,
+                                    )
+                                    .ghost(),
+                                )
+                                .child(
+                                    work_button(
+                                        "reader",
+                                        &doc.key,
+                                        "execute-coding",
+                                        if note.is_empty() {
+                                            "编码子代理执行"
+                                        } else {
+                                            "附注交由子代理"
+                                        },
+                                        WorkAction::ExecuteWithCoding,
+                                        &action,
+                                    )
+                                    .icon(Icon::new(IconName::Terminal).xsmall())
+                                    .tooltip(coding_tooltip)
+                                    .secondary()
+                                    .disabled(disabled),
+                                )
+                                .child(
+                                    work_button(
+                                        "reader",
+                                        &doc.key,
+                                        "execute",
+                                        if note.is_empty() {
+                                            "按此方案执行"
+                                        } else {
+                                            "附注并执行"
+                                        },
+                                        WorkAction::Execute,
+                                        &action,
+                                    )
+                                    .primary()
+                                    .disabled(disabled),
+                                ),
                         ),
                 ),
             );
@@ -937,10 +993,12 @@ impl TukaApp {
             } else {
                 "将在当前侧边会话中执行"
             };
+            let coding_tooltip = coding_execute_tooltip(self.chat_models.coding_badge().as_deref());
             panel = panel.child(
                 footer.child(
                     h_flex()
                         .w_full()
+                        .items_center()
                         .flex_wrap()
                         .gap_2()
                         .child(
@@ -952,31 +1010,56 @@ impl TukaApp {
                                 .child(hint),
                         )
                         .child(
-                            work_button(
-                                "reader",
-                                &doc.key,
-                                "revise",
-                                "提出修改",
-                                WorkAction::Revise,
-                                &action,
-                            )
-                            .secondary(),
-                        )
-                        .child(
-                            work_button(
-                                "reader",
-                                &doc.key,
-                                "execute",
-                                if note.is_empty() {
-                                    "按此方案执行"
-                                } else {
-                                    "附注并执行"
-                                },
-                                WorkAction::Execute,
-                                &action,
-                            )
-                            .primary()
-                            .disabled(disabled),
+                            h_flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(
+                                    work_button(
+                                        "reader",
+                                        &doc.key,
+                                        "revise",
+                                        "提出修改",
+                                        WorkAction::Revise,
+                                        &action,
+                                    )
+                                    .ghost(),
+                                )
+                                .child(
+                                    work_button(
+                                        "reader",
+                                        &doc.key,
+                                        "execute-coding",
+                                        if note.is_empty() {
+                                            "编码子代理执行"
+                                        } else {
+                                            "附注交由子代理"
+                                        },
+                                        WorkAction::ExecuteWithCoding,
+                                        &action,
+                                    )
+                                    .icon(Icon::new(IconName::Terminal).xsmall())
+                                    .tooltip(coding_tooltip)
+                                    .secondary()
+                                    .disabled(disabled),
+                                )
+                                .child(
+                                    work_button(
+                                        "reader",
+                                        &doc.key,
+                                        "execute",
+                                        if note.is_empty() {
+                                            "按此方案执行"
+                                        } else {
+                                            "附注并执行"
+                                        },
+                                        WorkAction::Execute,
+                                        &action,
+                                    )
+                                    .primary()
+                                    .disabled(disabled),
+                                ),
                         ),
                 ),
             );
@@ -1006,6 +1089,43 @@ impl TukaApp {
         )
     }
 }
+fn plan_execute_message(
+    title: &str,
+    revision: u64,
+    artifact_id: Option<&str>,
+    draft: &str,
+    via_coding: bool,
+) -> (String, bool) {
+    let prefix = if via_coding { "/coding " } else { "" };
+    let target_ref = match artifact_id {
+        Some(id) if !id.is_empty() => {
+            format!("{prefix}按实施方案《{title}》(v{revision}, artifact_id: {id})开始执行。")
+        }
+        _ => format!("{prefix}按实施方案《{title}》(v{revision})开始执行。"),
+    };
+    let raw_note = draft.trim();
+    let note = if via_coding {
+        match WorkCommand::parse(raw_note) {
+            Some(WorkCommand::Coding(rest)) => rest.trim(),
+            _ => raw_note,
+        }
+    } else {
+        raw_note
+    };
+    if note.is_empty() {
+        (target_ref, !raw_note.is_empty())
+    } else {
+        (format!("{target_ref}\n\n补充说明：{note}"), true)
+    }
+}
+
+fn coding_execute_tooltip(coding_badge: Option<&str>) -> String {
+    match coding_badge {
+        Some(badge) => format!("通过编码子代理异步执行（{badge}）"),
+        None => "通过编码子代理异步执行（跟随对话模型）".to_owned(),
+    }
+}
+
 fn summary(doc: &WorkDocument<'_>) -> Option<String> {
     let mut fence = None;
     let text = doc
@@ -1301,6 +1421,45 @@ mod tests {
         assert_eq!(
             summary(&WorkDocument::from_call(&call).unwrap()).as_deref(),
             Some("正文")
+        );
+    }
+
+    #[test]
+    fn plan_execute_message_formats_direct_and_coding_modes() {
+        assert_eq!(
+            plan_execute_message("迁移方案", 0, Some("art-1"), "", false),
+            (
+                "按实施方案《迁移方案》(v0, artifact_id: art-1)开始执行。".to_owned(),
+                false
+            )
+        );
+        assert_eq!(
+            plan_execute_message("迁移方案", 2, Some("art-1"), "", true),
+            (
+                "/coding 按实施方案《迁移方案》(v2, artifact_id: art-1)开始执行。".to_owned(),
+                false
+            )
+        );
+        assert_eq!(
+            plan_execute_message("迁移方案", 1, None, "补齐单测", true),
+            (
+                "/coding 按实施方案《迁移方案》(v1)开始执行。\n\n补充说明：补齐单测".to_owned(),
+                true
+            )
+        );
+        assert_eq!(
+            plan_execute_message("迁移方案", 1, Some("art-1"), "/coding 先改接口", true),
+            (
+                "/coding 按实施方案《迁移方案》(v1, artifact_id: art-1)开始执行。\n\n补充说明：先改接口".to_owned(),
+                true
+            )
+        );
+        assert_eq!(
+            plan_execute_message("迁移方案", 1, Some("art-1"), "/coding", true),
+            (
+                "/coding 按实施方案《迁移方案》(v1, artifact_id: art-1)开始执行。".to_owned(),
+                true
+            )
         );
     }
 }
