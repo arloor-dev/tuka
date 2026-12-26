@@ -264,7 +264,11 @@ func TestNativeCodingDelegation(t *testing.T) {
 				if err != nil || waited["timed_out"] == true {
 					t.Fatal(waited, err)
 				}
-				result = waited["tasks"].([]map[string]any)[0]["result"].(map[string]any)
+				modelResult := waited["tasks"].([]map[string]any)[0]["result"].(map[string]any)
+				if modelResult["summary"] != "done" || len(modelResult["changed_files"].([]any)) != 1 || modelResult["verification"] != nil || modelResult["step_records"] != nil || modelResult["usage"] != nil {
+					t.Fatal(modelResult)
+				}
+				result, _ = mgr.SubagentToolResult(owner, result["task_id"].(string))
 			}
 			if mode != "legacy" && child.hasDeadline {
 				t.Fatal("detached coding worker has a wall-clock deadline")

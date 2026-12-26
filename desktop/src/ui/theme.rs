@@ -279,7 +279,6 @@ fn macos_font_dir(exe: &Path) -> Option<PathBuf> {
 #[cfg(target_os = "macos")]
 #[derive(Default)]
 struct RegisteredMacFonts {
-    presets: Vec<UiFontPreset>,
     names: Vec<String>,
 }
 
@@ -293,19 +292,10 @@ fn register_macos_fonts(cx: &mut App, preset: UiFontPreset) {
     use objc2_core_foundation::CFURL;
     use objc2_core_text::{CTFontManagerRegisterFontsForURL, CTFontManagerScope};
 
-    let cjk_prefix = match preset {
-        UiFontPreset::System => return,
-        UiFontPreset::Harmony => "HarmonyOS_SansSC_",
-        UiFontPreset::Honor => "HONORSansCN-",
-    };
-    let previous = cx.try_global::<RegisteredMacFonts>();
-    if previous.is_some_and(|fonts| fonts.presets.contains(&preset)) {
+    if preset == UiFontPreset::System || cx.try_global::<RegisteredMacFonts>().is_some() {
         return;
     }
     system_font_names(cx);
-    let mut presets = previous
-        .map(|fonts| fonts.presets.clone())
-        .unwrap_or_default();
     let dir = std::env::current_exe()
         .ok()
         .and_then(|exe| macos_font_dir(&exe));
@@ -315,12 +305,10 @@ fn register_macos_fonts(cx: &mut App, preset: UiFontPreset) {
             let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
                 continue;
             };
-            // GPUI caches family members on first use. Include Inter Light even if
-            // Harmony is selected first, otherwise switching to Honor can clamp 300 to 400.
-            let shared = presets.is_empty()
-                && (name.starts_with("Inter-") || name.starts_with("JetBrainsMono-"));
             if !name.ends_with(".ttf")
-                || !(shared || name.starts_with(cjk_prefix))
+                || !(name.starts_with("Inter-")
+                    || name.starts_with("JetBrainsMono-")
+                    || name.starts_with("HONORSansCN-"))
                 || !path.is_file()
             {
                 continue;
@@ -342,9 +330,7 @@ fn register_macos_fonts(cx: &mut App, preset: UiFontPreset) {
     } else {
         tracing::warn!(?dir, "bundled UI fonts not found; using installed fonts");
     }
-    presets.push(preset);
     cx.set_global(RegisteredMacFonts {
-        presets,
         names: cx.text_system().all_font_names(),
     });
 }
@@ -379,15 +365,13 @@ fn resolve_default_fonts(
 ) {
     if let Some(preset) = macos_preset {
         let mono = pick_installed_font(MACOS_MONO_FONT_CANDIDATES, system_fonts);
-        let cjk = match preset {
-            UiFontPreset::System => return (None, mono, None),
-            UiFontPreset::Harmony => HARMONY_CANDIDATES,
-            UiFontPreset::Honor => HONOR_CANDIDATES,
-        };
+        if preset == UiFontPreset::System {
+            return (None, mono, None);
+        }
         return (
             pick_installed_font(&["Inter"], all_fonts),
             pick_installed_font(&["JetBrains Mono"], all_fonts).or(mono),
-            pick_installed_fallbacks(cjk, all_fonts),
+            pick_installed_fallbacks(HONOR_CANDIDATES, all_fonts),
         );
     }
 
@@ -796,14 +780,6 @@ mod tests {
         assert_eq!(mac_ui, None);
         assert_eq!(mac_mono, Some(SharedString::from("SF Mono")));
         assert_eq!(mac_fb, None);
-        let harmony = Some(UiFontPreset::Harmony);
-        let (ui, mono, fb) = resolve_default_fonts(&mac_fonts[..2], &mac_fonts, false, harmony);
-        assert_eq!(ui.as_deref(), Some("Inter"));
-        assert_eq!(mono.as_deref(), Some("JetBrains Mono"));
-        assert_eq!(
-            fb,
-            Some(FontFallbacks::from_fonts(vec!["HarmonyOS Sans SC".into()]))
-        );
         let honor = Some(UiFontPreset::Honor);
         let (ui, mono, fb) = resolve_default_fonts(&mac_fonts[..2], &mac_fonts, false, honor);
         assert_eq!(ui.as_deref(), Some("Inter"));
@@ -817,7 +793,7 @@ mod tests {
             None
         );
         assert_eq!(
-            resolve_default_fonts(&mac_fonts[..2], &mac_fonts[..2], false, harmony),
+            resolve_default_fonts(&mac_fonts[..2], &mac_fonts[..2], false, honor),
             (mac_ui, mac_mono, mac_fb)
         );
         assert_eq!(pick_installed_font(&["Missing Font"], &installed), None);

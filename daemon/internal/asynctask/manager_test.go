@@ -500,7 +500,7 @@ func TestAsyncSubagentDeliveryIgnoresShellBudget(t *testing.T) {
 	for _, limit := range []int{8, 2} {
 		row := fitBatchRow(shellRows, job, job.Notices, limit, false)
 		result, _ := row["result"].(map[string]any)
-		shots, _ := result["screenshots"].([]string)
+		shots, _ := result["screenshot_details"].([]any)
 		if row["notices"] == nil || result["summary"] != "done" || len(shots) != len(job.Shots) {
 			t.Fatalf("limit=%d: lost terminal data, got %d screenshots", limit, len(shots))
 		}
@@ -544,10 +544,9 @@ func TestAsyncSubagentWaitPayloadIncludesResultAndShots(t *testing.T) {
 	}
 	rows := waited["tasks"].([]map[string]any)
 	res, _ := rows[0]["result"].(map[string]any)
-	shots, _ := res["screenshots"].([]string)
 	details, _ := res["screenshot_details"].([]any)
 	wantSummary := "done browsing " + shotPath + " " + filepath.Join("[subagent]", "events.jsonl")
-	if res["summary"] != wantSummary || len(shots) != 1 || shots[0] != shotPath ||
+	if res["summary"] != wantSummary || res["screenshots"] != nil || res["usage"] != nil || res["steps"] != nil ||
 		len(details) != 1 || details[0].(map[string]any)["path"] != shotPath {
 		t.Fatalf("unexpected subagent wait result: %+v", rows[0])
 	}
@@ -701,6 +700,33 @@ func TestSubagentToolResultPreservesLegacyExportAndShots(t *testing.T) {
 	}
 }
 
+func TestSubagentModelCompletionFields(t *testing.T) {
+	raw := map[string]any{
+		"summary": "done", "partial": false, "stop_reason": "completed",
+		"blockers": []any{}, "changed_files": []string{},
+	}
+	job := &task{record: record{
+		View:   View{Tool: "coding_agent", Status: "succeeded", Finished: 1, StopReason: "completed"},
+		Export: raw,
+	}}
+	row := job.modelPayload(0, 0)
+	result := row["result"].(map[string]any)
+	if row["stop_reason"] != nil || len(result) != 1 || result["summary"] != "done" || len(raw) != 5 {
+		t.Fatal(row, raw)
+	}
+	job.Status, job.StopReason = "timed_out", "timeout"
+	raw["partial"], raw["stop_reason"], raw["blockers"] = true, "timeout", []any{"test unfinished"}
+	row = job.modelPayload(0, 0)
+	result = row["result"].(map[string]any)
+	if result["partial"] != true || result["stop_reason"] != "timeout" || result["blockers"] == nil {
+		t.Fatal(row)
+	}
+	job.Finished, job.Status, job.StopReason, job.Step, job.Action = 0, "running", "", 2, "checking"
+	if progress := job.modelPayload(0, 0); progress["step"] != 2 || progress["action"] != "checking" {
+		t.Fatal(progress)
+	}
+}
+
 func TestCodingTaskFirstUpdateAndDelivery(t *testing.T) {
 	ctx := t.Context()
 	m := New(nil, nil, nil)
@@ -744,8 +770,11 @@ func TestCodingTaskFirstUpdateAndDelivery(t *testing.T) {
 	m.mu.Lock()
 	injected := fitBatchRow(nil, m.tasks["task"], nil, 8, false)
 	m.mu.Unlock()
-	for _, result := range []map[string]any{projected, row["result"].(map[string]any), injected["result"].(map[string]any)} {
-		if result["changed_files"] == nil || result["subagent_session_id"] != "child" {
+	if projected["changed_files"] == nil || projected["subagent_session_id"] != "child" {
+		t.Fatal(projected)
+	}
+	for _, result := range []map[string]any{row["result"].(map[string]any), injected["result"].(map[string]any)} {
+		if result["changed_files"] == nil || result["subagent_session_id"] != nil {
 			t.Fatal(result)
 		}
 	}

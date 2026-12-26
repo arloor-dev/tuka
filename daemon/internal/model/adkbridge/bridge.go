@@ -1613,6 +1613,9 @@ func contentToMessages(content *genai.Content, fallbackRole string) ([]tukamodel
 			})
 		case part.FunctionResponse != nil:
 			response := part.FunctionResponse.Response
+			if asynctask.IsSubagentTool(part.FunctionResponse.Name) {
+				response = asynctask.SubagentModelResult(response)
+			}
 			if response == nil {
 				response = map[string]any{}
 			}

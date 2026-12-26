@@ -3,6 +3,7 @@ package asynctask
 import (
 	"crypto/sha256"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -141,6 +142,65 @@ func screenshotName(name string) bool {
 	return false
 }
 
+// SubagentModelResult projects a completed tool result without mutating the
+// original event (also used by the UI, replay and automatic image injection).
+func SubagentModelResult(result map[string]any) map[string]any {
+	if IsReceipt(result) {
+		return result
+	}
+	out := maps.Clone(result)
+	if out["partial"] == false {
+		delete(out, "partial")
+	}
+	if reason := out["stop_reason"]; reason == "" || reason == "completed" {
+		delete(out, "stop_reason")
+	}
+	for _, key := range []string{"blockers", "changed_files"} {
+		if len(stringsOf(out[key])) == 0 {
+			delete(out, key)
+		}
+	}
+	for _, key := range []string{
+		"steps", "step", "action", "step_records", "verification", "usage", "compaction",
+		"run_id", "subagent_app_name", "subagent_session_id", "model", "trace_path",
+		"profile", "mode", "browser", "platform", "screenshots", "selected_screenshots",
+	} {
+		delete(out, key)
+	}
+	// Full/legacy results use the captured paths as the authority. A partial
+	// journal may lack metadata for some captures; keep those paths usable.
+	if _, hasList := result["screenshots"]; hasList {
+		delete(out, "screenshot_details")
+		if paths := stringsOf(result["screenshots"]); len(paths) != 0 {
+			out["screenshot_details"] = orderedDetails(paths, result["screenshot_details"])
+		}
+	}
+	if selected := SelectedScreenshots(result); len(selected) != 0 {
+		out["selected_screenshots"] = selected
+	}
+	return out
+}
+
+func orderedDetails(paths []string, raw any) []any {
+	records, _ := raw.([]any)
+	byPath := make(map[string]any, len(records))
+	for _, record := range records {
+		detail, _ := record.(map[string]any)
+		if path, _ := detail["path"].(string); path != "" {
+			byPath[path] = detail
+		}
+	}
+	details := make([]any, 0, len(paths))
+	for _, path := range paths {
+		detail := byPath[path]
+		if detail == nil {
+			detail = map[string]any{"path": path}
+		}
+		details = append(details, detail)
+	}
+	return details
+}
+
 // SelectedScreenshots resolves a child selection only against the same result's captures.
 func SelectedScreenshots(result map[string]any) []string {
 	paths := stringsOf(result["selected_screenshots"])
@@ -148,6 +208,15 @@ func SelectedScreenshots(result map[string]any) []string {
 		return nil
 	}
 	shots := stringsOf(result["screenshots"])
+	if _, legacy := result["screenshots"]; !legacy {
+		records, _ := result["screenshot_details"].([]any)
+		for _, record := range records {
+			detail, _ := record.(map[string]any)
+			if path, _ := detail["path"].(string); path != "" {
+				shots = append(shots, path)
+			}
+		}
+	}
 	var selected []string
 	for _, path := range paths {
 		if filepath.IsAbs(path) && filepath.Clean(path) == path && screenshotName(filepath.Base(path)) && slices.Contains(shots, path) {
@@ -182,22 +251,8 @@ func (t *task) addScreenshots(result map[string]any) {
 		result["selected_screenshots"] = selected
 	}
 	// Preserve capture order even if the journal records arrive out of order.
-	records, _ := t.UIResult["screenshot_details"].([]any)
-	byPath := make(map[string]any, len(records))
-	for _, record := range records {
-		detail, _ := record.(map[string]any)
-		if path, _ := detail["path"].(string); path != "" {
-			byPath[path] = detail
-		}
-	}
-	var details []any
-	for _, path := range paths {
-		if detail, ok := byPath[path]; ok {
-			details = append(details, detail)
-		}
-	}
-	if len(details) != 0 {
-		result["screenshot_details"] = details
+	if records := t.UIResult["screenshot_details"]; records != nil {
+		result["screenshot_details"] = orderedDetails(paths, records)
 	}
 }
 

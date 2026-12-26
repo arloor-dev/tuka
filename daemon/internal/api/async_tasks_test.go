@@ -167,7 +167,7 @@ func TestAsyncReceiptInTurnDeliveryAndFork(t *testing.T) {
 		t.Fatal(err)
 	}
 	result, _ := waited["tasks"].([]map[string]any)[0]["result"].(map[string]any)
-	shots, _ := result["screenshots"].([]string)
+	shots, _ := result["screenshot_details"].([]any)
 	if result["summary"] != summary || len(shots) != 1 {
 		t.Fatal("await_task lost the full subagent answer or screenshot")
 	}
@@ -202,7 +202,7 @@ func TestAsyncReceiptInTurnDeliveryAndFork(t *testing.T) {
 			acks++
 		}
 	}
-	if notices != 1 || acks != 1 || !strings.Contains(blocks, `"kind":"terminal"`) || !strings.Contains(blocks, summary) || !strings.Contains(blocks, shots[0]) {
+	if notices != 1 || acks != 1 || !strings.Contains(blocks, `"kind":"terminal"`) || !strings.Contains(blocks, summary) || !strings.Contains(blocks, shots[0].(map[string]any)["path"].(string)) {
 		t.Fatalf("incomplete delivery: notices=%d acks=%d bytes=%d", notices, acks, len(blocks))
 	}
 

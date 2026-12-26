@@ -27,7 +27,7 @@
 
 | 模型工具 | 行为 |
 | --- | --- |
-| `await_task` | `task_ids` 为 1–8 个不同的同域 ID。`wait_for` 默认 `any`（等待任一任务到达终态或停止中），`all` 等全部终态。`timeout_seconds` 默认 **60**，允许 `0–300`。终态内联返回结果（Shell 每流最多 8 KiB；子 Agent 的 `result` 含 `usage`、`screenshots` 及可用的 `screenshot_details`）；超时返回 `timed_out: true` 及最新进度，不杀任务。 |
+| `await_task` | `task_ids` 为 1–8 个不同的同域 ID。`wait_for` 默认 `any`（等待任一任务到达终态或停止中），`all` 等全部终态。`timeout_seconds` 默认 **60**，允许 `0–300`。终态内联返回结果（Shell 每流最多 8 KiB；子 Agent 的 `result` 保留完整摘要、任务产出、异常状态和截图详情，不附执行流水或用量）；超时返回 `timed_out: true` 及最新进度，不杀任务。 |
 | `cancel_task` | 指定一个 `task_id`，幂等。先进入 `cancelling`，清理完成后报告终态。 |
 
 `await_task` 与自动注入的 Shell 终态结果按流判断是否完整，不依赖退出码：
@@ -75,7 +75,7 @@
 
 ## 结果如何进入对话（无空闲自动唤醒）
 
-1. `daemon/internal/asynctask` 用 App、用户、会话、Agent、Branch 和 IsolationScope 精确匹配所有者。仅开放绑定的根 Agent。首次真实用户事件标识历史代际。委派在独立子上下文执行，不继承父会话的通知消费权，也不把原始内部日志路径泄露给父模型；子 Agent 终态结果按捕获顺序返回全部去重后的截图路径、对应详情和累计用量。子 Agent 可在汇报末行用 `selected_screenshots` 指定最多两张图，主模型首次接收结果时可临时查看。摘要、`screenshots` 和 `screenshot_details[].path` 与同步任务统一使用 daemon 所在机器的真实绝对路径。主模型可将路径直接传给 `inspect_image.source`，图片只进入下一次模型请求。远端客户端仍通过 `workspace/file` 读取。旧会话中的 `/__tuka_async__/...` 仅在原任务记录有效时兼容读取，不再生成新链接。
+1. `daemon/internal/asynctask` 用 App、用户、会话、Agent、Branch 和 IsolationScope 精确匹配所有者。仅开放绑定的根 Agent。首次真实用户事件标识历史代际。委派在独立子上下文执行，不继承父会话的通知消费权，也不把原始内部日志路径泄露给父模型；同步、`await_task` 和后台通知给模型的终态结果统一使用 `screenshot_details` 作为截图清单，按捕获顺序保留详情，缺少元数据时仅列 `path`。客户端任务详情仍保留 `screenshots`、步骤、命令和累计用量。子 Agent 可在汇报末行用 `selected_screenshots` 指定最多两张图，主模型首次接收结果时可临时查看。摘要、`selected_screenshots` 和 `screenshot_details[].path` 与同步任务统一使用 daemon 所在机器的真实绝对路径。主模型可将路径直接传给 `inspect_image.source`，图片只进入下一次模型请求。远端客户端仍通过 `workspace/file` 读取。旧会话中的 `/__tuka_async__/...` 仅在原任务记录有效时兼容读取，不再生成新链接。
 2. 同步调用纯内存运行，**不写任务表、不建 Shell 日志文件**；仅 `background: true` 的后台任务才持久化到 `tuka_async_tasks`。已登记的后台任务按所有者、调用事件和调用 ID 去重；同步阶段不登记，模型新发起的同内容调用也不会被合并。已交还后台任务的终态**不是第二个 FunctionResponse**。
 3. **彻底移除空闲态自动唤醒**：模型结束本轮回复后，后台任务完成只会更新两端 UI 卡片，**不会**在会话空闲时自动拉起新的 LLM 回合。何时 `await_task`、查日志或 `cancel_task` 完全由 LLM 和用户掌控。
 4. **精准的轮间自动注入（`Background tool data`）**：通过 `metadata-async-*` 内部隐藏事件追加在当次请求末尾（不改写旧前缀、不产生用户气泡），仅在以下 3 种时机触发一次，同一用户回合内绝不对仍在运行的任务重复刷屏：

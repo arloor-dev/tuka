@@ -3,6 +3,7 @@ package adkbridge
 import (
 	"context"
 	"encoding/json"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/genai"
 
+	"github.com/arloor/tuka/daemon/internal/asynctask"
 	"github.com/arloor/tuka/daemon/internal/contracts"
 	tukamodel "github.com/arloor/tuka/daemon/internal/model"
 )
@@ -908,5 +910,52 @@ func TestNormalizeToolHistoryLateResultReplacesAbort(t *testing.T) {
 	got := normalizeToolHistory(history, false)
 	if len(got) != 2 || got[1].Parts[0].FunctionResponse.Name != "lookup" || got[1].Parts[0].FunctionResponse.Response["value"] != 42 || result.Name != "" {
 		t.Fatalf("late result: %+v", got)
+	}
+}
+
+func TestSubagentToolMessagesKeepEvidenceWithoutTrace(t *testing.T) {
+	dir := t.TempDir()
+	a, b, foreign := filepath.Join(dir, "shot-1.png"), filepath.Join(dir, "crop-2.png"), filepath.Join(dir, "shot-foreign.png")
+	for _, name := range []string{"browser_agent", "computer_agent", "coding_agent"} {
+		result := map[string]any{"summary": strings.Repeat("done", 4000), "partial": true, "stop_reason": "timeout", "steps": 10, "usage": 42, "step_records": []string{"read"}, "verification": "cmd", "compaction": true}
+		if name == "coding_agent" {
+			result["changed_files"] = []string{"main.go"}
+			result["blockers"] = []string{"timeout"}
+		} else {
+			result["screenshots"] = []any{a, b}
+			result["screenshot_details"] = []any{map[string]any{"path": foreign}, map[string]any{"path": a, "label": "page"}}
+			result["selected_screenshots"] = []any{b, foreign, a}
+		}
+		content := &genai.Content{Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{Name: name, ID: "1", Response: result}}}}
+		before, _ := json.Marshal(content)
+		msgs, err := contentToMessages(content, "user")
+		if err != nil || len(msgs) != 1 {
+			t.Fatal(err)
+		}
+		after, _ := json.Marshal(content)
+		if string(before) != string(after) {
+			t.Fatal("changed source event")
+		}
+		var got map[string]any
+		if err := json.Unmarshal([]byte(msgs[0].Content), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got["summary"] != result["summary"] || got["partial"] != true || got["stop_reason"] != "timeout" {
+			t.Fatal("lost report")
+		}
+		for _, k := range []string{"screenshots", "steps", "usage", "step_records", "verification", "compaction"} {
+			if _, exists := got[k]; exists {
+				t.Errorf("%s leaked %s", name, k)
+			}
+		}
+		if name == "coding_agent" {
+			if got["changed_files"] == nil || got["blockers"] == nil {
+				t.Fatal("lost coding result")
+			}
+			continue
+		}
+		if !reflect.DeepEqual(got["screenshot_details"], []any{map[string]any{"path": a, "label": "page"}, map[string]any{"path": b}}) || !reflect.DeepEqual(asynctask.SelectedScreenshots(got), []string{b, a}) {
+			t.Fatalf("bad evidence: %v", got["screenshot_details"])
+		}
 	}
 }

@@ -55,7 +55,7 @@
 
 - `progress` 的第 0 步为 `running`，同一步可多次推送。按步骤号更新。工具参数、结果和压缩卡片使用 `event.parts`，按主时间线的 `partial`、`reset`、`responseId` 规则合并。终态复拉详情校准。
 - `usage`、`compaction` 是累计快照。可选字段见 [SubagentUsage、SubagentCompaction](../contracts/usage.go)。压缩状态为 `compacting`、`completed` 或 `failed`。
-- `subagent_task_updated` 按 `taskId` 和 `revision` 合并，运行中 `result` 还可携带 `action`、`steps`、`step_records`、`usage`、`compaction`。终态 `completed:true` 时的 `result` 示例如下。同步结果与后台模型投递的结果省略任务管理器字段 `task_id`、`revision`、`background`、`completed`、`status`。
+- `subagent_task_updated` 按 `taskId` 和 `revision` 合并，运行中 `result` 还可携带 `action`、`steps`、`step_records`、`usage`、`compaction`。终态 `completed:true` 时的 `result` 示例如下。同步工具事件不带任务管理器字段。下例是客户端数据；主模型通过同步返回、`await_task` 或后台通知接收的终态报告保留完整 `summary`、非空的 `changed_files` 和 `blockers`，异常结束时保留 `partial:true`、具体 `stop_reason` 和错误信息，不附逐步操作、Shell 命令、运行标识或用量统计。
 
 ```json
 {

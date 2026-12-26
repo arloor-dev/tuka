@@ -1,4 +1,4 @@
-"""Stage the optional macOS UI font presets and their notices for Tuka.app."""
+"""Stage the optional macOS UI font preset and its notices for Tuka.app."""
 
 import hashlib
 import subprocess
@@ -36,11 +36,6 @@ if __name__ == "__main__":
           "9883fdd4a49d4fb66bd8177ba6625ef9a64aa45899767dde3d36aa425756b11e",
           {f"extras/ttf/Inter-{w}.ttf": f"Inter-{w}.ttf" for w in ("Light", *WEIGHTS, "SemiBold")}
           | {"LICENSE.txt": "Inter-LICENSE.txt"})
-    sc = "HarmonyOS Sans/HarmonyOS_Sans_SC"
-    stage(dest, "HarmonyOS-Sans", "https://developer.huawei.com/images/download/general/HarmonyOS-Sans.zip",
-          "fb02c86e358cd9aad8d4dfa957ee502381e7ee2e94499a9133add4324b6ce69a",
-          {f"{sc}/HarmonyOS_Sans_SC_{w}.ttf": f"HarmonyOS_SansSC_{w}.ttf" for w in WEIGHTS}
-          | {f"{sc}/LICENSE.txt": "HarmonyOS-Sans-LICENSE.txt"})
     cn = "HONOR_Sans_1.0/HONORSansCN"
     stage(dest, "HONOR_Sans_1.0",
           "https://contentplatform-drcn.hihonorcdn.com/developerPlatform/HONOR_Sans_1.0/HONOR_Sans_1.0.zip",

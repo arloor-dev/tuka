@@ -545,7 +545,7 @@ func (t *task) modelPayload(stdoutLimit, stderrLimit int) map[string]any {
 		"elapsed_ms": t.elapsedMS(),
 		"revision":   t.Revision,
 	}
-	if t.StopReason != "" {
+	if t.StopReason != "" && !(IsSubagentTool(t.Tool) && t.Status == "succeeded" && t.StopReason == "completed") {
 		row["stop_reason"] = t.StopReason
 	}
 	if t.Exit != nil {
@@ -607,7 +607,13 @@ func (t *task) modelPayload(stdoutLimit, stderrLimit int) map[string]any {
 		}
 		return row
 	}
-	row["result"] = t.subagentResult()
+	result := t.subagentResult()
+	for _, key := range []string{"current_url", "page_title", "target_app", "closed", "session_error"} {
+		if value, ok := t.UIResult[key]; ok {
+			result[key] = value
+		}
+	}
+	row["result"] = SubagentModelResult(result)
 	return row
 }
 func (t *task) notice(kind string) {

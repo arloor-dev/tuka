@@ -42,9 +42,8 @@ impl NotificationPreferences {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UiFontPreset {
-    Harmony,
     Honor,
-    // Older releases also wrote "auto", "mi_sans" and "noto".
+    // Older releases also wrote "harmony", "auto", "mi_sans" and "noto".
     #[default]
     #[serde(other)]
     System,
@@ -395,7 +394,6 @@ mod tests {
         let mut local = DesktopPreferences::default();
         assert_eq!(local.ui_font_preset, UiFontPreset::System);
         for (name, preset) in [
-            ("harmony", UiFontPreset::Harmony),
             ("honor", UiFontPreset::Honor),
             ("system", UiFontPreset::System),
         ] {
@@ -409,7 +407,7 @@ mod tests {
             );
             assert!(!local.merge_global(&shared));
         }
-        for preset in ["auto", "mi_sans", "noto", "system"] {
+        for preset in ["harmony", "auto", "mi_sans", "noto", "system"] {
             let prefs: DesktopPreferences =
                 serde_json::from_value(serde_json::json!({"dark":true,"ui_font_preset":preset}))
                     .unwrap();
