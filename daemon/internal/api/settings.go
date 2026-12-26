@@ -247,7 +247,7 @@ func (s *Server) updateSettings(w http.ResponseWriter, request *http.Request) {
 			writeError(w, 400, "invalid_argument", err.Error())
 			return
 		}
-		if err == localsettings.ErrRuntimeConfig || err == localsettings.ErrInvalidThinking || err == localsettings.ErrInvalidDefaultModel || err == localsettings.ErrInvalidWebSearch || errors.Is(err, localsettings.ErrInvalidRemoteAccess) {
+		if err == localsettings.ErrRuntimeConfig || err == localsettings.ErrInvalidThinking || err == localsettings.ErrInvalidDefaultModel || err == localsettings.ErrInvalidSubagentModel || err == localsettings.ErrInvalidWebSearch || errors.Is(err, localsettings.ErrInvalidRemoteAccess) {
 			writeError(w, http.StatusBadRequest, "invalid_argument", err.Error())
 			return
 		}

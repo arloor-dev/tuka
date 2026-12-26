@@ -1,6 +1,63 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentModelSpec {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub thinking_level: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentModelsConfig {
+    #[serde(default)]
+    pub coding: SubagentModelSpec,
+    #[serde(default)]
+    pub browser: SubagentModelSpec,
+    #[serde(default)]
+    pub computer: SubagentModelSpec,
+}
+
+impl SubagentModelsConfig {
+    pub fn configured_count(&self) -> usize {
+        [&self.coding, &self.browser, &self.computer]
+            .into_iter()
+            .filter(|s| !s.provider.trim().is_empty())
+            .count()
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentModelStatus {
+    #[serde(default)]
+    pub configured: SubagentModelSpec,
+    #[serde(default)]
+    pub effective_provider: String,
+    #[serde(default)]
+    pub effective_model: String,
+    #[serde(default)]
+    pub effective_thinking_level: String,
+    #[serde(default)]
+    pub fallback: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentModelsStatusMap {
+    #[serde(default)]
+    pub coding: SubagentModelStatus,
+    #[serde(default)]
+    pub browser: SubagentModelStatus,
+    #[serde(default)]
+    pub computer: SubagentModelStatus,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelsResponse {
@@ -8,6 +65,8 @@ pub struct ModelsResponse {
     pub models: Vec<ModelInfo>,
     #[serde(default)]
     pub default_model: String,
+    #[serde(default)]
+    pub subagent_models: SubagentModelsStatusMap,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1050,6 +1109,8 @@ pub struct PublicSettings {
     pub revision: String,
     #[serde(default)]
     pub default_model: String,
+    #[serde(default)]
+    pub subagent_models: SubagentModelsConfig,
     #[serde(default)]
     pub workspace_dir: String,
     #[serde(default)]

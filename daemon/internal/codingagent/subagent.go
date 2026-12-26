@@ -56,6 +56,7 @@ type Verification struct {
 }
 type CodingAgentOutput struct {
 	Summary           string                         `json:"summary"`
+	Model             string                         `json:"model,omitempty"`
 	ChangedFiles      []string                       `json:"changed_files"`
 	Verification      []Verification                 `json:"verification"`
 	Blockers          []string                       `json:"blockers"`

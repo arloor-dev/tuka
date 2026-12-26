@@ -36,6 +36,10 @@ func TestInstanceAccess(t *testing.T) {
 	call("GET", "workspace/directories", direct, "", 401, true)
 	call("GET", "workspace/directories", direct, "", 200, false)
 	call("POST", "remote/token/reveal", direct, "", 403, false)
+	const routing = `{"subagentModels":{"coding":{"provider":"openai"}}}`
+	call("PUT", "settings", "Bearer", routing, 403, false)
+	call("PUT", "settings", direct, routing, 409, false)
+	call("PUT", "settings/subagent-models", "Bearer", `{"coding":{"provider":"openai"}}`, 404, false)
 	body := `{"openai":{"apiKey":"sentinel-provider-credential"}}`
 	call("PUT", "settings", "Bearer", body, 403, true)
 	call("PUT", "settings", direct, body, 409, false)

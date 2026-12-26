@@ -64,7 +64,7 @@ impl SlashCommandMenu {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(super) struct SlashContextSnapshot {
     pub(super) plan_mode: bool,
     pub(super) session_loading: bool,
@@ -72,6 +72,7 @@ pub(super) struct SlashContextSnapshot {
     pub(super) can_compact: bool,
     pub(super) is_compacting: bool,
     pub(super) is_running: bool,
+    pub(super) coding_model_badge: Option<String>,
 }
 
 /// Detects an active leading slash command token at the caret.
@@ -329,6 +330,7 @@ pub(super) fn build_slash_commands(
     if let Some(rank) = match_rank(
         &q, "coding", coding_desc, &["coding", "code", "编码", "编程", "编码子代理"],
     ) {
+        let has_badge = ctx.coding_model_badge.is_some();
         scored.push((rank, order, SlashCommandItem {
             id: "builtin:coding".into(),
             name: "coding".into(),
@@ -337,8 +339,8 @@ pub(super) fn build_slash_commands(
             kind: SlashCommandKind::Coding,
             disabled: ctx.session_loading,
             disabled_reason: ctx.session_loading.then(|| "会话加载中，请稍候".into()),
-            badge: None,
-            badge_accent: false,
+            badge: ctx.coding_model_badge.clone(),
+            badge_accent: has_badge,
             is_skill: false,
         }));
     }
@@ -429,6 +431,7 @@ impl TukaApp {
             is_compacting: !sid.is_empty() && self.compacting_sessions.contains(sid),
             is_running: self.current_vm.running
                 || (!sid.is_empty() && self.running_sessions.contains(sid)),
+            coding_model_badge: self.chat_models.coding_badge(),
         }
     }
 
@@ -848,6 +851,7 @@ mod tests {
             can_compact: true,
             is_compacting: false,
             is_running: false,
+            coding_model_badge: None,
         }
     }
 
@@ -972,12 +976,15 @@ mod tests {
             can_compact: false,
             is_compacting: false,
             is_running: false,
+            coding_model_badge: Some("gpt-6.3-astra · 高".to_string()),
         };
         let items = build_slash_commands("", ctx, &sample_skills());
         assert!(!items[0].disabled); // plan
         assert!(items[1].disabled); // btw
         assert!(items[2].disabled); // compact
         assert!(!items[3].disabled); // coding
+        assert_eq!(items[3].badge.as_deref(), Some("gpt-6.3-astra · 高"));
+        assert!(items[3].badge_accent);
 
         assert_eq!(resolve_selected_index(&items, None), Some(0));
         // Stepping down from plan (0) skips disabled btw (1) and compact (2), landing on coding (3).

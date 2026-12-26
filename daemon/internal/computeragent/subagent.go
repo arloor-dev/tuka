@@ -107,6 +107,7 @@ type ComputerAgentOutput struct {
 	SessionError      string                            `json:"session_error,omitempty"`
 	SubagentAppName   string                            `json:"subagent_app_name,omitempty"`
 	SubagentSessionID string                            `json:"subagent_session_id,omitempty"`
+	Model             string                            `json:"model,omitempty"`
 	Summary           string                            `json:"summary"`
 	Platform          string                            `json:"platform"`
 	TargetApp         string                            `json:"target_app,omitempty"`
@@ -393,6 +394,7 @@ func (s *subagentService) Run(toolCtx agent.Context, input ComputerAgentInput) (
 		})
 	}
 	modelName := subagentrun.ModelName(runCtx, s.model, s.modelName)
+	output.Model = modelName
 	journal.Record("run_start", map[string]any{"run_id": journal.ID, "user_id": userID, "session_id": parentSessionID, "invocation_id": toolCtx.InvocationID(), "call_id": toolCtx.FunctionCallID(), "task": task, "model": modelName, "platform": s.manager.Platform(), "max_llm_calls": s.maxLLMCalls, "timeout_ms": s.timeout.Milliseconds()})
 	s.logger.Info("computer run journal started", "session_id", parentSessionID, "run_id", journal.ID, "trace_path", journal.Path)
 	defer func() {

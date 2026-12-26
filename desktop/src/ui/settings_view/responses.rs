@@ -6,11 +6,19 @@ use gpui_component::{
 use serde_json::{Value, json};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubagentRole {
+    Coding,
+    Browser,
+    Computer,
+}
+
 #[derive(Default)]
 pub struct ConnectionsEditor {
     pub drafts: Vec<ConnectionDraft>,
     pub active: String,
     pub search: Option<Vec<SearchSource>>,
+    pub subagent_models: Option<SubagentModelsConfig>,
     pub confirm: Option<(String, bool)>,
 }
 
@@ -28,6 +36,7 @@ pub enum ConnectionAction {
     ToggleHostedTool(String, String),
     Search(Vec<SearchSource>),
     ResetSearch,
+    SubagentModel(SubagentRole, SubagentModelSpec),
 }
 
 pub struct ConnectionDraft {
@@ -245,6 +254,7 @@ impl ConnectionsEditor {
 
     pub fn dirty(&self, cx: &App) -> bool {
         self.search.is_some()
+            || self.subagent_models.is_some()
             || self
                 .drafts
                 .iter()
@@ -278,6 +288,20 @@ impl ConnectionsEditor {
         if let Some(sources) = &self.search {
             payload["webSearch"] = json!({"sources":sources})
         };
+        if let Some(sub) = &self.subagent_models {
+            let role_json = |s: &SubagentModelSpec| {
+                json!({
+                    "provider": s.provider,
+                    "model": s.model,
+                    "thinkingLevel": s.thinking_level,
+                })
+            };
+            payload["subagentModels"] = json!({
+                "coding": role_json(&sub.coding),
+                "browser": role_json(&sub.browser),
+                "computer": role_json(&sub.computer),
+            });
+        }
         Ok(())
     }
 }

@@ -71,6 +71,8 @@ type Bridge struct {
 	CodingWorker        *Bridge
 	Worker              *Bridge // shares the main model, with its own execution effort
 	Steering            *hitl.SteerBroker
+	// ExplicitWorkerThinking distinguishes an explicit auto from the worker default.
+	ExplicitWorkerThinking bool
 	// AfterCompaction refreshes the assembled request after a foreground
 	// summary commits, before consuming steering and measuring the new prefix.
 	AfterCompaction func(agent.InvocationContext, *model.LLMRequest) error
@@ -435,8 +437,8 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 			}
 			canonical.MaxOutputTokens = effective.MaxOutput
 			// Execution effort is independent of the shared summarizer.
-			if b.Role == "worker" && budget.WorkerThinking != "" {
-				canonical.Thinking.Level = budget.WorkerThinking
+			if b.Role == "worker" {
+				canonical.Thinking.Level = budget.WorkerEffort(canonical.Thinking.Level, b.ExplicitWorkerThinking)
 			}
 			// Old defaults and non-interactive runs may predate the current catalog.
 			if !budget.SupportsThinking(canonical.Thinking.Level) {
@@ -1239,6 +1241,14 @@ type TurnBudget struct {
 
 func (budget TurnBudget) SupportsThinking(level tukamodel.ThinkingLevel) bool {
 	return level == "" || level == tukamodel.ThinkingAuto || budget.ThinkingLevels == nil || slices.Contains(budget.ThinkingLevels, level)
+}
+
+// WorkerEffort only applies the catalog preference when the user didn't choose an effort.
+func (budget TurnBudget) WorkerEffort(level tukamodel.ThinkingLevel, explicit bool) tukamodel.ThinkingLevel {
+	if !explicit && budget.WorkerThinking != "" {
+		return budget.WorkerThinking
+	}
+	return level
 }
 
 func (b *Bridge) WithTurnBudget(ctx context.Context, budget TurnBudget) context.Context {

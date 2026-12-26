@@ -75,6 +75,7 @@ impl Render for ModelSearch {
 pub(super) struct ChatModels {
     pub names: HashMap<String, String>,
     pub defaults: HashMap<String, ChatModel>,
+    pub subagents: SubagentModelsStatusMap,
     pub selection: Option<ChatModel>,
     pub dirty: bool,
     pub rejected: HashMap<String, RunSSERequest>,
@@ -137,6 +138,68 @@ impl ChatModels {
             .as_ref()
             .filter(|m| !m.id.is_empty())
             .unwrap_or(default)
+    }
+
+    pub(super) fn coding_badge(&self) -> Option<String> {
+        let st = &self.subagents.coding;
+        if st.configured.provider.is_empty() {
+            return None;
+        }
+        if st.fallback {
+            return Some("自动回退".to_owned());
+        }
+        let model = if !st.effective_model.is_empty() {
+            st.effective_model.as_str()
+        } else {
+            st.effective_provider.as_str()
+        };
+        let short = if model.chars().count() > 20 {
+            format!("{}…", model.chars().take(19).collect::<String>())
+        } else {
+            model.to_owned()
+        };
+        if st.effective_thinking_level.is_empty() || st.effective_thinking_level == "auto" {
+            Some(short)
+        } else {
+            Some(format!(
+                "{short} · {}",
+                thinking_level_label(&st.effective_thinking_level)
+            ))
+        }
+    }
+
+    pub(super) fn subagent_menu_rows(&self) -> Vec<String> {
+        let fmt_row = |label: &str, st: &SubagentModelStatus| {
+            if st.configured.provider.is_empty() {
+                format!("{label} · 跟随对话")
+            } else if st.fallback {
+                format!("{label} · 连接不可用（已回退）")
+            } else {
+                let model = if !st.effective_model.is_empty() {
+                    st.effective_model.as_str()
+                } else {
+                    st.effective_provider.as_str()
+                };
+                let short = if model.chars().count() > 22 {
+                    format!("{}…", model.chars().take(21).collect::<String>())
+                } else {
+                    model.to_owned()
+                };
+                if st.effective_thinking_level.is_empty() || st.effective_thinking_level == "auto" {
+                    format!("{label} · {short}")
+                } else {
+                    format!(
+                        "{label} · {short} ({})",
+                        thinking_level_label(&st.effective_thinking_level)
+                    )
+                }
+            }
+        };
+        vec![
+            fmt_row("编码", &self.subagents.coding),
+            fmt_row("浏览器", &self.subagents.browser),
+            fmt_row("桌面操控", &self.subagents.computer),
+        ]
     }
 }
 
@@ -306,6 +369,9 @@ impl TukaApp {
         };
         let choose_model = choose.clone();
         let promote = self.api.caps().can("editSettings") && !self.settings_saving;
+        let can_open_settings = self.api.remote.is_none() || self.api.caps().can("editSettings");
+        let subagent_rows = models.subagent_menu_rows();
+        let target_for_settings = cx.weak_entity();
         let target = cx.weak_entity();
         let selected = provider.to_owned();
         let choice = current.clone();
@@ -465,6 +531,23 @@ impl TukaApp {
                             .checked(!follows_default && m.id == id)
                             .on_click(move |_, _, cx| choose(choice.clone(), cx)),
                         );
+                    }
+                }
+                if !subagent_rows.is_empty() {
+                    menu = menu.separator().label("子代理模型（点击去设置）");
+                    for row in &subagent_rows {
+                        if can_open_settings {
+                            let target_open = target_for_settings.clone();
+                            menu = menu.item(PopupMenuItem::new(row.clone()).on_click(
+                                move |_, _, cx| {
+                                    let _ = target_open.update(cx, |a, cx| {
+                                        a.open_settings_tab(SettingsTab::Models, cx);
+                                    });
+                                },
+                            ));
+                        } else {
+                            menu = menu.item(PopupMenuItem::new(row.clone()).disabled(true));
+                        }
                     }
                 }
                 menu

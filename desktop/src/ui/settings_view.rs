@@ -1,6 +1,7 @@
 pub(crate) mod mcp;
 mod provider_picker;
 mod responses;
+mod subagents;
 pub use responses::*;
 use crate::api::client::OpenCodeUsageSnapshot;
 use crate::api::types::*;
@@ -1480,6 +1481,7 @@ pub fn render_models_panel<T: 'static>(
     selected_default_model: &str,
     default_is_draft: bool,
     running_models: &std::collections::HashMap<String, ChatModel>,
+    chat_catalogs: &std::collections::HashMap<String, std::sync::Arc<ProviderCatalog>>,
     use_google_ai_studio: bool,
     use_openai_oauth: bool,
     openai_oauth_busy: bool,
@@ -1993,6 +1995,15 @@ pub fn render_models_panel<T: 'static>(
                 card.child(div().text_sm().text_color(quiet).child(default_summary))
             }),
         )
+        .child(subagents::render_subagent_models_card(
+            settings,
+            inputs,
+            chat_catalogs,
+            sources,
+            configured_flags,
+            on_connection,
+            cx,
+        ))
         .child(
             render_section_card_with_header(
                 "models.openai",

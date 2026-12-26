@@ -2373,6 +2373,7 @@ impl TukaApp {
                             .iter()
                             .filter_map(|model| Some((model.name.clone(), model.chat_model.clone()?)))
                             .collect();
+                        this.chat_models.subagents = resp.subagent_models;
                         this.refresh_opencode_usage(UsageRefresh::Automatic, cx);
                         this.sync_chat_catalogs(cx);
                         this.attachment_support = resp.models.iter()
@@ -9299,8 +9300,10 @@ impl TukaApp {
         .collect();
         let saved_connections = payload.get("thirdPartyResponses").is_some();
         let saved_search = payload.get("webSearch").is_some();
+        let saved_subagent_models = payload.get("subagentModels").is_some();
         let saved_models = saved_connections
             || saved_search
+            || saved_subagent_models
             || !saved_sources.is_empty()
             || openai_mode_changed
             || gemini_mode_changed;
@@ -9379,6 +9382,9 @@ impl TukaApp {
                         }
                         if saved_search {
                             this.settings_inputs.connections.search = None;
+                        }
+                        if saved_subagent_models {
+                            this.settings_inputs.connections.subagent_models = None;
                         }
                         if saved_connections {
                             this.reset_connections();
@@ -19070,6 +19076,7 @@ impl TukaApp {
                         _ => false,
                     },
                 &self.chat_models.defaults,
+                &self.chat_models.catalogs,
                 self.gemini_mode_draft
                     .unwrap_or_else(|| self.default_use_google_ai_studio()),
                 self.openai_oauth_mode_draft

@@ -4503,6 +4503,30 @@ fn render_subagent_card(
                 .font_semibold()
                 .text_color(theme.foreground)
                 .child(agent_title),
+        )
+        .when_some(
+            {
+                let m = res_str(tc, "model");
+                (!m.is_empty() && m != "selected").then_some(m)
+            },
+            |row, model| {
+                let short = if model.chars().count() > 24 {
+                    format!("{}…", model.chars().take(23).collect::<String>())
+                } else {
+                    model.to_owned()
+                };
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded(px(5.))
+                        .bg(theme.muted)
+                        .text_size(px(11.))
+                        .text_color(theme.muted_foreground)
+                        .child(short),
+                )
+            },
         );
 
     let subagent_usage = resolve_subagent_usage(tc, &callbacks.subagent_usage);

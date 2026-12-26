@@ -47,6 +47,7 @@ type Config struct {
 
 	Isolation           IsolationConfig
 	Models              []ModelConfig
+	SubagentModels      localsettings.SubagentModelsConfig
 	Tools               ToolsConfig
 	Memory              MemoryConfig
 	IdleCompaction      IdleCompactionConfig

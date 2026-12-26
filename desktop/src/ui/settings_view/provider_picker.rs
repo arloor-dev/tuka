@@ -317,6 +317,36 @@ impl SettingsInputs {
                 .any(|input| !input.read(cx).value().trim().is_empty()))
     }
 
+    pub(super) fn effective_provider_model(
+        &self,
+        source: &str,
+        settings: &PublicSettings,
+        cx: &App,
+    ) -> String {
+        let (saved, input) = self.model_fields(source, settings);
+        let value = input.map(|input| input.read(cx).value());
+        let model = value.as_deref().unwrap_or(saved.model(source)).trim();
+        if model.is_empty() {
+            saved.default_model(source).to_owned()
+        } else {
+            model.to_owned()
+        }
+    }
+
+    pub(super) fn effective_provider_thinking(
+        &self,
+        source: &str,
+        settings: &PublicSettings,
+        cx: &App,
+    ) -> String {
+        let (saved, input) = self.model_fields(source, settings);
+        let value = input.map(|input| input.read(cx).value());
+        let model = value.as_deref().unwrap_or(saved.model(source)).trim();
+        let connection = self.provider_connection_id(source, settings, cx);
+        let picker = self.pickers.get(source);
+        selected_level(picker, source, model, saved, connection).to_owned()
+    }
+
     pub(super) fn model_summary(
         &self,
         source: &str,

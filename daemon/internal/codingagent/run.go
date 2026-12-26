@@ -58,6 +58,7 @@ func acquire(ctx context.Context, root string, queued func()) (func(), error) {
 
 func (cfg ToolConfig) run(parent agent.Context, p Parent, j *subagentrun.Run, c *asynctask.Capture, root, prompt string) (out CodingAgentOutput, err error) {
 	out = CodingAgentOutput{
+		Model: subagentrun.ModelName(parent, cfg.Model, cfg.Model.Name()),
 		RunID: j.ID, SubagentSessionID: j.ID, SubagentAppName: SubagentName,
 		ChangedFiles: []string{}, Verification: []Verification{}, Blockers: []string{}, StepRecords: []subagentrun.StepRecord{},
 	}

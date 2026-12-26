@@ -20,12 +20,14 @@ import (
 	"github.com/arloor/tuka/daemon/internal/model/provider/grok"
 	"github.com/arloor/tuka/daemon/internal/model/provider/openairesponses"
 	"github.com/arloor/tuka/daemon/internal/model/resilience"
+	"github.com/arloor/tuka/daemon/internal/subagentvision"
 	"github.com/arloor/tuka/daemon/internal/telemetry"
 	adkmodel "google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session/compaction"
 )
 
 type configuredModelStack struct {
+	mainImages                    *subagentvision.ImageBroker
 	EnableApplyPatch              bool
 	ModelName                     string
 	BaseURL                       string

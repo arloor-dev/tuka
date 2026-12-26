@@ -113,6 +113,19 @@ impl TukaApp {
             ConnectionAction::ResetSearch => {
                 editor.search = None;
             }
+            ConnectionAction::SubagentModel(role, spec) => {
+                let mut next = editor
+                    .subagent_models
+                    .clone()
+                    .unwrap_or_else(|| self.settings.subagent_models.clone());
+                match role {
+                    SubagentRole::Coding => next.coding = spec,
+                    SubagentRole::Browser => next.browser = spec,
+                    SubagentRole::Computer => next.computer = spec,
+                }
+                editor.subagent_models =
+                    (next != self.settings.subagent_models).then_some(next);
+            }
             ConnectionAction::Fetch(id) => {
                 let Some(d) = editor.draft(&id) else { return };
                 let fingerprint = d.fingerprint(cx);

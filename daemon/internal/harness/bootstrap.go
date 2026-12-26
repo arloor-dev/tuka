@@ -673,6 +673,9 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		apiConfig.Runtimes = first.Runtimes
 		apiConfig.BrowserTasks = first.BrowserTasks
 		apiConfig.ComputerTasks = first.ComputerTasks
+		apiConfig.DefaultBrowserTasks = first.DefaultBrowserTasks
+		apiConfig.DefaultComputerTasks = first.DefaultComputerTasks
+		apiConfig.SubagentModels = first.SubagentModels
 		apiConfig.OpenAIOAuthActive = first.OpenAIOAuthActive
 	}
 	apiConfig.QuestionChannel = func(ctx context.Context, r hitl.Record, text *string) error {

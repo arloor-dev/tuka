@@ -32,10 +32,16 @@ func (s *Server) browserTask(w http.ResponseWriter, r *http.Request) {
 	}
 	live := s.runtime()
 	model := strings.TrimSpace(input.Model)
+	var tasks *browseragent.TaskRunner
 	if model == "" {
-		model = live.DefaultModel
+		tasks = live.DefaultBrowserTasks
+		if tasks == nil {
+			model = live.DefaultModel
+			tasks = live.BrowserTasks[model]
+		}
+	} else {
+		tasks = live.BrowserTasks[model]
 	}
-	tasks := live.BrowserTasks[model]
 	if tasks == nil {
 		writeError(w, http.StatusServiceUnavailable, "unavailable", "browser tasks unavailable for model: "+model)
 		return

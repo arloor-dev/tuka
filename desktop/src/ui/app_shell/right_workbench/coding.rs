@@ -388,7 +388,18 @@ impl TukaApp {
                 ReplyUsage::from_subagent_usage_json(&result["usage"])
                     .map_or(0, |u| u.effective_total_tokens()),
             );
-        let mut stats = format!("{steps} 步");
+        let actual_model = result["model"]
+            .as_str()
+            .filter(|m| !m.is_empty() && *m != "selected")
+            .or_else(|| {
+                (!st.vm.model.is_empty() && st.vm.model != "selected").then_some(st.vm.model.as_str())
+            });
+        let mut stats = String::new();
+        if let Some(m) = actual_model {
+            stats.push_str(m);
+            stats.push_str(" · ");
+        }
+        stats.push_str(&format!("{steps} 步"));
         if let Some(n) = files {
             stats.push_str(&format!(" · 改动 {n} 个文件"));
         }

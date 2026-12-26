@@ -1136,3 +1136,29 @@ func TestContinuationOnlyOnRequestCopy(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkerExplicitThinkingOverridesCatalogPreference(t *testing.T) {
+	for _, tc := range []struct {
+		level    tukamodel.ThinkingLevel
+		explicit bool
+		want     tukamodel.ThinkingLevel
+	}{
+		{tukamodel.ThinkingAuto, false, tukamodel.ThinkingLow},
+		{tukamodel.ThinkingAuto, true, tukamodel.ThinkingAuto},
+		{tukamodel.ThinkingHigh, true, tukamodel.ThinkingHigh},
+		{tukamodel.ThinkingXHigh, true, tukamodel.ThinkingAuto},
+	} {
+		backend := &recordingBackend{events: []tukamodel.StreamEvent{{Type: tukamodel.EventResponseDone, Finish: &tukamodel.Finish{Reason: "stop"}}}}
+		b := &Bridge{Backend: backend, DefaultModel: "test", Role: "worker", Thinking: tukamodel.ThinkingRequest{Level: tc.level}, ExplicitWorkerThinking: tc.explicit}
+		ctx := b.WithTurnBudget(t.Context(), TurnBudget{WorkerThinking: tukamodel.ThinkingLow, ThinkingLevels: []tukamodel.ThinkingLevel{tukamodel.ThinkingLow, tukamodel.ThinkingHigh}})
+		req := &adkmodel.LLMRequest{Contents: []*genai.Content{genai.NewContentFromText("test", genai.RoleUser)}}
+		for _, err := range b.GenerateContent(ctx, req, false) {
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := backend.request.Thinking.Level; got != tc.want {
+			t.Errorf("%s explicit=%v got %s, want %s", tc.level, tc.explicit, got, tc.want)
+		}
+	}
+}
