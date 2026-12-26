@@ -9058,6 +9058,38 @@ mod tests {
     }
 
     #[test]
+    fn parallel_coding_subagent_usage_keeps_live_and_terminal_calls_separate() {
+        use serde_json::json;
+        let vm = replay(json!([
+            {"id":"a","invocationId":"i","author":"assistant","parts":[
+                {"type":"tool_call","callId":"c1","name":"coding_agent","args":{}},
+                {"type":"tool_call","callId":"c2","name":"coding_agent","args":{}}
+            ]},
+            {"id":"r","invocationId":"i","author":"assistant","parts":[
+                {"type":"tool_result","callId":"c1","name":"coding_agent","result":{
+                    "task_id":"t1","background":true,"completed":false,"usage":{"totalTokens":10}
+                }},
+                {"type":"tool_result","callId":"c2","name":"coding_agent","result":{
+                    "task_id":"t2","background":true,"completed":true,"status":"succeeded",
+                    "usage":{"totalTokens":80}
+                }}
+            ]}
+        ]));
+        let mut live = HashMap::new();
+        for (call, tokens) in [("c1", 40), ("c2", 60)] {
+            let usage =
+                ReplyUsage::from_subagent_usage_json(&json!({"totalTokens":tokens})).unwrap();
+            live.insert(("i".into(), call.into()), usage);
+        }
+        for (call, expected) in [("c1", 40), ("c2", 80)] {
+            let usage = resolve_subagent_usage(vm.tool_call("i", call).unwrap(), &live).unwrap();
+            assert_eq!(usage.effective_total_tokens(), expected);
+        }
+        let total = ReplyUsage::for_session(&vm.turns, &live).unwrap();
+        assert_eq!(total.effective_total_tokens(), 120);
+    }
+
+    #[test]
     fn session_usage_includes_persisted_and_live_subagent_usage_without_double_counting() {
         use serde_json::json;
         let vm = replay(json!([
