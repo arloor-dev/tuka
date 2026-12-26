@@ -1,10 +1,10 @@
 # Desktop Computer-Use (`win-ctl` / `mac-ctl`)
 
-Desktop task delegation (**standalone Skill + MCP → local daemon → isolated worker**).
+Desktop task delegation (**standalone Skill + MCP → local daemon → in-process ADK runner**).
 
 External agents now use `tukad computer-use run` or `tukad computer-use mcp`.
 The daemon owns model configuration, persistent sessions, run logs, device control,
-and cancellation. Each task launches `tukad --automation-worker`; the external
+and cancellation. Each task has its own ADK runner and session inside `tukad`; the external
 agent receives a summary and evidence paths. The native controllers remain available
 for diagnostics:
 
@@ -170,12 +170,12 @@ connections bypass outbound proxies; model traffic retains the normal proxy setu
 creates a fresh persisted session; include prior findings when continuing a task.
 JSON results include summary, evidence paths, journal ID and partial/stop status.
 Partial results have a nonzero CLI exit status and MCP `isError=true`.
-Ctrl-C, request cancellation, and MCP disconnect cancel the task and worker.
+Ctrl-C, request cancellation, and MCP disconnect cancel the task through its context.
 `status` lists control runs and their current state. Control IDs differ from
 journal IDs in task results.
 
 For native-controller debugging only, `mac-ctl mcp` / `win-ctl mcp` still expose
-the original low-level tools. They do not invoke the daemon worker and are not
+the original low-level tools. They do not invoke the daemon’s ADK runner and are not
 the recommended external-agent configuration.
 
 ## Safety Guardrails

@@ -54,7 +54,7 @@ XPC 只入库未签名的 Mach-O，签名私钥和缓存留在构建机。首份
 
 从仓库根目录运行 `python3 scripts/test-desktop.py smoke`；按模块重测如 `python3 scripts/test-desktop.py regression --suite selection table quote`。环境、全部套件和验收标准见[桌面端测试规范](../desktop/references/desktop-app-testing.md)。macOS 只在 `ssh macmini` 执行，Windows 通过 `ssh windows` 进入交互用户会话。
 
-`desktop/Cargo.lock` 锁定官方 `gpui` / `gpui_platform` 0.3.0 和 `gpui-base`、`gpui-component`、`gpui-kit-assets` 1.0.0。生产窗口仍由 `window_host` 管理，不通过 Kit Driver 开窗。Kit 的 `gpui-pre` 兼容特性和传递的宏包不代表进程中存在两个运行时。升级时检查 `cargo tree --locked -d` 和 `cargo tree --locked -e features -i gpui`，不要删除锁文件重新解析全部依赖。
+`desktop/Cargo.lock` 锁定官方 `gpui` / `gpui_platform` 0.3.0 和 `gpui-base`、`gpui-component`、`gpui-kit-assets`、可选的 `gpui-kit` 1.1.0。生产窗口仍由 `window_host` 管理，不通过 Kit Driver 开窗。Kit 的 `gpui-pre` 兼容特性和传递的宏包不代表进程中存在两个运行时。升级时检查 `cargo tree --locked -d` 和 `cargo tree --locked -e features -i gpui`，不要删除锁文件重新解析全部依赖。
 
 首次在各原生平台执行 `cargo fetch --locked` 后，以下是测试机 `desktop/` 目录中的底层命令，供定位问题时单独使用：
 
@@ -273,7 +273,7 @@ cd daemon
 go -C adkcontextcompact test -gcflags="all=-N -l" ./...
 go test -gcflags="all=-N -l" ./...
 go test -gcflags="all=-N -l" -race ./internal/work ./internal/runtime ./internal/model/adkbridge ./internal/telemetry
-go test -race -gcflags="all=-N -l" ./internal/agentworker ./internal/controlrun ./internal/browseragent ./internal/computeragent ./internal/api ./internal/harness
+go test -race -gcflags="all=-N -l" ./internal/subagentrun ./internal/controlrun ./internal/browseragent ./internal/computeragent ./internal/api ./internal/harness
 node --test internal/browseragent/tests/control.test.cjs
 
 # 2. Rust 桌面端
@@ -298,7 +298,7 @@ cd android
 
 ```bash
 go test -gcflags="all=-N -l" -count=1 ./...
-go test -race -gcflags="all=-N -l" -count=3 ./internal/runtime ./internal/sessioncatalog ./internal/agentworker ./internal/contextcompact ./internal/api
+go test -race -gcflags="all=-N -l" -count=3 ./internal/runtime ./internal/sessioncatalog ./internal/subagentrun ./internal/contextcompact ./internal/api
 go test -gcflags="all=-N -l" -run TestCatalogProductionQueryPlans -v ./internal/sessioncatalog
 go test -gcflags="all=-N -l" -run '^$' -bench 'BenchmarkSession' -benchtime=5x -benchmem -count=5 ./internal/runtime ./internal/api
 out=$(mktemp -d)

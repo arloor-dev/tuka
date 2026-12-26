@@ -13,7 +13,7 @@ import (
 	"google.golang.org/genai"
 )
 
-func TestComputerWorkerContinuesPastFormerCheckpoints(t *testing.T) {
+func TestComputerRunnerContinuesPastFormerCheckpoints(t *testing.T) {
 	bin := filepath.Join(t.TempDir(), "win-ctl.exe")
 	if err := os.WriteFile(bin, []byte("stub"), 0o600); err != nil {
 		t.Fatal(err)
@@ -32,13 +32,9 @@ func TestComputerWorkerContinuesPastFormerCheckpoints(t *testing.T) {
 		}}})
 	}
 	m.responses = append(m.responses, &model.LLMResponse{Content: genai.NewContentFromText("Account override = 42", "model")})
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
 	sessions := session.InMemoryService()
 	controls := controlrun.New()
-	r, err := NewTaskRunner(ToolConfig{WorkerExecutable: exe, MaxLLMCalls: 150, ControlRuns: controls, Manager: mgr, Model: m, SessionService: sessions, RunLogDir: t.TempDir()})
+	r, err := NewTaskRunner(ToolConfig{MaxLLMCalls: 150, ControlRuns: controls, Manager: mgr, Model: m, SessionService: sessions, RunLogDir: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
 	}

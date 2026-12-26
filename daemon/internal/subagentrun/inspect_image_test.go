@@ -1,4 +1,4 @@
-package agentworker
+package subagentrun
 
 import (
 	"bytes"
@@ -65,7 +65,7 @@ func (m *inspectModel) GenerateContent(_ context.Context, req *model.LLMRequest,
 	}
 }
 
-func TestInspectImageWorkerAndLocal(t *testing.T) {
+func TestInspectImageAutomation(t *testing.T) {
 	root := t.TempDir()
 	for name, w := range map[string]int{"two.png": 2, "four.png": 4} {
 		f, err := os.Create(filepath.Join(root, name))
@@ -77,57 +77,52 @@ func TestInspectImageWorkerAndLocal(t *testing.T) {
 		}
 		_ = f.Close()
 	}
-	exe, _ := os.Executable()
-	for _, bin := range []string{"", exe} {
-		t.Run(fmt.Sprintf("worker=%t", bin != ""), func(t *testing.T) {
-			ctx := t.Context()
-			sessions := session.InMemoryService()
-			if _, err := sessions.Create(ctx, &session.CreateRequest{AppName: "worker_test", UserID: "u", SessionID: "s"}); err != nil {
-				t.Fatal(err)
-			}
-			b := subagentvision.NewImageBroker()
-			inspect, err := tools.NewInspectImageTool(tools.InspectImageConfig{Files: tools.FileServiceConfig{WorkingDirectory: t.TempDir()}, Enqueue: b.Enqueue})
-			if err != nil {
-				t.Fatal(err)
-			}
-			probe, err := functiontool.New(functiontool.Config{Name: "probe", Description: "continue"}, func(agent.Context, struct{}) (map[string]any, error) { return map[string]any{"status": "ok"}, nil })
-			if err != nil {
-				t.Fatal(err)
-			}
-			loader := workspace.Loader{Fallback: root}
-			m := &inspectModel{}
-			r, err := New(llmagent.Config{
-				Name: "worker_test", Instruction: "test",
-				Model:                &subagentvision.FallbackModel{Inner: m, Images: b},
-				Tools:                []tool.Tool{inspect, probe},
-				BeforeToolCallbacks:  []llmagent.BeforeToolCallback{loader.BeforeTool},
-				BeforeModelCallbacks: []llmagent.BeforeModelCallback{b.BeforeModel},
-			}, bin, nil, sessions, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
+	ctx := t.Context()
+	sessions := session.InMemoryService()
+	if _, err := sessions.Create(ctx, &session.CreateRequest{AppName: "worker_test", UserID: "u", SessionID: "s"}); err != nil {
+		t.Fatal(err)
+	}
+	b := subagentvision.NewImageBroker()
+	inspect, err := tools.NewInspectImageTool(tools.InspectImageConfig{Files: tools.FileServiceConfig{WorkingDirectory: t.TempDir()}, Enqueue: b.Enqueue})
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe, err := functiontool.New(functiontool.Config{Name: "probe", Description: "continue"}, func(agent.Context, struct{}) (map[string]any, error) { return map[string]any{"status": "ok"}, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	loader := workspace.Loader{Fallback: root}
+	m := &inspectModel{}
+	r, err := NewAutomationRunner(llmagent.Config{
+		Name: "worker_test", Instruction: "test",
+		Model:                &subagentvision.FallbackModel{Inner: m, Images: b},
+		Tools:                []tool.Tool{inspect, probe},
+		BeforeToolCallbacks:  []llmagent.BeforeToolCallback{loader.BeforeTool},
+		BeforeModelCallbacks: []llmagent.BeforeModelCallback{b.BeforeModel},
+	}, sessions, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 
-			for _, err := range r.Run(ctx, "u", "s", genai.NewContentFromText("history", "user"), agent.RunConfig{MaxLLMCalls: 4}) {
-				if err != nil {
-					t.Fatal(err)
+	for _, err := range r.Run(ctx, "u", "s", genai.NewContentFromText("history", "user"), agent.RunConfig{MaxLLMCalls: 4}) {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if m.calls != 3 {
+		t.Fatalf("unexpected model calls: %d", m.calls)
+	}
+	stored, err := sessions.Get(ctx, &session.GetRequest{AppName: "worker_test", UserID: "u", SessionID: "s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for e := range stored.Session.Events().All() {
+		if e.Content != nil {
+			for _, p := range e.Content.Parts {
+				if p.InlineData != nil {
+					t.Fatal("persisted temporary images")
 				}
 			}
-			if m.calls != 3 {
-				t.Fatalf("unexpected model calls: %d", m.calls)
-			}
-			stored, err := sessions.Get(ctx, &session.GetRequest{AppName: "worker_test", UserID: "u", SessionID: "s"})
-			if err != nil {
-				t.Fatal(err)
-			}
-			for e := range stored.Session.Events().All() {
-				if e.Content != nil {
-					for _, p := range e.Content.Parts {
-						if p.InlineData != nil {
-							t.Fatal("persisted temporary images")
-						}
-					}
-				}
-			}
-		})
+		}
 	}
 }

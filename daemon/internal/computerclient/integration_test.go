@@ -16,7 +16,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/arloor/tuka/daemon/internal/agentworker"
 	"github.com/arloor/tuka/daemon/internal/api"
 	"github.com/arloor/tuka/daemon/internal/computeragent"
 	"github.com/arloor/tuka/daemon/internal/computerclient"
@@ -31,13 +30,6 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	if len(os.Args) == 2 && os.Args[1] == agentworker.Argument {
-		if err := agentworker.Serve(); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
-		os.Exit(0)
-	}
 	// Native controller stand-in: exercise process execution without touching UI.
 	if len(os.Args) > 1 && os.Args[1] == "windows" {
 		fmt.Println("wid=42 app=Test title=Fixture")
@@ -77,7 +69,7 @@ func (m *desktopModel) GenerateContent(ctx context.Context, req *model.LLMReques
 	}
 }
 
-func TestCLIAndMCPUsePersistentWorkerAndCancel(t *testing.T) {
+func TestCLIAndMCPUsePersistentRunnerAndCancel(t *testing.T) {
 	if runtime.GOOS != "darwin" && runtime.GOOS != "windows" {
 		t.Skip("native controller supports macOS and Windows")
 	}
@@ -93,7 +85,7 @@ func TestCLIAndMCPUsePersistentWorkerAndCancel(t *testing.T) {
 	controls := controlrun.New()
 	llm := &desktopModel{entered: make(chan struct{}, 1)}
 	tasks, err := computeragent.NewTaskRunner(computeragent.ToolConfig{
-		WorkerExecutable: executable, SessionService: services.Sessions, Model: llm,
+		SessionService: services.Sessions, Model: llm,
 		ControlRuns: controls, RunLogDir: t.TempDir(),
 		Manager: computeragent.NewManager(computeragent.ManagerConfig{ControlBin: executable}),
 	})
@@ -145,12 +137,18 @@ func TestCLIAndMCPUsePersistentWorkerAndCancel(t *testing.T) {
 		t.Fatalf("missing persistent history: %v", err)
 	}
 	trace, err := os.ReadFile(output.TracePath)
-	if err != nil || !strings.Contains(string(trace), "worker_start") {
-		t.Fatalf("missing worker trace: %v", err)
+	if err != nil {
+		t.Fatalf("missing run trace: %v", err)
+	}
+	traceText := string(trace)
+	for _, eventType := range []string{`"type":"run_start"`, `"type":"command_end"`, `"type":"model_end"`, `"type":"run_end"`} {
+		if !strings.Contains(traceText, eventType) {
+			t.Fatalf("missing %s in run trace: %s", eventType, traceText)
+		}
 	}
 	runs := controls.Snapshot("local").Runs
-	if len(runs) != 1 || runs[0].PID == 0 || runs[0].PID == os.Getpid() || runs[0].Status != "completed" {
-		t.Fatalf("not an isolated worker: %+v", runs)
+	if len(runs) != 1 || runs[0].PID != 0 || runs[0].Status != "completed" || runs[0].Kind != computeragent.ToolName || runs[0].Step != 1 {
+		t.Fatalf("desktop run did not complete cleanly in-process: %+v", runs)
 	}
 
 	serverPipe, clientPipe := net.Pipe()
@@ -223,7 +221,7 @@ func TestCLIAndMCPUsePersistentWorkerAndCancel(t *testing.T) {
 				break
 			}
 			if time.Now().After(deadline) {
-				t.Fatalf("worker not cancelled on %s: %+v", stop, controls.Snapshot("local"))
+				t.Fatalf("runner not cancelled on %s: %+v", stop, controls.Snapshot("local"))
 			}
 			time.Sleep(10 * time.Millisecond)
 		}

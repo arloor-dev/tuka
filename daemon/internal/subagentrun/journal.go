@@ -13,7 +13,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/arloor/tuka/daemon/internal/agentworker"
 	"github.com/arloor/tuka/daemon/internal/contracts"
 	"github.com/google/uuid"
 	"google.golang.org/adk/v2/agent"
@@ -163,7 +162,7 @@ func (r *Run) recordLocked(kind string, data map[string]any) {
 	r.err = r.file.Sync()
 }
 
-func (r *Run) RecordCompaction(evt agentworker.CompactionEvent) CompactionSummary {
+func (r *Run) RecordCompaction(evt CompactionEvent) CompactionSummary {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	kind := "compaction_end"

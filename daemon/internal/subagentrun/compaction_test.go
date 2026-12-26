@@ -1,12 +1,10 @@
-package agentworker
+package subagentrun
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"iter"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -15,7 +13,6 @@ import (
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/asynctask"
-
 	"github.com/arloor/tuka/daemon/internal/contextcompact"
 	"github.com/arloor/tuka/daemon/internal/contracts"
 	tukamodel "github.com/arloor/tuka/daemon/internal/model"
@@ -24,6 +21,7 @@ import (
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/session/compaction"
 	"google.golang.org/adk/v2/tool"
@@ -32,18 +30,7 @@ import (
 	"google.golang.org/genai"
 )
 
-func TestMain(m *testing.M) {
-	if len(os.Args) == 2 && os.Args[1] == Argument {
-		if err := Serve(); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
-		os.Exit(0)
-	}
-	os.Exit(m.Run())
-}
-
-type workerTestModel struct {
+type automationTestModel struct {
 	calls    atomic.Int32
 	block    bool
 	entered  chan struct{}
@@ -51,10 +38,10 @@ type workerTestModel struct {
 	steps    int32
 }
 
-func (*workerTestModel) Capabilities() model.Capabilities { return model.Capabilities{} }
+func (*automationTestModel) Capabilities() model.Capabilities { return model.Capabilities{} }
 
-func (m *workerTestModel) Name() string { return "worker-test" }
-func (m *workerTestModel) GenerateContent(ctx context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
+func (m *automationTestModel) Name() string { return "automation-test" }
+func (m *automationTestModel) GenerateContent(ctx context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
 	return func(yield func(*model.LLMResponse, error) bool) {
 		if m.block {
 			close(m.entered)
@@ -103,17 +90,11 @@ func (s compactionTestSummarizer) SummarizeEvents(_ context.Context, events []*s
 	return result, nil
 }
 
-func TestWorkerCompaction(t *testing.T) {
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
+func TestAutomationCompaction(t *testing.T) {
 	for _, tc := range []struct {
-		name, executable string
-		fail             bool
+		name string
+		fail bool
 	}{
-		{name: "subprocess", executable: exe},
-		{name: "subprocess_failure", executable: exe, fail: true},
 		{name: "in_process"},
 		{name: "in_process_failure", fail: true},
 	} {
@@ -127,7 +108,7 @@ func TestWorkerCompaction(t *testing.T) {
 			defer func() { _ = store.Close() }()
 			var order []string
 			sessions := compactionTestSessions{Service: store.Sessions, order: &order}
-			get := &session.GetRequest{AppName: "worker_compaction", UserID: "u", SessionID: "s"}
+			get := &session.GetRequest{AppName: "automation_compaction", UserID: "u", SessionID: "s"}
 			if _, err := sessions.Create(ctx, &session.CreateRequest{AppName: get.AppName, UserID: get.UserID, SessionID: get.SessionID}); err != nil {
 				t.Fatal(err)
 			}
@@ -139,7 +120,7 @@ func TestWorkerCompaction(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			llm := &workerTestModel{twoSteps: true}
+			llm := &automationTestModel{twoSteps: true}
 			var notifications []CompactionEvent
 			opts := &CompactionOptions{
 				Config: &compaction.Config{TokenThreshold: 100, Summarizer: compactionTestSummarizer{order: &order, fail: tc.fail}},
@@ -168,17 +149,17 @@ func TestWorkerCompaction(t *testing.T) {
 					order = append(order, fmt.Sprintf("usage:%d", usage.TotalTokenCount))
 				},
 			}
-			// Derive the trigger from a model snapshot before exercising both runner paths.
+			// Derive the trigger from a model snapshot before exercising the runner.
 			base := opts.Config
 			base.TokenThreshold = 90000
-			bridge := &adkbridge.Bridge{DefaultModel: "worker-test", CompactionRatio: 0.8, ResolveBudget: func(context.Context, string) adkbridge.TurnBudget {
+			bridge := &adkbridge.Bridge{DefaultModel: "automation-test", CompactionRatio: 0.8, ResolveBudget: func(context.Context, string) adkbridge.TurnBudget {
 				return adkbridge.TurnBudget{Limits: tukamodel.TokenLimits{Context: 150}}
 			}}
-			ctx = opts.BindWorker(ctx, llmagent.Config{Model: bridge, GenerateContentConfig: &genai.GenerateContentConfig{MaxOutputTokens: 25}})
+			ctx = opts.BindModel(ctx, bridge, 25)
 			if base.TokenThreshold != 90000 || opts.Config.TokenThreshold != 120 {
-				t.Fatal("worker threshold not isolated")
+				t.Fatal("runner threshold not isolated")
 			}
-			r, err := NewWithOptions(llmagent.Config{
+			r, err := NewAutomationRunner(llmagent.Config{
 				Name: get.AppName, Model: llm, Tools: []tool.Tool{probe},
 				BeforeModelCallbacks: []llmagent.BeforeModelCallback{func(_ agent.Context, req *model.LLMRequest) (*model.LLMResponse, error) {
 					order = append(order, "model")
@@ -201,12 +182,12 @@ func TestWorkerCompaction(t *testing.T) {
 					req.Contents = append(req.Contents, genai.NewContentFromText("request-only note", genai.RoleUser))
 					return nil, nil
 				}},
-			}, tc.executable, nil, sessions, nil, opts)
+			}, sessions, opts)
 			if err != nil {
 				t.Fatal(err)
 			}
 			var finished bool
-			for event, err := range r.RunExclusive(ctx, get.UserID, get.SessionID, genai.NewContentFromText("delegated task", genai.RoleUser), agent.RunConfig{MaxLLMCalls: 4}) {
+			for event, err := range r.Run(ctx, get.UserID, get.SessionID, genai.NewContentFromText("delegated task", genai.RoleUser), agent.RunConfig{MaxLLMCalls: 4}) {
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -217,7 +198,7 @@ func TestWorkerCompaction(t *testing.T) {
 				}
 			}
 			if !finished || llm.calls.Load() != 3 {
-				t.Fatal("worker did not complete the delegated task")
+				t.Fatal("runner did not complete the delegated task")
 			}
 			want := []string{"estimate", "model", "estimate", "model", "estimate", "compacting", "summarize:4", "usage:17"}
 			if tc.fail {
@@ -263,12 +244,13 @@ func TestWorkerCompaction(t *testing.T) {
 		})
 	}
 }
-func TestWorkerRoundTripPersistsToolHistory(t *testing.T) {
+
+func TestAutomationPersistsToolHistory(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	ctx = asynctask.WithRun(ctx, &asynctask.Run{Enabled: true})
 	sessions := session.InMemoryService()
-	_, err := sessions.Create(ctx, &session.CreateRequest{AppName: "worker_test", UserID: "u", SessionID: "s"})
+	_, err := sessions.Create(ctx, &session.CreateRequest{AppName: "automation_test", UserID: "u", SessionID: "s"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -278,10 +260,10 @@ func TestWorkerRoundTripPersistsToolHistory(t *testing.T) {
 	}) (map[string]any, error) {
 		called = true
 		ic := ctx.WithICDelta(nil)
-		if ic.Session().ID() != "s" || ic.Agent().Name() != "worker_test" || asynctask.Current(ic) != nil || asynctask.Current(ctx) != nil {
-			t.Error("worker leaked parent identity")
+		if ic.Session().ID() != "s" || ic.Agent().Name() != "automation_test" || asynctask.Current(ic) != nil || asynctask.Current(ctx) != nil {
+			t.Error("runner leaked parent identity")
 		}
-		if ctx.AppName() != "worker_test" || ctx.SessionID() != "s" || ctx.UserID() != "u" || ctx.FunctionCallID() == "" {
+		if ctx.AppName() != "automation_test" || ctx.SessionID() != "s" || ctx.UserID() != "u" || ctx.FunctionCallID() == "" {
 			t.Errorf("wrong callback identity: %s %s %s %s", ctx.AppName(), ctx.SessionID(), ctx.UserID(), ctx.FunctionCallID())
 		}
 		return map[string]any{"echo": args.Value}, nil
@@ -289,14 +271,12 @@ func TestWorkerRoundTripPersistsToolHistory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	exe, _ := os.Executable()
-	var pid int
-	r, err := New(llmagent.Config{Name: "worker_test", Instruction: "test", Model: &workerTestModel{}, Tools: []tool.Tool{probe}}, exe, nil, sessions, func(p int) { pid = p })
+	r, err := NewAutomationRunner(llmagent.Config{Name: "automation_test", Instruction: "test", Model: &automationTestModel{}, Tools: []tool.Tool{probe}}, sessions, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var final string
-	for event, err := range r.Run(ctx, "u", "s", genai.NewContentFromText("go", "user"), agent.RunConfig{MaxLLMCalls: 5}) {
+	for event, err := range r.Run(asynctask.WithRun(ctx, nil), "u", "s", genai.NewContentFromText("go", "user"), agent.RunConfig{MaxLLMCalls: 5}) {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -306,10 +286,10 @@ func TestWorkerRoundTripPersistsToolHistory(t *testing.T) {
 			}
 		}
 	}
-	if !called || pid == 0 || pid == os.Getpid() || final != "finished" {
-		t.Fatalf("called=%v pid=%d final=%q", called, pid, final)
+	if !called || final != "finished" {
+		t.Fatalf("called=%v final=%q", called, final)
 	}
-	stored, err := sessions.Get(ctx, &session.GetRequest{AppName: "worker_test", UserID: "u", SessionID: "s"})
+	stored, err := sessions.Get(ctx, &session.GetRequest{AppName: "automation_test", UserID: "u", SessionID: "s"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -328,14 +308,14 @@ func TestWorkerRoundTripPersistsToolHistory(t *testing.T) {
 		t.Fatalf("history missing: user=%v call=%v response=%v", user, call, response)
 	}
 }
-func TestWorkerCancellationDuringModelCall(t *testing.T) {
+
+func TestAutomationCancellationDuringModelCall(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	sessions := session.InMemoryService()
-	_, _ = sessions.Create(ctx, &session.CreateRequest{AppName: "worker_cancel", UserID: "u", SessionID: "s"})
-	m := &workerTestModel{block: true, entered: make(chan struct{})}
-	exe, _ := os.Executable()
-	r, err := New(llmagent.Config{Name: "worker_cancel", Instruction: "test", Model: m}, exe, nil, sessions, nil)
+	_, _ = sessions.Create(ctx, &session.CreateRequest{AppName: "automation_cancel", UserID: "u", SessionID: "s"})
+	m := &automationTestModel{block: true, entered: make(chan struct{})}
+	r, err := NewAutomationRunner(llmagent.Config{Name: "automation_cancel", Instruction: "test", Model: m}, sessions, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -352,7 +332,7 @@ func TestWorkerCancellationDuringModelCall(t *testing.T) {
 	select {
 	case <-m.entered:
 	case <-time.After(5 * time.Second):
-		t.Fatal("worker did not request model")
+		t.Fatal("runner did not request model")
 	}
 	cancel()
 	select {
@@ -361,28 +341,7 @@ func TestWorkerCancellationDuringModelCall(t *testing.T) {
 			t.Fatal("expected cancellation")
 		}
 	case <-time.After(3 * time.Second):
-		t.Fatal("worker did not exit")
-	}
-}
-
-func TestWorkerCrashIsReported(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	sessions := session.InMemoryService()
-	_, _ = sessions.Create(ctx, &session.CreateRequest{AppName: "worker_crash", UserID: "u", SessionID: "s"})
-	exe, _ := os.Executable()
-	r, err := New(llmagent.Config{Name: "worker_crash", Instruction: "test", Model: &workerTestModel{}}, exe, nil, sessions, func(pid int) { p, _ := os.FindProcess(pid); _ = p.Kill() })
-	if err != nil {
-		t.Fatal(err)
-	}
-	var failure error
-	for _, err := range r.Run(ctx, "u", "s", genai.NewContentFromText("go", "user"), agent.RunConfig{}) {
-		if err != nil {
-			failure = err
-		}
-	}
-	if failure == nil {
-		t.Fatal("worker crash incorrectly reported as completed")
+		t.Fatal("runner did not exit")
 	}
 }
 
@@ -422,15 +381,11 @@ func (b *cacheKeyRecordingBackend) Stream(_ context.Context, req tukamodel.Reque
 	}, nil
 }
 
-func TestWorkerSummarizeRPCPreservesPrefixAndPromptCacheKey(t *testing.T) {
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
+func TestAutomationSummaryPreservesPrefixAndPromptCacheKey(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	store := session.InMemoryService()
-	if _, err := store.Create(ctx, &session.CreateRequest{AppName: "worker_summary", UserID: "u", SessionID: "s"}); err != nil {
+	if _, err := store.Create(ctx, &session.CreateRequest{AppName: "automation_summary", UserID: "u", SessionID: "s"}); err != nil {
 		t.Fatal(err)
 	}
 	probe, err := functiontool.New(functiontool.Config{Name: "probe", Description: "probe"}, func(_ agent.Context, args struct {
@@ -450,9 +405,9 @@ func TestWorkerSummarizeRPCPreservesPrefixAndPromptCacheKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, err := NewWithOptions(llmagent.Config{
-		Name: "worker_summary", Instruction: "stable worker instructions", Model: bridge, Tools: []tool.Tool{probe},
-	}, exe, nil, store, nil, &CompactionOptions{
+	r, err := NewAutomationRunner(llmagent.Config{
+		Name: "automation_summary", Instruction: "stable runner instructions", Model: bridge, Tools: []tool.Tool{probe},
+	}, store, &CompactionOptions{
 		Config: &compaction.Config{TokenThreshold: 100, Summarizer: summarizer},
 		Estimate: func(_ context.Context, req *model.LLMRequest) (int, error) {
 			for _, content := range req.Contents {
@@ -468,7 +423,7 @@ func TestWorkerSummarizeRPCPreservesPrefixAndPromptCacheKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, err := range r.RunExclusive(ctx, "u", "s", genai.NewContentFromText("live delegated task", genai.RoleUser), agent.RunConfig{MaxLLMCalls: 4}) {
+	for _, err := range r.Run(ctx, "u", "s", genai.NewContentFromText("live delegated task", genai.RoleUser), agent.RunConfig{MaxLLMCalls: 4}) {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -493,7 +448,7 @@ func TestWorkerSummarizeRPCPreservesPrefixAndPromptCacheKey(t *testing.T) {
 	}
 	if len(summary.Messages) < 2 || len(modelReq.Messages) == 0 || summary.Messages[0].Role != "system" ||
 		summary.Messages[0].Content != modelReq.Messages[0].Content ||
-		!strings.Contains(summary.Messages[0].Content, "stable worker instructions") {
+		!strings.Contains(summary.Messages[0].Content, "stable runner instructions") {
 		t.Fatalf("summary system prefix was lost: %+v", summary.Messages)
 	}
 	for _, want := range []string{"live delegated task", "Context Compaction Request"} {
@@ -510,16 +465,12 @@ func TestWorkerSummarizeRPCPreservesPrefixAndPromptCacheKey(t *testing.T) {
 	}
 }
 
-func TestWorkerPreservesPromptCacheKeyAcrossSubprocessSteps(t *testing.T) {
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	runWithExecutable := func(executable string) []string {
+func TestAutomationPromptCacheKeyPerSession(t *testing.T) {
+	runSession := func(id string) []string {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		sessions := session.InMemoryService()
-		if _, err := sessions.Create(ctx, &session.CreateRequest{AppName: "worker_cache", UserID: "u", SessionID: "s"}); err != nil {
+		if _, err := sessions.Create(ctx, &session.CreateRequest{AppName: "automation_cache", UserID: "u", SessionID: id}); err != nil {
 			t.Fatal(err)
 		}
 		probe, err := functiontool.New(functiontool.Config{Name: "probe", Description: "probe"}, func(_ agent.Context, args struct {
@@ -534,11 +485,11 @@ func TestWorkerPreservesPromptCacheKeyAcrossSubprocessSteps(t *testing.T) {
 		bridge := &adkbridge.Bridge{Backend: backend, DefaultModel: "startup", Thinking: tukamodel.ThinkingRequest{Level: tukamodel.ThinkingLow}}
 		parent := &adkbridge.Bridge{Worker: bridge}
 		ctx = parent.WithTurnModel(ctx, "gpt-6.2-sol", tukamodel.ThinkingHigh)
-		r, err := New(llmagent.Config{Name: "worker_cache", Instruction: "stable", Model: bridge, Tools: []tool.Tool{probe}}, executable, nil, sessions, nil)
+		r, err := NewAutomationRunner(llmagent.Config{Name: "automation_cache", Instruction: "stable", Model: bridge, Tools: []tool.Tool{probe}}, sessions, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, err := range r.RunExclusive(ctx, "u", "s", genai.NewContentFromText("go", genai.RoleUser), agent.RunConfig{MaxLLMCalls: 4}) {
+		for _, err := range r.Run(ctx, "u", id, genai.NewContentFromText("go", genai.RoleUser), agent.RunConfig{MaxLLMCalls: 4}) {
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -551,52 +502,18 @@ func TestWorkerPreservesPromptCacheKeyAcrossSubprocessSteps(t *testing.T) {
 		return backend.keys
 	}
 
-	inProcessKeys := runWithExecutable("")
-	subprocessKeys := runWithExecutable(exe)
-	if len(inProcessKeys) != 2 || len(subprocessKeys) != 2 {
-		t.Fatalf("keys len = %d / %d, want 2 each", len(inProcessKeys), len(subprocessKeys))
+	first, second := runSession("a"), runSession("b")
+	for _, keys := range [][]string{first, second} {
+		if len(keys) != 2 || keys[0] == "" || keys[0] != keys[1] {
+			t.Fatalf("unstable cache key: %v", keys)
+		}
 	}
-	if subprocessKeys[0] == "" || subprocessKeys[0] != subprocessKeys[1] {
-		t.Fatalf("subprocess worker lost or rotated PromptCacheKey: %v", subprocessKeys)
-	}
-	if subprocessKeys[0] != inProcessKeys[0] {
-		t.Fatalf("subprocess key %q != in-process key %q", subprocessKeys[0], inProcessKeys[0])
+	if first[0] == second[0] {
+		t.Fatal("shared cache key between sessions")
 	}
 }
 
-func TestRemoteSummarizerForwardsPrefix(t *testing.T) {
-	ctx := compactionbridge.WithPrefix(t.Context(), compactionbridge.Prefix{SystemInstruction: genai.NewContentFromText("worker instruction", genai.RoleUser)})
-	var wire strings.Builder
-	replies := make(chan message, 1)
-	replies <- message{Summary: &compaction.SummarizeResult{}}
-	remote := remoteSummarizer{c: &client{enc: json.NewEncoder(&wire), in: replies}}
-	if _, err := remote.SummarizeEvents(ctx, nil); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(wire.String(), `"Prefix"`) || !strings.Contains(wire.String(), "worker instruction") {
-		t.Errorf("missing prefix: %s", wire.String())
-	}
-}
-
-type workerReads struct {
-	session.Service
-	full, tail int
-}
-
-func (s *workerReads) Get(ctx context.Context, req *session.GetRequest) (*session.GetResponse, error) {
-	if req.NumRecentEvents == 1 {
-		s.tail++
-	} else {
-		s.full++
-	}
-	return s.Service.Get(ctx, req)
-}
-
-func TestExclusiveWorkerReads(t *testing.T) {
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
+func TestAutomationSessionHistory(t *testing.T) {
 	for _, steps := range []int32{1, 10, 50, 2} {
 		t.Run(fmt.Sprint(steps), func(t *testing.T) {
 			ctx := t.Context()
@@ -605,11 +522,10 @@ func TestExclusiveWorkerReads(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer svc.Close()
-			_, err = svc.Sessions.Create(ctx, &session.CreateRequest{AppName: "worker_test", UserID: "u", SessionID: "s"})
+			_, err = svc.Sessions.Create(ctx, &session.CreateRequest{AppName: "automation_test", UserID: "u", SessionID: "s"})
 			if err != nil {
 				t.Fatal(err)
 			}
-			reads := &workerReads{Service: svc.Sessions}
 			probe, err := functiontool.New(functiontool.Config{Name: "probe", Description: "probe"}, func(ctx agent.Context, args struct {
 				Value string `json:"value"`
 			}) (map[string]any, error) {
@@ -618,12 +534,11 @@ func TestExclusiveWorkerReads(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			cfg := llmagent.Config{Name: "worker_test", Instruction: "test", Model: &workerTestModel{steps: steps}, Tools: []tool.Tool{probe}}
-			wantReads, wantEvents := 1, 2*int(steps)+2
+			cfg := llmagent.Config{Name: "automation_test", Instruction: "test", Model: &automationTestModel{steps: steps}, Tools: []tool.Tool{probe}}
+			wantEvents := 2*int(steps) + 2
 			if steps == 2 {
 				// Unlike a normal step, image/steer bookkeeping appends at the same
 				// timestamp and forces the next callback to see a freshly sorted history.
-				wantReads++
 				wantEvents++
 				var recorded bool
 				cfg.BeforeModelCallbacks = []llmagent.BeforeModelCallback{func(ctx agent.Context, _ *model.LLMRequest) (*model.LLMResponse, error) {
@@ -631,30 +546,20 @@ func TestExclusiveWorkerReads(t *testing.T) {
 						return nil, nil
 					}
 					recorded = true
-					sess := ModelSession(ctx)
-					if sess == nil {
-						return nil, errors.New("no worker session")
-					}
-					ev := session.NewEvent(ctx, "metadata-test")
-					ev.Author = "agent"
-					ev.Timestamp = sess.LastUpdateTime()
-					ev.CustomMetadata = map[string]any{"images": []string{"ref"}}
-					return nil, reads.AppendEvent(ctx, sess, ev)
+					run := &Run{ID: "s", sessions: svc.Sessions, sessionStarted: true, appName: "automation_test", userID: "u"}
+					return nil, run.Input(ctx, "images", []string{"ref"})
 				}}
 			}
-			r, err := New(cfg, exe, nil, reads, nil)
+			r, err := NewAutomationRunner(cfg, svc.Sessions, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, err := range r.RunExclusive(ctx, "u", "s", genai.NewContentFromText("go", "user"), agent.RunConfig{MaxLLMCalls: int(steps) + 2}) {
+			for _, err := range r.Run(ctx, "u", "s", genai.NewContentFromText("go", "user"), agent.RunConfig{MaxLLMCalls: int(steps) + 2}) {
 				if err != nil {
 					t.Fatal(err)
 				}
 			}
-			if reads.full != wantReads || reads.tail != wantReads {
-				t.Fatalf("full %d tail %d", reads.full, reads.tail)
-			}
-			got, err := svc.Sessions.Get(ctx, &session.GetRequest{AppName: "worker_test", UserID: "u", SessionID: "s"})
+			got, err := svc.Sessions.Get(ctx, &session.GetRequest{AppName: "automation_test", UserID: "u", SessionID: "s"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -662,5 +567,113 @@ func TestExclusiveWorkerReads(t *testing.T) {
 				t.Fatalf("events=%d", n)
 			}
 		})
+	}
+}
+
+func TestF8ChildCompactionIsolatedFromParent(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	store := session.InMemoryService()
+	if _, err := store.Create(ctx, &session.CreateRequest{AppName: "parent", UserID: "u", SessionID: "parent-s"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Create(ctx, &session.CreateRequest{AppName: "child", UserID: "u", SessionID: "child-s"}); err != nil {
+		t.Fatal(err)
+	}
+	parentRun := &asynctask.Run{Enabled: true}
+	ctx = asynctask.WithRun(ctx, parentRun)
+	type args struct {
+		Value string `json:"value"`
+	}
+	childProbe, err := functiontool.New(functiontool.Config{Name: "probe", Description: "child action"}, func(c agent.Context, a args) (map[string]any, error) {
+		if c.SessionID() != "child-s" || c.AgentName() != "child" || asynctask.Current(c) != nil {
+			t.Error("child inherited parent context")
+		}
+		return map[string]any{"echo": a.Value}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	childBackend := &cacheKeyRecordingBackend{}
+	childModel := &adkbridge.Bridge{Backend: childBackend, DefaultModel: "fixture", Role: "worker"}
+	summary, err := contextcompact.NewSummarizer(contextcompact.Config{Model: &adkbridge.Bridge{Backend: childBackend, DefaultModel: "fixture", Role: "summary"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, err := NewAutomationRunner(llmagent.Config{Name: "child", Model: childModel, Tools: []tool.Tool{childProbe}}, store, &CompactionOptions{
+		Config: &compaction.Config{TokenThreshold: 100, Summarizer: summary},
+		Estimate: func(_ context.Context, req *model.LLMRequest) (int, error) {
+			for _, content := range req.Contents {
+				for _, part := range content.Parts {
+					if part.FunctionResponse != nil {
+						return 150, nil
+					}
+				}
+			}
+			return 20, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	delegate, err := functiontool.New(functiontool.Config{Name: "probe", Description: "delegate"}, func(c agent.Context, _ args) (map[string]any, error) {
+		if c.SessionID() != "parent-s" || asynctask.Current(c) != parentRun {
+			t.Error("missing parent tool context")
+		}
+		var answer string
+		for event, err := range child.Run(asynctask.WithRun(c, nil), "u", "child-s", genai.NewContentFromText("child-only task", genai.RoleUser), agent.RunConfig{MaxLLMCalls: 2}) {
+			if err != nil {
+				t.Errorf("child: %v", err)
+				return nil, err
+			}
+			if event != nil && event.Content != nil && event.Content.Role == genai.RoleModel {
+				for _, part := range event.Content.Parts {
+					answer += part.Text
+				}
+			}
+		}
+		if answer != "done" || asynctask.Current(c) != parentRun {
+			t.Errorf("child returned %q or displaced parent context", answer)
+		}
+		return map[string]any{"answer": "delegated-" + answer}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parentBackend := &cacheKeyRecordingBackend{}
+	root, err := llmagent.New(llmagent.Config{Name: "parent", Model: &adkbridge.Bridge{Backend: parentBackend, DefaultModel: "fixture"}, Tools: []tool.Tool{delegate}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parentOrder []string
+	parent, err := runner.New(runner.Config{AppName: "parent", Agent: root, SessionService: store, Compaction: compactionbridge.RunnerConfig(&compaction.Config{TokenThreshold: 100, Summarizer: compactionTestSummarizer{order: &parentOrder}})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, err := range parent.Run(ctx, "u", "parent-s", genai.NewContentFromText("parent task", genai.RoleUser), agent.RunConfig{MaxLLMCalls: 2}) {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Both agents have exactly enough calls for one tool turn and a final reply.
+	pk, ck := parentBackend.keys, childBackend.keys
+	if len(pk) != 2 || len(ck) != 3 || pk[0] == "" || ck[0] == "" || pk[0] == ck[0] || pk[0] != pk[1] || ck[0] != ck[1] || ck[0] != ck[2] {
+		t.Fatalf("parent/child cache keys (including summary): %v / %v", pk, ck)
+	}
+	messages := fmt.Sprint(parentBackend.requests[1].Messages)
+	if !strings.Contains(messages, "delegated-done") || !strings.Contains(messages, "parent task") || strings.Contains(messages, "child-only task") {
+		t.Fatalf("wrong resumed parent history: %s", messages)
+	}
+	if len(parentOrder) != 0 {
+		t.Fatalf("child triggered parent summarizer: %v", parentOrder)
+	}
+	for _, name := range []string{"parent", "child"} {
+		stored, err := store.Get(ctx, &session.GetRequest{AppName: name, UserID: "u", SessionID: name + "-s"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if compacted := compactionbridge.LatestCompactionEvent(stored.Session) != nil; compacted != (name == "child") {
+			t.Fatalf("%s compacted=%v", name, compacted)
+		}
 	}
 }

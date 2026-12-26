@@ -62,7 +62,7 @@
 ### 4. 上下文隔离的浏览器操控子代理（`browser_agent`）
 - **零弹窗复用现有已登录浏览器**：默认自动识别并连接正在运行的 **Microsoft Edge**（未安装时回退 **Google Chrome**），桌面发行版已内置原生 `agent-browser` 二进制。首次启动自动生成 **Tuka Browser Bridge** MV3 扩展，可在桌面端首页引导、左下角「插件」状态入口或 **设置 → 浏览器插件** 一键打开扩展目录并按步骤加载，之后通过本地 Loopback CDP Relay 零弹窗直连现有登录态；亦支持远程调试端口 `--pin-tab` 与只读档案快照兜底。
 - **页内「我要接管」与标签页分组**：按任务意图划分语义化标签页组；扩展操控标签页时展示高亮边框与底部 **「我要接管」** 按钮，点击后立刻恢复手动输入并释放调试连接，父对话无缝保留上下文。
-- **完整可审计证据**：每次调用在独立隔离的 `tukad --automation-worker` 进程中运行，原生 ADK 子会话落盘 SQLite，运行日志与截图保存在 `<data_dir>/browser-runs/.../events.jsonl` 与 `screenshots/`，密钥绝不传入 worker；桌面端与 Android 端均可实时查看执行步骤与截图。
+- **完整可审计证据**：每次调用在 `tukad` 进程内使用独立的 ADK Runner，原生 ADK 子会话落盘 SQLite，运行日志与截图保存在 `<data_dir>/browser-runs/.../events.jsonl` 与 `screenshots/`；桌面端与 Android 端均可实时查看执行步骤与截图。
 
 ### 5. 后台优先的原生桌面电脑操控（`computer_agent`）
 - **跨平台原生控制器**：内置 Windows Rust 控制器 `win-ctl.exe`（Win32 / UI Automation / `PrintWindow` / Per-Monitor DPI v2）与 macOS Swift 控制器 `mac-ctl`（`AXUIElement` / `ScreenCaptureKit`）。
@@ -201,8 +201,8 @@ flowchart LR
 
     LocalDaemon <--> Storage[("SQLite WAL\nSHA-256 Media\nMarkdown Memory")]
     RemoteDaemon <--> RemoteStorage[("SQLite WAL\nSHA-256 Media\nMarkdown Memory")]
-    LocalDaemon -->|"私有 stdio 隔离"| BWorker["browser_agent Worker\n→ Browser Bridge / CDP → Edge/Chrome"]
-    LocalDaemon -->|"私有 stdio 隔离"| CWorker["computer_agent Worker\n→ win-ctl / mac-ctl → 原生桌面应用"]
+    LocalDaemon -->|"进程内 Runner"| Browser["browser_agent\n→ Browser Bridge / CDP → Edge/Chrome"]
+    LocalDaemon -->|"进程内 Runner"| Computer["computer_agent\n→ win-ctl / mac-ctl → 原生桌面应用"]
 ```
 
 更完整的进程模型、多模型桥接栈、本地目录结构与签名机制请参阅 [docs/architecture.md](docs/architecture.md)；生产环境路由与集群拓扑请参阅 [docs/deployment.md](docs/deployment.md)。
@@ -404,7 +404,7 @@ python3 scripts/build-tukad.py test
 cd daemon
 
 # 2. 操控与隔离回归测试
-go test -race -gcflags="all=-N -l" ./internal/agentworker ./internal/controlrun ./internal/browseragent ./internal/computeragent ./internal/api ./internal/harness
+go test -race -gcflags="all=-N -l" ./internal/subagentrun ./internal/controlrun ./internal/browseragent ./internal/computeragent ./internal/api ./internal/harness
 node --test internal/browseragent/tests/control.test.cjs
 
 # 3. Rust 桌面端单元测试

@@ -146,12 +146,11 @@ func (r *Registry) begin(ctx context.Context, user, sessionID, kind, target, gro
 	return l, nil
 }
 func (l *Lease) Context() context.Context { return l.ctx }
-func (l *Lease) PID(pid int) {
+func (l *Lease) Running() {
 	r := l.registry
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if !l.finished && l.ctx.Err() == nil {
-		l.view.PID = pid
 		l.view.Status = "running"
 		l.view.UpdatedAt = time.Now().UTC()
 	}

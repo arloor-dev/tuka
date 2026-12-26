@@ -162,15 +162,11 @@ func TestSubagentReturnsOriginalCrossSpaceFocus(t *testing.T) {
 			} else {
 				m.responses = append(m.responses, &model.LLMResponse{Content: genai.NewContentFromText("done", "model")})
 			}
-			exe, err := os.Executable()
-			if err != nil {
-				t.Fatal(err)
-			}
 			maxCalls := 10
 			if name == "partial" {
 				maxCalls = 1
 			}
-			r, err := NewTaskRunner(ToolConfig{WorkerExecutable: exe, Manager: mgr, Model: m,
+			r, err := NewTaskRunner(ToolConfig{Manager: mgr, Model: m,
 				SessionService: session.InMemoryService(), RunLogDir: t.TempDir(), MaxLLMCalls: maxCalls, Timeout: 3 * time.Second})
 			if err != nil {
 				t.Fatal(err)

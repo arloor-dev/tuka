@@ -3,7 +3,6 @@ package computeragent
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"iter"
 
 	"github.com/google/uuid"
@@ -18,9 +17,6 @@ import (
 type TaskRunner struct{ runner *runner.Runner }
 
 func NewTaskRunner(cfg ToolConfig) (*TaskRunner, error) {
-	if cfg.WorkerExecutable == "" {
-		return nil, fmt.Errorf("external computer tasks require a worker executable")
-	}
 	svc, err := newService(cfg)
 	if err != nil {
 		return nil, err

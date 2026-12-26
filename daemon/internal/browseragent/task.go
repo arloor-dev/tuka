@@ -3,7 +3,6 @@ package browseragent
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"iter"
 
 	"github.com/google/uuid"
@@ -17,9 +16,6 @@ import (
 type TaskRunner struct{ runner *runner.Runner }
 
 func NewTaskRunner(cfg ToolConfig) (*TaskRunner, error) {
-	if cfg.WorkerExecutable == "" {
-		return nil, errors.New("external browser tasks require a worker executable")
-	}
 	svc, err := newService(cfg)
 	if err != nil {
 		return nil, err

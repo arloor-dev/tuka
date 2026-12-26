@@ -6,7 +6,6 @@ import (
 	"maps"
 	"time"
 
-	"github.com/arloor/tuka/daemon/internal/agentworker"
 	tukaruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"github.com/arloor/tuka/daemon/internal/subagentvision"
 	"github.com/arloor/tuka/daemon/internal/workspace"
@@ -61,7 +60,11 @@ func (r *Run) Input(ctx context.Context, kind string, value any) error {
 	if !r.sessionStarted {
 		return nil
 	}
-	sess := agentworker.ModelSession(ctx)
+	var sess session.Session
+	if ic, ok := ctx.(agent.InvocationContext); ok {
+		// ADK callback contexts do not expose Session directly. Unwrap the live invocation.
+		sess = ic.WithICDelta(nil).Session()
+	}
 	if sess == nil || sess.ID() != r.ID {
 		stored, err := r.sessions.Get(ctx, &session.GetRequest{ExcludeEvents: true, AppName: r.appName, UserID: r.userID, SessionID: r.ID})
 		if err != nil {

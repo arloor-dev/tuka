@@ -12,7 +12,7 @@ ADK Go v2.10 的 `artifact.Service` 由 `internal/work.ArtifactService` 实现�
 
 ## 1. 整体架构
 
-Tuka 采用 **原生前端（Rust + GPUI） + 本地引擎 Sidecar（Go ADK v2） + 独立子代理 Worker** 的三层进程架构：
+Tuka 采用 **原生前端（Rust + GPUI） + 本地引擎 Sidecar（Go ADK v2）** 架构。Coding、Browser 和 Computer 的 ADK 编排均在 `tukad` 内运行，设备执行器仍为外部程序：
 
 ```mermaid
 flowchart TB
@@ -27,6 +27,9 @@ flowchart TB
         Tools["核心工具集\nFiles / rg / Shell / WebFetch / Search / ask_user"]
         Feishu["飞书 WebSocket 长连接"]
         Sched["定时任务调度器"]
+        Coding["coding_agent"]
+        BA["browser_agent"]
+        CA["computer_agent"]
         Control["ControlRun 队列 & Relay"]
     end
 
@@ -37,10 +40,8 @@ flowchart TB
         Evidence["browser-runs/ & computer-runs/\n(events.jsonl + screenshots/)"]
     end
 
-    subgraph Workers["独立隔离 Worker (tukad --automation-worker)"]
-        BA["browser_agent + agent-browser\n→ Browser Bridge MV3 / CDP → Edge/Chrome"]
-        CA["computer_agent\n→ win-ctl (Rust) / mac-ctl (Swift)"]
-    end
+    Browser["agent-browser → Browser Bridge MV3 / CDP → Edge/Chrome"]
+    Computer["win-ctl (Rust) / mac-ctl (Swift)"]
 
     Ext["外部 Coding Agent\n(Antigravity / Claude Code / Codex)"]
 
@@ -50,7 +51,10 @@ flowchart TB
     Daemon <--> DB & Media & Mem & Evidence
     Feishu <--> HTTP
     Sched --> HTTP
-    Control -- "私有 stdio 通道 (无 API Key)" --> BA & CA
+    Tools --> Coding
+    Control --> BA & CA
+    BA --> Browser
+    CA --> Computer
     Ext -- "tukad browser run / tukad computer-use run|mcp" --> HTTP
 ```
 
@@ -62,7 +66,7 @@ flowchart TB
 
 - **单实例文件锁**：桌面端通过 `<data_dir>/desktop.lock` 持有 OS 级独占锁（并写入 `desktop.pid`），重复启动会自动激活已有窗口；开发调试时可通过指定独立 `TUKA_DATA_DIR` 或 `TUKA_ALLOW_MULTI_INSTANCE=1` 并行运行。
 - **随机端口与 stdin Token 握手**：桌面端拉起 `tukad` 时传入 `--addr 127.0.0.1:0 --token-stdin --watch-stdin`，通过 stdin 写入 32 字节随机十六进制 Bearer Token，由 `tukad` 在 stdout 返回实际监听地址；当桌面端退出导致 stdin 关闭时，`tukad` 自动优雅退出。
-- **子进程凭据隔离**：本地 Shell 工具与 `--automation-worker` 均不会接收模型 API Key 或 Daemon Bearer Token。
+- **子进程凭据隔离**：本地 Shell 工具不会接收模型 API Key 或 Daemon Bearer Token。
 
 ---
 
@@ -111,7 +115,7 @@ Tuka 在 [harness/models.go](../daemon/internal/harness/models.go) 中构建统�
 - **本地上下文压缩（Compaction）**统一使用同上下文全量压缩（Cache-Safe Fork）。默认触发阈值为输入预算的 90%（`0 < context.triggerRatio <= 0.95`）。
   - **工作区快照**：前台压缩发生在 `BeforeModel` 之后。摘要分支仍使用压缩前的前缀；压缩成功后，主对话在重新估算预算、发送首个续写请求前刷新并持久化工作区规则和技能目录。后续工具调用和下一轮沿用同一快照，避免下一轮才读入文件变化而再次打穿缓存。手动和闲时压缩仍由下一次 `BeforeRun` 刷新，压缩失败或摘要被丢弃不触发刷新。
   - ADK v2.10 将续写交给模型适配器。`Bridge.prepare` 只在规范化后的有效尾项为 model 时，在请求副本末尾追加一次官方 user 续写，不落库、不进入压缩前缀比较。若下一次调用带工具结果，两次请求可共享到摘要末尾；实际缓存命中量由提供商决定。`adkcontextcompact` 仍是独立的版本锁定模块，保留组装后预算检查和零尾部保留。
-  - 前台压缩复用 `SystemInstruction`、`Tools`、`HostedTools` 和 `PromptCacheKey`。同分支、同隔离域时复用完整 `original.Contents`，末尾追加压缩指令并禁用函数调用。独立 Worker 经 IPC 传输压缩前缀。所有入口均全量重写可压缩历史，前台仍保护当前轮首条用户消息 `liveHead`。详见[上下文压缩机制与配置](context-compaction.md)。
+  - 前台压缩复用 `SystemInstruction`、`Tools`、`HostedTools` 和 `PromptCacheKey`。同分支、同隔离域时复用完整 `original.Contents`，末尾追加压缩指令并禁用函数调用。子代理通过自身的 Session 和 Agent 身份保持缓存键稳定。所有入口均全量重写可压缩历史，前台仍保护当前轮首条用户消息 `liveHead`。详见[上下文压缩机制与配置](context-compaction.md)。
   - **会话模型额度**：HTTP/SSE 对话和空闲压缩按会话选中的模型查目录。独立输入额度可直接使用，共享上下文窗口扣除请求实际设置的输出预算（ChatGPT OAuth 不发送 `max_output_tokens`）。显式配置的 `maxInputTokens` 仍是上限；同连接刷新失败保留上次成功的额度；缺少数据时仅对已核实的官方端点和精确模型 ID 使用内置规格，再回退到用户配置或 Provider 默认输入预算。设置页与运行时仅复用相同连接的目录，草稿结果不缓存。切到较小窗口时先用已组装的首个请求检查能否放下；预计超限时提示切回刚才的模型，不先压缩历史、不保存切换。ADK 首条用户事件仅在当前调用中预览，检查通过后与会话选模一起落库；拒绝时 SSE 返回 `model_switch_context_exceeded`，桌面端恢复输入和附件，不自动重发。
   - 摘要请求跟随被压缩的实际模型（非 OAuth 通道将 `MaxOutputTokens` 限制在 `min(8192, available/8)` 以保留触发余量）。飞书、定时任务在调用前绑定默认模型预算。
   - **闲时自动压缩（Idle Compaction）**：可通过桌面端「设置 → 模型与密钥 → 闲时自动压缩上下文」开关实时启停（无需重启引擎），或通过 `config.json` 的 `context.idleCompactionEnabled` / `context.idleCompactionMinutes`（默认 `20` 分钟）/ `context.idleCompactionMinTokens`（默认 `85000`）及环境变量 `TUKA_IDLE_COMPACTION_ENABLED` / `TUKA_IDLE_COMPACTION_MINUTES` / `TUKA_IDLE_COMPACTION_MIN_TOKENS` 配置。开启后，后台调度器仅扫描近期静置超过空闲时长、未归档、非运行且无挂起人工确认的本地压缩会话。闲时压缩按选窗恢复原生多轮内容，在不持锁的情况下生成交接摘要。提交前原子复核会话未发生并发变化，并校验压缩后 Token 显著下降，以减少 Prompt Cache 过期后的重算量。写入的压缩事件不刷新会话活跃时间与未读状态，并在两端时间线展示「空闲时已压缩上下文 · 压缩前 → 压缩后」。单会话空闲压缩一旦发生错误，会将其加入黑名单并跳过该会话的后续空闲压缩，不影响其他会话。
@@ -145,7 +149,7 @@ Tuka 在 [harness/models.go](../daemon/internal/harness/models.go) 中构建统�
 
 MCP 的 `tools/list` 会随工具定义一起返回 `inputSchema`。守护进程将它保留在内存中，首次目录和磁盘缓存均不包含 Schema。模型用 `mcp_search` 按服务或工具查询时才会收到对应定义。无参查询按页列出服务信息。实际执行时仍会用当前连接的 Schema 校验参数。
 
-桌面托管的 App 在模型切换时保留同一个 Manager。本机管理接口位于 `/api/chat/mcp/servers`，要求本机管理员、默认用户、无委托身份。远程管理权限不包含 `manageMcp`。仅通过认证的默认用户普通会话由 runSSE 授予执行资格。未传入资格的调用、headless、飞书、微信、定时任务和独立 Worker 不能使用这些服务。
+桌面托管的 App 在模型切换时保留同一个 Manager。本机管理接口位于 `/api/chat/mcp/servers`，要求本机管理员、默认用户、无委托身份。远程管理权限不包含 `manageMcp`。仅通过认证的默认用户普通会话由 runSSE 授予执行资格。未传入资格的调用、headless、飞书、微信、定时任务和独立自动化任务 不能使用这些服务。
 
 导入原子保存并默认禁用。启用、编辑、删除和黑名单变更均校验 revision。信任绑定命令、参数、工作目录、目标和凭据配置。管理探测使用独立短连接，聊天连接按服务代际、用户与会话隔离，空闲 10 分钟回收。每服务串行调用，同时最多发现 3 个服务。显式环境变量引用的目录不落盘，其他服务缓存脱敏后完整的描述与指导。旧版截断缓存会失效，等待下一次显式刷新或发现。服务返回失败和传输结果未知分别标记为 `tool_error` 与 `outcome_unknown`，后者不会自动重试。
 
@@ -216,7 +220,7 @@ open /Applications/Tuka.app
 - **持久化本地签名证书**：
   - 默认在用户登录钥匙串中创建并复用名为 `Tuka Local Code Signing` 的证书（也可通过环境变量 `TUKA_CODESIGN_IDENTITY` 指定）。
   - 首次解析后，脚本会将证书指纹固定记录在 `~/Library/Application Support/Tuka/codesign-identity`。若后续证书或私钥缺失、或签名身份发生变化，打包会**直接失败**，不会静默生成替代证书，也不会降级为 ad-hoc 签名——从而避免重装应用后 macOS「辅助功能」「屏幕录制」等 TCC 权限反复失效。
-  - App、`tukad`（含 worker）与 `mac-ctl` 均保持固定标识符，打包时逐一检查 designated requirement 不依赖构建产物 `cdhash`。重装请沿用同一证书与安装位置，迁移机器时需导出并恢复原签名身份（系统权限仍由 macOS TCC 管理，签名校验不能代替实机授权验证）。
+  - App、`tukad`与 `mac-ctl` 均保持固定标识符，打包时逐一检查 designated requirement 不依赖构建产物 `cdhash`。重装请沿用同一证书与安装位置，迁移机器时需导出并恢复原签名身份（系统权限仍由 macOS TCC 管理，签名校验不能代替实机授权验证）。
 - **实例凭据（与 TCC 不同）**：自签名应用访问登录钥匙串时，即使证书没变，新主程序的 CDHash 仍可能触发逐条授权。打包版通过 `Contents/XPCServices/com.arloor.tuka.credentials.xpc` 读写原有 `Tuka.instances.*` 条目，不迁移、不导出明文。首次主动连接旧实例时，确认请求方为 `tuka-credentials` 后可选「始终允许」。实例管理的健康探测不弹授权框。未打包的 `cargo run` 仍走原有直接访问路径。
   - XPC 服务随应用按需启动，加入调用方登录会话。双方校验签名标识符和同一张叶证书；桌面端先从已验证的回复取得匿名端点，再发实际请求。服务仅接受符合实例键格式的操作，串行隔离静默读取与交互授权。打包版助手缺失或校验失败不会回退到主程序访问。
   - `scripts/build-credential-helper.sh` 校验仓库中[预编译的未签名服务](local-development.md#macos-预编译依赖)和源码清单，按架构、二进制内容、固定 plist、签名身份和签名模式缓存本机签名的服务，默认在 `~/Library/Application Support/Tuka/credential-helper/`。不注入桌面版本或构建号，外层签名不重签嵌套服务。缓存命中时校验签名和 CDHash；换机需要沿用原签名身份，不依赖迁移该缓存。修改服务、换证或签名工具链变化若导致 CDHash 改变，旧条目可能需要再次授权。
@@ -283,10 +287,10 @@ cargo test --offline
 > macOS 下若临时目录经过 `/var` 符号链接导致部分路径断言失败，可附带 `TMPDIR=/private/tmp` 运行 Go 测试。
 
 ```bash
-# 3. 浏览器 / 桌面操控、worker 隔离与控制权回归测试（含竞态检测 + 扩展单测）
+# 3. 浏览器 / 桌面操控、子会话隔离与控制权回归测试（含竞态检测 + 扩展单测）
 cd daemon
 go test -race -gcflags="all=-N -l" \
-  ./internal/agentworker \
+  ./internal/subagentrun \
   ./internal/controlrun \
   ./internal/browseragent \
   ./internal/computeragent \

@@ -16,7 +16,7 @@ func TestBrowserHandoverCancelsOnlyTheActiveBrowserRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	browser.PID(123)
+	browser.Running()
 
 	computer, err := r.Begin(parent, "u", "desktop", "computer_agent", "Finder")
 	if err != nil {

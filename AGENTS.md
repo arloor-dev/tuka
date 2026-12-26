@@ -124,7 +124,7 @@ Android 端到端真机/模拟器测试规范见 [`android/references/android-ap
 - **GPT-6.2+ Responses API 的 `instructions` 放置位置与子代理缓存键红线**：
   - **踩坑记录**：GPT-6.1 及之前版本会将 Responses API 顶层 `instructions` 拼在前缀并正常命中缓存；但从 **GPT-6.2（如 `gpt-6.2-sol`）** 起，顶层 `instructions` 会被服务端追加到 `input` 尾部且**永远不进 Prompt Cache**，导致系统提示词每轮全价未缓存计费。
   - **实现约束**：`OpenAIOAuthProfile`（`daemon/internal/model/provider/openairesponses/backend.go`）必须将所有 `system` 消息留在 `input` 中并映射为 `role: "developer"`，**严禁**抽取到顶层 `instructions`；同时将稳定的 `PromptCacheKey` 同步写入 `session_id` HTTP 请求头，避免 Sign in with ChatGPT（Codex 后端）把多轮请求打散到不同推理节点（详见 [`docs/architecture.md`](docs/architecture.md)）。
-  - **子进程 Worker 缓存键**：通过 `daemon/internal/agentworker` 隔离运行子代理（如 `browser_agent`、`computer_agent`）时，调用 `Model.GenerateContent` 必须携带子会话与 Agent 身份上下文（`Session()` / `Agent()`）或显式 `adkbridge.WithPromptCacheKey`，确保子代理多步循环稳定生成 `PromptCacheKey` 与 `session_id` 请求头。
+  - **进程内子代理缓存键**：Browser、Computer 和 Coding 的 ADK Runner 必须使用各自的子会话与 Agent 身份。模型调用和前台压缩须复用同一子会话的 `PromptCacheKey`（OpenAI OAuth 同步到 `session_id` 请求头），不得沿用父会话的缓存身份。
 - **保持历史消息前缀不可变**：
   - 历史回放（`daemon/internal/model/adkbridge/history.go`）与多轮工具循环中不得回头改写已发送过的早期消息（含头部记忆快照事件）内容或顺序；需要释放上下文时走既定 Compaction 流程，而非逐轮微调历史前缀。
 - **系统提示词精简原则（留红线、砍微操）**：

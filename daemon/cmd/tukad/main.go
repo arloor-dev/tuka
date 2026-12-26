@@ -20,7 +20,6 @@ import (
 	"time"
 	_ "time/tzdata"
 
-	"github.com/arloor/tuka/daemon/internal/agentworker"
 	"github.com/arloor/tuka/daemon/internal/computerclient"
 	"github.com/arloor/tuka/daemon/internal/harness"
 	"github.com/arloor/tuka/daemon/internal/hostenv"
@@ -62,14 +61,6 @@ func main() {
 	}
 	if len(os.Args) >= 2 && os.Args[1] == "computer-use" {
 		if err := computerCommand(os.Args[2:]); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
-		return
-	}
-
-	if len(os.Args) == 2 && os.Args[1] == agentworker.Argument {
-		if err := agentworker.Serve(); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}

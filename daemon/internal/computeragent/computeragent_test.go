@@ -17,7 +17,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/arloor/tuka/daemon/internal/agentworker"
 	"github.com/arloor/tuka/daemon/internal/contracts"
 	"github.com/arloor/tuka/daemon/internal/controlrun"
 	"github.com/arloor/tuka/daemon/internal/hitl"
@@ -33,18 +32,6 @@ import (
 	adktool "google.golang.org/adk/v2/tool"
 	"google.golang.org/genai"
 )
-
-// Exercise the same worker entry point used by the packaged daemon.
-func TestMain(m *testing.M) {
-	if len(os.Args) == 2 && os.Args[1] == agentworker.Argument {
-		if err := agentworker.Serve(); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
-		os.Exit(0)
-	}
-	os.Exit(m.Run())
-}
 
 func TestValidateSubagentCLIArgs(t *testing.T) {
 	t.Parallel()
@@ -305,15 +292,10 @@ func TestComputerAgentSubagentEndToEnd(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = persistent.Close() })
 	parentSessions := persistent.Sessions
-	workerExecutable, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
 	controls := controlrun.New()
 	compTool, err := NewTool(ToolConfig{SessionService: parentSessions, ControlRuns: controls, RunLogDir: t.TempDir(),
-		WorkerExecutable: workerExecutable,
-		Manager:          mgr,
-		Model:            subModel,
+		Manager: mgr,
+		Model:   subModel,
 		OnProgress: func(_, _, _, _ string, _ int, action string) {
 			progressActions = append(progressActions, action)
 		},
@@ -377,8 +359,8 @@ func TestComputerAgentSubagentEndToEnd(t *testing.T) {
 	}
 
 	runs := controls.Snapshot("u1").Runs
-	if len(runs) != 1 || runs[0].Status != "completed" || runs[0].PID == 0 || runs[0].PID == os.Getpid() {
-		t.Fatalf("desktop worker did not complete in a child process: %+v", runs)
+	if len(runs) != 1 || runs[0].Status != "completed" || runs[0].PID != 0 || runs[0].Kind != ToolName || runs[0].Step != 2 {
+		t.Fatalf("desktop run did not complete cleanly in-process: %+v", runs)
 	}
 	if len(invoked) != 2 {
 		t.Fatalf("expected 2 CLI invocations, got %d (%#v)", len(invoked), invoked)
@@ -459,7 +441,7 @@ func TestComputerAgentSubagentEndToEnd(t *testing.T) {
 		}
 		kinds[ev.Type]++
 	}
-	if kinds["worker_start"] != 1 || kinds["command_end"] != 2 || kinds["model_end"] != 3 || kinds["run_end"] != 1 {
+	if kinds["run_start"] != 1 || kinds["command_end"] != 2 || kinds["model_end"] != 3 || kinds["run_end"] != 1 {
 		t.Fatalf("missing computer execution log: %v", kinds)
 	}
 	for _, path := range toolOutput.Screenshots {
@@ -591,16 +573,11 @@ func TestComputerSubagentEphemeralVisionAttachment(t *testing.T) {
 	t.Cleanup(func() { _ = persistent.Close() })
 	parentSessions := persistent.Sessions
 
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
 	var statuses []subagentrun.CompactionSummary
 	compTool, err := NewTool(ToolConfig{SessionService: parentSessions, RunLogDir: t.TempDir(),
-		WorkerExecutable: exe,
-		MaxLLMCalls:      3,
-		Steer:            steer,
-		Compaction:       &compaction.Config{TokenThreshold: 100, Summarizer: desktopVisionSummarizer{}},
+		MaxLLMCalls: 3,
+		Steer:       steer,
+		Compaction:  &compaction.Config{TokenThreshold: 100, Summarizer: desktopVisionSummarizer{}},
 		EstimateBudget: func(_ context.Context, req *adkmodel.LLMRequest) (int, error) {
 			if subModel.calls == 2 {
 				for _, content := range req.Contents {
@@ -1073,17 +1050,12 @@ func TestComputerSubagentStepRecordsAttachScreenshotPaths(t *testing.T) {
 		path   string
 	}
 	var shotEvts []shotEvt
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
 	runnerTask, err := NewTaskRunner(ToolConfig{
-		WorkerExecutable: exe,
-		ControlRuns:      controlrun.New(),
-		SessionService:   session.InMemoryService(),
-		Manager:          mgr,
-		Model:            subModel,
-		RunLogDir:        t.TempDir(),
+		ControlRuns:    controlrun.New(),
+		SessionService: session.InMemoryService(),
+		Manager:        mgr,
+		Model:          subModel,
+		RunLogDir:      t.TempDir(),
 		OnScreenshot: func(_, _, _, _ string, step int, action, screenshotPath string) {
 			shotEvts = append(shotEvts, shotEvt{step: step, action: action, path: screenshotPath})
 		},

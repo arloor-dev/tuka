@@ -48,7 +48,7 @@ flowchart TD
 - 不修改 `Tools` 与 `HostedTools` 声明列表与顺序；
 - 构造压缩请求时不修改原请求的 `SystemInstruction`（含工作区指导文件与 Skill 元数据）。记忆快照是历史中的 `RoleUser` 事件，不是系统指令。前台压缩成功后，续写前刷新[工作区快照](workbench-and-context.md#工作区快照何时更新)。闲时和手动压缩后的工作区快照、各入口的[记忆快照](feishu-and-schedules.md#存储结构与格式)在下一次 `BeforeRun` 检查；
 - 前台满足完整复用条件时，`liveHead` 保持在 `original.Contents` 中的原位置，压缩指令作为独立 `RoleUser` 消息追加到末尾。跨分支选窗时，按事件 ID 从会话恢复 ADK 选窗中的内容和原始工具签名。
-- 复用主请求的 `PromptCacheKey`（OpenAI OAuth 同步复用 `session_id` 请求头）。独立 Worker 的宿主机在附加 IPC 前缀后保留子会话和 Agent 身份。
+- 复用主请求的 `PromptCacheKey`（OpenAI OAuth 同步复用 `session_id` 请求头）。子代理按自己的 Session 和 Agent 身份复用缓存键，不沿用父会话身份。
 
 ---
 
@@ -57,7 +57,7 @@ flowchart TD
 | 入口 | 触发路径 | 尾留策略 | 前缀策略 | `HostedTools` | `ToolChoice` |
 | --- | --- | --- | --- | --- | --- |
 | **主对话前台压缩** | `adkbridge.Bridge.GenerateContent` → `compactionbridge.CompactWithHooks` → `Summarizer` | 固定 `0`（全量重写，ADK 保留 `liveHead`） | 继承静态前缀与缓存键，按选窗决定复用完整历史或按事件 ID 恢复内容 | 继承 `mainLLM.HostedTools`（原样声明） | `none` |
-| **子代理压缩（进程内 & 独立 Worker）** | 进程内走 `adkbridge`，独立 Worker 走 `agentworker` IPC (`summarize`) → 宿主机 `Summarizer` | 固定 `0`（全量重写，ADK 保留 `liveHead`） | 沿用前台选窗规则，独立 Worker 经 IPC 传入前缀并由宿主机恢复缓存身份 | 继承子代理自身配置（当前为空） | `none` |
+| **子代理压缩（进程内）** | ADK Runner → `compactionbridge` → `Summarizer` | 固定 `0`（全量重写，ADK 保留 `liveHead`） | 沿用前台选窗规则，复用子代理请求前缀与缓存身份 | 继承子代理自身配置（当前为空） | `none` |
 | **闲时和手动压缩** | `IdleWorker` 或 `ManualCompactor` → `compactionbridge.CompactIdle` → `Summarizer` | 固定 `0`（全量重写） | 按事件 ID 恢复选中窗口的原生多轮内容及工具签名，再追加 `RoleUser` 压缩指令 | 空 | `none` |
 
 ---
@@ -180,7 +180,7 @@ const (
 | `daemon/internal/harness/` | 配置主模型和子代理的压缩阈值、摘要模型及模板 |
 | `daemon/internal/contextcompact/` | `summarizer.go` 定义模板和默认值，`cache_safe_fork.go` 构造请求并处理结果 |
 | `daemon/adkcontextcompact/`、`daemon/internal/model/adkbridge/` | 恢复窗口内容、附加前缀和前台缓存身份 |
-| `daemon/internal/agentworker/worker.go` | 在摘要 RPC 中传输前缀，保留子会话与 Agent 身份 |
+| `daemon/internal/subagentrun/` | 处理自动化子代理压缩回调与摘要用量统计 |
 
 ## 8. 风险与验证策略
 

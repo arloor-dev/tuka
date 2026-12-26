@@ -77,20 +77,20 @@ type subagentBinding struct {
 }
 
 type runtimeBuilder struct {
-	app                       *App
-	cfg                       Config
-	services                  tukaruntime.Services
-	media                     *localmedia.Store
-	modelClient               *http.Client
-	catalogs                  *api.ModelCatalogs
-	oauth                     *openaioauth.Manager
-	questions                 *hitl.Broker
-	steer                     *hitl.SteerBroker
-	images                    *webtools.FetchService
-	workerExecutable, dataDir string
-	screenshots               []string
-	builtin                   skill.Source
-	recordEarlyToolResult     func(userID, sessionID, invocationID, callID, name string, result any)
+	app                   *App
+	cfg                   Config
+	services              tukaruntime.Services
+	media                 *localmedia.Store
+	modelClient           *http.Client
+	catalogs              *api.ModelCatalogs
+	oauth                 *openaioauth.Manager
+	questions             *hitl.Broker
+	steer                 *hitl.SteerBroker
+	images                *webtools.FetchService
+	dataDir               string
+	screenshots           []string
+	builtin               skill.Source
+	recordEarlyToolResult func(userID, sessionID, invocationID, callID, name string, result any)
 }
 
 // Bind inspection and budget checks to the same bridge as inference, including
@@ -326,7 +326,7 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 		return nil, err
 	}
 	runnerPlugins = append(runnerPlugins, mcpPlugin, workspacePlugin)
-	workerExecutable, controlRuns, eventHub, steerBroker, dataDir := b.workerExecutable, app.controlRuns, app.eventHub, b.steer, b.dataDir
+	controlRuns, eventHub, steerBroker, dataDir := app.controlRuns, app.eventHub, b.steer, b.dataDir
 	browserTasks := make(map[string]*browseragent.TaskRunner)
 	computerTasks := make(map[string]*computeragent.TaskRunner)
 	idleTargets := make(map[string]func(context.Context, session.Session) contextcompact.IdleModelTarget, len(modelStacks))
@@ -552,10 +552,9 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 				return nil, err
 			}
 			browserConfig := browseragent.ToolConfig{
-				WorkerExecutable: workerExecutable,
-				ControlRuns:      controlRuns,
-				SessionService:   services.Sessions,
-				Manager:          app.browserSessions,
+				ControlRuns:    controlRuns,
+				SessionService: services.Sessions,
+				Manager:        app.browserSessions,
 				OnProgress: func(userID, sessionID, invocationID, callID string, step int, action string) {
 					eventHub.PublishForUser(userID, "browser_agent_progress", map[string]any{"sessionId": sessionID, "invocationId": invocationID, "callId": callID, "step": step, "action": action})
 				},
@@ -631,11 +630,10 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 				return nil, err
 			}
 			computerConfig := computeragent.ToolConfig{
-				WorkerExecutable: workerExecutable,
-				ControlRuns:      controlRuns,
-				SessionService:   services.Sessions,
-				RunLogDir:        filepath.Join(dataDir, "computer-runs"),
-				Manager:          app.computerCtl,
+				ControlRuns:    controlRuns,
+				SessionService: services.Sessions,
+				RunLogDir:      filepath.Join(dataDir, "computer-runs"),
+				Manager:        app.computerCtl,
 				OnProgress: func(userID, sessionID, invocationID, callID string, step int, action string) {
 					eventHub.PublishForUser(userID, "computer_agent_progress", map[string]any{"sessionId": sessionID, "invocationId": invocationID, "callId": callID, "step": step, "action": action})
 				},

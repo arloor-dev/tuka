@@ -15,7 +15,6 @@ import (
 
 	"github.com/arloor/tuka/daemon/internal/asynctask"
 
-	"github.com/arloor/tuka/daemon/internal/agentworker"
 	"github.com/arloor/tuka/daemon/internal/contracts"
 	"github.com/arloor/tuka/daemon/internal/controlrun"
 	"github.com/arloor/tuka/daemon/internal/hitl"
@@ -79,7 +78,6 @@ type ToolConfig struct {
 	Compaction       *compaction.Config
 	EstimateBudget   func(context.Context, *adkmodel.LLMRequest) (int, error)
 	OnCompaction     func(userID, sessionID, invocationID, callID string, info subagentrun.CompactionSummary)
-	WorkerExecutable string
 	ControlRuns      *controlrun.Registry
 	SessionService   session.Service
 	OnProgress       func(userID, sessionID, invocationID, callID string, step int, action string)
@@ -145,7 +143,6 @@ type subagentService struct {
 	compaction       *compaction.Config
 	estimateBudget   func(context.Context, *adkmodel.LLMRequest) (int, error)
 	onCompaction     func(userID, sessionID, invocationID, callID string, info subagentrun.CompactionSummary)
-	workerExecutable string
 	controlRuns      *controlrun.Registry
 	sessions         session.Service
 	onProgress       func(userID, sessionID, invocationID, callID string, step int, action string)
@@ -251,7 +248,6 @@ func newService(cfg ToolConfig) (*subagentService, error) {
 	}
 
 	return &subagentService{
-		workerExecutable: cfg.WorkerExecutable,
 		controlRuns:      cfg.ControlRuns,
 		sessions:         cfg.SessionService,
 		compaction:       cfg.Compaction,
@@ -536,6 +532,9 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 	})
 	s.logger.Info("browser run journal started", "session_id", parentSessionID, "run_id", journal.ID, "trace_path", journal.Path)
 	defer func() {
+		if recover() != nil {
+			err = errors.New(ToolName + ": runner panicked")
+		}
 		output.RunID, output.TracePath = journal.ID, journal.Path
 		output.SubagentAppName, output.SubagentSessionID = SubagentName, journal.ID
 		output.Usage = journal.Usage()
@@ -795,16 +794,10 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 		DisallowTransferToPeers:  true,
 	}
 	subSessions := s.sessions
-	onPID := func(pid int) {
-		journal.Record("worker_start", map[string]any{"pid": pid, "executable": s.workerExecutable})
-		if lease != nil {
-			lease.PID(pid)
-		}
-	}
-	compactionOptions := &agentworker.CompactionOptions{
+	compactionOptions := &subagentrun.CompactionOptions{
 		Config:   s.compaction,
 		Estimate: s.estimateBudget,
-		OnEvent: func(event agentworker.CompactionEvent) {
+		OnEvent: func(event subagentrun.CompactionEvent) {
 			summary := journal.RecordCompaction(event)
 			if lease != nil && event.Status == contracts.CompactionStatusCompacting {
 				stepMu.Lock()
@@ -821,14 +814,17 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 			journal.RecordUsage(usage, nil)
 		},
 	}
-	runCtx = compactionOptions.BindWorker(runCtx, llmagent.Config{Model: s.model, GenerateContentConfig: subConfig.GenerateContentConfig})
-	subRunner, err := agentworker.NewWithOptions(subConfig, s.workerExecutable, toolCtx, subSessions, onPID, compactionOptions)
+	runCtx = compactionOptions.BindModel(runCtx, s.model, s.maxOutputTokens)
+	subRunner, err := subagentrun.NewAutomationRunner(subConfig, subSessions, compactionOptions)
 	if err != nil {
 		return output, err
 	}
 
 	prompt := buildSubagentPrompt(task, startURL, groupSpec.Title, sess)
 	subSessionID := journal.ID
+	if lease != nil {
+		lease.Running()
+	}
 
 	var (
 		lastContent       *genai.Content
@@ -836,8 +832,8 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 		stopReason        string
 		stopDetail        string
 	)
-	for event, runErr := range subRunner.RunExclusive(
-		runCtx,
+	for event, runErr := range subRunner.Run(
+		asynctask.WithRun(runCtx, nil),
 		userID,
 		subSessionID,
 		genai.NewContentFromText(prompt, genai.RoleUser),

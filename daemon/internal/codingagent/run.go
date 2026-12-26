@@ -9,7 +9,6 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/arloor/tuka/daemon/internal/agentworker"
 	"github.com/arloor/tuka/daemon/internal/asynctask"
 	"github.com/arloor/tuka/daemon/internal/contracts"
 	"github.com/arloor/tuka/daemon/internal/hitl"
@@ -67,7 +66,7 @@ func (cfg ToolConfig) run(parent agent.Context, p Parent, j *subagentrun.Run, c 
 	ctx := asynctask.WithRun(parent, nil)
 	compact := compactionbridge.RunnerConfig(cfg.Compaction)
 	if compact != nil && compact.Summarizer != nil {
-		compact.Summarizer = agentworker.WithSummaryUsage(compact.Summarizer, func(usage *genai.GenerateContentResponseUsageMetadata) { j.RecordUsage(usage, nil) })
+		compact.Summarizer = subagentrun.WithSummaryUsage(compact.Summarizer, func(usage *genai.GenerateContentResponseUsageMetadata) { j.RecordUsage(usage, nil) })
 	}
 	if b, ok := cfg.Model.(interface {
 		BindWorker(context.Context, int32, int) (context.Context, int)
@@ -186,7 +185,7 @@ func (cfg ToolConfig) run(parent agent.Context, p Parent, j *subagentrun.Run, c 
 				if raw, ok := ev.CustomMetadata[contracts.CompactionStatusMetadataKey].(map[string]any); ok {
 					status, _ := raw["status"].(string)
 					n := func(k string) int { v, _ := raw[k].(int); return v }
-					info := j.RecordCompaction(agentworker.CompactionEvent{Status: status, BudgetBefore: n("budget_before"), BudgetAfter: n("budget_after"), Threshold: n("threshold"), EventCount: n("event_count")})
+					info := j.RecordCompaction(subagentrun.CompactionEvent{Status: status, BudgetBefore: n("budget_before"), BudgetAfter: n("budget_after"), Threshold: n("threshold"), EventCount: n("event_count")})
 					if c != nil {
 						c.Compaction(info)
 					}

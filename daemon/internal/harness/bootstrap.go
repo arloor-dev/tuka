@@ -187,10 +187,6 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 	app.eventHub = eventHub
 	controlRuns := controlrun.New()
 	app.controlRuns = controlRuns
-	workerExecutable, err := os.Executable()
-	if err != nil {
-		return app, err
-	}
 	questionBroker := hitl.NewBroker()
 	questionBroker.Store = hitl.NewStore(services.DB(), services.ReadDB(), cfg.AppName, services.Sessions)
 	questionBroker.AddHooks(hitl.Hooks{
@@ -378,7 +374,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 	builder := &runtimeBuilder{
 		app: app, cfg: cfg, services: services, media: mediaStore, modelClient: modelClient,
 		catalogs: catalogs, oauth: openAIOAuthMgr, questions: questionBroker, steer: steerBroker,
-		images: remoteImageFetcher, workerExecutable: workerExecutable,
+		images:  remoteImageFetcher,
 		dataDir: dataDir, screenshots: runScreenshotDirs,
 	}
 	// Do not keep the initial keys and model objects alive via the factory.
