@@ -116,7 +116,7 @@ func TestQuestionResumeParallelBridge(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			s, err := NewServer(Config{AppName: "fixture", DefaultModel: id, Runtimes: map[string]ModelRuntime{id: {Runner: r}}, InternalAPIKey: testInternalAPIKey, Questions: b, Sessions: sv.Sessions, WorkspaceDir: t.TempDir()})
+			s, err := NewServer(Config{AppName: "fixture", DefaultModel: id, Runtimes: map[string]ModelRuntime{id: {Runner: r}}, InternalAPIKey: testInternalAPIKey, Questions: b, Steer: hitl.NewSteerBroker(), Sessions: sv.Sessions, WorkspaceDir: t.TempDir()})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -131,9 +131,11 @@ func TestQuestionResumeParallelBridge(t *testing.T) {
 			case <-ctx.Done():
 				t.Fatal("no early question")
 			}
+			assertQuestionRejectsSteer(t, s, q)
 			if err = b.Accept(ctx, q.UserID, q.SessionID, q.RequestID, hitl.Resolution{Status: hitl.StatusAnswered, Answers: []hitl.QuestionAnswer{{QuestionID: "q1", CustomText: "this-answer"}}}, "", ""); err != nil {
 				t.Fatal(err)
 			}
+			assertQuestionRejectsSteer(t, s, q)
 			rc, err := b.Store.Lookup(ctx, q.UserID, q.SessionID, q.RequestID)
 			if err != nil || rc.Ready || rc.Phase != hitl.Accepted || backend.n.Load() != 1 {
 				t.Fatalf("premature resume, phase=%s ready=%v error=%v", rc.Phase, rc.Ready, err)
@@ -171,6 +173,50 @@ func TestQuestionResumeParallelBridge(t *testing.T) {
 				t.Fatalf("unexpected provider tool responses: %v", counts)
 			}
 		})
+	}
+}
+
+func assertQuestionRejectsSteer(t *testing.T, s *Server, q hitl.PendingQuestion) {
+	t.Helper()
+	req := httptest.NewRequest("POST", "/api/chat/sessions/"+q.SessionID+"/steer", strings.NewReader(`{"message":"keep in client queue"}`))
+	setTestIdentity(req, q.UserID)
+	out := httptest.NewRecorder()
+	s.ServeHTTP(out, req)
+	if out.Code != 409 || !strings.Contains(out.Body.String(), `"code":"not_running"`) {
+		t.Errorf("steer during %s: status=%d body=%s", q.CallID, out.Code, out.Body.String())
+	}
+	if pending := s.cfg.Steer.Pending(q.UserID, q.SessionID); len(pending) != 0 {
+		t.Errorf("queued %d steers while waiting for %s", len(pending), q.CallID)
+	}
+}
+
+func TestQuestionReservationLosesToQueuedSteer(t *testing.T) {
+	steer := hitl.NewSteerBroker()
+	s := &Server{cfg: Config{Steer: steer}}
+	turn := desktopTurn{server: s, userID: "local", sessionID: "chat"}
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	defer s.runs.register(turn.userID, turn.sessionID, func() { cancel(nil) })()
+	s.runs.setTurnCancel(turn.userID, turn.sessionID, cancel)
+
+	// A failed question setup must restore admission.
+	rollback, err := turn.reserveQuestion()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rollback()
+	// Stop at the same boundary as steerRun after enqueue but before it
+	// notifies subscribers and cancels the current invocation.
+	msg, notify, err := steer.EnqueueDeferred(turn.userID, turn.sessionID, "revised scope")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer notify()
+	if _, err := turn.reserveQuestion(); err != hitl.ErrSteerInterrupted || context.Cause(ctx) != hitl.ErrSteerInterrupted {
+		t.Fatalf("question preempted an accepted steer: err=%v cause=%v", err, context.Cause(ctx))
+	}
+	if got := steer.Drain(turn.userID, turn.sessionID, "main"); len(got) != 1 || got[0].ID != msg.ID {
+		t.Fatal("lost the winning steer")
 	}
 }
 
@@ -221,6 +267,13 @@ func TestQuestionResumeSteer(t *testing.T) {
 				}
 			}
 			var s *Server
+			var notifications atomic.Int32
+			// Run synchronously inside the notification, before Park returns and
+			// before the server unregisters either the original or resumed run.
+			b.AddHooks(hitl.Hooks{OnRequested: func(q hitl.PendingQuestion) {
+				notifications.Add(1)
+				assertQuestionRejectsSteer(t, s, q)
+			}})
 			before := func(tc agent.Context, _ tool.Tool, _ map[string]any) (map[string]any, error) {
 				if early && tc.ToolConfirmation() != nil || tc.FunctionCallID() == "interrupt" {
 					req := httptest.NewRequestWithContext(ctx, "POST", "/api/chat/sessions/"+tc.SessionID()+"/steer", strings.NewReader(`{"message":"use revised scope"}`))
@@ -320,6 +373,9 @@ func TestQuestionResumeSteer(t *testing.T) {
 			wantRequests := len(backend.steps) + 1
 			if early {
 				wantRequests-- // The final step parks instead of asking the model again.
+				if got := notifications.Load(); got != 2 {
+					t.Fatalf("expected both question notifications, got %d", got)
+				}
 				next := b.PendingForSession(q.UserID, q.SessionID)
 				if next == nil || next.CallID != "next" || next.InvocationID == q.InvocationID {
 					t.Fatal("expected a new pending question after steering")

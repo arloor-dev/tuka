@@ -58,26 +58,48 @@ func (t *desktopTurn) project(e *session.Event, open map[string]EventView) {
 	t.publish(view)
 }
 
-// Decide whether to finish under the same lock as steerRun's enqueue. Do not
-// invoke Drain's delivery hooks while holding the run registry lock.
-func (t *desktopTurn) followups() []hitl.SteerMessage {
+// Finish and question creation both compete with steerRun's enqueue. An
+// already accepted steer wins; otherwise reject new steers before any question
+// can become visible. Do not hold the registry lock across storage or hooks.
+func (t *desktopTurn) closeSteering() (*activeRun, error) {
 	s := t.server
 	s.runs.mu.Lock()
 	run := s.runs.runs[t.userID+"\x00"+t.sessionID]
-	if len(s.cfg.Steer.Pending(t.userID, t.sessionID)) == 0 {
-		if run != nil {
-			run.steerClosed = true
-		}
+	if run == nil || run.steerClosed {
 		s.runs.mu.Unlock()
-		return nil
+		return nil, hitl.ErrAlreadyPending
 	}
+	if len(s.cfg.Steer.Pending(t.userID, t.sessionID)) != 0 {
+		// steerRun may still be notifying subscribers after enqueue. Make
+		// the cancellation visible before the tool returns its error.
+		interrupt := run.turnCancel
+		s.runs.mu.Unlock()
+		if interrupt != nil {
+			interrupt(hitl.ErrSteerInterrupted)
+		}
+		return nil, hitl.ErrSteerInterrupted
+	}
+	run.steerClosed = true
 	s.runs.mu.Unlock()
-	return s.cfg.Steer.Drain(t.userID, t.sessionID, "main")
+	return run, nil
+}
+
+func (t *desktopTurn) reserveQuestion() (func(), error) {
+	run, err := t.closeSteering()
+	if err != nil {
+		return nil, err
+	}
+	return func() {
+		t.server.runs.mu.Lock()
+		run.steerClosed = false
+		t.server.runs.mu.Unlock()
+	}, nil
 }
 
 func (t *desktopTurn) events(ctx context.Context, rr *runner.Runner, input *genai.Content, options ...runner.RunOption) iter.Seq2[*session.Event, error] {
 	return func(yield func(*session.Event, error) bool) {
 		s, user, sid := t.server, t.userID, t.sessionID
+		ctx = hitl.WithQuestionReservation(ctx, t.reserveQuestion)
 		cfg := agent.RunConfig{StreamingMode: agent.StreamingModeSSE, MaxLLMCalls: defaultMainTurnMaxLLMCalls}
 		for {
 			// A confirmation is a protocol message, never a Plan command or
@@ -144,7 +166,10 @@ func (t *desktopTurn) events(ctx context.Context, rr *runner.Runner, input *gena
 				closed := s.closeSteerInterruptedToolCalls(ctx, user, sid, hitl.TakeTurnToolResults(turnCtx))
 				t.project(closed, open)
 			}
-			messages := t.followups()
+			if _, err := t.closeSteering(); err != hitl.ErrSteerInterrupted {
+				return
+			}
+			messages := s.cfg.Steer.Drain(user, sid, "main")
 			if len(messages) == 0 {
 				return
 			}

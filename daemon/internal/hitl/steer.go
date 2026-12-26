@@ -32,6 +32,23 @@ var (
 
 type turnInterruptSteerKey struct{}
 
+type questionReservationKey struct{}
+
+// WithQuestionReservation lets the desktop run serialize new durable questions
+// with steering admission. Other channels and confirmation replies don't reserve.
+func WithQuestionReservation(ctx context.Context, reserve func() (func(), error)) context.Context {
+	return context.WithValue(ctx, questionReservationKey{}, reserve)
+}
+
+// ReserveQuestion returns a rollback for failures before RequestConfirmation.
+// On success the reservation lasts until the current run unregisters.
+func ReserveQuestion(ctx context.Context) (rollback func(), err error) {
+	if reserve, ok := ctx.Value(questionReservationKey{}).(func() (func(), error)); ok {
+		return reserve()
+	}
+	return func() {}, nil
+}
+
 type turnToolResults struct {
 	mu      sync.Mutex
 	results map[string]map[string]any

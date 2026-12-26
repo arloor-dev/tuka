@@ -127,12 +127,20 @@ func executeAskUser(ctx agent.Context, broker *hitl.Broker, input AskUserInput) 
 			if err != nil {
 				return AskUserOutput{}, err
 			}
+			// Parallel questions can become visible as soon as Create commits,
+			// before the runner emits the confirmation event to Park.
+			rollback, err := hitl.ReserveQuestion(ctx)
+			if err != nil {
+				return AskUserOutput{}, err
+			}
 			r, err := broker.Store.Create(ctx, pending, origin, anchor, early)
 			if err != nil {
+				rollback()
 				return AskUserOutput{}, err
 			}
 			if err = ctx.RequestConfirmation("Answer the pending question", map[string]any{"type": hitl.ReceiptVersion, "requestId": r.RequestID}); err != nil {
 				_ = broker.Store.Transition(ctx, r, hitl.StatusCancelled, "confirmation_failed")
+				rollback()
 				return AskUserOutput{}, err
 			}
 			if early {
