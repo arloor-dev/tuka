@@ -1718,26 +1718,35 @@ impl TukaApp {
             .child(header_left)
             .child(header_right);
 
-        // ---- Scrollable Body ----
+        // Shell cards share a bounded column. Only non-shell details scroll as a page.
         let mut content = v_flex().w_full().gap_3();
 
         if let Some(err) = output_error {
-            content = content.child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap_2()
-                    .px_3()
-                    .py_2()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(theme.danger.opacity(0.35))
-                    .bg(theme.danger.opacity(0.08))
-                    .text_xs()
-                    .text_color(theme.danger)
-                    .child(Icon::new(IconName::CircleAlert).xsmall())
-                    .child(err),
-            );
+            let banner = h_flex()
+                .w_full()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .rounded_lg()
+                .border_1()
+                .border_color(theme.danger.opacity(0.35))
+                .bg(theme.danger.opacity(0.08))
+                .text_xs()
+                .text_color(theme.danger)
+                .child(Icon::new(IconName::CircleAlert).xsmall())
+                .child(err);
+            content = content.child(if is_shell {
+                banner
+                    .h_auto()
+                    .max_h(gpui::relative(0.2))
+                    .flex_none()
+                    .overflow_y_scrollbar()
+                    .scroll_bounce(false)
+                    .into_any_element()
+            } else {
+                banner.into_any_element()
+            });
         }
 
         if is_shell {
@@ -1746,6 +1755,8 @@ impl TukaApp {
                 let cmd_for_copy = command.clone();
                 let mut cmd_card = v_flex()
                     .w_full()
+                    .flex_none()
+                    .max_h(gpui::relative(1. / 3.))
                     .rounded_lg()
                     .border_1()
                     .border_color(subtle_card_border(is_dark))
@@ -1754,6 +1765,7 @@ impl TukaApp {
                     .child(
                         h_flex()
                             .w_full()
+                            .flex_shrink_0()
                             .items_center()
                             .justify_between()
                             .gap_2()
@@ -1836,7 +1848,8 @@ impl TukaApp {
                     div()
                         .id(named_id(format!("async-cmd-body:{task_id}")))
                         .w_full()
-                        .max_h(px(160.))
+                        .h_auto()
+                        .min_h_0()
                         .px_3()
                         .py_2()
                         .font_family(theme.mono_font_family.clone())
@@ -1849,6 +1862,7 @@ impl TukaApp {
                         })
                         .restrict_scroll_to_axis()
                         .overflow_y_scrollbar()
+                        .scroll_bounce(false)
                         .child(if command.is_empty() {
                             div().child("（未记录命令原文）").into_any_element()
                         } else {
@@ -1857,8 +1871,6 @@ impl TukaApp {
                         }),
                 );
                 content = content.child(cmd_card);
-            } else {
-                content = content.flex_1().min_h_0();
             }
             for stderr in [false, true] {
                 if filter.is_none_or(|f| f == stderr) {
@@ -2047,8 +2059,13 @@ impl TukaApp {
             .when(is_shell, |el| {
                 el.child(log_view::filters(&cards_entity, sizes, is_active, cx))
             })
-            .child(if filter.is_some() {
-                content.p_3().into_any_element()
+            .child(if is_shell {
+                content
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .p_3()
+                    .into_any_element()
             } else {
                 div()
                     .id(named_id(format!("wb-async-scroll:{task_id}")))
@@ -2365,8 +2382,13 @@ impl TukaApp {
                 )
             });
 
-        // ---- Scrollable Body ----
-        let mut content = v_flex().w_full().gap_3();
+        let mut content = v_flex()
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .p_3()
+            .gap_3();
 
         if let Some(err) = error_text.as_ref() {
             let banner_color = if is_interrupted {
@@ -2393,7 +2415,12 @@ impl TukaApp {
                     .text_xs()
                     .text_color(banner_color)
                     .child(Icon::new(IconName::CircleAlert).xsmall())
-                    .child(title),
+                    .child(title)
+                    .h_auto()
+                    .max_h(gpui::relative(0.2))
+                    .flex_none()
+                    .overflow_y_scrollbar()
+                    .scroll_bounce(false),
             );
         }
 
@@ -2489,8 +2516,18 @@ impl TukaApp {
             param_pills = param_pills.child(make_param_chip(&k, v, true));
         }
 
+        let cmd_body = v_flex();
+        #[cfg(feature = "timeline-bench")]
+        let cmd_body = cmd_body.on_children_prepainted(|children, window, _| {
+            if let Some(text) = children.last() {
+                crate::ui::chat_view::bench::SHELL_COMMAND
+                    .set(Some((window.content_mask().bounds, *text)));
+            }
+        });
         let cmd_card = v_flex()
             .w_full()
+            .flex_none()
+            .max_h(gpui::relative(1. / 3.))
             .rounded_lg()
             .border_1()
             .border_color(card_border)
@@ -2499,6 +2536,7 @@ impl TukaApp {
             .child(
                 h_flex()
                     .w_full()
+                    .flex_shrink_0()
                     .items_center()
                     .justify_between()
                     .gap_2()
@@ -2554,33 +2592,39 @@ impl TukaApp {
                         )
                     }),
             )
-            .child(param_pills)
             .child(
-                div()
+                cmd_body
                     .id(named_id(format!("shell-wb-cmd:{invocation_id}:{call_id}")))
                     .w_full()
-                    .max_h(px(200.))
-                    .px_3()
-                    .py_2()
-                    .font_family(theme.mono_font_family.clone())
-                    .text_xs()
-                    .line_height(px(19.))
-                    .text_color(if command.is_empty() {
-                        theme.muted_foreground
-                    } else {
-                        theme.foreground
-                    })
-                    .restrict_scroll_to_axis()
+                    .h_auto()
+                    .min_h_0()
                     .overflow_y_scrollbar()
-                    .child(if command.is_empty() {
-                        div().child("（未记录命令原文）").into_any_element()
-                    } else {
-                        selectable_text(
-                            named_id(format!("shell-wb-cmd-sel:{invocation_id}:{call_id}")),
-                            command,
-                        )
-                        .into_any_element()
-                    }),
+                    .scroll_bounce(false)
+                    .child(param_pills.flex_shrink_0())
+                    .child(
+                        div()
+                            .w_full()
+                            .flex_shrink_0()
+                            .px_3()
+                            .py_2()
+                            .font_family(theme.mono_font_family.clone())
+                            .text_xs()
+                            .line_height(px(19.))
+                            .text_color(if command.is_empty() {
+                                theme.muted_foreground
+                            } else {
+                                theme.foreground
+                            })
+                            .child(if command.is_empty() {
+                                div().child("（未记录命令原文）").into_any_element()
+                            } else {
+                                selectable_text(
+                                    named_id(format!("shell-wb-cmd-sel:{invocation_id}:{call_id}")),
+                                    command,
+                                )
+                                .into_any_element()
+                            }),
+                    ),
             );
         content = content.child(cmd_card);
 
@@ -2607,17 +2651,7 @@ impl TukaApp {
             .min_h_0()
             .bg(theme.background)
             .child(header)
-            .child(
-                div()
-                    .id(named_id(format!(
-                        "wb-shell-scroll:{invocation_id}:{call_id}"
-                    )))
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scrollbar()
-                    .p_3p5()
-                    .child(content),
-            )
+            .child(content)
             .into_any_element()
     }
 }
@@ -3609,6 +3643,38 @@ mod tests {
         let merged = merge_view(&initial, next);
         assert_eq!(merged.started_at, 1_000);
         assert_eq!(merged.finished_at, Some(9_100));
+    }
+}
+
+#[cfg(feature = "timeline-bench")]
+impl TukaApp {
+    pub(crate) fn replay_open_shell_logs(&mut self, short: bool, cx: &mut Context<Self>) {
+        let id = if short { "short-logs" } else { "logs" };
+        let event = serde_json::json!({
+            "id": id, "invocationId": id, "author": "assistant",
+            "parts": [
+                {"type": "tool_call", "callId": "cmd", "name": "shell",
+                 "args": {"command": "echo line\n".repeat(if short { 1 } else { 40 })}},
+                {"type": "tool_result", "callId": "cmd", "name": "shell",
+                 "result": {"stdout": "out\n".repeat(160), "stderr": "err\n".repeat(if short { 1 } else { 160 })}}
+            ]
+        });
+        self.current_vm
+            .apply_event(&serde_json::from_value(event).unwrap());
+        self.open_shell_workbench_tab(
+            self.current_vm.session_id.clone(),
+            id.into(),
+            "cmd".into(),
+            cx,
+        );
+    }
+
+    pub(crate) fn replay_shell_logs(&self) -> [gpui::ListState; 2] {
+        self.right_wb
+            .shell_inspector
+            .streams
+            .each_ref()
+            .map(|s| s.borrow().list_state.clone())
     }
 }
 

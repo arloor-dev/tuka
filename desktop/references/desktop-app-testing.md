@@ -66,6 +66,7 @@ python3 scripts/test-desktop.py regression --platform macos --local-macmini --su
 | `table` / `highlight` | S11 表格命中、换行、选择、复制、引用；S7 两千行异步高亮、锚点及原文复制。 |
 | `quote` / `stream` | S6 工作台：引用、草稿、焦点、撤销；离屏追加、历史锚点、尾部跟随。 |
 | `workspace` | S6 滚动、滚动条、跳转、输入框、缩放、会话，必须同时验证 `follow=true` 和 `follow=false`。 |
+| `logs` | S6 离线打开前台命令，向长命令、标准输出和标准错误派发滚动事件，再切换到短命令与单行标准错误。检查三块内容随窗口高度和内容长度调整且无外层滚动、上下边界不带动其他卡片、连续触控板手势无点击切换日志、日志跟随暂停与恢复，以及鼠标滚轮滚动。前台和后台命令共用日志视图。 |
 | `terminal` | 仅候选版。S6 工作台的 `TUKA_BENCH_VERIFY=terminal` 分别覆盖 virtual 和 legacy，校验预览、目标切换拒绝、焦点与控制键、引用、粘入字节和清理。macOS 另断言面板、网格与按钮 AX 节点，Windows 在夹具 PID 下通过 UIA 检查网格焦点和控件。回放还向可见模拟器注入分批彩色输出，记录三层实际渲染计数。Release `terminal_native_stress` 用固定测试子进程运行 30 轮，首轮额外输出 10 万行；统计为程序应答进入网格的轮询耗时，不是输入到屏幕延迟。见[本机终端](native-terminal.md)。 |
 | `gallery` | Debug 合成小图开关、翻页、关闭 30 次，在 0/5/15/30 次及静置后抓取进程内存。不是大图下载或解码压力测试。 |
 | `accessibility` | macOS：S6 Release 工作台自身 AX 树、挂载节点和三类复制回调，不能降为“能开窗”。Windows：仅在夹具 PID 的两个窗口内用 UIA 聚焦“提问”、Invoke，验证 Alpha、Beta 两个选项。两端覆盖不同。 |

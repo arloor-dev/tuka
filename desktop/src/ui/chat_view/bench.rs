@@ -26,6 +26,7 @@ pub(crate) struct TableCellSample {
 thread_local! {
     // Only the synthetic copy verifier installs a sink. Never overwrite the user's pasteboard.
     pub(crate) static COPY_SINK: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+    pub(crate) static SHELL_COMMAND: Cell<Option<(Bounds<gpui::Pixels>, Bounds<gpui::Pixels>)>> = const { Cell::new(None) };
     pub(crate) static QUOTE_POINT: Cell<Option<gpui::Point<gpui::Pixels>>> = const { Cell::new(None) };
     static TIMES:std::cell::RefCell<Vec<Instant>>=const{std::cell::RefCell::new(Vec::new())};
     static IDLE_ROWS: std::cell::RefCell<Option<Vec<usize>>> = const { std::cell::RefCell::new(None) };
@@ -1172,6 +1173,155 @@ async fn verify_stream(cx: &mut gpui::AsyncWindowContext, view: &gpui::Entity<Re
     }
 }
 
+async fn verify_shell_logs(cx: &mut gpui::AsyncWindowContext, view: &gpui::Entity<Replay>) {
+    let app = cx
+        .update(|_, cx| view.read(cx).workspace.clone().unwrap())
+        .unwrap();
+    let open = |cx: &mut gpui::AsyncWindowContext, short| {
+        SHELL_COMMAND.set(None);
+        cx.update(|_, cx| app.update(cx, |app, cx| app.replay_open_shell_logs(short, cx)))
+            .unwrap();
+        // Completed tool results populate the two lists in a deferred update.
+        for _ in 0..3 {
+            cx.update(|w, cx| {
+                w.refresh();
+                w.draw(cx).clear(cx);
+            })
+            .unwrap();
+        }
+        cx.update(|_, cx| app.read(cx).replay_shell_logs()).unwrap()
+    };
+    let [out, err] = open(cx, false);
+    let wheel = |cx: &mut gpui::AsyncWindowContext, position, delta, touch_phase| {
+        cx.update(|w, cx| {
+            w.dispatch_event(
+                PlatformInput::Scroll(ScrollEvent {
+                    position,
+                    delta,
+                    touch_phase,
+                    ..Default::default()
+                }),
+                cx,
+            );
+            w.draw(cx).clear(cx);
+        })
+        .unwrap();
+    };
+    use gpui::TouchPhase::{Ended, Moved, Started};
+    let pixels = |y| ScrollDelta::Pixels(point(px(0.), px(y)));
+    let check_layout = |cx: &mut gpui::AsyncWindowContext| {
+        let height = cx.update(|w, _| w.viewport_size().height).unwrap();
+        let (stdout, stderr) = (out.viewport_bounds(), err.viewport_bounds());
+        println!("shell logs: height={height:?}, stdout={stdout:?}, stderr={stderr:?}");
+        assert!(stdout.size.height > px(40.) && stderr.size.height > px(40.));
+        assert!(stdout.bottom() < stderr.top());
+        assert!(stderr.bottom() <= height && height - stderr.bottom() < px(100.));
+        assert!(out.max_offset_for_scrollbar().y > px(0.));
+        assert!(err.max_offset_for_scrollbar().y > px(0.));
+    };
+    check_layout(cx);
+    let bounds = out.viewport_bounds();
+    let err_bounds = err.viewport_bounds();
+    // The long command above stdout owns its own scrollable viewport.
+    let (command, text) = SHELL_COMMAND.get().unwrap();
+    assert!(command.bottom() < bounds.top() && command.size.height > px(40.));
+    wheel(
+        cx,
+        command.center(),
+        ScrollDelta::Lines(point(0., -3.)),
+        Moved,
+    );
+    let (after, scrolled) = SHELL_COMMAND.get().unwrap();
+    assert_eq!(after, command);
+    assert!(scrolled.top() < text.top(), "command did not scroll");
+    assert_eq!(
+        out.viewport_bounds(),
+        bounds,
+        "outer panel moved with the command"
+    );
+    let pos = bounds.center();
+    wheel(cx, pos, pixels(-80.), Moved);
+    assert!(
+        out.scroll_px_offset_for_scrollbar().y < px(0.),
+        "stdout did not scroll"
+    );
+    assert_eq!(
+        out.viewport_bounds(),
+        bounds,
+        "outer panel moved with stdout"
+    );
+    assert_eq!(err.scroll_px_offset_for_scrollbar().y, px(0.));
+
+    cx.update(|w, cx| {
+        out.set_follow_mode(gpui::FollowMode::Tail);
+        w.refresh();
+        w.draw(cx).clear(cx);
+    })
+    .unwrap();
+    wheel(cx, pos, pixels(0.), Started);
+    wheel(cx, pos, pixels(80.), Moved);
+    assert!(!out.is_following_tail(), "scrolling up should pause follow");
+    wheel(cx, pos, pixels(-80.), Moved);
+    assert!(
+        out.is_following_tail(),
+        "returning to the bottom should resume follow"
+    );
+    assert_eq!(out.viewport_bounds(), bounds);
+    // Scrolling through either edge cannot move another card or the panel.
+    wheel(cx, pos, pixels(-40.), Moved);
+    assert_eq!(out.viewport_bounds(), bounds);
+    assert!(out.is_following_tail());
+    wheel(cx, pos, pixels(60.), Moved);
+    assert!(!out.is_following_tail());
+    wheel(cx, pos, pixels(10000.), Moved);
+    wheel(cx, pos, pixels(40.), Moved);
+    assert_eq!(out.scroll_px_offset_for_scrollbar().y, px(0.));
+    assert_eq!(out.viewport_bounds(), bounds);
+    assert_eq!(err.viewport_bounds(), err_bounds);
+    assert_eq!(err.scroll_px_offset_for_scrollbar().y, px(0.));
+
+    // Move directly between the two lists with no click or lift.
+    wheel(cx, err_bounds.center(), pixels(-40.), Moved);
+    wheel(cx, err_bounds.center(), pixels(0.), Ended);
+    assert!(err.scroll_px_offset_for_scrollbar().y < px(0.));
+    assert_eq!(out.scroll_px_offset_for_scrollbar().y, px(0.));
+    let err_offset = err.scroll_px_offset_for_scrollbar();
+    wheel(cx, pos, ScrollDelta::Lines(point(0., -3.)), Moved);
+    assert!(out.scroll_px_offset_for_scrollbar().y < px(0.));
+    assert_eq!(err.scroll_px_offset_for_scrollbar(), err_offset);
+
+    cx.update(|w, _| w.resize(size(px(980.), px(640.))))
+        .unwrap();
+    cx.background_executor()
+        .timer(Duration::from_millis(250))
+        .await;
+    cx.update(|w, cx| {
+        w.refresh();
+        w.draw(cx).clear(cx);
+    })
+    .unwrap();
+    check_layout(cx);
+    assert!(out.viewport_bounds().size.height < bounds.size.height);
+    assert!(err.viewport_bounds().size.height < err_bounds.size.height);
+    let previous = out.viewport_bounds();
+    let [out, err] = open(cx, true);
+    let (command, text) = SHELL_COMMAND.get().unwrap();
+    println!(
+        "short command: {command:?}, stdout={:?}, stderr={:?}",
+        out.viewport_bounds(),
+        err.viewport_bounds()
+    );
+    assert!(command.size.height >= text.size.height);
+    assert!(
+        out.viewport_bounds().top() < previous.top(),
+        "short command did not shrink"
+    );
+    assert!(out.viewport_bounds().size.height > previous.size.height);
+    assert!(err.viewport_bounds().size.height >= px(19.));
+    assert_eq!(err.max_offset_for_scrollbar().y, px(0.));
+    println!("PASS: independent shell scrolling and responsive layout");
+}
+
 async fn verify_workspace(cx: &mut gpui::AsyncWindowContext, view: &gpui::Entity<Replay>) {
     let executor = cx.background_executor().clone();
     let mut anchor = gpui::ListOffset::default();
@@ -1705,6 +1855,11 @@ async fn drive(
             return;
         }
         if std::env::var_os("TUKA_BENCH_WORKSPACE").is_some() {
+            if std::env::var("TUKA_BENCH_VERIFY").as_deref() == Ok("logs") {
+                verify_shell_logs(cx, &view).await;
+                cx.update(|_, cx| cx.quit()).unwrap();
+                return;
+            }
             if std::env::var("TUKA_BENCH_VERIFY").as_deref() == Ok("async-client") {
                 let app = cx
                     .update(|_, cx| view.read(cx).workspace.clone().unwrap())

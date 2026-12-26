@@ -73,7 +73,7 @@ pub(super) fn viewport(
     stream: &Stream,
     stderr: bool,
     active: bool,
-    full: bool,
+    fill_height: bool,
     cx: &Context<TukaApp>,
 ) -> impl IntoElement {
     let model = stream.borrow();
@@ -172,10 +172,17 @@ pub(super) fn viewport(
         .text_xs()
         .line_height(px(19.))
         .text_color(cx.theme().foreground)
-        .child(list)
+        // Only non-shell summaries are nested inside a scrolling details page.
+        .child(if fill_height {
+            list.into_any_element()
+        } else {
+            gpui_base::ScrollBounce::new("log-scroll", &scroll, list)
+                .enabled(false)
+                .into_any_element()
+        })
         .child(footer)
         .vertical_scrollbar(&scroll);
-    if full {
+    if fill_height {
         area = area.flex_1();
     } else {
         area = area.h(px(model.lines.clamp(1, 20) as f32 * 19. + 16.));
@@ -263,7 +270,7 @@ pub(super) fn card(
     stream: &Stream,
     cards: Option<&Entity<Cards>>,
     stderr: bool,
-    full: bool,
+    single_stream: bool,
     active: bool,
     copied: bool,
     cx: &Context<TukaApp>,
@@ -306,7 +313,7 @@ pub(super) fn card(
         .child(format_stream_bytes(m.total_bytes))
         .child(div().flex_1());
     if let Some(cards) = cards {
-        if !full && (m.lines > 20 || m.partial()) {
+        if !single_stream && (!m.blocks.is_empty() || m.partial()) {
             header = header.child(filter_button(
                 cards,
                 if stderr {
@@ -380,9 +387,13 @@ pub(super) fn card(
     if let Some((msg, _)) = &m.feedback {
         header = header.child(msg.clone());
     }
+    // Reserve room for both headers, then share the remaining height by
+    // output length. Two long streams get equal space, even for huge logs.
     let mut card = v_flex()
         .id(if stderr { "stderr" } else { "stdout" })
         .w_full()
+        .flex_basis(gpui::rems(5.))
+        .flex_grow(m.lines.clamp(1, 20) as f32)
         .min_h_0()
         .rounded_lg()
         .overflow_hidden()
@@ -390,11 +401,6 @@ pub(super) fn card(
         .border_color(subtle_card_border(t.mode.is_dark()))
         .bg(t.sidebar)
         .child(header);
-    if full {
-        card = card.flex_1();
-    } else {
-        card = card.flex_shrink_0();
-    }
     let mut info = h_flex()
         .w_full()
         .flex_shrink_0()
@@ -473,7 +479,7 @@ pub(super) fn card(
             },
         ))
     } else {
-        card.child(viewport(stream, stderr, active, full, cx))
+        card.child(viewport(stream, stderr, active, true, cx))
     }
 }
 
