@@ -816,7 +816,8 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 			}
 		}
 		agentCfg := agentapp.Config{
-			Name: cfg.AgentName, Description: cfg.Description, Instruction: cfg.Instruction,
+			ModelContinuation: model.IsResponsesConnection(provider),
+			Name:              cfg.AgentName, Description: cfg.Description, Instruction: cfg.Instruction,
 			Model: mainModel, Tools: providerTools, Toolsets: skillToolsets,
 			MaxOutputTokens:      stack.MaxOutputTokens,
 			BeforeModelCallbacks: beforeModelCallbacks,

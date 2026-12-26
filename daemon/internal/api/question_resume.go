@@ -22,6 +22,7 @@ import (
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool/toolconfirmation"
+	"google.golang.org/adk/v2/tuka/compactionbridge/continuation"
 	"google.golang.org/genai"
 )
 
@@ -346,7 +347,7 @@ func (s *Server) continueQuestion(parent context.Context, old hitl.Record) (bool
 		if observe != nil {
 			observe(e)
 		}
-		if e.Partial || e.Content == nil {
+		if e.Partial || continuation.Pending(e) || e.Content == nil {
 			continue
 		}
 		for _, p := range e.Content.Parts {

@@ -36,6 +36,7 @@ import (
 	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tuka/compactionbridge/continuation"
 	"google.golang.org/genai"
 )
 
@@ -1099,12 +1100,12 @@ func (p *Plugin) executeRunner(turn *tukaruntime.ChannelRun, rt ModelRuntime, mo
 		if event.UsageMetadata != nil {
 			runTokens += int64(event.UsageMetadata.TotalTokenCount)
 		}
-		if event.Partial || event.Content == nil || event.Content.Role != genai.RoleModel {
+		if event.Partial || continuation.Pending(event) || event.Content == nil || event.Content.Role != genai.RoleModel {
 			continue
 		}
 		if text := strings.TrimSpace(answerText(event.Content)); text != "" {
 			lastNonEmptyText = text
-			if event.IsFinalResponse() {
+			if continuation.IsFinalResponse(event) {
 				finalAnswer = text
 			}
 		}

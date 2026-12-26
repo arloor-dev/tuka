@@ -1486,6 +1486,7 @@ type toolAccumulator struct {
 }
 
 type streamedMessage struct {
+	done  map[int64]string // Doubao part snapshots, only used if the message itself has no answer.
 	phase responses.ResponseOutputMessagePhase
 	text  strings.Builder
 }
@@ -1654,6 +1655,7 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 }
 
 func (b *Backend) decodeWithNotices(ctx context.Context, cancel context.CancelFunc, response *http.Response, secret, promptCacheKey, comparisonResponseID string, allowInitialCount, allowApplyPatch bool, compatibilityNotices []contracts.CompatibilityNoticeRecord, hosted []tukamodel.HostedToolDefinition) tukamodel.EventStream {
+	doubao := b.profile.ThirdParty && b.cfg.CatalogURL != "" && slices.ContainsFunc(hosted, isDoubaoSearch)
 	// Accept opaque server-executed outputs only for this request's declarations.
 	// They are not ADK calls or replay items. web_search keeps its richer decoder.
 	var catalogCalls map[string]string
@@ -1687,6 +1689,7 @@ func (b *Backend) decodeWithNotices(ctx context.Context, cancel context.CancelFu
 		hostedCustomItems := make(map[int]hostedCustomTool)
 		completedTools := make(map[string]int) // call_id -> original output index
 		messages := make(map[int]*streamedMessage)
+		ambiguous := false
 		opaqueItems := make(map[int]json.RawMessage)
 		citations := newResponseCitationCollector()
 		messageAt := func(index int) *streamedMessage {
@@ -1712,6 +1715,9 @@ func (b *Backend) decodeWithNotices(ctx context.Context, cancel context.CancelFu
 		// metadata, not a prerequisite for consuming otherwise usable output.
 		resolveOutputItem := func(index int, itemID string) (int, string) {
 			if outputSeen[index] {
+				if doubao && itemID != "" && outputItems[index] != "" && outputItems[index] != itemID {
+					ambiguous = true // Never infer an empty answer from colliding stream slots.
+				}
 				if itemID != "" {
 					if outputItems[index] == "" {
 						outputItems[index] = itemID
@@ -1787,6 +1793,13 @@ func (b *Backend) decodeWithNotices(ctx context.Context, cancel context.CancelFu
 			}
 			switch item.Type {
 			case "message":
+				if doubao {
+					for _, part := range item.Content {
+						if part.Type == "refusal" {
+							ambiguous = true
+						}
+					}
+				}
 				if b.profile.OrderedReplay && item.Phase != "" {
 					messageAt(index).phase = item.Phase
 				}
@@ -1906,7 +1919,11 @@ func (b *Backend) decodeWithNotices(ctx context.Context, cancel context.CancelFu
 			}
 			msg := messageAt(index)
 			if msg.text.Len() > 0 {
-				return true
+				if !doubao || strings.TrimSpace(msg.text.String()) != "" {
+					return true
+				}
+				// A whitespace delta must not hide an answer present only in a done snapshot.
+				msg.text.Reset()
 			}
 			for _, part := range item.Content {
 				switch part.Type {
@@ -1914,6 +1931,12 @@ func (b *Backend) decodeWithNotices(ctx context.Context, cancel context.CancelFu
 					msg.text.WriteString(part.Text)
 				case "refusal":
 					msg.text.WriteString(part.Refusal)
+				}
+			}
+			if rawType == "response.completed" && len(msg.done) > 0 && strings.TrimSpace(msg.text.String()) == "" {
+				msg.text.Reset()
+				for _, partIndex := range slices.Sorted(maps.Keys(msg.done)) {
+					msg.text.WriteString(msg.done[partIndex])
 				}
 			}
 			if msg.text.Len() == 0 {
@@ -2127,6 +2150,10 @@ func (b *Backend) decodeWithNotices(ctx context.Context, cancel context.CancelFu
 			default:
 				reason = "other"
 			}
+			var continuation json.RawMessage
+			if doubao && !ambiguous && ctx.Err() == nil && eventType == "response.completed" && reason == "stop" {
+				continuation = doubaoContinuation(resp, outputIndexes, messages)
+			}
 			terminal = true
 			if b.profile.OrderedReplay || len(completedTools) > 1 {
 				for callID, index := range completedTools {
@@ -2174,8 +2201,9 @@ func (b *Backend) decodeWithNotices(ctx context.Context, cancel context.CancelFu
 			}
 			return yield(tukamodel.StreamEvent{
 				Type: tukamodel.EventResponseDone, ResponseID: resp.ID, Model: string(resp.Model),
-				ModelVersion: string(resp.Model),
-				Finish:       &tukamodel.Finish{Reason: reason}, Citations: normalizedCitations, SearchSources: sources,
+				SearchContinuation: continuation,
+				ModelVersion:       string(resp.Model),
+				Finish:             &tukamodel.Finish{Reason: reason}, Citations: normalizedCitations, SearchSources: sources,
 				PromptCacheDiagnostics: cacheDiagnostics,
 				CompatibilityNotices:   slices.Clone(compatibilityNotices),
 				OpaqueItems:            opaque, RawType: "response.completed",
@@ -2288,9 +2316,26 @@ func (b *Backend) decodeWithNotices(ctx context.Context, cancel context.CancelFu
 				// while waiting for model output. They carry no response state and
 				// are not part of the official Responses event schema.
 				continue
+			case "response.refusal.done":
+				ambiguous = true
+			case "response.output_text.done", "response.content_part.done":
+				// Only fall back to done text after the complete message arrives:
+				// eagerly emitting one part could suppress a later multi-part answer.
+				if doubao {
+					ambiguous = ambiguous || payload.Part.Type == "refusal" || payload.ContentIndex < 0
+					text := cmp.Or(payload.Text, payload.Part.Text)
+					if strings.TrimSpace(text) != "" {
+						index, _ = resolveOutputItem(index, payload.ItemID)
+						msg := messageAt(index)
+						if msg.done == nil {
+							msg.done = make(map[int64]string)
+						}
+						msg.done[payload.ContentIndex] = text
+					}
+				}
+			case "response.content_part.added":
+				ambiguous = ambiguous || payload.Part.Type == "refusal"
 			case "response.queued", "response.in_progress",
-				"response.content_part.added", "response.content_part.done",
-				"response.output_text.done", "response.refusal.done",
 				"response.reasoning_summary_part.added", "response.reasoning_text.done":
 				// Lifecycle events and raw reasoning snapshots are not display inputs.
 			case "response.reasoning_summary_part.done", "response.reasoning_summary_text.done":
@@ -2350,6 +2395,7 @@ func (b *Backend) decodeWithNotices(ctx context.Context, cancel context.CancelFu
 					return
 				}
 			case "response.output_text.delta", "response.refusal.delta":
+				ambiguous = ambiguous || payload.Type == "response.refusal.delta"
 				index, payload.ItemID = resolveOutputItem(index, payload.ItemID)
 				contentIndex := int(payload.ContentIndex)
 				if payload.ContentIndex < 0 || int64(contentIndex) != payload.ContentIndex {

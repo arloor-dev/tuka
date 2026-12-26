@@ -10,6 +10,7 @@ import (
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/tool"
+	"google.golang.org/adk/v2/tuka/compactionbridge/continuation"
 	"google.golang.org/genai"
 )
 
@@ -81,6 +82,9 @@ var DefaultInstruction = BuildInstruction(InstructionOptions{
 })
 
 type Config struct {
+	// ModelContinuation enables explicit model-step continuation on third-party Responses connections.
+	ModelContinuation bool
+
 	Name        string
 	Description string
 	Instruction string
@@ -128,7 +132,11 @@ func New(cfg Config) (agent.Agent, error) {
 	beforeModel := append([]llmagent.BeforeModelCallback{
 		newCalendarBeforeModelCallback(cfg.Now),
 	}, cfg.BeforeModelCallbacks...)
-	value, err := llmagent.New(llmagent.Config{
+	newAgent := llmagent.New
+	if cfg.ModelContinuation {
+		newAgent = continuation.NewChatAgent
+	}
+	value, err := newAgent(llmagent.Config{
 		Name:        cfg.Name,
 		Description: cfg.Description,
 		Model:       cfg.Model,

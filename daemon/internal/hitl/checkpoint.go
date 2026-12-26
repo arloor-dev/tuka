@@ -10,6 +10,7 @@ import (
 
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool/toolconfirmation"
+	"google.golang.org/adk/v2/tuka/compactionbridge/continuation"
 	"google.golang.org/genai"
 )
 
@@ -149,7 +150,7 @@ func (r Record) Evidence(events session.Events) (v Evidence, err error) {
 			if fr := p.FunctionResponse; fr != nil && v.InputEvent != "" && fr.ID == r.CallID && fr.Name == "ask_user" && (fr.Response["status"] == StatusAnswered || fr.Response["status"] == StatusDismissed || fr.Response["status"] == StatusCancelled) {
 				v.ResultEvent = e.ID
 			}
-			if v.ResultEvent != "" && p.Text != "" && !p.Thought && e.IsFinalResponse() {
+			if v.ResultEvent != "" && p.Text != "" && !p.Thought && continuation.IsFinalResponse(e) {
 				v.Final = true
 			}
 		}

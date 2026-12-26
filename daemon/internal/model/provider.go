@@ -354,6 +354,9 @@ type StreamEvent struct {
 	OpaqueItems []json.RawMessage `json:"opaque_items,omitempty"`
 	RawType     string            `json:"raw_type,omitempty"`
 	Error       *contracts.Error  `json:"error,omitempty"`
+
+	// 仅供搜索空答后的临时续跑使用，包含完整网页摘要，不进入历史签名或客户端事件。
+	SearchContinuation json.RawMessage `json:"-"`
 }
 
 type EventStream = iter.Seq2[StreamEvent, error]

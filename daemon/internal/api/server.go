@@ -49,6 +49,7 @@ import (
 	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tuka/compactionbridge/continuation"
 	"google.golang.org/genai"
 	"gorm.io/gorm"
 )
@@ -2252,7 +2253,7 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 		if usage := event.UsageMetadata; usage != nil {
 			runTokens += int64(usage.TotalTokenCount)
 		}
-		if !event.Partial && event.Content != nil && event.Content.Role == genai.RoleModel {
+		if !event.Partial && !continuation.Pending(event) && event.Content != nil && event.Content.Role == genai.RoleModel {
 			runOutput = finalAnswerText(event.Content)
 		}
 	}

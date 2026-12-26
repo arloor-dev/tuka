@@ -157,6 +157,15 @@
 
 流式归并时按原位置、类型和稳定标识核对快照。后发快照可以补充或更新非空字段，缺省或空的结果数组和密文不能覆盖已有内容。保留同一搜索动作先前给出的来源。不同的非空 ID、调用 ID、工具名或类型之间严禁借用密文。不要把托管结果中的私有字段直接转成展示事件、日志或提示词。
 
+### 豆包托管搜索的空终条
+
+仅在第三方 Responses 主对话实际声明 `web_search(sources=["doubao"])` 时，[解码器](../daemon/internal/model/provider/openairesponses/doubao.go)才识别这种空答：搜索和响应成功完成，搜索后的 assistant 终条只有空白 `output_text` 和有效 URL 注解，且没有正文增量、非空完成帧、拒答或本地函数调用。搜索前的进度仍是可展示、可持久化的模型步骤。
+
+- [续跑桥](../daemon/adkcontextcompact/continuation/flow.go)沿用 `google.golang.org/adk/v2/tuka/compactionbridge` 的模块身份，包裹 ADK v2.11.0 的 `llminternal.Flow.Run`。命中后先交给 Runner 保存，核对落库事件，再在同一 invocation 内重新进入 Flow。最多连续续跑两次，第 3 次仍为空则报错。普通工具循环、纯思考保护和 `MaxLLMCalls` 仍由 ADK 处理。
+- **渠道与最终输出判断使用 `continuation.IsFinalResponse`，兜底文本也要排除 `continuation.Pending`**。上游 `session.Event.IsFinalResponse()` 仍按单个模型步骤判定。`tuka.model_continuation` 仅标识中间事件，回读历史不触发续跑。
+- [请求适配](../daemon/internal/model/adkbridge/search_continuation.go)只在下一次请求副本中将来源附注替换为完整检索资料。重复 URL 的不同摘要原序保留，不写入签名、元数据或压缩前缀。真实引导消息优先于通用续写尾句。预算测量使用完整输入。
+- 升级 ADK 时核对 `llmagent.run` 的处理器、回调、`runner` 的节点分派和事件写入时机。回归覆盖 [Flow 隔离](../daemon/adkcontextcompact/continuation/flow_test.go)、[压缩与实时引导](../daemon/internal/model/adkbridge/search_continuation_test.go)和 [Runner / SQLite / SSE](../daemon/internal/api/doubao_continuation_test.go)。
+
 ## 5. 新增厂商或字段时如何验收
 
 1. 用本地模拟网关构造首轮 SSE 和第二轮请求预期。记录字段路径、事件阶段、空值和 ID 关系，用合成值替换真实输入与凭据。先证明当前实现会漏掉哪一项。

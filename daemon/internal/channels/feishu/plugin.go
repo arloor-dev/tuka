@@ -43,6 +43,7 @@ import (
 	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tuka/compactionbridge/continuation"
 	"google.golang.org/genai"
 )
 
@@ -1358,7 +1359,9 @@ func (p *Plugin) streamAgent(turn *tukaruntime.ChannelRun, runtime ModelRuntime,
 		}
 		if text != "" {
 			delivered = true
-			runOutput = text
+			if !continuation.Pending(event) {
+				runOutput = text
+			}
 			if responses != nil && !streamedResponses[responseKey] && streamErr == nil {
 				streamErr = responses.AppendResponse(ctx, responseID, text)
 			}
@@ -1366,7 +1369,7 @@ func (p *Plugin) streamAgent(turn *tukaruntime.ChannelRun, runtime ModelRuntime,
 		// Providers assign one response ID per model call in the agent loop.
 		// Empty IDs retain the canonical-event boundary for compatibility.
 		if responses != nil && streamErr == nil {
-			if event.IsFinalResponse() {
+			if continuation.IsFinalResponse(event) {
 				streamErr = responses.FinishFinalResponseID(ctx, responseID)
 			} else if streamedResponses[responseKey] || text != "" {
 				streamErr = responses.FinishResponseID(ctx, responseID)

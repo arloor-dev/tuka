@@ -19,6 +19,7 @@ import (
 	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tuka/compactionbridge/continuation"
 	"google.golang.org/genai"
 )
 
@@ -138,10 +139,10 @@ func (r *hybridScheduleRunner) RunScheduled(ctx context.Context, ownerUserID, op
 			if appendLive != nil {
 				appendLive(event)
 			}
-			if !event.Partial && event.Content != nil && event.Content.Role == genai.RoleModel {
+			if !event.Partial && !continuation.Pending(event) && event.Content != nil && event.Content.Role == genai.RoleModel {
 				if txt := extractScheduledAnswerText(event.Content); txt != "" {
 					lastAnswer = txt
-					if event.IsFinalResponse() {
+					if continuation.IsFinalResponse(event) {
 						finalAnswer = txt
 					}
 				}
