@@ -16,6 +16,8 @@ pub enum TrayCommand {
     Instance(String),
     #[cfg(target_os = "macos")]
     ReopenIfParked,
+    #[cfg(target_os = "macos")]
+    ManageInstances,
     ToggleAutostart,
     CheckUpdates,
     QuitApp,
@@ -27,32 +29,45 @@ pub struct TrayHandle {
     pub _tray: TrayIcon,
     autostart_item: CheckMenuItem,
     update_item: MenuItem,
-    instances: tray_icon::menu::Submenu,
+    instances: InstanceMenu,
     last_update_label: std::sync::Mutex<String>,
 }
 
-fn fill_instances(menu: &tray_icon::menu::Submenu, open_keys: &std::collections::HashSet<String>) {
-    for _ in menu.items() {
-        menu.remove_at(0);
+#[cfg(target_os = "macos")]
+type InstanceMenu = Menu;
+#[cfg(not(target_os = "macos"))]
+type InstanceMenu = tray_icon::menu::Submenu;
+
+fn fill_instances(menu: &InstanceMenu, open_keys: &std::collections::HashSet<String>) {
+    // On macOS the instance rows share the root menu with unrelated commands.
+    let items = menu.items();
+    let start = items
+        .iter()
+        .position(|item| matches!(item.id().0.as_str(), "tuka.local" | "tuka.manage"))
+        .unwrap_or(items.len());
+    for item in &items[start..] {
+        if item.id().0 != "tuka.local" && !item.id().0.starts_with("instance:") {
+            break;
+        }
+        menu.remove_at(start);
     }
-    let local_label = if open_keys.contains("local") {
-        "本机（已打开）"
-    } else {
-        "本机"
-    };
-    let _ = menu.append(&MenuItem::with_id("tuka.local", local_label, true, None));
-    for p in crate::targets::read().unwrap_or_default() {
-        let label = if open_keys.contains(&p.id) {
-            format!("{}（已打开）", p.label())
-        } else {
-            p.label()
-        };
-        let _ = menu.append(&MenuItem::with_id(
-            format!("instance:{}", p.id),
-            label,
-            true,
-            None,
-        ));
+    let local = (
+        "tuka.local".to_owned(),
+        "local".to_owned(),
+        "本机".to_owned(),
+    );
+    let profiles = crate::targets::read()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| {
+            let label = p.label();
+            (format!("instance:{}", p.id), p.id, label)
+        });
+    for (i, (id, key, mut label)) in std::iter::once(local).chain(profiles).enumerate() {
+        if open_keys.contains(&key) {
+            label.push_str("（已打开）");
+        }
+        let _ = menu.insert(&MenuItem::with_id(id, label, true, None), start + i);
     }
 }
 impl TrayHandle {
@@ -123,9 +138,20 @@ pub fn setup_tray(
     let sep = PredefinedMenuItem::separator();
     let quit_item = MenuItem::with_id("tuka.quit", "完全退出 Tuka", true, quit_app_accelerator());
     let _ = menu.append(&show_item);
-    let instances = tray_icon::menu::Submenu::new("打开实例", true);
+    #[cfg(target_os = "macos")]
+    let instances = {
+        let _ = menu.append(&PredefinedMenuItem::separator());
+        let _ = menu.append(&MenuItem::with_id("tuka.manage", "管理实例…", true, None));
+        let _ = menu.append(&PredefinedMenuItem::separator());
+        menu.clone()
+    };
+    #[cfg(not(target_os = "macos"))]
+    let instances = {
+        let submenu = tray_icon::menu::Submenu::new("打开实例", true);
+        let _ = menu.append(&submenu);
+        submenu
+    };
     fill_instances(&instances, &std::collections::HashSet::new());
-    let _ = menu.append(&instances);
     let _ = menu.append(&autostart_item);
     let _ = menu.append(&update_item);
     let _ = menu.append(&sep);
@@ -155,6 +181,10 @@ pub fn setup_tray(
         loop {
             while let Ok(ev) = menu_rx.try_recv() {
                 match ev.id.0.as_str() {
+                    #[cfg(target_os = "macos")]
+                    "tuka.manage" => {
+                        let _ = tx_menu.send_blocking(TrayCommand::ManageInstances);
+                    }
                     "tuka.local" => {
                         let _ = tx_menu.send_blocking(TrayCommand::Local);
                     }

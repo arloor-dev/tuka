@@ -59,6 +59,8 @@ const SIDECAR_WATCHDOG_MAX_BACKOFF: Duration = Duration::from_secs(30);
 gpui::actions!(
     tuka,
     [
+        ManageInstances,
+        MinimizeCurrentWindow,
         HideToTray,
         CloseToTray,
         QuitTuka,
@@ -206,6 +208,46 @@ mod mac_icon {
             app.setApplicationIconImage(Some(&image));
         }
         app.dockTile().display();
+    }
+
+    pub fn install_window_menu() {
+        use objc2_foundation::NSString;
+
+        let mtm = MainThreadMarker::new().expect("menus run on the main thread");
+        let app = NSApplication::sharedApplication(mtm);
+        let main = app.mainMenu().expect("GPUI installed the main menu");
+        let windows = main
+            .itemWithTitle(&NSString::from_str("窗口"))
+            .and_then(|item| item.submenu())
+            .expect("窗口 submenu");
+        // GPUI 0.3 only registers the literal English title "Window". Let AppKit
+        // own the live window list and both directions of system window cycling.
+        // SAFETY: standard AppKit one-sender actions, resolved via the responder chain.
+        unsafe {
+            for (index, (label, action)) in [
+                ("缩放", sel!(performZoom:)),
+                ("将所有窗口移到前面", sel!(arrangeInFront:)),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                windows.insertItemWithTitle_action_keyEquivalent_atIndex(
+                    &NSString::from_str(label),
+                    Some(action),
+                    &NSString::from_str(""),
+                    (index + 1) as _,
+                );
+            }
+            if let Some(menu) = main.itemAtIndex(0).and_then(|item| item.submenu()) {
+                menu.insertItemWithTitle_action_keyEquivalent_atIndex(
+                    &NSString::from_str("隐藏 Tuka"),
+                    Some(sel!(hide:)),
+                    &NSString::from_str("h"),
+                    3,
+                );
+            }
+        }
+        app.setWindowsMenu(Some(&windows));
     }
 
     /// Explicitly unhides the macOS application before activating its main window
@@ -667,8 +709,17 @@ fn open_target_window(
         }
         let sidecar = host.sidecar.clone();
         let rt = host.rt.clone();
-        cx.spawn(
-            async move |cx| match rt.spawn_blocking(move || sidecar.unlock()).await {
+        cx.spawn(async move |cx| {
+            let result = rt.spawn_blocking(move || sidecar.unlock()).await;
+            #[cfg(target_os = "macos")]
+            if !matches!(result, Ok(Ok(Some(_)))) {
+                cx.update(|cx| {
+                    cx.global_mut::<MainWindowHost>()
+                        .windows
+                        .manage_on_local_open = false
+                });
+            }
+            match result {
                 Ok(Ok(Some(ep))) => {
                     api.update_endpoint(ep);
                     cx.update(|cx| open_main_window(false, true, cx));
@@ -676,8 +727,8 @@ fn open_target_window(
                 Ok(Ok(None)) => {}
                 Ok(Err(err)) => show_fatal_startup_error(&format!("无法恢复数据库，{err:#}")),
                 Err(err) => show_fatal_startup_error(&err.to_string()),
-            },
-        )
+            }
+        })
         .detach();
         return;
     }
@@ -848,6 +899,15 @@ fn open_target_window(
                                 pending_notification_session =
                                     host.take_notification_session(&key, &instance);
                             }
+                            #[cfg(target_os = "macos")]
+                            if key == "local"
+                                && std::mem::take(&mut host.windows.manage_on_local_open)
+                            {
+                                let manager = view.clone();
+                                _cx.defer(move |cx| {
+                                    manager.update(cx, |a, cx| a.show_instances(None, cx))
+                                });
+                            }
                             host.windows.parked.remove(&key);
                             host.watch_remote(&slot_api);
                             host.windows.slots.push(window_host::Slot {
@@ -898,6 +958,10 @@ fn open_target_window(
                 if cx.has_global::<MainWindowHost>() {
                     cx.update_global::<MainWindowHost, _>(|host, _cx| {
                         host.opening_window = false;
+                        #[cfg(target_os = "macos")]
+                        if key == "local" {
+                            host.windows.manage_on_local_open = false;
+                        }
                         #[cfg(any(target_os = "macos", windows))]
                         host.pending_notification_sessions.remove(&key);
                         host.park_remote(&key, Default::default(), _cx);
@@ -1510,7 +1574,23 @@ fn main() {
                     MenuItem::separator(),
                     MenuItem::action("切换全屏", ToggleFullscreen),
                 ]),
+                Menu::new("窗口").items([
+                    // AppKit auto-assigns Cmd+M to performMiniaturize: even with an empty key.
+                    MenuItem::action("最小化", MinimizeCurrentWindow),
+                    MenuItem::separator(),
+                    MenuItem::action("管理实例…", ManageInstances),
+                ]),
             ]);
+            mac_icon::install_window_menu();
+            cx.set_dock_menu(vec![MenuItem::action("管理实例…", ManageInstances)]);
+            cx.on_action(|_: &MinimizeCurrentWindow, cx| {
+                if let Some(window) = cx.active_window() {
+                    cx.defer(move |cx| {
+                        let _ = window.update(cx, |_, window, _| window.minimize_window());
+                    });
+                }
+            });
+            cx.on_action(|_: &ManageInstances, cx| cx.defer(window_host::manage_instances));
         }
 
         #[cfg(target_os = "macos")]
@@ -1743,6 +1823,8 @@ fn main() {
         cx.spawn(async move |cx| {
             while let Ok(cmd) = tray_rx.recv().await {
                 match cmd {
+                    #[cfg(target_os = "macos")]
+                    TrayCommand::ManageInstances => { cx.update(window_host::manage_instances); }
                     TrayCommand::Local => { cx.update(window_host::local); }
                     TrayCommand::Instance(id) => {
                         cx.update(|cx| {
@@ -2102,6 +2184,12 @@ mod keybinding_tests {
         let terminal_editor = ctx(&["Tuka", "RightWorkbench", "TerminalPanel", "TerminalEditor"]);
         let terminal_pty = ctx(&["Tuka", "RightWorkbench", "TerminalPanel", "Terminal"]);
 
+        // Leave window cycling and Hide to AppKit; preserve the tray's Cmd+M.
+        for stack in [&main_chat, &workbench_input, &terminal_pty] {
+            for key in ["cmd-`", "cmd-shift-`", "cmd-h", "cmd-m"] {
+                assert_eq!(resolved_action(&mac_map, key, stack), None, "{key}");
+            }
+        }
         let close_tab = Some(CloseWorkbenchTab.name().to_string());
         let new_tab = Some(NewWorkbenchTab.name().to_string());
 

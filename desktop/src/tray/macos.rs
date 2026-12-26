@@ -114,6 +114,7 @@ fn menu_anchor(mtm: MainThreadMarker) -> Retained<NSPanel> {
         NSBackingStoreType::Buffered,
         false,
     );
+    panel.setExcludedFromWindowsMenu(true);
     panel.setOpaque(false);
     panel.setBackgroundColor(Some(&NSColor::clearColor()));
     panel.setHasShadow(false);

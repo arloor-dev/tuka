@@ -13,6 +13,8 @@ pub(super) struct Windows {
     pub dialing: HashSet<String>,
     pub removing: HashSet<String>,
     pub parked: HashMap<String, WindowReopenState>,
+    #[cfg(target_os = "macos")]
+    pub manage_on_local_open: bool,
     pub last: String,
     pub error: Option<String>,
     pub local_id: String,
@@ -217,6 +219,20 @@ pub fn focus(key: &str, cx: &mut gpui::App) -> bool {
     });
     true
 }
+#[cfg(target_os = "macos")]
+pub fn manage_instances(cx: &mut gpui::App) {
+    let host = cx.global::<MainWindowHost>();
+    if let Some(slot) = host.windows.slots.last() {
+        let (key, view) = (slot.key.clone(), slot.view.clone());
+        focus(&key, cx);
+        view.update(cx, |app, cx| app.show_instances(None, cx));
+    } else {
+        // The manager lives in a workbench. Don't require a remote to be reachable.
+        cx.global_mut::<MainWindowHost>().windows.manage_on_local_open = true;
+        local(cx);
+    }
+}
+
 pub fn local(cx: &mut gpui::App) {
     if !focus("local", cx) {
         open_main_window(false, true, cx)
