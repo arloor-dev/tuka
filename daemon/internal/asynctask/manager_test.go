@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode/utf8"
 
@@ -117,7 +118,7 @@ func TestAsyncPromotionAfterRolloverKeepsAppending(t *testing.T) {
 		t.Fatal(err)
 	}
 	job := &task{record: record{View: View{Tool: "shell"}, StdoutPath: path}, capture: c}
-	if job.receipt("timeout_30s")["stdout_log_truncated"] != true {
+	if job.receipt("background_requested")["stdout_log_truncated"] != true {
 		t.Error("receipt did not flag the missing prefix")
 	}
 	io.WriteString(w, "AFTER")
@@ -289,7 +290,27 @@ func TestAsyncInlineSteerPreservesPartialResult(t *testing.T) {
 	}
 }
 
-func TestAsyncLazyPromotionAndZeroDBForFastSync(t *testing.T) {
+func TestLongSyncStaysInline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := New(nil, nil, nil)
+		m.ready = true
+		rec := record{View: View{ID: "long", Tool: "shell", Status: "reserved"}}
+		out, err := m.start(t.Context(), rec, false, func(_ context.Context, c *Capture) (Result, error) {
+			time.Sleep(31 * time.Second)
+			select {
+			case <-c.InlineDone():
+				t.Error("sync task detached")
+			default:
+			}
+			return Result{Export: map[string]any{"stdout": "done"}}, nil
+		})
+		if err != nil || out["stdout"] != "done" || len(m.tasks) != 0 {
+			t.Fatalf("out=%v err=%v", out, err)
+		}
+	})
+}
+
+func TestAsyncExplicitBackgroundAndZeroDBForSync(t *testing.T) {
 	ctx := t.Context()
 	db, err := sql.Open("sqlite3", filepath.Join(t.TempDir(), "tasks.db"))
 	if err != nil {
@@ -301,7 +322,6 @@ func TestAsyncLazyPromotionAndZeroDBForFastSync(t *testing.T) {
 	}
 	logRoot := t.TempDir()
 	m := New(db, nil, nil)
-	m.SyncWait = 60 * time.Millisecond
 	m.LogRoot = logRoot
 	if err := m.Recover(ctx); err != nil {
 		t.Fatal(err)
@@ -309,7 +329,7 @@ func TestAsyncLazyPromotionAndZeroDBForFastSync(t *testing.T) {
 	defer m.Close(ctx)
 	o := Owner{App: "tuka", User: "u", Session: "s", Agent: "main"}
 
-	// Fast task completes within SyncWait: zero SQLite rows, zero log files.
+	// Synchronous task: zero SQLite rows, zero log files.
 	fastRec := record{View: View{ID: "fast", Tool: "shell", Status: "reserved", CallID: "c1"}, Owner: o, Anchor: "a1"}
 	out, err := m.start(ctx, fastRec, false, func(_ context.Context, c *Capture) (Result, error) {
 		io.WriteString(c.Writer(false), "quick")
@@ -327,36 +347,26 @@ func TestAsyncLazyPromotionAndZeroDBForFastSync(t *testing.T) {
 		t.Fatalf("fast inline created log files: %v", entries)
 	}
 
-	// Slow task exceeds SyncWait: promotes to background with pre-promotion output flushed to log file.
 	gate := make(chan struct{})
 	slowRec := record{View: View{ID: "slow", Tool: "shell", Status: "reserved", CallID: "c2", InvocationID: "inv"}, Owner: o, Anchor: "a2", UserEvent: "u1"}
-	receipt, err := m.start(ctx, slowRec, false, func(bg context.Context, c *Capture) (Result, error) {
+	receipt, err := m.start(ctx, slowRec, true, func(bg context.Context, c *Capture) (Result, error) {
 		select {
 		case <-c.InlineDone():
-			t.Error("detached before promotion")
 		default:
+			t.Error("background worker still attached")
 		}
 		c.Started()
-		io.WriteString(c.Writer(false), "before-promote\n")
 		select {
 		case <-gate:
-			select {
-			case <-c.InlineDone():
-			default:
-				t.Error("promoted worker still attached")
-			}
-			io.WriteString(c.Writer(false), "after-promote\n")
+			io.WriteString(c.Writer(false), "background\n")
 			code := 0
 			return Result{Exit: &code}, nil
 		case <-bg.Done():
 			return Result{}, bg.Err()
 		}
 	})
-	if err != nil || !IsReceipt(receipt) || receipt["reason"] != "timeout_30s" {
-		t.Fatalf("slow promote failed: receipt=%v err=%v", receipt, err)
-	}
-	if !strings.Contains(receipt["stdout_tail"].(string), "before-promote") {
-		t.Fatalf("receipt missing pre-promotion tail: %v", receipt)
+	if err != nil || !IsReceipt(receipt) || receipt["reason"] != "background_requested" {
+		t.Fatalf("background start failed: receipt=%v err=%v", receipt, err)
 	}
 	stdoutPath, _ := receipt["stdout_path"].(string)
 	if stdoutPath == "" {
@@ -369,7 +379,7 @@ func TestAsyncLazyPromotionAndZeroDBForFastSync(t *testing.T) {
 		t.Fatalf("wait failed: %v %v", waited, err)
 	}
 	logBytes, err := os.ReadFile(stdoutPath)
-	if err != nil || string(logBytes) != "before-promote\nafter-promote\n" {
+	if err != nil || string(logBytes) != "background\n" {
 		t.Fatalf("log file mismatch: %q err=%v", string(logBytes), err)
 	}
 	m.Close(ctx)

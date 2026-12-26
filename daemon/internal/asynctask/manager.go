@@ -22,8 +22,6 @@ import (
 	"google.golang.org/adk/v2/session"
 )
 
-const DefaultSyncWait = 30 * time.Second
-
 type inlineShellKey struct {
 	Owner        Owner
 	InvocationID string
@@ -32,7 +30,6 @@ type inlineShellKey struct {
 
 type Manager struct {
 	Logger              *slog.Logger
-	SyncWait            time.Duration
 	LogRoot             string
 	OnSubagentTask      func(user string, payload map[string]any)
 	OnInlineShellOutput func(user string, v View)
@@ -51,7 +48,6 @@ type Manager struct {
 func New(db *sql.DB, sessions session.Service, publish func(string, string, View)) *Manager {
 	return &Manager{
 		Logger:       slog.Default(),
-		SyncWait:     DefaultSyncWait,
 		db:           db,
 		sessions:     sessions,
 		tasks:        map[string]*task{},
@@ -59,13 +55,6 @@ func New(db *sql.DB, sessions session.Service, publish func(string, string, View
 		signals:      map[Owner]chan struct{}{},
 		publish:      publish,
 	}
-}
-
-func (m *Manager) syncWait() time.Duration {
-	if m.SyncWait > 0 {
-		return m.SyncWait
-	}
-	return DefaultSyncWait
 }
 
 func (m *Manager) logRoot() string {
@@ -235,8 +224,6 @@ func (m *Manager) promoteLogs(t *task) {
 }
 
 func (m *Manager) start(parent context.Context, rec record, immediateBackground bool, execute Execute) (map[string]any, error) {
-	wait := m.syncWait()
-	deadline := time.Now().Add(wait)
 	m.lock("start")
 	defer m.mu.Unlock()
 	if rec.Origin.Remote {
@@ -279,14 +266,7 @@ func (m *Manager) start(parent context.Context, rec record, immediateBackground 
 		}
 		m.tasks[t.ID] = t
 	} else {
-		t.waitingInline = true
 		m.registerInlineShellLocked(t)
-		defer func() {
-			t.waitingInline = false
-			if !t.active() && t.Background {
-				m.prune()
-			}
-		}()
 	}
 
 	m.jobs.Add(1)
@@ -310,13 +290,9 @@ func (m *Manager) start(parent context.Context, rec record, immediateBackground 
 		return t.receipt("background_requested"), nil
 	}
 
-	// Lazy promotion: wait up to SyncWait in memory without touching SQLite.
-	timer := time.NewTimer(time.Until(deadline))
-	defer timer.Stop()
 	m.mu.Unlock()
 	select {
 	case <-t.done:
-	case <-timer.C:
 	case <-parent.Done():
 	}
 	close(capture.inlineDone)
@@ -325,55 +301,25 @@ func (m *Manager) start(parent context.Context, rec record, immediateBackground 
 	if !t.active() {
 		return t.Export, t.err
 	}
-	if parent.Err() != nil {
-		t.StopReason = "unconfirmed_receipt"
-		t.cancel(context.Cause(parent))
-		// Wait briefly so inline workers (e.g. steer-interrupted shell) can
-		// flush partial output before returning.
-		m.mu.Unlock()
-		select {
-		case <-t.done:
-		case <-time.After(2 * time.Second):
-		}
-		m.lock("start")
-		// The detached child cannot write to the parent turn's repair cache.
-		// Preserve its partial steps and screenshots even when ADK skips emit.
-		if !t.active() && t.Export["partial"] == true && errors.Is(context.Cause(parent), hitl.ErrSteerInterrupted) {
-			hitl.RecordTurnToolResult(parent, rec.CallID, t.Export)
-		}
-		if !t.active() && t.err != nil {
-			return t.Export, t.err
-		}
-		return nil, parent.Err()
+	t.StopReason = "unconfirmed_receipt"
+	t.cancel(context.Cause(parent))
+	// Wait briefly so inline workers (e.g. steer-interrupted shell) can
+	// flush partial output before returning.
+	m.mu.Unlock()
+	select {
+	case <-t.done:
+	case <-time.After(2 * time.Second):
 	}
-
-	// Still running after SyncWait: promote to durable background task.
-	t.Background = true
-	if t.capture != nil {
-		t.capture.mu.Lock()
-		t.Stdout, t.Stderr = t.capture.streams[0].Total, t.capture.streams[1].Total
-		t.Step, t.Action = t.capture.step, t.capture.action
-		t.StepRecords = slices.Clone(t.capture.stepRecords)
-		t.Usage = t.capture.usage
-		t.Compaction = cloneCompaction(t.capture.compaction)
-		t.Shots = slices.Clone(t.capture.shots)
-		t.ScreenshotCount = len(t.Shots)
-		if t.Status == "queued" && t.capture.started {
-			t.Status = "running"
-		}
-		t.capture.mu.Unlock()
+	m.lock("start")
+	// The detached child cannot write to the parent turn's repair cache.
+	// Preserve its partial steps and screenshots even when ADK skips emit.
+	if !t.active() && t.Export["partial"] == true && errors.Is(context.Cause(parent), hitl.ErrSteerInterrupted) {
+		hitl.RecordTurnToolResult(parent, rec.CallID, t.Export)
 	}
-	m.promoteLogs(t)
-	if err := m.commit(t); err != nil {
-		t.cancel(err)
-		t.closeLogs(capture)
-		m.removeTaskLogs(t)
-		t.Background = false // the worker must not publish a rejected promotion
-		return nil, err
+	if !t.active() && t.err != nil {
+		return t.Export, t.err
 	}
-	m.deleteInlineShellLocked(t)
-	m.tasks[t.ID] = t
-	return t.receipt("timeout_30s"), nil
+	return nil, parent.Err()
 }
 
 func (m *Manager) worker(ctx context.Context, t *task, c *Capture, execute Execute) {
@@ -500,7 +446,7 @@ func (m *Manager) worker(ctx context.Context, t *task, c *Capture, execute Execu
 			t.Saved = [2]Buffer{}
 		}
 		close(t.done)
-		if t.Background && !t.waitingInline {
+		if t.Background {
 			m.prune()
 		}
 		m.mu.Unlock()
@@ -580,7 +526,7 @@ func (m *Manager) Output(o Owner, id, stream string, cursor *int64, limit int) (
 }
 
 // CanObserveInline reports whether an inline shell execution can be observed
-// in memory (even when background promotion is disabled, e.g. in Plan mode).
+// in memory (even when background execution is disabled, e.g. in Plan mode).
 func CanObserveInline(c agent.Context) bool {
 	r := Current(c)
 	return r != nil && r.M != nil && r.Allows(c.WithICDelta(nil)) && c.InvocationID() != "" && c.FunctionCallID() != ""
@@ -672,7 +618,7 @@ func ObserveInlineShell(c agent.Context, input any, execute func(*Capture) (Resu
 }
 
 // InlineShellOutput reads bounded in-memory stdout/stderr for a currently
-// running foreground shell call. If the call already promoted to a background
+// running foreground shell call. If the call matches a background
 // task, it transparently returns that task's output with promoted=true so the
 // client can hand off to the background task tab.
 func (m *Manager) InlineShellOutput(o Owner, invocationID, callID, stream string, cursor *int64, limit int) (map[string]any, error) {

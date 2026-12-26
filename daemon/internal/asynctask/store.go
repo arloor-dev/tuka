@@ -247,7 +247,7 @@ func (m *Manager) PrunePeriodic(ctx context.Context) {
 func (m *Manager) prune() {
 	var done []*task
 	for _, t := range m.tasks {
-		if !t.active() && !t.waitingInline {
+		if !t.active() {
 			done = append(done, t)
 		}
 	}

@@ -156,7 +156,7 @@ func NewTool(cfg ToolConfig) (adktool.Tool, error) {
 		Description: "Delegate native desktop app control (windows, UIA/AX trees, background screenshots, clicks, scrolling, typing) to an isolated background-first win-ctl/mac-ctl subagent. Use browser_agent for web tasks. Returns a concise summary and screenshot paths.",
 	}, func(ctx agent.Context, input struct {
 		ComputerAgentInput
-		Background bool `json:"background,omitempty" jsonschema:"Optional: set true to start immediately in the background and return a task receipt. Otherwise waits up to 30s synchronously and promotes to a background task if still running."`
+		Background bool `json:"background,omitempty" jsonschema:"Optional: set true to start immediately in the background and return a task receipt. Otherwise waits synchronously for completion."`
 	}) (map[string]any, error) {
 		if !asynctask.CanStart(ctx) {
 			if input.Background {

@@ -85,8 +85,7 @@ type record struct {
 	LogsExpired                                             bool           `json:"logsExpired,omitempty"`
 }
 type task struct {
-	logBytes      [2]int64 // rebuilt from disk on recovery
-	waitingInline bool     // original caller has not taken its result yet
+	logBytes [2]int64 // rebuilt from disk on recovery
 	record
 	err     error
 	capture *Capture

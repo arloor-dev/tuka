@@ -1,6 +1,6 @@
 # 对话内的后台工具任务（`asyncTasksV1`）
 
-后台任务释放的是长耗时工具调用的阻塞等待，不引入空闲态自动唤醒。比如一个编译或全量测试超过 30 秒仍未结束，系统会自动将其升级到后台并返回回执，主 Agent 可以继续做其他工作或按需等待；若启动的是常驻服务（如 dev server），可通过 `background: true` 立即转入后台。**拿到任务 ID 只表示仍在后台运行，不能据此断言执行成功。**
+主 Agent 在调用工具时决定是否后台执行。同步任务不会因耗时自动转入后台；后台任务不会唤醒空闲会话。**拿到任务 ID 只表示仍在后台运行，不能据此断言执行成功。**
 
 ## 如何发起
 
@@ -10,16 +10,16 @@
 
 | 取值 | 行为 |
 | --- | --- |
-| 省略或 `false`（默认） | 同步等待最多 **30 秒**（不写后台任务表、不建 Shell 日志文件）。30 秒内完成直接返回原工具结果；满 30 秒仍未完成则自动升级为后台任务并返回回执（`reason: "timeout_30s"`） |
-| `true` | 不等待 30 秒，立即在后台启动并返回回执（`reason: "background_requested"`），适用于常驻进程或明确需要并行派发的长任务 |
+| 省略或 `false`（默认） | 同步等待任务完成、失败、取消或执行超时，直接返回结果 |
+| `true` | 立即在后台启动并返回回执（`reason: "background_requested"`），适用于常驻进程或明确需要并行派发的长任务 |
 
-转后台回执包含 `task_id`、`background: true`、`completed: false`、`status`、`elapsed_ms`、`reason` 和管理说明。三端也识别历史回执的 `notification: "automatic"`；daemon 仅在面向 UI 的事件投影中为旧客户端补此标记，不改写模型历史，不代表自动唤醒。
+后台任务回执包含 `task_id`、`background: true`、`completed: false`、`status`、`elapsed_ms`、`reason` 和管理说明。三端也识别历史回执的 `notification: "automatic"`；daemon 仅在面向 UI 的事件投影中为旧客户端补此标记，不改写模型历史，不代表自动唤醒。
 - **`shell`**：附带当前 `stdout_bytes` / `stderr_bytes`、已产生的尾部输出 `stdout_tail` / `stderr_tail`（每流最多约 1 KiB），以及成功创建的日志路径 `stdout_path` / `stderr_path`（位于 `<dataDir>/task-logs/<sessionID>/`，可用 `Read` 或 `shell` 读取）。
 - **`browser_agent` / `computer_agent`**：附带当前 `step`、`action` 与 `screenshot_count`。
 
 后台任务不再设置单会话/单用户/单实例的数量配额限制；底层资源并发仍由 `shell` 并发信号量、子 Agent 控制租约以及已完成输出 32 MiB 淘汰预算约束。
 
-同步等待与转入后台期间，浏览器和电脑子 Agent 均持续写自身会话和运行日志，并通过按用户隔离的 SSE（`PublishForUser`）向原调用子代理卡片推送实时进度、截图、累计用量与压缩事件，并在终态时通过 `subagent_task_updated` 及会话回放投影（不改写模型历史）把最终结果原位回填到原子代理卡片。主回合接管实时引导时，子 Agent 不自行消费引导；转后台后不再读取主会话的新引导。
+同步和后台执行期间，浏览器和电脑子 Agent 均持续写自身会话和运行日志，并通过按用户隔离的 SSE（`PublishForUser`）向原调用子代理卡片推送实时进度、截图、累计用量与压缩事件，并在终态时通过 `subagent_task_updated` 及会话回放投影（不改写模型历史）把最终结果原位回填到原子代理卡片。主回合接管实时引导时，子 Agent 不自行消费引导；后台任务不读取主会话的新引导。
 
 ## 等待、取消与三端卡片接口
 
@@ -44,7 +44,7 @@
 | `GET /async-tasks?subagentIds=<uuid>,<uuid>` | 每批 1–32 个后台子代理 ID，按请求顺序返回 `updates`，字段与 `subagent_task_updated` 一致，运行中的任务也附带 `result` 快照 |
 | `GET /async-tasks/{taskID}/output?stream=stdout&cursor=0&limit=4096` | `task` 与 Shell 输出片段；子 Agent 不带查询参数，读 `task` 和 `result` |
 | `GET /async-tasks/{taskID}/output/raw?stream=stdout&stripAnsi=1` | 流式导出 Shell 的可用输出，非 Shell 任务返回 400 |
-| `GET /shell-output?invocationId=…&callId=…&limit=65536` | 前台 Shell 内存输出，转后台后返回 `promoted: true` 和对应任务 |
+| `GET /shell-output?invocationId=…&callId=…&limit=65536` | 前台 Shell 内存输出，若匹配后台任务则兼容返回 `promoted: true` 和对应任务 |
 | `POST /async-tasks/{taskID}/cancel` | 当前任务视图。202 表示仍在清理；200 表示已有终态，不保证终态是 `cancelled` |
 
 身份从请求和会话解析，不接受客户端指定 Owner。单任务接口中，任务不存在或不属于本域返回 404，非法参数返回 400，详情已淘汰返回 410 `output_expired`。
@@ -61,7 +61,7 @@
 - `cursor` 从指定位置向后读，`before` 从指定位置向前读，二者互斥。返回区间是 `[from, next)`，正常补页时 `next == before`。越界、没有更早可读数据或 `before` 切开 UTF-8 字符时返回 400。
 - 首屏可请求 `?limit=262144&alignLine=1`，将返回的 `from` 作为下一次的 `before`，增量跟读则用 `cursor=上次的 next`。`alignLine=1` 或 `true` 仅在起点晚于 `availableFrom` 时向后扫描最多 `min(4096, limit/4)` 字节。遇到首个换行且仍有内容时从下一行开始，否则仅对齐 UTF-8 边界。
 - `totalBytes` 为快照时的流总长度，`availableFrom` 为磁盘与内存中最早可读的位置。跨缺失区间时 `gap: true`，每页只返回一段连续数据。向前补读可能跳到缺口前，返回 `next < before`。当 `from == availableFrom` 时停止补页。
-- `logTruncated` 表示升级前发生滚动、落盘达到上限或写入失败。`logsExpired` 表示日志已按 256 MiB 预算清理或文件无法打开，此时仅能读内存环。两个字段为假时省略。`text` 保留换行、回车、制表符与 ANSI 转义符（`\x1b`），其余控制字符替换为 `\uFFFD`。
+- `logTruncated` 表示日志打开前发生滚动、落盘达到上限或写入失败。`logsExpired` 表示日志已按 256 MiB 预算清理或文件无法打开，此时仅能读内存环。两个字段为假时省略。`text` 保留换行、回车、制表符与 ANSI 转义符（`\x1b`），其余控制字符替换为 `\uFFFD`。
 
 ### Shell 原始导出
 
@@ -69,14 +69,14 @@
 
 响应为 `text/plain; charset=utf-8`，设置 `Cache-Control: no-store`。`X-Tuka-Total-Bytes` 和 `X-Tuka-From-Bytes` 分别标明原始流总长度和导出起点，`X-Tuka-Log-Truncated` 和 `X-Tuka-Logs-Expired` 显式返回 `true` 或 `false`。
 
-转后台时，Shell 将内存中仍保留的字节按时间顺序写入日志，之后继续追加。升级前丢过前缀、写入失败或达到预算时，相应的 `stdout_log_truncated` / `stderr_log_truncated` 为 `true`，不应把该文件当作完整输出。只要仍有可用配额，后续输出仍会追加。
+后台 Shell 启动时 将内存中仍保留的字节按时间顺序写入日志，之后继续追加。日志打开前丢过前缀、写入失败或达到预算时，相应的 `stdout_log_truncated` / `stderr_log_truncated` 为 `true`，不应把该文件当作完整输出。只要仍有可用配额，后续输出仍会追加。
 
 `async_task_updated` 和 `async_task_output_available` 由用户级 SSE 分发，提供状态和字节数，不推送原始日志。普通输出约每 350 ms 合并一次。事件可以丢失，重连或切回会话时以快照和输出游标校准。`run_finished` 不代表后台任务结束。
 
 ## 结果如何进入对话（无空闲自动唤醒）
 
 1. `daemon/internal/asynctask` 用 App、用户、会话、Agent、Branch 和 IsolationScope 精确匹配所有者。仅开放绑定的根 Agent。首次真实用户事件标识历史代际。委派在独立子上下文执行，不继承父会话的通知消费权，也不把原始内部日志路径泄露给父模型；子 Agent 终态结果按捕获顺序返回全部去重后的截图路径、对应详情和累计用量。子 Agent 可在汇报末行用 `selected_screenshots` 指定最多两张图，主模型首次接收结果时可临时查看。摘要、`screenshots` 和 `screenshot_details[].path` 与同步任务统一使用 daemon 所在机器的真实绝对路径。主模型可将路径直接传给 `inspect_image.source`，图片只进入下一次模型请求。远端客户端仍通过 `workspace/file` 读取。旧会话中的 `/__tuka_async__/...` 仅在原任务记录有效时兼容读取，不再生成新链接。
-2. 30 秒内完成的默认调用纯内存运行，**不写任务表、不建 Shell 日志文件**；仅 `background: true` 或满 30 秒延迟升级的后台任务才持久化到 `tuka_async_tasks`。已登记的后台任务按所有者、调用事件和调用 ID 去重；同步阶段不登记，模型新发起的同内容调用也不会被合并。已交还后台任务的终态**不是第二个 FunctionResponse**。
+2. 同步调用纯内存运行，**不写任务表、不建 Shell 日志文件**；仅 `background: true` 的后台任务才持久化到 `tuka_async_tasks`。已登记的后台任务按所有者、调用事件和调用 ID 去重；同步阶段不登记，模型新发起的同内容调用也不会被合并。已交还后台任务的终态**不是第二个 FunctionResponse**。
 3. **彻底移除空闲态自动唤醒**：模型结束本轮回复后，后台任务完成只会更新三端 UI 卡片，**不会**在会话空闲时自动拉起新的 LLM 回合。何时 `await_task`、查日志或 `cancel_task` 完全由 LLM 和用户掌控。
 4. **精准的轮间自动注入（`Background tool data`）**：通过 `metadata-async-*` 内部隐藏事件追加在当次请求末尾（不改写旧前缀、不产生用户气泡），仅在以下 3 种时机触发一次，同一用户回合内绝不对仍在运行的任务重复刷屏：
    - **终态到达（1 次）**：后台任务进入终态且未被 `await_task` 取走时，在下一次主模型请求前自动注入终态结果；模型正常响应后即标记 `ack`。每批 8000 字节的预算仅用于 Shell 输出预览和日志路径。子 Agent 的公开结果正文与截图引用完整投递，不按字节截断，也不占用 Shell 预算。主模型请求仍受模型上下文窗口限制。
@@ -101,7 +101,7 @@
 
 | 夹具 | 验证边界 |
 | --- | --- |
-| `TestAsyncLazyPromotionAndZeroDBForFastSync`、`TestAsyncNoConcurrencyQuotaLimit` | 同步不建后台记录或 Shell 日志、升级刷盘、重启恢复日志计数、无 4/8/16 配额限制 |
+| `TestLongSyncStaysInline`、`TestAsyncExplicitBackgroundAndZeroDBForSync`、`TestAsyncNoConcurrencyQuotaLimit` | 同步不建后台记录或 Shell 日志、后台日志落盘、重启恢复日志计数、无 4/8/16 配额限制 |
 | `TestAsyncLiveTailDuringRollover`、`TestAsyncPromotionAfterRolloverKeepsAppending`、`TestAsyncLogDiskBudget`、`TestAsyncLogWriteFailureReleasesReservation` | 并发读取、滚动后追加、日志独立淘汰和写入失败退还配额 |
 | `TestBrowserSubagentReturnsPathsWithoutAutomaticImages`、`TestComputerSubagentReturnsPathsWithoutAutomaticImages`、`TestAsyncInlineSteerPreservesPartialResult`、`TestAsyncSubagentLiveEventsAndSessionProjection` | 同步与后台子代理事件持续推送（按用户隔离）、会话回放原位投影、引导归属与中断后部分结果保留 |
 | `TestAsyncDeliveryCrashMatrix`、`TestAsyncCrashRecovery` | 回执/通知/确认落库前后与首 Token 处中断子进程后的重启对账与恢复 |

@@ -47,7 +47,7 @@ const (
 
 // ShellInput is the public input contract for the cross-platform shell tool.
 type ShellInput struct {
-	Background       bool   `json:"background,omitempty" jsonschema:"Optional: set true to start immediately in the background (e.g. dev servers or long-running jobs) and return a task receipt with log file paths. Otherwise waits up to 30s synchronously and promotes to a background task if still running."`
+	Background       bool   `json:"background,omitempty" jsonschema:"Optional: set true to start immediately in the background (e.g. dev servers or long-running jobs) and return a task receipt with log file paths. Otherwise waits synchronously for completion."`
 	Command          string `json:"command" jsonschema:"Shell command to execute on the local computer."`
 	WorkingDirectory string `json:"working_directory,omitempty" jsonschema:"Optional permitted working directory on the local computer. Relative paths are resolved from the default working directory."`
 	TimeoutSeconds   *int   `json:"timeout_seconds,omitempty" jsonschema:"Optional execution timeout in seconds, from 1 to 900; defaults to 180."`

@@ -175,7 +175,7 @@ func NewTool(cfg ToolConfig) (adktool.Tool, error) {
 		Description: "Delegate browser automation (live pages, JS-rendered content, forms, authenticated browsing, frontend debugging, screenshots) to an isolated agent-browser subagent. Returns a concise summary, metadata, and screenshot paths.",
 	}, func(ctx agent.Context, input struct {
 		BrowserAgentInput
-		Background bool `json:"background,omitempty" jsonschema:"Optional: set true to start immediately in the background and return a task receipt. Otherwise waits up to 30s synchronously and promotes to a background task if still running."`
+		Background bool `json:"background,omitempty" jsonschema:"Optional: set true to start immediately in the background and return a task receipt. Otherwise waits synchronously for completion."`
 	}) (map[string]any, error) {
 		if !asynctask.CanStart(ctx) {
 			if input.Background {

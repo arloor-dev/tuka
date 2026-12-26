@@ -67,7 +67,6 @@ func TestAsyncShellCrossTurnAndCompaction(t *testing.T) {
 	}
 	defer svc.Close()
 	m := asynctask.New(svc.DB(), svc.Sessions, nil)
-	m.SyncWait = 80 * time.Millisecond
 	m.LogRoot = filepath.Join(dir, "task-logs")
 	if err = m.Recover(ctx); err != nil {
 		t.Fatal(err)
@@ -77,8 +76,7 @@ func TestAsyncShellCrossTurnAndCompaction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Omit background so it tests automatic promotion after SyncWait.
-	b := &shellTaskBackend{metadataLoopBackend: metadataLoopBackend{rounds: 1}, args: `{"command":"printf ready; while [ ! -f release ]; do sleep 0.03; done; printf done; exit 7"}`}
+	b := &shellTaskBackend{metadataLoopBackend: metadataLoopBackend{rounds: 1}, args: `{"background":true,"command":"printf ready; while [ ! -f release ]; do sleep 0.03; done; printf done; exit 7"}`}
 	a, err := agentapp.New(agentapp.Config{Model: &adkbridge.Bridge{Backend: b, DefaultModel: "fixture"}, Tools: []tool.Tool{sh}})
 	if err != nil {
 		t.Fatal(err)
@@ -111,7 +109,7 @@ func TestAsyncShellCrossTurnAndCompaction(t *testing.T) {
 	run("first")
 	views := m.Snapshot(o)
 	if len(views) != 1 || views[0].Finished != 0 {
-		t.Fatalf("lazy promotion failed: %+v", views)
+		t.Fatalf("background start failed: %+v", views)
 	}
 	id := views[0].ID
 	for _, msg := range b.last.Messages {
@@ -366,7 +364,6 @@ func TestInlineShellLiveStreamingAndPromotion(t *testing.T) {
 	defer hub.Close()
 	m := asynctask.New(svc.DB(), svc.Sessions, hub.PublishAsyncTask)
 	m.OnInlineShellOutput = hub.PublishInlineShellOutput
-	m.SyncWait = 4 * time.Second
 	m.LogRoot = filepath.Join(dir, "task-logs")
 	if err = m.Recover(ctx); err != nil {
 		t.Fatal(err)
@@ -515,14 +512,12 @@ func TestInlineShellLiveStreamingAndPromotion(t *testing.T) {
 	}
 	call("owner", "GET", query+"&stream=stdout", "", 404)
 
-	// 2. When an inline shell promotes to background after SyncWait, shell-output reports promoted=true with taskId.
-	m.SyncWait = 200 * time.Millisecond
-	backend.args = `{"command":"printf 'PROMO_OUT'; while [ ! -f release2 ]; do sleep 0.03; done","timeout_seconds":90}`
+	backend.args = `{"background":true,"command":"printf 'PROMO_OUT'; while [ ! -f release2 ]; do sleep 0.03; done","timeout_seconds":90}`
 	backend.metadataLoopBackend = metadataLoopBackend{rounds: 1}
 	call("owner", "POST", "run_sse", `{"sessionId":"chat","message":"promote","asyncTasksV1":true}`, 200)
 	views := m.Snapshot(asynctask.Owner{App: "tuka", User: "owner", Session: "chat", Agent: a.Name()})
 	if len(views) != 1 || views[0].TimeoutSeconds != 90 {
-		t.Fatalf("expected 1 promoted shell task with timeout 90s, got %+v", views)
+		t.Fatalf("expected 1 background shell task with timeout 90s, got %+v", views)
 	}
 	promoQuery := "sessions/chat/shell-output?invocationId=" + views[0].InvocationID + "&callId=" + views[0].CallID
 	var promoResp struct {
@@ -530,8 +525,12 @@ func TestInlineShellLiveStreamingAndPromotion(t *testing.T) {
 		Promoted bool           `json:"promoted"`
 		Task     asynctask.View `json:"task"`
 	}
-	if err := json.Unmarshal([]byte(call("owner", "GET", promoQuery+"&stream=stdout", "", 200)), &promoResp); err != nil {
-		t.Fatal(err)
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(promoResp.Text, "PROMO_OUT") && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+		if err := json.Unmarshal([]byte(call("owner", "GET", promoQuery+"&stream=stdout", "", 200)), &promoResp); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if !promoResp.Promoted || promoResp.Task.ID != views[0].ID || !strings.Contains(promoResp.Text, "PROMO_OUT") {
 		t.Fatalf("expected promoted=true handoff response, got %+v", promoResp)
