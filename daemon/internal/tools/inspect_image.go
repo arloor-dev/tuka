@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -13,8 +14,11 @@ import (
 	"github.com/arloor/tuka/daemon/internal/asynctask"
 	"github.com/arloor/tuka/daemon/internal/localmedia"
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/model"
 	adktool "google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/functiontool"
+	"google.golang.org/adk/v2/tool/toolutils"
+	"google.golang.org/genai"
 )
 
 const (
@@ -24,15 +28,13 @@ const (
 )
 
 type InspectImageSource struct {
-	Path  string `json:"path,omitempty" jsonschema:"Local image or screenshot path."`
-	URL   string `json:"url,omitempty" jsonschema:"Public HTTP(S) image URL or local media URI."`
-	Label string `json:"label,omitempty" jsonschema:"Short identifier such as before or after."`
+	Source string `json:"source" jsonschema:"Image file path, public HTTP(S) URL or local media URI."`
+	Label  string `json:"label,omitempty" jsonschema:"Short identifier such as before or after."`
 }
 
 type InspectImageInput struct {
-	Path     string               `json:"path,omitempty" jsonschema:"Local image or screenshot path, absolute or relative to the workspace."`
-	URL      string               `json:"url,omitempty" jsonschema:"Public HTTP(S) image URL or local media URI."`
-	Images   []InspectImageSource `json:"images,omitempty" jsonschema:"Ordered images instead of top-level path or url. Each item requires exactly one source."`
+	Source   string               `json:"source,omitempty" jsonschema:"Image path (absolute or workspace-relative), public HTTP(S) URL or local media URI."`
+	Images   []InspectImageSource `json:"images,omitempty" jsonschema:"One or two ordered images instead of a top-level source."`
 	Question string               `json:"question,omitempty" jsonschema:"Optional focus for the inspection or comparison."`
 }
 
@@ -81,10 +83,67 @@ func NewInspectImageTool(cfg InspectImageConfig) (adktool.Tool, error) {
 	if err != nil {
 		return nil, err
 	}
-	return functiontool.New(functiontool.Config{
+	fn, err := functiontool.New(functiontool.Config{
 		Name:        inspectImageName,
-		Description: "Load JPEG, PNG, WebP or GIF (first frame) into your next model request only, alongside the conversation. Use path or url for one image, or images for an ordered comparison of up to two. Optional question sets the focus. Returns loading metadata, not a description. Images already visible in this request need no reload.",
+		Description: "Load JPEG, PNG, WebP or GIF (first frame) into your next model request only, alongside the conversation. Use source for one image, or images for an ordered comparison of up to two. Optional question sets the focus. Returns loading metadata, not a description. Images already visible in this request need no reload.",
 	}, s.Inspect)
+	if err != nil {
+		return nil, err
+	}
+	return inspectImageTool{fn.(imageFunction)}, nil
+}
+
+// ADK validates arguments against the published schema before invoking Inspect.
+// Normalize legacy calls on a copy, keeping the schema and stored calls intact.
+type imageFunction interface {
+	adktool.Tool
+	Declaration() *genai.FunctionDeclaration
+	Run(agent.Context, any) (map[string]any, error)
+}
+
+type inspectImageTool struct{ imageFunction }
+
+func (t inspectImageTool) ProcessRequest(_ agent.Context, req *model.LLMRequest) error {
+	return toolutils.PackTool(req, t)
+}
+
+func (t inspectImageTool) Run(ctx agent.Context, args any) (map[string]any, error) {
+	raw, ok := args.(map[string]any)
+	if !ok {
+		return t.imageFunction.Run(ctx, args)
+	}
+	input := maps.Clone(raw)
+	items := []map[string]any{input}
+	switch images := raw["images"].(type) {
+	case []map[string]any:
+		for _, item := range images {
+			items = append(items, maps.Clone(item))
+		}
+		input["images"] = items[1:]
+	case []any:
+		normalized := make([]any, len(images))
+		for i, value := range images {
+			normalized[i] = value
+			if item, ok := value.(map[string]any); ok {
+				cp := maps.Clone(item)
+				normalized[i] = cp
+				items = append(items, cp)
+			}
+		}
+		input["images"] = normalized
+	}
+	for _, item := range items {
+		for _, key := range []string{"path", "url"} {
+			if value, ok := item[key]; ok {
+				if _, exists := item["source"]; exists {
+					return nil, toolError(ErrorInvalidArgument, inspectImageName, "provide only one source per image", nil)
+				}
+				item["source"] = value
+				delete(item, key)
+			}
+		}
+	}
+	return t.imageFunction.Run(ctx, input)
 }
 
 func newInspectImageService(cfg InspectImageConfig) (*inspectImageService, error) {
@@ -111,9 +170,9 @@ func (s *inspectImageService) Inspect(ctx agent.Context, input InspectImageInput
 	}
 	sources := input.Images
 	if sources == nil {
-		sources = []InspectImageSource{{Path: input.Path, URL: input.URL}}
-	} else if len(sources) < 1 || len(sources) > 2 || input.Path != "" || input.URL != "" {
-		return out, toolError(ErrorInvalidArgument, inspectImageName, "use either path, url, or one to two images", nil)
+		sources = []InspectImageSource{{Source: input.Source}}
+	} else if len(sources) < 1 || len(sources) > 2 || input.Source != "" {
+		return out, toolError(ErrorInvalidArgument, inspectImageName, "provide source or one to two images", nil)
 	}
 	question := strings.TrimSpace(input.Question)
 	if len(question) > maxInspectQuestionBytes || !utf8.ValidString(question) {
@@ -121,22 +180,21 @@ func (s *inspectImageService) Inspect(ctx agent.Context, input InspectImageInput
 	}
 	for i := range sources {
 		item := &sources[i]
-		item.Path = strings.TrimSpace(item.Path)
-		item.URL = strings.TrimSpace(item.URL)
+		item.Source = strings.TrimSpace(item.Source)
 		item.Label = strings.TrimSpace(item.Label)
-		if (item.Path == "") == (item.URL == "") || len(item.Label) > 256 || !utf8.ValidString(item.Label) {
-			return out, toolError(ErrorInvalidArgument, inspectImageName, fmt.Sprintf("image %d: provide exactly one path or url and an optional label of at most 256 bytes", i+1), nil)
+		if item.Source == "" || len(item.Label) > 256 || !utf8.ValidString(item.Label) {
+			return out, toolError(ErrorInvalidArgument, inspectImageName, fmt.Sprintf("image %d: provide a source and an optional label of at most 256 bytes", i+1), nil)
 		}
 	}
 	batch := make([]ImageSourceData, 0, len(sources))
 	for i, item := range sources {
-		ref := item.Path
+		ref := item.Source
 		if strings.HasPrefix(ref, asynctask.EvidencePrefix) {
 			r, err := asynctask.Caller(ctx, false)
 			if err != nil {
 				return out, toolError(ErrorNotFound, inspectImageName, "screenshot unavailable", nil)
 			}
-			item.Path, err = r.M.EvidencePath(r.Owner, ref)
+			item.Source, err = r.M.EvidencePath(r.Owner, ref)
 			if err != nil {
 				return out, toolError(ErrorNotFound, inspectImageName, "screenshot unavailable", nil)
 			}
@@ -155,7 +213,7 @@ func (s *inspectImageService) Inspect(ctx agent.Context, input InspectImageInput
 			}
 			return out, toolError(ErrorUnavailable, inspectImageName, fmt.Sprintf("image %d could not be loaded", i+1), err)
 		}
-		if ref != item.Path {
+		if ref != item.Source {
 			img.Source = ref
 		}
 		batch = append(batch, img)
@@ -179,29 +237,31 @@ func (s *inspectImageService) load(ctx context.Context, item InspectImageSource)
 	var img ImageSourceData
 	var err error
 	img.Label = item.Label
-	if item.Path != "" {
-		img.Source = item.Path
-		img.Data, img.MIMEType, err = s.files.ReadLocalImage(ctx, item.Path, s.cfg.RunDirs, s.cfg.MaxBytes)
+	source, kind := localmedia.ParseChannelImage(item.Source)
+	img.Source = source
+	switch kind {
+	case localmedia.LocalImage:
+		img.Data, img.MIMEType, err = s.files.ReadLocalImage(ctx, source, s.cfg.RunDirs, s.cfg.MaxBytes)
 		return img, err
-	}
-	if _, ok := localmedia.ParseReference(item.URL); ok {
+	case localmedia.StoredImage:
 		if s.cfg.MediaReader == nil {
 			return img, toolError(ErrorUnavailable, inspectImageName, "local media store is not configured", nil)
 		}
-		img.Source = localmedia.ToDisplayURL(item.URL)
-		img.Data, _, err = s.cfg.MediaReader(ctx, item.URL)
+		img.Source = localmedia.ToDisplayURL(source)
+		img.Data, _, err = s.cfg.MediaReader(ctx, source)
 		if err != nil {
 			return img, toolError(ErrorNotFound, inspectImageName, "local media image not found", err)
 		}
-	} else {
+	case localmedia.RemoteImage:
 		if s.cfg.Remote == nil {
 			return img, toolError(ErrorUnavailable, inspectImageName, "image fetcher is not configured", nil)
 		}
-		img.Source = item.URL
-		img.Data, _, err = s.cfg.Remote.FetchImage(ctx, item.URL)
+		img.Data, _, err = s.cfg.Remote.FetchImage(ctx, source)
 		if err != nil {
 			return img, err
 		}
+	default:
+		return img, toolError(ErrorInvalidArgument, inspectImageName, "invalid image source", nil)
 	}
 	if int64(len(img.Data)) > s.cfg.MaxBytes {
 		return img, toolError(ErrorOutputLimit, inspectImageName, "image exceeds byte limit", nil)
@@ -245,6 +305,9 @@ func (s *FileService) ReadLocalImage(ctx context.Context, path string, runDirs [
 			if root == "" || !filepath.IsAbs(path) || relErr != nil || !filepath.IsLocal(rel) || len(parts) != 4 || parts[2] != "screenshots" ||
 				(!strings.HasPrefix(parts[3], "shot-") && !strings.HasPrefix(parts[3], "crop-")) || !imageExt {
 				continue
+			}
+			if run := asynctask.Current(ctx); run != nil && !run.Owner.OwnsScreenshot(path) {
+				return nil, "", toolError(ErrorNotFound, operation, "screenshot unavailable", nil)
 			}
 			matched = true
 			file, err = os.OpenInRoot(root, rel)

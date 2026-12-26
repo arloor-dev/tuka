@@ -10,13 +10,17 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/arloor/tuka/daemon/internal/workspace"
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tool/toolconfirmation"
 	"google.golang.org/genai"
 )
 
@@ -34,6 +38,9 @@ func (c inspectContext) Done() <-chan struct{} { return nil }
 func (c inspectContext) Value(any) any { return nil }
 
 func (c inspectContext) FunctionCallID() string { return "fixture" }
+
+func (inspectContext) ToolConfirmation() *toolconfirmation.ToolConfirmation { return nil }
+func (inspectContext) ReadonlyState() session.ReadonlyState                 { return nil }
 
 type imageCapture struct {
 	batch    []ImageSourceData
@@ -87,11 +94,11 @@ func TestInspectImageQueuesOrderedComparison(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	in := InspectImageInput{Images: []InspectImageSource{{Path: "two.png", Label: "before"}, {Path: "missing.png"}}, Question: "compare"}
+	in := InspectImageInput{Images: []InspectImageSource{{Source: "two.png", Label: "before"}, {Source: "missing.png"}}, Question: "compare"}
 	if _, err := service.Inspect(inspectContext{}, in); err == nil || fake.batch != nil {
 		t.Fatal("partial enqueue")
 	}
-	in.Images[1].Path = "one.png"
+	in.Images[1].Source = "one.png"
 	out, err := service.Inspect(inspectContext{}, in)
 	if err != nil || out.Status != "queued" || len(fake.batch) != 2 || fake.batch[0].Label != "before" || fake.batch[1].Source != "one.png" || !bytes.Equal(fake.batch[0].Data, data) || fake.question != "compare" {
 		t.Fatalf("out=%+v err=%v", out, err)
@@ -120,16 +127,16 @@ func TestInspectImageRejectsInvalidSources(t *testing.T) {
 		input InspectImageInput
 		code  ErrorCode
 	}{
-		{name: "mixed", input: InspectImageInput{Path: "a", Images: []InspectImageSource{{URL: "a"}}}, code: ErrorInvalidArgument},
+		{name: "mixed", input: InspectImageInput{Source: "a", Images: []InspectImageSource{{Source: "a"}}}, code: ErrorInvalidArgument},
 		{name: "too many", input: InspectImageInput{Images: make([]InspectImageSource, 3)}, code: ErrorInvalidArgument},
-		{name: "invalid item", input: InspectImageInput{Images: []InspectImageSource{{Path: "a", URL: "b"}}}, code: ErrorInvalidArgument},
-		{name: "too long", input: InspectImageInput{Path: "a", Question: strings.Repeat("x", 4097)}, code: ErrorInvalidArgument},
+		{name: "invalid item", input: InspectImageInput{Images: []InspectImageSource{{Source: "  "}}}, code: ErrorInvalidArgument},
+		{name: "too long", input: InspectImageInput{Source: "a", Question: strings.Repeat("x", 4097)}, code: ErrorInvalidArgument},
 		{name: "empty", input: InspectImageInput{}, code: ErrorInvalidArgument},
-		{name: "both", input: InspectImageInput{Path: "shot.png", URL: "https://example.com/a.png"}, code: ErrorInvalidArgument},
-		{name: "text", input: InspectImageInput{Path: "notes.txt"}, code: ErrorUnsupportedMedia},
-		{name: "missing", input: InspectImageInput{Path: "missing.png"}, code: ErrorNotFound},
-		{name: "sensitive", input: InspectImageInput{Path: ".env"}, code: ErrorPermissionDenied},
-		{name: "localhost", input: InspectImageInput{URL: "http://127.0.0.1/a.png"}, code: ErrorPermissionDenied},
+		{name: "unsupported scheme", input: InspectImageInput{Source: "ftp://example.com/a.png"}, code: ErrorInvalidArgument},
+		{name: "text", input: InspectImageInput{Source: "notes.txt"}, code: ErrorUnsupportedMedia},
+		{name: "missing", input: InspectImageInput{Source: "missing.png"}, code: ErrorNotFound},
+		{name: "sensitive", input: InspectImageInput{Source: ".env"}, code: ErrorPermissionDenied},
+		{name: "localhost", input: InspectImageInput{Source: "http://127.0.0.1/a.png"}, code: ErrorPermissionDenied},
 	} {
 		_, err := service.Inspect(inspectContext{}, test.input)
 		if code, ok := ErrorCodeOf(err); !ok || code != test.code {
@@ -148,7 +155,7 @@ func TestInspectImageRejectsOversizedFile(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(workspace, "big.png"), append(testPNGBytes(t), make([]byte, 32)...), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_, err := service.Inspect(inspectContext{}, InspectImageInput{Path: "big.png"})
+	_, err := service.Inspect(inspectContext{}, InspectImageInput{Source: "big.png"})
 	if code, ok := ErrorCodeOf(err); !ok || code != ErrorOutputLimit {
 		t.Fatalf("error = %v, code = %q", err, code)
 	}
@@ -179,11 +186,11 @@ func TestInspectImageReadsDurableSubagentScreenshotsWithoutOpeningAppData(t *tes
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := service.Inspect(inspectContext{}, InspectImageInput{Path: shot}); err != nil {
+			if _, err := service.Inspect(inspectContext{}, InspectImageInput{Source: shot}); err != nil {
 				t.Fatalf("durable screenshot cannot be inspected: %v", err)
 			}
 			for _, path := range []string{privateImage, filepath.Join(runDir, "session", "run", "events.jsonl"), filepath.Join(shots, "..", "private.png")} {
-				if _, err := service.Inspect(inspectContext{}, InspectImageInput{Path: path}); err == nil {
+				if _, err := service.Inspect(inspectContext{}, InspectImageInput{Source: path}); err == nil {
 					t.Fatalf("app data read was allowed: %s", path)
 				}
 			}
@@ -191,7 +198,7 @@ func TestInspectImageReadsDurableSubagentScreenshotsWithoutOpeningAppData(t *tes
 			if err := os.Symlink(privateImage, link); err != nil {
 				t.Skipf("symlinks unavailable: %v", err)
 			}
-			if _, err := service.Inspect(inspectContext{}, InspectImageInput{Path: link}); err == nil {
+			if _, err := service.Inspect(inspectContext{}, InspectImageInput{Source: link}); err == nil {
 				t.Fatal("screenshot symlink escaped into private app data")
 			}
 			// The original file tools must still deny even legitimate screenshots.
@@ -215,7 +222,7 @@ func TestInspectImageFetchesPixels(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.cfg.Remote = remote
-	out, err := s.Inspect(inspectContext{}, InspectImageInput{URL: "http://img.example/a.png"})
+	out, err := s.Inspect(inspectContext{}, InspectImageInput{Source: "http://img.example/a.png"})
 	if err != nil || out.MIMEType != "image/png" || !bytes.Equal(fake.batch[0].Data, data) || fake.question != "" {
 		t.Fatalf("%v %v", out, err)
 	}
@@ -240,7 +247,7 @@ func TestInspectImageReadsLocalMediaURI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	output, err := service.Inspect(inspectContext{}, InspectImageInput{URL: uri})
+	output, err := service.Inspect(inspectContext{}, InspectImageInput{Source: uri})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -249,6 +256,65 @@ func TestInspectImageReadsLocalMediaURI(t *testing.T) {
 	}
 	if !bytes.Equal(fake.batch[0].Data, pngBytes) {
 		t.Fatal("missing media bytes")
+	}
+}
+
+func TestInspectImageSourceCompatibility(t *testing.T) {
+	dir := t.TempDir()
+	shot := filepath.Join(dir, "shot 100%.png")
+	data := testPNGBytes(t)
+	if err := os.WriteFile(shot, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	uri := "tuka-media://" + strings.Repeat("a", 64)
+	file := url.URL{Scheme: "file", Path: "/" + strings.TrimPrefix(filepath.ToSlash(shot), "/")}
+	capture := &imageCapture{}
+	tool, err := NewInspectImageTool(InspectImageConfig{
+		Files:   FileServiceConfig{WorkingDirectory: t.TempDir()},
+		Enqueue: capture.enqueue,
+		MediaReader: func(_ context.Context, ref string) ([]byte, string, error) {
+			if ref != uri {
+				t.Fatalf("unexpected media reference %q", ref)
+			}
+			return data, "image/png", nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := inspectContext{}
+	loader := workspace.Loader{Fallback: dir}
+	for _, args := range []map[string]any{
+		{"source": "shot 100%.png"}, {"source": file.String()}, {"path": shot}, {"url": shot},
+		{"images": []any{map[string]any{"source": "shot 100%.png"}, map[string]any{"url": uri}}},
+		{"images": []map[string]any{{"path": shot}, {"source": uri}}},
+	} {
+		if _, err := loader.BeforeTool(ctx, tool, args); err != nil {
+			t.Fatal(err)
+		}
+		before, _ := json.Marshal(args)
+		out, err := tool.(imageFunction).Run(ctx, args)
+		after, _ := json.Marshal(args)
+		if err != nil || out["status"] != "queued" || !bytes.Equal(before, after) || capture.batch[0].Source != shot {
+			t.Fatalf("input=%s after=%s output=%v err=%v", before, after, out, err)
+		}
+		if args["images"] != nil && (len(capture.batch) != 2 || capture.batch[1].Source != "/api/chat/media/"+strings.Repeat("a", 64)) {
+			t.Fatalf("mixed comparison mismatched: %v", args)
+		}
+	}
+	for _, args := range []map[string]any{
+		{"source": shot, "url": uri}, {"path": shot, "url": uri},
+		{"images": []any{map[string]any{"source": shot, "path": shot}}},
+	} {
+		if _, err := tool.(imageFunction).Run(ctx, args); err == nil {
+			t.Fatalf("ambiguous sources accepted: %v", args)
+		}
+	}
+	for _, source := range []string{"https://img.example/a.png", "ftp://host/file", "/__tuka_async__/session/task/old.png", uri} {
+		args := map[string]any{"source": source}
+		if _, err := loader.BeforeTool(ctx, tool, args); err != nil || args["source"] != source {
+			t.Fatalf("workspace changed %q to %v: %v", source, args, err)
+		}
 	}
 }
 
@@ -277,7 +343,7 @@ func TestInspectImageToolHasStableSchema(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw := string(schema)
-	if declaration.Description == "" || !strings.Contains(raw, `"path"`) || !strings.Contains(raw, `"url"`) ||
+	if declaration.Description == "" || strings.Contains(raw, `"path"`) || strings.Contains(raw, `"url"`) || strings.Count(raw, `"source":`) != 2 ||
 		!strings.Contains(raw, `"images"`) || !strings.Contains(raw, `"question"`) || strings.Contains(raw, "Authorization") || strings.Contains(raw, "api_key") {
 		t.Fatalf("unstable or incomplete declaration: description=%q schema=%s", declaration.Description, raw)
 	}

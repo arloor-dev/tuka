@@ -21,6 +21,20 @@ func (s *Store) CheckSession(ctx context.Context, app, user, sid string) error {
 	return err
 }
 
+// SubagentParent resolves an unscoped screenshot request without loading
+// either event history. A deleted parent no longer grants access.
+func (s *Store) SubagentParent(ctx context.Context, app, user, runID string) (string, error) {
+	var sid string
+	err := s.reader.QueryRowContext(ctx, `SELECT p.id FROM sessions c JOIN sessions p
+		ON p.app_name=json_extract(c.state,'$.subagent_run.parent_app_name')
+		AND p.user_id=json_extract(c.state,'$.subagent_run.parent_user_id')
+		AND p.id=json_extract(c.state,'$.subagent_run.parent_session_id')
+		WHERE c.user_id=? AND c.id=? AND p.app_name=? AND p.user_id=?
+		AND json_extract(c.state,'$.subagent_run.parent_session_id') IS NOT NULL`,
+		user, runID, app, user).Scan(&sid)
+	return sid, err
+}
+
 // Title reads the current title without loading the session's event history.
 func (s *Store) Title(ctx context.Context, app, user, sid string) (string, error) {
 	var title sql.NullString

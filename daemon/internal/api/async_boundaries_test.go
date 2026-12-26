@@ -233,6 +233,15 @@ func TestAsyncSessionBoundaries(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer journal.Close()
+				_, err = svc.Sessions.Create(ctx, &session.CreateRequest{
+					AppName: mode, UserID: "owner", SessionID: journal.ID,
+					State: map[string]any{"subagent_run": map[string]any{
+						"parent_app_name": "tuka", "parent_user_id": "owner", "parent_session_id": "chat",
+					}},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
 				shot = filepath.Join(journal.ScreenshotDir, "shot-fixture.png")
 				if err = os.WriteFile(shot, makeSamplePNG(t, 40, 40), 0600); err != nil {
 					t.Fatal(err)
@@ -281,6 +290,7 @@ func TestAsyncSessionBoundaries(t *testing.T) {
 				c.Events = NewEventHub()
 				c.SubagentRunDirs = []string{shots}
 				c.SessionCatalog = svc.Catalog
+				c.SessionLookup = svc.Catalog
 				c.DefaultModel = "fixture"
 				c.WorkspaceDir = t.TempDir()
 			})
@@ -363,28 +373,45 @@ func TestAsyncSessionBoundaries(t *testing.T) {
 						Usage       subagentrun.UsageSummary
 					}
 				}
-				if json.Unmarshal([]byte(body), &got) != nil || strings.Contains(body, shots) || len(got.Result.Screenshots) != 1 || got.Result.Usage.TotalTokens != 42 {
+				if json.Unmarshal([]byte(body), &got) != nil || len(got.Result.Screenshots) != 1 || got.Result.Screenshots[0] != shot || strings.Contains(body, asynctask.EvidencePrefix) || got.Result.Usage.TotalTokens != 42 {
 					t.Fatal("invalid task evidence or usage")
 				}
 				ref := got.Result.Screenshots[0]
 				endpoint := "workspace/file?path=" + url.QueryEscape(ref)
 				request("GET", endpoint+"&sessionId=chat&w=320", "", 200)
+				request("GET", endpoint, "", 200)
 				request("GET", endpoint+"&sessionId=other", "", 404)
 				foreign := o
 				foreign.User = "other"
-				if _, err = m.EvidencePath(foreign, ref); !errors.Is(err, asynctask.ErrMissing) {
+				if foreign.OwnsScreenshot(ref) {
 					t.Fatal("cross-user evidence")
 				}
+				// Simulate a pre-upgrade task whose virtual URL is already in history.
+				const oldID = "4b2c2d5a-64a7-449d-8948-90988d553ff1.png"
+				if _, err = svc.DB().Exec(`UPDATE tuka_async_tasks SET body = json_set(CAST(body AS TEXT), '$.Shots[0].ID', ?) WHERE id = ?`, oldID, id); err != nil {
+					t.Fatal(err)
+				}
+				legacy := asynctask.EvidencePrefix + "chat/" + id + "/" + oldID
 				restored := asynctask.New(svc.DB(), svc.Sessions, nil)
 				if err = restored.Recover(ctx); err != nil {
 					t.Fatal(err)
 				}
 				defer restored.Close(ctx)
-				if path, err := restored.EvidencePath(o, ref); err != nil || path != shot {
+				if path, err := restored.EvidencePath(o, legacy); err != nil || path != shot {
 					t.Fatal("missing durable evidence", err)
+				}
+				if _, err := restored.EvidencePath(foreign, legacy); !errors.Is(err, asynctask.ErrMissing) {
+					t.Fatal("cross-user legacy evidence")
+				}
+				if err := restored.Retire(ctx, o, nil, true); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := restored.EvidencePath(o, legacy); !errors.Is(err, asynctask.ErrMissing) {
+					t.Fatal("retired legacy evidence")
 				}
 				request("DELETE", path, "", 204)
 				request("GET", endpoint, "", 404)
+				request("GET", endpoint+"&sessionId=chat", "", 404)
 			}
 		})
 	}

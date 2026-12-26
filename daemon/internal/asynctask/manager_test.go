@@ -478,8 +478,9 @@ func TestAsyncSubagentDeliveryIgnoresShellBudget(t *testing.T) {
 		View:   View{ID: uuid.NewString(), SessionID: strings.Repeat("s", 160), Tool: "computer_agent", Status: "succeeded", Finished: 1},
 		Export: map[string]any{"summary": "done"},
 	}}
+	dir := filepath.Join(t.TempDir(), strings.Repeat("x", 220))
 	for range 32 {
-		job.Shots = append(job.Shots, shot{ID: uuid.NewString() + ".png"})
+		job.Shots = append(job.Shots, shot{Path: filepath.Join(dir, uuid.NewString(), "screenshots", "shot-1.png")})
 	}
 	job.notice("terminal")
 	// The references alone exceed 8000 bytes, even without a summary.
@@ -503,9 +504,10 @@ func TestAsyncSubagentWaitPayloadIncludesResultAndShots(t *testing.T) {
 	defer m.Close(ctx)
 	o := Owner{App: "tuka", User: "u", Session: "s", Agent: "main"}
 	rec := record{View: View{ID: "sub-1", SessionID: "s", Tool: "browser_agent", Status: "reserved", CallID: "c1"}, Owner: o, Anchor: "a1", UserEvent: "u1"}
-	shotDir := t.TempDir()
-	shotPath := filepath.Join(shotDir, "shot-01.png")
-	_ = os.WriteFile(shotPath, []byte("png"), 0o600)
+	runDir := filepath.Join(t.TempDir(), "Application Support", "browser-runs", "session", "run")
+	shotDir := filepath.Join(runDir, "screenshots")
+	shotPath := filepath.Join(shotDir, "shot-20.png")
+	summary := "done browsing " + shotPath + " " + filepath.Join(runDir, "events.jsonl")
 	if _, err := m.start(ctx, rec, true, func(_ context.Context, c *Capture) (Result, error) {
 		c.BindJournal(shotDir)
 		c.Progress(2, "clicking")
@@ -513,8 +515,12 @@ func TestAsyncSubagentWaitPayloadIncludesResultAndShots(t *testing.T) {
 		c.Usage("s", "inv", "c1", contracts.SubagentUsage{TotalTokens: 42})
 		return Result{
 			Status:  "succeeded",
-			Summary: "done browsing",
-			Public:  map[string]any{"summary": "done browsing", "steps": 2},
+			Summary: summary,
+			Public:  map[string]any{"summary": summary, "steps": 2},
+			Export: map[string]any{"screenshot_details": []any{
+				map[string]any{"path": filepath.Join(runDir, "other.png")},
+				map[string]any{"path": shotPath, "step": 2},
+			}},
 		}, nil
 	}); err != nil {
 		t.Fatal(err)
@@ -527,7 +533,10 @@ func TestAsyncSubagentWaitPayloadIncludesResultAndShots(t *testing.T) {
 	rows := waited["tasks"].([]map[string]any)
 	res, _ := rows[0]["result"].(map[string]any)
 	shots, _ := res["screenshots"].([]string)
-	if res["summary"] != "done browsing" || len(shots) != 1 || !strings.HasPrefix(shots[0], EvidencePrefix+"s/sub-1/") {
+	details, _ := res["screenshot_details"].([]any)
+	wantSummary := "done browsing " + shotPath + " " + filepath.Join("[subagent]", "events.jsonl")
+	if res["summary"] != wantSummary || len(shots) != 1 || shots[0] != shotPath ||
+		len(details) != 1 || details[0].(map[string]any)["path"] != shotPath {
 		t.Fatalf("unexpected subagent wait result: %+v", rows[0])
 	}
 	// Stored receipt/notice wiring sanity check
@@ -639,8 +648,8 @@ func TestSubagentToolResultPreservesLegacyExportAndShots(t *testing.T) {
 	if len(gotShots) != 7 {
 		t.Fatalf("expected 7 legacy screenshots, got %d (%v)", len(gotShots), res["screenshots"])
 	}
-	for _, ref := range gotShots {
-		if !strings.HasPrefix(ref, EvidencePrefix+"sess-legacy/legacy-1/") {
+	for i, ref := range gotShots {
+		if ref != shots[i].Path {
 			t.Fatalf("unexpected screenshot ref: %q", ref)
 		}
 	}

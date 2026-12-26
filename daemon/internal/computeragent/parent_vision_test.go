@@ -293,10 +293,12 @@ func testParentVision(t *testing.T, mode string) {
 		if toolOutput.Usage == nil || *toolOutput.Usage != *task.Usage {
 			t.Fatal("result and status usage differ")
 		}
-		for _, ref := range toolOutput.Screenshots {
-			path, err := run.M.EvidencePath(run.Owner, ref)
-			if err != nil {
-				t.Fatal(err)
+		if len(toolOutput.ScreenshotDetails) != len(toolOutput.Screenshots) {
+			t.Fatal("missing screenshot details in background result")
+		}
+		for i, path := range toolOutput.Screenshots {
+			if !filepath.IsAbs(path) || toolOutput.ScreenshotDetails[i].Path != path {
+				t.Fatalf("screenshot path mismatch: %q", path)
 			}
 			data, err := os.ReadFile(path)
 			if err != nil {
@@ -304,9 +306,6 @@ func testParentVision(t *testing.T, mode string) {
 			}
 			if _, err = png.DecodeConfig(bytes.NewReader(data)); err != nil {
 				t.Fatal(err)
-			}
-			if bytes.Contains(raw, []byte(filepath.Dir(path))) {
-				t.Fatal("private screenshot directory exposed")
 			}
 		}
 	}

@@ -8,14 +8,15 @@ import (
 	"strings"
 
 	"github.com/arloor/tuka/daemon/internal/contracts"
-	"github.com/google/uuid"
 )
 
-// EvidencePrefix reserves a virtual image path. Neither the task output nor
-// the event hub needs to expose a daemon path, screenshot bytes or a token.
+// EvidencePrefix is read-only compatibility for links in pre-upgrade conversations.
 const EvidencePrefix = "/__tuka_async__/"
 
-type shot struct{ ID, Path string }
+type shot struct {
+	ID   string `json:"ID,omitempty"` // Only present in legacy records.
+	Path string
+}
 type evidence struct {
 	dir         string
 	shotSeq     int
@@ -80,7 +81,7 @@ func (c *Capture) BindJournal(dir string) {
 }
 
 // Child models may echo journal paths in their natural-language summary.
-// Keep the opaque references in await_task / Background tool data as the only exported locations.
+// Keep progress and task-list previews free of internal paths.
 func publicText(text, dir string) string {
 	if dir == "" {
 		return text
@@ -117,7 +118,7 @@ func (c *Capture) Screenshot(_, _, _ string, step int, action, path string) {
 	if len(c.shots) == 32 {
 		c.shots = c.shots[1:]
 	}
-	c.shots = append(c.shots, shot{ID: uuid.NewString() + ext, Path: path})
+	c.shots = append(c.shots, shot{Path: path})
 	c.shotSeq++
 }
 
@@ -140,45 +141,89 @@ func (c *Capture) Compaction(info contracts.SubagentCompaction) {
 	c.dirty = true
 }
 
-func (t *task) shotRef(s shot) string { return EvidencePrefix + t.SessionID + "/" + t.ID + "/" + s.ID }
+// Restore only captured images in redacted summaries, including persisted
+// tasks. Other journal files (e.g. events.jsonl) stay redacted.
+func (t *task) addScreenshots(result map[string]any) {
+	if len(t.Shots) == 0 {
+		return
+	}
+	paths := make([]string, 0, len(t.Shots))
+	summary, _ := result["summary"].(string)
+	for _, shot := range t.Shots {
+		paths = append(paths, shot.Path)
+		name := publicText(shot.Path, filepath.Dir(shot.Path))
+		summary = strings.ReplaceAll(summary, name, shot.Path)
+		if slash := filepath.ToSlash(name); slash != name {
+			summary = strings.ReplaceAll(summary, slash, shot.Path)
+		}
+	}
+	result["screenshots"] = paths
+	if summary != "" {
+		result["summary"] = summary
+	}
+
+	// UIResult retains the full run. Match only the latest 32 captured paths
+	// and preserve their order even when the journal contains earlier shots.
+	records, _ := t.UIResult["screenshot_details"].([]any)
+	byPath := make(map[string]any, len(records))
+	for _, record := range records {
+		detail, _ := record.(map[string]any)
+		if path, _ := detail["path"].(string); path != "" {
+			byPath[path] = detail
+		}
+	}
+	var details []any
+	for _, path := range paths {
+		if detail, ok := byPath[path]; ok {
+			details = append(details, detail)
+		}
+	}
+	if len(details) != 0 {
+		result["screenshot_details"] = details
+	}
+}
 
 // Resolve only an exact exported reference. The caller still opens the file
 // through its existing run-root, size and media checks, never as a workspace file.
 func (m *Manager) EvidencePath(o Owner, ref string) (string, error) {
-	parts := strings.Split(strings.TrimPrefix(ref, EvidencePrefix), "/")
-	if len(parts) != 3 || parts[0] != o.Session {
+	suffix, ok := strings.CutPrefix(ref, EvidencePrefix)
+	parts := strings.Split(suffix, "/")
+	if !ok || len(parts) != 3 || parts[0] != o.Session {
 		return "", ErrMissing
 	}
 	m.lock("EvidencePath")
 	t := m.tasks[parts[1]]
 	path := ""
-	if t != nil && t.Owner == o && t.Background && !t.Expired {
+	if t != nil && t.Owner == o && t.SessionID == parts[0] && t.ID == parts[1] && t.Background && !t.Expired {
 		for _, s := range t.Shots {
-			if t.shotRef(s) == ref {
+			if s.ID != "" && s.ID == parts[2] {
 				path = s.Path
 				break
 			}
 		}
 	}
 	m.mu.Unlock()
-	if path == "" {
+	if path == "" || !o.OwnsScreenshot(path) {
 		return "", ErrMissing
 	}
+	return path, nil
+}
+
+// OwnsScreenshot checks the parent session directory used by subagentrun.New.
+// Callers must also restrict the file to their configured run roots.
+func (o Owner) OwnsScreenshot(path string) bool {
 	key := sha256.Sum256([]byte(o.User + "\x00" + o.Session))
 	dir := filepath.Dir(path)
 	runDir := filepath.Dir(dir)
 	sessionDir := filepath.Dir(runDir)
 	if filepath.Base(dir) != "screenshots" || filepath.Base(sessionDir) != fmt.Sprintf("%x", key[:16]) {
-		return "", ErrMissing
+		return false
 	}
 	real, err := filepath.EvalSymlinks(path)
 	root, rootErr := filepath.EvalSymlinks(filepath.Dir(sessionDir))
 	if err != nil || rootErr != nil || real != filepath.Join(root, filepath.Base(sessionDir), filepath.Base(runDir), "screenshots", filepath.Base(path)) {
-		return "", ErrMissing
+		return false
 	}
 	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() {
-		return "", ErrMissing
-	}
-	return path, nil
+	return err == nil && info.Mode().IsRegular()
 }

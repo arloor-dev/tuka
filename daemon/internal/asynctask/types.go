@@ -275,13 +275,7 @@ func (t *task) subagentResult() map[string]any {
 	if t.Usage != nil {
 		result["usage"] = *t.Usage
 	}
-	if len(t.Shots) > 0 {
-		refs := make([]string, 0, len(t.Shots))
-		for _, s := range t.Shots {
-			refs = append(refs, t.shotRef(s))
-		}
-		result["screenshots"] = refs
-	}
+	t.addScreenshots(result)
 	return result
 }
 
@@ -434,7 +428,7 @@ func (t *task) projectedSubagentUIResult() map[string]any {
 		out = maps.Clone(t.UIResult)
 	} else {
 		// Legacy tasks persisted before UIResult reuse t.subagentResult() so full
-		// Export summary, usage, and /__tuka_async__/ screenshot refs stay intact.
+		// summary, usage, and screenshot paths stay intact.
 		out = t.subagentResult()
 	}
 	delete(out, "notification")

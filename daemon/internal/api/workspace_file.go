@@ -65,8 +65,8 @@ func (s *Server) serveWorkspaceFile(w http.ResponseWriter, r *http.Request) {
 	// Narrow exception matching tools.FileService.ReadLocalImage: allow only
 	// <session>/<run>/screenshots/{shot-,crop-}* images inside configured
 	// browser-runs / computer-runs directories via os.OpenInRoot. Checked
-	// before session workspace lookup so subagent screenshots remain readable
-	// even if sessionId is omitted or stale.
+	// before workspace lookup. For clients without sessionId, recover the
+	// parent from the durable run record.
 	if opened, name, matched, openErr := openSafeSubagentScreenshot(s.cfg.SubagentRunDirs, rawPath); matched {
 		if openErr != nil {
 			if os.IsNotExist(openErr) {
@@ -76,6 +76,24 @@ func (s *Server) serveWorkspaceFile(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusForbidden, "forbidden", "无法读取目标文件")
 			return
 		}
+		if !evidence {
+			sid := r.URL.Query().Get("sessionId")
+			var err error
+			if lookup := s.cfg.SessionLookup; lookup != nil {
+				if sid == "" {
+					runID := filepath.Base(filepath.Dir(filepath.Dir(rawPath)))
+					sid, err = lookup.SubagentParent(r.Context(), s.cfg.AppName, user, runID)
+				} else {
+					err = lookup.CheckSession(r.Context(), s.cfg.AppName, user, sid)
+				}
+			}
+			if err != nil || sid != "" && !s.asyncOwner(user, sid).OwnsScreenshot(rawPath) {
+				_ = opened.Close()
+				writeError(w, http.StatusNotFound, "not_found", "截图不存在")
+				return
+			}
+		}
+		evidence = true
 		file = opened
 		resolvedName = name
 	}
