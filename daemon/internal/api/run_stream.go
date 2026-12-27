@@ -1,7 +1,9 @@
 package api
 
 import (
+	"bytes"
 	"database/sql"
+	"encoding/json"
 	"net/http"
 	"slices"
 	"strconv"
@@ -49,6 +51,7 @@ func (s *Server) readRunStream(w http.ResponseWriter, r *http.Request, user, sid
 	}
 	announced, committed := false, false
 	var tracked *activeRun
+	var lastContinuation []byte
 	for {
 		snap, e := c.Stream(r.Context(), k, id)
 		if e != nil && e != sql.ErrNoRows {
@@ -181,18 +184,27 @@ func (s *Server) readRunStream(w http.ResponseWriter, r *http.Request, user, sid
 			return
 		}
 		cursorFrame := map[string]any{"nextCursor": next, "revision": snap.Revision}
+		continuation := map[string]any{}
 		if len(early) > 0 {
-			cursorFrame["earlyToolResults"] = early
+			continuation["earlyToolResults"] = early
 		} else {
-			cursorFrame["earlyToolResults"] = []EarlyToolResult{}
+			continuation["earlyToolResults"] = []EarlyToolResult{}
 		}
 		if s.cfg.Steer != nil {
-			cursorFrame["pendingSteers"] = s.cfg.Steer.Pending(user, sid)
+			continuation["pendingSteers"] = s.cfg.Steer.Pending(user, sid)
 		}
 		if s.cfg.Questions != nil {
 			if q := s.cfg.Questions.PendingForSession(user, sid); q != nil {
-				cursorFrame["pendingQuestion"] = q
+				continuation["pendingQuestion"] = q
 			}
+		}
+		// Only include continuation fields on initial cursor frame or when state
+		// changes so high-rate token streaming does not emit redundant empty arrays.
+		if rawCont, err := json.Marshal(continuation); err == nil && (lastContinuation == nil || !bytes.Equal(rawCont, lastContinuation)) {
+			for k, v := range continuation {
+				cursorFrame[k] = v
+			}
+			lastContinuation = rawCont
 		}
 		if writeSSE(w, f, s.cfg.SSEWriteTimeout, "cursor", cursorFrame) != nil {
 			return

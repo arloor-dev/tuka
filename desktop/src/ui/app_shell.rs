@@ -20816,6 +20816,7 @@ fn default_use_google_ai_studio(settings: &PublicSettings) -> bool {
 
 fn is_coalesceable_stream_msg(msg: &RunStreamMessage) -> bool {
     matches!(msg, RunStreamMessage::Event(ev) if ev.partial)
+        || matches!(msg, RunStreamMessage::Continuation(_))
 }
 
 pub(crate) fn copy_button(
@@ -22697,7 +22698,22 @@ mod tests {
             message: "boom".into(),
             retryable: false,
         });
+        let continuation = RunStreamMessage::Continuation(Box::new(RunEventsResponse {
+            events: Vec::new(),
+            next_cursor: 1,
+            running: true,
+            has_more: false,
+            reset_required: false,
+            run_id: String::new(),
+            boot_id: String::new(),
+            revision: 0,
+            pending_question: None,
+            early_tool_results: Vec::new(),
+            pending_steers: Vec::new(),
+            error: None,
+        }));
         assert!(is_coalesceable_stream_msg(&partial));
+        assert!(is_coalesceable_stream_msg(&continuation));
         assert!(!is_coalesceable_stream_msg(&canonical));
         assert!(!is_coalesceable_stream_msg(&session));
         assert!(!is_coalesceable_stream_msg(&done));

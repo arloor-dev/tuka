@@ -287,7 +287,12 @@ impl TukaApp {
                         }
                     }
                 }
-                last_flush = Some(Instant::now());
+                if events.is_empty() && continuation.is_none() && !committed && terminal.is_none() {
+                    continue;
+                }
+                if !events.is_empty() || continuation.is_some() {
+                    last_flush = Some(Instant::now());
+                }
                 let keep = this
                     .update(cx, |this, cx| {
                         if let Some(g) = side {
