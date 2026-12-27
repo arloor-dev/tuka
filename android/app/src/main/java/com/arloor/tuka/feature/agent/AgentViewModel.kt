@@ -88,7 +88,10 @@ data class AgentUiState(
     val uncreatedSessions: List<RunSnapshot> = emptyList(),
     val conflictingEdit: String? = null,
     val sideParent: String? = null,
+    val sideChatTitle: String? = null,
+    val sideChatForkTurnCount: Int = 0,
     val sides: List<SideChatListItem> = emptyList(),
+    val sidesLoading: Boolean = false,
     val activeTarget: TukaTarget = unconfiguredTukaTarget(),
     val targets: List<TukaTarget> = emptyList(),
     val targetHealthById: Map<String, TukaTargetHealth> = emptyMap(),
@@ -158,8 +161,11 @@ data class AgentUiState(
 ) {
     val activeSession: ChatSession? get() = sessions.firstOrNull { it.id == activeSessionId }
 
+    val activeSideParentTitle: String?
+        get() = sideParent?.let { pid -> sessions.firstOrNull { it.id == pid }?.title?.ifBlank { null } }
+
     val modelEditable: Boolean
-        get() = activeSessionId == null && events.isEmpty() && !running
+        get() = activeSessionId == null && sideParent == null && events.isEmpty() && !running
 
     /** 箭头是否展示只取决于设置已初始化及会话是否可编辑，不受后台刷新 loading 影响。 */
     val showModelDropdown: Boolean
@@ -743,7 +749,7 @@ class AgentViewModel(
                 connectionState = initialConnectionState,
                 connectionMessage = initialMessage,
                 connectionReconnecting = false,
-                capabilities = null, runSnapshot = null, sideParent = null, sides = emptyList(),
+                capabilities = null, runSnapshot = null, sideParent = null, sideChatTitle = null, sideChatForkTurnCount = 0, sides = emptyList(), sidesLoading = false,
                 uncreatedSessions = emptyList(), conflictingEdit = null,
                 projects = emptyList(),
                 selectedProjectId = cachedProjectId,
@@ -1225,9 +1231,17 @@ class AgentViewModel(
                                 }
                             }
                             "session_deleted" -> {
-                                payloadObj?.get("sessionId")?.jsonPrimitive?.contentOrNull?.let { sid ->
+                                val deletedId = payloadObj?.get("sessionId")?.jsonPrimitive?.contentOrNull.orEmpty()
+                                val deletedParent = payloadObj?.get("parentSessionId")?.jsonPrimitive?.contentOrNull.orEmpty()
+                                if (deletedId.isNotBlank()) {
                                     questionRevision++
-                                    updateConversation(sessionKey(sid)) { it.copy(pendingQuestion = null) }
+                                    updateConversation(sessionKey(deletedId)) { it.copy(pendingQuestion = null) }
+                                }
+                                val currentUi = _uiState.value
+                                if (deletedParent.isNotBlank() && currentUi.activeSessionId == deletedParent && currentUi.sideParent == null) {
+                                    loadSideChatsQuietly(deletedParent)
+                                } else if (deletedId.isNotBlank() && currentUi.activeSessionId == deletedId && currentUi.sideParent != null) {
+                                    sideAction("back", currentUi.sideParent)
                                 }
                             }
                             "user_question_resolved" -> {
@@ -1413,11 +1427,19 @@ class AgentViewModel(
                                     ),
                                 )
                             }
+                            "side_chat_created" -> {
+                                val parentId = payloadObj?.get("parentSessionId")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                                if (parentId.isNotEmpty() && _uiState.value.activeSessionId == parentId && _uiState.value.sideParent == null) {
+                                    loadSideChatsQuietly(parentId)
+                                }
+                            }
                             "run_started", "run_finished" -> {
                                 val sid = payloadObj?.get("sessionId")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
                                 if (_uiState.value.capabilities?.features?.sessionRunsV1 == true &&
                                     !payloadObj?.get("runId")?.jsonPrimitive?.contentOrNull.isNullOrEmpty()) {
                                     if (_uiState.value.activeSessionId == sid) refreshRunState()
+                                    val activeMain = _uiState.value.activeSessionId?.takeIf { _uiState.value.sideParent == null }
+                                    if (activeMain != null) loadSideChatsQuietly(activeMain)
                                     loadSessions(quiet = true)
                                     return@collect
                                 }
@@ -1439,6 +1461,8 @@ class AgentViewModel(
                                 loadSessions(quiet = true)
                                 val sid = payloadObj?.get("sessionId")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
                                 refreshIdleUpdatedSession(sid)
+                                val activeMain = _uiState.value.activeSessionId?.takeIf { _uiState.value.sideParent == null }
+                                if (activeMain != null) loadSideChatsQuietly(activeMain)
                             }
                         }
                     }
@@ -2037,7 +2061,7 @@ class AgentViewModel(
         _uiState.update {
             it.copy(
                 activeSessionId = sessionId,
-                runSnapshot = shared[sessionId], sideParent = shared[sessionId]?.parentSessionId, sides = emptyList(),
+                runSnapshot = shared[sessionId], sideParent = shared[sessionId]?.parentSessionId, sideChatTitle = null, sideChatForkTurnCount = 0, sides = emptyList(), sidesLoading = false,
                 conflictingEdit = null,
                 compacting = view.compacting,
                 canCompact = view.canCompact,
@@ -2411,6 +2435,22 @@ class AgentViewModel(
         }
     }
 
+    private fun loadSideChatsQuietly(parentId: String) {
+        val ui = _uiState.value
+        if (ui.capabilities?.features?.let { it.sessionRunsV1 && it.sideChatsV1 } != true) return
+        if (ui.activeSessionId != parentId || ui.sideParent != null) return
+        val target = ui.activeTarget
+        val signature = lastTargetSignature
+        viewModelScope.launch {
+            runCatching { agentRepository.sideChats(target, parentId) }
+                .onSuccess { list ->
+                    if (signature == lastTargetSignature && _uiState.value.activeSessionId == parentId && _uiState.value.sideParent == null) {
+                        _uiState.update { it.copy(sides = list, sidesLoading = false) }
+                    }
+                }
+        }
+    }
+
     fun sideAction(action: String, id: String, title: String = "") {
         val ui = _uiState.value
         val signature = lastTargetSignature
@@ -2418,17 +2458,43 @@ class AgentViewModel(
             ui.activeSessionId?.let { draftAttachments[it] = ui.pendingImages to ui.pendingFiles }
             if (action == "new") {
                 if (!ui.canCreateSideChat || ui.activeSessionId != id) return
+                val parentModel = ui.selectedModel
+                val parentChatModel = ui.sessionChatModel
+                val parentProjectId = ui.composerProjectId
+                val parentProjectName = ui.composerProjectFallbackName
                 startNewConversation(); forkId = UUID.randomUUID().toString()
-                _uiState.update { it.copy(sideParent = id) }
+                _uiState.update {
+                    it.copy(
+                        sideParent = id,
+                        sideChatTitle = null,
+                        sideChatForkTurnCount = 0,
+                        selectedModel = parentModel,
+                        sessionChatModel = parentChatModel,
+                        selectedProjectId = parentProjectId,
+                        selectedProjectName = parentProjectName,
+                    )
+                }
             } else {
+                val targetSide = if (action == "open") ui.sides.firstOrNull { it.id == id } else null
                 selectSession(id)
                 val draft = draftAttachments.remove(id)
-                _uiState.update { it.copy(sideParent = if (action == "open") ui.activeSessionId else null,
-                    pendingImages = draft?.first.orEmpty(), pendingFiles = draft?.second.orEmpty()) }
+                _uiState.update {
+                    it.copy(
+                        sideParent = if (action == "open") ui.activeSessionId else null,
+                        sideChatTitle = if (action == "open") targetSide?.title?.takeIf { t -> t.isNotBlank() } else null,
+                        sideChatForkTurnCount = if (action == "open") targetSide?.forkTurnCount ?: 0 else 0,
+                        pendingImages = draft?.first.orEmpty(),
+                        pendingFiles = draft?.second.orEmpty(),
+                    )
+                }
+                if (action == "back") loadSideChatsQuietly(id)
             }
             return
         }
         val parent = ui.activeSessionId ?: return
+        if (action == "list") {
+            _uiState.update { it.copy(sidesLoading = true) }
+        }
         viewModelScope.launch {
             runCatching {
                 when (action) {
@@ -2441,8 +2507,15 @@ class AgentViewModel(
                     }
                 }
                 agentRepository.sideChats(ui.activeTarget, parent)
-            }.onSuccess { list -> if (signature == lastTargetSignature && _uiState.value.activeSessionId == parent) _uiState.update { it.copy(sides = list) } }
-                .onFailure { err -> if (signature == lastTargetSignature) _uiState.update { it.copy(streamError = err.message) } }
+            }.onSuccess { list ->
+                if (signature == lastTargetSignature && _uiState.value.activeSessionId == parent) {
+                    _uiState.update { it.copy(sides = list, sidesLoading = false) }
+                }
+            }.onFailure { err ->
+                if (signature == lastTargetSignature) {
+                    _uiState.update { it.copy(streamError = err.message, sidesLoading = false) }
+                }
+            }
         }
     }
 
@@ -3281,7 +3354,18 @@ class AgentViewModel(
     ) {
         val key = sessionKey(sessionId)
         if (_uiState.value.activeSessionId == sessionId) {
-            _uiState.update { it.copy(sideParent = detail.sideChat?.parentSessionId) }; refreshRunState()
+            val sideInfo = detail.sideChat
+            _uiState.update {
+                it.copy(
+                    sideParent = sideInfo?.parentSessionId,
+                    sideChatTitle = if (sideInfo != null) {
+                        detail.session?.title?.takeIf { t -> t.isNotBlank() } ?: it.sideChatTitle
+                    } else null,
+                    sideChatForkTurnCount = sideInfo?.forkTurnCount ?: 0,
+                )
+            }
+            refreshRunState()
+            if (sideInfo == null) loadSideChatsQuietly(sessionId)
         }
         updateConversation(key) { view ->
             view.copy(

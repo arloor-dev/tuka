@@ -9,6 +9,7 @@ import android.net.Uri
 import android.os.Build
 import android.provider.OpenableColumns
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -1359,6 +1360,12 @@ internal fun AgentChatContent(
     var selectedSubagent by remember(conversationKey) {
         mutableStateOf<SelectedSubagentRef?>(null)
     }
+    var sideSheetOpen by remember(uiState.activeSessionId, uiState.sideParent) {
+        mutableStateOf(false)
+    }
+    BackHandler(enabled = uiState.sideParent != null) {
+        uiState.sideParent?.let { sideAction("back", it, "") }
+    }
     val markdownCache = remember(markdownRenderer, conversationKey, uiState.activeTarget.id) {
         ChatMarkdownCache(markdownRenderer)
     }
@@ -1597,6 +1604,37 @@ internal fun AgentChatContent(
             .semantics { testTagsAsResourceId = true }
             .imePadding(),
     ) {
+        val activeSideParent = uiState.sideParent
+        if (activeSideParent != null) {
+            val sideTitle = uiState.sideChatTitle?.ifBlank { null }
+                ?: if (uiState.activeSessionId == null) "新侧边会话" else "侧边会话"
+            val latestSideReply = remember(uiState.events) {
+                uiState.events.asReversed()
+                    .firstOrNull { !it.isUser && it.text.isNotBlank() }
+                    ?.text
+                    ?.trim()
+            }
+            SideChatTopBar(
+                title = sideTitle,
+                forkTurnCount = uiState.sideChatForkTurnCount,
+                parentTitle = uiState.activeSideParentTitle,
+                targetName = uiState.activeTarget.name,
+                onBack = { sideAction("back", activeSideParent, "") },
+                onInsertToMain = latestSideReply?.let { reply ->
+                    {
+                        val snippet = "[侧边会话 · $sideTitle]\n$reply\n\n"
+                        val parentDraft = composer.drafts.getOrPut(activeSideParent) {
+                            androidx.compose.foundation.text.input.TextFieldState()
+                        }
+                        val existing = parentDraft.text.toString()
+                        val merged = if (existing.isBlank()) snippet else "$existing\n\n$snippet"
+                        parentDraft.setTextAndPlaceCursorAtEnd(merged)
+                        sideAction("back", activeSideParent, "")
+                        Toast.makeText(context, "已将侧边会话结论插入主对话输入框", Toast.LENGTH_SHORT).show()
+                    }
+                },
+            )
+        } else {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1708,6 +1746,16 @@ internal fun AgentChatContent(
                     }
                 }
             }
+            if (uiState.canCreateSideChat) {
+                SideChatTopBarPill(
+                    sides = uiState.sides,
+                    onClick = {
+                        uiState.activeSessionId?.let { sideAction("list", it, "") }
+                        sideSheetOpen = true
+                    },
+                    modifier = Modifier.padding(start = 6.dp),
+                )
+            }
             IconButton(onClick = onNewChat) {
                 Icon(
                     imageVector = Icons.Default.Add,
@@ -1715,6 +1763,7 @@ internal fun AgentChatContent(
                     tint = TextPrimary,
                 )
             }
+        }
         }
 
         if (uiState.targets.isEmpty()) {
@@ -1788,6 +1837,11 @@ internal fun AgentChatContent(
                     ) {
                         LoadingState("正在载入对话…")
                     }
+                }
+                uiState.events.isEmpty() && uiState.sideParent != null -> {
+                    SideChatEmptyState(
+                        parentTitle = uiState.activeSideParentTitle,
+                    )
                 }
                 uiState.events.isEmpty() -> {
                     AgentEmptyState(
@@ -2117,8 +2171,8 @@ internal fun AgentChatContent(
 		uiState.imageUploadError?.let { error ->
 			Text(error, style = MaterialTheme.typography.labelSmall, color = Danger, modifier = Modifier.padding(horizontal = PageHorizontalPadding))
 		}
-        if (uiState.capabilities?.features?.sideChatsV1 == true || uiState.runSnapshot != null || uiState.uncreatedSessions.isNotEmpty()) {
-            SessionControls(uiState, sideAction, queueAction)
+        if (uiState.runSnapshot != null || uiState.uncreatedSessions.isNotEmpty()) {
+            SessionControls(uiState, sideAction, queueAction, showSideNavigation = false)
         }
         if (uiState.queuedMessages.isNotEmpty()) {
             QueuedMessagesPanel(
@@ -2275,6 +2329,8 @@ internal fun AgentChatContent(
                                 Text(
                                     text = when {
                                         planMode -> "Plan 模式：描述需求或修改意见，仅调研并编写方案…"
+                                        uiState.sideParent != null && uiState.activeSessionId != null -> "继续在侧边会话提问…"
+                                        uiState.sideParent != null -> "基于当前主会话上下文提问…"
                                         supportsFiles -> "输入消息，或添加附件"
                                         supportsImages -> "输入消息，或添加图片"
                                         else -> "输入消息"
@@ -2473,6 +2529,17 @@ internal fun AgentChatContent(
                 viewedImages = ImageViewerSelection(images, initialIndex)
             },
             onStopBackgroundTask = onStopBackgroundTask,
+        )
+    }
+
+    val sideSheetParentId = uiState.activeSessionId
+    if (sideSheetOpen && sideSheetParentId != null && uiState.sideParent == null) {
+        SideChatListSheet(
+            parentSessionId = sideSheetParentId,
+            sides = uiState.sides,
+            loading = uiState.sidesLoading,
+            onDismiss = { sideSheetOpen = false },
+            onSideAction = sideAction,
         )
     }
 
