@@ -4,18 +4,26 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"iter"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
+	"github.com/arloor/tuka/daemon/internal/agentapp"
 	"github.com/arloor/tuka/daemon/internal/contextcompact"
 	tukaruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"github.com/arloor/tuka/daemon/internal/sessionrun"
+	"github.com/arloor/tuka/daemon/internal/turncontext"
 	"github.com/arloor/tuka/daemon/internal/workspace"
+	"google.golang.org/adk/v2/agent"
+	adkmodel "google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/plugin"
+	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/session/compaction"
 	"google.golang.org/genai"
@@ -104,6 +112,17 @@ func TestSideChatsForkProjectionAndCascadeDelete(t *testing.T) {
 	evSide.Content = genai.NewContentFromText("分叉后的新问题", "user")
 	if err := services.Sessions.AppendEvent(ctx, childResp.Session, evSide); err != nil {
 		t.Fatalf("AppendEvent child: %v", err)
+	}
+	evBoundary := &session.Event{
+		ID:           "s-ev-boundary",
+		InvocationID: "metadata-sidechat-inv-side",
+		Author:       agentapp.Name,
+		Timestamp:    time.Now().UTC().Add(time.Millisecond),
+	}
+	evBoundary.CustomMetadata = map[string]any{"tuka_side_chat_boundary": "inv-side"}
+	evBoundary.Content = turncontext.BeforeInput("inv-side", agentapp.SideChatForkBoundaryNotice)
+	if err := services.Sessions.AppendEvent(ctx, childResp.Session, evBoundary); err != nil {
+		t.Fatalf("AppendEvent boundary: %v", err)
 	}
 
 	detailRec := doReq(http.MethodGet, "/api/chat/sessions/"+sideID, nil)
@@ -507,5 +526,127 @@ func TestSideChatManualCompactionPublishesParentIDAndPreservesProjection(t *test
 	}
 	if !hasCompaction {
 		t.Fatalf("expected compaction event in post-fork projection, got %+v", detailOut.Events)
+	}
+}
+
+type sideChatRollbackModel struct {
+	seen [][]string
+}
+
+func (*sideChatRollbackModel) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+func (*sideChatRollbackModel) Name() string                        { return "sidechat-rollback-fixture" }
+
+func (m *sideChatRollbackModel) GenerateContent(_ context.Context, req *adkmodel.LLMRequest, _ bool) iter.Seq2[*adkmodel.LLMResponse, error] {
+	ordered := turncontext.ForModel(req.Contents)
+	texts := make([]string, 0, len(ordered))
+	for _, c := range ordered {
+		if c == nil {
+			continue
+		}
+		var s string
+		for _, p := range c.Parts {
+			if p != nil {
+				s += p.Text
+			}
+		}
+		texts = append(texts, s)
+	}
+	m.seen = append(m.seen, texts)
+	return func(yield func(*adkmodel.LLMResponse, error) bool) {
+		yield(&adkmodel.LLMResponse{
+			Content:      genai.NewContentFromText("侧边答复", genai.RoleModel),
+			FinishReason: genai.FinishReasonStop,
+		}, nil)
+	}
+}
+
+func TestSideChatBoundaryRollbackReinjects(t *testing.T) {
+	ctx := context.Background()
+	services, err := tukaruntime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "side-rollback.db"))
+	if err != nil {
+		t.Fatalf("NewPersistentServices: %v", err)
+	}
+	defer func() { _ = services.Close() }()
+
+	parentResp, err := services.Sessions.Create(ctx, &session.CreateRequest{
+		AppName:   "tuka",
+		UserID:    "default",
+		SessionID: "parent-rb",
+		State:     map[string]any{"title": "主任务", "modelProvider": "openai"},
+	})
+	if err != nil {
+		t.Fatalf("Create parent: %v", err)
+	}
+	appendDialogueTurn(t, ctx, services.Sessions, parentResp.Session, "主任务诉求", "主任务回复")
+
+	forked, err := tukaruntime.ForkSession(ctx, services.Sessions, "tuka", "default", "parent-rb", "side-rb", "侧边回滚", "openai")
+	if err != nil {
+		t.Fatalf("ForkSession: %v", err)
+	}
+
+	rec := &sideChatRollbackModel{}
+	ag, err := agentapp.New(agentapp.Config{Name: "tuka", Model: rec, Instruction: "stable"})
+	if err != nil {
+		t.Fatalf("agentapp.New: %v", err)
+	}
+	markPlugin, err := plugin.New(plugin.Config{Name: "mark_input", OnUserMessageCallback: turncontext.MarkInput})
+	if err != nil {
+		t.Fatalf("markPlugin: %v", err)
+	}
+	sidePlugin, err := agentapp.SideChatPlugin(services.Sessions)
+	if err != nil {
+		t.Fatalf("SideChatPlugin: %v", err)
+	}
+	r, err := runner.New(runner.Config{
+		AppName:        "tuka",
+		Agent:          ag,
+		SessionService: services.Sessions,
+		PluginConfig:   runner.PluginConfig{Plugins: []*plugin.Plugin{markPlugin, sidePlugin}},
+	})
+	if err != nil {
+		t.Fatalf("runner.New: %v", err)
+	}
+
+	for _, runErr := range r.Run(ctx, "default", forked.SessionID, genai.NewContentFromText("侧边首问", genai.RoleUser), agent.RunConfig{}) {
+		if runErr != nil {
+			t.Fatalf("side turn 1: %v", runErr)
+		}
+	}
+	want1 := []string{"主任务诉求", "主任务回复", agentapp.SideChatForkBoundaryNotice, "侧边首问"}
+	if len(rec.seen) != 1 || !slices.Equal(rec.seen[0], want1) {
+		t.Fatalf("turn 1 contents = %v, want %v", rec.seen, want1)
+	}
+
+	// Find the first post-fork user event and roll it back.
+	got, err := services.Sessions.Get(ctx, &session.GetRequest{AppName: "tuka", UserID: "default", SessionID: forked.SessionID})
+	if err != nil {
+		t.Fatalf("Get side: %v", err)
+	}
+	var turn1EventID string
+	for e := range got.Session.Events().All() {
+		if e != nil && e.Author == "user" && e.Content != nil && len(e.Content.Parts) > 0 && e.Content.Parts[0].Text == "侧边首问" {
+			turn1EventID = e.ID
+			break
+		}
+	}
+	if turn1EventID == "" {
+		t.Fatal("failed to locate side turn 1 user event")
+	}
+	rollbacker := services.Sessions.(interface {
+		Rollback(context.Context, string, string, string, string, string) error
+	})
+	if err := rollbacker.Rollback(ctx, "tuka", "default", forked.SessionID, turn1EventID, "openai"); err != nil {
+		t.Fatalf("Rollback: %v", err)
+	}
+
+	// Re-sending after rollback must cleanly re-inject the fork boundary notice.
+	for _, runErr := range r.Run(ctx, "default", forked.SessionID, genai.NewContentFromText("重发侧边首问", genai.RoleUser), agent.RunConfig{}) {
+		if runErr != nil {
+			t.Fatalf("side retry turn 1: %v", runErr)
+		}
+	}
+	want2 := []string{"主任务诉求", "主任务回复", agentapp.SideChatForkBoundaryNotice, "重发侧边首问"}
+	if len(rec.seen) != 2 || !slices.Equal(rec.seen[1], want2) {
+		t.Fatalf("retry turn 1 contents = %v, want %v", rec.seen[1], want2)
 	}
 }

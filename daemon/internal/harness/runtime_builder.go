@@ -325,7 +325,11 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 	if err != nil {
 		return nil, err
 	}
-	runnerPlugins = append(runnerPlugins, mcpPlugin, workspacePlugin)
+	sideChatPlugin, err := agentapp.SideChatPlugin(services.Sessions)
+	if err != nil {
+		return nil, fmt.Errorf("configure side chat plugin: %w", err)
+	}
+	runnerPlugins = append(runnerPlugins, mcpPlugin, workspacePlugin, sideChatPlugin)
 	controlRuns, eventHub, steerBroker, dataDir := app.controlRuns, app.eventHub, b.steer, b.dataDir
 	browserTasks := make(map[string]*browseragent.TaskRunner)
 	computerTasks := make(map[string]*computeragent.TaskRunner)

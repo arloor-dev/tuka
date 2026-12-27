@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/arloor/tuka/daemon/internal/agentapp"
 	"github.com/arloor/tuka/daemon/internal/asynctask"
 	"github.com/arloor/tuka/daemon/internal/contracts"
 	"github.com/arloor/tuka/daemon/internal/hitl"
@@ -178,7 +179,7 @@ func isCompactionEvent(event *session.Event) bool {
 }
 
 func isInternalEvent(event *session.Event) bool {
-	return event != nil && strings.HasPrefix(event.InvocationID, "metadata-async-") || event != nil && hitl.IsControlInput(event.Content) || mcpclient.IsSnapshot(event) || usermemory.IsSnapshot(event) || workspace.IsSnapshot(event)
+	return event != nil && strings.HasPrefix(event.InvocationID, "metadata-async-") || event != nil && hitl.IsControlInput(event.Content) || mcpclient.IsSnapshot(event) || usermemory.IsSnapshot(event) || workspace.IsSnapshot(event) || agentapp.IsSideChatBoundary(event)
 }
 
 func compactionStatusMetadata(event *session.Event) (map[string]any, bool) {

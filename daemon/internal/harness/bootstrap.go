@@ -18,6 +18,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/asynctask"
 	"github.com/arloor/tuka/daemon/internal/sessionrun"
 
+	"github.com/arloor/tuka/daemon/internal/agentapp"
 	"github.com/arloor/tuka/daemon/internal/api"
 	"github.com/arloor/tuka/daemon/internal/browseragent"
 	"github.com/arloor/tuka/daemon/internal/channels/feishu"
@@ -551,7 +552,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 			Sessions:     services.Sessions,
 			ResolveModel: resolveCompactionTarget,
 			ShouldSkipEvent: func(ev *session.Event) bool {
-				return mcpclient.IsSnapshot(ev) || usermemory.IsSnapshot(ev) || workspace.IsSnapshot(ev)
+				return mcpclient.IsSnapshot(ev) || usermemory.IsSnapshot(ev) || workspace.IsSnapshot(ev) || agentapp.IsSideChatBoundary(ev)
 			},
 			Logger: logger,
 		})
@@ -597,7 +598,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 			},
 			ResolveModel: resolveCompactionTarget,
 			ShouldSkipEvent: func(ev *session.Event) bool {
-				return mcpclient.IsSnapshot(ev) || usermemory.IsSnapshot(ev) || workspace.IsSnapshot(ev)
+				return mcpclient.IsSnapshot(ev) || usermemory.IsSnapshot(ev) || workspace.IsSnapshot(ev) || agentapp.IsSideChatBoundary(ev)
 			},
 			OnCompacted: func(evt contextcompact.IdleCompactedEvent) {
 				eventHub.PublishForUser(evt.UserID, "session_updated", map[string]any{
@@ -1145,7 +1146,7 @@ func buildIdleEstimateRequest(modelName, instruction string, toolDecls []*genai.
 	}
 	contents := make([]*genai.Content, 0, len(events))
 	for _, ev := range events {
-		if ev == nil || ev.Partial || ev.Content == nil || mcpclient.IsSnapshot(ev) || usermemory.IsSnapshot(ev) || workspace.IsSnapshot(ev) {
+		if ev == nil || ev.Partial || ev.Content == nil || mcpclient.IsSnapshot(ev) || usermemory.IsSnapshot(ev) || workspace.IsSnapshot(ev) || agentapp.IsSideChatBoundary(ev) {
 			continue
 		}
 		contents = append(contents, ev.Content)
