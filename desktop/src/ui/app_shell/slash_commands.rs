@@ -69,6 +69,7 @@ pub(super) struct SlashContextSnapshot {
     pub(super) plan_mode: bool,
     pub(super) session_loading: bool,
     pub(super) has_active_session: bool,
+    pub(super) allow_side_chat: bool,
     pub(super) can_compact: bool,
     pub(super) is_compacting: bool,
     pub(super) is_running: bool,
@@ -250,30 +251,32 @@ pub(super) fn build_slash_commands(
     }
     order += 1;
 
-    let btw_desc = "新建侧边对话，在不打断主对话的情况下随时提问";
-    if let Some(rank) = match_rank(
-        &q,
-        "btw",
-        btw_desc,
-        &["btw", "side", "sidechat", "侧边", "侧边对话", "侧边会话"],
-    ) {
-        scored.push((
-            rank,
-            order,
-            SlashCommandItem {
-                id: "builtin:btw".to_string(),
-                name: "btw".to_string(),
-                description: btw_desc.to_string(),
-                icon: IconName::MessageSquare,
-                kind: SlashCommandKind::SideChat,
-                disabled: !ctx.has_active_session,
-                disabled_reason: (!ctx.has_active_session)
-                    .then(|| "请先在主会话发送至少一条消息后再新建侧边会话".to_string()),
-                badge: (!ctx.has_active_session).then(|| "需先有主会话".to_string()),
-                badge_accent: false,
-                is_skill: false,
-            },
-        ));
+    if ctx.allow_side_chat {
+        let btw_desc = "新建侧边对话，在不打断主对话的情况下随时提问";
+        if let Some(rank) = match_rank(
+            &q,
+            "btw",
+            btw_desc,
+            &["btw", "side", "sidechat", "侧边", "侧边对话", "侧边会话"],
+        ) {
+            scored.push((
+                rank,
+                order,
+                SlashCommandItem {
+                    id: "builtin:btw".to_string(),
+                    name: "btw".to_string(),
+                    description: btw_desc.to_string(),
+                    icon: IconName::MessageSquare,
+                    kind: SlashCommandKind::SideChat,
+                    disabled: !ctx.has_active_session,
+                    disabled_reason: (!ctx.has_active_session)
+                        .then(|| "请先在主会话发送至少一条消息后再新建侧边会话".to_string()),
+                    badge: (!ctx.has_active_session).then(|| "需先有主会话".to_string()),
+                    badge_accent: false,
+                    is_skill: false,
+                },
+            ));
+        }
     }
     order += 1;
 
@@ -420,29 +423,88 @@ pub(super) fn step_selection_index(
     Some(idx)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SlashTarget {
+    Main,
+    SideChat(String),
+}
+
 impl TukaApp {
-    fn slash_context_snapshot(&self) -> SlashContextSnapshot {
-        let sid = &self.current_vm.session_id;
-        SlashContextSnapshot {
-            plan_mode: self.work.plan_mode,
-            session_loading: self.session_loading,
-            has_active_session: !sid.is_empty(),
-            can_compact: self.can_compact_current_session(),
-            is_compacting: !sid.is_empty() && self.compacting_sessions.contains(sid),
-            is_running: self.current_vm.running
-                || (!sid.is_empty() && self.running_sessions.contains(sid)),
-            coding_model_badge: self.chat_models.coding_badge(),
+    fn slash_context_snapshot(&self, target: &SlashTarget) -> SlashContextSnapshot {
+        match target {
+            SlashTarget::Main => {
+                let sid = &self.current_vm.session_id;
+                SlashContextSnapshot {
+                    plan_mode: self.work.plan_mode,
+                    session_loading: self.session_loading,
+                    has_active_session: !sid.is_empty(),
+                    allow_side_chat: true,
+                    can_compact: self.can_compact_current_session(),
+                    is_compacting: !sid.is_empty() && self.compacting_sessions.contains(sid),
+                    is_running: self.current_vm.running
+                        || (!sid.is_empty() && self.running_sessions.contains(sid)),
+                    coding_model_badge: self.chat_models.coding_badge(),
+                }
+            }
+            SlashTarget::SideChat(key) => {
+                let st = self.right_wb.side_chat_tabs.get(key);
+                let sid = st.and_then(|s| s.session_id.as_deref()).unwrap_or("");
+                SlashContextSnapshot {
+                    plan_mode: st.is_some_and(|s| s.plan_mode),
+                    session_loading: st.is_some_and(|s| s.is_loading() || s.rolling_back()),
+                    has_active_session: !sid.is_empty(),
+                    allow_side_chat: false,
+                    can_compact: self.can_compact_side_chat(key),
+                    is_compacting: st.is_some_and(|s| s.is_compacting())
+                        || (!sid.is_empty() && self.compacting_sessions.contains(sid)),
+                    is_running: st.is_some_and(|s| s.vm.running),
+                    coding_model_badge: self.chat_models.coding_badge(),
+                }
+            }
         }
     }
 
-    fn current_slash_trigger(&self, cx: &App) -> Option<SlashTrigger> {
-        let input = self.composer_input.read(cx);
-        let value = input.value();
-        let range = input.selected_range();
+    fn slash_trigger_for_input(input: &Entity<TextareaState>, cx: &App) -> Option<SlashTrigger> {
+        let state = input.read(cx);
+        let value = state.value();
+        let range = state.selected_range();
         detect_slash_trigger(value.as_ref(), range)
     }
 
-    fn slash_menu_allowed(&self, window: &mut Window, cx: &mut App) -> bool {
+    fn current_slash_trigger(&self, target: &SlashTarget, cx: &App) -> Option<SlashTrigger> {
+        match target {
+            SlashTarget::Main => Self::slash_trigger_for_input(&self.composer_input, cx),
+            SlashTarget::SideChat(key) => self
+                .right_wb
+                .side_chat_tabs
+                .get(key)
+                .and_then(|st| Self::slash_trigger_for_input(&st.composer, cx)),
+        }
+    }
+
+    fn slash_menu_for(&self, target: &SlashTarget) -> Option<&SlashCommandMenu> {
+        match target {
+            SlashTarget::Main => Some(&self.slash_menu),
+            SlashTarget::SideChat(key) => self
+                .right_wb
+                .side_chat_tabs
+                .get(key)
+                .map(|st| &st.slash_menu),
+        }
+    }
+
+    fn slash_menu_for_mut(&mut self, target: &SlashTarget) -> Option<&mut SlashCommandMenu> {
+        match target {
+            SlashTarget::Main => Some(&mut self.slash_menu),
+            SlashTarget::SideChat(key) => self
+                .right_wb
+                .side_chat_tabs
+                .get_mut(key)
+                .map(|st| &mut st.slash_menu),
+        }
+    }
+
+    fn slash_overlay_globals_allowed(&self, window: &mut Window, cx: &mut App) -> bool {
         self.active_page == ActivePage::Chat
             && !self.diff_fullscreen
             && self.image_viewer.is_none()
@@ -452,39 +514,69 @@ impl TukaApp {
             && !self.permission_guide_open
             && !self.work_reader_open()
             && !window.has_active_dialog(cx)
-            && !self
-                .pending_questions
-                .contains_key(&self.current_vm.session_id)
-            && self.composer_input.focus_handle(cx).is_focused(window)
     }
 
-    pub(super) fn active_slash_menu(
+    fn active_slash_target(&self, window: &mut Window, cx: &mut App) -> Option<SlashTarget> {
+        if !self.slash_overlay_globals_allowed(window, cx) {
+            return None;
+        }
+        if !self
+            .pending_questions
+            .contains_key(&self.current_vm.session_id)
+            && self.composer_input.focus_handle(cx).is_focused(window)
+        {
+            return Some(SlashTarget::Main);
+        }
+        if self.right_wb.workbench_open
+            && let Some(key) = self.right_wb.active_side_chat_key()
+            && let Some(st) = self.right_wb.side_chat_tabs.get(&key)
+            && !st.rolling_back()
+            && !self.pending_questions.contains_key(&st.key)
+            && st.composer.focus_handle(cx).is_focused(window)
+        {
+            return Some(SlashTarget::SideChat(key));
+        }
+        None
+    }
+
+    fn active_slash_menu(
         &self,
         window: &mut Window,
         cx: &mut App,
-    ) -> Option<(SlashTrigger, Vec<SlashCommandItem>, usize)> {
-        if !self.slash_menu_allowed(window, cx) {
-            return None;
-        }
-        let trigger = self.current_slash_trigger(cx)?;
-        if self.slash_menu.dismissed_query.as_deref() == Some(trigger.query.as_str()) {
+    ) -> Option<(SlashTarget, SlashTrigger, Vec<SlashCommandItem>, usize)> {
+        let target = self.active_slash_target(window, cx)?;
+        let menu = self.slash_menu_for(&target)?;
+        let trigger = self.current_slash_trigger(&target, cx)?;
+        if menu.dismissed_query.as_deref() == Some(trigger.query.as_str()) {
             return None;
         }
         let items = build_slash_commands(
             &trigger.query,
-            self.slash_context_snapshot(),
+            self.slash_context_snapshot(&target),
             &self.workspace_context.skills,
         );
-        let selected = resolve_selected_index(&items, self.slash_menu.selected_id.as_deref())?;
-        Some((trigger, items, selected))
+        let selected = resolve_selected_index(&items, menu.selected_id.as_deref())?;
+        Some((target, trigger, items, selected))
     }
 
     pub(super) fn slash_menu_is_open(&self, window: &mut Window, cx: &mut App) -> bool {
         self.active_slash_menu(window, cx).is_some()
     }
 
+    pub(super) fn slash_menu_is_open_for_side(
+        &self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        matches!(
+            self.active_slash_menu(window, cx),
+            Some((SlashTarget::SideChat(ref k), _, _, _)) if k == key
+        )
+    }
+
     pub(super) fn on_composer_input_changed(&mut self, cx: &mut Context<Self>) {
-        match self.current_slash_trigger(cx) {
+        match Self::slash_trigger_for_input(&self.composer_input, cx) {
             Some(trigger) => {
                 if self.slash_menu.dismissed_query.as_deref() != Some(trigger.query.as_str()) {
                     self.slash_menu.dismissed_query = None;
@@ -496,15 +588,37 @@ impl TukaApp {
         }
     }
 
+    pub(super) fn on_side_chat_composer_changed(&mut self, key: &str, cx: &mut Context<Self>) {
+        let trigger = self
+            .right_wb
+            .side_chat_tabs
+            .get(key)
+            .and_then(|st| Self::slash_trigger_for_input(&st.composer, cx));
+        if let Some(st) = self.right_wb.side_chat_tabs.get_mut(key) {
+            match trigger {
+                Some(trigger) => {
+                    if st.slash_menu.dismissed_query.as_deref() != Some(trigger.query.as_str()) {
+                        st.slash_menu.dismissed_query = None;
+                    }
+                }
+                None => {
+                    st.slash_menu.reset();
+                }
+            }
+        }
+    }
+
     pub(super) fn dismiss_slash_menu_if_open(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some((trigger, _, _)) = self.active_slash_menu(window, cx) else {
+        let Some((target, trigger, _, _)) = self.active_slash_menu(window, cx) else {
             return false;
         };
-        self.slash_menu.dismissed_query = Some(trigger.query);
+        if let Some(menu) = self.slash_menu_for_mut(&target) {
+            menu.dismissed_query = Some(trigger.query);
+        }
         cx.notify();
         true
     }
@@ -515,12 +629,14 @@ impl TukaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some((_, items, current)) = self.active_slash_menu(window, cx) else {
+        let Some((target, _, items, current)) = self.active_slash_menu(window, cx) else {
             return false;
         };
         if let Some(next) = step_selection_index(&items, Some(current), delta) {
-            self.slash_menu.selected_id = Some(items[next].id.clone());
-            self.slash_menu.scroll.scroll_to_item(next);
+            if let Some(menu) = self.slash_menu_for_mut(&target) {
+                menu.selected_id = Some(items[next].id.clone());
+                menu.scroll.scroll_to_item(next);
+            }
             cx.notify();
         }
         true
@@ -531,18 +647,19 @@ impl TukaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some((trigger, items, selected)) = self.active_slash_menu(window, cx) else {
+        let Some((target, trigger, items, selected)) = self.active_slash_menu(window, cx) else {
             return false;
         };
         let Some(item) = items.get(selected).cloned() else {
             return false;
         };
-        self.execute_slash_command(trigger, item, window, cx);
+        self.execute_slash_command(target, trigger, item, window, cx);
         true
     }
 
     fn execute_slash_command(
         &mut self,
+        target: SlashTarget,
         trigger: SlashTrigger,
         item: SlashCommandItem,
         window: &mut Window,
@@ -552,69 +669,116 @@ impl TukaApp {
             if let Some(reason) = item.disabled_reason {
                 self.set_banner(reason, false, cx);
             }
-            self.slash_menu.dismissed_query = Some(trigger.query);
+            if let Some(menu) = self.slash_menu_for_mut(&target) {
+                menu.dismissed_query = Some(trigger.query);
+            }
             cx.notify();
             return;
         }
-        let current_text = self.composer_input.read(cx).value().to_string();
+        let composer = match &target {
+            SlashTarget::Main => self.composer_input.clone(),
+            SlashTarget::SideChat(key) => {
+                let Some(st) = self.right_wb.side_chat_tabs.get(key) else {
+                    return;
+                };
+                st.composer.clone()
+            }
+        };
+        let current_text = composer.read(cx).value().to_string();
         match item.kind {
             SlashCommandKind::Coding => {
-                let (range, insertion) = coding_edit(&current_text, trigger.range, &mut self.work.plan_mode);
-                self.composer_input.update(cx, |s, cx| {
+                let mut plan_mode = match &target {
+                    SlashTarget::Main => self.work.plan_mode,
+                    SlashTarget::SideChat(key) => self
+                        .right_wb
+                        .side_chat_tabs
+                        .get(key)
+                        .is_some_and(|st| st.plan_mode),
+                };
+                let (range, insertion) = coding_edit(&current_text, trigger.range, &mut plan_mode);
+                match &target {
+                    SlashTarget::Main => self.work.plan_mode = plan_mode,
+                    SlashTarget::SideChat(key) => {
+                        if let Some(st) = self.right_wb.side_chat_tabs.get_mut(key) {
+                            st.plan_mode = plan_mode;
+                        }
+                    }
+                }
+                composer.update(cx, |s, cx| {
                     s.set_selected_range(range, cx);
                     s.replace(insertion, window, cx);
                     let end = s.value().len();
                     s.set_selected_range(end..end, cx);
                 });
-                self.slash_menu.reset();
-                self.composer_input.focus_handle(cx).focus(window, cx);
+                if let Some(menu) = self.slash_menu_for_mut(&target) {
+                    menu.reset();
+                }
+                composer.focus_handle(cx).focus(window, cx);
                 cx.notify();
             }
             SlashCommandKind::Plan => {
                 let replace_range = slash_replace_range(&current_text, trigger.range, true);
-                self.composer_input.update(cx, |s, cx| {
+                composer.update(cx, |s, cx| {
                     s.set_selected_range(replace_range, cx);
                     s.replace("", window, cx);
                     let end = s.value().len();
                     s.set_selected_range(end..end, cx);
                 });
-                self.work.plan_mode = !self.work.plan_mode;
-                self.slash_menu.reset();
-                self.composer_input.focus_handle(cx).focus(window, cx);
+                match &target {
+                    SlashTarget::Main => self.work.plan_mode = !self.work.plan_mode,
+                    SlashTarget::SideChat(key) => {
+                        if let Some(st) = self.right_wb.side_chat_tabs.get_mut(key) {
+                            st.plan_mode = !st.plan_mode;
+                        }
+                    }
+                }
+                if let Some(menu) = self.slash_menu_for_mut(&target) {
+                    menu.reset();
+                }
+                composer.focus_handle(cx).focus(window, cx);
                 cx.notify();
             }
             SlashCommandKind::SideChat => {
                 let replace_range = slash_replace_range(&current_text, trigger.range, true);
-                self.composer_input.update(cx, |s, cx| {
+                composer.update(cx, |s, cx| {
                     s.set_selected_range(replace_range, cx);
                     s.replace("", window, cx);
                     let end = s.value().len();
                     s.set_selected_range(end..end, cx);
                 });
-                self.slash_menu.reset();
+                if let Some(menu) = self.slash_menu_for_mut(&target) {
+                    menu.reset();
+                }
                 self.open_new_side_chat(None, window, cx);
             }
             SlashCommandKind::Compact => {
                 let replace_range = slash_replace_range(&current_text, trigger.range, true);
-                self.composer_input.update(cx, |s, cx| {
+                composer.update(cx, |s, cx| {
                     s.set_selected_range(replace_range, cx);
                     s.replace("", window, cx);
                     let end = s.value().len();
                     s.set_selected_range(end..end, cx);
                 });
-                self.slash_menu.reset();
-                self.trigger_manual_compaction(cx);
-                self.composer_input.focus_handle(cx).focus(window, cx);
+                if let Some(menu) = self.slash_menu_for_mut(&target) {
+                    menu.reset();
+                }
+                match &target {
+                    SlashTarget::Main => self.trigger_manual_compaction(cx),
+                    SlashTarget::SideChat(key) => self.trigger_side_chat_compaction(key.clone(), cx),
+                }
+                composer.focus_handle(cx).focus(window, cx);
             }
             SlashCommandKind::Skill { name, path } => {
                 let replace_range = slash_replace_range(&current_text, trigger.range, false);
                 let insertion = format_skill_insertion(&name, &path);
-                self.composer_input.update(cx, |s, cx| {
+                composer.update(cx, |s, cx| {
                     s.set_selected_range(replace_range, cx);
                     s.replace(insertion, window, cx);
                 });
-                self.slash_menu.reset();
-                self.composer_input.focus_handle(cx).focus(window, cx);
+                if let Some(menu) = self.slash_menu_for_mut(&target) {
+                    menu.reset();
+                }
+                composer.focus_handle(cx).focus(window, cx);
                 cx.notify();
             }
         }
@@ -625,11 +789,14 @@ impl TukaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        let (trigger, items, selected_idx) = self.active_slash_menu(window, cx)?;
-        let bounds = self.slash_menu.composer_bounds.get();
+        let (target, trigger, items, selected_idx) = self.active_slash_menu(window, cx)?;
+        let menu_state = self.slash_menu_for(&target)?;
+        let bounds = menu_state.composer_bounds.get();
         if bounds.size.width <= px(1.) {
             return None;
         }
+        let scroll = menu_state.scroll.clone();
+        let composer_bounds = menu_state.composer_bounds.clone();
 
         let theme = cx.theme();
         let is_dark = self.is_dark;
@@ -655,7 +822,7 @@ impl TukaApp {
             .max_h(max_h)
             .py_1p5()
             .overflow_y_scroll()
-            .track_scroll(&self.slash_menu.scroll);
+            .track_scroll(&scroll);
 
         for (idx, item) in items.iter().enumerate() {
             let is_selected = idx == selected_idx;
@@ -663,6 +830,8 @@ impl TukaApp {
             let trigger_click = trigger.clone();
             let item_click = item.clone();
             let item_id_hover = item.id.clone();
+            let target_hover = target.clone();
+            let target_click = target.clone();
             let show_skill_divider = has_builtin && first_skill_idx == Some(idx);
 
             let icon_color = if disabled {
@@ -713,9 +882,10 @@ impl TukaApp {
                 .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                     if *hovered
                         && !disabled
-                        && this.slash_menu.selected_id.as_deref() != Some(item_id_hover.as_str())
+                        && let Some(menu) = this.slash_menu_for_mut(&target_hover)
+                        && menu.selected_id.as_deref() != Some(item_id_hover.as_str())
                     {
-                        this.slash_menu.selected_id = Some(item_id_hover.clone());
+                        menu.selected_id = Some(item_id_hover.clone());
                         cx.notify();
                     }
                 }))
@@ -724,6 +894,7 @@ impl TukaApp {
                     cx.listener(move |this, _: &MouseDownEvent, window, cx| {
                         cx.stop_propagation();
                         this.execute_slash_command(
+                            target_click.clone(),
                             trigger_click.clone(),
                             item_click.clone(),
                             window,
@@ -781,7 +952,7 @@ impl TukaApp {
         }
 
         let dismiss_query = trigger.query;
-        let composer_bounds = self.slash_menu.composer_bounds.clone();
+        let target_dismiss = target.clone();
         let popup = v_flex()
             .id("slash-command-popup")
             .accessibility_id("tuka.chat.slash-menu")
@@ -798,7 +969,9 @@ impl TukaApp {
             .capture_any_mouse_down(|_, window, _| window.prevent_default())
             .on_mouse_down_out(cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                 if !composer_bounds.get().contains(&event.position) {
-                    this.slash_menu.dismissed_query = Some(dismiss_query.clone());
+                    if let Some(menu) = this.slash_menu_for_mut(&target_dismiss) {
+                        menu.dismissed_query = Some(dismiss_query.clone());
+                    }
                     cx.notify();
                 }
             }))
@@ -807,7 +980,7 @@ impl TukaApp {
                     .relative()
                     .w_full()
                     .child(list)
-                    .vertical_scrollbar(&self.slash_menu.scroll),
+                    .vertical_scrollbar(&scroll),
             );
 
         Some(
@@ -848,6 +1021,7 @@ mod tests {
             plan_mode: false,
             session_loading: false,
             has_active_session: true,
+            allow_side_chat: true,
             can_compact: true,
             is_compacting: false,
             is_running: false,
@@ -973,6 +1147,7 @@ mod tests {
             plan_mode: false,
             session_loading: false,
             has_active_session: false,
+            allow_side_chat: true,
             can_compact: false,
             is_compacting: false,
             is_running: false,
@@ -991,5 +1166,17 @@ mod tests {
         assert_eq!(step_selection_index(&items, Some(0), 1), Some(3));
         // Stepping up from coding (3) lands back on plan (0).
         assert_eq!(step_selection_index(&items, Some(3), -1), Some(0));
+    }
+
+    #[test]
+    fn side_chat_slash_commands_hide_btw_and_keep_plan_compact_coding_and_skills() {
+        let mut ctx = ready_ctx();
+        ctx.allow_side_chat = false;
+        let items = build_slash_commands("", ctx, &sample_skills());
+        let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["plan", "compact", "coding", "codebase-mr", "desktop-app-dev"]
+        );
     }
 }

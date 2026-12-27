@@ -35,6 +35,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/localmedia"
 	tukaruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
+	"github.com/arloor/tuka/daemon/internal/sessionrun"
 	"github.com/arloor/tuka/daemon/internal/telemetry"
 	"github.com/arloor/tuka/daemon/internal/workspace"
 	_ "golang.org/x/image/webp"
@@ -142,6 +143,7 @@ type ModelRuntime struct {
 // credentials are used only by the official SDK and are never added to an ADK
 // session or model request.
 type Config struct {
+	SessionRuns       *sessionrun.Controller
 	LiveAccess        func() (active, allowUnbound bool, groups []string)
 	LiveRuntime       func() RuntimeSnapshot
 	AppID             string
@@ -230,7 +232,8 @@ func (d larkImageDownloader) DownloadImage(ctx context.Context, messageID, fileK
 // Plugin is an optional Feishu transport for the same Runner and durable
 // SessionService used by the product HTTP API.
 type Plugin struct {
-	channel channeltypes.Channel
+	selectionMu sync.Mutex
+	channel     channeltypes.Channel
 	outboundChannel
 	downloader mediaDownloader
 	apiClient  *lark.Client
@@ -613,6 +616,23 @@ func (p *Plugin) handleMessage(eventContext context.Context, message *channeltyp
 	}
 	content := normalizedContent(message)
 	fields := strings.Fields(content)
+	if c := p.cfg.SessionRuns; c != nil && len(fields) > 0 {
+		scope := p.resolveScope(eventContext, message)
+		cmd := strings.ToLower(fields[0])
+		isCommand := false
+		switch cmd {
+		case "/new", "/stop", "/bind", "/unbind", "/whoami", "/help":
+			isCommand = len(fields) == 1
+		case "/menu", "/sessions", "/plan", "/use", "/model", "/memory":
+			isCommand = true
+		}
+		if isCommand {
+			first, e := c.TakeCommand(eventContext, sessionrun.Key{App: p.cfg.AppName, User: scope.userID}, "feishu", p.cfg.AppID, message.MessageID)
+			if e != nil || !first {
+				return e
+			}
+		}
+	}
 	if len(fields) > 0 {
 		switch strings.ToLower(fields[0]) {
 		case "/bind":
@@ -854,6 +874,47 @@ func (p *Plugin) stopCurrentRun(eventContext context.Context, message *channelty
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(eventContext), 30*time.Second)
 	defer cancel()
 	scope := p.resolveScope(ctx, message)
+	if c := p.cfg.SessionRuns; c != nil {
+		cur, err := p.currentSession(ctx, scope)
+		if err != nil {
+			return err
+		}
+		stopped := false
+		if cur != nil {
+			k := sessionrun.Key{App: p.cfg.AppName, User: scope.userID, Session: cur.ID()}
+			in := sessionrun.ChannelInput{Account: p.cfg.AppID, Peer: message.UserID, Chat: message.ChatID, Thread: scope.threadID}
+			var questionID string
+			if p.cfg.Questions != nil && p.cfg.Questions.Store != nil {
+				if q := p.cfg.Questions.PendingForSession(k.User, k.Session); q != nil {
+					questionID = q.RequestID
+				}
+			}
+			if questionID == "" {
+				stopped, err = c.StopChannel(ctx, k, "feishu", in)
+				if err != nil {
+					return err
+				}
+			} else {
+				if q := p.cfg.Questions.PendingForSession(k.User, k.Session); q != nil && q.RequestID == questionID {
+					record, e := p.cfg.Questions.Store.Lookup(ctx, k.User, k.Session, q.RequestID)
+					if e != nil {
+						return e
+					}
+					o := record.Origin
+					if o.Channel == "feishu" && o.Account == in.Account && o.Peer == in.Peer && o.Chat == in.Chat && o.Thread == in.Thread {
+						stopped, err = p.cfg.Questions.CancelQuestion(ctx, k.User, k.Session, q.RequestID)
+						if err != nil {
+							return err
+						}
+					}
+				}
+			}
+		}
+		if !stopped {
+			return p.sendNotice(ctx, message, "当前没有正在执行的回复。")
+		}
+		return p.sendNotice(ctx, message, "已停止当前回复。")
+	}
 	stopped := p.stopRun(scope.userID)
 	if p.cfg.Questions != nil && p.cfg.Questions.Store != nil {
 		if cur, e := p.currentSession(ctx, scope); e == nil && cur != nil {
@@ -883,6 +944,9 @@ func (p *Plugin) stopCurrentRun(eventContext context.Context, message *channelty
 
 func (p *Plugin) startAgentRun(eventContext context.Context, message *channeltypes.NormalizedMessage, content string, imageKeys []string) error {
 	scope := p.resolveScope(eventContext, message)
+	if p.cfg.SessionRuns != nil {
+		return p.enqueue(eventContext, scope, message, content, imageKeys)
+	}
 	// The SDK acknowledges the event before this asynchronously queued handler
 	// runs, and serializes handlers per chat. Detach the Agent run so /stop in
 	// the same chat can be handled before the current reply finishes.
@@ -973,7 +1037,18 @@ func responseCardTargets(message *channeltypes.NormalizedMessage) (cardMessageTa
 }
 
 func (p *Plugin) runAgent(ctx context.Context, scope conversationScope, message *channeltypes.NormalizedMessage, content string, imageParts []*genai.Part, responses *responseCardSet) (runErr error) {
-	current, err := p.currentSession(ctx, scope)
+	var current session.Session
+	var err error
+	queued, isQueued := sessionrun.Current(ctx)
+	if isQueued {
+		var stored *session.GetResponse
+		stored, err = p.cfg.Sessions.Get(ctx, &session.GetRequest{AppName: queued.App, UserID: queued.User, SessionID: queued.Session, NumRecentEvents: 1})
+		if err == nil {
+			current = stored.Session
+		}
+	} else {
+		current, err = p.currentSession(ctx, scope)
+	}
 	if err != nil {
 		return fmt.Errorf("resolve current Feishu session: %w", err)
 	}
@@ -987,8 +1062,10 @@ func (p *Plugin) runAgent(ctx context.Context, scope conversationScope, message 
 	isNew := current == nil || sessioncatalog.IsEmptyChannel(current)
 	modelName := sessionModel(current)
 	p.setRunSession(scope.userID, sessionID, message)
-	if err := p.selectSession(ctx, scope, sessionID); err != nil {
-		return fmt.Errorf("persist current Feishu session: %w", err)
+	if !isQueued {
+		if err := p.selectSession(ctx, scope, sessionID); err != nil {
+			return fmt.Errorf("persist current Feishu session: %w", err)
+		}
 	}
 	live := p.runtime()
 	if modelName == "" {
@@ -1168,7 +1245,7 @@ func (p *Plugin) resolveScope(ctx context.Context, message *channeltypes.Normali
 // RunScheduled creates a product-user session (the web/App X-Tuka-User-ID)
 // and streams the agent result to the bound Feishu private chat. Feishu
 // open_id is only the delivery target; it never becomes the session owner.
-func (p *Plugin) RunScheduled(ctx context.Context, ownerUserID, openID, taskName, sessionTitle, prompt string) (string, error) {
+func (p *Plugin) RunScheduled(ctx context.Context, ownerUserID, openID, taskName, sessionTitle, prompt string, occurrence ...string) (string, error) {
 	if p == nil {
 		return "", fmt.Errorf("feishu channel is not configured")
 	}
@@ -1193,6 +1270,19 @@ func (p *Plugin) RunScheduled(ctx context.Context, ownerUserID, openID, taskName
 	if err != nil {
 		return "", err
 	}
+	if p.slots != nil {
+		select {
+		case p.slots <- struct{}{}:
+			defer func() { <-p.slots }()
+		case <-ctx.Done():
+			return "", ctx.Err()
+		default:
+			if _, queued := sessionrun.Current(ctx); queued {
+				return "", sessionrun.Conflict("session_busy")
+			}
+			return "", fmt.Errorf("当前请求较多，定时任务稍后再试")
+		}
+	}
 	turn, err := tukaruntime.BeginChannelRun(hitl.WithMode(ctx, hitl.ModeNonInteractive), p.cfg.Sessions, p.cfg.AppName, userID, nil)
 	if err != nil {
 		return "", err
@@ -1205,6 +1295,9 @@ func (p *Plugin) RunScheduled(ctx context.Context, ownerUserID, openID, taskName
 		"scheduleName": taskName, "modelProvider": modelName,
 		"createdAt": platform.Now(ctx).UTC().Format(time.RFC3339Nano),
 	}
+	if len(occurrence) > 0 {
+		state["scheduleOccurrence"] = occurrence[0]
+	}
 	if live.WorkspaceDir != "" {
 		state[workspace.RootsKey] = []string{live.WorkspaceDir}
 	}
@@ -1214,21 +1307,12 @@ func (p *Plugin) RunScheduled(ctx context.Context, ownerUserID, openID, taskName
 	if err != nil {
 		return "", fmt.Errorf("create scheduled Feishu session: %w", err)
 	}
-	if p.slots != nil {
-		select {
-		case p.slots <- struct{}{}:
-			defer func() { <-p.slots }()
-		case <-ctx.Done():
-			return sessionID, ctx.Err()
-		default:
-			return sessionID, fmt.Errorf("当前请求较多，定时任务稍后再试")
-		}
-	}
 	var responses *responseCardSet
 	if openID != "" {
 		firstTarget := cardMessageTarget{openID: openID, title: "定时任务 · " + sessionTitle}
 		followupTarget := cardMessageTarget{openID: openID}
-		stream, startErr := p.startResponseCard(ctx, firstTarget)
+		start := p.trackedCards(ctx)
+		stream, startErr := start(ctx, firstTarget)
 		if startErr != nil {
 			return sessionID, startErr
 		}
@@ -1236,7 +1320,7 @@ func (p *Plugin) RunScheduled(ctx context.Context, ownerUserID, openID, taskName
 			current: stream,
 			footer:  "\n\n本条定时任务推送不支持直接续聊。请发送 `/sessions`，手动切换到对应的定时任务会话后再提问。",
 			start: func(ctx context.Context) (responseStream, error) {
-				return p.startResponseCard(ctx, followupTarget)
+				return start(ctx, followupTarget)
 			},
 		}
 	}
@@ -1471,14 +1555,14 @@ func (p *Plugin) createNewSession(eventContext context.Context, message *channel
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(eventContext), 30*time.Second)
 	defer cancel()
 	scope := p.resolveScope(ctx, message)
-	if p.hasActiveRun(scope.userID) {
+	if p.cfg.SessionRuns == nil && p.hasActiveRun(scope.userID) {
 		return p.sendNotice(ctx, message, "当前回复仍在执行，请先发送 /stop 或等待完成后再创建新会话。")
 	}
 	// A repeated /new keeps selecting the existing empty placeholder.
 	current, err := p.currentSession(ctx, scope)
 	if err != nil {
 		p.cfg.Logger.Warn("find reusable empty Feishu session", "message_id", message.MessageID, "error", err)
-	} else if current != nil && sessioncatalog.IsEmptyChannel(current) {
+	} else if current != nil && sessioncatalog.IsEmptyChannel(current) && p.cfg.SessionRuns.ReusablePlaceholder(ctx, sessionrun.Key{App: p.cfg.AppName, User: scope.userID, Session: current.ID()}) {
 		modelName := p.defaultModelForScope(ctx, scope)
 		if err := tukaruntime.SetEmptyChannelModel(ctx, p.cfg.Sessions, current, modelName); err != nil {
 			if errors.Is(err, tukaruntime.ErrSessionBusy) {
@@ -1557,7 +1641,7 @@ func (p *Plugin) useSession(eventContext context.Context, message *channeltypes.
 		return p.sendNotice(ctx, message, "用法：/use <Session ID>")
 	}
 	scope := p.resolveScope(ctx, message)
-	if p.hasActiveRun(scope.userID) {
+	if p.cfg.SessionRuns == nil && p.hasActiveRun(scope.userID) {
 		return p.sendNotice(ctx, message, "当前回复仍在执行，请先发送 /stop 或等待完成后再切换会话。")
 	}
 	return p.selectSessionByID(ctx, message, scope, strings.TrimSpace(args[0]))

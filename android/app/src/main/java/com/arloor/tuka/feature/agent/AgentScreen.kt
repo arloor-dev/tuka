@@ -352,17 +352,32 @@ fun AgentDrawerSheetContent(
     }
 
     deleteTarget?.let { target ->
+        val shared = uiState.capabilities?.features?.sessionRunsV1 == true
+        var preview by remember(target.id, uiState.activeTarget.id) { mutableStateOf<Pair<com.arloor.tuka.core.agent.RunSnapshot, List<com.arloor.tuka.core.agent.SideChatListItem>>?>(null) }
+        var failed by remember(target.id) { mutableStateOf(false) }
+        LaunchedEffect(target.id, uiState.activeTarget.id, shared) {
+            if (shared) runCatching { viewModel.deletionPreview(target.id) }.onSuccess { preview = it }.onFailure { failed = true }
+        }
+        val childPending = preview?.second.orEmpty().sumOf { it.queueDepth }
+        val detail = when {
+            !shared -> ""
+            failed -> "无法读取队列，请重新确认。"
+            preview == null -> "正在核对侧聊和队列…"
+            childPending > 0 -> "请先处理侧聊中的 $childPending 条待发消息。"
+            else -> "同时清除 ${preview?.second?.size} 个侧聊和 ${preview?.first?.queue?.size} 条待发消息。"
+        }
         AlertDialog(
             onDismissRequest = { deleteTarget = null },
             title = { Text("删除这段对话？") },
             text = {
-                Text("「${target.title.ifBlank { EMPTY_SESSION_TITLE }}」及其中的所有消息都将被永久删除，已保存的 Artifact 文件仍保留。")
+                Text("「${target.title.ifBlank { EMPTY_SESSION_TITLE }}」及其中的所有消息都将被永久删除，已保存的 Artifact 文件仍保留。$detail")
             },
             confirmButton = {
                 TextButton(
+                    enabled = !shared || (preview != null && childPending == 0),
                     onClick = {
                         deleteTarget = null
-                        viewModel.deleteSession(target.id)
+                        viewModel.deleteSession(target.id, preview?.first)
                     },
                 ) {
                     Text("删除对话", color = Danger)
@@ -413,6 +428,15 @@ fun AgentScreen(
     onOpenDrawer: () -> Unit = {},
 ) {
     val uiState by viewModel.uiState.collectState()
+    LaunchedEffect(uiState.activeTarget.id, uiState.capabilities?.bootId, uiState.capabilities?.features?.sessionRunsV1) {
+        viewModel.reconcileOperations()
+    }
+    LaunchedEffect(uiState.activeSessionId, uiState.capabilities?.bootId, uiState.running, uiState.queuedMessages.isNotEmpty()) {
+        do {
+            viewModel.refreshRunState()
+            kotlinx.coroutines.delay(5000)
+        } while (uiState.running || uiState.queuedMessages.isNotEmpty())
+    }
     val scope = rememberCoroutineScope()
     var targetManagerOpen by remember { mutableStateOf(false) }
 
@@ -547,11 +571,14 @@ fun AgentScreen(
     ) {
     AgentChatContent(
         uiState = uiState,
+        memory = viewModel.composerMemory,
         onOpenDrawer = onOpenDrawer,
         onOpenTargetManager = { targetManagerOpen = true },
         onRetryConnection = viewModel::retryConnection,
         onNewChat = viewModel::startNewConversation,
         onConsumePendingPrompt = viewModel::consumePendingComposerPrompt,
+        sideAction = viewModel::sideAction,
+        queueAction = { action, id -> viewModel.queueAction(action, id) },
         onSend = viewModel::send,
         onStop = viewModel::stopGeneration,
         codingSession = viewModel::codingSession,
@@ -1266,20 +1293,26 @@ internal fun AgentChatContent(
     onCancelQueuedMessageEdit: (String) -> Unit,
     onUpdateQueuedMessage: (String, String) -> Unit,
     onDeleteQueuedMessage: (String) -> Unit,
+    sideAction: (String, String, String) -> Unit = { _, _, _ -> },
+    queueAction: (String, String?) -> Unit = { _, _ -> },
+    memory: ComposerMemory? = null,
 ) {
+    val composer = memory ?: remember(uiState.activeTarget.id) { ComposerMemory() }
     val listState = rememberLazyListState()
-    val conversationScrollPositions = remember { mutableMapOf<String, ConversationScrollPosition>() }
+    val conversationScrollPositions = composer.scroll
     val isListDragged by listState.interactionSource.collectIsDraggedAsState()
     val markdownRenderer = rememberMarkdownRenderer()
     val keyboardController = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
     val context = LocalContext.current
-    val conversationKey = uiState.activeSessionId ?: DRAFT_SCROLL_KEY
-    val inputState = rememberTextFieldState()
+    val conversationKey = uiState.activeSessionId ?: uiState.sideParent?.let { "side-draft:$it" } ?: DRAFT_SCROLL_KEY
+    val draftStates = composer.drafts
+    val inputState = draftStates.getOrPut(conversationKey) { androidx.compose.foundation.text.input.TextFieldState() }
     val input = inputState.text
     val composerFocus = remember { FocusRequester() }
     val chatScope = rememberCoroutineScope()
-    var planMode by remember(uiState.activeTarget.id, uiState.conversationEpoch) { mutableStateOf(false) }
+    val planModes = composer.plan
+    var planMode by planModes.getOrPut(conversationKey) { mutableStateOf(false) }
     LaunchedEffect(uiState.pendingComposerPrompt) {
         val draft = uiState.pendingComposerPrompt ?: return@LaunchedEffect
         inputState.setTextAndPlaceCursorAtEnd(draft.text)
@@ -2084,9 +2117,14 @@ internal fun AgentChatContent(
 		uiState.imageUploadError?.let { error ->
 			Text(error, style = MaterialTheme.typography.labelSmall, color = Danger, modifier = Modifier.padding(horizontal = PageHorizontalPadding))
 		}
+        if (uiState.capabilities?.features?.sideChatsV1 == true || uiState.runSnapshot != null || uiState.uncreatedSessions.isNotEmpty()) {
+            SessionControls(uiState, sideAction, queueAction)
+        }
         if (uiState.queuedMessages.isNotEmpty()) {
             QueuedMessagesPanel(
                 queuedMessages = uiState.queuedMessages,
+                shared = uiState.capabilities?.features?.sessionRunsV1 == true,
+                onImport = { queueAction("import", it) },
                 onEdit = { queuedMessage ->
                     onBeginQueuedMessageEdit(queuedMessage.localId)
                     editingQueuedMessage = queuedMessage
@@ -2340,6 +2378,22 @@ internal fun AgentChatContent(
         }
         }
 
+    uiState.conflictingEdit?.let { draft ->
+        AlertDialog(
+            onDismissRequest = {},
+            title = { Text("队列编辑未确认") },
+            text = { Text("远端状态可能已变化。可将修改追加到当前草稿，不会自动发送。\n$draft", maxLines = 8) },
+            confirmButton = {
+                TextButton({
+                    inputState.setTextAndPlaceCursorAtEnd(listOf(inputState.text.toString(), draft).filter { it.isNotEmpty() }.joinToString("\n"))
+                    queueAction("dismiss_conflict", null)
+                }) { Text("另存草稿") }
+            },
+            dismissButton = {
+                TextButton({ queueAction("dismiss_conflict", null) }) { Text("重新加载远端版本") }
+            },
+        )
+    }
     editingQueuedMessage?.let { queuedMessage ->
         val canSave = queuedMessageDraft.isNotBlank() ||
             queuedMessage.images.isNotEmpty() || queuedMessage.files.isNotEmpty()
@@ -2437,6 +2491,8 @@ internal fun AgentChatContent(
 @Composable
 private fun QueuedMessagesPanel(
     queuedMessages: List<QueuedAgentMessage>,
+    shared: Boolean,
+    onImport: (String) -> Unit,
     onEdit: (QueuedAgentMessage) -> Unit,
     onDelete: (String) -> Unit,
 ) {
@@ -2460,7 +2516,11 @@ private fun QueuedMessagesPanel(
                 color = Primary,
             )
             Text(
-                text = "当前回答完成后依次发送",
+                text = when {
+                    queuedMessages.any { it.importOperation != null } -> "旧版本地待发需逐条导入"
+                    shared -> "由当前目标管理"
+                    else -> "当前回答完成后依次发送"
+                },
                 style = MaterialTheme.typography.labelSmall,
                 color = TextSubtle,
             )
@@ -2474,7 +2534,7 @@ private fun QueuedMessagesPanel(
             queuedMessages.forEachIndexed { index, queuedMessage ->
                 val attachmentCount = queuedMessage.images.size + queuedMessage.files.size
                 Row(
-                    modifier = Modifier
+                    modifier = Modifier.testTag("agent.queue.${queuedMessage.localId}.row")
                         .fillMaxWidth()
                         .padding(top = SpacingXs),
                     verticalAlignment = Alignment.CenterVertically,
@@ -2509,9 +2569,16 @@ private fun QueuedMessagesPanel(
                             )
                         }
                     }
-                    IconButton(
+                    if (shared && !queuedMessage.sharedItem) {
+                        TextButton(
+                            onClick = { onImport(queuedMessage.localId) },
+                            enabled = queuedMessage.importOperation != null,
+                            modifier = Modifier.testTag("agent.queue.${queuedMessage.localId}.import"),
+                        ) { Text("导入并排队") }
+                    } else IconButton(
                         onClick = { onEdit(queuedMessage) },
-                        modifier = Modifier.size(30.dp),
+                        enabled = !queuedMessage.isEditing,
+                        modifier = Modifier.testTag("agent.queue.${queuedMessage.localId}.edit").size(30.dp),
                     ) {
                         Icon(
                             Icons.Default.Edit,
@@ -2522,7 +2589,8 @@ private fun QueuedMessagesPanel(
                     }
                     IconButton(
                         onClick = { onDelete(queuedMessage.localId) },
-                        modifier = Modifier.size(30.dp),
+                        enabled = !queuedMessage.isEditing,
+                        modifier = Modifier.testTag("agent.queue.${queuedMessage.localId}.remove").size(30.dp),
                     ) {
                         Icon(
                             Icons.Default.Delete,
@@ -3344,7 +3412,16 @@ private fun AgentProjectSelector(
     }
 }
 
-private data class ConversationScrollPosition(
+// Activity recreation keeps editable text, Plan and scroll anchors in the
+// target-scoped ViewModel, not in a Bundle or persisted operation receipt.
+internal class ComposerMemory {
+    val drafts = mutableMapOf<String, androidx.compose.foundation.text.input.TextFieldState>()
+    val plan = mutableMapOf<String, androidx.compose.runtime.MutableState<Boolean>>()
+    val scroll = mutableMapOf<String, ConversationScrollPosition>()
+    fun clear() { drafts.clear(); plan.clear(); scroll.clear() }
+}
+
+internal data class ConversationScrollPosition(
     val key: String?,
     val eventIndex: Int,
     val offset: Int,

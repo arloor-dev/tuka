@@ -1,5 +1,7 @@
 package com.arloor.tuka.feature.agent
 
+import com.arloor.tuka.core.agent.RunSnapshot
+import com.arloor.tuka.core.agent.SideChatListItem
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.arloor.tuka.core.agent.AGENT_MODEL_DEEPSEEK
@@ -82,6 +84,11 @@ const val EMPTY_SESSION_TITLE = "新对话"
 typealias TukaConnectionState = CoreTukaConnectionState
 
 data class AgentUiState(
+    val runSnapshot: RunSnapshot? = null,
+    val uncreatedSessions: List<RunSnapshot> = emptyList(),
+    val conflictingEdit: String? = null,
+    val sideParent: String? = null,
+    val sides: List<SideChatListItem> = emptyList(),
     val activeTarget: TukaTarget = unconfiguredTukaTarget(),
     val targets: List<TukaTarget> = emptyList(),
     val targetHealthById: Map<String, TukaTargetHealth> = emptyMap(),
@@ -270,6 +277,9 @@ data class QueuedAgentMessage(
     val chatModel: AgentChatModel? = null,
     val resetChatModel: Boolean = false,
     val isEditing: Boolean = false,
+    val sharedItem: Boolean = false,
+    val importOperation: String? = null,
+    val importIssued: Long = 0,
 )
 
 /** 按稳定 key 隔离各会话的实时 View State；新会话收到服务端 ID 后可原子迁移。 */
@@ -342,6 +352,12 @@ class AgentViewModel(
             targets = targetStore.state.value.targets,
         ),
     )
+    internal val composerMemory = ComposerMemory()
+    private val shared = SessionRunState()
+    private val editLeases = mutableMapOf<String, String>()
+    private val submitting = mutableMapOf<String, String>()
+    private var forkId: String? = null
+    private val draftAttachments = mutableMapOf<String, Pair<List<PendingAgentImage>, List<PendingAgentFile>>>()
     private val automaticSessions = mutableSetOf<String>()
     internal data class InlineShellSignal(
         val sessionId: String,
@@ -635,6 +651,8 @@ class AgentViewModel(
         runCatching { agentRepository.testTarget(baseUrl, token) }
 
     private fun resetForTargetSwitch() {
+        composerMemory.clear()
+        shared.clear(); submitting.clear(); editLeases.clear(); draftAttachments.clear(); forkId = null
         automaticSessions.clear()
         sessionStreams.values.toSet().forEach {
             it.suppressRecovery = true
@@ -725,7 +743,8 @@ class AgentViewModel(
                 connectionState = initialConnectionState,
                 connectionMessage = initialMessage,
                 connectionReconnecting = false,
-                capabilities = null,
+                capabilities = null, runSnapshot = null, sideParent = null, sides = emptyList(),
+                uncreatedSessions = emptyList(), conflictingEdit = null,
                 projects = emptyList(),
                 selectedProjectId = cachedProjectId,
                 selectedProjectName = cachedProjectName,
@@ -894,7 +913,18 @@ class AgentViewModel(
             TukaConnectionState.ONLINE -> {
                 healthRecoveryJob?.cancel()
                 healthRecoveryJob = null
-                val wasOffline = _uiState.value.connectionState != TukaConnectionState.ONLINE
+                val previous = _uiState.value.capabilities
+                val changedBoot = previous != null && health.capabilities != null &&
+                    (previous.bootId != health.capabilities.bootId || previous.instanceId != health.capabilities.instanceId)
+                if (changedBoot) {
+                    syncJobs.values.toList().forEach { it.cancel() }
+                    syncJobs.clear()
+                    if (previous?.instanceId != health.capabilities?.instanceId) composerMemory.clear()
+                    shared.clear()
+                    editLeases.clear()
+                    _uiState.update { it.copy(runSnapshot = null, queuedMessages = emptyList(), uncreatedSessions = emptyList()) }
+                }
+                val wasOffline = changedBoot || _uiState.value.connectionState != TukaConnectionState.ONLINE
                 _uiState.update {
                     it.copy(
                         connectionState = TukaConnectionState.ONLINE,
@@ -916,6 +946,7 @@ class AgentViewModel(
                     loadSessions(quiet = false, retryAttempt = 0)
                 }
                 if (wasOffline) {
+                    refreshRunState(); reconcileOperations()
                     refreshPendingQuestions()
                 }
                 if (globalEventsJob?.isActive != true) {
@@ -1170,7 +1201,7 @@ class AgentViewModel(
                             asyncUpdates.update { it + 1 }
                             asyncOutput.tryEmit(null)
                             inlineShellOutput.tryEmit(null)
-                            if (reconnecting) loadSessions(quiet = true)
+                            if (reconnecting) { loadSessions(quiet = true); refreshRunState(); reconcileOperations() }
                             codingDeltas.emit(null)
                             startSubagentSync()
                             refreshPendingQuestions()
@@ -1180,6 +1211,9 @@ class AgentViewModel(
                         backoffMs = 2_000L
                         val payloadObj = evt.payload as? JsonObject
                         when (evt.type) {
+                            "session_run_changed" -> payloadObj?.get("sessionId")?.jsonPrimitive?.contentOrNull?.let { sid ->
+                                if (_uiState.value.activeSessionId == sid) refreshRunState()
+                            }
                             "user_question_requested" -> {
                                 val questionElem = payloadObj?.get("question") ?: return@collect
                                 val question = runCatching {
@@ -1381,6 +1415,12 @@ class AgentViewModel(
                             }
                             "run_started", "run_finished" -> {
                                 val sid = payloadObj?.get("sessionId")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                                if (_uiState.value.capabilities?.features?.sessionRunsV1 == true &&
+                                    !payloadObj?.get("runId")?.jsonPrimitive?.contentOrNull.isNullOrEmpty()) {
+                                    if (_uiState.value.activeSessionId == sid) refreshRunState()
+                                    loadSessions(quiet = true)
+                                    return@collect
+                                }
                                 val started = evt.type == "run_started"
                                 if (started && payloadObj?.get("source")?.jsonPrimitive?.contentOrNull == "async_task") {
                                     automaticSessions.add(sid)
@@ -1997,6 +2037,8 @@ class AgentViewModel(
         _uiState.update {
             it.copy(
                 activeSessionId = sessionId,
+                runSnapshot = shared[sessionId], sideParent = shared[sessionId]?.parentSessionId, sides = emptyList(),
+                conflictingEdit = null,
                 compacting = view.compacting,
                 canCompact = view.canCompact,
                 pendingComposerPrompt = null,
@@ -2028,6 +2070,7 @@ class AgentViewModel(
 
     /** 回到新对话：只切换视图，其他会话的 SSE 继续在后台接收。 */
     fun startNewConversation() {
+        forkId = null
         discardPendingAttachments()
         detailJob?.cancel()
         detailJob = null
@@ -2254,6 +2297,213 @@ class AgentViewModel(
         _uiState.update { it.copy(pendingFiles = emptyList(), imageUploadError = null) }
     }
 
+    fun refreshRunState() {
+        val ui = _uiState.value
+        if (ui.capabilities?.features?.sessionRunsV1 != true) return
+        val sid = ui.activeSessionId ?: return
+        val target = ui.activeTarget
+        val signature = lastTargetSignature
+        viewModelScope.launch {
+            val snap = runCatching { agentRepository.runState(target, sid) }.getOrNull() ?: return@launch
+            if (signature != lastTargetSignature || _uiState.value.activeSessionId != sid) return@launch
+            val caps = _uiState.value.capabilities ?: return@launch
+            val old = shared[sid]
+            if (!shared.apply(snap, caps.instanceId, caps.bootId)) return@launch
+            _uiState.update { it.withRemoteRun(sid, snap.active != null).copy(runSnapshot = snap, sideParent = snap.parentSessionId) }
+            val key = sessionKey(sid)
+            updateConversation(key) { view -> view.copy(
+                compacting = snap.active?.kind == "manual_compaction",
+                running = snap.active != null, backgroundSyncing = snap.active != null,
+                queuedMessages = view.queuedMessages.parkLegacy() + snap.queue.map { item ->
+                    val input = item.input
+                    QueuedAgentMessage(item.itemId, input?.message ?: "需核对已提交消息", input?.mode,
+                        input?.images.orEmpty().map { PendingAgentImage(it.url, it.name, it.mimeType, it.url, 0, uri = it.url) },
+                        input?.files.orEmpty().map { PendingAgentFile(it.url, it.name, it.mimeType, it.url, 0, uri = it.url) },
+                        ui.selectedModel, input?.chatModel, isEditing = item.state == "editing", sharedItem = true)
+                }) }
+            if (old?.active?.runId != snap.active?.runId || old?.historyEpoch != snap.historyEpoch) stopSessionSync(key)
+            if (snap.active != null && !ui.conversationLoading) startSessionSync(sid, pollImmediately = true)
+            else if (snap.active == null && old != null && old.revision != snap.revision && !ui.conversationLoading) refreshIdleUpdatedSession(sid)
+        }
+    }
+
+    private var recoveryGeneration = 0L
+
+    fun reconcileOperations() {
+        val ui = _uiState.value
+        val caps = ui.capabilities ?: return
+        if (!caps.features.sessionRunsV1) return
+        val scope = ui.activeTarget.id + ":" + caps.instanceId
+        val generation = ++recoveryGeneration
+        viewModelScope.launch {
+            val rows = runCatching { agentRepository.pendingSessions(ui.activeTarget) }.getOrNull() ?: return@launch
+            if (generation == recoveryGeneration && rows.all { it.instanceId == caps.instanceId && it.bootId == caps.bootId }) {
+                _uiState.update {
+                    if (it.activeTarget == ui.activeTarget && it.capabilities == caps) it.copy(uncreatedSessions = rows) else it
+                }
+            }
+        }
+        viewModelScope.launch {
+            for (id in appPreferences.pendingOperations(scope)) {
+                val result = runCatching { agentRepository.lookupOperation(ui.activeTarget, id) }.getOrNull() ?: continue
+                if (!result.sessionReady && result.state !in setOf("cancelled", "deleted", "rolled_back")) continue
+                appPreferences.trackOperation(scope, id, false)
+                if (_uiState.value.activeTarget == ui.activeTarget && result.sessionReady) loadSessions(quiet = true)
+            }
+        }
+    }
+
+    fun queueAction(action: String, id: String? = null, text: String? = null) {
+        val ui = _uiState.value
+        if (action == "dismiss_conflict") {
+            _uiState.update { it.copy(conflictingEdit = null) }
+            refreshRunState()
+            return
+        }
+        val legacy = ui.queuedMessages.firstOrNull { it.localId == id && !it.sharedItem }
+        if (legacy != null && action in setOf("import", "remove")) {
+            val key = activeConversationKey
+            if (action == "remove") {
+                updateConversation(key) { view -> view.copy(queuedMessages = view.queuedMessages.filterNot { it.localId == id }) }
+                return
+            }
+            val op = legacy.importOperation ?: return
+            val snap = ui.runSnapshot ?: return
+            if (key in submitting || ui.capabilities?.features?.sessionRunsV1 != true) return
+            submitting[key] = op
+            val signature = lastTargetSignature
+            viewModelScope.launch {
+                try {
+                    val scope = ui.activeTarget.id + ":" + ui.capabilities.instanceId
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        targetStore.flushForSubmission()
+                        appPreferences.trackOperation(scope, op, true)
+                    }
+                    if (signature != lastTargetSignature) return@launch
+                    agentRepository.submitRun(ui.activeTarget, snap.sessionId, op, snap.historyEpoch,
+                        legacy.text, legacy.mode, null, legacy.chatModel, legacy.resetChatModel, null,
+                        legacy.images.map { AgentImageInput(it.name, it.mimeType, it.uri.ifBlank { it.url }) },
+                        legacy.files.map { AgentFileInput(it.name, it.mimeType, it.uri.ifBlank { it.url }) },
+                        issuedAt = legacy.importIssued)
+                    appPreferences.trackOperation(scope, op, false)
+                    if (signature != lastTargetSignature) return@launch
+                    updateConversation(key) { view -> view.copy(queuedMessages = view.queuedMessages.filterNot { it.localId == id }) }
+                    if (activeConversationKey == key) refreshRunState()
+                } catch (err: Exception) {
+                    if (signature == lastTargetSignature) updateConversation(key) { it.copy(streamError = "导入未确认，原消息已保留：${err.message}") }
+                } finally { submitting.remove(key, op) }
+            }
+            return
+        }
+        val pending = ui.uncreatedSessions.firstOrNull { id != null && it.queue.firstOrNull()?.itemId == id }
+        val snap = pending ?: ui.runSnapshot ?: return
+        val signature = lastTargetSignature
+        if (id != null && action == "begin_edit") editLeases[id] = UUID.randomUUID().toString()
+        val editId = editLeases[id]
+        viewModelScope.launch {
+            val result = runCatching { agentRepository.runAction(ui.activeTarget, snap, action, id, text, editId) }
+            if (id != null && editLeases[id] == editId && result.isSuccess && action in listOf("save_edit", "abort_edit", "remove")) editLeases.remove(id)
+            if (signature != lastTargetSignature) return@launch
+            if (pending != null) reconcileOperations()
+            if (ui.activeSessionId != _uiState.value.activeSessionId) return@launch
+            result.onFailure { err -> _uiState.update { it.copy(streamError = err.message, conflictingEdit = text ?: it.conflictingEdit) } }
+            refreshRunState()
+        }
+    }
+
+    fun sideAction(action: String, id: String, title: String = "") {
+        val ui = _uiState.value
+        val signature = lastTargetSignature
+        if (action == "open" || action == "new" || action == "back") {
+            ui.activeSessionId?.let { draftAttachments[it] = ui.pendingImages to ui.pendingFiles }
+            if (action == "new") {
+                if (!ui.canCreateSideChat || ui.activeSessionId != id) return
+                startNewConversation(); forkId = UUID.randomUUID().toString()
+                _uiState.update { it.copy(sideParent = id) }
+            } else {
+                selectSession(id)
+                val draft = draftAttachments.remove(id)
+                _uiState.update { it.copy(sideParent = if (action == "open") ui.activeSessionId else null,
+                    pendingImages = draft?.first.orEmpty(), pendingFiles = draft?.second.orEmpty()) }
+            }
+            return
+        }
+        val parent = ui.activeSessionId ?: return
+        viewModelScope.launch {
+            runCatching {
+                when (action) {
+                    "rename" -> agentRepository.renameSession(id, title, ui.activeTarget)
+                    "delete" -> {
+                        val item = ui.sides.first { it.id == id }
+                        val snap = agentRepository.runState(ui.activeTarget, id)
+                        check(snap.revision == item.revision && snap.historyEpoch == item.historyEpoch && snap.queue.size == item.queueDepth) { "侧聊队列已变化，请重新确认" }
+                        agentRepository.deleteSession(id, ui.activeTarget, snap)
+                    }
+                }
+                agentRepository.sideChats(ui.activeTarget, parent)
+            }.onSuccess { list -> if (signature == lastTargetSignature && _uiState.value.activeSessionId == parent) _uiState.update { it.copy(sides = list) } }
+                .onFailure { err -> if (signature == lastTargetSignature) _uiState.update { it.copy(streamError = err.message) } }
+        }
+    }
+
+    private fun submitShared(key: String, ui: AgentUiState, message: String, mode: String?): Boolean {
+        if (key in submitting) return false
+        val op = UUID.randomUUID().toString()
+        val target = ui.activeTarget
+        val signature = lastTargetSignature
+        val scope = target.id + ":" + ui.capabilities?.instanceId.orEmpty()
+        val fork = forkId
+        submitting[key] = op
+        _uiState.update { it.copy(pendingImages = emptyList(), pendingFiles = emptyList()) }
+        viewModelScope.launch {
+            try {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    targetStore.flushForSubmission()
+                    appPreferences.trackOperation(scope, op, true)
+                }
+                if (signature != lastTargetSignature) return@launch
+                val sid = ui.activeSessionId ?: ui.sideParent?.let { parent ->
+                    agentRepository.fork(target, parent, shared[parent]?.historyEpoch ?: agentRepository.runState(target, parent).historyEpoch, requireNotNull(fork)).id
+                }
+                val epoch = if (sid == null) 0L else shared[sid]?.historyEpoch ?: agentRepository.runState(target, sid).historyEpoch
+                val reply = agentRepository.submitRun(target, sid, op, epoch, message, mode, ui.selectedModel.takeIf { sid == null },
+                    ui.sessionChatModel, ui.chatModelResetPending, ui.selectedProjectId.takeIf { sid == null },
+                    ui.pendingImages.map { AgentImageInput(it.name, it.mimeType, it.uri.ifBlank { it.url }) },
+                    ui.pendingFiles.map { AgentFileInput(it.name, it.mimeType, it.uri.ifBlank { it.url }) })
+                if (reply.state == "cancelled" || ui.activeSessionId != null) appPreferences.trackOperation(scope, op, false)
+                if (signature != lastTargetSignature || activeConversationKey != key || reply.state == "cancelled") return@launch
+                if (ui.activeSessionId == null) {
+                    if (sid == null) {
+                        var receipt = reply
+                        while (!receipt.sessionReady && receipt.state in setOf("preparing", "queued", "claimed", "accepted", "executing")) {
+                            if (signature != lastTargetSignature || activeConversationKey != key) return@launch
+                            delay(500)
+                            receipt = agentRepository.lookupOperation(target, op)
+                        }
+                        if (!receipt.sessionReady) {
+                            reconcileOperations()
+                            if (receipt.state == "cancelled") appPreferences.trackOperation(scope, op, false)
+                            if (signature == lastTargetSignature && activeConversationKey == key) {
+                                _uiState.update { it.copy(streamError = "新会话未就绪：${receipt.state}，未自动重发") }
+                            }
+                            return@launch
+                        }
+                    }
+                    if (signature != lastTargetSignature || activeConversationKey != key) return@launch
+                    appPreferences.trackOperation(scope, op, false)
+                    selectSession(reply.sessionId); loadSessions(quiet = true)
+                }
+                refreshRunState()
+            } catch (err: Exception) {
+                if (err is ApiException && err.statusCode != null && err.statusCode in 400..499) appPreferences.trackOperation(scope, op, false)
+                if (signature == lastTargetSignature && activeConversationKey == key) _uiState.update { it.copy(
+                    streamError = "提交未确认，请先核对会话：${err.message}", pendingComposerPrompt = ComposerDraft(message, mode),
+                    pendingImages = ui.pendingImages, pendingFiles = ui.pendingFiles) }
+            } finally { submitting.remove(key, op) }
+        }
+        return true
+    }
+
     fun send(rawText: String, mode: String? = null): Boolean {
         if (rollbackInProgress) return false
         val message = rawText.trim()
@@ -2277,6 +2527,9 @@ class AgentViewModel(
         if (files.isNotEmpty() && !state.supportsFiles(selectedModel)) {
             _uiState.update { it.copy(imageUploadError = "当前模型仅支持上传图片。") }
             return false
+        }
+        if (state.capabilities?.features?.sessionRunsV1 == true) {
+            return submitShared(key, state, message, mode)
         }
         val queuedMessage = QueuedAgentMessage(
             localId = "queue-${++localEventSeq}",
@@ -2306,6 +2559,7 @@ class AgentViewModel(
     }
 
     fun beginQueuedMessageEdit(localId: String) {
+        if (_uiState.value.capabilities?.features?.sessionRunsV1 == true) return queueAction("begin_edit", localId)
         val key = conversationStore.keyForQueuedMessage(localId) ?: return
         updateConversation(key) { view ->
             view.copy(
@@ -2317,6 +2571,7 @@ class AgentViewModel(
     }
 
     fun cancelQueuedMessageEdit(localId: String) {
+        if (_uiState.value.capabilities?.features?.sessionRunsV1 == true) return queueAction("abort_edit", localId)
         val key = conversationStore.keyForQueuedMessage(localId) ?: return
         updateConversation(key) { view ->
             view.copy(
@@ -2329,6 +2584,7 @@ class AgentViewModel(
     }
 
     fun updateQueuedMessage(localId: String, rawText: String) {
+        if (_uiState.value.capabilities?.features?.sessionRunsV1 == true) return queueAction("save_edit", localId, rawText)
         val key = conversationStore.keyForQueuedMessage(localId) ?: return
         val queuedMessage = conversationStore.get(key).queuedMessages
             .firstOrNull { it.localId == localId } ?: return
@@ -2349,6 +2605,7 @@ class AgentViewModel(
     }
 
     fun deleteQueuedMessage(localId: String) {
+        if (_uiState.value.capabilities?.features?.sessionRunsV1 == true) return queueAction("remove", localId)
         val key = conversationStore.keyForQueuedMessage(localId) ?: return
         updateConversation(key) { view ->
             view.copy(
@@ -2667,11 +2924,12 @@ class AgentViewModel(
     }
 
     private fun drainQueuedMessage(key: String) {
+        if (_uiState.value.capabilities?.features?.sessionRunsV1 == true) return
         if (rollbackSessionId != null && sessionIdFromKey(key) == rollbackSessionId) return
         val view = conversationStore.get(key)
         if (view.pendingQuestion != null || view.compacting || view.running || sessionStreams.containsKey(key) || syncJobs[key]?.isActive == true) return
         val next = view.queuedMessages.firstOrNull() ?: return
-        if (next.isEditing) return
+        if (next.isEditing || next.sharedItem || next.importOperation != null) return
         updateConversation(key) { it.copy(queuedMessages = it.queuedMessages.drop(1)) }
         startMessage(key, next)
     }
@@ -2680,6 +2938,17 @@ class AgentViewModel(
      * 停止生成：先显式取消服务端 run，再中断流、丢弃 partial 事件，稍后与服务端对齐。
      */
     fun stopGeneration() {
+        val ui = _uiState.value
+        if (ui.capabilities?.features?.sessionRunsV1 == true) {
+            if (ui.pendingQuestion != null) {
+                if (ui.runSnapshot?.questionId == ui.pendingQuestion.requestId) queueAction("cancel_question") else refreshRunState()
+                return
+            }
+            val op = submitting[activeConversationKey]
+            if (ui.runSnapshot?.active != null) queueAction("stop")
+            else if (op != null) viewModelScope.launch { runCatching { agentRepository.cancelOperation(ui.activeTarget, op) }; refreshRunState() }
+            return
+        }
         val key = activeConversationKey
         val sessionId = sessionIdFromKey(key)
         val stream = sessionStreams[key]
@@ -2715,6 +2984,7 @@ class AgentViewModel(
     /** 回前台时对齐服务端与挂起提问，并启动在线态前台健康心跳。 */
     fun onForeground() {
         isForeground = true
+        refreshRunState()
         startSubagentSync()
         onAppResumed()
         if (!hasTargetConfigured()) return
@@ -2771,7 +3041,7 @@ class AgentViewModel(
         if (sessionStreams.containsKey(key) || syncJobs[key]?.isActive == true) return
         updateConversation(key) { it.copy(compacting = true, streamError = null) }
         val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
-            val result = runCatching { agentRepository.compactSession(sessionId, state.activeTarget) }
+            val result = runCatching { agentRepository.compactSession(sessionId, state.activeTarget, state.runSnapshot) }
             if (!isActive || lastTargetSignature != expectedSig) return@launch
             compactJobs.remove(key)
             val view = updateConversation(key) {
@@ -2812,7 +3082,6 @@ class AgentViewModel(
         oldStream?.job?.cancel()
         updateConversation(key) {
             it.copy(
-                queuedMessages = emptyList(),
                 running = false,
                 backgroundSyncing = false,
                 earlyToolResults = emptyList(),
@@ -2822,7 +3091,7 @@ class AgentViewModel(
         viewModelScope.launch {
             val result = runCatching {
                 oldStream?.job?.join()
-                val detail = agentRepository.rollbackSession(sessionId, event.id ?: error("消息尚未保存"))
+                val detail = agentRepository.rollbackSession(sessionId, event.id ?: error("消息尚未保存"), state.runSnapshot)
                 updateConversation(sessionKey(sessionId)) { it.copy(queuedMessages = emptyList()) }
                 applySessionDetail(sessionId, detail, clearErrorOnSuccess = true)
                 if (_uiState.value.activeSessionId == sessionId) {
@@ -2912,10 +3181,19 @@ class AgentViewModel(
         }
     }
 
-    fun deleteSession(sessionId: String) {
+    internal suspend fun deletionPreview(sessionId: String): Pair<RunSnapshot, List<SideChatListItem>> {
+        val target = _uiState.value.activeTarget
+        return agentRepository.runState(target, sessionId) to agentRepository.sideChats(target, sessionId)
+    }
+
+    fun deleteSession(sessionId: String, snapshot: RunSnapshot? = null) {
+        val ui = _uiState.value
+        if (ui.capabilities?.features?.sessionRunsV1 == true && snapshot == null) return
+        val signature = lastTargetSignature
         viewModelScope.launch {
-            runCatching { agentRepository.deleteSession(sessionId) }
+            runCatching { agentRepository.deleteSession(sessionId, ui.activeTarget, snapshot) }
                 .onSuccess {
+                    if (signature != lastTargetSignature) return@onSuccess
                     _uiState.update { state ->
                         state.copy(
                             sidebarError = null,
@@ -3002,6 +3280,9 @@ class AgentViewModel(
         drainQueue: Boolean = true,
     ) {
         val key = sessionKey(sessionId)
+        if (_uiState.value.activeSessionId == sessionId) {
+            _uiState.update { it.copy(sideParent = detail.sideChat?.parentSessionId) }; refreshRunState()
+        }
         updateConversation(key) { view ->
             view.copy(
                 events = normalizePersistedEvents(detail.events),
@@ -3149,12 +3430,19 @@ class AgentViewModel(
                     }
                 }
                 var lastBatchError: String? = null
+                val boundTarget = _uiState.value.activeTarget
+                val sharedMode = _uiState.value.capabilities?.features?.sessionRunsV1 == true
+                var boundSnapshot = shared[sessionId]?.takeIf { sharedMode && it.active != null }
                 runSessionRecoveryLoop(
                     pollImmediately = pollImmediately,
                     intervalMs = SESSION_SYNC_INTERVAL_MS,
                     shouldContinue = shouldContinue,
-                    fetchEvents = { cursor -> agentRepository.getRunEvents(sessionId, cursor) },
-                    fetchSession = { agentRepository.getSession(sessionId) },
+                    fetchEvents = { cursor ->
+                        if (sharedMode && boundSnapshot == null) boundSnapshot = agentRepository.runState(boundTarget, sessionId)
+                        if (sharedMode && boundSnapshot?.active == null) RunEventsResponse(resetRequired = true)
+                        else agentRepository.getRunEvents(sessionId, cursor, boundSnapshot, boundTarget)
+                    },
+                    fetchSession = { agentRepository.getSession(sessionId, boundTarget) },
                     onFailure = onFailure,
                     onBatch = { batch, replayFromStart ->
                         val batchError = (batch.error as? JsonObject)
@@ -3180,6 +3468,10 @@ class AgentViewModel(
                         }
                     },
                     onSessionDetail = { finalDetail ->
+                        if (sharedMode) {
+                            boundSnapshot = null
+                            refreshRunState()
+                        }
                         applySessionDetail(sessionId, finalDetail, clearErrorOnSuccess = true)
                         if (!finalDetail.running) {
                             lastBatchError?.let { msg ->
@@ -3311,6 +3603,7 @@ internal suspend fun runEventSyncLoop(
             onFailure(error)
             continue
         }
+        if (!shouldContinue()) break
         onBatch(batch)
         if (!batch.running) break
     }
@@ -3352,6 +3645,7 @@ internal suspend fun runSessionRecoveryLoop(
             immediate = true
             continue
         }
+        if (!shouldContinue()) break
         onSessionDetail(detail)
         if (!detail.running) break
 

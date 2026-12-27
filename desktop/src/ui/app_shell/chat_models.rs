@@ -115,14 +115,30 @@ impl ChatModels {
     // A paused queue can be reordered. Explicitly snapshot "follow settings"
     // so it cannot accidentally inherit a different queued message's choice.
     pub fn queued_selection(&self, provider: &str) -> Option<ChatModel> {
+        self.queued_selection_for(provider, self.selection.as_ref())
+    }
+
+    pub fn queued_selection_for(
+        &self,
+        provider: &str,
+        selection: Option<&ChatModel>,
+    ) -> Option<ChatModel> {
         self.defaults
             .contains_key(provider)
-            .then(|| self.selection.clone().unwrap_or_default())
+            .then(|| selection.cloned().unwrap_or_default())
     }
 
     pub(super) fn supports_images(&self, provider: &str) -> Option<bool> {
+        self.supports_images_for(provider, self.selection.as_ref())
+    }
+
+    pub(super) fn supports_images_for(
+        &self,
+        provider: &str,
+        selection: Option<&ChatModel>,
+    ) -> Option<bool> {
         let default = self.defaults.get(provider)?;
-        let current = self.effective(default);
+        let current = self.effective_for(default, selection);
         let images = self
             .catalogs
             .get(&default.catalog_provider)
@@ -133,9 +149,12 @@ impl ChatModels {
         })
     }
 
-    fn effective<'a>(&'a self, default: &'a ChatModel) -> &'a ChatModel {
-        self.selection
-            .as_ref()
+    fn effective_for<'a>(
+        &'a self,
+        default: &'a ChatModel,
+        selection: Option<&'a ChatModel>,
+    ) -> &'a ChatModel {
+        selection
             .filter(|m| !m.id.is_empty())
             .unwrap_or(default)
     }
@@ -307,6 +326,25 @@ impl TukaApp {
         locked: bool,
         cx: &Context<Self>,
     ) -> Vec<gpui::AnyElement> {
+        self.render_chat_models_for(provider, locked, None, cx)
+    }
+
+    pub(super) fn render_side_chat_models(
+        &self,
+        key: &str,
+        provider: &str,
+        cx: &Context<Self>,
+    ) -> Vec<gpui::AnyElement> {
+        self.render_chat_models_for(provider, true, Some(key), cx)
+    }
+
+    fn render_chat_models_for(
+        &self,
+        provider: &str,
+        locked: bool,
+        side_key: Option<&str>,
+        cx: &Context<Self>,
+    ) -> Vec<gpui::AnyElement> {
         let models = &self.chat_models;
         let Some(default) = models.defaults.get(provider) else {
             return if locked {
@@ -322,7 +360,12 @@ impl TukaApp {
                 vec![]
             };
         };
-        let current = models.effective(default);
+        let side_state = side_key.and_then(|k| self.right_wb.side_chat_tabs.get(k));
+        let selection = match side_key {
+            Some(_) => side_state.and_then(|st| st.chat_model.as_ref()),
+            None => models.selection.as_ref(),
+        };
+        let current = models.effective_for(default, selection);
         let source = default.catalog_provider.clone();
         let fixed = source == "deepseek";
         let failed = models.failed.contains(&source);
@@ -341,25 +384,47 @@ impl TukaApp {
             }
             None => current.thinking_levels.clone(),
         };
-        let disabled = self.session_loading
-            || self.models_loading
-            || self.models_error.is_some()
-            || (!locked && self.current_vm.running);
+        let disabled = match side_key {
+            Some(_) => {
+                self.models_loading
+                    || self.models_error.is_some()
+                    || side_state.is_none_or(|st| st.rolling_back() || st.is_loading())
+            }
+            None => {
+                self.session_loading
+                    || self.models_loading
+                    || self.models_error.is_some()
+                    || (!locked && self.current_vm.running)
+            }
+        };
         let app = cx.weak_entity();
         let sid = self.current_vm.session_id.clone();
+        let side_key_owned = side_key.map(str::to_owned);
         let selected_provider = provider.to_owned();
         let snapshot = catalog.clone();
         let choose = move |choice: ChatModel, cx: &mut App| {
             let _ = app.update(cx, |this, cx| {
-                if this.current_vm.session_id == sid
+                let catalog_matches = !selected_provider.starts_with("responses-")
+                    || snapshot.as_ref().is_none_or(|old| {
+                        this.chat_models
+                            .catalogs
+                            .get(&selected_provider)
+                            .is_some_and(|current| Arc::ptr_eq(old, current))
+                    });
+                if !catalog_matches {
+                    return;
+                }
+                if let Some(key) = side_key_owned.as_deref() {
+                    if let Some(st) = this.right_wb.side_chat_tabs.get_mut(key)
+                        && !st.rolling_back()
+                        && !st.is_loading()
+                    {
+                        st.chat_model = Some(choice);
+                        st.chat_model_dirty = true;
+                        cx.notify();
+                    }
+                } else if this.current_vm.session_id == sid
                     && this.selected_model == selected_provider
-                    && (!selected_provider.starts_with("responses-")
-                        || snapshot.as_ref().is_none_or(|old| {
-                            this.chat_models
-                                .catalogs
-                                .get(&selected_provider)
-                                .is_some_and(|current| Arc::ptr_eq(old, current))
-                        }))
                     && !this.session_loading
                 {
                     this.chat_models.select(choice);
@@ -377,7 +442,7 @@ impl TukaApp {
         let choice = current.clone();
         let label = self.api.label();
         let id = current.id.clone();
-        let follows_default = models.selection.as_ref().is_none_or(|m| m.id.is_empty());
+        let follows_default = selection.is_none_or(|m| m.id.is_empty());
         let default_label = format!(
             "跟随设置 · {} · {}",
             default.id,
@@ -397,8 +462,24 @@ impl TukaApp {
         } else {
             short_id
         };
-        let model = Button::new("chat-model-id")
-            .accessibility_id("tuka.chat.model-id")
+        let model_btn_id: SharedString = match side_key {
+            Some(key) => format!("sc-model-id:{key}").into(),
+            None => "chat-model-id".into(),
+        };
+        let effort_btn_id: SharedString = match side_key {
+            Some(key) => format!("sc-thinking-level:{key}").into(),
+            None => "chat-thinking-level".into(),
+        };
+        let model_a11y_id = match side_key {
+            Some(key) => format!("tuka.side-chat.{key}.model-id"),
+            None => "tuka.chat.model-id".to_string(),
+        };
+        let effort_a11y_id = match side_key {
+            Some(key) => format!("tuka.side-chat.{key}.thinking-level"),
+            None => "tuka.chat.thinking-level".to_string(),
+        };
+        let model = Button::new(model_btn_id)
+            .accessibility_id(model_a11y_id)
             .accessibility_label(format!("{provider_name} 对话模型：{id}"))
             .secondary()
             .small()
@@ -556,8 +637,8 @@ impl TukaApp {
         if provider.starts_with("responses-") && !levels.contains(&current.thinking_level) {
             current.thinking_level = "auto".into();
         }
-        let effort = Button::new("chat-thinking-level")
-            .accessibility_id("tuka.chat.thinking-level")
+        let effort = Button::new(effort_btn_id)
+            .accessibility_id(effort_a11y_id)
             .accessibility_label(format!(
                 "思考强度：{}",
                 thinking_level_label(&current.thinking_level)
@@ -688,9 +769,9 @@ mod tests {
         );
         assert!(models.queued_selection("unknown").is_none());
         models.restore(detail.chat_model);
-        assert_eq!(models.effective(default).id, "custom");
+        assert_eq!(models.effective_for(default, models.selection.as_ref()).id, "custom");
         assert!(!models.dirty);
-        let mut choice = models.effective(default).clone();
+        let mut choice = models.effective_for(default, models.selection.as_ref()).clone();
         choice.thinking_level = "high".into();
         models.select(choice);
         assert!(models.dirty);
@@ -699,11 +780,11 @@ mod tests {
             json!({"id":"custom","thinkingLevel":"high"})
         );
         models.select(ChatModel::default());
-        assert_eq!(models.effective(default), default);
+        assert_eq!(models.effective_for(default, models.selection.as_ref()), default);
         assert_eq!(json!(models.selection), json!({"id":"","thinkingLevel":""}));
         models.restore(None);
         assert!(models.selection.is_none());
-        assert_eq!(models.effective(default), default);
+        assert_eq!(models.effective_for(default, models.selection.as_ref()), default);
     }
 
     #[test]
@@ -724,6 +805,53 @@ mod tests {
         assert_eq!(
             models.catalogs["openai"].model("latest").unwrap().id,
             "gpt-fixture"
+        );
+    }
+
+    #[test]
+    fn per_session_chat_model_selection_is_isolated_from_global_selection() {
+        let mut models = ChatModels::default();
+        models.defaults.insert(
+            "opencode-go".into(),
+            ChatModel {
+                id: "flash".into(),
+                catalog_provider: "opencode-go".into(),
+                thinking_level: "low".into(),
+                ..Default::default()
+            },
+        );
+        let catalog = serde_json::from_value(json!({
+            "defaultModel": "flash",
+            "models": [
+                {"id": "flash", "supportsImages": true, "defaultThinking": "low", "inferred": false},
+                {"id": "reasoner", "supportsImages": false, "defaultThinking": "high", "inferred": false}
+            ]
+        }))
+        .unwrap();
+        models
+            .catalogs
+            .insert("opencode-go".into(), Arc::new(catalog));
+        // Main session stays on default (flash, supports images).
+        assert_eq!(models.supports_images("opencode-go"), Some(true));
+        // Side chat selects reasoner (high, no images) without mutating main selection.
+        let side_choice = ChatModel {
+            id: "reasoner".into(),
+            catalog_provider: "opencode-go".into(),
+            thinking_level: "high".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            models.supports_images_for("opencode-go", Some(&side_choice)),
+            Some(false)
+        );
+        assert_eq!(
+            models.queued_selection_for("opencode-go", Some(&side_choice)),
+            Some(side_choice)
+        );
+        assert_eq!(models.supports_images("opencode-go"), Some(true));
+        assert_eq!(
+            models.queued_selection("opencode-go"),
+            Some(ChatModel::default())
         );
     }
 }

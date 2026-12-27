@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/asynctask"
+	"github.com/arloor/tuka/daemon/internal/sessionrun"
 
 	"github.com/arloor/tuka/daemon/internal/browseragent"
 	"github.com/arloor/tuka/daemon/internal/computeragent"
@@ -98,6 +99,9 @@ type RuntimeSnapshot struct {
 }
 
 type Config struct {
+	ExecuteChannel         func(context.Context, sessionrun.Attempt) error
+	SessionRuns            *sessionrun.Controller
+	EnableSessionRuns      bool
 	Async                  *asynctask.Manager
 	Terminals              *terminal.Manager
 	AllowRemoteTerminal    *bool
@@ -231,6 +235,7 @@ type Server struct {
 	turns                sessionTurnLocks
 	runs                 runRegistry
 	admit                *runAdmission
+	reservations         sync.Map
 }
 
 type runAdmission struct {
@@ -274,6 +279,14 @@ func (a *runAdmission) tryAcquire(now time.Time) (release func(), retryAfter tim
 	}
 }
 
+// A lost claim or a busy channel did not consume a model start.
+func (a *runAdmission) refund(at time.Time) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if i := slices.Index(a.starts, at); i >= 0 {
+		a.starts = slices.Delete(a.starts, i, i+1)
+	}
+}
 func (a *runAdmission) acquireHTTP(w http.ResponseWriter) (func(), bool) {
 	release, retryAfter, admitted := a.tryAcquire(time.Now())
 	if !admitted {
@@ -332,6 +345,11 @@ type EarlyToolResult struct {
 }
 
 type activeRun struct {
+	id               string
+	changed          chan struct{}
+	base             uint64
+	sizes            []int
+	bytes            int
 	earlyToolResults []EarlyToolResult
 	cancel           context.CancelFunc
 	turnCancel       context.CancelCauseFunc
@@ -357,14 +375,19 @@ func (r *runRegistry) registerStream(userID, sessionID string, run *activeRun) (
 	unregister = func() {
 		r.mu.Lock()
 		if r.runs[key] == run {
+			if run.changed != nil {
+				close(run.changed)
+				run.changed = nil
+			}
 			delete(r.runs, key)
 		}
 		r.mu.Unlock()
 	}
 	appendEvent = func(event EventView) {
+		raw, _ := json.Marshal(event)
 		r.mu.Lock()
 		if r.runs[key] == run {
-			run.appendEvent(event)
+			run.appendEvent(event, len(raw))
 		}
 		r.mu.Unlock()
 	}
@@ -436,17 +459,31 @@ func (r *runRegistry) running(userID, sessionID string) bool {
 // Long runs can accumulate events across model calls; any future compaction
 // must preserve non-partial events and the replay cursor contract.
 func (r *runRegistry) appendEvent(userID, sessionID string, event EventView) {
+	raw, _ := json.Marshal(event)
 	key := userID + "\x00" + sessionID
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if run := r.runs[key]; run != nil {
-		run.appendEvent(event)
+		run.appendEvent(event, len(raw))
 	}
 }
 
 // appendEvent is called with the registry lock held.
-func (run *activeRun) appendEvent(event EventView) {
+func (run *activeRun) appendEvent(event EventView, size int) {
+	if run.changed != nil {
+		close(run.changed)
+		run.changed = nil
+	}
 	run.events = append(run.events, event)
+	run.bytes += size
+	run.sizes = append(run.sizes, size)
+	for len(run.events) > 4096 || run.bytes > 16<<20 {
+		run.bytes -= run.sizes[0]
+		run.sizes = run.sizes[1:]
+		run.events[0] = EventView{}
+		run.events = run.events[1:]
+		run.base++
+	}
 	for _, part := range event.Parts {
 		if part.Type == "tool_result" && part.CallID != "" {
 			run.earlyToolResults = slices.DeleteFunc(run.earlyToolResults, func(item EarlyToolResult) bool {
@@ -500,13 +537,13 @@ func (r *runRegistry) eventsAfter(userID, sessionID string, cursor uint64) ([]Ev
 	if run == nil {
 		return []EventView{}, 0, false
 	}
-	if cursor > uint64(len(run.events)) {
-		cursor = 0
+	if cursor < run.base || cursor > run.base+uint64(len(run.events)) {
+		cursor = run.base
 	}
-	remaining := run.events[cursor:]
+	remaining := run.events[cursor-run.base:]
 	events := make([]EventView, len(remaining))
 	copy(events, remaining)
-	return events, uint64(len(run.events)), true
+	return events, run.base + uint64(len(run.events)), true
 }
 
 type ErrorView struct {
@@ -604,6 +641,9 @@ func NewServer(cfg Config) (*Server, error) {
 		remoteAllowedOrigins: make(map[string]struct{}),
 		admit:                newRunAdmission(cfg.MaxConcurrentRuns, cfg.RunStartsPerMinute),
 	}
+	if cfg.SessionRuns != nil {
+		cfg.SessionRuns.Boot = server.bootID
+	}
 	if server.cfg.Terminals == nil {
 		server.cfg.Terminals = terminal.NewManager(terminal.Options{Logger: cfg.Logger})
 	}
@@ -682,6 +722,7 @@ func NewServer(cfg Config) (*Server, error) {
 	mux.HandleFunc("PATCH /api/chat/sessions/{sessionID}/navigation", server.patchSessionNavigation)
 	mux.HandleFunc("PATCH /api/chat/sessions/{sessionID}", server.renameSession)
 	mux.HandleFunc("DELETE /api/chat/sessions/{sessionID}", server.deleteSession)
+	server.mountSessionRuns(mux)
 	mux.HandleFunc("POST /api/chat/run_sse", server.runSSE)
 	mux.HandleFunc("GET /api/chat/sessions/{sessionID}/async-tasks", server.asyncTask)
 	mux.HandleFunc("GET /api/chat/sessions/{sessionID}/async-tasks/{taskID}/output", server.asyncTask)
@@ -815,6 +856,12 @@ func (s *Server) withHeaders(next http.Handler) http.Handler {
 
 func (s *Server) userID(w http.ResponseWriter, request *http.Request) (string, bool) {
 	value := strings.TrimSpace(request.Header.Get(s.cfg.UserHeader))
+	// A paired client is a delegate of this daemon's owner, not an identity
+	// proxy. Keep authenticated multi-user forwarding on the internal listener.
+	if AuthScopeFromContext(request.Context()) == ScopeRemoteClient && s.cfg.DefaultUserID != "" && value != "" && value != s.cfg.DefaultUserID {
+		writeError(w, http.StatusForbidden, "forbidden", "远程连接不能切换用户")
+		return "", false
+	}
 	if value == "" && strings.TrimSpace(s.cfg.DefaultUserID) != "" {
 		value = strings.TrimSpace(s.cfg.DefaultUserID)
 	}
@@ -1260,6 +1307,10 @@ func (s *Server) getRunEvents(w http.ResponseWriter, request *http.Request) {
 		}
 		cursor = parsed
 	}
+	if request.URL.Query().Has("runId") {
+		s.readRunStream(w, request, userID, sessionID, cursor, false)
+		return
+	}
 	events, nextCursor, running := s.runs.eventsAfter(userID, sessionID, cursor)
 	if !s.allowWorkPaths(request.Context(), userID) {
 		for i, v := range events {
@@ -1355,6 +1406,39 @@ func (s *Server) deleteSession(w http.ResponseWriter, request *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "会话不存在")
 		return
 	}
+	query := request.URL.Query()
+	if op := query.Get("operationId"); op != "" {
+		if !s.runsEnabled() {
+			runError(w, sessionrun.Conflict("disabled"))
+			return
+		}
+		rev, e1 := strconv.ParseInt(query.Get("expectedRevision"), 10, 64)
+		epoch, e2 := strconv.ParseInt(query.Get("historyEpoch"), 10, 64)
+		issued, e3 := strconv.ParseInt(query.Get("issuedAt"), 10, 64)
+		if e1 != nil || e2 != nil || e3 != nil || rev < 0 || epoch < 0 {
+			runError(w, sessionrun.Conflict("invalid_argument"))
+			return
+		}
+		k := s.runKey(userID, sessionID)
+		cmd := sessionrun.Command{Action: "delete", Namespace: "client", ID: op, Epoch: epoch, Revision: rev, Issued: issued}
+		rec, _, first, e := s.cfg.SessionRuns.Reserve(request.Context(), k, cmd)
+		if e != nil {
+			runError(w, e)
+			return
+		}
+		if !first {
+			if rec.State == "deleted" {
+				w.WriteHeader(204)
+			} else {
+				runError(w, sessionrun.Conflict(rec.State))
+			}
+			return
+		}
+		defer func() { _ = s.cfg.SessionRuns.Resolve(context.Background(), k, cmd, rec, "rejected") }()
+	} else if query.Has("expectedRevision") {
+		runError(w, sessionrun.Conflict("invalid_argument"))
+		return
+	}
 	release, acquired := s.turns.tryAcquire(userID, sessionID)
 	if !acquired {
 		writeError(w, http.StatusConflict, "session_busy", "会话正在处理另一项请求")
@@ -1371,6 +1455,34 @@ func (s *Server) deleteSession(w http.ResponseWriter, request *http.Request) {
 	if lookupErr != nil {
 		s.writeSessionLookupError(w, "delete session lookup", lookupErr)
 		return
+	}
+	deleted := false
+	if c := s.cfg.SessionRuns; c != nil {
+		k := s.runKey(userID, sessionID)
+		revision := int64(-1)
+		var epoch int64
+		if request.URL.Query().Has("expectedRevision") {
+			var e error
+			revision, e = strconv.ParseInt(request.URL.Query().Get("expectedRevision"), 10, 64)
+			if e != nil {
+				runError(w, e)
+				return
+			}
+			epoch, e = strconv.ParseInt(request.URL.Query().Get("historyEpoch"), 10, 64)
+			if e != nil {
+				runError(w, e)
+				return
+			}
+		}
+		if e := c.DeleteBarrier(request.Context(), k, revision, epoch); e != nil {
+			runError(w, e)
+			return
+		}
+		defer func() {
+			if e := c.ReleaseBarrier(context.Background(), k, deleted); e != nil {
+				s.cfg.Logger.Error("delete barrier", "error", e)
+			}
+		}()
 	}
 	sideChat := extractSideChatInfo(stored)
 	if sideChat == nil {
@@ -1401,6 +1513,7 @@ func (s *Server) deleteSession(w http.ResponseWriter, request *http.Request) {
 		s.internalError(w, "delete session", err)
 		return
 	}
+	deleted = true
 	if s.cfg.Steer != nil {
 		s.cfg.Steer.ClearSession(userID, sessionID)
 	}
@@ -1413,7 +1526,7 @@ func (s *Server) deleteSession(w http.ResponseWriter, request *http.Request) {
 		if sideChat != nil {
 			payload["parentSessionId"] = sideChat.ParentSessionID
 		}
-		s.cfg.Events.Publish("session_deleted", payload)
+		s.cfg.Events.PublishForUser(userID, "session_deleted", payload)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -1432,9 +1545,12 @@ func (s *Server) sessionRunning(userID, sessionID string) bool {
 // sync for Feishu, Weixin and scheduled tasks, even with no UI connected.
 func (s *Server) ObserveChannelRun(userID, source string, turn *tukaruntime.ChannelRun) (func(*session.Event), func(error)) {
 	sessionID := turn.SessionID
-	appendEvent, unregister := s.ObserveExternalRun(userID, sessionID, turn.Cancel)
+	a, queued := sessionrun.Current(turn.Context)
+	appendEvent, unregister := s.observeExternalRun(userID, sessionID, turn.Cancel, a.ID)
 	if s.cfg.Events != nil {
-		s.cfg.Events.PublishForUser(userID, "run_started", map[string]any{"sessionId": sessionID, "source": source})
+		payload := map[string]any{"sessionId": sessionID, "source": source}
+		s.runMetadata(payload, a)
+		s.cfg.Events.PublishForUser(userID, "run_started", payload)
 	}
 	return appendEvent, func(runErr error) {
 		// Some runners stop yielding without returning an error on cancellation.
@@ -1459,6 +1575,10 @@ func (s *Server) ObserveChannelRun(userID, source string, turn *tukaruntime.Chan
 			}
 		}
 		unregister()
+		if queued {
+			turn.Close()
+			return
+		}
 		// An early answer may already be queued. Publish the pause before
 		// releasing its reservation so a late finish cannot hide the resumed run.
 		if payload["status"] == hitl.WaitingForUser && s.cfg.Events != nil {
@@ -1484,13 +1604,16 @@ func (s *Server) ObserveChannelRun(userID, source string, turn *tukaruntime.Chan
 // release drops the buffer when the run ends; subsequent append calls become
 // no-ops and cannot pollute a later run on the same session.
 func (s *Server) ObserveExternalRun(userID, sessionID string, cancel context.CancelFunc) (func(*session.Event), func()) {
+	return s.observeExternalRun(userID, sessionID, cancel, "")
+}
+func (s *Server) observeExternalRun(userID, sessionID string, cancel context.CancelFunc, id string) (func(*session.Event), func()) {
 	if s == nil {
 		return func(*session.Event) {}, func() {}
 	}
 	if cancel == nil {
 		cancel = func() {}
 	}
-	unregister, appendView := s.runs.registerStream(userID, sessionID, &activeRun{cancel: cancel})
+	unregister, appendView := s.runs.registerStream(userID, sessionID, &activeRun{id: id, cancel: cancel, disallowSteer: true})
 	projection := s.projector()
 	var projectMu sync.Mutex
 	seenUserInvocations := make(map[string]struct{})
@@ -1571,6 +1694,10 @@ func (s *Server) steerRun(w http.ResponseWriter, request *http.Request) {
 	}
 	var input struct {
 		Message string `json:"message"`
+		Target  string `json:"targetRunId"`
+		Epoch   *int64 `json:"historyEpoch"`
+		ID      string `json:"operationId"`
+		Issued  int64  `json:"issuedAt"`
 	}
 	if err := decodeJSON(request.Body, maxMessageBytes+1024, &input); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_argument", "请求格式无效")
@@ -1586,11 +1713,24 @@ func (s *Server) steerRun(w http.ResponseWriter, request *http.Request) {
 		writeError(w, 400, "invalid_work_command", "方案命令不能作为实时引导，请单独发送")
 		return
 	}
+	if input.ID != "" || input.Target != "" || input.Epoch != nil {
+		if !s.runsEnabled() || input.Epoch == nil || input.ID == "" || input.Target == "" {
+			runError(w, sessionrun.Conflict("invalid_argument"))
+			return
+		}
+		s.controlRun(w, request, s.runKey(userID, sessionID), sessionrun.Command{ID: input.ID, Issued: input.Issued, Action: "steer", Message: message, Target: input.Target, Epoch: *input.Epoch, Namespace: "client", Authority: s.runAuthority(request, userID)})
+		return
+	}
 	// A storage reservation alone is not a steerable run. Register and remove
 	// the stream under the same lock used to admit a steer, and interrupt only
 	// the turn we actually queued it for.
 	s.runs.mu.Lock()
 	run := s.runs.runs[userID+"\x00"+sessionID]
+	if input.Target != "" && (run == nil || run.id != input.Target) {
+		s.runs.mu.Unlock()
+		runError(w, sessionrun.Stale)
+		return
+	}
 	if run == nil || run.steerClosed || run.disallowSteer {
 		compacting := run != nil && run.disallowSteer
 		s.runs.mu.Unlock()
@@ -1632,6 +1772,41 @@ func (s *Server) cancelRun(w http.ResponseWriter, request *http.Request) {
 	if !safeIdentity.MatchString(sessionID) {
 		writeError(w, http.StatusNotFound, "not_found", "会话不存在")
 		return
+	}
+	if s.cfg.SessionRuns != nil && request.ContentLength != 0 {
+		s.runAction(w, request, "stop")
+		return
+	}
+	if c := s.cfg.SessionRuns; c != nil {
+		k := s.runKey(userID, sessionID)
+		snap, e := c.Snapshot(request.Context(), k)
+		if e != nil {
+			runError(w, e)
+			return
+		}
+		if snap.Active != nil {
+			_, e = c.Act(request.Context(), k, sessionrun.Command{Action: "stop", Target: snap.Active.ID, ID: platform.NewUUID(request.Context()), Namespace: "legacy", Issued: time.Now().UnixMilli(), Epoch: snap.Epoch})
+			if e != nil && e != sessionrun.Stale {
+				runError(w, e)
+				return
+			}
+			s.runChanged(k)
+			w.WriteHeader(204)
+			return
+		}
+		if q := s.cfg.Questions.PendingForSession(userID, sessionID); q != nil {
+			if _, e = s.cfg.Questions.CancelQuestion(request.Context(), userID, sessionID, q.RequestID); e != nil {
+				runError(w, e)
+				return
+			}
+			s.wakeQuestions()
+			w.WriteHeader(204)
+			return
+		}
+		if s.runsEnabled() {
+			w.WriteHeader(204)
+			return
+		}
 	}
 	if s.cfg.Steer != nil {
 		s.cfg.Steer.ClearSession(userID, sessionID)
@@ -1695,49 +1870,75 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 	if !ok {
 		return
 	}
-	var input struct {
-		Async     bool       `json:"asyncTasksV1,omitempty"`
-		SessionID string     `json:"sessionId"`
-		ProjectID string     `json:"projectId"`
-		Message   string     `json:"message"`
-		Mode      string     `json:"mode,omitempty"`
-		Model     string     `json:"model,omitempty"`
-		ChatModel *ChatModel `json:"chatModel,omitempty"`
-		Images    []struct {
-			Name     string `json:"name"`
-			MIMEType string `json:"mimeType"`
-			Data     string `json:"data"`
-			URL      string `json:"url"`
-		} `json:"images,omitempty"`
-		Files []struct {
-			Name     string `json:"name"`
-			MIMEType string `json:"mimeType"`
-			URL      string `json:"url"`
-		} `json:"files,omitempty"`
-	}
+	var input RunInput
 	if err := decodeJSON(request.Body, maxRunRequestBytes, &input); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_argument", "请求格式无效")
 		return
 	}
+	s.executeTurn(request.Context(), userID, input, s.canUseMCP(request, userID), nil, w)
+}
+
+type RunInput struct {
+	Async     bool       `json:"asyncTasksV1,omitempty"`
+	SessionID string     `json:"sessionId"`
+	ProjectID string     `json:"projectId"`
+	Message   string     `json:"message"`
+	Mode      string     `json:"mode,omitempty"`
+	Model     string     `json:"model,omitempty"`
+	ChatModel *ChatModel `json:"chatModel,omitempty"`
+	Images    []struct {
+		Name     string `json:"name"`
+		MIMEType string `json:"mimeType"`
+		Data     string `json:"data"`
+		URL      string `json:"url"`
+	} `json:"images,omitempty"`
+	Files []struct {
+		Name     string `json:"name"`
+		MIMEType string `json:"mimeType"`
+		URL      string `json:"url"`
+	} `json:"files,omitempty"`
+}
+
+// executeTurn consumes an authenticated command, not a synthetic HTTP request.
+// Only legacy calls have an HTTP sink. Durable runs project through runRegistry.
+func (s *Server) executeTurn(ctx context.Context, userID string, input RunInput, mcp bool, attempt *sessionrun.Attempt, w http.ResponseWriter) {
+	code := ""
+	reject := func(status int, c, msg string) {
+		code = c
+		if w != nil {
+			writeError(w, status, c, msg)
+		}
+	}
 	message := strings.TrimSpace(input.Message)
 	mode := strings.TrimSpace(input.Mode)
 	if mode != "" && mode != "auto" && mode != "plan" {
-		writeError(w, http.StatusBadRequest, "invalid_argument", "无效工作模式")
+		reject(http.StatusBadRequest, "invalid_argument", "无效工作模式")
 		return
 	}
 	planMode := mode == "plan" || work.IsPlanMessage(message)
 	if (message == "" && len(input.Images) == 0 && len(input.Files) == 0) || len(message) > maxMessageBytes ||
 		len(input.Images) > maxImagesPerTurn || len(input.Files) > maxFilesPerTurn || len(input.Images)+len(input.Files) > maxAttachmentsTurn {
-		writeError(w, http.StatusBadRequest, "invalid_argument", "消息不能为空且不能超过 64 KiB")
+		reject(http.StatusBadRequest, "invalid_argument", "消息不能为空且不能超过 64 KiB")
 		return
 	}
 	isNew := strings.TrimSpace(input.SessionID) == ""
 	sessionID := strings.TrimSpace(input.SessionID)
-	if isNew {
-		sessionID = platform.NewUUID(request.Context())
+	if attempt != nil {
+		sessionID = attempt.Session
+		isNew = attempt.Item.New
+	} else if isNew {
+		sessionID = platform.NewUUID(ctx)
 	} else if !safeIdentity.MatchString(sessionID) {
-		writeError(w, http.StatusNotFound, "not_found", "会话不存在")
+		reject(http.StatusNotFound, "not_found", "会话不存在")
 		return
+	}
+	if attempt == nil && s.cfg.SessionRuns != nil {
+		a, e := s.cfg.SessionRuns.Claim(ctx, s.runKey(userID, sessionID), "legacy")
+		if e != nil {
+			reject(409, "session_busy", "会话存在待处理消息")
+			return
+		}
+		attempt = &a
 	}
 	publishedRunStart := false
 	runFinishStatus := "completed"
@@ -1746,6 +1947,9 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 	publishFinish := func() {
 		if publishedRunStart && s.cfg.Events != nil {
 			payload := map[string]any{"sessionId": sessionID, "source": "desktop", "status": runFinishStatus}
+			if attempt != nil {
+				s.runMetadata(payload, *attempt)
+			}
 			if sideChatParentID != "" {
 				payload["parentSessionId"] = sideChatParentID
 			}
@@ -1755,34 +1959,78 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 			s.cfg.Events.PublishForUser(userID, "run_finished", payload)
 		}
 	}
-	defer publishFinish()
+	defer func() {
+		if attempt != nil {
+			if !publishedRunStart {
+				runFinishStatus = "error"
+				if code == "session_busy" || code == "rate_limited" {
+					runFinishStatus = "deferred"
+				}
+			}
+			if runFinishErr != nil {
+				code = runFinishErr.Code
+				attempt.PreviousModel = runFinishErr.PreviousModel
+			}
+			if !s.finishAttempt(*attempt, runFinishStatus, code) {
+				return
+			}
+		}
+		publishFinish()
+	}()
 	release, acquired := s.turns.tryAcquire(userID, sessionID)
 	if !acquired {
-		writeError(w, http.StatusConflict, "session_busy", "会话正在处理另一条消息")
+		reject(http.StatusConflict, "session_busy", "会话正在处理另一条消息")
 		return
 	}
 	defer release()
-	runContext, cancel := context.WithCancel(context.WithoutCancel(request.Context()))
+	runContext, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancel()
+	if attempt != nil {
+		s.cfg.SessionRuns.Handles.Store(attempt.ID, cancel)
+		defer s.cfg.SessionRuns.Handles.Delete(attempt.ID)
+		if attempt.Kind == "message" {
+			runContext = sessionrun.WithInput(runContext, *attempt)
+		}
+	}
 	stopDaemonCancel := context.AfterFunc(s.cfg.DaemonContext, cancel)
 	defer stopDaemonCancel()
+	if attempt != nil && attempt.Kind == "message" {
+		stopWorker := context.AfterFunc(ctx, cancel)
+		defer stopWorker()
+		if lease, ok := ctx.Value(leaseKey{}).(asyncLease); ok {
+			select {
+			case <-lease.done:
+				reject(403, "lease_expired", "授权已撤销")
+				return
+			default:
+			}
+			done := runContext.Done()
+			go func() {
+				select {
+				case <-lease.done:
+					cancel()
+				case <-done:
+				}
+			}()
+		}
+	}
 	runContext = hitl.WithMode(runContext, hitl.ModeInteractive)
 	if guard, ok := s.cfg.Sessions.(interface {
 		AcquireRun(string, string, string, context.CancelFunc) (func(), bool)
 	}); ok {
 		releaseRun, acquired := guard.AcquireRun(s.cfg.AppName, userID, sessionID, cancel)
 		if !acquired {
-			writeError(w, http.StatusConflict, "session_busy", "会话正在处理另一条消息")
+			reject(http.StatusConflict, "session_busy", "会话正在处理另一条消息")
 			return
 		}
 		defer releaseRun()
 	}
 	if !isNew {
 		if blocked, err := s.cfg.Questions.Blocked(runContext, userID, sessionID); err != nil || blocked {
-			writeError(w, 409, "session_busy", "请先回答或取消当前问题")
+			reject(409, "session_busy", "请先回答或取消当前问题")
 			return
 		}
-		s.closeInterruptedToolCalls(request.Context(), userID, sessionID)
+		s.closeInterruptedToolCalls(ctx, userID, sessionID)
 	}
 	defer func() {
 		if runContext.Err() != nil {
@@ -1791,7 +2039,7 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 	}()
 	var existingSession session.Session
 	if !isNew {
-		preflight := sessioncatalog.WithReadSource(request.Context(), "run_preflight")
+		preflight := sessioncatalog.WithReadSource(ctx, "run_preflight")
 		limit := 0
 		if s.cfg.RunnerRestoresWork {
 			limit = 1
@@ -1802,7 +2050,11 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 			stored, lookupErr = s.storedSession(preflight, userID, sessionID)
 		}
 		if lookupErr != nil {
-			s.writeSessionLookupError(w, "run session lookup", lookupErr)
+			if w != nil {
+				s.writeSessionLookupError(w, "run session lookup", lookupErr)
+			} else {
+				reject(404, "not_found", "会话不存在")
+			}
 			return
 		}
 		existingSession = stored
@@ -1811,11 +2063,11 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 		}
 	}
 	reducedSource := sessioncatalog.ReducedToolSource(existingSession)
-	if reducedSource == "" && s.canUseMCP(request, userID) {
+	if reducedSource == "" && mcp {
 		runContext = mcpclient.WithChat(runContext, userID, sessionID)
 	}
 	if reducedSource != "" && planMode {
-		writeError(w, http.StatusBadRequest, "invalid_argument", "飞书、微信和定时任务会话不支持 Plan 模式，请切回 Auto 或新建普通会话。")
+		reject(http.StatusBadRequest, "invalid_argument", "飞书、微信和定时任务会话不支持 Plan 模式，请切回 Auto 或新建普通会话。")
 		return
 	}
 	projectID := strings.TrimSpace(input.ProjectID)
@@ -1823,23 +2075,23 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 	roots := []string{live.WorkspaceDir}
 	if isNew && projectID != "" {
 		if s.cfg.Projects == nil {
-			writeError(w, 503, "unavailable", "Project 服务未启用")
+			reject(503, "unavailable", "Project 服务未启用")
 			return
 		}
-		p, err := s.cfg.Projects.Get(request.Context(), userID, projectID)
+		p, err := s.cfg.Projects.Get(ctx, userID, projectID)
 		if err != nil {
-			writeError(w, 404, "not_found", "Project 不存在")
+			reject(404, "not_found", "Project 不存在")
 			return
 		}
 		roots = p.Roots
 		if _, err := workspace.ResolveRoots(roots, s.cfg.WorkspaceLoader.Denied); err != nil {
-			writeError(w, 400, "invalid_workspace", err.Error())
+			reject(400, "invalid_workspace", err.Error())
 			return
 		}
 	} else if existingSession != nil {
 		bound := workspace.SessionProject(existingSession.State())
 		if projectID != "" && projectID != bound {
-			writeError(w, 409, "project_locked", "任务开始后不能切换 Project")
+			reject(409, "project_locked", "任务开始后不能切换 Project")
 			return
 		}
 	}
@@ -1851,22 +2103,22 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 			selectedModel = live.DefaultModel
 		}
 		if _, supported := live.Runtimes[selectedModel]; !supported {
-			writeError(w, http.StatusBadRequest, "invalid_argument", "不支持的模型")
+			reject(http.StatusBadRequest, "invalid_argument", "不支持的模型")
 			return
 		}
 	} else {
 		selectedModel = SessionProvider(existingSession, live.DefaultModel)
 		if requestedModel != "" && requestedModel != selectedModel {
-			writeError(w, http.StatusConflict, "model_locked", "对话开始后不能修改模型提供商")
+			reject(http.StatusConflict, "model_locked", "对话开始后不能修改模型提供商")
 			return
 		}
 		if _, supported := live.Runtimes[selectedModel]; !supported {
-			writeError(w, http.StatusConflict, "model_unavailable", "该会话使用的模型已下线，无法继续对话，请新建会话")
+			reject(http.StatusConflict, "model_unavailable", "该会话使用的模型已下线，无法继续对话，请新建会话")
 			return
 		}
 	}
 	if len(live.Runtimes) == 0 {
-		writeError(w, http.StatusBadRequest, "no_models_configured", "尚未配置模型凭据，请先在设置中配置 DeepSeek、OpenCode Go、OpenAI、Grok、GCP Gemini 或三方 Responses API")
+		reject(http.StatusBadRequest, "no_models_configured", "尚未配置模型凭据，请先在设置中配置 DeepSeek、OpenCode Go、OpenAI、Grok、GCP Gemini 或三方 Responses API")
 		return
 	}
 	modelRuntime := live.Runtimes[selectedModel]
@@ -1880,7 +2132,7 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 		choice.ThinkingLevel = model.ThinkingAuto
 	}
 	if !choice.valid(runContext, modelRuntime.MainLLM) {
-		writeError(w, http.StatusBadRequest, "invalid_argument", "当前提供商不支持该模型或思考强度，请重新选择或恢复默认")
+		reject(http.StatusBadRequest, "invalid_argument", "当前提供商不支持该模型或思考强度，请重新选择或恢复默认")
 		return
 	}
 	turnChoice := choice
@@ -1893,11 +2145,11 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 		catalog = s.cfg.ModelCatalogs.runtimeCatalog(runContext, modelRuntime)
 		budget = catalog.budgetFor(modelRuntime, turnChoice.ID)
 		if dynamic && input.ChatModel != nil && choice.ID != "" && choice.ID != bridgeChatDefaults(modelRuntime.MainLLM).ID && catalog.lookup(choice.ID) == nil {
-			writeError(w, 400, "invalid_argument", "当前连接的目录中不存在该模型")
+			reject(400, "invalid_argument", "当前连接的目录中不存在该模型")
 			return
 		}
 		if input.ChatModel != nil && !budget.SupportsThinking(choice.ThinkingLevel) {
-			writeError(w, http.StatusBadRequest, "invalid_argument", "该模型不支持所选思考强度，请重新选择或使用模型默认")
+			reject(http.StatusBadRequest, "invalid_argument", "该模型不支持所选思考强度，请重新选择或使用模型默认")
 			return
 		}
 	}
@@ -1905,13 +2157,13 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 		runContext = modelRuntime.MainLLM.WithTurnModel(runContext, turnChoice.ID, turnChoice.ThinkingLevel)
 	}
 	if (len(input.Images) > 0 && !modelSupportsImages(selectedModel)) || (len(input.Files) > 0 && !modelSupportsFiles(selectedModel)) {
-		writeError(w, http.StatusBadRequest, "unsupported_capability", "当前模型不支持附件输入")
+		reject(http.StatusBadRequest, "unsupported_capability", "当前模型不支持附件输入")
 		return
 	}
 	imageParts := make([]*genai.Part, 0, len(input.Images))
 	if len(input.Images) > 0 {
 		if budget.TextOnly {
-			writeError(w, http.StatusBadRequest, "unsupported_capability", "该模型未声明图片支持，请切换至支持图片的模型")
+			reject(http.StatusBadRequest, "unsupported_capability", "该模型未声明图片支持，请切换至支持图片的模型")
 			return
 		}
 		var totalBytes int64
@@ -1920,7 +2172,7 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 			switch mimeType {
 			case "image/jpeg", "image/png", "image/webp", "image/gif":
 			default:
-				writeError(w, http.StatusBadRequest, "invalid_argument", "仅支持 JPEG、PNG、WebP 或 GIF 图片")
+				reject(http.StatusBadRequest, "invalid_argument", "仅支持 JPEG、PNG、WebP 或 GIF 图片")
 				return
 			}
 			name := strings.TrimSpace(image.Name)
@@ -1933,22 +2185,22 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 			var storedURI string
 			if imageURL != "" {
 				if image.Data != "" || s.cfg.Media == nil {
-					writeError(w, http.StatusBadRequest, "invalid_argument", "图片 URL 无效")
+					reject(http.StatusBadRequest, "invalid_argument", "图片 URL 无效")
 					return
 				}
 				mediaID, ok := localmedia.ParseReference(imageURL)
 				if !ok {
-					writeError(w, http.StatusBadRequest, "invalid_argument", "图片引用无效，请先通过本地媒体接口上传")
+					reject(http.StatusBadRequest, "invalid_argument", "图片引用无效，请先通过本地媒体接口上传")
 					return
 				}
-				obj, statErr := s.cfg.Media.Stat(request.Context(), mediaID)
+				obj, statErr := s.cfg.Media.Stat(ctx, mediaID)
 				if statErr != nil {
-					writeError(w, http.StatusBadRequest, "invalid_argument", fmt.Sprintf("图片 %s：本地媒体不存在", name))
+					reject(http.StatusBadRequest, "invalid_argument", fmt.Sprintf("图片 %s：本地媒体不存在", name))
 					return
 				}
 				metadata := imageMetadata{MIMEType: obj.MIMEType, Size: obj.Size, Width: obj.Width, Height: obj.Height}
 				if validationErr := validateImageMetadata(metadata, mimeType, maxImageDimension(selectedModel)); validationErr != nil {
-					writeError(w, http.StatusBadRequest, "invalid_argument", fmt.Sprintf("图片 %s：%s", name, validationErr))
+					reject(http.StatusBadRequest, "invalid_argument", fmt.Sprintf("图片 %s：%s", name, validationErr))
 					return
 				}
 				imageSize = obj.Size
@@ -1956,24 +2208,24 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 			} else {
 				decoded, decodeErr := base64.StdEncoding.DecodeString(image.Data)
 				if decodeErr != nil || len(decoded) == 0 || len(decoded) > maxImageBytes {
-					writeError(w, http.StatusBadRequest, "invalid_argument", "图片 Base64 无效或超过 10 MiB")
+					reject(http.StatusBadRequest, "invalid_argument", "图片 Base64 无效或超过 10 MiB")
 					return
 				}
 				imageData = decoded
 				if _, validationErr := validateImageBytes(imageData, mimeType, maxImageDimension(selectedModel)); validationErr != nil {
-					writeError(w, http.StatusBadRequest, "invalid_argument", fmt.Sprintf("图片 %s：%s", name, validationErr))
+					reject(http.StatusBadRequest, "invalid_argument", fmt.Sprintf("图片 %s：%s", name, validationErr))
 					return
 				}
 				imageSize = int64(len(imageData))
 				if s.cfg.Media != nil {
-					if saved, saveErr := s.cfg.Media.Save(request.Context(), imageData, mimeType, name); saveErr == nil {
+					if saved, saveErr := s.cfg.Media.Save(ctx, imageData, mimeType, name); saveErr == nil {
 						storedURI = saved.URI
 					}
 				}
 			}
 			totalBytes += imageSize
 			if totalBytes > maxImageTotalBytes {
-				writeError(w, http.StatusBadRequest, "invalid_argument", "图片内容无效或总大小超过 20 MiB")
+				reject(http.StatusBadRequest, "invalid_argument", "图片内容无效或总大小超过 20 MiB")
 				return
 			}
 			if storedURI != "" {
@@ -1992,38 +2244,38 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 		name := strings.TrimSpace(file.Name)
 		mimeType := strings.TrimSpace(file.MIMEType)
 		if !supportedDocument(name, mimeType) {
-			writeError(w, http.StatusBadRequest, "invalid_argument", "仅支持 PDF、TXT/Markdown、JSON、CSV/TSV、HTML/XML/YAML 和常见代码文件")
+			reject(http.StatusBadRequest, "invalid_argument", "仅支持 PDF、TXT/Markdown、JSON、CSV/TSV、HTML/XML/YAML 和常见代码文件")
 			return
 		}
 		fileURL := strings.TrimSpace(file.URL)
 		if s.cfg.Media == nil {
-			writeError(w, http.StatusBadRequest, "invalid_argument", "本地媒体存储未启用")
+			reject(http.StatusBadRequest, "invalid_argument", "本地媒体存储未启用")
 			return
 		}
 		mediaID, ok := localmedia.ParseReference(fileURL)
 		if !ok {
-			writeError(w, http.StatusBadRequest, "invalid_argument", "文件引用无效，请先通过本地媒体接口上传")
+			reject(http.StatusBadRequest, "invalid_argument", "文件引用无效，请先通过本地媒体接口上传")
 			return
 		}
-		obj, statErr := s.cfg.Media.Stat(request.Context(), mediaID)
+		obj, statErr := s.cfg.Media.Stat(ctx, mediaID)
 		if statErr != nil {
-			writeError(w, http.StatusBadRequest, "invalid_argument", "本地文件不存在")
+			reject(http.StatusBadRequest, "invalid_argument", "本地文件不存在")
 			return
 		}
 		fileParts = append(fileParts, &genai.Part{FileData: &genai.FileData{
 			FileURI: obj.URI, MIMEType: mimeType, DisplayName: name,
 		}})
 	}
-	releaseRun, admitted := s.admit.acquireHTTP(w)
-	if !admitted {
-		return
-	}
-	defer releaseRun()
-
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		writeError(w, http.StatusInternalServerError, "unavailable", "当前服务器不支持流式响应")
-		return
+	if w != nil {
+		releaseRun, admitted := s.admit.acquireHTTP(w)
+		if !admitted {
+			return
+		}
+		defer releaseRun()
+		if _, ok := w.(http.Flusher); !ok {
+			reject(500, "unavailable", "当前服务器不支持流式响应")
+			return
+		}
 	}
 	title := deriveTitle(message)
 	if message == "" {
@@ -2040,7 +2292,7 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 	// The work toolset is part of the session's cache prefix, not a property
 	// of the client that happens to be continuing it.
 	if reducedSource == "" {
-		files := s.workFiles(request.Context(), userID, sessionID)
+		files := s.workFiles(ctx, userID, sessionID)
 		if s.cfg.RunnerRestoresWork {
 			runContext = files.BeginPending(runContext)
 		} else {
@@ -2067,16 +2319,24 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 		if _, createErr := s.cfg.Sessions.Create(runContext, &session.CreateRequest{
 			AppName: s.cfg.AppName, UserID: userID, SessionID: sessionID, State: initialState,
 		}); createErr != nil {
-			s.internalError(w, "create session", createErr)
+			if w != nil {
+				s.internalError(w, "create session", createErr)
+			} else {
+				reject(500, "create_failed", "建会话失败")
+			}
 			return
 		}
 		precreated = true
 	}
-	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-cache, no-transform")
-	w.Header().Set("Connection", "keep-alive")
-	w.WriteHeader(http.StatusOK)
-	stream := &sseStreamWriter{w: w, flusher: flusher, timeout: s.cfg.SSEWriteTimeout}
+	stream := &sseStreamWriter{gone: true}
+	if w != nil {
+		flusher := w.(http.Flusher)
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache, no-transform")
+		w.Header().Set("Connection", "keep-alive")
+		w.WriteHeader(http.StatusOK)
+		stream = &sseStreamWriter{w: w, flusher: flusher, timeout: s.cfg.SSEWriteTimeout}
+	}
 	defer stream.close()
 
 	// The run is detached from the request context: a client that backgrounds
@@ -2089,20 +2349,36 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 	if s.cfg.Steer != nil {
 		defer s.cfg.Steer.ClearSession(userID, sessionID)
 	}
-	unregister := s.runs.register(userID, sessionID, cancel)
+	runID := ""
+	if attempt != nil {
+		runID = attempt.ID
+	}
+	unregister, _ := s.runs.registerStream(userID, sessionID, &activeRun{id: runID, cancel: cancel})
 	defer unregister()
+	if attempt != nil {
+		if err := s.cfg.SessionRuns.Start(runContext, *attempt); err != nil {
+			reject(409, "cancelled", "已停止")
+			return
+		}
+		s.runChanged(attempt.Key)
+	}
+	publishedRunStart = true
 	if s.cfg.Events != nil {
-		publishedRunStart = true
 		startPayload := map[string]any{"sessionId": sessionID, "source": "desktop"}
+		if attempt != nil {
+			s.runMetadata(startPayload, *attempt)
+		}
 		if sideChatParentID != "" {
 			startPayload["parentSessionId"] = sideChatParentID
 		}
 		s.cfg.Events.PublishForUser(userID, "run_started", startPayload)
 	}
-	if err := stream.writeEvent("session", map[string]any{
-		"sessionId": sessionID, "title": title, "isNew": isNew, "model": selectedModel,
-	}); err != nil {
-		return
+	if w != nil {
+		if err := stream.writeEvent("session", map[string]any{
+			"sessionId": sessionID, "title": title, "isNew": isNew, "model": selectedModel,
+		}); err != nil {
+			return
+		}
 	}
 	var titleDone <-chan struct{}
 	if isNew && modelRuntime.TitleGenerator != nil && len([]rune(compactText(message, maxMessageBytes))) >= titleGenerationMinRunes {
@@ -2168,7 +2444,7 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 						return err
 					}
 					view := projection.project(ev)
-					projectWork(s.workFiles(request.Context(), userID, sessionID), ev, &view)
+					projectWork(s.workFiles(ctx, userID, sessionID), ev, &view)
 					s.runs.appendEvent(userID, sessionID, view)
 					if !stream.isGone() {
 						_ = stream.writeEvent("event", view)
@@ -2194,8 +2470,8 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 	stopKeepalive := stream.startKeepalive(s.cfg.SSEKeepaliveInterval)
 	defer stopKeepalive()
 
-	lease, _ := request.Context().Value(leaseKey{}).(asyncLease)
-	runContext = hitl.WithOrigin(runContext, hitl.Origin{AsyncLease: lease.ref, Async: input.Async && reducedSource == "", Remote: AuthScopeFromContext(request.Context()) == ScopeRemoteClient, Channel: "desktop", Provider: selectedModel, Model: turnChoice.ID, Thinking: string(turnChoice.ThinkingLevel), Plan: planMode, LocalAdmin: s.allowWorkPaths(request.Context(), userID), LocalMCP: reducedSource == "" && s.canUseMCP(request, userID)})
+	lease, _ := ctx.Value(leaseKey{}).(asyncLease)
+	runContext = hitl.WithOrigin(runContext, hitl.Origin{AsyncLease: lease.ref, Async: input.Async && reducedSource == "", Remote: AuthScopeFromContext(ctx) == ScopeRemoteClient, Channel: "desktop", Provider: selectedModel, Model: turnChoice.ID, Thinking: string(turnChoice.ThinkingLevel), Plan: planMode, LocalAdmin: s.allowWorkPaths(ctx, userID), LocalMCP: reducedSource == "" && mcp})
 	if m := s.cfg.Async; m != nil && reducedSource == "" {
 		h, _ := hitl.TurnOrigin(runContext)
 		origin := asynctask.Origin{Remote: h.Remote}
@@ -2210,7 +2486,7 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 	}
 	turn := desktopTurn{
 		server: s, userID: userID, sessionID: sessionID, plan: planMode,
-		projection: projection, files: s.workFiles(request.Context(), userID, sessionID), stream: stream,
+		projection: projection, files: s.workFiles(ctx, userID, sessionID), stream: stream,
 	}
 	for event, err := range turn.events(runContext, modelRuntime.Runner, content, options...) {
 		if err != nil {
@@ -2263,7 +2539,7 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 	s.runs.clearLastError(userID, sessionID)
 	stopKeepalive()
 	s.waitForAsyncTitle(titleDone, titleApplyWait)
-	if runFinishStatus == hitl.WaitingForUser {
+	if attempt == nil && runFinishStatus == hitl.WaitingForUser {
 		publishFinish()
 		publishedRunStart = false
 	}

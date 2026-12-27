@@ -1,3 +1,4 @@
+pub(crate) mod session_runs;
 mod mcp;
 mod callback;
 pub mod connection;
@@ -92,7 +93,7 @@ pub struct OpenCodeUsageSnapshot {
 pub struct ApiClient {
     pub remote: Option<Arc<crate::targets::Remote>>,
     endpoint: Arc<RwLock<DaemonEndpoint>>,
-    local_async: Arc<RwLock<Option<(String, String, bool)>>>,
+    local_async: Arc<RwLock<Option<(String, String, bool, bool, String, String)>>>,
 }
 
 impl ApiClient {
@@ -661,6 +662,7 @@ impl ApiClient {
             Some(t) => serde_json::json!({ "title": t }),
             None => serde_json::json!({}),
         };
+        let body = self.fork_body(parent_session_id, body).await?;
         let resp = self
             .request(Method::POST, &path)
             .await?
@@ -920,11 +922,20 @@ impl ApiClient {
     }
 
     pub async fn delete_session(&self, session_id: &str) -> Result<DeleteSessionOutcome> {
+        let mut path = format!("/api/chat/sessions/{}", url_encode(session_id));
+        if self.shared_runs() {
+            let snap = self.run_state(session_id).await?;
+            anyhow::ensure!(snap.queue.is_empty(), "请先处理共享队列中的待发项再删除");
+            path.push_str(&format!(
+                "?operationId={}&issuedAt={}&historyEpoch={}&expectedRevision={}",
+                session_runs::operation(),
+                session_runs::issued(),
+                snap.history_epoch,
+                snap.revision
+            ));
+        }
         let resp = self
-            .request(
-                Method::DELETE,
-                &format!("/api/chat/sessions/{}", url_encode(session_id)),
-            )
+            .request(Method::DELETE, &path)
             .await?
             .timeout(SESSION_RPC_TIMEOUT)
             .send()
@@ -1000,7 +1011,7 @@ impl ApiClient {
         if ep.base_url.is_empty() {
             return false;
         }
-        if let Some((url, token, enabled)) = self.local_async.read().unwrap().as_ref()
+        if let Some((url, token, enabled, ..)) = self.local_async.read().unwrap().as_ref()
             && *url == ep.base_url
             && *token == ep.token
         {
@@ -1009,7 +1020,17 @@ impl ApiClient {
         match self.capabilities(false).await {
             Ok(caps) => {
                 let enabled = caps.features.get("asyncTasksV1") == Some(&true);
-                *self.local_async.write().unwrap() = Some((ep.base_url, ep.token, enabled));
+                let current = self.endpoint();
+                if current.base_url == ep.base_url && current.token == ep.token {
+                    *self.local_async.write().unwrap() = Some((
+                        ep.base_url,
+                        ep.token,
+                        enabled,
+                        caps.features.get("sessionRunsV1") == Some(&true),
+                        caps.instance_id,
+                        caps.boot_id,
+                    ));
+                }
                 enabled
             }
             Err(_) => false,
@@ -1228,7 +1249,15 @@ impl ApiClient {
         &self,
         session_id: &str,
         event_id: &str,
+        observed: Option<(u64, u64)>,
     ) -> Result<SessionDetailResponse> {
+        let mut body = json!({"eventId":event_id});
+        if let Some((epoch, revision)) = observed {
+            body["historyEpoch"] = json!(epoch);
+            body["expectedRevision"] = json!(revision);
+            body["operationId"] = json!(session_runs::operation());
+            body["issuedAt"] = json!(session_runs::issued());
+        }
         let resp = self
             .request(
                 Method::POST,
@@ -1236,7 +1265,7 @@ impl ApiClient {
             )
             .await?
             .timeout(SESSION_RPC_TIMEOUT)
-            .json(&json!({ "eventId": event_id }))
+            .json(&body)
             .send()
             .await?;
         Self::check_json(resp, None).await
@@ -1244,10 +1273,15 @@ impl ApiClient {
 
     pub async fn compact_session(&self, session_id: &str) -> Result<CompactSessionResponse> {
         let path = format!("/api/chat/sessions/{}/compact", url_encode(session_id));
-        let resp = self
+        let mut request = self
             .request(Method::POST, &path)
             .await?
-            .timeout(SESSION_RPC_TIMEOUT)
+            .timeout(SESSION_RPC_TIMEOUT);
+        if self.shared_runs() {
+            let snap = self.run_state(session_id).await?;
+            request=request.json(&json!({"historyEpoch":snap.history_epoch,"expectedRevision":snap.revision,"operationId":session_runs::operation(),"issuedAt":session_runs::issued()}));
+        }
+        let resp=request
             .send()
             .await?;
         Self::check_json(resp, None).await
@@ -1358,6 +1392,10 @@ impl ApiClient {
     ) -> Result<()> {
         let mut terminal = false;
         let generation = self.generation();
+        self.async_enabled().await;
+        if self.shared_runs() {
+            return self.read_shared(req, tx, session_runs::operation()).await;
+        }
         let mut body = serde_json::to_value(req)?;
         if self.async_enabled().await { body["asyncTasksV1"] = Value::Bool(true); }
         let request = self.request(Method::POST, "/api/chat/run_sse").await?.json(&body);

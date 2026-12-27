@@ -2,6 +2,8 @@
 
 本文档面向希望深入了解 Tuka 内部架构、多模型栈、零外部依赖本地存储、打包签名策略以及完整测试验证流程的开发者。
 
+**会话运行权**：启用 [SessionRunController](session-run-controller.md) 后，`harness` 在取得 `.runner.lock` 后恢复同一份 SQLite 队列。Desktop、Android、飞书、微信和定时任务不各自决定下一轮；主聊、侧聊按 `(app,user,sid)` 独立串行。`sessionrun` 只处理领取、回执、屏障与核对；`api` 调用原执行器，`runtime` 仍负责会话写互斥。用户事件 INSERT 与输入证据同事务，临时 SSE 并不是提交证据。一次运行可以跨多次 ADK invocation，模型内部 continuation 不创建队列项。HITL 答案保留原恢复 worker，后台工具和子代理不变成用户消息。
+
 ADK Go v2.10 的 `artifact.Service` 由 `internal/work.ArtifactService` 实现。启动时在 `harness` 创建一次，Runner 和 API 共用同一文件根与 SQLite 索引。`tuka-plan-<UUID>.md` 由本地服务分配唯一递增版本，其他命名交原内存服务。工具上下文自动记录 `ArtifactDelta`；会话可见性依据保留事件，不依据存储层最新版本。主 Agent 不启用 `OutputArtifact` 或 `load_artifacts`，不替换最终回答、不在系统指令注入目录。卡片回放仍保留调用参数中的正文。详见[会话工作产物](work-artifacts.md)。
 
 `database.AutoMigrate` 创建 `idx_events_app_user_session_ts_id`。只有表、键列顺序、降序、排序规则、唯一性和部分索引属性均符合预期才移除旧 `idx_events_session_lookup_v1`。只需状态的子会话和标题回退查询使用 `ExcludeEvents`，不能用这种句柄承载暂存输入。需要历史恢复、空会话判断、压缩或回滚时仍加载对应事件窗口。

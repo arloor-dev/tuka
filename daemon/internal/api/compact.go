@@ -8,6 +8,7 @@ import (
 
 	"github.com/arloor/tuka/daemon/internal/contextcompact"
 	"github.com/arloor/tuka/daemon/internal/contracts"
+	"github.com/arloor/tuka/daemon/internal/sessionrun"
 	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/session"
 )
@@ -71,6 +72,41 @@ func (s *Server) compactSession(w http.ResponseWriter, request *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "unavailable", "当前服务未启用上下文压缩")
 		return
 	}
+	var cmd sessionrun.Command
+	var rec sessionrun.Receipt
+	if request.ContentLength != 0 && s.runsEnabled() {
+		if decodeJSON(request.Body, 4096, &cmd) != nil {
+			runError(w, sessionrun.Conflict("invalid_argument"))
+			return
+		}
+		cmd.Namespace = "client"
+		cmd.Action = "manual_compaction"
+		k := s.runKey(userID, sessionID)
+		var first bool
+		var e error
+		rec, _, first, e = s.cfg.SessionRuns.Reserve(request.Context(), k, cmd)
+		if e != nil {
+			runError(w, e)
+			return
+		}
+		if !first {
+			if rec.State == "started" {
+				writeJSON(w, 202, map[string]any{"ok": true, "sessionId": sessionID, "runId": rec.Run, "status": contracts.CompactionStatusCompacting})
+			} else {
+				runError(w, sessionrun.Conflict(rec.State))
+			}
+			return
+		}
+		defer func() {
+			state := "rejected"
+			if rec.Run != "" {
+				state = "started"
+			}
+			if e := s.cfg.SessionRuns.Resolve(context.Background(), k, cmd, rec, state); e != nil {
+				s.cfg.Logger.Error("compact receipt", "error", e)
+			}
+		}()
+	}
 	if blocked, err := s.cfg.Questions.Blocked(request.Context(), userID, sessionID); err != nil || blocked || s.cfg.Questions != nil && s.cfg.Questions.PendingForSession(userID, sessionID) != nil {
 		writeError(w, http.StatusConflict, "session_busy", "当前会话正在等待你的确认，请先处理后再压缩上下文")
 		return
@@ -87,6 +123,10 @@ func (s *Server) compactSession(w http.ResponseWriter, request *http.Request) {
 		releaseTurn()
 		s.writeSessionLookupError(w, "compact session lookup", lookupErr)
 		return
+	}
+	sideChatParentID := ""
+	if sc := extractSideChatInfo(stored); sc != nil {
+		sideChatParentID = sc.ParentSessionID
 	}
 
 	plan, prepErr := s.cfg.ManualCompaction.Prepare(request.Context(), stored)
@@ -134,7 +174,29 @@ func (s *Server) compactSession(w http.ResponseWriter, request *http.Request) {
 		writeError(w, 409, "session_busy", "请先处理当前提问")
 		return
 	}
-	unregister, appendEvent := s.runs.registerStream(userID, sessionID, &activeRun{cancel: cancel, disallowSteer: true})
+	var attempt sessionrun.Attempt
+	if c := s.cfg.SessionRuns; c != nil {
+		var err error
+		attempt, err = c.Claim(runCtx, s.runKey(userID, sessionID), "manual_compaction", cmd)
+		if err == nil {
+			s.cfg.SessionRuns.Handles.Store(attempt.ID, cancel)
+			err = c.Start(runCtx, attempt)
+			if err != nil {
+				s.finishAttempt(attempt, "cancelled", "")
+			}
+		}
+		if err != nil {
+			releaseRun()
+			cancel()
+			releaseSlot()
+			releaseTurn()
+			runError(w, err)
+			return
+		}
+		rec.Run = attempt.ID
+		s.runChanged(attempt.Key)
+	}
+	unregister, appendEvent := s.runs.registerStream(userID, sessionID, &activeRun{id: attempt.ID, cancel: cancel, disallowSteer: true})
 	attemptID := "compaction:manual:" + platform.NewUUID(runCtx)
 	appendEvent(manualCompactionEventView(
 		attemptID,
@@ -147,10 +209,15 @@ func (s *Server) compactSession(w http.ResponseWriter, request *http.Request) {
 	))
 
 	if s.cfg.Events != nil {
-		s.cfg.Events.PublishForUser(userID, "run_started", map[string]any{
+		startPayload := map[string]any{
 			"sessionId": sessionID,
-			"source":    "manual_compaction",
-		})
+			"source":    "manual_compaction", "runId": attempt.ID,
+		}
+		if sideChatParentID != "" {
+			startPayload["parentSessionId"] = sideChatParentID
+		}
+		s.runMetadata(startPayload, attempt)
+		s.cfg.Events.PublishForUser(userID, "run_started", startPayload)
 	}
 
 	go func() {
@@ -192,30 +259,50 @@ func (s *Server) compactSession(w http.ResponseWriter, request *http.Request) {
 		releaseRun()
 		releaseTurn()
 		cancel()
-
+		if attempt.ID != "" {
+			code := ""
+			outcome := runFinishStatus
+			if runFinishErr != nil {
+				code = runFinishErr.Code
+				if code == "nothing_to_compact" || code == "no_compaction_savings" {
+					outcome = "completed"
+				}
+			}
+			if !s.finishAttempt(attempt, outcome, code) {
+				return
+			}
+		}
 		if s.cfg.Events != nil {
 			if res.Compacted {
-				s.cfg.Events.PublishForUser(userID, "session_updated", map[string]any{
+				updatedPayload := map[string]any{
 					"sessionId":    sessionID,
 					"reason":       "manual_compaction",
 					"budgetBefore": res.BudgetBefore,
 					"budgetAfter":  res.BudgetAfter,
-				})
+				}
+				if sideChatParentID != "" {
+					updatedPayload["parentSessionId"] = sideChatParentID
+				}
+				s.cfg.Events.PublishForUser(userID, "session_updated", updatedPayload)
 			}
 			payload := map[string]any{
 				"sessionId": sessionID,
-				"source":    "manual_compaction",
-				"status":    runFinishStatus,
+				"source":    "manual_compaction", "runId": attempt.ID,
+				"status": runFinishStatus,
+			}
+			if sideChatParentID != "" {
+				payload["parentSessionId"] = sideChatParentID
 			}
 			if runFinishErr != nil {
 				payload["error"] = runFinishErr
 			}
+			s.runMetadata(payload, attempt)
 			s.cfg.Events.PublishForUser(userID, "run_finished", payload)
 		}
 	}()
 
 	writeJSON(w, http.StatusAccepted, map[string]any{
-		"ok":           true,
+		"runId": attempt.ID, "ok": true,
 		"sessionId":    sessionID,
 		"status":       contracts.CompactionStatusCompacting,
 		"budgetBefore": plan.BudgetBefore,

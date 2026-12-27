@@ -11,13 +11,16 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/arloor/tuka/daemon/internal/localmedia"
 	"github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
 	"github.com/arloor/tuka/daemon/internal/model/contextusage"
 	"github.com/arloor/tuka/daemon/internal/model/provider/deepseek"
 	"github.com/arloor/tuka/daemon/internal/model/provider/openairesponses"
 	"github.com/arloor/tuka/daemon/internal/runtime"
+	"github.com/arloor/tuka/daemon/internal/sessionrun"
 	"github.com/arloor/tuka/daemon/internal/work"
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/plugin"
@@ -86,8 +89,17 @@ func TestChatModelSwitchEndToEnd(t *testing.T) {
 		})
 	}))
 	defer upstream.Close()
+	services, err := runtime.NewPersistentServices(t.Context(), filepath.Join(t.TempDir(), "chat.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = services.Close() }()
+	media, err := localmedia.New(t.Context(), filepath.Join(t.TempDir(), "media"), services.DB())
+	if err != nil {
+		t.Fatal(err)
+	}
 	backend, err := openairesponses.New(openairesponses.Config{
-		BaseURL: upstream.URL, Model: "gpt-5.4",
+		BaseURL: upstream.URL, Model: "gpt-5.4", MediaReader: media.ReadByURI,
 		APIKey: func(context.Context) (string, error) { return "fixture", nil },
 	})
 	if err != nil {
@@ -101,11 +113,6 @@ func TestChatModelSwitchEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	services, err := runtime.NewPersistentServices(t.Context(), filepath.Join(t.TempDir(), "chat.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = services.Close() }()
 	sessions := services.Sessions
 	counted.Service = sessions
 	restore, err := plugin.New(plugin.Config{Name: "restore", BeforeRunCallback: work.BeforeRun})
@@ -117,7 +124,7 @@ func TestChatModelSwitchEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	server, err := NewServer(Config{
-		AppName: "tuka", RunnerRestoresWork: true, Sessions: &countedRunSessions{countingSessionService: counted}, InternalAPIKey: testInternalAPIKey, DefaultModel: "openai",
+		AppName: "tuka", Media: media, RunnerRestoresWork: true, Sessions: &countedRunSessions{countingSessionService: counted}, InternalAPIKey: testInternalAPIKey, DefaultModel: "openai",
 		Runtimes: map[string]ModelRuntime{"openai": {Runner: run, MainLLM: bridge}},
 	})
 	if err != nil {
@@ -222,6 +229,66 @@ func TestChatModelSwitchEndToEnd(t *testing.T) {
 			t.Fatalf("unexpected override: %s", detail.Body.String())
 		}
 	}
+	t.Run("shared queue keeps rejected model and order", func(t *testing.T) {
+		ctx := t.Context()
+		c := sessionrun.New(services.DB(), services.ReadDB(), server.bootID)
+		server.cfg.SessionRuns = c
+		server.cfg.EnableSessionRuns = true
+		img, err := media.Save(ctx, testPNG(t, 2, 2), "image/png", "turn.png")
+		if err != nil {
+			t.Fatal(err)
+		}
+		k := server.runKey("user", sid)
+		for _, id := range []string{"A", "B", "C"} {
+			in := RunInput{SessionID: sid, Message: id}
+			if id == "A" {
+				in.ChatModel = &ChatModel{ID: "gpt-tiny", ThinkingLevel: "low"}
+				in.Mode = "plan"
+				if err := json.Unmarshal([]byte(fmt.Sprintf(`{"images":[{"name":"turn.png","mimeType":"image/png","url":%q}]}`, img.URI)), &in); err != nil {
+					t.Fatal(err)
+				}
+			}
+			fixtureSubmission(t, server, "user", id, in)
+		}
+		run := func() { t.Helper(); counted.fullCalls.Store(0); fixtureExecute(t, server, k) }
+		run()
+		snap, e := c.Snapshot(ctx, k)
+		if e != nil || len(snap.Queue) != 3 || snap.Queue[0].Error != "model_switch_context_exceeded" || snap.Queue[0].PreviousModel == "" || snap.Queue[0].Event != "" || len(requests) != 0 {
+			t.Fatal(e, snap, len(requests))
+		}
+		head := snap.Queue[0]
+		if snap.LastError == nil || snap.LastError.Run == "" || snap.LastError.Code != head.Error {
+			t.Fatal("missing attempt error after disconnect")
+		}
+		var retained RunInput
+		if err := json.Unmarshal(head.Payload, &retained); err != nil || retained.Mode != "plan" || retained.ChatModel == nil || retained.ChatModel.ID != "gpt-tiny" || len(retained.Images) != 1 || retained.Images[0].URL != img.URI {
+			t.Fatal("lost mode, model or stored attachment", err)
+		}
+		cmd := sessionrun.Command{ID: "fix", Namespace: "client", Authority: "local", Issued: time.Now().UnixMilli(), Action: "retry_previous_model", Item: head.ID, Version: head.Version}
+		r, e := c.Act(ctx, k, cmd)
+		if e != nil {
+			t.Fatal(e)
+		}
+		cmd.ID = "resume"
+		cmd.Action = "resume"
+		cmd.Revision = r.Revision
+		if _, e = c.Act(ctx, k, cmd); e != nil {
+			t.Fatal(e)
+		}
+		for _, id := range []string{"A", "B", "C"} {
+			run()
+			r, e = c.Lookup(ctx, k, "client", id)
+			if e != nil || r.State != "completed" {
+				t.Fatal(e, r)
+			}
+		}
+		if len(requests) != 3 {
+			t.Fatal("provider starts", len(requests))
+		}
+		if final, err := c.Snapshot(ctx, k); err != nil || final.LastError != nil {
+			t.Fatal("stale error after recovery", err)
+		}
+	})
 	if got := catalogCalls.Load(); got != 1 {
 		t.Fatalf("expected one runtime catalog fetch, got %d", got)
 	}

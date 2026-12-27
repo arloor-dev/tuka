@@ -1,5 +1,7 @@
 """Run isolated desktop tests over SSH, or explicitly on the Mac mini itself."""
 import argparse
+import contextlib
+from desktop_tests.session_runs import tunnel
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import hashlib
@@ -23,7 +25,7 @@ from desktop_tests.suites import plan, SUITES, SCENES
 ROOT = Path(__file__).resolve().parents[1]
 MAC_CLIENT = ('desktop/macos/credentials/client.m', 'desktop/macos/credentials/protocol.h')
 INPUTS = ('desktop/Cargo.lock', 'desktop/Cargo.toml', 'desktop/build.rs', 'desktop/tuka.rc',
-          'desktop/src', 'desktop/assets', 'desktop/terminal_libs.py', *MAC_CLIENT)
+          'desktop/src', 'desktop/assets', 'desktop/terminal_libs.py', *MAC_CLIENT, 'testdata/session-runs/v1')
 HOSTS = {'macos': 'macmini', 'windows': 'windows'}
 # Keep macmini awake for the entire worker, including builds and gaps between replays.
 # Tie assertions to the command, not a fixed timer or a detached background process.
@@ -39,7 +41,7 @@ def git(*args):
 
 
 def source(path):
-    return (path in INPUTS[:4] or path in ('desktop/src/terminal/ghostty/bridge.c', 'desktop/terminal_libs.py') or path in MAC_CLIENT or path == 'desktop/src/terminal/LICENSES.txt'
+    return (path.startswith('testdata/session-runs/v1/') and path.endswith('.json') or path in INPUTS[:4] or path in ('desktop/src/terminal/ghostty/bridge.c', 'desktop/terminal_libs.py') or path in MAC_CLIENT or path == 'desktop/src/terminal/LICENSES.txt'
             or path.startswith('desktop/src/') and path.endswith('.rs')
             or path.startswith('desktop/assets/') and Path(path).suffix in
             {'.svg', '.icns', '.ico', '.rgba', '.png'})
@@ -145,19 +147,21 @@ def remote(platform, archive, out, run_id, cancel):
             launch = WORKERS[platform]
             # Keep the control channel alive on Ctrl-C until the remote task's finally
             # has unregistered it. Do not send an interrupt to unrelated desktop apps.
-            cmd = ['ssh', *SSH, host, f'cd {folder} && tar -xzf input.tgz && {launch}']
-            with subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True) as result:
-                deadline = time.monotonic() + 6*3600
-                try:
-                    while result.poll() is None:
-                        if cancel.wait(1) or time.monotonic() >= deadline:
-                            ssh(f'cd {folder} && ' + ('New-Item cancel -Type File' if win else 'touch cancel'),
-                                check=False, timeout=20)
-                            result.wait(timeout=60)
-                            break
-                finally:
-                    if result.poll() is None:
-                        result.kill()
+            cases = json.loads((out / 'config.json').read_text())['matrix'][platform]
+            with (tunnel(host, folder, SSH) if 'session-runs' in cases else contextlib.nullcontext([])) as forwarding:
+                cmd = ['ssh', *SSH, *forwarding, host, f'cd {folder} && tar -xzf input.tgz && {launch}']
+                with subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True) as result:
+                    deadline = time.monotonic() + 6*3600
+                    try:
+                        while result.poll() is None:
+                            if cancel.wait(1) or time.monotonic() >= deadline:
+                                ssh(f'cd {folder} && ' + ('New-Item cancel -Type File' if win else 'touch cancel'),
+                                    check=False, timeout=20)
+                                result.wait(timeout=60)
+                                break
+                    finally:
+                        if result.poll() is None:
+                            result.kill()
             call(['scp', *SSH, '-qr', f'{host}:{folder}/results', str(dest)])
             report = json.loads((dest / 'results/report.json').read_text(encoding='utf8'))
             if cancel.is_set() or not report['complete'] or result.returncode != report['exit_code']:
@@ -177,7 +181,7 @@ def parse(argv=None):
     parser.add_argument('level', choices=['smoke', 'regression', 'performance', 'soak', 'full'])
     parser.add_argument('--platform', choices=['all', *HOSTS], default='all')
     parser.add_argument('--local-macmini', action='store_true', help='Run directly on the Mac mini without SSH')
-    parser.add_argument('--suite', nargs='+', choices=(*SUITES, 'terminal-pty', 'async-client'), help='Select regression modules')
+    parser.add_argument('--suite', nargs='+', choices=(*SUITES, 'terminal-pty', 'async-client', 'session-runs'), help='Select regression modules')
     parser.add_argument('--baseline', help='Trusted local Git revision (default HEAD for performance/full)')
     parser.add_argument('--scenes', nargs='+', choices=SCENES)
     parser.add_argument('--quick', action='store_true', help='One short diagnostic pair; never an acceptance run')

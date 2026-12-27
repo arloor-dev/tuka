@@ -112,6 +112,11 @@ def replay(binary, case, name, renderer=None):
         metrics.verify_binary(binary, digest)
     with isolated() as tmp, (OUT / (name + '.log')).open('wb') as log:
         env = dict(os.environ, **replay_env(case))
+        if case == 'session-runs':
+            handoff = ROOT / 'handoff'
+            if not handoff.is_file():
+                raise RuntimeError('missing session-runs fixture')
+            env['TUKA_RUN_HANDOFF'] = str(handoff)
         if renderer:
             env['TUKA_TIMELINE_RENDERER'] = renderer
         if case == 'terminal' and not WIN:

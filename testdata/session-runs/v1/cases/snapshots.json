@@ -1,0 +1,176 @@
+[
+  {
+    "sessionId": "side",
+    "parentSessionId": "main",
+    "instanceId": "fixture",
+    "bootId": "boot",
+    "revision": 10,
+    "historyEpoch": 2,
+    "gate": "ready",
+    "pauseReason": "",
+    "active": {
+      "kind": "manual_compaction",
+      "phase": "running",
+      "runId": "run",
+      "historyEpoch": 2,
+      "canSteer": false
+    },
+    "queue": [
+      {
+        "itemId": "item",
+        "itemVersion": 3,
+        "position": 5,
+        "state": "queued",
+        "origin": "client",
+        "input": {
+          "message": "检查测试",
+          "mode": "plan",
+          "images": [
+            {
+              "name": "a",
+              "mimeType": "image/png",
+              "url": "tuka-media://a"
+            }
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "sessionId": "side",
+    "parentSessionId": "main",
+    "instanceId": "fixture",
+    "bootId": "boot",
+    "revision": 11,
+    "lastRunError": { "runId": "run", "code": "interrupted" },
+    "historyEpoch": 2,
+    "gate": "ready",
+    "pauseReason": "restart",
+    "active": null,
+    "queue": [
+      {
+        "itemId": "item",
+        "itemVersion": 3,
+        "position": 5,
+        "state": "queued",
+        "origin": "client",
+        "input": {
+          "message": "检查测试",
+          "mode": "plan",
+          "images": [
+            {
+              "name": "a",
+              "mimeType": "image/png",
+              "url": "tuka-media://a"
+            }
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "sessionId": "side",
+    "parentSessionId": "main",
+    "instanceId": "fixture",
+    "bootId": "boot",
+    "revision": 10,
+    "historyEpoch": 2,
+    "gate": "ready",
+    "pauseReason": "restart",
+    "active": null,
+    "queue": []
+  },
+  {
+    "sessionId": "side",
+    "parentSessionId": "main",
+    "instanceId": "fixture",
+    "bootId": "boot",
+    "revision": 13,
+    "historyEpoch": 1,
+    "gate": "ready",
+    "pauseReason": "restart",
+    "active": null,
+    "queue": [
+      {
+        "itemId": "item",
+        "itemVersion": 3,
+        "position": 5,
+        "state": "queued",
+        "origin": "client",
+        "input": {
+          "message": "检查测试",
+          "mode": "plan",
+          "images": [
+            {
+              "name": "a",
+              "mimeType": "image/png",
+              "url": "tuka-media://a"
+            }
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "sessionId": "side",
+    "parentSessionId": "main",
+    "instanceId": "fixture",
+    "bootId": "old",
+    "revision": 14,
+    "historyEpoch": 2,
+    "gate": "ready",
+    "pauseReason": "restart",
+    "active": null,
+    "queue": [
+      {
+        "itemId": "item",
+        "itemVersion": 3,
+        "position": 5,
+        "state": "queued",
+        "origin": "client",
+        "input": {
+          "message": "检查测试",
+          "mode": "plan",
+          "images": [
+            {
+              "name": "a",
+              "mimeType": "image/png",
+              "url": "tuka-media://a"
+            }
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "sessionId": "side",
+    "parentSessionId": "main",
+    "instanceId": "other",
+    "bootId": "boot",
+    "revision": 15,
+    "historyEpoch": 2,
+    "gate": "ready",
+    "pauseReason": "restart",
+    "active": null,
+    "queue": [
+      {
+        "itemId": "item",
+        "itemVersion": 3,
+        "position": 5,
+        "state": "queued",
+        "origin": "client",
+        "input": {
+          "message": "检查测试",
+          "mode": "plan",
+          "images": [
+            {
+              "name": "a",
+              "mimeType": "image/png",
+              "url": "tuka-media://a"
+            }
+          ]
+        }
+      }
+    ]
+  }
+]

@@ -209,6 +209,9 @@ func (b *Broker) Park(ctx context.Context, user, sid string, e *session.Event) (
 // Cancel records explicit user intent; ordinary context cancellation (including
 // daemon shutdown) must never take this path.
 func (b *Broker) Cancel(ctx context.Context, user, sid string) (bool, error) {
+	return b.CancelQuestion(ctx, user, sid, "")
+}
+func (b *Broker) CancelQuestion(ctx context.Context, user, sid, id string) (bool, error) {
 	if b == nil || b.Store == nil {
 		return false, nil
 	}
@@ -218,6 +221,9 @@ func (b *Broker) Cancel(ctx context.Context, user, sid string) (bool, error) {
 	}
 	changed := false
 	for _, r := range rows {
+		if id != "" && (r.RequestID != id || (r.Phase != Collecting && r.Phase != Stopping)) {
+			continue
+		}
 		if r.Phase == Stopping {
 			changed = true
 			continue

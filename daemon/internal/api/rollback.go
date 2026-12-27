@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/hitl"
+	"github.com/arloor/tuka/daemon/internal/sessionrun"
 
 	tukaruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"google.golang.org/adk/v2/session"
@@ -19,7 +20,11 @@ func (s *Server) rollbackSession(w http.ResponseWriter, r *http.Request) {
 	}
 	id := r.PathValue("sessionID")
 	var input struct {
-		EventID string `json:"eventId"`
+		EventID   string `json:"eventId"`
+		Revision  *int64 `json:"expectedRevision"`
+		Epoch     int64  `json:"historyEpoch"`
+		Operation string `json:"operationId"`
+		Issued    int64  `json:"issuedAt"`
 	}
 	if err := decodeJSON(r.Body, 4<<10, &input); err != nil || input.EventID == "" {
 		writeError(w, 400, "invalid_argument", "请选择需要重新编辑的用户问答轮次")
@@ -28,6 +33,28 @@ func (s *Server) rollbackSession(w http.ResponseWriter, r *http.Request) {
 	if !safeIdentity.MatchString(id) {
 		s.writeSessionLookupError(w, "rollback session lookup", errInvalidSessionID)
 		return
+	}
+	if input.Operation != "" && s.runsEnabled() {
+		if input.Revision == nil {
+			runError(w, sessionrun.Conflict("invalid_argument"))
+			return
+		}
+		k := s.runKey(user, id)
+		cmd := sessionrun.Command{Namespace: "client", Action: "rollback", ID: input.Operation, Issued: input.Issued, Message: input.EventID, Epoch: input.Epoch, Revision: *input.Revision}
+		rec, _, first, e := s.cfg.SessionRuns.Reserve(r.Context(), k, cmd)
+		if e != nil {
+			runError(w, e)
+			return
+		}
+		if !first {
+			if rec.State == "rolled_back" {
+				s.getSession(w, r)
+			} else {
+				runError(w, sessionrun.Conflict(rec.State))
+			}
+			return
+		}
+		defer func() { _ = s.cfg.SessionRuns.Resolve(context.Background(), k, cmd, rec, "rejected") }()
 	}
 	var valid bool
 	var err error
@@ -65,6 +92,26 @@ func (s *Server) rollbackSession(w http.ResponseWriter, r *http.Request) {
 	// leaves history intact if a tool cannot stop promptly; clients can retry.
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
+	if c := s.cfg.SessionRuns; c != nil {
+		k := s.runKey(user, id)
+		revision := int64(-1)
+		if input.Revision != nil {
+			revision = *input.Revision
+		}
+		if e := c.Barrier(ctx, k, revision, input.Epoch); e != nil {
+			runError(w, e)
+			return
+		}
+		if snap, e := c.Snapshot(ctx, k); e == nil && snap.Active != nil {
+			c.Interrupt(snap.Active.ID)
+		}
+		defer func() {
+			if e := c.ReleaseBarrier(context.Background(), k, false); e != nil {
+				s.cfg.Logger.Error("rollback barrier", "error", e)
+			}
+			s.runChanged(k)
+		}()
+	}
 	releaseRollback, err := service.BeginRollback(ctx, s.cfg.AppName, user, id)
 	if err != nil {
 		writeError(w, 409, "session_busy", "正在停止当前回答，请稍后重试回滚；历史尚未删除")
@@ -113,7 +160,7 @@ func (s *Server) rollbackSession(w http.ResponseWriter, r *http.Request) {
 	}
 	// The writer revalidates the target and resolves any legacy provider on
 	// the same post-cleanup snapshot used for state replay.
-	if err := service.Rollback(ctx, s.cfg.AppName, user, id, input.EventID, s.defaultModel()); err != nil {
+	if err := service.Rollback(sessionrun.WithRollback(ctx, input.Operation), s.cfg.AppName, user, id, input.EventID, s.defaultModel()); err != nil {
 		if isSessionNotFound(err) {
 			s.writeSessionLookupError(w, "reload stopped session", err)
 			return

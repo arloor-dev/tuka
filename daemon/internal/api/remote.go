@@ -276,6 +276,7 @@ func (s *Server) getCapabilities(w http.ResponseWriter, r *http.Request) {
 			"asyncTasksV1":         s.cfg.Async != nil,
 			"subagentTaskEventsV1": s.cfg.Async != nil,
 			"remoteTerminalV2":     true,
+			"sessionRunsV1":        s.runsEnabled(), "sideChatsV1": s.sideChatLister() != nil,
 			"mcpTools":             s.canUseMCP(r, user),
 			"instanceManagementV1": true,
 			"directoryBrowser":     true,

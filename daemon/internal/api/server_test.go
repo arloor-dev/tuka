@@ -30,7 +30,6 @@ import (
 	"github.com/arloor/tuka/daemon/internal/runtime"
 	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
 	"github.com/arloor/tuka/daemon/internal/tools"
-	"gorm.io/driver/sqlite"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/model"
@@ -39,6 +38,7 @@ import (
 	adktool "google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/functiontool"
 	"google.golang.org/genai"
+	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 )
 
@@ -2604,7 +2604,7 @@ doneDrain:
 
 func TestDeleteSessionPublishesDeletedEvent(t *testing.T) {
 	hub := NewEventHub()
-	subID, sub := hub.subscribe()
+	subID, sub := hub.subscribeWithScope(ScopeLocalAdmin, "alice")
 	defer hub.unsubscribe(subID)
 
 	server, sessions := testServer(t, func(cfg *Config) {
@@ -3565,7 +3565,7 @@ func TestDeleteSessionRespectsSharedReservations(t *testing.T) {
 		cfg.Events, cfg.Steer = hub, steer
 	})
 	server.cfg.Sessions = services.Sessions
-	subID, events := hub.subscribe()
+	subID, events := hub.subscribeWithScope(ScopeLocalAdmin, "owner")
 	defer hub.unsubscribe(subID)
 	created, err := services.Sessions.Create(ctx, &session.CreateRequest{AppName: "tuka", UserID: "owner", SessionID: "shared"})
 	if err != nil {

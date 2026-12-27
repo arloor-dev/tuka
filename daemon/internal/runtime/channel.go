@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
+	"github.com/arloor/tuka/daemon/internal/sessionrun"
 	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/session"
 )
@@ -29,7 +30,11 @@ type ChannelRunObserver func(userID, source string, turn *ChannelRun) (appendEve
 func BeginChannelRun(ctx context.Context, sessions session.Service, app, user string, selected session.Session) (*ChannelRun, error) {
 	var id string
 	if selected == nil {
-		id = platform.NewUUID(ctx)
+		if a, ok := sessionrun.Current(ctx); ok && a.User == user && a.App == app {
+			id = a.Session
+		} else {
+			id = platform.NewUUID(ctx)
+		}
 	} else {
 		id = selected.ID()
 	}
@@ -50,6 +55,16 @@ func BeginChannelRun(ctx context.Context, sessions session.Service, app, user st
 		return nil, err
 	}
 	if selected != nil {
+		// A feature rollback must not let an old channel overtake the frozen FIFO.
+		if svc, ok := sessions.(*serializedSessionService); ok && svc.db != nil {
+			if _, owned := sessionrun.Current(ctx); !owned {
+				snap, e := sessionrun.New(svc.db, svc.readDB, "").Snapshot(ctx, sessionrun.Key{App: app, User: user, Session: id})
+				if e != nil || snap.Gate != "ready" || len(snap.Queue) > 0 || snap.Active != nil {
+					run.Close()
+					return nil, ErrSessionBusy
+				}
+			}
+		}
 		current, err := loadChannelSession(ctx, sessions, app, user, id)
 		if err != nil {
 			run.Close()

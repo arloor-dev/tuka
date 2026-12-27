@@ -54,24 +54,33 @@ func IsValidationError(err error) bool {
 	return errors.As(err, &target)
 }
 
+type PendingOccurrence struct {
+	ID      string `json:"occurrenceId"`
+	Session string `json:"sessionId"`
+	State   string `json:"state"`
+	Pause   string `json:"pauseReason,omitempty"`
+}
+
 // Task is one scheduled agent job owned by a product user.
 type Task struct {
-	ID          int64
-	UserID      string
-	Name        string
-	Prompt      string
-	Kind        string
-	TimeOfDay   string
-	Weekday     *int
-	Timezone    string
-	Enabled     bool
-	LastRunAt   *time.Time
-	NextRunAt   *time.Time
-	LastStatus  string
-	LastError   string
-	LastSession string
-	CreatedAt   time.Time
-	UpdatedAt   time.Time
+	Pending      []PendingOccurrence `json:"-"`
+	OccurrenceID string              `json:"occurrenceId,omitempty"`
+	ID           int64
+	UserID       string
+	Name         string
+	Prompt       string
+	Kind         string
+	TimeOfDay    string
+	Weekday      *int
+	Timezone     string
+	Enabled      bool
+	LastRunAt    *time.Time
+	NextRunAt    *time.Time
+	LastStatus   string
+	LastError    string
+	LastSession  string
+	CreatedAt    time.Time
+	UpdatedAt    time.Time
 }
 
 // Draft is the user-submitted create/update payload.

@@ -21,26 +21,28 @@ type scheduleRequest struct {
 
 // ScheduleView is the client projection of one scheduled task.
 type ScheduleView struct {
-	ID            int64  `json:"id"`
-	Name          string `json:"name"`
-	Prompt        string `json:"prompt"`
-	ScheduleKind  string `json:"scheduleKind"`
-	TimeOfDay     string `json:"timeOfDay"`
-	Weekday       *int   `json:"weekday,omitempty"`
-	Timezone      string `json:"timezone"`
-	Enabled       bool   `json:"enabled"`
-	ScheduleLabel string `json:"scheduleLabel"`
-	LastRunAt     string `json:"lastRunAt,omitempty"`
-	NextRunAt     string `json:"nextRunAt,omitempty"`
-	LastStatus    string `json:"lastStatus,omitempty"`
-	LastError     string `json:"lastError,omitempty"`
-	LastSessionID string `json:"lastSessionId,omitempty"`
-	CreatedAt     string `json:"createdAt"`
-	UpdatedAt     string `json:"updatedAt"`
+	Pending       []scheduletask.PendingOccurrence `json:"pendingOccurrences,omitempty"`
+	ID            int64                            `json:"id"`
+	Name          string                           `json:"name"`
+	Prompt        string                           `json:"prompt"`
+	ScheduleKind  string                           `json:"scheduleKind"`
+	TimeOfDay     string                           `json:"timeOfDay"`
+	Weekday       *int                             `json:"weekday,omitempty"`
+	Timezone      string                           `json:"timezone"`
+	Enabled       bool                             `json:"enabled"`
+	ScheduleLabel string                           `json:"scheduleLabel"`
+	LastRunAt     string                           `json:"lastRunAt,omitempty"`
+	NextRunAt     string                           `json:"nextRunAt,omitempty"`
+	LastStatus    string                           `json:"lastStatus,omitempty"`
+	LastError     string                           `json:"lastError,omitempty"`
+	LastSessionID string                           `json:"lastSessionId,omitempty"`
+	CreatedAt     string                           `json:"createdAt"`
+	UpdatedAt     string                           `json:"updatedAt"`
 }
 
 func scheduleView(task scheduletask.Task) ScheduleView {
 	view := ScheduleView{
+		Pending:       task.Pending,
 		ID:            task.ID,
 		Name:          task.Name,
 		Prompt:        task.Prompt,

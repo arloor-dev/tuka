@@ -118,6 +118,16 @@ func (s *Server) restartEngine(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	restart := false
+	if c := s.cfg.SessionRuns; c != nil {
+		c.Frozen.Store(true)
+		defer func() {
+			if !restart {
+				c.Frozen.Store(false)
+				c.Notify()
+			}
+		}()
+	}
 	if guard, ok := s.cfg.Sessions.(interface{ FreezeForRestart() bool }); ok && !guard.FreezeForRestart() {
 		s.writes.Unlock()
 		busy()
@@ -134,6 +144,7 @@ func (s *Server) restartEngine(w http.ResponseWriter, r *http.Request) {
 		busy()
 		return
 	}
+	restart = true
 	writeJSON(w, 202, map[string]string{"bootId": s.bootID, "requestId": input.RequestID})
 	_ = http.NewResponseController(w).Flush()
 	time.AfterFunc(200*time.Millisecond, func() {

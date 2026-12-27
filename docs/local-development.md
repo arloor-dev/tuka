@@ -2,6 +2,10 @@
 
 本文档说明如何在本机搭建和联调 `tuka` Monorepo 内的四个核心模块：`daemon`、`desktop`、`android` 与 `android-bff`。
 
+## 共享队列联调
+
+daemon 默认启用共享队列；测试回退时在启动前设置 `TUKA_SESSION_RUNS_V1=0`，以 `/api/chat/capabilities` 的 `features.sessionRunsV1` 为准。只需要跑离线回归时不必启动日常工作台或修改其数据目录。`python3 scripts/test-desktop.py regression --suite session-runs stream terminal` 走原生测试机；`python3 scripts/test-session-runs.py --serial emulator-5576 --process --desktop macos` 使用已经启动的**专用空白模拟器**（替换 serial），会安装、强停和卸载 debug 测试包。测试自动创建独立数据库和临时凭据，勿在个人设备上运行或分享交接文件。详见[协议、混合版本和验收矩阵](session-run-controller.md)。
+
 联调时在一个本机会话复制指定版本路径，到同一目标的新会话按路径读取；确认退出 Plan 不触发模型、旧路径不随修订改变。详见[会话工作产物](work-artifacts.md)。
 
 ---

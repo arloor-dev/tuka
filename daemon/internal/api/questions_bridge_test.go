@@ -20,6 +20,7 @@ import (
 	pm "github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
 	rt "github.com/arloor/tuka/daemon/internal/runtime"
+	"github.com/arloor/tuka/daemon/internal/sessionrun"
 	"github.com/arloor/tuka/daemon/internal/tools"
 	"github.com/arloor/tuka/daemon/internal/work"
 	"google.golang.org/adk/v2/agent"
@@ -221,6 +222,10 @@ func TestQuestionReservationLosesToQueuedSteer(t *testing.T) {
 }
 
 func TestQuestionResumeSteer(t *testing.T) {
+	t.Run("legacy", func(t *testing.T) { testQuestionResumeSteer(t, false) })
+	t.Run("shared", func(t *testing.T) { testQuestionResumeSteer(t, true) })
+}
+func testQuestionResumeSteer(t *testing.T, shared bool) {
 	for _, early := range []bool{true, false} {
 		name := "interrupt foreground with two pending shells"
 		if early {
@@ -318,7 +323,11 @@ func TestQuestionResumeSteer(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			runs := sessionrun.New(svc.DB(), svc.ReadDB(), "")
 			s = serverWithAgent(t, a, svc.Sessions, func(c *Config) {
+				if shared {
+					c.SessionRuns, c.EnableSessionRuns = runs, true
+				}
 				c.DefaultModel, c.WorkspaceDir, c.Questions, c.Steer, c.Async = "fixture", dir, b, steer, m
 			})
 			stop, err := s.StartAsync(ctx)
@@ -326,13 +335,29 @@ func TestQuestionResumeSteer(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer stop()
-			req := httptest.NewRequestWithContext(ctx, "POST", "/api/chat/run_sse", strings.NewReader(fmt.Sprintf(`{"message":%q,"asyncTasksV1":true}`, message)))
-			setTestIdentity(req, "local")
-			out := httptest.NewRecorder()
-			s.ServeHTTP(out, req)
+			var key sessionrun.Key
+			if shared {
+				key = fixtureSubmission(t, s, "local", "ask", RunInput{Message: message, Async: true})
+				fixtureExecute(t, s, key)
+				if snap, e := runs.Snapshot(ctx, key); e != nil || snap.Gate != "waiting_for_user" || snap.Active != nil {
+					t.Fatal(e, snap)
+				}
+				fixtureSubmission(t, s, "local", "later", RunInput{SessionID: key.Session, Message: "later"})
+				if e := runs.Recover(ctx); e != nil {
+					t.Fatal(e)
+				}
+			} else {
+				req := httptest.NewRequestWithContext(ctx, "POST", "/api/chat/run_sse", strings.NewReader(fmt.Sprintf(`{"message":%q,"asyncTasksV1":true}`, message)))
+				setTestIdentity(req, "local")
+				out := httptest.NewRecorder()
+				s.ServeHTTP(out, req)
+				if out.Code != 200 {
+					t.Fatal(out.Code)
+				}
+			}
 			qs := b.PendingForUser("local")
 			if len(qs) != 1 {
-				t.Fatalf("expected question: %s", out.Body.String())
+				t.Fatal("expected question")
 			}
 			q := qs[0]
 			if err := b.Accept(ctx, q.UserID, q.SessionID, q.RequestID, hitl.Resolution{Status: hitl.StatusAnswered, Answers: []hitl.QuestionAnswer{{QuestionID: "q1", CustomText: "this-answer"}}}, "", ""); err != nil {
@@ -344,6 +369,11 @@ func TestQuestionResumeSteer(t *testing.T) {
 			}
 			if again, err := s.continueQuestion(ctx, r); again || err != nil {
 				t.Fatalf("resume: again=%t error=%v", again, err)
+			}
+			if shared {
+				if snap, e := runs.Snapshot(ctx, key); e != nil || snap.Pause != "restart" || len(snap.Queue) != 1 || snap.Active != nil {
+					t.Fatal(e, snap)
+				}
 			}
 			r, err = b.Store.Lookup(ctx, q.UserID, q.SessionID, q.RequestID)
 			if err != nil || r.Phase != hitl.Closed || r.Reason != "" {

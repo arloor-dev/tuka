@@ -3,6 +3,7 @@ package weixin
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"image"
@@ -25,6 +26,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/localmedia"
 	tukaruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
+	"github.com/arloor/tuka/daemon/internal/sessionrun"
 	"github.com/arloor/tuka/daemon/internal/telemetry"
 	"github.com/arloor/tuka/daemon/internal/usermemory"
 	"github.com/arloor/tuka/daemon/internal/weixinstate"
@@ -124,6 +126,7 @@ type StatusSnapshot struct {
 }
 
 type Config struct {
+	SessionRuns       *sessionrun.Controller
 	LiveRuntime       func() RuntimeSnapshot
 	AppName           string
 	AgentName         string
@@ -622,17 +625,22 @@ func (p *Plugin) monitorAccount(ctx context.Context, acct weixinstate.Account) {
 			pollTimeout = time.Duration(resp.LongpollingTimeoutMs) * time.Millisecond
 		}
 
+		accepted := true
 		for i := range resp.Msgs {
 			if ctx.Err() != nil {
 				return
 			}
-			p.handleInboundMessage(ctx, acct, &resp.Msgs[i])
+			if !p.handleInboundMessage(ctx, acct, &resp.Msgs[i], resp.GetUpdatesBuf, fmt.Sprint(i)) {
+				accepted = false
+				break
+			}
 		}
-		if ctx.Err() == nil {
+		if accepted && ctx.Err() == nil {
 			if nextBuf := strings.TrimSpace(resp.GetUpdatesBuf); nextBuf != "" && nextBuf != syncBuf {
-				syncBuf = nextBuf
-				if saveErr := p.cfg.State.UpdateSyncBuf(ctx, acct.AccountID, syncBuf); saveErr != nil {
+				if saveErr := p.cfg.State.UpdateSyncBuf(ctx, acct.AccountID, nextBuf); saveErr != nil {
 					p.cfg.Logger.Warn("save weixin sync_buf failed", "account_id", acct.AccountID, "error", saveErr)
+				} else {
+					syncBuf = nextBuf
 				}
 			}
 		}
@@ -650,34 +658,49 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-func (p *Plugin) handleInboundMessage(ctx context.Context, acct weixinstate.Account, msg *WeixinMessage) {
+func (p *Plugin) handleInboundMessage(ctx context.Context, acct weixinstate.Account, msg *WeixinMessage, batch ...string) bool {
 	if msg == nil || !p.isAcceptingAccount(acct.AccountID) {
-		return
+		return true
 	}
 	if msg.MessageType != 0 && msg.MessageType != MessageTypeUser {
-		return
+		return true
 	}
 	if strings.TrimSpace(msg.GroupID) != "" {
 		p.cfg.Logger.Warn("ignored weixin group message")
-		return
+		return true
 	}
 	from := strings.TrimSpace(msg.FromUserID)
 	if from == "" {
-		return
+		return true
 	}
 	if acct.ILinkUserID != "" && from != acct.ILinkUserID {
 		p.cfg.Logger.Warn("ignored weixin message from unauthorized sender", "from_len", len(from))
-		return
+		return true
 	}
 	msgID := weixinMessageID(msg)
-	if msgID != "" && p.markSeenMessage(msgID) {
-		return
+	if c := p.cfg.SessionRuns; c != nil {
+		if msgID == "" {
+			if len(batch) == 0 || strings.TrimSpace(batch[0]) == "" {
+				p.cfg.Logger.Warn("ignored unidentifiable weixin message")
+				return true
+			}
+			msgID = fmt.Sprintf("batch:%x", sha256.Sum256([]byte(strings.Join(batch, "\x00"))))
+		}
+		seen, e := c.Seen(ctx, sessionrun.Key{App: p.cfg.AppName, User: acct.OwnerUserID}, "weixin", acct.AccountID, msgID)
+		if e != nil || seen {
+			return seen
+		}
+	} else if msgID != "" && p.markSeenMessage(msgID) {
+		return true
 	}
 
 	contextToken := strings.TrimSpace(msg.ContextToken)
 	if contextToken != "" {
 		if err := p.cfg.State.SaveContextToken(ctx, acct.AccountID, from, contextToken); err != nil {
-			p.cfg.Logger.Warn("persist weixin context_token failed", "error", err)
+			p.cfg.Logger.Warn("persist weixin context_token failed")
+			if p.cfg.SessionRuns != nil {
+				return false
+			}
 		}
 	} else if stored, ok, _ := p.cfg.State.GetContextToken(ctx, acct.AccountID, from); ok {
 		contextToken = stored
@@ -685,36 +708,56 @@ func (p *Plugin) handleInboundMessage(ctx context.Context, acct weixinstate.Acco
 
 	text := extractTextBody(msg.ItemList)
 	if strings.HasPrefix(strings.TrimSpace(text), "/") {
+		if c := p.cfg.SessionRuns; c != nil {
+			switch strings.ToLower(strings.Fields(text)[0]) {
+			case "/help", "/menu", "/whoami", "/unbind", "/stop", "/new", "/sessions", "/plan", "/use", "/model", "/memory":
+				first, e := c.TakeCommand(ctx, sessionrun.Key{App: p.cfg.AppName, User: acct.OwnerUserID}, "weixin", acct.AccountID, msgID)
+				if e != nil || !first {
+					return e == nil
+				}
+			}
+		}
 		handled, err := p.handleSlashCommand(ctx, acct, from, contextToken, text)
 		if err != nil {
 			p.cfg.Logger.Warn("handle weixin slash command", "error", err)
 		}
 		if handled {
-			return
+			return true
 		}
-	}
-
-	prompt, images, mediaSummary := p.prepareInboundTurn(ctx, acct, msg, text)
-	if msgID != "" {
-		p.rememberMessage(msgID, text, mediaSummary)
-	}
-	if strings.TrimSpace(prompt) == "" && len(images) == 0 {
-		_ = p.sendText(ctx, acct, from, contextToken, "暂时无法识别这条消息，请发送文本、图片或文件。")
-		return
-	}
-	if len(prompt) > maxMessageBytes {
-		_ = p.sendText(ctx, acct, from, contextToken, "消息过长，请缩短到 64 KiB 以内后重试。")
-		return
 	}
 
 	if handled, err := p.tryAnswerPendingQuestion(ctx, acct, from, contextToken, text, msgID); handled {
 		if err != nil {
 			p.cfg.Logger.Warn("answer pending question from weixin", "error", err)
 		}
-		return
+		return err == nil || p.cfg.SessionRuns == nil
 	}
 
+	prompt, images, mediaSummary, file := p.prepareInboundTurn(ctx, acct, msg, text, msgID)
+	if p.cfg.SessionRuns != nil {
+		if media, _ := selectInboundMediaItem(msg.ItemList); media != nil && mediaSummary == "" && !(media.VoiceItem != nil && strings.TrimSpace(media.VoiceItem.Text) != "") {
+			_ = p.sendText(ctx, acct, from, contextToken, "附件读取失败，未发送本条消息。请重新发送。")
+			_, err := p.cfg.SessionRuns.TakeCommand(ctx, sessionrun.Key{App: p.cfg.AppName, User: acct.OwnerUserID}, "weixin", acct.AccountID, msgID)
+			return err == nil
+		}
+	}
+	if msgID != "" {
+		p.rememberMessage(msgID, text, mediaSummary)
+	}
+	if strings.TrimSpace(prompt) == "" && len(images) == 0 {
+		_ = p.sendText(ctx, acct, from, contextToken, "暂时无法识别这条消息，请发送文本、图片或文件。")
+		return true
+	}
+	if len(prompt) > maxMessageBytes {
+		_ = p.sendText(ctx, acct, from, contextToken, "消息过长，请缩短到 64 KiB 以内后重试。")
+		return true
+	}
+
+	if p.cfg.SessionRuns != nil {
+		return p.enqueue(ctx, acct, from, msgID, prompt, images, file) == nil
+	}
 	p.startAgentRun(ctx, acct, from, contextToken, prompt, images)
+	return true
 }
 
 type inboundImage struct {
@@ -723,7 +766,8 @@ type inboundImage struct {
 	height int
 }
 
-func (p *Plugin) prepareInboundTurn(ctx context.Context, acct weixinstate.Account, msg *WeixinMessage, rawText string) (string, []inboundImage, string) {
+func (p *Plugin) prepareInboundTurn(ctx context.Context, acct weixinstate.Account, msg *WeixinMessage, rawText, msgID string) (string, []inboundImage, string, sessionrun.ChannelInput) {
+	var file sessionrun.ChannelInput
 	var parts []string
 	var images []inboundImage
 	var mediaSummary string
@@ -760,7 +804,9 @@ func (p *Plugin) prepareInboundTurn(ctx context.Context, acct weixinstate.Accoun
 				if err != nil {
 					p.cfg.Logger.Warn("download weixin file failed", "error", err)
 					parts = append(parts, fmt.Sprintf("（%s文件 %s 下载失败）", label, fi.FileName))
-				} else if savedPath, saveErr := p.saveInboundWorkspaceFile(ctx, acct, fi.FileName, data); saveErr == nil {
+				} else if savedPath, saveErr := p.saveInboundWorkspaceFile(ctx, acct, msgID, fi.FileName, data); saveErr == nil {
+					file.WorkspaceFile = savedPath
+					file.FileDigest = fmt.Sprintf("%x", sha256.Sum256(data))
 					name := strings.TrimSpace(fi.FileName)
 					if name == "" {
 						name = filepath.Base(savedPath)
@@ -776,7 +822,9 @@ func (p *Plugin) prepareInboundTurn(ctx context.Context, acct weixinstate.Accoun
 				if err != nil {
 					p.cfg.Logger.Warn("download weixin video failed", "error", err)
 					parts = append(parts, fmt.Sprintf("（%s视频下载失败）", label))
-				} else if savedPath, saveErr := p.saveInboundWorkspaceFile(ctx, acct, "weixin-video.mp4", data); saveErr == nil {
+				} else if savedPath, saveErr := p.saveInboundWorkspaceFile(ctx, acct, msgID, "weixin-video.mp4", data); saveErr == nil {
+					file.WorkspaceFile = savedPath
+					file.FileDigest = fmt.Sprintf("%x", sha256.Sum256(data))
 					mediaSummary = "[视频]"
 					parts = append(parts, fmt.Sprintf("用户发送了%s视频文件，已保存至 `%s`。", label, savedPath))
 				}
@@ -786,7 +834,9 @@ func (p *Plugin) prepareInboundTurn(ctx context.Context, acct weixinstate.Accoun
 			if vo != nil && vo.Media != nil && strings.TrimSpace(vo.Text) == "" {
 				data, err := p.client.DownloadMedia(ctx, acct.CDNBaseURL, vo.Media, "", maxCDNDownloadBytes)
 				if err == nil {
-					if savedPath, saveErr := p.saveInboundWorkspaceFile(ctx, acct, "weixin-voice.silk", data); saveErr == nil {
+					if savedPath, saveErr := p.saveInboundWorkspaceFile(ctx, acct, msgID, "weixin-voice.silk", data); saveErr == nil {
+						file.WorkspaceFile = savedPath
+						file.FileDigest = fmt.Sprintf("%x", sha256.Sum256(data))
 						mediaSummary = "[语音]"
 						parts = append(parts, fmt.Sprintf("用户发送了一段语音（未附带转写文本），原始文件已保存至 `%s`。", savedPath))
 					}
@@ -798,7 +848,7 @@ func (p *Plugin) prepareInboundTurn(ctx context.Context, acct weixinstate.Accoun
 	if trimmed := strings.TrimSpace(rawText); trimmed != "" {
 		parts = append(parts, trimmed)
 	}
-	return strings.TrimSpace(strings.Join(parts, "\n\n")), images, mediaSummary
+	return strings.TrimSpace(strings.Join(parts, "\n\n")), images, mediaSummary, file
 }
 
 func (p *Plugin) buildImagePart(ctx context.Context, data []byte) (inboundImage, bool) {
@@ -835,7 +885,7 @@ func (p *Plugin) buildImagePart(ctx context.Context, data []byte) (inboundImage,
 	}, true
 }
 
-func (p *Plugin) saveInboundWorkspaceFile(ctx context.Context, acct weixinstate.Account, filename string, data []byte) (string, error) {
+func (p *Plugin) saveInboundWorkspaceFile(ctx context.Context, acct weixinstate.Account, msgID, filename string, data []byte) (string, error) {
 	root := p.cfg.WorkspaceDir
 	if p.cfg.LiveRuntime != nil {
 		root = p.cfg.LiveRuntime().WorkspaceDir
@@ -852,8 +902,13 @@ func (p *Plugin) saveInboundWorkspaceFile(ctx context.Context, acct weixinstate.
 	if strings.TrimSpace(root) == "" {
 		return "", fmt.Errorf("workspace directory unavailable")
 	}
-	dir := filepath.Join(root, "media", "weixin-inbound")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	fs, err := os.OpenRoot(root)
+	if err != nil {
+		return "", err
+	}
+	defer fs.Close()
+	dir := filepath.Join("media", "weixin-inbound")
+	if err := fs.MkdirAll(dir, 0755); err != nil {
 		return "", err
 	}
 	base := filepath.Base(strings.TrimSpace(filename))
@@ -866,15 +921,38 @@ func (p *Plugin) saveInboundWorkspaceFile(ctx context.Context, acct weixinstate.
 		}
 		return r
 	}, base)
-	target := filepath.Join(dir, fmt.Sprintf("%d-%s", time.Now().UnixMilli(), base))
-	if err := os.WriteFile(target, data, 0o600); err != nil {
+	if msgID == "" {
+		msgID = uuid.NewString()
+	}
+	key := sha256.Sum256([]byte(acct.AccountID + "\x00" + msgID))
+	target := filepath.Join(dir, fmt.Sprintf("%x-%s", key[:16], base))
+	tmp := filepath.Join(dir, uuid.NewString()+".tmp")
+	f, err := fs.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
 		return "", err
 	}
-	rel, err := filepath.Rel(root, target)
-	if err != nil {
-		return target, nil
+	defer fs.Remove(tmp)
+	_, err = f.Write(data)
+	if err == nil {
+		err = f.Sync()
 	}
-	return filepath.ToSlash(rel), nil
+	closeErr := f.Close()
+	if err != nil {
+		return "", err
+	}
+	if closeErr != nil {
+		return "", closeErr
+	}
+	if err = fs.Link(tmp, target); err != nil {
+		if !os.IsExist(err) {
+			return "", err
+		}
+		old, e := fs.ReadFile(target)
+		if e != nil || !bytes.Equal(old, data) {
+			return "", fmt.Errorf("inbound file changed")
+		}
+	}
+	return filepath.ToSlash(target), nil
 }
 
 func (p *Plugin) startAgentRun(ctx context.Context, acct weixinstate.Account, peerUserID, contextToken, prompt string, images []inboundImage) {
@@ -950,7 +1028,18 @@ func (p *Plugin) runAgent(ctx context.Context, acct weixinstate.Account, prompt 
 	if len(live.Models) == 0 {
 		return "", contracts.E(contracts.ErrInvalidArgument, "尚未配置模型 API Key，请先在 Tuka 桌面端设置中配置模型后再对话。", nil)
 	}
-	current, err := p.currentSession(ctx, acct)
+	var current session.Session
+	var err error
+	queued, isQueued := sessionrun.Current(ctx)
+	if isQueued {
+		var stored *session.GetResponse
+		stored, err = p.cfg.Sessions.Get(ctx, &session.GetRequest{AppName: queued.App, UserID: queued.User, SessionID: queued.Session, NumRecentEvents: 1})
+		if err == nil {
+			current = stored.Session
+		}
+	} else {
+		current, err = p.currentSession(ctx, acct)
+	}
 	if err != nil {
 		return "", fmt.Errorf("resolve current weixin session: %w", err)
 	}
@@ -964,8 +1053,10 @@ func (p *Plugin) runAgent(ctx context.Context, acct weixinstate.Account, prompt 
 	isNew := current == nil || sessioncatalog.IsEmptyChannel(current)
 	modelName := sessionModel(current)
 	p.setRunSession(acct.OwnerUserID, sessionID)
-	if err := p.selectSession(ctx, acct, sessionID); err != nil {
-		return "", fmt.Errorf("persist weixin session selection: %w", err)
+	if !isQueued {
+		if err := p.selectSession(ctx, acct, sessionID); err != nil {
+			return "", fmt.Errorf("persist weixin session selection: %w", err)
+		}
 	}
 	if modelName == "" {
 		modelName = live.DefaultModel
@@ -1290,9 +1381,22 @@ func (p *Plugin) deliverMarkdownAndImages(ctx context.Context, acct weixinstate.
 	sentText := 0
 	sentImages := 0
 	failedImages := 0
-	for _, item := range items {
+	a, tracked := sessionrun.Current(ctx)
+	record := func(part int, receipt string) error {
+		if tracked && p.cfg.SessionRuns != nil {
+			return p.cfg.SessionRuns.Delivery(ctx, a, "weixin", part, receipt)
+		}
+		return nil
+	}
+	for part, item := range items {
 		if item.text != "" {
+			if err := record(part, ""); err != nil {
+				return err
+			}
 			if err := p.sendText(ctx, acct, peerUserID, contextToken, item.text); err != nil {
+				return err
+			}
+			if err := record(part, "sent"); err != nil {
 				return err
 			}
 			sentText++
@@ -1310,12 +1414,21 @@ func (p *Plugin) deliverMarkdownAndImages(ctx context.Context, acct weixinstate.
 			failedImages++
 			continue
 		}
+		if err := record(part, ""); err != nil {
+			return err
+		}
 		if sendErr := p.sendImageItem(ctx, acct, peerUserID, contextToken, uploaded); sendErr != nil {
 			p.cfg.Logger.Warn("send outbound weixin image failed", "source", item.image, "error", sendErr)
 			failedImages++
 			continue
 		}
+		if err := record(part, "sent"); err != nil {
+			return err
+		}
 		sentImages++
+	}
+	if tracked && failedImages > 0 {
+		return sessionrun.Conflict("delivery_unknown")
 	}
 	if sentText == 0 && sentImages == 0 && failedImages > 0 {
 		return p.sendText(ctx, acct, peerUserID, contextToken, "图片发送失败，请在 Tuka 桌面端查看完整回复。")

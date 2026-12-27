@@ -609,7 +609,7 @@ impl TukaApp {
                 .right_wb
                 .side_chat_tabs
                 .values()
-                .any(|st| st.rolling_back())
+                .any(|st| st.rolling_back() || st.uploading_attachments > 0)
     }
 
     pub fn defer_unsafe_close(&mut self, cx: &mut Context<Self>) -> bool {

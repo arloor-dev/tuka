@@ -65,6 +65,7 @@ val localDebugKeystoreAlias = "androiddebugkey"
 val localDebugKeystorePassword = "android"
 
 android {
+    sourceSets.getByName("test").resources.srcDir("../../testdata/session-runs/v1")
     namespace = "com.arloor.tuka"
     compileSdk = 36
 

@@ -1,6 +1,6 @@
 # Android Agent 客户端
 
-Android 先将附件上传到选中的 Tuka 目标，再用 SSE 发送消息并接收增量事件。断线不等于停止任务：客户端通过 `run_events` 续传，最终以持久化会话详情为准。
+Android 先将附件上传到选中的 Tuka 目标。支持 `sessionRunsV1` 时命令和订阅分离，旧目标才通过 `run_sse` 发送消息。断线不等于停止任务：客户端通过 `run_events` 续传，最终以持久化会话详情和队列快照为准。
 
 ## 目标与接口路径
 
@@ -10,7 +10,7 @@ Android 先将附件上传到选中的 Tuka 目标，再用 SSE 发送消息并�
 | --- | --- | --- |
 | 自定义 | 手动配置或 `tuka://connect` 导入的目标根地址 | App 使用该目标的凭据直连，不经移动 BFF。 |
 
-例如发送消息时，App 直接访问 `${target.baseUrl}/api/chat/run_sse`。
+例如发送消息时，App 直接访问 `${target.baseUrl}/api/chat/submissions` 或旧接口 `${target.baseUrl}/api/chat/run_sse`。
 
 实现入口：
 
@@ -18,7 +18,14 @@ Android 先将附件上传到选中的 Tuka 目标，再用 SSE 发送消息并�
 - [AgentViewModel.kt](../app/src/main/java/com/arloor/tuka/feature/agent/AgentViewModel.kt)
 - [AgentStreamService.kt](../app/src/main/java/com/arloor/tuka/core/agent/AgentStreamService.kt)
 
-## 发送一轮
+## 共享队列与侧聊
+
+- 接收能力后，`AgentViewModel` 将新操作 ID 按目标和实例保存到本机，落盘成功后调用 `submitRun`。有回执即由 daemon 持有，以 `itemId` 展示；超时、重建后只查询原操作，不转交旧队列。`sessionReady` 为真才打开首轮会话。若重启时仅创建了排队记录，在「未建会话」里显式处理。
+- `SessionRunState` 按实例、boot、会话、历史代际和版本归并；增量绑定 `runId`，失配重读。后台不取消已受理任务。暂停与停止不同；回答问题仍走原问题 ID。编辑冲突时可以追加到当前草稿或重读远端。受限端不能编辑本机权限的输入。
+- 两项能力 `sessionRunsV1`、`sideChatsV1` 均可用时，主聊可进入侧聊列表。新建只显示独立草稿，首发时才 fork；已有侧聊可继续、改名或确认删除。返回主聊复用原输入及滚动位置。子会话不能继续分叉，`parentSessionId` 不能当作工具子代理标识。
+- [协议、错误码、重启与验证](../../docs/session-run-controller.md)；下文无版本的发送、SSE 和停止描述仅适用于兼容路径。
+
+## 兼容路径：发送一轮
 
 1. 用 `GET /api/chat/capabilities` 探测目标能力，`GET /api/chat/models` 获取默认模型、模型目录和附件支持情况。
 2. 有附件时先上传，发送时在界面插入 `local=true` 的用户消息。
@@ -92,7 +99,7 @@ Android 先将附件上传到选中的 Tuka 目标，再用 SSE 发送消息并�
    - 相机、系统文件选择器。
 2. 图片支持 JPEG、PNG、WebP、GIF；文档类型按 `agentDocumentMimeType` 判断。客户端每轮最多 **4 个附件**（图片与文件合计），单个不超过 **10 MiB**，合计不超过 **20 MiB**，计入上传中的预留字节。
 3. `POST /api/chat/media` 使用 multipart 字段 `file`，从响应的 `media` 对象读取 `id`、`name`、`mimeType`、`size`、`uri`、`url`。目标 `tukad` 的[本地媒体存储](../../daemon/internal/localmedia/store.go)按 SHA-256 寻址，持久化引用为 `tuka-media://<sha256>`，展示路径为 `/api/chat/media/<sha256>`。
-4. `run_sse` 的 `images` / `files` 各项传 `{name, mimeType, url}`，`url` 优先填上传结果中的 `uri`，为空才使用 `url`。不要重复发送文件字节。
+4. `submissions` 或 `run_sse` 的 `images` / `files` 各项传 `{name, mimeType, url}`，V1 使用已保存的媒体 URI。不要重复发送文件字节。
 
 ## 设置与会话管理
 
@@ -109,6 +116,6 @@ Markdown 渲染（GFM 表格、任务列表、Mermaid）在 `feature/agent/`。�
 
 ## 对话回滚
 
-在历史用户提问旁选择「回滚并编辑」。客户端停止该会话的本地流和同步任务、清空待发送队列，向 `POST /api/chat/sessions/{id}/rollback` 提交 `{ "eventId": "已保存的用户消息 ID" }`。成功后应用返回的会话详情，把原问题及附件恢复到输入框供编辑。
+在历史用户提问旁选择「回滚并编辑」。向 `POST /api/chat/sessions/{id}/rollback` 提交已保存的用户消息 ID，V1 还提供操作标识、历史代际和队列版本。提交前不清空共享待发；成功后按新会话详情恢复原问题及附件，冲突需重读后重新确认。不能撤销已经产生的外部副作用。
 
 [服务端回滚](../../daemon/internal/api/rollback.go)先检查会话归属和目标，再等待当前生成停止，删除选中用户消息及之后的历史。无效目标返回 400；停止超时（15 秒）或会话忙时返回 409，可稍后重试。回滚不会撤销已执行的工具操作。会话内通过 `memory_write`、`memory_delete` 或在管理界面手动完成的记忆变更也会保留。

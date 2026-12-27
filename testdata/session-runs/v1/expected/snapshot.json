@@ -1,0 +1,32 @@
+{
+  "sessionId": "side",
+  "parentSessionId": "main",
+  "instanceId": "fixture",
+  "bootId": "boot",
+  "revision": 11,
+  "lastRunError": { "runId": "run", "code": "interrupted" },
+  "historyEpoch": 2,
+  "gate": "ready",
+  "pauseReason": "restart",
+  "active": null,
+  "queue": [
+    {
+      "itemId": "item",
+      "itemVersion": 3,
+      "position": 5,
+      "state": "queued",
+      "origin": "client",
+      "input": {
+        "message": "检查测试",
+        "mode": "plan",
+        "images": [
+          {
+            "name": "a",
+            "mimeType": "image/png",
+            "url": "tuka-media://a"
+          }
+        ]
+      }
+    }
+  ]
+}

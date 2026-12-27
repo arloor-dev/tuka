@@ -278,8 +278,8 @@ class AgentRepository(
         )
     }
 
-    suspend fun getSession(sessionId: String): SessionDetailResponse =
-        getSessionDetail(requireTarget(), sessionId, null)
+    suspend fun getSession(sessionId: String, target: TukaTarget = requireTarget()): SessionDetailResponse =
+        getSessionDetail(target, sessionId, null)
 
     suspend fun getSubagentSession(target: TukaTarget, sessionId: String, subagentSessionId: String): SessionDetailResponse =
         getSessionDetail(target, sessionId, subagentSessionId)
@@ -535,12 +535,12 @@ class AgentRepository(
         Unit
     }
 
-    suspend fun getRunEvents(sessionId: String, cursor: Long): RunEventsResponse =
+    suspend fun getRunEvents(sessionId: String, cursor: Long, snapshot: RunSnapshot? = null, target: TukaTarget = requireTarget()): RunEventsResponse =
         withContext(Dispatchers.IO) {
-            val target = requireTarget()
             val url = "${target.baseUrl}/api/chat/sessions".toHttpUrl().newBuilder()
                 .addPathSegment(sessionId)
                 .addPathSegment("run_events")
+                .apply { snapshot?.active?.let { addQueryParameter("runId", it.runId); addQueryParameter("bootId", snapshot.bootId) } }
                 .addQueryParameter("cursor", cursor.toString())
                 .build()
             val request = Request.Builder()
@@ -549,7 +549,9 @@ class AgentRepository(
                 .get()
                 .build()
             val body = execute(request)
-            json.decodeFromString<RunEventsResponse>(body)
+            val page = json.decodeFromString<RunEventsResponse>(body)
+            if (snapshot != null && (page.bootId != snapshot.bootId || page.runId != snapshot.active?.runId ||
+                    page.resetRequired || page.nextCursor < cursor)) RunEventsResponse(resetRequired = true, error = page.error) else page
         }
 
     suspend fun listPendingQuestions(): List<AgentPendingQuestion> = withContext(Dispatchers.IO) {
@@ -607,8 +609,8 @@ class AgentRepository(
         Unit
     }
 
-    suspend fun renameSession(sessionId: String, title: String) = withContext(Dispatchers.IO) {
-        val target = requireTarget()
+    suspend fun renameSession(sessionId: String, title: String, target: TukaTarget = requireTarget()) = withContext(Dispatchers.IO) {
+
         val payload = buildJsonObject { put("title", title) }.toString()
         val url = "${target.baseUrl}/api/chat/sessions".toHttpUrl().newBuilder()
             .addPathSegment(sessionId)
@@ -638,11 +640,19 @@ class AgentRepository(
         Unit
     }
 
-    suspend fun deleteSession(sessionId: String) = withContext(Dispatchers.IO) {
-        val target = requireTarget()
+    suspend fun deleteSession(sessionId: String, target: TukaTarget = requireTarget(), snapshot: RunSnapshot? = null) = withContext(Dispatchers.IO) {
+
         val url = "${target.baseUrl}/api/chat/sessions".toHttpUrl().newBuilder()
             .addPathSegment(sessionId)
-            .build()
+            .apply {
+                snapshot?.let {
+                    require(it.sessionId == sessionId)
+                    addQueryParameter("operationId", java.util.UUID.randomUUID().toString())
+                    addQueryParameter("issuedAt", System.currentTimeMillis().toString())
+                    addQueryParameter("expectedRevision", it.revision.toString())
+                    addQueryParameter("historyEpoch", it.historyEpoch.toString())
+                }
+            }.build()
         val request = Request.Builder()
             .url(url)
             .withTukaAuth(target)
@@ -652,10 +662,13 @@ class AgentRepository(
         Unit
     }
 
-    suspend fun rollbackSession(sessionId: String, eventId: String): SessionDetailResponse =
+    suspend fun rollbackSession(sessionId: String, eventId: String, snapshot: RunSnapshot? = null): SessionDetailResponse =
         withContext(Dispatchers.IO) {
             val target = requireTarget()
-            val payload = buildJsonObject { put("eventId", eventId) }.toString()
+            val payload = buildJsonObject {
+                put("eventId", eventId)
+                snapshot?.let { put("issuedAt", System.currentTimeMillis()); put("expectedRevision", it.revision); put("historyEpoch", it.historyEpoch); put("operationId", java.util.UUID.randomUUID().toString()) }
+            }.toString()
             val url = "${target.baseUrl}/api/chat/sessions".toHttpUrl().newBuilder()
                 .addPathSegment(sessionId)
                 .addPathSegment("rollback")
@@ -743,7 +756,13 @@ class AgentRepository(
         Unit
     }
 
-    suspend fun compactSession(sessionId: String, target: TukaTarget) = withContext(Dispatchers.IO) {
+    suspend fun compactSession(sessionId: String, target: TukaTarget, snapshot: RunSnapshot? = null) = withContext(Dispatchers.IO) {
+        val body = snapshot?.let {
+            buildJsonObject {
+                put("operationId", java.util.UUID.randomUUID().toString()); put("issuedAt", System.currentTimeMillis())
+                put("historyEpoch", it.historyEpoch); put("expectedRevision", it.revision)
+            }.toString()
+        }.orEmpty()
         val url = "${target.baseUrl}/api/chat/sessions".toHttpUrl().newBuilder()
             .addPathSegment(sessionId)
             .addPathSegment("compact")
@@ -751,7 +770,7 @@ class AgentRepository(
         val request = Request.Builder()
             .url(url)
             .withTukaAuth(target)
-            .post("".toRequestBody(null))
+            .post(body.toRequestBody(JSON_MEDIA_TYPE))
             .build()
         execute(request)
         Unit
@@ -832,7 +851,7 @@ class AgentRepository(
     /**
      * 发送消息并流式返回 SSE 帧。sessionId 为空时开启新会话，首帧 Session 携带服务端分配的会话 ID。
      */
-    fun streamMessage(
+    private fun turnJson(target: TukaTarget, op: String?, epoch: Long,
         sessionId: String?,
         message: String,
         mode: String? = null,
@@ -842,14 +861,10 @@ class AgentRepository(
         projectId: String? = null,
         images: List<AgentImageInput> = emptyList(),
         files: List<AgentFileInput> = emptyList(),
-    ): Flow<AgentStreamPacket> = callbackFlow {
-        val target = try {
-            requireTarget()
-        } catch (err: Throwable) {
-            close(err)
-            return@callbackFlow
-        }
-        val payload = buildJsonObject {
+        issuedAt: Long = System.currentTimeMillis(),
+    ): String {
+        return buildJsonObject {
+            if (op != null) { put("operationId", op); put("historyEpoch", epoch); put("issuedAt", issuedAt) }
             if (getTargetHealth(target)?.capabilities?.features?.asyncTasksV1 == true) put("asyncTasksV1", true)
             sessionId?.let { put("sessionId", it) }
             put("message", message)
@@ -890,6 +905,79 @@ class AgentRepository(
                 }
             }
         }.toString()
+    }
+
+    private suspend fun runRpc(target: TukaTarget, path: String, body: String? = null): String {
+        val builder = Request.Builder().url("${target.baseUrl}/api/chat/$path").withTukaAuth(target)
+        if (body != null) builder.post(body.toRequestBody(JSON_MEDIA_TYPE))
+        return execute(builder.build())
+    }
+
+    suspend fun runState(target: TukaTarget, sid: String): RunSnapshot =
+        json.decodeFromString(runRpc(target, "sessions/$sid/run-state"))
+
+    suspend fun pendingSessions(target: TukaTarget): List<RunSnapshot> =
+        json.decodeFromString(runRpc(target, "pending-sessions"))
+
+    suspend fun runAction(target: TukaTarget, snapshot: RunSnapshot, action: String, id: String?, message: String?, editId: String? = null) {
+        val item = snapshot.queue.find { it.itemId == id }
+        val body = buildJsonObject {
+            put("operationId", if (action == "begin_edit") requireNotNull(editId) else java.util.UUID.randomUUID().toString())
+            put("issuedAt", System.currentTimeMillis())
+            if (action == "save_edit" || action == "abort_edit") put("editId", requireNotNull(editId))
+            put("historyEpoch", snapshot.historyEpoch); put("expectedRevision", snapshot.revision); put("action", action)
+            if (item != null) { put("itemId", item.itemId); put("itemVersion", item.itemVersion) }
+            if (message != null) put("message", message)
+            if (action == "cancel_question") put("targetQuestionId", requireNotNull(snapshot.questionId))
+            if (action == "stop" || action == "convert_to_steer") put("targetRunId", requireNotNull(snapshot.active).runId)
+        }
+        runRpc(target, "sessions/${snapshot.sessionId}/queue-actions", body.toString())
+    }
+
+    suspend fun cancelOperation(target: TukaTarget, op: String) {
+        runRpc(target, "operations/$op/cancel", buildJsonObject {
+            put("operationId", java.util.UUID.randomUUID().toString()); put("issuedAt", System.currentTimeMillis())
+        }.toString())
+    }
+    suspend fun lookupOperation(target: TukaTarget, op: String): OperationReceipt = json.decodeFromString(runRpc(target, "operations/$op"))
+    suspend fun submitRun(target: TukaTarget, sid: String?, op: String, epoch: Long, message: String, mode: String?, model: String?,
+                          chatModel: AgentChatModel?, reset: Boolean, project: String?, images: List<AgentImageInput>, files: List<AgentFileInput>,
+                          issuedAt: Long = System.currentTimeMillis()): OperationReceipt {
+        val body = turnJson(target, op, epoch, sid, message, mode, model, chatModel, reset, project, images, files, issuedAt)
+        return try { json.decodeFromString<OperationReceipt>(runRpc(target, "submissions", body)) }
+        catch (e: ApiException) { if (e.statusCode != null) throw e; lookupOperation(target, op) }
+    }
+    suspend fun sideChats(target: TukaTarget, parent: String): List<SideChatListItem> =
+        json.decodeFromString<SideChatResult>(runRpc(target, "sessions/$parent/side-chats")).sideChats
+    suspend fun fork(target: TukaTarget, parent: String, epoch: Long, op: String): SideChatListItem {
+        val body = buildJsonObject { put("operationId", op); put("issuedAt", System.currentTimeMillis()); put("historyEpoch", epoch) }.toString()
+        return try {
+            requireNotNull(json.decodeFromString<SideChatResult>(runRpc(target, "sessions/$parent/side-chats", body)).sideChat)
+        } catch (e: ApiException) {
+            if (e.statusCode != null) throw e
+            val receipt = lookupOperation(target, op)
+            sideChats(target, parent).firstOrNull { it.id == receipt.sessionId } ?: throw e
+        }
+    }
+
+    fun streamMessage(
+        sessionId: String?,
+        message: String,
+        mode: String? = null,
+        model: String? = null,
+        chatModel: AgentChatModel? = null,
+        resetChatModel: Boolean = false,
+        projectId: String? = null,
+        images: List<AgentImageInput> = emptyList(),
+        files: List<AgentFileInput> = emptyList(),
+    ): Flow<AgentStreamPacket> = callbackFlow {
+        val target = try {
+            requireTarget()
+        } catch (err: Throwable) {
+            close(err)
+            return@callbackFlow
+        }
+        val payload = turnJson(target, null, 0, sessionId, message, mode, model, chatModel, resetChatModel, projectId, images, files)
         val request = Request.Builder()
             .url("${target.baseUrl}/api/chat/run_sse")
             .withTukaAuth(target)

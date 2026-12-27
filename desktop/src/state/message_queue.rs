@@ -1,5 +1,9 @@
 use crate::api::types::RunSSERequest;
 use std::collections::{HashMap, HashSet};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 #[derive(Clone)]
 pub struct QueuedMessage {
@@ -12,7 +16,7 @@ pub struct QueuedMessage {
 #[derive(Default, Clone)]
 pub struct MessageQueue {
     messages: HashMap<String, Vec<QueuedMessage>>,
-    active: HashSet<String>,
+    active: HashMap<String, Arc<AtomicBool>>,
     paused: HashSet<String>,
     next_id: usize,
 }
@@ -28,6 +32,20 @@ impl MessageQueue {
             }
         }
         state
+    }
+
+    // A rollback supersedes the stream consumer. Never automatically retry
+    // requests whose acceptance could no longer be observed.
+    pub fn park_session(&mut self, sid: &str) {
+        self.finish_run(sid);
+        if let Some(items) = self.messages.get_mut(sid) {
+            for item in items {
+                item.sending = false;
+            }
+            self.pause(sid);
+        } else {
+            self.resume(sid);
+        }
     }
 
     pub fn push(&mut self, request: RunSSERequest) -> Option<usize> {
@@ -51,7 +69,7 @@ impl MessageQueue {
     }
 
     pub fn next(&self, sid: &str) -> Option<usize> {
-        if self.active.contains(sid)
+        if self.active.contains_key(sid)
             || self.is_paused(sid)
             || self.messages(sid).iter().any(|m| m.sending)
         {
@@ -74,7 +92,8 @@ impl MessageQueue {
     }
 
     pub fn begin_idle(&mut self, sid: &str, id: usize) -> Option<RunSSERequest> {
-        if self.active.contains(sid) || self.messages(sid).iter().any(|message| message.sending) {
+        if self.active.contains_key(sid) || self.messages(sid).iter().any(|message| message.sending)
+        {
             return None;
         }
         let request = self.begin(sid, id)?;
@@ -94,7 +113,7 @@ impl MessageQueue {
     }
 
     pub fn start_run(&mut self, sid: &str) {
-        self.active.insert(sid.to_string());
+        self.active.insert(sid.to_string(), Arc::default());
     }
 
     pub fn is_paused(&self, sid: &str) -> bool {
@@ -102,7 +121,21 @@ impl MessageQueue {
     }
 
     pub fn pause(&mut self, sid: &str) {
-        self.paused.insert(sid.to_string());
+        if !self.messages(sid).is_empty() {
+            self.paused.insert(sid.to_string());
+        }
+    }
+    pub fn dispatch(&self, sid: &str) -> Arc<AtomicBool> {
+        self.active[sid].clone()
+    }
+    pub fn owns(&self, sid: &str, token: &Arc<AtomicBool>) -> bool {
+        self.active.get(sid).is_some_and(|t| Arc::ptr_eq(t, token))
+    }
+    pub fn stop(&mut self, sid: &str) {
+        if let Some(t) = self.active.get(sid) {
+            t.store(true, Ordering::Release);
+        }
+        self.pause(sid);
     }
 
     pub fn resume(&mut self, sid: &str) {
@@ -110,7 +143,9 @@ impl MessageQueue {
     }
 
     pub fn finish_run(&mut self, sid: &str) {
-        self.active.remove(sid);
+        if let Some(t) = self.active.remove(sid) {
+            t.store(true, Ordering::Release);
+        }
     }
 
     pub fn retry(&mut self, sid: &str, id: usize) {
@@ -135,7 +170,9 @@ impl MessageQueue {
 
     pub fn clear_session(&mut self, sid: &str) {
         self.messages.remove(sid);
-        self.active.remove(sid);
+        if let Some(t) = self.active.remove(sid) {
+            t.store(true, Ordering::Release);
+        }
         self.paused.remove(sid);
     }
 }
@@ -156,6 +193,42 @@ mod tests {
             images: vec![],
             files: vec![],
         }
+    }
+
+    #[test]
+    fn cancellation_and_retry_preserve_identity_and_order() {
+        let mut q = MessageQueue::default();
+        q.stop("s");
+        let a = q.push(request("s", "a")).unwrap();
+        assert_eq!(q.next("s"), Some(a));
+        q.begin_idle("s", a).unwrap();
+        let token = q.dispatch("s");
+        q.stop("s");
+        assert!(token.load(Ordering::Acquire));
+        q.finish_run("s");
+        q.retry("s", a);
+        q.push(request("s", "b"));
+        assert_eq!(q.next("s"), None);
+        q.resume("s");
+        assert_eq!(q.next("s"), Some(a));
+        q.begin_idle("s", a).unwrap();
+        assert!(!q.owns("s", &token));
+    }
+    #[test]
+    fn failed_rollback_keeps_fifo_and_requires_explicit_resume() {
+        let mut q = MessageQueue::default();
+        let first = q.push(request("side", "one")).unwrap();
+        let second = q.push(request("side", "two")).unwrap();
+        let other = q.push(request("other", "independent")).unwrap();
+        q.begin_idle("side", first).unwrap();
+        q.pause("side");
+        q.park_session("side");
+        assert_eq!(q.next("side"), None);
+        assert_eq!(q.next("other"), Some(other));
+        q.resume("side");
+        assert_eq!(q.next("side"), Some(first));
+        q.remove("side", first);
+        assert_eq!(q.next("side"), Some(second));
     }
 
     #[test]

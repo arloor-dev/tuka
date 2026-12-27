@@ -30,32 +30,48 @@ pub(in crate::ui::app_shell) struct WorkbenchSnapshot {
     park_seq: u64,
 }
 
+impl SideChatDraft {
+    fn preserve_submission(&mut self, mut submission: ComposerDraft) {
+        // Before fork completion no POST was possible. Otherwise require confirmation.
+        if self.session_id.is_some() {
+            self.unconfirmed = Some(submission);
+            return;
+        }
+        if !submission.text.is_empty() && self.text != submission.text {
+            if !self.text.is_empty() {
+                self.text.push_str("\n\n");
+            }
+            self.text.push_str(&submission.text);
+        }
+        submission.attachments.append(&mut self.pending_attachments);
+        self.pending_attachments = submission.attachments;
+        self.plan_mode |= submission.plan_mode;
+    }
+}
+
 impl RightWorkbench {
     fn snapshot_side_chat(&self, key: &str, cx: &App) -> Option<SavedSideChat> {
         let st = self.side_chat_tabs.get(key)?;
-        let mut text = st.composer.read(cx).value().to_string();
-        // A fork still being created has not sent the message yet. Once the
-        // session exists, an outstanding POST may already have reached the daemon.
-        let mut unconfirmed = st.unconfirmed.clone();
-        if let Some(pending) = &st.pending_user_message {
-            if st.session_id.is_some() {
-                unconfirmed = Some(pending.clone());
-            } else if text.is_empty() {
-                text.clone_from(pending);
-            } else if &text != pending {
-                text.push_str("\n\n");
-                text.push_str(pending);
-            }
+        let mut draft = SideChatDraft {
+            session_id: st.session_id.clone(),
+            fork_turn_count: st.fork_turn_count,
+            text: st.composer.read(cx).value().to_string(),
+            unconfirmed: st.unconfirmed.clone(),
+            plan_mode: st.plan_mode,
+            pending_attachments: st.pending_attachments.clone(),
+            chat_model: st.chat_model.clone(),
+            chat_model_dirty: st.chat_model_dirty,
+        };
+        // Queued messages are parked by MessageQueue, not reconstructed from preview text.
+        if st.pending_user_message.is_some()
+            && let Some(submission) = &st.pending_submission
+        {
+            draft.preserve_submission(submission.clone());
         }
         Some(SavedSideChat {
             parent: st.parent_session_id.clone(),
             title: st.title.clone(),
-            draft: SideChatDraft {
-                session_id: st.session_id.clone(),
-                fork_turn_count: st.fork_turn_count,
-                text,
-                unconfirmed,
-            },
+            draft,
         })
     }
 
@@ -295,5 +311,48 @@ impl TukaApp {
         wb.collapsed_git_repos = saved.collapsed_git_repos;
         wb.restoring = false;
         self.sync_inspector_visible_compat();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attachment_only_plan_is_restored_before_fork_or_held_for_confirmation() {
+        let submission = ComposerDraft {
+            text: String::new(),
+            attachments: vec![PendingAttachment {
+                is_image: true,
+                media: MediaObject {
+                    id: "image".into(),
+                    uri: "media:image".into(),
+                    url: String::new(),
+                    name: "image.png".into(),
+                    mime_type: "image/png".into(),
+                    size: 12,
+                    width: 1,
+                    height: 1,
+                },
+            }],
+            plan_mode: true,
+        };
+        let mut draft = SideChatDraft {
+            text: "later".into(),
+            ..Default::default()
+        };
+        draft.preserve_submission(submission.clone());
+        assert_eq!(draft.text, "later");
+        assert!(draft.plan_mode);
+        assert_eq!(draft.pending_attachments, submission.attachments);
+        assert!(draft.unconfirmed.is_none());
+        let mut existing = SideChatDraft {
+            session_id: Some("side".into()),
+            ..Default::default()
+        };
+        existing.preserve_submission(submission.clone());
+        assert!(existing.pending_attachments.is_empty());
+        assert!(existing.text.is_empty());
+        assert_eq!(existing.unconfirmed, Some(submission));
     }
 }

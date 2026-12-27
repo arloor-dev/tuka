@@ -12,9 +12,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/arloor/tuka/daemon/internal/contextcompact"
 	tukaruntime "github.com/arloor/tuka/daemon/internal/runtime"
+	"github.com/arloor/tuka/daemon/internal/sessionrun"
 	"github.com/arloor/tuka/daemon/internal/workspace"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/session/compaction"
 	"google.golang.org/genai"
 )
 
@@ -326,5 +329,183 @@ func TestMultiRepoGitStatusAndWorkspaceFiles(t *testing.T) {
 	files := workspace.ListWorkspaceFiles(ctx, []string{repoA, repoB}, nil, "notes", true, 20)
 	if len(files) != 1 || files[0].Name != "notes.md" || !files[0].IsMarkdown {
 		t.Fatalf("expected notes.md match, got %+v", files)
+	}
+}
+
+func TestSideChatManualCompactionPublishesParentIDAndPreservesProjection(t *testing.T) {
+	ctx := context.Background()
+	services, err := tukaruntime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "side-compact.db"))
+	if err != nil {
+		t.Fatalf("NewPersistentServices: %v", err)
+	}
+	defer func() { _ = services.Close() }()
+
+	parentResp, err := services.Sessions.Create(ctx, &session.CreateRequest{
+		AppName:   "tuka",
+		UserID:    "default",
+		SessionID: "parent-compact",
+		State: map[string]any{
+			"title":         "主任务",
+			"modelProvider": "openai",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Create parent: %v", err)
+	}
+	appendDialogueTurn(t, ctx, services.Sessions, parentResp.Session, "父会话第一轮", "父会话回复")
+
+	entered, release := make(chan struct{}), make(chan struct{})
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+	compactor := contextcompact.NewManualCompactor(contextcompact.ManualCompactorConfig{
+		Sessions: services.Sessions,
+		ResolveModel: func(context.Context, session.Session) (contextcompact.IdleModelTarget, bool) {
+			return contextcompact.IdleModelTarget{
+				Provider: "openai",
+				Summarizer: stubManualSummarizer{
+					fn: func(context.Context, []*session.Event) (compaction.SummarizeResult, error) {
+						close(entered)
+						<-release
+						return compaction.SummarizeResult{
+							Content: genai.NewContentFromText("Side chat compacted summary.", genai.RoleUser),
+						}, nil
+					},
+				},
+				Estimate: func(_ context.Context, events []*session.Event) (int, error) {
+					if len(events) == 1 && events[0].Actions.Compaction != nil {
+						return 600, nil
+					}
+					return 12000, nil
+				},
+			}, true
+		},
+	})
+
+	eventsHub := NewEventHub()
+	defer eventsHub.Close()
+	subID, evCh := eventsHub.subscribeWithScope(ScopeLocalAdmin, "default")
+	defer eventsHub.unsubscribe(subID)
+
+	runs := sessionrun.New(services.DB(), services.ReadDB(), "")
+	srv, err := NewServer(Config{SessionRuns: runs, EnableSessionRuns: true,
+		AppName:          "tuka",
+		DefaultUserID:    "default",
+		DefaultModel:     "openai",
+		InternalAPIKey:   testInternalAPIKey,
+		Sessions:         services.Sessions,
+		SessionLookup:    services.Catalog,
+		SessionCatalog:   services.Catalog,
+		ManualCompaction: compactor,
+		Events:           eventsHub,
+		WorkspaceDir:     t.TempDir(),
+		WorkspaceLoader:  workspace.Loader{},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	doReq := func(method, target string, body []byte) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, target, bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+testInternalAPIKey)
+		if len(body) > 0 {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	forkRec := doReq(http.MethodPost, "/api/chat/sessions/parent-compact/side-chats", []byte(`{"title":"可压缩侧边会话"}`))
+	if forkRec.Code != http.StatusOK {
+		t.Fatalf("fork status=%d body=%s", forkRec.Code, forkRec.Body.String())
+	}
+	var forkOut struct {
+		SideChat SideChatListItem `json:"sideChat"`
+	}
+	if err := json.Unmarshal(forkRec.Body.Bytes(), &forkOut); err != nil {
+		t.Fatalf("decode fork: %v", err)
+	}
+	sideID := forkOut.SideChat.ID
+
+	childResp, err := services.Sessions.Get(ctx, &session.GetRequest{AppName: "tuka", UserID: "default", SessionID: sideID})
+	if err != nil {
+		t.Fatalf("Get child: %v", err)
+	}
+	appendDialogueTurn(t, ctx, services.Sessions, childResp.Session, "侧边追问", "侧边回答")
+
+	compactRec := doReq(http.MethodPost, "/api/chat/sessions/"+sideID+"/compact", nil)
+	if compactRec.Code != http.StatusAccepted {
+		t.Fatalf("compact status=%d body=%s", compactRec.Code, compactRec.Body.String())
+	}
+
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("compactor not started")
+	}
+	for range 2 {
+		var snap sessionrun.Snapshot
+		res := doReq("GET", "/api/chat/sessions/"+sideID+"/run-state", nil)
+		if json.Unmarshal(res.Body.Bytes(), &snap) != nil || snap.Active == nil || snap.Active.CanSteer || snap.Active.Kind != "manual_compaction" || snap.Parent != "parent-compact" {
+			t.Fatal(res.Body.String())
+		}
+	}
+	fixtureSubmission(t, srv, "default", "waiting", RunInput{SessionID: sideID, Message: "after"})
+	if keys, e := runs.Ready(ctx); e != nil || len(keys) != 0 {
+		t.Fatal(keys, e)
+	}
+	close(release)
+	seen := map[string]string{}
+	deadline := time.After(5 * time.Second)
+	for len(seen) < 3 {
+		select {
+		case evt := <-evCh:
+			if evt.Type != "run_started" && evt.Type != "session_updated" && evt.Type != "run_finished" {
+				continue
+			}
+			payload := evt.Payload
+			if payload["sessionId"] != sideID {
+				continue
+			}
+			parentID, _ := payload["parentSessionId"].(string)
+			seen[evt.Type] = parentID
+		case <-deadline:
+			t.Fatalf("timed out waiting for side-chat compaction events, got %v", seen)
+		}
+	}
+	for _, kind := range []string{"run_started", "session_updated", "run_finished"} {
+		if seen[kind] != "parent-compact" {
+			t.Fatalf("%s parentSessionId = %q, want parent-compact", kind, seen[kind])
+		}
+	}
+
+	detailRec := doReq(http.MethodGet, "/api/chat/sessions/"+sideID, nil)
+	if detailRec.Code != http.StatusOK {
+		t.Fatalf("GET side chat status=%d body=%s", detailRec.Code, detailRec.Body.String())
+	}
+	var detailOut struct {
+		Events []EventView `json:"events"`
+	}
+	if err := json.Unmarshal(detailRec.Body.Bytes(), &detailOut); err != nil {
+		t.Fatalf("decode detail: %v", err)
+	}
+	hasCompaction := false
+	for _, ev := range detailOut.Events {
+		for _, p := range ev.Parts {
+			if p.Text == "父会话第一轮" || p.Text == "父会话回复" {
+				t.Fatalf("inherited parent event leaked after side-chat compaction: %+v", ev)
+			}
+			if p.Type == "compaction" {
+				hasCompaction = true
+			}
+		}
+	}
+	if !hasCompaction {
+		t.Fatalf("expected compaction event in post-fork projection, got %+v", detailOut.Events)
 	}
 }

@@ -20,7 +20,7 @@ type stubRunner struct {
 	done      chan struct{}
 }
 
-func (r *stubRunner) RunScheduled(_ context.Context, _, openID, _, title, _ string) (string, error) {
+func (r *stubRunner) RunScheduled(_ context.Context, _, _, openID, _, title, _ string) (string, error) {
 	r.mu.Lock()
 	r.calls++
 	r.lastOID = openID

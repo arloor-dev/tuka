@@ -58,7 +58,7 @@ func (r *hybridScheduleRunner) runObserver() tukaruntime.ChannelRunObserver {
 	return r.observeRun
 }
 
-func (r *hybridScheduleRunner) RunScheduled(ctx context.Context, ownerUserID, openID, taskName, sessionTitle, prompt string) (sessionID string, runErr error) {
+func (r *hybridScheduleRunner) RunScheduled(ctx context.Context, occurrenceID, ownerUserID, openID, taskName, sessionTitle, prompt string) (sessionID string, runErr error) {
 	if strings.TrimSpace(sessionTitle) == "" {
 		sessionTitle = taskName
 	}
@@ -70,9 +70,9 @@ func (r *hybridScheduleRunner) RunScheduled(ctx context.Context, ownerUserID, op
 		roots = []string{active.WorkspaceDir}
 	}
 	if bot != nil && strings.TrimSpace(openID) != "" {
-		sessionID, err := bot.RunScheduled(ctx, ownerUserID, openID, taskName, sessionTitle, prompt)
+		sessionID, err := bot.RunScheduled(ctx, ownerUserID, openID, taskName, sessionTitle, prompt, occurrenceID)
 		if err == nil && r.weixin != nil {
-			r.pushWeixinFromSession(ctx, ownerUserID, sessionTitle, sessionID)
+			err = r.pushWeixinFromSession(ctx, ownerUserID, sessionTitle, sessionID)
 		}
 		return sessionID, err
 	}
@@ -107,12 +107,12 @@ func (r *hybridScheduleRunner) RunScheduled(ctx context.Context, ownerUserID, op
 		UserID:    ownerUserID,
 		SessionID: sessionID,
 		State: map[string]any{
-			workspace.RootsKey: roots,
-			"title":            sessionTitle,
-			"source":           "schedule",
-			"scheduleName":     taskName,
-			"modelProvider":    modelName,
-			"createdAt":        platform.Now(ctx).UTC().Format(time.RFC3339Nano),
+			workspace.RootsKey:   roots,
+			"title":              sessionTitle,
+			"source":             "schedule",
+			"scheduleOccurrence": occurrenceID, "scheduleName": taskName,
+			"modelProvider": modelName,
+			"createdAt":     platform.Now(ctx).UTC().Format(time.RFC3339Nano),
 		},
 	})
 	if err != nil {
@@ -154,21 +154,24 @@ func (r *hybridScheduleRunner) RunScheduled(ctx context.Context, ownerUserID, op
 	}
 	if r.weixin != nil && finalAnswer != "" {
 		pushCtx, cancelPush := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-		_ = r.weixin.PushScheduled(pushCtx, ownerUserID, sessionTitle, finalAnswer)
+		err := r.weixin.PushScheduled(pushCtx, ownerUserID, sessionTitle, finalAnswer)
 		cancelPush()
+		if err != nil {
+			return sessionID, err
+		}
 	}
 	return sessionID, nil
 }
 
-func (r *hybridScheduleRunner) pushWeixinFromSession(ctx context.Context, ownerUserID, sessionTitle, sessionID string) {
+func (r *hybridScheduleRunner) pushWeixinFromSession(ctx context.Context, ownerUserID, sessionTitle, sessionID string) error {
 	if r.weixin == nil || r.sessions == nil || strings.TrimSpace(sessionID) == "" {
-		return
+		return nil
 	}
 	stored, err := r.sessions.Get(ctx, &session.GetRequest{
 		AppName: r.appName, UserID: ownerUserID, SessionID: sessionID,
 	})
 	if err != nil || stored == nil || stored.Session == nil {
-		return
+		return nil
 	}
 	var finalAnswer string
 	for ev := range stored.Session.Events().All() {
@@ -181,9 +184,10 @@ func (r *hybridScheduleRunner) pushWeixinFromSession(ctx context.Context, ownerU
 	}
 	if finalAnswer != "" {
 		pushCtx, cancelPush := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-		_ = r.weixin.PushScheduled(pushCtx, ownerUserID, sessionTitle, finalAnswer)
-		cancelPush()
+		defer cancelPush()
+		return r.weixin.PushScheduled(pushCtx, ownerUserID, sessionTitle, finalAnswer)
 	}
+	return nil
 }
 
 func extractScheduledAnswerText(content *genai.Content) string {

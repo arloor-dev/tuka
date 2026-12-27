@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/asynctask"
+	"github.com/arloor/tuka/daemon/internal/sessionrun"
 
 	"github.com/arloor/tuka/daemon/internal/contracts"
 	"github.com/arloor/tuka/daemon/internal/hitl"
@@ -103,7 +104,7 @@ func (s *Server) wakeQuestions() {
 	default:
 	}
 }
-func (s *Server) continueQuestion(parent context.Context, old hitl.Record) (bool, error) {
+func (s *Server) continueQuestion(parent context.Context, old hitl.Record) (retry bool, resultErr error) {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	guard, ok := s.cfg.Sessions.(interface {
@@ -111,6 +112,42 @@ func (s *Server) continueQuestion(parent context.Context, old hitl.Record) (bool
 	})
 	if !ok {
 		return false, errors.New("resume requires persistent session reservations")
+	}
+	var attempt sessionrun.Attempt
+	var terminal map[string]any
+	if c := s.cfg.SessionRuns; c != nil {
+		var claimErr error
+		attempt, claimErr = c.Claim(ctx, s.runKey(old.UserID, old.SessionID), "resume")
+		if claimErr != nil {
+			return true, nil
+		}
+		s.cfg.SessionRuns.Handles.Store(attempt.ID, cancel)
+		defer func() {
+			status := "completed"
+			if resultErr != nil {
+				status = "error"
+			} else if blocked, _ := s.cfg.Questions.Blocked(context.Background(), old.UserID, old.SessionID); blocked || retry {
+				status = hitl.WaitingForUser
+			}
+			if terminal != nil {
+				if reported, ok := terminal["status"].(string); ok && reported != "" {
+					status = reported
+				}
+			}
+			if old.Phase == hitl.Stopping && !retry && resultErr == nil {
+				status = "cancelled"
+			}
+			if status == "needs_review" && attempt.Item.ID == "" {
+				status = "error"
+			}
+			if s.finishAttempt(attempt, status, "") && terminal != nil && s.cfg.Events != nil {
+				s.runMetadata(terminal, attempt)
+				s.cfg.Events.PublishForUser(old.UserID, "run_finished", terminal)
+			}
+		}()
+		if e := c.Start(ctx, attempt); e != nil {
+			return true, nil
+		}
 	}
 	release, ok := guard.AcquireRun(s.cfg.AppName, old.UserID, old.SessionID, cancel)
 	if !ok {
@@ -142,7 +179,10 @@ func (s *Server) continueQuestion(parent context.Context, old hitl.Record) (bool
 		doneObserve()
 		if err == nil && s.cfg.Events != nil {
 			r.Reason = reason
-			s.cfg.Events.PublishForUser(r.UserID, "run_finished", map[string]any{"sessionId": r.SessionID, "status": "needs_review", "requestId": r.RequestID, "reasonCode": reason, "error": ErrorView{Code: "question_needs_review", Message: reviewMessage(r)}})
+			terminal = map[string]any{"sessionId": r.SessionID, "runId": attempt.ID, "status": "needs_review", "requestId": r.RequestID, "reasonCode": reason, "error": ErrorView{Code: "question_needs_review", Message: reviewMessage(r)}}
+			if attempt.ID == "" {
+				s.cfg.Events.PublishForUser(r.UserID, "run_finished", terminal)
+			}
 		}
 		return false, err
 	}
@@ -277,7 +317,7 @@ func (s *Server) continueQuestion(parent context.Context, old hitl.Record) (bool
 	var turn desktopTurn
 	if r.Origin.Channel == "desktop" {
 		defer s.cfg.Steer.ClearSession(r.UserID, r.SessionID)
-		unregister = s.runs.register(r.UserID, r.SessionID, cancel)
+		unregister, _ = s.runs.registerStream(r.UserID, r.SessionID, &activeRun{id: attempt.ID, cancel: cancel})
 		turn = desktopTurn{
 			server: s, userID: r.UserID, sessionID: r.SessionID, plan: r.Origin.Plan,
 			projection: s.projector(), awaitingAnswer: true,
@@ -285,20 +325,25 @@ func (s *Server) continueQuestion(parent context.Context, old hitl.Record) (bool
 		}
 		events = turn.events(ctx, mr.Runner, r.Input(), runner.WithYieldUserMessage())
 	} else {
-		observe, unregister = s.ObserveExternalRun(r.UserID, r.SessionID, cancel)
+		observe, unregister = s.observeExternalRun(r.UserID, r.SessionID, cancel, attempt.ID)
 		events = mr.Runner.Run(ctx, r.UserID, r.SessionID, r.Input(), agent.RunConfig{StreamingMode: agent.StreamingModeSSE, MaxLLMCalls: defaultMainTurnMaxLLMCalls}, runner.WithYieldUserMessage())
 	}
 	doneObserve = sync.OnceFunc(unregister)
 	defer doneObserve()
 	notify := func(name, status string, errView *ErrorView) {
 		if s.cfg.Events != nil {
-			payload := map[string]any{"sessionId": r.SessionID, "source": r.Origin.Channel, "status": status, "requestId": r.RequestID}
+			payload := map[string]any{"sessionId": r.SessionID, "source": r.Origin.Channel, "status": status, "requestId": r.RequestID, "runId": attempt.ID}
 			if side := extractSideChatInfo(stored); side != nil {
 				payload["parentSessionId"] = side.ParentSessionID
 			}
 			if errView != nil {
 				payload["error"] = errView
 			}
+			if name == "run_finished" && attempt.ID != "" {
+				terminal = payload
+				return
+			}
+			s.runMetadata(payload, attempt)
 			s.cfg.Events.PublishForUser(r.UserID, name, payload)
 		}
 	}

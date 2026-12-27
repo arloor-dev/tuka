@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/arloor/tuka/daemon/internal/agentapp"
 	"github.com/arloor/tuka/daemon/internal/contracts"
@@ -23,6 +24,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/model/contextusage"
 	"github.com/arloor/tuka/daemon/internal/model/provider/openairesponses"
 	rt "github.com/arloor/tuka/daemon/internal/runtime"
+	"github.com/arloor/tuka/daemon/internal/sessionrun"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
@@ -51,6 +53,8 @@ func TestDoubaoSearchContinuation(t *testing.T) {
 	}{
 		{"normal", true, 0, false},
 		{"http-success", true, 1, false},
+		{"queued-success", true, 2, false},
+		{"queued-error", true, 3, false},
 		{"http-error", true, 3, false},
 		{"stream", true, 1, false},
 		{"no-progress", true, 1, false},
@@ -141,6 +145,32 @@ func TestDoubaoSearchContinuation(t *testing.T) {
 				t.Fatal(err)
 			}
 			var sessions session.Service = session.InMemoryService()
+			if strings.HasPrefix(tc.name, "queued-") {
+				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+				defer cancel()
+				db, e := rt.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "v1.db"))
+				if e != nil {
+					t.Fatal(e)
+				}
+				defer db.Close()
+				c := sessionrun.New(db.DB(), db.ReadDB(), "")
+				s := serverWithAgent(t, root, db.Sessions, func(cfg *Config) { cfg.SessionRuns = c; cfg.EnableSessionRuns = true })
+				key := fixtureSubmission(t, s, "owner", "turn", RunInput{Message: "搜索"})
+				a := fixtureExecute(t, s, key)
+				st, e := c.Stream(ctx, key, a.ID)
+				want := "completed"
+				if tc.failures == 3 {
+					want = "error"
+				}
+				if e != nil || st.Outcome != want || st.Event == "" || calls.Load() != 3 {
+					t.Fatal(e, st, calls.Load())
+				}
+				var count int
+				if e = db.DB().QueryRow(`SELECT count(*) FROM tuka_run_attempts`).Scan(&count); e != nil || count != 1 {
+					t.Fatal(e, count)
+				}
+				return
+			}
 			if strings.HasPrefix(tc.name, "http-") {
 				server := serverWithAgent(t, root, sessions)
 				req := httptest.NewRequest(http.MethodPost, "/api/chat/run_sse", strings.NewReader(`{"message":"搜索"}`))

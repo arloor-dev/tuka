@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/asynctask"
+	"github.com/arloor/tuka/daemon/internal/sessionrun"
 
 	"github.com/arloor/tuka/daemon/internal/feishubind"
 	"github.com/arloor/tuka/daemon/internal/feishuselection"
@@ -103,6 +104,12 @@ func OpenPersistentServices(ctx context.Context, databasePath string, key []byte
 	}
 	if err := database.AutoMigrate(service); err != nil {
 		return Services{}, fmt.Errorf("migrate ADK session service: %w", err)
+	}
+	if err := sessionrun.Migrate(ctx, rawDB); err != nil {
+		return Services{}, err
+	}
+	if err := sessionrun.BindEvents(ctx, rawDB); err != nil {
+		return Services{}, err
 	}
 	if err := asynctask.Migrate(ctx, rawDB); err != nil {
 		return Services{}, err
@@ -300,6 +307,9 @@ func (s *serializedSessionService) AppendEvent(ctx context.Context, current sess
 	}
 	if reused, err := reuseConfirmation(ctx, current, event); err != nil || reused {
 		return err
+	}
+	if event != nil && !asynctask.Internal(event) && !hitl.IsControlInput(event.Content) {
+		sessionrun.Mark(ctx, current, event)
 	}
 	trackSessionActivity(current, event)
 	if err := s.next.AppendEvent(ctx, current, event); err != nil {

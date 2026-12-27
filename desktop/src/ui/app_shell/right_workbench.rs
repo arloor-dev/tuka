@@ -209,12 +209,26 @@ pub(super) struct PlanTabState {
     pub(super) note_open: bool,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct SideChatDraft {
     session_id: Option<String>,
     fork_turn_count: i32,
     text: String,
-    unconfirmed: Option<String>,
+    unconfirmed: Option<ComposerDraft>,
+    plan_mode: bool,
+    pending_attachments: Vec<PendingAttachment>,
+    chat_model: Option<ChatModel>,
+    chat_model_dirty: bool,
+}
+
+impl ComposerDraft {
+    fn preview(&self) -> String {
+        if self.text.is_empty() {
+            format!("（已附加 {} 个附件）", self.attachments.len())
+        } else {
+            self.text.clone()
+        }
+    }
 }
 
 pub(super) struct SideChatTabState {
@@ -233,8 +247,15 @@ pub(super) struct SideChatTabState {
     pub(super) composer: Entity<TextareaState>,
     pub(super) question_focus: FocusHandle,
     pub(super) _composer_sub: Subscription,
+    pub(super) plan_mode: bool,
+    pub(super) pending_attachments: Vec<PendingAttachment>,
+    pub(super) uploading_attachments: usize,
+    pub(super) chat_model: Option<ChatModel>,
+    pub(super) chat_model_dirty: bool,
+    pub(super) slash_menu: SlashCommandMenu,
     pub(super) pending_user_message: Option<String>,
-    unconfirmed: Option<String>,
+    pending_submission: Option<ComposerDraft>,
+    unconfirmed: Option<ComposerDraft>,
     requests: SideChatRequests,
     pub(super) cancelling: bool,
     pub(super) error: Option<String>,
@@ -247,6 +268,7 @@ enum SideChatRequest {
     Unloaded,
     Loading,
     Streaming,
+    Compacting,
     Rollback,
 }
 
@@ -254,16 +276,34 @@ enum SideChatRequest {
 // local stream, including its cleanup and any concurrent run_finished event.
 #[derive(Default)]
 struct SideChatRequests {
+    advance_after_replay: bool,
     current: SideChatRequest,
     generation: u64,
 }
 
 impl SideChatRequests {
+    // A newer detail request can supersede an earlier one. Keep the wakeup
+    // until the winning replay has applied its running and question state.
+    fn defer_queue_if_loading(&mut self) -> bool {
+        if self.current != SideChatRequest::Loading {
+            return false;
+        }
+        self.advance_after_replay = true;
+        true
+    }
+
+    fn finish_replay(&mut self, generation: u64) -> Option<bool> {
+        if self.current != SideChatRequest::Loading || !self.finish(generation) {
+            return None;
+        }
+        Some(std::mem::take(&mut self.advance_after_replay))
+    }
+
     fn allows(&self, next: SideChatRequest) -> bool {
         use SideChatRequest::*;
         match next {
-            Streaming => self.current == Idle,
-            Loading => !matches!(self.current, Streaming | Rollback),
+            Streaming | Compacting => self.current == Idle,
+            Loading => !matches!(self.current, Streaming | Compacting | Rollback),
             Rollback => matches!(self.current, Idle | Streaming),
             Idle | Unloaded => false,
         }
@@ -313,6 +353,14 @@ impl SideChatTabState {
         self.requests.current == SideChatRequest::Rollback
     }
 
+    pub(super) fn is_loading(&self) -> bool {
+        self.requests.current == SideChatRequest::Loading
+    }
+
+    pub(super) fn is_compacting(&self) -> bool {
+        self.requests.current == SideChatRequest::Compacting
+    }
+
     pub(super) fn can_refresh(&self) -> bool {
         self.requests.allows(SideChatRequest::Loading)
     }
@@ -321,6 +369,7 @@ impl SideChatTabState {
         self.requests.allows(SideChatRequest::Streaming)
             && !self.vm.running
             && self.unconfirmed.is_none()
+            && self.uploading_attachments == 0
     }
 
     fn restore_draft(&self, previous: &str, restored: String, window: &mut Window, cx: &mut App) {
@@ -341,7 +390,20 @@ impl SideChatTabState {
     }
 
     fn restore_pending_message(&mut self, window: &mut Window, cx: &mut App) {
-        if let Some(text) = self.pending_user_message.take() {
+        if let Some(sub) = self.pending_submission.take() {
+            self.pending_user_message = None;
+            if !sub.text.is_empty() {
+                self.restore_draft("", sub.text, window, cx);
+            }
+            if !sub.attachments.is_empty() {
+                let mut combined = sub.attachments;
+                combined.append(&mut self.pending_attachments);
+                self.pending_attachments = combined;
+            }
+            if sub.plan_mode {
+                self.plan_mode = true;
+            }
+        } else if let Some(text) = self.pending_user_message.take() {
             self.restore_draft("", text, window, cx);
         }
     }
@@ -351,8 +413,14 @@ impl SideChatTabState {
         self.cancelling = false;
         match delivery {
             SideChatDelivery::Rejected => self.restore_pending_message(window, cx),
-            SideChatDelivery::Unconfirmed => self.unconfirmed = self.pending_user_message.take(),
-            SideChatDelivery::Accepted => self.pending_user_message = None,
+            SideChatDelivery::Unconfirmed => {
+                self.pending_user_message = None;
+                self.unconfirmed = self.pending_submission.take();
+            }
+            SideChatDelivery::Accepted => {
+                self.pending_submission = None;
+                self.pending_user_message = None;
+            }
         }
     }
 
@@ -361,6 +429,7 @@ impl SideChatTabState {
         self.timeline_plan_cache.invalidate_replay();
         self.vm = vm;
         self.pending_user_message = None;
+        self.pending_submission = None;
         if !self.vm.running {
             self.cancelling = false;
         }
@@ -908,6 +977,13 @@ pub(super) struct RightWorkbench {
 }
 
 impl RightWorkbench {
+    // Fork completion changes the map key while uploads may still be in flight.
+    pub(super) fn side_by_composer(&mut self, id: gpui::EntityId) -> Option<&mut SideChatTabState> {
+        self.side_chat_tabs
+            .values_mut()
+            .find(|st| st.composer.entity_id() == id)
+    }
+
     pub(super) fn new(window: &mut Window, cx: &mut Context<TukaApp>) -> Self {
         let new_tab_search = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -1116,6 +1192,9 @@ impl RightWorkbench {
                     || !s.can_refresh()
                     || s.pending_user_message.is_some()
                     || s.unconfirmed.is_some()
+                    || s.plan_mode
+                    || !s.pending_attachments.is_empty()
+                    || s.uploading_attachments > 0
                     || s.composer.read(cx).text().len() > 0
             })
             .map(|s| s.parent_session_id.clone())
@@ -1422,7 +1501,9 @@ impl TukaApp {
                 if let (Some(m), Ok(r)) = (Self::terminal_manager(cx), self.terminal_route()) {
                     let g = r.group.clone();
                     let mut m = m.borrow_mut();
-                    if m.get(session_id).is_some_and(|s| !s.closed() && s.group == g) {
+                    if m.get(session_id)
+                        .is_some_and(|s| !s.closed() && s.group == g)
+                    {
                         let l = m.layouts.entry(g).or_default();
                         l.expanded = true;
                         l.active = Some(session_id);
@@ -3078,7 +3159,9 @@ impl TukaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> SideChatTabState {
-        let placeholder = if draft.session_id.is_some() {
+        let placeholder = if draft.plan_mode {
+            "Plan 模式：描述需求或修改意见，仅调研并编写方案…"
+        } else if draft.session_id.is_some() {
             "继续在侧边会话提问…"
         } else {
             "基于当前主会话上下文提问…"
@@ -3101,32 +3184,54 @@ impl TukaApp {
             &composer,
             window,
             move |this, _, event: &InputEvent, window, cx| {
-                cx.notify();
-                if matches!(
-                    event,
-                    InputEvent::PressEnter {
-                        shift: false,
-                        secondary: false,
+                let eid = composer_for_sub.entity_id();
+                let key = this
+                    .right_wb
+                    .side_chat_tabs
+                    .iter()
+                    .find(|(_, st)| st.composer.entity_id() == eid)
+                    .map(|(k, _)| k.clone());
+                match event {
+                    InputEvent::Change => {
+                        if let Some(key) = &key {
+                            this.on_side_chat_composer_changed(key, cx);
+                        }
                     }
-                ) {
-                    let eid = composer_for_sub.entity_id();
-                    if let Some(key) = this
-                        .right_wb
-                        .side_chat_tabs
-                        .iter()
-                        .find(|(_, st)| st.composer.entity_id() == eid)
-                        .map(|(k, _)| k.clone())
-                    {
-                        this.send_side_chat_message(key, window, cx);
+                    InputEvent::Blur => {
+                        if let Some(key) = &key
+                            && let Some(st) = this.right_wb.side_chat_tabs.get_mut(key)
+                        {
+                            st.slash_menu.reset();
+                        }
                     }
+                    InputEvent::PressEnter { shift, secondary } if !shift => {
+                        if !*secondary && this.execute_selected_slash_command(window, cx) {
+                            return;
+                        }
+                        if let Some(key) = key {
+                            this.submit_side_chat_message(key, *secondary, window, cx);
+                        }
+                    }
+                    _ => {}
                 }
+                cx.notify();
             },
         );
+        let mut vm = SessionViewModel::new(draft.session_id.as_deref().unwrap_or_default());
+        if draft.session_id.is_none() {
+            let inherited_model = if !self.current_vm.model.is_empty() {
+                self.current_vm.model.clone()
+            } else {
+                self.selected_model.clone()
+            };
+            vm.model = inherited_model;
+        }
         SideChatTabState {
             key: key.to_owned(),
             parent_session_id: parent_session_id.to_owned(),
             title: title.to_owned(),
             requests: SideChatRequests {
+                advance_after_replay: false,
                 current: if draft.session_id.is_some() {
                     SideChatRequest::Unloaded
                 } else {
@@ -3135,7 +3240,7 @@ impl TukaApp {
                 generation: 0,
             },
             // Cache live updates even while the initial replay is in flight.
-            vm: SessionViewModel::new(draft.session_id.as_deref().unwrap_or_default()),
+            vm,
             session_id: draft.session_id,
             fork_turn_count: draft.fork_turn_count,
             timeline_plan_cache: TimelinePlanCache::default(),
@@ -3147,7 +3252,14 @@ impl TukaApp {
             composer,
             question_focus: cx.focus_handle(),
             _composer_sub: sub,
+            plan_mode: draft.plan_mode,
+            pending_attachments: draft.pending_attachments,
+            uploading_attachments: 0,
+            chat_model: draft.chat_model,
+            chat_model_dirty: draft.chat_model_dirty,
+            slash_menu: SlashCommandMenu::default(),
             pending_user_message: None,
+            pending_submission: None,
             unconfirmed: draft.unconfirmed,
             cancelling: false,
             error: None,
@@ -3190,6 +3302,10 @@ impl TukaApp {
                 } else {
                     format_blockquote(&selected)
                 },
+                plan_mode: false,
+                pending_attachments: Vec::new(),
+                chat_model: self.chat_models.selection.clone(),
+                chat_model_dirty: false,
             },
             window,
             cx,
@@ -3295,6 +3411,7 @@ impl TukaApp {
                     fork_turn_count: item.fork_turn_count,
                     unconfirmed: None,
                     text: String::new(),
+                    ..Default::default()
                 },
                 window,
                 cx,
@@ -3339,34 +3456,37 @@ impl TukaApp {
             .map(|p| p.request_id.clone());
         let key_owned = key.to_string();
         let api = self.api.clone();
-        let rt = self.rt.clone();
+        let sid_req = sid.clone();
+        let task = self.rt.spawn(async move {
+            let detail = api.get_session(&sid_req, None).await?;
+            let vm = replay_side_chat(&detail, &api);
+            Ok::<_, anyhow::Error>((detail, vm))
+        });
         cx.spawn(async move |this, cx| {
-            let sid_req = sid.clone();
-            let result = rt
-                .spawn(async move {
-                    let detail = api.get_session(&sid_req, None).await?;
-                    let vm = replay_side_chat(&detail, &api);
-                    Ok::<_, anyhow::Error>((detail, vm))
-                })
-                .await;
+            let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 let Some(st) = this.right_wb.side_chat_tabs.get_mut(&key_owned) else {
                     return;
                 };
-                if !st.requests.finish(req_gen) {
+                let Some(advance) = st.requests.finish_replay(req_gen) else {
                     return;
-                }
+                };
+                let loaded = matches!(&result, Ok(Ok(_)));
                 match result {
                     Ok(Ok((detail, vm))) => {
                         st.title = detail.session.title.clone();
                         if let Some(info) = &detail.side_chat {
                             st.fork_turn_count = info.fork_turn_count;
                         }
+                        if !st.chat_model_dirty {
+                            st.chat_model = detail.chat_model.clone();
+                        }
                         st.error = detail.last_run_error
                             .filter(|e| !e.message.trim().is_empty())
                             .map(|e| e.message);
                         st.apply_replay(vm);
                         this.sync_promoted_shell_tab_from_vm(&sid, cx);
+                        this.sync_run(&sid,cx);
                         if this.pending_questions.get(&sid).map(|p| &p.request_id)
                             == initial_question.as_ref()
                         {
@@ -3389,10 +3509,27 @@ impl TukaApp {
                         st.error = Some(err.to_string());
                     }
                 }
+                if advance {
+                    if loaded {
+                        this.send_next_queued_side_chat_message(sid, cx);
+                    } else {
+                        this.message_queue.pause(&sid);
+                    }
+                }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    pub(super) fn side_chat_provider<'a>(&'a self, st: &'a SideChatTabState) -> &'a str {
+        if !st.vm.model.is_empty() {
+            st.vm.model.as_str()
+        } else if !self.current_vm.model.is_empty() {
+            self.current_vm.model.as_str()
+        } else {
+            self.selected_model.as_str()
+        }
     }
 
     pub(super) fn side_chat_ready(&self, st: &SideChatTabState) -> bool {
@@ -3404,12 +3541,596 @@ impl TukaApp {
             && st.ready_to_send()
     }
 
+    pub(super) fn can_compact_side_chat(&self, key: &str) -> bool {
+        let Some(st) = self.right_wb.side_chat_tabs.get(key) else {
+            return false;
+        };
+        let Some(sid) = st.session_id.as_deref().filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        !st.vm.running
+            && st.requests.allows(SideChatRequest::Compacting)
+            && !self.compacting_sessions.contains(sid)
+            && !self.pending_questions.contains_key(sid)
+            && st.vm.has_compactable_history()
+    }
+
+    pub(super) fn trigger_side_chat_compaction(&mut self, key: String, cx: &mut Context<Self>) {
+        if !self.can_compact_side_chat(&key) {
+            return;
+        }
+        let Some(st) = self.right_wb.side_chat_tabs.get_mut(&key) else {
+            return;
+        };
+        let Some(sid) = st.session_id.clone() else {
+            return;
+        };
+        let Some(req_gen) = st.requests.begin(SideChatRequest::Compacting) else {
+            return;
+        };
+        st.vm.running = true;
+        st.cancelling = false;
+        st.error = None;
+        st.follow_output = true;
+        self.compacting_sessions.insert(sid.clone());
+        let api = self.api.clone();
+        let sid_req = sid.clone();
+        let task = self
+            .rt
+            .spawn(async move { api.compact_session(&sid_req).await });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = task.await.map_err(anyhow::Error::from).and_then(|res| res);
+            let _ = this.update(cx, |this, cx| {
+                if let Err(err) = result {
+                    this.compacting_sessions.remove(&sid);
+                    if let Some(st) = this.right_wb.side_chat_tabs.get_mut(&key)
+                        && st.requests.finish(req_gen)
+                    {
+                        st.vm.running = false;
+                        st.cancelling = false;
+                        st.error = Some(err.to_string());
+                    }
+                    this.send_next_queued_side_chat_message(sid, cx);
+                } else {
+                    this.attach_side_chat_running_stream(key, sid, req_gen, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn attach_side_chat_running_stream(
+        &mut self,
+        key: String,
+        session_id: String,
+        req_gen: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let api = self.api.clone();
+        let rt = self.rt.clone();
+        cx.spawn(async move |this, cx| {
+            let mut cursor = 0u64;
+            let mut binding = None;
+            let mut consecutive_errors = 0u32;
+            loop {
+                let api_step = api.clone();
+                let sid_step = session_id.clone();
+                let mut bound = binding.clone();
+                let res = rt
+                    .spawn(async move {
+                        let page = api_step.bound_events(&sid_step, cursor, &mut bound).await;
+                        (page, bound)
+                    })
+                    .await
+                    .map(|(page, bound)| {
+                        binding = bound;
+                        page
+                    });
+                let page = match res {
+                    Ok(Ok(page)) => {
+                        consecutive_errors = 0;
+                        page
+                    }
+                    Ok(Err(_)) | Err(_) => {
+                        consecutive_errors += 1;
+                        if consecutive_errors >= 4 {
+                            let _ = this.update(cx, |this, cx| {
+                                this.compacting_sessions.remove(&session_id);
+                                if let Some(st) = this.right_wb.side_chat_tabs.get_mut(&key)
+                                    && st.requests.finish(req_gen)
+                                {
+                                    st.vm.running = false;
+                                    st.cancelling = false;
+                                    this.load_side_chat_detail(&key, cx);
+                                }
+                                this.send_next_queued_side_chat_message(session_id.clone(), cx);
+                                cx.notify();
+                            });
+                            return;
+                        }
+                        rt.spawn(async { tokio::time::sleep(Duration::from_millis(400)).await })
+                            .await
+                            .ok();
+                        continue;
+                    }
+                };
+                cursor = page.next_cursor;
+                let still_running = page.running;
+                let terminal_error = page.error;
+                let keep_going = this
+                    .update(cx, |this, cx| {
+                        let Some(st) = this.right_wb.side_chat_tabs.get_mut(&key) else {
+                            return false;
+                        };
+                        if st.requests.generation != req_gen {
+                            return false;
+                        }
+                        if !page.events.is_empty() {
+                            st.vm.apply_events(&page.events);
+                            if st.follow_output {
+                                st.scroll_handle.scroll_to_bottom();
+                            }
+                        }
+                        if !still_running {
+                            this.compacting_sessions.remove(&session_id);
+                            if st.requests.finish(req_gen) {
+                                st.vm.running = false;
+                                st.cancelling = false;
+                                if let Some(err) = terminal_error
+                                    && !err.message.trim().is_empty()
+                                {
+                                    st.error = Some(err.message);
+                                }
+                                this.load_side_chat_detail(&key, cx);
+                                this.refresh_side_chats(cx);
+                                this.send_next_queued_side_chat_message(session_id.clone(), cx);
+                            }
+                            cx.notify();
+                            return false;
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    return;
+                }
+                rt.spawn(async { tokio::time::sleep(Duration::from_millis(120)).await })
+                    .await
+                    .ok();
+            }
+        })
+        .detach();
+    }
+
     fn send_side_chat_message(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.submit_side_chat_message(key, false, window, cx);
+    }
+
+    pub(super) fn submit_side_chat_message(
+        &mut self,
+        key: String,
+        steer: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.api.online() || self.instances.restarting {
+            return self.set_banner("目标未连通，已保留草稿", true, cx);
+        }
         let Some(st) = self.right_wb.side_chat_tabs.get(&key) else {
             return;
         };
+        if self.models.is_empty()
+            || self.models_loading
+            || self.models_error.is_some()
+            || st.parent_session_id != self.current_vm.session_id
+            || st.rolling_back()
+            || st.is_loading()
+            || st.uploading_attachments > 0
+            || st.unconfirmed.is_some()
+            || self.pending_questions.contains_key(&st.key)
+        {
+            return;
+        }
         let message = st.composer.read(cx).value().trim().to_owned();
-        self.dispatch_side_chat_message(key, message, window, cx);
+        let has_attachments = !st.pending_attachments.is_empty();
+        if message.is_empty() && !has_attachments {
+            return;
+        }
+        let sid_opt = st.session_id.clone();
+        let is_compacting = st.is_compacting()
+            || sid_opt
+                .as_deref()
+                .is_some_and(|s| self.compacting_sessions.contains(s));
+        let has_queued = sid_opt
+            .as_deref()
+            .is_some_and(|s| !self.message_queue.messages(s).is_empty());
+        let is_running = st.vm.running;
+        let provider = self.side_chat_provider(st).to_owned();
+        let chat_model = self
+            .chat_models
+            .queued_selection_for(&provider, st.chat_model.as_ref());
+
+        if is_running
+            || is_compacting
+            || has_queued
+            || (self.api.shared_runs() && sid_opt.is_some())
+        {
+            let Some(sid) = sid_opt else {
+                self.set_banner("会话初始化中，请稍候再加入队列", false, cx);
+                return;
+            };
+            if steer && is_running && !is_compacting && has_attachments {
+                self.set_banner(
+                    "实时引导暂不支持附件，请按 Enter 将消息和附件一起排队",
+                    false,
+                    cx,
+                );
+                return;
+            }
+            let Some(st) = self.right_wb.side_chat_tabs.get_mut(&key) else {
+                return;
+            };
+            let mut request = RunSSERequest {
+                session_id: Some(sid.clone()),
+                project_id: None,
+                mode: st.plan_mode.then(|| "plan".to_owned()),
+                model: None,
+                chat_model,
+                message,
+                images: Vec::new(),
+                files: Vec::new(),
+            };
+            for att in st.pending_attachments.drain(..) {
+                let item = AttachmentRef {
+                    name: att.media.name,
+                    mime_type: att.media.mime_type,
+                    url: att.media.uri,
+                };
+                if att.is_image {
+                    request.images.push(item);
+                } else {
+                    request.files.push(item);
+                }
+            }
+            if self.api.shared_runs() {
+                st.plan_mode = false;
+                st.composer.update(cx, |s, cx| s.set_value("", window, cx));
+                self.submit_shared_request(request, steer && is_running, cx);
+                cx.notify();
+                return;
+            }
+            let Some(id) = self.message_queue.push(request) else {
+                return;
+            };
+            #[cfg(target_os = "macos")]
+            notification_permission::on_message(cx);
+            st.plan_mode = false;
+            st.composer.update(cx, |s, cx| s.set_value("", window, cx));
+            if steer && is_running && !is_compacting {
+                self.steer_queued_message(sid, id, cx);
+            } else if !is_running && !is_compacting {
+                self.send_next_queued_side_chat_message(sid, cx);
+            }
+            cx.notify();
+            return;
+        }
+
+        let Some(st) = self.right_wb.side_chat_tabs.get_mut(&key) else {
+            return;
+        };
+        let attachments: Vec<PendingAttachment> = st.pending_attachments.drain(..).collect();
+        let plan_mode = std::mem::take(&mut st.plan_mode);
+        self.dispatch_side_chat_submission(key, message, attachments, plan_mode, window, cx);
+    }
+
+    pub(super) fn edit_side_chat_queued_message(
+        &mut self,
+        key: String,
+        id: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(st) = self.right_wb.side_chat_tabs.get(&key) else {
+            return;
+        };
+        let Some(sid) = st.session_id.clone() else {
+            return;
+        };
+        if st.rolling_back() || st.is_loading() || self.pending_questions.contains_key(&sid) {
+            return;
+        }
+        let Some(request) = self.message_queue.take_for_edit(&sid, id) else {
+            return;
+        };
+        self.restore_side_chat_request(&key, request, window, cx);
+    }
+
+    pub(super) fn restore_side_chat_request(
+        &mut self,
+        key: &str,
+        request: RunSSERequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(st) = self.right_wb.side_chat_tabs.get_mut(key) else {
+            return;
+        };
+        if let Some(choice) = request.chat_model {
+            st.chat_model = Some(choice);
+            st.chat_model_dirty = true;
+        }
+        let draft = st.composer.read(cx).value().to_string();
+        let request_is_plan = request.mode.as_deref() == Some("plan")
+            || matches!(
+                WorkCommand::parse(&request.message),
+                Some(WorkCommand::Plan(_))
+            );
+        let draft_is_plan = !draft.trim().is_empty()
+            && (st.plan_mode || matches!(WorkCommand::parse(&draft), Some(WorkCommand::Plan(_))));
+        st.plan_mode = request_is_plan || draft_is_plan;
+        if !request.message.is_empty() {
+            let text = if draft.is_empty() {
+                request.message
+            } else {
+                format!("{draft}\n{}", request.message)
+            };
+            let end = text.len();
+            st.composer.update(cx, |s, cx| {
+                s.set_value(text, window, cx);
+                s.set_selected_range(end..end, cx);
+            });
+        }
+        for file in request.images.into_iter().chain(request.files) {
+            let is_image = file.mime_type.starts_with("image/");
+            st.pending_attachments.push(PendingAttachment {
+                media: MediaObject {
+                    id: file.url.clone(),
+                    uri: file.url.clone(),
+                    url: file.url,
+                    name: file.name,
+                    mime_type: file.mime_type,
+                    size: 0,
+                    width: 0,
+                    height: 0,
+                },
+                is_image,
+            });
+        }
+        st.composer.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn send_next_queued_side_chat_message(
+        &mut self,
+        sid: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.api.shared_runs() {
+            return;
+        }
+        let Some(id) = self.message_queue.next(&sid) else {
+            return;
+        };
+        if let Some(st) = self.right_wb.side_chat_tabs.get_mut(&sid)
+            && st.requests.defer_queue_if_loading()
+        {
+            return;
+        }
+        self.send_queued_side_chat_message(sid, id, cx);
+    }
+
+    pub(super) fn send_queued_side_chat_message(
+        &mut self,
+        sid: String,
+        id: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if self.compacting_sessions.contains(&sid) || self.pending_questions.contains_key(&sid) {
+            return;
+        }
+        let Some(st) = self.right_wb.side_chat_tabs.get_mut(&sid) else {
+            return;
+        };
+        // The queued request owns its attachments; a new draft upload is unrelated.
+        if st.vm.running
+            || st.unconfirmed.is_some()
+            || !st.requests.allows(SideChatRequest::Streaming)
+        {
+            return;
+        }
+        let Some(request) = self.message_queue.begin_idle(&sid, id) else {
+            return;
+        };
+        let req_gen = st
+            .requests
+            .begin(SideChatRequest::Streaming)
+            .expect("checked above");
+        st.vm.running = true;
+        st.cancelling = false;
+        st.error = None;
+        st.follow_output = true;
+        if st.chat_model == request.chat_model {
+            st.chat_model_dirty = false;
+        }
+        let preview = if !request.message.is_empty() {
+            Some(request.message.clone())
+        } else {
+            let count = request.images.len() + request.files.len();
+            (count > 0).then(|| format!("（已附加 {count} 个附件）"))
+        };
+        st.pending_user_message = preview;
+        st.scroll_handle.scroll_to_bottom();
+        cx.notify();
+
+        let rt = self.rt.clone();
+        let token = self.message_queue.dispatch(&sid);
+        let api = self.api.clone();
+        let rx = self.start_queued_stream(request, token.clone());
+        cx.spawn(async move |this, cx| {
+            let mut accepted = false;
+            let mut done = false;
+            let mut failed = false;
+            let mut waiting = false;
+            let mut err_msg: Option<String> = None;
+            while let Ok(msg) = rx.recv().await {
+                let keep_going = this
+                    .update(cx, |this, cx| {
+                        if !this.message_queue.owns(&sid, &token) {
+                            return false;
+                        }
+
+                        let api_ref = this.api.clone();
+                        let check_macos_perm = this.macos_permissions.supported;
+                        let mut perm_texts: Vec<String> = Vec::new();
+                        let keep = {
+                            let Some(st) = this.right_wb.side_chat_tabs.get_mut(&sid) else {
+                                return false;
+                            };
+                            if st.requests.generation != req_gen {
+                                return false;
+                            }
+                            match msg {
+                                RunStreamMessage::Session(ev) => {
+                                    if !accepted {
+                                        accepted = true;
+                                        if token.load(std::sync::atomic::Ordering::Acquire) {
+                                            let (api, sid) = (api.clone(), sid.clone());
+                                            this.rt.spawn(async move {
+                                                let _ = api.cancel_run(&sid).await;
+                                            });
+                                        }
+                                    }
+                                    if !ev.session_id.is_empty() {
+                                        st.vm.session_id = ev.session_id;
+                                    }
+                                    if !ev.title.is_empty() {
+                                        st.title = ev.title.clone();
+                                        st.vm.title = ev.title;
+                                    }
+                                    if !ev.model.is_empty() {
+                                        st.vm.model = ev.model;
+                                    }
+                                    true
+                                }
+                                RunStreamMessage::Event(ev) => {
+                                    if !accepted {
+                                        accepted = true;
+                                        if token.load(std::sync::atomic::Ordering::Acquire) {
+                                            let (api, sid) = (api.clone(), sid.clone());
+                                            this.rt.spawn(async move {
+                                                let _ = api.cancel_run(&sid).await;
+                                            });
+                                        }
+                                    }
+                                    seed_event_image_dimensions(ev.as_ref(), &api_ref);
+                                    if check_macos_perm {
+                                        for part in &ev.parts {
+                                            if part.part_type == "tool_result"
+                                                && let Some(result) = &part.result
+                                            {
+                                                perm_texts.push(result.to_string());
+                                            }
+                                        }
+                                    }
+                                    if ev.author == "user" {
+                                        st.pending_user_message = None;
+                                    }
+                                    st.vm.apply_events(std::slice::from_ref(ev.as_ref()));
+                                    if st.follow_output {
+                                        st.scroll_handle.scroll_to_bottom();
+                                    }
+                                    true
+                                }
+                                RunStreamMessage::Error(err) => {
+                                    failed = true;
+                                    if err.code == "model_switch_context_exceeded" {
+                                        accepted = false;
+                                        if !err.previous_model.is_empty() {
+                                            st.chat_model = Some(ChatModel {
+                                                id: err.previous_model.clone(),
+                                                thinking_level: err.previous_thinking_level.clone(),
+                                                ..Default::default()
+                                            });
+                                        }
+                                    }
+                                    waiting |=
+                                        err.code == "queue_wait" || err.code == "session_busy";
+                                    if !waiting {
+                                        this.message_queue.pause(&sid);
+                                        err_msg = Some(err.message);
+                                    }
+                                    false
+                                }
+                                RunStreamMessage::Done => {
+                                    done = true;
+                                    false
+                                }
+                            }
+                        };
+                        for text in perm_texts {
+                            this.maybe_prompt_macos_permissions_for_text(&text, cx);
+                        }
+                        this.sync_promoted_shell_tab_from_vm(&sid, cx);
+                        cx.notify();
+                        keep
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    if !done && !failed {
+                        return;
+                    }
+                    break;
+                }
+            }
+            if waiting {
+                let _ = rt
+                    .spawn(async { tokio::time::sleep(Duration::from_millis(400)).await })
+                    .await;
+            }
+            let _ = this.update(cx, |this, cx| {
+                if !this.message_queue.owns(&sid, &token) {
+                    return;
+                }
+                if !this
+                    .right_wb
+                    .side_chat_tabs
+                    .get(&sid)
+                    .is_some_and(|st| st.requests.generation == req_gen)
+                {
+                    return;
+                }
+                if !done && !failed {
+                    this.message_queue.pause(&sid);
+                    err_msg = Some("排队消息的连接提前结束，请检查会话后继续队列".into());
+                }
+                this.message_queue.finish_run(&sid);
+                if accepted && (done || failed) {
+                    this.message_queue.remove(&sid, id);
+                } else {
+                    this.message_queue.retry(&sid, id);
+                }
+                if let Some(st) = this.right_wb.side_chat_tabs.get_mut(&sid)
+                    && st.requests.finish(req_gen)
+                {
+                    st.vm.running = false;
+                    st.cancelling = false;
+                    st.pending_user_message = None;
+                    st.error = err_msg;
+                    if done || accepted {
+                        this.load_side_chat_detail(&sid, cx);
+                    }
+                }
+                this.refresh_side_chats(cx);
+                if (done && !failed) || waiting {
+                    this.send_next_queued_side_chat_message(sid.clone(), cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn dispatch_side_chat_message(
@@ -3419,36 +4140,82 @@ impl TukaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.dispatch_side_chat_submission(key, message, Vec::new(), false, window, cx);
+    }
+
+    fn dispatch_side_chat_submission(
+        &mut self,
+        key: String,
+        message: String,
+        attachments: Vec<PendingAttachment>,
+        plan_mode: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(st) = self.right_wb.side_chat_tabs.get(&key) else {
             return;
         };
-        if message.is_empty() || !self.side_chat_ready(st) {
+        if (message.is_empty() && attachments.is_empty()) || !self.side_chat_ready(st) {
             return;
         }
         let existing_sid = st.session_id.clone();
         let parent_sid = st.parent_session_id.clone();
         let composer = st.composer.clone();
-        let title_hint: String = message
-            .lines()
-            .map(|l| l.trim_start_matches('>').trim())
-            .find(|l| !l.is_empty())
-            .unwrap_or(&message)
-            .chars()
-            .take(24)
-            .collect();
+        let provider = self.side_chat_provider(st).to_owned();
+        let chat_model = self
+            .chat_models
+            .queued_selection_for(&provider, st.chat_model.as_ref());
+        let title_hint: String = if !message.is_empty() {
+            message
+                .lines()
+                .map(|l| l.trim_start_matches('>').trim())
+                .find(|l| !l.is_empty())
+                .unwrap_or(&message)
+                .chars()
+                .take(24)
+                .collect()
+        } else {
+            attachments
+                .first()
+                .map(|a| a.media.name.chars().take(24).collect())
+                .unwrap_or_else(|| "侧边会话".to_string())
+        };
 
+        let mut images = Vec::new();
+        let mut files = Vec::new();
+        for att in &attachments {
+            let item = AttachmentRef {
+                name: att.media.name.clone(),
+                mime_type: att.media.mime_type.clone(),
+                url: att.media.uri.clone(),
+            };
+            if att.is_image {
+                images.push(item);
+            } else {
+                files.push(item);
+            }
+        }
         let Some(st) = self.right_wb.side_chat_tabs.get_mut(&key) else {
             return;
         };
         let Some(req_gen) = st.requests.begin(SideChatRequest::Streaming) else {
             return;
         };
+        #[cfg(target_os = "macos")]
+        notification_permission::on_message(cx);
         composer.update(cx, |s, cx| s.set_value("", window, cx));
         st.vm.running = true;
         st.cancelling = false;
         st.error = None;
         st.follow_output = true;
-        st.pending_user_message = Some(message.clone());
+        st.chat_model_dirty = false;
+        let submission = ComposerDraft {
+            text: message.clone(),
+            attachments,
+            plan_mode,
+        };
+        st.pending_user_message = Some(submission.preview());
+        st.pending_submission = Some(submission);
         st.scroll_handle.scroll_to_bottom();
         if existing_sid.is_none() && !title_hint.is_empty() {
             st.title = title_hint.clone();
@@ -3462,8 +4229,6 @@ impl TukaApp {
 
         let api = self.api.clone();
         let rt = self.rt.clone();
-        let model = self.selected_model.clone();
-        let chat_model = self.chat_models.queued_selection(&model);
         let key_owned = key.clone();
 
         cx.spawn_in(window, async move |this, cx| {
@@ -3514,6 +4279,9 @@ impl TukaApp {
                                     st.session_id = Some(new_sid.clone());
                                     st.vm.session_id = new_sid.clone();
                                     st.fork_turn_count = created.fork_turn_count;
+                                    if !created.model.is_empty() {
+                                        st.vm.model = created.model;
+                                    }
                                     this.right_wb.side_chat_tabs.insert(new_sid.clone(), st);
                                     this.right_wb.rekey_side_chat(&key_owned, &new_sid);
                                     this.refresh_side_chats(cx);
@@ -3554,18 +4322,44 @@ impl TukaApp {
                 project_id: None,
                 session_id: Some(resolved_sid.clone()),
                 message,
-                mode: None,
-                model: (!model.is_empty()).then_some(model),
+                mode: plan_mode.then(|| "plan".to_owned()),
+                model: None,
                 chat_model,
-                images: Vec::new(),
-                files: Vec::new(),
+                images,
+                files,
             };
-            let stream = rt.spawn(async move { api.run_sse(req, tx).await });
+            let operation = if api.shared_runs() {
+                let id = crate::api::client::session_runs::operation();
+                let _ = this.update(cx, |this, _| {
+                    this.shared
+                        .pending
+                        .insert(id.clone(), (resolved_sid.clone(), req.clone()));
+                });
+                Some(id)
+            } else {
+                None
+            };
+            let op = operation.clone();
+            let stream = rt.spawn(async move {
+                if let Some(id) = op {
+                    api.read_shared(req, tx, id).await
+                } else {
+                    api.run_sse(req, tx).await
+                }
+            });
             let state_key = resolved_sid;
             let mut delivery = SideChatDelivery::Unconfirmed;
             let mut error = None;
             let mut done = false;
             while let Ok(msg) = rx.recv().await {
+                if let Some(id) = &operation
+                    && matches!(msg, RunStreamMessage::Session(_) | RunStreamMessage::Done)
+                {
+                    let _ = this.update(cx, |this, cx| {
+                        this.shared.pending.remove(id);
+                        this.sync_run(&state_key, cx);
+                    });
+                }
                 let keep_going = this
                     .update(cx, |this, cx| {
                         let api_ref = this.api.clone();
@@ -3616,6 +4410,16 @@ impl TukaApp {
                                 }
                                 RunStreamMessage::Error(err) => {
                                     delivery = delivery.on_server_error(&err.code);
+                                    if err.code == "model_switch_context_exceeded"
+                                        && !err.previous_model.is_empty()
+                                    {
+                                        st.chat_model = Some(ChatModel {
+                                            id: err.previous_model.clone(),
+                                            thinking_level: err.previous_thinking_level.clone(),
+                                            ..Default::default()
+                                        });
+                                        this.message_queue.pause(&state_key);
+                                    }
                                     error = Some(err.message);
                                     false
                                 }
@@ -3661,18 +4465,23 @@ impl TukaApp {
                 }
             }
             let _ = this.update_in(cx, |this, window, cx| {
+                this.pending_steers.remove(&state_key);
                 let Some(st) = this.right_wb.side_chat_tabs.get_mut(&state_key) else {
                     return;
                 };
                 if !st.requests.finish(req_gen) {
                     return;
                 }
+                let had_error = error.is_some();
                 st.finish_submission(delivery, window, cx);
                 st.error = error;
                 if done || (interrupted && delivery != SideChatDelivery::Rejected) {
                     this.load_side_chat_detail(&state_key, cx);
                 }
                 this.refresh_side_chats(cx);
+                if done && !had_error {
+                    this.send_next_queued_side_chat_message(state_key.clone(), cx);
+                }
                 cx.notify();
             });
         })
@@ -3691,6 +4500,8 @@ impl TukaApp {
             cx.notify();
             return;
         };
+        if self.stop_shared(&sid,cx){return}
+        self.message_queue.stop(&sid);
         let api = self.api.clone();
         let rt = self.rt.clone();
         cx.spawn(async move |_, _| {
@@ -3730,6 +4541,9 @@ impl TukaApp {
                         this.remove_workbench_tab_at(idx, window, cx);
                     }
                     this.clear_side_question(&side_chat_id);
+                    this.message_queue.clear_session(&side_chat_id);
+                    this.pending_steers.remove(&side_chat_id);
+                    this.compacting_sessions.remove(&side_chat_id);
                     this.right_wb.purge_side_chat(&side_chat_id);
                     this.refresh_side_chats(cx);
                     cx.notify();
@@ -4382,9 +5196,7 @@ impl TukaApp {
                     let tip = if !ptr.worktree_sha.is_empty() {
                         format!("HEAD → 暂存区 → 工作树：{badge_text}，点击查看两段差异")
                     } else if ptr.staged {
-                        format!(
-                            "子模块指针已变更（已暂存）：{badge_text}，点击查看提交摘要"
-                        )
+                        format!("子模块指针已变更（已暂存）：{badge_text}，点击查看提交摘要")
                     } else {
                         format!("子模块指针已变更：{badge_text}，点击查看提交摘要")
                     };
@@ -6204,7 +7016,7 @@ impl TukaApp {
             on_rollback: Rc::new(move |event_id, window, cx| {
                 let entity = e_rollback.clone();
                 let tab_key = key_rollback.clone();
-                let (sid, initial_text) = {
+                let (sid, initial_draft, observed) = {
                     let app = entity.read(cx);
                     let Some(st) = app.right_wb.side_chat_tabs.get(&tab_key) else {
                         return;
@@ -6215,23 +7027,29 @@ impl TukaApp {
                     if !st.requests.allows(SideChatRequest::Rollback) {
                         return;
                     }
-                    let restore_text = st
+                    let restore_draft = st
                         .vm
                         .turns
                         .iter()
                         .find(|turn| turn.is_user() && turn.event_id == event_id)
-                        .map(|turn| turn.user_text.clone());
-                    (sid, restore_text)
+                        .map(rollback_draft_from_turn);
+                    let observed = app
+                        .shared
+                        .snapshots
+                        .0
+                        .get(&sid)
+                        .map(|s| (s.history_epoch, s.revision));
+                    (sid, restore_draft, observed)
                 };
                 window.open_alert_dialog(cx, move |alert, _, _| {
                     let entity = entity.clone();
                     let tab_key = tab_key.clone();
                     let sid = sid.clone();
                     let event_id = event_id.clone();
-                    let initial_text = initial_text.clone();
+                    let initial_draft = initial_draft.clone();
                     alert
                         .title("回滚侧边会话到此轮？")
-                        .description("此轮及后续侧边对话将被移除，正在运行的回复也会停止，本轮输入将替换当前草稿。")
+                        .description("此轮及后续侧边对话将被移除，正在运行的回复也会停止，本轮输入将替换当前草稿。回滚成功后会清空待发送队列。")
                         .confirm()
                         .ok_text("回滚")
                         .ok_variant(ButtonVariant::Danger)
@@ -6240,7 +7058,7 @@ impl TukaApp {
                             let tab_key = tab_key.clone();
                             let sid = sid.clone();
                             let event_id = event_id.clone();
-                            let initial_text = initial_text.clone();
+                            let initial_draft = initial_draft.clone();
                             entity.update(cx, |this, cx| {
                                 let Some(st) = this.right_wb.side_chat_tabs.get_mut(&tab_key)
                                 else {
@@ -6249,18 +7067,21 @@ impl TukaApp {
                                 if st.session_id.as_deref() != Some(sid.as_str()) {
                                     return;
                                 }
-                                let restore_text = st
+                                let restore_draft = st
                                     .vm
                                     .turns
                                     .iter()
                                     .find(|turn| turn.is_user() && turn.event_id == event_id)
-                                    .map(|turn| turn.user_text.clone())
-                                    .or(initial_text);
+                                    .map(rollback_draft_from_turn)
+                                    .or(initial_draft);
                                 let Some(req_gen) = st.requests.begin(SideChatRequest::Rollback) else {
                                     return;
                                 };
                                 let previous = st.composer.read(cx).value();
                                 st.cancelling = st.vm.running;
+                                this.message_queue.pause(&sid);
+                                this.pending_steers.remove(&sid);
+                                this.compacting_sessions.remove(&sid);
                                 let api = this.api.clone();
                                 let rt = this.rt.clone();
                                 let sid_req = sid.clone();
@@ -6268,7 +7089,7 @@ impl TukaApp {
                                     let res = rt
                                         .spawn(async move {
                                             let detail =
-                                                api.rollback_session(&sid_req, &event_id).await?;
+                                                api.rollback_session(&sid_req, &event_id,observed).await?;
                                             let vm = replay_side_chat(&detail, &api);
                                             Ok::<_, anyhow::Error>(vm)
                                         })
@@ -6283,16 +7104,20 @@ impl TukaApp {
                                         st.cancelling = false;
                                         match res.map_err(anyhow::Error::from).and_then(|result| result) {
                                             Ok(vm) => {
+                                                this.message_queue.clear_session(&sid);
                                                 st.error = None;
                                                 st.apply_replay(vm);
-                                                if let Some(text) = restore_text {
-                                                    st.restore_draft(&previous, text, window, cx);
+                                                if let Some(draft) = restore_draft {
+                                                    st.plan_mode = draft.plan_mode;
+                                                    st.pending_attachments = draft.attachments;
+                                                    st.restore_draft(&previous, draft.text, window, cx);
                                                 }
                                                 this.clear_side_question(&tab_key);
                                                 this.refresh_side_chats(cx);
                                                 this.set_banner("侧边会话已回滚到选定轮次", false, cx);
                                             }
                                             Err(err) => {
+                                                this.message_queue.park_session(&sid);
                                                 // The server may have stopped the run even if the RPC failed.
                                                 st.vm.running = false;
                                                 st.pending_user_message = None;
@@ -6327,14 +7152,133 @@ impl TukaApp {
         })
     }
 
+    fn side_chat_composer_menu(
+        &self,
+        key: &str,
+        provider: &str,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let app = cx.weak_entity();
+        let (images, files) = self
+            .attachment_support
+            .get(provider)
+            .copied()
+            .unwrap_or((true, true));
+        let selection = self
+            .right_wb
+            .side_chat_tabs
+            .get(key)
+            .and_then(|st| st.chat_model.as_ref());
+        let images = self
+            .chat_models
+            .supports_images_for(provider, selection)
+            .unwrap_or(images);
+        let key_owned = key.to_owned();
+        Button::new(named_id(format!("sc-attach-file-btn:{key}")))
+            .accessibility_id(format!("tuka.side-chat.{key}.attach"))
+            .accessibility_label("添加附件与切换模式")
+            .secondary()
+            .small()
+            .rounded_full()
+            .icon(Icon::new(IconName::Plus).small())
+            .dropdown_menu_with_anchor(gpui::Anchor::BottomLeft, move |mut menu, _, cx| {
+                let Some(entity) = app.upgrade() else {
+                    return menu;
+                };
+                let this = entity.read(cx);
+                let st = this.right_wb.side_chat_tabs.get(&key_owned);
+                let plan = st.is_some_and(|s| s.plan_mode);
+                let locked = st.is_none_or(|s| s.is_loading() || s.rolling_back());
+                let compact_disabled = !this.can_compact_side_chat(&key_owned);
+                menu = menu.check_side(Side::Right);
+                for (show, label, icon, images_only) in [
+                    (images, "图片", IconName::Image, true),
+                    (files, "文件", IconName::File, false),
+                ] {
+                    if !show {
+                        continue;
+                    }
+                    let app = app.clone();
+                    let key = key_owned.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(label)
+                            .icon(icon)
+                            .disabled(locked)
+                            .on_click(move |_, _, cx| {
+                                let _ = app.update(cx, |this, cx| {
+                                    if let Some(st) = this.right_wb.side_chat_tabs.get(&key) {
+                                        this.pick_attachment_for(
+                                            AttachmentTarget::SideChat(st.composer.entity_id()),
+                                            images_only,
+                                            cx,
+                                        );
+                                    }
+                                });
+                            }),
+                    );
+                }
+                if images || files {
+                    menu = menu.separator();
+                }
+                let app_plan = app.clone();
+                let key_plan = key_owned.clone();
+                menu = menu.item(
+                    PopupMenuItem::new("计划模式")
+                        .icon(IconName::FilePen)
+                        .checked(plan)
+                        .disabled(locked)
+                        .on_click(move |_, window, cx| {
+                            let _ = app_plan.update(cx, |this, cx| {
+                                if let Some(st) = this.right_wb.side_chat_tabs.get_mut(&key_plan)
+                                    && !st.is_loading()
+                                    && !st.rolling_back()
+                                {
+                                    st.plan_mode = !st.plan_mode;
+                                    st.composer.focus_handle(cx).focus(window, cx);
+                                    cx.notify();
+                                }
+                            });
+                        }),
+                );
+                let app_compact = app.clone();
+                let key_compact = key_owned.clone();
+                menu.item(
+                    PopupMenuItem::new("压缩上下文")
+                        .icon(IconName::Layers)
+                        .disabled(compact_disabled)
+                        .on_click(move |_, _, cx| {
+                            let _ = app_compact.update(cx, |this, cx| {
+                                this.trigger_side_chat_compaction(key_compact.clone(), cx);
+                            });
+                        }),
+                )
+            })
+    }
+
     fn render_side_chat_tab(
         &mut self,
         key: &str,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         if !self.right_wb.side_chat_tabs.contains_key(key) {
             return v_flex().flex_1().into_any_element();
+        }
+        // Keep placeholder aligned with Plan mode state.
+        if let Some(st) = self.right_wb.side_chat_tabs.get(key) {
+            let placeholder = if st.plan_mode {
+                "Plan 模式：描述需求或修改意见，仅调研并编写方案…"
+            } else if st.session_id.is_some() {
+                "继续在侧边会话提问…"
+            } else {
+                "基于当前主会话上下文提问…"
+            };
+            if st.composer.read(cx).presentation().placeholder().as_ref() != placeholder {
+                let composer = st.composer.clone();
+                composer.update(cx, |state, cx| {
+                    state.set_placeholder(placeholder, window, cx)
+                });
+            }
         }
         let callbacks = self.side_chat_timeline_callbacks(key, cx);
         let question = self.question_card_for(key, cx);
@@ -6352,14 +7296,103 @@ impl TukaApp {
         let is_dark = self.is_dark;
         let session_image_cache = self.session_image_cache.clone();
         let api = self.api.clone();
-        let can_send = self.right_wb.side_chat_tabs.get(key).is_some_and(|st| {
-            self.side_chat_ready(st) && !st.composer.read(cx).value().trim().is_empty()
+
+        // Snapshot read-only view data & shared composer controls before mutably borrowing `st`.
+        let (
+            effective_provider,
+            plan_mode,
+            has_attachments,
+            uploading_attachments,
+            composer_id,
+            sid_opt,
+            is_compacting,
+            rolling_back,
+            is_loading,
+            unconfirmed_present,
+            parent_matches,
+            input_empty,
+            composer_bounds,
+            status_label,
+        ) = {
+            let st = &self.right_wb.side_chat_tabs[key];
+            let sid = st.session_id.clone();
+            let compacting = st.is_compacting()
+                || sid
+                    .as_deref()
+                    .is_some_and(|s| self.compacting_sessions.contains(s));
+            (
+                self.side_chat_provider(st).to_owned(),
+                st.plan_mode,
+                !st.pending_attachments.is_empty(),
+                st.uploading_attachments,
+                st.composer.entity_id(),
+                sid,
+                compacting,
+                st.rolling_back(),
+                st.is_loading(),
+                st.unconfirmed.is_some(),
+                st.parent_session_id == self.current_vm.session_id,
+                st.composer.read(cx).value().trim().is_empty(),
+                st.slash_menu.composer_bounds.clone(),
+                st.vm.active_status_label(),
+            )
+        };
+        let slash_open = self.slash_menu_is_open_for_side(key, window, cx);
+        let plus_menu = self.side_chat_composer_menu(key, &effective_provider, cx);
+        let chat_selectors = self.render_side_chat_models(key, &effective_provider, cx);
+        let openai_account_switcher = self.render_openai_account_switcher(
+            &effective_provider,
+            format!("sc-openai-account:{key}").into(),
+            format!("tuka.side-chat.{key}.openai-account-selector"),
+            cx,
+        );
+        let attachments_bar = (has_attachments || uploading_attachments > 0).then(|| {
+            self.render_attachments_bar(
+                &self.right_wb.side_chat_tabs[key].pending_attachments,
+                uploading_attachments,
+                &format!("sc:{key}:"),
+                &format!("tuka.side-chat.{key}"),
+                AttachmentTarget::SideChat(composer_id),
+                cx,
+            )
         });
+        let plan_strip = {
+            let st = &self.right_wb.side_chat_tabs[key];
+            let artifacts = st.vm.work_artifacts();
+            self.work_strip_for(
+                plan_mode,
+                artifacts.latest_plan(),
+                &format!("sc-review:{key}"),
+                &format!("sc-work-strip:{key}"),
+                &format!("tuka.side-chat.{key}.plan_review"),
+                &callbacks.on_work_action,
+                cx,
+            )
+        };
+        let queued_steers = sid_opt
+            .as_deref()
+            .and_then(|sid| self.pending_steers.get(sid).cloned())
+            .unwrap_or_default();
+        let queued_messages = sid_opt
+            .as_deref()
+            .map(|sid| self.message_queue.messages(sid))
+            .unwrap_or_default();
+        let queue_paused = sid_opt
+            .as_deref()
+            .is_some_and(|sid| self.message_queue.is_paused(sid));
+        let question_pending = self.pending_questions.contains_key(key);
+        let models_error = self.models_error.is_some();
+        let models_loading = self.models_loading;
+        let models_empty = self.models.is_empty();
+        let can_drop_files = !rolling_back && !is_loading && !question_pending;
+
         let theme = cx.theme();
         let Some(st) = self.right_wb.side_chat_tabs.get_mut(key) else {
             return v_flex().flex_1().into_any_element();
         };
         let key_send = key.to_string();
+        let key_steer = key.to_string();
+        let key_queue = key.to_string();
         let key_stop = key.to_string();
         let key_insert = key.to_string();
         let key_scroll = key.to_string();
@@ -6373,7 +7406,16 @@ impl TukaApp {
         let composer_focused = composer.focus_handle(cx).is_focused(window);
         let card_border = crate::ui::theme::subtle_card_border(is_dark);
         let focused_border = crate::ui::theme::focused_card_border(is_dark);
-        let send_disabled = !can_send;
+        let base_submit_disabled = models_empty
+            || models_loading
+            || models_error
+            || !parent_matches
+            || question_pending
+            || rolling_back
+            || is_loading
+            || unconfirmed_present
+            || uploading_attachments > 0
+            || (input_empty && !has_attachments);
 
         let toolbar = h_flex()
             .h(px(36.))
@@ -6486,7 +7528,7 @@ impl TukaApp {
                             .max_w(px(300.))
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child("已从主会话当前状态全量分叉；仅展示分叉后的新对话，发首条消息时自动保存。"),
+                            .child("已从主会话当前状态全量分叉，独立演化不污染主会话；发首条消息时自动保存。"),
                     ),
             );
         } else if has_turns {
@@ -6547,27 +7589,6 @@ impl TukaApp {
                 ),
             );
         }
-        if running {
-            let has_tail_assistant = st.vm.turns.last().is_some_and(|t| !t.is_user())
-                && st.pending_user_message.is_none();
-            if cancelling || !has_tail_assistant {
-                body = body.child(
-                    h_flex()
-                        .px_4()
-                        .pt_2()
-                        .gap_2()
-                        .items_center()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(Spinner::new().xsmall())
-                        .child(if cancelling {
-                            "正在停止当前回复…"
-                        } else {
-                            "正在基于分叉上下文思考…"
-                        }),
-                );
-            }
-        }
         if let Some(message) = &st.unconfirmed {
             let restore_key = key.to_owned();
             let dismiss_key = key.to_owned();
@@ -6580,7 +7601,7 @@ impl TukaApp {
                     .text_sm()
                     .bg(theme.secondary)
                     .child("消息是否送达尚未确认，请先核对历史记录。")
-                    .child(message.clone())
+                    .child(message.preview())
                     .child(
                         h_flex()
                             .flex_wrap()
@@ -6600,9 +7621,10 @@ impl TukaApp {
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         if let Some(st) =
                                             this.right_wb.side_chat_tabs.get_mut(&restore_key)
-                                            && let Some(text) = st.unconfirmed.take()
+                                            && let Some(draft) = st.unconfirmed.take()
                                         {
-                                            st.restore_draft("", text, window, cx);
+                                            st.pending_submission = Some(draft);
+                                            st.restore_pending_message(window, cx);
                                             cx.notify();
                                         }
                                     })),
@@ -6636,26 +7658,71 @@ impl TukaApp {
             );
         }
 
-        let bottom_right = h_flex().items_center().gap_1p5().flex_shrink_0().child(
-            if st.rolling_back() {
-                div().text_xs().child("正在回滚…").into_any_element()
-            } else if running {
-                Button::new(named_id(format!("sc-stop:{key}")))
-                    .accessibility_label("停止侧边会话回复")
-                    .primary()
-                    .small()
-                    .icon(Icon::new(IconName::Square).xsmall())
-                    .rounded_full()
-                    .tooltip(if cancelling {
-                        "正在停止…"
-                    } else {
-                        "停止"
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.cancel_side_chat_run(&key_stop, cx);
-                    }))
-                    .into_any_element()
-            } else {
+        let mut bottom_right = h_flex().items_center().gap_1p5().flex_shrink_0();
+        if models_error {
+            bottom_right = bottom_right.child(
+                Button::new(named_id(format!("sc-retry-models:{key}")))
+                    .secondary()
+                    .xsmall()
+                    .icon(Icon::new(IconName::RefreshCw).xsmall())
+                    .label("重试模型")
+                    .on_click(cx.listener(|this, _, _, cx| this.refresh_models(cx))),
+            );
+        } else if models_loading {
+            bottom_right = bottom_right.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("加载模型中…"),
+            );
+        }
+
+        if rolling_back {
+            bottom_right = bottom_right.child(div().text_xs().child("正在回滚…"));
+        } else if running || is_compacting {
+            let queue_disabled = base_submit_disabled || sid_opt.is_none();
+            bottom_right = bottom_right
+                .child(
+                    Button::new(named_id(format!("sc-steer:{key}")))
+                        .ghost()
+                        .xsmall()
+                        .label("实时引导")
+                        .disabled(queue_disabled || cancelling || is_compacting || has_attachments)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.submit_side_chat_message(key_steer.clone(), true, window, cx);
+                        })),
+                )
+                .child(
+                    Button::new(named_id(format!("sc-queue:{key}")))
+                        .accessibility_label("加入侧边会话消息队列，当前任务结束后发送")
+                        .secondary()
+                        .small()
+                        .icon(Icon::new(IconName::ArrowUp).small())
+                        .rounded_full()
+                        .tooltip("加入队列（Enter），当前任务结束后发送")
+                        .disabled(queue_disabled)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.submit_side_chat_message(key_queue.clone(), false, window, cx);
+                        })),
+                )
+                .child(
+                    Button::new(named_id(format!("sc-stop:{key}")))
+                        .accessibility_label("停止侧边会话回复")
+                        .primary()
+                        .small()
+                        .icon(Icon::new(IconName::Square).xsmall())
+                        .rounded_full()
+                        .tooltip(if cancelling {
+                            "正在停止…"
+                        } else {
+                            "停止"
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.cancel_side_chat_run(&key_stop, cx);
+                        })),
+                );
+        } else {
+            bottom_right = bottom_right.child(
                 Button::new(named_id(format!("sc-send:{key}")))
                     .accessibility_label("发送侧边会话消息")
                     .primary()
@@ -6663,28 +7730,101 @@ impl TukaApp {
                     .icon(Icon::new(IconName::ArrowUp).small())
                     .rounded_full()
                     .tooltip("发送（Enter）")
-                    .disabled(send_disabled)
+                    .disabled(base_submit_disabled)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.send_side_chat_message(key_send.clone(), window, cx);
-                    }))
-                    .into_any_element()
-            },
-        );
+                    })),
+            );
+        }
 
-        let inner_card = v_flex()
+        let paste_entity = cx.entity().clone();
+        let mut inner_card = v_flex()
             .w_full()
             .px_3p5()
             .pt_2p5()
             .pb_2p5()
             .gap_2()
+            .capture_action(cx.listener(
+                move |this, _: &gpui_component::input::Paste, _window, cx| {
+                    if cx.read_from_clipboard().is_none()
+                        && this.handle_clipboard_paste_for(
+                            AttachmentTarget::SideChat(composer_id),
+                            None,
+                            cx,
+                        )
+                    {
+                        cx.stop_propagation();
+                    }
+                },
+            ));
+
+        if let Some(att_bar) = attachments_bar {
+            inner_card = inner_card.child(att_bar);
+        }
+
+        inner_card = inner_card
             .child(
-                div().w_full().child(
-                    Textarea::new(&composer)
-                        .disabled(st.rolling_back())
-                        .appearance(false)
-                        .text_size(typography::COMPOSER)
-                        .aria_label("侧边会话输入"),
-                ),
+                div()
+                    .w_full()
+                    .capture_action(cx.listener(
+                        |this, _: &gpui_component::input::MoveDown, window, cx| {
+                            if this.move_slash_selection(1, window, cx) {
+                                cx.stop_propagation();
+                            }
+                        },
+                    ))
+                    .capture_action(cx.listener(
+                        |this, _: &gpui_component::input::MoveUp, window, cx| {
+                            if this.move_slash_selection(-1, window, cx) {
+                                cx.stop_propagation();
+                            }
+                        },
+                    ))
+                    .capture_action(cx.listener(
+                        |this, _: &gpui_component::input::Escape, window, cx| {
+                            if this.dismiss_slash_menu_if_open(window, cx) {
+                                cx.stop_propagation();
+                            }
+                        },
+                    ))
+                    .capture_action(cx.listener(
+                        |this, _: &gpui_component::input::IndentInline, window, cx| {
+                            if this.execute_selected_slash_command(window, cx) {
+                                cx.stop_propagation();
+                            }
+                        },
+                    ))
+                    .capture_action(cx.listener(
+                        |this, event: &gpui_component::input::Enter, window, cx| {
+                            if !event.shift
+                                && !event.secondary
+                                && this.execute_selected_slash_command(window, cx)
+                            {
+                                cx.stop_propagation();
+                            }
+                        },
+                    ))
+                    .child(
+                        Textarea::new(&composer)
+                            .accessibility_id(format!("tuka.side-chat.{key}.input"))
+                            .disabled(rolling_back)
+                            .appearance(false)
+                            .text_size(typography::COMPOSER)
+                            .aria_label(if plan_mode {
+                                "侧边会话计划模式输入"
+                            } else {
+                                "侧边会话输入"
+                            })
+                            .on_paste(move |clipboard, _window, cx| {
+                                paste_entity.update(cx, |this, cx| {
+                                    this.handle_clipboard_paste_for(
+                                        AttachmentTarget::SideChat(composer_id),
+                                        Some(clipboard),
+                                        cx,
+                                    )
+                                })
+                            }),
+                    ),
             )
             .child(
                 h_flex()
@@ -6698,26 +7838,17 @@ impl TukaApp {
                             .min_w_0()
                             .items_center()
                             .gap_1p5()
-                            .child(
-                                h_flex()
-                                    .min_w_0()
-                                    .items_center()
-                                    .gap_1()
-                                    .h(px(28.))
-                                    .px_2p5()
-                                    .rounded_full()
-                                    .bg(theme.secondary)
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(Icon::new(IconName::GitBranch).xsmall().flex_shrink_0())
-                                    .child(div().truncate().child("独立演化 · 不污染主会话")),
-                            ),
+                            .flex_wrap()
+                            .child(plus_menu)
+                            .children(chat_selectors)
+                            .when_some(openai_account_switcher, |row, el| row.child(el)),
                     )
                     .child(bottom_right),
             );
 
         let mut composer_card = v_flex()
             .id(named_id(format!("sc-composer:{key}")))
+            .accessibility_id(format!("tuka.side-chat.{key}.composer"))
             .role(Role::Region)
             .aria_label("侧边会话输入区")
             .w_full()
@@ -6735,6 +7866,296 @@ impl TukaApp {
         } else {
             composer_card.shadow_sm()
         };
+        let app_for_bounds = cx.weak_entity();
+        let composer_card = composer_card
+            .child(inner_card)
+            .on_prepaint(move |bounds, _, cx| {
+                let prev = composer_bounds.replace(bounds);
+                if prev != bounds && slash_open {
+                    let owner = app_for_bounds.clone();
+                    cx.defer(move |cx| {
+                        let _ = owner.update(cx, |_, cx| cx.notify());
+                    });
+                }
+            });
+
+        // Status banner, pending steers, queued messages & Plan strip above composer card.
+        let mut composer_stack = v_flex().w_full().gap_1p5();
+
+        if running || is_compacting {
+            let status_text = if cancelling {
+                "正在停止当前回复…".to_string()
+            } else if is_compacting {
+                "正在压缩侧边会话上下文…".to_string()
+            } else if !status_label.is_empty() {
+                status_label
+            } else {
+                "正在基于分叉上下文思考…".to_string()
+            };
+            let hint_text = if cancelling {
+                "正在停止当前任务…"
+            } else if is_compacting {
+                "Enter 排队 · 压缩完成后自动发送"
+            } else if cfg!(target_os = "macos") {
+                "Enter 排队 · ⌘Enter 实时引导 · Shift+Enter 换行"
+            } else {
+                "Enter 排队 · Ctrl+Enter 实时引导 · Shift+Enter 换行"
+            };
+            composer_stack = composer_stack.child(
+                h_flex()
+                    .id(named_id(format!("sc-run-status:{key}")))
+                    .role(Role::Status)
+                    .w_full()
+                    .py_0p5()
+                    .justify_between()
+                    .items_center()
+                    .gap_x_3()
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .items_center()
+                            .gap_2()
+                            .child(Spinner::new().xsmall().color(theme.primary))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .child(status_text),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .max_w(gpui::relative(0.6))
+                            .truncate()
+                            .text_xs()
+                            .text_color(crate::ui::theme::quiet_text(is_dark))
+                            .child(hint_text),
+                    ),
+            );
+
+            if !queued_steers.is_empty() {
+                let mut steer_strip = v_flex().w_full().gap_1();
+                for s in &queued_steers {
+                    let preview: String = s.text.chars().take(72).collect();
+                    let suffix = if s.text.chars().count() > 72 {
+                        "…"
+                    } else {
+                        ""
+                    };
+                    steer_strip = steer_strip.child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .px_2p5()
+                            .py_1()
+                            .rounded_md()
+                            .bg(theme.secondary)
+                            .border_1()
+                            .border_color(theme.border)
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("实时引导（正在切换）：")
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(theme.foreground)
+                                    .child(format!("{preview}{suffix}")),
+                            ),
+                    );
+                }
+                composer_stack = composer_stack.child(steer_strip);
+            }
+        }
+
+        if let Some(sid) = sid_opt.as_deref()
+            && let Some(strip) = self.shared_strip(sid, cx)
+        {
+            composer_stack = composer_stack.child(strip);
+        }
+        if !queued_messages.is_empty()
+            && let Some(sid_for_queue) = sid_opt.as_deref()
+        {
+            let mut queue_strip = v_flex()
+                .id(named_id(format!("sc-queued-messages:{key}")))
+                .role(Role::List)
+                .aria_label("侧边会话待发送消息队列")
+                .w_full()
+                .max_h(px(160.))
+                .overflow_y_scroll()
+                .gap_1();
+            let sid_resume = sid_for_queue.to_owned();
+            queue_strip = queue_strip.child(
+                h_flex()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(format!(
+                                "待发送（{}）{}",
+                                queued_messages.len(),
+                                if self.api.shared_runs() {
+                                    " · 旧版本地待发，逐条确认导入"
+                                } else if queue_paused {
+                                    " · 已暂停"
+                                } else {
+                                    ""
+                                }
+                            )),
+                    )
+                    .when(queue_paused && !self.api.shared_runs(), |header| {
+                        header.child(
+                            Button::new(named_id(format!("sc-resume-queue:{key}")))
+                                .secondary()
+                                .xsmall()
+                                .label("继续发送队列")
+                                .disabled(
+                                    running
+                                        || is_compacting
+                                        || is_loading
+                                        || rolling_back
+                                        || question_pending,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.message_queue.resume(&sid_resume);
+                                    this.send_next_queued_side_chat_message(sid_resume.clone(), cx);
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            );
+            for message in queued_messages {
+                let id = message.id;
+                let sid_send = sid_for_queue.to_owned();
+                let sid_remove = sid_for_queue.to_owned();
+                let key_edit = key.to_owned();
+                let request = &message.request;
+                let attachment_count = request.images.len() + request.files.len();
+                let mut chars = request.message.chars();
+                let preview: String = chars.by_ref().take(96).collect();
+                let suffix = if chars.next().is_some() { "…" } else { "" };
+                let attachments = if attachment_count > 0 {
+                    format!(" · {attachment_count} 个附件")
+                } else {
+                    String::new()
+                };
+                queue_strip = queue_strip.child(
+                    h_flex()
+                        .id(named_id(format!("sc-queued:{key}:{id}")))
+                        .role(Role::ListItem)
+                        .items_center()
+                        .gap_1p5()
+                        .px_2p5()
+                        .py_1()
+                        .rounded_md()
+                        .bg(theme.secondary)
+                        .border_1()
+                        .border_color(theme.border)
+                        .text_xs()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(format!("{preview}{suffix}{attachments}")),
+                        )
+                        .child(
+                            Button::new(named_id(format!("sc-send-queued:{key}:{id}")))
+                                .ghost()
+                                .xsmall()
+                                .when(self.api.shared_runs(), |b| b.label("导入"))
+                                .icon(Icon::new(IconName::ArrowUp).xsmall())
+                                .tooltip(if self.api.shared_runs() {
+                                    "将此条导入共享队列，空闲时会立即执行"
+                                } else if message.sending {
+                                    "正在发送…"
+                                } else if is_compacting {
+                                    "压缩完成后将自动发送"
+                                } else if running && attachment_count > 0 {
+                                    "实时引导暂不支持附件，将在任务结束后发送"
+                                } else if running {
+                                    "立即发送，实时引导当前任务"
+                                } else {
+                                    "立即发送此条"
+                                })
+                                .disabled(
+                                    message.sending
+                                        || (!self.api.shared_runs()
+                                            && (rolling_back
+                                                || question_pending
+                                                || is_loading
+                                                || is_compacting
+                                                || (running && attachment_count > 0))),
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if this.api.shared_runs() {
+                                        this.import_legacy_message(&sid_send, id, cx);
+                                    } else if this
+                                        .right_wb
+                                        .side_chat_tabs
+                                        .get(&sid_send)
+                                        .is_some_and(|st| st.vm.running)
+                                    {
+                                        this.steer_queued_message(sid_send.clone(), id, cx);
+                                    } else {
+                                        this.send_queued_side_chat_message(
+                                            sid_send.clone(),
+                                            id,
+                                            cx,
+                                        );
+                                    }
+                                })),
+                        )
+                        .child(
+                            Button::new(named_id(format!("sc-edit-queued:{key}:{id}")))
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(IconName::Pencil).xsmall())
+                                .tooltip("编辑并放回输入框")
+                                .disabled(
+                                    message.sending
+                                        || rolling_back
+                                        || question_pending
+                                        || is_loading,
+                                )
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.edit_side_chat_queued_message(
+                                        key_edit.clone(),
+                                        id,
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            Button::new(named_id(format!("sc-rm-queued:{key}:{id}")))
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(IconName::X).xsmall())
+                                .tooltip("移出队列")
+                                .disabled(message.sending)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.message_queue.remove(&sid_remove, id);
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            }
+            composer_stack = composer_stack.child(queue_strip);
+        }
+
+        if let Some(strip) = plan_strip {
+            composer_stack = composer_stack.child(strip);
+        }
+
+        composer_stack = composer_stack.child(composer_card);
 
         let composer_box = div()
             .flex_shrink_0()
@@ -6744,13 +8165,31 @@ impl TukaApp {
             .px_4()
             .pt_1p5()
             .pb_4()
-            .child(composer_card.child(inner_card));
+            .child(composer_stack);
 
         v_flex()
             .id(named_id(format!("wb-side-chat:{key}")))
             .flex_1()
             .min_h_0()
             .w_full()
+            .when(can_drop_files, |el| {
+                el.drag_over::<gpui::ExternalPaths>(|style, _, _, cx| {
+                    style
+                        .bg(cx.theme().primary.opacity(0.10))
+                        .border_2()
+                        .border_color(cx.theme().primary)
+                })
+                .on_drop(cx.listener(
+                    move |this, paths: &gpui::ExternalPaths, _, cx| {
+                        cx.stop_propagation();
+                        this.import_attachments_for(
+                            paths.paths().to_vec(),
+                            AttachmentTarget::SideChat(composer_id),
+                            cx,
+                        );
+                    },
+                ))
+            })
             .child(toolbar)
             .child(
                 div()
@@ -7706,12 +9145,38 @@ impl TukaApp {
                 fork_turn_count: 0,
                 unconfirmed: None,
                 text: "before".into(),
+                ..Default::default()
             },
             window,
             cx,
         );
         side.requests.current = SideChatRequest::Idle;
+        let upload = AttachmentTarget::SideChat(side.composer.entity_id());
+        side.key = "temporary".into();
+        self.right_wb
+            .side_chat_tabs
+            .insert("temporary".into(), side);
+        self.adjust_uploading_attachments(&upload, 1);
+        let mut side = self.right_wb.side_chat_tabs.remove("temporary").unwrap();
+        side.key = "side".into();
         self.right_wb.side_chat_tabs.insert("side".into(), side);
+        self.adjust_uploading_attachments(&upload, -1);
+        self.push_attachment(
+            &upload,
+            MediaObject {
+                id: "fixture".into(),
+                uri: "media:fixture".into(),
+                url: String::new(),
+                name: "file.txt".into(),
+                mime_type: "text/plain".into(),
+                size: 1,
+                width: 0,
+                height: 0,
+            },
+        );
+        let side = self.right_wb.side_chat_tabs.get_mut("side").unwrap();
+        assert_eq!(side.uploading_attachments, 0);
+        assert_eq!(side.pending_attachments.pop().unwrap().media.id, "fixture");
         self.right_wb.tabs.push(WorkbenchTab {
             id: "tab".into(),
             title: "Side".into(),
@@ -7770,10 +9235,17 @@ impl TukaApp {
         side.finish_submission(SideChatDelivery::Rejected, window, cx);
         let edited = side.composer.read(cx).value();
         assert_eq!(edited.as_ref(), "before\n\nfirst\n\nrejected");
+        side.pending_submission = Some(ComposerDraft {
+            text: "uncertain".into(),
+            attachments: vec![],
+            plan_mode: true,
+        });
         side.pending_user_message = Some("uncertain".into());
         side.finish_submission(SideChatDelivery::Unconfirmed, window, cx);
         assert!(!side.ready_to_send());
-        assert_eq!(side.unconfirmed.take().as_deref(), Some("uncertain"));
+        let draft = side.unconfirmed.take().unwrap();
+        assert!(draft.plan_mode);
+        assert_eq!(draft.text, "uncertain");
         side.pending_user_message = Some("accepted".into());
         side.finish_submission(SideChatDelivery::Accepted, window, cx);
         assert_eq!(side.composer.read(cx).value(), edited);
@@ -7873,7 +9345,7 @@ mod tests {
         use SideChatRequest::*;
         let mut requests = SideChatRequests {
             current: Unloaded,
-            generation: 0,
+            ..Default::default()
         };
         assert!(requests.begin(Streaming).is_none());
         let first = requests.begin(Loading).unwrap();
@@ -7881,6 +9353,39 @@ mod tests {
         assert!(!requests.finish(first));
         assert!(requests.begin(Rollback).is_none());
         assert!(requests.finish(last));
+        assert!(requests.begin(Streaming).is_some());
+    }
+
+    #[test]
+    fn queue_wakeup_survives_replaced_replay_and_is_consumed_once() {
+        use SideChatRequest::*;
+        let mut requests = SideChatRequests::default();
+        for run in [Compacting, Streaming, Streaming] {
+            let generation = requests.begin(run).unwrap();
+            assert!(!requests.defer_queue_if_loading());
+            assert!(requests.finish(generation));
+            let old = requests.begin(Loading).unwrap();
+            assert!(requests.defer_queue_if_loading());
+            let current = requests.begin(Loading).unwrap();
+            assert_eq!(requests.finish_replay(old), None);
+            assert_eq!(requests.finish_replay(current), Some(true));
+            assert_eq!(requests.finish_replay(current), None);
+            assert!(requests.allows(Streaming));
+        }
+        let refresh = requests.begin(Loading).unwrap();
+        assert_eq!(requests.finish_replay(refresh), Some(false));
+    }
+
+    #[test]
+    fn compacting_blocks_concurrent_requests_until_finished() {
+        use SideChatRequest::*;
+        let mut requests = SideChatRequests::default();
+        let compact = requests.begin(Compacting).unwrap();
+        for request in [Streaming, Compacting, Loading, Rollback] {
+            assert!(requests.begin(request).is_none());
+        }
+        assert!(requests.finish(compact));
+        assert!(!requests.finish(compact));
         assert!(requests.begin(Streaming).is_some());
     }
 

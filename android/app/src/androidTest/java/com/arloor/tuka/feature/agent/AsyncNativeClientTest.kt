@@ -34,7 +34,7 @@ class AsyncNativeClientTest {
         val vm = AgentViewModel(store, AgentRepository(OkHttpClient(), json, store), AgentStreamKeepAlive(ctx), json, AppPreferences(ctx))
         fun waitText(text: String) { rule.waitUntil(25_000) { rule.onAllNodesWithText(text, substring = true).fetchSemanticsNodes().isNotEmpty() } }
         try {
-            rule.setContent { TukaTheme { AsyncTaskCards(vm, target, "chat", remember { mutableStateMapOf() }, {}) } }
+            rule.setContent { TukaTheme { AsyncTaskCards(vm, target, "chat", remember { mutableStateMapOf() }, showShots = {}) } }
             waitText("后台任务进行中")
             rule.onNodeWithTag("agent.asyncTasks.banner").performClick()
             waitText("READY-native")

@@ -89,6 +89,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod session_runs;
 mod async_cards;
 mod chat_models;
 mod connections;
@@ -176,13 +177,19 @@ pub(crate) struct PendingAttachment {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct RollbackComposerDraft {
-    text: String,
-    attachments: Vec<PendingAttachment>,
-    plan_mode: bool,
+pub(super) enum AttachmentTarget {
+    Main(String),
+    SideChat(gpui::EntityId),
 }
 
-fn rollback_draft_from_turn(turn: &DisplayTurn) -> RollbackComposerDraft {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ComposerDraft {
+    pub(super) text: String,
+    pub(super) attachments: Vec<PendingAttachment>,
+    pub(super) plan_mode: bool,
+}
+
+pub(super) fn rollback_draft_from_turn(turn: &DisplayTurn) -> ComposerDraft {
     let mut attachments = Vec::with_capacity(turn.images.len() + turn.files.len());
     for image in &turn.images {
         let url = image.url.trim();
@@ -244,7 +251,7 @@ fn rollback_draft_from_turn(turn: &DisplayTurn) -> RollbackComposerDraft {
     }
     let plan_mode =
         turn.mode.as_deref() == Some("plan") || matches!(WorkCommand::parse(&turn.user_text), Some(WorkCommand::Plan(_)));
-    RollbackComposerDraft {
+    ComposerDraft {
         text: turn.user_text.clone(),
         attachments,
         plan_mode,
@@ -268,6 +275,11 @@ pub struct WindowReopenState {
     workbench: right_workbench::WorkbenchSnapshot,
     terminal_drafts: terminals::Drafts,
     queue: MessageQueue,
+    shared_pending: HashMap<String, (String, RunSSERequest)>,
+    shared_edits: HashMap<String, String>,
+    shared_edit_sessions: HashMap<String, String>,
+    shared_leases: HashMap<String, String>,
+    shared_target: String,
     questions: HashMap<String, QuestionSnapshot>,
     restart: bool,
 
@@ -387,6 +399,7 @@ pub struct TukaApp {
     global_reconnecting: bool,
     subagent_sync_pending: bool,
     pending_steers: HashMap<String, Vec<SteerMessage>>,
+    shared: session_runs::SharedRuns,
     message_queue: MessageQueue,
     task_cards: Option<Entity<async_cards::Cards>>,
     side_task_cards: Option<Entity<async_cards::Cards>>,
@@ -423,13 +436,13 @@ pub struct TukaApp {
     expanded_skills: HashSet<String>,
     pending_attachments: Vec<PendingAttachment>,
     uploading_attachments: usize,
-    attachment_focus: Option<String>,
+    attachment_focus: Option<AttachmentTarget>,
     pasted_image_seq: u64,
     composer_session: String,
     drafts: HashMap<String, (String, Vec<PendingAttachment>)>,
     reset_composer: bool,
     pending_composer_insert: Option<String>,
-    pending_rollback_restore: HashMap<String, RollbackComposerDraft>,
+    pending_rollback_restore: HashMap<String, ComposerDraft>,
     timeline_scroll: ScrollHandle,
     follow_output: bool,
     timeline_scrollbar_used: Rc<std::cell::Cell<bool>>,
@@ -911,6 +924,7 @@ impl TukaApp {
             global_reconnecting: false,
             subagent_sync_pending: false,
             pending_steers: HashMap::new(),
+            shared: Default::default(),
             message_queue: MessageQueue::default(),
             task_cards: None,
             side_task_cards: None,
@@ -1219,6 +1233,7 @@ impl TukaApp {
         self.window_visible_flag.store(visible, Ordering::Relaxed);
         if visible {
             self.window_visible_notify.notify_waiters();
+            self.sync_runs(cx);
             self.repair_subagents(cx);
             self.sync_inspected_shell_task(cx);
             self.refresh_opencode_usage(UsageRefresh::PageOpen, cx);
@@ -1461,6 +1476,16 @@ impl TukaApp {
             workbench: self.right_wb.snapshot(cx),
             terminal_drafts: self.terminal.park(cx),
             queue: self.message_queue.parked(),
+            shared_target: self.api.remote_id().to_owned(),
+            shared_pending: self.shared.pending.clone(),
+            shared_leases: self.shared.leases.clone(),
+            shared_edit_sessions: self.shared.edit_sessions.clone(),
+            shared_edits: self
+                .shared
+                .editors
+                .iter()
+                .map(|(k, v)| (k.clone(), v.read(cx).value().to_string()))
+                .collect(),
             questions,
             restart: self.instances.restart,
             session_id: if self.right_wb.restoring {
@@ -1494,6 +1519,17 @@ impl TukaApp {
     ) {
         self.sidebar_visible = state.sidebar_visible;
         self.terminal.restore(state.terminal_drafts, window, cx);
+        self.shared = Default::default();
+        if state.shared_target == self.api.remote_id() {
+            self.shared.pending = state.shared_pending;
+            self.shared.leases = state.shared_leases;
+            self.shared.edit_sessions = state.shared_edit_sessions;
+            for (id, text) in state.shared_edits {
+                let editor = cx.new(|cx| InputState::new(window, cx).default_value(text));
+                self.shared.editors.insert(id, editor);
+            }
+            self.reconcile_shared(cx);
+        }
         self.message_queue = state.queue;
         self.restored_questions = state.questions;
         self.instances.restart = state.restart;
@@ -3421,7 +3457,13 @@ impl TukaApp {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(15)).await;
-                if this.update(cx, |this, cx| this.repair_subagents(cx)).is_err() {
+                if this.update(cx, |this, cx| {
+                    this.repair_subagents(cx);
+                    if this.api.shared_runs() {
+                        this.sync_runs(cx);
+                        this.reconcile_shared(cx);
+                    }
+                }).is_err() {
                     break;
                 }
             }
@@ -3509,6 +3551,7 @@ impl TukaApp {
         if self.api.remote.is_none() {
             let events_handle = rt.spawn(async move {
                 loop {
+                    api.async_enabled().await;
                     let _ = api.subscribe_global_events(tx.clone(), false).await;
                     if tx
                         .send(GlobalEvent {
@@ -3553,6 +3596,10 @@ impl TukaApp {
                     let reconnected = (evt.event_type == "global_connected"
                         && (this.global_reconnecting || this.projects_generation != this.api.generation()))
                         || evt.event_type == "global_events_lagged";
+                    if reconnected || evt.event_type == "global_connected" {
+                        this.sync_runs(cx);
+                        this.reconcile_shared(cx);
+                    }
                     if reconnected {
                         for cards in this.task_cards.iter().chain(&this.side_task_cards) {
                             cards.update(cx, |cards, cx| cards.refresh(cx));
@@ -3581,6 +3628,23 @@ impl TukaApp {
                     {
                         this.global_reconnecting = false;
                         changed = true;
+                    }
+                    // V1 notifications invalidate projections. Even a seemingly current
+                    // finish can race a newer claim whose start hint was dropped.
+                    if this.api.shared_runs()
+                        && matches!(evt.event_type.as_str(), "run_started" | "run_finished")
+                        && evt.payload["runId"].as_str().is_some_and(|id| !id.is_empty())
+                        && let Some(sid) = evt.payload["sessionId"].as_str()
+                    {
+                        if sid == this.current_vm.session_id || this.right_wb.side_chat_tabs.contains_key(sid) {
+                            this.sync_run(sid, cx);
+                        }
+                        if evt.payload["parentSessionId"] == this.current_vm.session_id {
+                            this.refresh_side_chats(cx);
+                        } else {
+                            this.refresh_sessions_if_visible(cx);
+                        }
+                        return;
                     }
                     match evt.event_type.as_str() {
                         "global_disconnected" => {
@@ -3911,6 +3975,9 @@ impl TukaApp {
                                 );
                             }
                         }
+                        "session_run_changed" => {
+                            if let Some(sid)=evt.payload["sessionId"].as_str() && (sid==this.current_vm.session_id || this.right_wb.side_chat_tabs.contains_key(sid)){this.sync_run(sid,cx);}
+                        }
                         "run_started" => {
                             if let Some(sid) = evt.payload["sessionId"].as_str() {
                                 if evt.payload["source"] == "async_task" { this.automatic_sessions.insert(sid.to_owned()); }
@@ -3924,6 +3991,9 @@ impl TukaApp {
                             if let Some(sid) = evt.payload.get("sessionId").and_then(|v| v.as_str())
                             {
                                 if !parent_sid.is_empty() {
+                                    if evt.payload["source"] == "manual_compaction" {
+                                        this.compacting_sessions.insert(sid.to_owned());
+                                    }
                                     for st in this.right_wb.side_chat_tabs.values_mut() {
                                         if st.session_id.as_deref() == Some(sid) {
                                             st.vm.running = true;
@@ -3934,7 +4004,7 @@ impl TukaApp {
                                     }
                                 } else {
                                     if evt.payload["source"] == "manual_compaction" {
-                                        this.compacting_sessions.remove(sid);
+                                        this.compacting_sessions.insert(sid.to_owned());
                                     }
                                     this.run_notices.remove(sid);
                                     this.running_sessions.insert(sid.to_string());
@@ -3988,6 +4058,9 @@ impl TukaApp {
                                 this.deleting_sessions.remove(sid);
                                 if is_side_chat {
                                     this.clear_side_question(sid);
+                                    this.message_queue.clear_session(sid);
+                                    this.pending_steers.remove(sid);
+                                    this.compacting_sessions.remove(sid);
                                     this.agent_steps.retain(|(s, _, _), _| s != sid);
                                     this.agent_status.retain(|(s, _, _), _| s != sid);
                                     this.agent_usage.retain(|(s, _, _), _| s != sid);
@@ -4032,17 +4105,32 @@ impl TukaApp {
                             if let Some(parent_id) = side_parent {
                                 if let Some(sid) = evt.payload.get("sessionId").and_then(|v| v.as_str())
                                 {
-                                    if evt.event_type == "run_finished" && !waiting {
-                                        this.clear_side_question(sid);
-                                    }
-                                    if let Some(st) = this.right_wb.side_chat_tabs.get_mut(sid)
-                                        && evt.event_type == "run_finished"
-                                        && st.can_refresh()
-                                    {
-                                        // Local streams and rollback apply their own completion state.
-                                        st.vm.running = false;
-                                        st.cancelling = false;
-                                        this.load_side_chat_detail(sid, cx);
+                                    if evt.event_type == "run_finished" {
+                                        this.pending_steers.remove(sid);
+                                        if !waiting {
+                                            this.clear_side_question(sid);
+                                        }
+                                        let (failed, error) = run_finished_error(&evt.payload);
+                                        let manual = evt.payload["source"] == "manual_compaction";
+                                        if manual {
+                                            this.compacting_sessions.remove(sid);
+                                        }
+                                        if let Some(st) = this.right_wb.side_chat_tabs.get_mut(sid)
+                                            && st.can_refresh()
+                                        {
+                                            // Local streams and rollback apply their own completion state.
+                                            st.vm.running = false;
+                                            st.cancelling = false;
+                                            if let Some(err) = error
+                                                .filter(|e| failed && !e.message.trim().is_empty())
+                                            {
+                                                st.error = Some(err.message);
+                                            }
+                                            this.load_side_chat_detail(sid, cx);
+                                        }
+                                        if !waiting && (!failed || manual) {
+                                            this.send_next_queued_message(sid.to_string(), cx);
+                                        }
                                     }
                                 }
                                 if parent_id == this.current_vm.session_id {
@@ -5664,6 +5752,7 @@ impl TukaApp {
                 this.loading_session_id = None;
                 match result {
                     Ok(Ok((detail, vm))) => {
+                        this.sync_run(&detail.session.id, cx);
                         if let Some(side_info) = detail.side_chat.as_ref()
                             && !side_info.parent_session_id.is_empty()
                         {
@@ -5854,13 +5943,22 @@ impl TukaApp {
 
         cx.spawn(async move |this, cx| {
             let mut cursor = 0u64;
+            let mut binding = None;
             let mut consecutive_errors = 0u32;
             loop {
                 let api_step = api.clone();
                 let sid_step = session_id.clone();
+                let mut bound = binding.clone();
                 let res = rt
-                    .spawn(async move { api_step.get_run_events(&sid_step, cursor).await })
-                    .await;
+                    .spawn(async move {
+                        let page = api_step.bound_events(&sid_step, cursor, &mut bound).await;
+                        (page, bound)
+                    })
+                    .await
+                    .map(|(page, bound)| {
+                        binding = bound;
+                        page
+                    });
                 let page = match res {
                     Ok(Ok(page)) => {
                         consecutive_errors = 0;
@@ -6074,14 +6172,18 @@ impl TukaApp {
         }
         let message = self.composer_input.read(cx).value().trim().to_string();
         let sid = self.current_vm.session_id.clone();
-        if self.current_vm.running && !self.pending_questions.contains_key(&sid)
-            && (!message.is_empty() || !self.pending_attachments.is_empty()) && self.automatic_sessions.remove(&sid)
+        if !self.api.shared_runs()
+            && self.current_vm.running
+            && !self.pending_questions.contains_key(&sid)
+            && (!message.is_empty() || !self.pending_attachments.is_empty())
+            && self.automatic_sessions.remove(&sid)
         {
             self.run_stream_gen += 1;
             self.current_vm.running = false;
             self.current_vm.drop_partial_previews();
         }
-        if self.current_vm.running
+        if (!sid.is_empty() && self.api.shared_runs())
+            || self.current_vm.running
             || self.compacting_sessions.contains(&sid)
             || !self.message_queue.messages(&sid).is_empty()
         {
@@ -6122,6 +6224,14 @@ impl TukaApp {
                     request.files.push(item);
                 }
             }
+            if self.api.shared_runs() {
+                self.work.plan_mode = false;
+                self.composer_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.submit_shared_request(request, steer && self.current_vm.running, cx);
+                cx.notify();
+                return;
+            }
             let Some(id) = self.message_queue.push(request) else {
                 return;
             };
@@ -6133,7 +6243,6 @@ impl TukaApp {
             if steer && self.current_vm.running {
                 self.steer_queued_message(sid, id, cx);
             } else if !self.current_vm.running {
-                self.message_queue.resume(&sid);
                 self.send_next_queued_message(sid, cx);
             }
             cx.notify();
@@ -6203,7 +6312,7 @@ impl TukaApp {
 
     fn apply_rollback_restore(
         &mut self,
-        restore: RollbackComposerDraft,
+        restore: ComposerDraft,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -6226,7 +6335,7 @@ impl TukaApp {
         }
     }
 
-    fn steer_queued_message(&mut self, sid: String, id: usize, cx: &mut Context<Self>) {
+    pub(super) fn steer_queued_message(&mut self, sid: String, id: usize, cx: &mut Context<Self>) {
         if !self.api.online() || self.instances.restarting {
             self.message_queue.pause(&sid);
             return;
@@ -6273,7 +6382,12 @@ impl TukaApp {
                     if !entry.iter().any(|m| m.id == steer.id) {
                         entry.push(steer);
                     }
-                    if !this.running_sessions.contains(&sid) {
+                    let side_running = this
+                        .right_wb
+                        .side_chat_tabs
+                        .get(&sid)
+                        .is_some_and(|st| st.vm.running);
+                    if !this.running_sessions.contains(&sid) && !side_running {
                         this.send_next_queued_message(sid, cx);
                     }
                     cx.notify();
@@ -6307,24 +6421,27 @@ impl TukaApp {
         cx.notify();
     }
 
-    fn send_next_queued_message(&mut self, sid: String, cx: &mut Context<Self>) {
+    pub(super) fn send_next_queued_message(&mut self, sid: String, cx: &mut Context<Self>) {
+        if self.api.shared_runs() {
+            return;
+        }
+        if self.right_wb.side_chat_tabs.contains_key(&sid) {
+            self.send_next_queued_side_chat_message(sid, cx);
+            return;
+        }
         let Some(id) = self.message_queue.next(&sid) else {
             return;
         };
         self.send_queued_message(sid, id, cx);
     }
 
-    fn send_queued_message(&mut self, sid: String, id: usize, cx: &mut Context<Self>) {
-        if self.compacting_sessions.contains(&sid) || self.pending_questions.contains_key(&sid) {
-            return;
-        }
-        let Some(request) = self.message_queue.begin_idle(&sid, id) else {
-            return;
-        };
-        let rt = self.rt.clone();
+    fn start_queued_stream(
+        &self,
+        request: RunSSERequest,
+        stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> async_channel::Receiver<RunStreamMessage> {
         let api = self.api.clone();
-        let sid_req = sid.clone();
-        let mut restore = Some(request.clone());
+        let sid_req = request.session_id.clone().expect("queued session");
         let (tx, rx) = async_channel::bounded::<RunStreamMessage>(256);
         self.rt.spawn(async move {
             let result = async {
@@ -6339,6 +6456,9 @@ impl TukaApp {
                             retryable: true,
                         }))
                         .await;
+                    return Ok(());
+                }
+                if stopped.load(std::sync::atomic::Ordering::Acquire) {
                     return Ok(());
                 }
                 api.run_sse(request, tx.clone()).await
@@ -6356,6 +6476,20 @@ impl TukaApp {
                     .await;
             }
         });
+        rx
+    }
+
+    fn send_queued_message(&mut self, sid: String, id: usize, cx: &mut Context<Self>) {
+        if self.compacting_sessions.contains(&sid) || self.pending_questions.contains_key(&sid) {
+            return;
+        }
+        let Some(request) = self.message_queue.begin_idle(&sid, id) else {
+            return;
+        };
+        let rt = self.rt.clone();
+        let token = self.message_queue.dispatch(&sid);
+        let api = self.api.clone();
+        let rx = self.start_queued_stream(request, token.clone());
         cx.spawn(async move |this, cx| {
             let mut accepted = false;
             let mut done = false;
@@ -6363,10 +6497,19 @@ impl TukaApp {
             let mut waiting = false;
             while let Ok(msg) = rx.recv().await {
                 let _ = this.update(cx, |this, cx| {
+                    if !this.message_queue.owns(&sid, &token) {
+                        return;
+                    }
+
                     match msg {
                         RunStreamMessage::Session(_) if !accepted => {
                             accepted = true;
-                            this.message_queue.remove(&sid, id);
+                            if token.load(std::sync::atomic::Ordering::Acquire) {
+                                let (api, sid) = (api.clone(), sid.clone());
+                                this.rt.spawn(async move {
+                                    let _ = api.cancel_run(&sid).await;
+                                });
+                            }
                             this.running_sessions.insert(sid.clone());
                             if this.current_vm.session_id == sid {
                                 this.reload_session(sid.clone(), None, cx);
@@ -6375,12 +6518,8 @@ impl TukaApp {
                         RunStreamMessage::Done => done = true,
                         RunStreamMessage::Error(err) => {
                             failed = true;
-                            if accepted
-                                && err.code == "model_switch_context_exceeded"
-                                && let Some(mut req) = restore.take()
-                            {
-                                req.chat_model = None;
-                                this.message_queue.push(req);
+                            if err.code == "model_switch_context_exceeded" {
+                                accepted = false;
                                 this.running_sessions.remove(&sid);
                             }
                             waiting |= err.code == "queue_wait" || err.code == "session_busy";
@@ -6400,12 +6539,17 @@ impl TukaApp {
                     .await;
             }
             let _ = this.update(cx, |this, cx| {
+                if !this.message_queue.owns(&sid, &token) {
+                    return;
+                }
                 if !done && !failed {
                     this.message_queue.pause(&sid);
                     this.set_banner("排队消息的连接提前结束，请检查会话后继续队列", true, cx);
                 }
                 this.message_queue.finish_run(&sid);
-                if !accepted {
+                if accepted && (done || failed) {
+                    this.message_queue.remove(&sid, id);
+                } else {
                     this.message_queue.retry(&sid, id);
                 }
                 if (done && !failed) || waiting {
@@ -6503,12 +6647,29 @@ impl TukaApp {
         self.banner_message = None;
         cx.notify();
 
+        let submission = self
+            .api
+            .shared_runs()
+            .then(crate::api::client::session_runs::operation);
+        if let Some(id) = &submission {
+            self.shared.pending.insert(
+                id.clone(),
+                (req.session_id.clone().unwrap_or_default(), req.clone()),
+            );
+        }
+        let op = submission.clone();
         let api = self.api.clone();
         let sidecar = self.sidecar.clone();
         let rt = self.rt.clone();
         let (tx, rx) = async_channel::bounded::<RunStreamMessage>(256);
 
         rt.spawn(async move {
+            if let Some(op)=op {
+                if let Err(e)=api.read_shared(req,tx.clone(),op).await {
+                    let _=tx.send(RunStreamMessage::Error(ErrorView{code:"transport_error".into(),message:e.to_string(),retryable:false,previous_model:String::new(),previous_thinking_level:String::new()})).await;
+                }
+                return;
+            }
             if api.remote.is_some() {
                 if api.run_sse(req, tx.clone()).await.is_err() {
                     let _ = tx.send(RunStreamMessage::Error(ErrorView {
@@ -6660,6 +6821,12 @@ impl TukaApp {
                 let _ = this.update(cx, |this, cx| {
                     if batch.iter().any(|msg| matches!(msg, RunStreamMessage::Session(_) | RunStreamMessage::Error(_) | RunStreamMessage::Done)) {
                         this.instances.awaiting_receipt.remove(&stream_gen);
+                        if let Some(id) = &submission {
+                            this.shared.pending.remove(id);
+                        }
+                    }
+                    if this.view_epoch != epoch || this.run_stream_gen != stream_gen {
+                        return;
                     }
                     for msg in &batch {
                         if let RunStreamMessage::Error(e) = msg
@@ -6896,10 +7063,8 @@ impl TukaApp {
 
     fn cancel_current_run(&mut self, cx: &mut Context<Self>) {
         let sid = self.current_vm.session_id.clone();
-        if sid.is_empty() {
-            return;
-        }
-        self.message_queue.pause(&sid);
+        if self.stop_shared(&sid,cx) || sid.is_empty(){return}
+        self.message_queue.stop(&sid);
         self.cancelling_sessions.insert(sid.clone());
         self.set_banner("正在停止当前任务…", false, cx);
         let api = self.api.clone();
@@ -7424,6 +7589,42 @@ impl TukaApp {
         self.refresh_workspace(cx);
     }
 
+    fn push_attachment(&mut self, target: &AttachmentTarget, media: MediaObject) {
+        match target {
+            AttachmentTarget::Main(key) => self.push_attachment_for_key(key, media),
+            AttachmentTarget::SideChat(id) => {
+                let is_image = media.mime_type.starts_with("image/");
+                if let Some(st) = self.right_wb.side_by_composer(*id) {
+                    st.pending_attachments
+                        .push(PendingAttachment { media, is_image });
+                }
+            }
+        }
+    }
+
+    fn adjust_uploading_attachments(&mut self, target: &AttachmentTarget, delta: isize) {
+        match target {
+            AttachmentTarget::Main(_) => {
+                if delta >= 0 {
+                    self.uploading_attachments += delta as usize;
+                } else {
+                    self.uploading_attachments =
+                        self.uploading_attachments.saturating_sub((-delta) as usize);
+                }
+            }
+            AttachmentTarget::SideChat(id) => {
+                if let Some(st) = self.right_wb.side_by_composer(*id) {
+                    if delta >= 0 {
+                        st.uploading_attachments += delta as usize;
+                    } else {
+                        st.uploading_attachments =
+                            st.uploading_attachments.saturating_sub((-delta) as usize);
+                    }
+                }
+            }
+        }
+    }
+
     fn push_attachment_for_key(&mut self, target_key: &str, media: MediaObject) {
         let is_image = media.mime_type.starts_with("image/");
         let attachment = PendingAttachment { media, is_image };
@@ -7443,6 +7644,19 @@ impl TukaApp {
         item: Option<&ClipboardItem>,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.handle_clipboard_paste_for(
+            AttachmentTarget::Main(self.current_composer_key()),
+            item,
+            cx,
+        )
+    }
+
+    pub(super) fn handle_clipboard_paste_for(
+        &mut self,
+        target: AttachmentTarget,
+        item: Option<&ClipboardItem>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         match resolve_clipboard_paste(item) {
             ClipboardPasteOutcome::Images(PastedImagePayload::Bytes {
                 bytes,
@@ -7451,11 +7665,11 @@ impl TukaApp {
             }) => {
                 self.pasted_image_seq += 1;
                 let filename = next_pasted_image_name(self.pasted_image_seq, extension);
-                self.upload_pasted_image_bytes(bytes, filename, mime_type, cx);
+                self.upload_pasted_image_bytes_for(target, bytes, filename, mime_type, cx);
                 true
             }
             ClipboardPasteOutcome::Images(PastedImagePayload::Files(paths)) => {
-                self.import_pasted_image_paths(paths, cx);
+                self.import_pasted_image_paths_for(target, paths, cx);
                 true
             }
             ClipboardPasteOutcome::UnsupportedImageFormat(_) => {
@@ -7470,8 +7684,9 @@ impl TukaApp {
         }
     }
 
-    fn upload_pasted_image_bytes(
+    fn upload_pasted_image_bytes_for(
         &mut self,
+        target: AttachmentTarget,
         bytes: Vec<u8>,
         filename: String,
         mime_type: &'static str,
@@ -7479,8 +7694,7 @@ impl TukaApp {
     ) {
         let api = self.api.clone();
         let rt = self.rt.clone();
-        let target_key = self.current_composer_key();
-        self.uploading_attachments += 1;
+        self.adjust_uploading_attachments(&target, 1);
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -7488,10 +7702,10 @@ impl TukaApp {
                 .spawn(async move { api.upload_media_bytes(bytes, &filename, mime_type).await })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.uploading_attachments = this.uploading_attachments.saturating_sub(1);
+                this.adjust_uploading_attachments(&target, -1);
                 match res {
                     Ok(Ok(media)) => {
-                        this.push_attachment_for_key(&target_key, media);
+                        this.push_attachment(&target, media);
                     }
                     Ok(Err(err)) => {
                         this.set_banner(format!("图片粘贴失败：{err}"), true, cx);
@@ -7506,15 +7720,19 @@ impl TukaApp {
         .detach();
     }
 
-    fn import_pasted_image_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+    fn import_pasted_image_paths_for(
+        &mut self,
+        target: AttachmentTarget,
+        paths: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
         if paths.is_empty() {
             return;
         }
         let api = self.api.clone();
         let rt = self.rt.clone();
-        let target_key = self.current_composer_key();
         let count = paths.len();
-        self.uploading_attachments += count;
+        self.adjust_uploading_attachments(&target, count as isize);
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -7528,13 +7746,13 @@ impl TukaApp {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.uploading_attachments = this.uploading_attachments.saturating_sub(count);
+                this.adjust_uploading_attachments(&target, -(count as isize));
                 match results {
                     Ok(items) => {
                         let mut first_err = None;
                         for res in items {
                             match res {
-                                Ok(media) => this.push_attachment_for_key(&target_key, media),
+                                Ok(media) => this.push_attachment(&target, media),
                                 Err(err) => {
                                     if first_err.is_none() {
                                         first_err = Some(err);
@@ -7687,8 +7905,20 @@ impl TukaApp {
     }
 
     fn pick_attachment(&mut self, images_only: bool, cx: &mut Context<Self>) {
+        self.pick_attachment_for(
+            AttachmentTarget::Main(self.current_composer_key()),
+            images_only,
+            cx,
+        );
+    }
+
+    pub(super) fn pick_attachment_for(
+        &mut self,
+        target: AttachmentTarget,
+        images_only: bool,
+        cx: &mut Context<Self>,
+    ) {
         let rt = self.rt.clone();
-        let target = self.current_composer_key();
         cx.spawn(async move |this, cx| {
             let paths = rt
                 .spawn_blocking(move || {
@@ -7707,7 +7937,7 @@ impl TukaApp {
                 .flatten();
             let _ = this.update(cx, |this, cx| {
                 if let Some(paths) = paths {
-                    this.import_attachments(paths, target, cx);
+                    this.import_attachments_for(paths, target, cx);
                 } else {
                     this.attachment_focus = Some(target);
                     cx.notify();
@@ -7718,12 +7948,21 @@ impl TukaApp {
     }
 
     fn import_attachments(&mut self, paths: Vec<PathBuf>, target: String, cx: &mut Context<Self>) {
+        self.import_attachments_for(paths, AttachmentTarget::Main(target), cx);
+    }
+
+    pub(super) fn import_attachments_for(
+        &mut self,
+        paths: Vec<PathBuf>,
+        target: AttachmentTarget,
+        cx: &mut Context<Self>,
+    ) {
         if paths.is_empty() {
             return;
         }
         let api = self.api.clone();
         let rt = self.rt.clone();
-        self.uploading_attachments += 1;
+        self.adjust_uploading_attachments(&target, 1);
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = rt
@@ -7740,11 +7979,11 @@ impl TukaApp {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.uploading_attachments = this.uploading_attachments.saturating_sub(1);
+                this.adjust_uploading_attachments(&target, -1);
                 match result {
                     Ok((items, errors)) => {
                         for media in items {
-                            this.push_attachment_for_key(&target, media);
+                            this.push_attachment(&target, media);
                         }
                         if !errors.is_empty() {
                             this.set_banner(
@@ -14448,7 +14687,7 @@ impl TukaApp {
             },
             on_rollback: Rc::new(move |event_id, window, cx| {
                 let entity = e3.clone();
-                let (sid, initial_restore) = {
+                let (sid, initial_restore, observed) = {
                     let app = entity.read(cx);
                     let sid = app.current_vm.session_id.clone();
                     if sid.is_empty()
@@ -14463,7 +14702,13 @@ impl TukaApp {
                         .iter()
                         .find(|turn| turn.is_user() && turn.event_id == event_id)
                         .map(rollback_draft_from_turn);
-                    (sid, restore)
+                    let observed = app
+                        .shared
+                        .snapshots
+                        .0
+                        .get(&sid)
+                        .map(|s| (s.history_epoch, s.revision));
+                    (sid, restore, observed)
                 };
                 window.open_alert_dialog(cx, move |alert, _, _| {
                     let entity = entity.clone();
@@ -14472,7 +14717,7 @@ impl TukaApp {
                     let initial_restore = initial_restore.clone();
                     alert
                         .title("回滚到此轮？")
-                        .description("此轮及后续对话将被移除，正在运行的任务也会停止，本轮输入和附件将恢复到输入框（会替换当前草稿）。")
+                        .description("此轮及后续对话和当前待发队列将被移除，正在运行的任务也会停止，本轮输入和附件将恢复到输入框（会替换当前草稿）。")
                         .confirm()
                         .ok_text("回滚")
                         .ok_variant(ButtonVariant::Danger)
@@ -14510,7 +14755,7 @@ impl TukaApp {
                                     let res = rt
                                         .spawn(async move {
                                             let detail =
-                                                api.rollback_session(&sid_req, &event_id).await?;
+                                                api.rollback_session(&sid_req, &event_id, observed).await?;
                                             let primary_root = detail
                                                 .session
                                                 .workspace_roots
@@ -14539,6 +14784,7 @@ impl TukaApp {
                                         .await;
                                     let _ = this.update(cx, |this, cx| match res {
                                         Ok(Ok((detail, vm))) => {
+                        this.sync_run(&detail.session.id,cx);
                                             this.rolling_back_sessions.remove(&sid);
                                             this.running_sessions.remove(&sid);
                                             this.cancelling_sessions.remove(&sid);
@@ -14764,12 +15010,362 @@ impl TukaApp {
             .into_any_element()
     }
 
-    fn render_composer(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+    pub(super) fn render_openai_account_switcher(
+        &self,
+        effective_model: &str,
+        btn_id: SharedString,
+        a11y_id: String,
+        cx: &Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        if !self.default_use_openai_oauth() {
+            return None;
+        }
+        self.settings.open_ai_oauth.as_ref().and_then(|oauth| {
+            let badge = resolve_chatgpt_account_badge(effective_model, oauth)?;
+            let accounts = oauth.accounts.clone();
+            let full_label = badge.identity_label();
+            let app_acct = cx.weak_entity();
+            Some(
+                Button::new(btn_id)
+                    .accessibility_id(a11y_id)
+                    .accessibility_label(format!("切换 ChatGPT 账号，当前：{full_label}"))
+                    .secondary()
+                    .small()
+                    .rounded_full()
+                    .label(badge.compact_label())
+                    .dropdown_caret(true)
+                    .disabled(self.openai_oauth_busy || oauth.pending)
+                    .dropdown_menu(move |mut menu, _, _| {
+                        menu = menu
+                            .check_side(Side::Right)
+                            .label("ChatGPT 订阅账号")
+                            .scrollable(true)
+                            .max_h(px(280.));
+                        for acct in &accounts {
+                            let acct_id = acct.id.clone();
+                            let is_active = acct.active;
+                            let plan =
+                                crate::ui::settings_view::format_openai_plan_label(&acct.plan_type);
+                            let mut item_label = acct.display_label();
+                            if !plan.is_empty() {
+                                item_label.push_str(&format!(" · {plan}"));
+                            }
+                            if acct.needs_reauth {
+                                item_label.push_str("（需重登）");
+                            } else if !acct.plan_usage_granted {
+                                item_label.push_str("（无额度权限）");
+                            }
+                            let app = app_acct.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(item_label).checked(is_active).on_click(
+                                    move |_, window, cx| {
+                                        if !is_active {
+                                            let _ = app.update(cx, |this, cx| {
+                                                this.switch_openai_oauth_account(
+                                                    acct_id.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                        }
+                                    },
+                                ),
+                            );
+                        }
+                        let app_add = app_acct.clone();
+                        menu = menu.separator().item(
+                            PopupMenuItem::new("添加 ChatGPT 账号…")
+                                .icon(IconName::Plus)
+                                .on_click(move |_, window, cx| {
+                                    let _ = app_add.update(cx, |this, cx| {
+                                        this.start_openai_oauth(true, None, window, cx);
+                                    });
+                                }),
+                        );
+                        menu
+                    })
+                    .into_any_element(),
+            )
+        })
+    }
+
+    pub(super) fn render_attachments_bar(
+        &self,
+        attachments: &[PendingAttachment],
+        uploading: usize,
+        id_prefix: &str,
+        a11y_prefix: &str,
+        target: AttachmentTarget,
+        cx: &Context<Self>,
     ) -> gpui::AnyElement {
-        let primary_root = self.workspace_context.roots.first().cloned().unwrap_or_default();
+        let theme = cx.theme();
+        let att_count = attachments.len();
+        let mut attachments_bar = h_flex()
+            .id(named_id(format!("{id_prefix}composer-attachments")))
+            .accessibility_id(format!("{a11y_prefix}.attachments"))
+            .role(Role::List)
+            .aria_label("待发送附件")
+            .items_center()
+            .flex_wrap()
+            .gap_1p5();
+        let pending_image_gallery: Vec<ImagePreviewItem> = attachments
+            .iter()
+            .enumerate()
+            .filter(|(_, att)| att.is_image && !att.media.url.is_empty())
+            .map(|(i, att)| {
+                let full_url = self.api.authenticated_media_url(&att.media.url);
+                ImagePreviewItem {
+                    key: format!("{id_prefix}pending-img:{i}"),
+                    source: full_url.clone().into(),
+                    title: if att.media.name.trim().is_empty() {
+                        format!("待发送图片 {}", i + 1)
+                    } else {
+                        att.media.name.clone()
+                    },
+                    open_target: None,
+                }
+            })
+            .collect();
+
+        for (idx, att) in attachments.iter().enumerate() {
+            let can_preview = att.is_image && !att.media.url.is_empty();
+            let remove_target = target.clone();
+            if can_preview {
+                let gallery = pending_image_gallery.clone();
+                let key = format!("{id_prefix}pending-img:{idx}");
+                let full_url = self.api.authenticated_media_url(&att.media.url);
+                let title = if att.media.name.trim().is_empty() {
+                    format!("待发送图片 {}", idx + 1)
+                } else {
+                    att.media.name.clone()
+                };
+                let fallback = ImagePreviewItem {
+                    key: key.clone(),
+                    source: full_url.clone().into(),
+                    title: title.clone(),
+                    open_target: None,
+                };
+                let hover_border = theme.primary.opacity(0.65);
+                let ring = theme.ring;
+                let gallery_key = gallery.clone();
+                let key_key = key.clone();
+                let fallback_key = fallback.clone();
+                let fallback_label = title.clone();
+
+                attachments_bar = attachments_bar.child(
+                    div()
+                        .id(named_id(format!("{id_prefix}att-item:{idx}")))
+                        .role(Role::ListItem)
+                        .aria_position_in_set(idx)
+                        .aria_size_of_set(att_count)
+                        .relative()
+                        .size(px(64.))
+                        .rounded_lg()
+                        .overflow_hidden()
+                        .bg(theme.secondary)
+                        .border_1()
+                        .border_color(theme.border)
+                        .hover(move |s| s.border_color(hover_border))
+                        .child(
+                            div()
+                                .id(named_id(format!("{id_prefix}att-item:{idx}:preview")))
+                                .role(Role::Image)
+                                .aria_label(format!("图片附件：{title}，点击预览大图"))
+                                .focusable()
+                                .tab_stop(true)
+                                .size_full()
+                                .cursor_pointer()
+                                .focus_visible(move |s| s.border_1().border_color(ring))
+                                .on_mouse_down(MouseButton::Left, {
+                                    let prewarm_source = fallback.source.clone();
+                                    cx.listener(move |this, _, _, cx| {
+                                        GlobalState::suppress_text_selection(cx);
+                                        this.prewarm_preview_image(
+                                            prewarm_source.clone(),
+                                            ImageGallerySource::Session,
+                                            cx,
+                                        );
+                                    })
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_gallery_image(
+                                        gallery.clone(),
+                                        key.clone(),
+                                        fallback.clone(),
+                                        ImageGallerySource::Session,
+                                        cx,
+                                    );
+                                }))
+                                .on_key_down(cx.listener(move |this, event, _, cx| {
+                                    if is_activation_key(event) {
+                                        cx.stop_propagation();
+                                        this.open_gallery_image(
+                                            gallery_key.clone(),
+                                            key_key.clone(),
+                                            fallback_key.clone(),
+                                            ImageGallerySource::Session,
+                                            cx,
+                                        );
+                                    }
+                                }))
+                                .child(
+                                    img(full_url)
+                                        .image_cache(&self.session_image_cache)
+                                        .size_full()
+                                        .object_fit(ObjectFit::Cover)
+                                        .with_fallback(move || {
+                                            h_flex()
+                                                .size_full()
+                                                .items_center()
+                                                .justify_center()
+                                                .px_1()
+                                                .text_xs()
+                                                .child(fallback_label.clone())
+                                                .into_any_element()
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(3.))
+                                .right(px(3.))
+                                .rounded_full()
+                                .bg(theme.background.opacity(0.85))
+                                .border_1()
+                                .border_color(theme.border.opacity(0.8))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(
+                                    Button::new(named_id(SharedString::from(format!(
+                                        "{id_prefix}rm-att:{idx}"
+                                    ))))
+                                    .accessibility_id(format!(
+                                        "{a11y_prefix}.attachment.{idx}.remove"
+                                    ))
+                                    .accessibility_label(format!("移除图片附件 {title}"))
+                                    .ghost()
+                                    .xsmall()
+                                    .rounded_full()
+                                    .icon(Icon::new(IconName::X).xsmall())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.remove_attachment_at(&remove_target, idx, cx);
+                                    })),
+                                ),
+                        ),
+                );
+                continue;
+            }
+
+            let kind_word = if att.is_image { "图片" } else { "文件" };
+            let preview_label = a11y_label_with(
+                named_id(format!("{id_prefix}att-item:{idx}:label")),
+                format!("{kind_word}附件：{}", att.media.name),
+                att.media.name.clone(),
+            );
+            attachments_bar = attachments_bar.child(
+                h_flex()
+                    .id(named_id(format!("{id_prefix}att-item:{idx}")))
+                    .role(Role::ListItem)
+                    .aria_position_in_set(idx)
+                    .aria_size_of_set(att_count)
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_lg()
+                    .bg(theme.secondary)
+                    .border_1()
+                    .border_color(theme.border)
+                    .text_xs()
+                    .child(
+                        Icon::new(if att.is_image {
+                            IconName::File
+                        } else {
+                            IconName::Paperclip
+                        })
+                        .xsmall(),
+                    )
+                    .child(preview_label)
+                    .child(
+                        Button::new(named_id(SharedString::from(format!(
+                            "{id_prefix}rm-att:{idx}"
+                        ))))
+                        .accessibility_id(format!("{a11y_prefix}.attachment.{idx}.remove"))
+                        .accessibility_label(format!("移除附件 {}", att.media.name))
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::new(IconName::X).xsmall())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.remove_attachment_at(&remove_target, idx, cx);
+                        })),
+                    ),
+            );
+        }
+
+        if uploading > 0 {
+            let status_text = if uploading == 1 {
+                "正在导入附件…".to_string()
+            } else {
+                format!("正在导入 {uploading} 个附件…")
+            };
+            attachments_bar = attachments_bar.child(
+                h_flex()
+                    .id(named_id(format!(
+                        "{id_prefix}composer-attachments-uploading"
+                    )))
+                    .role(Role::Status)
+                    .aria_label(status_text.clone())
+                    .items_center()
+                    .gap_1p5()
+                    .px_2p5()
+                    .py_1()
+                    .rounded_lg()
+                    .bg(theme.secondary)
+                    .border_1()
+                    .border_color(theme.border)
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(Spinner::new().xsmall())
+                    .child(status_text),
+            );
+        }
+        attachments_bar.into_any_element()
+    }
+
+    fn remove_attachment_at(
+        &mut self,
+        target: &AttachmentTarget,
+        idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            AttachmentTarget::Main(_) => {
+                if idx < self.pending_attachments.len() {
+                    self.pending_attachments.remove(idx);
+                    cx.notify();
+                }
+            }
+            AttachmentTarget::SideChat(id) => {
+                if let Some(st) = self.right_wb.side_by_composer(*id)
+                    && idx < st.pending_attachments.len()
+                {
+                    st.pending_attachments.remove(idx);
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    fn render_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let primary_root = self
+            .workspace_context
+            .roots
+            .first()
+            .cloned()
+            .unwrap_or_default();
         let theme = cx.theme();
         let provider_locked = !self.current_vm.session_id.is_empty();
         let effective_model = if provider_locked {
@@ -14843,78 +15439,12 @@ impl TukaApp {
                 .into_any_element()
         });
         let chat_selectors = self.render_chat_models(effective_model, provider_locked, cx);
-        let openai_account_switcher = if self.default_use_openai_oauth() {
-            self.settings.open_ai_oauth.as_ref().and_then(|oauth| {
-                let badge = resolve_chatgpt_account_badge(effective_model, oauth)?;
-                let accounts = oauth.accounts.clone();
-                let full_label = badge.identity_label();
-                let app_acct = cx.weak_entity();
-                Some(
-                    Button::new("chat-openai-account-selector")
-                        .accessibility_id("tuka.chat.openai-account-selector")
-                        .accessibility_label(format!("切换 ChatGPT 账号，当前：{full_label}"))
-                        .secondary()
-                        .small()
-                        .rounded_full()
-                        .label(badge.compact_label())
-                        .dropdown_caret(true)
-                        .disabled(self.openai_oauth_busy || oauth.pending)
-                        .dropdown_menu(move |mut menu, _, _| {
-                            menu = menu
-                                .check_side(Side::Right)
-                                .label("ChatGPT 订阅账号")
-                                .scrollable(true)
-                                .max_h(px(280.));
-                            for acct in &accounts {
-                                let acct_id = acct.id.clone();
-                                let is_active = acct.active;
-                                let plan = crate::ui::settings_view::format_openai_plan_label(
-                                    &acct.plan_type,
-                                );
-                                let mut item_label = acct.display_label();
-                                if !plan.is_empty() {
-                                    item_label.push_str(&format!(" · {plan}"));
-                                }
-                                if acct.needs_reauth {
-                                    item_label.push_str("（需重登）");
-                                } else if !acct.plan_usage_granted {
-                                    item_label.push_str("（无额度权限）");
-                                }
-                                let app = app_acct.clone();
-                                menu = menu.item(
-                                    PopupMenuItem::new(item_label).checked(is_active).on_click(
-                                        move |_, window, cx| {
-                                            if !is_active {
-                                                let _ = app.update(cx, |this, cx| {
-                                                    this.switch_openai_oauth_account(
-                                                        acct_id.clone(),
-                                                        window,
-                                                        cx,
-                                                    );
-                                                });
-                                            }
-                                        },
-                                    ),
-                                );
-                            }
-                            let app_add = app_acct.clone();
-                            menu = menu.separator().item(
-                                PopupMenuItem::new("添加 ChatGPT 账号…")
-                                    .icon(IconName::Plus)
-                                    .on_click(move |_, window, cx| {
-                                        let _ = app_add.update(cx, |this, cx| {
-                                            this.start_openai_oauth(true, None, window, cx);
-                                        });
-                                    }),
-                            );
-                            menu
-                        })
-                        .into_any_element(),
-                )
-            })
-        } else {
-            None
-        };
+        let openai_account_switcher = self.render_openai_account_switcher(
+            effective_model,
+            "chat-openai-account-selector".into(),
+            "tuka.chat.openai-account-selector".to_string(),
+            cx,
+        );
 
         // Antigravity Composer Top Context Strip: Environment · Project Picker · Git Branch
         let project_name = self.active_project_name();
@@ -15129,239 +15659,14 @@ impl TukaApp {
                 );
         }
 
-        let att_count = self.pending_attachments.len();
-        let mut attachments_bar = h_flex()
-            .id("composer-attachments")
-            .accessibility_id("tuka.chat.attachments")
-            .role(Role::List)
-            .aria_label("待发送附件")
-            .items_center()
-            .flex_wrap()
-            .gap_1p5();
-        let pending_image_gallery: Vec<ImagePreviewItem> = self
-            .pending_attachments
-            .iter()
-            .enumerate()
-            .filter(|(_, att)| att.is_image && !att.media.url.is_empty())
-            .map(|(i, att)| {
-                let full_url = self.api.authenticated_media_url(&att.media.url);
-                ImagePreviewItem {
-                    key: format!("pending-img:{i}"),
-                    source: full_url.clone().into(),
-                    title: if att.media.name.trim().is_empty() {
-                        format!("待发送图片 {}", i + 1)
-                    } else {
-                        att.media.name.clone()
-                    },
-                    open_target: None,
-                }
-            })
-            .collect();
-
-        for (idx, att) in self.pending_attachments.iter().enumerate() {
-            let can_preview = att.is_image && !att.media.url.is_empty();
-            if can_preview {
-                let gallery = pending_image_gallery.clone();
-                let key = format!("pending-img:{idx}");
-                let full_url = self.api.authenticated_media_url(&att.media.url);
-                let title = if att.media.name.trim().is_empty() {
-                    format!("待发送图片 {}", idx + 1)
-                } else {
-                    att.media.name.clone()
-                };
-                let fallback = ImagePreviewItem {
-                    key: key.clone(),
-                    source: full_url.clone().into(),
-                    title: title.clone(),
-                    open_target: None,
-                };
-                let hover_border = theme.primary.opacity(0.65);
-                let ring = theme.ring;
-                let gallery_key = gallery.clone();
-                let key_key = key.clone();
-                let fallback_key = fallback.clone();
-                let fallback_label = title.clone();
-
-                attachments_bar = attachments_bar.child(
-                    div()
-                        .id(named_id(format!("att-item:{idx}")))
-                        .role(Role::ListItem)
-                        .aria_position_in_set(idx)
-                        .aria_size_of_set(att_count)
-                        .relative()
-                        .size(px(64.))
-                        .rounded_lg()
-                        .overflow_hidden()
-                        .bg(theme.secondary)
-                        .border_1()
-                        .border_color(theme.border)
-                        .hover(move |s| s.border_color(hover_border))
-                        .child(
-                            div()
-                                .id(named_id(format!("att-item:{idx}:preview")))
-                                .role(Role::Image)
-                                .aria_label(format!("图片附件：{title}，点击预览大图"))
-                                .focusable()
-                                .tab_stop(true)
-                                .size_full()
-                                .cursor_pointer()
-                                .focus_visible(move |s| s.border_1().border_color(ring))
-                                .on_mouse_down(MouseButton::Left, {
-                                        let prewarm_source = fallback.source.clone();
-                                        cx.listener(move |this, _, _, cx| {
-                                            GlobalState::suppress_text_selection(cx);
-                                        this.prewarm_preview_image(
-                                            prewarm_source.clone(),
-                                            ImageGallerySource::Session,
-                                            cx,
-                                        );
-                                    })
-                                        })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.open_gallery_image(
-                                        gallery.clone(),
-                                        key.clone(),
-                                        fallback.clone(),
-                                        ImageGallerySource::Session,
-                                        cx,
-                                    );
-                                }))
-                                .on_key_down(cx.listener(move |this, event, _, cx| {
-                                    if is_activation_key(event) {
-                                        cx.stop_propagation();
-                                        this.open_gallery_image(
-                                            gallery_key.clone(),
-                                            key_key.clone(),
-                                            fallback_key.clone(),
-                                            ImageGallerySource::Session,
-                                            cx,
-                                        );
-                                    }
-                                }))
-                                .child(
-                                    img(full_url)
-                                        .image_cache(&self.session_image_cache)
-                                        .size_full()
-                                        .object_fit(ObjectFit::Cover)
-                                        .with_fallback(move || {
-                                            h_flex()
-                                                .size_full()
-                                                .items_center()
-                                                .justify_center()
-                                                .px_1()
-                                                .text_xs()
-                                                .child(fallback_label.clone())
-                                                .into_any_element()
-                                        }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .absolute()
-                                .top(px(3.))
-                                .right(px(3.))
-                                .rounded_full()
-                                .bg(theme.background.opacity(0.85))
-                                .border_1()
-                                .border_color(theme.border.opacity(0.8))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .child(
-                                    Button::new(named_id(SharedString::from(format!(
-                                        "rm-att:{idx}"
-                                    ))))
-                                    .accessibility_id(format!("tuka.chat.attachment.{idx}.remove"))
-                                    .accessibility_label(format!("移除图片附件 {title}"))
-                                    .ghost()
-                                    .xsmall()
-                                    .rounded_full()
-                                    .icon(Icon::new(IconName::X).xsmall())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        if idx < this.pending_attachments.len() {
-                                            this.pending_attachments.remove(idx);
-                                            cx.notify();
-                                        }
-                                    })),
-                                ),
-                        ),
-                );
-                continue;
-            }
-
-            let kind_word = if att.is_image { "图片" } else { "文件" };
-            let preview_label = a11y_label_with(
-                named_id(format!("att-item:{idx}:label")),
-                format!("{kind_word}附件：{}", att.media.name),
-                att.media.name.clone(),
-            );
-            attachments_bar = attachments_bar.child(
-                h_flex()
-                    .id(named_id(format!("att-item:{idx}")))
-                    .role(Role::ListItem)
-                    .aria_position_in_set(idx)
-                    .aria_size_of_set(att_count)
-                    .items_center()
-                    .gap_1()
-                    .px_2()
-                    .py_0p5()
-                    .rounded_lg()
-                    .bg(theme.secondary)
-                    .border_1()
-                    .border_color(theme.border)
-                    .text_xs()
-                    .child(
-                        Icon::new(if att.is_image {
-                            IconName::File
-                        } else {
-                            IconName::Paperclip
-                        })
-                        .xsmall(),
-                    )
-                    .child(preview_label)
-                    .child(
-                        Button::new(named_id(SharedString::from(format!("rm-att:{idx}"))))
-                            .accessibility_id(format!("tuka.chat.attachment.{idx}.remove"))
-                            .accessibility_label(format!("移除附件 {}", att.media.name))
-                            .ghost()
-                            .xsmall()
-                            .icon(Icon::new(IconName::X).xsmall())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if idx < this.pending_attachments.len() {
-                                    this.pending_attachments.remove(idx);
-                                    cx.notify();
-                                }
-                            })),
-                    ),
-            );
-        }
-
-        if self.uploading_attachments > 0 {
-            let status_text = if self.uploading_attachments == 1 {
-                "正在导入附件…".to_string()
-            } else {
-                format!("正在导入 {} 个附件…", self.uploading_attachments)
-            };
-            attachments_bar = attachments_bar.child(
-                h_flex()
-                    .id("composer-attachments-uploading")
-                    .role(Role::Status)
-                    .aria_label(status_text.clone())
-                    .items_center()
-                    .gap_1p5()
-                    .px_2p5()
-                    .py_1()
-                    .rounded_lg()
-                    .bg(theme.secondary)
-                    .border_1()
-                    .border_color(theme.border)
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(Spinner::new().xsmall())
-                    .child(status_text),
-            );
-        }
+        let attachments_bar = self.render_attachments_bar(
+            &self.pending_attachments,
+            self.uploading_attachments,
+            "",
+            "tuka.chat",
+            AttachmentTarget::Main(self.current_composer_key()),
+            cx,
+        );
 
         // Unified crisp floating white Composer with an integrated subtle top context bar
         let composer_focused = self.composer_input.focus_handle(cx).is_focused(window);
@@ -16375,6 +16680,12 @@ impl TukaApp {
             }
         }
 
+        if let Some(strip) = self.pending_strip(cx) {
+            root = root.child(chat_content_column().child(strip));
+        }
+        if let Some(strip) = self.shared_strip(&self.current_vm.session_id, cx) {
+            root = root.child(chat_content_column().child(strip));
+        }
         let queued_messages = self.message_queue.messages(&self.current_vm.session_id);
         if !queued_messages.is_empty() {
             let mut queue_strip = chat_content_column()
@@ -16402,10 +16713,16 @@ impl TukaApp {
                             .child(format!(
                                 "待发送（{}）{}",
                                 queued_messages.len(),
-                                if paused { " · 已暂停" } else { "" }
+                                if self.api.shared_runs() {
+                                    " · 旧版本地待发，逐条确认导入"
+                                } else if paused {
+                                    " · 已暂停"
+                                } else {
+                                    ""
+                                }
                             )),
                     )
-                    .when(paused, |header| {
+                    .when(paused && !self.api.shared_runs(), |header| {
                         header.child(
                             Button::new("resume-message-queue")
                                 .secondary()
@@ -16467,13 +16784,18 @@ impl TukaApp {
                             Button::new(("send-queued", id))
                                 .ghost()
                                 .xsmall()
-                                .accessibility_label(if running {
+                                .accessibility_label(if self.api.shared_runs() {
+                                    "导入此条"
+                                } else if running {
                                     "立即发送此消息以引导当前任务"
                                 } else {
                                     "立即发送此条"
                                 })
+                                .when(self.api.shared_runs(), |b| b.label("导入"))
                                 .icon(Icon::new(IconName::ArrowUp).xsmall())
-                                .tooltip(if message.sending {
+                                .tooltip(if self.api.shared_runs() {
+                                    "将此条导入共享队列，空闲时会立即执行"
+                                } else if message.sending {
                                     "正在发送…"
                                 } else if running && attachment_count > 0 {
                                     "实时引导暂不支持附件，将在任务结束后发送"
@@ -16483,13 +16805,15 @@ impl TukaApp {
                                     "立即发送此条"
                                 })
                                 .disabled(
-                                    message.sending
-                                        || question_pending
+                                    message.sending || (!self.api.shared_runs() && (
+                                        question_pending
                                         || self.session_loading
-                                        || (running && attachment_count > 0),
+                                        || (running && attachment_count > 0))),
                                 )
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    if this.current_vm.running {
+                                    if this.api.shared_runs() {
+                                        this.import_legacy_message(&sid, id, cx);
+                                    } else if this.current_vm.running {
                                         this.steer_queued_message(sid.clone(), id, cx);
                                     } else {
                                         this.send_queued_message(sid.clone(), id, cx);
@@ -21038,17 +21362,35 @@ impl Render for TukaApp {
             self.composer_input.focus_handle(cx).focus(window, cx);
         }
 
-        if self.attachment_focus.take().is_some_and(|target| {
-            target == composer_key
-                && self.active_page == ActivePage::Chat
-                && !self.session_loading
-                && !self.diff_fullscreen
-                && self.image_viewer.is_none()
-                && !self
-                    .pending_questions
-                    .contains_key(&self.current_vm.session_id)
-        }) {
-            self.composer_input.focus_handle(cx).focus(window, cx);
+        if let Some(target) = self.attachment_focus.take() {
+            match target {
+                AttachmentTarget::Main(key) => {
+                    if key == composer_key
+                        && self.active_page == ActivePage::Chat
+                        && !self.session_loading
+                        && !self.diff_fullscreen
+                        && self.image_viewer.is_none()
+                        && !self
+                            .pending_questions
+                            .contains_key(&self.current_vm.session_id)
+                    {
+                        self.composer_input.focus_handle(cx).focus(window, cx);
+                    }
+                }
+                AttachmentTarget::SideChat(id) => {
+                    if self.active_page == ActivePage::Chat
+                        && self.right_wb.workbench_open
+                        && let Some(key) = self.right_wb.active_side_chat_key()
+                        && !self.diff_fullscreen
+                        && self.image_viewer.is_none()
+                        && !self.pending_questions.contains_key(&key)
+                        && let Some(st) = self.right_wb.side_chat_tabs.get(&key)
+                        && st.composer.entity_id() == id
+                    {
+                        st.composer.focus_handle(cx).focus(window, cx);
+                    }
+                }
+            }
         }
 
         let preferences = self.current_preferences(window);

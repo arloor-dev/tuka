@@ -26,6 +26,15 @@ class Matrix(unittest.TestCase):
         self.assertEqual('scripts/desktop_tests/worker.py', command[-1])
         self.assertNotIn('caffeinate', cli['WORKERS']['windows'])
 
+    def test_session_run_requires_native_marker(self):
+        args = parse('regression --suite session-runs stream terminal'.split())
+        for platform in ('macos', 'windows'):
+            self.assertEqual(['session-runs', 'stream', 'terminal'], plan(args, platform))
+        self.assertEqual('session-runs', replay_env('session-runs')['TUKA_BENCH_VERIFY'])
+        with self.assertRaises(AssertionError):
+            validate('session-runs', 0, 'PASS: workspace')
+        validate('session-runs', 0, 'PASS: native shared queue paused and edited')
+
     def test_smoke(self):
         args = parse(['smoke'])
         self.assertEqual('all', args.platform)

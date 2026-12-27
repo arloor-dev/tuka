@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/asynctask"
+	"github.com/arloor/tuka/daemon/internal/sessionrun"
 
 	"github.com/arloor/tuka/daemon/internal/api"
 	"github.com/arloor/tuka/daemon/internal/browseragent"
@@ -187,25 +188,30 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 	app.eventHub = eventHub
 	controlRuns := controlrun.New()
 	app.controlRuns = controlRuns
+	controller := sessionrun.New(services.DB(), services.ReadDB(), "")
 	questionBroker := hitl.NewBroker()
 	questionBroker.Store = hitl.NewStore(services.DB(), services.ReadDB(), cfg.AppName, services.Sessions)
 	questionBroker.AddHooks(hitl.Hooks{
 		OnRequested: func(q hitl.PendingQuestion) {
-			eventHub.PublishForUser(q.UserID, "user_question_requested", map[string]any{
+			payload := map[string]any{
 				"sessionId": q.SessionID,
 				"requestId": q.RequestID,
 				"question":  q,
-			})
+			}
+			controller.AddRouting(sessionrun.Key{App: cfg.AppName, User: q.UserID, Session: q.SessionID}, payload)
+			eventHub.PublishForUser(q.UserID, "user_question_requested", payload)
 		},
 		OnResolved: func(q hitl.PendingQuestion, res hitl.Resolution) {
 			if res.Status == hitl.StatusAnswered || res.Status == hitl.StatusDismissed {
 				eventHub.PublishForUser(q.UserID, "tool_completed", map[string]any{"sessionId": q.SessionID, "invocationId": q.InvocationID, "callId": q.CallID, "name": "ask_user", "result": webtools.QuestionOutput(res)})
 			}
-			eventHub.PublishForUser(q.UserID, "user_question_resolved", map[string]any{
+			payload := map[string]any{
 				"sessionId": q.SessionID,
 				"requestId": q.RequestID,
 				"status":    res.Status,
-			})
+			}
+			controller.AddRouting(sessionrun.Key{App: cfg.AppName, User: q.UserID, Session: q.SessionID}, payload)
+			eventHub.PublishForUser(q.UserID, "user_question_resolved", payload)
 		},
 	})
 	steerBroker := hitl.NewSteerBroker()
@@ -400,12 +406,16 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 
 	// Channels are constructed before the API, but start only after bootstrap.
 	var productAPI *api.Server
+	var shared *sessionrun.Controller
+	if flag := os.Getenv("TUKA_SESSION_RUNS_V1"); flag == "" || flag == "1" {
+		shared = controller
+	}
 	updateDefaultModel := func(ctx context.Context, provider string) error {
 		return productAPI.UpdateDefaultModel(ctx, provider)
 	}
 
 	channelImages := &channelImageFetcher{compositeImageFetcher: imageFetcher, currentFiles: func() *webtools.FileService { return app.live.Load().files }, runDirs: runScreenshotDirs}
-	feishuCfg := feishu.Config{
+	feishuCfg := feishu.Config{SessionRuns: shared,
 		AppName: cfg.AppName,
 		LiveRuntime: func() feishu.RuntimeSnapshot {
 			g := app.live.Load()
@@ -452,7 +462,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 	}})
 	app.addCloser(app.feishu.close)
 	if !cfg.Headless && services.WeixinState != nil {
-		weixinCfg := weixin.Config{
+		weixinCfg := weixin.Config{SessionRuns: shared,
 			AppName:   cfg.AppName,
 			AgentName: cfg.AgentName,
 			BotAgent:  fmt.Sprintf("Tuka/%s", cmp.Or(strings.TrimSpace(cfg.Version), "0.0.0")),
@@ -508,6 +518,9 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		weixin:       app.weixin,
 	}
 	app.scheduler = scheduletask.NewScheduler(scheduleService, schedRunner, logger)
+	scheduleStore.App = cfg.AppName
+	scheduleStore.Runs = shared
+	app.scheduler.Runs = shared
 	app.scheduler.SetOnFinished(func(task scheduletask.Task, status, sessionID, lastError string) {
 		eventHub.Publish("schedule_finished", map[string]any{
 			"taskId":    task.ID,
@@ -557,6 +570,12 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 				return services.Catalog.ListIdleCandidates(listCtx, cfg.AppName, minActivityAt, maxActivityAt, after, limit)
 			},
 			IsSessionBusy: func(userID, sessionID string) bool {
+				if shared != nil {
+					s, e := shared.Snapshot(context.Background(), sessionrun.Key{App: cfg.AppName, User: userID, Session: sessionID})
+					if e != nil || s.Active != nil || s.Gate != "ready" || len(s.Queue) > 0 && s.Pause == "" {
+						return true
+					}
+				}
 				if guard, ok := services.Sessions.(interface {
 					RunActive(string, string, string) bool
 				}); ok && guard.RunActive(cfg.AppName, userID, sessionID) {
@@ -601,6 +620,22 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 	tasks.Logger = logger
 	tasks.LogRoot = filepath.Join(dataDir, "task-logs")
 	apiConfig := api.Config{
+		SessionRuns: controller, EnableSessionRuns: shared != nil,
+		ExecuteChannel: func(ctx context.Context, a sessionrun.Attempt) error {
+			switch a.Item.Origin {
+			case "feishu":
+				if p := app.live.Load().feishu; p != nil {
+					return p.ExecuteQueued(ctx, a)
+				}
+			case "weixin":
+				if app.weixin != nil {
+					return app.weixin.ExecuteQueued(ctx, a)
+				}
+			case "schedule":
+				return app.scheduler.ExecuteQueued(ctx, a)
+			}
+			return sessionrun.Conflict("origin_unavailable")
+		},
 		Async:               tasks,
 		Terminals:           app.terminals,
 		AllowRemoteTerminal: cfg.HTTP.RemoteAccess.AllowRemoteTerminal,
@@ -987,17 +1022,34 @@ func (a *App) Run(ctx context.Context) error {
 			ln.Close()
 			return fmt.Errorf("reserve question dispatcher: %w", e)
 		}
-		defer lease.Close()
 		closeAsync, err := a.questionServer.StartAsync(ctx)
 		if err != nil {
+			lease.Close()
 			ln.Close()
 			return err
 		}
-		defer closeAsync()
+		closeRuns, err := a.questionServer.StartSessionRuns(ctx)
+		if err != nil {
+			closeAsync()
+			lease.Close()
+			ln.Close()
+			return err
+		}
 		resumeCtx, stop := context.WithCancel(ctx)
 		done := make(chan struct{})
 		go func() { defer close(done); a.questionServer.RunQuestionContinuations(resumeCtx) }()
-		defer func() { stop(); <-done }()
+		defer func() {
+			// Never hand off the file lock while a runner could still have effects.
+			// A non-cooperative adapter can outlive the drain deadline, not ownership.
+			stop()
+			drained := make(chan struct{})
+			go func() { defer close(drained); defer lease.Close(); closeRuns(); <-done; closeAsync() }()
+			select {
+			case <-drained:
+			case <-time.After(15 * time.Second):
+				a.logger.Error("session workers did not drain; retaining dispatcher lock until exit")
+			}
+		}()
 	}
 	boundAddr := ln.Addr().String()
 	a.Addr = boundAddr

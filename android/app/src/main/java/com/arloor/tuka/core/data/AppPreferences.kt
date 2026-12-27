@@ -14,6 +14,16 @@ class AppPreferences(context: Context) {
     private val prefs = context.applicationContext
         .getSharedPreferences("tuka_preferences", Context.MODE_PRIVATE)
 
+    fun pendingOperations(target: String): Set<String> = prefs.getStringSet("pending_runs:$target", null).orEmpty().toSet()
+
+    @Synchronized fun trackOperation(target: String, id: String, pending: Boolean) {
+        val old = pendingOperations(target)
+        val editor = prefs.edit().putStringSet("pending_runs:$target", if (pending) old + id else old - id)
+        // Submission happens only after this write (on Dispatchers.IO). A late
+        // removal is safe: recovery only looks up the original ID.
+        if (pending) check(editor.commit()) { "未能保存提交标识" } else editor.apply()
+    }
+
     var homeTab: HomeTab
         get() {
             val route = prefs.getString("home_tab", null)

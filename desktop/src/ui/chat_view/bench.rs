@@ -726,7 +726,7 @@ pub fn run(scene: String) {
         .unwrap_or(1.);
     // Offline replays never drive Tokio; the opt-in HTTP fixture needs a
     // worker while GPUI owns the main thread.
-    let mut builder = if std::env::var("TUKA_BENCH_VERIFY").as_deref() == Ok("async-client") {
+    let mut builder = if matches!(std::env::var("TUKA_BENCH_VERIFY").as_deref(), Ok("async-client" | "session-runs")) {
         let mut builder = tokio::runtime::Builder::new_multi_thread();
         builder.worker_threads(1);
         builder
@@ -1860,6 +1860,30 @@ async fn drive(
                 verify_shell_logs(cx, &view).await;
                 cx.update(|_, cx| cx.quit()).unwrap();
                 return;
+            }
+            if std::env::var("TUKA_BENCH_VERIFY").as_deref() == Ok("session-runs") {
+                let app = cx.update(|_, cx| view.read(cx).workspace.clone().unwrap()).unwrap();
+                let sid = cx.update(|_, cx| app.update(cx, |app, cx| app.replay_queue_start(cx))).unwrap().await.unwrap().unwrap();
+                let deadline = Instant::now() + Duration::from_secs(24);
+                let mut step=0;
+                loop {
+                    executor.timer(Duration::from_millis(100)).await;
+                    let done=cx.update(|w,cx|{
+                        w.refresh();w.draw(cx).clear(cx);
+                        let (done,bounds)=app.update(cx,|app,cx|app.replay_queue_step(&sid,step,w,cx));
+                        if let Some(b)=bounds {
+                            let position=b.center();
+                            w.dispatch_event(PlatformInput::MouseDown(gpui::MouseDownEvent{position,button:MouseButton::Left,click_count:1,..Default::default()}),cx);
+                            w.dispatch_event(PlatformInput::MouseUp(gpui::MouseUpEvent{position,button:MouseButton::Left,click_count:1,..Default::default()}),cx);
+                            step+=1;
+                        }
+                        done
+                    }).unwrap();
+                    if done {break;}
+                    assert!(Instant::now()<deadline,"shared queue UI stalled at step {step}");
+                }
+                println!("PASS: native shared queue paused and edited");
+                cx.update(|_, cx| cx.quit()).unwrap();return;
             }
             if std::env::var("TUKA_BENCH_VERIFY").as_deref() == Ok("async-client") {
                 let app = cx

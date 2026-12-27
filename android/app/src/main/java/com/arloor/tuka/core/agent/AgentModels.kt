@@ -167,6 +167,8 @@ data class AgentModelCatalogResponse(
 
 @Serializable
 data class TukaCapabilitiesFeatures(
+    val sessionRunsV1: Boolean = false,
+    val sideChatsV1: Boolean = false,
     val projects: Boolean = false,
     val workspaceFiles: Boolean = false,
     val git: Boolean = false,
@@ -187,6 +189,7 @@ data class TukaCapabilitiesFeatures(
 
 @Serializable
 data class TukaCapabilitiesResponse(
+    val instanceId: String = "", val bootId: String = "",
     val app: String = "tuka",
     val version: String = "",
     val mode: String = "headless",
@@ -320,6 +323,7 @@ data class SubagentSessionMeta(
 
 @Serializable
 data class SessionDetailResponse(
+    val sideChat: SideChatInfo? = null,
     val lastRunError: AgentRunNotice? = null,
     val questionContinuation: AgentQuestionContinuation? = null,
     val canCompact: Boolean? = null,
@@ -340,6 +344,8 @@ data class SessionDetailResponse(
 /** 活动 run 的临时 event 流快照；cursor 只在该 run 生命周期内有效。 */
 @Serializable
 data class RunEventsResponse(
+    val resetRequired: Boolean = false,
+    val runId: String = "", val bootId: String = "",
     val events: List<AgentEvent> = emptyList(),
     val nextCursor: Long = 0,
     val running: Boolean = false,

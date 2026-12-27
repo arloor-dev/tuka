@@ -2,12 +2,15 @@ package scheduletask
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"os"
 	"reflect"
 	"strings"
 	"time"
+
+	"github.com/arloor/tuka/daemon/internal/sessionrun"
 )
 
 const (
@@ -19,11 +22,13 @@ const (
 // also push the streamed output to Feishu; when openID is empty, the run
 // persists a local session with source=schedule for Desktop viewing.
 type Runner interface {
-	RunScheduled(ctx context.Context, ownerUserID, openID, taskName, sessionTitle, prompt string) (sessionID string, err error)
+	RunScheduled(ctx context.Context, occurrenceID, ownerUserID, openID, taskName, sessionTitle, prompt string) (sessionID string, err error)
 }
 
 // Scheduler claims due tasks and executes them in the background.
 type Scheduler struct {
+	Runs       *sessionrun.Controller
+	App        string
 	service    *Service
 	runner     Runner
 	logger     *slog.Logger
@@ -105,14 +110,47 @@ func (s *Scheduler) tick(ctx context.Context) {
 }
 
 func (s *Scheduler) runOne(ctx context.Context, task Task) {
+	if s.Runs != nil {
+		s.Runs.Notify()
+		return
+	}
 	status, lastError, sessionID := s.execute(ctx, task)
+	s.settle(ctx, task, status, lastError, sessionID)
+}
+func (s *Scheduler) ExecuteQueued(ctx context.Context, a sessionrun.Attempt) error {
+	var task Task
+	if json.Unmarshal(a.Item.Payload, &task) != nil || task.UserID != a.User {
+		return sessionrun.Conflict("forbidden")
+	}
+	if _, e := s.service.Get(ctx, a.User, task.ID); e != nil {
+		return e
+	}
+	status, message, sid := s.execute(ctx, task)
+	if status == "deferred" {
+		return sessionrun.Conflict("session_busy")
+	}
+	if sid != "" && sid != a.Session {
+		return sessionrun.Conflict("needs_review")
+	}
+	sid = a.Session
+	if e := s.settle(context.WithoutCancel(ctx), task, status, message, sid); e != nil {
+		return e
+	}
+	if status != StatusSuccess {
+		return errors.New("schedule_failed")
+	}
+	return nil
+}
+func (s *Scheduler) settle(ctx context.Context, task Task, status, lastError, sessionID string) error {
 	finishedAt := s.service.now()
-	if err := s.service.store.Finish(ctx, task.UserID, task.ID, status, lastError, sessionID, finishedAt); err != nil {
+	if err := s.service.store.Finish(ctx, task.UserID, task.ID, task.OccurrenceID, status, lastError, sessionID, finishedAt); err != nil {
 		s.logger.Warn("finish scheduled task", "task_id", task.ID, "user_id", task.UserID, "error", err)
+		return err
 	}
 	if s.onFinished != nil {
 		s.onFinished(task, status, sessionID, lastError)
 	}
+	return nil
 }
 
 func (s *Scheduler) execute(ctx context.Context, task Task) (status, lastError, sessionID string) {
@@ -121,8 +159,11 @@ func (s *Scheduler) execute(ctx context.Context, task Task) (status, lastError, 
 	}
 	openID := s.service.lookupOpenID(ctx, task.UserID)
 	title := sessionTitle(task.Name, s.service.now(), task.Timezone)
-	sessionID, err := s.runner.RunScheduled(ctx, task.UserID, openID, task.Name, title, task.Prompt)
+	sessionID, err := s.runner.RunScheduled(ctx, task.OccurrenceID, task.UserID, openID, task.Name, title, task.Prompt)
 	if err != nil {
+		if errors.Is(err, sessionrun.Conflict("session_busy")) && s.Runs != nil {
+			return "deferred", "", ""
+		}
 		if errors.Is(err, context.Canceled) {
 			return StatusError, "任务已取消", sessionID
 		}

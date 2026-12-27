@@ -96,7 +96,7 @@ func TestHybridScheduleRunnerLocalMirrorsEventsToRunEventsEndpoint(t *testing.T)
 	}
 	done := make(chan runResult, 1)
 	go func() {
-		sid, runErr := schedRunner.RunScheduled(context.Background(), "local", "", "早报", "早报 12-15 09", "总结今天行情")
+		sid, runErr := schedRunner.RunScheduled(context.Background(), "test", "local", "", "早报", "早报 12-15 09", "总结今天行情")
 		done <- runResult{sessionID: sid, err: runErr}
 	}()
 
@@ -158,7 +158,7 @@ func TestHybridScheduleRunnerLocalMirrorsEventsToRunEventsEndpoint(t *testing.T)
 	// No UI is listening during the failure. Loading the session must still
 	// recover the classified error, not just a stopped run with no reply.
 	fail = true
-	failedID, err := schedRunner.RunScheduled(t.Context(), "local", "", "早报", "", "模拟失败")
+	failedID, err := schedRunner.RunScheduled(t.Context(), "test", "local", "", "早报", "", "模拟失败")
 	if err == nil || failedID == "" {
 		t.Fatalf("expected a failed scheduled turn, got %q: %v", failedID, err)
 	}

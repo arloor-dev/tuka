@@ -67,7 +67,11 @@ impl TukaApp {
         cx: &mut Context<Self>,
     ) {
         if matches!(action, WorkAction::ExitPlan) {
-            self.work.plan_mode = false;
+            if let Some(st) = self.right_wb.side_chat_tabs.get_mut(sid) {
+                st.plan_mode = false;
+            } else {
+                self.work.plan_mode = false;
+            }
             cx.notify();
             return;
         }
@@ -224,6 +228,12 @@ impl TukaApp {
                         )
                     };
                     if side.is_some() {
+                        if has_note {
+                            composer.update(cx, |s, cx| s.set_value("", window, cx));
+                        }
+                        if let Some(st) = self.right_wb.side_chat_tabs.get_mut(sid) {
+                            st.plan_mode = false;
+                        }
                         self.close_work_overlay(window, cx);
                         self.dispatch_side_chat_message(sid.to_owned(), message, window, cx);
                         return;
@@ -433,7 +443,28 @@ impl TukaApp {
         action: &OnWorkAction,
         cx: &Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        if !self.work.plan_mode {
+        self.work_strip_for(
+            self.work.plan_mode,
+            latest_plan,
+            "review",
+            "work-strip",
+            "tuka.chat.plan_review",
+            action,
+            cx,
+        )
+    }
+
+    pub(super) fn work_strip_for(
+        &self,
+        plan_mode: bool,
+        latest_plan: Option<&WorkDocument<'_>>,
+        scope: &str,
+        strip_id: &str,
+        a11y_id: &str,
+        action: &OnWorkAction,
+        cx: &Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        if !plan_mode {
             return None;
         }
         let label = match latest_plan {
@@ -441,7 +472,7 @@ impl TukaApp {
             None => "Plan 模式 · 仅调研与编写方案，不做实际变更".to_owned(),
         };
         let mut strip = h_flex()
-            .id("work-strip")
+            .id(named_id(strip_id.to_owned()))
             .relative()
             .w_full()
             .min_w_0()
@@ -450,7 +481,7 @@ impl TukaApp {
             .py_1()
             .rounded_md()
             .bg(cx.theme().secondary.opacity(0.5))
-            .accessibility_id("tuka.chat.plan_review")
+            .accessibility_id(a11y_id.to_owned())
             .role(Role::Region)
             .aria_label("计划模式")
             .child(
@@ -465,7 +496,7 @@ impl TukaApp {
         if let Some(doc) = latest_plan {
             strip = strip.child(
                 work_button(
-                    "review",
+                    scope,
                     &doc.key,
                     "read",
                     "审阅方案",
@@ -477,7 +508,7 @@ impl TukaApp {
         }
         strip = strip.child(
             work_button(
-                "review",
+                scope,
                 "plan",
                 "exit",
                 "退出 Plan",

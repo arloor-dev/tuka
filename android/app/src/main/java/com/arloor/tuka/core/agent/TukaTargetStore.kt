@@ -302,6 +302,12 @@ class TukaTargetStore(
         return initial
     }
 
+    // A newly paired target may still be waiting for SharedPreferences.apply.
+    // Drain that file on the IO dispatcher before persisting a dependent receipt.
+    internal fun flushForSubmission() {
+        check(prefs.edit().commit()) { "未能保存连接目标" }
+    }
+
     private fun persist(state: TukaTargetState) {
         prefs.edit()
             .putString(KEY_TARGETS, json.encodeToString(state.targets))

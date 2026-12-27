@@ -5,12 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/arloor/tuka/daemon/internal/hitl"
 	"strings"
 	"time"
 
+	"github.com/arloor/tuka/daemon/internal/hitl"
 	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
 	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
+	"github.com/arloor/tuka/daemon/internal/sessionrun"
 	"google.golang.org/adk/v2/session"
 )
 
@@ -333,6 +334,9 @@ func (s *serializedSessionService) Rollback(ctx context.Context, app, user, id, 
 	}
 	if n != 1 {
 		return session.ErrNotFound
+	}
+	if err := sessionrun.ApplyRollbackTx(ctx, tx, sessionrun.Key{App: app, User: user, Session: id}); err != nil {
+		return err
 	}
 	return tx.Commit()
 }

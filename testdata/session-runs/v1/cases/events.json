@@ -1,0 +1,20 @@
+[
+  {
+    "bootId": "boot",
+    "runId": "run",
+    "cursor": 0,
+    "nextCursor": 1
+  },
+  {
+    "bootId": "boot",
+    "runId": "old",
+    "cursor": 1,
+    "nextCursor": 2
+  },
+  {
+    "bootId": "boot",
+    "runId": "run",
+    "cursor": 0,
+    "nextCursor": 1
+  }
+]

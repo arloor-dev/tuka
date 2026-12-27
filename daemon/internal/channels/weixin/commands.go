@@ -11,6 +11,7 @@ import (
 
 	tukaruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
+	"github.com/arloor/tuka/daemon/internal/sessionrun"
 	"github.com/arloor/tuka/daemon/internal/usermemory"
 	"github.com/arloor/tuka/daemon/internal/weixinstate"
 	"google.golang.org/adk/v2/platform"
@@ -70,6 +71,47 @@ func (p *Plugin) handleSlashCommand(ctx context.Context, acct weixinstate.Accoun
 }
 
 func (p *Plugin) stopCommand(ctx context.Context, acct weixinstate.Account, peerUserID, contextToken string) error {
+	if c := p.cfg.SessionRuns; c != nil {
+		cur, err := p.currentSession(ctx, acct)
+		if err != nil {
+			return err
+		}
+		stopped := false
+		if cur != nil {
+			k := sessionrun.Key{App: p.cfg.AppName, User: acct.OwnerUserID, Session: cur.ID()}
+			in := sessionrun.ChannelInput{Account: acct.AccountID, Peer: peerUserID}
+			var questionID string
+			if p.cfg.Questions != nil && p.cfg.Questions.Store != nil {
+				if q := p.cfg.Questions.PendingForSession(k.User, k.Session); q != nil {
+					questionID = q.RequestID
+				}
+			}
+			if questionID == "" {
+				stopped, err = c.StopChannel(ctx, k, "weixin", in)
+				if err != nil {
+					return err
+				}
+			} else {
+				if q := p.cfg.Questions.PendingForSession(k.User, k.Session); q != nil && q.RequestID == questionID {
+					record, e := p.cfg.Questions.Store.Lookup(ctx, k.User, k.Session, q.RequestID)
+					if e != nil {
+						return e
+					}
+					o := record.Origin
+					if o.Channel == "weixin" && o.Account == in.Account && o.Peer == in.Peer && o.Chat == in.Chat && o.Thread == in.Thread {
+						stopped, err = p.cfg.Questions.CancelQuestion(ctx, k.User, k.Session, q.RequestID)
+						if err != nil {
+							return err
+						}
+					}
+				}
+			}
+		}
+		if !stopped {
+			return p.sendText(ctx, acct, peerUserID, contextToken, "当前没有正在执行的回复。")
+		}
+		return p.sendText(ctx, acct, peerUserID, contextToken, "已停止当前回复。")
+	}
 	stopped := p.stopRun(acct.OwnerUserID)
 	if p.cfg.Questions != nil && p.cfg.Questions.Store != nil {
 		if cur, e := p.currentSession(ctx, acct); e == nil && cur != nil {
@@ -94,11 +136,11 @@ func (p *Plugin) stopCommand(ctx context.Context, acct weixinstate.Account, peer
 }
 
 func (p *Plugin) newSessionCommand(ctx context.Context, acct weixinstate.Account, peerUserID, contextToken string) error {
-	if p.hasActiveRun(acct.OwnerUserID) {
+	if p.cfg.SessionRuns == nil && p.hasActiveRun(acct.OwnerUserID) {
 		return p.sendText(ctx, acct, peerUserID, contextToken, "当前回复仍在执行，请先发送 /stop 或等待完成后再创建新会话。")
 	}
 	current, err := p.currentSession(ctx, acct)
-	if err == nil && current != nil && sessioncatalog.IsEmptyChannel(current) {
+	if err == nil && current != nil && sessioncatalog.IsEmptyChannel(current) && p.cfg.SessionRuns.ReusablePlaceholder(ctx, sessionrun.Key{App: p.cfg.AppName, User: acct.OwnerUserID, Session: current.ID()}) {
 		modelName := p.defaultModelForUser(ctx, acct.OwnerUserID)
 		if err := tukaruntime.SetEmptyChannelModel(ctx, p.cfg.Sessions, current, modelName); err != nil {
 			if errors.Is(err, tukaruntime.ErrSessionBusy) {
@@ -179,7 +221,7 @@ func (p *Plugin) useSessionCommand(ctx context.Context, acct weixinstate.Account
 	if len(args) != 1 {
 		return p.sendText(ctx, acct, peerUserID, contextToken, "用法：/use <序号或 Session ID>")
 	}
-	if p.hasActiveRun(acct.OwnerUserID) {
+	if p.cfg.SessionRuns == nil && p.hasActiveRun(acct.OwnerUserID) {
 		return p.sendText(ctx, acct, peerUserID, contextToken, "当前回复仍在执行，请先发送 /stop 或等待完成后再切换会话。")
 	}
 	target := strings.TrimSpace(args[0])

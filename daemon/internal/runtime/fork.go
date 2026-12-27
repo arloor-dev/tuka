@@ -12,6 +12,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/asynctask"
 	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
 	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
+	"github.com/arloor/tuka/daemon/internal/sessionrun"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool/toolconfirmation"
 )
@@ -98,7 +99,7 @@ func (s *serializedSessionService) ForkSession(ctx context.Context, app, user, p
 			var detached []*session.Event
 			for i := start; i < end; i++ {
 				original := events.At(i)
-				ev := asynctask.ForkEvent(parent, newSessionID, first, original)
+				ev := sessionrun.Detached(asynctask.ForkEvent(parent, newSessionID, first, original))
 				if ev == nil {
 					continue
 				}
@@ -186,7 +187,7 @@ func forkGenericSession(ctx context.Context, sessions session.Service, app, user
 	child := created.Session
 	first := asynctask.FirstInput(events)
 	for i := 0; i < cut; i++ {
-		ev := asynctask.ForkEvent(parent, newSessionID, first, events.At(i))
+		ev := sessionrun.Detached(asynctask.ForkEvent(parent, newSessionID, first, events.At(i)))
 		if ev == nil {
 			continue
 		}
