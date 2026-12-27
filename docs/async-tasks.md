@@ -4,7 +4,9 @@
 
 ## 如何发起
 
-普通交互会话的客户端在服务端声明 `features.asyncTasksV1` 后，在 `run_sse` 请求中带 `asyncTasksV1: true`。未声明能力的调用方仍可使用同步工具，不能新建后台任务。工具声明不随模式或任务存量变化。Plan 模式不允许模型新建后台任务或取消；用户仍可用卡片停止已有任务。精简渠道和独立自动化 API 不启用此机制。
+普通交互会话的客户端在服务端声明 `features.asyncTasksV1` 后，在 `submissions`（[共享队列](session-run-controller.md)）或旧版 `run_sse` 请求中带 `asyncTasksV1: true`。未声明能力的调用方仍可使用同步工具，不能新建后台任务。工具声明不随模式或任务存量变化。Plan 模式不允许模型新建后台任务或取消；用户仍可用卡片停止已有任务。精简渠道和独立自动化 API 不启用此机制。
+
+**编码子代理的默认值不同**：启用后台能力时，`coding_agent` 省略 `background` 即后台执行，显式传 `false` 才同步等待。它可与其他编码任务并行，但共享工作区文件。详见[编码子代理契约](../daemon/internal/codingagent/README.md)。
 
 `shell`、`browser_agent`、`computer_agent` 支持可选布尔参数 `background`：
 
@@ -36,7 +38,7 @@
 - 未能完整内联的流返回 `*_truncated: true`、可用的 `*_tail` 和对应的 `*_path`，整体 `truncated: true`。即使自动注入预算降至零，非空流也会标记截断并保留可用路径。`*_log_truncated` 单独表示磁盘日志本身不完整。
 - 仍在运行时，`await_task` 每流最多返回 1 KiB 尾部，不重复附路径。新回合的活动提醒只带状态、耗时和字节数等元数据；压缩后恢复活动任务时补回可用路径。
 
-两端后台任务列表、横幅与详情页仅展示 `shell` 类型的后台任务（浏览器/桌面操控子代理始终留在原子代理卡片与子代理详情页中实时更新并支持单停）。两端 UI 卡片继续使用同一套 daemon HTTP 接口（前缀 `/api/chat/sessions/{sessionID}`），用户仍可实时展开查看滚动日志或一键单停。Web 同源代理仅转发约定路径和方法；Android 不经过 Android BFF。
+两端后台任务列表、横幅与详情页仅展示 `shell` 类型的后台任务。编码、浏览器和桌面操控进度在对应的子代理卡片中更新。两端使用同一套 `tukad` HTTP 接口（前缀 `/api/chat/sessions/{sessionID}`），支持查看输出或单独停止任务。Android 不经过 Android BFF。
 
 | 方法与相对路径 | 返回 |
 | --- | --- |

@@ -8,9 +8,10 @@ Android 先将附件上传到选中的 Tuka 目标。支持 `sessionRunsV1` 时�
 
 | 目标 | `baseUrl` | 请求如何到达 `tukad` |
 | --- | --- | --- |
-| 自定义 | 手动配置或 `tuka://connect` 导入的目标根地址 | App 使用该目标的凭据直连，不经移动 BFF。 |
+| HTTP(S) 直连 | 手动配置或 `tuka://connect` 导入的目标根地址 | 使用目标的实例凭据直连。 |
+| 公网中继 V2 | 配对得到的 `https://<中继域名>/i/<设备指纹>` | [RelayTransport](../app/src/main/java/com/arloor/tuka/core/agent/RelayTransport.kt) 在 WebSocket 内建立到目标的 TLS 1.3 连接，校验指纹后传输业务请求。 |
 
-例如发送消息时，App 直接访问 `${target.baseUrl}/api/chat/submissions` 或旧接口 `${target.baseUrl}/api/chat/run_sse`。
+两种连接都不经过 [Android BFF](../../android-bff/README.md#android-请求分流)。发送消息使用 `${target.baseUrl}/api/chat/submissions` 或旧接口 `${target.baseUrl}/api/chat/run_sse`，中继传输层会移除外层路由前缀。
 
 实现入口：
 
@@ -112,7 +113,7 @@ Android 先将附件上传到选中的 Tuka 目标。支持 `sessionRunsV1` 时�
 | 长期记忆 | `/api/chat/memories` 及 `/api/chat/memories/files/notes/{name}`；文件名按单个路径段编码。写入和删除提交 `expectedRevision`，发生冲突后重新读取 |
 | 飞书 | 设置页显示绑定状态并支持解绑；桌面实例的配对码在桌面端确认 |
 
-Markdown 渲染（GFM 表格、任务列表、Mermaid）在 `feature/agent/`。三端的执行过程聚合差异见[系统架构](../../docs/architecture.md#5-三端时间线与执行过程渲染差异刻意为之)。
+Markdown 渲染（GFM 表格、任务列表、Mermaid）在 `feature/agent/`。桌面端和 Android 的执行过程聚合差异见[系统架构](../../docs/architecture.md#5-两端时间线与执行过程渲染差异刻意为之)。
 
 ## 对话回滚
 

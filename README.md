@@ -14,7 +14,7 @@
   <img src="https://img.shields.io/badge/Engine-Go%20ADK%20v2-00ADD8?style=flat-square" alt="Go ADK v2">
   <img src="https://img.shields.io/badge/Android-Kotlin%20%2B%20Compose-3DDC84?style=flat-square" alt="Kotlin + Compose">
   <img src="https://img.shields.io/badge/BFF-Rust%20Axum-DEA584?style=flat-square" alt="Rust Axum">
-  <img src="https://img.shields.io/badge/Storage-SQLite%20WAL%20(Zero%20Deps)-2E7D32?style=flat-square" alt="SQLite WAL">
+  <img src="https://img.shields.io/badge/Storage-SQLite%20WAL-2E7D32?style=flat-square" alt="SQLite WAL">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="MIT License"></a>
 </p>
 
@@ -29,11 +29,11 @@
 
 ---
 
-**Tuka**（演进自 `tuke`）是一套以统一的 Go ADK v2 守护进程（`tukad`）为核心的多端 AI Agent Monorepo，覆盖 **原生桌面工作台（Desktop）**、**Android 原生客户端** 与 **Android BFF**：
+**Tuka** 是一套本地优先的多端 AI 工作台。守护进程 `tukad` 在工作区所在的机器上运行，负责调用模型、修改代码、执行命令和操控应用。
 
-- **桌面端（`desktop/` + `daemon/`）**：本地优先、零外部数据库依赖的 Coding Agent，直接在你的本机代码仓库读写代码、执行命令与回归验证，内置**上下文隔离的浏览器操控子代理**与**后台优先的原生桌面操控子代理**，并支持开启远程监听与 `tuka://connect` 二维码配对。
-- **Android 端（`android/`）与 Android BFF（`android-bff/`）**：基于 Kotlin + Jetpack Compose 的纯原生移动端，Tuka 连接目标由用户手动添加或 `tuka://connect` 深链配对后直连本机、局域网或公网中继 `tukad`；同时支持前台保活与断线续传、子代理详情侧滑抽屉与截图浏览、应用内自动更新，以及直连行情数据源的自选股与实时行情看板。
-- **飞书长连接与定时任务**：无需公网域名与 Webhook，通过飞书 WebSocket 长连接与本地/远程定时调度随时随地与 Agent 协作。
+- **桌面端**默认托管本机引擎，也可以为其他机器分别打开工作台窗口。
+- **Android** 可以直连或经公网中继接入同一实例，接着查看进度、管理待发消息或回答 Agent 的提问。账号、自选股和实时行情另走独立链路。
+- **飞书、微信与定时任务**让你不打开工作台也能发起任务、收到结果。引擎需保持运行。
 
 ![Tuka 开发工作台（浅色主题）](docs/images/workbench-light.png)
 
@@ -46,7 +46,8 @@
 - **多项目、多目录工作区**：左侧按 **Project → 开发任务** 导航，单个项目支持多选 1～32 个本地文件夹（首目录为默认 `cwd`），任务创建时固化目录快照，编辑项目不影响历史或运行中任务；支持未读筛选、合并项目、全局搜索（`Ctrl+K` / `⌘K`）、置顶与归档。
 - **富文本与执行过程可视化**：块级增量 GFM Markdown 渲染（原生表格、一键复制的代码高亮块），折叠式「执行过程」完整记录模型 Thinking 思考链、文件搜索/读写、Shell 命令、托管搜索及子代理截图内联预览，实时展示 Token 与缓存命中统计。
 - **右侧上下文与 Git 检视器**：随时查看当前仓库的 **Git 变更与 Diff**、已加载的 **AGENTS.md / TUKA.md 与本地 Skills**，以及 **本轮改动文件**。
-- **排队、实时引导与人机协同**：任务运行期间，`Enter` 默认加入队列依次续发，`Ctrl+Enter`（macOS：`⌘Enter`）立即注入实时引导；遇到关键方案权衡、敏感操作或需要手动登录/过验证码时，通过 `ask_user` 弹出结构化交互面板；支持对话**回滚到此轮**、会话导出与剪贴板图片粘贴。
+- **跨端排队与侧聊**：桌面端与 Android 可查看同一会话的待发消息。运行中按 `Enter` 排到下一轮，`Ctrl+Enter`（macOS：`⌘Enter`）引导当前轮。需要另开思路时可从主聊分出侧聊，两边独立排队。
+- **人机协同**：需要权衡方案或手动登录时，`ask_user` 会弹出结构化交互面板，可从另一端回答。支持对话**回滚到此轮**、会话导出与剪贴板图片粘贴。
 - **远程配对、系统托盘与开机自启**：可在「设置 → 远程访问」开启远程监听并生成 `tuka://connect?...` 二维码，供 Android 端一键接入本机 `tukad`；关闭窗口默认最小化到 Windows / macOS 系统托盘，保持飞书长连接与定时任务持续运行，支持一键开启开机静默自启（`--autostart`）。
 
 ### 2. Kotlin + Compose 原生 Android 客户端与 BFF（`android/` + `android-bff/`）
@@ -56,6 +57,7 @@
 - **自选行情与无感应用更新**：底部四栏导航（人气榜、实时行情、AI 助手、设置）；实时行情内置在客户端直连东方财富/腾讯/新浪公开接口，不经过后端，自选股支持拖拽排序；配套 Rust Axum 实现的 `android-bff` 提供登录鉴权（30 天滑动续期）、自选同步、人气榜以及基于 GitHub Releases 的应用内 APK 自动检查与覆盖安装。
 
 ### 3. 多模型引擎与规则/技能体系（`daemon/`）
+- **编码子代理**：明确要求使用 `coding_agent` 或用 `/coding` 发起时，可将编码工作交给独立子会话。启用后台任务后默认并行执行；多个任务共享工作区文件，分工时应避免同时修改同一文件。
 - **多模型提供商**：支持 **DeepSeek**（文字与图片统一使用 `deepseek-flash`）、**[OpenCode Go](docs/local-development.md#opencode-go)**（默认 `deepseek-v4.1-flash`）、**OpenAI（Responses API）**、**Grok（xAI）** 与 **Google Gemini（Vertex AI / Google AI Studio）**。也可同时保存多套[三方 Responses API 连接](docs/local-development.md#三方-responses-api)，按连接独立选择模型与思考强度，和 DeepSeek、OpenCode Go 共用可排序的联网搜索来源。内置瞬态故障与限流自动指数退避重试、上下文自动压缩、联网搜索及新建任务级模型切换。
 - **工作区规则快照**：首轮加载用户级和项目祖先目录的指导文件与本地 Skill 元数据。后续运行复用快照，检测到绑定目录或上下文压缩标记变化时才重新扫描。修改规则后，可新建会话或让 Agent 按需读取文件。
 - **渐进式本地与内置 Skills**：自动发现用户与工作区下的 `.tuka/skills`、`.agents/skills`、`.codex/skills`（支持符号链接，遵循「项目 > 用户、`.tuka` > `.agents` > `.codex`」覆盖），仅注入名称与描述，按需加载正文与辅助资源。
@@ -70,15 +72,11 @@
 - **后台策略**：macOS 优先 AX，[部分点击和滚动](docs/background-automation.md)可使用 PID 定向事件，最后才临时激活；`--mode background` 禁止激活。Windows 保留 UIA、窗口事件及显式短时激活。
 - **安全护栏**：强制显式指定目标窗口/应用，默认拦截 `1Password`、`Keychain Access`、`System Settings` 等敏感凭证应用，密码字段自动脱敏为 `<redacted>`。
 
-### 6. 飞书长连接、定时任务与本地长期记忆
+### 6. 飞书、微信、定时任务与本地长期记忆
 - **飞书 WebSocket 长连接**：无需公网域名与 Webhook，内网/家庭网络直连；未配对私聊默认拦截，在桌面端输入 **6 位配对码** 确认绑定后，即可通过飞书流式交互卡片与 `/new`、`/sessions`、`/model`、`/memory`、`/stop`、`/menu` 指令远程协作。
-- **本地定时任务**：支持每天、工作日与每周定时触发 Agent 任务，执行记录留存会话并同步推送至已绑定飞书私聊；桌面端与 Android 端均可管理与立即触发。
+- **个人微信**：桌面引擎通过 iLink 长轮询接收消息。绑定到同一用户后，可用 `/sessions` 在微信、飞书和定时任务会话间切换。
+- **本地定时任务**：支持每天、工作日与每周定时触发，每次执行创建独立会话。可向已绑定的飞书私聊和有可用对话上下文的微信推送结果；桌面端与 Android 均可管理与立即触发。
 - **可读可编辑的长期记忆**：默认关闭。启用后，助手可在会话中主动调用 `memory_write` 和 `memory_delete` 维护偏好与项目约定，你也可以在各端手动管理。笔记保存在本地 Markdown 文件中，与已绑定的飞书私聊共享。会话结束后不会自动从历史对话生成笔记。
-
-### 7. 本地 Sidecar 与远程连接架构
-- **引擎零外部数据库依赖**：`tukad` 的会话历史、项目配置、导航状态、飞书绑定与定时任务全部存储在单文件 SQLite（WAL 模式 `tuka.db`）；图片与附件采用 SHA-256 本地内容寻址存储（`tuka-media://<sha256>`），请求大模型时按需编码。
-- **本地 Sidecar 安全托管**：桌面端自动拉起 `tukad`，通过随机空闲 Loopback 端口 + stdin 传入 32 字节随机 Bearer Token 握手，并监听父进程退出优雅回收。
-- **远程连接**：桌面端与 Android 可连接用户自行部署或通过公网中继配对的 `tukad` 实例；默认云端目标与云端 `tuka-agent` 部署已移除。`android-bff/` 继续接入 MySQL 维护账号、自选股与行情数据（`android-bff` 亦支持无 MySQL 的内存模式本地调试）。
 
 ---
 
@@ -94,7 +92,7 @@
 2. 在当前桌面点击标题栏实例名或「设置 → 实例管理」，选择连接方式：
    - **HTTP(S) / Relay**：填写服务地址和 Token，或粘贴 `tuka://connect` 后点「预填」。保留反向代理前缀，例如 `https://host.example.org/workbench`。请先核实地址。非回环 HTTP 会明文传输 Token、设置和会话，建议使用 HTTPS 或 SSH。
    - **SSH**：目标监听可只绑定 `127.0.0.1:18789`。先用系统终端核对主机指纹，配置好免交互的密钥或 Agent。填 SSH Host 别名或 `user@host`，按需填 SSH 端口、远端服务端口和实例 Token。客户端只建立转发，不在目标上执行安装或启动命令。
-3. 测试连接，核对目标后「保存并打开」。Token 可交给 macOS 钥匙串或 Windows 凭据管理器，也可只用一次。点击已打开的实例会激活原窗口。关闭远端窗口不会停止目标任务；同一桌面进程内恢复的排队消息保持暂停。
+3. 测试连接，核对目标后「保存并打开」。Token 可交给 macOS 钥匙串或 Windows 凭据管理器，也可只用一次。点击已打开的实例会激活原窗口。关闭远端窗口不会停止目标任务；已受理的共享队列由目标继续管理。目标引擎重启后，普通待发会暂停，需核对后恢复。
 4. 在远程窗口添加项目时，目录选择器从目标用户主目录开始，也可输入目标上的其他绝对路径。附件上传的是所选文件的内容。保存设置前检查窗口里的实例名；主题、缩放和更新仍属于当前客户端。
 
 只有声明支持重启的桌面托管引擎能在确认后重启，运行中或等待答复时不会强制退出。独立服务和无头容器请在目标机器的服务管理器中操作。旧版目标可能只支持对话和手填路径。连接中断、Token 失效、重启结果未确认时，见[连接与恢复](docs/local-development.md#远程实例联调与恢复)。
@@ -185,28 +183,29 @@
 
 ## 系统架构
 
+**一个 `tukad` 实例就是一个工作台。** 例如手机连到家里的电脑后，修改的是那台电脑的文件。桌面和手机打开同一实例的同一会话，就能看到同一份历史和待发队列。切换实例不会同步仓库或迁移任务。
+
 ```mermaid
 flowchart LR
-    Desktop["Tuka Desktop\n(Rust + GPUI)"] <-->|"Loopback HTTP/SSE\n32B Bearer Token"| LocalDaemon["本机 tukad\n(Sidecar / 可选远程监听)"]
-    ExtAgent["外部 Coding Agent\n(Antigravity / Claude Code / Codex)"] -->|"CLI / MCP"| LocalDaemon
-    Feishu["飞书客户端"] <-->|"WebSocket 长连接\n6 位配对码"| LocalDaemon
-
-    Stock["独立股票站 stock-vite"] --> MySQL[("MySQL\n账号 / 自选股 / 人气榜")]
-
-    Android["Tuka Android\n(Kotlin + Jetpack Compose)"] -->|"/api/mobile/* 登录 / 自选股 / 更新"| BFF["Android BFF\n(Rust Axum)"]
-    Android -->|"实例 Token / 中继配对"| RemoteDaemon["用户配置的 tukad"]
-    Android -.->|"自定义目标直连（如 tuka://connect）"| LocalDaemon
-    Android -->|"客户端直连行情"| Quote["东方财富 / 腾讯 / 新浪"]
-    BFF --> MySQL
-    BFF --> GH["GitHub Releases\n(APK 自动更新)"]
-
-    LocalDaemon <--> Storage[("SQLite WAL\nSHA-256 Media\nMarkdown Memory")]
-    RemoteDaemon <--> RemoteStorage[("SQLite WAL\nSHA-256 Media\nMarkdown Memory")]
-    LocalDaemon -->|"进程内 Runner"| Browser["browser_agent\n→ Browser Bridge / CDP → Edge/Chrome"]
-    LocalDaemon -->|"进程内 Runner"| Computer["computer_agent\n→ win-ctl / mac-ctl → 原生桌面应用"]
+    Desktop["桌面端"] -->|"本机或远程"| D["目标实例 tukad"]
+    IM["飞书 / 微信"] --> D
+    Timer["定时任务"] --> D
+    Android["Android"] -->|"直连或中继"| D
+    D --> Models["模型与联网搜索"]
+    D --> Tools["工作区工具与子代理"]
+    D --> Data[("会话、队列与文件")]
+    Android -->|"账号、股票与更新"| BFF["Android BFF"]
+    Android -->|"实时行情"| Quotes["行情源"]
 ```
 
-更完整的进程模型、多模型桥接栈、本地目录结构与签名机制请参阅 [docs/architecture.md](docs/architecture.md)；生产环境路由与集群拓扑请参阅 [docs/deployment.md](docs/deployment.md)。
+图中箭头表示调用关系。**AI 会话和附件不经过 Android BFF**；公网中继只转发加密流量，不运行 Agent。只用本机工作台无需部署中继、BFF 或 MySQL。
+
+| 想了解什么 | 设计与实现 |
+| :--- | :--- |
+| 客户端怎样连到目标机器？ | [本机托管、直连、SSH 与中继](docs/architecture.md#实例连接) · [Relay V2 配对与授权](relay/README.md) |
+| 两端同时发送，谁决定下一轮？ | [共享队列、侧聊与断线恢复](docs/session-run-controller.md) · [跨端回答与续跑](docs/hitl-question-recovery.md) |
+| 子代理在哪里运行？能否并行？ | [工具与子代理](docs/architecture.md#工具与子代理) · [后台任务](docs/async-tasks.md) · [外部 Agent 复用](#外部-agent-复用) |
+| 哪些数据在本机，哪些经过服务端？ | [实例存储与加密](docs/architecture.md#数据归属与加密) · [Android 请求分流](android-bff/README.md#android-请求分流) · [部署拓扑](docs/deployment.md) |
 
 ---
 
@@ -319,7 +318,7 @@ python scripts/generate-icons.py
 
 ## 外部 Agent 复用
 
-启动 Tuka 后，外部 Coding Agent（Antigravity、Claude Code、Codex 等）可直接复用本机 `tukad` 的浏览器与桌面操控子代理（共享模型配置、持久化会话、串行执行队列与中断机制）：
+启动 Tuka 后，外部 Coding Agent（Antigravity、Claude Code、Codex 等）可直接复用本机 `tukad` 的浏览器与桌面操控子代理（共享模型配置、操控调度与中断机制）：
 
 ### 1. 复用已登录浏览器（CLI & Skill）
 
@@ -368,8 +367,8 @@ Windows 下将 `command` 替换为本机 `tukad.exe` 的绝对路径，或运行
 | [桌面时间线性能](docs/desktop-timeline-performance.md) | 长会话渲染、滚动行为与性能验证 |
 | [后台桌面自动化](docs/background-automation.md) | macOS 后台操作的能力边界、回读与失败处理 |
 | [浏览器与桌面操控自动化指南](docs/automation.md) | `browser_agent`（Browser Bridge 安装、页内接管、证据日志）与 `computer_agent`（三层后台策略、安全护栏、外部 CLI/MCP） |
-| [飞书长连接、定时任务与长期记忆](docs/feishu-and-schedules.md) | 飞书机器人配对与斜杠命令、定时任务调度策略、Markdown 长期记忆格式与崩溃恢复机制 |
-| [系统架构、存储模型与打包签名](docs/architecture.md) | 进程架构、Sidecar 安全握手、多模型弹性重试栈、`<data_dir>` 目录结构、macOS/Windows 打包签名细节 |
+| [飞书、微信、定时任务与长期记忆](docs/feishu-and-schedules.md) | 飞书机器人配对、跨渠道会话切换、定时任务调度与结果推送、Markdown 长期记忆 |
+| [系统架构、存储模型与打包签名](docs/architecture.md) | 实例连接、会话运行、子代理与模型调用、数据目录、平台打包签名和两端时间线 |
 | [独立股票站](https://github.com/arloor/stock-vite) | 人气排行、实时行情、自选股与独立部署 |
 | [Android 端说明](android/README.md) & [Agent 客户端设计](android/docs/android-agent-client.md) | Android 构建、真机调试、签名发版、SSE 断线恢复与附件上传机制 |
 | [Android BFF 接口参考](android-bff/README.md) | `/api/mobile/*` 路由清单、环境变量、鉴权续期与应用更新 |
@@ -382,14 +381,15 @@ Windows 下将 `command` 替换为本机 `tukad.exe` 的绝对路径，或运行
 
 本仓库为不使用 Git Submodule 的统一 Monorepo：
 
-- `daemon/`：Go Google ADK v2 引擎（`tukad`，支持桌面端本地 Sidecar 与无头运行模式，含多模型适配、工具集、`browseragent`、`computeragent`、`usermemory`、`scheduletask`、飞书长连接等）
+- `daemon/`：Go Google ADK v2 引擎（`tukad`，支持桌面端本地 Sidecar 与无头运行模式，含会话调度、模型适配、工具与子代理、长期记忆、渠道与定时任务）
+- `relay/`：可选的 Go 公网中继（`tuka-relay`，转发客户端与目标引擎之间的加密流量）
 - `desktop/`：Rust GPUI + `gpui-component` 跨平台原生桌面应用（`tuka`）
 - `android/`：Kotlin + Jetpack Compose 原生 Android 客户端（`tuka-android`）
 - `android-bff/`：Rust Axum Android 移动端 BFF（`android-bff`，提供登录、自选股、人气榜、版本更新等接口）
 - `computer-use/`：跨平台原生桌面操控引擎（`windows/` Rust `win-ctl`、`macos/` Swift `mac-ctl`，支持独立 CLI / Skill / MCP Server）
 - `browser-use/`：面向外部 Agent 的 Tuka 浏览器操控 Skill（`SKILL.md`）
 - `builtin-skills/`：内置技能（`agent-browser`、`computer-use`）
-- `deploy/`：股票站/Android BFF 编排模板（`deploy/stack/`）
+- `deploy/`：独立股票站、Android BFF 与公网中继的编排模板（`deploy/stack/`）
 - `docs/`：专题文档与实机界面截图（`docs/images/`）
 - `scripts/`：开发启动脚本、全平台品牌图标生成脚本（`generate-icons.py`）与 Windows / macOS 自包含打包脚本
 

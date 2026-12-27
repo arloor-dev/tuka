@@ -1,6 +1,6 @@
 # android-bff
 
-Android App 的 BFF 后端（原 `stock-mobile-api`）。登录、自选股、人气榜和应用更新走本服务。Android 的 Tuka AI 目标由 App 直连 `tukad`。
+Android App 的 BFF 后端（原 `stock-mobile-api`）。登录、自选股、人气榜和应用更新走本服务。AI 会话和实时行情均不经过 BFF。
 
 公网地址是 `https://tuka.arloor.com/mobile-api`（`ttl.arloor.com` 上的反代把 `/mobile-api/` 剥掉后再打到同机 Docker Compose 中本服务的根路径）。
 
@@ -78,17 +78,19 @@ cargo clippy --all-targets --all-features -- -D warnings
 | GET | `/api/mobile/app-release` | 查询：`currentVersion`、`currentVersionCode`。有更新时 `data.hasUpdate` |
 | GET | `/api/mobile/app-release-apk` | 查询：`tag=`。返回 APK 二进制 |
 
-没有 `/api/mobile/realtime`。实时行情由 Android / Web 直连东方财富、新浪、腾讯。
+## Android 请求分流
 
-## 当前客户端与 Web 的职责切分
+```mermaid
+flowchart LR
+    App["Android"] -->|"会话、附件、运行事件"| D["目标 tukad"]
+    App -->|"/api/mobile/*"| BFF["android-bff"]
+    App -->|"实时行情"| Quotes["东方财富 / 腾讯 / 新浪"]
+    BFF -->|"账号、自选股、人气榜"| DB[("MySQL")]
+    BFF -->|"版本与 APK"| GH["GitHub Releases"]
+```
 
-| 能力 | Android | Web |
-| --- | --- | --- |
-| 登录 / 自选股 / 人气榜 | 本服务 `/api/mobile/*` | Web 服务端访问 MySQL |
-| AI 会话 / 流式 / 恢复 | 直连目标或使用中继 V2 | 直连或经 Web 同源代理访问 `tukad` |
-| 自定义技能管理 | 列表、详情未接入远端 | 设置页未挂载技能管理 |
-| 飞书绑定 | 设置页查看状态、解绑 | 设置页查看状态、解绑 |
-| 定时任务 | 可管理及立即执行 | 可管理及立即执行 |
-| 公开分享 | 当前 `tukad` 未声明分享能力 | 按 `features.share` 显示分享或 Markdown 导出，分享地址由目标提供 |
+- **AI**：[Agent 客户端](../android/docs/android-agent-client.md)使用目标凭据直连或经 [Relay V2](../relay/README.md) 连接 `tukad`，包括会话恢复、飞书绑定和定时任务管理。BFF 登录凭据不能代替实例凭据。
+- **移动业务**：[MobileApiService](../android/app/src/main/java/com/arloor/tuka/core/network/MobileApiService.kt) 对应 [Axum 路由](src/api/mobile/mod.rs)。图中是生产存储；未配置 MySQL 时可用内存仓库调试。
+- **实时行情**：[RealtimeQuoteClient](../android/app/src/main/java/com/arloor/tuka/core/realtime/RealtimeQuoteClient.kt) 直接访问行情源，没有 `/api/mobile/realtime`。自选股列表同步与价格刷新是两次独立请求。
 
-事件展示见[三端时间线与执行过程渲染差异](../docs/architecture.md#5-三端时间线与执行过程渲染差异刻意为之)。
+[独立股票站 stock-vite](https://github.com/arloor/stock-vite) 与 BFF 可在同一套 [Compose 编排](../docs/deployment.md)中部署，不承担 AI 会话转发。

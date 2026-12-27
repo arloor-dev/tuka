@@ -2,6 +2,37 @@
 
 **普通输入属于下一轮。** 实时引导、回答当前问题、模型内部续答是三种不同操作，都不由普通待发自动触发。关闭窗口、切换目标、丢失 SSE 终帧都不代表停止。
 
+## 一次普通提交
+
+以手机提交、桌面接着查看为例。两端连接[同一实例](architecture.md#实例连接)，并有权访问同一会话。下图为 `sessionRunsV1` 正常路径，省略能力探测和附件上传。
+
+```mermaid
+sequenceDiagram
+    participant A as Android
+    participant D as tukad API
+    participant Q as 会话控制器
+    participant R as 执行器
+    participant B as 桌面端
+    A->>D: POST /submissions（operationId）
+    D->>Q: 去重并持久化待发
+    Q-->>D: 会话与 itemId
+    D-->>A: 202 已受理
+    Note over D,Q: 队列未暂停且会话空闲时派发
+    D->>Q: 领取队首，分配 runId
+    D->>R: 校验权限与附件，执行本轮
+    Note over Q,R: 用户事件与输入记录在同一事务提交
+    B->>D: GET run-state
+    D-->>B: 当前运行与待发快照
+    B->>D: GET run_events（runId、bootId、cursor）
+    D-->>B: 只读增量，不启动新任务
+    R-->>D: 运行结束，释放资源
+    D->>Q: 结算本次尝试，检查下一项
+```
+
+**受理、写入历史、执行完成是三个时间点。** 收到 `202` 后即可断开；没收到回执时用原 `operationId` 查询。`input_committed` 表示用户输入已写入历史，不表示工具已成功。错过终帧时重新读取运行快照和历史，不重新提交消息。
+
+代码入口：[客户端协议与派发](../daemon/internal/api/session_runs.go) · [输入与事件同事务登记](../daemon/internal/sessionrun/evidence.go) · [重启恢复](../daemon/internal/sessionrun/recovery.go)。
+
 ## 启用与回退
 
 - 从 0.1.50 起，`tukad` 默认启用共享队列。启动前设置 `TUKA_SESSION_RUNS_V1=0` 可关闭；取消设置或设为 `1` 后重启可重新启用。以当前目标 `GET /api/chat/capabilities` 的 `features.sessionRunsV1` 为准；`sideChatsV1` 独立描述侧聊支持。Android 同时具备两项能力才显示新建侧聊入口。仅有客户端升级不会更改旧 daemon 行为。
