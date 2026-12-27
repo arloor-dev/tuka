@@ -79,8 +79,8 @@
 2. 同步调用纯内存运行，**不写任务表、不建 Shell 日志文件**；仅 `background: true` 的后台任务才持久化到 `tuka_async_tasks`。已登记的后台任务按所有者、调用事件和调用 ID 去重；同步阶段不登记，模型新发起的同内容调用也不会被合并。已交还后台任务的终态**不是第二个 FunctionResponse**。
 3. **彻底移除空闲态自动唤醒**：模型结束本轮回复后，后台任务完成只会更新两端 UI 卡片，**不会**在会话空闲时自动拉起新的 LLM 回合。何时 `await_task`、查日志或 `cancel_task` 完全由 LLM 和用户掌控。
 4. **精准的轮间自动注入（`Background tool data`）**：通过 `metadata-async-*` 内部隐藏事件追加在当次请求末尾（不改写旧前缀、不产生用户气泡），仅在以下 3 种时机触发一次，同一用户回合内绝不对仍在运行的任务重复刷屏：
-   - **终态到达（1 次）**：后台任务进入终态且未被 `await_task` 取走时，在下一次主模型请求前自动注入终态结果；模型正常响应后即标记 `ack`。每批 8000 字节的预算仅用于 Shell 输出预览和日志路径。子 Agent 的公开结果正文与截图引用完整投递，不按字节截断，也不占用 Shell 预算。主模型请求仍受模型上下文窗口限制。
-   - **上下文压缩后（1 次）**：压缩标记变化时，为仍在运行或当前轮未过期的任务补注 1 次清单，防止压缩后丢失 `task_id`。
+   - **终态到达**：后台任务进入终态且未被 `await_task` 取走时，在下一次主模型请求前自动注入终态结果；模型正常响应后即标记 `ack`。未确认的投递若被压缩掉，仍按正常终态通知补投。子 Agent 的公开结果正文与截图引用完整投递，不按字节截断，也不占用 Shell 预算。主模型请求仍受模型上下文窗口限制。
+   - **上下文压缩后（每个任务每个压缩点至多 1 次）**：仅在启动回执已不在有效历史中时恢复活动任务及可用日志路径。对于当前用户回合内未过期、已确认的终态任务，若原投递事件（自动通知或 `await_task` 响应）已不可见，仅补 `task_id`、`tool`、`status` 和可选的 `exit_code`，不重放输出、子 Agent 正文或截图。可用 `await_task` 按 ID 再取结果。索引排在新通知和活动提醒之后，合并使用每批 8000 字节中 Shell 预览和日志路径用剩的预算；请求超限重试时缩减预算，未放下的条目留待后续请求。
    - **新用户回合首轮（1 次）**：用户发送新消息时，若上一回合留有仍在运行的后台任务，在首轮补注 1 次活动状态摘要。
 5. SQLite 表 `tuka_async_tasks` 的 `body` 聚合状态、有限结果和终态通知（记录历史落库 `delivery` 与主模型响应确认 `ackEvent` 的事件 ID）。先追加会话事件再更新任务；若两次提交之间崩溃，启动时按历史对账。
 
@@ -107,6 +107,6 @@
 | `TestAsyncDeliveryCrashMatrix`、`TestAsyncCrashRecovery` | 回执/通知/确认落库前后与首 Token 处中断子进程后的重启对账与恢复 |
 | `TestAsyncReceiptInTurnDeliveryAndFork` | 新回执、空闲不自动唤醒、新回合终态内联交付，以及 SQLite 与通用分叉的通知顺序和权限隔离 |
 | `TestAsyncSlowWriterDiagnostics`、`TestAsyncLegacyPreparationIsNotDelivery` | 写连接竞争下的慢锁/慢保存日志与旧版预写字段兼容 |
-| `TestAsyncSessionBoundaries`、`TestAsyncShellCrossTurnAndCompaction` | 归档、回滚、删除、跨客户端单停、子 Agent 证据隔离、新回合活动提醒与压缩后跨轮恢复 |
+| `TestAsyncSessionBoundaries`、`TestAsyncShellCrossTurnAndCompaction`、`TestAsyncCompactionRecovery` | 归档、回滚、删除、跨客户端单停、子 Agent 证据隔离、新回合活动提醒、压缩后按可见性恢复、未确认通知补投与已确认索引预算 |
 | `TestAsyncClientsReconnectAndStop` | 独立 HTTP 连接断开 SSE 后重连，按字节游标补读并单停任务 |
 | `TestAsyncOutputBudgetAndLogCleanup`、`TestAsyncSubagentWaitPayloadIncludesResultAndShots` | 未确认通知优先保留、淘汰时清理日志，以及 `await_task` 直接返回子 Agent 结果与截图引用 |

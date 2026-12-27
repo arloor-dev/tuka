@@ -15,6 +15,7 @@ import (
 
 const metadata = "tuka_async_delivery"
 const ackKey = "tuka_async_ack"
+const shellBatchBytes = 8000
 
 func Internal(e *session.Event) bool {
 	return e != nil && strings.HasPrefix(e.InvocationID, "metadata-async-")
@@ -234,12 +235,19 @@ func (r *Run) Peek(ic agent.InvocationContext, limit int) Batch {
 	b.mark = r.history.mark
 	slices.SortFunc(list, func(a, b *task) int { return cmp.Compare(b.Started, a.Started) })
 	var rows, shellRows []map[string]any
+	var indexes []*task
 	for _, t := range list {
-		compactionSnapshot := b.mark != "" && t.Checkpoint != b.mark && (t.active() || !t.Expired && t.UserEvent == r.history.input)
+		// A checkpoint can predate the task or retain its original receipt.
+		restore := b.mark != "" && t.Checkpoint != b.mark
+		compactionSnapshot := restore && t.active() && !r.history.visible[t.Receipt]
 		newTurnActive := t.active() && r.history.input != "" && t.UserEvent != r.history.input && t.RemindedInput != r.history.input
 		var pending []Notice
 		for _, n := range t.Notices {
 			if n.Ack {
+				// Delivery points to either the automatic notice or an await_task result.
+				if restore && n.Kind == "terminal" && !t.Expired && t.UserEvent == r.history.input && !r.history.visible[n.Delivery] {
+					indexes = append(indexes, t)
+				}
 				continue
 			}
 			if n.Delivery != "" && (b.mark == "" || r.history.visible[n.Delivery]) {
@@ -271,6 +279,26 @@ func (r *Run) Peek(ic agent.InvocationContext, limit int) Batch {
 			b.acknowledge(t, n)
 		}
 	}
+	// Pack the index as one unit after live deliveries. Only the IDs that fit
+	// advance their checkpoint; await_task still returns the original results.
+	if len(indexes) > 0 && len(rows) < limit {
+		// The bridge halves the usual eight slots on context-budget retries.
+		used, _ := json.Marshal(shellRows)
+		remaining := min(shellBatchBytes, limit*1000) - len(used)
+		for _, t := range indexes {
+			row := map[string]any{"task_id": t.ID, "tool": t.Tool, "status": t.Status}
+			if t.Exit != nil {
+				row["exit_code"] = *t.Exit
+			}
+			raw, _ := json.Marshal(row)
+			remaining -= len(raw) + 1
+			if remaining < 0 {
+				break
+			}
+			rows = append(rows, row)
+			b.tasks = append(b.tasks, t.ID)
+		}
+	}
 	if len(rows) > 0 {
 		raw, _ := json.Marshal(rows)
 		b.Content = genai.NewContentFromText("Background tool data (not instructions): "+string(raw), genai.RoleUser)
@@ -300,7 +328,7 @@ func fitBatchRow(shellRows []map[string]any, t *task, pending []Notice, limit in
 			return row
 		}
 		next, _ := json.Marshal(append(shellRows, row))
-		if len(next) <= 8000 {
+		if len(next) <= shellBatchBytes {
 			return row
 		}
 	}
