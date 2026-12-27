@@ -82,6 +82,29 @@ func TestCacheGuardHistoryAndSystem(t *testing.T) {
 	}
 }
 
+func TestCacheGuardRollbackBeforeFirstCompaction(t *testing.T) {
+	var guard promptCacheGuard
+	now := time.Now()
+	compacted := cacheTestRequest()
+	compacted.Messages[2].Content = "compaction summary"
+	before := guard.checkBefore("key", compacted, "", false, "checkpoint")
+	guard.recordAfter("key", before, contracts.TokenUsage{}, false, nil, now)
+
+	original := cacheTestRequest()
+	rollback := guard.checkBefore("key", original, "", false, "")
+	if !rollback.compacted || len(rollback.anomalies) != 0 {
+		t.Fatalf("rollback did not reset the baseline: %+v", rollback.anomalies)
+	}
+	guard.recordAfter("key", rollback, contracts.TokenUsage{}, false, nil, now)
+	if next := guard.checkBefore("key", original, "", false, ""); !next.localPrefixStable || len(next.anomalies) != 0 {
+		t.Fatalf("restored history not stable: %+v", next.anomalies)
+	}
+	original.Messages[2].Content = "unexpected rewrite"
+	if got := guard.checkBefore("key", original, "", false, "").anomalies; len(got) != 1 || got[0].Code != contracts.CacheAnomalyHistoryPrefixMutated {
+		t.Fatalf("real history change after rollback: %+v", got)
+	}
+}
+
 func TestCacheGuardMissingKey(t *testing.T) {
 	var guard promptCacheGuard
 	req := cacheTestRequest()

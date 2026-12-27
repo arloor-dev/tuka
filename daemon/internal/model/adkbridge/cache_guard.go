@@ -178,7 +178,8 @@ func (g *promptCacheGuard) checkBefore(key string, req tukamodel.Request, toolSc
 	check.repeatedRead, check.stallReported = prev.repeatedRead, prev.stallReported
 	check.modelStable = prev.model == req.Model
 	check.toolScopeStable = prev.toolScope == toolScope
-	check.compacted = compacted || (compactionID != "" && compactionID != prev.compactionID)
+	// Rolling back past the first checkpoint restores an empty compaction ID.
+	check.compacted = compacted || compactionID != prev.compactionID
 	if check.compacted || !check.modelStable {
 		return check
 	}
