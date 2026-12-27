@@ -1858,11 +1858,15 @@ func TestResponsesOrderedReplay(t *testing.T) {
 			if got := projected.Messages[0]; got.OpaqueReplay != 1 || got.Content != msg.Content || len(got.ToolCalls) != 2 || len(got.ReplayText) != 0 {
 				t.Fatalf("double-counted replay: %+v", got)
 			}
-			items, err := b.responseInputItems(t.Context(), msg)
+			wire, err := b.toWireRequest(tukamodel.Request{Messages: []tukamodel.Message{
+				msg,
+				{Role: "tool", ToolCallID: "c2", Content: "second"},
+				{Role: "tool", ToolCallID: "c1", Content: "first"},
+			}})
 			if err != nil {
 				t.Fatal(err)
 			}
-			raw, err := json.Marshal(items)
+			raw, err := json.Marshal(wire.Input.OfInputItemList)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1875,15 +1879,18 @@ func TestResponsesOrderedReplay(t *testing.T) {
 			if err := json.Unmarshal(raw, &input); err != nil {
 				t.Fatal(err)
 			}
-			if len(input) != 6 || input[0].Phase != "commentary" || input[0].Content[0].Text != "检查中" ||
+			if len(input) != 8 || input[0].Phase != "commentary" || input[0].Content[0].Text != "检查中" ||
 				input[1].Type != "reasoning" || input[1].EncryptedContent != "cipher" ||
 				input[2].Type != "function_call" || input[2].CallID != "c1" || input[3].Phase != "final_answer" || input[3].Content[0].Text != "完成" ||
-				input[4].Type != "function_call" || input[4].CallID != "c2" || input[5].Content[0].Text != "sources" {
+				input[4].Type != "function_call" || input[4].CallID != "c2" ||
+				input[5].Type != "function_call_output" || input[5].CallID != "c1" ||
+				input[6].Type != "function_call_output" || input[6].CallID != "c2" ||
+				input[7].Type != "message" || input[7].Content[0].Text != "sources" {
 				t.Fatalf("unexpected replay: %s", raw)
 			}
 			// Dropping a call during history normalization must not revive it.
 			msg.ToolCalls = msg.ToolCalls[1:]
-			items, err = b.responseInputItems(t.Context(), msg)
+			items, err := b.responseInputItems(t.Context(), msg)
 			if err != nil {
 				t.Fatal(err)
 			}

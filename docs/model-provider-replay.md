@@ -77,8 +77,8 @@
 - 三方连接与 OpenCode Go 使用 `store=false`，由客户端发送有效历史。主会话和多步子代理开启 `PreserveItems`。思考强度控制本次生成，切换到自动或关闭时仍需保留历史签名。
 - [OpenAI 的无状态回放说明](https://developers.openai.com/api/docs/guides/reasoning)指出，当前官方接口在无状态模式下默认返回加密推理。为兼容仍需显式请求的网关，Tuka 会发送 `include: ["reasoning.encrypted_content"]`。标题等不保存续接项的任务无需请求该字段。
 - 主会话明确选择低、中、高等思考强度时，同时发送 `reasoning.effort` 和 `reasoning.summary: "auto"`。「自动」省略整个 `reasoning` 对象，「关闭」只发 `effort: "none"`。标题、上下文压缩和子代理不主动请求展示摘要。
-- 只有在流开始前收到 HTTP 400 或 422，且错误明确指出不支持 `reasoning.summary` 或 `include` 时，才移除被拒绝的可选参数重试。两项分别协商，每项最多移除一次。保留思考强度、历史、工具和另一个未被拒绝的参数。当前后端实例按模型记住结果，重建实例后重新判断。
-- 思考强度不支持、普通参数错误、鉴权失败、限流或流中断都不能触发这两项降级。无论是否主动请求摘要或密文，都继续处理上游实际返回的内容。
+- 流开始前收到非上下文溢出的 HTTP 400 或 422 时，网关适配器一次性移除已发送的 `reasoning.summary`、`include: ["reasoning.encrypted_content"]` 和 `prompt_cache_key`，保留思考强度、历史和工具。没有这些可选参数就不重试。仅在重试成功后，当前后端实例才按模型记住降级结果。
+- 三方连接收到普通 400 时，不能仅凭用户选择了思考强度就归因于该参数。只有实际发送了强度且上游 `error.param` 指向 `reasoning.effort` 或 `reasoning_effort` 时，才建议改回自动。
 
 ### 思考展示与用量统计
 
@@ -102,6 +102,7 @@
 | 同一推理项先有密文，后有摘要，或顺序相反 | 合并互补字段，保留已有的非空 `encrypted_content`、`summary` 和 `content`。两个不同的非空项 ID 不得合并 |
 | 只有明文或只有密文 | 支持非空 `summary[]`、`content[]` 和单独的 `encrypted_content`。无 ID 的明文项按位置保留，即使两项内容相同 |
 | 正文和调用交错，或并行调用乱序完成 | 按上游输出位置回放，保留消息 `phase`。相同 `call_id` 只执行一次。已完成的调用仍可接收终态补发的签名 |
+| 同轮返回搜索来源和本地工具调用 | 保留原生 `web_search_call` 和正文的位置。Tuka 补充的 `SourceNote` 在整批工具结果排序完成后只发送一次，不插在调用和结果之间，否则方舟可能返回 `400 InvalidParameter`。见 [TestGatewaySearchSourcesAfterToolOutput](../daemon/internal/model/provider/openairesponses/gateway_test.go) |
 | 历史过滤、参数更新 | 回放时按 `call_id` 找到仍存在的 ADK 调用，只附加允许的签名字段。禁止用上游扩展覆盖调用名、参数或结果 |
 | 只有 `reasoning_text.delta`，最终没有可回放的推理项 | 当前适配器不会从展示增量合成推理项或签名。若网关要求回传这类数据，需要先明确其输入契约并补充夹具 |
 
@@ -192,6 +193,6 @@ go test -gcflags="all=-N -l" -count=1 \
 | 首轮成功，工具返回后提示缺少签名 | 比较原始字段路径、`call_id` 和第二轮调用，检查终态是否补发签名 | [TestGatewayParallelSignatures](../daemon/internal/model/provider/openairesponses/gateway_test.go) |
 | 摘要可见但续接丢推理 | 检查有无完整推理项、终态空字段覆盖、`PreserveItems` 和桥接层封装 | [TestGatewayMixedReasoningSnapshots](../daemon/internal/model/provider/openairesponses/gateway_test.go)、[桥接层测试](../daemon/internal/model/adkbridge/bridge_test.go) |
 | 有思考 Token 却没有文字，或摘要显示两次 | 对照上游事件、实时 `thinking` Part 和会话详情，检查同一输出项的摘要索引 | [TestGatewayThinkingDisplay](../daemon/internal/model/provider/openairesponses/gateway_test.go)、[实时与历史验证](../daemon/internal/harness/search_test.go) |
-| 首轮报参数不支持或反复重试 | 核对被拒绝的字段，确认只移除 `reasoning.summary` 或 `include`，保留强度、历史和其他模型的设置 | [TestGatewaySummaryNegotiation 和 TestGatewayEncryptedIncludeNegotiation](../daemon/internal/model/provider/openairesponses/gateway_test.go) |
+| 首轮报参数不支持或反复重试 | 核对被拒绝的字段与可选参数降级日志，确认只重试一次，保留强度、历史和其他模型的设置 | [TestGatewaySummaryNegotiation 和 TestThirdPartyPromptCacheKeyNegotiation](../daemon/internal/model/provider/openairesponses/gateway_test.go) |
 | 正文重复、工具错位、调用被执行两次 | 检查输出顺序、重复的终态事件和 ADK 历史中的实际调用 | [TestOpenCodeGoSearchRoundTrip](../daemon/internal/harness/search_test.go)、[有序回放测试](../daemon/internal/model/provider/openairesponses/backend_test.go) |
 | 主会话正常，浏览器或电脑子代理失败 | 检查子代理的连接、模型、签名保存和每一步工具结果 | [Responses 与原生 Gemini 子代理测试](../daemon/internal/harness/models_test.go) |

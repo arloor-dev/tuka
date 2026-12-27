@@ -579,8 +579,13 @@ func (b *Backend) Stream(ctx context.Context, req tukamodel.Request) (tukamodel.
 					message = "鉴权失败，请检查此连接的密钥和模型权限"
 				case response.StatusCode == http.StatusTooManyRequests || response.StatusCode == http.StatusPaymentRequired:
 					message = "请求受限，请检查此连接的额度和速率限制"
-				case response.StatusCode == http.StatusBadRequest && req.Thinking.Level != "" && req.Thinking.Level != tukamodel.ThinkingAuto:
-					message = "请求参数被拒绝，请尝试将思考强度改回自动"
+				case response.StatusCode == http.StatusBadRequest:
+					message = "请求参数被拒绝，请检查模型与 Responses API 的兼容性"
+					var body struct{ Error struct{ Param string } }
+					if wire.Reasoning.Effort != "" && json.Unmarshal(raw, &body) == nil &&
+						(body.Error.Param == "reasoning.effort" || body.Error.Param == "reasoning_effort") {
+						message = "请求参数被拒绝，请尝试将思考强度改回自动"
+					}
 				}
 			}
 			return nil, &contracts.Error{
@@ -739,9 +744,18 @@ func (b *Backend) toWireRequestContextWithOmit(ctx context.Context, req tukamode
 		patchCallIDs = make(map[string]bool)
 	}
 	var callOrder map[string]int
+	var pendingSourceNote string
 	for index, message := range req.Messages {
 		if len(message.RawItems) > 0 && message.ReplayProvider != b.profile.ID && (b.profile.ThirdParty || tukamodel.IsResponsesConnection(message.ReplayProvider)) {
 			return wire, contracts.E(contracts.ErrInvalidArgument, "无法跨连接回放模型历史", nil)
+		}
+		nextIsTool := index+1 < len(req.Messages) && req.Messages[index+1].Role == "tool"
+		// Ark rejects synthetic messages between calls and their outputs. Defer
+		// only Tuka's source note, preserving the provider's ordered replay.
+		if nextIsTool && message.Role == "assistant" && len(message.ToolCalls) > 0 && message.SourceNote != "" {
+			pendingSourceNote = message.SourceNote
+			message.Content = strings.TrimSuffix(message.Content, message.SourceNote)
+			message.SourceNote = ""
 		}
 		items, err := b.responseInputItems(ctx, message)
 		if err != nil {
@@ -774,7 +788,10 @@ func (b *Backend) toWireRequestContextWithOmit(ctx context.Context, req tukamode
 			}
 		}
 		wire.Input.OfInputItemList = append(wire.Input.OfInputItemList, items...)
-		if callOrder != nil && message.Role == "tool" && (index+1 == len(req.Messages) || req.Messages[index+1].Role != "tool") {
+		if message.Role != "tool" || nextIsTool {
+			continue
+		}
+		if callOrder != nil {
 			input := wire.Input.OfInputItemList
 			first := len(input)
 			for first > 0 && (input[first-1].OfFunctionCallOutput != nil || input[first-1].OfCustomToolCallOutput != nil) {
@@ -785,6 +802,10 @@ func (b *Backend) toWireRequestContextWithOmit(ctx context.Context, req tukamode
 				return callOrder[*results[i].GetCallID()] < callOrder[*results[j].GetCallID()]
 			})
 			callOrder = nil
+		}
+		if pendingSourceNote != "" {
+			wire.Input.OfInputItemList = append(wire.Input.OfInputItemList, assistantMessage(pendingSourceNote, "", ""))
+			pendingSourceNote = ""
 		}
 	}
 	if len(wire.Input.OfInputItemList) == 0 {

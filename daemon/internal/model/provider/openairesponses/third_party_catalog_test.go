@@ -114,7 +114,8 @@ func TestThirdPartyErrorsAndOrigin(t *testing.T) {
 				t.Fatalf("expected detailed upstream error in logs, got %q", logs.String())
 			}
 			var e *contracts.Error
-			if !errors.As(err, &e) || (status == 429 && !e.Retryable) || (status == 400 && (e.Retryable || !strings.Contains(e.Message, "自动"))) {
+			if !errors.As(err, &e) || (status == 429 && !e.Retryable) ||
+				(status == 400 && (e.Retryable || !strings.Contains(e.Message, "请求参数被拒绝") || strings.Contains(e.Message, "思考强度"))) {
 				t.Fatal("wrong retry or recovery advice")
 			}
 			req.Messages = []model.Message{{Role: "assistant", ReplayProvider: "responses-" + strings.Repeat("b", 32), RawItems: json.RawMessage(`[{"type":"reasoning","encrypted_content":"opaque"}]`)}}

@@ -14,6 +14,50 @@ import (
 	"github.com/arloor/tuka/daemon/internal/model"
 )
 
+func TestGatewaySearchSourcesAfterToolOutput(t *testing.T) {
+	p := ThirdPartyResponsesProfile(testConnection)
+	b := Backend{profile: p}
+	const note = "\n\nSearch sources: https://example.org/detail"
+	msg := model.Message{
+		Role: "assistant", ReplayProvider: p.ID, Content: "checking" + note, SourceNote: note,
+		RawItems: json.RawMessage(`[
+			{"type":"reasoning","id":"r","encrypted_content":"cipher","summary":[]},
+			{"type":"web_search_call","id":"ws","status":"completed"},
+			{"type":"message","id":"m","role":"assistant","content":[{"type":"output_text","text":"checking"}]},
+			{"type":"function_call","call_id":"c"}
+		]`),
+		ToolCalls: []model.ToolCall{{ID: "c", Name: "shell", Arguments: json.RawMessage(`{}`)}},
+	}
+	req := model.Request{Messages: []model.Message{
+		msg, {Role: "tool", ToolCallID: "c", Content: "result"}, {Role: "user", Content: "next"},
+	}}
+	wire, err := b.toWireRequest(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(wire.Input.OfInputItemList)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var input []struct {
+		Type, Role string
+		CallID     string `json:"call_id"`
+		Content    []struct{ Text string }
+	}
+	if err := json.Unmarshal(raw, &input); err != nil {
+		t.Fatal(err)
+	}
+	if len(input) != 7 || input[0].Type != "reasoning" || input[1].Type != "web_search_call" ||
+		input[2].Content[0].Text != "checking" || input[3].Type != "function_call" || input[3].CallID != "c" ||
+		input[4].Type != "function_call_output" || input[4].CallID != "c" ||
+		input[5].Role != "assistant" || input[5].Content[0].Text != note || input[6].Role != "user" {
+		t.Fatalf("unexpected search replay: %s", raw)
+	}
+	if req.Messages[0].Content != msg.Content || req.Messages[0].SourceNote != note {
+		t.Fatal("wire conversion modified history")
+	}
+}
+
 func TestGatewayParallelSignatures(t *testing.T) {
 	for _, p := range []ProviderProfile{OpenCodeGoProfile(), ThirdPartyResponsesProfile(testConnection)} {
 		t.Run(p.ID, func(t *testing.T) {
@@ -324,6 +368,9 @@ func TestGatewaySummaryNegotiation(t *testing.T) {
 				if id == "bad-effort" || id == "always" {
 					if err == nil {
 						t.Fatalf("ignored rejection for %s", id)
+					}
+					if p.ThirdParty && strings.Contains(err.Error(), "思考强度") != (id == "bad-effort") {
+						t.Fatalf("misleading rejection for %s: %v", id, err)
 					}
 					continue
 				}
