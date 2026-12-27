@@ -73,7 +73,6 @@ const (
 	maxImagesPerTurn           = 4
 	maxFilesPerTurn            = 4
 	maxAttachmentsTurn         = 4
-	defaultMainTurnMaxLLMCalls = 300
 )
 
 var safeIdentity = regexp.MustCompile(`^[A-Za-z0-9@._:+-]{1,160}$`)
@@ -2784,17 +2783,13 @@ func finalAnswerText(content *genai.Content) string {
 }
 
 func classifyError(err error) ErrorView {
-	return classifyRunError(err, defaultMainTurnMaxLLMCalls)
-}
-
-func classifyRunError(err error, maxCalls int) ErrorView {
 	view := ErrorView{Code: "internal", Message: "Agent 运行失败"}
 	if errors.Is(err, context.DeadlineExceeded) {
 		view.Code, view.Message, view.Retryable = "timeout", "模型响应超时，请稍后重试。", true
 	} else if errors.Is(err, context.Canceled) {
 		view.Code, view.Message = "cancelled", "请求已取消。"
 	} else if isMaxLLMCallsError(err) {
-		view.Code, view.Message = string(contracts.ErrBudgetExceeded), fmt.Sprintf("本轮对话已达到单轮最多 %d 次模型调用上限，请继续发送消息以接着执行。", maxCalls)
+		view.Code, view.Message = string(contracts.ErrBudgetExceeded), "本轮已达到配置的模型调用上限，请继续发送消息以接着执行。"
 	} else if err != nil {
 		code := contracts.CodeOf(err)
 		if code != contracts.ErrInternal {

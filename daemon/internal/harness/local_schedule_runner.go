@@ -130,7 +130,6 @@ func (r *hybridScheduleRunner) RunScheduled(ctx context.Context, occurrenceID, o
 	var finalAnswer, lastAnswer string
 	for event, eventErr := range rt.Runner.Run(runCtx, ownerUserID, sessionID, input, agent.RunConfig{
 		StreamingMode: agent.StreamingModeSSE,
-		MaxLLMCalls:   300,
 	}, runner.WithYieldUserMessage()) {
 		if eventErr != nil {
 			return sessionID, eventErr

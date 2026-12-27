@@ -15,7 +15,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/arloor/tuka/daemon/internal/contracts"
 	"github.com/arloor/tuka/daemon/internal/controlrun"
@@ -199,18 +198,22 @@ func TestResolveBinaryFallsBackToAdjacentDarwinBinary(t *testing.T) {
 }
 
 type scriptedModel struct {
-	mu        sync.Mutex
-	responses []*adkmodel.LLMResponse
-	calls     int
+	hasDeadline bool
+	maxOutput   int32
+	mu          sync.Mutex
+	responses   []*adkmodel.LLMResponse
+	calls       int
 }
 
 func (*scriptedModel) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
 
 func (m *scriptedModel) Name() string { return "scripted-test-model" }
 
-func (m *scriptedModel) GenerateContent(_ context.Context, _ *adkmodel.LLMRequest, _ bool) iter.Seq2[*adkmodel.LLMResponse, error] {
+func (m *scriptedModel) GenerateContent(ctx context.Context, req *adkmodel.LLMRequest, _ bool) iter.Seq2[*adkmodel.LLMResponse, error] {
 	return func(yield func(*adkmodel.LLMResponse, error) bool) {
 		m.mu.Lock()
+		_, m.hasDeadline = ctx.Deadline()
+		m.maxOutput = req.Config.MaxOutputTokens
 		idx := m.calls
 		m.calls++
 		var resp *adkmodel.LLMResponse
@@ -486,13 +489,6 @@ func (m *recordingScriptedModel) GenerateContent(ctx context.Context, req *adkmo
 
 func TestComputerSubagentEphemeralVisionAttachment(t *testing.T) {
 	t.Parallel()
-	if defaultSubagentMaxCalls != 150 {
-		t.Fatalf("defaultSubagentMaxCalls = %d, want 150", defaultSubagentMaxCalls)
-	}
-	if defaultSubagentTimeout != 10*time.Minute {
-		t.Fatalf("defaultSubagentTimeout = %v, want 10m", defaultSubagentTimeout)
-	}
-
 	binDir := t.TempDir()
 	fakeBin := filepath.Join(binDir, "win-ctl.exe")
 	if err := os.WriteFile(fakeBin, []byte("stub"), 0o600); err != nil {

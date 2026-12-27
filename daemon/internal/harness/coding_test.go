@@ -50,15 +50,15 @@ func TestCodingFrozenModelAndCacheRouting(t *testing.T) {
 		t.Fatal(err)
 	}
 	b := stack.CodingSubagentLLM
-	if b == stack.SubagentLLM || b == stack.LLM || b.Role != "coding_subagent" || !b.Thinking.PreserveItems || b.ContextEstimator == stack.LLM.ContextEstimator || stack.CodingSubagentMaxOutputTokens != 65536 {
+	if b == stack.SubagentLLM || b == stack.LLM || b.Role != "coding_subagent" || !b.Thinking.PreserveItems || b.ContextEstimator == stack.LLM.ContextEstimator {
 		t.Fatal("coding stack not independent")
 	}
 	ctx := stack.LLM.WithTurnModel(t.Context(), "selected", tukamodel.ThinkingHigh)
 	ctx = stack.LLM.WithTurnBudget(ctx, adkbridge.TurnBudget{Limits: tukamodel.TokenLimits{Input: 120000, Output: 24000}, WorkerThinking: tukamodel.ThinkingLow})
 	freeze := b.DetachedTurn(ctx)
 	stack.LLM.SetDefaults("different", tukamodel.ThinkingLow)
-	ctx, threshold := b.BindWorker(freeze(t.Context()), stack.CodingSubagentMaxOutputTokens, 0)
-	if b.SummaryLimit(ctx, 0) != 120000 || threshold != b.CompactionThresholdFor(tukamodel.TokenLimits{Input: 120000}) {
+	ctx, threshold := b.BindWorker(freeze(t.Context()), 0)
+	if b.InputLimit(ctx) != 120000 || threshold != b.CompactionThresholdFor(tukamodel.TokenLimits{Input: 120000}) {
 		t.Fatal("lost catalog", threshold)
 	}
 	svc := session.InMemoryService()

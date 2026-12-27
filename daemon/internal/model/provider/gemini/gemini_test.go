@@ -808,6 +808,16 @@ func TestPromptInputCountsTextAndToolCallsWithoutTokenizingSignature(t *testing.
 	}
 }
 
+func TestGenerateConfigOnlyAppliesExplicitOutputLimit(t *testing.T) {
+	b := &Backend{cfg: Config{MaxOutputTokens: DefaultMaxOutputTokens}}
+	for _, n := range []int64{0, 4096} {
+		cfg, err := b.buildGenerateConfig(tukamodel.Request{MaxOutputTokens: n}, "gemini-2.5-flash", nil)
+		if err != nil || int64(cfg.MaxOutputTokens) != n {
+			t.Fatalf("output limit=%d config=%+v err=%v", n, cfg, err)
+		}
+	}
+}
+
 func TestGenerateConfigPassesResponseMIMEType(t *testing.T) {
 	b := &Backend{}
 	for _, tc := range []struct{ input, want string }{{" application/json ", "application/json"}, {" ", ""}} {

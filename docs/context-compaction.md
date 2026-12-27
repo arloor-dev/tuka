@@ -13,8 +13,8 @@
 ADK 会比较选窗前的内存事件和摘要生成后的持久化历史。若覆盖范围内出现未知事件或重叠的压缩记录，摘要会被丢弃，以免后续请求漏掉新消息。即使事件没有正文、时间戳与已有事件相同，不同的 invocation 也会触发这项检查。
 
 - SQLite 中的自动标题和手动重命名只更新 `sessions.state.title`，不推进 `update_time` 或会话活跃时间。自动标题仅在当前标题仍等于初始值时写入。子代理关联保存在子会话中。工作区和记忆快照仍通过当前运行的 Session 追加。
-- 前台和子代理在同一轮、同一代理及分支和隔离范围内最多允许 3 次摘要丢弃，另有 3 次失败额度。任一额度耗尽后本轮停止尝试，下一轮重新计数。没有可压缩窗口不占额度。
-- `context compaction summary generated` 仅表示模型生成了摘要。主代理日志 `context compaction not applied` 中的 `outcome=discarded` 表示摘要被丢弃，`outcome=failed` 表示压缩失败，可按 `session_id`、`invocation_id` 和 `retry_limit_reached` 排查。
+- 主代理和子代理的前台压缩一旦失败或摘要被丢弃，同一次 ADK invocation 的同一代理、分支和隔离域不再自动压缩。下一次 invocation 或手动压缩仍可尝试。没有可压缩窗口不视为失败；压缩成功后输入降回阈值以下，后续仍可再次触发。摘要请求内部的网络重试和限流退避不变。
+- `context compaction summary generated` 仅表示模型生成了摘要。主代理日志 `context compaction not applied` 中的 `outcome=discarded` 表示摘要被丢弃，`outcome=failed` 表示压缩失败，可按 `session_id` 和 `invocation_id` 排查。
 
 ## 2. Cache-Safe Fork 的数据流
 
@@ -129,7 +129,7 @@ const (
 ### 5.2 单一路径发送与输出预算控制
 
 - 基于原生多轮 `Contents` + 末尾 `RoleUser` 压缩指令单次发送。
-- 若后端支持 `SummaryLimit(ctx, 0)`，将摘要 `MaxOutputTokens` 设为 `min(8192, available/8)`（OpenAI OAuth 保持不发 `max_output_tokens`），避免输出预留反向挤占 10% 触发余量。
+- 前台、手动及闲时摘要请求均不设置 `MaxOutputTokens`。仍检查模型输入上限，保留 8 分钟的摘要超时；若服务商返回截断结果，不将其作为完整摘要落盘。
 - 摘要落盘时前置简短交接提示，ADK 回放时自动将其作为前序 `model` 上下文注入，若首轮长工具循环压缩后末尾落在摘要消息上，`Bridge.prepare` 会在请求副本中追加一次 `user` 续写消息。
 
 ---

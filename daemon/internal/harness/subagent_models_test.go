@@ -36,6 +36,7 @@ func TestSubagentModelRoutingAndFallback(t *testing.T) {
 		}
 		var req struct {
 			Model     string
+			MaxOutput *int `json:"max_output_tokens"`
 			Tools     []struct{ Name string }
 			Reasoning struct{ Effort string }
 		}
@@ -51,6 +52,9 @@ func TestSubagentModelRoutingAndFallback(t *testing.T) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		if !main {
 			if child {
+				if req.MaxOutput != nil {
+					t.Errorf("coding agent inherited output limit %d", *req.MaxOutput)
+				}
 				mu.Lock()
 				childRequests = append(childRequests, r.URL.Host+"/"+req.Model+"/"+req.Reasoning.Effort)
 				mu.Unlock()
@@ -60,6 +64,9 @@ data: {"type":"response.completed","response":{"id":"r_child","model":%q,"status
 
 `, req.Model)
 			return
+		}
+		if req.MaxOutput == nil || *req.MaxOutput != 4096 {
+			t.Error("main agent lost its configured output limit")
 		}
 		mu.Lock()
 		mainCalls++

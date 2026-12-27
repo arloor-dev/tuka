@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"iter"
-	"time"
 
 	"github.com/arloor/tuka/daemon/internal/asynctask"
 	"google.golang.org/adk/v2/agent"
@@ -78,15 +77,9 @@ func (c delegatedContext) InvocationID() string { return c.invocation }
 func (c delegatedContext) WithDelta(delta *agent.CommonContextDelta) agent.Context {
 	return delegatedContext{c.Context.WithDelta(delta), c.invocation}
 }
-func (d Delegation) Run(ctx context.Context, timeout time.Duration, dispatch func(agent.Context) (asynctask.Result, error)) (asynctask.Result, error) {
+func (d Delegation) Run(ctx context.Context, dispatch func(agent.Context) (asynctask.Result, error)) (asynctask.Result, error) {
 	if d.bind != nil {
 		ctx = d.bind(ctx)
-	}
-	// Zero keeps caller cancellation without imposing a delegation deadline.
-	if timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, timeout+3*time.Minute)
-		defer cancel()
 	}
 	var out asynctask.Result
 	var runErr error

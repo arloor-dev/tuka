@@ -129,7 +129,7 @@ func TestInlineCompactionDuringMetadataWrites(t *testing.T) {
 				if !slices.ContainsFunc(events, workspace.IsSnapshot) || !slices.ContainsFunc(events, usermemory.IsSnapshot) {
 					return compaction.SummarizeResult{}, fmt.Errorf("missing workspace or memory snapshot")
 				}
-				if mode == "real concurrent message" && summaries == 4 && !slices.ContainsFunc(events, func(ev *session.Event) bool { return ev.InvocationID == "concurrent" }) {
+				if mode == "real concurrent message" && summaries == 2 && !slices.ContainsFunc(events, func(ev *session.Event) bool { return ev.InvocationID == "concurrent" }) {
 					return compaction.SummarizeResult{}, fmt.Errorf("concurrent input missing on retry")
 				}
 				if summaries == 1 {
@@ -188,7 +188,7 @@ func TestInlineCompactionDuringMetadataWrites(t *testing.T) {
 				t.Fatalf("model calls=%d", backend.calls)
 			}
 			if mode == "real concurrent message" {
-				if !sawConcurrent || checkpoints != 0 || summaries != 3 || strings.Count(logs.String(), "outcome=discarded") != 3 || !strings.Contains(logs.String(), "retry_limit_reached=true") {
+				if !sawConcurrent || checkpoints != 0 || summaries != 1 || strings.Count(logs.String(), "outcome=discarded") != 1 {
 					t.Fatalf("concurrent=%v checkpoints=%d attempts=%d logs=%s", sawConcurrent, checkpoints, summaries, logs.String())
 				}
 				for _, err := range run.Run(ctx, "owner", "chat", genai.NewContentFromText("continue", genai.RoleUser), agent.RunConfig{}) {
@@ -196,7 +196,7 @@ func TestInlineCompactionDuringMetadataWrites(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				if summaries != 4 {
+				if summaries != 2 {
 					t.Fatalf("next invocation did not retry: %d", summaries)
 				}
 			} else {

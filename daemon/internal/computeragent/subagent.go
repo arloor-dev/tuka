@@ -41,12 +41,9 @@ const (
 	ToolName     = "computer_agent"
 	SubagentName = "tuka_computer_subagent"
 
-	defaultSubagentTimeout   = 10 * time.Minute
-	defaultSubagentMaxCalls  = 150
-	defaultSubagentMaxTokens = int32(8192)
-	finalizeSummaryTimeout   = 30 * time.Second
-	maxRecentStepRecords     = 30
-	maxTaskRunes             = 8000
+	finalizeSummaryTimeout = 30 * time.Second
+	maxRecentStepRecords   = 30
+	maxTaskRunes           = 8000
 )
 
 const desktopInstruction = `你是 Tuka 桌面子代理，通过 computer_ctl 操控原生应用（控制器自动选路）。聚焦委派目标，单一动作连续五次无效时换有依据的方法或报告阻塞。
@@ -81,9 +78,7 @@ type ToolConfig struct {
 	InspectImageTool adktool.Tool
 	Images           *subagentvision.ImageBroker
 	Steer            *hitl.SteerBroker
-	MaxOutputTokens  int32
 	MaxLLMCalls      int
-	Timeout          time.Duration
 	RunLogDir        string
 	Logger           *slog.Logger
 }
@@ -135,9 +130,7 @@ type subagentService struct {
 	inspectImageTool adktool.Tool
 	images           *subagentvision.ImageBroker
 	steer            *hitl.SteerBroker
-	maxOutputTokens  int32
 	maxLLMCalls      int
-	timeout          time.Duration
 	runLogDir        string
 	logger           *slog.Logger
 }
@@ -180,7 +173,7 @@ func NewTool(cfg ToolConfig) (adktool.Tool, error) {
 			worker.capture = c
 			worker.onProgress, worker.onScreenshot = events.Progress, events.Screenshot
 			worker.onUsage, worker.onCompaction = events.Usage, events.Compaction
-			return d.Run(bg, worker.timeout, func(child agent.Context) (asynctask.Result, error) {
+			return d.Run(bg, func(child agent.Context) (asynctask.Result, error) {
 				out, err := worker.Run(child, input.ComputerAgentInput)
 				return subagentrun.Export(out, out.Summary, out.StopReason, out.SubagentSessionID, out.Steps, out.Partial, err)
 			})
@@ -206,15 +199,7 @@ func newService(cfg ToolConfig) (*subagentService, error) {
 	if cfg.SessionService == nil {
 		return nil, fmt.Errorf("%s: session service is required", ToolName)
 	}
-	if cfg.MaxOutputTokens <= 0 {
-		cfg.MaxOutputTokens = defaultSubagentMaxTokens
-	}
-	if cfg.MaxLLMCalls <= 0 {
-		cfg.MaxLLMCalls = defaultSubagentMaxCalls
-	}
-	if cfg.Timeout <= 0 {
-		cfg.Timeout = defaultSubagentTimeout
-	}
+
 	if cfg.ModelName == "" {
 		cfg.ModelName = cfg.Model.Name()
 	}
@@ -240,9 +225,7 @@ func newService(cfg ToolConfig) (*subagentService, error) {
 		inspectImageTool: cfg.InspectImageTool,
 		images:           cfg.Images,
 		steer:            cfg.Steer,
-		maxOutputTokens:  cfg.MaxOutputTokens,
 		maxLLMCalls:      cfg.MaxLLMCalls,
-		timeout:          cfg.Timeout,
 		logger:           cfg.Logger,
 		runLogDir:        cfg.RunLogDir,
 	}
@@ -313,9 +296,6 @@ func (s *subagentService) Run(toolCtx agent.Context, input ComputerAgentInput) (
 			finishErr := err
 			if finishErr == nil && output.Partial {
 				finishErr = controlrun.ErrPartial
-				if output.StopReason == "timeout" {
-					finishErr = context.DeadlineExceeded
-				}
 			}
 			lease.Finish(finishErr)
 		}()
@@ -329,7 +309,7 @@ func (s *subagentService) Run(toolCtx agent.Context, input ComputerAgentInput) (
 	if s.capture != nil {
 		s.capture.Started()
 	}
-	runCtx, cancel := context.WithTimeout(toolCtx, s.timeout)
+	runCtx, cancel := context.WithCancel(toolCtx)
 	defer cancel()
 
 	runCtx, span := otel.Tracer("github.com/arloor/tuka/daemon/internal/computeragent").Start(runCtx, "computer_subagent.run")
@@ -391,7 +371,7 @@ func (s *subagentService) Run(toolCtx agent.Context, input ComputerAgentInput) (
 	}
 	modelName := subagentrun.ModelName(runCtx, s.model, s.modelName)
 	output.Model = modelName
-	journal.Record("run_start", map[string]any{"run_id": journal.ID, "user_id": userID, "session_id": parentSessionID, "invocation_id": toolCtx.InvocationID(), "call_id": toolCtx.FunctionCallID(), "task": task, "model": modelName, "platform": s.manager.Platform(), "max_llm_calls": s.maxLLMCalls, "timeout_ms": s.timeout.Milliseconds()})
+	journal.Record("run_start", map[string]any{"run_id": journal.ID, "user_id": userID, "session_id": parentSessionID, "invocation_id": toolCtx.InvocationID(), "call_id": toolCtx.FunctionCallID(), "task": task, "model": modelName, "platform": s.manager.Platform(), "max_llm_calls": s.maxLLMCalls})
 	s.logger.Info("computer run journal started", "session_id", parentSessionID, "run_id", journal.ID, "trace_path", journal.Path)
 	defer func() {
 		if recover() != nil {
@@ -653,15 +633,12 @@ func (s *subagentService) Run(toolCtx agent.Context, input ComputerAgentInput) (
 
 	subModel := &subagentvision.FallbackModel{Inner: &subagentrun.Model{LLM: s.model, Run: journal, Logger: s.logger, Phase: "automation"}, Queue: visionQueue, Images: s.images}
 	subConfig := llmagent.Config{
-		Name:        SubagentName,
-		Description: "Isolated native desktop computer-use subagent using win-ctl / mac-ctl.",
-		Instruction: instruction,
-		Model:       subModel,
-		Tools:       subTools,
-		Mode:        llmagent.ModeChat,
-		GenerateContentConfig: &genai.GenerateContentConfig{
-			MaxOutputTokens: s.maxOutputTokens,
-		},
+		Name:                     SubagentName,
+		Description:              "Isolated native desktop computer-use subagent using win-ctl / mac-ctl.",
+		Instruction:              instruction,
+		Model:                    subModel,
+		Tools:                    subTools,
+		Mode:                     llmagent.ModeChat,
 		BeforeModelCallbacks:     []llmagent.BeforeModelCallback{beforeSubModel},
 		BeforeToolCallbacks:      []llmagent.BeforeToolCallback{journal.BeforeTool},
 		AfterToolCallbacks:       []llmagent.AfterToolCallback{journal.AfterTool},
@@ -690,7 +667,7 @@ func (s *subagentService) Run(toolCtx agent.Context, input ComputerAgentInput) (
 			journal.RecordUsage(usage, nil)
 		},
 	}
-	runCtx = compactionOptions.BindModel(runCtx, s.model, s.maxOutputTokens)
+	runCtx = compactionOptions.BindModel(runCtx, s.model)
 	subRunner, err := subagentrun.NewAutomationRunner(subConfig, subSessions, compactionOptions)
 	if err != nil {
 		return output, err
@@ -733,9 +710,6 @@ func (s *subagentService) Run(toolCtx agent.Context, input ComputerAgentInput) (
 			case isMaxLLMCallsError(runErr):
 				stopReason = "max_llm_calls_exceeded"
 				stopDetail = runErr.Error()
-			case runCtx.Err() != nil:
-				stopReason = "timeout"
-				stopDetail = runCtx.Err().Error()
 			case executedSteps > 0 || lastAssistantText != "":
 				stopReason = "model_error"
 				stopDetail = runErr.Error()
@@ -801,7 +775,7 @@ func (s *subagentService) Run(toolCtx agent.Context, input ComputerAgentInput) (
 	if partial {
 		s.logger.Warn("computer subagent interrupted; handing off partial progress",
 			"reason", stopReason, "detail", stopDetail, "steps", totalSteps)
-		if (stopReason == "max_llm_calls_exceeded" || stopReason == "timeout") && toolCtx.Err() == nil {
+		if stopReason == "max_llm_calls_exceeded" && toolCtx.Err() == nil {
 			summary = s.finalizeInterruptedSummary(context.WithValue(toolCtx, subagentrun.ContextKey{}, journal), subSessions, userID, subSessionID, stopReason, stopDetail, totalSteps)
 		}
 		if summary == "" {
@@ -1157,11 +1131,8 @@ func (s *subagentService) finalizeInterruptedSummary(
 			"1. 已完成的关键操作与已确认结果；\n" +
 			"2. 当前目标应用窗口状态；\n" +
 			"3. 用户要求中尚未完成的事项、阻塞原因；已有结果足以回答时直接说明。不得扩展为排查无关条目，不得建议重复同样的无效操作。",
-		Model: finalizeModel,
-		Mode:  llmagent.ModeChat,
-		GenerateContentConfig: &genai.GenerateContentConfig{
-			MaxOutputTokens: s.maxOutputTokens,
-		},
+		Model:                    finalizeModel,
+		Mode:                     llmagent.ModeChat,
 		DisallowTransferToParent: true,
 		DisallowTransferToPeers:  true,
 	})
@@ -1299,9 +1270,7 @@ func isMaxLLMCallsError(err error) bool {
 func stopReasonLabel(reason string) string {
 	switch reason {
 	case "max_llm_calls_exceeded":
-		return "达到单次 LLM 调用上限"
-	case "timeout":
-		return "子代理执行超时"
+		return "达到配置的模型调用次数上限"
 	case "model_error":
 		return "模型请求异常中断"
 	case "subagent_error":

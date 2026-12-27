@@ -109,7 +109,7 @@ func TestModelSearchResponsesRoundTrip(t *testing.T) {
 	if len(tools) != 1 || tools[0].(map[string]any)["type"] != "web_search" {
 		t.Fatalf("tools = %v", tools)
 	}
-	if request["max_output_tokens"] != float64(8192) {
+	if _, ok := request["max_output_tokens"]; ok {
 		t.Fatalf("output budget = %v", request["max_output_tokens"])
 	}
 	for _, failure := range []string{"failure", "broken", "empty"} {

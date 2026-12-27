@@ -468,7 +468,7 @@ func TestOpenCodeGoWorkerEffortFromCatalog(t *testing.T) {
 			stack.SubagentLLM.ResolveBudget = stack.LLM.ResolveBudget
 			parent := stack.LLM.WithTurnModel(t.Context(), tc.model, tukamodel.ThinkingHigh)
 			parent = stack.LLM.WithTurnBudget(parent, stack.LLM.ResolveBudget(parent, tc.model))
-			ctx, _ := stack.SubagentLLM.BindWorker(parent, 8192, 450000)
+			ctx, _ := stack.SubagentLLM.BindWorker(parent, 450000)
 			if got := subagentrun.ModelName(ctx, stack.SubagentLLM, "startup"); got != tc.model {
 				t.Fatalf("journal model = %q, want %q", got, tc.model)
 			}

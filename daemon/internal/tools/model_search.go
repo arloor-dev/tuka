@@ -95,7 +95,6 @@ func (s *modelSearch) Search(ctx context.Context, input ModelSearchInput) (outpu
 		Contents: []*genai.Content{genai.NewContentFromText(input.Query, genai.RoleUser)},
 		Config: &genai.GenerateContentConfig{
 			SystemInstruction: genai.NewContentFromText(modelSearchInstruction, genai.RoleUser),
-			MaxOutputTokens:   8192,
 		},
 	}
 	output.Sources = tukamodel.SearchSources{}

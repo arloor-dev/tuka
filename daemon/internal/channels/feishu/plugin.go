@@ -57,11 +57,10 @@ const (
 	titleApplyWait          = 5 * time.Second
 	// Image limits mirror the product HTTP API so both channels present the
 	// same attachment contract to the agent.
-	maxImagesPerMessage        = 4
-	maxImageBytes              = 10 << 20
-	maxImageTotalBytes         = 20 << 20
-	maxDeepSeekImageDim        = 8192
-	defaultMainTurnMaxLLMCalls = 300
+	maxImagesPerMessage = 4
+	maxImageBytes       = 10 << 20
+	maxImageTotalBytes  = 20 << 20
+	maxDeepSeekImageDim = 8192
 )
 
 var imagePlaceholderRe = regexp.MustCompile(`!\[[^\]]*\]\(([^)\s]+)\)`)
@@ -1398,7 +1397,7 @@ func (p *Plugin) streamAgent(turn *tukaruntime.ChannelRun, runtime ModelRuntime,
 		ctx = runtime.BindBudget(ctx)
 	}
 	events := runtime.Runner.Run(ctx, userID, sessionID, input, agent.RunConfig{
-		StreamingMode: agent.StreamingModeSSE, MaxLLMCalls: defaultMainTurnMaxLLMCalls,
+		StreamingMode: agent.StreamingModeSSE,
 	}, runOptions...)
 	var parked bool
 	var delivered bool
@@ -2159,7 +2158,7 @@ func userFacingError(err error) string {
 	case errors.Is(err, context.Canceled):
 		return "\n\n请求已取消。"
 	case isMaxLLMCallsError(err):
-		return fmt.Sprintf("\n\n本轮对话已达到单轮最多 %d 次模型调用上限，请继续发送消息以接着执行。", defaultMainTurnMaxLLMCalls)
+		return "\n\n本轮已达到配置的模型调用上限，请继续发送消息以接着执行。"
 	}
 	var contractErr *contracts.Error
 	if errors.As(err, &contractErr) {

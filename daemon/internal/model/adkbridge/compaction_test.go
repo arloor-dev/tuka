@@ -325,7 +325,7 @@ func TestRunnerCompactionUsesOutgoingPromptNotHistoricalUsage(t *testing.T) {
 	}
 }
 
-func TestRunnerCompactionStopsAfterThreeFailuresAndResetsNextTurn(t *testing.T) {
+func TestRunnerCompactionStopsAfterFirstFailureAndResetsNextTurn(t *testing.T) {
 	ctx := t.Context()
 	summarizer := &recordingSummarizer{err: errors.New("fixture summarizer unavailable")}
 	backend := &recordingBackend{}
@@ -336,7 +336,7 @@ func TestRunnerCompactionStopsAfterThreeFailuresAndResetsNextTurn(t *testing.T) 
 		{Type: tukamodel.EventResponseDone, Finish: &tukamodel.Finish{Reason: "stop"}},
 	}
 	// Start above budget with no compactable history. Tool rounds build a window
-	// later in the same invocation, so early skips must not use a retry slot.
+	// later in the same invocation, so early skips must not suppress compaction.
 	var attemptsByRound []int
 	toolEvents := func(round int) []tukamodel.StreamEvent {
 		return []tukamodel.StreamEvent{
@@ -376,11 +376,11 @@ func TestRunnerCompactionStopsAfterThreeFailuresAndResetsNextTurn(t *testing.T) 
 			}
 			answered = answered || ev.Content != nil && len(ev.Content.Parts) == 1 && ev.Content.Parts[0].Text == "answer"
 		}
-		if !answered || summarizer.calls != 3+i {
+		if !answered || summarizer.calls != 1+i {
 			t.Fatalf("turn %d: answered=%v, summary calls=%d, attempts by tool round=%v", i+1, answered, summarizer.calls, attemptsByRound)
 		}
 	}
-	if want := []int{0, 1, 2, 3, 3, 3, 3, 3}; !slices.Equal(attemptsByRound, want) {
+	if want := []int{0, 1, 1, 1, 1, 1, 1, 1}; !slices.Equal(attemptsByRound, want) {
 		t.Fatalf("attempts by tool round = %v, want %v", attemptsByRound, want)
 	}
 }
@@ -550,14 +550,14 @@ func TestWorkerInheritsTurnModelAndIsolatesCompaction(t *testing.T) {
 		{second, "model-b", tukamodel.ThinkingAuto, 500000},
 		{t.Context(), "updated", tukamodel.ThinkingMedium, 128000},
 	} {
-		ctx, threshold := child.BindWorker(tc.ctx, 8192, 450000)
-		if threshold != int(float64(tc.limit)*.9) || child.SummaryLimit(ctx, 8192) != tc.limit {
-			t.Fatalf("%s worker threshold=%d, input=%d", tc.id, threshold, child.SummaryLimit(ctx, 8192))
+		ctx, threshold := child.BindWorker(tc.ctx, 450000)
+		if threshold != int(float64(tc.limit)*.9) || child.InputLimit(ctx) != tc.limit {
+			t.Fatalf("%s worker threshold=%d, input=%d", tc.id, threshold, child.InputLimit(ctx))
 		}
 		if budget := ctx.Value(turnBudgetKey{child}).(*TurnBudget); budget.AcceptSwitch != nil || budget.Rejection != nil || budget.PreviousModel != "" || budget.TextOnly != (tc.id == "model-b") {
 			t.Fatalf("invalid worker snapshot: %+v", budget)
 		}
-		if tc.id != "updated" && summary.SummaryLimit(ctx, 8192) != tc.limit {
+		if tc.id != "updated" && summary.InputLimit(ctx) != tc.limit {
 			t.Fatalf("%s summary lost its budget", tc.id)
 		}
 		for bridge, level := range map[*Bridge]tukamodel.ThinkingLevel{parent: tc.level, summary: tc.level, child: tukamodel.ThinkingLow} {

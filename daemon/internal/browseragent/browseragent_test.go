@@ -1695,13 +1695,6 @@ func TestSubagentLimitsAndProgressHandoff(t *testing.T) {
 		{"long run reaches call limit", "max_llm_calls_exceeded", 24, 24, 25, 24},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if defaultSubagentMaxCalls != 150 {
-				t.Fatalf("defaultSubagentMaxCalls = %d, want 150", defaultSubagentMaxCalls)
-			}
-			if defaultSubagentTimeout != 10*time.Minute {
-				t.Fatalf("defaultSubagentTimeout = %v, want 10m", defaultSubagentTimeout)
-			}
-
 			home := t.TempDir()
 			edgeUserData := filepath.Join(home, "Library", "Application Support", "Microsoft Edge")
 			if err := os.MkdirAll(filepath.Join(edgeUserData, "Default"), 0o700); err != nil {
@@ -1839,6 +1832,8 @@ func TestFormatStepRecordRedactsSensitiveValues(t *testing.T) {
 }
 
 type steeringSubagentModel struct {
+	hasDeadline  bool
+	maxOutput    int32
 	calls        int
 	seenContents []string
 }
@@ -1847,8 +1842,10 @@ func (*steeringSubagentModel) Capabilities() adkmodel.Capabilities { return adkm
 
 func (m *steeringSubagentModel) Name() string { return "steering-subagent-model" }
 
-func (m *steeringSubagentModel) GenerateContent(_ context.Context, req *adkmodel.LLMRequest, _ bool) iter.Seq2[*adkmodel.LLMResponse, error] {
+func (m *steeringSubagentModel) GenerateContent(ctx context.Context, req *adkmodel.LLMRequest, _ bool) iter.Seq2[*adkmodel.LLMResponse, error] {
 	return func(yield func(*adkmodel.LLMResponse, error) bool) {
+		_, m.hasDeadline = ctx.Deadline()
+		m.maxOutput = req.Config.MaxOutputTokens
 		m.calls++
 		var sb strings.Builder
 		for _, c := range req.Contents {
@@ -1979,6 +1976,9 @@ func TestBrowserSubagentReceivesMidRunSteering(t *testing.T) {
 		}
 	}
 
+	if subModel.hasDeadline || subModel.maxOutput != 0 {
+		t.Fatalf("browser worker has a deadline or output limit: %v/%d", subModel.hasDeadline, subModel.maxOutput)
+	}
 	if subModel.calls != 2 {
 		t.Fatalf("expected 2 subagent LLM calls, got %d", subModel.calls)
 	}

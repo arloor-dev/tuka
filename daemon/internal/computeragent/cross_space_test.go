@@ -78,7 +78,7 @@ func TestSubagentReturnsOriginalCrossSpaceFocus(t *testing.T) {
 			if err := os.WriteFile(bin, []byte("stub"), 0600); err != nil {
 				t.Fatal(err)
 			}
-			ctx, cancel := context.WithCancel(context.Background())
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
 			var restored []string
 			actionCount := 0
@@ -167,24 +167,23 @@ func TestSubagentReturnsOriginalCrossSpaceFocus(t *testing.T) {
 				maxCalls = 1
 			}
 			r, err := NewTaskRunner(ToolConfig{Manager: mgr, Model: m,
-				SessionService: session.InMemoryService(), RunLogDir: t.TempDir(), MaxLLMCalls: maxCalls, Timeout: 3 * time.Second})
+				SessionService: session.InMemoryService(), RunLogDir: t.TempDir(), MaxLLMCalls: maxCalls})
 			if err != nil {
 				t.Fatal(err)
 			}
 			out, err := r.Run(ctx, "test", ComputerAgentInput{Task: "Interact across Spaces, then return focus"})
-			if err != nil && name != "cancelled" {
+			interrupted := name == "cancelled" || name == "timeout"
+			if err != nil && !interrupted {
 				t.Fatalf("Run: %v", err)
 			}
-			if name == "cancelled" && err == nil {
+			if interrupted && err == nil {
 				t.Error("expected cancellation")
 			}
-			if name != "cancelled" {
+			if !interrupted {
 				var wantStopReason string
 				switch name {
 				case "partial":
 					wantStopReason = "max_llm_calls_exceeded"
-				case "timeout":
-					wantStopReason = "timeout"
 				case "model_error":
 					wantStopReason = "subagent_error"
 				}

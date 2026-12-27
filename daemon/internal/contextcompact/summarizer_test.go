@@ -42,15 +42,6 @@ func (m *recordingModel) GenerateContent(ctx context.Context, req *model.LLMRequ
 	}
 }
 
-type budgetedModel struct {
-	recordingModel
-	available int64
-}
-
-func (m *budgetedModel) SummaryLimit(_ context.Context, output int64) int64 {
-	return m.available - output
-}
-
 func newTestSummarizer(t *testing.T, cfg Config) *Summarizer {
 	t.Helper()
 	if cfg.Model == nil {
@@ -305,17 +296,14 @@ func TestGeminiSummarizerPreservesToolDataAndThoughtSignatures(t *testing.T) {
 }
 
 func TestSummaryOutputBudgetAndErrors(t *testing.T) {
-	t.Run("caps max output tokens", func(t *testing.T) {
-		llm := &budgetedModel{
-			recordingModel: recordingModel{responses: []*model.LLMResponse{{Content: genai.NewContentFromText("ok", genai.RoleModel)}}},
-			available:      32_000,
-		}
+	t.Run("leaves output tokens unset", func(t *testing.T) {
+		llm := &recordingModel{responses: []*model.LLMResponse{{Content: genai.NewContentFromText("ok", genai.RoleModel)}}}
 		s := newTestSummarizer(t, Config{Model: llm})
 		if _, err := s.SummarizeEvents(t.Context(), []*session.Event{eventWithParts("user", genai.NewPartFromText("hi"))}); err != nil {
 			t.Fatal(err)
 		}
-		if llm.request.Config.MaxOutputTokens != 4000 {
-			t.Fatalf("MaxOutputTokens = %d, want 4000", llm.request.Config.MaxOutputTokens)
+		if llm.request.Config.MaxOutputTokens != 0 {
+			t.Fatalf("MaxOutputTokens = %d, want unset", llm.request.Config.MaxOutputTokens)
 		}
 	})
 

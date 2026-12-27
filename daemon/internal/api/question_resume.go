@@ -326,7 +326,7 @@ func (s *Server) continueQuestion(parent context.Context, old hitl.Record) (retr
 		events = turn.events(ctx, mr.Runner, r.Input(), runner.WithYieldUserMessage())
 	} else {
 		observe, unregister = s.observeExternalRun(r.UserID, r.SessionID, cancel, attempt.ID)
-		events = mr.Runner.Run(ctx, r.UserID, r.SessionID, r.Input(), agent.RunConfig{StreamingMode: agent.StreamingModeSSE, MaxLLMCalls: defaultMainTurnMaxLLMCalls}, runner.WithYieldUserMessage())
+		events = mr.Runner.Run(ctx, r.UserID, r.SessionID, r.Input(), agent.RunConfig{StreamingMode: agent.StreamingModeSSE}, runner.WithYieldUserMessage())
 	}
 	doneObserve = sync.OnceFunc(unregister)
 	defer doneObserve()

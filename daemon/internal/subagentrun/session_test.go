@@ -98,7 +98,10 @@ func TestJournalUsesTailForBookkeeping(t *testing.T) {
 func TestAsyncDetachedDelegation(t *testing.T) {
 	d := Freeze(parentContext{}, nil)
 	called := false
-	_, err := d.Run(t.Context(), time.Second, func(c agent.Context) (asynctask.Result, error) {
+	_, err := d.Run(t.Context(), func(c agent.Context) (asynctask.Result, error) {
+		if _, ok := c.Deadline(); ok {
+			t.Error("delegation imposed a deadline")
+		}
 		called = true
 		lease, stop := context.WithCancel(c)
 		defer stop()

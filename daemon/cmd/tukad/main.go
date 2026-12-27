@@ -91,6 +91,15 @@ func main() {
 	keyStdin := flag.Bool("db-key-stdin", false, "read database credentials after token")
 	flag.Parse()
 
+	// Leave RunConfig.MaxLLMCalls unset so an operator can opt into a limit.
+	// Without this process default, ADK would silently stop after 500 calls.
+	if os.Getenv("ADK_MAX_LLM_CALLS") == "" {
+		if err := os.Setenv("ADK_MAX_LLM_CALLS", "-1"); err != nil {
+			fmt.Fprintln(os.Stderr, "tukad: set ADK_MAX_LLM_CALLS:", err)
+			os.Exit(1)
+		}
+	}
+
 	handshakeOut := reserveHandshakeStdout()
 	resolvedDataDir := firstNonEmpty(dataDir, os.Getenv("TUKA_DATA_DIR"), defaultAppDataDir())
 	logWriter, closeLog := openDaemonLogWriter(resolvedDataDir)

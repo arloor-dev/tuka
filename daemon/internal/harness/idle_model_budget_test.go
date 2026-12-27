@@ -45,7 +45,8 @@ func TestIdleCompactionUsesSwitchedModelAndSharedCatalog(t *testing.T) {
 			_, _ = fmt.Fprint(w, `{"data":[{"id":"gpt-large","context_window":100000},{"id":"gpt-small","context_window":15000}]}`)
 		case "/v1/responses":
 			var req struct {
-				Model string
+				Model     string
+				MaxOutput *int `json:"max_output_tokens"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				t.Error(err)
@@ -57,6 +58,9 @@ func TestIdleCompactionUsesSwitchedModelAndSharedCatalog(t *testing.T) {
 				if chatCalls.Load() == 0 {
 					chatCalls.Add(1)
 				} else {
+					if req.MaxOutput != nil {
+						t.Errorf("idle summary inherited output limit %d", *req.MaxOutput)
+					}
 					summaryCalls.Add(1)
 				}
 			default:

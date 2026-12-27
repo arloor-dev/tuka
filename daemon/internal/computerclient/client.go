@@ -117,7 +117,12 @@ func (c *Client) Do(ctx context.Context, method, path string, input, output any)
 	req.Header.Set("X-Tuka-User-ID", "local")
 	// Loopback traffic must not use the user's outbound proxy. Model traffic
 	// still uses the daemon's normal proxy-aware transport.
-	transport := &http.Transport{DialContext: (&net.Dialer{Timeout: 5 * time.Second}).DialContext, ResponseHeaderTimeout: 12 * time.Minute}
+	transport := &http.Transport{DialContext: (&net.Dialer{Timeout: 5 * time.Second}).DialContext}
+	// Task POSTs send their first headers only after the agent finishes.
+	// Let the caller's context bound that wait, not a transport deadline.
+	if method == http.MethodGet {
+		transport.ResponseHeaderTimeout = 12 * time.Minute
+	}
 	defer transport.CloseIdleConnections()
 	httpClient := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, err := httpClient.Do(req)

@@ -21,10 +21,9 @@ import (
 )
 
 const (
-	ToolName           = "coding_agent"
-	SubagentName       = asynctask.CodingSessionApp
-	defaultMaxLLMCalls = 200
-	instruction        = `你是 Tuka 的独立编码子代理，在绑定的工作区中完成委派的代码实现、修改与验证，并将精炼结果回报主代理。
+	ToolName     = "coding_agent"
+	SubagentName = asynctask.CodingSessionApp
+	instruction  = `你是 Tuka 的独立编码子代理，在绑定的工作区中完成委派的代码实现、修改与验证，并将精炼结果回报主代理。
 
 工作边界：
 - 严格聚焦委派任务与给定路径范围，不顺手做计划外重构或修改无关文件。
@@ -73,27 +72,23 @@ type CodingAgentOutput struct {
 
 type Parent struct{ User, Session, Invocation, Call, Child string }
 type ToolConfig struct {
-	Sessions        session.Service
-	Workspace       workspace.Loader
-	Model           model.LLM
-	Tools           []tool.Tool
-	Compaction      *compaction.Config
-	MaxOutputTokens int32
-	MaxLLMCalls     int
-	RunLogDir       string
-	Steer           *hitl.SteerBroker
-	NewEventStream  func(Parent) func(*session.Event)
-	OnProgress      func(Parent, int, string)
-	OnUsage         func(Parent, subagentrun.UsageSummary)
-	OnCompaction    func(Parent, subagentrun.CompactionSummary)
+	Sessions       session.Service
+	Workspace      workspace.Loader
+	Model          model.LLM
+	Tools          []tool.Tool
+	Compaction     *compaction.Config
+	MaxLLMCalls    int
+	RunLogDir      string
+	Steer          *hitl.SteerBroker
+	NewEventStream func(Parent) func(*session.Event)
+	OnProgress     func(Parent, int, string)
+	OnUsage        func(Parent, subagentrun.UsageSummary)
+	OnCompaction   func(Parent, subagentrun.CompactionSummary)
 }
 
 func NewTool(cfg ToolConfig) (tool.Tool, error) {
 	if cfg.Sessions == nil || cfg.Model == nil {
 		return nil, errors.New("coding_agent requires sessions and model")
-	}
-	if cfg.MaxLLMCalls <= 0 {
-		cfg.MaxLLMCalls = defaultMaxLLMCalls
 	}
 	for _, t := range cfg.Tools {
 		switch t.Name() {
@@ -177,7 +172,7 @@ func (cfg ToolConfig) start(ctx agent.Context, in CodingAgentInput) (map[string]
 		if bg.Err() != nil {
 			return asynctask.Result{}, bg.Err()
 		}
-		return d.Run(bg, 0, func(child agent.Context) (asynctask.Result, error) {
+		return d.Run(bg, func(child agent.Context) (asynctask.Result, error) {
 			dispatched = true
 			out, err := cfg.run(child, parent, journal, c, prompt)
 			res, err := subagentrun.Export(out, out.Summary, out.StopReason, journal.ID, out.Steps, out.Partial, err)

@@ -15,7 +15,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -46,14 +45,13 @@ const (
 	sessionSourceWeixin     = sessioncatalog.SourceWeixin
 	sessionStateWeixinEmpty = "weixinEmpty"
 
-	maxMessageBytes            = 64 << 10
-	maxImagesPerMessage        = 4
-	maxImageBytes              = 10 << 20
-	maxImageTotalBytes         = 20 << 20
-	maxDeepSeekImageDim        = 8192
-	defaultMainTurnMaxLLMCalls = 300
-	titleGenerationMinRunes    = 8
-	titleApplyWait             = 5 * time.Second
+	maxMessageBytes         = 64 << 10
+	maxImagesPerMessage     = 4
+	maxImageBytes           = 10 << 20
+	maxImageTotalBytes      = 20 << 20
+	maxDeepSeekImageDim     = 8192
+	titleGenerationMinRunes = 8
+	titleApplyWait          = 5 * time.Second
 
 	maxOutboundTextChunks = 5
 	maxChunkRunes         = 3500
@@ -1168,7 +1166,6 @@ func (p *Plugin) executeRunner(turn *tukaruntime.ChannelRun, rt ModelRuntime, mo
 
 	events := rt.Runner.Run(ctx, userID, sessionID, input, agent.RunConfig{
 		StreamingMode: agent.StreamingModeSSE,
-		MaxLLMCalls:   defaultMainTurnMaxLLMCalls,
 	}, runOptions...)
 
 	var parked bool
@@ -2147,7 +2144,7 @@ func userFacingError(err error) string {
 		return "请求已取消。"
 	case strings.Contains(strings.ToLower(err.Error()), "max number of llm calls exceeded") ||
 		strings.Contains(strings.ToLower(err.Error()), "max llm calls"):
-		return "本轮对话已达到单轮最多 " + strconv.Itoa(defaultMainTurnMaxLLMCalls) + " 次模型调用上限，请继续发送消息以接着执行。"
+		return "本轮已达到配置的模型调用上限，请继续发送消息以接着执行。"
 	}
 	var contractErr *contracts.Error
 	if errors.As(err, &contractErr) {

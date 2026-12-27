@@ -31,9 +31,10 @@ import (
 // cancelling, rather than inferring execution from a queued progress event.
 type liveControlBackend struct {
 	metadataLoopBackend
-	name     string
-	args     map[string]any
-	observed chan bool
+	name           string
+	args           map[string]any
+	observed       chan bool
+	requestTimeout bool
 }
 
 func (b *liveControlBackend) Stream(ctx context.Context, req pm.Request) (pm.EventStream, error) {
@@ -49,6 +50,9 @@ func (b *liveControlBackend) Stream(ctx context.Context, req pm.Request) (pm.Eve
 			}
 		}
 		b.observed <- ok
+		if b.requestTimeout {
+			return nil, context.DeadlineExceeded
+		}
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}
@@ -82,10 +86,7 @@ func TestAsyncLiveControl(t *testing.T) {
 			child := &liveControlBackend{metadataLoopBackend: metadataLoopBackend{rounds: 1}, observed: make(chan bool, 1)}
 			llm := &adkbridge.Bridge{Backend: child, DefaultModel: "fixture"}
 			args := map[string]any{"task": "Read the isolated fixture title", "background": true}
-			timeout := 45 * time.Second
-			if outcome == "timeout" {
-				timeout = 8 * time.Second
-			}
+			child.requestTimeout = outcome == "timeout"
 			var ctl tool.Tool
 			if name == "browser_agent" {
 				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -105,7 +106,7 @@ func TestAsyncLiveControl(t *testing.T) {
 				args["close_after"] = true
 				child.name = "agent_browser"
 				child.args = map[string]any{"args": []string{"open", srv.URL}}
-				ctl, err = browseragent.NewTool(browseragent.ToolConfig{SessionService: svc.Sessions, Model: llm, Manager: mgr, RunLogDir: t.TempDir(), ControlRuns: controls, Timeout: timeout})
+				ctl, err = browseragent.NewTool(browseragent.ToolConfig{SessionService: svc.Sessions, Model: llm, Manager: mgr, RunLogDir: t.TempDir(), ControlRuns: controls})
 			} else {
 				if runtime.GOOS != "darwin" {
 					t.Skip("native window fixture requires macOS")
@@ -139,7 +140,7 @@ func TestAsyncLiveControl(t *testing.T) {
 				child.name = "computer_ctl"
 				child.args = map[string]any{"args": []string{"snapshot", "--window", wid}}
 				mgr := computeragent.NewManager(computeragent.ManagerConfig{ControlBin: os.Getenv("TUKA_FIXTURE_MAC_CTL")})
-				ctl, err = computeragent.NewTool(computeragent.ToolConfig{SessionService: svc.Sessions, Model: llm, Manager: mgr, RunLogDir: t.TempDir(), ControlRuns: controls, Timeout: timeout})
+				ctl, err = computeragent.NewTool(computeragent.ToolConfig{SessionService: svc.Sessions, Model: llm, Manager: mgr, RunLogDir: t.TempDir(), ControlRuns: controls})
 			}
 			if err != nil {
 				t.Fatal(err)
@@ -188,11 +189,12 @@ func TestAsyncLiveControl(t *testing.T) {
 					t.Fatal(err)
 				}
 			case "timeout":
-				status, reason = "timed_out", "timeout"
+				// A single provider request failed after a successful action.
+				status, reason = "partial", "model_error"
 			}
 			_, err = ar.Wait(ctx, []string{id}, true, 18*time.Second)
 			v = m.Snapshot(o)
-			if err != nil || v[0].Status != status || outcome != "timeout" && child.calls != 2 || reason != "" && v[0].StopReason != reason {
+			if err != nil || v[0].Status != status || child.calls != 2 || reason != "" && v[0].StopReason != reason {
 				t.Fatalf("unexpected cleanup: %v %+v, calls=%d", err, v, child.calls)
 			}
 		})

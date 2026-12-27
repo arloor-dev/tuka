@@ -69,13 +69,13 @@ func (cfg ToolConfig) run(parent agent.Context, p Parent, j *subagentrun.Run, c 
 		compact.Summarizer = subagentrun.WithSummaryUsage(compact.Summarizer, func(usage *genai.GenerateContentResponseUsageMetadata) { j.RecordUsage(usage, nil) })
 	}
 	if b, ok := cfg.Model.(interface {
-		BindWorker(context.Context, int32, int) (context.Context, int)
+		BindWorker(context.Context, int) (context.Context, int)
 	}); ok {
 		threshold := 0
 		if cfg.Compaction != nil {
 			threshold = cfg.Compaction.TokenThreshold
 		}
-		ctx, _ = b.BindWorker(ctx, cfg.MaxOutputTokens, threshold)
+		ctx, _ = b.BindWorker(ctx, threshold)
 	}
 	progress := func(step int, action string) {
 		if c != nil {
@@ -156,7 +156,6 @@ func (cfg ToolConfig) run(parent agent.Context, p Parent, j *subagentrun.Run, c 
 		child, err := llmagent.New(llmagent.Config{
 			Name: SubagentName, Instruction: instruction, Mode: llmagent.ModeChat,
 			Model: &subagentrun.Model{LLM: cfg.Model, Run: j, Phase: phase}, Tools: available,
-			GenerateContentConfig:    &genai.GenerateContentConfig{MaxOutputTokens: cfg.MaxOutputTokens},
 			DisallowTransferToParent: true, DisallowTransferToPeers: true,
 			BeforeModelCallbacks: []llmagent.BeforeModelCallback{cfg.Workspace.BeforeModel, steer},
 			BeforeToolCallbacks:  []llmagent.BeforeToolCallback{cfg.Workspace.BeforeTool, before},

@@ -607,7 +607,7 @@ func TestF4WindowMatchesInvocationAndResolveContents(t *testing.T) {
 	}
 }
 
-func TestF6GatesRetryLimitAndDiscardIsolation(t *testing.T) {
+func TestF6CompactionStopsAfterFailureOrDiscard(t *testing.T) {
 	svc := session.InMemoryService()
 	created, err := svc.Create(t.Context(), &session.CreateRequest{AppName: "app", UserID: "u1", SessionID: "s1"})
 	if err != nil {
@@ -615,7 +615,7 @@ func TestF6GatesRetryLimitAndDiscardIsolation(t *testing.T) {
 	}
 	seedBasicHistory(t, svc, created.Session)
 
-	t.Run("normal failure limit is 3 and does not amplify", func(t *testing.T) {
+	t.Run("failure blocks further attempts until the next invocation", func(t *testing.T) {
 		sum := &stubSummarizer{fn: func(context.Context, []*session.Event) (compaction.SummarizeResult, error) {
 			return compaction.SummarizeResult{}, errors.New("boom")
 		}}
@@ -624,6 +624,7 @@ func TestF6GatesRetryLimitAndDiscardIsolation(t *testing.T) {
 		runWithCompact(t, svc, &compaction.Config{TokenThreshold: 100, Summarizer: sum}, "live", func(ic agent.InvocationContext, r *model.LLMRequest) Result {
 			base := assemblyContents(t, ic)
 			for range 5 {
+				CompactWithHooks(ic, r, 50, 100, Hooks{})
 				cp := &model.LLMRequest{Contents: slices.Clone(base)}
 				results = append(results, CompactWithHooks(ic, cp, 500, 100, Hooks{
 					OnStart: func(int) { starts++ },
@@ -631,21 +632,15 @@ func TestF6GatesRetryLimitAndDiscardIsolation(t *testing.T) {
 			}
 			return results[len(results)-1]
 		})
-		if sum.calls.Load() != 3 || starts != 3 {
-			t.Fatalf("calls=%d starts=%d, want 3/3", sum.calls.Load(), starts)
+		if sum.calls.Load() != 1 || starts != 1 {
+			t.Fatalf("calls=%d starts=%d, want 1/1", sum.calls.Load(), starts)
 		}
-		for i, res := range results[:3] {
-			if res.Compacted || !res.Started || res.Discarded || res.Err == nil {
-				t.Fatalf("attempt %d unexpected: %+v", i+1, res)
-			}
-			wantLimit := i == 2
-			if res.RetryLimitReached != wantLimit {
-				t.Fatalf("attempt %d RetryLimitReached=%v want %v", i+1, res.RetryLimitReached, wantLimit)
-			}
+		if res := results[0]; res.Compacted || !res.Started || res.Discarded || res.Err == nil {
+			t.Fatalf("unexpected failure: %+v", res)
 		}
-		for i, res := range results[3:] {
+		for i, res := range results[1:] {
 			if res != (Result{}) {
-				t.Fatalf("blocked attempt %d should return zero Result, got %+v", i+4, res)
+				t.Fatalf("blocked attempt %d should return zero Result, got %+v", i+2, res)
 			}
 		}
 		// Next turn resets gate.
@@ -654,12 +649,12 @@ func TestF6GatesRetryLimitAndDiscardIsolation(t *testing.T) {
 			cp := &model.LLMRequest{Contents: assemblyContents(t, ic)}
 			return CompactWithHooks(ic, cp, 500, 100, Hooks{})
 		})
-		if !res.Compacted || sum.calls.Load() != 4 {
+		if !res.Compacted || sum.calls.Load() != 2 {
 			t.Fatalf("next turn did not recover: %+v calls=%d", res, sum.calls.Load())
 		}
 	})
 
-	t.Run("discard gate is independent and not cleared by Recovered", func(t *testing.T) {
+	t.Run("discard blocks further attempts even after recovery", func(t *testing.T) {
 		svcD := session.InMemoryService()
 		cD, err := svcD.Create(t.Context(), &session.CreateRequest{AppName: "app", UserID: "u1", SessionID: "s1"})
 		if err != nil {
@@ -682,7 +677,7 @@ func TestF6GatesRetryLimitAndDiscardIsolation(t *testing.T) {
 		runWithCompact(t, svcD, &compaction.Config{TokenThreshold: 100, Summarizer: sum}, "live", func(ic agent.InvocationContext, _ *model.LLMRequest) Result {
 			base := assemblyContents(t, ic)
 			for i := range 5 {
-				// Call below threshold between attempts: Recovered() must clear only the normal gate, not discardGate.
+				// Falling below threshold must not re-arm a discarded summary.
 				low := &model.LLMRequest{Contents: slices.Clone(base)}
 				_ = CompactWithHooks(ic, low, 50, 100, Hooks{})
 				cp := &model.LLMRequest{Contents: append(slices.Clone(base), genai.NewContentFromText(fmt.Sprintf("live-%d", i), genai.RoleUser))}
@@ -690,20 +685,15 @@ func TestF6GatesRetryLimitAndDiscardIsolation(t *testing.T) {
 			}
 			return results[len(results)-1]
 		})
-		if sum.calls.Load() != 3 {
-			t.Fatalf("discarded calls = %d, want 3", sum.calls.Load())
+		if sum.calls.Load() != 1 {
+			t.Fatalf("discarded calls = %d, want 1", sum.calls.Load())
 		}
-		for i, res := range results[:3] {
-			if res.Compacted || !res.Started || !res.Discarded || res.Err != nil {
-				t.Fatalf("discard %d unexpected: %+v", i+1, res)
-			}
-			if res.RetryLimitReached != (i == 2) {
-				t.Fatalf("discard %d RetryLimitReached=%v want %v", i+1, res.RetryLimitReached, i == 2)
-			}
+		if res := results[0]; res.Compacted || !res.Started || !res.Discarded || res.Err != nil {
+			t.Fatalf("unexpected discard: %+v", res)
 		}
-		for i, res := range results[3:] {
+		for i, res := range results[1:] {
 			if res != (Result{}) {
-				t.Fatalf("post-limit discard attempt %d got %+v, want zero", i+4, res)
+				t.Fatalf("post-discard attempt %d got %+v, want zero", i+2, res)
 			}
 		}
 	})

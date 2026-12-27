@@ -67,13 +67,12 @@ type generation struct {
 }
 
 type subagentBinding struct {
-	provider        string
-	modelName       string
-	bridge          *adkbridge.Bridge
-	compaction      *compaction.Config
-	maxOutputTokens int32
-	enablePatch     bool
-	overridden      bool
+	provider    string
+	modelName   string
+	bridge      *adkbridge.Bridge
+	compaction  *compaction.Config
+	enablePatch bool
+	overridden  bool
 }
 
 type runtimeBuilder struct {
@@ -104,11 +103,7 @@ func (b *runtimeBuilder) imageTools(workspaceDir string, bridge *adkbridge.Bridg
 		images.RunDirs = b.screenshots
 		images.ModelName = func(ctx agent.Context, name string) string { return bridge.EffectiveModel(ctx, name) }
 		images.Fits = func(ctx agent.Context, req *adkmodel.LLMRequest) bool {
-			var output int64
-			if req.Config != nil {
-				output = int64(req.Config.MaxOutputTokens)
-			}
-			limit := bridge.SummaryLimit(ctx, output)
+			limit := bridge.InputLimit(ctx)
 			if limit <= 0 {
 				return true
 			}
@@ -351,20 +346,18 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 		defaultBinding := func() subagentBinding {
 			if role == "coding" {
 				return subagentBinding{
-					provider:        hostProvider,
-					modelName:       hostStack.ModelName,
-					bridge:          hostStack.CodingSubagentLLM,
-					compaction:      hostStack.SubagentCompaction,
-					maxOutputTokens: hostStack.CodingSubagentMaxOutputTokens,
-					enablePatch:     hostStack.EnableApplyPatch,
+					provider:    hostProvider,
+					modelName:   hostStack.ModelName,
+					bridge:      hostStack.CodingSubagentLLM,
+					compaction:  hostStack.SubagentCompaction,
+					enablePatch: hostStack.EnableApplyPatch,
 				}
 			}
 			return subagentBinding{
-				provider:        hostProvider,
-				modelName:       hostStack.ModelName,
-				bridge:          hostStack.SubagentLLM,
-				compaction:      hostStack.SubagentCompaction,
-				maxOutputTokens: hostStack.MaxOutputTokens,
+				provider:   hostProvider,
+				modelName:  hostStack.ModelName,
+				bridge:     hostStack.SubagentLLM,
+				compaction: hostStack.SubagentCompaction,
 			}
 		}
 		if spec.Provider == "" {
@@ -379,10 +372,8 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 			return defaultBinding(), nil
 		}
 		base := targetStack.SubagentLLM
-		maxOutput := targetStack.MaxOutputTokens
 		if role == "coding" {
 			base = targetStack.CodingSubagentLLM
-			maxOutput = targetStack.CodingSubagentMaxOutputTokens
 		}
 		effectiveModel, thinking := spec.Resolve(base.Defaults())
 
@@ -438,13 +429,12 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 			overrideBridge.AfterCompaction = agentapp.AfterCompaction(workspaceLoader, services.Sessions, nil)
 		}
 		return subagentBinding{
-			provider:        spec.Provider,
-			modelName:       effectiveModel,
-			bridge:          overrideBridge,
-			compaction:      subCompaction,
-			maxOutputTokens: maxOutput,
-			enablePatch:     targetStack.EnableApplyPatch,
-			overridden:      true,
+			provider:    spec.Provider,
+			modelName:   effectiveModel,
+			bridge:      overrideBridge,
+			compaction:  subCompaction,
+			enablePatch: targetStack.EnableApplyPatch,
+			overridden:  true,
 		}, nil
 	}
 
@@ -726,7 +716,7 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 		}
 		codingTool, codingErr := codingagent.NewTool(codingagent.ToolConfig{
 			Sessions: services.Sessions, Workspace: workspaceLoader, Tools: codingTools, Model: codingBinding.bridge,
-			MaxOutputTokens: codingBinding.maxOutputTokens, Compaction: codingBinding.compaction, Steer: steerBroker,
+			Compaction: codingBinding.compaction, Steer: steerBroker,
 			RunLogDir: filepath.Join(dataDir, "coding-runs"),
 			NewEventStream: func(p codingagent.Parent) func(*session.Event) {
 				project := api.NewLiveEventProjector(mediaStore)

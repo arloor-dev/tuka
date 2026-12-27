@@ -25,7 +25,7 @@ import (
 // ContinuationPrompt is the ADK provider suffix for model-ended histories.
 const ContinuationPrompt = converters.ContinuationPrompt
 
-// Keep in sync with compactionctx.maxFailuresPerInvocation in ADK v2.10.
+// Keep in sync with compactionctx.maxFailuresPerInvocation in ADK v2.11.
 const adkCompactionFailureLimit = 3
 
 // Hooks observes local compaction execution. OnStart fires only after ADK has
@@ -36,14 +36,13 @@ type Hooks struct {
 
 // Result reports the outcome of one local compaction check.
 type Result struct {
-	Compacted         bool
-	Started           bool
-	Discarded         bool
-	RetryLimitReached bool
-	EventCount        int
-	EventID           string
-	SummaryText       string
-	Err               error
+	Compacted   bool
+	Started     bool
+	Discarded   bool
+	EventCount  int
+	EventID     string
+	SummaryText string
+	Err         error
 }
 
 // Prefix carries the caller's static prompt prefix and verbatim history into
@@ -104,8 +103,10 @@ func CompactWithHooks(ctx context.Context, req *model.LLMRequest, budgetUsed, th
 		gate.Recovered()
 		return Result{}
 	}
-	discardGate := rt.GateFor("tuka-discard:"+ic.Agent().Name(), ic.Branch(), ic.IsolationScope())
-	if !gate.AllowAt() || !discardGate.AllowAt() {
+	// Only successful compactions re-arm when the prompt shrinks. A failed or
+	// stale summary must not trigger another paid attempt in this invocation.
+	failureGate := rt.GateFor("tuka-failed:"+ic.Agent().Name(), ic.Branch(), ic.IsolationScope())
+	if !gate.AllowAt() || !failureGate.AllowAt() {
 		return Result{}
 	}
 	var original model.LLMRequest
@@ -161,7 +162,7 @@ func CompactWithHooks(ctx context.Context, req *model.LLMRequest, budgetUsed, th
 	attemptCtx := ic.WithContext(baseCtx)
 	for _, err := range llminternal.CompactionRequestProcessor(attemptCtx, nil, nil) {
 		if err != nil {
-			gate.Failed()
+			failureGate.RecordAt(budgetUsed)
 			if result.Err == nil {
 				result.Err = err
 			}
@@ -169,15 +170,10 @@ func CompactWithHooks(ctx context.Context, req *model.LLMRequest, budgetUsed, th
 		}
 	}
 	if !attempt.AlreadyCompacted() {
-		if !attemptGate.AllowAt() {
-			gate.Failed()
-			result.RetryLimitReached = !gate.AllowAt()
-		} else if result.Started && ctx.Err() == nil {
-			// A permanently stale live handle would otherwise pay for another
-			// summary on every tool round. Keep ADK's real failure budget separate.
-			result.Discarded = true
-			discardGate.Failed()
-			result.RetryLimitReached = !discardGate.AllowAt()
+		failed := !attemptGate.AllowAt()
+		if result.Started || failed {
+			failureGate.RecordAt(budgetUsed)
+			result.Discarded = !failed && result.Err == nil && ctx.Err() == nil
 		}
 		return result
 	}
@@ -186,6 +182,7 @@ func CompactWithHooks(ctx context.Context, req *model.LLMRequest, budgetUsed, th
 	var compacted model.LLMRequest
 	for _, err := range llminternal.ContentsRequestProcessor(ic, &compacted, nil) {
 		if err != nil {
+			failureGate.RecordAt(budgetUsed)
 			if result.Err == nil {
 				result.Err = err
 			}

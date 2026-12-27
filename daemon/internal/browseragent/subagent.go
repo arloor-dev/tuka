@@ -40,12 +40,9 @@ const (
 	ToolName     = "browser_agent"
 	SubagentName = "tuka_browser_subagent"
 
-	defaultSubagentTimeout   = 10 * time.Minute
-	defaultSubagentMaxCalls  = 150
-	defaultSubagentMaxTokens = int32(8192)
-	finalizeSummaryTimeout   = 30 * time.Second
-	maxRecentStepRecords     = 30
-	maxTaskRunes             = 8000
+	finalizeSummaryTimeout = 30 * time.Second
+	maxRecentStepRecords   = 30
+	maxTaskRunes           = 8000
 )
 
 const browserSubagentInstruction = `你是 Tuka 的独立浏览器子代理，通过 agent_browser 操作本地浏览器并将精炼事实回报主代理（中间快照与操作上下文隔离）。
@@ -89,9 +86,7 @@ type ToolConfig struct {
 	InspectImageTool adktool.Tool
 	Images           *subagentvision.ImageBroker
 	Steer            *hitl.SteerBroker
-	MaxOutputTokens  int32
 	MaxLLMCalls      int
-	Timeout          time.Duration
 	// RunLogDir stores durable run journals and screenshots, outside browser
 	// session cleanup. Defaults to <Manager.DataDir>/browser-runs when configured.
 	RunLogDir string
@@ -155,9 +150,7 @@ type subagentService struct {
 	inspectImageTool adktool.Tool
 	images           *subagentvision.ImageBroker
 	steer            *hitl.SteerBroker
-	maxOutputTokens  int32
 	maxLLMCalls      int
-	timeout          time.Duration
 	runLogDir        string
 	logger           *slog.Logger
 }
@@ -200,7 +193,7 @@ func NewTool(cfg ToolConfig) (adktool.Tool, error) {
 			worker.capture = c
 			worker.onProgress, worker.onScreenshot = events.Progress, events.Screenshot
 			worker.onUsage, worker.onCompaction = events.Usage, events.Compaction
-			return d.Run(bg, worker.timeout, func(child agent.Context) (asynctask.Result, error) {
+			return d.Run(bg, func(child agent.Context) (asynctask.Result, error) {
 				out, err := worker.Run(child, input.BrowserAgentInput)
 				result, err := subagentrun.Export(out, out.Summary, out.StopReason, out.SubagentSessionID, out.Steps, out.Partial, err)
 				if out.CleanupError != "" {
@@ -230,15 +223,7 @@ func newService(cfg ToolConfig) (*subagentService, error) {
 	if cfg.SessionService == nil {
 		return nil, fmt.Errorf("%s: session service is required", ToolName)
 	}
-	if cfg.MaxOutputTokens <= 0 {
-		cfg.MaxOutputTokens = defaultSubagentMaxTokens
-	}
-	if cfg.MaxLLMCalls <= 0 {
-		cfg.MaxLLMCalls = defaultSubagentMaxCalls
-	}
-	if cfg.Timeout <= 0 {
-		cfg.Timeout = defaultSubagentTimeout
-	}
+
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
@@ -267,9 +252,7 @@ func newService(cfg ToolConfig) (*subagentService, error) {
 		inspectImageTool: cfg.InspectImageTool,
 		images:           cfg.Images,
 		steer:            cfg.Steer,
-		maxOutputTokens:  cfg.MaxOutputTokens,
 		maxLLMCalls:      cfg.MaxLLMCalls,
-		timeout:          cfg.Timeout,
 		runLogDir:        cfg.RunLogDir,
 		logger:           cfg.Logger,
 	}, nil
@@ -358,9 +341,6 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 			}
 			if finishErr == nil && output.Partial && output.StopReason != "human_takeover" {
 				finishErr = controlrun.ErrPartial
-				if output.StopReason == "timeout" {
-					finishErr = context.DeadlineExceeded
-				}
 			}
 			lease.Finish(finishErr)
 		}()
@@ -374,7 +354,7 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 	if s.capture != nil {
 		s.capture.Started()
 	}
-	runCtx, cancel := context.WithTimeout(toolCtx, s.timeout)
+	runCtx, cancel := context.WithCancel(toolCtx)
 	defer cancel()
 
 	runCtx, span := otel.Tracer("github.com/arloor/tuka/daemon/internal/browseragent").Start(runCtx, "browser_subagent.run")
@@ -543,7 +523,7 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 		"invocation_id": toolCtx.InvocationID(), "call_id": toolCtx.FunctionCallID(),
 		"task": task, "url": startURL, "tab_group": groupSpec.Title,
 		"model": modelName, "browser": sess.Spec.Kind, "profile": sess.Spec.ProfileDir,
-		"mode": sess.Mode, "max_llm_calls": s.maxLLMCalls, "timeout_ms": s.timeout.Milliseconds(),
+		"mode": sess.Mode, "max_llm_calls": s.maxLLMCalls,
 	})
 	s.logger.Info("browser run journal started", "session_id", parentSessionID, "run_id", journal.ID, "trace_path", journal.Path)
 	defer func() {
@@ -794,15 +774,12 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 
 	subModel := &subagentvision.FallbackModel{Inner: &subagentrun.Model{LLM: s.model, Run: journal, Logger: s.logger, Phase: "automation"}, Queue: visionQueue, Images: s.images}
 	subConfig := llmagent.Config{
-		Name:        SubagentName,
-		Description: "Isolated browser automation subagent using agent-browser.",
-		Instruction: browserSubagentInstruction,
-		Model:       subModel,
-		Tools:       subTools,
-		Mode:        llmagent.ModeChat,
-		GenerateContentConfig: &genai.GenerateContentConfig{
-			MaxOutputTokens: s.maxOutputTokens,
-		},
+		Name:                     SubagentName,
+		Description:              "Isolated browser automation subagent using agent-browser.",
+		Instruction:              browserSubagentInstruction,
+		Model:                    subModel,
+		Tools:                    subTools,
+		Mode:                     llmagent.ModeChat,
 		BeforeModelCallbacks:     []llmagent.BeforeModelCallback{beforeSubModel},
 		BeforeToolCallbacks:      []llmagent.BeforeToolCallback{journal.BeforeTool},
 		AfterToolCallbacks:       []llmagent.AfterToolCallback{journal.AfterTool},
@@ -831,7 +808,7 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 			journal.RecordUsage(usage, nil)
 		},
 	}
-	runCtx = compactionOptions.BindModel(runCtx, s.model, s.maxOutputTokens)
+	runCtx = compactionOptions.BindModel(runCtx, s.model)
 	subRunner, err := subagentrun.NewAutomationRunner(subConfig, subSessions, compactionOptions)
 	if err != nil {
 		return output, err
@@ -875,9 +852,6 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 			case isMaxLLMCallsError(runErr):
 				stopReason = "max_llm_calls_exceeded"
 				stopDetail = runErr.Error()
-			case runCtx.Err() != nil:
-				stopReason = "timeout"
-				stopDetail = runCtx.Err().Error()
 			case executedSteps > 0 || lastAssistantText != "":
 				stopReason = "model_error"
 				stopDetail = runErr.Error()
@@ -931,11 +905,7 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 
 	var currentURL, pageTitle string
 	if !steerInterrupted {
-		probeBaseCtx := runCtx
-		if probeBaseCtx.Err() != nil && toolCtx.Err() == nil {
-			probeBaseCtx = context.WithValue(toolCtx, subagentrun.ContextKey{}, journal)
-		}
-		currentURL, pageTitle = s.probePageMeta(probeBaseCtx, sess, abBin)
+		currentURL, pageTitle = s.probePageMeta(runCtx, sess, abBin)
 	}
 
 	stepMu.Lock()
@@ -952,7 +922,7 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 	if partial {
 		s.logger.Warn("browser subagent interrupted; handing off partial progress",
 			"reason", stopReason, "detail", stopDetail, "steps", totalSteps, "url", currentURL)
-		if (stopReason == "max_llm_calls_exceeded" || stopReason == "timeout") && toolCtx.Err() == nil {
+		if stopReason == "max_llm_calls_exceeded" && toolCtx.Err() == nil {
 			journal.Record("summary_start", map[string]any{"reason": stopReason})
 			summary = s.finalizeInterruptedSummary(context.WithValue(toolCtx, subagentrun.ContextKey{}, journal), subSessions, userID, subSessionID, stopReason, stopDetail, totalSteps, currentURL, pageTitle)
 			journal.Record("summary_end", map[string]any{"returned_summary": summary != ""})
@@ -1358,11 +1328,8 @@ func (s *subagentService) finalizeInterruptedSummary(
 			"1. 已完成的关键操作与已确认创建的资源/数据；\n" +
 			"2. 当前停留的页面状态与进度位置；\n" +
 			"3. 用户要求中尚未完成的事项、阻塞原因；已有结果足以回答时直接说明。不得扩展为排查无关条目，不得建议重复同样的无效操作。",
-		Model: finalizeModel,
-		Mode:  llmagent.ModeChat,
-		GenerateContentConfig: &genai.GenerateContentConfig{
-			MaxOutputTokens: s.maxOutputTokens,
-		},
+		Model:                    finalizeModel,
+		Mode:                     llmagent.ModeChat,
 		DisallowTransferToParent: true,
 		DisallowTransferToPeers:  true,
 	})
@@ -1508,9 +1475,7 @@ func isMaxLLMCallsError(err error) bool {
 func stopReasonLabel(reason string) string {
 	switch reason {
 	case "max_llm_calls_exceeded":
-		return "达到单次 LLM 调用上限"
-	case "timeout":
-		return "子代理执行超时"
+		return "达到配置的模型调用次数上限"
 	case "model_error":
 		return "模型请求异常中断"
 	case "subagent_error":

@@ -72,15 +72,6 @@ func (s *Summarizer) SummarizeEvents(ctx context.Context, events []*session.Even
 			},
 		}
 	}
-	if estimator, ok := s.model.(interface {
-		SummaryLimit(context.Context, int64) int64
-	}); ok {
-		if available := estimator.SummaryLimit(ctx, 0); available > 0 {
-			if output := min(int64(8192), available/8); output > 0 {
-				cfg.MaxOutputTokens = int32(output)
-			}
-		}
-	}
 
 	request := &model.LLMRequest{
 		Model:    s.model.Name(),

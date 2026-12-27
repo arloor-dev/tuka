@@ -155,7 +155,7 @@ func TestAutomationCompaction(t *testing.T) {
 			bridge := &adkbridge.Bridge{DefaultModel: "automation-test", CompactionRatio: 0.8, ResolveBudget: func(context.Context, string) adkbridge.TurnBudget {
 				return adkbridge.TurnBudget{Limits: tukamodel.TokenLimits{Context: 150}}
 			}}
-			ctx = opts.BindModel(ctx, bridge, 25)
+			ctx = opts.BindModel(ctx, bridge)
 			if base.TokenThreshold != 90000 || opts.Config.TokenThreshold != 120 {
 				t.Fatal("runner threshold not isolated")
 			}

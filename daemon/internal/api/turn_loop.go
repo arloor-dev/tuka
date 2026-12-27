@@ -100,7 +100,7 @@ func (t *desktopTurn) events(ctx context.Context, rr *runner.Runner, input *gena
 	return func(yield func(*session.Event, error) bool) {
 		s, user, sid := t.server, t.userID, t.sessionID
 		ctx = hitl.WithQuestionReservation(ctx, t.reserveQuestion)
-		cfg := agent.RunConfig{StreamingMode: agent.StreamingModeSSE, MaxLLMCalls: defaultMainTurnMaxLLMCalls}
+		cfg := agent.RunConfig{StreamingMode: agent.StreamingModeSSE}
 		for {
 			// A confirmation is a protocol message, never a Plan command or
 			// part of a retry. Steers stay queued until the answer is durable.

@@ -322,7 +322,7 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 					b.Logger.WarnContext(ctx, "context compaction not applied",
 						"session_id", ic.Session().ID(), "invocation_id", ic.InvocationID(),
 						"outcome", outcome, "events", compactResult.EventCount,
-						"retry_limit_reached", compactResult.RetryLimitReached, "error", compactResult.Err)
+						"error", compactResult.Err)
 				}
 			}
 		}
@@ -1300,7 +1300,7 @@ func (b *Bridge) BindDefault(ctx context.Context) context.Context {
 
 // BindWorker freezes the turn selection for a run, including standalone
 // workers started without a parent turn. Compaction uses the main summary bridge.
-func (b *Bridge) BindWorker(ctx context.Context, output int32, fallback int) (context.Context, int) {
+func (b *Bridge) BindWorker(ctx context.Context, fallback int) (context.Context, int) {
 	choice, _ := ctx.Value(turnModelKey{b}).(turnModel)
 	if choice.id == "" {
 		id, thinking := b.Defaults()
@@ -1316,14 +1316,14 @@ func (b *Bridge) BindWorker(ctx context.Context, output int32, fallback int) (co
 		budget = &resolved
 		ctx = b.WithTurnBudget(ctx, resolved)
 	}
-	effective := b.resolve(budget.Limits, int64(output), fallback)
+	effective := b.resolve(budget.Limits, 0, fallback)
 	if b.Logger != nil {
 		b.Logger.InfoContext(ctx, "worker_budget_resolved", "model", choice.id, "source", budget.Limits.Source, "input_limit", effective.MaxInput, "compaction_threshold", effective.Threshold)
 	}
 	return ctx, effective.Threshold
 }
 
-func (b *Bridge) SummaryLimit(ctx context.Context, _ int64) int64 {
+func (b *Bridge) InputLimit(ctx context.Context) int64 {
 	if budget, _ := ctx.Value(turnBudgetKey{b}).(*TurnBudget); budget != nil && budget.Limits.HasInputBudget() {
 		return b.inputBudget(budget.Limits)
 	}

@@ -27,23 +27,22 @@ import (
 )
 
 type configuredModelStack struct {
-	mainImages                    *subagentvision.ImageBroker
-	EnableApplyPatch              bool
-	ModelName                     string
-	BaseURL                       string
-	APIKey                        string
-	LLM                           *adkbridge.Bridge
-	CompactionLLM                 adkmodel.LLM
-	AuxiliaryLLM                  adkmodel.LLM
-	SearchLLM                     adkmodel.LLM
-	SubagentLLM                   *adkbridge.Bridge
-	CodingSubagentLLM             *adkbridge.Bridge
-	CodingSubagentMaxOutputTokens int32
-	WebSearchModel                string
-	DeepSeekNativeSearch          bool
-	MaxOutputTokens               int32
-	Compaction                    *compaction.Config
-	SubagentCompaction            *compaction.Config
+	mainImages           *subagentvision.ImageBroker
+	EnableApplyPatch     bool
+	ModelName            string
+	BaseURL              string
+	APIKey               string
+	LLM                  *adkbridge.Bridge
+	CompactionLLM        adkmodel.LLM
+	AuxiliaryLLM         adkmodel.LLM
+	SearchLLM            adkmodel.LLM
+	SubagentLLM          *adkbridge.Bridge
+	CodingSubagentLLM    *adkbridge.Bridge
+	WebSearchModel       string
+	DeepSeekNativeSearch bool
+	MaxOutputTokens      int32
+	Compaction           *compaction.Config
+	SubagentCompaction   *compaction.Config
 }
 
 func buildModelStack(
@@ -317,8 +316,8 @@ func buildModelStack(
 		EnableApplyPatch: modelCfg.Provider == ProviderOpenAI && modelCfg.OpenAIOAuth,
 		ModelName:        modelName, BaseURL: serverAddress, APIKey: modelCfg.APIKey,
 		LLM: mainLLM, AuxiliaryLLM: auxiliaryLLM,
-		CodingSubagentLLM: mainLLM.CodingWorker, CodingSubagentMaxOutputTokens: min(maxOutputTokens, 65536),
-		SearchLLM: searchLLM, SubagentLLM: subagentLLM,
+		CodingSubagentLLM: mainLLM.CodingWorker,
+		SearchLLM:         searchLLM, SubagentLLM: subagentLLM,
 		WebSearchModel: modelCfg.WebSearchModel, DeepSeekNativeSearch: modelCfg.DeepSeekNativeSearch,
 		MaxOutputTokens: maxOutputTokens, Compaction: compactionCfg, CompactionLLM: compactionLLM,
 		SubagentCompaction: subagentCompactionCfg,

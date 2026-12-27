@@ -37,16 +37,16 @@ type CompactionOptions struct {
 }
 
 // BindModel freezes the underlying model choice even when compaction is disabled.
-func (o *CompactionOptions) BindModel(ctx context.Context, llm model.LLM, maxOutput int32) context.Context {
+func (o *CompactionOptions) BindModel(ctx context.Context, llm model.LLM) context.Context {
 	if b, ok := llm.(interface {
-		BindWorker(context.Context, int32, int) (context.Context, int)
+		BindWorker(context.Context, int) (context.Context, int)
 	}); ok {
 		if o == nil || o.Config == nil {
-			ctx, _ = b.BindWorker(ctx, maxOutput, 0)
+			ctx, _ = b.BindWorker(ctx, 0)
 			return ctx
 		}
 		snapshot := *o.Config
-		ctx, snapshot.TokenThreshold = b.BindWorker(ctx, maxOutput, snapshot.TokenThreshold)
+		ctx, snapshot.TokenThreshold = b.BindWorker(ctx, snapshot.TokenThreshold)
 		o.Config = &snapshot
 	}
 	return ctx
@@ -106,9 +106,6 @@ func maybeCompactBeforeModel(
 			event.Err = "compaction summary discarded"
 		} else if result.Err != nil {
 			event.Err = result.Err.Error()
-		}
-		if result.RetryLimitReached {
-			event.Err += " (retry limit reached)"
 		}
 	} else {
 		return

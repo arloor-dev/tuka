@@ -553,12 +553,9 @@ func (b *Backend) buildGenerateConfig(req tukamodel.Request, modelName string, s
 		ResponseMIMEType:  strings.TrimSpace(req.ResponseMIMEType),
 	}
 
-	maxOutput := req.MaxOutputTokens
-	if maxOutput <= 0 {
-		maxOutput = b.cfg.MaxOutputTokens
-	}
-	if maxOutput > 0 {
-		cfg.MaxOutputTokens = int32(maxOutput)
+	// Main and title requests supply their own limits. Leave other calls uncapped.
+	if req.MaxOutputTokens > 0 {
+		cfg.MaxOutputTokens = int32(req.MaxOutputTokens)
 	}
 	if req.Temperature != nil && !isGemini4Model(modelName) {
 		t := *req.Temperature
