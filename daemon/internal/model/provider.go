@@ -357,6 +357,8 @@ type StreamEvent struct {
 
 	// 仅供搜索空答后的临时续跑使用，包含完整网页摘要，不进入历史签名或客户端事件。
 	SearchContinuation json.RawMessage `json:"-"`
+	// 解码器确认本次成功结束且无输出；桥接层还须核对实际生成的 ADK Parts。
+	EmptyContinuation bool `json:"-"`
 }
 
 type EventStream = iter.Seq2[StreamEvent, error]

@@ -1507,7 +1507,7 @@ type toolAccumulator struct {
 }
 
 type streamedMessage struct {
-	done  map[int64]string // Doubao part snapshots, only used if the message itself has no answer.
+	done  map[int64]string // Third-party part snapshots, only used if the message itself has no answer.
 	phase responses.ResponseOutputMessagePhase
 	text  strings.Builder
 }
@@ -1736,7 +1736,7 @@ func (b *Backend) decodeWithNotices(ctx context.Context, cancel context.CancelFu
 		// metadata, not a prerequisite for consuming otherwise usable output.
 		resolveOutputItem := func(index int, itemID string) (int, string) {
 			if outputSeen[index] {
-				if doubao && itemID != "" && outputItems[index] != "" && outputItems[index] != itemID {
+				if b.profile.ThirdParty && itemID != "" && outputItems[index] != "" && outputItems[index] != itemID {
 					ambiguous = true // Never infer an empty answer from colliding stream slots.
 				}
 				if itemID != "" {
@@ -1814,9 +1814,12 @@ func (b *Backend) decodeWithNotices(ctx context.Context, cancel context.CancelFu
 			}
 			switch item.Type {
 			case "message":
-				if doubao {
+				if b.profile.ThirdParty {
+					if item.Status != "" && item.Status != "completed" && item.Status != "in_progress" {
+						ambiguous = true
+					}
 					for _, part := range item.Content {
-						if part.Type == "refusal" {
+						if part.Type != "output_text" {
 							ambiguous = true
 						}
 					}
@@ -2075,6 +2078,9 @@ func (b *Backend) decodeWithNotices(ctx context.Context, cancel context.CancelFu
 				return false
 			}
 			for index, output := range resp.Output {
+				if output.Status != "" && output.Status != "completed" {
+					ambiguous = true
+				}
 				// A terminal snapshot can omit hosted items, shifting array
 				// positions relative to the streamed output_index values.
 				if original, ok := outputIndexes[output.ID]; ok {
@@ -2171,8 +2177,13 @@ func (b *Backend) decodeWithNotices(ctx context.Context, cancel context.CancelFu
 			default:
 				reason = "other"
 			}
+			canContinue := b.profile.ThirdParty && !ambiguous && ctx.Err() == nil && eventType == "response.completed" &&
+				reason == "stop" && resp.Status == responses.ResponseStatusCompleted &&
+				!resp.JSON.Error.Valid() && !resp.JSON.IncompleteDetails.Valid()
+			empty := canContinue && !ranHostedTool && len(sources) == 0 &&
+				resp.ToolUsage.WebSearch.NumRequests == 0 && resp.ToolUsage.ImageGen.TotalTokens == 0
 			var continuation json.RawMessage
-			if doubao && !ambiguous && ctx.Err() == nil && eventType == "response.completed" && reason == "stop" {
+			if doubao && canContinue {
 				continuation = doubaoContinuation(resp, outputIndexes, messages)
 			}
 			terminal = true
@@ -2185,6 +2196,9 @@ func (b *Backend) decodeWithNotices(ctx context.Context, cancel context.CancelFu
 			}
 			for index, msg := range messages {
 				if msg.text.Len() == 0 {
+					if len(msg.done) > 0 {
+						empty = false // A done frame carried text absent from the terminal snapshot.
+					}
 					continue
 				}
 				opaqueItems[index], _ = json.Marshal(assistantMessage(msg.text.String(), outputItems[index], msg.phase))
@@ -2223,6 +2237,7 @@ func (b *Backend) decodeWithNotices(ctx context.Context, cancel context.CancelFu
 			return yield(tukamodel.StreamEvent{
 				Type: tukamodel.EventResponseDone, ResponseID: resp.ID, Model: string(resp.Model),
 				SearchContinuation: continuation,
+				EmptyContinuation:  empty && len(opaque) == 0,
 				ModelVersion:       string(resp.Model),
 				Finish:             &tukamodel.Finish{Reason: reason}, Citations: normalizedCitations, SearchSources: sources,
 				PromptCacheDiagnostics: cacheDiagnostics,
@@ -2342,12 +2357,15 @@ func (b *Backend) decodeWithNotices(ctx context.Context, cancel context.CancelFu
 			case "response.output_text.done", "response.content_part.done":
 				// Only fall back to done text after the complete message arrives:
 				// eagerly emitting one part could suppress a later multi-part answer.
-				if doubao {
+				if b.profile.ThirdParty {
 					ambiguous = ambiguous || payload.Part.Type == "refusal" || payload.ContentIndex < 0
 					text := cmp.Or(payload.Text, payload.Part.Text)
 					if strings.TrimSpace(text) != "" {
 						index, _ = resolveOutputItem(index, payload.ItemID)
 						msg := messageAt(index)
+						if !doubao && msg.text.Len() > 0 {
+							continue
+						}
 						if msg.done == nil {
 							msg.done = make(map[int64]string)
 						}

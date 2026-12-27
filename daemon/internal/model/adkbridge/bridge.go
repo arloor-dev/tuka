@@ -789,7 +789,7 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 					FinishReason:   finish,
 					TurnComplete:   true,
 				}
-				if err := b.continueSearch(ctx, finalResponse, event); err != nil {
+				if err := b.continueModel(ctx, finalResponse, event); err != nil {
 					yield(nil, err)
 					return
 				}

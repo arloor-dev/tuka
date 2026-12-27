@@ -23,8 +23,7 @@ func isDoubaoSearch(tool tukamodel.HostedToolDefinition) bool {
 // 搜索前的进度不是最终答案。只认明确的空终条，不能因搜索状态晚到、没有 phase 或
 // 输出 token 很少就重发请求。缺少完整快照时保持原行为。
 func doubaoContinuation(resp responses.Response, indexes map[string]int, messages map[int]*streamedMessage) json.RawMessage {
-	if resp.ID == "" || resp.Status != responses.ResponseStatusCompleted || resp.JSON.Error.Valid() ||
-		resp.JSON.IncompleteDetails.Valid() || len(resp.Output) < 2 {
+	if resp.ID == "" || len(resp.Output) < 2 {
 		return nil
 	}
 	last := resp.Output[len(resp.Output)-1]

@@ -54,6 +54,7 @@ func TestDoubaoSearchContinuation(t *testing.T) {
 		{"normal", true, 0, false},
 		{"http-success", true, 1, false},
 		{"queued-success", true, 2, false},
+		{"queued-search-then-empty", true, 2, false},
 		{"queued-error", true, 3, false},
 		{"http-error", true, 3, false},
 		{"stream", true, 1, false},
@@ -85,7 +86,9 @@ func TestDoubaoSearchContinuation(t *testing.T) {
 				requests <- in
 				w.Header().Set("Content-Type", "text/event-stream")
 				output := `[{"id":"answer","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"正文","annotations":[{"type":"url_citation","url":"https://example.org/0","start_index":0,"end_index":2}]}]}]`
-				if n <= tc.failures {
+				if tc.name == "queued-search-then-empty" && n == 2 {
+					output = `[]`
+				} else if n <= tc.failures {
 					if tc.name != "no-progress" {
 						fmt.Fprintf(w, "data: {\"type\":\"response.web_search_call.completed\",\"output_index\":1,\"item_id\":\"ws%d\"}\n\n", n)
 					}
@@ -165,6 +168,13 @@ func TestDoubaoSearchContinuation(t *testing.T) {
 				if e != nil || st.Outcome != want || st.Event == "" || calls.Load() != 3 {
 					t.Fatal(e, st, calls.Load())
 				}
+					if tc.name == "queued-search-then-empty" {
+						<-requests
+						search, retry := <-requests, <-requests
+						if !reflect.DeepEqual(search.Input, retry.Input) {
+							t.Fatal("empty retry lost transient search material")
+						}
+					}
 				var count int
 				if e = db.DB().QueryRow(`SELECT count(*) FROM tuka_run_attempts`).Scan(&count); e != nil || count != 1 {
 					t.Fatal(e, count)

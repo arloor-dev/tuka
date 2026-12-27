@@ -23,8 +23,25 @@ type searchContinuation struct {
 	note   string
 }
 
-func (b *Bridge) continueSearch(ctx context.Context, response *model.LLMResponse, event tukamodel.StreamEvent) error {
-	if len(event.SearchContinuation) == 0 || b.Role != "main" || !tukamodel.IsResponsesConnection(b.Backend.ID()) {
+func (b *Bridge) continueModel(ctx context.Context, response *model.LLMResponse, event tukamodel.StreamEvent) error {
+	if b.Role != "main" || !tukamodel.IsResponsesConnection(b.Backend.ID()) {
+		return nil
+	}
+	// Both main and side chats use this bridge. ADK retries thought-only
+	// turns, but treats an empty Parts slice as a final answer. Re-enter
+	// the same flow without inventing a user turn or replaying a tool.
+	if event.EmptyContinuation && len(response.Content.Parts) == 0 {
+		payload := continuation.Input(ctx) // Preserve any pending search material.
+		if payload == nil {
+			payload = struct{}{}
+		}
+		continuation.Request(ctx, response, payload, &contracts.Error{
+			Code: contracts.ErrProviderProtocol, Message: "model repeatedly completed without output",
+			Details: map[string]any{contracts.ErrorDetailUserMessage: "模型连续返回空响应，请重试。"},
+		})
+		return nil
+	}
+	if len(event.SearchContinuation) == 0 {
 		return nil
 	}
 	messages, err := contentToMessages(response.Content, genai.RoleModel)

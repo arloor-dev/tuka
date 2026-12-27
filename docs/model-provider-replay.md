@@ -158,9 +158,14 @@
 
 流式归并时按原位置、类型和稳定标识核对快照。后发快照可以补充或更新非空字段，缺省或空的结果数组和密文不能覆盖已有内容。保留同一搜索动作先前给出的来源。不同的非空 ID、调用 ID、工具名或类型之间严禁借用密文。不要把托管结果中的私有字段直接转成展示事件、日志或提示词。
 
-### 豆包托管搜索的空终条
+### 第三方 Responses 空答续跑
 
-仅在第三方 Responses 主对话实际声明 `web_search(sources=["doubao"])` 时，[解码器](../daemon/internal/model/provider/openairesponses/doubao.go)才识别这种空答：搜索和响应成功完成，搜索后的 assistant 终条只有空白 `output_text` 和有效 URL 注解，且没有正文增量、非空完成帧、拒答或本地函数调用。搜索前的进度仍是可展示、可持久化的模型步骤。
+主对话和侧聊复用同一个主 Agent，按**本次模型调用**而不是整轮累计文本识别两类空答：
+
+- **完全空答**：第三方 [Responses 解码器](../daemon/internal/model/provider/openairesponses/backend.go)确认成功完成，无拒答、不完整状态、工具执行或可回放内容，且桥接层得到的 ADK `Parts` 数量为零。即使上一模型步骤播报了进度、执行过工具，或本次有输出 token 计数，也不视为最终答案。续跑只重新请求模型，保留工具结果，不重新执行上一条工具、不插入用户消息。见[主对话与侧聊回归](../daemon/internal/api/empty_continuation_test.go)。
+- **豆包托管搜索空终条**：仅在实际声明 `web_search(sources=["doubao"])` 时，[搜索解码器](../daemon/internal/model/provider/openairesponses/doubao.go)才识别这种空答：搜索和响应成功完成，搜索后的 assistant 终条只有空白 `output_text` 和有效 URL 注解，且没有正文增量、非空完成帧、拒答或本地函数调用。搜索前的进度仍是可展示、可持久化的模型步骤。
+
+两类空答共享同一个连续续跑上限：
 
 - [续跑桥](../daemon/adkcontextcompact/continuation/flow.go)沿用 `google.golang.org/adk/v2/tuka/compactionbridge` 的模块身份，包裹 ADK v2.11.0 的 `llminternal.Flow.Run`。命中后先交给 Runner 保存，核对落库事件，再在同一 invocation 内重新进入 Flow。最多连续续跑两次，第 3 次仍为空则报错。普通工具循环、纯思考保护和 `MaxLLMCalls` 仍由 ADK 处理。
 - **渠道与最终输出判断使用 `continuation.IsFinalResponse`，兜底文本也要排除 `continuation.Pending`**。上游 `session.Event.IsFinalResponse()` 仍按单个模型步骤判定。`tuka.model_continuation` 仅标识中间事件，回读历史不触发续跑。

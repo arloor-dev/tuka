@@ -14,6 +14,67 @@ import (
 	"github.com/arloor/tuka/daemon/internal/model"
 )
 
+func TestGatewayEmptyContinuation(t *testing.T) {
+	const blank = `{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":""}]}`
+	for _, tc := range []struct {
+		name, item, frame string
+		want              bool
+	}{
+		{"empty", "", "", true},
+		{"empty-message", blank, "", true},
+		{"other-provider", "", "", false},
+		{"incomplete", "", "", false},
+		{"filtered", "", "", false},
+		{"error", "", "", false},
+		{"unfinished-message", strings.Replace(blank, "completed", "in_progress", 1), "", false},
+		{"refusal", strings.Replace(blank, "output_text", "refusal", 1), "", false},
+		{"refusal-done", "", "response.refusal.done", false},
+		{"answer-delta", "", "response.output_text.delta", false},
+		{"answer-done", blank, "response.output_text.done", false},
+		{"hosted", "", "response.web_search_call.completed", false},
+		{"reasoning", `{"type":"reasoning","id":"r","encrypted_content":"fixture"}`, "", false},
+		{"tool", `{"type":"function_call","call_id":"c","name":"check","arguments":"{}"}`, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := ThirdPartyResponsesProfile(testConnection)
+			w := httptest.NewRecorder()
+			if tc.frame != "" {
+				emitSSE(t, w, tc.frame, map[string]any{"output_index": 0, "item_id": "i", "text": "正文", "delta": "正文"})
+			}
+			resp := map[string]any{"status": "completed", "output": json.RawMessage("[" + tc.item + "]")}
+			event := "response.completed"
+			switch tc.name {
+			case "other-provider":
+				p = openAIProfile()
+			case "incomplete":
+				event = "response.incomplete"
+			case "filtered":
+				resp["incomplete_details"] = map[string]string{"reason": "content_filter"}
+			case "error":
+				resp["error"] = map[string]string{"code": "server_error"}
+			}
+			emitSSE(t, w, event, map[string]any{"response": resp})
+			b := Backend{profile: p}
+			var text string
+			for e, err := range b.decode(t.Context(), func() {}, w.Result(), "", "", "", false, false) {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if e.Type == model.EventTextDelta {
+					text += e.Delta
+				}
+				if e.Type == model.EventResponseDone {
+					if e.EmptyContinuation != tc.want || (tc.name == "answer-done" && text != "正文") {
+						t.Fatalf("empty continuation=%v, text=%q", e.EmptyContinuation, text)
+					}
+					return
+				}
+			}
+			t.Fatal("missing terminal response")
+		})
+	}
+}
+
 func TestGatewaySearchSourcesAfterToolOutput(t *testing.T) {
 	p := ThirdPartyResponsesProfile(testConnection)
 	b := Backend{profile: p}
