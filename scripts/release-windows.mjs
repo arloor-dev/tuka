@@ -559,6 +559,7 @@ function main() {
     if (!fs.existsSync(exePath)) {
       fail(`--skip-build requires an existing bundle at ${exePath}`);
     }
+    run("python", [path.join(REPO_ROOT, "scripts", "bundle-msvc-runtime.py"), DIST_DIR]);
     fs.writeFileSync(path.join(DIST_DIR, "version.txt"), `${nextVersion}\n`, "utf8");
     log(`Reusing existing bundle and stamped version.txt ${nextVersion}`);
   } else {

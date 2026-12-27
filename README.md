@@ -428,4 +428,4 @@ npm run android:build:prod:debug
 
 ## 许可证
 
-[MIT](LICENSE)
+[MIT](LICENSE)。Windows 版随附的 `vcruntime140.dll` 归 Microsoft 所有，不适用 MIT 许可，详见[运行库许可说明](desktop/third_party/msvc-runtime/LICENSE.txt)。

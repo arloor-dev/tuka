@@ -230,6 +230,8 @@ Copy-Item (Join-Path $DaemonDir "tukad.exe") (Join-Path $DistDir "tukad.exe")
 Copy-Item (Join-Path $ToolsDir "bin\rg.exe") (Join-Path $DistDir "rg.exe")
 Copy-Item $BundledAgentBrowser (Join-Path $DistDir "agent-browser.exe")
 Copy-Item (Join-Path $ComputerWinDir "target\release\win-ctl.exe") (Join-Path $DistDir "win-ctl.exe")
+python (Join-Path $PSScriptRoot "bundle-msvc-runtime.py") $DistDir
+if ($LASTEXITCODE -ne 0) { throw "Bundling MSVC runtime failed (exit $LASTEXITCODE)" }
 if (Test-Path (Join-Path $RootDir "builtin-skills")) {
     Copy-Item -Recurse -Force (Join-Path $RootDir "builtin-skills") (Join-Path $DistDir "builtin-skills")
 }

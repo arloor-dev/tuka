@@ -1,0 +1,22 @@
+Microsoft Visual C++ Runtime for Tuka (Windows x64)
+vcruntime140.dll
+Copyright (c) Microsoft Corporation. All rights reserved.
+
+This file is a third-party license notice, not a copy of the Microsoft
+license agreement. The Tuka MIT license does not cover vcruntime140.dll.
+The runtime is provided unmodified as part of Tuka, not as a standalone
+redistributable package.
+
+Use and redistribution of this component are subject to the applicable
+Microsoft license terms. Distributors and end users must agree to terms
+that protect the Microsoft component at least as much as the applicable
+Microsoft agreement. No additional redistribution rights are granted here.
+
+Microsoft Visual Studio 2022 license terms (Distributable Code):
+https://visualstudio.microsoft.com/license-terms/vs2022-ga-community/
+
+Microsoft Visual Studio 2022 Build Tools supplemental terms:
+https://visualstudio.microsoft.com/license-terms/vs2022-ga-diagnosticbuildtools/
+
+Microsoft Visual Studio 2022 Distributable Code list:
+https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution
