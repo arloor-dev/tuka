@@ -152,7 +152,9 @@ internal fun MarkdownText(
             )
             is ChatBlock.Fallback -> MarkwonText(block.source, renderer, layout)
             is ChatBlock.Body -> MarkdownNodeBlockContent(
-                block.block, renderer, activeTarget, sessionId, imageDimensions, streaming, onImageClick, layout,
+                block.block, renderer, activeTarget, sessionId, imageDimensions, streaming, onImageClick,
+                diagrams = cache?.diagrams,
+                modifier = layout,
             )
         }
     }
@@ -177,6 +179,7 @@ private fun MarkdownNodeBlockContent(
     imageDimensions: Map<String, ImageDimension>,
     streaming: Boolean,
     onImageClick: ((url: String, alt: String) -> Unit)?,
+    diagrams: MermaidCache?,
     modifier: Modifier = Modifier,
 ) {
     val mermaidBlock = block.mermaidBlockOrNull(streaming)
@@ -184,6 +187,7 @@ private fun MarkdownNodeBlockContent(
     when {
         mermaidBlock != null -> NativeMermaidDiagram(
             source = mermaidBlock.source,
+            cache = diagrams,
             modifier = modifier,
         )
         codeBlock != null -> NativeMarkdownCodeBlock(

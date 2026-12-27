@@ -34,11 +34,6 @@
         const diagram = document.getElementById("diagram");
         let generation = 0;
 
-        const reportHeight = () => {
-            const height = Math.max(1, Math.ceil(document.documentElement.scrollHeight));
-            window.AndroidMermaid.onHeight(height);
-        };
-
         window.renderMermaid = async (source, darkTheme) => {
             const currentGeneration = ++generation;
             diagram.replaceChildren();
@@ -76,7 +71,6 @@
                     flowchart: { useMaxWidth: true, htmlLabels: true },
                     sequence: { useMaxWidth: true }
                 });
-                await mermaid.parse(source);
                 const result = await mermaid.render(
                     `android-mermaid-${currentGeneration}`,
                     source
@@ -84,19 +78,18 @@
                 if (currentGeneration !== generation) return;
                 diagram.innerHTML = result.svg;
                 requestAnimationFrame(() => {
-                    reportHeight();
-                    window.AndroidMermaid.onRendered();
+                    // Measure the SVG container, not the (deliberately tall) preview viewport.
+                    window.AndroidMermaid.onRendered(
+                        diagram.scrollHeight, diagram.scrollWidth > diagram.clientWidth
+                    );
                 });
-            } catch (error) {
+            } catch {
                 if (currentGeneration !== generation) return;
                 diagram.replaceChildren();
-                window.AndroidMermaid.onError(
-                    error instanceof Error ? error.message : String(error)
-                );
+                window.AndroidMermaid.onError();
             }
         };
 
-        new ResizeObserver(reportHeight).observe(diagram);
         window.AndroidMermaid.onReady();
     })();
 </script>

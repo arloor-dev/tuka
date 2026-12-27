@@ -1843,14 +1843,14 @@ private fun CodingTimeline(
     val toolExecutions = remember(stableEvents, partial?.invocationId, tailTools) {
         buildToolExecutionIndex(events)
     }
+    val listState = rememberLazyListState()
     val markdownCache = remember(markdownRenderer, childId, target.id) {
-        ChatMarkdownCache(markdownRenderer)
+        ChatMarkdownCache(markdownRenderer, listState)
     }
     DisposableEffect(markdownCache) {
         onDispose { markdownCache.trim() }
     }
     val chatWindow = remember(markdownCache) { ChatWindow() }
-    val listState = rememberLazyListState()
     val timelineRows = rememberChatRows(events, stableEvents, toolExecutions, running, chatWindow.layouts)
     IndexVisibleReplies(
         window = chatWindow,

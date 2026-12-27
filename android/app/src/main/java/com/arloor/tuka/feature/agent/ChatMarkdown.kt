@@ -1,6 +1,7 @@
 package com.arloor.tuka.feature.agent
 
 import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.lazy.LazyListState
 import io.noties.markwon.Markwon
 import java.lang.ref.WeakReference
 
@@ -28,7 +29,8 @@ internal fun parseChatBlocks(markdown: String, renderer: Markwon, streaming: Boo
 
 // Scoped to a single chat and renderer. Only cache completed, detached blocks after
 // image extraction. Never share TextViews, Spannables or partially parsed documents.
-internal class ChatMarkdownCache(private val renderer: Markwon) {
+internal class ChatMarkdownCache(private val renderer: Markwon, timeline: LazyListState? = null) {
+    val diagrams = MermaidCache(timeline)
     private val entries = object : android.util.LruCache<String, List<ChatBlock>>(256 * 1024) {
         override fun sizeOf(key: String, value: List<ChatBlock>) = 1024 + key.length + 128 * value.size
     }
@@ -44,6 +46,7 @@ internal class ChatMarkdownCache(private val renderer: Markwon) {
 
     fun trim() {
         entries.evictAll()
+        diagrams.evictAll()
         oversized = null
     }
 

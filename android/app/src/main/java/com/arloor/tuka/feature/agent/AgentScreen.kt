@@ -1367,7 +1367,7 @@ internal fun AgentChatContent(
         uiState.sideParent?.let { sideAction("back", it, "") }
     }
     val markdownCache = remember(markdownRenderer, conversationKey, uiState.activeTarget.id) {
-        ChatMarkdownCache(markdownRenderer)
+        ChatMarkdownCache(markdownRenderer, listState)
     }
     DisposableEffect(markdownCache, context.applicationContext) {
         val app = context.applicationContext
