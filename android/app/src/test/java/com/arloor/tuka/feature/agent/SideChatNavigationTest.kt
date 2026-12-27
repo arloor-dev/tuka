@@ -35,4 +35,30 @@ class SideChatNavigationTest {
         assertEquals("飞书", formatQueueOrigin("feishu"))
         assertEquals("目标模型上下文不足", formatQueueErrorCode("model_switch_context_exceeded"))
     }
+
+    @Test fun firstReplyKeepsDraftParentUntilSideMetadataArrives() {
+        val draft = AgentUiState(sideParent = "main", isSubmitting = true)
+        val selected = draft.selectRunSession("side", snapshot = null, sideParent = draft.sideParent)
+        assertEquals("main", selected.sideParent)
+        val snapshot = fixture<RunSnapshot>("expected/snapshot")
+        val first = selected.withRunSnapshot(snapshot.copy(parentSessionId = null))
+        assertEquals("main", first.sideParent)
+        assertEquals("main", first.withRunSnapshot(snapshot).sideParent)
+        assertFalse(first.canCreateSideChat)
+        assertNull(first.selectRunSession("main", null, null).sideParent)
+    }
+
+    @Test fun leaseDisappearanceClosesEditorAndReasonsAreLocalized() {
+        val snapshot = fixture<RunSnapshot>("expected/snapshot")
+        val editing = snapshot.queue.single().copy(itemVersion = 4, state = "editing")
+        val ui = AgentUiState(editingQueuedItemId = editing.itemId)
+        assertEquals(editing.itemId, ui.withRunSnapshot(snapshot.copy(queue = listOf(editing))).editingQueuedItemId)
+        assertNull(ui.withRunSnapshot(snapshot.copy(queue = emptyList())).editingQueuedItemId)
+        assertNull(ui.withRunSnapshot(snapshot).editingQueuedItemId)
+        for (reason in listOf("mutation_failed", "edit_expired", "needs_review", "media_missing",
+            "forbidden", "origin_unavailable", "reply_unavailable", "channel_failed")) {
+            assertNotEquals(reason, formatPauseReason(reason))
+            assertNotEquals(reason, formatQueueErrorCode(reason))
+        }
+    }
 }

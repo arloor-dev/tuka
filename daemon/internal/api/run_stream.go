@@ -48,6 +48,7 @@ func (s *Server) readRunStream(w http.ResponseWriter, r *http.Request, user, sid
 		w.Header().Set("Cache-Control", "no-cache, no-transform")
 	}
 	announced, committed := false, false
+	var tracked *activeRun
 	for {
 		snap, e := c.Stream(r.Context(), k, id)
 		if e != nil && e != sql.ErrNoRows {
@@ -63,25 +64,39 @@ func (s *Server) readRunStream(w http.ResponseWriter, r *http.Request, user, sid
 		events := []EventView{}
 		next := cursor
 		more := false
-		if !reset {
+		closed := false
+		if !reset || live && terminal {
 			s.runs.mu.Lock()
-			run := s.runs.runs[user+"\x00"+sid]
-			if run != nil && run.id == id {
-				early = slices.Clone(run.earlyToolResults)
-				if run.changed == nil {
-					run.changed = make(chan struct{})
+			current := s.runs.runs[user+"\x00"+sid]
+			if tracked == nil {
+				if current != nil && current.id == id {
+					tracked = current
+				} else if live {
+					tracked = s.runs.recent[id]
 				}
-				changed = run.changed
-				if cursor < run.base || cursor > run.base+uint64(len(run.events)) {
-					reset = true
+			}
+			if run := tracked; run != nil {
+				closed = run.closed
+				early = slices.Clone(run.earlyToolResults)
+				if closed {
+					changed = run.settled
 				} else {
-					offset := cursor - run.base
-					remaining := run.events[offset:]
+					if run.changed == nil {
+						run.changed = make(chan struct{})
+					}
+					changed = run.changed
+				}
+				reset = cursor < run.base || cursor > run.base+uint64(len(run.events))
+				if !reset {
+					remaining := run.events[cursor-run.base:]
 					more = len(remaining) > 128
 					events = append(events, remaining[:min(len(remaining), 128)]...)
 					next += uint64(len(events))
 				}
-			} else if run != nil || snap.Phase != "admitting" && !live {
+			} else if live && terminal && announced {
+				// A channel may settle before it ever registers a stream.
+				reset = false
+			} else if current != nil || snap.Phase != "admitting" && !live {
 				reset = true
 			}
 			s.runs.mu.Unlock()
@@ -100,10 +115,10 @@ func (s *Server) readRunStream(w http.ResponseWriter, r *http.Request, user, sid
 			}
 		}
 		s.projectSubagentReceipts(user, sid, events)
-		page := map[string]any{"runId": id, "bootId": s.bootID, "revision": snap.Revision, "events": events, "nextCursor": next, "running": !reset, "hasMore": more, "resetRequired": reset}
+		page := map[string]any{"runId": id, "bootId": s.bootID, "revision": snap.Revision, "events": events, "nextCursor": next, "running": !reset && !terminal, "hasMore": more, "resetRequired": reset}
 		if !reset {
 			page["earlyToolResults"] = early
-			if s.cfg.Steer != nil {
+			if !terminal && s.cfg.Steer != nil {
 				page["pendingSteers"] = s.cfg.Steer.Pending(user, sid)
 			}
 		}
@@ -126,26 +141,18 @@ func (s *Server) readRunStream(w http.ResponseWriter, r *http.Request, user, sid
 			}
 			announced = true
 		}
-		if (terminal || !reset) && !committed && snap.Event != "" {
+		if reset {
+			_ = writeSSE(w, f, s.cfg.SSEWriteTimeout, "reset", page)
+			return
+		}
+		// During normal execution publish evidence immediately. Once closed,
+		// drain every remaining page before publishing the final evidence.
+		if !terminal && !closed && !committed && snap.Event != "" {
 			if writeSSE(w, f, s.cfg.SSEWriteTimeout, "input_committed", map[string]any{"runId": id, "eventId": snap.Event, "revision": snap.Revision}) != nil {
 				return
 			}
 			snap.InputVisible(r.Context())
 			committed = true
-		}
-		if terminal && announced {
-			kind := "done"
-			if snap.Outcome == "error" || snap.Outcome == "needs_review" {
-				kind = "error"
-			}
-			page["status"] = snap.Outcome
-			page["code"] = snap.Error
-			_ = writeSSE(w, f, s.cfg.SSEWriteTimeout, kind, page)
-			return
-		}
-		if reset {
-			_ = writeSSE(w, f, s.cfg.SSEWriteTimeout, "reset", page)
-			return
 		}
 		for _, ev := range events {
 			if writeSSE(w, f, s.cfg.SSEWriteTimeout, "event", ev) != nil {
@@ -156,11 +163,42 @@ func (s *Server) readRunStream(w http.ResponseWriter, r *http.Request, user, sid
 		if more {
 			continue
 		}
-		if writeSSE(w, f, s.cfg.SSEWriteTimeout, "cursor", map[string]any{"nextCursor": next, "revision": snap.Revision}) != nil {
+		if terminal {
+			if !committed && snap.Event != "" {
+				if writeSSE(w, f, s.cfg.SSEWriteTimeout, "input_committed", map[string]any{"runId": id, "eventId": snap.Event, "revision": snap.Revision}) != nil {
+					return
+				}
+				snap.InputVisible(r.Context())
+			}
+			kind := "done"
+			if snap.Outcome == "error" || snap.Outcome == "needs_review" {
+				kind = "error"
+			}
+			page["events"] = []EventView{}
+			page["status"] = snap.Outcome
+			page["code"] = snap.Error
+			_ = writeSSE(w, f, s.cfg.SSEWriteTimeout, kind, page)
+			return
+		}
+		cursorFrame := map[string]any{"nextCursor": next, "revision": snap.Revision}
+		if len(early) > 0 {
+			cursorFrame["earlyToolResults"] = early
+		} else {
+			cursorFrame["earlyToolResults"] = []EarlyToolResult{}
+		}
+		if s.cfg.Steer != nil {
+			cursorFrame["pendingSteers"] = s.cfg.Steer.Pending(user, sid)
+		}
+		if s.cfg.Questions != nil {
+			if q := s.cfg.Questions.PendingForSession(user, sid); q != nil {
+				cursorFrame["pendingQuestion"] = q
+			}
+		}
+		if writeSSE(w, f, s.cfg.SSEWriteTimeout, "cursor", cursorFrame) != nil {
 			return
 		}
 		wait := 10 * time.Second
-		if changed == nil {
+		if changed == nil || closed {
 			wait = 100 * time.Millisecond
 		}
 		select {

@@ -1,6 +1,9 @@
 package com.arloor.tuka.feature.agent
 
 import com.arloor.tuka.core.agent.RunSnapshot
+import com.arloor.tuka.core.agent.RunStreamEvent
+import com.arloor.tuka.core.agent.QueueItem
+import com.arloor.tuka.core.agent.TukaCapabilitiesResponse
 
 // Preserve unaccepted local rows across refreshes. An observed daemon row
 // must never turn into a local sender on downgrade.
@@ -26,3 +29,123 @@ internal class SessionRunState {
         return true
     }
 }
+
+internal fun AgentUiState.selectRunSession(sessionId: String?, snapshot: RunSnapshot?, sideParent: String?) =
+    copy(
+        activeSessionId = sessionId,
+        runSnapshot = snapshot,
+        sideParent = sideParent ?: snapshot?.parentSessionId,
+        sideChatTitle = null,
+        sideChatForkTurnCount = 0,
+        sides = emptyList(),
+        sidesLoading = false,
+        pendingEditId = null,
+        editingQueuedItemId = null,
+        steering = false,
+    )
+
+internal fun AgentUiState.withRunSnapshot(snapshot: RunSnapshot) =
+    withRemoteRun(snapshot.sessionId, snapshot.active != null).copy(
+        runSnapshot = snapshot,
+        sideParent = snapshot.parentSessionId ?: sideParent,
+        editingQueuedItemId = editingQueuedItemId?.takeIf { id ->
+            snapshot.queue.any { it.itemId == id && it.state == "editing" }
+        },
+    )
+
+internal fun ConversationView.withActionError(message: String) =
+    copy(streamError = formatQueueErrorCode(message.removePrefix("会话操作未完成：")))
+
+internal fun ConversationView.withRunSnapshot(snapshot: RunSnapshot, model: String): ConversationView {
+    val rows = snapshot.queue.map { item ->
+        val input = item.input
+        QueuedAgentMessage(
+            item.itemId, input?.message.orEmpty(), input?.mode,
+            input?.images.orEmpty().map { PendingAgentImage(it.url, it.name, it.mimeType, it.url, 0, uri = it.url) },
+            input?.files.orEmpty().map { PendingAgentFile(it.url, it.name, it.mimeType, it.url, 0, uri = it.url) },
+            model, input?.chatModel, isEditing = item.state == "editing", sharedItem = true,
+        )
+    }
+    val queued = optimisticItemId != null && rows.any { it.localId == optimisticItemId }
+    return copy(
+        events = if (queued) events.filterNot { it.local } else events,
+        optimisticItemId = if (queued) null else optimisticItemId,
+        compacting = snapshot.active?.kind == "manual_compaction",
+        running = snapshot.active != null,
+        backgroundSyncing = snapshot.active != null,
+        queuedMessages = queuedMessages.parkLegacy() + rows,
+    )
+}
+
+internal fun RunSnapshot.queueActions(item: QueueItem): Set<String> {
+    if (gate == "mutating" || gate == "deleted") return emptySet()
+    if (item.state == "needs_review") {
+        return if (item.allowedActions.isEmpty() || "resolve_review" in item.allowedActions) setOf("resolve_review") else emptySet()
+    }
+    if (item.state !in setOf("queued", "blocked")) return emptySet()
+    val actions = item.allowedActions.toMutableSet()
+    // Legacy snapshots carry no caller identity. Never infer edit or steer permission from origin.
+    if (actions.isEmpty()) {
+        actions += "remove"
+        if (item.state == "blocked" && item.errorCode == "lease_expired" && item.origin == "client") {
+            actions += "take_over"
+        }
+        if (item.state == "blocked" && item.errorCode !in setOf("lease_expired", "model_switch_context_exceeded")) {
+            actions += "retry_blocked"
+        }
+        if (item.state == "queued" && active == null && gate == "ready" && questionId.isNullOrBlank() &&
+            queue.takeWhile { it.itemId != item.itemId }.all { it.state == "queued" }
+        ) actions += "send_now"
+    }
+    if (item.origin != "client" || item.input == null) actions.removeAll(setOf("edit", "convert_to_steer", "retry_previous_model"))
+    if (item.state != "queued" || active != null || gate != "ready" || !questionId.isNullOrBlank()) actions.remove("send_now")
+    if (item.state != "queued" || active?.canSteer != true || !questionId.isNullOrBlank() ||
+        gate != "ready" || item.input?.mode == "plan" || !item.input?.images.isNullOrEmpty() ||
+        !item.input?.files.isNullOrEmpty() || !validSteerText(item.input?.message.orEmpty())
+    ) actions.remove("convert_to_steer")
+    return actions
+}
+
+internal fun RunSnapshot.hasEditLeaseFor(previous: QueueItem): Boolean = queue.any {
+    it.itemId == previous.itemId && it.itemVersion > previous.itemVersion && it.state == "editing" &&
+        it.origin == "client" && it.input != null &&
+        (it.allowedActions.isEmpty() || "save_edit" in it.allowedActions && "abort_edit" in it.allowedActions)
+}
+
+internal fun validSteerText(text: String): Boolean = text.isNotBlank() &&
+    text.trim().takeWhile { !it.isWhitespace() } !in setOf("/plan", "/approve", "/keep") &&
+    text.toByteArray().size <= 65536
+
+internal val AgentUiState.canSteer: Boolean
+    get() = runSnapshot?.let {
+        it.sessionId == activeSessionId && it.active?.canSteer == true && it.questionId.isNullOrBlank() && it.gate == "ready" &&
+            (it.allowedActions.isEmpty() || "steer" in it.allowedActions)
+    } == true && pendingQuestion == null && !compacting && !isSubmitting && !steering &&
+        pendingImages.isEmpty() && pendingFiles.isEmpty() && imageUploadsInProgress == 0
+
+internal fun ConversationView.confirmInput(eventId: String): ConversationView {
+    val local = events.indexOfLast { it.local && it.isUser }
+    if (local < 0) return this
+    val updated = events.toMutableList()
+    if (events.any { it.id == eventId }) updated.removeAt(local)
+    else updated[local] = updated[local].copy(id = eventId, local = false)
+    return copy(events = updated, optimisticItemId = null)
+}
+
+internal fun TukaCapabilitiesResponse.changedBoot(
+    next: TukaCapabilitiesResponse?,
+) = next != null && (bootId != next.bootId || instanceId != next.instanceId)
+
+// A reset at cursor zero means the run's replay buffer has already rotated.
+// Only a new run can safely start from zero again.
+internal enum class RunSyncSource { STREAM, POLL, HISTORY }
+
+internal fun RunSnapshot.nextSyncSource(previous: RunSnapshot, reset: Boolean): RunSyncSource = when {
+    bootId != previous.bootId || historyEpoch != previous.historyEpoch || active?.runId != previous.active?.runId -> RunSyncSource.STREAM
+    reset -> RunSyncSource.HISTORY
+    else -> RunSyncSource.POLL
+}
+
+internal fun RunSnapshot.matches(frame: RunStreamEvent.Session) =
+    frame.runId == active?.runId && frame.bootId == bootId &&
+        frame.historyEpoch == historyEpoch && frame.sessionId == sessionId

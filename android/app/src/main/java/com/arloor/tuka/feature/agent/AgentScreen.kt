@@ -581,6 +581,7 @@ fun AgentScreen(
         sideAction = viewModel::sideAction,
         queueAction = { action, id -> viewModel.queueAction(action, id) },
         onSend = viewModel::send,
+        onSteer = viewModel::steerActiveRun,
         onStop = viewModel::stopGeneration,
         codingSession = viewModel::codingSession,
         onStopBackgroundTask = { taskId ->
@@ -1296,6 +1297,7 @@ internal fun AgentChatContent(
     onDeleteQueuedMessage: (String) -> Unit,
     sideAction: (String, String, String) -> Unit = { _, _, _ -> },
     queueAction: (String, String?) -> Unit = { _, _ -> },
+    onSteer: (String, () -> Unit) -> Unit = { _, _ -> },
     memory: ComposerMemory? = null,
 ) {
     val composer = memory ?: remember(uiState.activeTarget.id) { ComposerMemory() }
@@ -1486,12 +1488,20 @@ internal fun AgentChatContent(
         mutableStateMapOf<String, Boolean>()
     }
 
-    LaunchedEffect(uiState.queuedMessages) {
-        val editingId = editingQueuedMessage?.localId ?: return@LaunchedEffect
-        if (uiState.queuedMessages.none { it.localId == editingId }) {
-            onCancelQueuedMessageEdit(editingId)
+    LaunchedEffect(uiState.editingQueuedItemId, uiState.queuedMessages) {
+        val editing = editingQueuedMessage
+        if (editing != null && uiState.queuedMessages.none {
+                it.localId == editing.localId && (!editing.sharedItem || it.isEditing)
+            }
+        ) {
             editingQueuedMessage = null
             queuedMessageDraft = ""
+            Toast.makeText(context, "排队消息已变化，编辑已结束", Toast.LENGTH_SHORT).show()
+        } else if (editing == null && uiState.editingQueuedItemId != null) {
+            val row = uiState.queuedMessages.find { it.localId == uiState.editingQueuedItemId && it.isEditing }
+                ?: return@LaunchedEffect
+            editingQueuedMessage = row
+            queuedMessageDraft = row.text
         }
     }
 
@@ -1828,7 +1838,7 @@ internal fun AgentChatContent(
                 }
             }
             when {
-                uiState.conversationLoading || indexing -> {
+                (uiState.conversationLoading && uiState.events.none { it.local }) || indexing -> {
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
@@ -2172,17 +2182,18 @@ internal fun AgentChatContent(
 			Text(error, style = MaterialTheme.typography.labelSmall, color = Danger, modifier = Modifier.padding(horizontal = PageHorizontalPadding))
 		}
         if (uiState.runSnapshot != null || uiState.uncreatedSessions.isNotEmpty()) {
-            SessionControls(uiState, sideAction, queueAction, showSideNavigation = false)
+            SessionControls(uiState, sideAction, queueAction, showSideNavigation = false, onDismissError = onDismissError)
         }
         if (uiState.queuedMessages.isNotEmpty()) {
             QueuedMessagesPanel(
-                queuedMessages = uiState.queuedMessages,
-                shared = uiState.capabilities?.features?.sessionRunsV1 == true,
-                onImport = { queueAction("import", it) },
+                uiState = uiState,
+                queueAction = queueAction,
                 onEdit = { queuedMessage ->
                     onBeginQueuedMessageEdit(queuedMessage.localId)
-                    editingQueuedMessage = queuedMessage
-                    queuedMessageDraft = queuedMessage.text
+                    if (!queuedMessage.sharedItem) {
+                        editingQueuedMessage = queuedMessage
+                        queuedMessageDraft = queuedMessage.text
+                    }
                 },
                 onDelete = onDeleteQueuedMessage,
             )
@@ -2198,7 +2209,7 @@ internal fun AgentChatContent(
             )
         }
         val canSend = (input.isNotBlank() || uiState.pendingImages.isNotEmpty() || uiState.pendingFiles.isNotEmpty()) &&
-            !uiState.conversationLoading &&
+            !uiState.conversationLoading && !uiState.isSubmitting && !uiState.steering &&
             uiState.imageUploadsInProgress == 0 &&
             !uiState.targetOfflineOrAuthError
         val attachEnabled = usedAttachmentSlots < MAX_AGENT_ATTACHMENTS &&
@@ -2328,6 +2339,8 @@ internal fun AgentChatContent(
                             if (input.isEmpty()) {
                                 Text(
                                     text = when {
+                                        uiState.runSnapshot?.active?.phase == "stopping" -> "正在停止…"
+                                        uiState.isSubmitting -> "正在提交…"
                                         planMode -> "Plan 模式：描述需求或修改意见，仅调研并编写方案…"
                                         uiState.sideParent != null && uiState.activeSessionId != null -> "继续在侧边会话提问…"
                                         uiState.sideParent != null -> "基于当前主会话上下文提问…"
@@ -2372,7 +2385,21 @@ internal fun AgentChatContent(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    if (uiState.running) {
+                    if ((uiState.canSteer || uiState.steering) && !planMode && validSteerText(input.toString())) {
+                        TextButton(
+                            enabled = canSend && !uiState.steering,
+                            modifier = Modifier.testTag("agent.steer"),
+                            onClick = {
+                                val message = inputState.text.toString()
+                                onSteer(message) {
+                                    if (inputState.text.toString() == message) inputState.clearText()
+                                    followOutput = true
+                                }
+                            },
+                        ) { Text(if (uiState.steering) "引导中…" else "实时引导", style = MaterialTheme.typography.labelMedium) }
+                    }
+                    if (uiState.running || uiState.pendingQuestion != null || uiState.isSubmitting) {
+                        val stopping = uiState.runSnapshot?.active?.phase == "stopping" && uiState.pendingQuestion == null
                         Box(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier
@@ -2385,10 +2412,18 @@ internal fun AgentChatContent(
                                 )
                                 .clip(CircleShape)
                                 .background(TextPrimary)
-                                .semantics { contentDescription = "停止生成" }
-                                .clickable(onClick = onStop),
+                                .semantics {
+                                    contentDescription = when {
+                                        stopping -> "正在停止"
+                                        uiState.pendingQuestion != null -> "取消提问"
+                                        uiState.isSubmitting && !uiState.running -> "取消提交"
+                                        else -> "停止生成"
+                                    }
+                                }
+                                .clickable(enabled = !stopping, onClick = onStop),
                         ) {
-                            Box(
+                            if (stopping) LoadingSpinner(modifier = Modifier.size(16.dp), color = Card, strokeWidth = 2.dp)
+                            else Box(
                                 modifier = Modifier
                                     .size(13.dp)
                                     .border(2.dp, Card, RoundedCornerShape(3.dp)),
@@ -2452,7 +2487,7 @@ internal fun AgentChatContent(
     }
     editingQueuedMessage?.let { queuedMessage ->
         val canSave = queuedMessageDraft.isNotBlank() ||
-            queuedMessage.images.isNotEmpty() || queuedMessage.files.isNotEmpty()
+            (!queuedMessage.sharedItem && (queuedMessage.images.isNotEmpty() || queuedMessage.files.isNotEmpty()))
         AlertDialog(
             onDismissRequest = {
                 onCancelQueuedMessageEdit(queuedMessage.localId)
@@ -2557,12 +2592,17 @@ internal fun AgentChatContent(
 
 @Composable
 private fun QueuedMessagesPanel(
-    queuedMessages: List<QueuedAgentMessage>,
-    shared: Boolean,
-    onImport: (String) -> Unit,
+    uiState: AgentUiState,
+    queueAction: (String, String?) -> Unit,
     onEdit: (QueuedAgentMessage) -> Unit,
     onDelete: (String) -> Unit,
 ) {
+    val queuedMessages = uiState.queuedMessages
+    val shared = uiState.capabilities?.features?.sessionRunsV1 == true
+    val snapshot = uiState.runSnapshot
+    val rows = remember(snapshot) {
+        snapshot?.queue.orEmpty().associateBy { it.itemId }
+    }
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -2599,6 +2639,11 @@ private fun QueuedMessagesPanel(
                 .verticalScroll(rememberScrollState()),
         ) {
             queuedMessages.forEachIndexed { index, queuedMessage ->
+                val item = rows[queuedMessage.localId]
+                val actions = remember(snapshot, item, uiState.pendingEditId) {
+                    if (item != null && snapshot != null && uiState.pendingEditId != item.itemId) snapshot.queueActions(item)
+                    else emptySet()
+                }
                 val attachmentCount = queuedMessage.images.size + queuedMessage.files.size
                 Row(
                     modifier = Modifier.testTag("agent.queue.${queuedMessage.localId}.row")
@@ -2622,12 +2667,21 @@ private fun QueuedMessagesPanel(
                     }
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = queuedMessage.text.ifBlank { "仅发送附件" },
+                            text = item?.preview ?: queuedMessage.text.ifBlank { "仅发送附件" },
                             style = MaterialTheme.typography.bodySmall,
                             color = TextPrimary,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                         )
+                        if (item != null) {
+                            Text(
+                                text = listOf(formatQueueOrigin(item.origin), formatQueueState(item.state), formatQueueErrorCode(item.errorCode))
+                                    .filter { it.isNotBlank() }.joinToString(" · "),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (item.errorCode.isBlank()) TextMuted else Danger,
+                            )
+                            QueueItemActions(item, actions, queueAction)
+                        }
                         if (attachmentCount > 0) {
                             Text(
                                 text = "$attachmentCount 个附件",
@@ -2638,13 +2692,15 @@ private fun QueuedMessagesPanel(
                     }
                     if (shared && !queuedMessage.sharedItem) {
                         TextButton(
-                            onClick = { onImport(queuedMessage.localId) },
+                            onClick = { queueAction("import", queuedMessage.localId) },
                             enabled = queuedMessage.importOperation != null,
                             modifier = Modifier.testTag("agent.queue.${queuedMessage.localId}.import"),
                         ) { Text("导入并排队") }
-                    } else IconButton(
+                    } else if (uiState.pendingEditId == queuedMessage.localId) {
+                        LoadingSpinner(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                    } else if (!queuedMessage.sharedItem || "edit" in actions) IconButton(
                         onClick = { onEdit(queuedMessage) },
-                        enabled = !queuedMessage.isEditing,
+                        enabled = !queuedMessage.isEditing && uiState.pendingEditId == null,
                         modifier = Modifier.testTag("agent.queue.${queuedMessage.localId}.edit").size(30.dp),
                     ) {
                         Icon(
@@ -2654,7 +2710,7 @@ private fun QueuedMessagesPanel(
                             modifier = Modifier.size(16.dp),
                         )
                     }
-                    IconButton(
+                    if (!queuedMessage.sharedItem || "remove" in actions) IconButton(
                         onClick = { onDelete(queuedMessage.localId) },
                         enabled = !queuedMessage.isEditing,
                         modifier = Modifier.testTag("agent.queue.${queuedMessage.localId}.remove").size(30.dp),

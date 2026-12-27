@@ -3,6 +3,7 @@ package harness
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -72,7 +73,7 @@ func (r *hybridScheduleRunner) RunScheduled(ctx context.Context, occurrenceID, o
 	if bot != nil && strings.TrimSpace(openID) != "" {
 		sessionID, err := bot.RunScheduled(ctx, ownerUserID, openID, taskName, sessionTitle, prompt, occurrenceID)
 		if err == nil && r.weixin != nil {
-			err = r.pushWeixinFromSession(ctx, ownerUserID, sessionTitle, sessionID)
+			r.pushWeixinFromSession(ctx, ownerUserID, sessionTitle, sessionID)
 		}
 		return sessionID, err
 	}
@@ -162,15 +163,16 @@ func (r *hybridScheduleRunner) RunScheduled(ctx context.Context, occurrenceID, o
 	return sessionID, nil
 }
 
-func (r *hybridScheduleRunner) pushWeixinFromSession(ctx context.Context, ownerUserID, sessionTitle, sessionID string) error {
+func (r *hybridScheduleRunner) pushWeixinFromSession(ctx context.Context, ownerUserID, sessionTitle, sessionID string) {
 	if r.weixin == nil || r.sessions == nil || strings.TrimSpace(sessionID) == "" {
-		return nil
+		return
 	}
 	stored, err := r.sessions.Get(ctx, &session.GetRequest{
 		AppName: r.appName, UserID: ownerUserID, SessionID: sessionID,
 	})
 	if err != nil || stored == nil || stored.Session == nil {
-		return nil
+		slog.WarnContext(ctx, "cannot read scheduled session for auxiliary Weixin push", "error", err)
+		return
 	}
 	var finalAnswer string
 	for ev := range stored.Session.Events().All() {
@@ -184,9 +186,10 @@ func (r *hybridScheduleRunner) pushWeixinFromSession(ctx context.Context, ownerU
 	if finalAnswer != "" {
 		pushCtx, cancelPush := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancelPush()
-		return r.weixin.PushScheduled(pushCtx, ownerUserID, sessionTitle, finalAnswer)
+		if err := r.weixin.PushScheduled(pushCtx, ownerUserID, sessionTitle, finalAnswer); err != nil {
+			slog.WarnContext(ctx, "auxiliary Weixin push failed after Feishu delivery", "error", err)
+		}
 	}
-	return nil
 }
 
 func extractScheduledAnswerText(content *genai.Content) string {

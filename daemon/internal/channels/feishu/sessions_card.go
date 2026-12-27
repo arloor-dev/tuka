@@ -245,7 +245,7 @@ func (p *Plugin) handleSessionCardAction(
 		return nil
 	}
 	if action == sessionActionUse {
-		if p.hasActiveRun(scope.userID) {
+		if p.cfg.SessionRuns == nil && p.hasActiveRun(scope.userID) {
 			return p.sendNotice(ctx, message, "当前回复仍在执行，请先发送 /stop 或等待完成后再切换会话。")
 		}
 		sessionID, _ := event.Action.Value["session_id"].(string)

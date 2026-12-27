@@ -20,6 +20,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/arloor/tuka/daemon/internal/channels"
 	"github.com/arloor/tuka/daemon/internal/contracts"
 	"github.com/arloor/tuka/daemon/internal/hitl"
 	"github.com/arloor/tuka/daemon/internal/localmedia"
@@ -552,6 +553,7 @@ func (p *Plugin) monitorAccount(ctx context.Context, acct weixinstate.Account) {
 	syncBuf := acct.SyncBuf
 	pollTimeout := defaultLongPollTimeout
 	consecutiveFailures := 0
+	inboundFailures := 0
 	connected := false
 
 	for ctx.Err() == nil {
@@ -636,11 +638,21 @@ func (p *Plugin) monitorAccount(ctx context.Context, acct weixinstate.Account) {
 		if accepted && ctx.Err() == nil {
 			if nextBuf := strings.TrimSpace(resp.GetUpdatesBuf); nextBuf != "" && nextBuf != syncBuf {
 				if saveErr := p.cfg.State.UpdateSyncBuf(ctx, acct.AccountID, nextBuf); saveErr != nil {
+					accepted = false
 					p.cfg.Logger.Warn("save weixin sync_buf failed", "account_id", acct.AccountID, "error", saveErr)
 				} else {
 					syncBuf = nextBuf
 				}
 			}
+		}
+		if !accepted {
+			delay := min(time.Second<<min(inboundFailures, 5), pollBackoffDelay)
+			inboundFailures++
+			if !sleepCtx(ctx, delay) {
+				return
+			}
+		} else {
+			inboundFailures = 0
 		}
 	}
 }
@@ -708,7 +720,7 @@ func (p *Plugin) handleInboundMessage(ctx context.Context, acct weixinstate.Acco
 	if strings.HasPrefix(strings.TrimSpace(text), "/") {
 		if c := p.cfg.SessionRuns; c != nil {
 			switch strings.ToLower(strings.Fields(text)[0]) {
-			case "/help", "/menu", "/whoami", "/unbind", "/stop", "/new", "/sessions", "/plan", "/use", "/model", "/memory":
+			case "/help", "/menu", "/whoami", "/unbind", "/stop", "/resume", "/queue", "/new", "/sessions", "/plan", "/use", "/model", "/memory":
 				first, e := c.TakeCommand(ctx, sessionrun.Key{App: p.cfg.AppName, User: acct.OwnerUserID}, "weixin", acct.AccountID, msgID)
 				if e != nil || !first {
 					return e == nil
@@ -752,7 +764,34 @@ func (p *Plugin) handleInboundMessage(ctx context.Context, acct weixinstate.Acco
 	}
 
 	if p.cfg.SessionRuns != nil {
-		return p.enqueue(ctx, acct, from, msgID, prompt, images, file) == nil
+		result, err := p.enqueue(ctx, acct, from, msgID, prompt, images, file)
+		if err == nil {
+			if notice := channels.EnqueueNotice(result); notice != "" {
+				_ = p.sendText(ctx, acct, from, contextToken, notice)
+			}
+			return true
+		}
+		var notice string
+		switch {
+		case errors.Is(err, sessionrun.Conflict("queue_full")):
+			notice = "待发队列已满，本条消息未入队。请用 /queue 查看或 /queue clear 清空本渠道待发消息后重发。"
+		case errors.Is(err, sessionrun.Conflict("invalid_argument")):
+			notice = "消息格式或大小不符合要求，未入队。请调整后重发。"
+		case errors.Is(err, sessionrun.Conflict("session_busy")), errors.Is(err, sessionrun.Conflict("history_changed")):
+			notice = "当前会话已变更或暂不可用，消息未入队。请用 /new 开启新会话后重发。"
+		case errors.Is(err, errImageNotPersisted):
+			notice = "图片保存失败，消息未入队。请重新发送图片。"
+		default:
+			return false
+		}
+		first, err := p.cfg.SessionRuns.TakeCommand(ctx, sessionrun.Key{App: p.cfg.AppName, User: acct.OwnerUserID}, "weixin", acct.AccountID, msgID)
+		if err != nil {
+			return false
+		}
+		if first {
+			_ = p.sendText(ctx, acct, from, contextToken, notice)
+		}
+		return true
 	}
 	p.startAgentRun(ctx, acct, from, contextToken, prompt, images)
 	return true
@@ -1042,6 +1081,9 @@ func (p *Plugin) runAgent(ctx context.Context, acct weixinstate.Account, prompt 
 		return "", fmt.Errorf("resolve current weixin session: %w", err)
 	}
 	turn, err := tukaruntime.BeginChannelRun(hitl.WithMode(ctx, hitl.ModeInteractive), p.cfg.Sessions, p.cfg.AppName, acct.OwnerUserID, current)
+	if isQueued && errors.Is(err, tukaruntime.ErrSessionBusy) {
+		return "", sessionrun.Conflict("session_busy")
+	}
 	if err != nil {
 		return "", err
 	}
@@ -1050,8 +1092,9 @@ func (p *Plugin) runAgent(ctx context.Context, acct weixinstate.Account, prompt 
 	sessionID := turn.SessionID
 	isNew := current == nil || sessioncatalog.IsEmptyChannel(current)
 	modelName := sessionModel(current)
-	p.setRunSession(acct.OwnerUserID, sessionID)
 	if !isQueued {
+		p.setRunSession(acct.OwnerUserID, sessionID)
+
 		if err := p.selectSession(ctx, acct, sessionID); err != nil {
 			return "", fmt.Errorf("persist weixin session selection: %w", err)
 		}
@@ -1064,6 +1107,9 @@ func (p *Plugin) runAgent(ctx context.Context, acct weixinstate.Account, prompt 
 	}
 	rt, err := live.modelRuntime(modelName)
 	if err != nil {
+		if isQueued {
+			return "", sessionrun.Conflict("model_unavailable")
+		}
 		return "", err
 	}
 	if err := validateInboundImages(images, modelName); err != nil {
@@ -1558,8 +1604,12 @@ func (p *Plugin) onQuestionRequested(q hitl.PendingQuestion) {
 		}
 	}
 	p.runMu.Lock()
-	run := p.runs[q.UserID]
-	if run == nil || run.sessionID != q.SessionID {
+	key := q.UserID
+	if p.cfg.SessionRuns != nil {
+		key = q.SessionID
+	}
+	run := p.runs[key]
+	if run == nil || run.sessionID != q.SessionID || run.account.OwnerUserID != q.UserID {
 		p.runMu.Unlock()
 		return
 	}
@@ -1588,7 +1638,10 @@ func (p *Plugin) tryAnswerPendingQuestion(ctx context.Context, acct weixinstate.
 			return true, err
 		}
 	}
-	sessionID := p.activeSessionIDForUser(acct.OwnerUserID)
+	var sessionID string
+	if p.cfg.SessionRuns == nil {
+		sessionID = p.activeSessionIDForUser(acct.OwnerUserID)
+	}
 	if sessionID == "" {
 		if current, err := p.currentSession(ctx, acct); err == nil && current != nil {
 			sessionID = current.ID()
@@ -1775,24 +1828,24 @@ func (p *Plugin) waitForAsyncTitle(done <-chan struct{}, wait time.Duration) {
 	}
 }
 
-func (p *Plugin) tryStartRun(userID, accountID string, run *activeRun) (started, busy bool) {
+func (p *Plugin) tryStartRun(runKey, accountID string, run *activeRun) (started, busy bool) {
 	p.runMu.Lock()
 	defer p.runMu.Unlock()
 	if p.acceptingAccount != accountID {
 		return false, false
 	}
-	if p.runs[userID] != nil {
+	if p.runs[runKey] != nil {
 		return false, true
 	}
-	p.runs[userID] = run
+	p.runs[runKey] = run
 	return true, false
 }
 
-func (p *Plugin) finishRun(userID string, run *activeRun) {
+func (p *Plugin) finishRun(runKey string, run *activeRun) {
 	p.runMu.Lock()
 	defer p.runMu.Unlock()
-	if p.runs[userID] == run {
-		delete(p.runs, userID)
+	if p.runs[runKey] == run {
+		delete(p.runs, runKey)
 	}
 }
 
@@ -2136,6 +2189,8 @@ func imageFormatMatchesMIME(format, mimeType string) bool {
 
 func userFacingError(err error) string {
 	switch {
+	case errors.Is(err, sessionrun.Conflict("model_unavailable")):
+		return "当前模型不可用，请检查模型设置，或发送 /model 切换模型。"
 	case errors.Is(err, tukaruntime.ErrSessionBusy):
 		return "会话正在处理另一条消息，请稍后再试。"
 	case errors.Is(err, context.DeadlineExceeded):

@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -43,7 +44,7 @@ func (s *Server) pendingSessions(w http.ResponseWriter, r *http.Request) {
 	}
 	c := s.cfg.SessionRuns
 	rows, err := c.Reader.QueryContext(r.Context(), `
-		SELECT s.sid,s.revision,s.epoch,s.gate,s.pause,i.item,i.version,i.state,i.origin,i.error,
+		SELECT s.sid,s.revision,s.epoch,s.gate,s.pause,i.item,i.version,i.state,i.origin,i.authority,i.error,
 		       CASE WHEN i.origin='client' THEN coalesce(substr(json_extract(i.payload,'$.message'),1,100),'') ELSE '' END
 		FROM tuka_run_sessions s JOIN tuka_run_items i USING(app,user,sid)
 		WHERE s.app=? AND s.user=? AND s.pause!='' AND s.active='' AND s.gate IN ('ready','needs_review')
@@ -57,13 +58,15 @@ func (s *Server) pendingSessions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer rows.Close()
+	callerAuth := s.runAuthority(r, user)
+	enabled := s.runsEnabled()
 	out := []sessionrun.Snapshot{}
 	for rows.Next() {
 		snap := sessionrun.Snapshot{Boot: c.Boot, Instance: s.instanceID}
 		var item sessionrun.Item
 		var preview string
 		if err := rows.Scan(&snap.Session, &snap.Revision, &snap.Epoch, &snap.Gate, &snap.Pause,
-			&item.ID, &item.Version, &item.State, &item.Origin, &item.Error, &preview); err != nil {
+			&item.ID, &item.Version, &item.State, &item.Origin, &item.Authority, &item.Error, &preview); err != nil {
 			runError(w, err)
 			return
 		}
@@ -71,6 +74,7 @@ func (s *Server) pendingSessions(w http.ResponseWriter, r *http.Request) {
 			item.Payload, _ = json.Marshal(map[string]string{"message": preview})
 		}
 		snap.Queue = []sessionrun.Item{item}
+		snap.SetItemActions(callerAuth, enabled)
 		out = append(out, snap)
 	}
 	if err := rows.Err(); err != nil {
@@ -335,6 +339,11 @@ func (s *Server) runState(w http.ResponseWriter, r *http.Request) {
 			snap.Gate = "waiting_for_user"
 		}
 	}
+	callerAuth := s.runAuthority(r, user)
+	if snap.Active != nil {
+		snap.Active.CanSteer = s.runsEnabled() && snap.Active.CanSteerFrom(callerAuth)
+	}
+	snap.SetItemActions(callerAuth, s.runsEnabled())
 	if s.runsEnabled() && snap.Gate != "mutating" {
 		snap.Allowed = append(snap.Allowed, "enqueue")
 		if len(snap.Queue) > 0 {
@@ -352,7 +361,8 @@ func (s *Server) runState(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	snap.Instance = s.instanceID
-	tag := fmt.Sprintf(`"%s:%d:%d:%s"`, snap.Boot, snap.Epoch, snap.Revision, snap.Question)
+	authHash := sha256.Sum256([]byte(callerAuth))
+	tag := fmt.Sprintf(`"%s:%d:%d:%s:%x"`, snap.Boot, snap.Epoch, snap.Revision, snap.Question, authHash[:4])
 	w.Header().Set("ETag", tag)
 	w.Header().Set("Cache-Control", "private, no-cache")
 	if r.Header.Get("If-None-Match") == tag {
@@ -406,6 +416,7 @@ func (s *Server) finishAttempt(a sessionrun.Attempt, status, code string) bool {
 		s.cfg.Logger.Error("settle session run", "error", err)
 		return false
 	}
+	s.runs.markSettled(a.ID)
 	s.runChanged(a.Key)
 	if a.Item.Origin != "" && a.Item.Origin != "client" && (a.Kind == "message" || a.Kind == "schedule") && status != "deferred" && s.cfg.Events != nil {
 		payload := map[string]any{"sessionId": a.Session, "source": a.Item.Origin, "status": status}
@@ -443,8 +454,12 @@ func (s *Server) StartSessionRuns(parent context.Context) (func(), error) {
 			case <-ctx.Done():
 				return
 			case <-tick.C:
-				if e := c.Expire(ctx); e != nil {
+				keys, e := c.Expire(ctx)
+				if e != nil {
 					s.cfg.Logger.Warn("expire queue edits", "error", e)
+				}
+				for _, k := range keys {
+					s.runChanged(k)
 				}
 			case k := <-c.Changes:
 				s.runChanged(k)

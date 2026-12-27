@@ -11,6 +11,7 @@ import (
 
 	tukaruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
+	"github.com/arloor/tuka/daemon/internal/sessionrun"
 	channeltypes "github.com/larksuite/oapi-sdk-go/v3/channel/types"
 	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/session"
@@ -178,7 +179,7 @@ func (p *Plugin) handleModelCardAction(
 		p.cfg.Logger.Warn("reject Feishu model card action", "message_id", event.MessageID, "error", err)
 		return nil
 	}
-	if p.hasActiveRun(scope.userID) {
+	if p.cfg.SessionRuns == nil && p.hasActiveRun(scope.userID) {
 		return p.sendNotice(ctx, message, "当前回复仍在执行，请先发送 /stop 或等待完成后再切换模型。")
 	}
 	provider, _ := event.Action.Value["provider"].(string)
@@ -221,6 +222,8 @@ func (p *Plugin) selectModelProvider(
 	scope conversationScope,
 	provider string,
 ) error {
+	p.selectionMu.Lock()
+	defer p.selectionMu.Unlock()
 	current, err := p.currentSession(ctx, scope)
 	if err != nil {
 		return fmt.Errorf("resolve current session: %w", err)
@@ -228,7 +231,7 @@ func (p *Plugin) selectModelProvider(
 	if sessionModel(current) == provider {
 		return nil // Setting the current provider as default must not discard the conversation.
 	}
-	if current != nil && sessioncatalog.IsEmptyChannel(current) {
+	if current != nil && sessioncatalog.IsEmptyChannel(current) && p.cfg.SessionRuns.ReusablePlaceholder(ctx, sessionrun.Key{App: p.cfg.AppName, User: scope.userID, Session: current.ID()}) {
 		if err := tukaruntime.SetEmptyChannelModel(ctx, p.cfg.Sessions, current, provider); err != nil {
 			return fmt.Errorf("update existing empty session model: %w", err)
 		}

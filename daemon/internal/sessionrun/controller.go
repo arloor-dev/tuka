@@ -152,8 +152,7 @@ func change(tx *sql.Tx, k Key, s Snapshot, cmd Command, r *Receipt) error {
 				// Never replace a remote ceiling with local authority. A fresh
 				// remote lease will be checked again just before execution.
 				if cmd.Action != "take_over" || item.Error != "lease_expired" ||
-					item.Origin != "client" || !strings.HasPrefix(item.Authority, "remote:") ||
-					!strings.HasPrefix(cmd.Authority, "remote:") || cmd.Authority == "remote:" {
+					!item.canTakeOver(cmd.Authority) {
 					return Conflict("forbidden")
 				}
 				item.Authority = cmd.Authority
@@ -345,10 +344,14 @@ func (c *Controller) Finish(ctx context.Context, a Attempt, outcome, code string
 		pause = "error"
 		state = "failed"
 		if event == "" && a.Item.ID != "" {
-			state = "blocked"
-			if phase == "running" && code != "model_switch_context_exceeded" && code != "forbidden" && code != "origin_unavailable" && code != "media_missing" && code != "reply_unavailable" {
+			switch {
+			case a.Item.Origin == "schedule" && code == "schedule_failed":
+				// The scheduler already settled the occurrence.
+				pause = ""
+			case phase != "running" || PrecommitRejection(code):
+				state = "blocked"
+			default:
 				outcome = "needs_review"
-				state = outcome
 			}
 		}
 	}
@@ -382,7 +385,8 @@ func (c *Controller) Finish(ctx context.Context, a Attempt, outcome, code string
 	if outcome == "deferred" {
 		eligible = time.Now().Add(2 * time.Second).UnixMilli()
 	}
-	res, e := tx.Exec(`UPDATE tuka_run_sessions SET active='',last_finish=?,eligible=?,gate=CASE WHEN gate='mutating' THEN gate ELSE ? END,pause=CASE WHEN ?='' THEN pause ELSE ? END WHERE app=? AND user=? AND sid=? AND active=? AND epoch=?`, time.Now().UnixMilli(), eligible, gate, pause, pause, a.App, a.User, a.Session, a.ID, a.Epoch)
+	now := time.Now().UnixMilli()
+	res, e := tx.Exec(`UPDATE tuka_run_sessions SET active='',last_finish=CASE WHEN last_finish>=? THEN last_finish+1 ELSE ? END,eligible=?,gate=CASE WHEN gate='mutating' THEN gate ELSE ? END,pause=CASE WHEN ?='' THEN pause ELSE ? END WHERE app=? AND user=? AND sid=? AND active=? AND epoch=?`, now, now, eligible, gate, pause, pause, a.App, a.User, a.Session, a.ID, a.Epoch)
 	if e != nil {
 		return e
 	}
@@ -401,4 +405,16 @@ func (c *Controller) Finish(ctx context.Context, a Attempt, outcome, code string
 	n, _ := unknown.RowsAffected()
 	count(ctx, "delivery_unknown", n)
 	return nil
+}
+
+// PrecommitRejection identifies explicit refusals. Finish still checks durable
+// input evidence before permitting any retry.
+func PrecommitRejection(code string) bool {
+	switch code {
+	case "model_switch_context_exceeded", "forbidden", "origin_unavailable", "media_missing",
+		"reply_unavailable", "invalid_argument", "unsupported_capability", "model_unavailable",
+		"no_models_configured", "model_locked", "project_locked", "rate_limited", "upstream_error", "timeout":
+		return true
+	}
+	return false
 }

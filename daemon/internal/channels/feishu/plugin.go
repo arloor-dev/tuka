@@ -30,6 +30,7 @@ import (
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 	larkws "github.com/larksuite/oapi-sdk-go/v3/ws"
 
+	"github.com/arloor/tuka/daemon/internal/channels"
 	"github.com/arloor/tuka/daemon/internal/contracts"
 	"github.com/arloor/tuka/daemon/internal/hitl"
 	"github.com/arloor/tuka/daemon/internal/localmedia"
@@ -622,7 +623,7 @@ func (p *Plugin) handleMessage(eventContext context.Context, message *channeltyp
 		switch cmd {
 		case "/new", "/stop", "/bind", "/unbind", "/whoami", "/help":
 			isCommand = len(fields) == 1
-		case "/menu", "/sessions", "/plan", "/use", "/model", "/memory":
+		case "/resume", "/queue", "/menu", "/sessions", "/plan", "/use", "/model", "/memory":
 			isCommand = true
 		}
 		if isCommand {
@@ -648,7 +649,7 @@ func (p *Plugin) handleMessage(eventContext context.Context, message *channeltyp
 			}
 		case "/help":
 			if len(fields) == 1 {
-				return p.sendNotice(eventContext, message, "可用命令：/bind（获取桌面端配对码）、/unbind、/whoami、/new、/stop、/sessions、/use、/model、/memory、/menu")
+				return p.sendNotice(eventContext, message, "可用命令：/bind（获取桌面端配对码）、/unbind、/whoami、/new、/stop、/resume（恢复队列）、/queue（查看待发）、/queue clear（清空本渠道待发）、/sessions、/use、/model、/memory、/menu")
 			}
 		}
 	}
@@ -674,6 +675,18 @@ func (p *Plugin) handleMessage(eventContext context.Context, message *channeltyp
 			if len(fields) == 1 {
 				return p.stopCurrentRun(eventContext, message)
 			}
+		case "/resume", "/queue":
+			scope := p.resolveScope(eventContext, message)
+			cur, err := p.currentSession(eventContext, scope)
+			if err != nil {
+				return err
+			}
+			k := sessionrun.Key{App: p.cfg.AppName, User: scope.userID}
+			if cur != nil {
+				k.Session = cur.ID()
+			}
+			in := sessionrun.ChannelInput{Account: p.cfg.AppID, Peer: message.UserID, Chat: message.ChatID, Thread: scope.threadID}
+			return p.sendNotice(eventContext, message, channels.QueueCommand(eventContext, p.cfg.SessionRuns, k, "feishu", in, fields))
 		case "/menu":
 			return p.showMenu(eventContext, message, fields[1:])
 		case "/sessions":
@@ -706,6 +719,7 @@ func (p *Plugin) handleMessage(eventContext context.Context, message *channeltyp
 }
 
 type activeRun struct {
+	owner     string
 	cancel    context.CancelFunc
 	sessionID string
 	message   *channeltypes.NormalizedMessage
@@ -723,8 +737,12 @@ func (p *Plugin) setRunSession(userID, sessionID string, message *channeltypes.N
 func (p *Plugin) activeRunForSession(userID, sessionID string) *channeltypes.NormalizedMessage {
 	p.runMu.Lock()
 	defer p.runMu.Unlock()
-	run := p.runs[userID]
-	if run == nil || run.sessionID != sessionID {
+	key := userID
+	if p.cfg.SessionRuns != nil {
+		key = sessionID
+	}
+	run := p.runs[key]
+	if run == nil || run.sessionID != sessionID || run.owner != "" && run.owner != userID {
 		return nil
 	}
 	return run.message
@@ -815,7 +833,10 @@ func (p *Plugin) tryAnswerPendingQuestion(eventContext context.Context, message 
 			return true, err
 		}
 	}
-	sessionID := p.activeSessionIDForUser(scope.userID)
+	var sessionID string
+	if p.cfg.SessionRuns == nil {
+		sessionID = p.activeSessionIDForUser(scope.userID)
+	}
 	if sessionID == "" {
 		if current, err := p.currentSession(eventContext, scope); err == nil && current != nil {
 			sessionID = current.ID()
@@ -837,16 +858,16 @@ func (p *Plugin) tryAnswerPendingQuestion(eventContext context.Context, message 
 	return true, p.sendNotice(eventContext, message, "已收到你的回复，Agent 正在继续执行…")
 }
 
-func (p *Plugin) tryStartRun(userID string, run *activeRun) bool {
+func (p *Plugin) tryStartRun(runKey string, run *activeRun) bool {
 	p.runMu.Lock()
 	defer p.runMu.Unlock()
 	if p.runs == nil {
 		p.runs = make(map[string]*activeRun)
 	}
-	if p.runs[userID] != nil {
+	if p.runs[runKey] != nil {
 		return false
 	}
-	p.runs[userID] = run
+	p.runs[runKey] = run
 	return true
 }
 
@@ -861,11 +882,11 @@ func (p *Plugin) stopRun(userID string) bool {
 	return true
 }
 
-func (p *Plugin) finishRun(userID string, run *activeRun) {
+func (p *Plugin) finishRun(runKey string, run *activeRun) {
 	p.runMu.Lock()
 	defer p.runMu.Unlock()
-	if p.runs[userID] == run {
-		delete(p.runs, userID)
+	if p.runs[runKey] == run {
+		delete(p.runs, runKey)
 	}
 }
 
@@ -889,10 +910,14 @@ func (p *Plugin) stopCurrentRun(eventContext context.Context, message *channelty
 				}
 			}
 			if questionID == "" {
-				stopped, err = c.StopChannel(ctx, k, "feishu", in)
+				result, err := c.StopChannel(ctx, k, "feishu", in)
 				if err != nil {
 					return err
 				}
+				if result == sessionrun.StopResultOtherOrigin {
+					return p.sendNotice(ctx, message, channels.OtherOrigin)
+				}
+				stopped = result == sessionrun.StopResultStopped
 			} else {
 				if q := p.cfg.Questions.PendingForSession(k.User, k.Session); q != nil && q.RequestID == questionID {
 					record, e := p.cfg.Questions.Store.Lookup(ctx, k.User, k.Session, q.RequestID)
@@ -905,6 +930,8 @@ func (p *Plugin) stopCurrentRun(eventContext context.Context, message *channelty
 						if err != nil {
 							return err
 						}
+					} else {
+						return p.sendNotice(ctx, message, channels.OtherOrigin)
 					}
 				}
 			}
@@ -1060,8 +1087,9 @@ func (p *Plugin) runAgent(ctx context.Context, scope conversationScope, message 
 	sessionID := turn.SessionID
 	isNew := current == nil || sessioncatalog.IsEmptyChannel(current)
 	modelName := sessionModel(current)
-	p.setRunSession(scope.userID, sessionID, message)
 	if !isQueued {
+		p.setRunSession(scope.userID, sessionID, message)
+
 		if err := p.selectSession(ctx, scope, sessionID); err != nil {
 			return fmt.Errorf("persist current Feishu session: %w", err)
 		}

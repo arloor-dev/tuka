@@ -1,9 +1,11 @@
 package harness
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"iter"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -12,7 +14,9 @@ import (
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/api"
+	"github.com/arloor/tuka/daemon/internal/channels/weixin"
 	tukaruntime "github.com/arloor/tuka/daemon/internal/runtime"
+	"github.com/arloor/tuka/daemon/internal/weixinstate"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/runner"
@@ -155,6 +159,25 @@ func TestHybridScheduleRunnerLocalMirrorsEventsToRunEventsEndpoint(t *testing.T)
 		t.Fatal("scheduled run did not finish")
 	}
 
+	t.Run("auxiliary Weixin cooldown only warns", func(t *testing.T) {
+		acct := weixinstate.Account{OwnerUserID: "local", AccountID: "bot", ILinkUserID: "peer", BotToken: "fixture", PausedUntil: time.Now().Add(time.Hour)}
+		if err := services.WeixinState.SaveAccount(t.Context(), acct); err != nil {
+			t.Fatal(err)
+		}
+		wx, err := weixin.New(weixin.Config{AppName: "tuka", Sessions: service, State: services.WeixinState})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mirror := hybridScheduleRunner{appName: "tuka", sessions: service, weixin: wx}
+		var log bytes.Buffer
+		old := slog.Default()
+		defer slog.SetDefault(old)
+		slog.SetDefault(slog.New(slog.NewTextHandler(&log, nil)))
+		mirror.pushWeixinFromSession(t.Context(), "local", "早报", sid)
+		if !strings.Contains(log.String(), "WARN") || !strings.Contains(log.String(), "-14") {
+			t.Fatal(log.String())
+		}
+	})
 	// No UI is listening during the failure. Loading the session must still
 	// recover the classified error, not just a stopped run with no reply.
 	fail = true

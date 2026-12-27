@@ -352,6 +352,10 @@ data class RunEventsResponse(
     val pendingQuestion: AgentPendingQuestion? = null,
     val error: JsonElement? = null,
     val earlyToolResults: List<AgentEarlyToolResult> = emptyList(),
+    val hasMore: Boolean = false,
+    val revision: Long = 0,
+    val status: String = "",
+    val code: String = "",
 )
 
 /** Tuka EventView 的 part: text / thinking / tool_call / tool_result / hosted_tool_status / image / file。 */
@@ -642,6 +646,14 @@ data class AgentSkillDetailResponse(
     val skill: AgentSkillDetail? = null,
 )
 
+@Serializable
+data class SchedulePendingOccurrence(
+    val occurrenceId: String,
+    val sessionId: String,
+    val state: String,
+    val pauseReason: String = "",
+)
+
 /** `/api/chat/schedules` 中的一条定时任务。 */
 @Serializable
 data class AgentSchedule(
@@ -661,6 +673,7 @@ data class AgentSchedule(
     val lastSessionId: String? = null,
     val createdAt: String? = null,
     val updatedAt: String? = null,
+    val pendingOccurrences: List<SchedulePendingOccurrence> = emptyList(),
 )
 
 @Serializable

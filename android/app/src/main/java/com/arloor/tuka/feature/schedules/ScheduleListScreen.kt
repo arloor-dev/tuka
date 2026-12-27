@@ -1,5 +1,8 @@
 package com.arloor.tuka.feature.schedules
 
+import com.arloor.tuka.feature.agent.formatPauseReason
+import com.arloor.tuka.feature.agent.formatQueueState
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -365,6 +368,15 @@ private fun ScheduleCard(
                 style = MaterialTheme.typography.bodySmall,
                 color = TextMuted,
             )
+            item.pendingOccurrences.forEachIndexed { index, occurrence ->
+                val pause = formatPauseReason(occurrence.pauseReason)
+                val state = formatQueueState(occurrence.state)
+                Text(
+                    text = "待执行任务 ${index + 1} · $state" + if (pause.isBlank()) "" else " · 已暂停（$pause）",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (pause.isBlank()) Primary else Danger,
+                )
+            }
             if (item.lastStatus == "error" && !item.lastError.isNullOrBlank()) {
                 Text(item.lastError, style = MaterialTheme.typography.bodySmall, color = Danger)
             }

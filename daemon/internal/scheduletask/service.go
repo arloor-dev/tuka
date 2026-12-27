@@ -18,7 +18,7 @@ type taskStore interface {
 	Delete(ctx context.Context, userID string, id int64) error
 	ClaimDue(ctx context.Context, now time.Time, limit int) ([]Task, error)
 	ClaimManual(ctx context.Context, userID string, id int64, now time.Time) (Task, error)
-	Finish(ctx context.Context, userID string, id int64, occurrence, status, lastError, sessionID string, finishedAt time.Time) error
+	finish(ctx context.Context, userID string, id int64, occurrence, status, lastError, sessionID string, finishedAt time.Time) (bool, error)
 }
 
 type binder interface {

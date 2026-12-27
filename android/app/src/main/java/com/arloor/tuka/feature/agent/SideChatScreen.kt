@@ -71,6 +71,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.arloor.tuka.core.agent.RunSnapshot
+import com.arloor.tuka.core.agent.QueueItem
 import com.arloor.tuka.core.agent.SideChatListItem
 import com.arloor.tuka.ui.Background
 import com.arloor.tuka.ui.BannerTone
@@ -119,7 +120,10 @@ internal fun formatPauseReason(reason: String): String = when (reason.trim()) {
     "blocked" -> "等待处理"
     "model_switch_context_exceeded" -> "上下文不足"
     "lease_expired" -> "权限已过期"
-    else -> reason.trim()
+    "mutation_failed" -> "会话变更失败"
+    "edit_expired" -> "编辑已过期"
+    "waiting_for_user" -> "等待用户回答"
+    else -> formatQueueErrorCode(reason)
 }
 
 internal fun formatQueueOrigin(origin: String): String = when (origin.trim()) {
@@ -137,9 +141,63 @@ internal fun formatQueueErrorCode(code: String): String = when (code.trim()) {
     "lease_expired" -> "设备授权已过期"
     "delivery_unknown" -> "投递未确认"
     "interrupted" -> "运行中断"
-    "needs_review" -> "需人工核对"
+    "needs_review", "review_required" -> "需人工核对"
+    "mutation_failed" -> "会话变更失败"
+    "edit_expired" -> "编辑已过期"
+    "media_missing" -> "附件不存在或已失效"
+    "forbidden" -> "当前设备无权执行此操作"
+    "origin_unavailable" -> "消息来源不可用"
+    "reply_unavailable" -> "回复渠道不可用"
+    "channel_failed" -> "渠道执行失败"
+    "schedule_failed" -> "定时任务执行失败"
+    "invalid_argument" -> "请求参数无效"
+    "unsupported_capability" -> "当前模型不支持此功能"
+    "model_unavailable" -> "模型不可用"
+    "no_models_configured" -> "尚未配置模型"
+    "model_locked" -> "会话模型已锁定"
+    "project_locked" -> "会话项目已锁定"
+    "rate_limited" -> "请求过于频繁，请稍后重试"
+    "upstream_error" -> "上游服务出错"
+    "timeout" -> "请求超时"
+    "queue_full" -> "队列已满"
+    "session_busy" -> "会话正忙"
+    "history_changed" -> "会话历史已变化"
+    "item_claimed" -> "排队消息已被处理"
+    "stale_revision" -> "队列已变化，请重试"
+    "stale_run" -> "本轮运行已结束或已切换"
+    "idempotency_conflict" -> "操作与之前的请求冲突"
+    "disabled" -> "共享队列已冻结"
+    "recovering" -> "服务正在恢复"
+    "not_found" -> "会话或操作不存在"
+    "unavailable" -> "服务暂不可用"
+    "error", "failed" -> "运行失败"
+    "no_compaction_savings" -> "摘要未减少上下文用量，已保留原始对话"
+    "nothing_to_compact" -> "暂无可压缩的新对话"
     else -> code.trim()
 }
+
+internal fun formatQueueState(state: String) = when (state) {
+    "queued" -> "排队中"
+    "editing" -> "编辑中"
+    "blocked" -> "受阻"
+    "needs_review" -> "待核对"
+    "converting" -> "转为引导中"
+    "accepted", "preparing", "claimed" -> "准备中"
+    "running", "executing" -> "执行中"
+    "waiting_for_user" -> "等待回答"
+    "cancelled" -> "已取消"
+    "completed" -> "已完成"
+    "deleted" -> "已删除"
+    "rolled_back" -> "已回滚"
+    else -> formatQueueErrorCode(state)
+}
+
+internal val QueueItem.preview: String
+    get() = when {
+        input == null && origin != "client" -> "来自飞书/微信的排队消息（正文已隐藏）"
+        input == null -> "（需核对已提交内容）"
+        else -> input.message.ifBlank { "仅发送附件" }
+    }
 
 /**
  * 主对话顶栏右侧的侧聊入口胶囊：展示侧边会话数量与运行/未读态，点击呼出底部列表。
@@ -845,6 +903,7 @@ internal fun SessionControls(
     side: (String, String, String) -> Unit,
     action: (String, String?) -> Unit,
     showSideNavigation: Boolean = true,
+    onDismissError: () -> Unit = {},
 ) {
     val parent = ui.sideParent
     val sid = ui.activeSessionId
@@ -852,17 +911,20 @@ internal fun SessionControls(
     var showPendingSheet by remember(ui.activeTarget.id) { mutableStateOf(false) }
     val snap = ui.runSnapshot
 
-    snap?.lastRunError?.let { error ->
+    Column(modifier = Modifier.fillMaxWidth()) {
+    snap?.lastRunError?.takeIf { ui.streamError.isNullOrBlank() && it.runId != ui.dismissedRunErrorId }?.let { error ->
         val message = when (error.code) {
             "delivery_unknown" -> "原渠道投递未确认，请先核对历史记录，不会自动重发。"
             "interrupted", "needs_review" -> "上次运行中断，请核对历史记录和已执行的操作。"
             else -> "上次运行未完成 · ${formatQueueErrorCode(error.code)}"
         }
-        NoticeBanner(
-            text = message,
-            tone = BannerTone.Error,
+        Row(
             modifier = Modifier.padding(horizontal = PageHorizontalPadding, vertical = SpacingXs),
-        )
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            NoticeBanner(text = message, tone = BannerTone.Error, modifier = Modifier.weight(1f))
+            TextButton(onClick = onDismissError) { Text("关闭") }
+        }
     }
 
     if (ui.uncreatedSessions.isNotEmpty()) {
@@ -983,77 +1045,17 @@ internal fun SessionControls(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    if (snap.active?.canSteer == true && head.origin == "client" && head.state == "queued" &&
-                        head.input?.mode != "plan" && head.input?.images.isNullOrEmpty() && head.input?.files.isNullOrEmpty()
-                    ) {
-                        QueueActionChip(
-                            label = "实时引导",
-                            emphasized = true,
-                            testTag = "agent.queue.${head.itemId}.steer",
-                            onClick = { action("convert_to_steer", head.itemId) },
-                        )
-                    } else if (snap.active == null && head.state == "queued" && snap.pauseReason.isNotEmpty()) {
-                        QueueActionChip(
-                            label = "仅发送此条",
-                            emphasized = false,
-                            testTag = "agent.queue.${head.itemId}.now",
-                            onClick = { action("send_now", head.itemId) },
-                        )
-                    }
-                    when (head.state) {
-                        "blocked" -> {
-                            if (rejected != null) {
-                                QueueActionChip(
-                                    label = "改回原模型",
-                                    emphasized = true,
-                                    testTag = "agent.queue.${head.itemId}.previous",
-                                    onClick = { action("retry_previous_model", head.itemId) },
-                                )
-                            }
-                            if (head.errorCode == "lease_expired") {
-                                QueueActionChip(
-                                    label = "以当前设备权限接管",
-                                    emphasized = true,
-                                    onClick = { action("take_over", head.itemId) },
-                                )
-                            } else {
-                                QueueActionChip(
-                                    label = "重试",
-                                    emphasized = rejected == null,
-                                    onClick = { action("retry_blocked", head.itemId) },
-                                )
-                            }
-                        }
-                        "needs_review" -> {
-                            QueueActionChip(
-                                label = "已核对，放弃重发",
-                                emphasized = true,
-                                onClick = { action("resolve_review", head.itemId) },
-                            )
-                        }
-                        "editing" -> Unit
-                        else -> if (snap.pauseReason.isNotEmpty()) {
-                            QueueActionChip(
-                                label = "继续发送",
-                                emphasized = true,
-                                leadingIcon = Icons.Default.PlayArrow,
-                                testTag = "agent.queue.resume",
-                                onClick = { action("resume", null) },
-                            )
-                        } else {
-                            QueueActionChip(
-                                label = "暂停队列",
-                                emphasized = false,
-                                leadingIcon = Icons.Default.Pause,
-                                testTag = "agent.queue.pause",
-                                onClick = { action("pause", null) },
-                            )
-                        }
-                    }
+                val control = if (isPaused) "resume" else "pause"
+                val available = if (snap.allowedActions.isNotEmpty()) control in snap.allowedActions
+                    else snap.gate == "ready" && head.state == "queued" && snap.questionId.isNullOrBlank()
+                if (available) {
+                    QueueActionChip(
+                        label = if (isPaused) "继续发送" else "暂停队列",
+                        emphasized = isPaused,
+                        leadingIcon = if (isPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
+                        testTag = "agent.queue.$control",
+                        onClick = { action(control, null) },
+                    )
                 }
             }
         }
@@ -1092,6 +1094,7 @@ internal fun SessionControls(
             }
         }
     }
+    }
 
     if (showSideSheet && sid != null) {
         SideChatListSheet(
@@ -1101,6 +1104,30 @@ internal fun SessionControls(
             onDismiss = { showSideSheet = false },
             onSideAction = side,
         )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun QueueItemActions(item: QueueItem, actions: Set<String>, onAction: (String, String?) -> Unit) {
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        for (action in actions) {
+            val (label, tag) = when (action) {
+                "convert_to_steer" -> "实时引导" to "steer"
+                "send_now" -> "仅发送此条" to "now"
+                "retry_previous_model" -> "改回原模型" to "previous"
+                "retry_blocked" -> "重试" to "retry"
+                "take_over" -> "以当前设备权限接管" to "takeover"
+                "resolve_review" -> "已核对，放弃重发" to "review"
+                "resume" -> "恢复" to "resume"
+                else -> continue
+            }
+            QueueActionChip(
+                label = label, emphasized = action != "send_now",
+                testTag = "agent.queue.${item.itemId}.$tag",
+                onClick = { onAction(action, item.itemId) },
+            )
+        }
     }
 }
 
@@ -1246,7 +1273,7 @@ private fun UncreatedSessionsSheet(
                             }
                         }
                         Text(
-                            text = item.input?.message?.ifBlank { "（仅包含附件）" } ?: "（需核对已提交内容）",
+                            text = item.preview,
                             style = MaterialTheme.typography.bodyMedium,
                             color = TextPrimary,
                             maxLines = 3,
@@ -1256,32 +1283,13 @@ private fun UncreatedSessionsSheet(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            when (item.state) {
-                                "queued" -> QueueActionChip(
-                                    label = "恢复",
-                                    emphasized = true,
-                                    onClick = { onAction("resume", item.itemId) },
-                                )
-                                "blocked" -> if (item.errorCode == "lease_expired") {
-                                    QueueActionChip(
-                                        label = "以当前设备权限接管",
-                                        emphasized = true,
-                                        onClick = { onAction("take_over", item.itemId) },
-                                    )
-                                } else {
-                                    QueueActionChip(
-                                        label = "重试",
-                                        emphasized = true,
-                                        onClick = { onAction("retry_blocked", item.itemId) },
-                                    )
-                                }
-                                "needs_review" -> QueueActionChip(
-                                    label = "已核对，不重发",
-                                    emphasized = true,
-                                    onClick = { onAction("resolve_review", item.itemId) },
-                                )
-                            }
-                            if (item.state in setOf("queued", "blocked")) {
+                            val actions = pending.queueActions(item).toMutableSet()
+                            actions.remove("send_now")
+                            if (item.state == "queued" && pending.gate == "ready" && pending.pauseReason.isNotEmpty() &&
+                                (pending.allowedActions.isEmpty() || "resume" in pending.allowedActions)
+                            ) actions += "resume"
+                            QueueItemActions(item, actions, onAction)
+                            if ("remove" in actions) {
                                 Button(
                                     onClick = { onAction("remove", item.itemId) },
                                     colors = ButtonDefaults.buttonColors(

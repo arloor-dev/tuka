@@ -12,6 +12,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.channels.trySendBlocking
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -535,6 +536,41 @@ class AgentRepository(
         Unit
     }
 
+    fun subscribeRunStream(
+        target: TukaTarget, sessionId: String, bootId: String, runId: String, cursor: Long,
+    ): Flow<RunStreamEvent> = callbackFlow {
+        val url = "${target.baseUrl}/api/chat/sessions".toHttpUrl().newBuilder()
+            .addPathSegment(sessionId).addPathSegment("run-stream")
+            .addQueryParameter("bootId", bootId)
+            .addQueryParameter("runId", runId)
+            .addQueryParameter("cursor", cursor.toString())
+            .build()
+        val request = Request.Builder().url(url).withTukaAuth(target)
+            .header("Accept", "text/event-stream").build()
+        val call = globalSseClient.tukaCall(request)
+        val reader = kotlin.concurrent.thread(name = "tuka-run-stream") {
+            try {
+                call.execute().use { response ->
+                    if (!response.isSuccessful) {
+                        throw ApiException(errorMessage(response.body?.string().orEmpty(), response.code), statusCode = response.code)
+                    }
+                    val source = response.body?.source() ?: throw EOFException("运行事件流为空")
+                    readRunStream(source, json) { frame ->
+                        // Never drop deltas when the UI is slower than a replayed page.
+                        trySendBlocking(frame).getOrThrow()
+                    }
+                }
+                close()
+            } catch (error: Exception) {
+                if (call.isCanceled()) close() else close(error)
+            }
+        }
+        awaitClose {
+            call.cancel()
+            reader.interrupt()
+        }
+    }.flowOn(Dispatchers.IO)
+
     suspend fun getRunEvents(sessionId: String, cursor: Long, snapshot: RunSnapshot? = null, target: TukaTarget = requireTarget()): RunEventsResponse =
         withContext(Dispatchers.IO) {
             val url = "${target.baseUrl}/api/chat/sessions".toHttpUrl().newBuilder()
@@ -550,8 +586,10 @@ class AgentRepository(
                 .build()
             val body = execute(request)
             val page = json.decodeFromString<RunEventsResponse>(body)
-            if (snapshot != null && (page.bootId != snapshot.bootId || page.runId != snapshot.active?.runId ||
-                    page.resetRequired || page.nextCursor < cursor)) RunEventsResponse(resetRequired = true, error = page.error) else page
+            val wrongRun = snapshot != null && (page.bootId != snapshot.bootId || page.runId != snapshot.active?.runId)
+            if (wrongRun || page.resetRequired || (snapshot != null && page.nextCursor < cursor) ||
+                (page.hasMore && page.nextCursor <= cursor)
+            ) RunEventsResponse(resetRequired = true, error = page.error) else page
         }
 
     suspend fun listPendingQuestions(): List<AgentPendingQuestion> = withContext(Dispatchers.IO) {
@@ -934,6 +972,19 @@ class AgentRepository(
         runRpc(target, "sessions/${snapshot.sessionId}/queue-actions", body.toString())
     }
 
+    suspend fun steer(target: TukaTarget, snapshot: RunSnapshot, message: String) {
+        val active = requireNotNull(snapshot.active)
+        require(active.canSteer && snapshot.questionId.isNullOrEmpty())
+        val body = buildJsonObject {
+            put("targetRunId", active.runId)
+            put("historyEpoch", snapshot.historyEpoch)
+            put("operationId", java.util.UUID.randomUUID().toString())
+            put("issuedAt", System.currentTimeMillis())
+            put("message", message)
+        }
+        runRpc(target, "sessions/${snapshot.sessionId}/steer", body.toString())
+    }
+
     suspend fun cancelOperation(target: TukaTarget, op: String) {
         runRpc(target, "operations/$op/cancel", buildJsonObject {
             put("operationId", java.util.UUID.randomUUID().toString()); put("issuedAt", System.currentTimeMillis())
@@ -1099,6 +1150,24 @@ private fun extractErrorMessage(element: JsonElement?): String? {
         if (text != null) return text
     }
     return null
+}
+
+internal fun readRunStream(source: BufferedSource, json: Json, emit: (RunStreamEvent) -> Unit) {
+    // The daemon encodes a nil earlyToolResults slice as null on terminal frames.
+    val wire = if (json.configuration.coerceInputValues) json else Json(json) { coerceInputValues = true }
+    readRawSseFrames(source) { name, data ->
+        val frame = when (name) {
+            "session" -> wire.decodeFromString<RunStreamEvent.Session>(data)
+            "input_committed" -> wire.decodeFromString<RunStreamEvent.InputCommitted>(data)
+            "event" -> RunStreamEvent.Event(wire.decodeFromString(data))
+            "cursor" -> wire.decodeFromString<RunStreamEvent.Cursor>(data)
+            "done" -> RunStreamEvent.Done(wire.decodeFromString(data))
+            "error" -> RunStreamEvent.Error(wire.decodeFromString(data))
+            "reset" -> RunStreamEvent.Reset(wire.decodeFromString(data))
+            else -> return@readRawSseFrames
+        }
+        emit(frame)
+    }
 }
 
 internal fun readRawSseFrames(

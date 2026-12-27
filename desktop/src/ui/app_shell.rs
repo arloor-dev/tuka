@@ -111,8 +111,6 @@ use work_panel::OnWorkAction;
 /// Coalescing interval for high-frequency partial SSE streaming deltas (~20 fps).
 /// First token and non-partial/control events still flush immediately with 0 ms delay.
 const STREAM_UI_FLUSH_INTERVAL: Duration = Duration::from_millis(50);
-/// Polling interval for `attach_running_session_stream` while the window is occluded/hidden.
-const HIDDEN_RUN_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const TOP_CHROME_HEIGHT: gpui::Pixels = px(42.);
 
 actions!(
@@ -1224,6 +1222,7 @@ impl TukaApp {
         }
         self.window_visible = visible;
         if !visible {
+            self.suspend_readers();
             self.task_cards = None;
             self.side_task_cards = None;
             self.terminal.detach(cx);
@@ -1525,8 +1524,9 @@ impl TukaApp {
             self.shared.leases = state.shared_leases;
             self.shared.edit_sessions = state.shared_edit_sessions;
             for (id, text) in state.shared_edits {
-                let editor = cx.new(|cx| InputState::new(window, cx).default_value(text));
-                self.shared.editors.insert(id, editor);
+                if let Some(sid) = self.shared.edit_sessions.get(&id).cloned() {
+                    self.open_shared_editor(&sid, &id, text, window, cx);
+                }
             }
             self.reconcile_shared(cx);
         }
@@ -2579,6 +2579,7 @@ impl TukaApp {
     }
 
     fn remove_session_locally(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        self.shared.remove_session(session_id);
         prune_session_from_task_lists(&mut self.task_lists, session_id);
         self.running_sessions.remove(session_id);
         self.active_session_cache.remove(session_id);
@@ -3636,11 +3637,26 @@ impl TukaApp {
                         && evt.payload["runId"].as_str().is_some_and(|id| !id.is_empty())
                         && let Some(sid) = evt.payload["sessionId"].as_str()
                     {
+                        let started = evt.event_type == "run_started";
+                        let parent_sid = evt.payload["parentSessionId"]
+                            .as_str()
+                            .filter(|s| !s.is_empty());
+                        let compacting = started && (evt.payload["kind"] == "manual_compaction"
+                            || evt.payload["source"] == "manual_compaction");
+                        if parent_sid.is_none() {
+                            changed |= if started { this.running_sessions.insert(sid.to_owned()) }
+                                else { this.running_sessions.remove(sid) };
+                        }
+                        changed |= if compacting { this.compacting_sessions.insert(sid.to_owned()) }
+                            else { this.compacting_sessions.remove(sid) };
                         if sid == this.current_vm.session_id || this.right_wb.side_chat_tabs.contains_key(sid) {
                             this.sync_run(sid, cx);
                         }
-                        if evt.payload["parentSessionId"] == this.current_vm.session_id {
-                            this.refresh_side_chats(cx);
+                        if changed { this.notify_if_visible(cx); }
+                        if let Some(parent) = parent_sid {
+                            if parent == this.current_vm.session_id && this.window_visible {
+                                this.refresh_side_chats(cx);
+                            }
                         } else {
                             this.refresh_sessions_if_visible(cx);
                         }
@@ -3976,7 +3992,13 @@ impl TukaApp {
                             }
                         }
                         "session_run_changed" => {
-                            if let Some(sid)=evt.payload["sessionId"].as_str() && (sid==this.current_vm.session_id || this.right_wb.side_chat_tabs.contains_key(sid)){this.sync_run(sid,cx);}
+                            if let Some(sid) = evt.payload["sessionId"].as_str()
+                                && (sid == this.current_vm.session_id || this.right_wb.side_chat_tabs.contains_key(sid)) {
+                                this.sync_run(sid,cx);
+                            }
+                            if evt.payload["parentSessionId"] == this.current_vm.session_id && this.window_visible {
+                                this.refresh_side_chats(cx);
+                            }
                         }
                         "run_started" => {
                             if let Some(sid) = evt.payload["sessionId"].as_str() {
@@ -4057,6 +4079,7 @@ impl TukaApp {
                             {
                                 this.deleting_sessions.remove(sid);
                                 if is_side_chat {
+                                    this.shared.remove_session(sid);
                                     this.clear_side_question(sid);
                                     this.message_queue.clear_session(sid);
                                     this.pending_steers.remove(sid);
@@ -5588,6 +5611,7 @@ impl TukaApp {
         if self.confirm_discard(|this, _, cx| this.start_new_chat(cx), cx) {
             return;
         }
+        self.shared.streams.remove(&self.current_vm.session_id);
         self.view_epoch += 1;
         self.session_loading = false;
         self.loading_session_id = None;
@@ -5683,6 +5707,8 @@ impl TukaApp {
         } else {
             "reload"
         };
+        self.shared.streams.remove(&self.current_vm.session_id);
+        self.shared.first_main = None;
         self.view_epoch += 1;
         let epoch = self.view_epoch;
         self.session_loading = true;
@@ -5752,7 +5778,6 @@ impl TukaApp {
                 this.loading_session_id = None;
                 match result {
                     Ok(Ok((detail, vm))) => {
-                        this.sync_run(&detail.session.id, cx);
                         if let Some(side_info) = detail.side_chat.as_ref()
                             && !side_info.parent_session_id.is_empty()
                         {
@@ -5771,7 +5796,7 @@ impl TukaApp {
                         }
                         let sid = detail.session.id.clone();
                         let is_running = detail.running;
-                        this.banner_message = None;
+                        if load_started_at.is_some() { this.banner_message = None; }
                         if this.current_vm.session_id != sid {
                             this.work = Default::default();
                             this.follow_output = true;
@@ -5838,9 +5863,12 @@ impl TukaApp {
                             }
                         }
                         this.refresh_workspace(cx);
+                        this.request_run_snapshot(&sid, true, cx);
                         if is_running {
                             this.running_sessions.insert(sid.clone());
-                            this.attach_running_session_stream(sid, cx);
+                            if !this.api.shared_runs() {
+                                this.attach_running_session_stream(sid, cx);
+                            }
                         }
                         cx.notify();
                         "applied"
@@ -5931,214 +5959,10 @@ impl TukaApp {
     }
 
     fn attach_running_session_stream(&mut self, session_id: String, cx: &mut Context<Self>) {
-        let api = self.api.clone();
-        let rt = self.rt.clone();
-        let visible_flag = self.window_visible_flag.clone();
-        let visible_wake = self.window_visible_notify.clone();
         self.current_vm.running = true;
         self.current_vm.drop_partial_previews();
-        let epoch = self.view_epoch;
         self.run_stream_gen += 1;
-        let stream_gen = self.run_stream_gen;
-
-        cx.spawn(async move |this, cx| {
-            let mut cursor = 0u64;
-            let mut binding = None;
-            let mut consecutive_errors = 0u32;
-            loop {
-                let api_step = api.clone();
-                let sid_step = session_id.clone();
-                let mut bound = binding.clone();
-                let res = rt
-                    .spawn(async move {
-                        let page = api_step.bound_events(&sid_step, cursor, &mut bound).await;
-                        (page, bound)
-                    })
-                    .await
-                    .map(|(page, bound)| {
-                        binding = bound;
-                        page
-                    });
-                let page = match res {
-                    Ok(Ok(page)) => {
-                        consecutive_errors = 0;
-                        page
-                    }
-                    Ok(Err(err)) => {
-                        consecutive_errors += 1;
-                        tracing::warn!(
-                            session_id = %session_id,
-                            cursor,
-                            consecutive_errors,
-                            %err,
-                            "get_run_events poll failed"
-                        );
-                        if consecutive_errors >= 4 {
-                            let _ = this.update(cx, |this, cx| {
-                                if this.view_epoch != epoch
-                                    || this.run_stream_gen != stream_gen
-                                    || this.current_vm.session_id != session_id
-                                {
-                                    return;
-                                }
-                                this.current_vm.running = false;
-                                this.running_sessions.remove(&session_id);
-                                this.cancelling_sessions.remove(&session_id);
-                                this.reload_session(session_id.clone(), None, cx);
-                                cx.notify();
-                            });
-                            return;
-                        }
-                        rt.spawn(async { tokio::time::sleep(Duration::from_millis(400)).await })
-                            .await
-                            .ok();
-                        continue;
-                    }
-                    Err(err) => {
-                        consecutive_errors += 1;
-                        tracing::warn!(
-                            session_id = %session_id,
-                            cursor,
-                            consecutive_errors,
-                            %err,
-                            "get_run_events poll task failed"
-                        );
-                        if consecutive_errors >= 4 {
-                            let _ = this.update(cx, |this, cx| {
-                                if this.view_epoch != epoch
-                                    || this.run_stream_gen != stream_gen
-                                    || this.current_vm.session_id != session_id
-                                {
-                                    return;
-                                }
-                                this.current_vm.running = false;
-                                this.running_sessions.remove(&session_id);
-                                this.cancelling_sessions.remove(&session_id);
-                                this.reload_session(session_id.clone(), None, cx);
-                                cx.notify();
-                            });
-                            return;
-                        }
-                        rt.spawn(async { tokio::time::sleep(Duration::from_millis(400)).await })
-                            .await
-                            .ok();
-                        continue;
-                    }
-                };
-                let reset_preview = page.next_cursor < cursor && !page.events.is_empty();
-                cursor = page.next_cursor;
-                let still_running = page.running;
-                let terminal_error = page.error;
-                let pending_steers = page.pending_steers;
-                let keep_going = this
-                    .update(cx, |this, cx| {
-                        if this.view_epoch != epoch
-                            || this.run_stream_gen != stream_gen
-                            || this.current_vm.session_id != session_id
-                        {
-                            return false;
-                        }
-                        let before = this.current_vm.revision();
-                        let mut changed = reset_preview;
-                        if reset_preview {
-                            this.current_vm.drop_partial_previews();
-                        }
-                        for ev in &page.events {
-                            seed_event_image_dimensions(ev, &this.api);
-                        }
-                        this.current_vm.apply_events(&page.events);
-                        for item in &page.early_tool_results {
-                            changed |= this.current_vm.apply_early_tool_result(
-                                &item.invocation_id,
-                                &item.call_id,
-                                item.result.clone(),
-                            );
-                        }
-                        let current_sid = this.current_vm.session_id.clone();
-                        this.sync_promoted_shell_tab_from_vm(&current_sid, cx);
-                        if this.current_vm.running != still_running {
-                            this.current_vm.running = still_running;
-                            changed = true;
-                        }
-                        if let Some(pq) = page.pending_question {
-                            if this.pending_questions.get(&session_id) != Some(&pq) {
-                                this.pending_questions.insert(session_id.clone(), pq);
-                                changed = true;
-                            }
-                        } else {
-                            if let Some(old) = this.pending_questions.remove(&session_id) {
-                                this.question_drafts.remove(&old.request_id);
-                                changed = true;
-                            }
-                            if clear_reply_banner(&mut this.action_banners, &session_id) {
-                                changed = true;
-                            }
-                        }
-                        if pending_steers.is_empty() {
-                            if this.pending_steers.remove(&session_id).is_some() {
-                                changed = true;
-                            }
-                        } else if this.pending_steers.get(&session_id) != Some(&pending_steers) {
-                            this.pending_steers
-                                .insert(session_id.clone(), pending_steers);
-                            changed = true;
-                        }
-                        if !changed && !page.events.is_empty() && this.window_visible {
-                            this.notify_stream(before, cx);
-                        } else if changed || !page.events.is_empty() {
-                            this.notify_if_visible(cx);
-                        }
-                        true
-                    })
-                    .unwrap_or(false);
-                if !keep_going {
-                    return;
-                }
-                if !still_running {
-                    let _ = this.update(cx, |this, cx| {
-                        if this.view_epoch != epoch || this.run_stream_gen != stream_gen {
-                            return;
-                        }
-                        this.running_sessions.remove(&session_id);
-                        this.cancelling_sessions.remove(&session_id);
-                        this.pending_steers.remove(&session_id);
-                        if let Some(error) = terminal_error.filter(|e| e.code != "cancelled") {
-                            this.current_vm.running = false;
-                            this.run_notices
-                                .insert(session_id.clone(), error.message);
-                            if this.current_vm.turns.last().and_then(|turn| turn.compaction.as_ref())
-                                .is_some_and(|item| item.trigger.as_deref() == Some("manual"))
-                            {
-                                this.reload_session(session_id.clone(), None, cx);
-                            }
-                            this.notify_if_visible(cx);
-                        } else {
-                            this.reload_session(session_id.clone(), None, cx);
-                        }
-                        this.refresh_git_status_if_visible(cx);
-                    });
-                    return;
-                }
-                let vf = visible_flag.clone();
-                let vw = visible_wake.clone();
-                rt.spawn(async move {
-                    if vf.load(Ordering::Relaxed) {
-                        tokio::time::sleep(Duration::from_millis(250)).await;
-                    } else {
-                        let notified = vw.notified();
-                        if !vf.load(Ordering::Relaxed) {
-                            tokio::select! {
-                                _ = tokio::time::sleep(HIDDEN_RUN_POLL_INTERVAL) => {}
-                                _ = notified => {}
-                            }
-                        }
-                    }
-                })
-                .await
-                .ok();
-            }
-        })
-        .detach();
+        self.follow_session(session_id, None, cx);
     }
 
     fn send_current_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -6194,6 +6018,8 @@ impl TukaApp {
                 self.set_banner("会话初始化中，请稍候再加入队列", false, cx);
                 return;
             }
+            if steer && self.api.shared_runs()
+                && !self.validate_steer(&sid, self.work.plan_mode, !self.pending_attachments.is_empty(), cx) { return; }
             if steer && self.current_vm.running && !self.pending_attachments.is_empty() {
                 self.set_banner(
                     "实时引导暂不支持附件，请按 Enter 将消息和附件一起排队",
@@ -6228,7 +6054,7 @@ impl TukaApp {
                 self.work.plan_mode = false;
                 self.composer_input
                     .update(cx, |s, cx| s.set_value("", window, cx));
-                self.submit_shared_request(request, steer && self.current_vm.running, cx);
+                self.submit_shared_request(request, steer, cx);
                 cx.notify();
                 return;
             }
@@ -6435,6 +6261,17 @@ impl TukaApp {
         self.send_queued_message(sid, id, cx);
     }
 
+    pub(super) fn retry_legacy_busy(&mut self, sid: &str, id: usize, cx: &mut Context<Self>) -> bool {
+        let residue = self.shared.snapshots.0.get(sid).is_some_and(|s| !s.queue.is_empty());
+        if self.message_queue.retry_busy(sid, id, residue) {
+            if !self.shared.snapshots.0.contains_key(sid) { self.sync_run(sid, cx); }
+            true
+        } else {
+            self.set_banner("会话持续忙碌或有共享队列残留，已暂停本地队列。请核对后手动继续。", true, cx);
+            false
+        }
+    }
+
     fn start_queued_stream(
         &self,
         request: RunSSERequest,
@@ -6522,8 +6359,9 @@ impl TukaApp {
                                 accepted = false;
                                 this.running_sessions.remove(&sid);
                             }
-                            waiting |= err.code == "queue_wait" || err.code == "session_busy";
-                            if !waiting {
+                            waiting = err.code == "queue_wait"
+                                || err.code == "session_busy" && this.retry_legacy_busy(&sid, id, cx);
+                            if !waiting && err.code != "session_busy" {
                                 this.message_queue.pause(&sid);
                                 this.set_banner(err.message, true, cx);
                             }
@@ -6630,7 +6468,6 @@ impl TukaApp {
     fn start_run_request(&mut self, req: RunSSERequest, cx: &mut Context<Self>) {
         #[cfg(target_os = "macos")]
         notification_permission::on_message(cx);
-        self.chat_models.dirty = false;
         self.run_notices.remove(&self.current_vm.session_id);
         self.chat_models
             .switch_back
@@ -6652,11 +6489,13 @@ impl TukaApp {
             .shared_runs()
             .then(crate::api::client::session_runs::operation);
         if let Some(id) = &submission {
+            self.shared.submitting.insert(id.clone());
             self.shared.pending.insert(
                 id.clone(),
                 (req.session_id.clone().unwrap_or_default(), req.clone()),
             );
         }
+        self.shared.first_main = Some(stream_gen);
         let op = submission.clone();
         let api = self.api.clone();
         let sidecar = self.sidecar.clone();
@@ -6664,9 +6503,13 @@ impl TukaApp {
         let (tx, rx) = async_channel::bounded::<RunStreamMessage>(256);
 
         rt.spawn(async move {
-            if let Some(op)=op {
-                if let Err(e)=api.read_shared(req,tx.clone(),op).await {
-                    let _=tx.send(RunStreamMessage::Error(ErrorView{code:"transport_error".into(),message:e.to_string(),retryable:false,previous_model:String::new(),previous_thinking_level:String::new()})).await;
+            if let Some(op) = op {
+                if let Err(e) = api.read_shared(req, tx.clone(), op).await {
+                    let _ = tx.send(RunStreamMessage::Error(ErrorView {
+                        code: "transport_error".into(),
+                        message: e.to_string(),
+                        ..Default::default()
+                    })).await;
                 }
                 return;
             }
@@ -6819,10 +6662,13 @@ impl TukaApp {
                 let batch = std::mem::take(&mut pending);
                 last_flush = Some(Instant::now());
                 let _ = this.update(cx, |this, cx| {
-                    if batch.iter().any(|msg| matches!(msg, RunStreamMessage::Session(_) | RunStreamMessage::Error(_) | RunStreamMessage::Done)) {
+                    if batch.iter().any(|msg| matches!(msg, RunStreamMessage::Session(_) | RunStreamMessage::Error(_) | RunStreamMessage::Done | RunStreamMessage::Reset(_))) {
                         this.instances.awaiting_receipt.remove(&stream_gen);
                         if let Some(id) = &submission {
-                            this.shared.pending.remove(id);
+                            this.shared.submitting.remove(id);
+                            if !batch.iter().any(|m| matches!(m, RunStreamMessage::Error(e) if e.code == "transport_error")) {
+                                this.shared.pending.remove(id);
+                            }
                         }
                     }
                     if this.view_epoch != epoch || this.run_stream_gen != stream_gen {
@@ -6869,6 +6715,8 @@ impl TukaApp {
                                         this.composer_session = ev.session_id.clone();
                                     }
                                     this.current_vm.session_id = ev.session_id.clone();
+                                    this.sync_run(&ev.session_id, cx);
+                                    this.chat_models.dirty = false;
                                     this.running_sessions.insert(ev.session_id.clone());
                                 }
                                 if !ev.title.is_empty() {
@@ -6910,7 +6758,18 @@ impl TukaApp {
                                 let current_sid = this.current_vm.session_id.clone();
                                 this.sync_promoted_shell_tab_from_vm(&current_sid, cx);
                             }
-                            RunStreamMessage::Done => {
+                            RunStreamMessage::InputCommitted => {
+                                this.sync_run(&this.current_vm.session_id.clone(), cx);
+                            }
+                            RunStreamMessage::Continuation(page) => {
+                                this.apply_continuation(&this.current_vm.session_id.clone(), *page.clone());
+                            }
+                            RunStreamMessage::Reset(_) | RunStreamMessage::Done => {
+                                if let RunStreamMessage::Reset(id) = &group[0] {
+                                    let sid = this.current_vm.session_id.clone();
+                                    this.shared.reset_runs.insert(sid.clone(), id.clone());
+                                    this.sync_run(&sid, cx);
+                                }
                                 this.current_vm.running = false;
                                 let sid = this.current_vm.session_id.clone();
                                 this.running_sessions.remove(&sid);
@@ -6918,7 +6777,7 @@ impl TukaApp {
                                 this.pending_steers.remove(&sid);
                                 // The stream can finish at a durable question. Reconcile from
                                 // the snapshot rather than dismissing the card or its draft.
-                                if !sid.is_empty() && !this.session_loading {
+                                if !sid.is_empty() && !this.session_loading && this.window_visible {
                                     this.reload_session(sid, None, cx);
                                 }
                                 this.refresh_sessions_if_visible(cx);
@@ -6928,7 +6787,7 @@ impl TukaApp {
                                 this.current_vm.running = false;
                                 let sid = this.current_vm.session_id.clone();
                                 let was_cancelled = err.code == "cancelled";
-                                if !accepted && !was_cancelled && let Some(req) = restore.take() {
+                                if !accepted && !was_cancelled && !(submission.is_some() && err.code == "transport_error") && let Some(req) = restore.take() {
                                     this.chat_models.rejected.insert(sid.clone(), req);
                                 }
                                 this.running_sessions.remove(&sid);
@@ -7865,6 +7724,7 @@ impl TukaApp {
             && !self.running_sessions.contains(sid)
             && !self.compacting_sessions.contains(sid)
             && !self.pending_questions.contains_key(sid)
+            && !self.shared.blocks_compaction(sid)
             && self.current_vm.has_compactable_history()
     }
 
@@ -7882,10 +7742,11 @@ impl TukaApp {
             let result = task.await.map_err(anyhow::Error::from).and_then(|res| res);
             let _ = this.update(cx, |this, cx| {
                 // The event stream may already have started (and even finished) this run.
-                if !this.compacting_sessions.remove(&sid) {
+                if !this.compacting_sessions.contains(&sid) {
                     return;
                 }
                 if let Err(err) = result {
+                    this.compacting_sessions.remove(&sid);
                     this.run_notices.insert(sid.clone(), err.to_string());
                     this.send_next_queued_message(sid, cx);
                 } else {
@@ -7895,7 +7756,8 @@ impl TukaApp {
                         && !this.current_vm.running
                         && !this.session_loading
                     {
-                        this.attach_running_session_stream(sid, cx);
+                        if this.api.shared_runs() { this.sync_run(&sid, cx); }
+                        else { this.attach_running_session_stream(sid, cx); }
                     }
                 }
                 cx.notify();
@@ -9862,7 +9724,7 @@ impl TukaApp {
         cx: &mut Context<Self>,
     ) {
         if let DeleteTarget::Session(ref id) = target
-            && self.deleting_sessions.contains(id)
+            && self.shared.deleting.contains(id)
         {
             return;
         }
@@ -9920,51 +9782,36 @@ impl TukaApp {
                                 cx.notify();
                             }
                             if let DeleteTarget::Session(ref id) = target {
-                                if !this.deleting_sessions.insert(id.clone()) {
+                                if !this.api.shared_runs() && this.shared.snapshots.0.get(id).is_some_and(|s| !s.queue.is_empty()) {
+                                    this.set_banner("请先移除或核对共享队列中的消息再删除", true, cx);
                                     return;
                                 }
-                                prune_session_from_task_lists(&mut this.task_lists, id);
-                                let affects_current = this.current_vm.session_id == *id
-                                    || this.loading_session_id.as_deref() == Some(id.as_str());
-                                if affects_current {
-                                    if this.active_page == ActivePage::Chat {
-                                        this.start_new_chat(cx);
-                                    } else {
-                                        this.view_epoch += 1;
-                                        this.session_loading = false;
-                                        this.loading_session_id = None;
-                                        this.current_vm = SessionViewModel::default();
-                                        this.chat_models.restore(None);
-                                        this.pending_read = None;
-                                    }
-                                }
-                                cx.notify();
+                                if !this.shared.deleting.insert(id.clone()) { return; }
                             }
                             let api = this.api.clone();
                             let rt = this.rt.clone();
                             let request = target.clone();
+                            let task = rt.spawn(async move {
+                                match request {
+                                    DeleteTarget::Session(id) => {
+                                        api.delete_session(&id).await.map(|_| ())
+                                    }
+                                    DeleteTarget::Project(id) => {
+                                        api.delete_project(&id).await
+                                    }
+                                    DeleteTarget::Schedule(id) => {
+                                        api.delete_schedule(id).await
+                                    }
+                                    DeleteTarget::Memory { path, revision } => {
+                                        api.delete_memory_file(&path, &revision).await
+                                    }
+                                }
+                            });
                             cx.spawn_in(window, async move |this, cx| {
-                                let result = rt
-                                    .spawn(async move {
-                                        match request {
-                                            DeleteTarget::Session(id) => {
-                                                api.delete_session(&id).await.map(|_| ())
-                                            }
-                                            DeleteTarget::Project(id) => {
-                                                api.delete_project(&id).await
-                                            }
-                                            DeleteTarget::Schedule(id) => {
-                                                api.delete_schedule(id).await
-                                            }
-                                            DeleteTarget::Memory { path, revision } => {
-                                                api.delete_memory_file(&path, &revision).await
-                                            }
-                                        }
-                                    })
-                                    .await;
+                                let result = task.await;
                                 let _ = this.update_in(cx, |this, window, cx| {
                                     if let DeleteTarget::Session(ref id) = target {
-                                        this.deleting_sessions.remove(id);
+                                        this.shared.deleting.remove(id);
                                     }
                                     if matches!(target, DeleteTarget::Memory { .. }) {
                                         this.memory_workspace.saving = false;
@@ -14687,7 +14534,7 @@ impl TukaApp {
             },
             on_rollback: Rc::new(move |event_id, window, cx| {
                 let entity = e3.clone();
-                let (sid, initial_restore, observed) = {
+                let (sid, initial_restore) = {
                     let app = entity.read(cx);
                     let sid = app.current_vm.session_id.clone();
                     if sid.is_empty()
@@ -14702,13 +14549,7 @@ impl TukaApp {
                         .iter()
                         .find(|turn| turn.is_user() && turn.event_id == event_id)
                         .map(rollback_draft_from_turn);
-                    let observed = app
-                        .shared
-                        .snapshots
-                        .0
-                        .get(&sid)
-                        .map(|s| (s.history_epoch, s.revision));
-                    (sid, restore, observed)
+                    (sid, restore)
                 };
                 window.open_alert_dialog(cx, move |alert, _, _| {
                     let entity = entity.clone();
@@ -14751,40 +14592,41 @@ impl TukaApp {
                                 let api = this.api.clone();
                                 let rt = this.rt.clone();
                                 let sid_req = sid.clone();
+                                let observed = this.shared.snapshots.0.get(&sid)
+                                    .map(|s| (s.history_epoch, s.revision));
+                                let task = rt.spawn(async move {
+                                    let detail =
+                                        api.rollback_session(&sid_req, &event_id, observed).await?;
+                                    let primary_root = detail
+                                        .session
+                                        .workspace_roots
+                                        .first()
+                                        .map(String::as_str)
+                                        .unwrap_or("");
+                                    let mut vm = SessionViewModel::from_replay(
+                                        detail.session.id.clone(),
+                                        detail.session.title.clone(),
+                                        detail.session.model.clone(),
+                                        detail.session.source.clone(),
+                                        detail.running,
+                                        &detail.events,
+                                    );
+                                    vm.can_compact = detail.can_compact;
+                                    vm.workspace_roots =
+                                        detail.session.workspace_roots.clone();
+                                    seed_session_image_dimensions(
+                                        &detail,
+                                        &vm,
+                                        primary_root,
+                                        &api,
+                                    );
+                                    Ok::<_, anyhow::Error>((detail, vm))
+                                });
                                 cx.spawn(async move |this, cx| {
-                                    let res = rt
-                                        .spawn(async move {
-                                            let detail =
-                                                api.rollback_session(&sid_req, &event_id, observed).await?;
-                                            let primary_root = detail
-                                                .session
-                                                .workspace_roots
-                                                .first()
-                                                .map(String::as_str)
-                                                .unwrap_or("");
-                                            let mut vm = SessionViewModel::from_replay(
-                                                detail.session.id.clone(),
-                                                detail.session.title.clone(),
-                                                detail.session.model.clone(),
-                                                detail.session.source.clone(),
-                                                detail.running,
-                                                &detail.events,
-                                            );
-                                            vm.can_compact = detail.can_compact;
-                                            vm.workspace_roots =
-                                                detail.session.workspace_roots.clone();
-                                            seed_session_image_dimensions(
-                                                &detail,
-                                                &vm,
-                                                primary_root,
-                                                &api,
-                                            );
-                                            Ok::<_, anyhow::Error>((detail, vm))
-                                        })
-                                        .await;
+                                    let res = task.await;
                                     let _ = this.update(cx, |this, cx| match res {
                                         Ok(Ok((detail, vm))) => {
-                        this.sync_run(&detail.session.id,cx);
+                                            this.sync_run(&detail.session.id, cx);
                                             this.rolling_back_sessions.remove(&sid);
                                             this.running_sessions.remove(&sid);
                                             this.cancelling_sessions.remove(&sid);
@@ -14845,6 +14687,7 @@ impl TukaApp {
                                         }
                                         Ok(Err(err)) => {
                                             this.rolling_back_sessions.remove(&sid);
+                                            this.sync_run(&sid, cx);
                                             this.cancelling_sessions.remove(&sid);
                                             if was_running && this.current_vm.session_id == sid {
                                                 this.reload_session(sid.clone(), None, cx);
@@ -14853,6 +14696,7 @@ impl TukaApp {
                                         }
                                         Err(err) => {
                                             this.rolling_back_sessions.remove(&sid);
+                                            this.sync_run(&sid, cx);
                                             this.cancelling_sessions.remove(&sid);
                                             if was_running && this.current_vm.session_id == sid {
                                                 this.reload_session(sid.clone(), None, cx);

@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/arloor/tuka/daemon/internal/channels"
 	tukaruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
 	"github.com/arloor/tuka/daemon/internal/sessionrun"
@@ -38,6 +39,7 @@ func (p *Plugin) handleSlashCommand(ctx context.Context, acct weixinstate.Accoun
 				"/model [provider] - 查看或切换模型并设为实例默认\n"+
 				"/memory [list|del <路径>] - 浏览或删除长期记忆\n"+
 				"/stop - 停止当前正在生成的回复\n"+
+				"/resume - 恢复待发队列\n/queue - 查看待发消息\n/queue clear - 清空本渠道待发消息\n"+
 				"/whoami - 查看当前微信绑定信息\n"+
 				"/unbind - 解除微信连接并退出登录\n"+
 				"/help - 查看帮助")
@@ -51,6 +53,17 @@ func (p *Plugin) handleSlashCommand(ctx context.Context, acct weixinstate.Accoun
 		// Best effort final notice using the credentials in hand (Logout already called notifyStop).
 		_ = p.sendText(ctx, acct, peerUserID, contextToken, "已解除当前微信连接。如需再次使用，请在 Tuka 桌面端「设置 → 微信」重新扫码。")
 		return true, nil
+	case "/resume", "/queue":
+		cur, err := p.currentSession(ctx, acct)
+		if err != nil {
+			return true, err
+		}
+		k := sessionrun.Key{App: p.cfg.AppName, User: acct.OwnerUserID}
+		if cur != nil {
+			k.Session = cur.ID()
+		}
+		in := sessionrun.ChannelInput{Account: acct.AccountID, Peer: peerUserID}
+		return true, p.sendText(ctx, acct, peerUserID, contextToken, channels.QueueCommand(ctx, p.cfg.SessionRuns, k, "weixin", in, fields))
 	case "/stop":
 		return true, p.stopCommand(ctx, acct, peerUserID, contextToken)
 	case "/new":
@@ -87,10 +100,14 @@ func (p *Plugin) stopCommand(ctx context.Context, acct weixinstate.Account, peer
 				}
 			}
 			if questionID == "" {
-				stopped, err = c.StopChannel(ctx, k, "weixin", in)
+				result, err := c.StopChannel(ctx, k, "weixin", in)
 				if err != nil {
 					return err
 				}
+				if result == sessionrun.StopResultOtherOrigin {
+					return p.sendText(ctx, acct, peerUserID, contextToken, channels.OtherOrigin)
+				}
+				stopped = result == sessionrun.StopResultStopped
 			} else {
 				if q := p.cfg.Questions.PendingForSession(k.User, k.Session); q != nil && q.RequestID == questionID {
 					record, e := p.cfg.Questions.Store.Lookup(ctx, k.User, k.Session, q.RequestID)
@@ -103,6 +120,8 @@ func (p *Plugin) stopCommand(ctx context.Context, acct weixinstate.Account, peer
 						if err != nil {
 							return err
 						}
+					} else {
+						return p.sendText(ctx, acct, peerUserID, contextToken, channels.OtherOrigin)
 					}
 				}
 			}
@@ -287,7 +306,7 @@ func (p *Plugin) modelCommand(ctx context.Context, acct weixinstate.Account, pee
 	if len(args) != 1 {
 		return p.sendText(ctx, acct, peerUserID, contextToken, "用法：/model [provider]")
 	}
-	if p.hasActiveRun(acct.OwnerUserID) {
+	if p.cfg.SessionRuns == nil && p.hasActiveRun(acct.OwnerUserID) {
 		return p.sendText(ctx, acct, peerUserID, contextToken, "当前回复仍在执行，请先发送 /stop 或等待完成后再切换模型。")
 	}
 	provider := strings.ToLower(strings.TrimSpace(args[0]))
@@ -302,7 +321,7 @@ func (p *Plugin) modelCommand(ctx context.Context, acct weixinstate.Account, pee
 	switch {
 	case sessionModel(current) == provider:
 		reply = "当前会话已使用：" + provider
-	case current != nil && sessioncatalog.IsEmptyChannel(current):
+	case current != nil && sessioncatalog.IsEmptyChannel(current) && p.cfg.SessionRuns.ReusablePlaceholder(ctx, sessionrun.Key{App: p.cfg.AppName, User: acct.OwnerUserID, Session: current.ID()}):
 		if err := tukaruntime.SetEmptyChannelModel(ctx, p.cfg.Sessions, current, provider); err != nil {
 			if errors.Is(err, tukaruntime.ErrSessionBusy) {
 				return p.sendText(ctx, acct, peerUserID, contextToken, userFacingError(err))

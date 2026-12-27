@@ -10,6 +10,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/arloor/tuka/daemon/internal/contracts"
 	"github.com/arloor/tuka/daemon/internal/sessionrun"
 	"github.com/arloor/tuka/daemon/internal/weixinstate"
 	"github.com/arloor/tuka/daemon/internal/workspace"
@@ -18,28 +19,30 @@ import (
 	"google.golang.org/genai"
 )
 
-func (p *Plugin) enqueue(ctx context.Context, acct weixinstate.Account, peer, id, text string, images []inboundImage, file sessionrun.ChannelInput) error {
+var errImageNotPersisted = errors.New("image not persisted")
+
+func (p *Plugin) enqueue(ctx context.Context, acct weixinstate.Account, peer, id, text string, images []inboundImage, file sessionrun.ChannelInput) (sessionrun.ChannelEnqueueResult, error) {
 	in := sessionrun.ChannelInput{Account: acct.AccountID, Peer: peer, SourceID: id, Message: text, WorkspaceFile: file.WorkspaceFile, FileDigest: file.FileDigest}
 	for _, img := range images {
 		if img.part == nil || img.part.FileData == nil {
-			return errors.New("image not persisted")
+			return sessionrun.ChannelEnqueueResult{}, errImageNotPersisted
 		}
 		in.Images = append(in.Images, sessionrun.ChannelImage{File: img.part.FileData, Width: img.width, Height: img.height})
 	}
 	k := sessionrun.Key{App: p.cfg.AppName, User: acct.OwnerUserID}
 	current, e := p.currentSession(ctx, acct)
 	if e != nil {
-		return e
+		return sessionrun.ChannelEnqueueResult{}, e
 	}
 	if current == nil {
 		k.Session = platform.NewUUID(ctx)
 		state := p.newSessionState(ctx, "", p.defaultModelForUser(ctx, k.User))
 		state[sessionStateWeixinEmpty] = true
 		if _, e = p.cfg.Sessions.Create(ctx, &session.CreateRequest{AppName: k.App, UserID: k.User, SessionID: k.Session, State: state}); e != nil {
-			return e
+			return sessionrun.ChannelEnqueueResult{}, e
 		}
 		if e = p.selectSession(ctx, acct, k.Session); e != nil {
-			return e
+			return sessionrun.ChannelEnqueueResult{}, e
 		}
 	} else {
 		k.Session = current.ID()
@@ -98,14 +101,17 @@ func (p *Plugin) ExecuteQueued(ctx context.Context, a sessionrun.Attempt) error 
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	run := &activeRun{cancel: cancel, account: acct, peerUserID: in.Peer, contextTok: tok}
-	if started, _ := p.tryStartRun(a.User, in.Account, run); !started {
+	run := &activeRun{sessionID: a.Session, cancel: cancel, account: acct, peerUserID: in.Peer, contextTok: tok}
+	if started, _ := p.tryStartRun(a.Session, in.Account, run); !started {
 		return sessionrun.Conflict("session_busy")
 	}
-	defer p.finishRun(a.User, run)
+	defer p.finishRun(a.Session, run)
 	stop := p.startTypingKeepalive(ctx, acct, in.Peer, tok, run)
 	defer stop()
 	answer, e := p.runAgent(ctx, acct, in.Message, images, run)
+	if e == sessionrun.Conflict("session_busy") {
+		return e
+	}
 	if errors.Is(e, errQuestionPaused) {
 		return nil
 	}
@@ -124,6 +130,22 @@ func (p *Plugin) ExecuteQueued(ctx context.Context, a sessionrun.Attempt) error 
 	defer end()
 	if err := p.deliverMarkdownAndImages(send, acct, in.Peer, tok, answer, ""); err != nil {
 		return sessionrun.Conflict("delivery_unknown")
+	}
+	if e != nil {
+		// Finish checks committed input in the writer transaction. Unknown errors
+		// must still require review even if the error notice was delivered.
+		code := string(contracts.CodeOf(e))
+		switch {
+		case errors.Is(e, context.DeadlineExceeded):
+			code = "timeout"
+		case code == "unavailable":
+			code = "upstream_error"
+		case code == "auth_required" || code == "permission_denied":
+			code = "forbidden"
+		}
+		if sessionrun.PrecommitRejection(code) {
+			return sessionrun.Conflict(code)
+		}
 	}
 	return e
 }

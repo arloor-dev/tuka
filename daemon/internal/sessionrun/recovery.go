@@ -46,31 +46,50 @@ func (c *Controller) Recover(ctx context.Context) error {
 	}
 	return tx.Commit()
 }
-func (c *Controller) Expire(ctx context.Context) error {
+func (c *Controller) Expire(ctx context.Context) ([]Key, error) {
 	now := time.Now().UnixMilli()
 	cutoff := now - 30*24*60*60*1000
 	var due bool
 	if err := c.Reader.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM tuka_run_items WHERE state='editing' AND expiry<=?) OR EXISTS(SELECT 1 FROM tuka_run_operations WHERE namespace='client' AND issued<?)`, now, cutoff).Scan(&due); err != nil || !due {
-		return err
+		return nil, err
 	}
 	tx, e := c.DB.BeginTx(ctx, nil)
 	if e != nil {
-		return e
+		return nil, e
 	}
 	defer tx.Rollback()
+	rows, e := tx.Query(`SELECT DISTINCT app,user,sid FROM tuka_run_items WHERE state='editing' AND expiry<=?`, now)
+	if e != nil {
+		return nil, e
+	}
+	defer rows.Close()
+	var keys []Key
+	for rows.Next() {
+		var k Key
+		if e = rows.Scan(&k.App, &k.User, &k.Session); e != nil {
+			return nil, e
+		}
+		keys = append(keys, k)
+	}
+	if e = rows.Err(); e != nil {
+		return nil, e
+	}
 	_, e = tx.Exec(`UPDATE tuka_run_sessions SET pause='edit_expired',priority='',revision=revision+1 WHERE EXISTS(SELECT 1 FROM tuka_run_items i WHERE i.app=tuka_run_sessions.app AND i.user=tuka_run_sessions.user AND i.sid=tuka_run_sessions.sid AND i.state='editing' AND expiry<=?)`, now)
 	if e != nil {
-		return e
+		return nil, e
 	}
 	_, e = tx.Exec(`UPDATE tuka_run_items SET state=CASE WHEN error='' THEN 'queued' ELSE 'blocked' END,version=version+1,editor='' WHERE state='editing' AND expiry<=?`, now)
 	if e != nil {
-		return e
+		return nil, e
 	}
 	_, e = tx.Exec(`DELETE FROM tuka_run_operations WHERE namespace='client' AND issued<? AND NOT EXISTS(SELECT 1 FROM tuka_run_items i WHERE i.item=tuka_run_operations.item AND i.state NOT IN ('completed','failed','cancelled','deleted','rolled_back','steered')) AND result NOT IN ('pending','converting')`, cutoff)
 	if e != nil {
-		return e
+		return nil, e
 	}
-	return tx.Commit()
+	if e = tx.Commit(); e != nil {
+		return nil, e
+	}
+	return keys, nil
 }
 func (c *Controller) Barrier(ctx context.Context, k Key, revision, epoch int64) error {
 	return c.barrier(ctx, k, revision, epoch, false)

@@ -109,8 +109,19 @@ impl ApiClient {
         if self.remote.is_some() {
             return;
         }
-        *self.endpoint.write().unwrap() = endpoint;
-        *self.local_async.write().unwrap() = None;
+        let changed = {
+            let mut current = self.endpoint.write().unwrap();
+            let changed = current.base_url != endpoint.base_url || current.token != endpoint.token;
+            *current = endpoint;
+            changed
+        };
+        if changed {
+            *self.local_async.write().unwrap() = None;
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                let api = self.clone();
+                rt.spawn(async move { api.async_enabled().await });
+            }
+        }
     }
 
     pub fn is_managed_local(&self) -> bool {
@@ -1252,6 +1263,12 @@ impl ApiClient {
         observed: Option<(u64, u64)>,
     ) -> Result<SessionDetailResponse> {
         let mut body = json!({"eventId":event_id});
+        let observed = if observed.is_none() && self.shared_runs() {
+            let state = self.run_state(session_id).await?;
+            Some((state.history_epoch, state.revision))
+        } else {
+            observed
+        };
         if let Some((epoch, revision)) = observed {
             body["historyEpoch"] = json!(epoch);
             body["expectedRevision"] = json!(revision);
@@ -1390,7 +1407,6 @@ impl ApiClient {
         req: RunSSERequest,
         tx: async_channel::Sender<RunStreamMessage>,
     ) -> Result<()> {
-        let mut terminal = false;
         let generation = self.generation();
         self.async_enabled().await;
         if self.shared_runs() {
@@ -1414,6 +1430,17 @@ impl ApiClient {
             return Err(anyhow!("消息提交结果未确认，请刷新会话"));
         }
 
+        self.consume_run_sse(resp, generation, tx, &mut Default::default())
+            .await
+    }
+
+    async fn consume_run_sse(
+        &self,
+        resp: reqwest::Response,
+        generation: u64,
+        tx: async_channel::Sender<RunStreamMessage>,
+        state: &mut session_runs::StreamState<'_>,
+    ) -> Result<()> {
         let mut stream = resp.bytes_stream();
         let mut buffer = Vec::<u8>::new();
         let mut current_event = String::new();
@@ -1432,9 +1459,10 @@ impl ApiClient {
                     line.pop();
                 }
                 if line.is_empty() {
-                    if !current_data.is_empty() {
-                        terminal |= matches!(current_event.as_str(), "done" | "error");
-                        dispatch_run_sse(&current_event, &current_data, &tx).await;
+                    if !current_data.is_empty()
+                        && state.dispatch(&current_event, &current_data, &tx).await?
+                    {
+                        return Ok(());
                     }
                     current_event.clear();
                     current_data.clear();
@@ -1453,12 +1481,11 @@ impl ApiClient {
                 }
             }
         }
-        if !current_data.is_empty() {
-            terminal |= matches!(current_event.as_str(), "done" | "error");
-            dispatch_run_sse(&current_event, &current_data, &tx).await;
+        if !current_data.is_empty() && state.dispatch(&current_event, &current_data, &tx).await? {
+            return Ok(());
         }
         anyhow::ensure!(
-            terminal || self.remote.is_none(),
+            state.binding.is_none() && self.remote.is_none(),
             "消息结果待确认，请刷新会话"
         );
         Ok(())
@@ -2103,34 +2130,6 @@ impl ApiClient {
             }
         }
         Ok(info)
-    }
-}
-
-async fn dispatch_run_sse(
-    event_name: &str,
-    data: &str,
-    tx: &async_channel::Sender<RunStreamMessage>,
-) {
-    match event_name {
-        "session" => {
-            if let Ok(ev) = serde_json::from_str::<SessionSSEEvent>(data) {
-                let _ = tx.send(RunStreamMessage::Session(ev)).await;
-            }
-        }
-        "event" => {
-            if let Ok(ev) = serde_json::from_str::<EventView>(data) {
-                let _ = tx.send(RunStreamMessage::Event(Box::new(ev))).await;
-            }
-        }
-        "done" => {
-            let _ = tx.send(RunStreamMessage::Done).await;
-        }
-        "error" => {
-            if let Ok(err) = serde_json::from_str::<ErrorView>(data) {
-                let _ = tx.send(RunStreamMessage::Error(err)).await;
-            }
-        }
-        _ => {}
     }
 }
 

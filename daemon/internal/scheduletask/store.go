@@ -342,17 +342,24 @@ func (s *Store) ClaimDue(ctx context.Context, now time.Time, limit int) ([]Task,
 }
 
 func (s *Store) Finish(ctx context.Context, userID string, id int64, occurrence, status, lastError, sessionID string, finishedAt time.Time) error {
+	_, err := s.finish(ctx, userID, id, occurrence, status, lastError, sessionID, finishedAt)
+	return err
+}
+
+// Distinguish a committed late occurrence from a duplicate completion. Both
+// leave the current task untouched and return ErrNotFound through Finish.
+func (s *Store) finish(ctx context.Context, userID string, id int64, occurrence, status, lastError, sessionID string, finishedAt time.Time) (bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer tx.Rollback()
 	res, err := tx.ExecContext(ctx, `UPDATE tuka_schedule_occurrences SET status=?,sid=? WHERE occurrence=? AND task=? AND owner=? AND status=?`, status, sessionID, occurrence, id, userID, StatusRunning)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if n, _ := res.RowsAffected(); n != 1 {
-		return ErrNotFound
+		return false, ErrNotFound
 	}
 	result, err := tx.ExecContext(ctx, `
 		UPDATE tuka_scheduled_tasks SET
@@ -360,19 +367,20 @@ func (s *Store) Finish(ctx context.Context, userID string, id int64, occurrence,
 		WHERE user_id = ? AND id = ? AND ?=(SELECT occurrence FROM tuka_schedule_occurrences WHERE owner=? AND task=? ORDER BY rowid DESC LIMIT 1)`,
 		status, truncateError(lastError), sessionID, formatTimeText(finishedAt), userID, id, occurrence, userID, id)
 	if err != nil {
-		return fmt.Errorf("finish scheduled task: %w", err)
+		return false, fmt.Errorf("finish scheduled task: %w", err)
 	}
 	affected, err := result.RowsAffected()
 	if err != nil {
-		return fmt.Errorf("finish scheduled task: %w", err)
+		return false, fmt.Errorf("finish scheduled task: %w", err)
 	}
 	if affected == 0 {
 		if err = tx.Commit(); err != nil {
-			return err
+			return false, err
 		}
-		return ErrNotFound
+		return true, ErrNotFound
 	}
-	return tx.Commit()
+	err = tx.Commit()
+	return err == nil, err
 }
 
 func (s *Store) ClaimManual(ctx context.Context, userID string, id int64, now time.Time) (Task, error) {

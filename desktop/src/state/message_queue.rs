@@ -10,6 +10,7 @@ pub struct QueuedMessage {
     pub id: usize,
     pub request: RunSSERequest,
     pub sending: bool,
+    busy_retries: u8,
 }
 
 /// Desktop outbox, independent of the currently displayed session and draft.
@@ -60,6 +61,7 @@ impl MessageQueue {
             id,
             request,
             sending: false,
+            busy_retries: 0,
         });
         Some(id)
     }
@@ -138,7 +140,28 @@ impl MessageQueue {
         self.pause(sid);
     }
 
+    pub fn retry_busy(&mut self, sid: &str, id: usize, shared_residue: bool) -> bool {
+        let Some(message) = self
+            .messages
+            .get_mut(sid)
+            .and_then(|q| q.iter_mut().find(|m| m.id == id))
+        else {
+            return false;
+        };
+        if shared_residue || message.busy_retries >= 5 {
+            self.pause(sid);
+            return false;
+        }
+        message.busy_retries += 1;
+        true
+    }
+
     pub fn resume(&mut self, sid: &str) {
+        if let Some(queue) = self.messages.get_mut(sid) {
+            for message in queue {
+                message.busy_retries = 0;
+            }
+        }
         self.paused.remove(sid);
     }
 
@@ -193,6 +216,21 @@ mod tests {
             images: vec![],
             files: vec![],
         }
+    }
+
+    #[test]
+    fn busy_retries_pause_without_losing_the_draft() {
+        let mut q = MessageQueue::default();
+        let id = q.push(request("s", "draft")).unwrap();
+        for _ in 0..5 {
+            assert!(q.retry_busy("s", id, false));
+        }
+        assert!(!q.retry_busy("s", id, false));
+        assert!(q.is_paused("s"));
+        q.resume("s");
+        assert!(q.retry_busy("s", id, false));
+        assert!(!q.retry_busy("s", id, true));
+        assert_eq!(q.take_for_edit("s", id).unwrap().message, "draft");
     }
 
     #[test]

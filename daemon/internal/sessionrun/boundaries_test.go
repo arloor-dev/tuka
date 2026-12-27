@@ -46,7 +46,11 @@ func TestSessionRunStaleEditAndPriority(t *testing.T) {
 	if _, e = c.Act(ctx, key, cmd); e != Conflict("stale_revision") {
 		t.Fatal(e)
 	}
-	must(t, c.Expire(ctx))
+	keys, e := c.Expire(ctx)
+	must(t, e)
+	if len(keys) != 1 || keys[0] != key {
+		t.Fatal(keys)
+	}
 	s, e := c.Snapshot(ctx, key)
 	must(t, e)
 	if s.Pause != "edit_expired" || len(s.Queue) != 2 {

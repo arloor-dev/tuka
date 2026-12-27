@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/arloor/tuka/daemon/internal/hitl"
 	"github.com/arloor/tuka/daemon/internal/runtime"
 	"github.com/arloor/tuka/daemon/internal/sessionrun"
 	"google.golang.org/adk/v2/agent"
@@ -40,15 +41,46 @@ func TestSessionRunNativeFixture(t *testing.T) {
 	c := sessionrun.New(db.DB(), db.ReadDB(), "")
 	hub := NewEventHub()
 	defer hub.Close()
+	steer := hitl.NewSteerBroker()
 	fake, err := agent.New(agent.Config{Name: "fixture", Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
 		return func(yield func(*session.Event, error) bool) {
-			if text := ctx.UserContent(); text != nil && len(text.Parts) > 0 && text.Parts[0].Text == "hold" {
+			var prompt string
+			if text := ctx.UserContent(); text != nil && len(text.Parts) > 0 {
+				prompt = text.Parts[len(text.Parts)-1].Text
+			}
+			if prompt == "hold" || prompt == "steer-hold" {
 				<-ctx.Done()
 				return
 			}
+			if prompt == "stream-fast" {
+				for _, chunk := range []string{"chunk-1 ", "chunk-2 "} {
+					part := session.NewEvent(ctx, ctx.InvocationID())
+					part.Author = "fixture"
+					part.Partial = true
+					part.Content = genai.NewContentFromText(chunk, "model")
+					if !yield(part, nil) {
+						return
+					}
+					select {
+					case <-ctx.Done():
+						return
+					case <-time.After(60 * time.Millisecond):
+					}
+				}
+				ev := session.NewEvent(ctx, ctx.InvocationID())
+				ev.Author = "fixture"
+				ev.Content = genai.NewContentFromText("chunk-1 chunk-2 done", "model")
+				ev.TurnComplete = true
+				yield(ev, nil)
+				return
+			}
+			reply := "done"
+			if strings.HasPrefix(prompt, "steer:") {
+				reply = "steered:" + strings.TrimPrefix(prompt, "steer:")
+			}
 			ev := session.NewEvent(ctx, ctx.InvocationID())
 			ev.Author = "fixture"
-			ev.Content = genai.NewContentFromText("done", "model")
+			ev.Content = genai.NewContentFromText(reply, "model")
 			ev.TurnComplete = true
 			yield(ev, nil)
 		}
@@ -67,6 +99,7 @@ func TestSessionRunNativeFixture(t *testing.T) {
 		cfg.SessionLookup = db.Catalog
 		cfg.SessionCatalog = db.Catalog
 		cfg.Events = hub
+		cfg.Steer = steer
 		cfg.SessionRuns = c
 		cfg.EnableSessionRuns = true
 		cfg.WorkspaceDir = t.TempDir()
@@ -93,7 +126,29 @@ func TestSessionRunNativeFixture(t *testing.T) {
 		}
 	}
 	mux := http.NewServeMux()
-	for _, route := range []string{"GET /api/chat/sessions", "GET /api/chat/sessions/{sid}", "GET /api/chat/questions", "GET /api/chat/capabilities", "GET /api/chat/events", "POST /api/chat/submissions", "GET /api/chat/pending-sessions", "GET /api/chat/operations/{op}", "GET /api/chat/sessions/{sid}/run-state", "GET /api/chat/sessions/{sid}/run_events", "POST /api/chat/sessions/{sid}/queue-actions", "GET /api/chat/sessions/{sid}/side-chats", "POST /api/chat/sessions/{sid}/side-chats", "PATCH /api/chat/sessions/{sid}", "DELETE /api/chat/sessions/{sid}"} {
+	for _, route := range []string{
+		"GET /api/chat/sessions",
+		"GET /api/chat/sessions/{sid}",
+		"GET /api/chat/questions",
+		"GET /api/chat/capabilities",
+		"GET /api/chat/events",
+		"POST /api/chat/submissions",
+		"GET /api/chat/pending-sessions",
+		"GET /api/chat/operations/{op}",
+		"POST /api/chat/operations/{op}/cancel",
+		"GET /api/chat/sessions/{sid}/run-state",
+		"GET /api/chat/sessions/{sid}/run_events",
+		"GET /api/chat/sessions/{sid}/run-stream",
+		"POST /api/chat/sessions/{sid}/queue-actions",
+		"POST /api/chat/sessions/{sid}/steer",
+		"POST /api/chat/sessions/{sid}/cancel",
+		"POST /api/chat/sessions/{sid}/compact",
+		"POST /api/chat/sessions/{sid}/rollback",
+		"GET /api/chat/sessions/{sid}/side-chats",
+		"POST /api/chat/sessions/{sid}/side-chats",
+		"PATCH /api/chat/sessions/{sid}",
+		"DELETE /api/chat/sessions/{sid}",
+	} {
 		mux.Handle(route, s)
 	}
 	srv := httptest.NewServer(mux)

@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"time"
+
+	"github.com/arloor/tuka/daemon/internal/channels"
 	"github.com/arloor/tuka/daemon/internal/sessionrun"
 	channeltypes "github.com/larksuite/oapi-sdk-go/v3/channel/types"
 	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/genai"
-	"time"
 )
 
 func (p *Plugin) enqueue(ctx context.Context, scope conversationScope, m *channeltypes.NormalizedMessage, text string, keys []string) error {
@@ -31,26 +33,37 @@ func (p *Plugin) enqueue(ctx context.Context, scope conversationScope, m *channe
 			in.Images = append(in.Images, sessionrun.ChannelImage{File: part.FileData})
 		}
 	}
+	res, err := p.enqueueSelected(ctx, scope, k, in)
+	if err != nil {
+		return err
+	}
+	if notice := channels.EnqueueNotice(res); notice != "" {
+		return p.sendNotice(ctx, m, notice)
+	}
+	return nil
+}
+
+func (p *Plugin) enqueueSelected(ctx context.Context, scope conversationScope, k sessionrun.Key, in sessionrun.ChannelInput) (sessionrun.ChannelEnqueueResult, error) {
 	p.selectionMu.Lock()
 	defer p.selectionMu.Unlock()
 	current, e := p.currentSession(ctx, scope)
 	if e != nil {
-		return e
+		return sessionrun.ChannelEnqueueResult{}, e
 	}
 	if current == nil {
 		k.Session = platform.NewUUID(ctx)
 		state := p.newSessionState(ctx, scope.kind, "", p.defaultModelForScope(ctx, scope))
 		state[sessionStateFeishuEmpty] = true
 		if _, e = p.cfg.Sessions.Create(ctx, &session.CreateRequest{AppName: k.App, UserID: k.User, SessionID: k.Session, State: state}); e != nil {
-			return e
+			return sessionrun.ChannelEnqueueResult{}, e
 		}
 		if e = p.selectSession(ctx, scope, k.Session); e != nil {
-			return e
+			return sessionrun.ChannelEnqueueResult{}, e
 		}
 	} else {
 		k.Session = current.ID()
 	}
-	return c.EnqueueChannel(ctx, k, "feishu", in)
+	return p.cfg.SessionRuns.EnqueueChannel(ctx, k, "feishu", in)
 }
 func (p *Plugin) ExecuteQueued(ctx context.Context, a sessionrun.Attempt) error {
 	if p.slots != nil {
@@ -76,11 +89,11 @@ func (p *Plugin) ExecuteQueued(ctx context.Context, a sessionrun.Attempt) error 
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	run := &activeRun{cancel: cancel, sessionID: a.Session, message: m}
-	if !p.tryStartRun(a.User, run) {
+	run := &activeRun{owner: a.User, cancel: cancel, sessionID: a.Session, message: m}
+	if !p.tryStartRun(a.Session, run) {
 		return sessionrun.Conflict("session_busy")
 	}
-	defer p.finishRun(a.User, run)
+	defer p.finishRun(a.Session, run)
 	first, next := responseCardTargets(m)
 	if in.Thread != "" {
 		next = first

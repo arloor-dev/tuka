@@ -71,6 +71,7 @@ type Receipt struct {
 	Revision int64  `json:"revision"`
 }
 type Item struct {
+	Allowed       []string        `json:"allowedActions,omitempty"`
 	QueuedAt      int64           `json:"-"`
 	PreviousModel string          `json:"previousModel,omitempty"`
 	ID            string          `json:"itemId"`
@@ -104,7 +105,7 @@ type RunError struct {
 
 type Snapshot struct {
 	LastError  *RunError `json:"lastRunError,omitempty"`
-	LastFinish int64     `json:"-"`
+	LastFinish int64     `json:"lastFinishAt,omitempty"`
 	Allowed    []string  `json:"allowedActions,omitempty"`
 	Session    string    `json:"sessionId"`
 	Parent     string    `json:"parentSessionId,omitempty"`
@@ -231,7 +232,7 @@ func (c *Controller) read(tx *sql.Tx, k Key) (Snapshot, error) {
 	}
 	if id != "" {
 		a := &Attempt{Key: k, ID: id, Epoch: s.Epoch}
-		err = tx.QueryRow(`SELECT kind,phase,item,event,coalesce((SELECT origin FROM tuka_run_items i WHERE i.item=a.item),'client') FROM tuka_run_attempts a WHERE run=?`, id).Scan(&a.Kind, &a.Phase, &a.Item.ID, &a.Event, &a.Item.Origin)
+		err = tx.QueryRow(`SELECT kind,phase,item,event,coalesce((SELECT origin FROM tuka_run_items i WHERE i.item=a.item),'client'),coalesce((SELECT authority FROM tuka_run_items i WHERE i.item=a.item),'') FROM tuka_run_attempts a WHERE run=?`, id).Scan(&a.Kind, &a.Phase, &a.Item.ID, &a.Event, &a.Item.Origin, &a.Item.Authority)
 		if err != nil {
 			return s, err
 		}

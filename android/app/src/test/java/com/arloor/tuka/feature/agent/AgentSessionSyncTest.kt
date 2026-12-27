@@ -214,4 +214,32 @@ class AgentSessionSyncTest {
             ),
         )
     }
+
+    @Test fun hasMoreDrainsWithoutDelayAndResetReconcilesBeforeNextFetch() = runTest {
+        val calls = mutableListOf<String>()
+        var details = 0
+        runSessionRecoveryLoop(
+            pollImmediately = true,
+            intervalMs = 1500,
+            shouldContinue = { true },
+            fetchEvents = { cursor ->
+                calls += "events:$cursor"
+                when (calls.size) {
+                    1 -> RunEventsResponse(running = true, nextCursor = 128, hasMore = true)
+                    2 -> RunEventsResponse(running = true, resetRequired = true)
+                    else -> RunEventsResponse(running = false)
+                }
+            },
+            fetchSession = {
+                calls += "history"
+                if (details == 0) assertEquals(0L, testScheduler.currentTime)
+                SessionDetailResponse(running = ++details == 1)
+            },
+            onBatch = { page, _ -> assertFalse(page.resetRequired) },
+            onSessionDetail = {},
+            onFailure = { throw it },
+        )
+        assertEquals(listOf("events:0", "events:128", "history", "events:0", "history"), calls)
+        assertEquals(1500L, testScheduler.currentTime)
+    }
 }

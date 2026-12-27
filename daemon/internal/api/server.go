@@ -333,6 +333,7 @@ func (l *sessionTurnLocks) tryAcquire(userID, sessionID string) (func(), bool) {
 type runRegistry struct {
 	mu         sync.Mutex
 	runs       map[string]*activeRun
+	recent     map[string]*activeRun
 	lastErrors map[string]*ErrorView
 }
 
@@ -346,6 +347,9 @@ type EarlyToolResult struct {
 type activeRun struct {
 	id               string
 	changed          chan struct{}
+	closed           bool
+	closedAt         time.Time
+	settled          chan struct{}
 	base             uint64
 	sizes            []int
 	bytes            int
@@ -368,6 +372,7 @@ func (r *runRegistry) registerStream(userID, sessionID string, run *activeRun) (
 	if r.runs == nil {
 		r.runs = make(map[string]*activeRun)
 	}
+	run.settled = make(chan struct{})
 	r.runs[key] = run
 	delete(r.lastErrors, key)
 	r.mu.Unlock()
@@ -379,6 +384,10 @@ func (r *runRegistry) registerStream(userID, sessionID string, run *activeRun) (
 				run.changed = nil
 			}
 			delete(r.runs, key)
+			run.closed = true
+			if run.id != "" {
+				r.remember(run)
+			}
 		}
 		r.mu.Unlock()
 	}
@@ -391,6 +400,54 @@ func (r *runRegistry) registerStream(userID, sessionID string, run *activeRun) (
 		r.mu.Unlock()
 	}
 	return unregister, appendEvent
+}
+
+// Called under mu. The timer captures only the ID and timestamp so eviction
+// immediately releases the registry's reference to the event buffer.
+func (r *runRegistry) remember(run *activeRun) {
+	if r.recent == nil {
+		r.recent = make(map[string]*activeRun)
+	}
+	if len(r.recent) >= 32 {
+		var oldest *activeRun
+		for _, v := range r.recent {
+			if oldest == nil || v.closedAt.Before(oldest.closedAt) {
+				oldest = v
+			}
+		}
+		delete(r.recent, oldest.id)
+	}
+	id, at := run.id, time.Now()
+	run.closedAt = at
+	r.recent[id] = run
+	time.AfterFunc(5*time.Second, func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if v := r.recent[id]; v != nil && v.closedAt == at {
+			delete(r.recent, id)
+		}
+	})
+}
+
+func (r *runRegistry) markSettled(id string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	run := r.recent[id]
+	if run == nil {
+		for _, v := range r.runs {
+			if v.id == id {
+				run = v
+				break
+			}
+		}
+	}
+	if run != nil && run.settled != nil {
+		select {
+		case <-run.settled:
+		default:
+			close(run.settled)
+		}
+	}
 }
 
 func (r *runRegistry) setLastError(userID, sessionID string, err ErrorView) {
@@ -454,9 +511,7 @@ func (r *runRegistry) running(userID, sessionID string) bool {
 // appendEvent keeps the exact projected event stream for the lifetime of an
 // active run. Unlike SessionService this intentionally includes partial
 // events, allowing a re-entering client to reconstruct the live preview. The
-// buffer has no independent item/byte cap and is released when the run ends.
-// Long runs can accumulate events across model calls; any future compaction
-// must preserve non-partial events and the replay cursor contract.
+// bounded buffer remains available briefly after unregister for SSE replay.
 func (r *runRegistry) appendEvent(userID, sessionID string, event EventView) {
 	raw, _ := json.Marshal(event)
 	key := userID + "\x00" + sessionID
@@ -1600,7 +1655,7 @@ func (s *Server) ObserveChannelRun(userID, source string, turn *tukaruntime.Chan
 // without yielding it; ObserveExternalRun backfills that real persisted user
 // event (matching InvocationID, preserving its durable ID for client dedup) on
 // the first model event so clients already viewing the session see the prompt.
-// release drops the buffer when the run ends; subsequent append calls become
+// release detaches the stream when the run ends; subsequent append calls become
 // no-ops and cannot pollute a later run on the same session.
 func (s *Server) ObserveExternalRun(userID, sessionID string, cancel context.CancelFunc) (func(*session.Event), func()) {
 	return s.observeExternalRun(userID, sessionID, cancel, "")

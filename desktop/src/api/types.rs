@@ -356,9 +356,19 @@ pub struct SessionDetailResponse {
     pub pending_steers: Vec<SteerMessage>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunEventsResponse {
+    #[serde(default)]
+    pub has_more: bool,
+    #[serde(default)]
+    pub reset_required: bool,
+    #[serde(default)]
+    pub run_id: String,
+    #[serde(default)]
+    pub boot_id: String,
+    #[serde(default)]
+    pub revision: u64,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub events: Vec<EventView>,
     #[serde(default, alias = "cursor")]
@@ -457,7 +467,7 @@ impl UsageView {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ErrorView {
     #[serde(default)]
@@ -575,6 +585,9 @@ pub struct CompactSessionResponse {
 #[derive(Debug, Clone)]
 pub enum RunStreamMessage {
     Session(SessionSSEEvent),
+    InputCommitted,
+    Continuation(Box<RunEventsResponse>),
+    Reset(String),
     Event(Box<EventView>),
     Done,
     Error(ErrorView),
@@ -1692,6 +1705,18 @@ mod tests {
         let response: ModelsResponse =
             serde_json::from_str(r#"{"defaultModel":"","models":[]}"#).unwrap();
         assert!(response.models.is_empty());
+    }
+
+    #[test]
+    fn run_events_identity_and_paging_defaults() {
+        let page: RunEventsResponse = serde_json::from_value(serde_json::json!({
+            "bootId":"b","runId":"r","revision":17,"hasMore":true,"resetRequired":true
+        })).unwrap();
+        assert_eq!((page.boot_id.as_str(),page.run_id.as_str(),page.revision),("b","r",17));
+        assert!(page.has_more && page.reset_required);
+        let old: RunEventsResponse = serde_json::from_str("{}").unwrap();
+        assert!(!old.has_more && !old.reset_required);
+        assert!(old.boot_id.is_empty() && old.run_id.is_empty() && old.revision==0);
     }
 
     #[test]

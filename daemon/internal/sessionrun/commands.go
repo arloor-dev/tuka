@@ -52,15 +52,7 @@ func (c *Controller) Reserve(ctx context.Context, k Key, cmd Command) (Receipt, 
 		if s.Active == nil || cmd.Target != s.Active.ID || !s.Active.CanSteer {
 			return zero, "", false, Stale
 		}
-		if s.Active.Item.ID != "" {
-			var authority string
-			if err = tx.QueryRow(`SELECT authority FROM tuka_run_items WHERE item=?`, s.Active.Item.ID).Scan(&authority); err != nil {
-				return zero, "", false, err
-			}
-			if cmd.Authority != authority {
-				return zero, "", false, Conflict("forbidden")
-			}
-		} else if strings.HasPrefix(cmd.Authority, "remote:") {
+		if !s.Active.CanSteerFrom(cmd.Authority) {
 			return zero, "", false, Conflict("forbidden")
 		}
 		if cmd.Action == "convert_to_steer" {
@@ -74,14 +66,7 @@ func (c *Controller) Reserve(ctx context.Context, k Key, cmd Command) (Receipt, 
 				if item.Origin != "client" || item.Authority != cmd.Authority {
 					return zero, "", false, Conflict("forbidden")
 				}
-				var input struct {
-					Message, Mode string
-					Images, Files []json.RawMessage
-				}
-				if json.Unmarshal(item.Payload, &input) != nil || len(input.Images)+len(input.Files) != 0 || input.Mode == "plan" {
-					return zero, "", false, Conflict("invalid_argument")
-				}
-				text = input.Message
+				text = item.steerText()
 				r.Item = item.ID
 			}
 			if r.Item == "" {
@@ -95,8 +80,7 @@ func (c *Controller) Reserve(ctx context.Context, k Key, cmd Command) (Receipt, 
 			}
 			r.Revision++
 		}
-		words := strings.Fields(text)
-		if len(words) == 0 || len(text) > 65536 || words[0] == "/plan" || words[0] == "/approve" || words[0] == "/keep" {
+		if !validSteerText(text) {
 			return zero, "", false, Conflict("invalid_argument")
 		}
 	case "cancel_question":
@@ -149,4 +133,84 @@ func (c *Controller) Resolve(ctx context.Context, k Key, cmd Command, r Receipt,
 		c.Notify()
 	}
 	return e
+}
+
+func (a Attempt) CanSteerFrom(authority string) bool {
+	if a.Item.ID == "" {
+		return a.CanSteer && !strings.HasPrefix(authority, "remote:")
+	}
+	return a.CanSteer && a.Item.Authority == authority
+}
+
+func (item Item) canTakeOver(authority string) bool {
+	return item.Origin == "client" && strings.HasPrefix(item.Authority, "remote:") &&
+		strings.HasPrefix(authority, "remote:") && authority != "remote:"
+}
+
+func (item Item) steerText() string {
+	var input struct {
+		Message, Mode string
+		Images, Files []json.RawMessage
+	}
+	if json.Unmarshal(item.Payload, &input) != nil || len(input.Images)+len(input.Files) != 0 || input.Mode == "plan" {
+		return ""
+	}
+	return input.Message
+}
+
+func validSteerText(text string) bool {
+	words := strings.Fields(text)
+	return len(words) > 0 && len(text) <= 65536 && words[0] != "/plan" && words[0] != "/approve" && words[0] != "/keep"
+}
+
+// SetItemActions projects the current caller's options without granting access.
+// Commands recheck state, authority, CAS and private edit tokens on the writer.
+func (s *Snapshot) SetItemActions(authority string, enabled bool) {
+	priority := enabled && s.Active == nil && s.Gate == "ready" && s.Priority == ""
+	convert := enabled && s.Active != nil && s.Active.CanSteerFrom(authority) && s.Question == ""
+	for n := range s.Queue {
+		i := &s.Queue[n]
+		i.Allowed = nil
+		if s.Gate == "mutating" || s.Gate == "deleted" {
+			continue
+		}
+		priority = priority && i.State == "queued"
+		own := enabled && i.Origin == "client" && i.Authority == authority
+		switch i.State {
+		case "needs_review":
+			i.Allowed = []string{"resolve_review"}
+		case "editing":
+			if own {
+				i.Allowed = []string{"save_edit", "abort_edit"}
+			}
+		case "queued", "blocked":
+			i.Allowed = []string{"remove"}
+			if !enabled {
+				continue
+			}
+			if i.State == "blocked" {
+				switch i.Error {
+				case "lease_expired":
+					if i.canTakeOver(authority) {
+						i.Allowed = append(i.Allowed, "take_over")
+					}
+				case "model_switch_context_exceeded":
+					if own {
+						i.Allowed = append(i.Allowed, "retry_previous_model")
+					}
+				default:
+					i.Allowed = append(i.Allowed, "retry_blocked")
+				}
+			}
+			if own {
+				i.Allowed = append(i.Allowed, "edit")
+			}
+			if priority {
+				i.Allowed = append(i.Allowed, "send_now")
+			}
+			if i.State == "queued" && own && convert && validSteerText(i.steerText()) {
+				i.Allowed = append(i.Allowed, "convert_to_steer")
+			}
+		}
+	}
 }

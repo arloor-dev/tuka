@@ -137,15 +137,22 @@ func (s *Scheduler) ExecuteQueued(ctx context.Context, a sessionrun.Attempt) err
 		return e
 	}
 	if status != StatusSuccess {
-		return errors.New("schedule_failed")
+		return sessionrun.Conflict("schedule_failed")
 	}
 	return nil
 }
 func (s *Scheduler) settle(ctx context.Context, task Task, status, lastError, sessionID string) error {
 	finishedAt := s.service.now()
-	if err := s.service.store.Finish(ctx, task.UserID, task.ID, task.OccurrenceID, status, lastError, sessionID, finishedAt); err != nil {
-		s.logger.Warn("finish scheduled task", "task_id", task.ID, "user_id", task.UserID, "error", err)
-		return err
+	committed, err := s.service.store.finish(ctx, task.UserID, task.ID, task.OccurrenceID, status, lastError, sessionID, finishedAt)
+	if err != nil {
+		if !errors.Is(err, ErrNotFound) {
+			s.logger.Warn("finish scheduled task", "task_id", task.ID, "user_id", task.UserID, "error", err)
+			return err
+		}
+		if !committed {
+			return nil
+		}
+		s.logger.Info("late scheduled occurrence finished without updating the task", "task_id", task.ID)
 	}
 	if s.onFinished != nil {
 		s.onFinished(task, status, sessionID, lastError)
