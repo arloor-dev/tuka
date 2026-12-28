@@ -1,0 +1,23 @@
+{
+  "case_id": "budget",
+  "initial_state": "isolated",
+  "scripted_inputs": [
+    0,
+    166,
+    167,
+    168
+  ],
+  "fault_points": [
+    "stale historical billing"
+  ],
+  "observations": [
+    "threshold",
+    "threshold",
+    "threshold",
+    "threshold"
+  ],
+  "expected": "expected/budget.json",
+  "invariants": [
+    "inclusive threshold"
+  ]
+}

@@ -6,12 +6,12 @@
 
 <p align="center">
   <strong>面向本地代码仓库、个人电脑自动化与股票行情 / 移动随身协作的多端 AI Agent Monorepo</strong><br>
-  Go Google ADK v2 守护进程 · Rust + GPUI 原生桌面端 · Kotlin Compose Android 端 · Rust Android BFF
+  Rust tuka-harness 执行内核 · Go 守护进程 · Rust + GPUI 原生桌面端 · Kotlin Compose Android 端 · Rust Android BFF
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Desktop-Rust%20%2B%20GPUI-orange?style=flat-square" alt="Rust + GPUI">
-  <img src="https://img.shields.io/badge/Engine-Go%20ADK%20v2-00ADD8?style=flat-square" alt="Go ADK v2">
+  <img src="https://img.shields.io/badge/Engine-tuka--harness-B7410E?style=flat-square" alt="Rust tuka-harness">
   <img src="https://img.shields.io/badge/Android-Kotlin%20%2B%20Compose-3DDC84?style=flat-square" alt="Kotlin + Compose">
   <img src="https://img.shields.io/badge/BFF-Rust%20Axum-DEA584?style=flat-square" alt="Rust Axum">
   <img src="https://img.shields.io/badge/Storage-SQLite%20WAL-2E7D32?style=flat-square" alt="SQLite WAL">
@@ -65,7 +65,7 @@
 ### 4. 上下文隔离的浏览器操控子代理（`browser_agent`）
 - **零弹窗复用现有已登录浏览器**：默认自动识别并连接正在运行的 **Microsoft Edge**（未安装时回退 **Google Chrome**），桌面发行版已内置原生 `agent-browser` 二进制。首次启动自动生成 **Tuka Browser Bridge** MV3 扩展，可在桌面端首页引导、左下角「插件」状态入口或 **设置 → 浏览器插件** 一键打开扩展目录并按步骤加载，之后通过本地 Loopback CDP Relay 零弹窗直连现有登录态；亦支持远程调试端口 `--pin-tab` 与只读档案快照兜底。
 - **页内「我要接管」与标签页分组**：按任务意图划分语义化标签页组；扩展操控标签页时展示高亮边框与底部 **「我要接管」** 按钮，点击后立刻恢复手动输入并释放调试连接，父对话无缝保留上下文。
-- **完整可审计证据**：每次调用在 `tukad` 进程内使用独立的 ADK Runner，原生 ADK 子会话落盘 SQLite，运行日志与截图保存在 `<data_dir>/browser-runs/.../events.jsonl` 与 `screenshots/`；桌面端与 Android 端均可实时查看执行步骤与截图。
+- **完整可审计证据**：每次调用在 `tukad` 进程内使用独立的 Tuka Runner，沿用原有子会话格式写入 SQLite，运行日志与截图保存在 `<data_dir>/browser-runs/.../events.jsonl` 与 `screenshots/`；桌面端与 Android 端均可实时查看执行步骤与截图。
 
 ### 5. 后台优先的原生桌面电脑操控（`computer_agent`）
 - **跨平台原生控制器**：内置 Windows Rust 控制器 `win-ctl.exe`（Win32 / UI Automation / `PrintWindow` / Per-Monitor DPI v2）与 macOS Swift 控制器 `mac-ctl`（`AXUIElement` / `ScreenCaptureKit`）。
@@ -381,7 +381,8 @@ Windows 下将 `command` 替换为本机 `tukad.exe` 的绝对路径，或运行
 
 本仓库为不使用 Git Submodule 的统一 Monorepo：
 
-- `daemon/`：Go Google ADK v2 引擎（`tukad`，支持桌面端本地 Sidecar 与无头运行模式，含会话调度、模型适配、工具与子代理、长期记忆、渠道与定时任务）
+- [`crates/tuka-harness/`](crates/tuka-harness/) 提供 Rust 执行内核，管理模型循环、提交确认、工具批次和恢复决策
+- `daemon/` 提供 Go 守护进程（`tukad`，支持桌面端本地 Sidecar 与无头运行模式，含会话调度、模型适配、工具与子代理、长期记忆、渠道与定时任务）
 - `relay/`：可选的 Go 公网中继（`tuka-relay`，转发客户端与目标引擎之间的加密流量）
 - `desktop/`：Rust GPUI + `gpui-component` 跨平台原生桌面应用（`tuka`）
 - `android/`：Kotlin + Jetpack Compose 原生 Android 客户端（`tuka-android`）
@@ -400,20 +401,22 @@ Windows 下将 `command` 替换为本机 `tukad.exe` 的绝对路径，或运行
 新安装的桌面端默认加密会话库。已有数据库可从工作区设置启用加密，换机前请单独导出恢复密钥。详见[数据库加密、恢复和 CGO 构建](docs/database-encryption.md)。
 
 ```bash
-# 1. Go 守护进程单元测试（macOS 如遇 /var 符号链接差异可加 TMPDIR=/private/tmp）
+# 1. Rust 内核及 Go 守护进程单元测试（macOS 如遇 /var 符号链接差异可加 TMPDIR=/private/tmp）
+cargo test --manifest-path crates/tuka-harness/Cargo.toml --locked --workspace
 python3 scripts/build-tukad.py test
 cd daemon
+go -C adkcontextcompact test -gcflags="all=-N -l" ./...
 
 # 2. 操控与隔离回归测试
 go test -race -gcflags="all=-N -l" ./internal/subagentrun ./internal/controlrun ./internal/browseragent ./internal/computeragent ./internal/api ./internal/harness
 node --test internal/browseragent/tests/control.test.cjs
 
-# 3. Rust 桌面端单元测试
-cd ../desktop
-cargo test --offline
+# 3. 桌面端原生测试使用隔离的测试机
+cd ..
+python3 scripts/test-desktop.py regression --suite unit
 
 # 4. Rust Android BFF 单元测试（内置 SQLX_OFFLINE=true；如设置了 HTTP_PROXY 请先清空以避免拦截本地 TLS 测试）
-cd ../android-bff
+cd android-bff
 cargo test --locked
 
 cd ..

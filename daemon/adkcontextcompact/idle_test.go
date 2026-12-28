@@ -15,6 +15,7 @@ import (
 	"google.golang.org/adk/v2/session/compaction"
 	"google.golang.org/adk/v2/tool/toolauth"
 	"google.golang.org/adk/v2/tool/toolconfirmation"
+	"google.golang.org/adk/v2/tuka/compactionbridge/native"
 	"google.golang.org/genai"
 )
 
@@ -257,7 +258,7 @@ func TestI5IdleRacesAndBarriers(t *testing.T) {
 		})
 	}
 
-	t.Run("sessionChangedSince detects same count replaced ID", func(t *testing.T) {
+	t.Run("window detects same count replaced ID", func(t *testing.T) {
 		orig := []*session.Event{
 			newTestEvent("a", "inv-1", "user", "", "", base, genai.NewContentFromText("a", genai.RoleUser)),
 			newTestEvent("b", "inv-1", "agent", "", "", base.Add(time.Second), genai.NewContentFromText("b", genai.RoleModel)),
@@ -266,7 +267,7 @@ func TestI5IdleRacesAndBarriers(t *testing.T) {
 			newTestEvent("a", "inv-1", "user", "", "", base, genai.NewContentFromText("a", genai.RoleUser)),
 			newTestEvent("b2", "inv-1", "agent", "", "", base.Add(time.Second), genai.NewContentFromText("b2", genai.RoleModel)),
 		}
-		if !sessionChangedSince(replaced, knownEventIDs(orig), len(orig)) {
+		if native.WindowMatches(eventRefs(orig), eventRefs(replaced), 0, 0, true) {
 			t.Fatal("same-count replaced ID must be detected as changed")
 		}
 	})

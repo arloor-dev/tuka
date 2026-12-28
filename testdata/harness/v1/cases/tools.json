@@ -1,0 +1,33 @@
+{
+  "case_id": "tools",
+  "initial_state": "isolated",
+  "scripted_inputs": [
+    "create file",
+    "call read and patch",
+    "Gemini signed parts"
+  ],
+  "fault_points": [
+    "reverse results",
+    "empty signed text"
+  ],
+  "observations": [
+    "patch",
+    "results",
+    "part",
+    "part",
+    "part",
+    "part",
+    "part",
+    "part",
+    "part",
+    "part",
+    "part",
+    "part",
+    "part",
+    "part"
+  ],
+  "expected": "expected/tools.json",
+  "invariants": [
+    "two requests, outputs follow provider call order, no signature shift"
+  ]
+}

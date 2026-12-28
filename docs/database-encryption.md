@@ -56,7 +56,16 @@ unset TUKA_DB_KEY_FILE
 
 ## 原生依赖和构建
 
-仓库根目录运行下列命令。首次构建需要网络和系统代理。Python 3.9+、Go 版本以 daemon/go.mod 为准。macOS ARM64 需要 Xcode Command Line Tools，最低运行版本 14。Windows x64 使用 WSL Debian 的 Python 3、make、Perl、C 编译器和 tar 准备静态库，并用 Windows Go 和 Zig 链接。Linux 主机需以上 Unix 工具和 binutils。非 Windows 主机交叉构建 Windows/Linux 需安装锁定版本的 Zig，macOS 验证 ELF 时另需 llvm-readelf。
+从仓库根目录运行。首次构建需要网络和系统代理。使用 Python 3.9+、[清单指定的 Go](../daemon/go.mod)、支持 2024 edition 的 Rust stable 和 Cargo。macOS ARM64 需要 Xcode Command Line Tools，最低运行版本 14。Windows x64 使用 WSL Debian 的 Python 3、make、Perl、C 编译器和 tar 准备静态库，并用 Windows Go 和 Zig 链接。Linux 主机需以上 Unix 工具和 binutils。非 Windows 主机交叉构建 Windows/Linux 需安装锁定版本的 Zig，macOS 验证 ELF 时另需 llvm-readelf。
+
+`tukad` 在本机编译并静态链接 [tuka-harness](../crates/tuka-harness/)。在执行构建脚本的系统上用 `rustup target add <目标>` 安装所需标准库。Windows 的守护进程使用 GNU 目标，桌面 UI 仍使用 MSVC。各目标只需配置将要构建的平台。
+
+| 脚本目标 | Rust 目标 |
+|---|---|
+| `darwin-arm64` | `aarch64-apple-darwin` |
+| `windows-amd64` | `x86_64-pc-windows-gnu` |
+| `linux-amd64` | `x86_64-unknown-linux-gnu` |
+| `linux-arm64` | `aarch64-unknown-linux-gnu` |
 
 ```sh
 python3 scripts/build-tukad.py prepare
@@ -67,7 +76,9 @@ python3 scripts/build-tukad.py build --target linux-amd64
 python3 scripts/build-tukad.py build --target linux-arm64
 ```
 
-开发启动及打包入口均会自动准备依赖。手工运行 Go 命令前先执行 prepare，并使用相同的 CGO 和目标编译器环境。直接启动旧的纯 Go 构建无法读取加密库。构建缓存位于 `daemon/third_party/go-sqlite3/native/<target>/`，默认产物和需随包分发的 `database-licenses.txt` 也在此处。
+开发启动及打包入口均会自动准备依赖。手工运行 Go 命令前先执行 `prepare`，使用相同的 CGO 和目标编译器环境。Rust 静态库在 `crates/tuka-harness/target/<目标>/release/`。Go 缓存不会自动追踪外部静态库。每次更改 Rust 后都要由脚本刷新 `daemon/adkcontextcompact/native/archive_<平台>.go` 中的摘要。生成文件与静态库均忽略，运行时无需安装 Rust。直接启动旧的纯 Go 构建无法读取加密库。构建缓存位于 `daemon/third_party/go-sqlite3/native/<target>/`，默认产物和需随包分发的 `database-licenses.txt` 也在此处。
+
+在 Unix 主机上，若仓库的绝对路径含空白字符，构建脚本会在 `/tmp` 下的独立临时目录运行 SQLCipher 和 OpenSSL 的配置、编译，再将静态库复制到同一目标缓存。源包仍须通过锁文件校验，许可证保存在原缓存，临时目录在构建结束时清理。Windows 主机仍使用原有 WSL 构建路径。
 
 驱动源码按锁定的 Go module 校验和生成。构建脚本只引入必要的密钥初始化改动，排除系统 SQLite 和可加载扩展。更改依赖时同步更新锁定文件、核对上游补丁位置并重新构建各平台。SQLCipher 格式固定为第 4 代。macOS 使用 CommonCrypto，Windows 和 Linux 静态链接 OpenSSL libcrypto。Linux 目标 glibc 2.17，构建时检查实际符号版本。Windows 使用系统 UCRT 并检查 PE 导入表。
 

@@ -15,15 +15,15 @@ import (
 	"github.com/arloor/tuka/daemon/internal/hitl"
 	"github.com/arloor/tuka/daemon/internal/mcpclient"
 	"github.com/arloor/tuka/daemon/internal/model"
-	rt "github.com/arloor/tuka/daemon/internal/runtime"
 	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
 	"github.com/arloor/tuka/daemon/internal/tools"
 	"github.com/arloor/tuka/daemon/internal/workspace"
 	"google.golang.org/adk/v2/agent"
-	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool/toolconfirmation"
 	"google.golang.org/adk/v2/tuka/compactionbridge/continuation"
+	"google.golang.org/adk/v2/tuka/compactionbridge/native"
+	"google.golang.org/adk/v2/tuka/compactionbridge/runner"
 	"google.golang.org/genai"
 )
 
@@ -186,10 +186,14 @@ func (s *Server) continueQuestion(parent context.Context, old hitl.Record) (retr
 		}
 		return false, err
 	}
+	if err != nil {
+		return review("checkpoint_incomplete")
+	}
 	if r.Phase == hitl.Stopping {
 		if ev.ConfirmationID != "" && ev.InputEvent == "" {
 			e := session.NewEvent(ctx, r.InvocationID)
 			e.Author = "user"
+			e.Branch, e.IsolationScope = ev.Branch, ev.IsolationScope
 			e.Content = &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{ID: ev.ConfirmationID, Name: toolconfirmation.FunctionCallName, Response: map[string]any{"confirmed": false}}}}}
 			if err = s.cfg.Sessions.AppendEvent(ctx, stored, e); err != nil {
 				return false, err
@@ -197,10 +201,7 @@ func (s *Server) continueQuestion(parent context.Context, old hitl.Record) (retr
 		}
 		if ev.ResultEvent == "" && ev.ConfirmationID != "" {
 			e := session.NewEvent(ctx, r.InvocationID)
-			e.Author = s.cfg.AgentName
-			if e.Author == "" {
-				e.Author = "tuka_general_agent"
-			}
+			e.Author, e.Branch, e.IsolationScope = ev.Author, ev.Branch, ev.IsolationScope
 			e.Content = &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{ID: r.CallID, Name: "ask_user", Response: map[string]any{"status": hitl.StatusCancelled}}}}}
 			if err = s.cfg.Sessions.AppendEvent(ctx, stored, e); err != nil {
 				return false, err
@@ -208,7 +209,7 @@ func (s *Server) continueQuestion(parent context.Context, old hitl.Record) (retr
 		}
 		return false, b.Store.Transition(ctx, r, hitl.StatusCancelled, "user_cancelled")
 	}
-	if err != nil || ev.ConfirmationID == "" || ev.Advanced && ev.ResultEvent == "" {
+	if ev.ConfirmationID == "" || ev.Advanced && ev.ResultEvent == "" {
 		return review("checkpoint_incomplete")
 	}
 	if !r.Ready {
@@ -224,7 +225,14 @@ func (s *Server) continueQuestion(parent context.Context, old hitl.Record) (retr
 	if r.Phase == hitl.Collecting {
 		return false, nil
 	}
-	if ev.Final {
+	// Session ownership and the immutable anchor have been verified. Ask
+	// the same recovery policy used by offline replay which effect is safe.
+	decision := native.RecoverQuestion(r.CallID, r.Resolution.Status != "", native.Evidence{
+		Confirmation: ev.ConfirmationID, Input: ev.InputEvent, Result: ev.ResultEvent,
+		Unfinished: len(ev.Unfinished) > 0, Advanced: ev.Advanced, Final: ev.Final,
+		UnknownEffect: r.Phase == hitl.Delivered && ev.ResultEvent == "",
+	})
+	if decision == native.Completed {
 		if r.Origin.Channel != "desktop" {
 			return review("channel_delivery_unknown")
 		}
@@ -241,14 +249,16 @@ func (s *Server) continueQuestion(parent context.Context, old hitl.Record) (retr
 			}
 		}
 	}
-	if ev.ResultEvent != "" || r.Phase == hitl.Delivered {
-		return review("execution_interrupted")
-	}
-	if ev.InputEvent != "" {
-		ctx = rt.WithPersistedConfirmation(ctx, ev.InputEvent)
-		if events := stored.Events(); events.At(events.Len()-1).ID != ev.InputEvent {
+	switch decision {
+	case native.AppendInput:
+		// The runner will append the accepted answer once.
+	case native.ResumeInput:
+		if events := stored.Events(); events.Len() == 0 || events.At(events.Len()-1).ID != ev.InputEvent {
 			return review("execution_interrupted")
 		}
+		ctx = runner.WithPersistedConfirmation(ctx, ev.InputEvent)
+	default:
+		return review("execution_interrupted")
 	}
 	live := s.runtime()
 	mr, ok := live.Runtimes[r.Origin.Provider]

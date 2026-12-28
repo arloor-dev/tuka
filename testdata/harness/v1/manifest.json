@@ -1,0 +1,219 @@
+{
+  "version": 1,
+  "source": "dc175a5c8eb55b303aef4a8978e3b7ddb98839bb",
+  "adk": "2.11.0",
+  "genai": "1.82.0",
+  "probe_sha256": "9897bc2709a65a73d8cb27c99f4ffdb23ab90210ab96ddf53e98fb614206f560",
+  "suites": {
+    "P01": {
+      "BASE-001": [
+        "text",
+        "tools",
+        "reset",
+        "steer",
+        "question",
+        "compact",
+        "detached",
+        "repair",
+        "abort",
+        "continuation",
+        "budget",
+        "post_write",
+        "branch"
+      ],
+      "BASE-002": [
+        "tools",
+        "reset",
+        "compact"
+      ]
+    },
+    "P02": {
+      "MSG-001": [
+        "tools"
+      ],
+      "MSG-002": [
+        "repair"
+      ]
+    },
+    "P03": {
+      "LOOP-001": [
+        "reset"
+      ],
+      "LOOP-003": [
+        "tools",
+        "text"
+      ],
+      "LOOP-004": [
+        "abort"
+      ]
+    },
+    "P04": {
+      "CTL-001": [
+        "steer"
+      ],
+      "HITL-001": [
+        "question"
+      ],
+      "LOOP-002": [
+        "continuation"
+      ]
+    },
+    "P05": {
+      "CTX-001": [
+        "budget"
+      ],
+      "CTX-002": [
+        "compact"
+      ],
+      "CTX-003": [
+        "post_write"
+      ],
+      "CTX-004": [
+        "branch"
+      ]
+    },
+    "P05A": {
+      "ORCH-007": [
+        "detached"
+      ]
+    }
+  },
+  "seeds": {
+    "text": {
+      "oracle": "go",
+      "layer": "L1",
+      "tests": [
+        "api/TestHarnessText",
+        "api/TestSessionRunQueueClients"
+      ],
+      "count": 2,
+      "input_sha256": "b9a3ab030b84fab7cec95af8ba2b4b89ba2931cfaca0d1945989ade4ff36c2da",
+      "expected_sha256": "15fb53be9a632fa56fffea2787f41314fa9a4087e0301e409e60c2865f84be51"
+    },
+    "tools": {
+      "oracle": "go",
+      "layer": "L1",
+      "tests": [
+        "model/provider/openairesponses/TestOAuthApplyPatchRunsAndReplaysInBoundWorkspace",
+        "model/provider/openairesponses/TestOAuthMixedToolResultReplay",
+        "model/provider/gemini/TestSignedPartBoundariesSurviveStreamReplay"
+      ],
+      "count": 14,
+      "input_sha256": "7580df291395ea07cb4c3a551de52d638ab98890e9c2827e430ca556023c5b43",
+      "expected_sha256": "1708b4900f95b97f139bc6ab6bb3ee6071da970077dcf5eb088cee2452ed75e3"
+    },
+    "reset": {
+      "oracle": "go",
+      "layer": "L1",
+      "tests": [
+        "api/TestStreamRetryRetractsPreviewEndToEnd"
+      ],
+      "count": 4,
+      "input_sha256": "13cb2ae32beee9902051e105016bdb3931db8e4650e277b681b19ff9dddb0d59",
+      "expected_sha256": "e43c9f535e3a4d9c7e3e56556d07b90d9fa82f89a01386679b360c0ee48b05a6"
+    },
+    "steer": {
+      "oracle": "go",
+      "layer": "L1",
+      "tests": [
+        "api/TestQuestionReservationLosesToQueuedSteer"
+      ],
+      "count": 2,
+      "input_sha256": "15fe27fa897b4a3909ee1ff7c820f8751acc85226be5f54984421a025d9ceff2",
+      "expected_sha256": "975e12892c40f94e53716c76ac0274680bc73fd98fd3c0d4c107685b86b45a7f"
+    },
+    "question": {
+      "oracle": "go",
+      "layer": "L1",
+      "tests": [
+        "api/TestQuestionRecoverySQLiteCheckpoint"
+      ],
+      "count": 6,
+      "input_sha256": "6d28930eeeb6dad43a393fce78ff8dee4eb1e28300f2171eb574a4ba6158ab86",
+      "expected_sha256": "2244883d78867577933e77ffa0b5b806b1880e8d33087135d1a8d32ab59bf086"
+    },
+    "compact": {
+      "oracle": "go",
+      "layer": "L1",
+      "tests": [
+        "model/adkbridge/TestFullRewriteCacheSafeForkMatchesMainPrefixAndHostedTools",
+        "model/adkbridge/TestBridgeUsesPrivacySafeStableSessionModelAgentPromptCacheKey"
+      ],
+      "count": 3,
+      "input_sha256": "f0706c55bdba83188ac30a6b0a30e1916ca38e9c3a2a2bc371825bbb0424bdae",
+      "expected_sha256": "b3dc3132e16d17545792daf96688c2b135e90ad5dd4a8467381bc60f6bc35729"
+    },
+    "detached": {
+      "oracle": "go",
+      "layer": "L1",
+      "tests": [
+        "api/TestAsyncReceiptInTurnDeliveryAndFork"
+      ],
+      "count": 3,
+      "input_sha256": "d9201eefa7400b13256bd167b26f1794a1f030f6f0e78a1c41dc2cf4ad78e75e",
+      "expected_sha256": "142c8b48186190f5f7d9552854aaa19530a964f01f92f77654c12886194ef72e"
+    },
+    "repair": {
+      "oracle": "go",
+      "layer": "L1",
+      "tests": [
+        "model/adkbridge/TestNormalizeToolHistoryParallelRepair",
+        "model/adkbridge/TestNormalizeToolHistoryLateAndCurrentResults"
+      ],
+      "count": 3,
+      "input_sha256": "c482e0152f297c79d96267044a7198f8765cbb394c6531f5dca4a3ec85335cd1",
+      "expected_sha256": "5db8b5128b6b7eff095fade1985728c36004cf9b571aff00418ba1b674fefc42"
+    },
+    "abort": {
+      "oracle": "go",
+      "layer": "L1",
+      "tests": [
+        "model/resilience/TestRetryBackendHonorsCancellationDuringBackoff"
+      ],
+      "count": 1,
+      "input_sha256": "c3d84a1cea8dc643f21ee8a2132768cb1e8a3612278637b33af351b5a6f72313",
+      "expected_sha256": "9451602b2f6bc0f68929c65f3c4ce818f4262c8b752284a4f714e78d2a420416"
+    },
+    "continuation": {
+      "oracle": "go",
+      "layer": "L1",
+      "tests": [
+        "api/TestResponsesEmptyContinuation",
+        "api/TestDoubaoSearchContinuation"
+      ],
+      "count": 7,
+      "input_sha256": "fab1aca242915915104257c3815ab268eb48971ff44be5c794bd208cc977b617",
+      "expected_sha256": "f35b1616b59fdc166dfc7f4713dc3745798ec003839dfccd9caea984b304cff1"
+    },
+    "budget": {
+      "oracle": "go",
+      "layer": "L1",
+      "tests": [
+        "model/adkbridge/TestF2ThresholdBoundaries"
+      ],
+      "count": 4,
+      "input_sha256": "62795e860abdc34006e691ac39f418325850c5733876e2491b11f773643f97a4",
+      "expected_sha256": "d9aa51df305753aaae147396a8110d9d1aad051014ee14a4f58508a5490b5ae8"
+    },
+    "post_write": {
+      "oracle": "go",
+      "layer": "L1",
+      "tests": [
+        "model/adkbridge/TestF7PostWriteCallbackFailureDoesNotDuplicateCheckpoint"
+      ],
+      "count": 1,
+      "input_sha256": "65849ed23f5f09a026b2fd265a96e17d5aa33e2a360046f36710daba68503d78",
+      "expected_sha256": "1bb70c53f8d002666c1e12c8796283d4cd292f08bfedda3a5adc2b06f2992b94"
+    },
+    "branch": {
+      "oracle": "go",
+      "layer": "L1",
+      "tests": [
+        "model/adkbridge/TestFullRewriteSummarizesOnlyTheSelectedBranch"
+      ],
+      "count": 2,
+      "input_sha256": "40a11faf0ae82c5028cd1a588f46c5e64ca607294f13e260623f6732a089a231",
+      "expected_sha256": "6427929313f553156cdbbeecfbe1dff9360e5050a0f18900c0fd79225a2549ef"
+    }
+  }
+}

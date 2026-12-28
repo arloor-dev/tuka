@@ -13,11 +13,11 @@ import (
 	"github.com/arloor/tuka/daemon/internal/model/contextusage"
 	"google.golang.org/adk/v2/agent"
 	adkmodel "google.golang.org/adk/v2/model"
-	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/session/compaction"
 	"google.golang.org/adk/v2/session/database"
 	"google.golang.org/adk/v2/tuka/compactionbridge"
+	"google.golang.org/adk/v2/tuka/compactionbridge/runner"
 	"google.golang.org/genai"
 	"gorm.io/driver/sqlite"
 )

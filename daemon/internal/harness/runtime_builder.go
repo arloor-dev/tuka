@@ -42,12 +42,12 @@ import (
 	"google.golang.org/adk/v2/agent/llmagent"
 	adkmodel "google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/plugin"
-	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/session/compaction"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/skilltoolset/skill"
 	"google.golang.org/adk/v2/tuka/compactionbridge"
+	"google.golang.org/adk/v2/tuka/compactionbridge/runner"
 )
 
 // A generation owns only model-scoped objects. Process resources (SQLite,
@@ -831,7 +831,7 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 		if agentErr != nil {
 			return nil, agentErr
 		}
-		adkRunner, runnerErr := runner.New(runner.Config{
+		chatRunner, runnerErr := runner.New(runner.Config{
 			AppName: cfg.AppName, Agent: rootAgent,
 			SessionService: services.Sessions, ArtifactService: services.Artifacts, MemoryService: services.Memory,
 			AutoCreateSession: true,
@@ -839,10 +839,10 @@ func (b *runtimeBuilder) build(ctx context.Context, old *generation, options Con
 			PluginConfig:      runner.PluginConfig{Plugins: runnerPlugins},
 		})
 		if runnerErr != nil {
-			return nil, fmt.Errorf("create %s ADK runner: %w", provider, runnerErr)
+			return nil, fmt.Errorf("create %s tuka-harness runner: %w", provider, runnerErr)
 		}
 		modelRuntime := modelRuntimes[provider]
-		modelRuntime.Runner = adkRunner
+		modelRuntime.Runner = chatRunner
 		modelRuntime.TitleGenerator = &api.TitleGenerator{
 			Model: stack.AuxiliaryLLM, ModelName: stack.ModelName,
 			MaxOutputTokens: defaultTitleMaxTokens, Timeout: defaultTitleTimeout,

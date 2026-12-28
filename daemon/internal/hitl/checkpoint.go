@@ -56,6 +56,7 @@ func CallAnchor(events session.Events, inv, call string) (id string, parallel bo
 type Evidence struct {
 	Unfinished                                                 []string
 	ConfirmationID, ConfirmationEvent, InputEvent, ResultEvent string
+	Author, Branch, IsolationScope                             string
 	Final, Advanced                                            bool
 }
 
@@ -71,7 +72,6 @@ func (r Record) Evidence(events session.Events) (v Evidence, err error) {
 		}
 		sort.Strings(v.Unfinished)
 	}()
-	var author, branch, scope string
 	for e := range events.All() {
 		if !found {
 			if e.ID == r.OriginalEvent {
@@ -91,17 +91,21 @@ func (r Record) Evidence(events session.Events) (v Evidence, err error) {
 				if !found {
 					return v, errors.New("invalid question call")
 				}
-				author, branch, scope = e.Author, e.Branch, e.IsolationScope
+				v.Author, v.Branch, v.IsolationScope = e.Author, e.Branch, e.IsolationScope
 			}
 			continue
 		}
 		if e.Partial || e.Content == nil {
 			continue
 		}
+		sameRun := e.InvocationID == r.InvocationID && e.Branch == v.Branch && e.IsolationScope == v.IsolationScope
 		if e.Author == "user" {
 			matched := false
 			for _, p := range e.Content.Parts {
 				if p != nil && p.FunctionResponse != nil && p.FunctionResponse.Name == toolconfirmation.FunctionCallName && p.FunctionResponse.ID == v.ConfirmationID && v.ConfirmationID != "" {
+					if !sameRun {
+						return v, errors.New("confirmation input does not belong to the question")
+					}
 					if v.InputEvent != "" {
 						return v, errors.New("duplicate confirmation input")
 					}
@@ -114,7 +118,7 @@ func (r Record) Evidence(events session.Events) (v Evidence, err error) {
 			}
 			continue
 		}
-		if e.Author != author || e.Branch != branch || e.IsolationScope != scope || e.InvocationID != r.InvocationID {
+		if e.Author != v.Author || !sameRun {
 			continue
 		}
 		for _, p := range e.Content.Parts {

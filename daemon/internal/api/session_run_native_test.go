@@ -16,13 +16,56 @@ import (
 	"testing"
 	"time"
 
+	"github.com/arloor/tuka/daemon/internal/agentapp"
 	"github.com/arloor/tuka/daemon/internal/hitl"
 	"github.com/arloor/tuka/daemon/internal/runtime"
 	"github.com/arloor/tuka/daemon/internal/sessionrun"
-	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/genai"
 )
+
+// Model-level fixture: both the reference runner and the native harness must
+// build the request, stream the preview and persist the final answer.
+type nativeQueueModel struct{}
+
+func (nativeQueueModel) Name() string                     { return "native-queue" }
+func (nativeQueueModel) Capabilities() model.Capabilities { return model.Capabilities{} }
+func (nativeQueueModel) GenerateContent(ctx context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
+	return func(yield func(*model.LLMResponse, error) bool) {
+		if len(req.Contents) == 0 {
+			yield(nil, fmt.Errorf("missing queue input"))
+			return
+		}
+		last := req.Contents[len(req.Contents)-1]
+		if last == nil || len(last.Parts) == 0 {
+			yield(nil, fmt.Errorf("empty queue input"))
+			return
+		}
+		prompt := last.Parts[len(last.Parts)-1].Text
+		reply := "done"
+		switch {
+		case prompt == "hold" || prompt == "steer-hold":
+			<-ctx.Done()
+			return
+		case prompt == "stream-fast":
+			for _, chunk := range []string{"chunk-1 ", "chunk-2 "} {
+				if !yield(&model.LLMResponse{Partial: true, Content: genai.NewContentFromText(chunk, genai.RoleModel)}, nil) {
+					return
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(60 * time.Millisecond):
+				}
+			}
+			reply = "chunk-1 chunk-2 done"
+		case strings.HasPrefix(prompt, "steer:"):
+			reply = "steered:" + strings.TrimPrefix(prompt, "steer:")
+		}
+		yield(&model.LLMResponse{TurnComplete: true, Content: genai.NewContentFromText(reply, genai.RoleModel)}, nil)
+	}
+}
 
 // Only a loopback test process. Never expose production routes, credentials,
 // models or tools. The separate file rendezvous is not part of the API.
@@ -42,49 +85,7 @@ func TestSessionRunNativeFixture(t *testing.T) {
 	hub := NewEventHub()
 	defer hub.Close()
 	steer := hitl.NewSteerBroker()
-	fake, err := agent.New(agent.Config{Name: "fixture", Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
-		return func(yield func(*session.Event, error) bool) {
-			var prompt string
-			if text := ctx.UserContent(); text != nil && len(text.Parts) > 0 {
-				prompt = text.Parts[len(text.Parts)-1].Text
-			}
-			if prompt == "hold" || prompt == "steer-hold" {
-				<-ctx.Done()
-				return
-			}
-			if prompt == "stream-fast" {
-				for _, chunk := range []string{"chunk-1 ", "chunk-2 "} {
-					part := session.NewEvent(ctx, ctx.InvocationID())
-					part.Author = "fixture"
-					part.Partial = true
-					part.Content = genai.NewContentFromText(chunk, "model")
-					if !yield(part, nil) {
-						return
-					}
-					select {
-					case <-ctx.Done():
-						return
-					case <-time.After(60 * time.Millisecond):
-					}
-				}
-				ev := session.NewEvent(ctx, ctx.InvocationID())
-				ev.Author = "fixture"
-				ev.Content = genai.NewContentFromText("chunk-1 chunk-2 done", "model")
-				ev.TurnComplete = true
-				yield(ev, nil)
-				return
-			}
-			reply := "done"
-			if strings.HasPrefix(prompt, "steer:") {
-				reply = "steered:" + strings.TrimPrefix(prompt, "steer:")
-			}
-			ev := session.NewEvent(ctx, ctx.InvocationID())
-			ev.Author = "fixture"
-			ev.Content = genai.NewContentFromText(reply, "model")
-			ev.TurnComplete = true
-			yield(ev, nil)
-		}
-	}})
+	fake, err := agentapp.New(agentapp.Config{Name: "fixture", Model: nativeQueueModel{}})
 	if err != nil {
 		t.Fatal(err)
 	}

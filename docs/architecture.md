@@ -4,6 +4,15 @@
 
 ## 1. 整体架构
 
+### 执行内核
+
+当前源码构建的 `tukad` 通过 CGO 静态链接 [tuka-harness](../crates/tuka-harness/)。一个进程只运行一套执行循环。桌面托管与无头模式共用入口，HTTP、SSE、认证、磁盘目录与会话格式不变。
+
+1. [Tuka Runner](../daemon/adkcontextcompact/runner/runner.go)取得原会话，校验用户输入、确认锚点与回调结果，向 SessionService 写入事件。
+2. [Rust Engine](../crates/tuka-harness/src/engine.rs)按执行段决定生成、工具批次、等待和结束。只有完整模型事件写入成功并返回确认，才允许派发工具。工具按原调用顺序记账，结果提交后才能继续生成。预览、失败重试和断开不能冒充写入成功。
+3. [Go 驱动](../daemon/adkcontextcompact/continuation/)依照这些决定组装请求、调用原有 Provider 与工具、处理取消并返回回执。Rust 还负责历史调用与回执的位置修复、缓存身份、预算边界、压缩窗口的复核和问答恢复判定。媒体、签名和工具内容由宿主保留。
+4. ADK Go v2.11.0 提供会话和事件类型、请求投影、上下文、回调及工具兼容接口。`daemon/adkcontextcompact` 沿用原模块路径访问锁定的 SDK 内部实现，未链接上游 Runner。升级 SDK 时须重新检查请求处理器清单与顺序，并重跑[差分和回退验证](../crates/tuka-harness/docs/STATUS.md)。
+
 ### 实例连接
 
 下图以一台运行桌面版 Tuka 的电脑为例。跨进程的箭头表示**谁发起连接**，框内的箭头表示请求交给谁处理。三个入口可以同时存在，远程访问不使用本机 Sidecar 的随机端口。
@@ -66,13 +75,13 @@ flowchart LR
 | 飞书 WebSocket、微信 iLink 长轮询 | 渠道在进程内提交，调度器领取后交回原渠道执行；无头模式不加载微信 | 按原聊天及线程或联系人投递，跨端答题不会更换目标 |
 | 定时任务 | 每次触发绑定独立会话，由调度执行器处理 | 结果保存在该会话，按绑定状态推送到渠道 |
 
-[`sessionrun`](../daemon/internal/sessionrun/) 管理持久待发、领取、版本与回执；[`api`](../daemon/internal/api/session_runs.go) 调度执行器；[`runtime`](../daemon/internal/runtime/services.go) 负责会话写入互斥。一次业务运行可跨多次 ADK 调用。实时引导更新当前轮，`ask_user` 由问题恢复逻辑接续，模型内部续答不会领取下一条普通消息。
+[`sessionrun`](../daemon/internal/sessionrun/) 管理持久待发、领取、版本与回执；[`api`](../daemon/internal/api/session_runs.go) 调度执行器；[`runtime`](../daemon/internal/runtime/services.go) 负责会话写入互斥。一次业务运行可跨多次 Runner 调用。实时引导更新当前轮，`ask_user` 由问题恢复逻辑接续，模型内部续答不会领取下一条普通消息。
 
 详见[一次提交的时序、断线与重启恢复](session-run-controller.md#一次普通提交)、[持久化提问](hitl-question-recovery.md)和[渠道与定时任务](feishu-and-schedules.md)。
 
 ### 工具与子代理
 
-[运行时](../daemon/internal/harness/runtime_builder.go)为三种子代理配置独立的 ADK Runner、子会话和模型缓存身份。**子会话隔离的是模型上下文，不是进程或文件系统。** 主代理和子代理都在 `tukad` 进程内运行；`agent-browser`、`win-ctl` 和 `mac-ctl` 是目标机器上的外部程序。
+[运行时](../daemon/internal/harness/runtime_builder.go)为三种子代理配置独立的 Tuka Runner、子会话和模型缓存身份。**子会话隔离的是模型上下文，不是进程或文件系统。** 主代理和子代理都在 `tukad` 进程内运行；`agent-browser`、`win-ctl` 和 `mac-ctl` 是目标机器上的外部程序。
 
 ```mermaid
 flowchart LR
@@ -127,15 +136,15 @@ Tuka 在 [harness/models.go](../daemon/internal/harness/models.go) 中构建统�
 ### 记忆、重试与上下文压缩
 
 - **长期记忆**由 `memory.enabled` 控制，默认关闭。启用后，[记忆服务](../daemon/internal/usermemory/service.go)独立于模型提供商运行。助手可在会话内主动调用 `memory_write` 和 `memory_delete`，用户可通过各端界面手动管理笔记。会话结束后不再触发模型调用来生成记忆。[记忆插件](../daemon/internal/usermemory/plugin.go)只在符合条件的会话首轮和压缩后的下一轮追加快照。编辑笔记不会改写历史快照、系统指令或工具声明。
-- **执行预算**：`tukad` 启动时将未设置或为空的 `ADK_MAX_LLM_CALLS` 设为 `-1`，主对话（含飞书、微信和定时任务）与 Browser、Computer、Coding 子代理默认不限模型调用次数。如需限制，可在启动前设置正整数，每次 ADK invocation 独立计数。子代理不设置整轮执行期限，仍响应调用方取消、控制权接管和单次请求或工具的超时。
+- **执行预算**：`tukad` 启动时将未设置或为空的 `ADK_MAX_LLM_CALLS` 设为 `-1`，主对话（含飞书、微信和定时任务）与 Browser、Computer、Coding 子代理默认不限模型调用次数。如需限制，可在启动前设置正整数，每次 invocation 由执行内核独立计数。子代理不设置整轮执行期限，仍响应调用方取消、控制权接管和单次请求或工具的超时。
 - **单次输出**：主对话和标题保留各自的输出预算。子代理、压缩摘要和独立模型联网搜索不指定最大输出 Token，由服务商决定；不改变输入预算检查。
 - **弹性重试与退避**：普通瞬态故障最多尝试 3 次（含首次，1s–4s 退避）；遇到可重试的限流错误时最多尝试 6 次（含首次，2s–30s 退避）。
 - **本地上下文压缩（Compaction）**统一使用同上下文全量压缩（Cache-Safe Fork）。默认触发阈值为输入预算的 95%（`0 < context.triggerRatio <= 0.95`）。
   - **工作区快照**：前台压缩发生在 `BeforeModel` 之后。摘要分支仍使用压缩前的前缀；压缩成功后，主对话在重新估算预算、发送首个续写请求前刷新并持久化工作区规则和技能目录。后续工具调用和下一轮沿用同一快照，避免下一轮才读入文件变化而再次打穿缓存。手动和闲时压缩仍由下一次 `BeforeRun` 刷新，压缩失败或摘要被丢弃不触发刷新。
-  - ADK v2.10 将续写交给模型适配器。`Bridge.prepare` 只在规范化后的有效尾项为 model 时，在请求副本末尾追加一次官方 user 续写，不落库、不进入压缩前缀比较。若下一次调用带工具结果，两次请求可共享到摘要末尾；实际缓存命中量由提供商决定。`adkcontextcompact` 仍是独立的版本锁定模块，保留组装后预算检查和零尾部保留。
+  - 模型适配器沿用 ADK v2.10 起的续写约定。`Bridge.prepare` 只在规范化后的有效尾项为 model 时，在请求副本末尾追加一次官方 user 续写，不落库、不进入压缩前缀比较。若下一次调用带工具结果，两次请求可共享到摘要末尾；实际缓存命中量由提供商决定。`adkcontextcompact` 仍是独立的版本锁定模块，保留组装后预算检查和零尾部保留。
   - 前台压缩复用 `SystemInstruction`、`Tools`、`HostedTools` 和 `PromptCacheKey`。同分支、同隔离域时复用完整 `original.Contents`，末尾追加压缩指令并禁用函数调用。子代理通过自身的 Session 和 Agent 身份保持缓存键稳定。所有入口均全量重写可压缩历史，前台仍保护当前轮首条用户消息 `liveHead`。详见[上下文压缩机制与配置](context-compaction.md)。
   - **会话模型额度**：HTTP/SSE 对话和空闲压缩按会话选中的模型查目录。独立输入额度和共享上下文窗口均已知时取较小值，不再减去最大输出预算（ChatGPT OAuth 不发送 `max_output_tokens`）。显式配置的 `maxInputTokens` 仍是上限；同连接刷新失败保留上次成功的额度；缺少数据时仅对已核实的官方端点和精确模型 ID 使用内置规格，再回退到用户配置或 Provider 默认输入预算。设置页与运行时仅复用相同连接的目录，草稿结果不缓存。切到较小窗口时先用已组装的首个请求检查能否放下；预计超限时提示切回刚才的模型，不先压缩历史、不保存切换。ADK 首条用户事件仅在当前调用中预览，检查通过后与会话选模一起落库；拒绝时 SSE 返回 `model_switch_context_exceeded`，桌面端恢复输入和附件，不自动重发。
-  - 摘要请求跟随被压缩的实际模型。前台压缩失败或摘要被丢弃后，同一代理、分支和隔离域在本次 ADK 调用中不再发起压缩；请求层重试不变。飞书、定时任务在调用前绑定默认模型预算。
+  - 摘要请求跟随被压缩的实际模型。前台压缩失败或摘要被丢弃后，同一代理、分支和隔离域在本次 invocation 中不再发起压缩；请求层重试不变。飞书、定时任务在调用前绑定默认模型预算。
   - **闲时自动压缩（Idle Compaction）**：可通过桌面端「设置 → 模型与密钥 → 闲时自动压缩上下文」开关实时启停（无需重启引擎），或通过 `config.json` 的 `context.idleCompactionEnabled` / `context.idleCompactionMinutes`（默认 `20` 分钟）/ `context.idleCompactionMinTokens`（默认 `85000`）及环境变量 `TUKA_IDLE_COMPACTION_ENABLED` / `TUKA_IDLE_COMPACTION_MINUTES` / `TUKA_IDLE_COMPACTION_MIN_TOKENS` 配置。开启后，后台调度器仅扫描近期静置超过空闲时长、未归档、非运行且无挂起人工确认的本地压缩会话。闲时压缩按选窗恢复原生多轮内容，在不持锁的情况下生成交接摘要。提交前原子复核会话未发生并发变化，并校验压缩后 Token 显著下降，以减少 Prompt Cache 过期后的重算量。写入的压缩事件不刷新会话活跃时间与未读状态，并在两端时间线展示「空闲时已压缩上下文 · 压缩前 → 压缩后」。单会话空闲压缩一旦发生错误，会将其加入黑名单并跳过该会话的后续空闲压缩，不影响其他会话。
     - 空闲扫描取 `idleCompactionMinTokens` 与当前模型前台压缩阈值的 **80%** 中较小者作为起点，仍要求有足够多的新历史且压缩后明显缩小。
   - 本地阈值以**本次真实候选请求**为准：对系统指令、摘要、保留历史、工具声明、实际工具回填和明文回放离线分词；图片和不透明回放项估算余量，不把 URL 或密文当作提示词。本地 PDF 按可读取的页数估算，无法读页数则使用固定预留，不为估算下载外链。摘要期间到达的实时引导在发送主模型请求前合并，并计入最终估算。近期开销修正来自同后端、同模型版本、同工具配置下的可信首步输入；没有足够样本则使用本地估算，不另外请求远程分词。托管搜索与工具循环的累计用量不参与本地触发。
@@ -157,7 +166,7 @@ Tuka 在 [harness/models.go](../daemon/internal/harness/models.go) 中构建统�
 
 可通过环境变量或 `config.json` 的 `telemetry` 字段开启 OpenTelemetry / APMPlus OTLP 上报，记录 LLM Span 与 Token 指标。
 
-遥测的 `tuka.turn` 汇总一整轮输入、输出、用量与错误；同轮实时引导可触发多次 `Runner.Run`，每次由 ADK 创建独立的 `invocation → invoke_agent → generate_content / execute_tool`。ADK 原生推理指标和 Tuka 上报系列不叠加。`OBSERVABILITY_OPENTELEMETRY_TRACE_CONTENT=false` 时 OTLP 导出仅保留统计与必要标识，即使 ADK 的 `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` 打开，也不导出正文、工具参数、异常事件和状态描述。
+遥测的 `tuka.turn` 汇总一整轮输入、输出、用量与错误；同轮实时引导可触发多次 `Runner.Run`，每次由 Tuka Runner 与驱动复用 SDK 遥测接口创建独立的 `invocation → invoke_agent → generate_content / execute_tool`。ADK 原生推理指标和 Tuka 上报系列不叠加。`OBSERVABILITY_OPENTELEMETRY_TRACE_CONTENT=false` 时 OTLP 导出仅保留统计与必要标识，即使 ADK 的 `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` 打开，也不导出正文、工具参数、异常事件和状态描述。
 
 ### 临时视觉输入与截图复核
 
@@ -230,7 +239,7 @@ macOS / Windows 桌面版新建会话库默认加密，既有明文库需显式�
 
 ### 方案版本与会话可见性
 
-ADK Go v2.10 的 `artifact.Service` 由 `internal/work.ArtifactService` 实现。启动时在 `harness` 创建一次，Runner 和 API 共用同一文件根与 SQLite 索引。`tuka-plan-<UUID>.md` 由本地服务分配唯一递增版本，其他命名交原内存服务。工具上下文自动记录 `ArtifactDelta`；会话可见性依据保留事件，不依据存储层最新版本。主 Agent 不启用 `OutputArtifact` 或 `load_artifacts`，不替换最终回答、不在系统指令注入目录。卡片回放仍保留调用参数中的正文。详见[会话工作产物](work-artifacts.md)。
+ADK Go 的 `artifact.Service` 由 `internal/work.ArtifactService` 实现。启动时在 `harness` 创建一次，Runner 和 API 共用同一文件根与 SQLite 索引。`tuka-plan-<UUID>.md` 由本地服务分配唯一递增版本，其他命名交原内存服务。工具上下文自动记录 `ArtifactDelta`；会话可见性依据保留事件，不依据存储层最新版本。主 Agent 不启用 `OutputArtifact` 或 `load_artifacts`，不替换最终回答、不在系统指令注入目录。卡片回放仍保留调用参数中的正文。详见[会话工作产物](work-artifacts.md)。
 
 ### SQLite 会话：单写、多读与一致性
 

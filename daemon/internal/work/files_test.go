@@ -8,16 +8,16 @@ import (
 	"strings"
 	"testing"
 
-	"gorm.io/driver/sqlite"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/artifact"
 	"google.golang.org/adk/v2/plugin"
-	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/session/database"
 	"google.golang.org/adk/v2/tool"
+	"google.golang.org/adk/v2/tuka/compactionbridge/runner"
 	"google.golang.org/genai"
+	"gorm.io/driver/sqlite"
 )
 
 func TestFileBackedArtifacts(t *testing.T) {

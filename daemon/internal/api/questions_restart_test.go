@@ -21,10 +21,11 @@ import (
 	"github.com/arloor/tuka/daemon/internal/tools"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/model"
-	"google.golang.org/adk/v2/runner"
+	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/functiontool"
 	"google.golang.org/adk/v2/tool/toolconfirmation"
+	"google.golang.org/adk/v2/tuka/compactionbridge/runner"
 	"google.golang.org/genai"
 )
 
@@ -131,7 +132,7 @@ func TestQuestionRecoverySQLiteCheckpoint(t *testing.T) {
 						if eventID == "" {
 							t.Fatal("missing user receipt")
 						}
-						ctx = tukaruntime.WithPersistedConfirmation(ctx, eventID)
+						ctx = runner.WithPersistedConfirmation(ctx, eventID)
 					}
 					confirmationID = ""
 					finished := false
@@ -526,5 +527,103 @@ func questionProcess(t *testing.T, dir, phase string) {
 	}
 	if inputs != 1 || results != 1 || final != 1 {
 		t.Fatalf("input/result/final=%d/%d/%d", inputs, results, final)
+	}
+}
+
+// Cancellation writes its own events without running the model. It must
+// therefore recover the same identity as Runner would for a real answer.
+func TestRestoredQuestionCancellationScope(t *testing.T) {
+	for _, stage := range []string{"waiting", "input", "other_scope", "other_branch", "other_invocation"} {
+		t.Run(stage, func(t *testing.T) {
+			ctx := t.Context()
+			sv, err := tukaruntime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "scope.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sv.Close()
+			b := hitl.NewBroker()
+			b.Store = hitl.NewStore(sv.DB(), sv.ReadDB(), "app", sv.Sessions)
+			s := &Server{cfg: Config{AppName: "app", AgentName: "current", Sessions: sv.Sessions, Questions: b}}
+			created, err := sv.Sessions.Create(ctx, &session.CreateRequest{AppName: "app", UserID: "u", SessionID: "sid"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			call := &genai.FunctionCall{ID: "ask", Name: "ask_user", Args: map[string]any{"question": "choose"}}
+			confirmation := &genai.FunctionCall{ID: "confirmation", Name: toolconfirmation.FunctionCallName, Args: map[string]any{"originalFunctionCall": call}}
+			var anchor, checkpoint string
+			for _, fc := range []*genai.FunctionCall{call, confirmation} {
+				e := session.NewEvent(ctx, "inv")
+				e.Author, e.Branch, e.IsolationScope = "original", "parent.child", "saved"
+				e.Content = &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{FunctionCall: fc}}}
+				if fc == call {
+					anchor = e.ID
+				} else {
+					checkpoint = e.ID
+					e.LongRunningToolIDs = []string{fc.ID}
+				}
+				if err := sv.Sessions.AppendEvent(ctx, created.Session, e); err != nil {
+					t.Fatal(err)
+				}
+			}
+			r, err := b.Store.Create(ctx, hitl.PendingQuestion{UserID: "u", SessionID: "sid", InvocationID: "inv", CallID: call.ID}, hitl.Origin{}, anchor, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ok, err := b.Store.Checkpoint(ctx, r, confirmation.ID, checkpoint); err != nil || !ok {
+				t.Fatal("checkpoint", err)
+			}
+			if ok, err := b.Cancel(ctx, "u", "sid"); err != nil || !ok {
+				t.Fatal("cancel", err)
+			}
+			if stage != "waiting" {
+				e := session.NewEvent(ctx, "inv")
+				e.Author, e.Branch, e.IsolationScope = "user", "parent.child", "saved"
+				switch stage {
+				case "other_scope":
+					e.IsolationScope = "other"
+				case "other_branch":
+					e.Branch = "other"
+				case "other_invocation":
+					e.InvocationID = "other"
+				}
+				e.Content = &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{ID: confirmation.ID, Name: confirmation.Name, Response: map[string]any{"confirmed": false}}}}}
+				if err := sv.Sessions.AppendEvent(ctx, created.Session, e); err != nil {
+					t.Fatal(err)
+				}
+			}
+			r, err = b.Store.Lookup(ctx, "u", "sid", r.RequestID)
+			if err != nil || r.Phase != hitl.Stopping {
+				t.Fatal("missing cancellation", err)
+			}
+			for range 2 {
+				if retry, err := s.continueQuestion(ctx, r); retry || err != nil {
+					t.Fatal("continue", err)
+				}
+			}
+			stored, err := s.storedSession(ctx, "u", "sid")
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, err = b.Store.Lookup(ctx, "u", "sid", r.RequestID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.HasPrefix(stage, "other_") {
+				if r.Phase != hitl.NeedsReview || stored.Events().Len() != 3 {
+					t.Fatal("foreign cancellation was used", r.Phase, stored.Events().Len())
+				}
+				return
+			}
+			ev, err := r.Evidence(stored.Events())
+			if err != nil || r.Phase != hitl.StatusCancelled || stored.Events().Len() != 4 || ev.InputEvent == "" || ev.ResultEvent == "" {
+				t.Fatalf("phase=%s events=%d evidence=%+v err=%v", r.Phase, stored.Events().Len(), ev, err)
+			}
+			for i, author := range []string{"user", "original"} {
+				e := stored.Events().At(2 + i)
+				if e.Author != author || e.Branch != "parent.child" || e.IsolationScope != "saved" || e.InvocationID != "inv" {
+					t.Errorf("event %d lost its scope", 2+i)
+				}
+			}
+		})
 	}
 }

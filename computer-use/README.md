@@ -1,12 +1,12 @@
 # Desktop Computer-Use (`win-ctl` / `mac-ctl`)
 
-Desktop task delegation (**standalone Skill + MCP → local daemon → in-process ADK runner**).
+Desktop task delegation (**standalone Skill + MCP → local daemon → in-process tuka-harness**).
 
 External agents now use `tukad computer-use run` or `tukad computer-use mcp`.
 The daemon owns model configuration, persistent sessions, run logs, device control,
-and cancellation. Each task has its own ADK runner and session inside `tukad`; the external
+and cancellation. Each task has its own Tuka runner and session inside `tukad`. The external
 agent receives a summary and evidence paths. The native controllers remain available
-for diagnostics:
+for diagnostics.
 
 - **Windows (`windows/` → `bin/win-ctl.exe`)**: Native Rust binary using Win32, COM UI Automation, `PrintWindow(PW_RENDERFULLCONTENT)`, `PostMessageW`, and `SendInput` (Per-Monitor DPI v2 aware).
 - **macOS (`macos/` → `bin/mac-ctl`)**: Native Swift binary using `AXUIElement` and `ScreenCaptureKit`.
@@ -175,8 +175,8 @@ Ctrl-C, request cancellation, and MCP disconnect cancel the task through its con
 journal IDs in task results.
 
 For native-controller debugging only, `mac-ctl mcp` / `win-ctl mcp` still expose
-the original low-level tools. They do not invoke the daemon’s ADK runner and are not
-the recommended external-agent configuration.
+the original low-level tools. These endpoints bypass the daemon’s execution loop.
+Use `tukad computer-use mcp` for delegated tasks.
 
 ## Safety Guardrails
 

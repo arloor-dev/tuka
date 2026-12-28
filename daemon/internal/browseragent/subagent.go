@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log/slog"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -18,6 +17,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/contracts"
 	"github.com/arloor/tuka/daemon/internal/controlrun"
 	"github.com/arloor/tuka/daemon/internal/hitl"
+	tukaruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"github.com/arloor/tuka/daemon/internal/subagentrun"
 	"github.com/arloor/tuka/daemon/internal/subagentvision"
 	"github.com/arloor/tuka/daemon/internal/tools"
@@ -27,12 +27,13 @@ import (
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
 	adkmodel "google.golang.org/adk/v2/model"
-	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/session/compaction"
 	adktool "google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/functiontool"
 	"google.golang.org/adk/v2/tuka/compactionbridge"
+	"google.golang.org/adk/v2/tuka/compactionbridge/continuation"
+	"google.golang.org/adk/v2/tuka/compactionbridge/runner"
 	"google.golang.org/genai"
 )
 
@@ -156,7 +157,7 @@ type subagentService struct {
 }
 
 // NewTool constructs the main-agent browser_agent tool backed by an isolated
-// ADK subagent that executes agent-browser against the user's Edge/Chrome profile.
+// Tuka subagent that executes agent-browser against the user's Edge/Chrome profile.
 func NewTool(cfg ToolConfig) (adktool.Tool, error) {
 	svc, err := newService(cfg)
 	if err != nil {
@@ -536,7 +537,7 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 		output.Usage = journal.Usage()
 		output.Compaction = journal.Compaction()
 		// Early cancellation/error returns must retain the evidence accumulated
-		// before interruption, even when ADK discards the parent tool response.
+		// before interruption, even when the parent stops before committing the tool response.
 		stepMu.Lock()
 		output.Steps = steps
 		output.StepRecords = append([]subagentrun.StepRecord(nil), stepRecords...)
@@ -1315,13 +1316,16 @@ func (s *subagentService) finalizeInterruptedSummary(
 	finalizeCtx, cancel := context.WithTimeout(parentCtx, finalizeSummaryTimeout)
 	defer cancel()
 
-	closeOpenSubagentCalls(finalizeCtx, subSessions, SubagentName, userID, subSessionID)
+	if _, _, err := tukaruntime.CloseInterruptedToolCallsEvent(finalizeCtx, subSessions, SubagentName, userID, subSessionID, "subagent interrupted before tool completed", nil, nil); err != nil {
+		s.logger.Debug("subagent interrupted receipt failed", "error", err)
+		return ""
+	}
 	finalizeModel := s.model
 	if journal, ok := parentCtx.Value(subagentrun.ContextKey{}).(*subagentrun.Run); ok {
 		finalizeModel = &subagentrun.Model{LLM: s.model, Run: journal, Logger: s.logger, Phase: "summary"}
 	}
 
-	finalizeAgent, err := llmagent.New(llmagent.Config{
+	finalizeAgent, err := continuation.NewAgent(llmagent.Config{
 		Name:        SubagentName,
 		Description: "Finalize browser subagent progress summary without invoking tools.",
 		Instruction: "你是 Tuka 浏览器子代理。你的操作循环已被运行时提前终止，现在禁止调用任何工具。请直接基于当前会话中的全部操作历史，向主代理输出精炼、结构化的阶段性进展交接报告：\n" +
@@ -1374,63 +1378,6 @@ func (s *subagentService) finalizeInterruptedSummary(
 		}
 	}
 	return extractFinalText(lastContent)
-}
-
-func closeOpenSubagentCalls(ctx context.Context, sessions session.Service, appName, userID, sessionID string) {
-	resp, err := sessions.Get(ctx, &session.GetRequest{
-		AppName: appName, UserID: userID, SessionID: sessionID,
-	})
-	if err != nil || resp == nil || resp.Session == nil {
-		return
-	}
-	answered := make(map[string]bool)
-	var open []*genai.FunctionCall
-	var callEvent *session.Event
-	var all []*session.Event
-	for ev := range resp.Session.Events().All() {
-		all = append(all, ev)
-	}
-	for i := len(all) - 1; i >= 0; i-- {
-		ev := all[i]
-		if ev == nil || ev.Partial || ev.Content == nil {
-			continue
-		}
-		hasResp := false
-		for response := range ev.FunctionResponses() {
-			if response.ID != "" {
-				answered[response.ID] = true
-				hasResp = true
-			}
-		}
-		calls := slices.Collect(ev.FunctionCalls())
-		if len(calls) > 0 {
-			for _, c := range calls {
-				if c.ID != "" && !answered[c.ID] {
-					open = append(open, c)
-				}
-			}
-			callEvent = ev
-			break
-		}
-		if !hasResp {
-			break
-		}
-	}
-	if callEvent == nil || len(open) == 0 {
-		return
-	}
-	parts := make([]*genai.Part, 0, len(open))
-	for _, c := range open {
-		parts = append(parts, &genai.Part{FunctionResponse: &genai.FunctionResponse{
-			ID:       c.ID,
-			Name:     c.Name,
-			Response: map[string]any{"error": "subagent interrupted before tool completed"},
-		}})
-	}
-	ev := session.NewEvent(ctx, callEvent.InvocationID)
-	ev.Author = callEvent.Author
-	ev.LLMResponse = adkmodel.LLMResponse{Content: &genai.Content{Role: genai.RoleUser, Parts: parts}}
-	_ = sessions.AppendEvent(ctx, resp.Session, ev)
 }
 
 func buildInterruptedProgressSummary(

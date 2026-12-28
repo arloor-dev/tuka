@@ -1,0 +1,47 @@
+[
+  {
+    "case_id": "compact",
+    "step": 0,
+    "layer": "L1",
+    "kind": "fork",
+    "logical_id": "TestFullRewriteCacheSafeForkMatchesMainPrefixAndHostedTools",
+    "attempt": 1,
+    "payload": {
+      "disabled": true,
+      "hosted": 1,
+      "live": true,
+      "same_key": true,
+      "tools": 1
+    },
+    "causes": []
+  },
+  {
+    "case_id": "compact",
+    "step": 1,
+    "layer": "L1",
+    "kind": "resume",
+    "logical_id": "TestFullRewriteCacheSafeForkMatchesMainPrefixAndHostedTools",
+    "attempt": 1,
+    "payload": {
+      "live": true,
+      "old": false,
+      "summary": true
+    },
+    "causes": [
+      0
+    ]
+  },
+  {
+    "case_id": "compact",
+    "step": 2,
+    "layer": "L1",
+    "kind": "identity",
+    "logical_id": "TestBridgeUsesPrivacySafeStableSessionModelAgentPromptCacheKey",
+    "attempt": 1,
+    "payload": {
+      "shared_agent": false,
+      "shared_session": false
+    },
+    "causes": []
+  }
+]

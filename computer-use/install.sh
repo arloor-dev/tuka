@@ -25,9 +25,9 @@ cp "$ROOT_DIR/macos/.build/release/mac-ctl" "$ROOT_DIR/bin/mac-ctl"
 chmod +x "$ROOT_DIR/bin/mac-ctl"
 
 echo "[3/4] Testing daemon integration..."
-(cd "$ROOT_DIR/../daemon" && go test -gcflags="all=-N -l" ./internal/computerclient ./internal/computeragent ./cmd/tukad)
+python3 "$ROOT_DIR/../scripts/build-tukad.py" test -- ./internal/computerclient ./internal/computeragent ./cmd/tukad
 echo "[4/4] Building daemon and CLI/MCP client..."
-(cd "$ROOT_DIR/../daemon" && go build -trimpath -o "$ROOT_DIR/bin/tukad" ./cmd/tukad)
+python3 "$ROOT_DIR/../scripts/build-tukad.py" build --output "$ROOT_DIR/bin/tukad"
 
 if [ "$INSTALL_SKILL" -eq 1 ]; then
   mkdir -p "$SKILL_DIR/bin" "$SKILL_DIR/references"

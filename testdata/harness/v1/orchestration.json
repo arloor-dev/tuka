@@ -1,0 +1,16 @@
+{
+  "ORCH-001": {"oracle":"spec","terminal":"settled","invariants":{"overlap":2,"parent":true,"input":10},"counterexamples":{"overlap":1}},
+  "ORCH-002": {"oracle":"spec","terminal":"waiting","invariants":{"calls":0,"pending":true},"counterexamples":{"calls":1}},
+  "ORCH-003": {"oracle":"spec","terminal":"claimed","invariants":{"ordered":["a-result","b-result"]},"counterexamples":{"ordered":["b-result","a-result"]}},
+  "ORCH-004": {"oracle":"spec","terminal":"released","invariants":{"blocked":2,"ready":2},"counterexamples":{"blocked":0}},
+  "ORCH-005": {"oracle":"spec","terminal":"serialized","invariants":{"blocked":2,"alias":true},"counterexamples":{"alias":false}},
+  "ORCH-006": {"oracle":"spec","terminal":"stopped","invariants":{"woke":false,"start":false,"kept":true},"counterexamples":{"woke":true}},
+  "ORCH-008": {"oracle":"spec","terminal":"acked","invariants":{"resumes":1,"unread":1,"input":10},"counterexamples":{"resumes":2}},
+  "ORCH-009": {"oracle":"spec","terminal":"failed","invariants":{"blocked":true,"results":2},"counterexamples":{"blocked":false}},
+  "ORCH-010": {"oracle":"spec","terminal":"steered","invariants":{"stale":true,"unread":1,"claimed":true},"counterexamples":{"unread":0}},
+  "ORCH-011": {"oracle":"spec","terminal":"review","invariants":{"unrelated":true,"stale":true},"counterexamples":{"stale":false}},
+  "ORCH-012": {"oracle":"spec","terminal":"classified","invariants":{"origins":["Existing","Own","Sibling","External","Unknown"]},"counterexamples":{"origins":["Own","Own","Sibling","Own","Own"]}},
+  "ORCH-013": {"oracle":"spec","terminal":"restored","invariants":{"redispatched":false,"count":2,"claim":true},"counterexamples":{"redispatched":true}},
+  "ORCH-014": {"oracle":"spec","terminal":"denied","invariants":{"denied":3,"executed":false},"counterexamples":{"executed":true}},
+  "ORCH-015": {"oracle":"spec","terminal":"finished","invariants":{"early":false,"cancelling":false,"clean":true},"counterexamples":{"cancelling":true}}
+}

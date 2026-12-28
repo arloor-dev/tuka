@@ -167,10 +167,10 @@
 
 两类空答共享同一个连续续跑上限：
 
-- [续跑桥](../daemon/adkcontextcompact/continuation/flow.go)沿用 `google.golang.org/adk/v2/tuka/compactionbridge` 的模块身份，包裹 ADK v2.11.0 的 `llminternal.Flow.Run`。命中后先交给 Runner 保存，核对落库事件，再在同一 invocation 内重新进入 Flow。最多连续续跑两次，第 3 次仍为空则报错。普通工具循环、纯思考保护和 `MaxLLMCalls` 仍由 ADK 处理。
+- [执行驱动](../daemon/adkcontextcompact/continuation/flow.go)先交给 Tuka Runner 保存，再核对会话尾事件。[Rust Engine](../crates/tuka-harness/src/engine.rs)决定是否在同一 invocation 内再次生成。最多连续续跑两次，第 3 次仍为空则报错。普通工具循环、纯思考保护和 `MaxLLMCalls` 也由同一执行内核处理。
 - **渠道与最终输出判断使用 `continuation.IsFinalResponse`，兜底文本也要排除 `continuation.Pending`**。上游 `session.Event.IsFinalResponse()` 仍按单个模型步骤判定。`tuka.model_continuation` 仅标识中间事件，回读历史不触发续跑。
 - [请求适配](../daemon/internal/model/adkbridge/search_continuation.go)只在下一次请求副本中将来源附注替换为完整检索资料。重复 URL 的不同摘要原序保留，不写入签名、元数据或压缩前缀。真实引导消息优先于通用续写尾句。预算测量使用完整输入。
-- 升级 ADK 时核对 `llmagent.run` 的处理器、回调、`runner` 的节点分派和事件写入时机。回归覆盖 [Flow 隔离](../daemon/adkcontextcompact/continuation/flow_test.go)、[压缩与实时引导](../daemon/internal/model/adkbridge/search_continuation_test.go)和 [Runner / SQLite / SSE](../daemon/internal/api/doubao_continuation_test.go)。
+- 升级 ADK 时核对[请求投影清单](../daemon/adkcontextcompact/continuation/model.go)、回调和事件写入时机。回归覆盖 [Flow 隔离](../daemon/adkcontextcompact/continuation/flow_test.go)、[压缩与实时引导](../daemon/internal/model/adkbridge/search_continuation_test.go)和 [Runner / SQLite / SSE](../daemon/internal/api/doubao_continuation_test.go)。
 
 ## 5. 新增厂商或字段时如何验收
 

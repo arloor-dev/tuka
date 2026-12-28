@@ -1,5 +1,5 @@
-// Package harness assembles a reusable local ADK agent daemon from a product
-// Config: SQLite persistence, local media store, local skills, model stacks,
+// Package harness assembles a local Tuka agent daemon from a product
+// Config. It provides SQLite persistence, local media store, local skills, model stacks,
 // tools, sandbox, loopback HTTP/SSE API, optional Feishu WebSocket channel,
 // and scheduled task worker.
 package harness

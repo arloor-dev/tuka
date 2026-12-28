@@ -19,9 +19,9 @@ import (
 	"github.com/arloor/tuka/daemon/internal/localmedia"
 	"github.com/arloor/tuka/daemon/internal/localsettings"
 	"github.com/arloor/tuka/daemon/internal/workspace"
-	_ "gorm.io/driver/sqlite"
-	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tuka/compactionbridge/runner"
+	_ "gorm.io/driver/sqlite"
 )
 
 func newTestPhase1Server(t *testing.T, headless bool) (*Server, string, string, *localmedia.Store) {

@@ -1,5 +1,5 @@
 // Package computeragent runs native desktop computer-use control (win-ctl on
-// Windows, mac-ctl on macOS) inside an isolated ADK subagent so verbose UI
+// Windows, mac-ctl on macOS) inside an isolated Tuka subagent so verbose UI
 // Automation / Accessibility trees, screenshots, and multi-step GUI exploration
 // stay out of the main agent's context window.
 package computeragent

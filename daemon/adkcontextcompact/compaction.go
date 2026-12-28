@@ -1,9 +1,10 @@
-// Package compactionbridge is the version-pinned adapter to ADK's tail
-// retention implementation. ADK v2.10 has no public prompt-count hook.
+// Package compactionbridge binds tuka-harness compaction policy to the
+// pinned session codec, request projection and summarizer.
 package compactionbridge
 
 import (
 	"context"
+	"errors"
 	"math"
 	"reflect"
 	"slices"
@@ -13,20 +14,19 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/internal/agent/compactionctx"
+	"google.golang.org/adk/v2/internal/compactioninternal"
 	"google.golang.org/adk/v2/internal/llminternal"
 	"google.golang.org/adk/v2/internal/llminternal/converters"
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/session/compaction"
+	"google.golang.org/adk/v2/tuka/compactionbridge/native"
 	"google.golang.org/genai"
 )
 
 // ContinuationPrompt is the ADK provider suffix for model-ended histories.
 const ContinuationPrompt = converters.ContinuationPrompt
-
-// Keep in sync with compactionctx.maxFailuresPerInvocation in ADK v2.11.
-const adkCompactionFailureLimit = 3
 
 // Hooks observes local compaction execution. OnStart fires only after ADK has
 // selected a non-empty compactable window and is about to invoke the summarizer.
@@ -68,8 +68,8 @@ func PrefixFromContext(ctx context.Context) (Prefix, bool) {
 }
 
 // RunnerConfig enables summary replay but defers triggering to CompactWithHooks.
-// ADK validates a positive retention size at startup. The actual compaction
-// always runs with zero retention, protecting only the live user turn.
+// Preserve the historical config marker in callbacks. Foreground compaction
+// always runs with zero retention, protecting only the live user input.
 func RunnerConfig(cfg *compaction.Config) *compaction.Config {
 	if cfg == nil {
 		return nil
@@ -80,9 +80,8 @@ func RunnerConfig(cfg *compaction.Config) *compaction.Config {
 	return &out
 }
 
-// Compact uses the current request's budget decision while delegating the
-// selection, persistence and concurrent-write checks to ADK. Never replace a
-// request if its contents were changed by an unfamiliar preprocessor.
+// Compact uses the current request's budget without rewriting a prefix
+// modified by an unfamiliar preprocessor.
 func Compact(ctx context.Context, req *model.LLMRequest, budgetUsed, threshold int) bool {
 	return CompactWithHooks(ctx, req, budgetUsed, threshold, Hooks{}).Compacted
 }
@@ -98,32 +97,25 @@ func CompactWithHooks(ctx context.Context, req *model.LLMRequest, budgetUsed, th
 	if !rt.Enabled() || rt.Config().TokenThreshold != math.MaxInt {
 		return Result{}
 	}
-	gate := rt.GateFor("tuka-current-prompt:"+ic.Agent().Name(), ic.Branch(), ic.IsolationScope())
-	if budgetUsed < threshold {
-		gate.Recovered()
-		return Result{}
-	}
-	// Only successful compactions re-arm when the prompt shrinks. A failed or
-	// stale summary must not trigger another paid attempt in this invocation.
-	failureGate := rt.GateFor("tuka-failed:"+ic.Agent().Name(), ic.Branch(), ic.IsolationScope())
-	if !gate.AllowAt() || !failureGate.AllowAt() {
+	gate := native.BeginCompaction(ctx, ic.Agent().Name(), ic.Branch(), ic.IsolationScope(), budgetUsed, threshold)
+	if gate == nil {
 		return Result{}
 	}
 	var original model.LLMRequest
 	for _, err := range llminternal.ContentsRequestProcessor(ic, &original, nil) {
 		if err != nil {
+			gate.NoWindow()
 			return Result{}
 		}
 	}
 	suffix, ok := appendedContents(original.Contents, req.Contents)
 	if !ok {
+		gate.NoWindow()
 		return Result{}
 	}
-
 	var result Result
-	// The threshold was already checked above. Use a short-lived runtime to
-	// enter the native compaction procedure without exposing its usage-based
-	// threshold or progress gate to the rest of the invocation.
+	// Retain SDK event selection, exact summary format and telemetry. Only
+	// the kernel may authorize a paid attempt, a write, or a later retry.
 	forced := *rt.Config()
 	forced.TokenThreshold = 1
 	forced.EventRetentionSize = 0
@@ -150,39 +142,74 @@ func CompactWithHooks(ctx context.Context, req *model.LLMRequest, budgetUsed, th
 			result.Err = err
 		},
 	}
-	attempt := compactionctx.New(&forced, rt.SessionService())
-	attemptGate := attempt.GateFor(ic.Agent().Name(), ic.Branch(), ic.IsolationScope())
-	// The processor degrades failures instead of yielding them. Leave one
-	// failure slot so a real failure closes this private gate. ADK leaves
-	// it open for both an empty window and a discarded summary.
-	for range adkCompactionFailureLimit - 1 {
-		attemptGate.Failed()
-	}
-	baseCtx := compactionctx.ToContext(ctx, attempt)
-	attemptCtx := ic.WithContext(baseCtx)
-	for _, err := range llminternal.CompactionRequestProcessor(attemptCtx, nil, nil) {
-		if err != nil {
-			failureGate.RecordAt(budgetUsed)
-			if result.Err == nil {
-				result.Err = err
-			}
-			return result
-		}
-	}
-	if !attempt.AlreadyCompacted() {
-		failed := !attemptGate.AllowAt()
-		if result.Started || failed {
-			failureGate.RecordAt(budgetUsed)
-			result.Discarded = !failed && result.Err == nil && ctx.Err() == nil
+	svc := rt.SessionService()
+	sess := compactioninternal.UnwrapSession(ic.Session())
+	before := compactioninternal.KnownEventIDs(sess)
+	originalRefs := eventRefs(collectSessionEvents(sess))
+	attempt := compactionctx.New(&forced, svc)
+	attemptCtx := ic.WithContext(compactionctx.ToContext(ctx, attempt))
+	summary, finish, err := compactioninternal.TailRetention(attemptCtx, &forced, sess, compactioninternal.TurnScope{
+		InvocationID: ic.InvocationID(), Branch: ic.Branch(), IsolationScope: ic.IsolationScope(),
+	}, func([]*session.Event) int { return 1 }, nil)
+	if err != nil || summary == nil {
+		if result.Started || err != nil {
+			gate.Discard()
+		} else {
+			gate.NoWindow()
 		}
 		return result
 	}
+	if ctx.Err() != nil {
+		finish(nil, "turn ended before compaction commit")
+		gate.Discard()
+		return result
+	}
+	latest, err := compactioninternal.ReloadSession(ctx, svc, sess)
+	if err != nil {
+		finish(err, "")
+		gate.Discard()
+		return result
+	}
+	currentRefs := eventRefs(collectSessionEvents(latest))
+	window := summary.Actions.Compaction
+	if window == nil || compactioninternal.RangeRacedSince(latest, before, summary) ||
+		!native.WindowMatches(originalRefs, currentRefs, window.StartTimestamp.UnixMicro(), window.EndTimestamp.UnixMicro(), false) ||
+		!compactioninternal.SanitizeSummary(summary) || !gate.Validated() {
+		finish(nil, "stale or invalid compaction window")
+		gate.Discard()
+		result.Discarded = true
+		return result
+	}
+	// A write error may be post-commit. Do not retry it or discard the
+	// original in-flight request. Recovery uses the persisted event.
+	if err := svc.AppendEvent(withCommitFence(ctx, currentRefs), sess, summary); err != nil {
+		result.Discarded = errors.Is(err, ErrWindowChanged)
+		finish(err, "")
+		gate.Discard()
+		return result
+	}
+	finish(nil, "")
+	gate.Committed()
 	rt.MarkCompacted()
-	gate.RecordAt(budgetUsed)
+	// Preserve late events that landed inside the summary's range while
+	// appending. This repair must outlive a cancelled generation.
+	repairCtx, cancel := compactioninternal.RepairContext(ctx)
+	defer cancel()
+	if current, err := compactioninternal.ReloadSession(repairCtx, svc, sess); err == nil {
+		if correction := compactioninternal.RepairAfterAppend(summary, before, current); correction != nil {
+			if err := svc.AppendEvent(repairCtx, sess, correction); err != nil {
+				gate.Discard()
+				result.Err = err
+			}
+		}
+	} else {
+		gate.Discard()
+		result.Err = err
+	}
 	var compacted model.LLMRequest
 	for _, err := range llminternal.ContentsRequestProcessor(ic, &compacted, nil) {
 		if err != nil {
-			failureGate.RecordAt(budgetUsed)
+			gate.Discard()
 			if result.Err == nil {
 				result.Err = err
 			}

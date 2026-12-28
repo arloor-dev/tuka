@@ -18,9 +18,9 @@ import (
 	"google.golang.org/adk/v2/internal/agent/compactionctx"
 	"google.golang.org/adk/v2/internal/llminternal"
 	"google.golang.org/adk/v2/model"
-	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/session/compaction"
+	"google.golang.org/adk/v2/tuka/compactionbridge/runner"
 	"google.golang.org/genai"
 )
 
@@ -933,3 +933,37 @@ func countText(contents []*genai.Content, target string) int {
 }
 
 func ptr[T any](v T) *T { return &v }
+
+func TestRejectsConcurrentEventWithExistingInvocationAndTimestamp(t *testing.T) {
+	svc := session.InMemoryService()
+	req := &session.GetRequest{AppName: "app", UserID: "u1", SessionID: "s1"}
+	created, err := svc.Create(t.Context(), &session.CreateRequest{AppName: "app", UserID: "u1", SessionID: "s1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedBasicHistory(t, svc, created.Session)
+	sum := &stubSummarizer{fn: func(ctx context.Context, events []*session.Event) (compaction.SummarizeResult, error) {
+		fresh, err := svc.Get(ctx, req)
+		if err != nil {
+			return compaction.SummarizeResult{}, err
+		}
+		known := events[0]
+		extra := newTestEvent("extra", known.InvocationID, "user", "", "", known.Timestamp, genai.NewContentFromText("late", genai.RoleUser))
+		if err := svc.AppendEvent(ctx, fresh.Session, extra); err != nil {
+			return compaction.SummarizeResult{}, err
+		}
+		return compaction.SummarizeResult{Content: genai.NewContentFromText("stale", genai.RoleModel)}, nil
+	}}
+	result, _ := runWithCompact(t, svc, &compaction.Config{TokenThreshold: 100, Summarizer: sum}, "live", func(ic agent.InvocationContext, r *model.LLMRequest) Result {
+		r.Contents = assemblyContents(t, ic)
+		first := CompactWithHooks(ic, r, 200, 100, Hooks{})
+		if second := CompactWithHooks(ic, r, 200, 100, Hooks{}); second.Started {
+			t.Fatal("discarded attempt retried")
+		}
+		return first
+	})
+	fresh, err := svc.Get(t.Context(), req)
+	if err != nil || !result.Discarded || !result.Started || result.Compacted || sum.calls.Load() != 1 || LatestCompactionEvent(fresh.Session) != nil {
+		t.Fatalf("timestamp tie: %+v err=%v", result, err)
+	}
+}

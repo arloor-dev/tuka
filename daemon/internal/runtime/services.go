@@ -26,6 +26,7 @@ import (
 	"google.golang.org/adk/v2/memory"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/session/database"
+	"google.golang.org/adk/v2/tuka/compactionbridge"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 	gormlogger "gorm.io/gorm/logger"
@@ -305,8 +306,12 @@ func (s *serializedSessionService) AppendEvent(ctx context.Context, current sess
 		}
 		current = preview.Session
 	}
-	if reused, err := reuseConfirmation(ctx, current, event); err != nil || reused {
-		return err
+	if event != nil && event.Actions.Compaction != nil {
+		if expected := compactionbridge.ExpectedEventIDs(ctx); expected != nil {
+			if err := s.checkSummaryWindow(ctx, current, expected); err != nil {
+				return err
+			}
+		}
 	}
 	if event != nil && !asynctask.Internal(event) && !hitl.IsControlInput(event.Content) {
 		sessionrun.Mark(ctx, current, event)
@@ -316,6 +321,34 @@ func (s *serializedSessionService) AppendEvent(ctx context.Context, current sess
 		return err
 	}
 	asynctask.Stored(ctx, current, event)
+	return nil
+}
+
+// Called under writeMu, with no model call or user hook under the lock.
+// Read just the indexed IDs, never rehydrate the media and model payloads.
+func (s *serializedSessionService) checkSummaryWindow(ctx context.Context, current session.Session, expected map[string]struct{}) error {
+	rows, err := s.db.QueryContext(ctx, `SELECT id FROM events WHERE app_name=? AND user_id=? AND session_id=?`, current.AppName(), current.UserID(), current.ID())
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	n := 0
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return err
+		}
+		if _, ok := expected[id]; !ok {
+			return compactionbridge.ErrWindowChanged
+		}
+		n++
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if n != len(expected) {
+		return compactionbridge.ErrWindowChanged
+	}
 	return nil
 }
 

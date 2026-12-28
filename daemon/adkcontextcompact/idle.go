@@ -2,13 +2,14 @@ package compactionbridge
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
-	"strings"
 
 	"google.golang.org/adk/v2/internal/compactioninternal"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/session/compaction"
+	"google.golang.org/adk/v2/tuka/compactionbridge/native"
 	"google.golang.org/genai"
 )
 
@@ -74,10 +75,8 @@ func CompactIdle(ctx context.Context, opts IdleOptions) IdleResult {
 		return IdleResult{Declined: true}
 	}
 
-	beforeEvents := collectSessionEvents(opts.Session)
-	beforeIDs := knownEventIDs(beforeEvents)
+	originalRefs := eventRefs(collectSessionEvents(opts.Session))
 	beforeKnown := compactioninternal.KnownEventIDs(opts.Session)
-	beforeCount := len(beforeEvents)
 
 	var (
 		declined   bool
@@ -136,7 +135,8 @@ func CompactIdle(ctx context.Context, opts IdleOptions) IdleResult {
 		return IdleResult{EventCount: eventCount, Err: err}
 	}
 	latestEvents := collectSessionEvents(latest)
-	if compactioninternal.RangeRacedSince(latest, beforeKnown, summary) || sessionChangedSince(latestEvents, beforeIDs, beforeCount) {
+	currentRefs := eventRefs(latestEvents)
+	if compactioninternal.RangeRacedSince(latest, beforeKnown, summary) || !native.WindowMatches(originalRefs, currentRefs, 0, 0, true) {
 		finish(nil, "session changed during idle compaction")
 		return IdleResult{Raced: true, EventCount: eventCount}
 	}
@@ -164,7 +164,11 @@ func CompactIdle(ctx context.Context, opts IdleOptions) IdleResult {
 		}
 	}
 
-	if err := opts.Sessions.AppendEvent(ctx, latest, summary); err != nil {
+	if err := opts.Sessions.AppendEvent(withCommitFence(ctx, currentRefs), latest, summary); err != nil {
+		if errors.Is(err, ErrWindowChanged) {
+			finish(nil, "session changed at idle commit")
+			return IdleResult{Raced: true, EventCount: eventCount}
+		}
 		finish(err, "")
 		return IdleResult{EventCount: eventCount, Err: err}
 	}
@@ -271,33 +275,6 @@ func resolveWindowContents(sess session.Session, window []*session.Event) []*gen
 		}
 	}
 	return contents
-}
-
-func knownEventIDs(events []*session.Event) map[string]struct{} {
-	ids := make(map[string]struct{}, len(events))
-	for _, ev := range events {
-		if ev != nil && strings.TrimSpace(ev.ID) != "" {
-			ids[ev.ID] = struct{}{}
-		}
-	}
-	return ids
-}
-
-func sessionChangedSince(latest []*session.Event, beforeIDs map[string]struct{}, beforeCount int) bool {
-	if len(latest) != beforeCount {
-		return true
-	}
-	for _, ev := range latest {
-		if ev == nil {
-			continue
-		}
-		if id := strings.TrimSpace(ev.ID); id != "" {
-			if _, ok := beforeIDs[id]; !ok {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // HasPendingInteractiveRequest reports whether the effective session history

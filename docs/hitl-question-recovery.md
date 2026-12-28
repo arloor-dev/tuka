@@ -1,6 +1,6 @@
 # `ask_user`：等待、恢复与验收
 
-`ask_user` 的用户交互仍是一轮，底层通常分两段运行。首次调用把题目和原调用锚点保存到实例自己的 SQLite，再向 ADK 请求确认。`requestId` 是给客户端回答题目用的；ADK 生成的 confirmation call ID 是服务端恢复调用用的，客户端不要构造或猜测它。
+`ask_user` 的用户交互仍是一轮，底层通常分两段运行。首次调用把题目和原调用锚点保存到实例自己的 SQLite，再由[执行驱动](../daemon/adkcontextcompact/continuation/tools.go)写入兼容原协议的确认请求。客户端使用 `requestId` 回答题目。服务端生成的 confirmation call ID 用于恢复调用，客户端不要构造或猜测它。
 
 | 查询得到的状态 | 含义 |
 |---|---|
@@ -14,8 +14,8 @@
 ## 数据与执行边界
 
 - `daemon/internal/hitl/store.go`：题目、答复和原渠道路由；渠道消息收据；按原事件/会话删除联动清理。答复提交与首次渠道消息收据在同一事务。只保存微信账号/peer 引用，不复制微信凭据。
-- `daemon/internal/hitl/checkpoint.go`：用原事件、invocation、作者、调用 ID、参数与 ADK 长运行标记验证断点。`api/question_resume.go` 在 daemon 内调度，取得会话运行锁后再次读历史；普通提问不占着执行锁等用户。进程退出后，新的监听实例才能取得数据库旁的 `.runner.lock` 并接管。
-- 已收答但尚未写入 ADK 的确认输入可自动补办；确认输入正好在历史尾部、内容完全一致时可复用该事件。最终 `ask_user` 结果已入库则**不再提交确认**。若没有完整终态或后续安全断点，保守转人工，即便实际上可能只剩一次模型总结。普通工具不承诺 exactly-once，未知结果不重放。
+- `daemon/internal/hitl/checkpoint.go`：用原事件、invocation、作者、调用 ID、参数与 ADK 长运行标记验证断点。[Rust 恢复判定](../crates/tuka-harness/src/checkpoint.rs)根据已入库的确认、工具结果和后续执行事实选择恢复、结束或人工核对。`api/question_resume.go` 在 daemon 内调度，取得会话运行锁后再次读历史；普通提问不占着执行锁等用户。进程退出后，新的监听实例才能取得数据库旁的 `.runner.lock` 并接管。
+- 已收答但尚未写入会话历史的确认输入可自动补办；确认输入正好在历史尾部、内容完全一致时可复用该事件。最终 `ask_user` 结果已入库则**不再提交确认**。若没有完整终态或后续安全断点，保守转人工，即便实际上可能只剩一次模型总结。普通工具不承诺 exactly-once，未知结果不重放。
 - `dismissed` 是“跳过并继续”，不是 `cancelled`。显式停止关闭断点，不通过运行模型来取消。单纯停止服务不是停止任务。旧版本纯内存题无法迁移。
 
 ## 可重复验证

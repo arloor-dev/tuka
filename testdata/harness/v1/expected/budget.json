@@ -1,0 +1,64 @@
+[
+  {
+    "case_id": "budget",
+    "step": 0,
+    "layer": "L1",
+    "kind": "threshold",
+    "logical_id": "TestF2ThresholdBoundaries",
+    "attempt": 1,
+    "payload": {
+      "budget": 167,
+      "calls": 0,
+      "threshold": 0
+    },
+    "causes": []
+  },
+  {
+    "case_id": "budget",
+    "step": 1,
+    "layer": "L1",
+    "kind": "threshold",
+    "logical_id": "TestF2ThresholdBoundaries",
+    "attempt": 1,
+    "payload": {
+      "budget": 167,
+      "calls": 1,
+      "threshold": 166
+    },
+    "causes": [
+      0
+    ]
+  },
+  {
+    "case_id": "budget",
+    "step": 2,
+    "layer": "L1",
+    "kind": "threshold",
+    "logical_id": "TestF2ThresholdBoundaries",
+    "attempt": 1,
+    "payload": {
+      "budget": 167,
+      "calls": 1,
+      "threshold": 167
+    },
+    "causes": [
+      1
+    ]
+  },
+  {
+    "case_id": "budget",
+    "step": 3,
+    "layer": "L1",
+    "kind": "threshold",
+    "logical_id": "TestF2ThresholdBoundaries",
+    "attempt": 1,
+    "payload": {
+      "budget": 167,
+      "calls": 0,
+      "threshold": 168
+    },
+    "causes": [
+      2
+    ]
+  }
+]

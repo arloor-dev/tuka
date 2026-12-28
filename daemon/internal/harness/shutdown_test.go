@@ -17,8 +17,8 @@ import (
 	"github.com/arloor/tuka/daemon/internal/api"
 	"github.com/arloor/tuka/daemon/internal/terminal"
 	"google.golang.org/adk/v2/agent"
-	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tuka/compactionbridge/runner"
 )
 
 func TestAppShutdownWithOpenStreams(t *testing.T) {

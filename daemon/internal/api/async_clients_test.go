@@ -25,18 +25,19 @@ import (
 	rt "github.com/arloor/tuka/daemon/internal/runtime"
 	"github.com/arloor/tuka/daemon/internal/tools"
 	"google.golang.org/adk/v2/agent"
-	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/session/compaction"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/functiontool"
 	"google.golang.org/adk/v2/tuka/compactionbridge"
+	"google.golang.org/adk/v2/tuka/compactionbridge/runner"
 	"google.golang.org/genai"
 )
 
 type shellTaskBackend struct {
 	metadataLoopBackend
-	args string
+	args            string
+	parallelFixture bool
 }
 
 func (b *shellTaskBackend) Stream(ctx context.Context, req pm.Request) (pm.EventStream, error) {
@@ -46,6 +47,16 @@ func (b *shellTaskBackend) Stream(ctx context.Context, req pm.Request) (pm.Event
 			if e.ToolCall != nil {
 				e.ToolCall.Name = "shell"
 				e.ToolCall.Arguments = []byte(b.args)
+				if b.parallelFixture {
+					for _, id := range []string{"sibling-a", "sibling-b"} {
+						next, call := e, *e.ToolCall
+						call.ID = id
+						next.ToolCall = &call
+						if !yield(next, nil) {
+							return
+						}
+					}
+				}
 			}
 			if !yield(e, err) {
 				return
@@ -555,6 +566,7 @@ func TestInlineShellLiveStreamingAndPromotion(t *testing.T) {
 // only writes fixed bytes and waits for cancellation; it cannot run commands.
 func TestAsyncNativeClientFixture(t *testing.T) {
 	dir := os.Getenv("TUKA_ASYNC_FIXTURE_DIR")
+	multi := os.Getenv("TUKA_ASYNC_PARALLEL") == "1"
 	if dir == "" {
 		t.Skip("requires native clients")
 	}
@@ -574,11 +586,15 @@ func TestAsyncNativeClientFixture(t *testing.T) {
 	}
 	defer m.Close(context.Background())
 	sh, err := functiontool.New(functiontool.Config{Name: "shell", Description: "fixture"}, func(c agent.Context, in struct{}) (map[string]any, error) {
+		sibling := multi && strings.HasPrefix(c.FunctionCallID(), "sibling-")
 		return asynctask.Start(c, "shell", in, asynctask.StartOptions{Background: true}, func(bg context.Context, capture *asynctask.Capture) (asynctask.Result, error) {
 			capture.Limit(4096)
 			capture.Started()
 			io.WriteString(capture.Writer(false), "READY-native")
 			io.WriteString(capture.Writer(true), "fixture-stderr")
+			if sibling {
+				return asynctask.Result{Summary: "done", Public: map[string]any{"summary": "done"}}, nil
+			}
 			<-bg.Done()
 			return asynctask.Result{}, bg.Err()
 		})
@@ -586,7 +602,8 @@ func TestAsyncNativeClientFixture(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, err := agentapp.New(agentapp.Config{Model: &adkbridge.Bridge{Backend: &shellTaskBackend{metadataLoopBackend: metadataLoopBackend{rounds: 1}, args: `{}`}, DefaultModel: "fixture"}, Tools: []tool.Tool{sh}})
+	backend := &shellTaskBackend{metadataLoopBackend: metadataLoopBackend{rounds: 1}, args: `{}`, parallelFixture: multi}
+	a, err := agentapp.New(agentapp.Config{Model: &adkbridge.Bridge{Backend: backend, DefaultModel: "fixture"}, Tools: []tool.Tool{sh}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -619,6 +636,16 @@ func TestAsyncNativeClientFixture(t *testing.T) {
 			return
 		case <-time.After(250 * time.Millisecond):
 			if _, err = os.Stat(filepath.Join(dir, "done")); err == nil {
+				if multi {
+					views := m.Snapshot(s.asyncOwner("local", "chat"))
+					status := map[string]string{}
+					for _, v := range views {
+						status[v.CallID] = v.Status
+					}
+					if len(views) != 3 || status["call-1"] != "cancelled" || status["sibling-a"] != "succeeded" || status["sibling-b"] != "succeeded" {
+						t.Fatalf("unexpected final tasks %v", status)
+					}
+				}
 				return
 			}
 		}

@@ -544,7 +544,7 @@ func (m *FallbackModel) GenerateContent(ctx context.Context, req *adkmodel.LLMRe
 			if hasModelOutput(resp) {
 				emitted = true
 			}
-			// ADK executes tools inside yield. Release this batch before a new
+			// Release this batch at the model boundary before a new
 			// inspect_image call can enqueue images in the same invocation.
 			if err != nil || (resp != nil && !resp.Partial) {
 				finishImages(false)

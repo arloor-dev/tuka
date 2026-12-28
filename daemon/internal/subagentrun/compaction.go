@@ -10,10 +10,11 @@ import (
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/model"
-	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/session/compaction"
 	"google.golang.org/adk/v2/tuka/compactionbridge"
+	"google.golang.org/adk/v2/tuka/compactionbridge/continuation"
+	"google.golang.org/adk/v2/tuka/compactionbridge/runner"
 	"google.golang.org/genai"
 )
 
@@ -61,7 +62,7 @@ func NewAutomationRunner(cfg llmagent.Config, sessions session.Service, opts *Co
 		cfg.Model = &compactingModel{LLM: cfg.Model, options: opts, beforeModel: cfg.BeforeModelCallbacks}
 		cfg.BeforeModelCallbacks = nil
 	}
-	a, err := llmagent.New(cfg)
+	a, err := continuation.NewAgent(cfg)
 	if err != nil {
 		return nil, err
 	}

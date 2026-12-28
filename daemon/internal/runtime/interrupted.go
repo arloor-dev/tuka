@@ -25,15 +25,15 @@ const interruptedTailWindow = 64
 
 // CloseInterruptedToolCalls persists an error FunctionResponse for every
 // ordinary function call left unanswered at the end of a session, which is what
-// a cancelled run, a crash, or a redeploy leaves behind. ADK only drops such
-// calls while assembling each prompt; recording the result keeps the Session
+// a cancelled run, a crash, or a redeploy leaves behind. Request assembly
+// can mask these gaps, but recording the result keeps the Session
 // self-contained, so tail-retention compaction never stalls on a blocked head,
 // the provider continuation on the call is replayed, the model learns the call
 // was interrupted, and clients can render the call as finished.
 //
 // The caller must hold the session's run reservation and no run may be active,
 // otherwise an in-flight call would be closed. Only the trailing tool turn is
-// repaired: a call buried under later conversation is left to ADK, because a
+// repaired: a call buried under later conversation is left to replay, because a
 // response appended far from its call would block compaction even longer.
 // Long-running calls and tool confirmations are legitimately pending and are
 // never closed. It returns the number of calls closed.
@@ -99,7 +99,10 @@ func CloseInterruptedToolCallsEvent(ctx context.Context, sessions session.Servic
 // bookkeeping events to the last tool-calling model event, and returns it with
 // its calls that nothing after it answered.
 func openTailToolCalls(events []*session.Event) (*session.Event, []*genai.FunctionCall) {
-	answered := make(map[string]bool)
+	// Provider call IDs are only unique within the execution that issued
+	// them. A response in another branch cannot close this tool.
+	type receipt struct{ invocation, branch, scope, id string }
+	answered := make(map[receipt]bool)
 	for i := len(events) - 1; i >= 0; i-- {
 		event := events[i]
 		if event == nil || event.Partial || event.Actions.Compaction != nil ||
@@ -131,7 +134,7 @@ func openTailToolCalls(events []*session.Event) (*session.Event, []*genai.Functi
 				return nil, nil
 			}
 			for _, response := range responses {
-				answered[response.ID] = true
+				answered[receipt{event.InvocationID, event.Branch, event.IsolationScope, response.ID}] = true
 			}
 			continue
 		}
@@ -142,7 +145,8 @@ func openTailToolCalls(events []*session.Event) (*session.Event, []*genai.Functi
 		var open []*genai.FunctionCall
 		for _, call := range calls {
 			// A response cannot name an ID-less call.
-			if call.ID == "" || answered[call.ID] || pending[call.ID] {
+			key := receipt{event.InvocationID, event.Branch, event.IsolationScope, call.ID}
+			if call.ID == "" || answered[key] || pending[call.ID] {
 				continue
 			}
 			open = append(open, call)

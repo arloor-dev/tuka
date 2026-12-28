@@ -16,8 +16,8 @@ import (
 	"github.com/arloor/tuka/daemon/internal/model/provider/openairesponses"
 	"github.com/arloor/tuka/daemon/internal/model/resilience"
 	"google.golang.org/adk/v2/agent/llmagent"
-	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tuka/compactionbridge/runner"
 )
 
 // TestStreamRetryRetractsPreviewEndToEnd covers the complete production path:

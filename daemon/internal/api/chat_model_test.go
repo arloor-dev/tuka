@@ -24,8 +24,8 @@ import (
 	"github.com/arloor/tuka/daemon/internal/work"
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/plugin"
-	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tuka/compactionbridge/runner"
 )
 
 type countedRunSessions struct{ *countingSessionService }

@@ -1,0 +1,29 @@
+[
+  {
+    "case_id": "steer",
+    "step": 0,
+    "layer": "L1",
+    "kind": "reservation",
+    "logical_id": "TestQuestionReservationLosesToQueuedSteer",
+    "attempt": 1,
+    "payload": {
+      "interrupted": true
+    },
+    "causes": []
+  },
+  {
+    "case_id": "steer",
+    "step": 1,
+    "layer": "L1",
+    "kind": "drain",
+    "logical_id": "TestQuestionReservationLosesToQueuedSteer",
+    "attempt": 1,
+    "payload": {
+      "count": 1,
+      "same": true
+    },
+    "causes": [
+      0
+    ]
+  }
+]

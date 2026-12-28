@@ -1,4 +1,4 @@
-package continuation
+package continuation_test
 
 import (
 	"context"
@@ -11,8 +11,9 @@ import (
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/model"
-	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tuka/compactionbridge/continuation"
+	"google.golang.org/adk/v2/tuka/compactionbridge/runner"
 	"google.golang.org/genai"
 )
 
@@ -27,9 +28,9 @@ func (fixtureModel) GenerateContent(ctx context.Context, _ *model.LLMRequest, _ 
 		switch {
 		case id == "thought":
 			r.Content.Parts[0].Thought = true
-		case Input(ctx) == nil:
-			Request(ctx, r, id, errors.New("exhausted"))
-		case Input(ctx) != id:
+		case continuation.Input(ctx) == nil:
+			continuation.Request(ctx, r, id, errors.New("exhausted"))
+		case continuation.Input(ctx) != id:
 			yield(nil, errors.New("cross-session payload"))
 			return
 		default:
@@ -40,7 +41,7 @@ func (fixtureModel) GenerateContent(ctx context.Context, _ *model.LLMRequest, _ 
 }
 
 func TestFlowIsolationAndNativeThoughtLimit(t *testing.T) {
-	root, err := NewChatAgent(llmagent.Config{Name: "chat", Mode: llmagent.ModeChat, Model: fixtureModel{}})
+	root, err := continuation.NewChatAgent(llmagent.Config{Name: "chat", Mode: llmagent.ModeChat, Model: fixtureModel{}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,15 +64,15 @@ func TestFlowIsolationAndNativeThoughtLimit(t *testing.T) {
 				}
 				n++
 				if id == "thought" {
-					if Pending(e) {
+					if continuation.Pending(e) {
 						t.Error("ordinary thought marked pending")
 					}
 					continue
 				}
-				if n == 1 && (IsFinalResponse(e) || e.Partial || !Pending(e)) {
+				if n == 1 && (continuation.IsFinalResponse(e) || e.Partial || !continuation.Pending(e)) {
 					t.Error("progress exposed as an answer")
 				}
-				if n == 2 && (!IsFinalResponse(e) || e.Content.Parts[0].Text != id) {
+				if n == 2 && (!continuation.IsFinalResponse(e) || e.Content.Parts[0].Text != id) {
 					t.Error("lost or mixed up payload")
 				}
 			}
@@ -84,7 +85,7 @@ func TestFlowIsolationAndNativeThoughtLimit(t *testing.T) {
 }
 
 func TestAfterModelReplacementDropsRequest(t *testing.T) {
-	root, err := NewChatAgent(llmagent.Config{Name: "chat", Mode: llmagent.ModeChat, Model: fixtureModel{}, AfterModelCallbacks: []llmagent.AfterModelCallback{
+	root, err := continuation.NewChatAgent(llmagent.Config{Name: "chat", Mode: llmagent.ModeChat, Model: fixtureModel{}, AfterModelCallbacks: []llmagent.AfterModelCallback{
 		func(_ agent.Context, r *model.LLMResponse, _ error) (*model.LLMResponse, error) {
 			copy := *r
 			return &copy, nil
@@ -99,7 +100,7 @@ func TestAfterModelReplacementDropsRequest(t *testing.T) {
 	}
 	n := 0
 	for e, err := range r.Run(t.Context(), "u", "s", genai.NewContentFromText("start", genai.RoleUser), agent.RunConfig{MaxLLMCalls: 1}) {
-		if err != nil || !IsFinalResponse(e) {
+		if err != nil || !continuation.IsFinalResponse(e) {
 			t.Fatalf("unexpected continuation: %v", err)
 		}
 		n++

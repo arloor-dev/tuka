@@ -36,3 +36,4 @@ tuka-tunnel.env
 /daemon/third_party/go-sqlite3/sqlite3-binding.h
 /daemon/third_party/go-sqlite3/sqlite3ext.h
 /daemon/third_party/go-sqlite3/.prepared
+/daemon/adkcontextcompact/native/archive_*.go

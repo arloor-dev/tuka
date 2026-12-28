@@ -1,0 +1,243 @@
+[
+  {
+    "case_id": "tools",
+    "step": 0,
+    "layer": "L1",
+    "kind": "patch",
+    "logical_id": "TestOAuthApplyPatchRunsAndReplaysInBoundWorkspace",
+    "attempt": 1,
+    "payload": {
+      "bytes": 8,
+      "edits": 1,
+      "requests": 2
+    },
+    "causes": []
+  },
+  {
+    "case_id": "tools",
+    "step": 1,
+    "layer": "L1",
+    "kind": "results",
+    "logical_id": "TestOAuthMixedToolResultReplay",
+    "attempt": 1,
+    "payload": {
+      "first": "patch",
+      "second": "read"
+    },
+    "causes": []
+  },
+  {
+    "case_id": "tools",
+    "step": 2,
+    "layer": "L1",
+    "kind": "part",
+    "logical_id": "TestSignedPartBoundariesSurviveStreamReplay",
+    "attempt": 1,
+    "payload": {
+      "empty": false,
+      "index": 0,
+      "signature": "",
+      "studio": true,
+      "thought": false
+    },
+    "causes": []
+  },
+  {
+    "case_id": "tools",
+    "step": 3,
+    "layer": "L1",
+    "kind": "part",
+    "logical_id": "TestSignedPartBoundariesSurviveStreamReplay",
+    "attempt": 1,
+    "payload": {
+      "empty": false,
+      "index": 1,
+      "signature": "a",
+      "studio": true,
+      "thought": false
+    },
+    "causes": [
+      2
+    ]
+  },
+  {
+    "case_id": "tools",
+    "step": 4,
+    "layer": "L1",
+    "kind": "part",
+    "logical_id": "TestSignedPartBoundariesSurviveStreamReplay",
+    "attempt": 1,
+    "payload": {
+      "empty": true,
+      "index": 2,
+      "signature": "b",
+      "studio": true,
+      "thought": false
+    },
+    "causes": [
+      3
+    ]
+  },
+  {
+    "case_id": "tools",
+    "step": 5,
+    "layer": "L1",
+    "kind": "part",
+    "logical_id": "TestSignedPartBoundariesSurviveStreamReplay",
+    "attempt": 1,
+    "payload": {
+      "empty": false,
+      "index": 3,
+      "signature": "",
+      "studio": true,
+      "thought": false
+    },
+    "causes": [
+      4
+    ]
+  },
+  {
+    "case_id": "tools",
+    "step": 6,
+    "layer": "L1",
+    "kind": "part",
+    "logical_id": "TestSignedPartBoundariesSurviveStreamReplay",
+    "attempt": 1,
+    "payload": {
+      "empty": true,
+      "index": 4,
+      "signature": "c",
+      "studio": true,
+      "thought": true
+    },
+    "causes": [
+      5
+    ]
+  },
+  {
+    "case_id": "tools",
+    "step": 7,
+    "layer": "L1",
+    "kind": "part",
+    "logical_id": "TestSignedPartBoundariesSurviveStreamReplay",
+    "attempt": 1,
+    "payload": {
+      "empty": true,
+      "index": 5,
+      "signature": "d",
+      "studio": true,
+      "thought": false
+    },
+    "causes": [
+      6
+    ]
+  },
+  {
+    "case_id": "tools",
+    "step": 8,
+    "layer": "L1",
+    "kind": "part",
+    "logical_id": "TestSignedPartBoundariesSurviveStreamReplay",
+    "attempt": 1,
+    "payload": {
+      "empty": false,
+      "index": 0,
+      "signature": "",
+      "studio": false,
+      "thought": false
+    },
+    "causes": [
+      7
+    ]
+  },
+  {
+    "case_id": "tools",
+    "step": 9,
+    "layer": "L1",
+    "kind": "part",
+    "logical_id": "TestSignedPartBoundariesSurviveStreamReplay",
+    "attempt": 1,
+    "payload": {
+      "empty": false,
+      "index": 1,
+      "signature": "a",
+      "studio": false,
+      "thought": false
+    },
+    "causes": [
+      8
+    ]
+  },
+  {
+    "case_id": "tools",
+    "step": 10,
+    "layer": "L1",
+    "kind": "part",
+    "logical_id": "TestSignedPartBoundariesSurviveStreamReplay",
+    "attempt": 1,
+    "payload": {
+      "empty": true,
+      "index": 2,
+      "signature": "b",
+      "studio": false,
+      "thought": false
+    },
+    "causes": [
+      9
+    ]
+  },
+  {
+    "case_id": "tools",
+    "step": 11,
+    "layer": "L1",
+    "kind": "part",
+    "logical_id": "TestSignedPartBoundariesSurviveStreamReplay",
+    "attempt": 1,
+    "payload": {
+      "empty": false,
+      "index": 3,
+      "signature": "",
+      "studio": false,
+      "thought": false
+    },
+    "causes": [
+      10
+    ]
+  },
+  {
+    "case_id": "tools",
+    "step": 12,
+    "layer": "L1",
+    "kind": "part",
+    "logical_id": "TestSignedPartBoundariesSurviveStreamReplay",
+    "attempt": 1,
+    "payload": {
+      "empty": true,
+      "index": 4,
+      "signature": "c",
+      "studio": false,
+      "thought": true
+    },
+    "causes": [
+      11
+    ]
+  },
+  {
+    "case_id": "tools",
+    "step": 13,
+    "layer": "L1",
+    "kind": "part",
+    "logical_id": "TestSignedPartBoundariesSurviveStreamReplay",
+    "attempt": 1,
+    "payload": {
+      "empty": true,
+      "index": 5,
+      "signature": "d",
+      "studio": false,
+      "thought": false
+    },
+    "causes": [
+      12
+    ]
+  }
+]

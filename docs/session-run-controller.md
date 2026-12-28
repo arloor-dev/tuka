@@ -52,7 +52,7 @@ sequenceDiagram
 | `tuka_run_attempts` | 每次尝试的 run、boot、阶段、结果、输入证据；同一会话至多一个非终态尝试 |
 | `tuka_run_deliveries` | 原目标每段发送前与回执状态；不等价于模型结果 |
 
-`operationId` 标识一次命令，`itemId` 标识一条排队内容，`runId` 标识一次尝试。编辑不换位置；重试被拒的输入会产生新尝试。同轮引导、多次 `Runner.Run` 和 ADK continuation 不换业务 run。已接受的 HITL 答案由原问题恢复 worker 领取 `resume`，不会变成新用户轮次。手动压缩为 `manual_compaction`，不可引导；自动前台压缩属于原轮，idle 提交给前台让路。
+`operationId` 标识一次命令，`itemId` 标识一条排队内容，`runId` 标识一次尝试。编辑不换位置；重试被拒的输入会产生新尝试。同轮引导、多次 `Runner.Run` 和内核续答不换业务 run。已接受的 HITL 答案由原问题恢复 worker 领取 `resume`，不会变成新用户轮次。手动压缩为 `manual_compaction`，不可引导；自动前台压缩属于原轮，idle 提交给前台让路。
 
 `sessionrun.WithInput` 只标记当前执行者的真实首条用户输入。`runtime` 跳过 preview、确认复用等非最终写入，`BindEvents` 的 SQLite 触发器在带 `tuka_run_input_v1` 的事件 INSERT 时同步登记证据。没有按正文、时间或最近事件猜测。fork 剥离来源标记，回滚在原截断事务里调用 `ApplyRollbackTx`，旧操作重放不会再执行。运行结束先清理工具和句柄、释放槽，再结算状态和通知。客户端永远不依据最后一次看到的 `done` 选队首。
 
@@ -104,12 +104,13 @@ sequenceDiagram
 从仓库根运行。macOS 的路径断言用 `TMPDIR=/private/tmp`。桌面原生回归只通过统一 SSH 入口，详见 [Desktop 测试约定](../desktop/references/desktop-app-testing.md)；Android 只在[隔离模拟器](../android/references/android-app-testing.md)执行。
 
 ```sh
+python3 scripts/build-tukad.py prepare
 (cd daemon && export TMPDIR=/private/tmp && \
   go test -gcflags='all=-N -l' -count=1 ./... && \
   go test -gcflags='all=-N -l' -race -count=20 ./internal/sessionrun ./internal/api -run 'TestSessionRun(Concurrent|Cancel|Queue|Stale|Question|Rollback)' && \
   (cd adkcontextcompact && go test -gcflags='all=-N -l' -count=1 ./...))
 mkdir -p desktop/target
-(cd daemon && go build -o ../desktop/target/fixture-tukad ./cmd/tukad)
+python3 scripts/build-tukad.py build --output desktop/target/fixture-tukad
 (cd desktop && cargo check --locked --features timeline-bench && TUKA_DAEMON_BIN="$PWD/target/fixture-tukad" TMPDIR=/private/tmp cargo test --locked --bin tuka)
 python3 -m unittest discover -s scripts/desktop_tests
 python3 scripts/test-desktop.py regression --suite session-runs stream terminal --dry-run

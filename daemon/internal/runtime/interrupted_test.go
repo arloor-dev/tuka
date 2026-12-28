@@ -13,10 +13,10 @@ import (
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/platform"
-	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/session/compaction"
 	"google.golang.org/adk/v2/tuka/compactionbridge"
+	"google.golang.org/adk/v2/tuka/compactionbridge/runner"
 	"google.golang.org/genai"
 )
 
@@ -131,6 +131,42 @@ func TestCloseInterruptedToolCallsAnswersTrailingCalls(t *testing.T) {
 	response := last.Content.Parts[0].FunctionResponse
 	if response == nil || response.ID != "stopped" || response.Name != "web_search" || response.Response["error"] != InterruptedToolCallMessage {
 		t.Fatalf("synthetic response = %#v", response)
+	}
+}
+
+func TestInterruptedReceiptBelongsToItsInvocation(t *testing.T) {
+	for _, conflict := range []string{"none", "branch", "scope", "invocation"} {
+		t.Run(conflict, func(t *testing.T) {
+			f := newInterruptedFixture(t)
+			f.append("turn", interruptedTestAgent, toolCalls("shared"), func(e *session.Event) {
+				e.Branch, e.IsolationScope = "root.a", "one"
+			})
+			f.append("turn", interruptedTestAgent, toolResponses("shared"), func(e *session.Event) {
+				e.Branch, e.IsolationScope = "root.a", "one"
+				switch conflict {
+				case "branch":
+					e.Branch = "root.b"
+				case "scope":
+					e.IsolationScope = "two"
+				case "invocation":
+					e.InvocationID = "other"
+				}
+			})
+			if conflict == "none" {
+				if f.close() != 0 {
+					t.Fatal("repeated completed receipt")
+				}
+				return
+			}
+			if f.close() != 1 || f.close() != 0 {
+				t.Fatal("foreign receipt hid a pending call or caused repeated repair")
+			}
+			events := f.session().Events()
+			e := events.At(events.Len() - 1)
+			if e.Author != interruptedTestAgent || e.InvocationID != "turn" || e.Branch != "root.a" || e.IsolationScope != "one" {
+				t.Fatal("repair escaped its original scope")
+			}
+		})
 	}
 }
 

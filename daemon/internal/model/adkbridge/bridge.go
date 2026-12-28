@@ -28,6 +28,7 @@ import (
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tuka/compactionbridge"
 	"google.golang.org/adk/v2/tuka/compactionbridge/continuation"
+	"google.golang.org/adk/v2/tuka/compactionbridge/native"
 	"google.golang.org/genai"
 
 	"github.com/arloor/tuka/daemon/internal/contracts"
@@ -875,11 +876,7 @@ func promptCacheKey(ctx context.Context, modelName string) string {
 	if value == nil || value.ID() == "" || modelName == "" || currentAgent == nil || currentAgent.Name() == "" {
 		return ""
 	}
-	digest := sha256.Sum256([]byte(value.AppName() + "\x00" + value.UserID() + "\x00" + value.ID() +
-		"\x00" + modelName + "\x00" + currentAgent.Name()))
-	// A 128-bit digest keeps the key compact while preventing session/user IDs
-	// and the model/agent cache-routing dimensions from being disclosed.
-	return fmt.Sprintf("tuke-session-v2:%x", digest[:16])
+	return native.CacheKey(value.AppName(), value.UserID(), value.ID(), modelName, currentAgent.Name())
 }
 
 func responseMetadata(responseID, responseModel string) map[string]any {
@@ -1399,7 +1396,11 @@ func (b *Bridge) prepare(ctx context.Context, request *model.LLMRequest) (*model
 		normalized.Model = defaultModel
 	}
 	// Keep request in ADK storage order for compaction's append-only check.
-	normalized.Contents = normalizeToolHistory(turncontext.ForModel(asynctask.VisibleContents(ctx, request.Contents)), b.Backend != nil && b.Backend.ID() == "gemini")
+	var err error
+	normalized.Contents, err = normalizeToolHistory(turncontext.ForModel(asynctask.VisibleContents(ctx, request.Contents)), b.Backend != nil && b.Backend.ID() == "gemini")
+	if err != nil {
+		return nil, tukamodel.Request{}, err
+	}
 	// ADK 2.10 delegates continuation to providers. Never modify shared history.
 	for _, tail := range slices.Backward(normalized.Contents) {
 		if tail == nil || len(tail.Parts) == 0 {

@@ -25,9 +25,9 @@ import (
 	"github.com/arloor/tuka/daemon/internal/work"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
-	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/functiontool"
+	"google.golang.org/adk/v2/tuka/compactionbridge/runner"
 )
 
 type questionBackend struct {

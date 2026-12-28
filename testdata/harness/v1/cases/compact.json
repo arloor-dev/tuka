@@ -1,0 +1,22 @@
+{
+  "case_id": "compact",
+  "initial_state": "isolated",
+  "scripted_inputs": [
+    "old turn",
+    "live turn",
+    "summary",
+    "resume",
+    "change agent",
+    "change session"
+  ],
+  "fault_points": [],
+  "observations": [
+    "fork",
+    "resume",
+    "identity"
+  ],
+  "expected": "expected/compact.json",
+  "invariants": [
+    "prefix and owner isolation"
+  ]
+}

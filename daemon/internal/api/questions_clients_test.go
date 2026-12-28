@@ -14,8 +14,8 @@ import (
 	"github.com/arloor/tuka/daemon/internal/hitl"
 	rt "github.com/arloor/tuka/daemon/internal/runtime"
 	"github.com/arloor/tuka/daemon/internal/tools"
-	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/tool"
+	"google.golang.org/adk/v2/tuka/compactionbridge/runner"
 )
 
 // Opt-in interoperability fixture: only loopback, dedicated DB, fake model,

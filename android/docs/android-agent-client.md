@@ -84,7 +84,7 @@ Android 先将附件上传到选中的 Tuka 目标。支持 `sessionRunsV1` 时�
 - 前台服务 `dataSync`，通知「AI 助手正在生成回答」；
 - partial wake lock，超时 10 分钟。
 
-结束、失败、取消时停止服务。系统拒绝后台启动前台服务时静默失败，本地 Flow 仍继续，只是更容易被 doze 掉，之后靠 `run_events` 补。
+结束、失败、取消时停止服务。若系统已受理启动但尚未回调，主线程先记录停止请求。服务进入前台后再按本次 `startId` 自停，这条路径不获取 wake lock。下一轮在回调前到达时会接管待启动的服务。系统拒绝后台启动时本地 Flow 仍继续，断线后靠 `run_events` 补。
 
 相关权限在 `AndroidManifest.xml`：`FOREGROUND_SERVICE`、`FOREGROUND_SERVICE_DATA_SYNC`、`WAKE_LOCK`、`POST_NOTIFICATIONS`。
 

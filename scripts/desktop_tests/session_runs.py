@@ -11,13 +11,16 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 @contextlib.contextmanager
-def fixture(seed=True):
+def fixture(seed=True, *, daemon=None):
+    if daemon is None:
+        from harness_parity import oracle
+        oracle.prepare_local()
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / 'handoff'
         env = dict(os.environ, TUKA_RUN_FIXTURE_DIR=tmp, TUKA_RUN_SEED=str(int(seed)))
         proc = subprocess.Popen(['go', 'test', '-gcflags=all=-N -l', '-count=1', '-timeout=15m',
                                  './internal/api', '-run', '^TestSessionRunNativeFixture$'],
-                                cwd=ROOT / 'daemon', env=env)
+                                cwd=daemon or ROOT / 'daemon', env=env)
         try:
             deadline = time.monotonic() + 120
             while not path.exists():

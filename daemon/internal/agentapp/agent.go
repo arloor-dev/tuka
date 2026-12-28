@@ -132,7 +132,7 @@ func New(cfg Config) (agent.Agent, error) {
 	beforeModel := append([]llmagent.BeforeModelCallback{
 		newCalendarBeforeModelCallback(cfg.Now),
 	}, cfg.BeforeModelCallbacks...)
-	newAgent := llmagent.New
+	newAgent := continuation.NewAgent
 	if cfg.ModelContinuation {
 		newAgent = continuation.NewChatAgent
 	}

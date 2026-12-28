@@ -1,0 +1,22 @@
+{
+  "case_id": "steer",
+  "initial_state": "isolated",
+  "scripted_inputs": [
+    "reserve",
+    "rollback",
+    "steer",
+    "reserve",
+    "drain"
+  ],
+  "fault_points": [
+    "pause notification"
+  ],
+  "observations": [
+    "reservation",
+    "drain"
+  ],
+  "expected": "expected/steer.json",
+  "invariants": [
+    "accepted steer wins once"
+  ]
+}

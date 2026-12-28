@@ -14,7 +14,8 @@ daemon 默认启用共享队列；测试回退时在启动前设置 `TUKA_SESSIO
 
 | 模块 | 必备工具 | 说明 |
 | --- | --- | --- |
-| `daemon/` | [Go 1.26.12+](../daemon/go.mod) | 本地/无头引擎，[SQLCipher WAL 与 CGO 构建](database-encryption.md)，首次手动编译前先运行 `python3 scripts/build-tukad.py prepare` |
+| [`crates/tuka-harness/`](../crates/tuka-harness/) | Rust stable（2024 edition）与 Cargo | 独立工作区和锁文件，提供静态库与离线测试 |
+| `daemon/` | [Go 1.26.12+](../daemon/go.mod)、Rust 和 CGO | 本地和无头引擎均链接 Rust。首次构建及每次修改内核后，手工运行 Go 命令前先执行 `python3 scripts/build-tukad.py prepare`，参见[目标工具链](database-encryption.md#原生依赖和构建) |
 | `desktop/` | Rust stable + Cargo | Windows 需 MSVC 工具链；macOS 需 Xcode Command Line Tools |
 | `android-bff/` | Rust stable + Cargo | `.cargo/config.toml` 默认开启 `SQLX_OFFLINE=true`，无 MySQL 也可编译测试 |
 | `android/` | JDK 17 + Android SDK (API 36) + adb | 在 `android/local.properties` 配置 `sdk.dir` |
@@ -284,8 +285,12 @@ npm run android:debug:device
 
 ## 5. 全仓测试与校验矩阵
 
+[执行内核](../crates/tuka-harness/README.md)包含旧版配对、模拟服务、只读会话回放和发布前检查的独立入口。`build-tukad.py` 的 `prepare`、`test` 和 `build` 均会编译目标静态库，并刷新 Go 链接缓存。
+
 ```powershell
-# 1. Go 守护进程
+# 1. 独立内核与 Go 宿主
+cargo test --locked --workspace --manifest-path crates/tuka-harness/Cargo.toml
+python scripts/build-tukad.py prepare
 cd daemon
 # adkcontextcompact 是独立模块，父模块 ./... 不覆盖它
 go -C adkcontextcompact test -gcflags="all=-N -l" ./...
@@ -294,12 +299,12 @@ go test -gcflags="all=-N -l" -race ./internal/work ./internal/runtime ./internal
 go test -race -gcflags="all=-N -l" ./internal/subagentrun ./internal/controlrun ./internal/browseragent ./internal/computeragent ./internal/api ./internal/harness
 node --test internal/browseragent/tests/control.test.cjs
 
-# 2. Rust 桌面端
-cd ..\desktop
-cargo test --offline
+# 2. 桌面端
+cd ..
+python scripts/test-desktop.py regression --suite unit
 
 # 3. Rust Android BFF（若本机配置了 HTTP_PROXY，先清空以避免拦截本地 TLS 回环测试）
-cd ..\android-bff
+cd android-bff
 $env:HTTP_PROXY=""; $env:HTTPS_PROXY=""; $env:http_proxy=""; $env:https_proxy=""
 cargo test --locked
 

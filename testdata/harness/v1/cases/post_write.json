@@ -1,0 +1,18 @@
+{
+  "case_id": "post_write",
+  "initial_state": "isolated",
+  "scripted_inputs": [
+    "compact",
+    "reload"
+  ],
+  "fault_points": [
+    "callback fails"
+  ],
+  "observations": [
+    "reload"
+  ],
+  "expected": "expected/post_write.json",
+  "invariants": [
+    "one checkpoint"
+  ]
+}

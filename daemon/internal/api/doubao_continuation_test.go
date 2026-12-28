@@ -26,12 +26,12 @@ import (
 	rt "github.com/arloor/tuka/daemon/internal/runtime"
 	"github.com/arloor/tuka/daemon/internal/sessionrun"
 	"google.golang.org/adk/v2/agent"
-	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/functiontool"
 	"google.golang.org/adk/v2/tuka/compactionbridge"
 	"google.golang.org/adk/v2/tuka/compactionbridge/continuation"
+	"google.golang.org/adk/v2/tuka/compactionbridge/runner"
 	"google.golang.org/genai"
 )
 
@@ -168,13 +168,13 @@ func TestDoubaoSearchContinuation(t *testing.T) {
 				if e != nil || st.Outcome != want || st.Event == "" || calls.Load() != 3 {
 					t.Fatal(e, st, calls.Load())
 				}
-					if tc.name == "queued-search-then-empty" {
-						<-requests
-						search, retry := <-requests, <-requests
-						if !reflect.DeepEqual(search.Input, retry.Input) {
-							t.Fatal("empty retry lost transient search material")
-						}
+				if tc.name == "queued-search-then-empty" {
+					<-requests
+					search, retry := <-requests, <-requests
+					if !reflect.DeepEqual(search.Input, retry.Input) {
+						t.Fatal("empty retry lost transient search material")
 					}
+				}
 				var count int
 				if e = db.DB().QueryRow(`SELECT count(*) FROM tuka_run_attempts`).Scan(&count); e != nil || count != 1 {
 					t.Fatal(e, count)

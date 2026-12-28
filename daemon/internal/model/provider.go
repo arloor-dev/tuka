@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/contracts"
+	"google.golang.org/adk/v2/tuka/compactionbridge/native"
 )
 
 type BackendKind string
@@ -97,13 +98,7 @@ func (l TokenLimits) HasInputBudget() bool { return l.Input > 0 || l.Context > 0
 // Compaction ratio reserves output headroom; configured max_output_tokens is
 // not subtracted from a shared context window.
 func (l TokenLimits) InputBudget() int64 {
-	if l.Context > 0 && l.Input > 0 {
-		return min(l.Context, l.Input)
-	}
-	if l.Context > 0 {
-		return l.Context
-	}
-	return max(0, l.Input)
+	return l.Budget(0, 0, 0, 0).MaxInput
 }
 
 // ModelBudget is the effective budget for one request, not a rolling total.
@@ -114,21 +109,7 @@ type ModelBudget struct {
 }
 
 func (l TokenLimits) Budget(output, override int64, ratio float64, fallback int) ModelBudget {
-	if l.Output > 0 {
-		output = min(output, l.Output)
-	}
-	input := l.InputBudget()
-	if override > 0 {
-		if !l.HasInputBudget() {
-			input = override
-		} else {
-			input = min(input, override)
-		}
-	}
-	threshold := fallback
-	if (l.HasInputBudget() || override > 0) && ratio > 0 && fallback > 0 {
-		threshold = max(1, int(float64(input)*ratio))
-	}
+	input, output, threshold := native.ResolveBudget(l.Context, l.Input, l.Output, override, output, ratio, fallback)
 	return ModelBudget{MaxInput: input, MaxOutput: output, Threshold: threshold}
 }
 
@@ -203,8 +184,8 @@ const (
 	HostedToolCode      HostedToolType = "code_interpreter"
 )
 
-// HostedToolDefinition describes a provider-executed tool. Unlike function
-// tools, hosted tools never enter the ADK function-call execution loop.
+// HostedToolDefinition describes a provider-executed tool. Its calls and
+// results stay on the provider side of the local dispatch boundary.
 type HostedToolDefinition struct {
 	// Only populated by the validated custom directory decoder.
 	catalogJSON              string

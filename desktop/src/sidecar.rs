@@ -549,8 +549,9 @@ pub fn resolve_daemon_binary() -> Result<PathBuf> {
             return Ok(normalize_resolved_path(candidate));
         }
     }
+    let python = if cfg!(windows) { "python" } else { "python3" };
     Err(anyhow!(
-        "could not locate `{bin_name}` binary; build it with `cd daemon && go build -o {bin_name} ./cmd/tukad` or set TUKA_DAEMON_BIN"
+        "could not locate `{bin_name}`. Run `{python} scripts/build-tukad.py build --output daemon/{bin_name}` from the repository root or set TUKA_DAEMON_BIN"
     ))
 }
 
