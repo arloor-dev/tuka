@@ -138,7 +138,8 @@ pub(super) async fn navigate(
             read_through: input.read_through.map(|d| d.timestamp_millis()),
         },
     )?;
-    h.publish("session_updated", json!({"sessionId":sid}));
+    // Navigation changes only the sidebar. A session_updated notification
+    // replays history, which makes the desktop send readThrough again.
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -1,6 +1,7 @@
 //! The daemon and its SQLCipher store run in a fresh process. Only the
 //! upstream model is synthetic. No network connection leaves loopback.
 use axum::{Json, Router, extract::State, routing::post};
+use futures_util::TryStreamExt;
 use reqwest::{
     Client, StatusCode,
     header::{AUTHORIZATION, HeaderMap, HeaderValue},
@@ -875,18 +876,21 @@ async fn isolated_catalog_and_notes() {
         );
     }
     let first = format!("{url}/sessions/{}", ids[0]);
-    let updated = client
-        .patch(&first)
-        .json(&json!({"title":"Session   one"}))
+    let detail = client
+        .get(&first)
         .send()
         .await
         .unwrap()
         .json::<Value>()
         .await
         .unwrap();
-    assert_eq!(updated["session"]["title"], "Session one");
+    let events = client.get(format!("{url}/events")).send().await.unwrap();
+    let read = json!({"readThrough":detail["session"]["updatedAt"]});
     for patch in [
         json!({"pinned":true,"unread":false}),
+        json!({"unread":true}),
+        read.clone(),
+        read,
         json!({"readThrough":"2022-01-01T00:00:00Z"}),
     ] {
         assert_eq!(
@@ -900,6 +904,36 @@ async fn isolated_catalog_and_notes() {
             StatusCode::NO_CONTENT
         );
     }
+    // The rename follows all navigation writes on the same SSE stream. Wait
+    // for its event instead of guessing how long a quiet stream should stay idle.
+    let updated = client
+        .patch(&first)
+        .json(&json!({"title":"Session   one"}))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(updated["session"]["title"], "Session one");
+    let mut lines =
+        tokio_util::io::StreamReader::new(events.bytes_stream().map_err(std::io::Error::other))
+            .lines();
+    loop {
+        let line = lines.next_line().await.unwrap().unwrap();
+        let Some(data) = line.strip_prefix("data: ") else {
+            continue;
+        };
+        let event: Value = serde_json::from_str(data).unwrap();
+        if event["payload"]["sessionId"] != ids[0] {
+            continue;
+        }
+        assert_ne!(event["type"], "session_updated", "{event}");
+        if event["type"] == "session_title_updated" && event["payload"]["title"] == "Session one" {
+            break;
+        }
+    }
+    drop(lines);
     let listing = format!("{url}/sessions?limit=1");
     let page = client
         .get(&listing)
