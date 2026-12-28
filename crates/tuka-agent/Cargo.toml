@@ -1,0 +1,34 @@
+[package]
+name = "tuka-agent"
+default-run = "tuka-code"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "tuka-code"
+path = "src/main.rs"
+
+[dependencies]
+tuka-runtime.workspace = true
+tuka-store.workspace = true
+tuka-tools.workspace = true
+tuka-provider.workspace = true
+tuka-harness.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+similar = "2.7"
+base64 = "0.22"
+chrono = { version="0.4", features=["serde"] }
+serde-saphyr = "1"
+regex = "1"
+tokio.workspace = true
+uuid = { workspace = true, features = ["v5"] }
+futures-util.workspace = true
+url = "2"
+clap = { version = "4", features = ["derive"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+axum.workspace = true

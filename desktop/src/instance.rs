@@ -3,7 +3,7 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-/// Resolves the Tuka local data directory matching `daemon/cmd/tukad` precedence:
+/// Resolves the Tuka local data directory matching `tukad` precedence:
 /// `TUKA_DATA_DIR` > `<config_dir>/tuka` > `~/.tuka` > `./data`.
 pub fn resolve_data_dir() -> PathBuf {
     if let Ok(explicit) = std::env::var("TUKA_DATA_DIR") {

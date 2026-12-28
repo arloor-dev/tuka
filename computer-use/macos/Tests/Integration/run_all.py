@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -156,8 +157,11 @@ if options.cross_space:
 
 builds = [run('build-debug', ['swift', 'build']), run('build-release', ['swift', 'build', '-c', 'release'])]
 run('swift-test', ['swift', 'test'])
-run('go-test', ['go', 'test', './internal/computeragent/...', './internal/computerclient/...',
-                '-gcflags=all=-N -l', '-count=1', '-timeout=120s'], cwd=REPO/'daemon', timeout=150)
+builder = REPO / 'scripts/build-tukad.py'
+with tempfile.TemporaryDirectory(prefix='tuka-computer-client-') as tmp:
+    daemon = Path(tmp) / 'tukad'
+    if run('daemon-build', [sys.executable, builder, 'build', '--debug', '--output', daemon], timeout=900) == 0:
+        run('computer-client', [sys.executable, builder, 'verify', '--output', daemon])
 
 with tempfile.TemporaryDirectory(prefix='tuka-red-fixtures-') as temporary:
     temp = Path(temporary)

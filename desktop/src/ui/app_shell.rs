@@ -8067,6 +8067,7 @@ impl TukaApp {
         cx.spawn(async move |this, cx| {
             let dir = std::path::PathBuf::from(api.endpoint().data_dir);
             let job = rt.spawn_blocking(move || {
+                let _maintenance = converting.then(|| api.begin_conversion());
                 let (endpoint, result) = sidecar.database_action(action)?;
                 if converting {
                     api.update_endpoint(endpoint);

@@ -4,7 +4,7 @@
 
 ## 数据边界与复现
 
-[驱动](../../../../scripts/harness-replay.py)为每份参照和候选分别编译测试二进制，Go 参数为 `-gcflags="all=-N -l"`。父进程通过 `mode=ro`、`query_only`、`temp_store=MEMORY` 和单个读事务从显式指定的本地明文 SQLite 取数。它不启动日常守护进程，不查询凭据，不改真实记录。不能把加密库当作明文库打开。SQLCipher 验证另用[合成数据](P08-R01.md)。
+[驱动](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/scripts/harness-replay.py)为每份参照和候选分别编译测试二进制，Go 参数为 `-gcflags="all=-N -l"`。父进程通过 `mode=ro`、`query_only`、`temp_store=MEMORY` 和单个读事务从显式指定的本地明文 SQLite 取数。它不启动日常守护进程，不查询凭据，不改真实记录。不能把加密库当作明文库打开。SQLCipher 验证另用[合成数据](P08-R01.md)。
 
 - 单个版本对使用两个进程。`--matrix` 先完成全部编译，再开启读事务。在同一快照内按两种顺序各读一次，每次通过匿名管道把同一有序记录流直接送给两个旧版和一个候选进程。会话和调用身份按局部序号表示，事件时间相对平移，保留纳秒相等关系。工具参数与 Part 的原始内容仅在本机进程内处理。测试进程使用独立临时 HOME、内存会话、录制模型和纯回执工具。禁用真实 API、工作区加载、外部渠道和副作用。宿主代码不会按历史工具名调用同名真实工具。
 - 各进程逐项核对事实，并把两种历史投影、请求前缀、用量和模拟 HTTP 请求写入同一次运行的带随机盐摘要。父进程比较摘要与汇总。只向调用方报告计数、匹配状态或匿名次序和故障阶段。不要启用请求调试、转储 stdin、复用真实登录态或把原始数据复制到测试目录。
@@ -20,7 +20,7 @@ python3 scripts/harness-replay.py --db "$READ_ONLY_SQLITE_PATH" --matrix --requi
 
 `matched` 比较每种排序内部的摘要与覆盖计数，`same_counts` 单列两种排序间的覆盖计数是否相同。`calls_accounted_for` 要求每个调用和确认都能归类。`--require-complete` 在无法归类时返回非零状态，即使双方缺失情况完全相同。只检查一种组合时可用 `--reference <完整 SHA> --order restored` 或 `--order appended` 代替 `--matrix`。
 
-[离线驱动测试](../../../../scripts/harness_parity/test_offline.py)仅使用临时合成数据，运行 `PYTHONPATH=scripts python3 -m unittest harness_parity.test_offline`。WAL 并发写入测试在两次查询之间插入新记录，读事务只看到原有两条，按 ID 和追加顺序得到相反顺序。另一条测试用合成输入、含大整数的工具参数、回执与答复走三份可执行文件，核对只输出计数。缺失回执的反例在严格模式下被拒绝，不补造工具结果。
+[离线驱动测试](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/scripts/harness_parity/test_offline.py)仅使用临时合成数据，运行 `PYTHONPATH=scripts python3 -m unittest harness_parity.test_offline`。WAL 并发写入测试在两次查询之间插入新记录，读事务只看到原有两条，按 ID 和追加顺序得到相反顺序。另一条测试用合成输入、含大整数的工具参数、回执与答复走三份可执行文件，核对只输出计数。缺失回执的反例在严格模式下被拒绝，不补造工具结果。
 
 ## 最新复验
 
@@ -40,9 +40,9 @@ python3 scripts/harness-replay.py --db "$READ_ONLY_SQLITE_PATH" --matrix --requi
 | 核对项目 | 单次计数与断言 |
 |---|---|
 | 输入 | 635 个会话，36,989 个事件，35,475 条有内容记录，2,914 个 invocation。按两种模式校验历史修复，含 14,187 个有签名的 Part、22,192 个调用、22,215 个响应，通用投影 41,525 条消息。回放后原始内容未变 |
-| 完整轮 | [脚本模型](../../../../daemon/internal/model/adkbridge/recorded_session_test.go)在 593 个会话中独立执行 1,101 轮，共 14,362 步生成、18,184 次模拟工具调用，含 2,690 个多调用批次。比对原参数、ID、回执次序、发出的事件及保存的事件。真实工具执行数为零 |
+| 完整轮 | [脚本模型](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/model/adkbridge/recorded_session_test.go)在 593 个会话中独立执行 1,101 轮，共 14,362 步生成、18,184 次模拟工具调用，含 2,690 个多调用批次。比对原参数、ID、回执次序、发出的事件及保存的事件。真实工具执行数为零 |
 | 先前历史 | 543 轮预置完整先前内容，共用到 49,182 个历史事件，按轮统计会重复。135 轮按输入标记恢复 262 个有配对关系的工作区或记忆上下文事件。仅使用已保存内容，不重读磁盘 |
-| 连续对话 | [同一 Runner 续接](../../../../daemon/internal/model/adkbridge/recorded_chain_test.go)覆盖 122 个会话、132 段连续对话，包含 32 个首尾完整会话。91 段先恢复已有历史，8 段之前有已保存的压缩记录。共 427 轮，最长 21 轮，3,879 步和 4,773 次模拟调用。每步与独立恢复时的请求内容精确相等，3,747 次续接均保留前一请求全部内容。三种负样本分别检出冷启动差异、改写既有前缀和截短 |
+| 连续对话 | [同一 Runner 续接](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/model/adkbridge/recorded_chain_test.go)覆盖 122 个会话、132 段连续对话，包含 32 个首尾完整会话。91 段先恢复已有历史，8 段之前有已保存的压缩记录。共 427 轮，最长 21 轮，3,879 步和 4,773 次模拟调用。每步与独立恢复时的请求内容精确相等，3,747 次续接均保留前一请求全部内容。三种负样本分别检出冷启动差异、改写既有前缀和截短 |
 | 压缩 | 58 个会话中 74 个已存摘要逐个在写入点做独立探针，即便后来被覆盖也验证。检查摘要进入请求、30 个排除引用对应的文本逐个保留、51 轮完整回放含前序压缩。未重新生成摘要 |
 | 用量 | 17,273 份用量信息在内存重建中复读一致，17,176 份另随可执行模型步骤校验发出与提交。两项有重叠，未把所有旧元数据计为新生成 |
 | 提问 | 23 个确认包装均定位到同轮原始 ask_user 调用并核对参数。22 个按已保存的五事件片段恢复，1 个确认为取消，没有重做工具。已答后的终止标记为合成内容 |
@@ -53,7 +53,7 @@ python3 scripts/harness-replay.py --db "$READ_ONLY_SQLITE_PATH" --matrix --requi
 
 ## 首次样本的终端请求和故障修订
 
-[传输探针](../../../../daemon/internal/model/adkbridge/recorded_wire_test.go)在每个会话最后追加一条合成输入，使用实际 Provider 编码器和流解析器。自定义 RoundTripper 只在进程内接收请求并返回固定 SSE，无网络套接字。635 个请求共 41,325 个输入项。对 393 个会话使用已保存的类型，76 个按历史签名判断，166 个无绑定会话用合成 OpenAI OAuth 配置测试。模型标识、系统指令和最终回答为测试值，无实际工具声明。40 次媒体读取使用占位字节。OpenAI 核对 developer 角色、顶层 instructions 缺省、store=false、缓存键与 session_id 一致。其他路径检查 OAuth 头隔离和各自的消息形态。
+[传输探针](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/model/adkbridge/recorded_wire_test.go)在每个会话最后追加一条合成输入，使用实际 Provider 编码器和流解析器。自定义 RoundTripper 只在进程内接收请求并返回固定 SSE，无网络套接字。635 个请求共 41,325 个输入项。对 393 个会话使用已保存的类型，76 个按历史签名判断，166 个无绑定会话用合成 OpenAI OAuth 配置测试。模型标识、系统指令和最终回答为测试值，无实际工具声明。40 次媒体读取使用占位字节。OpenAI 核对 developer 角色、顶层 instructions 缺省、store=false、缓存键与 session_id 一致。其他路径检查 OAuth 头隔离和各自的消息形态。
 
 | OpenAI（含 166 个模拟绑定） | Gemini | DeepSeek | OpenCode Go | Grok | 第三方 Responses |
 |---:|---:|---:|---:|---:|---:|

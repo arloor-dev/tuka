@@ -94,7 +94,7 @@ flowchart TD
 
 ## 4. 候选架构与失败语义
 
-现有 [browser_agent 参数](../daemon/internal/browseragent/subagent.go)与[浏览器选择](../daemon/internal/browseragent/browser.go)只支持 `auto`、`edge`、`chrome`。[内置 Skill](../builtin-skills/agent-browser/SKILL.md) 提及 Electron 专用工作流不等于已接入。桌面侧由 [daemon](../daemon/internal/computeragent/ctl.go) 核验 `strict-background-v1`，由 [BackgroundPolicy](../computer-use/macos/Sources/MacCtlCore/BackgroundPolicy.swift) 校验宿主精确 `bundleID:action` 授权，默认空。现有 AX 授权不能直接用于 PID 或 CDP。
+现有 [browser_agent 参数](../crates/tuka-agent/src/device.rs)与[浏览器选择](../crates/tuka-tools/src/control/browser/profile.rs)只支持 `auto`、`edge`、`chrome`。[内置 Skill](../builtin-skills/agent-browser/SKILL.md) 提及 Electron 专用工作流不等于已接入。桌面侧由 [daemon](../crates/tuka-tools/src/control/native.rs) 核验 `strict-background-v1`，由 [BackgroundPolicy](../computer-use/macos/Sources/MacCtlCore/BackgroundPolicy.swift) 校验宿主精确 `bundleID:action` 授权，默认空。现有 AX 授权不能直接用于 PID 或 CDP。
 
 建议复用现有两个隔离 worker 和本机串行队列，不为 Electron 再建一个模型子代理。下图虚线表示未实现或未准入的路径。
 

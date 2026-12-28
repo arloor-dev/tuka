@@ -4,7 +4,7 @@
 
 ## 前置与设计
 
-[P02](02-protocol-replay.md) 后可设计编解码；完整验收需 [P05](05-context-compaction.md) 与 D1。对照 [Go Provider](../../../../daemon/internal/model/provider)、[模型栈](../../../../daemon/internal/harness/models.go) 和[回放指南](../../../../docs/model-provider-replay.md)。依据 [E02](../DECISIONS.md)，继续使用 Go Provider，Rust 只控制生成和提交许可。
+[P02](02-protocol-replay.md) 后可设计编解码；完整验收需 [P05](05-context-compaction.md) 与 D1。对照 [Go Provider](https://github.com/arloor-dev/tuka/tree/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/model/provider)、[模型栈](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/harness/models.go) 和[回放指南](../../../../docs/model-provider-replay.md)。依据 [E02](../DECISIONS.md)，继续使用 Go Provider，Rust 只控制生成和提交许可。
 
 按连接类型与协议选适配器，不按模型名猜测。宿主提供合成授权和代理；对端冻结响应片段，记录发送前的有序请求和脱敏头关系。分别记录发现、能力、窗口、Schema、流解析、私有项、错误分类、退避、取消和计量。按首请求 → 工具结果后 → 压缩后 → 空答续写 → 切换后检查，失败路径禁止向未授权地址发请求。
 

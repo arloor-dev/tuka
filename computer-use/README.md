@@ -125,8 +125,8 @@ Build both the daemon/client and native controller:
 ```
 
 On Windows use `install.ps1` (builds both executables and installs the Skill by
-default). Builds require the Go toolchain specified in `../daemon/go.mod` plus
-Swift on macOS or Rust on Windows. Network proxy environment variables are inherited.
+default). Builds require Rust and Python 3, plus Swift on macOS or MSVC on
+Windows. The Windows build prepares native Perl for OpenSSL if needed. Network proxy environment variables are inherited.
 
 Start the updated Tuka app, or run `./bin/tukad --addr 127.0.0.1:0` for a standalone
 daemon. Configure a model in Tuka's data-directory `config.json` or through the

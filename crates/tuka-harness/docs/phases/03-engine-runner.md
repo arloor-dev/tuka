@@ -4,7 +4,7 @@
 
 ## 前置与设计
 
-依赖 [P02](02-protocol-replay.md)。对照 [流重试](../../../../daemon/internal/api/stream_retry_e2e_test.go)、[重试与重复保护](../../../../daemon/internal/model/resilience) 和 [Go 模型桥](../../../../daemon/internal/model/adkbridge/bridge.go)。使用[执行边界](../ARCHITECTURE.md)的 `advance`，而非复制内部调用栈。
+依赖 [P02](02-protocol-replay.md)。对照 [流重试](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/api/stream_retry_e2e_test.go)、[重试与重复保护](https://github.com/arloor-dev/tuka/tree/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/model/resilience) 和 [Go 模型桥](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/model/adkbridge/bridge.go)。使用[执行边界](../ARCHITECTURE.md)的 `advance`，而非复制内部调用栈。
 
 `src/state.rs` 记录执行段、尝试代次、批次和就绪屏障；`engine.rs` 消费增量、完整输出、工具结果、提交 ACK 与取消，给出有先后条件的动作；`runner.rs` 驱动受限缓冲流和内存提交器；`tool.rs` 区分宿主工具与厂商已执行工具。先完整解析、再提交调用、确认后允许调度，收齐并提交结果再生成第二请求。只有显式允许并行的工具可并发，结果按声明关联回放。预算和超时由宿主传入，不引入默认整轮上限。
 

@@ -4,7 +4,7 @@ pub(crate) mod ghostty;
 pub(crate) mod graphics;
 mod pty;
 mod session;
-mod shell;
+use tuka_pty::shell;
 pub use emulator::{Error, Size, paste};
 pub use session::{Session, Status};
 pub use shell::directory;

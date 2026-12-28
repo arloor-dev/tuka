@@ -68,7 +68,7 @@ Tuka 内置轻量本地调度器，按设定时间自动触发 Agent 任务（�
 
 ### 存储结构与格式
 
-[默认记忆根目录](../daemon/cmd/tukad/config.go)为 `<data_dir>/sessions/memory/`，再[按应用和用户隔离](../daemon/internal/usermemory/service.go)。每个 `<app-hash>/<user-hash>/` 下有 `MEMORY.md`、`notes/` 和 `.state/`。记忆工具使用相对于该用户目录的路径，例如 `notes/<slug>.md`。笔记由 YAML Frontmatter 与 Markdown 正文组成：
+[默认记忆根目录](../crates/tukad-rs/src/settings.rs)为 `<data_dir>/sessions/memory/`，再[按应用和用户隔离](../crates/tuka-agent/src/memory.rs)。每个 `<app-hash>/<user-hash>/` 下有 `MEMORY.md`、`notes/` 和 `.state/`。记忆工具使用相对于该用户目录的路径，例如 `notes/<slug>.md`。笔记由 YAML Frontmatter 与 Markdown 正文组成：
 
 ```markdown
 ---
@@ -78,7 +78,7 @@ category: preference
 scope: global
 ---
 
-- Go 守护进程改动后优先运行 `go test -race -gcflags="all=-N -l" ./...`。
+- 渠道改动后从仓库根运行 `python3 scripts/build-tukad.py test -- -p tuka-channels`。
 - Rust 桌面端修改 UI 后确认 `cargo test --offline` 通过。
 ```
 
@@ -87,7 +87,7 @@ scope: global
   - `scope` 支持 `global` 或具体项目名称（`category: project` 必须指定具体项目作用域）。
 - **容量与索引**：单用户上限 **200 个**记忆文件、单文件上限 **32 KiB**；系统维护核心偏好预览与最近更新主题目录（`MEMORY.md` 索引自动派生，无需手动编辑）。
 
-启用长期记忆后，[记忆插件](../daemon/internal/usermemory/plugin.go)在符合条件的会话首次运行时追加快照事件；若上次快照之后发生过压缩，下一次运行会追加新快照。平时编辑笔记不会改写已有事件，需要最新正文和版本号时使用 `memory_read`。
+启用长期记忆后，[记忆插件](../crates/tuka-agent/src/memory.rs)在符合条件的会话首次运行时追加快照事件；若上次快照之后发生过压缩，下一次运行会追加新快照。平时编辑笔记不会改写已有事件，需要最新正文和版本号时使用 `memory_read`。
 
 ### 可靠性与管理方式
 

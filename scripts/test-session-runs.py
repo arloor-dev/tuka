@@ -1,12 +1,7 @@
 """Run on an isolated emulator, never against a paired device or production daemon."""
 import argparse
-import contextlib
-import tempfile
-import shutil
-from harness_parity import oracle
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import time
@@ -18,7 +13,6 @@ parser.add_argument('--serial', required=True)
 parser.add_argument('--process', action='store_true', help='also force-stop the isolated debug app and verify recovery in a new process')
 parser.add_argument('--desktop', choices=['macos', 'windows'])
 parser.add_argument('--ux',action='store_true',help='run streaming, edit, steer and side-chat UX on a separate fixture')
-parser.add_argument('--reference', choices=oracle.REFERENCES, help='exercise the same clients against a frozen ADK fixture')
 args = parser.parse_args()
 if args.ux and (args.desktop or args.process):
     parser.error('--ux requires a separate fixture')
@@ -30,16 +24,7 @@ android = ROOT / 'android'
 env = dict(os.environ, ANDROID_SERIAL=args.serial)
 gradle = ['bash', 'gradlew']
 subprocess.run(gradle + ['installProdDebug', 'assembleProdDebugAndroidTest'], cwd=android, env=env, check=True)
-with contextlib.ExitStack() as stack:
-    daemon = None
-    if args.reference:
-        tree = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
-        daemon = oracle.snapshot(tree, args.reference)
-        # Identical model-level fixture. Earlier clients bypassed the LLM loop
-        # when a raw agent.Run callback yielded hand-built events.
-        name = 'internal/api/session_run_native_test.go'
-        shutil.copyfile(ROOT / 'daemon' / name, daemon / name)
-    handoff = stack.enter_context(fixture(seed=False, daemon=daemon))
+with fixture(seed=False) as handoff:
     port = json.loads(handoff.read_text())['port']
     mapping = f'tcp:{port}'
     subprocess.run(adb + ['reverse', '--no-rebind', mapping, mapping], check=True)

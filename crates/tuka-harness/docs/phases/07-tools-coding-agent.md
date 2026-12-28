@@ -4,7 +4,7 @@
 
 ## 前置与设计
 
-依赖 [P05A](05a-orchestration.md) 与 [P06](06-providers.md)。参照 [工具实现](../../../../daemon/internal/tools)、[工作区](../../../../daemon/internal/workspace)、[MCP](../../../../daemon/internal/mcpclient) 和 [编码代理契约](../../../../daemon/internal/codingagent/README.md)。依据 [E02](../DECISIONS.md)，由[隔离夹具](../../../../daemon/internal/harness/kernel_tools_test.go)驱动既有工具。宿主维护根目录、执行身份、授权、并发、进程清理和输出可见性。工具声明恒定，不能从工具存在推断可执行。
+依赖 [P05A](05a-orchestration.md) 与 [P06](06-providers.md)。参照 [工具实现](https://github.com/arloor-dev/tuka/tree/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/tools)、[工作区](https://github.com/arloor-dev/tuka/tree/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/workspace)、[MCP](https://github.com/arloor-dev/tuka/tree/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/mcpclient) 和 [编码代理契约](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/codingagent/README.md)。依据 [E02](../DECISIONS.md)，由[隔离夹具](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/harness/kernel_tools_test.go)驱动既有工具。宿主维护根目录、执行身份、授权、并发、进程清理和输出可见性。工具声明恒定，不能从工具存在推断可执行。
 
 脚本模型对两个新建的临时样本分别发同一调用序列：搜索已知问题 → 读取并确认旧文本 → 编辑/补丁 → 运行隔离验证命令 → 收集文件差异。比较相对路径、输出字节、退出码、错误分类、工具结果与下一请求。用本地假 MCP/Web 服务，后台管理先模拟回执，不能代替 P09 的持久后台任务。
 

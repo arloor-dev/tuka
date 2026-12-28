@@ -13,7 +13,7 @@ use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
-// Keep preview transfers within the same object limit as daemon/internal/localmedia.
+// Keep preview transfers within the same object limit as the daemon media store.
 pub(crate) const MAX_MEDIA_BYTES: usize = 50 << 20;
 const SESSION_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
@@ -89,10 +89,56 @@ pub struct OpenCodeUsageSnapshot {
     pub resets_at: [Option<i64>; 3],
 }
 
+// A local request is bound to its endpoint until the server has accepted it.
+// Long-lived SSE bodies do not hold a lease. Never replay a mutation against
+// a restarted process after an ambiguous transport failure.
+struct ApiRequest {
+    inner: RequestBuilder,
+    lease: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
+}
+
+impl ApiRequest {
+    fn timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.inner = self.inner.timeout(timeout);
+        self
+    }
+    fn query<T: serde::Serialize + ?Sized>(mut self, query: &T) -> Self {
+        self.inner = self.inner.query(query);
+        self
+    }
+    fn json<T: serde::Serialize + ?Sized>(mut self, value: &T) -> Self {
+        self.inner = self.inner.json(value);
+        self
+    }
+    fn header(mut self, name: impl AsRef<str>, value: impl ToString) -> Self {
+        self.inner = self.inner.header(name.as_ref(), value.to_string());
+        self
+    }
+    fn multipart(mut self, form: reqwest::multipart::Form) -> Self {
+        self.inner = self.inner.multipart(form);
+        self
+    }
+    fn body(mut self, value: impl Into<reqwest::Body>) -> Self {
+        self.inner = self.inner.body(value);
+        self
+    }
+    async fn send(self) -> reqwest::Result<reqwest::Response> {
+        let result = self.inner.send().await;
+        drop(self.lease);
+        result
+    }
+    #[cfg(test)]
+    fn build(self) -> reqwest::Result<reqwest::Request> {
+        self.inner.build()
+    }
+}
+
 #[derive(Clone)]
 pub struct ApiClient {
     pub remote: Option<Arc<crate::targets::Remote>>,
     endpoint: Arc<RwLock<DaemonEndpoint>>,
+    // Serialize planned sidecar replacements with local HTTP dispatch.
+    maintenance: Arc<tokio::sync::RwLock<()>>,
     local_async: Arc<RwLock<Option<(String, String, bool, bool, String, String)>>>,
 }
 
@@ -101,8 +147,14 @@ impl ApiClient {
         Self {
             remote: None,
             endpoint: Arc::new(RwLock::new(endpoint)),
+            maintenance: Default::default(),
             local_async: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// Held on the database worker until the new endpoint is published.
+    pub(crate) fn begin_conversion(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
+        self.maintenance.blocking_write()
     }
 
     pub fn update_endpoint(&self, endpoint: DaemonEndpoint) {
@@ -2033,7 +2085,7 @@ impl ApiClient {
         path: &str,
         expected_revision: &str,
         content: Option<&str>,
-    ) -> Result<RequestBuilder> {
+    ) -> Result<ApiRequest> {
         let mut body = json!({ "expectedRevision": expected_revision });
         if let Some(content) = content {
             body["content"] = json!(content);

@@ -31,7 +31,7 @@ sequenceDiagram
 
 **受理、写入历史、执行完成是三个时间点。** 收到 `202` 后即可断开；没收到回执时用原 `operationId` 查询。`input_committed` 表示用户输入已写入历史，不表示工具已成功。错过终帧时重新读取运行快照和历史，不重新提交消息。
 
-代码入口：[客户端协议与派发](../daemon/internal/api/session_runs.go) · [输入与事件同事务登记](../daemon/internal/sessionrun/evidence.go) · [重启恢复](../daemon/internal/sessionrun/recovery.go)。
+代码入口：[客户端协议与派发](../crates/tukad-rs/src/api/control.rs) · [输入与事件同事务登记](../crates/tuka-store/src/queue/receipts.rs) · [重启恢复](../crates/tukad-rs/src/api/recovery.rs)。
 
 ## 启用与回退
 
@@ -42,7 +42,9 @@ sequenceDiagram
 
 ## 所有权和存储
 
-`daemon/internal/harness/bootstrap.go` 在 `.runner.lock` 保护下调用 `api.Server.StartSessionRuns`，生产环境同一库只有一个调度者。`sessionrun.Controller` 按 `(app,user,sid)` 管理 FIFO，主聊和各侧聊独立。就绪扫描按会话轮转，非阻塞 wake 配合 5 秒兜底。运行中不占用 SQL 事务；网络、媒体、ADK、等待取消都在写事务外。`runtime` 保留会话写入、防突变和后台提交的互斥职责。
+[Rust 服务](../crates/tukad-rs/src/worker.rs)与[持久队列](../crates/tuka-store/src/queue.rs)共同维护运行状态。以下保留旧版本的调度设计记录，便于解读历史数据。
+
+原宿主在 `.runner.lock` 保护下调用 `api.Server.StartSessionRuns`，生产环境同一库只有一个调度者。`sessionrun.Controller` 按 `(app,user,sid)` 管理 FIFO，主聊和各侧聊独立。就绪扫描按会话轮转，非阻塞 wake 配合 5 秒兜底。运行中不占用 SQL 事务；网络、媒体、ADK、等待取消都在写事务外。`runtime` 保留会话写入、防突变和后台提交的互斥职责。
 
 | SQLite 表 | 持久事实 |
 | --- | --- |
@@ -105,10 +107,8 @@ sequenceDiagram
 
 ```sh
 python3 scripts/build-tukad.py prepare
-(cd daemon && export TMPDIR=/private/tmp && \
-  go test -gcflags='all=-N -l' -count=1 ./... && \
-  go test -gcflags='all=-N -l' -race -count=20 ./internal/sessionrun ./internal/api -run 'TestSessionRun(Concurrent|Cancel|Queue|Stale|Question|Rollback)' && \
-  (cd adkcontextcompact && go test -gcflags='all=-N -l' -count=1 ./...))
+python3 scripts/build-tukad.py test -- -p tuka-store --test desktop
+python3 scripts/build-tukad.py test -- -p tukad-rs --test http
 mkdir -p desktop/target
 python3 scripts/build-tukad.py build --output desktop/target/fixture-tukad
 (cd desktop && cargo check --locked --features timeline-bench && TUKA_DAEMON_BIN="$PWD/target/fixture-tukad" TMPDIR=/private/tmp cargo test --locked --bin tuka)
@@ -120,7 +120,7 @@ python3 scripts/test-desktop.py regression --suite session-runs stream terminal
 python3 scripts/test-session-runs.py --serial emulator-5576 --process --desktop macos
 ```
 
-`TestSessionRunNativeFixture` 只由显式编排启用。随机 loopback、独立临时库和授权文件；Android 编排用 `adb reverse`，强停 debug 包后核对不同 PID，再调用 connected 测试并检查 XML 非跳过。不要在个人设备运行。`testdata/session-runs/v1` 是三端共用的匿名契约。下面是定位入口，不是 22 次生产流量回放；同一行可由多个不同层级的断言共同覆盖。
+[原生队列夹具](../scripts/desktop_tests/session_runs.py) 只由显式编排启用。随机 loopback、独立临时库和授权文件；Android 编排用 `adb reverse`，强停 debug 包后核对不同 PID，再调用 connected 测试并检查 XML 非跳过。不要在个人设备运行。`testdata/session-runs/v1` 是三端共用的匿名契约。下面的矩阵记录第一阶段的验收范围，旧服务端用例名对应 Git 历史。
 
 | 场景 | 复现入口及关键断言 |
 | --- | --- |
@@ -147,10 +147,6 @@ python3 scripts/test-session-runs.py --serial emulator-5576 --process --desktop 
 | Q21 | `TestSessionRunStaleRemoteAndDowngrade`、`TestSessionRunQueueClients`、`message_queue`、`SessionRunStateTest`：旧协议忙拒绝、开关冻结、旧项显式导入及不降级重投。 |
 | Q22 | `TestSessionRunStaleWriterAndLimit`、`TestSessionRunDispatcherLock`、`TestSessionRunStaleLeaseAndMissingMedia`：单 writer、文件锁竞争、缺媒体拒绝。 |
 
-### 离线测量
-
-```sh
-(cd daemon && TUKA_RUN_PROFILE=1 TMPDIR=/private/tmp go test -gcflags='all=-N -l' ./internal/api -run '^TestSessionRunProfile$' -count=1 -v)
-```
+### 历史测量（原服务端）
 
 同机同一测试二进制，对比原立即执行入口和 V1 内联领取，60 轮 × 512 B，报告受理、到 runner、到结束的 p50/p95、重连响应体字节、每轮分配、writer 连接池等待和空闲 CPU。一次样本：立即执行到 runner 为 0.401/0.750 ms，V1 为 0.937/2.142 ms；结束分别为 0.608/1.040 和 1.279/2.869 ms；V1 持久受理 0.278/0.708 ms。每轮重连响应体 1339/1482 B、分配 435522/519200 B，两组 writer 等待均为 0，5.5 秒空闲单核 CPU 约 0.012%/0.017%。不是历史版本二进制对比、真实网络/模型时延、RSS 或长稳结论。线上渠道和真实用户数据不用于故障注入。

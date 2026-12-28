@@ -4,6 +4,8 @@
 
 **回放的验收点是工具执行后发给模型的第二个请求。** 第一个请求能流式输出、工具能执行、界面能显示思考摘要，都无法证明上游收到了续接所需的状态。对比第一轮的输出项和第二轮的输入项，逐项核对顺序、签名位置和工具结果归属。
 
+现行代码见 [Responses](../crates/tuka-provider/src/responses/mod.rs)、[Gemini](../crates/tuka-provider/src/gemini.rs)和 [Runtime](../crates/tuka-runtime/src/agent.rs)。下文的 Go 代码链接固定在历史版本，用于解释已有会话的协议来源。
+
 ## 1. 先确认走哪条协议
 
 同一个 Gemini 模型可以通过 Google 原生接口或第三方网关调用。先看实际请求路径和返回的 JSON 结构，再选择适配策略。模型名、连接显示名和 `GET /models` 的思考档位都不能确定签名格式。
@@ -16,7 +18,7 @@
 | 内置 DeepSeek | 带 ID 的明文推理项，如 `content[].text` | 使用明文推理配置，保留可回放的原始推理项 |
 | 内置 Grok | 加密推理项、摘要、托管工具项 | 保留无摘要的密文，移除推理项的输出态 `status`，按 Grok 能力回放托管工具 |
 
-表中描述的是 [Tuka 的适配配置](../daemon/internal/model/provider/openairesponses/backend.go)，不保证同名模型在所有网关上都返回相同字段。三方连接要求流式 `POST /responses`。若端点只接受 `/chat/completions` 或只返回 `choices[].message.tool_calls`，需要单独适配该协议。
+表中描述的是 [Tuka 的适配配置](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/model/provider/openairesponses/backend.go)，不保证同名模型在所有网关上都返回相同字段。三方连接要求流式 `POST /responses`。若端点只接受 `/chat/completions` 或只返回 `choices[].message.tool_calls`，需要单独适配该协议。
 
 ### Gemini 签名放在哪里
 
@@ -35,7 +37,7 @@
 - `thoughtSignature`
 - `extra_content.google.thought_signature`
 
-这三个路径是网关适配器的白名单。其他扩展字段需要单独验证。原生 Gemini 的实现见 [gemini.go](../daemon/internal/model/provider/gemini/gemini.go)。
+这三个路径是网关适配器的白名单。其他扩展字段需要单独验证。原生 Gemini 的实现见 [gemini.go](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/model/provider/gemini/gemini.go)。
 
 ## 2. 用两个请求核对回放
 
@@ -92,7 +94,7 @@
 | `response.output_item.done` 或 `response.completed` 中的 `reasoning.summary[]` | 未发增量也可展示摘要。多个摘要段落分开显示，重复快照不重复追加。终态改写已展示的前缀时保留先前文本 |
 | 仅有 `reasoning.content[]`、`encrypted_content`、工具签名或用量 | 不生成思考正文。不要从回放对象、密文或 Token 数推测文本 |
 
-[网关适配器](../daemon/internal/model/provider/openairesponses/gateway.go)按输出项独立去重。[ADK 桥接层](../daemon/internal/model/adkbridge/bridge.go)把展示增量写成 `Thought: true` 的 Part。[API 投影](../daemon/internal/api/projection.go)将其转换为 `type: "thinking"`，实时 SSE 提供增量，会话历史保留最终文本。`DisplaySafeThinkingSummaryMetadataKey` 只标记摘要，投影层不依赖这个标记来判断是否展示。因此适配器必须明确选择可展示字段。
+[网关适配器](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/model/provider/openairesponses/gateway.go)按输出项独立去重。[ADK 桥接层](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/model/adkbridge/bridge.go)把展示增量写成 `Thought: true` 的 Part。[API 投影](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/api/projection.go)将其转换为 `type: "thinking"`，实时 SSE 提供增量，会话历史保留最终文本。`DisplaySafeThinkingSummaryMetadataKey` 只标记摘要，投影层不依赖这个标记来判断是否展示。因此适配器必须明确选择可展示字段。
 
 ### 流式归并与工具绑定
 
@@ -102,21 +104,21 @@
 | 同一推理项先有密文，后有摘要，或顺序相反 | 合并互补字段，保留已有的非空 `encrypted_content`、`summary` 和 `content`。两个不同的非空项 ID 不得合并 |
 | 只有明文或只有密文 | 支持非空 `summary[]`、`content[]` 和单独的 `encrypted_content`。无 ID 的明文项按位置保留，即使两项内容相同 |
 | 正文和调用交错，或并行调用乱序完成 | 按上游输出位置回放，保留消息 `phase`。相同 `call_id` 只执行一次。已完成的调用仍可接收终态补发的签名 |
-| 同轮返回搜索来源和本地工具调用 | 保留原生 `web_search_call` 和正文的位置。Tuka 补充的 `SourceNote` 在整批工具结果排序完成后只发送一次，不插在调用和结果之间，否则方舟可能返回 `400 InvalidParameter`。见 [TestGatewaySearchSourcesAfterToolOutput](../daemon/internal/model/provider/openairesponses/gateway_test.go) |
+| 同轮返回搜索来源和本地工具调用 | 保留原生 `web_search_call` 和正文的位置。Tuka 补充的 `SourceNote` 在整批工具结果排序完成后只发送一次，不插在调用和结果之间，否则方舟可能返回 `400 InvalidParameter`。见 [TestGatewaySearchSourcesAfterToolOutput](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/model/provider/openairesponses/gateway_test.go) |
 | 历史过滤、参数更新 | 回放时按 `call_id` 找到仍存在的 ADK 调用，只附加允许的签名字段。禁止用上游扩展覆盖调用名、参数或结果 |
 | 只有 `reasoning_text.delta`，最终没有可回放的推理项 | 当前适配器不会从展示增量合成推理项或签名。若网关要求回传这类数据，需要先明确其输入契约并补充夹具 |
 
 ### 持久化、隔离与预算
 
-1. [Responses 适配器](../daemon/internal/model/provider/openairesponses/backend.go)在 `EventResponseDone` 汇总 `OpaqueItems`。[ADK 桥接层](../daemon/internal/model/adkbridge/bridge.go)把连接身份和这些项封装到 `genai.Part.ThoughtSignature`，优先挂到首个工具调用。即使整轮没有正文，也要保留有效状态。这里的 `ThoughtSignature` 是 Tuka 内部存储载体，不能直接填入厂商的签名字段。
+1. [Responses 适配器](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/model/provider/openairesponses/backend.go)在 `EventResponseDone` 汇总 `OpaqueItems`。[ADK 桥接层](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/model/adkbridge/bridge.go)把连接身份和这些项封装到 `genai.Part.ThoughtSignature`，优先挂到首个工具调用。即使整轮没有正文，也要保留有效状态。这里的 `ThoughtSignature` 是 Tuka 内部存储载体，不能直接填入厂商的签名字段。
 2. 下一次调用从历史还原 `Message.RawItems` 和 `ReplayProvider`。三方连接按持久连接 ID 隔离，发送前拒绝来源不匹配的历史。不得按模型名或显示名把历史转交给另一连接。旧会话缺失的签名无法从正文推导。
 3. 只在请求副本上规范化历史，避免回写已发送的前缀。需要释放上下文时走[上下文压缩](context-compaction.md)。勿为兼容某个网关动态增删工具声明或改写系统提示词。
 4. `ReplayReasoningText` 控制明文推理项的回放，`ExposeReasoningText` 控制明文增量的展示。只向客户端发送选定的展示文本，禁止直接转发 `OpaqueItems`、签名、密文或完整请求体。诊断日志和公开测试数据不得包含真实思考内容或凭据。
-5. `PromptInput` 和出站请求共用回放规范化逻辑。明文摘要和推理正文计入文本预算，密文和保留调用的签名按不透明项预留，正文与工具参数只计一次。详见[预算估算器](../daemon/internal/model/contextusage/estimate.go)。
+5. `PromptInput` 和出站请求共用回放规范化逻辑。明文摘要和推理正文计入文本预算，密文和保留调用的签名按不透明项预留，正文与工具参数只计一次。详见[预算估算器](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/model/contextusage/estimate.go)。
 
 ## 4. 工具调用与结果回放
 
-先检查发给主模型的工具声明、首轮输出类型和实际执行方。同一个 `web_search` 在不同连接上走不同协议。OpenCode Go 与未启用服务端搜索的三方 Responses 通过 Tuka 的函数调用搜索，即使用另一家模型执行搜索，主模型也只收到这次函数的结果；启用了连接级 `hostedTools: ["web_search"]` 的三方 Responses 与内置 OpenAI、Grok 的主模型可以直接使用托管搜索。见[搜索装配](../daemon/internal/harness/runtime_builder.go)和[模型配置](../daemon/cmd/tukad/config.go)。
+先检查发给主模型的工具声明、首轮输出类型和实际执行方。同一个 `web_search` 在不同连接上走不同协议。OpenCode Go 与未启用服务端搜索的三方 Responses 通过 Tuka 的函数调用搜索，即使用另一家模型执行搜索，主模型也只收到这次函数的结果；启用了连接级 `hostedTools: ["web_search"]` 的三方 Responses 与内置 OpenAI、Grok 的主模型可以直接使用托管搜索。见[搜索装配](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/harness/runtime_builder.go)和[模型配置](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/cmd/tukad/config.go)。
 
 | 执行方与类型 | 首轮记录 | 后续请求 |
 | --- | --- | --- |
@@ -140,7 +142,7 @@
 ]
 ```
 
-- [桥接层](../daemon/internal/model/adkbridge/history.go)按调用 ID 配对，允许结果跨多个事件。先放完同批调用，再按调用顺序放结果，之后保留用户补充文本、图片等内容。失败结果也占一个位置。同一次调用只取第一份真实结果。后续新调用显式复用 ID 时重新配对。
+- [桥接层](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/model/adkbridge/history.go)按调用 ID 配对，允许结果跨多个事件。先放完同批调用，再按调用顺序放结果，之后保留用户补充文本、图片等内容。失败结果也占一个位置。同一次调用只取第一份真实结果。后续新调用显式复用 ID 时重新配对。
 - 缺项只在请求副本中补 `aborted`。真实结果优先于 Tuka 自己的中断占位。已正确配对的历史保持原样，修复不修改 Session 事件。以上规则仅用于当前同步工具，未来接入异步或流式多段工具时需单独实现生命周期。
 - 上游 SSE 的完成顺序可能与 `output_index` 不同。Responses 在还原调用位置后，再按实际出站调用顺序排列同批结果。Gemini 保持签名在原 Part 上。详见 [Google 并行函数规则](https://docs.cloud.google.com/gemini/platform/models/capabilities/thinking/thought-signatures)、[DeepSeek 工具配对](https://api-docs.deepseek.com/guides/tool_calls/)和 [OpenAI 函数调用](https://developers.openai.com/api/docs/guides/function-calling)。
 - 压缩后只剩结果时，Responses 沿用最小历史调用恢复 ID 和名称。原生 Gemini 无法恢复原签名，改用带 `[tool_result]` 标记的历史数据保留原结果，避免伪造签名。孤立结果不得插入另一批调用与结果之间。
@@ -162,42 +164,39 @@
 
 主对话和侧聊复用同一个主 Agent，按**本次模型调用**而不是整轮累计文本识别两类空答：
 
-- **完全空答**：第三方 [Responses 解码器](../daemon/internal/model/provider/openairesponses/backend.go)确认成功完成，无拒答、不完整状态、工具执行或可回放内容，且桥接层得到的 ADK `Parts` 数量为零。即使上一模型步骤播报了进度、执行过工具，或本次有输出 token 计数，也不视为最终答案。续跑只重新请求模型，保留工具结果，不重新执行上一条工具、不插入用户消息。见[主对话与侧聊回归](../daemon/internal/api/empty_continuation_test.go)。
-- **豆包托管搜索空终条**：仅在实际声明 `web_search(sources=["doubao"])` 时，[搜索解码器](../daemon/internal/model/provider/openairesponses/doubao.go)才识别这种空答：搜索和响应成功完成，搜索后的 assistant 终条只有空白 `output_text` 和有效 URL 注解，且没有正文增量、非空完成帧、拒答或本地函数调用。搜索前的进度仍是可展示、可持久化的模型步骤。
+- **完全空答**：第三方 [Responses 解码器](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/model/provider/openairesponses/backend.go)确认成功完成，无拒答、不完整状态、工具执行或可回放内容，且桥接层得到的 ADK `Parts` 数量为零。即使上一模型步骤播报了进度、执行过工具，或本次有输出 token 计数，也不视为最终答案。续跑只重新请求模型，保留工具结果，不重新执行上一条工具、不插入用户消息。见[主对话与侧聊回归](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/api/empty_continuation_test.go)。
+- **豆包托管搜索空终条**：仅在实际声明 `web_search(sources=["doubao"])` 时，[搜索解码器](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/model/provider/openairesponses/doubao.go)才识别这种空答：搜索和响应成功完成，搜索后的 assistant 终条只有空白 `output_text` 和有效 URL 注解，且没有正文增量、非空完成帧、拒答或本地函数调用。搜索前的进度仍是可展示、可持久化的模型步骤。
 
 两类空答共享同一个连续续跑上限：
 
-- [执行驱动](../daemon/adkcontextcompact/continuation/flow.go)先交给 Tuka Runner 保存，再核对会话尾事件。[Rust Engine](../crates/tuka-harness/src/engine.rs)决定是否在同一 invocation 内再次生成。最多连续续跑两次，第 3 次仍为空则报错。普通工具循环、纯思考保护和 `MaxLLMCalls` 也由同一执行内核处理。
+- [执行驱动](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/adkcontextcompact/continuation/flow.go)先交给 Tuka Runner 保存，再核对会话尾事件。[Rust Engine](../crates/tuka-harness/src/engine.rs)决定是否在同一 invocation 内再次生成。最多连续续跑两次，第 3 次仍为空则报错。普通工具循环、纯思考保护和 `MaxLLMCalls` 也由同一执行内核处理。
 - **渠道与最终输出判断使用 `continuation.IsFinalResponse`，兜底文本也要排除 `continuation.Pending`**。上游 `session.Event.IsFinalResponse()` 仍按单个模型步骤判定。`tuka.model_continuation` 仅标识中间事件，回读历史不触发续跑。
-- [请求适配](../daemon/internal/model/adkbridge/search_continuation.go)只在下一次请求副本中将来源附注替换为完整检索资料。重复 URL 的不同摘要原序保留，不写入签名、元数据或压缩前缀。真实引导消息优先于通用续写尾句。预算测量使用完整输入。
-- 升级 ADK 时核对[请求投影清单](../daemon/adkcontextcompact/continuation/model.go)、回调和事件写入时机。回归覆盖 [Flow 隔离](../daemon/adkcontextcompact/continuation/flow_test.go)、[压缩与实时引导](../daemon/internal/model/adkbridge/search_continuation_test.go)和 [Runner / SQLite / SSE](../daemon/internal/api/doubao_continuation_test.go)。
+- [请求适配](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/model/adkbridge/search_continuation.go)只在下一次请求副本中将来源附注替换为完整检索资料。重复 URL 的不同摘要原序保留，不写入签名、元数据或压缩前缀。真实引导消息优先于通用续写尾句。预算测量使用完整输入。
+- 原版 ADK 升级时核对[请求投影清单](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/adkcontextcompact/continuation/model.go)、回调和事件写入时机。回归覆盖 [Flow 隔离](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/adkcontextcompact/continuation/flow_test.go)、[压缩与实时引导](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/model/adkbridge/search_continuation_test.go)和 [Runner / SQLite / SSE](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/api/doubao_continuation_test.go)。
 
 ## 5. 新增厂商或字段时如何验收
 
 1. 用本地模拟网关构造首轮 SSE 和第二轮请求预期。记录字段路径、事件阶段、空值和 ID 关系，用合成值替换真实输入与凭据。先证明当前实现会漏掉哪一项。
-2. 在 [ProviderProfile](../daemon/internal/model/provider/openairesponses/backend.go) 核对加密项、明文回放、展示、有序回放和输出字段过滤能力。只改 `ThinkingReplay` 描述不会改变请求。新增签名路径时同时检查 [gateway.go](../daemon/internal/model/provider/openairesponses/gateway.go) 的采集与恢复白名单。
+2. 在 [ProviderProfile](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/model/provider/openairesponses/backend.go) 核对加密项、明文回放、展示、有序回放和输出字段过滤能力。只改 `ThinkingReplay` 描述不会改变请求。新增签名路径时同时检查 [gateway.go](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/model/provider/openairesponses/gateway.go) 的采集与恢复白名单。
 3. 对照上面的两个数组，断言第二个 HTTP 请求的实际 JSON。再测试并行调用、下一次工具调用、下一条用户消息和子代理。至少验证一种失败路径，例如过滤已签名调用或拒绝跨连接回放。
 4. 分开记录本地夹具和真实端点的验证结果。实测时使用无副作用的工具及合成输入，只记录模型、协议、字段是否存在、顺序和结果。不要提交真实密钥、签名、密文或会话记录。
 
 在仓库根目录执行以下定向回归。
 
 ```bash
-cd daemon
-go test -gcflags="all=-N -l" -count=1 \
-  ./internal/model/provider/{openairesponses,gemini,deepseek,grok} \
-  ./internal/model/adkbridge ./internal/model/contextusage ./internal/harness \
-  -run '^Test(NormalizeToolHistory.*|ResponsesParallelResultReplay|HostedReplaySnapshotIdentity|GeminiHosted.*|ResponsesToolFileReplay|EstimateCountsToolReplayButNotAttachmentPayloads|OAuthMixedToolResultReplay|OAuthApplyPatchRunsAndReplaysInBoundWorkspace|ResponsesAcceptsAndReplaysHostedWebSearchCall|ResponsesManualReplayHostedSearchesAndVision|Gateway.*|RejectsEncryptedInclude|ThirdPartyWire|ThirdPartyErrorsAndOrigin|OpenCodeGoSearchRoundTrip|ResponsesSubagentToolContinuation|GeminiSubagentReplaysToolSignatures|SignedPartBoundariesSurviveStreamReplay|ResponsesRequestDecodingAndStatelessReplay|EncryptedOnlyReasoningReplayOmitsOutputStatus|BridgePersistsAndReplaysOpaqueProviderReasoning|BridgePreservesOpaqueReasoningWithoutVisibleText)$'
+python3 scripts/build-tukad.py test -- -p tuka-provider
+cargo test --locked --manifest-path crates/tuka-harness/Cargo.toml --test replay
 ```
 
-修改共享适配器后，在 `daemon/` 运行 `go test -gcflags="all=-N -l" ./...`。macOS 如遇临时目录路径断言差异，可在命令前加 `TMPDIR=/private/tmp`。
+下表的用例链接指向原宿主的历史版本。当前适配器位于 [tuka-provider](../crates/tuka-provider/src/)，历史投影由 [Runtime](../crates/tuka-runtime/src/session.rs) 负责。
 
 | 症状 | 优先检查 | 回归用例 |
 | --- | --- | --- |
-| 并行调用结果错位、重复或中断后报错 | 检查第二轮的调用顺序、结果 ID、重复结果和缺失位置 | [桥接层恢复](../daemon/internal/model/adkbridge/bridge_test.go)、[Responses 出站请求](../daemon/internal/model/provider/openairesponses/backend_test.go)、[Gemini 出站请求](../daemon/internal/model/provider/gemini/gemini_test.go) |
-| 搜索后追问丢失来源或代码执行状态 | 比较 `output_item.done` 与 `response.completed`，检查精简快照是否覆盖结果。原生 Gemini 检查无签名 Part | [Grok](../daemon/internal/model/provider/grok/grok_test.go)、[DeepSeek](../daemon/internal/model/provider/deepseek/deepseek_test.go)、[Gemini](../daemon/internal/model/provider/gemini/gemini_test.go) |
-| 首轮成功，工具返回后提示缺少签名 | 比较原始字段路径、`call_id` 和第二轮调用，检查终态是否补发签名 | [TestGatewayParallelSignatures](../daemon/internal/model/provider/openairesponses/gateway_test.go) |
-| 摘要可见但续接丢推理 | 检查有无完整推理项、终态空字段覆盖、`PreserveItems` 和桥接层封装 | [TestGatewayMixedReasoningSnapshots](../daemon/internal/model/provider/openairesponses/gateway_test.go)、[桥接层测试](../daemon/internal/model/adkbridge/bridge_test.go) |
-| 有思考 Token 却没有文字，或摘要显示两次 | 对照上游事件、实时 `thinking` Part 和会话详情，检查同一输出项的摘要索引 | [TestGatewayThinkingDisplay](../daemon/internal/model/provider/openairesponses/gateway_test.go)、[实时与历史验证](../daemon/internal/harness/search_test.go) |
-| 首轮报参数不支持或反复重试 | 核对被拒绝的字段与可选参数降级日志，确认只重试一次，保留强度、历史和其他模型的设置 | [TestGatewaySummaryNegotiation 和 TestThirdPartyPromptCacheKeyNegotiation](../daemon/internal/model/provider/openairesponses/gateway_test.go) |
-| 正文重复、工具错位、调用被执行两次 | 检查输出顺序、重复的终态事件和 ADK 历史中的实际调用 | [TestOpenCodeGoSearchRoundTrip](../daemon/internal/harness/search_test.go)、[有序回放测试](../daemon/internal/model/provider/openairesponses/backend_test.go) |
-| 主会话正常，浏览器或电脑子代理失败 | 检查子代理的连接、模型、签名保存和每一步工具结果 | [Responses 与原生 Gemini 子代理测试](../daemon/internal/harness/models_test.go) |
+| 并行调用结果错位、重复或中断后报错 | 检查第二轮的调用顺序、结果 ID、重复结果和缺失位置 | [桥接层恢复](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/model/adkbridge/bridge_test.go)、[Responses 出站请求](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/model/provider/openairesponses/backend_test.go)、[Gemini 出站请求](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/model/provider/gemini/gemini_test.go) |
+| 搜索后追问丢失来源或代码执行状态 | 比较 `output_item.done` 与 `response.completed`，检查精简快照是否覆盖结果。原生 Gemini 检查无签名 Part | [Grok](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/model/provider/grok/grok_test.go)、[DeepSeek](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/model/provider/deepseek/deepseek_test.go)、[Gemini](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/model/provider/gemini/gemini_test.go) |
+| 首轮成功，工具返回后提示缺少签名 | 比较原始字段路径、`call_id` 和第二轮调用，检查终态是否补发签名 | [TestGatewayParallelSignatures](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/model/provider/openairesponses/gateway_test.go) |
+| 摘要可见但续接丢推理 | 检查有无完整推理项、终态空字段覆盖、`PreserveItems` 和桥接层封装 | [TestGatewayMixedReasoningSnapshots](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/model/provider/openairesponses/gateway_test.go)、[桥接层测试](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/model/adkbridge/bridge_test.go) |
+| 有思考 Token 却没有文字，或摘要显示两次 | 对照上游事件、实时 `thinking` Part 和会话详情，检查同一输出项的摘要索引 | [TestGatewayThinkingDisplay](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/model/provider/openairesponses/gateway_test.go)、[实时与历史验证](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/harness/search_test.go) |
+| 首轮报参数不支持或反复重试 | 核对被拒绝的字段与可选参数降级日志，确认只重试一次，保留强度、历史和其他模型的设置 | [TestGatewaySummaryNegotiation 和 TestThirdPartyPromptCacheKeyNegotiation](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/model/provider/openairesponses/gateway_test.go) |
+| 正文重复、工具错位、调用被执行两次 | 检查输出顺序、重复的终态事件和 ADK 历史中的实际调用 | [TestOpenCodeGoSearchRoundTrip](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/harness/search_test.go)、[有序回放测试](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/model/provider/openairesponses/backend_test.go) |
+| 主会话正常，浏览器或电脑子代理失败 | 检查子代理的连接、模型、签名保存和每一步工具结果 | [Responses 与原生 Gemini 子代理测试](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/harness/models_test.go) |

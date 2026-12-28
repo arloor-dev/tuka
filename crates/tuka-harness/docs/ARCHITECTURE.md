@@ -2,12 +2,18 @@
 
 ## 现行源码路径
 
-由 [runtimeBuilder](../../../daemon/internal/harness/runtime_builder.go) 装配的 `tukad` 在进程内使用 [tuka-harness](../src/engine.rs)。[构建脚本](../../../scripts/build-tukad.py)先生成目标平台静态库，再把散列写入平台专属的 Go 文件以刷新链接缓存。启动不依赖 Cargo 或独立的 Rust 服务。原版从固定 Git 快照单独构建。两套运行时不会竞争同一份会话写权。
+[tukad](../../tukad-rs/src/main.rs) 通过 [Tuka Agent](../../tuka-agent/src/main_agent.rs) 与 [Runtime](../../tuka-runtime/src/agent.rs) 直接使用 [Engine](../src/engine.rs)。模型协议、工具调用、存储与渠道由 Rust 工作区实现。构建方式见[开发说明](../../../docs/local-development.md)。
 
-1. [Runner](../../../daemon/adkcontextcompact/runner/runner.go) 取得写入会话，校验控制输入，保存用户事件，运行宿主回调。普通模型描述符也通过 `Adapt` 接入同一个执行器。外部命令型任务继续交由宿主执行。
-2. [Go 驱动](../../../daemon/adkcontextcompact/continuation/flow.go) 为每段调用分配独立的 [Rust 句柄](../ffi/src/lib.rs)。只有得到动作才执行生成、写入或工具调用。传给内核的是标识、阶段、用量、调用槽位和回执状态。模型请求、工具参数、图片和密钥仍留在 Go 侧。历史对齐另用相对位置和本次投影内的整数标识。
-3. SDK 的会话、事件、上下文、请求处理器和工具类型保留在兼容模块。版本锁定为 ADK Go 2.11.0。升级时必须核对[请求处理器清单](../../../daemon/adkcontextcompact/continuation/model.go)、回调顺序、确认格式及历史重放。守护进程的依赖树不包含上游 `google.golang.org/adk/v2/runner`，也不运行其模型循环。
-4. [工具执行](../../../daemon/adkcontextcompact/continuation/tools.go) 在模型事件写入成功后启动。提交前后核对调用身份，分批运行并按声明顺序收齐。工具结果也须持久化后才能生成下一请求。确认恢复校验原始调用、请求标识、分支和隔离域，已持久化的用户回答只复用一次。
+## 第一阶段宿主设计归档
+
+下文的宿主、C ABI 和 SDK 路径对应历史提交 `320b9ce`。当前交付范围及验收记录见[移除记录](GO-REMOVAL.md)。
+
+由 [runtimeBuilder](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/harness/runtime_builder.go) 装配的 `tukad` 在进程内使用 [tuka-harness](../src/engine.rs)。[构建脚本](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/scripts/build-tukad.py)先生成目标平台静态库，再把散列写入平台专属的 Go 文件以刷新链接缓存。启动不依赖 Cargo 或独立的 Rust 服务。原版从固定 Git 快照单独构建。两套运行时不会竞争同一份会话写权。
+
+1. [Runner](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/adkcontextcompact/runner/runner.go) 取得写入会话，校验控制输入，保存用户事件，运行宿主回调。普通模型描述符也通过 `Adapt` 接入同一个执行器。外部命令型任务继续交由宿主执行。
+2. [Go 驱动](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/adkcontextcompact/continuation/flow.go) 为每段调用分配独立的 [Rust 句柄](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/crates/tuka-harness/ffi/src/lib.rs)。只有得到动作才执行生成、写入或工具调用。传给内核的是标识、阶段、用量、调用槽位和回执状态。模型请求、工具参数、图片和密钥仍留在 Go 侧。历史对齐另用相对位置和本次投影内的整数标识。
+3. SDK 的会话、事件、上下文、请求处理器和工具类型保留在兼容模块。版本锁定为 ADK Go 2.11.0。升级时必须核对[请求处理器清单](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/adkcontextcompact/continuation/model.go)、回调顺序、确认格式及历史重放。守护进程的依赖树不包含上游 `google.golang.org/adk/v2/runner`，也不运行其模型循环。
+4. [工具执行](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/adkcontextcompact/continuation/tools.go) 在模型事件写入成功后启动。提交前后核对调用身份，分批运行并按声明顺序收齐。工具结果也须持久化后才能生成下一请求。确认恢复校验原始调用、请求标识、分支和隔离域，已持久化的用户回答只复用一次。
 5. 数据库、通道、模型后端、管理端权限及跨端协议由 Go 维护。独立 Rust 的 `Host` 示例和 [P05A](phases/05a-orchestration.md) 任务组验证边界条件。当前没有向生产客户端投影新的附属等待状态，未开启自动委派。详见[决定与偏差](DECISIONS.md)、[实测范围](STATUS.md)和[离线回放](evidence/REPLAY-R01.md)。
 
 下列设计约束也包含尚未启用的扩展。已交付范围以阶段证据为准。
@@ -22,7 +28,7 @@
 | Provider | 请求序列化、协议增量、厂商回放数据和错误映射 | 确认工具已执行、决定 UI 布局 |
 | 宿主 | 会话写权、持久队列、凭据、工具授权与实现、存储、客户端和渠道 | 重新实现一套内核决策，或让客户端终帧决定出队 |
 
-[私有绑定](../../../daemon/adkcontextcompact/native/engine.go)只与同次构建的静态库配套使用。GPUI、Android 与无头模式沿用既有进程边界。
+[私有绑定](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/adkcontextcompact/native/engine.go)只与同次构建的静态库配套使用。GPUI、Android 与无头模式沿用既有进程边界。
 
 - `operationId` 去重一次命令，`itemId` 锚定待发项，`runId` 标识一次业务尝试。`(app,user,sid)` 决定串行域，`epoch` 防历史分叉前的旧写入，`revision` 防快照过期。
 - 一个 `runId` 可跨多个 `invocationId`。`responseId` 定位一次模型输出，`callId` 连接调用与结果；`requestId`（问题）、确认调用、`task_id` 和子会话 ID 各自独立。`bootId` + 游标只用于该启动实例的流重放。
@@ -62,11 +68,11 @@ Runner 要有受限缓冲和明确背压策略。UI 可按协议重同步预览�
 | 完整工具结果已入库 | 不重复执行；仍须核对整个批次和后续安全断点才能推进 |
 | 旧分支、已取消或已结算 | 不恢复。只展示授权的持久事实 |
 
-[Go 输入证据](../../../daemon/internal/sessionrun/evidence.go)与[问答检查点](../../../daemon/internal/hitl/checkpoint.go)是可观察参照。先用内存故障注入验证，再以真实子进程和合成库证明重启；两份结果不能相互替代。
+[Go 输入证据](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/sessionrun/evidence.go)与[问答检查点](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/hitl/checkpoint.go)是可观察参照。先用内存故障注入验证，再以真实子进程和合成库证明重启；两份结果不能相互替代。
 
 ## 数据寿命与模型输入
 
-持久事件分别投影到有序 `Message/ContentBlock` 和 UI `EventView`，不要从 UI 文本反推厂商输入。现有 [Go 模型契约](../../../daemon/internal/model/provider.go)有 `json:"-"` 字段，默认序列化不构成完整交换格式。
+持久事件分别投影到有序 `Message/ContentBlock` 和 UI `EventView`，不要从 UI 文本反推厂商输入。现有 [Go 模型契约](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/model/provider.go)有 `json:"-"` 字段，默认序列化不构成完整交换格式。
 
 | 内容 | 处理方式 |
 |---|---|

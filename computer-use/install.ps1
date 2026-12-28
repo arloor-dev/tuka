@@ -28,10 +28,10 @@ Write-Host "[win-ctl] Built: $OutExe" -ForegroundColor Green
 
 $DaemonExe = Join-Path $BinDir "tukad.exe"
 $DaemonBuilder = Join-Path $RootDir "..\scripts\build-tukad.py"
-python $DaemonBuilder test --target windows-amd64 '--' ./internal/computerclient ./internal/computeragent ./cmd/tukad
-if ($LASTEXITCODE -ne 0) { throw "Daemon integration tests failed" }
-python $DaemonBuilder build --target windows-amd64 --output $DaemonExe
+python $DaemonBuilder build --target windows-amd64 --output $DaemonExe --licenses (Join-Path $BinDir "database-licenses.txt")
 if ($LASTEXITCODE -ne 0) { throw "Daemon build failed" }
+python $DaemonBuilder verify --output $DaemonExe
+if ($LASTEXITCODE -ne 0) { throw "Daemon integration tests failed" }
 
 if ($InstallSkill) {
     $srcHash = (Get-FileHash -Algorithm SHA256 $OutExe).Hash
@@ -40,6 +40,7 @@ if ($InstallSkill) {
     $dstExe = Join-Path $dstBinDir "win-ctl.exe"
     New-Item -ItemType Directory -Force -Path $dstBinDir | Out-Null
 
+    Copy-Item -Force (Join-Path $BinDir "database-licenses.txt") $dstBinDir
     $needCopy = $true
     if (Test-Path $dstExe) {
         $dstHash = (Get-FileHash -Algorithm SHA256 $dstExe).Hash

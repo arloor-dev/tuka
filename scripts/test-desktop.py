@@ -25,7 +25,7 @@ from desktop_tests.suites import plan, SUITES, SCENES
 ROOT = Path(__file__).resolve().parents[1]
 MAC_CLIENT = ('desktop/macos/credentials/client.m', 'desktop/macos/credentials/protocol.h')
 INPUTS = ('desktop/Cargo.lock', 'desktop/Cargo.toml', 'desktop/build.rs', 'desktop/tuka.rc',
-          'desktop/src', 'desktop/assets', 'desktop/terminal_libs.py', *MAC_CLIENT, 'testdata/session-runs/v1')
+          'desktop/src', 'desktop/assets', 'crates/tuka-pty/Cargo.toml', 'crates/tuka-pty/src', 'desktop/terminal_libs.py', *MAC_CLIENT, 'testdata/session-runs/v1')
 HOSTS = {'macos': 'macmini', 'windows': 'windows'}
 # Keep macmini awake for the entire worker, including builds and gaps between replays.
 # Tie assertions to the command, not a fixed timer or a detached background process.
@@ -42,7 +42,8 @@ def git(*args):
 
 def source(path):
     return (path.startswith('testdata/session-runs/v1/') and path.endswith('.json') or path in INPUTS[:4] or path in ('desktop/src/terminal/ghostty/bridge.c', 'desktop/terminal_libs.py') or path in MAC_CLIENT or path == 'desktop/src/terminal/LICENSES.txt'
-            or path.startswith('desktop/src/') and path.endswith('.rs')
+            or path == 'crates/tuka-pty/Cargo.toml'
+            or path.startswith(('desktop/src/', 'crates/tuka-pty/src/')) and path.endswith('.rs')
             or path.startswith('desktop/assets/') and Path(path).suffix in
             {'.svg', '.icns', '.ico', '.rgba', '.png'})
 

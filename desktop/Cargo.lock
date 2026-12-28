@@ -8218,7 +8218,6 @@ dependencies = [
  "objc2-core-text",
  "objc2-foundation 0.3.2",
  "objc2-user-notifications",
- "portable-pty",
  "pulldown-cmark",
  "rand 0.9.5",
  "raw-window-handle",
@@ -8239,6 +8238,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tray-icon",
+ "tuka-pty",
  "unicode-segmentation",
  "unicode-width",
  "usvg",
@@ -8246,6 +8246,16 @@ dependencies = [
  "windows-registry 0.101.0",
  "windows-sys 0.61.2",
  "zeroize",
+]
+
+[[package]]
+name = "tuka-pty"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "portable-pty",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

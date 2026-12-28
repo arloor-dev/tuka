@@ -88,6 +88,7 @@ impl ApiClient {
                     let api = ApiClient {
                         remote: Some(remote.clone()),
                         endpoint,
+                        maintenance: Default::default(),
                         local_async: Default::default(),
                     };
                     let outcome = async {

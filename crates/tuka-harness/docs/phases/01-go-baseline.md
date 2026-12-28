@@ -23,18 +23,18 @@ git diff --stat 98bfa50faf18..HEAD -- daemon desktop android testdata/session-ru
 
 | 种子 | 从哪里提取（相对 daemon/internal） | 导出证据 |
 |---|---|---|
-| 纯文本 | [api/session_runs_fixture_test.go](../../../../daemon/internal/api/session_runs_fixture_test.go) 的可控 Agent；补单轮脚本 | 事件顺序、一次终态、零工具 |
-| 工具后第二请求 | [backend_apply_patch_test.go](../../../../daemon/internal/model/provider/openairesponses/backend_apply_patch_test.go) 的 `TestOAuthMixedToolResultReplay` | 调用归属、签名、工具计数、两次请求 |
-| 断流重置 | [api/stream_retry_e2e_test.go](../../../../daemon/internal/api/stream_retry_e2e_test.go) | 尝试边界、reset 与最终正文 |
-| 关轮引导 | [api/questions_bridge_test.go](../../../../daemon/internal/api/questions_bridge_test.go) 的 `TestQuestionReservationLosesToQueuedSteer` | 入队、关轮或预留的先后和下一次输入 |
-| 恢复 | [api/questions_restart_test.go](../../../../daemon/internal/api/questions_restart_test.go) | 提问、答复、断点位置、工具副作用计数 |
-| 压缩 | [adkbridge/compaction_test.go](../../../../daemon/internal/model/adkbridge/compaction_test.go) 的 CacheSafeFork 和 Worker 场景 | 前缀、主子身份关系、提交后回放 |
+| 纯文本 | [api/session_runs_fixture_test.go](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/api/session_runs_fixture_test.go) 的可控 Agent；补单轮脚本 | 事件顺序、一次终态、零工具 |
+| 工具后第二请求 | [backend_apply_patch_test.go](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/model/provider/openairesponses/backend_apply_patch_test.go) 的 `TestOAuthMixedToolResultReplay` | 调用归属、签名、工具计数、两次请求 |
+| 断流重置 | [api/stream_retry_e2e_test.go](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/api/stream_retry_e2e_test.go) | 尝试边界、reset 与最终正文 |
+| 关轮引导 | [api/questions_bridge_test.go](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/api/questions_bridge_test.go) 的 `TestQuestionReservationLosesToQueuedSteer` | 入队、关轮或预留的先后和下一次输入 |
+| 恢复 | [api/questions_restart_test.go](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/api/questions_restart_test.go) | 提问、答复、断点位置、工具副作用计数 |
+| 压缩 | [adkbridge/compaction_test.go](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/model/adkbridge/compaction_test.go) 的 CacheSafeFork 和 Worker 场景 | 前缀、主子身份关系、提交后回放 |
 
 这些是素材，不是已存在的共享轨迹。[现有队列夹具](../../../../testdata/session-runs/v1)只复用快照与游标语义，不改写。在对应 `daemon/internal/...` 包的 `_test.go` 里导出显式字段，外部 Python 不导入 Go internal。不要把 `json:"-"` 隐藏的回放归属或续答状态误判为不存在。采集时对敏感内容只输出合成别名和存在性。
 
 ## [P05A 编排衔接](05a-orchestration.md) · T02–T04 · 扩展基线格式
 
-为 `manifest` 增加 `oracle=go|spec` 与观察层。原六个种子之外，另从 [异步任务管理](../../../../daemon/internal/asynctask/manager.go) 和 [投递确认](../../../../daemon/internal/asynctask/delivery.go) 提取同域并发、任务归属、取消、完成与下一次投递的事件序列。补一个受控主轮结束后后台完成的测试，记录更新卡片、模型调用计数仍不变。旧 Go 不具备的父等待恢复不能导出伪基线。
+为 `manifest` 增加 `oracle=go|spec` 与观察层。原六个种子之外，另从 [异步任务管理](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/asynctask/manager.go) 和 [投递确认](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/asynctask/delivery.go) 提取同域并发、任务归属、取消、完成与下一次投递的事件序列。补一个受控主轮结束后后台完成的测试，记录更新卡片、模型调用计数仍不变。旧 Go 不具备的父等待恢复不能导出伪基线。
 
 `compare` 要有冻结 Go 输出，`check` 要有评审过的不变量、反例和实际轨迹；禁止缺少 Go 输出时自动转 `spec`。在工具自测中故意混用入口或漏掉反例应失败。记录等待代次、操作身份、可观察偏序和副作用，但不录制私人会话。
 

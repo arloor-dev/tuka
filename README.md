@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>面向本地代码仓库、个人电脑自动化与股票行情 / 移动随身协作的多端 AI Agent Monorepo</strong><br>
-  Rust tuka-harness 执行内核 · Go 守护进程 · Rust + GPUI 原生桌面端 · Kotlin Compose Android 端 · Rust Android BFF
+  Rust tuka-harness 执行内核 · Rust tukad 守护进程 · Rust + GPUI 原生桌面端 · Kotlin Compose Android 端 · Rust Android BFF
 </p>
 
 <p align="center">
@@ -56,7 +56,7 @@
 - **子代理侧滑抽屉与截图预览**：点击 `browser_agent` / `computer_agent` 任务项即可展开右侧详情抽屉（支持右滑手势关闭），实时追踪子代理步骤并全屏浏览操作截图。
 - **自选行情与无感应用更新**：底部四栏导航（人气榜、实时行情、AI 助手、设置）；实时行情内置在客户端直连东方财富/腾讯/新浪公开接口，不经过后端，自选股支持拖拽排序；配套 Rust Axum 实现的 `android-bff` 提供登录鉴权（30 天滑动续期）、自选同步、人气榜以及基于 GitHub Releases 的应用内 APK 自动检查与覆盖安装。
 
-### 3. 多模型引擎与规则/技能体系（`daemon/`）
+### 3. 多模型引擎与规则/技能体系（`crates/`）
 - **编码子代理**：明确要求使用 `coding_agent` 或用 `/coding` 发起时，可将编码工作交给独立子会话。启用后台任务后默认并行执行；多个任务共享工作区文件，分工时应避免同时修改同一文件。
 - **多模型提供商**：支持 **DeepSeek**（文字与图片统一使用 `deepseek-flash`）、**[OpenCode Go](docs/local-development.md#opencode-go)**（默认 `deepseek-v4.1-flash`）、**OpenAI（Responses API）**、**Grok（xAI）** 与 **Google Gemini（Vertex AI / Google AI Studio）**。也可同时保存多套[三方 Responses API 连接](docs/local-development.md#三方-responses-api)，按连接独立选择模型与思考强度，和 DeepSeek、OpenCode Go 共用可排序的联网搜索来源。内置瞬态故障与限流自动指数退避重试、上下文自动压缩、联网搜索及新建任务级模型切换。
 - **工作区规则快照**：首轮加载用户级和项目祖先目录的指导文件与本地 Skill 元数据。后续运行复用快照，检测到绑定目录或上下文压缩标记变化时才重新扫描。修改规则后，可新建会话或让 Agent 按需读取文件。
@@ -229,9 +229,11 @@ flowchart LR
 
 完整环境依赖与多端联调说明见 [docs/local-development.md](docs/local-development.md)。
 
-### 1. 桌面端与本地守护进程（`desktop/` + `daemon/`）
+### 1. 桌面端与本地守护进程（`desktop/` + `crates/tukad-rs/`）
 
 #### 开发模式运行
+
+源码默认编译 Rust `tukad`。迁移期间联调请使用独立 `TUKA_DATA_DIR` 和 `TUKA_WORKSPACE_DIR`。参见[客户端验证和迁移差距](crates/tuka-harness/docs/DAEMON-GAPS.md)。
 
 ```bash
 # macOS / Linux
@@ -382,7 +384,7 @@ Windows 下将 `command` 替换为本机 `tukad.exe` 的绝对路径，或运行
 本仓库为不使用 Git Submodule 的统一 Monorepo：
 
 - [`crates/tuka-harness/`](crates/tuka-harness/) 提供 Rust 执行内核，管理模型循环、提交确认、工具批次和恢复决策
-- `daemon/` 提供 Go 守护进程（`tukad`，支持桌面端本地 Sidecar 与无头运行模式，含会话调度、模型适配、工具与子代理、长期记忆、渠道与定时任务）
+- [`crates/tukad-rs/`](crates/tukad-rs/) 提供 Rust 守护进程（`tukad`，支持桌面端本地 Sidecar 与无头运行模式，含会话调度、模型适配、工具与子代理、长期记忆、渠道与定时任务）
 - `relay/`：可选的 Go 公网中继（`tuka-relay`，转发客户端与目标引擎之间的加密流量）
 - `desktop/`：Rust GPUI + `gpui-component` 跨平台原生桌面应用（`tuka`）
 - `android/`：Kotlin + Jetpack Compose 原生 Android 客户端（`tuka-android`）
@@ -398,21 +400,17 @@ Windows 下将 `command` 替换为本机 `tukad.exe` 的绝对路径，或运行
 
 ## 验证与测试
 
-新安装的桌面端默认加密会话库。已有数据库可从工作区设置启用加密，换机前请单独导出恢复密钥。详见[数据库加密、恢复和 CGO 构建](docs/database-encryption.md)。
+新安装的桌面端默认加密会话库。已有数据库可从工作区设置启用加密，换机前请单独导出恢复密钥。详见[数据库加密、恢复和原生构建](docs/database-encryption.md)。
 
 ```bash
-# 1. Rust 内核及 Go 守护进程单元测试（macOS 如遇 /var 符号链接差异可加 TMPDIR=/private/tmp）
-cargo test --manifest-path crates/tuka-harness/Cargo.toml --locked --workspace
-python3 scripts/build-tukad.py test
-cd daemon
-go -C adkcontextcompact test -gcflags="all=-N -l" ./...
+# 1. Rust 内核和守护进程
+cargo test --manifest-path crates/tuka-harness/Cargo.toml --locked -p tuka-harness
+python3 scripts/build-tukad.py test -- -p tukad-rs --test http
 
-# 2. 操控与隔离回归测试
-go test -race -gcflags="all=-N -l" ./internal/subagentrun ./internal/controlrun ./internal/browseragent ./internal/computeragent ./internal/api ./internal/harness
-node --test internal/browseragent/tests/control.test.cjs
+# 2. 浏览器扩展测试
+node --test crates/tuka-tools/tests/control.test.cjs
 
 # 3. 桌面端原生测试使用隔离的测试机
-cd ..
 python3 scripts/test-desktop.py regression --suite unit
 
 # 4. Rust Android BFF 单元测试（内置 SQLX_OFFLINE=true；如设置了 HTTP_PROXY 请先清空以避免拦截本地 TLS 测试）

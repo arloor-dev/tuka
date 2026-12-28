@@ -4,7 +4,7 @@
 
 ## 前置与设计
 
-依赖 [P03](03-engine-runner.md)。核查 [desktopTurn.events / closeSteering](../../../../daemon/internal/api/turn_loop.go)、[问答锚点](../../../../daemon/internal/hitl/checkpoint.go)、[恢复调度](../../../../daemon/internal/api/question_resume.go)、[续答流程](../../../../daemon/adkcontextcompact/continuation/flow.go)和[恢复说明](../../../../docs/hitl-question-recovery.md)。
+依赖 [P03](03-engine-runner.md)。核查 [desktopTurn.events / closeSteering](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/api/turn_loop.go)、[问答锚点](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/hitl/checkpoint.go)、[恢复调度](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/api/question_resume.go)、[续答流程](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/adkcontextcompact/continuation/flow.go)和[恢复说明](../../../../docs/hitl-question-recovery.md)。
 
 `src/control/` 把用户待发留给宿主，区分 `Steer`、`Answer`、内部 `Continue` 和停止。用同一仲裁点关闭引导并预留提问：已接受引导获胜，否则先关闭再发布问题。问题未安全落盘不能对外可答，提前答案可记账但不越过同批工具屏障。`src/checkpoint.rs` 保存版本、运行/问题/原调用、确认输入和结果证据，不以正文搜索位置。
 

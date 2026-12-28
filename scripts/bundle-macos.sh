@@ -301,16 +301,15 @@ PATH="${PATH:+$PATH:}$TOOLS_DIR/bin" cargo install ripgrep --version 15.1.0 --lo
 echo "[2/6] Preparing bundled agent-browser v$AGENT_BROWSER_VERSION..."
 ensure_bundled_agent_browser "$TOOLS_DIR/bin/agent-browser"
 
-echo "[3/6] Building release tukad (Go ADK v2 daemon)..."
-# Go 1.27+ requires Ventura even when go.mod specifies Go 1.26.
-TUKAD_TOOLCHAIN="go$(awk '$1 == "go" {print $2; exit}' "$ROOT_DIR/daemon/go.mod")"
-GOTOOLCHAIN="$TUKAD_TOOLCHAIN" python3 "$ROOT_DIR/scripts/build-tukad.py" build --output "$ROOT_DIR/daemon/tukad"
+echo "[3/6] Building release tukad (Rust Agent Runtime)..."
+python3 "$ROOT_DIR/scripts/build-tukad.py" build --output "$TOOLS_DIR/bin/tukad" \
+  --licenses "$TOOLS_DIR/database-licenses.txt"
 
 echo "[4/6] Building release mac-ctl (Swift native computer-use controller)..."
 (cd "$ROOT_DIR/computer-use/macos" && swift build -c release)
 
 echo "[5/6] Building release tuka (Rust GPUI desktop)..."
-(cd "$ROOT_DIR/desktop" && cargo build --release --bin tuka)
+(cd "$ROOT_DIR/desktop" && cargo build --locked --release --bin tuka)
 
 # Check actual Mach-O targets, including cached/prebuilt tools, before
 # replacing the bundle. mac-ctl is optional and gated at runtime.
@@ -332,7 +331,7 @@ check_minos() {
   fi
 }
 check_minos "$ROOT_DIR/desktop/target/release/tuka" "$MIN_MACOS_VERSION"
-check_minos "$ROOT_DIR/daemon/tukad" "$MIN_MACOS_VERSION"
+check_minos "$TOOLS_DIR/bin/tukad" "$MIN_MACOS_VERSION"
 check_minos "$TOOLS_DIR/bin/rg" "$MIN_MACOS_VERSION"
 check_minos "$TOOLS_DIR/bin/agent-browser" "$MIN_MACOS_VERSION"
 check_minos "$ROOT_DIR/computer-use/macos/.build/release/mac-ctl" "14.0"
@@ -342,8 +341,8 @@ rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources" "$APP_DIR/Contents/Helpers"
 
 cp "$ROOT_DIR/desktop/target/release/tuka" "$APP_DIR/Contents/MacOS/tuka"
-cp "$ROOT_DIR/daemon/tukad" "$APP_DIR/Contents/MacOS/tukad"
-cp "$ROOT_DIR/daemon/third_party/go-sqlite3/native/darwin-arm64/database-licenses.txt" "$APP_DIR/Contents/Resources/"
+cp "$TOOLS_DIR/bin/tukad" "$APP_DIR/Contents/MacOS/tukad"
+cp "$TOOLS_DIR/database-licenses.txt" "$APP_DIR/Contents/Resources/"
 cp "$TOOLS_DIR/bin/rg" "$APP_DIR/Contents/MacOS/rg"
 cp "$TOOLS_DIR/bin/agent-browser" "$APP_DIR/Contents/MacOS/agent-browser"
 cp "$ROOT_DIR/desktop/assets/tuka.icns" "$APP_DIR/Contents/Resources/tuka.icns"
@@ -424,12 +423,14 @@ for signed_path in "$APP_DIR" "$APP_DIR/Contents/MacOS/tukad" "$APP_DIR/Contents
   fi
 done
 
-(cd "$ROOT_DIR/daemon" && GOTOOLCHAIN="$TUKAD_TOOLCHAIN" PATH="$APP_DIR/Contents/MacOS:$PATH" TUKA_REQUIRE_BUNDLED_AGENT_BROWSER=1 python3 "$ROOT_DIR/scripts/build-tukad.py" test -- ./internal/browseragent -run '^TestManagerUsesBundledAgentBrowserWithoutPATH$' -count=1)
+python3 "$ROOT_DIR/scripts/build-tukad.py" verify --output "$APP_DIR/Contents/MacOS/tukad"
 env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin "$APP_DIR/Contents/MacOS/rg" --version
 env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin "$APP_DIR/Contents/MacOS/agent-browser" --version
 env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin "$APP_DIR/Contents/Helpers/mac-ctl" --help >/dev/null
 touch "$APP_DIR"
-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_DIR" >/dev/null 2>&1 || true
+if [ "${TUKA_SKIP_LSREGISTER:-0}" != "1" ]; then
+  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_DIR" >/dev/null 2>&1 || true
+fi
 
 echo "Done! Bundle created at: $APP_DIR"
 

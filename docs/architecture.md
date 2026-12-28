@@ -6,12 +6,12 @@
 
 ### 执行内核
 
-当前源码构建的 `tukad` 通过 CGO 静态链接 [tuka-harness](../crates/tuka-harness/)。一个进程只运行一套执行循环。桌面托管与无头模式共用入口，HTTP、SSE、认证、磁盘目录与会话格式不变。
+源码默认构建单一 Rust [tukad](../crates/tukad-rs/src/main.rs)。Desktop 和无头部署共享 HTTP、SSE、认证、存储、执行和取消路径。第一阶段混合宿主仅作历史对照，产品差距和迁移证据见[清单](../crates/tuka-harness/docs/DAEMON-GAPS.md)。应用回退使用 Git 历史或历史发布产物。独立 `relay/` 仍用 Go，Rust 侧的[隧道客户端](../crates/tukad-rs/src/tunnel.rs)随 `tukad` 构建。
 
-1. [Tuka Runner](../daemon/adkcontextcompact/runner/runner.go)取得原会话，校验用户输入、确认锚点与回调结果，向 SessionService 写入事件。
-2. [Rust Engine](../crates/tuka-harness/src/engine.rs)按执行段决定生成、工具批次、等待和结束。只有完整模型事件写入成功并返回确认，才允许派发工具。工具按原调用顺序记账，结果提交后才能继续生成。预览、失败重试和断开不能冒充写入成功。
-3. [Go 驱动](../daemon/adkcontextcompact/continuation/)依照这些决定组装请求、调用原有 Provider 与工具、处理取消并返回回执。Rust 还负责历史调用与回执的位置修复、缓存身份、预算边界、压缩窗口的复核和问答恢复判定。媒体、签名和工具内容由宿主保留。
-4. ADK Go v2.11.0 提供会话和事件类型、请求投影、上下文、回调及工具兼容接口。`daemon/adkcontextcompact` 沿用原模块路径访问锁定的 SDK 内部实现，未链接上游 Runner。升级 SDK 时须重新检查请求处理器清单与顺序，并重跑[差分和回退验证](../crates/tuka-harness/docs/STATUS.md)。
+1. [宿主](../crates/tukad-rs/src/worker.rs)从持久队列取得输入，按会话绑定模型、权限和工具执行环境。[Agent](../crates/tuka-agent/src/main_agent.rs)组装主代理和子代理。
+2. [Rust Engine](../crates/tuka-harness/src/engine.rs)按执行段决定生成、工具批次、等待和结束。完整模型事件写入成功并返回确认后才派发工具。工具按调用顺序记账，结果提交后再生成。预览和失败重试不算提交。
+3. [Runtime](../crates/tuka-runtime/src/agent.rs)负责历史投影、请求构造、Hook、重试、工具回执和恢复。[Provider](../crates/tuka-provider/)负责协议编码和流式响应，[工具](../crates/tuka-tools/)负责声明与执行授权。
+4. [Storage](../crates/tuka-store/src/desktop.rs)直接打开 SQLite 或 SQLCipher 4，维护原有会话、队列、任务和应用数据。桌面启动通过 stdin 获取令牌和密钥，主进程退出时关闭 stdin。跨端消费同一目标的事件流。
 
 ### 实例连接
 
@@ -34,9 +34,9 @@ flowchart LR
 
 - **本机**：[桌面端](../desktop/src/sidecar.rs)托管引擎进程，连接本机管理入口。远端窗口只持有连接，不管理目标进程的生命周期。
 - **直连与 SSH**：客户端访问目标的远程监听。桌面端还可通过 [SSH 本地端口转发](../desktop/src/ssh_tunnel.rs)抵达同一监听，即使它只绑定目标回环地址。SSH 不替代实例认证。
-- **公网中继 V2**：目标 [tukad](../daemon/internal/tunnel/tunnel.go) 主动连接 [Relay](../relay/README.md)，无需开启远程 TCP 监听。客户端校验配对指纹，内层 TLS 1.3 在目标引擎终止。Relay 能看到连接元数据，但不解密业务请求，也不决定设备的实例权限。
+- **公网中继 V2**：目标 [tukad](../crates/tukad-rs/src/tunnel.rs) 主动连接 [Relay](../relay/README.md)，无需开启远程 TCP 监听。客户端校验配对指纹，内层 TLS 1.3 在目标引擎终止。Relay 能看到连接元数据，但不解密业务请求，也不决定设备的实例权限。
 
-[远程入口管理器](../daemon/internal/harness/remote_listener.go)把监听和隧道接到同一个 `RemoteHandler()`。独立运行的 `tukad` 不一定具备桌面版的全部入口；客户端应读取目标的 `GET /api/chat/capabilities`，区分服务能力 `features` 与当前身份的 `permissions`。
+[远程入口管理器](../crates/tukad-rs/src/remote.rs)把监听和隧道接到同一个 `RemoteHandler()`。独立运行的 `tukad` 不一定具备桌面版的全部入口；客户端应读取目标的 `GET /api/chat/capabilities`，区分服务能力 `features` 与当前身份的 `permissions`。
 
 ### Sidecar 安全握手与单实例保护
 
@@ -63,11 +63,11 @@ flowchart LR
 
 `POST /api/chat/instance/restart` 校验 `expectedBootId`，拒绝并发写、运行中会话及独立自动化任务。冻结后先返回 202，再由目标引擎退出、目标桌面的看门狗恢复。请求方只探测、不重放 POST；必须核对原 `instanceId`、新的 `bootId` 以及配置和模型可读性。`TUKA_MANAGED_RESTART_V1` 是父进程协议标记，不是访问凭证。
 
-[远程终端](../daemon/internal/api/terminals.go)走独立的 `/api/chat/terminals` 接口，要求管理权限且目标允许终端（`permissions.useTerminal`）。交互式 PTY 的输入不进入对话队列，也不是 Agent 的 `shell` 工具调用。
+[远程终端](../crates/tukad-rs/src/api/terminals.rs)走独立的 `/api/chat/terminals` 接口，要求管理权限且目标允许终端（`permissions.useTerminal`）。交互式 PTY 的输入不进入对话队列，也不是 Agent 的 `shell` 工具调用。
 
 ### 会话运行与恢复
 
-从 0.1.50 起，`tukad` 默认启用 `sessionRunsV1`。[启动代码](../daemon/internal/harness/bootstrap.go)取得数据库的 `.runner.lock` 后恢复队列，再开放入口。同一实例按 `(app, user, sessionId)` 串行处理普通输入，不同会话独立调度。侧聊从主聊分叉，有自己的历史和队列，不继承主聊的执行权。
+从 0.1.50 起，`tukad` 默认启用 `sessionRunsV1`。[启动代码](../crates/tukad-rs/src/main.rs)取得数据库的 `.runner.lock` 后恢复队列，再开放入口。同一实例按 `(app, user, sessionId)` 串行处理普通输入，不同会话独立调度。侧聊从主聊分叉，有自己的历史和队列，不继承主聊的执行权。
 
 | 入口 | 如何执行 | 结果回到哪里 |
 | --- | --- | --- |
@@ -75,13 +75,13 @@ flowchart LR
 | 飞书 WebSocket、微信 iLink 长轮询 | 渠道在进程内提交，调度器领取后交回原渠道执行；无头模式不加载微信 | 按原聊天及线程或联系人投递，跨端答题不会更换目标 |
 | 定时任务 | 每次触发绑定独立会话，由调度执行器处理 | 结果保存在该会话，按绑定状态推送到渠道 |
 
-[`sessionrun`](../daemon/internal/sessionrun/) 管理持久待发、领取、版本与回执；[`api`](../daemon/internal/api/session_runs.go) 调度执行器；[`runtime`](../daemon/internal/runtime/services.go) 负责会话写入互斥。一次业务运行可跨多次 Runner 调用。实时引导更新当前轮，`ask_user` 由问题恢复逻辑接续，模型内部续答不会领取下一条普通消息。
+[`sessionrun`](../crates/tuka-store/src/queue/) 管理持久待发、领取、版本与回执；[`api`](../crates/tukad-rs/src/api.rs) 调度执行器；[`runtime`](../crates/tuka-store/src/lib.rs) 负责会话写入互斥。一次业务运行可跨多次 Runner 调用。实时引导更新当前轮，`ask_user` 由问题恢复逻辑接续，模型内部续答不会领取下一条普通消息。
 
 详见[一次提交的时序、断线与重启恢复](session-run-controller.md#一次普通提交)、[持久化提问](hitl-question-recovery.md)和[渠道与定时任务](feishu-and-schedules.md)。
 
 ### 工具与子代理
 
-[运行时](../daemon/internal/harness/runtime_builder.go)为三种子代理配置独立的 Tuka Runner、子会话和模型缓存身份。**子会话隔离的是模型上下文，不是进程或文件系统。** 主代理和子代理都在 `tukad` 进程内运行；`agent-browser`、`win-ctl` 和 `mac-ctl` 是目标机器上的外部程序。
+[运行时](../crates/tuka-agent/src/main_agent.rs)为三种子代理配置独立的 Tuka Runner、子会话和模型缓存身份。**子会话隔离的是模型上下文，不是进程或文件系统。** 主代理和子代理都在 `tukad` 进程内运行；`agent-browser`、`win-ctl` 和 `mac-ctl` 是目标机器上的外部程序。
 
 ```mermaid
 flowchart LR
@@ -100,8 +100,8 @@ flowchart LR
 | 机制 | 决定什么 | 边界 |
 | --- | --- | --- |
 | [会话队列](session-run-controller.md) | 下一条用户输入何时开始 | 只管本会话；子代理不是侧聊，也不占下一条消息的位置 |
-| [后台任务](async-tasks.md) | 主 Agent 是否等待工具返回 | 启用 `asyncTasksV1` 时，[编码子代理](../daemon/internal/codingagent/README.md)默认后台运行；Shell、浏览器和电脑操控默认同步。后台完成不会自行唤醒空闲会话 |
-| [设备控制权](../daemon/internal/controlrun/registry.go) | 哪个任务可以操控目标设备 | 电脑操控之间串行；支持并行的 Browser Bridge 可让不同标签页组并行。编码任务不受该锁保护，并行修改同一文件可能冲突 |
+| [后台任务](async-tasks.md) | 主 Agent 是否等待工具返回 | 启用 `asyncTasksV1` 时，[编码子代理](../crates/tuka-agent/src/tasks.rs)默认后台运行；Shell、浏览器和电脑操控默认同步。后台完成不会自行唤醒空闲会话 |
+| [设备控制权](../crates/tuka-tools/src/control/registry.rs) | 哪个任务可以操控目标设备 | 电脑操控之间串行；支持并行的 Browser Bridge 可让不同标签页组并行。编码任务不受该锁保护，并行修改同一文件可能冲突 |
 
 [外部 Agent](../README.md#外部-agent-复用) 可经本机 CLI 或电脑操控 MCP 调用独立自动化任务，复用设备控制权管理，不向用户会话排队。浏览器的本地 CDP Relay 用于连接扩展，与跨机器的 `tuka-relay` 无关。详见[自动化指南](automation.md)。
 
@@ -111,7 +111,7 @@ flowchart LR
 
 ## 2. 多模型引擎与弹性上下文
 
-Tuka 在 [harness/models.go](../daemon/internal/harness/models.go) 中构建统一模型栈。新增厂商、排查工具续接或核对签名字段时，参阅[多厂商回放指南与接入规范](model-provider-replay.md)。
+Tuka 在 [模型连接](../crates/tukad-rs/src/connections.rs) 中构建统一模型栈。新增厂商、排查工具续接或核对签名字段时，参阅[多厂商回放指南与接入规范](model-provider-replay.md)。
 
 ### 模型连接与路由
 
@@ -135,13 +135,13 @@ Tuka 在 [harness/models.go](../daemon/internal/harness/models.go) 中构建统�
 
 ### 记忆、重试与上下文压缩
 
-- **长期记忆**由 `memory.enabled` 控制，默认关闭。启用后，[记忆服务](../daemon/internal/usermemory/service.go)独立于模型提供商运行。助手可在会话内主动调用 `memory_write` 和 `memory_delete`，用户可通过各端界面手动管理笔记。会话结束后不再触发模型调用来生成记忆。[记忆插件](../daemon/internal/usermemory/plugin.go)只在符合条件的会话首轮和压缩后的下一轮追加快照。编辑笔记不会改写历史快照、系统指令或工具声明。
+- **长期记忆**由 `memory.enabled` 控制，默认关闭。启用后，[记忆服务](../crates/tuka-agent/src/memory.rs)独立于模型提供商运行。助手可在会话内主动调用 `memory_write` 和 `memory_delete`，用户可通过各端界面手动管理笔记。会话结束后不再触发模型调用来生成记忆。[记忆插件](../crates/tuka-agent/src/memory.rs)只在符合条件的会话首轮和压缩后的下一轮追加快照。编辑笔记不会改写历史快照、系统指令或工具声明。
 - **执行预算**：`tukad` 启动时将未设置或为空的 `ADK_MAX_LLM_CALLS` 设为 `-1`，主对话（含飞书、微信和定时任务）与 Browser、Computer、Coding 子代理默认不限模型调用次数。如需限制，可在启动前设置正整数，每次 invocation 由执行内核独立计数。子代理不设置整轮执行期限，仍响应调用方取消、控制权接管和单次请求或工具的超时。
 - **单次输出**：主对话和标题保留各自的输出预算。子代理、压缩摘要和独立模型联网搜索不指定最大输出 Token，由服务商决定；不改变输入预算检查。
 - **弹性重试与退避**：普通瞬态故障最多尝试 3 次（含首次，1s–4s 退避）；遇到可重试的限流错误时最多尝试 6 次（含首次，2s–30s 退避）。
 - **本地上下文压缩（Compaction）**统一使用同上下文全量压缩（Cache-Safe Fork）。默认触发阈值为输入预算的 95%（`0 < context.triggerRatio <= 0.95`）。
   - **工作区快照**：前台压缩发生在 `BeforeModel` 之后。摘要分支仍使用压缩前的前缀；压缩成功后，主对话在重新估算预算、发送首个续写请求前刷新并持久化工作区规则和技能目录。后续工具调用和下一轮沿用同一快照，避免下一轮才读入文件变化而再次打穿缓存。手动和闲时压缩仍由下一次 `BeforeRun` 刷新，压缩失败或摘要被丢弃不触发刷新。
-  - 模型适配器沿用 ADK v2.10 起的续写约定。`Bridge.prepare` 只在规范化后的有效尾项为 model 时，在请求副本末尾追加一次官方 user 续写，不落库、不进入压缩前缀比较。若下一次调用带工具结果，两次请求可共享到摘要末尾；实际缓存命中量由提供商决定。`adkcontextcompact` 仍是独立的版本锁定模块，保留组装后预算检查和零尾部保留。
+  - 模型适配器沿用 ADK v2.10 起的续写约定。`Bridge.prepare` 只在规范化后的有效尾项为 model 时，在请求副本末尾追加一次官方 user 续写，不落库、不进入压缩前缀比较。若下一次调用带工具结果，两次请求可共享到摘要末尾；实际缓存命中量由提供商决定。[压缩实现](../crates/tuka-runtime/src/agent/summary.rs)保留组装后预算检查。
   - 前台压缩复用 `SystemInstruction`、`Tools`、`HostedTools` 和 `PromptCacheKey`。同分支、同隔离域时复用完整 `original.Contents`，末尾追加压缩指令并禁用函数调用。子代理通过自身的 Session 和 Agent 身份保持缓存键稳定。所有入口均全量重写可压缩历史，前台仍保护当前轮首条用户消息 `liveHead`。详见[上下文压缩机制与配置](context-compaction.md)。
   - **会话模型额度**：HTTP/SSE 对话和空闲压缩按会话选中的模型查目录。独立输入额度和共享上下文窗口均已知时取较小值，不再减去最大输出预算（ChatGPT OAuth 不发送 `max_output_tokens`）。显式配置的 `maxInputTokens` 仍是上限；同连接刷新失败保留上次成功的额度；缺少数据时仅对已核实的官方端点和精确模型 ID 使用内置规格，再回退到用户配置或 Provider 默认输入预算。设置页与运行时仅复用相同连接的目录，草稿结果不缓存。切到较小窗口时先用已组装的首个请求检查能否放下；预计超限时提示切回刚才的模型，不先压缩历史、不保存切换。ADK 首条用户事件仅在当前调用中预览，检查通过后与会话选模一起落库；拒绝时 SSE 返回 `model_switch_context_exceeded`，桌面端恢复输入和附件，不自动重发。
   - 摘要请求跟随被压缩的实际模型。前台压缩失败或摘要被丢弃后，同一代理、分支和隔离域在本次 invocation 中不再发起压缩；请求层重试不变。飞书、定时任务在调用前绑定默认模型预算。
@@ -153,12 +153,12 @@ Tuka 在 [harness/models.go](../daemon/internal/harness/models.go) 中构建统�
 ### 提示词与缓存
 
 - **OpenAI Prompt Cache 与 Sign in with ChatGPT（SIWC）路由约定**：
-  - **系统提示词位置（GPT-6.2 差异）**：GPT-6.1 及以前版本将 Responses API 顶层 `instructions` 拼在前缀，可正常参与 Prompt Cache；但从 **GPT-6.2（如 `gpt-6.2-sol`）** 起，顶层 `instructions` 被服务端追加到 `input` 尾部且**永远不进缓存**，每轮均按全价未缓存输入计费。因此 `OpenAIOAuthProfile`（`daemon/internal/model/provider/openairesponses/backend.go`）统一将所有 `system` 消息（含开头与轮中）映射为 `input` 中的 `role: "developer"` 消息，不再抽到顶层 `instructions`。
+  - **系统提示词位置（GPT-6.2 差异）**：GPT-6.1 及以前版本将 Responses API 顶层 `instructions` 拼在前缀，可正常参与 Prompt Cache；但从 **GPT-6.2（如 `gpt-6.2-sol`）** 起，顶层 `instructions` 被服务端追加到 `input` 尾部且**永远不进缓存**，每轮均按全价未缓存输入计费。因此 `OpenAIOAuthProfile`（`crates/tuka-provider/src/responses/mod.rs`）统一将所有 `system` 消息（含开头与轮中）映射为 `input` 中的 `role: "developer"` 消息，不再抽到顶层 `instructions`。
   - **缓存路由粘性（`prompt_cache_key` vs `session_id` 请求头）**：标准 OpenAI API Key 通道通过请求体 `prompt_cache_key` 做缓存亲和路由与隔离统计；而 Sign in with ChatGPT（`chatgpt.tokens.use.direct`）虽然同样请求 `https://api.openai.com/v1/responses`，底层实际经 Codex 后端调度（响应头返回 `x-codex-*`），其节点亲和路由依赖 **HTTP 请求头 `session_id`**。若仅传请求体 `prompt_cache_key` 而不带 `session_id` 头，多轮请求会被打散到不同推理节点导致缓存命中率退化（实测对照组 0% vs 带 `session_id` + `developer` 达 97%+）。因此 `OpenAIOAuthProfile` 会将稳定的 `PromptCacheKey` 同步写入 `session_id` HTTP 请求头（DeepSeek / Grok 不发送该头）。
   - `adkbridge` 对相同缓存键、模型和工具范围的相邻请求做**缓存停滞检测**。若相邻调用间隔均不超过 2 分钟，输入持续增长、连续至少三次命中同一非零 token 数，且上轮输入比命中数多至少 4096 token，会记录一次 `cache_read_stalled`。压缩、系统指令或历史前缀变化会重置检测。上轮末条消息是否原样保留单独记录，临时尾注本身不会触发告警。该诊断只保留指纹和计数，不能据此判断服务端的具体缓存策略。
   - **Prompt Cache 诊断开关**：可通过环境变量 `OPENAI_PROMPT_CACHE_DIAGNOSTICS=true` 开启自动对比诊断；`openairesponses.Backend` 会按 `PromptCacheKey` 追踪上一轮 `response_id`，并在后续请求中仅发送 `prompt_cache_options.comparison_response_id`（刻意省略 `mode`/`ttl`，因 `gpt-6.2-sol` 会以 HTTP 400 拒绝这两个字段）。服务端返回的 `prompt_cache_diagnostics` 会输出结构化日志（`cache_miss` 打 `Warn`）并持久化到事件 `custom_metadata["tuka.prompt_cache.diagnostics"]`。注：SIWC 路径强制 `store=false`，服务端当前返回 `unavailable`；标准 API Key 且 `store=true` 时可返回具体的 `cache_hit` / `cache_miss` 及 `reason`。
 - **系统提示词设计原则（面向现代推理 / 编码模型）**：
-  - **留边界、砍微操（Less is More）**：现代 GPT（GPT-5+/Codex）与 Gemini 推理模型会高度字面化地遵循指令。主系统提示词（`daemon/internal/agentapp/agent.go`）只写清不可违背的**硬红线**（安全、权限边界、事实性、停止条件）与高层次目标，不编写过程级微操（如“修改前核对 git 状态”、“每步如何切片读文件”），避免字面严格遵循叠加自回归惯性诱发机械重复调用（历史上曾因“修改前核对 git 状态”在并行改动场景下触发上百次重复 `git status --short` 前缀）。
+  - **留边界、砍微操（Less is More）**：现代 GPT（GPT-5+/Codex）与 Gemini 推理模型会高度字面化地遵循指令。主系统提示词（`crates/tuka-agent/assets/`）只写清不可违背的**硬红线**（安全、权限边界、事实性、停止条件）与高层次目标，不编写过程级微操（如“修改前核对 git 状态”、“每步如何切片读文件”），避免字面严格遵循叠加自回归惯性诱发机械重复调用（历史上曾因“修改前核对 git 状态”在并行改动场景下触发上百次重复 `git status --short` 前缀）。
   - **优先做减法而非“补丁叠补丁”**：排查 Agent 异常行为时，优先删减冲突或过细的旧规则、审视工具描述与思考强度配置，而非针对个案继续堆叠反面禁令，防止过度提示（over-prompting）稀释注意力或制造新的死板行为。
   - **压缩提示词**按主代理和子代理分别使用六节模板。仅本次响应生成交接摘要，避免将压缩请求误记为用户暂停任务，并为检查点添加续跑提示。
 
@@ -166,13 +166,13 @@ Tuka 在 [harness/models.go](../daemon/internal/harness/models.go) 中构建统�
 
 可通过环境变量或 `config.json` 的 `telemetry` 字段开启 OpenTelemetry / APMPlus OTLP 上报，记录 LLM Span 与 Token 指标。
 
-遥测的 `tuka.turn` 汇总一整轮输入、输出、用量与错误；同轮实时引导可触发多次 `Runner.Run`，每次由 Tuka Runner 与驱动复用 SDK 遥测接口创建独立的 `invocation → invoke_agent → generate_content / execute_tool`。ADK 原生推理指标和 Tuka 上报系列不叠加。`OBSERVABILITY_OPENTELEMETRY_TRACE_CONTENT=false` 时 OTLP 导出仅保留统计与必要标识，即使 ADK 的 `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` 打开，也不导出正文、工具参数、异常事件和状态描述。
+[遥测](../crates/tukad-rs/src/telemetry.rs)由 Rust 服务管理。关闭内容采集时使用 `OBSERVABILITY_OPENTELEMETRY_TRACE_CONTENT=false`。
 
 ### 临时视觉输入与截图复核
 
-浏览器和电脑子代理主动截图或裁剪后，下一次推理可直接查看。子代理可在最终汇报末行写 `<selected_screenshots>["shot-1.png","crop-2.png"]</selected_screenshots>`，按优先级选择最多两张本次任务的截图。Go 按本次截图清单匹配文件名、相对路径或绝对路径，移除有效尾行，并在主代理首次接收结果时临时附图，覆盖同步返回、`await_task` 和后台通知。普通正文引用和截图列表不会触发传图。主代理仍可按路径复核其他截图，推荐和交付截图的数量不受查看额度限制。
+浏览器和电脑子代理主动截图或裁剪后，下一次推理可直接查看。子代理可在最终汇报末行写 `<selected_screenshots>["shot-1.png","crop-2.png"]</selected_screenshots>`，按优先级选择最多两张本次任务的截图。服务按本次截图清单匹配文件名、相对路径或绝对路径，移除有效尾行，并在主代理首次接收结果时临时附图，覆盖同步返回、`await_task` 和后台通知。普通正文引用和截图列表不会触发传图。主代理仍可按路径复核其他截图，推荐和交付截图的数量不受查看额度限制。
 
-`inspect_image` 读取工作区图片、Run 截图、本地媒体 URI 或公网图片，返回 `queued` 元数据而非视觉结论，不调用独立模型。图片来源统一使用 `source`，由 Go 自动识别。单图可用 `{"source":"shot.png"}`，对比可用 `{"images":[{"source":"before.png","label":"修改前"},{"source":"after.png","label":"修改后"}],"question":"比较顶部留白"}`。GIF 只取首帧。调用方下一次模型请求在历史末尾附加图片和可选关注点，临时图片合计最多两张，显式查看优先于自动截图，普通用户附件不受影响。需要查看更多时可分批调用。
+`inspect_image` 读取工作区图片、Run 截图、本地媒体 URI 或公网图片，返回 `queued` 元数据而非视觉结论，不调用独立模型。图片来源统一使用 `source`，由工具自动识别。单图可用 `{"source":"shot.png"}`，对比可用 `{"images":[{"source":"before.png","label":"修改前"},{"source":"after.png","label":"修改后"}],"question":"比较顶部留白"}`。GIF 只取首帧。调用方下一次模型请求在历史末尾附加图片和可选关注点，临时图片合计最多两张，显式查看优先于自动截图，普通用户附件不受影响。需要查看更多时可分批调用。
 
 工具和模型回调在宿主按调用方会话及 invocation 隔离。易失图片不写回会话历史，压缩保留请求尾部，后续推理不会因历史回执重新读图。不支持视觉的模型退回文字提示，不再尝试通过同一工具间接看图。
 
@@ -186,7 +186,7 @@ MCP 的 `tools/list` 会随工具定义一起返回 `inputSchema`。守护进程
 
 导入原子保存并默认禁用。启用、编辑、删除和黑名单变更均校验 revision。信任绑定命令、参数、工作目录、目标和凭据配置。管理探测使用独立短连接，聊天连接按服务代际、用户与会话隔离，空闲 10 分钟回收。每服务串行调用，同时最多发现 3 个服务。显式环境变量引用的目录不落盘，其他服务缓存脱敏后完整的描述与指导。旧版截断缓存会失效，等待下一次显式刷新或发现。服务返回失败和传输结果未知分别标记为 `tool_error` 与 `outcome_unknown`，后者不会自动重试。
 
-模型调用传入 `server`、`name` 和 `arguments_json`。最后一项是单个 JSON 对象的字符串，空参数传 `"{}"`。这样可以避免 ADK 在校验前把大整数舍入。数字绝对值达到 2^53 时拒绝调用。SDK 收到的是经过本地 Schema 校验的原始对象。搜索和调用各有 48 KiB 回包预算。结果进入模型和会话，已知凭据与常见敏感键会被遮盖，不能保证识别任意业务秘密。服务程序以本机用户权限运行，用户仍需确认具体业务操作的授权。
+模型调用传入 `server`、`name` 和 `arguments_json`。最后一项是单个 JSON 对象的字符串，空参数传 `"{}"`。这样可以避免在校验前把大整数舍入。数字绝对值达到 2^53 时拒绝调用。SDK 收到的是经过本地 Schema 校验的原始对象。搜索和调用各有 48 KiB 回包预算。结果进入模型和会话，已知凭据与常见敏感键会被遮盖，不能保证识别任意业务秘密。服务程序以本机用户权限运行，用户仍需确认具体业务操作的授权。
 
 ### 按需后台工具
 
@@ -235,31 +235,19 @@ macOS / Windows 桌面版新建会话库默认加密，既有明文库需显式�
 └── logs/                        # tukad.log 与崩溃日志
 ```
 
-> 图片与文档附件按哈希前两位分目录，[落盘路径](../daemon/internal/localmedia/store.go)为 `media/blobs/<sha256 前两位>/<sha256>`，SQLite 会话中仅引用 `tuka-media://<sha256>`，仅在发送给大模型时按需实时编码为 Base64 Data URI，避免数据库体积膨胀。
+> 图片与文档附件按哈希前两位分目录，[落盘路径](../crates/tuka-store/src/media.rs)为 `media/blobs/<sha256 前两位>/<sha256>`，SQLite 会话中仅引用 `tuka-media://<sha256>`，仅在发送给大模型时按需实时编码为 Base64 Data URI，避免数据库体积膨胀。
 
 ### 方案版本与会话可见性
 
-ADK Go 的 `artifact.Service` 由 `internal/work.ArtifactService` 实现。启动时在 `harness` 创建一次，Runner 和 API 共用同一文件根与 SQLite 索引。`tuka-plan-<UUID>.md` 由本地服务分配唯一递增版本，其他命名交原内存服务。工具上下文自动记录 `ArtifactDelta`；会话可见性依据保留事件，不依据存储层最新版本。主 Agent 不启用 `OutputArtifact` 或 `load_artifacts`，不替换最终回答、不在系统指令注入目录。卡片回放仍保留调用参数中的正文。详见[会话工作产物](work-artifacts.md)。
+[工作台](../crates/tuka-agent/src/work.rs)与 [Artifact 存储](../crates/tuka-store/src/artifacts.rs)共同维护文档正文、版本和提交状态。会话通过已提交的工具回执与版本索引读取可见内容。详见[会话工作产物](work-artifacts.md)。
 
-### SQLite 会话：单写、多读与一致性
+### SQLite 与历史数据
 
-`daemon/internal/runtime/services.go` 仍以同一份 WAL 文件和官方 ADK 表为准。启动先迁移，再验证 WAL、打开独立只读池；启动失败关闭已打开的句柄。停止 API 和后台使用方后，先关读池，再关写池。
+[存储服务](../crates/tuka-store/src/desktop.rs)沿用桌面端的 SQLite / SQLCipher 数据格式。[历史投影](../crates/tuka-store/src/desktop/bridge.rs)负责已有会话与事件的读写，[持久队列](../crates/tuka-store/src/queue.rs)记录提交、执行、回执与恢复状态。数据库密钥由桌面进程通过 stdin 传入。版本切换前应结束所有写入者，不允许两套进程同时写同一资料目录。
 
-| 入口 | 连接上限 / 空闲 | 职责 |
-| --- | --- | --- |
-| `Services.DB()` | 1 / 1 | DDL、ADK 写、导航、回滚、媒体回填、任务认领、配对替换等。开启外键。 |
-| `Services.ReadDB()` | 4 / 2 | `mode=ro`、每连接 `query_only(1)`。ADK Get/List、会话目录、项目、轻量查询及媒体元数据。 |
-
-两池均设置 5 秒 busy timeout。Get/List 的每次调用都通过 GORM 事务内的 `database.NewSessionServiceFromDB(tx)` 执行，避免把旧 Session 与新 events、app/user state 拼在一起。事务涵盖 ADK 解码，返回后不再占用连接；不能跨模型、工具、文件探测或 HTTP 发送持有事务。长读会延后 WAL 回收。`registryMu` 仅保护运行、回滚与后台提交登记，释放后才能取消、等待或访问数据库。`writeMu` 串行化 ADK Create/Delete/AppendEvent 和回滚的读取、重放、提交，不阻塞普通读取。ADK 追加失败时本地对象可能已改变，不能用原句柄重试。
-
-`database.AutoMigrate` 创建 `idx_events_app_user_session_ts_id`。只有表、键列顺序、降序、排序规则、唯一性和部分索引属性均符合预期才移除旧 `idx_events_session_lookup_v1`。只需状态的子会话和标题回退查询使用 `ExcludeEvents`，不能用这种句柄承载暂存输入。需要历史恢复、空会话判断、压缩或回滚时仍加载对应事件窗口。
-
-- 目录按用户活动时间索引分页；混合列表保留置顶排序，固定非置顶省去常量排序，固定置顶先过滤导航记录。跨用户空闲扫描使用 `idx_sessions_idle_activity_v1`。工作区绑定、会话存在性、记忆来源及回滚目标均按应用、用户、会话精确查询。媒体尺寸按 SHA 去重，每批最多 256 个，关掉 Rows 再探测、回填。
-- 生产续聊先检查尾部 64 条未闭合调用，再读最近 1 条和 State。缺少有效 provider 时额外全读以恢复旧绑定。Runner 仍完整读历史，固定的 `work.BeforeRun` 从该快照恢复文档目录，一轮仅一次，跳过本次输入。预提交、Steer、压缩后重载以及模型请求前缀规则不变。
-- 编码、浏览器和桌面操控任务在执行前[创建持久子会话](../daemon/internal/subagentrun/session.go)。子会话状态保存父会话、调用和运行标识，即使任务取消、父会话没有收到工具回执，也能定位子会话。建立关联无需在父会话中额外插入事件。
-- 回滚先验证单个目标，再预留、取消并等待清理。写锁内重新读完整历史、验证目标并解析旧 provider。按 ADK 的 `(timestamp,id)` 确定切点，按精确 ID 每批最多 256 条删除，与状态重放结果同事务提交并核对行数。提交后重新读取标准详情；不单独追加模型绑定事件。长回滚仍会阻塞其他写入。
-
-**回退**：在构建时将 API 的 `RunnerRestoresWork` 设为 `false` 恢复完整预检；需要单池时，在 `NewPersistentServices` 内改用 `newPersistentServices(ctx, databasePath, false)`，Get/List 仍保留事务。不是运行时开关。轻量查找可取消注入 `SessionLookup`；无需清库、删除索引或改写历史。
+- [会话控制器](session-run-controller.md)说明队列与执行结果的恢复边界。
+- [数据库加密与恢复](database-encryption.md)说明备份、密钥、加解密操作和各平台依赖。
+- [历史修改](../crates/tukad-rs/src/api/history.rs)与[工作产物](work-artifacts.md)保留原有会话和文件的关联。
 
 ---
 
@@ -273,7 +261,7 @@ ADK Go 的 `artifact.Service` 由 `internal/work.ArtifactService` 实现。启�
 open /Applications/Tuka.app
 ```
 
-- **内置 ripgrep（`rg`）与 `agent-browser`**：打包脚本会构建并内置 `rg`，并下载校验固定版本的原生 `agent-browser` 二进制至与 `tukad` 同目录（一并纳入持久证书签名与最小 `PATH` 验证）；文件搜索与浏览器子代理均优先使用同目录随附二进制，因此从 Finder 直接启动或在新机器安装时无需依赖 Homebrew / Node.js `PATH`。
+- **内置 ripgrep（`rg`）与 `agent-browser`**：打包脚本会构建并内置 `rg`，并下载校验固定版本的原生 `agent-browser` 二进制至与 `tukad` 同目录（一并纳入持久证书签名与最小 `PATH` 验证）；文件搜索由 Rust 在进程内执行，浏览器子代理优先使用同目录随附二进制，因此从 Finder 直接启动或在新机器安装时无需依赖 Homebrew / Node.js `PATH`。
 - **持久化本地签名证书**：
   - 默认在用户登录钥匙串中创建并复用名为 `Tuka Local Code Signing` 的证书（也可通过环境变量 `TUKA_CODESIGN_IDENTITY` 指定）。
   - 首次解析后，脚本会将证书指纹固定记录在 `~/Library/Application Support/Tuka/codesign-identity`。若后续证书或私钥缺失、或签名身份发生变化，打包会**直接失败**，不会静默生成替代证书，也不会降级为 ad-hoc 签名——从而避免重装应用后 macOS「辅助功能」「屏幕录制」等 TCC 权限反复失效。
@@ -298,7 +286,7 @@ open /Applications/Tuka.app
 
 ## 5. 两端时间线与执行过程渲染差异（刻意为之）
 
-`daemon/internal/api/projection.go` 向所有客户端下发完全一致的有序 `EventView.Parts`（按实际发生顺序保留 `thinking`、`text`、`hosted_tool_status`、`tool_call` 等片段，并在非流式完成态过滤仅含空白字符的 `text`/`thinking`）。
+[会话投影](../crates/tukad-rs/src/view.rs) 向所有客户端下发完全一致的有序 `EventView.Parts`（按实际发生顺序保留 `thinking`、`text`、`hosted_tool_status`、`tool_call` 等片段，并在非流式完成态过滤仅含空白字符的 `text`/`thinking`）。
 
 在此同一协议之上，**桌面端**与 **Android 端**采用两套**刻意区分**的时间线聚合策略，请勿在没有明确产品决策的情况下强行“统一”：
 
@@ -329,29 +317,15 @@ chmod +x scripts/dev.sh scripts/bundle-macos.sh
 
 ### 单元测试与操控回归测试
 
-新安装的桌面端默认加密会话库。已有数据库可从工作区设置启用加密，换机前请单独导出恢复密钥。详见[数据库加密、恢复和 CGO 构建](database-encryption.md)。
+新安装的桌面端默认加密会话库。已有数据库可从工作区设置启用加密，换机前请单独导出恢复密钥。详见[数据库加密、恢复和原生构建](database-encryption.md)。
 
 ```bash
-# 1. Go 守护进程全量单元测试
-python3 scripts/build-tukad.py test
-cd daemon
+# 1. 服务模块测试
+python3 scripts/build-tukad.py test -- -p tukad-rs --test http
 
-# 2. Rust 桌面端单元测试
-cd ../desktop
-cargo test --offline
-```
+# 2. 桌面端原生测试
+python3 scripts/test-desktop.py regression --suite unit
 
-> macOS 下若临时目录经过 `/var` 符号链接导致部分路径断言失败，可附带 `TMPDIR=/private/tmp` 运行 Go 测试。
-
-```bash
-# 3. 浏览器 / 桌面操控、子会话隔离与控制权回归测试（含竞态检测 + 扩展单测）
-cd daemon
-go test -race -gcflags="all=-N -l" \
-  ./internal/subagentrun \
-  ./internal/controlrun \
-  ./internal/browseragent \
-  ./internal/computeragent \
-  ./internal/api \
-  ./internal/harness
-node --test internal/browseragent/tests/control.test.cjs
+# 3. Browser Bridge 的命令与隔离
+node --test crates/tuka-tools/tests/control.test.cjs
 ```

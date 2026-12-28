@@ -4,7 +4,7 @@
 
 ## 前置与设计
 
-依赖 [P10 与 D3](10-daemon-clients.md)。按 [Bootstrap](../../../../daemon/internal/harness/bootstrap.go) 启动及逆序关闭的资源，结合 [runtimeBuilder](../../../../daemon/internal/harness/runtime_builder.go) 的重配置路径建立候选能力表。参照[渠道](../../../../docs/feishu-and-schedules.md)、[架构](../../../../docs/architecture.md)、[本地开发](../../../../docs/local-development.md)、[数据库](../../../../docs/database-encryption.md) 和 [Go 构建](../../../../scripts/build-tukad.py)、[macOS 打包](../../../../scripts/bundle-macos.sh)、[Windows 打包](../../../../scripts/bundle-windows.ps1)。
+依赖 [P10 与 D3](10-daemon-clients.md)。按 [Bootstrap](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/harness/bootstrap.go) 启动及逆序关闭的资源，结合 [runtimeBuilder](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/harness/runtime_builder.go) 的重配置路径建立候选能力表。参照[渠道](../../../../docs/feishu-and-schedules.md)、[架构](../../../../docs/architecture.md)、[本地开发](../../../../docs/local-development.md)、[数据库](../../../../docs/database-encryption.md) 和 [Go 构建](../../../../scripts/build-tukad.py)、[macOS 打包](../../../../scripts/bundle-macos.sh)、[Windows 打包](../../../../scripts/bundle-windows.ps1)。
 
 候选宿主 `channels/` 使用测试收件箱、去重键、冻结时区与可控投递回执。对发出前、发出后未收到回执、重启后三个时刻分别核对，未知状态不自动重发。配置热更新先验证新实例，失败保留旧实例；停止入站再清理流、定时器、进程、存储。假遥测端只核对字段存在及脱敏，不连外部收集服务。
 

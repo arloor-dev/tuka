@@ -4,7 +4,7 @@
 
 ## 前置与设计
 
-依赖 [P04](04-control-recovery.md)。对照 [估算](../../../../daemon/internal/model/contextusage/estimate.go)、[请求组装](../../../../daemon/internal/model/adkbridge/bridge.go)、[选窗桥](../../../../daemon/adkcontextcompact/compaction.go)、[摘要服务](../../../../daemon/internal/contextcompact) 和 [Cache-Safe Fork](../../../../docs/context-compaction.md)。
+依赖 [P04](04-control-recovery.md)。对照 [估算](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/model/contextusage/estimate.go)、[请求组装](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/model/adkbridge/bridge.go)、[选窗桥](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/adkcontextcompact/compaction.go)、[摘要服务](https://github.com/arloor-dev/tuka/tree/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/contextcompact) 和 [Cache-Safe Fork](../../../../docs/context-compaction.md)。
 
 `src/context/assemble.rs` 冻结工具和指令；`replay.rs` 投影本分支事件；`budget.rs` 计算输入上限；`cache.rs` 维护身份及前缀诊断；`compact.rs` 管理选窗、提交与刷新。顺序如下：
 

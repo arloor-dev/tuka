@@ -59,6 +59,21 @@ impl Engine {
         self.calls
     }
 
+    /// A foreground checkpoint was durably appended while preparing the
+    /// current generation. It consumes a journal revision, not a tool grant
+    /// or a generation slot. The request is still owned by the same ticket.
+    pub fn recorded_summary(&mut self, ticket: &Ticket, revision: u64, usage: Usage) -> Result<()> {
+        if ticket != &self.ticket {
+            return Err(Error::Stale);
+        }
+        if self.phase != Phase::Generating || self.revision.checked_add(1) != Some(revision) {
+            return Err(Error::Conflict);
+        }
+        self.revision = revision;
+        self.usage.add(usage);
+        Ok(())
+    }
+
     /// A preview carries no durable data. A host holding this segment's
     /// exclusive handle can check a chunk without allocating a transition.
     pub fn accepts_preview(&self, effect: u64, attempt: u32) -> bool {

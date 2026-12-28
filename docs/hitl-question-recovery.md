@@ -1,6 +1,6 @@
 # `ask_user`：等待、恢复与验收
 
-`ask_user` 的用户交互仍是一轮，底层通常分两段运行。首次调用把题目和原调用锚点保存到实例自己的 SQLite，再由[执行驱动](../daemon/adkcontextcompact/continuation/tools.go)写入兼容原协议的确认请求。客户端使用 `requestId` 回答题目。服务端生成的 confirmation call ID 用于恢复调用，客户端不要构造或猜测它。
+`ask_user` 的用户交互仍是一轮，底层通常分两段运行。首次调用把题目和原调用锚点保存到实例自己的 SQLite，再由[执行驱动](../crates/tuka-runtime/src/question.rs)写入兼容原协议的确认请求。客户端使用 `requestId` 回答题目。服务端生成的 confirmation call ID 用于恢复调用，客户端不要构造或猜测它。
 
 | 查询得到的状态 | 含义 |
 |---|---|
@@ -13,25 +13,18 @@
 
 ## 数据与执行边界
 
-- `daemon/internal/hitl/store.go`：题目、答复和原渠道路由；渠道消息收据；按原事件/会话删除联动清理。答复提交与首次渠道消息收据在同一事务。只保存微信账号/peer 引用，不复制微信凭据。
-- `daemon/internal/hitl/checkpoint.go`：用原事件、invocation、作者、调用 ID、参数与 ADK 长运行标记验证断点。[Rust 恢复判定](../crates/tuka-harness/src/checkpoint.rs)根据已入库的确认、工具结果和后续执行事实选择恢复、结束或人工核对。`api/question_resume.go` 在 daemon 内调度，取得会话运行锁后再次读历史；普通提问不占着执行锁等用户。进程退出后，新的监听实例才能取得数据库旁的 `.runner.lock` 并接管。
+- [持久队列](../crates/tuka-store/src/queue.rs)：题目、答复和原渠道路由；渠道消息收据；按原事件/会话删除联动清理。答复提交与首次渠道消息收据在同一事务。只保存微信账号/peer 引用，不复制微信凭据。
+- [问答状态](../crates/tuka-runtime/src/question.rs)：用原事件、invocation、作者、调用 ID、参数与 ADK 长运行标记验证断点。[Rust 恢复判定](../crates/tuka-harness/src/checkpoint.rs)根据已入库的确认、工具结果和后续执行事实选择恢复、结束或人工核对。[恢复入口](../crates/tukad-rs/src/api/recovery.rs) 在 daemon 内调度，取得会话运行锁后再次读历史；普通提问不占着执行锁等用户。进程退出后，新的监听实例才能取得数据库旁的 `.runner.lock` 并接管。
 - 已收答但尚未写入会话历史的确认输入可自动补办；确认输入正好在历史尾部、内容完全一致时可复用该事件。最终 `ask_user` 结果已入库则**不再提交确认**。若没有完整终态或后续安全断点，保守转人工，即便实际上可能只剩一次模型总结。普通工具不承诺 exactly-once，未知结果不重放。
 - `dismissed` 是“跳过并继续”，不是 `cancelled`。显式停止关闭断点，不通过运行模型来取消。单纯停止服务不是停止任务。旧版本纯内存题无法迁移。
 
 ## 可重复验证
 
-在 `daemon/` 执行（macOS 使用 `TMPDIR=/private/tmp` 避免临时目录别名干扰不相关的路径断言）：
+从仓库根运行下列用例，借助临时目录、模拟模型和真实 Rust 服务验证断点及进程重开。
 
 ```sh
-TMPDIR=/private/tmp go test -gcflags='all=-N -l' ./internal/api -run 'TestQuestionRecovery|TestQuestionResume' -v
-TMPDIR=/private/tmp go test -race -gcflags='all=-N -l' ./internal/api ./internal/hitl -run 'Question|AskUser'
-TMPDIR=/private/tmp go test -gcflags='all=-N -l' ./...
+python3 scripts/build-tukad.py test -- -p tuka-tools --test questions
+python3 scripts/build-tukad.py test -- -p tukad-rs --test http local_daemon_parks_and_resumes_after_restart
 ```
 
-`TestQuestionRecoveryProcessCrashes` 在临时 DB 上启动并强制终止测试子进程，不关闭真实 daemon。检查等待、收答、认领、确认输入、工具结果、最终输出、后续写操作和显式取消。未知结果用跨进程计数文件验证确实没重做。`TestQuestionResumeParallelBridge` 检查并行工具未结束时可答、三类 provider 适配请求里的工具配对、最终答案及提示词前缀。`TestQuestionRecoveryIncompleteBatchAndHistoryMutations` 覆盖缺断点、消息收据、线程隔离、fork 和回滚清理。
-
-### 双端交叉验收（单独运行）
-
-1. 在独立临时目录设置 `TUKA_HITL_FIXTURE_DIR`，运行 `go test -gcflags='all=-N -l' ./internal/api -run '^TestQuestionClientFixture$' -timeout 12m`。端口写在目录的 `port` 文件里。夹具只监听 loopback，只装配合成模型和 `ask_user`；不要指向真实数据或凭据。
-2. 在原生桌面测试机将 `TUKA_HITL_FIXTURE_PORT` 设为该端口，于 `desktop/` 单跑 `cargo test --locked start_cross_client_question_fixture -- --ignored`。这是实际 Desktop HTTP 客户端的联调用例，不是离线 Driver 套件。
-3. 结束**该夹具进程**，用同一目录重启并重新读取端口。仅对隔离模拟器执行 `adb -s <serial> reverse tcp:24685 tcp:<新端口>`；运行 `ComposerMenuTest#answerQuestionFromRestartedFixture`，instrumentation 参数 `hitlPort=24685`。它用 `AgentRepository` 读取原题、Compose 卡片答题并 POST；不改应用本身的目标配置。`ComposerMenuTest#restoredQuestionCanBeAnsweredWithoutAnActiveRun` 可独立测试离线题卡界面。
+客户端交接使用[隔离的原生客户端](session-run-controller.md#可复现验证)。原有双端问答夹具的验证记录见 [E85](../crates/tuka-harness/docs/DECISIONS.md)，旧夹具的手动命令只适用于历史版本。

@@ -4,7 +4,7 @@
 
 ## 前置与设计
 
-依赖 [P07](07-tools-coding-agent.md)、[P08](08-storage-compat.md)。对照 [共享队列](../../../../docs/session-run-controller.md)、[后台任务](../../../../docs/async-tasks.md)、[编码代理](../../../../daemon/internal/codingagent/README.md)、[问答恢复](../../../../docs/hitl-question-recovery.md) 和 [工作产物](../../../../docs/work-artifacts.md)。
+依赖 [P07](07-tools-coding-agent.md)、[P08](08-storage-compat.md)。对照 [共享队列](../../../../docs/session-run-controller.md)、[后台任务](../../../../docs/async-tasks.md)、[编码代理](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/codingagent/README.md)、[问答恢复](../../../../docs/hitl-question-recovery.md) 和 [工作产物](../../../../docs/work-artifacts.md)。
 
 候选宿主 `runtime/` 持 `.runner.lock`，按 `(app,user,sid)` 认领，主侧聊独立、每会话至多一项在跑。参考 `sessionrun/{controller,evidence,recovery}.go`、`controlrun`：受理回执、输入落历史及结算是三个时刻；输入和证据同事务，执行 I/O 不占用事务。恢复核对版本和持久证据，不按最后正文猜测。
 

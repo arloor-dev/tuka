@@ -4,7 +4,7 @@
 
 ## 前置与设计
 
-依赖 [P09](09-runtime-subagents.md)。以 [Go 启动](../../../../daemon/cmd/tukad) 和 [API](../../../../daemon/internal/api) 的 `server.go`、`projection.go`、`run_stream.go`、`session_runs.go`、`question_resume.go` 枚举路由。逐条标注鉴权/实例约束、HTTP 状态、错误体、能力标志、流事件、取消与恢复。对照 [Desktop API](../../../../desktop/src/api)、[Sidecar](../../../../desktop/src/sidecar.rs)、[数据库交接](../../../../desktop/src/database.rs) 和 [Android 连接层](../../../../android/app/src/main/java/com/arloor/tuka/core/agent) 的 `AgentRepository.kt`、`AgentModels.kt`、`SessionRuns.kt`。
+依赖 [P09](09-runtime-subagents.md)。以 [Go 启动](https://github.com/arloor-dev/tuka/tree/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/cmd/tukad) 和 [API](https://github.com/arloor-dev/tuka/tree/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/api) 的 `server.go`、`projection.go`、`run_stream.go`、`session_runs.go`、`question_resume.go` 枚举路由。逐条标注鉴权/实例约束、HTTP 状态、错误体、能力标志、流事件、取消与恢复。对照 [Desktop API](../../../../desktop/src/api)、[Sidecar](../../../../desktop/src/sidecar.rs)、[数据库交接](../../../../desktop/src/database.rs) 和 [Android 连接层](../../../../android/app/src/main/java/com/arloor/tuka/core/agent) 的 `AgentRepository.kt`、`AgentModels.kt`、`SessionRuns.kt`。
 
 依据 [E02](../DECISIONS.md)，仍由 `daemon/internal/api/` 将运行事实投影到 HTTP/SSE。先重放[共享样本](../../../../testdata/session-runs/v1)，再跑真实请求。按实例、boot、run 和 cursor 识别过期帧，缺终帧时从快照和历史恢复，不重新提交。Desktop 以 Part 严格交错，Android 以 Event 聚合；分别比对各自的 Go 表现，不要求两个客户端视觉一致。
 

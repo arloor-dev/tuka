@@ -4,9 +4,9 @@
 
 ## 前置与现状
 
-依赖 [P05 与 D1](05-context-compaction.md)。[原后台契约](../../../../docs/async-tasks.md)已有异步执行、[按信号等待](../../../../daemon/internal/asynctask/manager.go)和[持久投递确认](../../../../daemon/internal/asynctask/delivery.go)，结束后不拉起空闲会话。保留这些行为。P05A 新增的是**等待中的父任务**，不是让所有后台任务都能启动新一轮。
+依赖 [P05 与 D1](05-context-compaction.md)。[原后台契约](../../../../docs/async-tasks.md)已有异步执行、[按信号等待](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/asynctask/manager.go)和[持久投递确认](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/asynctask/delivery.go)，结束后不拉起空闲会话。保留这些行为。P05A 新增的是**等待中的父任务**，不是让所有后台任务都能启动新一轮。
 
-[当前主代理规则](../../../../daemon/internal/agentapp/agent.go)要求显式委派编码，现有 [Coding 输入](../../../../daemon/internal/codingagent/subagent.go)的 `ScopePaths` 是关注范围，不是写隔离。允许模型提出只读委派是一项拟议策略；本阶段只通过脚本输入验证。启用真实自动委派、改提示词或工具声明前走[决策复核](../DECISIONS.md)，不绕过 Plan、编码授权或现有执行权限。
+[当前主代理规则](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/agentapp/agent.go)要求显式委派编码，现有 [Coding 输入](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/codingagent/subagent.go)的 `ScopePaths` 是关注范围，不是写隔离。允许模型提出只读委派是一项拟议策略；本阶段只通过脚本输入验证。启用真实自动委派、改提示词或工具声明前走[决策复核](../DECISIONS.md)，不绕过 Plan、编码授权或现有执行权限。
 
 ## 验收故事：审查跨端协议
 

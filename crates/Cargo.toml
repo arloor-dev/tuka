@@ -1,0 +1,30 @@
+[workspace]
+members = ["tuka-host", "tuka-runtime", "tuka-tools", "tuka-provider", "tuka-agent", "tuka-store", "tuka-pty", "tuka-channels", "tukad-rs"]
+exclude = ["tuka-harness"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+publish = false
+
+[workspace.dependencies]
+tuka-host = { path = "tuka-host" }
+tuka-harness = { path = "tuka-harness" }
+tuka-runtime = { path = "tuka-runtime" }
+async-trait = "0.1"
+futures-util = "0.3"
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["raw_value", "arbitrary_precision"] }
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "signal", "io-util", "process", "net", "fs"] }
+tokio-util = "0.7"
+uuid = { version = "1", features = ["v4"] }
+tempfile = "3"
+tuka-tools = { path = "tuka-tools" }
+tuka-provider = { path = "tuka-provider" }
+tuka-agent = { path = "tuka-agent" }
+tuka-channels = { path = "tuka-channels" }
+axum = "0.8"
+tuka-store = { path = "tuka-store" }

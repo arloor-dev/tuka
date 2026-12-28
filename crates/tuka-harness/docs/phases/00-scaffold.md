@@ -4,7 +4,7 @@
 
 ## 前置与设计
 
-无阶段依赖。先查[根指导](../../../../AGENTS.md)及目标目录的分层规则和 Git 状态。核对 [Go 清单](../../../../daemon/go.mod)及[独立压缩模块](../../../../daemon/adkcontextcompact/go.mod)；当前工作树不等于正式对照版本。使用局部 `Cargo.toml` 和 `Cargo.lock`，`src/lib.rs` 仅说明边界和禁止 unsafe。忽略规则仅 `/target/`。所有新增内容只在本 crate；若已存在冲突文件先核对，不覆盖。
+无阶段依赖。先查[根指导](../../../../AGENTS.md)及目标目录的分层规则和 Git 状态。核对 [Go 清单](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/go.mod)及[独立压缩模块](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/adkcontextcompact/go.mod)；当前工作树不等于正式对照版本。使用局部 `Cargo.toml` 和 `Cargo.lock`，`src/lib.rs` 仅说明边界和禁止 unsafe。忽略规则仅 `/target/`。所有新增内容只在本 crate；若已存在冲突文件先核对，不覆盖。
 
 ## 交付清单
 

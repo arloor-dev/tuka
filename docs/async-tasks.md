@@ -6,7 +6,7 @@
 
 普通交互会话的客户端在服务端声明 `features.asyncTasksV1` 后，在 `submissions`（[共享队列](session-run-controller.md)）或旧版 `run_sse` 请求中带 `asyncTasksV1: true`。未声明能力的调用方仍可使用同步工具，不能新建后台任务。工具声明不随模式或任务存量变化。Plan 模式不允许模型新建后台任务或取消；用户仍可用卡片停止已有任务。精简渠道和独立自动化 API 不启用此机制。
 
-**编码子代理的默认值不同**：启用后台能力时，`coding_agent` 省略 `background` 即后台执行，显式传 `false` 才同步等待。它可与其他编码任务并行，但共享工作区文件。详见[编码子代理契约](../daemon/internal/codingagent/README.md)。
+**编码子代理的默认值不同**：启用后台能力时，`coding_agent` 省略 `background` 即后台执行，显式传 `false` 才同步等待。它可与其他编码任务并行，但共享工作区文件。详见[编码子代理契约](../crates/tuka-agent/src/tasks.rs)。
 
 `shell`、`browser_agent`、`computer_agent` 支持可选布尔参数 `background`：
 
@@ -77,7 +77,7 @@
 
 ## 结果如何进入对话（无空闲自动唤醒）
 
-1. `daemon/internal/asynctask` 用 App、用户、会话、Agent、Branch 和 IsolationScope 精确匹配所有者。仅开放绑定的根 Agent。首次真实用户事件标识历史代际。委派在独立子上下文执行，不继承父会话的通知消费权，也不把原始内部日志路径泄露给父模型；同步、`await_task` 和后台通知给模型的终态结果统一使用 `screenshot_details` 作为截图清单，按捕获顺序保留详情，缺少元数据时仅列 `path`。客户端任务详情仍保留 `screenshots`、步骤、命令和累计用量。子 Agent 可在汇报末行用 `selected_screenshots` 指定最多两张图，主模型首次接收结果时可临时查看。摘要、`selected_screenshots` 和 `screenshot_details[].path` 与同步任务统一使用 daemon 所在机器的真实绝对路径。主模型可将路径直接传给 `inspect_image.source`，图片只进入下一次模型请求。远端客户端仍通过 `workspace/file` 读取。旧会话中的 `/__tuka_async__/...` 仅在原任务记录有效时兼容读取，不再生成新链接。
+1. [后台任务](../crates/tuka-agent/src/tasks.rs) 用 App、用户、会话、Agent、Branch 和 IsolationScope 精确匹配所有者。仅开放绑定的根 Agent。首次真实用户事件标识历史代际。委派在独立子上下文执行，不继承父会话的通知消费权，也不把原始内部日志路径泄露给父模型；同步、`await_task` 和后台通知给模型的终态结果统一使用 `screenshot_details` 作为截图清单，按捕获顺序保留详情，缺少元数据时仅列 `path`。客户端任务详情仍保留 `screenshots`、步骤、命令和累计用量。子 Agent 可在汇报末行用 `selected_screenshots` 指定最多两张图，主模型首次接收结果时可临时查看。摘要、`selected_screenshots` 和 `screenshot_details[].path` 与同步任务统一使用 daemon 所在机器的真实绝对路径。主模型可将路径直接传给 `inspect_image.source`，图片只进入下一次模型请求。远端客户端仍通过 `workspace/file` 读取。旧会话中的 `/__tuka_async__/...` 仅在原任务记录有效时兼容读取，不再生成新链接。
 2. 同步调用纯内存运行，**不写任务表、不建 Shell 日志文件**；仅 `background: true` 的后台任务才持久化到 `tuka_async_tasks`。已登记的后台任务按所有者、调用事件和调用 ID 去重；同步阶段不登记，模型新发起的同内容调用也不会被合并。已交还后台任务的终态**不是第二个 FunctionResponse**。
 3. **彻底移除空闲态自动唤醒**：模型结束本轮回复后，后台任务完成只会更新两端 UI 卡片，**不会**在会话空闲时自动拉起新的 LLM 回合。何时 `await_task`、查日志或 `cancel_task` 完全由 LLM 和用户掌控。
 4. **精准的轮间自动注入（`Background tool data`）**：通过 `metadata-async-*` 内部隐藏事件追加在当次请求末尾（不改写旧前缀、不产生用户气泡），仅在以下 3 种时机触发一次，同一用户回合内绝不对仍在运行的任务重复刷屏：
@@ -99,7 +99,7 @@
 
 ## 可重复的功能验收
 
-在 `daemon/` 运行 `go test -race -gcflags="all=-N -l" ./internal/asynctask ./internal/api ./internal/browseragent ./internal/computeragent -run 'Async|ReturnsPathsWithoutAutomaticImages'`。这些测试使用离线夹具，不读取真实会话。
+从根目录运行 `python3 scripts/build-tukad.py test -- -p tuka-agent --test tasks`，使用隔离会话验证子任务与结果投递。下表仅记录历史版本的夹具和验证范围。
 
 | 夹具 | 验证边界 |
 | --- | --- |

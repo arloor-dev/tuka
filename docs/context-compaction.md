@@ -2,7 +2,7 @@
 
 ## 1. 压缩策略与配置
 
-主对话、子代理、闲时和手动压缩统一使用同上下文全量压缩（Cache-Safe Fork）。模型读取原生多轮历史并生成交接检查点。压缩覆盖全部符合条件的历史，不额外保留末尾事件。前台仍保护当前轮首条用户消息 `liveHead`。SDK 提供选窗和摘要回放。[Rust 内核](../crates/tuka-harness/src/context/compact.rs)管理前台触发状态和窗口身份复核，[Go 宿主](../daemon/adkcontextcompact/compaction.go)执行摘要和持久化，原始会话记录保留。
+主对话、子代理、闲时和手动压缩统一使用同上下文全量压缩（Cache-Safe Fork）。模型读取原生多轮历史并生成交接检查点。压缩覆盖全部符合条件的历史，不额外保留末尾事件。前台仍保护当前轮首条用户消息 `liveHead`。[Rust 内核](../crates/tuka-harness/src/context/compact.rs)管理前台触发状态和窗口身份复核，[Rust Runtime](../crates/tuka-runtime/src/agent.rs)执行摘要和持久化，原始会话记录保留。
 
 前台默认在估算输入达到预算的 95% 时触发，`context.triggerRatio` 可调整阈值。桌面端「设置 → 模型与密钥」仍可独立配置闲时自动压缩。通过设置 API 保存的阈值和模型预算从下一轮生效，不中断当前任务。
 
@@ -64,7 +64,7 @@ flowchart TD
 
 ## 4. 模型协议层与 `ToolChoice` / `HostedTools` 约定
 
-### 4.1 统一协议模型（`daemon/internal/model/provider.go`）
+### 4.1 统一协议模型（`crates/tuka-provider/src/`）
 
 新增最小化工具选择枚举，零侵入扩展 `tukamodel.Request`：
 
@@ -176,47 +176,16 @@ const (
 
 | 位置 | 职责 |
 | --- | --- |
-| `daemon/internal/localsettings/store.go`、`daemon/cmd/tukad/config.go` | 解析触发比例及闲时压缩参数 |
-| `daemon/internal/harness/` | 配置主模型和子代理的压缩阈值、摘要模型及模板 |
-| `daemon/internal/contextcompact/` | `summarizer.go` 定义模板和默认值，`cache_safe_fork.go` 构造请求并处理结果 |
-| `daemon/adkcontextcompact/`、`daemon/internal/model/adkbridge/` | 恢复窗口内容、附加前缀和前台缓存身份 |
-| `daemon/internal/subagentrun/` | 处理自动化子代理压缩回调与摘要用量统计 |
+| `crates/tukad-rs/src/settings/`、`crates/tukad-rs/src/idle.rs` | 加载配置、安排闲时压缩 |
+| `crates/tuka-agent/assets/summary*.txt` | 主代理与子代理的压缩模板 |
+| `crates/tuka-harness/src/context/` | 预算、选窗和缓存身份校验 |
+| `crates/tuka-runtime/src/` | 调用摘要模型与回放 |
+| `crates/tuka-store/src/` | 保存窗口和会话事件 |
 
 ## 8. 风险与验证策略
 
 1. **Gemini 连续 `RoleUser` 合法性**：验证压缩请求末尾追加独立 `RoleUser` 压缩指令，以及压缩后的检查点与续写消息均由 `gemini.go` 正确编码且无 400。
 2. **OpenAI OAuth（SIWC / GPT-6.2）缓存命中验证**：确认压缩请求与主请求拥有完全一致的 `PromptCacheKey`、`session_id` 请求头、`developer` 系统消息序列、`tools`（含 `HostedTools`）和完整 `input` 前缀。
-3. **零破坏回归**：全量运行 `cd daemon && go test -gcflags="all=-N -l" ./...` 确认全仓通过。
+3. **针对性验证**可从仓库根运行 `python3 scripts/build-tukad.py test -- -p tuka-runtime --test lifecycle`，内核选窗用 `cargo test --locked --manifest-path crates/tuka-harness/Cargo.toml --test compaction`。
 
----
-
-## 9. 真实会话多模型压缩评估工具（`cmd/compact-eval`）
-
-仓库内置离线评估命令行工具 `daemon/cmd/compact-eval`，用于基于本地真实历史会话横向对比不同模型或不同提示词的压缩效果。工具通过 SQLite `VACUUM INTO` 自动创建临时只读快照并复制临时 `openai-oauth.json`，**不会修改线上数据库或凭据**。
-
-评估统一使用 Cache-Safe Fork，Markdown 和 JSON 报告保留 `cache_safe_fork` 标识。`--slice-mode` 控制历史切片，`--subagent` 选择子代理模板，`--prompt-file` 指定追加在历史末尾的自定义压缩指令。
-
-评估会调用选定模型，可能产生费用。工具从会话事件重建多轮内容，无法重现实时请求的完整缓存状态。在 `daemon/` 目录运行以下示例。
-
-```bash
-# 1. 列出最近的会话（含事件数与压缩次数）
-go run ./cmd/compact-eval --list
-
-# 2. 查看某个会话的所有历史压缩点
-go run ./cmd/compact-eval --list --session <session-id>
-
-# 3. 复现第 1 次压缩前的完整输入切片，并发跑所有已配置模型并输出 Markdown + JSON 报告
-go run ./cmd/compact-eval \
-  --session <session-id> \
-  --compaction-index 1 \
-  --out /tmp/compaction-report.md \
-  --json /tmp/compaction-report.json
-
-# 4. 指定模型子集、自定义提示词文件（A/B 对比）或模拟轮中压缩（--max-events）
-go run ./cmd/compact-eval \
-  --session <session-id> \
-  --compaction-index 2 \
-  --slice-mode effective \
-  --models openai,gemini,grok \
-  --prompt-file /tmp/custom-prompt.txt
-```
+旧的 `compact-eval` 仅用于历史评估，保留在 Git 版本 `320b9ce`。验证时只使用合成数据或经过授权的离线副本。

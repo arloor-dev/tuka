@@ -1,0 +1,297 @@
+use std::sync::{Arc, Mutex};
+use tuka_runtime::{
+    message::{Call, Content},
+    *,
+};
+
+struct Probe {
+    route: Route,
+    events: Mutex<Vec<&'static str>>,
+}
+
+impl Hook for Probe {
+    fn before_model(
+        &self,
+        _: &RunContext<'_>,
+        request: &Request<'_>,
+        tail: &mut Tail,
+    ) -> Result<()> {
+        if request.history.len() == 1 {
+            tail.text("once")?;
+        }
+        Ok(())
+    }
+    fn observe(&self, _: &RunContext<'_>, s: &Signal<'_>) {
+        let label = match s {
+            Signal::Started => "start",
+            Signal::Generating(_) => "attempt",
+            Signal::Preview(_, Preview::Reset) => "reset",
+            Signal::Preview(..) => "preview",
+            Signal::ModelError(..) => "failure",
+            Signal::Compacting { .. } => "compacting",
+            Signal::CompactionFailed(_) => "discard",
+            Signal::Generated(_) => "model",
+            Signal::ToolStarted(_) => "dispatch",
+            Signal::ToolFinished(..) => "return",
+            Signal::Committed(_) => "commit",
+            Signal::Stopped(_) => "stop",
+        };
+        self.events.lock().unwrap().push(label);
+    }
+}
+
+#[async_trait]
+impl Model for Probe {
+    fn route(&self) -> &Route {
+        &self.route
+    }
+    async fn generate(
+        &self,
+        request: &Request<'_>,
+        preview: &mut Stream<'_>,
+    ) -> Result<Generation> {
+        assert_eq!(request.prefix.tools[0].name, "Write");
+        assert_eq!(request.cache_key, scope().cache_key("mock")?);
+        if request.history.len() == 1 {
+            assert_eq!(request.messages().count(), 2);
+            if !self.events.lock().unwrap().contains(&"reset") {
+                preview(Preview::Text("lost".into()))?;
+                return Err(Error::RateLimit(Some(std::time::Duration::ZERO)));
+            }
+            let call = Call {
+                id: "id".into(),
+                name: "Write".into(),
+                arguments: r#"{"n":9007199254740993}"#.into(),
+            };
+            Ok(Generation::answer(vec![Content::Call(call).into()]))
+        } else {
+            assert_eq!(request.messages().count(), 3);
+            let Content::Result(o) = &request.history[2].blocks[0].content else {
+                panic!()
+            };
+            assert!(o.body.contains("denied"));
+            Ok(Generation::answer(vec![
+                Content::Text("done".into()).into(),
+            ]))
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for Probe {
+    async fn invoke(&self, _: &ToolContext<'_>) -> ToolResult {
+        self.events.lock().unwrap().push("effect");
+        ToolResult::json(serde_json::json!({}))
+    }
+}
+
+fn scope() -> Scope {
+    Scope {
+        app: "app".into(),
+        user: "user".into(),
+        session: "session".into(),
+        agent: "test".into(),
+    }
+}
+fn probe() -> (Agent, Arc<Probe>) {
+    let probe = Arc::new(Probe {
+        route: Route {
+            provider: "local".into(),
+            model: "mock".into(),
+            signed_parts: false,
+        },
+        events: Mutex::default(),
+    });
+    let mut tools = Registry::default();
+    tools
+        .register(
+            Definition {
+                name: "Write".into(),
+                description: "fixture".into(),
+                parameters: serde_json::json!({}),
+                strict: false,
+            },
+            Access::Write,
+            false,
+            probe.clone(),
+        )
+        .unwrap();
+    let agent = Agent::new(Config::new("test", vec![]), probe.clone(), tools)
+        .unwrap()
+        .with_hook(probe.clone());
+    (agent, probe)
+}
+
+#[tokio::test]
+async fn retry_tail_denial_and_commit_order() {
+    let (agent, probe) = probe();
+    let mut session = Session::new(scope()).unwrap();
+    let result = agent
+        .run(
+            &mut session,
+            Turn::new(user_message("task"), &Permissions::default()),
+        )
+        .await;
+    assert_eq!(result.stop, Stop::Complete);
+    assert_eq!(result.answer, "done");
+    assert_eq!(result.model_calls, 2);
+    assert_eq!(session.revision(), 4);
+    assert_eq!(
+        *probe.events.lock().unwrap(),
+        [
+            "start", "commit", "attempt", "preview", "failure", "reset", "attempt", "model",
+            "commit", "dispatch", "return", "commit", "attempt", "model", "commit", "stop"
+        ]
+    );
+    let restored = Session::restore(scope(), session.entries().to_vec()).unwrap();
+    assert_eq!(restored.history(&probe.route).unwrap().len(), 4);
+}
+
+struct FailOnModel;
+impl Journal for FailOnModel {
+    fn read(&self, _: &Scope) -> Result<Vec<Entry>> {
+        Ok(vec![])
+    }
+    fn append(&self, _: &Scope, e: &Entry) -> Result<()> {
+        if e.revision == 2 {
+            Err(Error::Storage)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[tokio::test]
+async fn failed_model_write_blocks_tool_and_stale_session() {
+    let (agent, probe) = probe();
+    let mut session = Session::open(scope(), Arc::new(FailOnModel)).unwrap();
+    let permissions = Permissions {
+        write: true,
+        ..Permissions::default()
+    };
+    let report = agent
+        .run(&mut session, Turn::new(user_message("task"), &permissions))
+        .await;
+    assert_eq!(report.stop, Stop::Failed(Error::Storage));
+    assert!(session.unresolved());
+    assert!(!probe.events.lock().unwrap().contains(&"dispatch"));
+}
+// Each attachment fits by itself. The store refuses the second one in a
+// single projection, exercising the byte gate without large fixture files.
+struct MediaRoute(Route);
+impl Journal for MediaRoute {
+    fn read(&self, _: &Scope) -> Result<Vec<Entry>> {
+        Ok(vec![])
+    }
+    fn append(&self, _: &Scope, _: &Entry) -> Result<()> {
+        Ok(())
+    }
+    fn resolve_media(&self, _: &Scope, m: &message::Media, remaining: usize) -> Result<Vec<u8>> {
+        if remaining < 64 << 20 {
+            return Err(Error::ContextLimit);
+        }
+        Ok(m.name.as_bytes().to_vec())
+    }
+}
+#[async_trait]
+impl Model for MediaRoute {
+    fn route(&self) -> &Route {
+        &self.0
+    }
+    async fn generate(&self, r: &Request<'_>, _: &mut Stream<'_>) -> Result<Generation> {
+        let media: Vec<_> = r
+            .history
+            .iter()
+            .flat_map(|m| &m.blocks)
+            .filter_map(|b| match &b.content {
+                Content::Media(m) => Some(m.bytes.as_slice()),
+                _ => None,
+            })
+            .collect();
+        if r.purpose == Purpose::Summarize || r.history.len() == 1 {
+            assert_eq!(media, [b"old"]);
+        } else {
+            assert_eq!(media, [b"new"]);
+        }
+        Ok(Generation::answer(vec![Content::Text("ok".into()).into()]))
+    }
+}
+#[tokio::test]
+async fn oversized_media_history_compacts_a_hydrated_prefix() {
+    let model = Arc::new(MediaRoute(Route {
+        provider: "local".into(),
+        model: "test".into(),
+        signed_parts: false,
+    }));
+    let mut config = Config::new("test", vec![]);
+    config.foreground = Some(SummaryPolicy {
+        directive: "summary",
+        header: "test",
+        retain_turns: 0,
+        timeout: std::time::Duration::from_secs(3),
+    });
+    let agent = Agent::new(config, model.clone(), Registry::default()).unwrap();
+    let mut session = Session::open(scope(), model).unwrap();
+    for name in ["old", "new"] {
+        let mut message = user_message(name);
+        message.blocks.push(
+            Content::Media(message::Media {
+                mime: "text/plain".into(),
+                uri: format!("tuka-media://{name}"),
+                name: name.into(),
+                bytes: vec![],
+                processing: None,
+            })
+            .into(),
+        );
+        let report = agent
+            .run(&mut session, Turn::new(message, &Permissions::default()))
+            .await;
+        assert_eq!(report.stop, Stop::Complete);
+    }
+    assert_eq!(session.through(), 2);
+}
+#[tokio::test]
+async fn hook_failure_denies_effect_without_losing_receipts() {
+    struct Broken;
+    impl Hook for Broken {
+        fn before_tool(&self, _: &ToolContext<'_>) -> Result<()> {
+            panic!("private policy detail")
+        }
+        fn observe(&self, _: &RunContext<'_>, s: &Signal<'_>) {
+            if matches!(s, Signal::Committed(_)) {
+                panic!("private observer detail")
+            }
+        }
+    }
+    let (agent, probe) = probe();
+    struct Observer(Arc<Probe>);
+    impl Hook for Observer {
+        fn observe(&self, c: &RunContext<'_>, s: &Signal<'_>) {
+            self.0.observe(c, s)
+        }
+    }
+    let next = Arc::new(Probe {
+        route: probe.route.clone(),
+        events: Mutex::default(),
+    });
+    let mut session = Session::new(scope()).unwrap();
+    let policy = Permissions {
+        write: true,
+        ..Default::default()
+    };
+    let report = agent
+        .with_hook(Arc::new(Broken))
+        .with_hook(Arc::new(Observer(next.clone())))
+        .run(&mut session, Turn::new(user_message("task"), &policy))
+        .await;
+    assert_eq!(report.stop, Stop::Complete);
+    assert!(!probe.events.lock().unwrap().contains(&"effect"));
+    assert_eq!(*next.events.lock().unwrap(), *probe.events.lock().unwrap());
+    assert!(
+        !serde_json::to_string(session.entries())
+            .unwrap()
+            .contains("private")
+    );
+    assert_eq!(session.revision(), 4);
+}

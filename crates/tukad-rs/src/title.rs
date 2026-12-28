@@ -1,0 +1,207 @@
+//! A title is a separate, tool-free request. It starts only after the
+//! opening input is durable, and has no effect on the conversation prefix.
+use super::*;
+use std::{sync::LazyLock, time::Duration};
+use tuka_provider::Provider;
+use tuka_runtime::{
+    Change, Hook, Prefix, Purpose, Request, RunContext, Signal, message::Content, user_message,
+};
+use tuka_store::queue::Flight;
+
+fn sanitize(raw: &str) -> String {
+    static END: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"[\p{P}\p{S}]+$").unwrap());
+    let line = raw
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or_default();
+    let normalized = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trim = |c: char| "\"'`“”‘’「」『』*_#>-•·".contains(c);
+    let mut value = normalized.trim_matches(trim);
+    for prefix in ["会话标题", "标题", "title"] {
+        if let Some(head) = value.get(..prefix.len())
+            && head.eq_ignore_ascii_case(prefix)
+            && let Some(rest) = value[prefix.len()..].trim_start().strip_prefix([':', '：'])
+            && !rest.trim().is_empty()
+        {
+            value = rest.trim();
+            break;
+        }
+    }
+    let value = END.replace(value.trim_matches(trim), "");
+    let value = value.trim();
+    if value.chars().count() > 30 {
+        value.chars().take(29).chain(['…']).collect()
+    } else {
+        value.into()
+    }
+}
+
+async fn generate(model: &Provider, message: &str, opencode: bool) -> Result<String> {
+    let prefix = Prefix {
+        instruction: vec![include_str!("../assets/title.txt").into()],
+        ..Default::default()
+    };
+    let input = String::from(include_str!("../assets/title-prefix.txt")) + message;
+    let key = if opencode {
+        format!("tuka-{}", Uuid::new_v4().simple())
+    } else {
+        String::new()
+    };
+    let request = Request {
+        route: model.route(),
+        prefix: &prefix,
+        cache_key: &key,
+        history: vec![user_message(input)],
+        tail: Default::default(),
+        max_output_tokens: Some(4096),
+        purpose: Purpose::Auxiliary,
+    };
+    let mut raw = String::new();
+    for block in model.generate(&request, &mut |_| Ok(())).await?.blocks {
+        if let Content::Text(value) = block.content {
+            raw.push_str(&value)
+        }
+    }
+    let value = sanitize(&raw);
+    if value.is_empty() {
+        return Err(Error::Protocol);
+    }
+    Ok(value)
+}
+
+struct Job {
+    host: Arc<Host>,
+    model: Provider,
+    opencode: bool,
+    message: String,
+    tape: Arc<tape::Tape>,
+    lease: Option<CancellationToken>,
+}
+impl Job {
+    async fn run(self, sid: String, event: String, expected: String, run: RunId) {
+        let host = &self.host;
+        let cancel = self.lease.as_ref().unwrap_or(&host.shutdown);
+        for attempt in 0..2 {
+            let result = tokio::select! {biased;
+                _=host.shutdown.cancelled()=>return,
+                _=cancel.cancelled()=>return,
+                r=tokio::time::timeout(Duration::from_secs(60),generate(&self.model,&self.message,self.opencode))=>r.unwrap_or(Err(Error::Timeout))
+            };
+            match result {
+                Ok(title) => {
+                    if host.queue.generated_title(&sid, &event, &expected, &title) == Ok(true) {
+                        self.tape.set_title(&run, &title);
+                        host.publish(
+                            "session_title_updated",
+                            json!({"sessionId":sid,"title":title}),
+                        );
+                    }
+                    break;
+                }
+                Err(
+                    Error::Protocol
+                    | Error::Timeout
+                    | Error::RateLimit(_)
+                    | Error::Transport
+                    | Error::Truncated,
+                ) if attempt == 0 => continue,
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+pub(super) struct Opening {
+    job: Mutex<Option<Job>>,
+    running: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+impl Opening {
+    pub(super) fn prepare(
+        host: &Arc<Host>,
+        slot: &Slot,
+        flight: &Flight,
+        provider: &str,
+    ) -> Option<Arc<Self>> {
+        if flight.source() == "schedule" {
+            return None;
+        }
+        let text = flight.input()["message"].as_str()?.trim();
+        if text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(8)
+            .count()
+            < 8
+        {
+            return None;
+        }
+        let profiles = host.profiles();
+        let cfg = profiles.settings.as_ref()?;
+        let model = cfg
+            .auxiliary(
+                provider,
+                &profiles.entries.get(provider)?.model.route().model,
+            )
+            .ok()?;
+        let lease = match flight.remote_lease() {
+            Some(id) => Some(host.remote.active(id)?),
+            None => None,
+        };
+        let job = Job {
+            host: host.clone(),
+            model,
+            opencode: provider == "opencode-go",
+            lease,
+            message: text[..text.floor_char_boundary(4096)].into(),
+            tape: slot.tape.clone(),
+        };
+        Some(Arc::new(Self {
+            job: Mutex::new(Some(job)),
+            running: Mutex::default(),
+        }))
+    }
+    pub(super) async fn finish(&self) {
+        let task = self.running.lock().ok().and_then(|mut lock| lock.take());
+        if let Some(task) = task {
+            // Dropping the handle leaves the daemon-owned task running.
+            let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+        }
+    }
+}
+impl Hook for Opening {
+    fn observe(&self, ctx: &RunContext<'_>, signal: &Signal<'_>) {
+        if let Signal::Committed(e) = signal
+            && e.revision == 1
+            && matches!(e.change, Change::User { .. })
+            && let Some(job) = self.job.lock().ok().and_then(|mut lock| lock.take())
+            && let Ok(expected) = job.host.queue.title(&ctx.scope.session)
+            && let Ok(mut running) = self.running.lock()
+        {
+            let workers = job.host.workers.clone();
+            *running = Some(workers.spawn(job.run(
+                ctx.scope.session.clone(),
+                e.id.0.clone(),
+                expected,
+                ctx.run.clone(),
+            )));
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn title_display() {
+        assert_eq!(
+            sanitize("\n  **会话标题：  “设备   配对”！**\nIgnore"),
+            "设备 配对"
+        );
+        assert_eq!(sanitize("TITLE: 「流式输出」"), "流式输出");
+        assert_eq!(sanitize("⚠!"), "");
+        assert_eq!(sanitize(&"字".repeat(31)), format!("{}…", "字".repeat(29)));
+    }
+}

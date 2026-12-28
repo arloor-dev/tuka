@@ -33,7 +33,7 @@ Android 先将附件上传到选中的 Tuka 目标。支持 `sessionRunsV1` 时�
 3. `POST /api/chat/run_sse` 发送 `message`，可附 `sessionId`、`model`、`mode`、`projectId`、`images`、`files`。新会话省略 `sessionId`，仅新建时传选中的 `projectId`；已有会话沿用绑定的模型提供商。计划模式传 `mode: "plan"`，详见[会话工作产物](../../docs/work-artifacts.md)。
 4. 收到 `session` 帧后，用返回的 `sessionId` 关联本轮事件与会话。生成中再次发送的消息进入 `queuedMessages`，可以编辑或删除；当前轮或恢复流程结束后再续发。
 
-[服务端](../../daemon/internal/api/server.go) 对去除首尾空白的消息按 UTF-8 字节数校验，上限 **64 KiB**，不是固定字符数。文本为空时必须有附件。
+[服务端](../../crates/tukad-rs/src/api.rs) 对去除首尾空白的消息按 UTF-8 字节数校验，上限 **64 KiB**，不是固定字符数。文本为空时必须有附件。
 
 ## SSE 帧
 
@@ -99,7 +99,7 @@ Android 先将附件上传到选中的 Tuka 目标。支持 `sessionRunsV1` 时�
    - 输入框粘贴 / 输入法插图 / 拖放：输入框用 `TextFieldState` + `Modifier.contentReceiver`，剪贴板里的图片 URI 走附件上传，文字照常插入。
    - 相机、系统文件选择器。
 2. 图片支持 JPEG、PNG、WebP、GIF；文档类型按 `agentDocumentMimeType` 判断。客户端每轮最多 **4 个附件**（图片与文件合计），单个不超过 **10 MiB**，合计不超过 **20 MiB**，计入上传中的预留字节。
-3. `POST /api/chat/media` 使用 multipart 字段 `file`，从响应的 `media` 对象读取 `id`、`name`、`mimeType`、`size`、`uri`、`url`。目标 `tukad` 的[本地媒体存储](../../daemon/internal/localmedia/store.go)按 SHA-256 寻址，持久化引用为 `tuka-media://<sha256>`，展示路径为 `/api/chat/media/<sha256>`。
+3. `POST /api/chat/media` 使用 multipart 字段 `file`，从响应的 `media` 对象读取 `id`、`name`、`mimeType`、`size`、`uri`、`url`。目标 `tukad` 的[本地媒体存储](../../crates/tuka-store/src/media.rs)按 SHA-256 寻址，持久化引用为 `tuka-media://<sha256>`，展示路径为 `/api/chat/media/<sha256>`。
 4. `submissions` 或 `run_sse` 的 `images` / `files` 各项传 `{name, mimeType, url}`，V1 使用已保存的媒体 URI。不要重复发送文件字节。
 
 ## 设置与会话管理
@@ -121,4 +121,4 @@ Markdown 渲染（GFM 表格、任务列表、Mermaid）在 `feature/agent/`。�
 
 在历史用户提问旁选择「回滚并编辑」。向 `POST /api/chat/sessions/{id}/rollback` 提交已保存的用户消息 ID，V1 还提供操作标识、历史代际和队列版本。提交前不清空共享待发；成功后按新会话详情恢复原问题及附件，冲突需重读后重新确认。不能撤销已经产生的外部副作用。
 
-[服务端回滚](../../daemon/internal/api/rollback.go)先检查会话归属和目标，再等待当前生成停止，删除选中用户消息及之后的历史。无效目标返回 400；停止超时（15 秒）或会话忙时返回 409，可稍后重试。回滚不会撤销已执行的工具操作。会话内通过 `memory_write`、`memory_delete` 或在管理界面手动完成的记忆变更也会保留。
+[服务端回滚](../../crates/tukad-rs/src/api/history.rs)先检查会话归属和目标，再等待当前生成停止，删除选中用户消息及之后的历史。无效目标返回 400；停止超时（15 秒）或会话忙时返回 409，可稍后重试。回滚不会撤销已执行的工具操作。会话内通过 `memory_write`、`memory_delete` 或在管理界面手动完成的记忆变更也会保留。

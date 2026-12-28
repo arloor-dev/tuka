@@ -24,13 +24,14 @@ rm -f "$ROOT_DIR/bin/mac-ctl"
 cp "$ROOT_DIR/macos/.build/release/mac-ctl" "$ROOT_DIR/bin/mac-ctl"
 chmod +x "$ROOT_DIR/bin/mac-ctl"
 
-echo "[3/4] Testing daemon integration..."
-python3 "$ROOT_DIR/../scripts/build-tukad.py" test -- ./internal/computerclient ./internal/computeragent ./cmd/tukad
-echo "[4/4] Building daemon and CLI/MCP client..."
-python3 "$ROOT_DIR/../scripts/build-tukad.py" build --output "$ROOT_DIR/bin/tukad"
+echo "[3/4] Building daemon and CLI/MCP client..."
+python3 "$ROOT_DIR/../scripts/build-tukad.py" build --output "$ROOT_DIR/bin/tukad" --licenses "$ROOT_DIR/bin/database-licenses.txt"
+echo "[4/4] Verifying daemon and computer-use client..."
+python3 "$ROOT_DIR/../scripts/build-tukad.py" verify --output "$ROOT_DIR/bin/tukad"
 
 if [ "$INSTALL_SKILL" -eq 1 ]; then
   mkdir -p "$SKILL_DIR/bin" "$SKILL_DIR/references"
+  cp "$ROOT_DIR/bin/database-licenses.txt" "$SKILL_DIR/bin/"
   cp "$ROOT_DIR/SKILL.md" "$SKILL_DIR/SKILL.md"
   cp "$ROOT_DIR/references/native-controller.md" "$SKILL_DIR/references/"
   for binary in mac-ctl tukad; do

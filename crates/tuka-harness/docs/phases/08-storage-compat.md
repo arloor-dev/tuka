@@ -4,7 +4,7 @@
 
 ## 前置与设计
 
-依赖 [P02](02-protocol-replay.md)、[P04](04-control-recovery.md)、[P05](05-context-compaction.md) 和 [D2](07-tools-coding-agent.md)。检查 [运行服务](../../../../daemon/internal/runtime/services.go)、[localdb](../../../../daemon/internal/localdb)、[兼容夹具](../../../../daemon/internal/model/adkbridge/compat_sqlite_test.go) 和[加密恢复](../../../../docs/database-encryption.md)。
+依赖 [P02](02-protocol-replay.md)、[P04](04-control-recovery.md)、[P05](05-context-compaction.md) 和 [D2](07-tools-coding-agent.md)。检查 [运行服务](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/runtime/services.go)、[localdb](https://github.com/arloor-dev/tuka/tree/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/localdb)、[兼容夹具](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/model/adkbridge/compat_sqlite_test.go) 和[加密恢复](../../../../docs/database-encryption.md)。
 
 依据 [E02](../DECISIONS.md) 使用现有存储服务。先按表列出主键、关联、不可丢字段、事件排序、压缩范围与 excluded refs、状态变更、媒体、工作产物、队列和问答断点。先实现只读投影，再根据 Q04 选现表兼容写或离线转换。每个写入路径都要有反向读取或转换方案。系统凭据由宿主经约定通道传递，测试使用独立临时材料，不导出密钥或回退明文。
 

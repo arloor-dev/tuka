@@ -4,7 +4,7 @@
 
 ## 前置与设计
 
-依赖 [P01](01-go-baseline.md) 已冻结的交换格式。检查 [Message / StreamEvent](../../../../daemon/internal/model/provider.go)、[normalizeToolHistory](../../../../daemon/internal/model/adkbridge/history.go) 及[多厂商指南](../../../../docs/model-provider-replay.md)。从第二次请求所需字段反推保存策略，不以第一次显示正确为准。
+依赖 [P01](01-go-baseline.md) 已冻结的交换格式。检查 [Message / StreamEvent](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/model/provider.go)、[normalizeToolHistory](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/model/adkbridge/history.go) 及[多厂商指南](../../../../docs/model-provider-replay.md)。从第二次请求所需字段反推保存策略，不以第一次显示正确为准。
 
 拟建 `src/message.rs` 表示强类型 ID、角色、有序 `Vec<ContentBlock>`（正文、推理、媒体、调用、结果、托管工具、私有项）；`event.rs` 区分流预览、提交事实和展示；`model.rs` 定义输入输出；`error.rs` 和 `usage.rs` 明确错误、计量范围及未知值。持久记录携带版本，私有项另有 owner、版本、原字节和块位置。展示型摘要不能替代回放项。临时搜索材料或截图只有目标请求能看到，不进入历史或 Debug。
 

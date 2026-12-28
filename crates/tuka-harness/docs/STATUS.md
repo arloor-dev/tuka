@@ -1,5 +1,7 @@
 # 阶段进度与交接
 
+**第一阶段为 Rust 执行内核替换。** 此处 P00–P12 的结果对应混合宿主。独立 Agent Runtime 的实现与验收另见[第二阶段路线图](RUNTIME-ROADMAP.md)。2026-12-29 已正式移除 Go daemon 和临时 FFI，详见[移除记录](GO-REMOVAL.md)。
+
 **当前源码默认通过 tuka-harness 驱动执行。** [Q01](DECISIONS.md) 固定两份旧版对照，P01 的预期保持不变。源码切换、平台验收和部署决定分别记录。详见[运行路径](ARCHITECTURE.md)、[真实会话回放](evidence/REPLAY-R01.md)与[切换评审](evidence/P12-R01.md)。
 
 | Phase | 状态 | 已验收/总数 | 依赖 | 当前任务 ID | 最近验证日期 / 版本 / 报告 | 阻塞或下一步 |
