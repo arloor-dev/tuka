@@ -1,6 +1,6 @@
 use crate::{
     CancellationToken, Finish, Outcome, Session, Usage, async_trait,
-    message::{Block, Call, Content, Media, Message, Output, Role, RunId},
+    message::{Block, Call, Content, Media, Message, MessageId, Output, Role, RunId},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -418,7 +418,8 @@ pub struct Report {
 pub enum Signal<'a> {
     Started,
     Generating(&'a Ticket),
-    Preview(&'a Ticket, &'a Preview),
+    // All deltas and resets for one model response share its eventual journal ID.
+    Preview(&'a Ticket, &'a MessageId, &'a Preview),
     ModelError(&'a Ticket, Error),
     Generated(&'a Generation),
     Compacting { count: usize, measured: Option<u64> },

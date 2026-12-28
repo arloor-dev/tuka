@@ -262,8 +262,8 @@ impl Hook for Tape {
                 b.begin_compaction("threshold", *count, *measured)
             }
             Signal::CompactionFailed(_) => b.end_compaction(None),
-            Signal::Preview(_, p) => {
-                let Some(evt) = view::preview(&b.run, b.revision + 1, p) else {
+            Signal::Preview(_, id, p) => {
+                let Some(evt) = view::preview(&b.run, b.revision + 1, id, p) else {
                     return;
                 };
                 b.push(evt)

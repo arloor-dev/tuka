@@ -18,10 +18,10 @@ struct Feed(mpsc::UnboundedSender<Update>);
 impl Hook for Feed {
     fn observe(&self, _: &RunContext<'_>, signal: &Signal<'_>) {
         let update = match signal {
-            Signal::Preview(_, Preview::Text(text)) if !text.is_empty() => {
+            Signal::Preview(_, _, Preview::Text(text)) if !text.is_empty() => {
                 Update::Delta(text.clone())
             }
-            Signal::Preview(_, Preview::Reset) | Signal::ModelError(_, _) => Update::Reset,
+            Signal::Preview(_, _, Preview::Reset) | Signal::ModelError(_, _) => Update::Reset,
             Signal::Committed(entry) => {
                 let Change::Model { message, .. } = &entry.change else {
                     return;

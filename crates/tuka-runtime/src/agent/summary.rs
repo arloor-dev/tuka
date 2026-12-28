@@ -376,9 +376,9 @@ impl Foreground<'_> {
         ctx: &RunContext<'_>,
         session: &mut Session,
         engine: &mut Engine,
-        request: &mut Request<'_>,
+        id: &MessageId,
         // A staged switch already hydrated and measured this projection.
-        mut checked: Option<Option<crate::InputBudget>>,
+        (request, mut checked): (&mut Request<'_>, Option<Option<crate::InputBudget>>),
     ) -> Result<Generation> {
         use tuka_harness::context::compact::{Observation, Progress};
         let mut rejected = false;
@@ -428,7 +428,7 @@ impl Foreground<'_> {
                     {
                         self.progress = self.progress.next(Observation::Discarded)?;
                         agent.notify(ctx, Signal::CompactionFailed(e));
-                        return agent.generate(ctx, engine, request).await;
+                        return agent.generate(ctx, engine, id, request).await;
                     }
                     Err(e) => return Err(e),
                 };
@@ -464,9 +464,7 @@ impl Foreground<'_> {
                             )?;
                             agent.finish_request(request)?;
                             if rejected {
-                                let reset =
-                                    engine.advance(&engine.ticket().clone(), Input::Retry)?;
-                                agent.notify(ctx, Signal::Preview(&reset.ticket, &Preview::Reset));
+                                engine.advance(&engine.ticket().clone(), Input::Retry)?;
                             }
                             if let Some(fresh) = agent.model.budget(request)? {
                                 if fresh.measured > fresh.limit {
@@ -477,7 +475,7 @@ impl Foreground<'_> {
                                         self.progress.next(Observation::BelowThreshold)?;
                                 }
                             }
-                            return agent.generate(ctx, engine, request).await;
+                            return agent.generate(ctx, engine, id, request).await;
                         }
                         Err(e) => {
                             self.progress = self.progress.next(Observation::Discarded)?;
@@ -494,10 +492,13 @@ impl Foreground<'_> {
             if hard {
                 return Err(Error::ContextLimit);
             }
-            match agent.generate(ctx, engine, request).await {
+            match agent.generate(ctx, engine, id, request).await {
                 Err(Error::ContextLimit)
                     if self.progress == Progress::Ready && agent.config.foreground.is_some() =>
                 {
+                    // Reset the rejected preview before the summary advances
+                    // the revision used by clients to pair responseId.
+                    agent.notify(ctx, Signal::Preview(engine.ticket(), id, &Preview::Reset));
                     rejected = true;
                 }
                 other => return other,

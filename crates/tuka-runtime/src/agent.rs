@@ -4,7 +4,7 @@ use crate::{
     CancellationToken, Change, Cursor, Error, Finish, Generation, Hook, Model, Outcome, Pending,
     Policy, Prefix, Preview, Purpose, Recovery, Registry, ReplyKind, Report, Request, Result,
     RunContext, Session, Signal, Stop, Tail, Usage,
-    message::{Call, Content, Message, Output, Role, RunId},
+    message::{Call, Content, Message, MessageId, Output, Role, RunId},
 };
 use futures_util::{FutureExt, StreamExt, stream};
 use std::panic::AssertUnwindSafe;
@@ -631,13 +631,22 @@ impl Agent {
                             None,
                         )
                     };
+                    // Reserve the journal ID once, before any deltas or retry resets.
+                    let id = MessageId(Uuid::new_v4().to_string());
                     let generation = foreground
-                        .generate(self, ctx, session, &mut engine, &mut request, checked)
+                        .generate(
+                            self,
+                            ctx,
+                            session,
+                            &mut engine,
+                            &id,
+                            (&mut request, checked),
+                        )
                         .await;
                     report.usage = previous_usage;
                     report.usage.add(engine.usage());
                     if ctx.steered() {
-                        self.notify(ctx, Signal::Preview(engine.ticket(), &Preview::Reset));
+                        self.notify(ctx, Signal::Preview(engine.ticket(), &id, &Preview::Reset));
                         return Err(Error::Cancelled);
                     }
                     let generation = generation?;
@@ -669,16 +678,19 @@ impl Agent {
                         return Err(Error::Protocol);
                     }
                     continuation = next;
-                    pending = Some(Change::Model {
-                        context: if finish == Finish::Interrupted {
-                            vec![]
-                        } else {
-                            request.tail.context
+                    pending = Some((
+                        id,
+                        Change::Model {
+                            context: if finish == Finish::Interrupted {
+                                vec![]
+                            } else {
+                                request.tail.context
+                            },
+                            message,
+                            usage,
+                            finish,
                         },
-                        message,
-                        usage,
-                        finish,
-                    });
+                    ));
                     Input::Model {
                         completion: Completion {
                             calls: dispatch,
@@ -691,8 +703,12 @@ impl Agent {
                     if session.revision() != transition.revision {
                         return Err(Error::Conflict);
                     }
-                    let change = match write {
-                        Write::Model => pending.take().ok_or(Error::Conflict)?,
+                    match write {
+                        Write::Model => {
+                            let (id, change) = pending.take().ok_or(Error::Conflict)?;
+                            let entry = session.append_with_id(ctx.run, id, change)?;
+                            self.notify(ctx, Signal::Committed(entry));
+                        }
                         Write::Results => {
                             let mut blocks = vec![];
                             let mut outcomes = vec![];
@@ -707,14 +723,18 @@ impl Agent {
                                 blocks.push(Content::Result(output).into());
                                 outcomes.push(outcome);
                             }
-                            Change::Results {
-                                message: Message {
-                                    role: Role::Tool,
-                                    blocks,
+                            self.persist(
+                                session,
+                                ctx,
+                                Change::Results {
+                                    message: Message {
+                                        role: Role::Tool,
+                                        blocks,
+                                    },
+                                    outcomes,
+                                    edits,
                                 },
-                                outcomes,
-                                edits,
-                            }
+                            )?;
                         }
                         Write::Question => {
                             let Some(Change::Results { outcomes, .. }) =
@@ -728,10 +748,9 @@ impl Agent {
                                 .filter(|(_, o)| **o == Outcome::Question)
                                 .map(|(call, _)| call.id.clone())
                                 .collect();
-                            Change::Question { calls }
+                            self.persist(session, ctx, Change::Question { calls })?;
                         }
-                    };
-                    self.persist(session, ctx, change)?;
+                    }
                     Input::Committed {
                         revision: session.revision(),
                     }
@@ -789,6 +808,7 @@ impl Agent {
         &self,
         ctx: &RunContext<'_>,
         engine: &mut Engine,
+        id: &MessageId,
         request: &Request<'_>,
     ) -> Result<Generation> {
         loop {
@@ -801,7 +821,7 @@ impl Agent {
                 if !engine.accepts_preview(ticket.effect, ticket.attempt) {
                     return Err(Error::Conflict);
                 }
-                self.notify(ctx, Signal::Preview(&ticket, &delta));
+                self.notify(ctx, Signal::Preview(&ticket, id, &delta));
                 Ok(())
             };
             let error = tokio::select! {
@@ -815,7 +835,7 @@ impl Agent {
             self.notify(ctx, Signal::ModelError(&ticket, error));
             let delay = self.model.retry_after(ticket.attempt, error).ok_or(error)?;
             let reset = engine.advance(&ticket, Input::Retry)?;
-            self.notify(ctx, Signal::Preview(&reset.ticket, &Preview::Reset));
+            self.notify(ctx, Signal::Preview(&reset.ticket, id, &Preview::Reset));
             tokio::select! {
                 _ = ctx.cancel.cancelled() => return Err(Error::Cancelled),
                 _ = tokio::time::sleep(delay) => (),

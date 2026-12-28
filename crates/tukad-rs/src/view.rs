@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use tuka_agent::main_agent::PRIMARY;
 use tuka_runtime::{
     Change, Entry, Outcome, Preview, Recovery, Session, Usage,
-    message::{Content, Media},
+    message::{Content, Media, MessageId},
 };
 use tuka_tools::questions::questions;
 
@@ -199,7 +199,7 @@ pub fn project_tools(
         }
     }
 }
-pub fn preview(run: &str, revision: u64, p: &Preview) -> Option<Value> {
+pub fn preview(run: &str, revision: u64, id: &MessageId, p: &Preview) -> Option<Value> {
     let parts = match p {
         Preview::Text(text) => json!([{"type":"text","text":text}]),
         Preview::Reasoning(text) => json!([{"type":"thinking","text":text}]),
@@ -209,7 +209,7 @@ pub fn preview(run: &str, revision: u64, p: &Preview) -> Option<Value> {
         Preview::Tool { .. } => return None,
     };
     Some(
-        json!({"id":uuid::Uuid::new_v4().to_string(),"responseId":response_id(run,revision),"author":PRIMARY,
+        json!({"id":id,"responseId":response_id(run,revision),"author":PRIMARY,
         "invocationId":run,"partial":true,"reset":matches!(p,Preview::Reset),"timestamp":stamp(tuka_store::queue::now_ms()),"parts":parts}),
     )
 }

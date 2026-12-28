@@ -972,13 +972,22 @@ impl Session {
     }
 
     pub(crate) fn append(&mut self, run: &RunId, change: Change) -> Result<&Entry> {
+        self.append_with_id(run, MessageId(Uuid::new_v4().to_string()), change)
+    }
+
+    pub(crate) fn append_with_id(
+        &mut self,
+        run: &RunId,
+        id: MessageId,
+        change: Change,
+    ) -> Result<&Entry> {
         if matches!(change, Change::Saved(_)) {
             return Err(Error::Denied);
         }
         let entry = Entry {
             inherited_from: None,
             scope: self.scope.clone(),
-            id: MessageId(Uuid::new_v4().to_string()),
+            id,
             revision: self.revision() + 1,
             time_ms: SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)

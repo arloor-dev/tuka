@@ -38,7 +38,16 @@ async fn model(State(log): State<Requests>, Json(body): Json<Value>) -> String {
         }
     };
     let frame = json!({"type":"response.completed","response":{"status":"completed","output":[item],"usage":{"input_tokens":20,"output_tokens":2}}});
-    format!("event: response.completed\ndata: {frame}\n\n")
+    let mut stream = String::new();
+    if index == 0 {
+        for delta in ["checking", " file"] {
+            let part = json!({"type":"response.reasoning_summary_text.delta","delta":delta});
+            stream.push_str(&format!(
+                "event: response.reasoning_summary_text.delta\ndata: {part}\n\n"
+            ));
+        }
+    }
+    format!("{stream}event: response.completed\ndata: {frame}\n\n")
 }
 async fn start(dir: &Path, endpoint: &str, extra: &[&str]) -> (Child, String, Value) {
     let mut process = Command::new(env!("CARGO_BIN_EXE_tukad"));
@@ -305,6 +314,24 @@ async fn scenario() {
         .await
         .unwrap();
     let history = detail["events"].as_array().unwrap();
+    // History after restart, live SSE and cursor replay must agree even
+    // when the response starts with multiple thinking deltas.
+    let read = &history[1];
+    assert_eq!(read["parts"][0]["name"], "Read");
+    assert!(read["id"].is_string() && read["responseId"].is_string());
+    for frames in [&stream, &replay] {
+        let response: Vec<_> = frames
+            .split("\n\n")
+            .filter_map(|frame| frame.strip_prefix("event: event\ndata: "))
+            .map(|data| serde_json::from_str::<Value>(data).unwrap())
+            .filter(|event| event["responseId"] == read["responseId"])
+            .collect();
+        assert_eq!(response.len(), 3);
+        assert_eq!(response[0]["parts"][0]["text"], "checking");
+        assert_eq!(response[1]["parts"][0]["text"], " file");
+        assert_eq!(response[2]["parts"][0]["type"], "tool_call");
+        assert!(response.iter().all(|event| event["id"] == read["id"]));
+    }
     assert_eq!(history[0]["mode"], "plan");
     assert_eq!(history[0]["parts"][0]["text"], "read then ask");
     assert_eq!(history.last().unwrap()["parts"][0]["text"], "confirmed");

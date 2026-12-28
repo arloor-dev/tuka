@@ -7,6 +7,7 @@ use tuka_runtime::{
 struct Probe {
     route: Route,
     events: Mutex<Vec<&'static str>>,
+    preview_ids: Mutex<Vec<message::MessageId>>,
 }
 
 impl Hook for Probe {
@@ -22,10 +23,13 @@ impl Hook for Probe {
         Ok(())
     }
     fn observe(&self, _: &RunContext<'_>, s: &Signal<'_>) {
+        if let Signal::Preview(_, id, _) = s {
+            self.preview_ids.lock().unwrap().push((*id).clone());
+        }
         let label = match s {
             Signal::Started => "start",
             Signal::Generating(_) => "attempt",
-            Signal::Preview(_, Preview::Reset) => "reset",
+            Signal::Preview(_, _, Preview::Reset) => "reset",
             Signal::Preview(..) => "preview",
             Signal::ModelError(..) => "failure",
             Signal::Compacting { .. } => "compacting",
@@ -58,6 +62,7 @@ impl Model for Probe {
                 preview(Preview::Text("lost".into()))?;
                 return Err(Error::RateLimit(Some(std::time::Duration::ZERO)));
             }
+            preview(Preview::Reasoning("checking".into()))?;
             let call = Call {
                 id: "id".into(),
                 name: "Write".into(),
@@ -70,6 +75,7 @@ impl Model for Probe {
                 panic!()
             };
             assert!(o.body.contains("denied"));
+            preview(Preview::Text("done".into()))?;
             Ok(Generation::answer(vec![
                 Content::Text("done".into()).into(),
             ]))
@@ -101,6 +107,7 @@ fn probe() -> (Agent, Arc<Probe>) {
             signed_parts: false,
         },
         events: Mutex::default(),
+        preview_ids: Mutex::default(),
     });
     let mut tools = Registry::default();
     tools
@@ -139,9 +146,18 @@ async fn retry_tail_denial_and_commit_order() {
     assert_eq!(
         *probe.events.lock().unwrap(),
         [
-            "start", "commit", "attempt", "preview", "failure", "reset", "attempt", "model",
-            "commit", "dispatch", "return", "commit", "attempt", "model", "commit", "stop"
+            "start", "commit", "attempt", "preview", "failure", "reset", "attempt", "preview",
+            "model", "commit", "dispatch", "return", "commit", "attempt", "preview", "model",
+            "commit", "stop"
         ]
+    );
+    let first = &session.entries()[1].id;
+    let second = &session.entries()[3].id;
+    assert_ne!(first, second);
+    // Failed draft, reset and retry share the first committed ID.
+    assert_eq!(
+        *probe.preview_ids.lock().unwrap(),
+        [first.clone(), first.clone(), first.clone(), second.clone()]
     );
     let restored = Session::restore(scope(), session.entries().to_vec()).unwrap();
     assert_eq!(restored.history(&probe.route).unwrap().len(), 4);
@@ -274,6 +290,7 @@ async fn hook_failure_denies_effect_without_losing_receipts() {
     let next = Arc::new(Probe {
         route: probe.route.clone(),
         events: Mutex::default(),
+        preview_ids: Mutex::default(),
     });
     let mut session = Session::new(scope()).unwrap();
     let policy = Permissions {
