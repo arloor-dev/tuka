@@ -28,6 +28,7 @@ fn durable_record_and_visibility() {
             role: Role::Assistant,
             blocks: vec![
                 Block {
+                    citations: vec![],
                     content: Content::Reasoning("display".into()),
                     replay: Some(private.clone()),
                 },
@@ -39,6 +40,7 @@ fn durable_record_and_visibility() {
                 })
                 .into(),
                 Block {
+                    citations: vec![],
                     content: Content::Private,
                     replay: Some(private.clone()),
                 },
@@ -121,6 +123,7 @@ fn raw_fields_and_unknowns() {
     let m = Message {
         role: Role::Assistant,
         blocks: vec![Block {
+            citations: vec![],
             content: Content::Private,
             replay: Some(Replay {
                 version: 8,

@@ -1,0 +1,36 @@
+{
+  "gemini": {
+    "call": {"id": "clock", "name": "current_time"},
+    "arguments": {},
+    "mismatch": {"zone": "UTC"}
+  },
+  "manual": [
+    {"before": 100, "after": 101, "result": "no_compaction_savings"},
+    {"before": 100, "after": 100, "result": "no_compaction_savings"},
+    {"before": 100, "after": 99, "result": "completed"}
+  ],
+  "nullable": {
+    "ask_user": {"questions": [{"question": "是否继续？", "options": null}]},
+    "Read": {"path": "task.txt", "line_offset": null, "n_lines": null},
+    "Grep": {"pattern": "fixture", "-A": null, "-B": null, "-C": null, "-n": null, "head_limit": null},
+    "shell": {"command": "echo ok", "timeout_seconds": null},
+    "inspect_image": {"source": "image.png", "images": null},
+    "coding_agent": {"task": "read x", "plan_revision": null, "scope_paths": null, "verify_commands": null, "background": null}
+  },
+  "answer": {
+    "first": {"answers": [{"customText": " 继续 "}]},
+    "retry": {"status": "answered", "answers": [{"questionId": "q1", "customText": "继续"}]},
+    "different": {"answers": [{"customText": "停止"}]},
+    "statuses": [200, 200, 409]
+  },
+  "citation": {
+    "text": "资料🌏可查。",
+    "annotations": [
+      {"type": "url_citation", "start_index": 0, "end_index": 3, "url": "https://example.org/a", "title": "文章"},
+      {"type": "url_citation", "start_index": 0, "end_index": 3, "url": "https://example.org/a"},
+      {"type": "url_citation", "start_index": 0, "end_index": 3, "url": "https://example.org/b"},
+      {"type": "url_citation", "start_index": 0, "end_index": 3, "url": "javascript:alert(1)"}
+    ],
+    "markdown": "资料🌏 [来源 1](<https://example.org/a> \"文章\") [来源 2](<https://example.org/b>)可查。"
+  }
+}

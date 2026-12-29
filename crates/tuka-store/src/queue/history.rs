@@ -178,6 +178,7 @@ impl Queue {
                 lane.gate="ready".into();
                 lane.pause.clear();
                 lane.waiting=None;
+                lane.early=None;
                 lane.last_error=None;
                 lane.priority.clear();
                 save(tx,id,&mut lane)?;

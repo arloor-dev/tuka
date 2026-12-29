@@ -82,12 +82,14 @@ impl Host {
             {
                 page["error"] = error.clone();
             }
-            page["pendingQuestion"] = if lane.question().is_some() {
-                json!(view::question(&self.session(sid)?).filter(|q| {
-                    pos.run_id
-                        .as_ref()
-                        .is_none_or(|id| q["invocationId"] == *id)
-                }))
+            page["pendingQuestion"] = if lane.question().is_some() || lane.early.is_some() {
+                json!(
+                    view::pending_question(&self.session(sid)?, &lane).filter(|q| {
+                        pos.run_id
+                            .as_ref()
+                            .is_none_or(|id| q["invocationId"] == *id)
+                    })
+                )
             } else {
                 Value::Null
             };

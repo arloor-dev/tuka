@@ -313,7 +313,7 @@ impl Sources {
             .iter()
             .filter(|e| match &e.change {
                 tuka_runtime::Change::Summary { .. } => true,
-                tuka_runtime::Change::Saved(old) => old.checkpoint.is_some(),
+                tuka_runtime::Change::Saved(old) => old.order.is_some() && old.checkpoint.is_some(),
                 _ => false,
             })
             .map(|e| &e.id.0)

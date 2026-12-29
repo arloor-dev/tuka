@@ -32,7 +32,14 @@ struct Fence {
     through: usize,
     live_head: Option<MessageId>,
 }
+struct Savings {
+    model: Arc<BoundModel>,
+    prefix: Prefix,
+    max_output_tokens: Option<u32>,
+    before: u64,
+}
 pub struct SummaryDraft {
+    savings: Option<Savings>,
     idle: Option<crate::IdleSummary>,
     hooks: Vec<Arc<dyn Hook>>,
     fence: Fence,
@@ -42,14 +49,13 @@ pub struct SummaryDraft {
 }
 
 fn facts(session: &Session, through: usize, head: Option<&MessageId>) -> Vec<Fact> {
+    let entries = Session::effective(&session.entries()[session.native_start()..through])
+        .filter(|e| Some(&e.id) != head);
     session
         .compaction()
+        .filter(|e| matches!(e.change, Change::Summary { .. }))
         .into_iter()
-        .chain(
-            session.entries()[session.through()..through]
-                .iter()
-                .filter(|e| Some(&e.id) != head && !matches!(e.change, Change::Summary { .. })),
-        )
+        .chain(entries)
         .map(|e| Fact {
             id: e.id.clone(),
             revision: e.revision,
@@ -65,7 +71,8 @@ impl Agent {
         session: &Session,
         policy: SummaryPolicy<'a>,
     ) -> Result<Option<SummaryPlan<'a>>> {
-        self.plan_summary(session, policy, None)
+        self.for_session(session)?
+            .plan_summary(session, policy, None)
     }
 
     fn plan_summary<'a>(
@@ -77,39 +84,22 @@ impl Agent {
         if policy.directive.trim().is_empty() || policy.timeout.is_zero() {
             return Err(Error::Config);
         }
-        if session.scope().agent != self.config.name
-            || session.prefix().is_some_and(|p| p != self.fingerprint)
-            || session
-                .declarations()
-                .is_some_and(|d| d != self.declarations)
-        {
-            return Err(Error::Conflict);
-        }
         match session.recovery()? {
             Recovery::Ready => return Ok(None),
             Recovery::Complete if live_head.is_none() => (),
-            Recovery::Generate(_) if live_head.is_some() => (),
+            Recovery::Generate(_) => (),
             _ => return Err(Error::Unresolved),
         }
         let Some(tip) = session.last() else {
             return Ok(None);
         };
-        let visible = &session.entries()[session.through()..];
-        // Never summarize only the current user message, a previous summary
-        // or an unresolved tool. Closed tool batches in a long turn qualify.
-        if !visible
-            .iter()
-            .any(|e| Some(&e.id) != live_head && !matches!(e.change, Change::Summary { .. }))
-        {
-            return Ok(None);
-        }
         let mut from_end = session
             .entries()
             .iter()
             .enumerate()
             .skip(session.through())
             .rev()
-            .filter_map(|(i, e)| e.is_input().then_some(i));
+            .filter_map(|(i, e)| (e.original() && e.is_input()).then_some(i));
         let mut through = session.entries().len();
         for _ in 0..policy.retain_turns {
             let Some(start) = from_end.next() else {
@@ -117,7 +107,9 @@ impl Agent {
             };
             through = start;
         }
-        if live_head.is_none() && from_end.next().is_none() && session.live_head().is_none() {
+        if !session.compactable_range(through, live_head)
+            || !session.compact_boundary(through, live_head.is_some())
+        {
             return Ok(None);
         }
         // Keep the entire cache-safe fork whenever it fits. If the
@@ -160,8 +152,10 @@ impl Agent {
                 let mid = left + (right - left) / 2;
                 let cut = boundaries[mid];
                 if let Some(prefix) = fits(cut)? {
-                    history = Some(prefix);
-                    through = cut;
+                    if session.compactable_range(cut, live_head) {
+                        history = Some(prefix);
+                        through = cut;
+                    }
                     left = mid + 1;
                 } else {
                     right = mid;
@@ -300,6 +294,12 @@ impl SummaryPlan<'_> {
             return Err(Error::Protocol);
         }
         Ok(SummaryDraft {
+            savings: self.budget_before.filter(|&v| v > 0).map(|before| Savings {
+                model: self.model,
+                prefix: self.prefix,
+                max_output_tokens: self.max_output_tokens,
+                before,
+            }),
             idle: None,
             hooks: self.hooks,
             fence: self.fence,
@@ -334,6 +334,30 @@ impl SummaryDraft {
             &domain,
             &facts(session, through, live_head.as_ref()),
         )?;
+        let message = user_message(self.text);
+        if let Some(check) = self.savings {
+            // Include retained turns and any suffix that did not fit in
+            // the summarizer request. Use exactly the generation encoder.
+            let mut history = session.project_range(
+                check.model.route(),
+                through,
+                session.entries().len(),
+                vec![message.clone()],
+            )?;
+            session.hydrate(&mut history)?;
+            if measured(
+                &check.model,
+                &check.prefix,
+                session.scope(),
+                check.max_output_tokens,
+                history,
+            )?
+            .is_some_and(|after| after.measured >= check.before)
+            {
+                gate.discard(&window)?;
+                return Err(Error::NoCompactionSavings);
+            }
+        }
         let run = RunId(domain.invocation);
         let session_origin = session.origin(&run).unwrap_or_default();
         let entry = session.append(
@@ -343,7 +367,7 @@ impl SummaryDraft {
                 idle: self.idle,
                 event_count: window.ids().count() as u64,
                 live_head,
-                message: user_message(self.text),
+                message,
                 usage: self.usage,
             },
         )?;
@@ -550,7 +574,7 @@ impl Agent {
             )
             || session.entries()[session.through()..]
                 .iter()
-                .filter(|e| !matches!(e.change, Change::Summary { .. }))
+                .filter(|e| e.original())
                 .take(2)
                 .count()
                 < 2
@@ -569,14 +593,22 @@ impl Agent {
         // Subtract the stable prefix and any existing checkpoint before
         // applying the new-history threshold. Large tool catalogs alone do
         // not justify charging for another summary.
-        let old = if session.compaction().is_some() {
-            plan.history.first().cloned().into_iter().collect()
-        } else {
-            vec![]
+        let old = match session.compaction().map(|e| &e.change) {
+            Some(Change::Summary { message, .. }) => vec![message.clone()],
+            Some(Change::Saved(_)) => Session::effective(session.entries())
+                .filter_map(|e| {
+                    let Change::Saved(r) = &e.change else {
+                        return None;
+                    };
+                    r.checkpoint.as_ref()?;
+                    r.projected.as_ref().or(r.message.as_ref()).cloned()
+                })
+                .collect(),
+            _ => vec![],
         };
         let Some(base) = measured(
             self.model.as_ref(),
-            &self.prefix,
+            &plan.prefix,
             session.scope(),
             self.config.max_output_tokens,
             old,
@@ -626,6 +658,7 @@ impl IdlePlan<'_> {
         if !self.guard.useful() {
             return Ok(None);
         }
+        draft.savings = None;
         draft.idle = Some(self.guard);
         Ok(Some(draft))
     }

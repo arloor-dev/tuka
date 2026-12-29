@@ -161,14 +161,17 @@ impl Store {
         let tip: u64 = conn
             .query_row("SELECT revision FROM scopes WHERE id=?", [id], |r| r.get(0))
             .map_err(database)?;
+        // Read the native tail first so its checkpoint can suppress obsolete
+        // private continuations in the imported prefix without another DB scan.
         let mut stmt = conn
             .prepare(
-                "SELECT event,run,body FROM journal WHERE scope=? AND revision>? ORDER BY revision",
+                "SELECT event,run,body FROM journal WHERE scope=? AND revision>? ORDER BY revision DESC",
             )
             .map_err(database)?;
         let mut rows = stmt.query(params![id, after]).map_err(database)?;
         let mut entries = vec![];
         let mut imported = None;
+        let mut covered = 0;
         while let Some(row) = rows.next().map_err(database)? {
             let body = row
                 .get_ref(2)
@@ -178,9 +181,9 @@ impl Store {
             let entry: Entry = if body.is_empty() {
                 if imported.is_none() {
                     imported = Some(
-                        queue::saved::entries(conn, id, scope)?
+                        queue::saved::entries(conn, id, scope, covered)?
                             .into_iter()
-                            .skip(after as usize),
+                            .rev(),
                     );
                 }
                 imported
@@ -190,8 +193,11 @@ impl Store {
             } else {
                 serde_json::from_slice(body).map_err(|_| Error::Storage)?
             };
+            if let tuka_runtime::Change::Summary { through, .. } = &entry.change {
+                covered = covered.max(*through);
+            }
             if &entry.scope != scope
-                || entry.revision != after + entries.len() as u64 + 1
+                || Some(entry.revision) != tip.checked_sub(entries.len() as u64)
                 || entry.id.0 != row.get::<_, String>(0).map_err(database)?
                 || entry.run.0 != row.get::<_, String>(1).map_err(database)?
             {
@@ -202,6 +208,7 @@ impl Store {
         if after + entries.len() as u64 != tip {
             return Err(Error::Conflict);
         }
+        entries.reverse();
         Ok(entries)
     }
     pub fn checkpoint(&self) -> Result<()> {

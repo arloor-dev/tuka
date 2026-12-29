@@ -47,11 +47,7 @@ pub fn decode_content(content: &Value) -> Result<Message> {
             if role != Role::Assistant {
                 return Err(Error::Protocol);
             }
-            let args = f
-                .get("args")
-                .filter(|v| !v.is_null())
-                .cloned()
-                .unwrap_or_else(|| json!({}));
+            let args = tuka_runtime::gemini_args(f);
             Content::Call(Call {
                 id: CallId(text(f, "id")?.into()),
                 name: text(f, "name")?.into(),

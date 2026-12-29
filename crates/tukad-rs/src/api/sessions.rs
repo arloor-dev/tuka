@@ -1,6 +1,6 @@
 use super::*;
 use tuka_agent::tasks::child_name;
-use tuka_runtime::{Recovery, message::TaskId};
+use tuka_runtime::message::TaskId;
 use tuka_tools::questions::Resolution;
 
 #[derive(Default, Deserialize)]
@@ -92,10 +92,7 @@ pub(super) async fn detail(
     images::local_dimensions(&h.store, &mut events);
     // This is a history hint, independent of the queue. Admission checks
     // the live lane atomically when the caller actually requests compaction.
-    let can_compact = matches!(session.recovery()?, Recovery::Complete)
-        && session.entries()[session.through()..]
-            .iter()
-            .any(|e| !matches!(e.change, tuka_runtime::Change::Summary { .. }));
+    let can_compact = session.can_compact()?;
     let mut body = json!({"session":summary,"events":events,"running":lane.running(),"canCompact":can_compact});
     if let Some(dims) = images::dimensions(&h.store, &events) {
         body["imageDimensions"] = dims
@@ -120,7 +117,11 @@ pub(super) async fn detail(
         body["eventsOffset"] = json!(start);
         body["hasMoreEvents"] = json!(start > 0);
     }
-    if let Some(question) = view::question(&session) {
+    if let Some(q) = &lane.early
+        && q.answer.is_some()
+    {
+        body["questionContinuation"] = json!({"status":"accepted","requestId":q.request});
+    } else if let Some(question) = view::pending_question(&session, &lane) {
         body["questionContinuation"] =
             json!({"status":"collecting","requestId":question["requestId"],"question":question});
         body["pendingQuestion"] = question;
@@ -144,8 +145,8 @@ pub(super) async fn questions(State(h): App, Query(q): Query<Filter>) -> Reply {
     let mut running = vec![];
     for scope in h.queue.sessions()? {
         let lane = h.queue.lane(&scope.session)?;
-        if lane.question().is_some()
-            && let Some(question) = view::question(&h.session(&scope.session)?)
+        if (lane.question().is_some() || lane.early.is_some())
+            && let Some(question) = view::pending_question(&h.session(&scope.session)?, &lane)
         {
             items.push(question)
         }
@@ -169,11 +170,12 @@ pub(super) async fn answer(
     } else {
         input.status.clone()
     };
-    h.answer(&sid, &id, input).await?;
-    h.publish(
-        "user_question_resolved",
-        json!({"sessionId":sid,"requestId":id,"status":status}),
-    );
+    if h.answer(&sid, &id, input).await? {
+        h.publish(
+            "user_question_resolved",
+            json!({"sessionId":sid,"requestId":id,"status":status}),
+        );
+    }
     Ok(Json(json!({"ok":true})))
 }
 pub(super) async fn compact(

@@ -106,7 +106,21 @@ pub enum Content {
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Citation {
+    /// Unicode scalar offsets in a visible text block, end exclusive.
+    #[serde(default)]
+    pub start_index: usize,
+    pub end_index: usize,
+    pub uri: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Block {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub citations: Vec<Citation>,
     pub content: Content,
     pub replay: Option<Replay>,
 }
@@ -114,6 +128,7 @@ pub struct Block {
 impl From<Content> for Block {
     fn from(content: Content) -> Self {
         Self {
+            citations: vec![],
             content,
             replay: None,
         }
@@ -170,6 +185,7 @@ impl Message {
         self.validate()?;
         let mut copy = self.clone();
         copy.blocks.retain_mut(|b| {
+            b.citations.clear();
             if b.replay.as_ref().is_some_and(|r| r.provider != provider) {
                 b.replay = None
             }

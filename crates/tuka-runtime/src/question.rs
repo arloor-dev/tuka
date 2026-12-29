@@ -16,7 +16,11 @@ pub struct Question {
     pub question: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub header: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "nullable_options",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub options: Vec<Choice>,
     #[serde(
         default,
@@ -27,6 +31,11 @@ pub struct Question {
     pub multi_select: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub placeholder: String,
+}
+fn nullable_options<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Vec<Choice>, D::Error> {
+    Ok(Option::<Vec<Choice>>::deserialize(d)?.unwrap_or_default())
 }
 pub fn questions(call: &Call) -> Result<Vec<Question>> {
     #[derive(Deserialize)]

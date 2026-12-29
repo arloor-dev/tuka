@@ -62,7 +62,7 @@ pub fn encode(cfg: &Config, req: &Request<'_>, estimate: bool) -> Result<Value> 
                         || native["name"] != call.name
                         || serde_json::from_str::<Value>(&call.arguments)
                             .map_err(|_| Error::Protocol)?
-                            != native["args"]
+                            != tuka_runtime::gemini_args(native)
                     {
                         return Err(Error::Conflict);
                     }
@@ -458,11 +458,30 @@ mod tests {
             .for_model(&p.route().provider)
             .unwrap(),
         );
+        let first = req.history[0]
+            .blocks
+            .iter_mut()
+            .find(|b| matches!(b.content, Content::Call(_)))
+            .unwrap();
+        let mut raw = wire::raw(first.replay.as_ref().unwrap()).unwrap();
+        raw["functionCall"].as_object_mut().unwrap().remove("args");
+        first.replay.as_mut().unwrap().bytes = serde_json::to_vec(&raw).unwrap();
         let v = p.encode(&req).unwrap();
         let parts = &v["contents"][0]["parts"];
         assert_eq!(parts[0]["thoughtSignature"], "c2ln");
         assert_eq!(parts[1]["functionCall"]["id"], "call_fixture_1");
         let note = parts[2]["text"].as_str().unwrap();
         assert!(note.contains("https://example.org/") && !note.contains("ignored"));
+        assert!(parts[0]["functionCall"].get("args").is_none());
+        let first = req.history[0]
+            .blocks
+            .iter_mut()
+            .find(|b| matches!(b.content, Content::Call(_)))
+            .unwrap();
+        let Content::Call(call) = &mut first.content else {
+            unreachable!()
+        };
+        call.arguments = json!({"mismatch":true}).to_string();
+        assert_eq!(p.encode(&req), Err(Error::Conflict));
     }
 }

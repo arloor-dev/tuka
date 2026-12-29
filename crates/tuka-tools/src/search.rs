@@ -24,18 +24,18 @@ struct Query {
     #[serde(rename = "type")]
     kind: String,
     #[serde(rename = "-B")]
-    before: usize,
+    before: Option<usize>,
     #[serde(rename = "-A")]
-    after: usize,
+    after: Option<usize>,
     #[serde(rename = "-C")]
     context: Option<usize>,
     #[serde(rename = "-i")]
     ignore_case: bool,
     #[serde(rename = "-n")]
-    numbers: bool,
+    numbers: Option<bool>,
     multiline: bool,
     offset: usize,
-    head_limit: usize,
+    head_limit: Option<usize>,
     include_ignored: bool,
 }
 
@@ -47,14 +47,14 @@ impl Default for Query {
             glob: String::new(),
             kind: String::new(),
             output_mode: "files_with_matches".into(),
-            numbers: true,
-            before: 0,
-            after: 0,
+            numbers: None,
+            before: None,
+            after: None,
             context: None,
             ignore_case: false,
             multiline: false,
             offset: 0,
-            head_limit: 250,
+            head_limit: None,
             include_ignored: false,
         }
     }
@@ -75,8 +75,8 @@ impl Matches {
         if self.total <= q.offset {
             return;
         }
-        if q.head_limit > 0 && self.rows.len() >= q.head_limit
-            || self.bytes.saturating_add(text.len()) > 20 << 20
+        let limit = q.head_limit.unwrap_or(250);
+        if limit > 0 && self.rows.len() >= limit || self.bytes.saturating_add(text.len()) > 20 << 20
         {
             self.truncated = true;
             return;
@@ -137,8 +137,8 @@ impl Matches {
             self.push(q, path, format!("{path}:{n}"));
             return Ok(());
         }
-        let before = q.context.unwrap_or(q.before);
-        let after = q.context.unwrap_or(q.after);
+        let before = q.context.or(q.before).unwrap_or_default();
+        let after = q.context.or(q.after).unwrap_or_default();
         let mut prev = None;
         for (i, value) in text.lines().enumerate() {
             if i % 256 == 0 && (cancel.is_cancelled() || Instant::now() >= deadline) {
@@ -155,7 +155,7 @@ impl Matches {
                 self.push(q, path, "--".into());
             }
             let sep = if selected.contains(&i) { ":" } else { "-" };
-            let payload = if q.numbers {
+            let payload = if q.numbers.unwrap_or(true) {
                 format!("{path}{sep}{}{sep}{value}", i + 1)
             } else {
                 format!("{path}:{value}")
@@ -325,4 +325,9 @@ pub(crate) fn search(
         result["num_matches"] = json!(matches.n);
     }
     Ok(result)
+}
+
+#[test]
+fn nullable_arguments_match_declaration() {
+    serde_json::from_value::<Query>(crate::nullable_args("Grep")).unwrap();
 }

@@ -81,12 +81,7 @@ fn visible(branch: &str, parent: &str) -> bool {
             .strip_prefix(parent)
             .is_some_and(|suffix| suffix.starts_with('.'))
 }
-fn event<'a>(
-    e: &'a [Field],
-    branch: &str,
-    isolation: &str,
-    binding: Option<&Binding<'_>>,
-) -> Result<Option<Event<'a>>> {
+fn event<'a>(e: &'a [Field], branch: &str, isolation: &str) -> Result<Option<Event<'a>>> {
     let own = str_field(&e[12])?;
     if !visible(branch, own)
         || str_field(&e[13])? != isolation
@@ -123,12 +118,6 @@ fn event<'a>(
     }
     let mut message = decode_content(data)?;
     continuation::project_results(&mut message)?;
-    if let Some(binding) = binding
-        && checkpoint.is_none()
-        && message.role == Role::Assistant
-    {
-        continuation::restore(data, binding, &mut message)?;
-    }
     if checkpoint.is_some() {
         if message.blocks.is_empty() {
             return Err(Error::Storage);
@@ -309,7 +298,7 @@ impl Archive {
         binding: Option<&Binding<'_>>,
     ) -> Result<Vec<Message>> {
         let messages = self
-            .project_items(branch, isolation, binding)?
+            .project_items(branch, isolation, binding, 0)?
             .into_iter()
             .map(|(_, m)| m)
             .collect::<Vec<_>>();
@@ -320,12 +309,11 @@ impl Archive {
         branch: &str,
         isolation: &str,
         binding: Option<&Binding<'_>>,
+        covered: u64,
     ) -> Result<Vec<(usize, Message)>> {
         let mut events = vec![];
         for (index, e) in self.events.iter().enumerate() {
-            let selected =
-                binding.filter(|_| str_field(&e[5]).is_ok_and(|a| a == self.scope.agent));
-            if let Some(mut e) = event(e, branch, isolation, selected)? {
+            if let Some(mut e) = event(e, branch, isolation)? {
                 e.index = index;
                 events.push(e)
             }
@@ -375,7 +363,21 @@ impl Archive {
             pos += 1;
         }
         for i in ordered {
-            let e = &events[i];
+            let e = &mut events[i];
+            // Decode private continuations only for surviving owner events.
+            // Reopened long-running calls must pass the same checks.
+            if let Some(binding) = binding
+                && e.index as u64 >= covered
+                && e.author == self.scope.agent
+                && e.checkpoint.is_none()
+                && e.message.role == Role::Assistant
+            {
+                continuation::restore(
+                    &json_field(&self.events[e.index][15])?,
+                    binding,
+                    &mut e.message,
+                )?;
+            }
             let foreign =
                 e.checkpoint.is_none() && e.author != "user" && e.author != self.scope.agent
                     || e.message
@@ -408,6 +410,7 @@ impl Archive {
     pub(crate) fn timeline(
         &self,
         binding: Option<&Binding<'_>>,
+        covered: u64,
     ) -> Result<Vec<tuka_runtime::Entry>> {
         use tuka_runtime::{
             Change, Entry, SavedCheckpoint, SavedEvent,
@@ -415,8 +418,10 @@ impl Archive {
         };
         let state = self.state()?;
         let mut positions = HashMap::new();
-        for (order, (index, request)) in
-            self.project_items("", "", binding)?.into_iter().enumerate()
+        for (order, (index, request)) in self
+            .project_items("", "", binding, covered)?
+            .into_iter()
+            .enumerate()
         {
             positions.insert(index, (order, request));
         }
@@ -464,6 +469,31 @@ impl Archive {
                     if !m.blocks.is_empty() {
                         message = Some(m)
                     }
+                }
+            }
+            if let Some(m) = &mut message
+                && m.role == Role::Assistant
+                && let Ok(meta) = json_field(&row[19])
+            {
+                let mut base = 0;
+                for b in &mut m.blocks {
+                    let Content::Text(t) = &b.content else {
+                        continue;
+                    };
+                    let limit = base + t.chars().count();
+                    for raw in meta["citations"].as_array().into_iter().flatten().take(128) {
+                        if let Ok(mut c) =
+                            serde_json::from_value::<tuka_runtime::message::Citation>(raw.clone())
+                            && base <= c.start_index
+                            && c.start_index < c.end_index
+                            && c.end_index <= limit
+                        {
+                            c.start_index -= base;
+                            c.end_index -= base;
+                            b.citations.push(c);
+                        }
+                    }
+                    base = limit;
                 }
             }
             let input = !hidden
@@ -515,5 +545,112 @@ impl Archive {
             })
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use serde_json::json;
+    use tuka_runtime::{Session, user_message};
+
+    #[test]
+    fn signed_empty_call_and_adk_effective_window() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../../../../testdata/harness/migration.json"))
+                .unwrap();
+        let call = &fixture["gemini"]["call"];
+        let route = Route {
+            provider: "connection".into(),
+            model: "mock".into(),
+            signed_parts: true,
+        };
+        let binding = Binding {
+            route: &route,
+            connection: "local",
+            backend: "gemini",
+            title: "",
+            context: None,
+        };
+        let scope = Scope {
+            app: "app".into(),
+            user: "user".into(),
+            agent: "agent".into(),
+            session: "test".into(),
+        };
+        let mut archive = Archive {
+            scope: scope.clone(),
+            session: vec![Field::Null; 4],
+            events: vec![],
+            native: None,
+        };
+        let time = |n| format!("2026-01-01T00:00:0{n}Z");
+        for (i,content) in [
+            json!({"role":"user","parts":[{"text":"original"}]}),
+            json!({"role":"model","parts":[{"functionCall":call}]}),
+            json!({"role":"user","parts":[{"functionResponse":{"id":"clock","name":"current_time","response":{"hour":3}}}]}),
+            json!({"role":"model","parts":[{"text":"answer"}]}),
+            json!({"role":"user","parts":[{"text":"retained"}]}),
+        ].into_iter().enumerate(){
+            let mut row=vec![Field::Null;28];
+            row[0]=format!("id{i}").into();
+            row[4]=format!("run{i}").into();
+            row[5]=String::from(if i==0||i==4 {"user"} else {"agent"}).into();
+            row[14]=time(i).into();
+            row[15]=content.to_string().into();
+            archive.events.push(row);
+        }
+        let restore = |a: &Archive| Session::restore(scope.clone(), a.timeline(Some(&binding), 0)?);
+        for args in [
+            None,
+            Some(Value::Null),
+            Some(json!({})),
+            Some(fixture["gemini"]["mismatch"].clone()),
+        ] {
+            let mut signed = call.clone();
+            if let Some(args) = &args {
+                signed["args"] = args.clone()
+            }
+            let envelope = json!({"version":1,"provider":"gemini","items":[{"kind":"gemini_part_v1","part":{"functionCall":signed}}]});
+            let sig = STANDARD.encode(format!("tuke-provider-continuation-v1:{envelope}"));
+            archive.events[1][15] =
+                json!({"role":"model","parts":[{"functionCall":call,"thoughtSignature":sig}]})
+                    .to_string()
+                    .into();
+            if args.as_ref() == Some(&fixture["gemini"]["mismatch"]) {
+                assert!(matches!(restore(&archive), Err(Error::Conflict)));
+            } else {
+                let s = restore(&archive).unwrap();
+                assert_eq!(s.history(&route).unwrap().len(), 5);
+                assert_eq!(s.entries()[1].calls().next().unwrap().arguments, "{}");
+            }
+        }
+        assert!(archive.timeline(Some(&binding), 2).is_ok());
+        assert!(matches!(
+            archive.timeline(Some(&binding), 1),
+            Err(Error::Conflict)
+        ));
+        let mut marker = archive.events[4].clone();
+        marker[0] = String::from("checkpoint").into();
+        marker[14] = time(5).into();
+        let mut action = json!({"compaction":{"startTimestamp":time(0),"endTimestamp":time(4),
+            "compactedContent":{"role":"user","parts":[{"text":"summary"}]}}});
+        marker[6] = action.to_string().into();
+        archive.events.push(marker);
+        let s = restore(&archive).unwrap();
+        assert_eq!(s.history(&route).unwrap(), vec![user_message("summary")]);
+        assert_eq!(s.through(), 6);
+        assert!(!s.can_compact().unwrap());
+        action["compaction"]["excludedEvents"] =
+            json!([{"invocationId":"run4","timestamp":time(4)}]);
+        archive.events[5][6] = action.to_string().into();
+        let s = restore(&archive).unwrap();
+        assert_eq!(
+            s.history(&route).unwrap(),
+            vec![user_message("summary"), user_message("retained")]
+        );
+        assert_eq!(s.through(), 4);
+        assert!(s.can_compact().unwrap());
     }
 }

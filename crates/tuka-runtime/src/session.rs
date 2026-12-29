@@ -86,6 +86,14 @@ pub struct SavedCheckpoint {
     pub after: u64,
 }
 
+/// Frozen model-visible data only. Handlers, permissions and credentials
+/// always come from the current host, never from a saved prefix.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "version", content = "data", rename_all = "snake_case")]
+pub enum PrefixSnapshot {
+    V1(Box<crate::Prefix>),
+}
+
 /// Durable runtime log. Existing client events are a separate projection.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -97,6 +105,8 @@ pub enum Change {
         model: String,
         message: Message,
         prefix: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frozen: Option<PrefixSnapshot>,
         declarations: String,
         origin: crate::Origin,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -157,6 +167,17 @@ impl Entry {
     pub fn is_input(&self) -> bool {
         matches!(&self.change, Change::User { .. })
             || matches!(&self.change,Change::Saved(s) if s.input)
+    }
+    fn checkpoint(&self) -> bool {
+        matches!(self.change, Change::Summary { .. })
+            || matches!(&self.change, Change::Saved(s) if s.order.is_some() && s.checkpoint.is_some())
+    }
+    pub(crate) fn original(&self) -> bool {
+        match &self.change {
+            Change::Saved(s) => s.order.is_some() && s.checkpoint.is_none() && s.snapshot.is_none(),
+            Change::Summary { .. } | Change::Question { .. } => false,
+            _ => true,
+        }
     }
     pub fn message(&self) -> Option<&Message> {
         match &self.change {
@@ -373,22 +394,82 @@ impl Session {
     pub fn compaction(&self) -> Option<&Entry> {
         self.summary.map(|i| &self.entries[i])
     }
-    pub fn through(&self) -> usize {
+    // ADK markers may follow excluded events and can overlap. Only native
+    // summaries replace one contiguous range of physical journal rows.
+    pub(crate) fn native_start(&self) -> usize {
         match self.compaction().map(|e| &e.change) {
             Some(Change::Summary { through, .. }) => *through as usize,
             _ => 0,
         }
     }
+    pub fn through(&self) -> usize {
+        if matches!(self.compaction().map(|e| &e.change), Some(Change::Saved(_))) {
+            return self
+                .entries
+                .iter()
+                .position(|e| {
+                    !matches!(&e.change,
+                        Change::Saved(s) if s.order.is_none() || s.checkpoint.is_some()
+                    )
+                })
+                .unwrap_or(self.entries.len());
+        }
+        self.native_start()
+    }
+
+    /// Saved records can be reordered, hidden or covered by overlapping
+    /// windows. The model projection and the compaction fence use one order.
+    pub(crate) fn effective(entries: &[Entry]) -> impl Iterator<Item = &Entry> {
+        let saved = entries.partition_point(|e| matches!(e.change, Change::Saved(_)));
+        let mut ordered = entries[..saved]
+            .iter()
+            .filter_map(|e| {
+                let Change::Saved(r) = &e.change else {
+                    return None;
+                };
+                Some((r.order?, e))
+            })
+            .collect::<Vec<_>>();
+        ordered.sort_by_key(|(order, _)| *order);
+        ordered.into_iter().map(|(_, e)| e).chain(
+            entries[saved..]
+                .iter()
+                .filter(|e| !matches!(e.change, Change::Summary { .. })),
+        )
+    }
+
+    pub(crate) fn compactable_range(&self, through: usize, head: Option<&MessageId>) -> bool {
+        let continuing = head.is_some() || self.live_head().is_some();
+        self.entries[self.through()..through]
+            .iter()
+            .any(|e| Some(&e.id) != head && e.original() && (continuing || e.is_input()))
+    }
+
+    pub fn can_compact(&self) -> Result<bool> {
+        Ok(
+            matches!(self.recovery()?, Recovery::Complete | Recovery::Generate(_))
+                && self.compactable_range(self.entries.len(), None),
+        )
+    }
+
     /// A shortened summary may end only at a completed turn or after an
     /// entire tool batch. Never split confirmations, answers or a call chain.
     pub(crate) fn compact_boundary(&self, cutoff: usize, foreground: bool) -> bool {
-        if cutoff <= self.through() || cutoff > self.entries.len() {
+        if cutoff <= self.native_start() || cutoff > self.entries.len() {
             return false;
         }
         if cutoff == self.entries.len() {
             return true;
         }
-        if self.entries[cutoff].is_input() {
+        if self.entries[cutoff].is_input() && self.entries[cutoff].original() {
+            // A physical cut must also be a prefix of the ADK projection.
+            if let Change::Saved(s) = &self.entries[cutoff].change {
+                let order = s.order.unwrap();
+                return !self.entries[self.native_start()..cutoff].iter().any(|e|
+                    matches!(&e.change, Change::Saved(r) if r.order.is_some_and(|o| o >= order)))
+                    && !self.entries[cutoff..].iter().any(|e|
+                    matches!(&e.change, Change::Saved(r) if r.order.is_some_and(|o| o < order)));
+            }
             return true;
         }
         if !foreground {
@@ -420,6 +501,15 @@ impl Session {
             .find(|e| &e.id == id)
     }
 
+    pub(crate) fn frozen_prefix(&self) -> Option<&crate::Prefix> {
+        self.entries.iter().rev().find_map(|e| match &e.change {
+            Change::User {
+                frozen: Some(PrefixSnapshot::V1(p)),
+                ..
+            } => Some(p.as_ref()),
+            _ => None,
+        })
+    }
     pub fn declarations(&self) -> Option<&str> {
         self.declarations.as_deref()
     }
@@ -437,6 +527,8 @@ impl Session {
         self.entries[..end]
             .iter()
             .rev()
+            // Imported history owns the initial workspace.v1 document,
+            // including its public ADK compaction marker.
             .find(|e| matches!(e.change, Change::Summary { .. }))
             .map_or("", |e| e.id.0.as_str())
     }
@@ -490,29 +582,17 @@ impl Session {
                 history.push(head.message().ok_or(Error::Conflict)?.clone());
             }
         }
-        let mut saved = self
-            .entries
-            .get(self.through()..end)
-            .ok_or(Error::Conflict)?
-            .iter()
-            .take_while(|e| matches!(e.change, Change::Saved(_)))
-            .filter_map(|e| {
-                let Change::Saved(record) = &e.change else {
-                    return None;
-                };
-                Some((
-                    record.order?,
-                    record.projected.as_ref().or(record.message.as_ref())?,
-                ))
-            })
-            .collect::<Vec<_>>();
-        saved.sort_by_key(|(order, _)| *order);
-        history.extend(saved.into_iter().map(|(_, m)| m.clone()));
-        for e in self
-            .entries
-            .get(self.through()..end)
-            .ok_or(Error::Conflict)?
-        {
+        self.project_range(route, self.native_start(), end, history)
+    }
+
+    pub(crate) fn project_range(
+        &self,
+        route: &Route,
+        start: usize,
+        end: usize,
+        mut history: Vec<Message>,
+    ) -> Result<Vec<Message>> {
+        for e in Self::effective(self.entries.get(start..end).ok_or(Error::Conflict)?) {
             match &e.change {
                 Change::User {
                     snapshots, message, ..
@@ -526,7 +606,12 @@ impl Session {
                     history.extend(context.iter().map(|item| item.message.clone()));
                     history.push(message.clone());
                 }
-                Change::Saved(_) | Change::Question { .. } | Change::Summary { .. } => (),
+                Change::Saved(r) => {
+                    if let Some(m) = r.projected.as_ref().or(r.message.as_ref()) {
+                        history.push(m.clone())
+                    }
+                }
+                Change::Question { .. } | Change::Summary { .. } => (),
                 Change::Resolved { message, .. } => {
                     // A waiting batch was never sent to the model. Materialize
                     // its final results once, in the model's original order.
@@ -585,6 +670,34 @@ impl Session {
             }
         }
         Ok(())
+    }
+
+    /// Only a fully committed Results batch can acquire its question ID.
+    /// Recovery may finish this write after a crash without dispatching tools.
+    pub fn record_question(&mut self, id: MessageId) -> Result<&Entry> {
+        let Recovery::Waiting(p) = self.recovery()? else {
+            return Err(Error::Conflict);
+        };
+        let run = p.cursor.run.clone();
+        let calls = p.calls.iter().map(|c| c.id.clone()).collect();
+        self.append_with_id(&run, id, Change::Question { calls })
+    }
+
+    /// Match the actual resolution event, including after another turn,
+    /// compaction, or restart. Call IDs alone can be reused by a later batch.
+    pub fn answered(&self, request: &str) -> Option<(&Call, &Output)> {
+        let (i, entry) = self.entries.iter().enumerate().rev().find(|(_, e)|
+            matches!(&e.change, Change::Resolved {target, kind_of_reply: ReplyKind::Answer, ..} if target.0 == request))?;
+        let Content::Result(out) = &entry.message()?.blocks.first()?.content else {
+            return None;
+        };
+        let call = self.entries[..i]
+            .iter()
+            .rev()
+            .take_while(|e| e.run == entry.run)
+            .flat_map(Entry::calls)
+            .find(|c| c.id == out.id && c.name == out.name)?;
+        Some((call, out))
     }
 
     /// End the entire question group without asking the model to continue.
@@ -677,6 +790,7 @@ impl Session {
             Change::User {
                 message,
                 prefix,
+                frozen,
                 declarations,
                 snapshots,
                 origin,
@@ -705,6 +819,11 @@ impl Session {
                 }
                 if self.unresolved() {
                     return Err(Error::Unresolved);
+                }
+                if let Some(PrefixSnapshot::V1(p)) = frozen
+                    && (p.fingerprint()? != *prefix || p.declarations_hash()? != *declarations)
+                {
+                    return Err(Error::Conflict);
                 }
                 if prefix.is_empty()
                     || declarations.is_empty()
@@ -819,8 +938,11 @@ impl Session {
                 }) {
                     return Err(Error::Conflict);
                 }
+                // Old Rust builds could append a redundant summary over a
+                // fully covered ADK window. Validate its original physical
+                // fence on replay. New plans require effective content.
                 if self.unresolved()
-                    || *through <= self.through() as u64
+                    || *through <= self.native_start() as u64
                     || *through > self.revision()
                 {
                     return Err(Error::Conflict);
@@ -838,7 +960,7 @@ impl Session {
                             .take_while(|e| e.run == next.run)
                             .find(|e| matches!(e.change, Change::User { .. }))
                             .is_some_and(|head| &head.id == id)
-                        || !self.entries[self.through()..cutoff]
+                        || !self.entries[self.native_start()..cutoff]
                             .iter()
                             .any(|e| e.id != *id && !matches!(e.change, Change::Summary { .. }))
                     {
@@ -846,14 +968,16 @@ impl Session {
                     }
                     return Ok(());
                 }
-                if self.has_run(&next.run) || !matches!(self.recovery, Recovery::Complete) {
+                if self.has_run(&next.run)
+                    || (idle.is_some() && !matches!(self.recovery, Recovery::Complete))
+                {
                     return Err(Error::Conflict);
                 }
                 if !self.compact_boundary(cutoff, false) {
                     return Err(Error::Conflict);
                 }
                 if self.live_head().is_none()
-                    && !self.entries[self.through()..cutoff]
+                    && !self.entries[self.native_start()..cutoff]
                         .iter()
                         .any(Entry::is_input)
                 {
@@ -865,6 +989,9 @@ impl Session {
     }
     fn accept(&mut self, entry: Entry) {
         let cursor = entry.cursor();
+        if entry.checkpoint() {
+            self.summary = Some(self.entries.len());
+        }
         self.recovery = match &entry.change {
             Change::Saved(record) => match &record.waiting {
                 Some(wait) => Recovery::Waiting(Pending {
@@ -948,7 +1075,6 @@ impl Session {
                 }
             }
             Change::Summary { live_head, .. } => {
-                self.summary = Some(self.entries.len());
                 if live_head.is_some() {
                     Recovery::Generate(cursor)
                 } else {

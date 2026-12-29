@@ -498,3 +498,8 @@ mod tests {
         assert!(out.body["error"].is_string() && out.body.get("stdout").is_none());
     }
 }
+
+#[test]
+fn nullable_arguments_match_declaration() {
+    serde_json::from_value::<Args>(crate::nullable_args("shell")).unwrap();
+}

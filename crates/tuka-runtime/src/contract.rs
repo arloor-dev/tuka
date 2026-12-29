@@ -44,6 +44,8 @@ pub enum Error {
     /// No token counts indicate historical images on a text-only route.
     #[error("model switch exceeds target capabilities")]
     ModelSwitch(Option<(u64, u64)>),
+    #[error("summary did not reduce the input budget")]
+    NoCompactionSavings,
     #[error("model output reached token limit")]
     OutputLimit,
     #[error("model transport failed")]
@@ -75,6 +77,7 @@ impl Error {
             Self::Timeout => "timeout",
             Self::Cancelled => "cancelled",
             Self::Unsupported => "unsupported_capability",
+            Self::NoCompactionSavings => "no_compaction_savings",
             Self::OutputLimit => "output_limit",
             Self::Transport => "unavailable",
             Self::Protocol | Self::Repetition | Self::Truncated => "provider_protocol_error",
@@ -83,6 +86,15 @@ impl Error {
         }
     }
 }
+/// Go GenAI omits empty maps. Keep all non-null values intact so that
+/// malformed or mismatched signed calls still fail validation.
+pub fn gemini_args(call: &Value) -> Value {
+    call.get("args")
+        .filter(|v| !v.is_null())
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}))
+}
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -422,8 +434,13 @@ pub enum Signal<'a> {
     Preview(&'a Ticket, &'a MessageId, &'a Preview),
     ModelError(&'a Ticket, Error),
     Generated(&'a Generation),
-    Compacting { count: usize, measured: Option<u64> },
+    Compacting {
+        count: usize,
+        measured: Option<u64>,
+    },
     CompactionFailed(Error),
+    /// The interactive tool returned, but sibling effects are not settled.
+    QuestionReady(&'a MessageId, &'a Call),
     ToolStarted(&'a Call),
     ToolFinished(&'a Output, Outcome),
     Committed(&'a crate::Entry),

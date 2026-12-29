@@ -428,3 +428,8 @@ mod tests {
         assert!(!dir.path().join("b").exists());
     }
 }
+
+#[test]
+fn nullable_arguments_match_declaration() {
+    serde_json::from_value::<Read>(crate::nullable_args("Read")).unwrap();
+}

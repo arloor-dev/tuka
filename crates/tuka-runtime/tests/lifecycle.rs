@@ -35,6 +35,7 @@ impl Hook for Probe {
             Signal::Compacting { .. } => "compacting",
             Signal::CompactionFailed(_) => "discard",
             Signal::Generated(_) => "model",
+            Signal::QuestionReady(..) => "question",
             Signal::ToolStarted(_) => "dispatch",
             Signal::ToolFinished(..) => "return",
             Signal::Committed(_) => "commit",
@@ -311,4 +312,135 @@ async fn hook_failure_denies_effect_without_losing_receipts() {
             .contains("private")
     );
     assert_eq!(session.revision(), 4);
+}
+
+struct BudgetModel {
+    route: Route,
+    after: usize,
+}
+#[async_trait]
+impl Model for BudgetModel {
+    fn route(&self) -> &Route {
+        &self.route
+    }
+    fn budget(&self, req: &Request<'_>) -> Result<Option<InputBudget>> {
+        let size = req
+            .history
+            .iter()
+            .flat_map(|m| &m.blocks)
+            .map(|b| match &b.content {
+                Content::Text(s) => s.len(),
+                _ => 0,
+            })
+            .sum::<usize>();
+        Ok(Some(InputBudget::new(size as u64, 10000, 1.0)?))
+    }
+    async fn generate(&self, req: &Request<'_>, _: &mut Stream<'_>) -> Result<Generation> {
+        if req.prefix.instruction != ["original"] || req.prefix.tools[0].description != "fixture" {
+            return Err(Error::Conflict);
+        }
+        if req.purpose == Purpose::Generate {
+            return Err(Error::Rejected);
+        }
+        Ok(Generation::answer(vec![
+            Content::Text("x".repeat(self.after - 1)).into(),
+        ]))
+    }
+}
+
+#[tokio::test]
+async fn strict_prefix_recovery_and_manual_savings_with_retained_suffix() {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../../../testdata/harness/migration.json")).unwrap();
+    for case in fixture["manual"].as_array().unwrap() {
+        let (_, probe) = probe();
+        let model = Arc::new(BudgetModel {
+            route: probe.route.clone(),
+            after: case["after"].as_u64().unwrap() as usize,
+        });
+        let agent = |instruction: &str, desc: &str| {
+            let mut registry = Registry::default();
+            registry
+                .register(
+                    Definition {
+                        name: "tool".into(),
+                        description: desc.into(),
+                        parameters: serde_json::json!({}),
+                        strict: false,
+                    },
+                    Access::Read,
+                    false,
+                    probe.clone(),
+                )
+                .unwrap();
+            Agent::new(
+                Config::new("test", vec![instruction.into()]),
+                model.clone(),
+                registry,
+            )
+            .unwrap()
+        };
+        let mut s = Session::new(scope()).unwrap();
+        let policy = Permissions::default();
+        let old = agent("original", "fixture");
+        let input = "a".repeat(case["before"].as_u64().unwrap() as usize);
+        assert_eq!(
+            old.run(&mut s, Turn::new(user_message(input.clone()), &policy))
+                .await
+                .stop,
+            Stop::Failed(Error::Rejected)
+        );
+        let mut entries = s.entries().to_vec();
+        let bytes = serde_json::to_vec(&entries).unwrap();
+        let mut s = Session::restore(scope(), serde_json::from_slice(&bytes).unwrap()).unwrap();
+        let upgraded = agent("new", "changed");
+        assert_eq!(
+            upgraded
+                .run(&mut s, Turn::new(user_message("suffix"), &policy))
+                .await
+                .stop,
+            Stop::Failed(Error::Rejected)
+        );
+        assert!(s.can_compact().unwrap());
+        let options = SummaryPolicy {
+            directive: "directive",
+            header: "#",
+            retain_turns: 1,
+            timeout: std::time::Duration::from_secs(1),
+        };
+        let result = upgraded
+            .compact(&mut s, options, CancellationToken::new())
+            .await;
+        let history = s.history(&probe.route).unwrap();
+        assert_eq!(history[1], user_message("suffix"));
+        if case["result"] == "completed" {
+            assert!(result.unwrap().is_some());
+            assert_eq!(s.through(), 1);
+        } else {
+            assert_eq!(result, Err(Error::NoCompactionSavings));
+            assert_eq!(history[0], user_message(input));
+            assert_eq!(s.revision(), 2);
+        }
+        let Change::User {
+            frozen: Some(PrefixSnapshot::V1(snapshot)),
+            ..
+        } = &mut entries[0].change
+        else {
+            panic!()
+        };
+        snapshot.tools.clear();
+        assert!(matches!(
+            Session::restore(scope(), entries.clone()),
+            Err(Error::Conflict)
+        ));
+        let Change::User { frozen, .. } = &mut entries[0].change else {
+            panic!()
+        };
+        *frozen = None;
+        let legacy = Session::restore(scope(), entries).unwrap();
+        assert!(matches!(
+            upgraded.prepare_summary(&legacy, options),
+            Err(Error::Conflict)
+        ));
+    }
 }

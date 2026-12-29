@@ -310,3 +310,8 @@ pub(crate) fn decode(bytes: &[u8], format: ImageFormat) -> fs::Result<DynamicIma
     let decoded = DynamicImage::from_decoder(decoder).map_err(|_| "invalid image data")?;
     Ok(decoded)
 }
+
+#[test]
+fn nullable_arguments_match_declaration() {
+    serde_json::from_value::<Input>(crate::nullable_args("inspect_image")).unwrap();
+}

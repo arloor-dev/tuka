@@ -1,5 +1,6 @@
 //! Single projection for reconnect, live SSE, session history and children.
 //! Do not serialize raw provider items, snapshots, or uncommitted results.
+mod citations;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::{DateTime, SecondsFormat};
 use serde_json::{Value, json};
@@ -138,10 +139,11 @@ pub fn event(entry: &Entry) -> Option<Value> {
         }
         _ => (),
     }
+    let mut citations = citations::Renderer::new(message);
     for (index, b) in message.blocks.iter().enumerate() {
         match &b.content{
             Content::Text(t) if index==0 && v["mode"]=="plan" && t=="/plan\n"=>(),
-            Content::Text(t) if !t.is_empty()=>parts.push(json!({"type":"text","text":t})),
+            Content::Text(t) if !t.is_empty()=>parts.push(json!({"type":"text","text":citations.render(t,&b.citations)})),
             Content::Reasoning(t) if !t.is_empty()=>parts.push(json!({"type":"thinking","text":t})),
             Content::Call(c)=>parts.push(json!({"type":"tool_call","name":c.name,"callId":c.id,"args":tuka_tools::mcp::display_args(&c.name,&c.arguments)})),
             Content::Result(o)=>{
@@ -212,6 +214,23 @@ pub fn preview(run: &str, revision: u64, id: &MessageId, p: &Preview) -> Option<
         json!({"id":id,"responseId":response_id(run,revision),"author":PRIMARY,
         "invocationId":run,"partial":true,"reset":matches!(p,Preview::Reset),"timestamp":stamp(tuka_store::queue::now_ms()),"parts":parts}),
     )
+}
+pub fn early_question(
+    scope: &tuka_runtime::Scope,
+    q: &tuka_store::queue::EarlyQuestion,
+) -> Option<Value> {
+    if q.answer.is_some() {
+        return None;
+    }
+    Some(json!({"sessionId":scope.session,"userId":scope.user,
+        "requestId":q.request,"invocationId":q.run,"callId":q.call.id,
+        "questions":questions(&q.call).ok()?,"createdAt":stamp(q.created)}))
+}
+pub fn pending_question(session: &Session, lane: &tuka_store::queue::Lane) -> Option<Value> {
+    match &lane.early {
+        Some(q) => early_question(session.scope(), q),
+        None => question(session),
+    }
 }
 pub fn question(session: &Session) -> Option<Value> {
     let Recovery::Waiting(p) = session.recovery().ok()? else {
@@ -290,6 +309,7 @@ pub fn run_error(code: &str, cause: Option<tuka_runtime::Error>) -> Value {
         }
         ("permission_denied", _) => ("模型服务拒绝了当前请求，请联系管理员检查上游权限。", false),
         ("invalid_argument", _) => ("模型服务未接受当前请求，请调整内容后重试。", false),
+        ("no_compaction_savings", _) => ("摘要未减少上下文用量，已保留原始对话。", false),
         ("output_limit", _) => ("回答达到模型输出上限，请缩小问题范围后重试。", false),
         ("provider_protocol_error", Some(Error::Repetition)) => (
             "模型输出陷入重复循环，已自动中止，请重试或换个表述继续。",

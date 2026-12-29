@@ -22,6 +22,9 @@ use tuka_store::queue::now_ms;
 
 const TOKEN: &str = "test-only-synthetic-rust-host-credential";
 type Requests = Arc<Mutex<Vec<Value>>>;
+fn migration() -> Value {
+    serde_json::from_str(include_str!("../../../testdata/harness/migration.json")).unwrap()
+}
 async fn model(State(log): State<Requests>, Json(body): Json<Value>) -> String {
     let mut log = log.lock().unwrap();
     let index = log.len();
@@ -31,7 +34,7 @@ async fn model(State(log): State<Requests>, Json(body): Json<Value>) -> String {
         0 => call("Read", json!({"path":"task.txt"})),
         1 => call(
             "ask_user",
-            json!({"questions":[{"question":"Which part?"}]}),
+            json!({"questions":[{"question":"Which part?","options":null}]}),
         ),
         _ => {
             json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"confirmed"}]})
@@ -535,6 +538,18 @@ async fn scenario() {
     assert_eq!(lane["queue"].as_array().unwrap().len(), 1);
     let answer=c.post(format!("{url}/sessions/{sid}/questions/{id}/answer")).json(&json!({"status":"answered","answers":[{"questionId":"q1","customText":"chapter two"}]})).send().await.unwrap();
     assert_eq!(answer.status(), StatusCode::OK);
+    for (text, expected) in [
+        (" chapter two ", StatusCode::OK),
+        ("chapter three", StatusCode::CONFLICT),
+    ] {
+        let reply = c
+            .post(format!("{url}/sessions/{sid}/questions/{id}/answer"))
+            .json(&json!({"answers":[{"customText":text}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), expected);
+    }
     // The first request after answering and the queued turn run on the same
     // model connection. Wait for durable state changes via the global stream.
     let mut events = c.get(format!("{url}/events")).send().await.unwrap();
@@ -1020,7 +1035,7 @@ async fn coding_uses_an_independent_chat_connection() {
             assert!(!last.to_string().contains("temporary file"));
             json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"parent confirmed"}]})
         }else{
-            json!({"type":"function_call","name":"coding_agent","call_id":"job","arguments":r#"{"task":"read x"}"#})
+            json!({"type":"function_call","name":"coding_agent","call_id":"job","arguments":migration()["nullable"]["coding_agent"].to_string()})
         };
         let frame=json!({"type":"response.completed","response":{"status":"completed","output":[item]}});
         format!("event: response.completed\ndata: {frame}\n\n")
@@ -2060,11 +2075,13 @@ async fn inline_shell_is_observable_only_during_the_call() {
     let app=Router::new().route("/v1/responses",post(|Json(body):Json<Value>|async move{
         let output=if let Some(out)=body["input"].as_array().unwrap().iter().find(|v|v["type"]=="function_call_output" && v["call_id"]=="sync"){
             assert_eq!(serde_json::from_str::<Value>(out["output"].as_str().unwrap()).unwrap()["stdout"],"progress\n");
+            assert_eq!(body["input"].as_array().unwrap().iter().filter(|v|v["type"]=="function_call_output" && v["call_id"]=="question" && v["output"].as_str().unwrap().contains("继续")).count(),1);
             json!([{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}])
         }else{
             json!([
                 {"type":"function_call","name":"Read","call_id":"fast","arguments":json!({"path":"task.txt"}).to_string()},
-                {"type":"function_call","name":"shell","call_id":"sync","arguments":json!({"command":CMD,"timeout_seconds":8}).to_string()}
+                {"type":"function_call","name":"shell","call_id":"sync","arguments":json!({"command":CMD,"timeout_seconds":8}).to_string()},
+                {"type":"function_call","name":"ask_user","call_id":"question","arguments":migration()["nullable"]["ask_user"].to_string()}
             ])
         };
         Json(json!({"status":"completed","output":output}))
@@ -2119,6 +2136,10 @@ async fn inline_shell_is_observable_only_during_the_call() {
     };
     assert!(!notice.to_string().contains("progress"));
     let sid = notice["sessionId"].as_str().unwrap();
+    let request = last_frame(&data, "user_question_requested")["payload"]["requestId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let early = last_frame(&data, "tool_completed")["payload"].clone();
     assert_eq!(early["sessionId"], sid);
     assert_eq!(early["callId"], "fast");
@@ -2126,6 +2147,7 @@ async fn inline_shell_is_observable_only_during_the_call() {
     assert!(early.get("result").is_none());
     for suffix in ["", "/run_events?cursor=0"] {
         let snapshot = get_json(&c, format!("{url}/sessions/{sid}{suffix}")).await;
+        assert_eq!(snapshot["pendingQuestion"]["requestId"], request);
         assert_eq!(snapshot["earlyToolResults"][0]["callId"], "fast");
         assert!(!snapshot.to_string().contains("private fixture content"));
     }
@@ -2145,6 +2167,29 @@ async fn inline_shell_is_observable_only_during_the_call() {
     assert_eq!(page["promoted"], false);
     assert_eq!(page["text"], "progress\n");
     assert_eq!(page["totalBytes"], 9);
+    let fixture = migration();
+    let answer = &fixture["answer"];
+    let post = |url: &str| {
+        c.post(format!("{url}/sessions/{sid}/questions/{request}/answer"))
+            .bearer_auth(TOKEN)
+    };
+    for (i, key) in ["first", "retry", "different"].iter().enumerate() {
+        let reply = post(&url)
+            .json(&answer[*key])
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            reply.status().as_u16(),
+            answer["statuses"][i].as_u64().unwrap() as u16
+        );
+    }
+    let accepted = get_json(&c, format!("{url}/sessions/{sid}")).await;
+    assert_eq!(accepted["running"], true);
+    assert_eq!(accepted["questionContinuation"]["status"], "accepted");
+    assert!(accepted["pendingQuestion"].is_null());
+    assert!(!accepted["events"].to_string().contains("custom_text"));
     tokio::fs::write(root.join("release"), "continue\n")
         .await
         .unwrap();
@@ -2163,6 +2208,17 @@ async fn inline_shell_is_observable_only_during_the_call() {
         StatusCode::NOT_FOUND
     );
     drop(events);
+    stop(child).await;
+    let (child, url, _) = start(temp.path(), &base, &["--allow-command", CMD]).await;
+    for (key, status) in [
+        ("retry", StatusCode::OK),
+        ("different", StatusCode::CONFLICT),
+    ] {
+        assert_eq!(
+            post(&url).json(&answer[key]).send().await.unwrap().status(),
+            status
+        );
+    }
     stop(child).await;
     provider.abort();
 }
@@ -2392,4 +2448,108 @@ async fn detached_delivery_is_acknowledged_by_the_model_commit() {
             .count(),
         1
     );
+}
+
+#[tokio::test]
+async fn citations_and_failed_turn_manual_compaction() {
+    let log = Requests::default();
+    let app=Router::new().route("/v1/responses",post(|State(log):State<Requests>,Json(body):Json<Value>| async move {
+        let mut log = log.lock().unwrap();
+        let citation = &migration()["citation"];
+        let output = match log.len() {
+            0 => json!({"type":"output_text","text":citation["text"],"annotations":citation["annotations"]}),
+            1 => {
+                log.push(body);
+                return Json(json!({"status":"completed","output":[{"type":"unknown"}]}))
+            },
+            2 => json!({"type":"output_text","text":(0..1500).map(|i|format!("item-{i} ")).collect::<String>()}),
+            _ => json!({"type":"output_text","text":"short summary"}),
+        };
+        log.push(body);
+        Json(json!({"status":"completed","output":[{"type":"message","role":"assistant","content":[output]}]}))
+    })).with_state(log.clone());
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", socket.local_addr().unwrap());
+    let provider = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::create_dir(temp.path().join("project")).unwrap();
+    let (child, url, ready) = start(temp.path(), &base, &[]).await;
+    let c = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let first = c
+        .post(format!("{url}/run_sse"))
+        .bearer_auth(TOKEN)
+        .json(&json!({"message":"initial context ".repeat(300)}))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let info = last_frame(&first, "session");
+    let sid = info["sessionId"].as_str().unwrap();
+    let path = format!("{url}/sessions/{sid}");
+    let expected = &migration()["citation"]["markdown"];
+    assert_eq!(&last_frame(&first, "event")["parts"][0]["text"], expected);
+    assert_eq!(
+        &get_json(&c, path.clone()).await["events"][1]["parts"][0]["text"],
+        expected
+    );
+    let fail = c
+        .post(format!("{url}/run_sse"))
+        .bearer_auth(TOKEN)
+        .json(&json!({"message":"failed input","sessionId":sid}))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(fail.contains("event: error"));
+    let before = get_json(&c, path.clone()).await;
+    assert_eq!(before["canCompact"], true);
+    for shrinking in [false, true] {
+        let started = c
+            .post(format!("{path}/compact"))
+            .bearer_auth(TOKEN)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(started.status(), StatusCode::ACCEPTED);
+        let run = started.json::<Value>().await.unwrap();
+        let stream = c
+            .get(format!(
+                "{path}/run-stream?runId={}&bootId={}",
+                run["runId"].as_str().unwrap(),
+                ready["bootId"].as_str().unwrap()
+            ))
+            .bearer_auth(TOKEN)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let after = get_json(&c, path.clone()).await;
+        if shrinking {
+            assert_eq!(last_frame(&stream, "done")["status"], "completed");
+            assert_eq!(after["canCompact"], false);
+        } else {
+            assert_eq!(
+                last_frame(&stream, "error")["code"],
+                "no_compaction_savings"
+            );
+            assert_eq!(after["events"], before["events"]);
+        }
+    }
+    for req in &log.lock().unwrap()[1..] {
+        let input = req["input"].to_string();
+        assert!(input.contains("initial context") && input.contains("failed input"));
+        assert!(input.contains("https://example.org/a") && !input.contains("来源 1"));
+    }
+    stop(child).await;
+    provider.abort();
 }

@@ -55,6 +55,7 @@ fn mixed_blocks() {
             ("", "d", false),
         ] {
             parts.push(Block {
+                citations: vec![],
                 content: if thought {
                     Content::Reasoning(text.into())
                 } else {

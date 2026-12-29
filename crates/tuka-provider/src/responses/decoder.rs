@@ -342,13 +342,15 @@ impl Decoder {
                         continue;
                     }
                     let content = Content::Text(text);
-                    if raw["role"] == "assistant"
+                    let mut block = if raw["role"] == "assistant"
                         && raw["content"].as_array().is_some_and(|a| !a.is_empty())
                     {
                         wire::replay(provider, raw, content)?
                     } else {
                         Block::from(content)
-                    }
+                    };
+                    block.citations = sources::annotations(raw);
+                    block
                 }
                 "function_call" | "custom_tool_call" => {
                     let name = wire::as_str(raw, "name")?;

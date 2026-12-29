@@ -30,6 +30,7 @@ fn encrypted_append_reopen_scope_and_compare_exchange() {
         change: Change::User {
             model: String::new(),
             message: user_message("test value"),
+            frozen: None,
             prefix: "p".into(),
             declarations: "d".into(),
             origin: Origin::default(),
@@ -94,6 +95,7 @@ fn independent_archive_keeps_receipts_and_rejects_stale_extension() {
         message: user_message("read"),
         snapshots: vec![],
         origin: Default::default(),
+        frozen: None,
         prefix: prefix.fingerprint().unwrap(),
         declarations: prefix.declarations_hash().unwrap(),
     };
@@ -165,6 +167,7 @@ fn independent_archive_keeps_receipts_and_rejects_stale_extension() {
         live_head: None,
     };
     let private = Block {
+        citations: vec![],
         content: Content::Private,
         replay: Some(Replay {
             provider: route.provider.clone(),
@@ -314,4 +317,130 @@ fn desktop_media_and_remote_cache_reopen() {
     assert_eq!(store.media_bytes("tuka", "local", &prior).unwrap(), data);
     std::fs::write(path, b"changed").unwrap();
     assert!(store.media_bytes("tuka", "local", &prior).is_err())
+}
+
+#[test]
+fn early_answer_survives_restart_at_results_barrier() {
+    use serde_json::json;
+    use tuka_runtime::message::{Call, Content, Message, Output, Role};
+    use tuka_store::queue::{Command, EarlyQuestion, Queue};
+
+    let root = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(root.path().join("state"), None).unwrap());
+    let queue = Queue::new(store.clone(), "app", "owner", "agent").unwrap();
+    let sid = queue
+        .submit("", Command::fresh("submit"), json!({"message":"test"}))
+        .unwrap()
+        .session_id;
+    let scope = queue.scope(&sid);
+    let flight = queue.claim(&sid).unwrap().unwrap();
+    let append = |revision, id: &str, change| {
+        store
+            .append(
+                &scope,
+                &Entry {
+                    scope: scope.clone(),
+                    run: flight.run.clone(),
+                    id: id.into(),
+                    revision,
+                    time_ms: 42,
+                    inherited_from: None,
+                    change,
+                },
+            )
+            .unwrap();
+    };
+    append(
+        1,
+        "input",
+        Change::User {
+            model: "mock".into(),
+            message: user_message("test"),
+            prefix: "p".into(),
+            declarations: "d".into(),
+            origin: Default::default(),
+            frozen: None,
+            snapshots: vec![],
+        },
+    );
+    let ask = Call {
+        id: "ask".into(),
+        name: "ask_user".into(),
+        arguments: json!({"questions":[{"question":"Continue?"}]}).to_string(),
+    };
+    let slow = Call {
+        id: "slow".into(),
+        name: "shell".into(),
+        arguments: "{}".into(),
+    };
+    append(
+        2,
+        "model",
+        Change::Model {
+            message: Message {
+                role: Role::Assistant,
+                blocks: vec![
+                    Content::Call(ask.clone()).into(),
+                    Content::Call(slow.clone()).into(),
+                ],
+            },
+            context: vec![],
+            usage: Default::default(),
+            finish: Finish::Answer,
+        },
+    );
+    queue
+        .open_question(
+            &sid,
+            EarlyQuestion {
+                run: flight.run.clone(),
+                request: "q".into(),
+                call: ask.clone(),
+                created: 42,
+                answer: None,
+            },
+        )
+        .unwrap();
+    let reply = |call: &Call, body: &str| Output {
+        id: call.id.clone(),
+        name: call.name.clone(),
+        body: body.into(),
+        media: vec![],
+        aborted: false,
+    };
+    let out = reply(&ask, r#"{"status":"dismissed"}"#);
+    assert!(queue.accept_early(&sid, "q", &out).unwrap());
+    assert!(!queue.accept_early(&sid, "q", &out).unwrap());
+    assert_eq!(
+        queue.accept_early(&sid, "q", &reply(&ask, "{}")),
+        Err(Error::Conflict)
+    );
+    append(
+        3,
+        "results",
+        Change::Results {
+            edits: vec![],
+            outcomes: vec![Outcome::Question, Outcome::Continue],
+            message: Message {
+                role: Role::Tool,
+                blocks: vec![
+                    Content::Result(reply(&ask, r#"{"status":"waiting_for_user"}"#)).into(),
+                    Content::Result(reply(&slow, "{}")).into(),
+                ],
+            },
+        },
+    );
+    drop(queue);
+    drop(store);
+    let store = Arc::new(Store::open(root.path().join("state"), None).unwrap());
+    let queue = Queue::new(store.clone(), "app", "owner", "agent").unwrap();
+    assert_eq!(queue.recover().unwrap(), 1);
+    let lane = queue.lane(&sid).unwrap();
+    assert_eq!(lane.question(), Some("q"));
+    assert!(lane.early.unwrap().answer == Some(out));
+    let session = Session::open(scope, store).unwrap();
+    assert!(
+        matches!(session.recovery().unwrap(),Recovery::Waiting(p) if p.cursor.target.0=="q" && p.calls==[ask])
+    );
+    assert_eq!(session.revision(), 4);
 }

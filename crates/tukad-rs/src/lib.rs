@@ -208,7 +208,7 @@ fn code(e: Error) -> &'static str {
         Error::RateLimit(_) | Error::Engine(tuka_runtime::KernelError::Overloaded) => {
             "rate_limited"
         }
-        Error::ModelSwitch(_) => e.run_code(),
+        Error::ModelSwitch(_) | Error::NoCompactionSavings => e.run_code(),
         Error::ContextLimit => "context_exceeded",
         Error::OutputLimit => "output_limit",
         Error::Repetition => "repetition_loop",

@@ -247,3 +247,23 @@ impl tuka_runtime::Tool for CurrentTime {
 pub mod notebook;
 pub mod questions;
 pub mod web;
+
+#[cfg(test)]
+fn nullable_args(name: &str) -> serde_json::Value {
+    let cases: serde_json::Value =
+        serde_json::from_str(include_str!("../../../testdata/harness/migration.json")).unwrap();
+    let args = &cases["nullable"][name];
+    let schema = declaration(name).unwrap().parameters;
+    for (key, value) in args.as_object().unwrap() {
+        if value.is_null() {
+            assert!(
+                schema["properties"][key]["type"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|t| t == "null")
+            );
+        }
+    }
+    args.clone()
+}

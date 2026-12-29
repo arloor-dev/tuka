@@ -18,7 +18,7 @@ struct Source {
 #[derive(Default)]
 pub(crate) struct Sources(Vec<Source>);
 
-fn valid(raw: &str) -> bool {
+pub(crate) fn valid(raw: &str) -> bool {
     raw.len() <= 4096
         && !raw.chars().any(|c| c.is_whitespace() || c.is_control())
         && Url::parse(raw).is_ok_and(|u| {
@@ -27,6 +27,52 @@ fn valid(raw: &str) -> bool {
                 && u.username().is_empty()
                 && u.password().is_none()
         })
+}
+
+/// Responses annotations are local to each output_text part. The
+/// durable message combines adjacent parts in a single text block.
+pub(super) fn annotations(item: &Value) -> Vec<tuka_runtime::message::Citation> {
+    let mut out = Vec::new();
+    let mut offset = 0;
+    for part in item["content"].as_array().into_iter().flatten() {
+        let count = part["text"]
+            .as_str()
+            .or_else(|| part["refusal"].as_str())
+            .unwrap_or_default()
+            .chars()
+            .count();
+        for a in part["annotations"].as_array().into_iter().flatten() {
+            if out.len() >= 128 {
+                return out;
+            }
+            if a["type"] != "url_citation" {
+                continue;
+            }
+            let (Some(start), Some(end), Some(uri)) = (
+                a["start_index"].as_u64(),
+                a["end_index"].as_u64(),
+                a["url"].as_str().map(str::trim),
+            ) else {
+                continue;
+            };
+            if start >= end || end > count as u64 || !valid(uri) {
+                continue;
+            }
+            out.push(tuka_runtime::message::Citation {
+                start_index: offset + start as usize,
+                end_index: offset + end as usize,
+                uri: uri.into(),
+                title: a["title"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(160)
+                    .collect(),
+            });
+        }
+        offset += count;
+    }
+    out
 }
 
 // json.Marshal in the existing bridge uses HTML-safe encoding.

@@ -223,6 +223,16 @@ struct Wait {
     flight: Flight,
     target: String,
 }
+/// Temporary durable inbox. Once Resolved commits the journal is the receipt.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct EarlyQuestion {
+    pub run: RunId,
+    pub request: String,
+    pub call: tuka_runtime::message::Call,
+    pub created: u64,
+    pub answer: Option<tuka_runtime::message::Output>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Lane {
     pub session: String,
@@ -235,6 +245,8 @@ pub struct Lane {
     queue: Vec<Item>,
     position: u64,
     waiting: Option<Wait>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub early: Option<EarlyQuestion>,
     priority: String,
     last_error: Option<(RunId, String)>,
 }
@@ -252,6 +264,7 @@ impl Lane {
             queue: vec![],
             position: 0,
             waiting: None,
+            early: None,
             priority: String::new(),
             last_error: None,
         }
@@ -469,6 +482,7 @@ pub(super) fn committed(tx: &Transaction<'_>, id: i64, entry: &Entry) -> Result<
             .ok_or(Error::Conflict)?;
         let previous: Entry = serde_json::from_slice(&previous).map_err(|_| Error::Storage)?;
         lane.last_error = None;
+        lane.early = None;
         lane.pause = if lane.pending() == 0 {
             String::new()
         } else {
@@ -502,10 +516,20 @@ pub(super) fn committed(tx: &Transaction<'_>, id: i64, entry: &Entry) -> Result<
             return Err(Error::Conflict);
         }
         lane.waiting = None;
+        lane.early = None;
         lane.gate = "ready".into();
         lane.pause = "stopped".into();
         lane.last_finish = now_ms().max(lane.last_finish + 1);
         return save(tx, id, &mut lane);
+    }
+    if let Change::Resolved { target, .. } = &entry.change
+        && lane
+            .early
+            .as_ref()
+            .is_some_and(|q| q.run == entry.run && q.request == target.0)
+    {
+        lane.early = None;
+        save(tx, id, &mut lane)?;
     }
     let flight = lane
         .active
@@ -736,6 +760,69 @@ impl Queue {
             Ok(Some(flight))
         })
     }
+    pub fn open_question(&self, sid: &str, question: EarlyQuestion) -> Result<()> {
+        self.update(sid, |lane| {
+            if lane.early.is_some()
+                || !lane.active.as_ref().is_some_and(|f| {
+                    f.run == question.run && f.phase == "running" && f.source() == "client"
+                })
+            {
+                return Err(Error::Conflict);
+            }
+            lane.early = Some(question);
+            Ok(())
+        })
+    }
+
+    /// Serialize acceptance with close_question. A caller losing that race can
+    /// still submit to the normal parked question under the worker lock.
+    pub fn accept_early(
+        &self,
+        sid: &str,
+        target: &str,
+        output: &tuka_runtime::message::Output,
+    ) -> Result<bool> {
+        self.update(sid, |lane| {
+            let q = lane.early.as_mut().ok_or(Error::Conflict)?;
+            if q.request != target
+                || q.call.id != output.id
+                || q.call.name != output.name
+                || !lane
+                    .active
+                    .as_ref()
+                    .is_some_and(|f| f.run == q.run && f.phase == "running")
+                || q.answer.as_ref().is_some_and(|prior| prior != output)
+            {
+                return Err(Error::Conflict);
+            }
+            Ok(q.answer.replace(output.clone()).is_none())
+        })
+    }
+    /// Close early admission at the tool barrier. If accepted, retain the
+    /// receipt until the resolution is committed in the journal transaction.
+    pub fn close_question(
+        &self,
+        sid: &str,
+        pending: &tuka_runtime::Pending,
+    ) -> Result<Option<tuka_runtime::message::Output>> {
+        self.update(sid, |lane| {
+            let Some(q) = &lane.early else {
+                return Ok(None);
+            };
+            if q.request != pending.cursor.target.0
+                || q.run != pending.cursor.run
+                || pending.calls.first() != Some(&q.call)
+            {
+                return Err(Error::Conflict);
+            }
+            if q.answer.is_some() {
+                return Ok(q.answer.clone());
+            }
+            lane.early = None;
+            Ok(None)
+        })
+    }
+
     /// Resume the same invocation and its budget. A pending question is
     /// addressed by a session-bound event id, never by FIFO position.
     pub fn claim_answer(&self, sid: &str, target: &str) -> Result<Flight> {
@@ -833,6 +920,13 @@ impl Queue {
                     }
                 }
             }
+            if !lane.early.as_ref().is_some_and(|q| {
+                q.answer.is_some()
+                    && (lane.question() == Some(&q.request) || lane.gate == "needs_review")
+                    && q.run == *run
+            }) {
+                lane.early = None;
+            }
             if scheduled && lane.waiting.is_none() {
                 let (status, err) = match stop {
                     Stop::Complete if lane.last_error.is_none() => ("success", String::new()),
@@ -862,7 +956,17 @@ impl Queue {
             {
                 continue;
             }
-            let session = Session::open(scope.clone(), self.store.clone())?;
+            let mut session = Session::open(scope.clone(), self.store.clone())?;
+            if let Some(q) = &old.early
+                && old.active.as_ref().is_some_and(|f| f.run == q.run)
+                && matches!(
+                    session.last().map(|e| &e.change),
+                    Some(Change::Results { .. })
+                )
+                && matches!(session.recovery()?, Recovery::Waiting(p) if p.cursor.run == q.run && p.calls.first() == Some(&q.call))
+            {
+                session.record_question(q.request.as_str().into())?;
+            }
             self.update_in(&scope.session, |tx, lane| {
                 if lane.revision != old.revision {
                     return Err(Error::Conflict);
@@ -913,6 +1017,11 @@ impl Queue {
                     return Ok(());
                 }
                 lane.last_finish = now_ms().max(lane.last_finish + 1);
+                if !lane.early.as_ref().is_some_and(|q| q.answer.is_some() &&
+                    (matches!(session.recovery(), Ok(Recovery::Waiting(p)) if p.cursor.run == q.run && p.cursor.target.0 == q.request && p.calls.first() == Some(&q.call))
+                    || matches!(session.recovery(), Ok(Recovery::Review(p)) if p.cursor.run == q.run))) {
+                    lane.early = None;
+                }
                 match session.recovery()? {
                     Recovery::Waiting(p) if p.cursor.run == a.run => {
                         lane.gate = "waiting_for_user".into();

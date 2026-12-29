@@ -311,6 +311,36 @@ impl Agent {
         Ok(agent)
     }
 
+    /// Rebind a versioned prefix only if it matches both journal hashes.
+    /// After compaction the workspace may refresh, but the catalog stays fixed.
+    fn for_session<'a>(&'a self, session: &Session) -> Result<std::borrow::Cow<'a, Self>> {
+        if session.scope().agent != self.config.name {
+            return Err(Error::Conflict);
+        }
+        if session
+            .declarations()
+            .is_none_or(|d| d == self.declarations)
+            && session.prefix().is_none_or(|p| p == self.fingerprint)
+        {
+            return Ok(std::borrow::Cow::Borrowed(self));
+        }
+        let frozen = session.frozen_prefix().ok_or(Error::Conflict)?;
+        let mut agent = self.clone();
+        agent.prefix.tools.clone_from(&frozen.tools);
+        agent.prefix.hosted.clone_from(&frozen.hosted);
+        if session.prefix().is_some() {
+            agent.prefix.instruction.clone_from(&frozen.instruction);
+        }
+        agent.declarations = agent.prefix.declarations_hash()?;
+        agent.fingerprint = agent.prefix.fingerprint()?;
+        if session.declarations() != Some(&agent.declarations)
+            || session.prefix().is_some_and(|p| p != agent.fingerprint)
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(std::borrow::Cow::Owned(agent))
+    }
+
     pub fn prefix(&self) -> &Prefix {
         &self.prefix
     }
@@ -345,20 +375,20 @@ impl Agent {
             tool_calls: 0,
         };
         self.notify(&ctx, Signal::Started);
-        match self
-            .drive(
-                session,
-                &ctx,
-                turn.submission,
-                turn.policy,
-                turn.model_switch,
-                &mut report,
-            )
-            .await
-        {
-            Ok(stop) => report.stop = stop,
-            Err(e) => report.stop = Stop::Failed(e),
+        let result = async {
+            self.for_session(session)?
+                .drive(
+                    session,
+                    &ctx,
+                    turn.submission,
+                    turn.policy,
+                    turn.model_switch,
+                    &mut report,
+                )
+                .await
         }
+        .await;
+        report.stop = result.unwrap_or_else(Stop::Failed);
         self.notify(&ctx, Signal::Stopped(&report));
         report
     }
@@ -417,14 +447,6 @@ impl Agent {
         report: &mut Report,
     ) -> Result<Stop> {
         ctx.run.validate()?;
-        if ctx.scope.agent != self.config.name
-            || session
-                .declarations()
-                .is_some_and(|d| d != self.declarations)
-            || session.prefix().is_some_and(|p| p != self.fingerprint)
-        {
-            return Err(Error::Conflict);
-        }
         match &submission {
             Submission::User(_) if session.has_run(ctx.run) != ctx.origin.steered => {
                 return Err(Error::Conflict);
@@ -505,6 +527,8 @@ impl Agent {
                     model: self.model.route().model.clone(),
                     message,
                     prefix: self.fingerprint.clone(),
+                    frozen: (session.prefix().is_none() || session.frozen_prefix().is_none())
+                        .then(|| crate::PrefixSnapshot::V1(Box::new(self.prefix.clone()))),
                     declarations: self.declarations.clone(),
                     origin: ctx.origin,
                     snapshots,
@@ -603,6 +627,8 @@ impl Agent {
         };
         let mut pending = None;
         let mut calls = Vec::<Call>::new();
+        let mut question = None;
+        let mut prioritized = None;
         let mut results = Vec::<(Output, Outcome, Vec<crate::FileChange>)>::new();
         let mut continuation = Tail::default();
         loop {
@@ -674,6 +700,17 @@ impl Agent {
                             calls.push(call.clone());
                         }
                     }
+                    // The interaction is a non-blocking request. Admit it first,
+                    // even when the model listed a slow command before it. All
+                    // other tools retain their relative order and dispatch gates.
+                    prioritized = calls
+                        .iter()
+                        .position(|c| c.name == "ask_user")
+                        .filter(|i| *i > 0);
+                    if let Some(i) = prioritized {
+                        calls[..=i].rotate_right(1);
+                        dispatch[..=i].rotate_right(1);
+                    }
                     if calls.is_empty() && finish == Finish::Answer && message.blocks.is_empty() {
                         return Err(Error::Protocol);
                     }
@@ -710,6 +747,17 @@ impl Agent {
                             self.notify(ctx, Signal::Committed(entry));
                         }
                         Write::Results => {
+                            if let Some(i) = prioritized.take() {
+                                calls[..=i].rotate_left(1);
+                                if i < results.len() {
+                                    results[..=i].rotate_left(1);
+                                } else {
+                                    // An interrupted wave left a gap before the question.
+                                    // Only the contiguous receipts can be committed. The
+                                    // entire unknown suffix remains behind owner review.
+                                    results.remove(0);
+                                }
+                            }
                             let mut blocks = vec![];
                             let mut outcomes = vec![];
                             let mut edits = vec![];
@@ -737,18 +785,9 @@ impl Agent {
                             )?;
                         }
                         Write::Question => {
-                            let Some(Change::Results { outcomes, .. }) =
-                                session.last().map(|e| &e.change)
-                            else {
-                                return Err(Error::Conflict);
-                            };
-                            let calls = calls
-                                .iter()
-                                .zip(outcomes)
-                                .filter(|(_, o)| **o == Outcome::Question)
-                                .map(|(call, _)| call.id.clone())
-                                .collect();
-                            self.persist(session, ctx, Change::Question { calls })?;
+                            let id = question.take().ok_or(Error::Conflict)?;
+                            let entry = session.record_question(id)?;
+                            self.notify(ctx, Signal::Committed(entry));
                         }
                     }
                     Input::Committed {
@@ -775,6 +814,13 @@ impl Agent {
                     let mut wave = stream::iter(jobs).buffered(self.config.parallelism);
                     let mut receipts = vec![];
                     while let Some((output, outcome, files)) = wave.next().await {
+                        if outcome == Outcome::Question && question.is_none() {
+                            let id = MessageId(Uuid::new_v4().to_string());
+                            if calls.len() > 1 {
+                                self.notify(ctx, Signal::QuestionReady(&id, &calls[results.len()]));
+                            }
+                            question = Some(id);
+                        }
                         receipts.push(Receipt {
                             id: output.id.clone(),
                             outcome,

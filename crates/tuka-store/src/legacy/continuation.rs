@@ -250,7 +250,7 @@ fn ordered(message: &Message, binding: &Binding<'_>, items: Vec<Value>) -> Resul
                     return Err(Error::Conflict);
                 };
                 if f["name"] != call.name
-                    || f["args"]
+                    || tuka_runtime::gemini_args(f)
                         != serde_json::from_str::<Value>(&call.arguments)
                             .map_err(|_| Error::Protocol)?
                 {
@@ -310,6 +310,7 @@ fn ordered(message: &Message, binding: &Binding<'_>, items: Vec<Value>) -> Resul
             }
         };
         blocks.push(Block {
+            citations: vec![],
             content,
             replay: Some(Replay {
                 provider: binding.route.provider.clone(),

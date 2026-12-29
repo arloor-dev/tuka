@@ -38,6 +38,24 @@ pub(super) struct Observer {
 }
 impl Hook for Observer {
     fn observe(&self, ctx: &RunContext<'_>, signal: &Signal<'_>) {
+        if let Signal::QuestionReady(id, call) = signal {
+            let q = tuka_store::queue::EarlyQuestion {
+                run: ctx.run.clone(),
+                request: id.0.clone(),
+                call: (*call).clone(),
+                created: tuka_store::queue::now_ms(),
+                answer: None,
+            };
+            if let Some(value) = view::early_question(ctx.scope, &q)
+                && self.queue.open_question(&ctx.scope.session, q).is_ok()
+            {
+                self.tape.changed();
+                let _ = self.events.send(Arc::new(Notice {
+                    kind: "user_question_requested",
+                    value,
+                }));
+            }
+        }
         if let Signal::ToolFinished(output, Outcome::Continue | Outcome::Final) = signal {
             // Starting a background task does not complete its tool card.
             if (output.name == "shell" || tuka_agent::tasks::child_name(&output.name).is_some())
@@ -232,7 +250,7 @@ impl Host {
             let lane = self.queue.lane(sid)?;
             let outcome = slot.tape.finish(&lane, &stop, switch_error);
             self.changed(&lane);
-            if let Some(q) = view::question(&committed) {
+            if let Some(q) = view::pending_question(&committed, &lane) {
                 self.publish("user_question_requested", q);
             }
             notice["status"] = json!(outcome);
@@ -436,6 +454,16 @@ impl Host {
         let report = loop {
             turn.live_steer = flight.source() == "client";
             let report = agent.run(&mut session, turn).await;
+            if report.stop == Stop::Waiting
+                && !cancel.is_cancelled()
+                && let Recovery::Waiting(p) = session.recovery()?
+                && self.queue.lane(sid)?.early.is_some()
+                && let Some(output) = self.queue.close_question(sid, p)?
+            {
+                turn = Turn::answer(p, vec![output], permissions);
+                turn.cancel = cancel.clone();
+                continue;
+            }
             if cancel.is_cancelled()
                 || !matches!(report.stop, Stop::Complete | Stop::Failed(Error::Cancelled))
                 || session.unresolved()
@@ -484,10 +512,30 @@ impl Host {
     /// Answers acknowledged by the previous process have already passed the
     /// owner's authorization. They may cross only the checked input barrier.
     pub async fn recover_questions(self: &Arc<Self>) -> Result<()> {
+        for scope in self.queue.sessions()? {
+            let sid = &scope.session;
+            let lane = self.queue.lane(sid)?;
+            if let Some(q) = &lane.early
+                && let Some(output) = &q.answer
+                && lane.question() == Some(&q.request)
+            {
+                let slot = self.slot(sid)?;
+                let guard = slot.gate.clone().lock_owned().await;
+                let session = self.session(sid)?;
+                if !matches!(session.recovery()?, Recovery::Waiting(p)
+                    if p.cursor.run == q.run && p.cursor.target.0 == q.request && p.calls.first() == Some(&q.call))
+                {
+                    continue;
+                }
+                let mut flight = self.queue.claim_answer(sid, &q.request)?;
+                flight.restore_lease(&session);
+                self.resume_answer(sid, slot, guard, flight, output.clone());
+            }
+        }
         for (sid, request, answer) in self.queue.saved_answers()? {
             let result = if let Some(raw) = answer {
                 let reply = serde_json::from_value(raw).map_err(|_| Error::Storage)?;
-                self.answer(&sid, &request, reply).await
+                self.answer(&sid, &request, reply).await.map(|_| ())
             } else {
                 let mut session = self.session(&sid)?;
                 let Recovery::Waiting(p) = session.recovery()? else {
@@ -506,12 +554,34 @@ impl Host {
         Ok(())
     }
 
+    fn resume_answer(
+        self: &Arc<Self>,
+        sid: &str,
+        slot: Arc<Slot>,
+        guard: OwnedMutexGuard<()>,
+        flight: Flight,
+        output: Output,
+    ) {
+        let host = self.clone();
+        let owner = sid.to_string();
+        self.workers.spawn(async move {
+            if let Err(e) = host
+                .drain(&owner, &slot, guard, Some((flight, Action::Answer(output))))
+                .await
+            {
+                host.worker_error(&owner, e);
+            }
+        });
+    }
+
+    /// Returns true only on first acceptance. Retries must not generate
+    /// another client notification or another model invocation.
     pub(super) async fn answer(
         self: &Arc<Self>,
         sid: &str,
         target: &str,
         input: Resolution,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         self.answer_channel(sid, target, input, None).await
     }
     pub(super) async fn answer_channel(
@@ -520,13 +590,76 @@ impl Host {
         target: &str,
         input: Resolution,
         route: Option<&tuka_store::queue::channels::Route>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let slot = self.slot(sid)?;
-        let guard = slot.gate.clone().lock_owned().await;
-        if self.shutdown.is_cancelled() {
-            return Err(Error::Cancelled);
+        let mut updates = slot.tape.subscribe();
+        let duplicate = |session: &Session| -> Result<bool> {
+            let Some((call, prior)) = session.answered(target) else {
+                return Ok(false);
+            };
+            if resolve(call, input.clone())? != *prior {
+                return Err(Error::Conflict);
+            }
+            Ok(true)
+        };
+        if route.is_none() {
+            let early =
+                || Ok::<_, Error>(self.queue.lane(sid)?.early.filter(|q| q.request == target));
+            if let Some(q) = early()? {
+                let output = resolve(&q.call, input.clone())?;
+                let compare = |prior: Output| {
+                    if prior == output {
+                        Ok(false)
+                    } else {
+                        Err(Error::Conflict)
+                    }
+                };
+                if let Some(prior) = q.answer {
+                    return compare(prior);
+                }
+                match self.queue.accept_early(sid, target, &output) {
+                    Ok(first) => {
+                        if first {
+                            slot.tape.changed();
+                        }
+                        return Ok(first);
+                    }
+                    Err(Error::Conflict) => {
+                        if let Some(prior) = early()?.and_then(|q| q.answer) {
+                            return compare(prior);
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
         }
+        // A concurrent answer may hold the worker lock through a long model
+        // request. Acknowledge its receipt as soon as Resolved commits.
+        let lock = slot.gate.clone().lock_owned();
+        tokio::pin!(lock);
+        let guard = loop {
+            updates.borrow_and_update();
+            if route.is_none() {
+                let session = self.session(sid)?;
+                if duplicate(&session)? {
+                    return Ok(false);
+                }
+                if !matches!(session.recovery()?, Recovery::Waiting(p) if p.cursor.target.0 == target)
+                {
+                    return Err(Error::Conflict);
+                }
+            }
+            tokio::select! {
+                biased;
+                _ = self.shutdown.cancelled() => return Err(Error::Cancelled),
+                guard = &mut lock => break guard,
+                changed = updates.changed(), if route.is_none() => changed.map_err(|_| Error::Storage)?,
+            }
+        };
         let session = self.session(sid)?;
+        if route.is_none() && duplicate(&session)? {
+            return Ok(false);
+        }
         let Recovery::Waiting(p) = session.recovery()? else {
             return Err(Error::Conflict);
         };
@@ -550,22 +683,7 @@ impl Host {
         let mut updates = slot.tape.subscribe();
         let mut flight = self.queue.claim_channel_answer(sid, target, route)?;
         flight.restore_lease(&session);
-        let host = self.clone();
-        let owner = sid.to_string();
-        let worker = slot.clone();
-        self.workers.spawn(async move {
-            if let Err(e) = host
-                .drain(
-                    &owner,
-                    &worker,
-                    guard,
-                    Some((flight, Action::Answer(output))),
-                )
-                .await
-            {
-                host.worker_error(&owner, e);
-            }
-        });
+        self.resume_answer(sid, slot, guard, flight, output);
         // Acknowledge only the durable resolution, not acceptance in memory.
         // The worker continues independently of the HTTP request lifetime.
         loop {
@@ -573,7 +691,11 @@ impl Host {
             let rows = self.store.after(session.scope(), session.revision())?;
             if let Some(row) = rows.first() {
                 return match &row.change {
-                    Change::Resolved { target: id, .. } if id.0 == target => Ok(()),
+                    Change::Resolved {
+                        target: id,
+                        kind_of_reply: tuka_runtime::ReplyKind::Answer,
+                        ..
+                    } if id.0 == target => Ok(true),
                     _ => Err(Error::Conflict),
                 };
             }

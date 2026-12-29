@@ -42,6 +42,7 @@ pub fn usage(value: &Value) -> Usage {
 pub fn replay(provider: &str, value: &Value, content: Content) -> Result<Block> {
     let bytes = serde_json::to_vec(value).map_err(|_| Error::Protocol)?;
     Ok(Block {
+        citations: vec![],
         content,
         replay: Some(Replay {
             provider: provider.into(),

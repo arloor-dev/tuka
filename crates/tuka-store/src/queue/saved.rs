@@ -185,7 +185,12 @@ impl Queue {
         tx.commit().map_err(database)
     }
 }
-pub(crate) fn entries(conn: &Connection, id: i64, scope: &Scope) -> Result<Vec<Entry>> {
+pub(crate) fn entries(
+    conn: &Connection,
+    id: i64,
+    scope: &Scope,
+    covered: u64,
+) -> Result<Vec<Entry>> {
     let (n, provider, signed): (i64, String, bool) = conn
         .query_row(
             "SELECT imported,provider,signed FROM tuka_history WHERE scope=?",
@@ -211,8 +216,10 @@ pub(crate) fn entries(conn: &Connection, id: i64, scope: &Scope) -> Result<Vec<E
         title: "",
         context: None,
     };
-    let mut entries = archive
-        .timeline((!route.provider.is_empty() && !connection.is_empty()).then_some(&binding))?;
+    let mut entries = archive.timeline(
+        (!route.provider.is_empty() && !connection.is_empty()).then_some(&binding),
+        covered,
+    )?;
     handoff::restore_wait(conn, id, &mut entries)?;
     Ok(entries)
 }

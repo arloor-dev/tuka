@@ -162,6 +162,7 @@ fn saved_desktop_continues_and_rolls_back_through_the_public_tables() {
                 message: user_message("next"),
                 origin: Default::default(),
                 snapshots: vec![],
+                frozen: None,
                 prefix: "p".into(),
                 declarations: "d".into(),
             },

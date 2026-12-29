@@ -271,6 +271,25 @@ impl Writer<'_> {
                     *finish == Finish::Answer && e.calls().next().is_none(),
                 ));
                 row[27] = Field::Integer(i64::from(*finish == Finish::Interrupted));
+                let mut citations = vec![];
+                let mut base = 0;
+                for b in &message.blocks {
+                    let Content::Text(t) = &b.content else {
+                        continue;
+                    };
+                    let len = t.chars().count();
+                    for mut c in b.citations.iter().cloned() {
+                        if c.start_index < c.end_index && c.end_index <= len {
+                            c.start_index += base;
+                            c.end_index += base;
+                            citations.push(c);
+                        }
+                    }
+                    base += len;
+                }
+                if !citations.is_empty() {
+                    row[19] = Field::Text(json!({"citations":citations}).to_string());
+                }
                 public_content(message, binding)?
             }
             Change::Results {
@@ -550,6 +569,7 @@ impl Archive {
                         .unwrap_or_default()
                         .to_owned(),
                     message,
+                    frozen: None,
                     prefix: fingerprint.clone(),
                     declarations: declarations.clone(),
                     origin: tuka_runtime::Origin {
