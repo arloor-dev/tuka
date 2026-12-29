@@ -36,7 +36,7 @@ use tuka_runtime::{
     Request, Tail,
     message::{Message, Role},
 };
-use tuka_tools::control::{Device, Selected};
+use tuka_tools::control::{Device, Selected, step_action};
 pub fn child_name(tool: &str) -> Option<&'static str> {
     if tool == "coding_agent" {
         Some(NAME)
@@ -161,11 +161,19 @@ impl Hook for TaskBook {
         match signal {
             Signal::ToolStarted(call) => {
                 job.view.step += 1;
-                // Live activity on the public task does not include arguments.
-                job.view.action = call.name.clone();
+                let args: Value = serde_json::from_str(&call.arguments).unwrap_or_default();
+                job.view.action = step_action(&call.name, &args).to_owned();
                 if let Some(records) = client["step_records"].as_array_mut() {
-                    let args: Value = serde_json::from_str(&call.arguments).unwrap_or_default();
-                    records.push(json!(crate::Step::from_call(job.view.step, call, &args)));
+                    // Only coding reports include paths or command previews.
+                    let record = if job.view.tool == "coding_agent" {
+                        crate::Step::from_call(job.view.step, call, &args)
+                    } else {
+                        crate::Step {
+                            step: job.view.step,
+                            action: job.view.action.clone(),
+                        }
+                    };
+                    records.push(json!(record));
                 }
             }
             Signal::Compacting { count, measured } => {

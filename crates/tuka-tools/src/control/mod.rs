@@ -5,7 +5,7 @@ mod browser;
 mod desktop;
 pub use browser::Request as BrowserRequest;
 mod journal;
-pub use journal::Evidence;
+pub use journal::{Evidence, step_action};
 mod native;
 mod overlay;
 mod screen;

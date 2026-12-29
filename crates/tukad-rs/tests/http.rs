@@ -1870,7 +1870,7 @@ cp "$HOME/pixel.png" "$7"
         let item=match n {
             0=>call("browser_agent",json!({"task":"read private fixture","require_live":true})),
             1=>call("agent_browser",json!({"args":["snapshot","--cdp","3333"]})),
-            2=>call("agent_browser",json!({"args":["screenshot"]})),
+            2=>call("agent_browser",json!({"args":["agent-browser","screenshot"]})),
             3=>{
                 let previous=v["input"].as_array().unwrap().iter().rev().find_map(|p|p["output"].as_str()).unwrap_or("{}");
                 let result:Value=serde_json::from_str(previous).unwrap_or_default();
@@ -1941,14 +1941,20 @@ cp "$HOME/pixel.png" "$7"
     );
     let id = job["subagent_session_id"].as_str().unwrap();
     let notices = notices_until(events, |e| e["type"] == "run_finished").await;
-    let progress = &notices
+    let progress: Vec<_> = notices
         .iter()
-        .find(|n| n["type"] == "browser_agent_progress")
-        .unwrap()["payload"];
-    assert_eq!(progress["sessionId"], sid);
-    assert_eq!(progress["subagentSessionId"], id);
-    assert_eq!(progress["step"], 1);
-    assert!(!progress["action"].as_str().unwrap().is_empty());
+        .filter(|n| n["type"] == "browser_agent_progress")
+        .map(|n| &n["payload"])
+        .collect();
+    let actions = ["snapshot", "screenshot", "crop_screenshot"];
+    assert_eq!(progress.len(), actions.len());
+    for (i, action) in actions.into_iter().enumerate() {
+        assert_eq!(progress[i]["sessionId"], sid);
+        assert_eq!(progress[i]["subagentSessionId"], id);
+        assert_eq!(progress[i]["step"], i + 1);
+        assert_eq!(progress[i]["action"], action);
+        assert_eq!(job["step_records"][i]["action"], action);
+    }
     let history = client
         .get(format!("{url}/sessions/{sid}/subagent-sessions/{id}"))
         .bearer_auth(TOKEN)

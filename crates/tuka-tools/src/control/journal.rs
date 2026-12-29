@@ -42,14 +42,36 @@ fn bound(v: &mut Value) {
     }
 }
 
+fn cli_prefix(word: &str) -> bool {
+    matches!(
+        word.trim().to_ascii_lowercase().as_str(),
+        "agent-browser" | "mac-ctl" | "win-ctl" | "win-ctl.exe"
+    )
+}
+
+/// Public progress and saved steps show only the command verb, never its
+/// operands, stdin, free-form summary or screenshot path.
+pub fn step_action<'a>(tool: &'a str, input: &'a Value) -> &'a str {
+    if !matches!(tool, "agent_browser" | "computer_ctl") {
+        return tool;
+    }
+    let args = &input["args"];
+    let index = usize::from(args[0].as_str().is_some_and(cli_prefix));
+    args[index]
+        .as_str()
+        .map(str::trim)
+        .filter(|v| {
+            v.len() <= 40
+                && v.starts_with(|c: char| c.is_ascii_alphabetic())
+                && v.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        })
+        .unwrap_or(tool)
+}
+
 fn cli_args(args: &[String]) -> (Vec<String>, bool) {
     let mut out = args.to_vec();
-    if out.first().is_some_and(|s| {
-        matches!(
-            s.trim().to_ascii_lowercase().as_str(),
-            "agent-browser" | "mac-ctl" | "win-ctl" | "win-ctl.exe"
-        )
-    }) {
+    if out.first().is_some_and(|s| cli_prefix(s)) {
         out.remove(0);
     }
     let Some(action) = out.first() else {
@@ -265,6 +287,10 @@ impl Journal {
             }
             Signal::ToolStarted(call) => {
                 let raw = serde_json::from_str::<Value>(&call.arguments).unwrap_or_default();
+                s.tool_calls += 1;
+                let step = s.tool_calls;
+                let action = step_action(&call.name, &raw);
+                s.steps.push(json!({"step":step,"action":action}));
                 let mut private = false;
                 let arguments = if matches!(call.name.as_str(), "agent_browser" | "computer_ctl") {
                     let words = serde_json::from_value::<Vec<String>>(raw["args"].clone())
@@ -281,17 +307,6 @@ impl Journal {
                 } else {
                     raw
                 };
-                s.tool_calls += 1;
-                let step = s.tool_calls;
-                let action = arguments["args"][0]
-                    .as_str()
-                    .filter(|v| {
-                        v.len() <= 40
-                            && v.bytes()
-                                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-                    })
-                    .unwrap_or(&call.name);
-                s.steps.push(json!({"step":step,"action":action}));
                 s.pending.insert(
                     call.id.clone(),
                     Pending {
@@ -557,6 +572,30 @@ mod tests {
     use tuka_runtime::message::Call;
 
     #[test]
+    fn progress_exposes_only_the_controller_verb() {
+        let browser = "agent_browser";
+        let computer = "computer_ctl";
+        for (tool, args, expected) in [
+            (browser, json!(["fill", "@e2", "private"]), "fill"),
+            (browser, json!(["agent-browser", "click", "@e1"]), "click"),
+            (computer, json!(["mac-ctl", "type", "private"]), "type"),
+            (
+                computer,
+                json!(["win-ctl.exe", "list-windows"]),
+                "list-windows",
+            ),
+            ("crop_screenshot", json!(["unused"]), "crop_screenshot"),
+            (browser, json!(["agent-browser"]), browser),
+            (browser, json!(["--flag", "private"]), browser),
+            (browser, json!(["https://example.org"]), browser),
+            (computer, Value::Null, computer),
+        ] {
+            let input = json!({"args":args,"summary":"private","stdin":"private","path":"private"});
+            assert_eq!(step_action(tool, &input), expected);
+        }
+    }
+
+    #[test]
     fn trace_preserves_attempts_without_cli_secrets() {
         let dir = tempfile::tempdir().unwrap();
         let journal = Journal::open(&dir.path().join("screenshots"), "run").unwrap();
@@ -608,5 +647,9 @@ mod tests {
         assert_eq!(rows[2]["data"]["stdout"], PRIVATE);
         assert_eq!(rows[4]["data"]["command_attempts"], 1);
         assert_eq!(rows[4]["data"]["tool_calls"], 1);
+        assert_eq!(
+            rows[4]["data"]["output"]["step_records"][0]["action"],
+            "eval"
+        );
     }
 }
