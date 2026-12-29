@@ -315,6 +315,37 @@ struct TaskList {
     initial_load_logged: bool,
 }
 
+/// Both the branch badge and its directory fallback belong to the same workspace.
+#[derive(Default)]
+struct WorkspacePreview {
+    // Sessions can have frozen roots distinct from the current project configuration.
+    target: (String, String, u64),
+    context: WorkspaceContext,
+    git: WorkspaceGitStatus,
+    git_request: u64,
+}
+
+impl WorkspacePreview {
+    fn begin_git(&mut self, project: &str, session: &str, generation: u64) -> u64 {
+        let target = (project.to_owned(), session.to_owned(), generation);
+        if self.target != target {
+            self.target = target;
+            self.context = WorkspaceContext::default();
+            self.git = WorkspaceGitStatus::default();
+        }
+        self.git_request += 1;
+        self.git_request
+    }
+
+    fn finish_git(&mut self, request: u64, status: Option<WorkspaceGitStatus>) -> bool {
+        if request != self.git_request {
+            return false;
+        }
+        self.git = status.unwrap_or_default();
+        true
+    }
+}
+
 pub struct TukaApp {
     terminal: terminals::Panel,
     #[cfg(all(debug_assertions, feature = "ui-driver"))]
@@ -469,12 +500,10 @@ pub struct TukaApp {
     agent_usage: HashMap<(String, String, String), ReplyUsage>,
     agent_compaction: HashMap<(String, String, String), SubagentCompactionStatus>,
     selected_agent: Option<(String, String, String)>,
-    workspace_context: WorkspaceContext,
+    workspace: WorkspacePreview,
     workspace_loading: bool,
     context_request: u64,
-    git_status: WorkspaceGitStatus,
     git_loading: bool,
-    git_request: u64,
     selected_diff_path: String,
     selected_diff: Option<WorkspaceGitDiff>,
     diff_loading: bool,
@@ -990,13 +1019,11 @@ impl TukaApp {
             agent_usage: HashMap::new(),
             agent_compaction: HashMap::new(),
             selected_agent: None,
-            workspace_context: WorkspaceContext::default(),
+            workspace: WorkspacePreview::default(),
             workspace_loading: false,
             terminal: terminals::Panel::default(),
             context_request: 0,
-            git_status: WorkspaceGitStatus::default(),
             git_loading: false,
-            git_request: 0,
             selected_diff_path: String::new(),
             selected_diff: None,
             diff_loading: false,
@@ -1802,7 +1829,7 @@ impl TukaApp {
             .current_vm
             .workspace_roots
             .first()
-            .or_else(|| self.workspace_context.roots.first())
+            .or_else(|| self.workspace.context.roots.first())
             .map(String::as_str)
             .unwrap_or("");
         let items = collect_conversation_images(
@@ -10046,9 +10073,9 @@ impl TukaApp {
 
     fn refresh_workspace(&mut self, cx: &mut Context<Self>) {
         let api = self.api.clone();
-        let rt = self.rt.clone();
         let project = self.selected_project.clone();
         let session = self.current_vm.session_id.clone();
+        let generation = api.generation();
         self.terminal.route = None;
         self.terminal.detach(cx);
         self.context_request += 1;
@@ -10056,22 +10083,23 @@ impl TukaApp {
         let source = self.terminal_source();
         self.workspace_loading = true;
         cx.notify();
+        let task = self
+            .rt
+            .spawn(async move { api.workspace_context(&project, &session).await });
         cx.spawn(async move |this, cx| {
-            let result = rt
-                .spawn(async move { api.workspace_context(&project, &session).await })
-                .await;
+            let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 if this.context_request != request {
                     return;
                 }
                 this.workspace_loading = false;
-                if this.terminal_source() != source {
+                if this.terminal_source() != source || this.api.generation() != generation {
                     cx.notify();
                     return;
                 }
                 match result {
                     Ok(Ok(context)) => {
-                        this.workspace_context = context;
+                        this.workspace.context = context;
                         this.resolve_terminal_roots(cx);
                         cx.notify();
                     }
@@ -10086,30 +10114,30 @@ impl TukaApp {
 
     fn refresh_git_status(&mut self, cx: &mut Context<Self>) {
         let api = self.api.clone();
-        let rt = self.rt.clone();
         let project = self.selected_project.clone();
         let session = self.current_vm.session_id.clone();
-        self.git_request += 1;
-        let request = self.git_request;
+        let generation = api.generation();
+        let request = self.workspace.begin_git(&project, &session, generation);
         self.git_loading = true;
         cx.notify();
+        let task = self
+            .rt
+            .spawn(async move { api.workspace_git_status(&project, &session).await });
         cx.spawn(async move |this, cx| {
-            let result = rt
-                .spawn(async move { api.workspace_git_status(&project, &session).await })
-                .await;
+            let status = task.await.ok().and_then(Result::ok);
+            let loaded = status.is_some();
             let _ = this.update(cx, |this, cx| {
-                if this.git_request != request {
+                if this.api.generation() != generation
+                    || !this.workspace.finish_git(request, status)
+                {
                     return;
                 }
                 this.git_loading = false;
-                if let Ok(Ok(status)) = result {
-                    this.git_status = status;
-                    if let Some(right_workbench::WorkbenchTabKind::GitDiff {
-                        repo_root, path, ..
-                    }) = this.right_wb.active_tab().map(|t| t.kind.clone())
-                    {
-                        this.fetch_git_diff_for_tab(repo_root, path, cx);
-                    }
+                if loaded
+                    && let Some(right_workbench::WorkbenchTabKind::GitDiff { repo_root, path, .. }) =
+                        this.right_wb.active_tab().map(|t| t.kind.clone())
+                {
+                    this.fetch_git_diff_for_tab(repo_root, path, cx);
                 }
                 cx.notify();
             });
@@ -10146,7 +10174,7 @@ impl TukaApp {
         let mut matched_repo = String::new();
         let mut matched_len = 0usize;
         let mut rel = cleaned_norm.clone();
-        for repo in &self.git_status.repos {
+        for repo in &self.workspace.git.repos {
             if let Some(stripped) = strip_root(&repo.root) {
                 let root_len = repo.root.trim_end_matches(['/', '\\']).len();
                 if root_len >= matched_len {
@@ -10157,12 +10185,12 @@ impl TukaApp {
             }
         }
         if matched_repo.is_empty() {
-            if let Some(stripped) = strip_root(&self.git_status.root) {
-                matched_repo = self.git_status.root.clone();
+            if let Some(stripped) = strip_root(&self.workspace.git.root) {
+                matched_repo = self.workspace.git.root.clone();
                 rel = stripped;
             } else {
                 // Match against repo file lists by relative path if a multi-repo workspace has the file.
-                for repo in &self.git_status.repos {
+                for repo in &self.workspace.git.repos {
                     if repo.files.iter().any(|f| f.path == rel) {
                         matched_repo = repo.root.clone();
                         break;
@@ -11585,7 +11613,7 @@ impl TukaApp {
         let sidebar_bg = cx.theme().sidebar;
         let is_dark = self.is_dark;
         let (_, inspector_w, _) = self.pane_widths();
-        let dirty_count = right_workbench::total_git_change_count(&self.git_status);
+        let dirty_count = right_workbench::total_git_change_count(&self.workspace.git);
         let touched = self.current_vm.touched_files();
 
         let close_inspector_tooltip = if cfg!(target_os = "macos") {
@@ -11815,7 +11843,7 @@ impl TukaApp {
             .p_3()
             .gap_2p5();
 
-        if !self.git_status.is_repo {
+        if !self.workspace.git.is_repo {
             let card_border = crate::ui::theme::subtle_card_border(self.is_dark);
             return col.child(
                 v_flex()
@@ -11879,17 +11907,17 @@ impl TukaApp {
             );
         }
 
-        let mut repo_summary = format!("Git 分支 {}", self.git_status.branch);
-        if self.git_status.ahead > 0 {
-            repo_summary.push_str(&format!("，领先 {} 个提交", self.git_status.ahead));
+        let mut repo_summary = format!("Git 分支 {}", self.workspace.git.branch);
+        if self.workspace.git.ahead > 0 {
+            repo_summary.push_str(&format!("，领先 {} 个提交", self.workspace.git.ahead));
         }
-        if self.git_status.behind > 0 {
-            repo_summary.push_str(&format!("，落后 {} 个提交", self.git_status.behind));
+        if self.workspace.git.behind > 0 {
+            repo_summary.push_str(&format!("，落后 {} 个提交", self.workspace.git.behind));
         }
-        if self.git_status.total_added > 0 || self.git_status.total_removed > 0 {
+        if self.workspace.git.total_added > 0 || self.workspace.git.total_removed > 0 {
             repo_summary.push_str(&format!(
                 "，新增 {} 行，删除 {} 行",
-                self.git_status.total_added, self.git_status.total_removed
+                self.workspace.git.total_added, self.workspace.git.total_removed
             ));
         }
 
@@ -11919,44 +11947,44 @@ impl TukaApp {
                             .font_semibold()
                             .font_family(theme.mono_font_family.clone())
                             .truncate()
-                            .child(self.git_status.branch.clone()),
+                            .child(self.workspace.git.branch.clone()),
                     ),
             );
 
-        if self.git_status.ahead > 0 {
+        if self.workspace.git.ahead > 0 {
             stat_row = stat_row.child(
                 div()
                     .text_xs()
                     .font_family(theme.mono_font_family.clone())
                     .text_color(theme.info)
-                    .child(format!("↑{}", self.git_status.ahead)),
+                    .child(format!("↑{}", self.workspace.git.ahead)),
             );
         }
-        if self.git_status.behind > 0 {
+        if self.workspace.git.behind > 0 {
             stat_row = stat_row.child(
                 div()
                     .text_xs()
                     .font_family(theme.mono_font_family.clone())
                     .text_color(theme.warning)
-                    .child(format!("↓{}", self.git_status.behind)),
+                    .child(format!("↓{}", self.workspace.git.behind)),
             );
         }
-        if self.git_status.total_added > 0 {
+        if self.workspace.git.total_added > 0 {
             stat_row = stat_row.child(
                 div()
                     .text_xs()
                     .font_family(theme.mono_font_family.clone())
                     .text_color(theme.success)
-                    .child(format!("+{}", self.git_status.total_added)),
+                    .child(format!("+{}", self.workspace.git.total_added)),
             );
         }
-        if self.git_status.total_removed > 0 {
+        if self.workspace.git.total_removed > 0 {
             stat_row = stat_row.child(
                 div()
                     .text_xs()
                     .font_family(theme.mono_font_family.clone())
                     .text_color(theme.danger)
-                    .child(format!("-{}", self.git_status.total_removed)),
+                    .child(format!("-{}", self.workspace.git.total_removed)),
             );
         }
 
@@ -11978,9 +12006,9 @@ impl TukaApp {
                 ),
         );
 
-        if !self.git_status.error.is_empty() {
+        if !self.workspace.git.error.is_empty() {
             col = col.child(
-                a11y_alert("inspector-git-error", self.git_status.error.clone())
+                a11y_alert("inspector-git-error", self.workspace.git.error.clone())
                     .p_2()
                     .rounded_md()
                     .bg(theme.danger.opacity(0.1))
@@ -11989,7 +12017,7 @@ impl TukaApp {
             );
         }
 
-        if self.git_status.files.is_empty() {
+        if self.workspace.git.files.is_empty() {
             col = col.child(
                 h_flex()
                     .id("inspector-git-clean")
@@ -12081,14 +12109,14 @@ impl TukaApp {
         );
 
         // Changed files list (filename-first so basenames are never truncated)
-        let file_count = self.git_status.files.len();
+        let file_count = self.workspace.git.files.len();
         let mut files_box = v_flex()
             .id("git-changed-files-list")
             .accessibility_id("tuka.inspector.git.files")
             .role(Role::List)
             .aria_label("Git 变更文件列表")
             .gap_0p5();
-        for (idx, file) in self.git_status.files.iter().enumerate() {
+        for (idx, file) in self.workspace.git.files.iter().enumerate() {
             let active = self.selected_diff_path == file.path;
             let file_path_click = file.path.clone();
             let file_path_key = file.path.clone();
@@ -12527,15 +12555,15 @@ impl TukaApp {
 
         // Workspace roots with quick actions (Finder, Terminal, Copy)
         let card_border = crate::ui::theme::subtle_card_border(self.is_dark);
-        if !self.workspace_context.roots.is_empty() {
-            let root_count = self.workspace_context.roots.len();
+        if !self.workspace.context.roots.is_empty() {
+            let root_count = self.workspace.context.roots.len();
             let mut roots_list = v_flex()
                 .id("inspector-roots-list")
                 .accessibility_id("tuka.inspector.context.roots")
                 .role(Role::List)
                 .aria_label("工作区目录")
                 .gap_2();
-            for (index, path) in self.workspace_context.roots.iter().enumerate() {
+            for (index, path) in self.workspace.context.roots.iter().enumerate() {
                 let p_finder = path.clone();
                 let p_term = path.clone();
                 let p_copy = path.clone();
@@ -12687,7 +12715,7 @@ impl TukaApp {
         }
 
         // AGENTS.md / TUKA.md rules
-        let rule_count = self.workspace_context.instructions.len();
+        let rule_count = self.workspace.context.instructions.len();
         panel = panel.child(
             h_flex()
                 .justify_between()
@@ -12724,7 +12752,7 @@ impl TukaApp {
                 ),
         );
 
-        if self.workspace_context.instructions.is_empty() {
+        if self.workspace.context.instructions.is_empty() {
             panel = panel.child(
                 a11y_status(
                     "inspector-rules-empty",
@@ -12741,7 +12769,7 @@ impl TukaApp {
                 .role(Role::List)
                 .aria_label("已加载规则文件")
                 .gap_2();
-            for (idx, rule) in self.workspace_context.instructions.iter().enumerate() {
+            for (idx, rule) in self.workspace.context.instructions.iter().enumerate() {
                 rules_list = rules_list.child(
                     v_flex()
                         .id(named_id(format!("insp-rule:{idx}")))
@@ -12779,7 +12807,7 @@ impl TukaApp {
         }
 
         // Local skills
-        let skill_count = self.workspace_context.skills.len();
+        let skill_count = self.workspace.context.skills.len();
         panel = panel.child(
             h_flex()
                 .items_center()
@@ -12802,7 +12830,7 @@ impl TukaApp {
                 ),
         );
 
-        if !self.workspace_context.skills.is_empty() {
+        if !self.workspace.context.skills.is_empty() {
             let mut skills_list = v_flex()
                 .id("inspector-skills-list")
                 .accessibility_id("tuka.inspector.context.skills")
@@ -12810,7 +12838,7 @@ impl TukaApp {
                 .aria_label("本地技能列表")
                 .gap_1p5();
             let skill_hover_bg = theme.secondary.opacity(0.75);
-            for (idx, skill) in self.workspace_context.skills.iter().enumerate() {
+            for (idx, skill) in self.workspace.context.skills.iter().enumerate() {
                 let key = skill.path.clone();
                 let key_kb = key.clone();
                 let expanded = self.expanded_skills.contains(&key);
@@ -12928,7 +12956,7 @@ impl TukaApp {
             panel = panel.child(skills_list);
         }
 
-        for (idx, warning) in self.workspace_context.warnings.iter().enumerate() {
+        for (idx, warning) in self.workspace.context.warnings.iter().enumerate() {
             panel = panel.child(
                 a11y_alert(named_id(format!("insp-warning:{idx}")), warning.clone())
                     .p_2()
@@ -13011,7 +13039,8 @@ impl TukaApp {
             .gap_2();
 
         let ws_root_norm = self
-            .workspace_context
+            .workspace
+            .context
             .roots
             .first()
             .map(String::as_str)
@@ -14774,18 +14803,18 @@ impl TukaApp {
             );
 
         let mut header_right = h_flex().items_center().gap_1p5();
-        if self.git_status.is_repo && !self.git_status.branch.is_empty() {
-            let dirty = right_workbench::total_git_change_count(&self.git_status);
+        if self.workspace.git.is_repo && !self.workspace.git.branch.is_empty() {
+            let dirty = right_workbench::total_git_change_count(&self.workspace.git);
             header_right = header_right.child(
                 Button::new("header-git-pill")
                     .accessibility_id("tuka.chat.header-git")
                     .accessibility_label(if dirty > 0 {
                         format!(
                             "Git 分支 {}，{} 处改动，点击打开变更检视器",
-                            self.git_status.branch, dirty
+                            self.workspace.git.branch, dirty
                         )
                     } else {
-                        format!("Git 分支 {}，点击打开变更检视器", self.git_status.branch)
+                        format!("Git 分支 {}，点击打开变更检视器", self.workspace.git.branch)
                     })
                     .ghost()
                     .xsmall()
@@ -14795,9 +14824,9 @@ impl TukaApp {
                             .text_color(theme.muted_foreground),
                     )
                     .label(if dirty > 0 {
-                        format!("{} ({dirty})", self.git_status.branch)
+                        format!("{} ({dirty})", self.workspace.git.branch)
                     } else {
-                        self.git_status.branch.clone()
+                        self.workspace.git.branch.clone()
                     })
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.toggle_overview(window, cx);
@@ -15206,7 +15235,8 @@ impl TukaApp {
 
     fn render_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let primary_root = self
-            .workspace_context
+            .workspace
+            .context
             .roots
             .first()
             .cloned()
@@ -15329,7 +15359,6 @@ impl TukaApp {
                                 let _ = app_default.update(cx, |this, cx| {
                                     this.select_project_for_new_chat(String::new(), cx);
                                     this.collapsed_projects.remove("");
-                                    this.refresh_workspace(cx);
                                 });
                             }),
                     );
@@ -15345,7 +15374,6 @@ impl TukaApp {
                                     let _ = app_item.update(cx, |this, cx| {
                                         this.select_project_for_new_chat(pid.clone(), cx);
                                         this.collapsed_projects.remove(&pid);
-                                        this.refresh_workspace(cx);
                                     });
                                 }),
                         );
@@ -15458,12 +15486,12 @@ impl TukaApp {
             .child(div().text_xs().text_color(quiet_sep).child("·"))
             .child(project_picker);
 
-        if self.git_status.is_repo && !self.git_status.branch.is_empty() {
-            let dirty = right_workbench::total_git_change_count(&self.git_status);
+        if self.workspace.git.is_repo && !self.workspace.git.branch.is_empty() {
+            let dirty = right_workbench::total_git_change_count(&self.workspace.git);
             let branch_label = if dirty > 0 {
-                format!("{} · {dirty} 改动", self.git_status.branch)
+                format!("{} · {dirty} 改动", self.workspace.git.branch)
             } else {
-                self.git_status.branch.clone()
+                self.workspace.git.branch.clone()
             };
             context_strip_left =
                 context_strip_left
@@ -15867,7 +15895,8 @@ impl TukaApp {
         let latest_plan = artifacts.latest_plan();
         let theme = cx.theme();
         let primary_root = self
-            .workspace_context
+            .workspace
+            .context
             .roots
             .first()
             .cloned()
@@ -16835,7 +16864,7 @@ impl TukaApp {
             .workspace_roots
             .first()
             .or_else(|| self.current_vm.workspace_roots.first())
-            .or_else(|| self.workspace_context.roots.first())
+            .or_else(|| self.workspace.context.roots.first())
             .map(String::as_str)
             .unwrap_or("");
         let bg_task_id = tc.active_background_subagent_task_id().map(str::to_owned);
@@ -22149,6 +22178,36 @@ fn run_finished_error(payload: &serde_json::Value) -> (bool, Option<ErrorView>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_switch_invalidates_branch_before_the_next_git_reply() {
+        let mut preview = WorkspacePreview::default();
+        let branch = |name: &str| Some(WorkspaceGitStatus {
+            is_repo: true,
+            branch: name.into(),
+            ..Default::default()
+        });
+        let first = preview.begin_git("a", "", 0);
+        assert!(preview.finish_git(first, branch("feature/a")));
+        preview.context.roots.push("/a".into());
+        let slow_a = preview.begin_git("a", "", 0);
+        assert_eq!(preview.git.branch, "feature/a"); // same-target refresh doesn't flicker
+
+        let b = preview.begin_git("b", "", 0);
+        assert!(!preview.git.is_repo);
+        assert!(preview.context.roots.is_empty()); // no stale directory fallback either
+        assert!(preview.finish_git(b, branch("main")));
+        assert!(!preview.finish_git(slow_a, branch("feature/a")));
+        assert_eq!(preview.git.branch, "main");
+
+        let back_to_a = preview.begin_git("a", "", 0);
+        assert!(!preview.finish_git(slow_a, branch("feature/obsolete")));
+        assert!(preview.finish_git(back_to_a, None)); // failed request, not the old branch
+        assert!(preview.git.branch.is_empty());
+        let default_workspace = preview.begin_git("", "", 0);
+        assert!(preview.finish_git(default_workspace, Some(WorkspaceGitStatus::default())));
+        assert!(!preview.git.is_repo);
+    }
 
     #[test]
     fn run_finished_distinguishes_errors_from_normal_and_legacy_events() {

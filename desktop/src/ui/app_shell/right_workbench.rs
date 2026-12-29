@@ -1398,7 +1398,7 @@ impl TukaApp {
         let roots: &[String] = if !self.current_vm.workspace_roots.is_empty() {
             &self.current_vm.workspace_roots
         } else {
-            &self.workspace_context.roots
+            &self.workspace.context.roots
         };
         if let Some(target) = path.map(str::trim).filter(|p| !p.is_empty())
             && let Some(matched) = self.right_wb.workspace_root_cache.borrow_mut().resolve(
@@ -1947,7 +1947,7 @@ impl TukaApp {
             let roots: &[String] = if !self.current_vm.workspace_roots.is_empty() {
                 &self.current_vm.workspace_roots
             } else {
-                &self.workspace_context.roots
+                &self.workspace.context.roots
             };
             if let Some(resolved) = roots
                 .iter()
@@ -2174,7 +2174,7 @@ impl TukaApp {
     // ==================== Git Changes & Diff Tab ====================
 
     fn git_diff_tab_title(&self, repo: &str, rel: &str) -> String {
-        let is_submodule_pointer = normalized_git_repos(&self.git_status).iter().any(|r| {
+        let is_submodule_pointer = normalized_git_repos(&self.workspace.git).iter().any(|r| {
             r.is_submodule && r.parent_root == repo && r.submodule_rel_path == rel
         });
         if is_submodule_pointer {
@@ -4601,8 +4601,13 @@ impl TukaApp {
             && !self.current_vm.workspace_roots.is_empty()
         {
             &self.current_vm.workspace_roots
+        } else if !self.workspace.context.roots.is_empty() {
+            &self.workspace.context.roots
+        } else if let Some(project) = self.projects.iter().find(|p| p.id == self.selected_project) {
+            // A pending workspace GET must not discard project tabs on a same-project navigation.
+            &project.roots
         } else {
-            &self.workspace_context.roots
+            return format!("{}\0{}", self.selected_project, self.settings.workspace_dir);
         };
         format!("{}\0{}", self.selected_project, roots.join("\0"))
     }
@@ -4763,7 +4768,7 @@ impl TukaApp {
         let hover_border = crate::ui::theme::focused_card_border(is_dark);
         let ring = theme.ring;
 
-        let repos = normalized_git_repos(&self.git_status);
+        let repos = normalized_git_repos(&self.workspace.git);
         let dirty_files: usize = repos.iter().map(repo_change_count).sum();
         let active_async = self.active_async_task_count(cx);
         let badge_count = dirty_files + self.right_wb.side_chats.len() + active_async;
@@ -5087,7 +5092,7 @@ impl TukaApp {
     fn render_overview_sections(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let async_section = self.render_overview_async_tasks_section(cx);
         let theme = cx.theme();
-        let repos = normalized_git_repos(&self.git_status);
+        let repos = normalized_git_repos(&self.workspace.git);
         let total_added: i32 = repos.iter().map(|r| r.total_added).sum();
         let total_removed: i32 = repos.iter().map(|r| r.total_removed).sum();
 
@@ -5198,7 +5203,7 @@ impl TukaApp {
                     let parent_root = if !repo.parent_root.is_empty() {
                         repo.parent_root.clone()
                     } else {
-                        self.git_status.root.clone()
+                        self.workspace.git.root.clone()
                     };
                     let sub_rel = if !repo.submodule_rel_path.is_empty() {
                         repo.submodule_rel_path.clone()
@@ -5635,9 +5640,9 @@ impl TukaApp {
         root = root.child(sc_section);
 
         // -------- Section 3: Compact Workspace & Artifacts --------
-        let roots_count = self.workspace_context.roots.len();
-        let rules_count = self.workspace_context.instructions.len();
-        let skills_count = self.workspace_context.skills.len();
+        let roots_count = self.workspace.context.roots.len();
+        let rules_count = self.workspace.context.instructions.len();
+        let skills_count = self.workspace.context.skills.len();
         let artifacts = self.current_vm.work_artifacts();
 
         let mut footer_section = v_flex()
@@ -5915,7 +5920,7 @@ impl TukaApp {
                     .terminal_session_display_title(*session_id, window, cx)
                     .unwrap_or_else(|| tab.title.clone()),
                 WorkbenchTabKind::GitChanges => {
-                    let count = total_git_change_count(&self.git_status);
+                    let count = total_git_change_count(&self.workspace.git);
                     if count > 0 {
                         format!("变更 ({count})")
                     } else {
@@ -6378,7 +6383,7 @@ impl TukaApp {
         let theme = cx.theme();
         let card_border = crate::ui::theme::subtle_card_border(self.is_dark);
         let hover_bg = theme.accent.opacity(0.75);
-        let repos = normalized_git_repos(&self.git_status);
+        let repos = normalized_git_repos(&self.workspace.git);
         let dirty_count: usize = repos.iter().map(repo_change_count).sum();
         let active_async = self.active_async_task_count(cx);
         let total_async = self.total_async_task_count(cx);
@@ -6607,7 +6612,7 @@ impl TukaApp {
                                             "wb-quick-context",
                                             IconName::Layers,
                                             "上下文",
-                                            format!("{} 技能", self.workspace_context.skills.len()),
+                                            format!("{} 技能", self.workspace.context.skills.len()),
                                         )
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.open_context_workbench_tab(cx);
@@ -6635,7 +6640,7 @@ impl TukaApp {
         let is_local = self.api.remote.is_none();
 
         // Check if this markdown file has a git diff so we can offer 1-click Diff switch!
-        let mut md_repos = normalized_git_repos(&self.git_status);
+        let mut md_repos = normalized_git_repos(&self.workspace.git);
         md_repos.sort_by_key(|r| std::cmp::Reverse(r.root.len()));
         let matching_diff: Option<(String, String)> = md_repos
             .into_iter()
@@ -7277,7 +7282,7 @@ impl TukaApp {
             .current_vm
             .workspace_roots
             .first()
-            .or_else(|| self.workspace_context.roots.first())
+            .or_else(|| self.workspace.context.roots.first())
             .cloned()
             .unwrap_or_else(|| self.settings.workspace_dir.clone());
         let empty_ctx = ChatEmptyStateContext {
@@ -8246,7 +8251,7 @@ impl TukaApp {
         let theme = cx.theme();
         let card_border = crate::ui::theme::subtle_card_border(self.is_dark);
         let hover_bg = theme.accent.opacity(0.65);
-        let repos = normalized_git_repos(&self.git_status);
+        let repos = normalized_git_repos(&self.workspace.git);
         let dirty_count: usize = repos.iter().map(repo_change_count).sum();
         let total_added: i32 = repos.iter().map(|r| r.total_added).sum();
         let total_removed: i32 = repos.iter().map(|r| r.total_removed).sum();
@@ -8412,7 +8417,7 @@ impl TukaApp {
                     let parent_root = if !repo.parent_root.is_empty() {
                         repo.parent_root.clone()
                     } else {
-                        self.git_status.root.clone()
+                        self.workspace.git.root.clone()
                     };
                     let sub_rel = if !repo.submodule_rel_path.is_empty() {
                         repo.submodule_rel_path.clone()
@@ -8810,7 +8815,7 @@ impl TukaApp {
         let cache_key = (repo_root.to_string(), rel_path.to_string());
         let cache = self.right_wb.diff_cache.get(&cache_key);
 
-        let all_repos = normalized_git_repos(&self.git_status);
+        let all_repos = normalized_git_repos(&self.workspace.git);
         let multi_repo = all_repos.len() > 1;
         let active_repo_label = if multi_repo {
             all_repos
