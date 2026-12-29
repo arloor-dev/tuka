@@ -107,7 +107,7 @@ internal fun WebSearchSettingsScreen(vm: ModelSettingsViewModel, state: ModelSet
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(SpacingSm),
                     ) {
-                        Switch(
+                        TukaSwitch(
                             checked = source.enabled,
                             onCheckedChange = { enabled ->
                                 change(sources.map { if (it.id == id) it.copy(enabled = enabled) else it })

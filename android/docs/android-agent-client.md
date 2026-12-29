@@ -130,6 +130,8 @@ Android 先将附件上传到选中的 Tuka 目标。支持 `sessionRunsV1` 时�
 
 ## 设置与会话管理
 
+对话顶栏独立保留当前主会话摘要，不依赖抽屉当前页、搜索结果或「仅收藏」筛选。新会话先用首条消息预览；`session_title_updated` 即使在正文结束后到达，也会按会话 ID 更新顶栏与列表。已发出的详情或列表请求返回时保留读取期间收到的新标题；重连后仍可用新快照补齐漏收的通知。
+
 | 功能 | 当前 Android 行为 |
 | --- | --- |
 | 会话列表、搜索、改标题、删除 | 使用 `/api/chat/sessions` 及其子资源；各页 `sessions[].running` 与全局 `run_started` / `run_finished` 事件共同更新列表转圈状态，不预加载详情。旧版服务端缺少该字段时仅依赖实时事件和本端同步状态。收藏通过 `PATCH /api/chat/sessions/{id}/navigation` 更新 `pinned` |

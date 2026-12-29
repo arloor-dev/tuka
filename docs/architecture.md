@@ -196,6 +196,7 @@ Tuka 在 [模型连接](../crates/tukad-rs/src/connections.rs) 中构建统一�
 - **DeepSeek 配置**：仍可设置 API Key 和 Base URL；旧的 `DEEPSEEK_MODEL`、`DEEPSEEK_VISION_MODEL`、`deepseek.model`、`deepseek.visionModel` 不再生效。
 - **子代理与辅助请求**：Coding、Browser、Computer 可分别[配置路由](../crates/tukad-rs/src/settings/routes.rs)，未覆盖时沿用父模型。前台摘要使用发起它的 Agent 的模型、静态前缀和缓存身份。`inspect_image` 将图片排入下一次推理，不调用独立视觉模型。
 - **[标题生成](../crates/tukad-rs/src/title.rs)**：新会话先显示首条消息摘要。符合条件的首条消息落库后，守护进程在后台与主回复并行生成标题；正文结束不等待标题。只有首条事件、原标题仍匹配且用户未手动改名时才写回并广播 `session_title_updated`。
+- **辅助请求的思考等级**：内置 OpenAI（含 OAuth）、Grok、Gemini 的标题请求选择目录明确支持的最低档位；[独立模型搜索](../crates/tukad-rs/src/settings/search.rs)选择搜索来源模型明确支持的、不低于 `low` 的最低档位。目录缺失、只有推断值或没有符合条件的档位时省略参数。两者只读连接对应的内存目录，不额外发起探测，目录刷新不影响在途请求。正文、原生托管搜索和 DeepSeek 独立搜索不受影响。
 
 ### 记忆、重试与上下文压缩
 

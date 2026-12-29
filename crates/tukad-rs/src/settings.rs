@@ -614,7 +614,7 @@ impl Settings {
         self.transports
             .get(provider)
             .ok_or(Error::Config)?
-            .auxiliary(model)
+            .auxiliary(model, self.catalogs.lookup(provider, model).as_ref())
     }
     pub(super) fn model_metadata(&self, name: &str, id: &str) -> Option<tuka_provider::Descriptor> {
         self.catalogs.lookup(name, id)

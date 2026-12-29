@@ -107,6 +107,8 @@ data class AgentUiState(
     val connectionReconnecting: Boolean = false,
     val capabilities: TukaCapabilitiesResponse? = null,
     val sessions: List<ChatSession> = emptyList(),
+    /** Current main conversation (or side chat's parent), independent of the drawer filter/page. */
+    val mainSession: ChatSession? = null,
     val sessionsLoading: Boolean = true,
     val sessionsLoadingMore: Boolean = false,
     val sessionsHasMore: Boolean = false,
@@ -166,10 +168,25 @@ data class AgentUiState(
     val selectedProjectId: String = "",
     val selectedProjectName: String = "",
 ) {
-    val activeSession: ChatSession? get() = sessions.firstOrNull { it.id == activeSessionId }
+    internal fun sessionSummary(id: String?): ChatSession? =
+        sessions.firstOrNull { it.id == id } ?: mainSession?.takeIf { it.id == id }
+
+    val activeSession: ChatSession? get() = sessionSummary(activeSessionId)
 
     val activeSideParentTitle: String?
-        get() = sideParent?.let { pid -> sessions.firstOrNull { it.id == pid }?.title?.ifBlank { null } }
+        get() = sessionSummary(sideParent)?.title?.ifBlank { null }
+
+    internal fun withSessionTitle(id: String, title: String): AgentUiState {
+        if (id.isBlank() || title.isBlank()) return this
+        return copy(
+            mainSession = if (id == (sideParent ?: activeSessionId)) {
+                sessionSummary(id)?.copy(title = title) ?: ChatSession(id, title)
+            } else mainSession,
+            sideChatTitle = if (sideParent != null && activeSessionId == id) title else sideChatTitle,
+            sides = sides.map { if (it.id == id) it.copy(title = title) else it },
+            sessions = sessions.map { if (it.id == id) it.copy(title = title) else it },
+        )
+    }
 
     val modelEditable: Boolean
         get() = activeSessionId == null && sideParent == null && events.isEmpty() && !running
@@ -216,8 +233,11 @@ data class AgentUiState(
             val running = item.running ?: continue
             if (running) remote.add(item.id) else remote.remove(item.id)
         }
+        val rows = if (append) (sessions + page.sessions).distinctBy { it.id } else page.sessions
+        val main = sideParent ?: activeSessionId
         return copy(
-            sessions = if (append) (sessions + page.sessions).distinctBy { it.id } else page.sessions,
+            sessions = rows,
+            mainSession = rows.firstOrNull { it.id == main } ?: sessionSummary(main),
             remoteRunningSessionIds = remote,
             sessionsLoading = false,
             sessionsLoadingMore = false,
@@ -481,6 +501,7 @@ class AgentViewModel(
     private var sessionSearchJob: Job? = null
     private val sessionList = PageRead<SessionPageKey>()
     private val sessionMore = PageRead<SessionPageKey>()
+    private val titleReads = SessionTitleReads()
     private val questions = PageRead<TukaTarget>()
     private val displayedRun = PageRead<ChatReadKey>()
     private val detailRead = PageRead<ChatReadKey>()
@@ -801,6 +822,7 @@ class AgentViewModel(
                 selectedProjectId = cachedProjectId,
                 selectedProjectName = cachedProjectName,
                 sessions = emptyList(),
+                mainSession = null,
                 sessionsLoading = canConnect,
                 sessionsLoadingMore = false,
                 sessionsHasMore = false,
@@ -1018,7 +1040,7 @@ class AgentViewModel(
                     if (changedBoot && sid != null) {
                         // Restore durable history before attaching a stream from the new boot.
                         detailRead.launch(viewModelScope, _uiState.value.chatReadKey(target), ReadIntent.RELOAD) {
-                            val result = runCatching { agentRepository.getSession(sid, target) }
+                            val result = runCatching { readDetail(sid, target) }
                             if (!isActive || expectedSig != lastTargetSignature || _uiState.value.activeSessionId != sid) return@launch
                             val detail = result.getOrNull()
                             when {
@@ -1302,6 +1324,14 @@ class AgentViewModel(
                             if (reconnecting) {
                                 verifyTargetHealth(target, expectedSig, quiet = true, reloadSessionsOnOnline = true)
                                 loadSessions(quiet = true, intent = ReadIntent.CHANGED)
+                                // The first drawer page cannot repair a missed notification
+                                // for a filtered-out conversation or an open side chat.
+                                val ui = _uiState.value
+                                ui.activeSessionId?.let { id ->
+                                    if (ui.sideParent != null || ui.sessions.none { it.id == id }) {
+                                        refreshIdleUpdatedSession(id)
+                                    }
+                                }
                                 refreshDisplayedRun(ReadIntent.CHANGED)
                                 reconcileOperations()
                             }
@@ -1422,15 +1452,8 @@ class AgentViewModel(
                                 val sid = payloadObj?.get("sessionId")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
                                 val title = payloadObj?.get("title")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
                                 if (sid.isNotEmpty() && title.isNotEmpty()) {
-                                    _uiState.update { state ->
-                                        state.copy(
-                                            sideChatTitle = if (state.activeSessionId == sid && state.sideParent != null) title else state.sideChatTitle,
-                                            sides = state.sides.map { if (it.id == sid) it.copy(title = title) else it },
-                                            sessions = state.sessions.map { item ->
-                                                if (item.id == sid) item.copy(title = title) else item
-                                            },
-                                        )
-                                    }
+                                    titleReads.updated(sid, title)
+                                    _uiState.update { it.withSessionTitle(sid, title) }
                                 }
                                 loadSessions(quiet = true, intent = ReadIntent.CHANGED)
                             }
@@ -1649,6 +1672,15 @@ class AgentViewModel(
 
     fun loadSessions() = loadSessions(quiet = false, intent = ReadIntent.READ)
 
+    private suspend fun readDetail(id: String, target: TukaTarget = targetStore.currentTarget()) =
+        titleReads.read { detail(agentRepository.getSession(id, target)) }
+
+    private suspend fun readPage(key: SessionPageKey) = readSessionPage {
+        titleReads.read {
+            page(agentRepository.listSessions(key.query, key.cursor, key.limit, key.starredOnly, key.target))
+        }
+    }
+
     private fun loadSessions(quiet: Boolean, intent: ReadIntent) {
         if (!hasTargetConfigured()) return
         val state = _uiState.value
@@ -1663,9 +1695,7 @@ class AgentViewModel(
             sessionMore.cancel()
             val generation = ++sessionListGeneration
             _uiState.update { it.copy(sessionsLoadingMore = false) }
-            val result = readSessionPage {
-                agentRepository.listSessions(key.query, key.cursor, key.limit, key.starredOnly, target)
-            }
+            val result = readPage(key)
             if (!isActive || generation != sessionListGeneration || lastTargetSignature != expectedSig) return@launch
             result
                 .onSuccess { response ->
@@ -2005,9 +2035,7 @@ class AgentViewModel(
         val key = SessionPageKey(state.activeTarget, state.sessionQuery.trim(), state.starredOnly, cursor)
         _uiState.update { it.copy(sessionsLoadingMore = true) }
         sessionMore.launch(viewModelScope, key) {
-            val result = readSessionPage {
-                agentRepository.listSessions(key.query, key.cursor, key.limit, key.starredOnly, key.target)
-            }
+            val result = readPage(key)
             if (!isActive || generation != sessionListGeneration || lastTargetSignature != expectedSig ||
                 sessionListCursor != cursor
             ) return@launch
@@ -2244,7 +2272,7 @@ class AgentViewModel(
                 pendingFiles = if (rejectedDraft != null && current.pendingFiles.isEmpty()) rejectedDraft.files else current.pendingFiles,
             )
         }
-        current.sessions.firstOrNull { it.id == sessionId }?.let { session ->
+        current.sessionSummary(sessionId)?.let { session ->
             val projectId = session.projectId.orEmpty()
             val projectName = current.projects.firstOrNull { it.id == projectId }?.name.orEmpty()
             appPreferences.setSelectedProjectId(current.activeTarget.id, projectId, projectName.takeIf { it.isNotBlank() })
@@ -2263,7 +2291,7 @@ class AgentViewModel(
         val expectedSig = lastTargetSignature
         val request = _uiState.value.chatReadKey()
         detailRead.launch(viewModelScope, request) {
-            runCatching { agentRepository.getSession(sessionId, current.activeTarget) }
+            runCatching { readDetail(sessionId, current.activeTarget) }
                 .onSuccess { detail ->
                     if (!isActive || activeConversationKey != key || lastTargetSignature != expectedSig) return@onSuccess
                     applySessionDetail(sessionId, detail)
@@ -2673,7 +2701,7 @@ class AgentViewModel(
         val key = activeConversationKey
         if (visible) _uiState.update { it.copy(sidesLoading = true) }
         sideList.launch(viewModelScope, ui.chatReadKey(), intent) {
-            val result = runCatching { agentRepository.sideChats(target, parentId) }
+            val result = runCatching { titleReads.read { sides(agentRepository.sideChats(target, parentId)) } }
             val current = _uiState.value
             if (!isActive || signature != lastTargetSignature || current.activeSessionId != parentId ||
                 current.sideParent != null || current.conversationEpoch != ui.conversationEpoch
@@ -3244,7 +3272,7 @@ class AgentViewModel(
                                 if (sid != null && lastTargetSignature == expectedSig) {
                                     val rejectedSessionId = sid
                                     viewModelScope.launch {
-                                        runCatching { agentRepository.getSession(rejectedSessionId) }
+                                        runCatching { readDetail(rejectedSessionId) }
                                             .onSuccess { detail ->
                                                 if (lastTargetSignature == expectedSig) {
                                                     applySessionDetail(rejectedSessionId, detail, drainQueue = false)
@@ -3475,7 +3503,9 @@ class AgentViewModel(
                 val snap = state.runSnapshot ?: if (state.capabilities?.features?.sessionRunsV1 == true) {
                     agentRepository.runState(state.activeTarget, sessionId)
                 } else null
-                val detail = agentRepository.rollbackSession(sessionId, event.id ?: error("消息尚未保存"), snap)
+                val detail = titleReads.read {
+                    detail(agentRepository.rollbackSession(sessionId, event.id ?: error("消息尚未保存"), snap))
+                }
                 updateConversation(sessionKey(sessionId)) { it.copy(queuedMessages = emptyList()) }
                 applySessionDetail(sessionId, detail, clearErrorOnSuccess = true)
                 if (_uiState.value.activeSessionId == sessionId) {
@@ -3514,7 +3544,7 @@ class AgentViewModel(
                     if (snap?.active != null) startSessionSync(sessionId, pollImmediately = true)
                     else refreshIdleUpdatedSession(sessionId, ReadIntent.RELOAD)
                 } else {
-                    runCatching { agentRepository.getSession(sessionId, state.activeTarget) }.onSuccess {
+                    runCatching { readDetail(sessionId, state.activeTarget) }.onSuccess {
                         if (state.activeTarget != _uiState.value.activeTarget) return@onSuccess
                         applySessionDetail(sessionId, it)
                         if (it.running) startSessionSync(sessionId, pollImmediately = true)
@@ -3540,14 +3570,8 @@ class AgentViewModel(
                 .onSuccess {
                     if (_uiState.value.activeTarget != target) return@onSuccess
                     reloadOverlappingSessions()
-                    _uiState.update { state ->
-                        state.copy(
-                            sidebarError = null,
-                            sessions = state.sessions.map {
-                                if (it.id == sessionId) it.copy(title = normalized) else it
-                            },
-                        )
-                    }
+                    titleReads.updated(sessionId, normalized)
+                    _uiState.update { it.withSessionTitle(sessionId, normalized).copy(sidebarError = null) }
                 }
                 .onFailure { error ->
                     if (_uiState.value.activeTarget != target) return@onFailure
@@ -3652,7 +3676,7 @@ class AgentViewModel(
         sessionMore.cancel()
         sessionListGeneration++
         _uiState.update { state ->
-            val existing = state.sessions.firstOrNull { it.id == packet.sessionId }
+            val existing = state.sessionSummary(packet.sessionId)
             val session = ChatSession(
                 id = packet.sessionId,
                 title = packet.title.ifBlank { existing?.title ?: EMPTY_SESSION_TITLE },
@@ -3666,6 +3690,7 @@ class AgentViewModel(
             state.copy(
                 sessionsLoading = false,
                 sessionsLoadingMore = false,
+                mainSession = if (activeConversationKey == nextKey) session else state.mainSession,
                 activeSessionId = if (activeConversationKey == nextKey) {
                     packet.sessionId
                 } else {
@@ -3730,7 +3755,9 @@ class AgentViewModel(
             )
         }
         _uiState.update { state ->
+            val main = state.sideParent ?: state.activeSessionId
             val updated = state.withRemoteRun(sessionId, detail.running).copy(
+                mainSession = detail.session?.takeIf { it.id == main } ?: state.mainSession,
                 sessions = detail.session?.let { session ->
                     state.sessions.map {
                         if (it.id == session.id) {
@@ -3821,7 +3848,7 @@ class AgentViewModel(
             if (_uiState.value.chatReadKey() != request || rollbackSessionId == sessionId ||
                 sessionStreams.containsKey(key) || syncJobs[key]?.isActive == true
             ) return@launch
-            runCatching { agentRepository.getSession(sessionId, state.activeTarget) }
+            runCatching { readDetail(sessionId, state.activeTarget) }
                 .onSuccess { detail ->
                     if (!isActive || activeConversationKey != key || lastTargetSignature != expectedSig) return@onSuccess
                     if (_uiState.value.activeSessionId != sessionId || _uiState.value.conversationEpoch != state.conversationEpoch) return@onSuccess
@@ -3882,7 +3909,7 @@ class AgentViewModel(
             // A history replacement invalidates the in-memory cursor, even for the same run.
             try {
                 refreshRunState(sessionId) ?: shared[sessionId] ?: error("运行状态已过期")
-                val detail = agentRepository.getSession(sessionId, target)
+                val detail = readDetail(sessionId, target)
                 currentCoroutineContext().ensureActive()
                 val latest = shared[sessionId] ?: return
                 applySessionDetail(sessionId, detail.copy(running = latest.active != null), refreshSnapshot = false)
@@ -3967,7 +3994,7 @@ class AgentViewModel(
                     fetchEvents = { cursor ->
                         agentRepository.getRunEvents(sessionId, cursor, target = boundTarget)
                     },
-                    fetchSession = { agentRepository.getSession(sessionId, boundTarget) },
+                    fetchSession = { readDetail(sessionId, boundTarget) },
                     onFailure = onFailure,
                     onBatch = { batch, replayFromStart ->
                         val batchError = (batch.error as? JsonObject)

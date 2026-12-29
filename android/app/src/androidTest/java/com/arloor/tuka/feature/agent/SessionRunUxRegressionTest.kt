@@ -221,6 +221,32 @@ class SessionRunUxRegressionTest {
             runBlocking {
                 repo.deleteSession(sideId, target, repo.runState(target, sideId))
             }
+
+            // An unpinned conversation must still receive its title while the
+            // drawer shows only favorites. The fixture's auxiliary reply is "done".
+            rule.runOnUiThread {
+                vm.setStarredOnly(true)
+                vm.startNewConversation()
+                assertTrue(vm.send("test opening title"))
+            }
+            await("opening reply") { ui ->
+                ui.activeSessionId != null && !ui.running && ui.events.any { !it.isUser && it.text == "done" }
+            }
+            val mainId = requireNotNull(vm.uiState.value.activeSessionId)
+            runBlocking {
+                withTimeout(10000) {
+                    while (repo.getSession(mainId, target).session?.title != "done") delay(100)
+                }
+            }
+            await("generated title outside drawer", 5000) { it.activeSession?.title == "done" }
+            assertTrue(vm.uiState.value.sessions.none { it.id == mainId })
+            runBlocking { repo.renameSession(mainId, "updated after reply", target) }
+            await("late global title event", 5000) { it.activeSession?.title == "updated after reply" }
+            rule.runOnUiThread { vm.setStarredOnly(false) }
+            await("drawer and header agree") { ui ->
+                ui.sessions.any { it.id == mainId && it.title == "updated after reply" } &&
+                    ui.activeSession?.title == "updated after reply"
+            }
         } finally {
             rule.runOnUiThread { lifecycle.clear() }
             store.deleteTarget(target.id)

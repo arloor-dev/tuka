@@ -27,22 +27,33 @@ class Model(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
-        self.wfile.write(b'{"object":"list","data":[{"id":"gpt-5.4"}]}')
+        self.wfile.write(b'{"object":"list","data":[{"id":"gpt-5.4","reasoning_efforts":["high","low","medium"]}]}')
 
     def do_POST(self):
         payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         prompt = ""
-        if payload.get("tools"):
-            for message in reversed(payload["input"]):
-                if message.get("role") == "user":
-                    content = message["content"]
-                    prompt = content if isinstance(content, str) else content[-1].get("text", "")
-                    break
+        for message in reversed(payload["input"]):
+            if message.get("role") == "user":
+                content = message["content"]
+                prompt = content if isinstance(content, str) else content[-1].get("text", "")
+                break
+        title = not payload.get("tools")
+        if title and payload.get("reasoning", {}).get("effort") != "low":
+            self.send_error(400, "expected minimum advertised reasoning effort")
+            return
+        opening = next((s for s in ("native-title-first", "native-body-first") if prompt.endswith(s)), None)
+        if title:
+            prompt = ""  # Do not interpret auxiliary input as a chat fixture command.
         if prompt in ("hold", "steer-hold"):
             select.select([self.connection], [], [], 600)
             return
         chunks = ["done"]
-        if prompt == "native fixture" and getattr(self.server, "async_client", False):
+        if opening:
+            if title == (opening == "native-body-first"):
+                time.sleep(1.5)
+            if title:
+                chunks = ["标题先到" if opening == "native-title-first" else "标题后到"]
+        elif prompt == "native fixture" and getattr(self.server, "async_client", False):
             if not any(m.get("call_id") == "native-task" and m.get("type") == "function_call_output"
                        for m in payload["input"]):
                 command = ("Write-Output 'READY-native'; Start-Sleep 50" if os.name == "nt"

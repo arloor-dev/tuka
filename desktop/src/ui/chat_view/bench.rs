@@ -1918,7 +1918,26 @@ async fn drive(
                     if done {break;}
                     assert!(Instant::now()<deadline,"shared queue UI stalled at step {step}");
                 }
-                println!("PASS: native shared queue paused and edited");
+                for (title_first, title) in [(true, "标题先到"), (false, "标题后到")] {
+                    cx.update(|_, cx| app.update(cx, |app, cx| app.replay_opening(title_first, cx))).unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(12);
+                    let mut saw_first = false;
+                    loop {
+                        executor.timer(Duration::from_millis(50)).await;
+                        let (header, sidebar, finished) = cx.update(|w, cx| {
+                            w.refresh();
+                            w.draw(cx).clear(cx);
+                            app.read(cx).replay_opening_state(title)
+                        }).unwrap();
+                        saw_first |= if title_first { header && sidebar && !finished } else { finished && !header && !sidebar };
+                        if header && sidebar && finished {
+                            assert!(saw_first, "missing intermediate state: {title}");
+                            break;
+                        }
+                        assert!(Instant::now() < deadline, "{title}: header={header} sidebar={sidebar} finished={finished}");
+                    }
+                }
+                println!("PASS: native shared queue paused and edited; header and sidebar updated in both title orders");
                 cx.update(|_, cx| cx.quit()).unwrap();return;
             }
             if std::env::var("TUKA_BENCH_VERIFY").as_deref() == Ok("async-client") {

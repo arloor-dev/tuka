@@ -3,8 +3,13 @@
 package com.arloor.tuka.feature.modelsettings
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.*
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -20,12 +25,15 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.text.font.FontFamily
@@ -478,6 +486,63 @@ internal fun SelectableRow(
 }
 
 @Composable
+internal fun TukaSwitch(
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+) {
+    val isDark = LocalStockColors.current.isDark
+    val targetTrack = when {
+        checked && isDark -> Color(0xFF4C8DF6)
+        checked -> Primary
+        isDark -> Color(0xFF3A4354)
+        else -> Color(0xFFCBD4E1)
+    }
+    val thumbColor = when {
+        checked -> Color.White
+        isDark -> Color(0xFFE2E8F2)
+        else -> Color.White
+    }
+    val trackColor by animateColorAsState(targetTrack, tween(160), label = "switchTrack")
+    val thumbOffset by animateDpAsState(if (checked) 20.dp else 0.dp, tween(160), label = "switchThumb")
+    val interaction = remember { MutableInteractionSource() }
+
+    Box(
+        modifier = modifier
+            .alpha(if (enabled) 1f else 0.45f)
+            .minimumInteractiveComponentSize()
+            .toggleable(
+                value = checked,
+                enabled = enabled,
+                role = Role.Switch,
+                interactionSource = interaction,
+                indication = null,
+                onValueChange = onCheckedChange,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(width = 48.dp, height = 28.dp)
+                .clip(CircleShape)
+                .background(trackColor)
+                .padding(3.dp),
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            Box(
+                modifier = Modifier
+                    .offset(x = thumbOffset)
+                    .size(22.dp)
+                    .shadow(if (isDark) 1.dp else 2.dp, CircleShape, clip = false)
+                    .clip(CircleShape)
+                    .background(thumbColor),
+            )
+        }
+    }
+}
+
+@Composable
 internal fun Toggle(
     id: String,
     title: String,
@@ -496,16 +561,11 @@ internal fun Toggle(
             Text(title, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium, color = TextPrimary)
             if (subtitle.isNotBlank()) Hint(subtitle)
         }
-        Switch(
+        TukaSwitch(
             checked = checked,
             onCheckedChange = change,
             modifier = Modifier.tag(id),
             enabled = enabled,
-            colors = SwitchDefaults.colors(
-                uncheckedThumbColor = TextSubtle,
-                uncheckedTrackColor = CardVariant,
-                uncheckedBorderColor = TextSubtle,
-            ),
         )
     }
 }

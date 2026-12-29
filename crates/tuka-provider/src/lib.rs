@@ -58,7 +58,8 @@ impl Profile {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+// Declaration order is increasing effort; Auto is not an explicit level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Thinking {
     #[default]
@@ -78,6 +79,19 @@ impl FromStr for Thinking {
     }
 }
 impl Thinking {
+    /// Catalog order is not significant. Inferred hints can include `off` for
+    /// reasoning-only models, so omit the parameter without explicit support.
+    fn advertised_minimum(descriptor: Option<&Descriptor>, floor: Self) -> Self {
+        descriptor
+            .filter(|d| !d.inferred)
+            .into_iter()
+            .flat_map(|d| &d.thinking_levels)
+            .filter_map(|s| s.parse::<Self>().ok())
+            .filter(|level| *level >= floor)
+            .min()
+            .unwrap_or(Self::Auto)
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::Auto => "auto",
@@ -267,19 +281,21 @@ impl Provider {
 
     /// Auxiliary generation never shares continuation state or the cache
     /// identity of a conversation. Reuse the connection and credential pool.
-    pub fn auxiliary(&self, model: &str) -> Result<Self> {
+    pub fn auxiliary(&self, model: &str, descriptor: Option<&Descriptor>) -> Result<Self> {
         let level = match self.cfg.profile {
             Profile::Compatible | Profile::OpenCode => Thinking::Auto,
-            _ => Thinking::Off,
+            Profile::Deepseek | Profile::Chat => Thinking::Off,
+            _ => Thinking::advertised_minimum(descriptor, Thinking::Off),
         };
         let mut instance = self.select(model, level, None)?;
         instance.cfg.summary = false;
         instance.cfg.preserve_reasoning = false;
         Ok(instance)
     }
-    /// Hosted search has its own fixed thinking level and no summary stream.
-    pub fn for_search(&self) -> Result<Self> {
-        let mut instance = self.select(&self.route.model, Thinking::Low, None)?;
+    /// Standalone search prefers low, never `none` or `minimal`.
+    pub fn for_search(&self, descriptor: Option<&Descriptor>) -> Result<Self> {
+        let level = Thinking::advertised_minimum(descriptor, Thinking::Low);
+        let mut instance = self.select(&self.route.model, level, None)?;
         instance.cfg.summary = false;
         Ok(instance)
     }

@@ -1,7 +1,35 @@
 use super::*;
+use tuka_runtime::{Generation, Request, Route, Stream, async_trait};
 use tuka_tools::web::WebSearch;
 
 const SOURCES: [&str; 4] = ["deepseek_native", "openai", "gemini", "grok"];
+
+// Search tools outlive catalog refreshes. Pin the configured connection and
+// model, but resolve its advertised effort from memory for each new query.
+struct SearchModel {
+    source: String,
+    provider: Arc<Provider>,
+    catalogs: Arc<catalog::Cache>,
+}
+
+#[async_trait]
+impl Model for SearchModel {
+    fn route(&self) -> &Route {
+        self.provider.route()
+    }
+
+    async fn generate(
+        &self,
+        request: &Request<'_>,
+        preview: &mut Stream<'_>,
+    ) -> Result<Generation> {
+        let descriptor = self.catalogs.lookup(&self.source, &self.route().model);
+        self.provider
+            .for_search(descriptor.as_ref())?
+            .generate(request, preview)
+            .await
+    }
+}
 
 pub(super) fn priority(cfg: &Value) -> Vec<String> {
     let mut out = vec![];
@@ -116,13 +144,132 @@ impl Settings {
                     )?
                 }
                 "" => WebSearch::default(),
-                id => {
-                    let search = self.transports.get(id).ok_or(Error::Config)?.for_search()?;
-                    WebSearch::hosted(Arc::new(search))
-                }
+                id => WebSearch::hosted(Arc::new(SearchModel {
+                    source: id.to_owned(),
+                    provider: self.transports.get(id).ok_or(Error::Config)?.clone(),
+                    catalogs: self.catalogs.clone(),
+                })),
             };
             item.local.search = Some(Arc::new(search));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        Json, Router,
+        routing::{get, post},
+    };
+    use tuka_runtime::{RunContext, Tool, ToolContext, message::Call};
+
+    #[tokio::test]
+    async fn borrowed_search_follows_source_catalog_refresh_without_rebinding() {
+        let probes = Arc::new(AtomicU64::new(0));
+        let count = probes.clone();
+        let (tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new()
+            .route(
+                "/v1/models",
+                get(move || {
+                    let revision = count.fetch_add(1, Ordering::Relaxed);
+                    async move {
+                        let levels = if revision == 0 {
+                            ["high", "medium"]
+                        } else {
+                            ["none", "low"]
+                        };
+                        Json(json!({"data":[{"id":"search-model","reasoning_efforts":levels}]}))
+                    }
+                }),
+            )
+            .route(
+                "/v1/responses",
+                post(move |Json(body): Json<Value>| {
+                    let tx = tx.clone();
+                    async move {
+                        assert_eq!(body["model"], "search-model");
+                        assert_eq!(body["tools"][0]["type"], "web_search");
+                        assert!(body["reasoning"]["summary"].is_null());
+                        let effort = body["reasoning"]["effort"].as_str().unwrap_or("auto");
+                        if effort == "medium" {
+                            tx.send(()).unwrap();
+                            std::future::pending::<()>().await;
+                        }
+                        Json(json!({
+                            "status": "completed",
+                            "output": [{
+                                "type": "message", "role": "assistant",
+                                "content": [{"type": "output_text", "text": effort}]
+                            }]
+                        }))
+                    }
+                }),
+            );
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", socket.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+        let data = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let mut cfg =
+            Settings::service(data.path(), Some(work.path().into()), None, true, false).unwrap();
+        cfg.env = json!({});
+        cfg.file = json!({
+            "openai":{"apiKey":"fixture","baseUrl":base,"model":"search-model"},
+            "deepseek":{"apiKey":"fixture","baseUrl":base},
+            "webSearch":{"sources":[{"id":"openai","enabled":true}]}
+        });
+        let profiles = cfg.prepare(&Local::new(Sources::default())).unwrap();
+        let search = profiles.entries["deepseek"].local.search.as_ref().unwrap();
+        let settings = profiles.settings.as_ref().unwrap();
+        let ctx = ToolContext {
+            anchor: &"anchor".into(),
+            input: &"input".into(),
+            run: &RunContext {
+                origin: Default::default(),
+                scope: &Scope {
+                    app: "app".into(),
+                    user: "user".into(),
+                    session: "sid".into(),
+                    agent: "main".into(),
+                },
+                run: &"run".into(),
+                cancel: &CancellationToken::new(),
+                turn_cancel: None,
+            },
+            call: &Call {
+                id: "call".into(),
+                name: "web_search".into(),
+                arguments: json!({"query":"fixture"}).to_string(),
+            },
+        };
+        assert_eq!(search.invoke(&ctx).await.body["summary"], "auto");
+        assert_eq!(probes.load(Ordering::Relaxed), 0);
+        settings.listed("openai", false).await.unwrap();
+        // Hold the medium request across a refresh. The same tool must let
+        // the new low request finish independently, then cancel only the old one.
+        let next = ToolContext {
+            run: &RunContext {
+                run: &"next".into(),
+                cancel: &CancellationToken::new(),
+                ..*ctx.run
+            },
+            ..ctx
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (old, ()) = tokio::join!(search.invoke(&ctx), async {
+                started.recv().await.unwrap();
+                settings.listed("openai", false).await.unwrap();
+                assert_eq!(search.invoke(&next).await.body["summary"], "low");
+                ctx.run.cancel.cancel();
+            });
+            assert_eq!(old.body["error"], "cancelled");
+        })
+        .await
+        .unwrap();
+        assert_eq!(probes.load(Ordering::Relaxed), 2);
+        server.abort();
     }
 }

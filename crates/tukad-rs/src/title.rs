@@ -82,8 +82,12 @@ struct Job {
 impl Job {
     async fn run(self, sid: String, event: String, run: RunId) {
         let host = &self.host;
-        let Ok(expected) = host.queue.title(&sid) else {
-            return;
+        let expected = match host.queue.title(&sid) {
+            Ok(title) => title,
+            Err(e) => {
+                log::warn!("tukad: opening title read failed: {e}");
+                return;
+            }
         };
         let cancel = self.lease.as_ref().unwrap_or(&host.shutdown);
         for attempt in 0..2 {
@@ -94,12 +98,16 @@ impl Job {
             };
             match result {
                 Ok(title) => {
-                    if host.queue.generated_title(&sid, &event, &expected, &title) == Ok(true) {
-                        self.tape.set_title(&run, &title);
-                        host.publish(
-                            "session_title_updated",
-                            json!({"sessionId":sid,"title":title}),
-                        );
+                    match host.queue.generated_title(&sid, &event, &expected, &title) {
+                        Ok(true) => {
+                            self.tape.set_title(&run, &title);
+                            host.publish(
+                                "session_title_updated",
+                                json!({"sessionId":sid,"title":title}),
+                            );
+                        }
+                        Ok(false) => {} // Renamed, rolled back, or removed.
+                        Err(e) => log::warn!("tukad: opening title write failed: {e}"),
                     }
                     break;
                 }
@@ -110,7 +118,10 @@ impl Job {
                     | Error::Transport
                     | Error::Truncated,
                 ) if attempt == 0 => continue,
-                Err(_) => break,
+                Err(e) => {
+                    log::warn!("tukad: opening title generation failed: {e}");
+                    break;
+                }
             }
         }
     }
@@ -148,6 +159,7 @@ impl Opening {
                 provider,
                 &profiles.entries.get(provider)?.model.route().model,
             )
+            .inspect_err(|e| log::warn!("tukad: opening title setup failed: {e}"))
             .ok()?;
         let lease = match flight.remote_lease() {
             Some(id) => Some(host.remote.active(id)?),

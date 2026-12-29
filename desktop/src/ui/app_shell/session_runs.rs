@@ -1484,6 +1484,36 @@ impl TukaApp {
                 .filter(|b| b.size.width > px(0.)),
         )
     }
+
+    pub(crate) fn replay_opening(&mut self, title_first: bool, cx: &mut Context<Self>) {
+        if title_first {
+            self.start_global_event_listener(cx);
+        }
+        self.sidebar_visible = true;
+        self.sidebar_group_by = SidebarGroupBy::Flat;
+        self.start_new_chat(cx);
+        self.start_run_request(
+            RunSSERequest {
+                message: if title_first { "native-title-first" } else { "native-body-first" }.into(),
+                session_id: None,
+                project_id: None,
+                mode: None,
+                model: Some("openai".into()),
+                chat_model: None,
+                images: vec![],
+                files: vec![],
+            },
+            cx,
+        );
+    }
+
+    pub(crate) fn replay_opening_state(&self, expected: &str) -> (bool, bool, bool) {
+        let vm = &self.current_vm;
+        let sidebar = self.task_lists.get(&TaskListScope::Global).is_some_and(|list| {
+            list.page.sessions.iter().any(|s| s.id == vm.session_id && s.title == expected)
+        });
+        (vm.title == expected, sidebar, !vm.session_id.is_empty() && !vm.running)
+    }
 }
 
 #[cfg(test)]

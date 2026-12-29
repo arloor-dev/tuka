@@ -16,6 +16,18 @@
 /computer-use/bin
 /dist
 
+# Legacy Go daemon outputs left in worktrees after the Rust migration
+/daemon/tukad
+/daemon/tukad.exe
+/daemon/conpty.dll
+/daemon/OpenConsole.exe
+/daemon/third_party/go-sqlite3/native/
+/daemon/third_party/go-sqlite3/upstream_*
+/daemon/third_party/go-sqlite3/sqlite3-binding.h
+/daemon/third_party/go-sqlite3/sqlite3ext.h
+/daemon/third_party/go-sqlite3/.prepared
+/daemon/adkcontextcompact/native/archive_*.go
+
 # Local runtime data
 /data
 /workspace

@@ -1666,12 +1666,16 @@ internal fun AgentChatContent(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    uiState.activeSession?.sourceLabel()?.let { label ->
+                    val session = uiState.activeSession
+                    session?.sourceLabel()?.let { label ->
                         SessionSourceBadge(label)
                     }
+                    val title = session?.title?.takeIf { it.isNotBlank() } ?: run {
+                        val first = uiState.events.firstOrNull { it.isUser }
+                        remember(first) { first?.openingTitle() ?: EMPTY_SESSION_TITLE }
+                    }
                     Text(
-                        text = uiState.activeSession?.title?.ifBlank { EMPTY_SESSION_TITLE }
-                            ?: EMPTY_SESSION_TITLE,
+                        text = title,
                         style = ChatTitleTextStyle,
                         color = TextPrimary,
                         maxLines = 1,

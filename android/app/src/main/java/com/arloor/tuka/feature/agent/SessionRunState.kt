@@ -34,6 +34,7 @@ internal class SessionRunState {
 internal fun AgentUiState.selectRunSession(sessionId: String?, snapshot: RunSnapshot?, sideParent: String?) =
     copy(
         activeSessionId = sessionId,
+        mainSession = sessionSummary(sideParent ?: snapshot?.parentSessionId ?: sessionId),
         runSnapshot = snapshot,
         sideParent = sideParent ?: snapshot?.parentSessionId,
         sideChatTitle = null,

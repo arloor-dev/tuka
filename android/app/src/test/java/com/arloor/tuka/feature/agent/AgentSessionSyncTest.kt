@@ -1,10 +1,16 @@
 package com.arloor.tuka.feature.agent
 
+import com.arloor.tuka.core.agent.AgentEvent
+import com.arloor.tuka.core.agent.AgentPart
 import com.arloor.tuka.core.agent.ChatSession
 import com.arloor.tuka.core.agent.RunEventsResponse
 import com.arloor.tuka.core.agent.SessionDetailResponse
 import com.arloor.tuka.core.agent.SessionListResponse
+import com.arloor.tuka.core.agent.SideChatListItem
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
@@ -16,6 +22,75 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class AgentSessionSyncTest {
+    @Test
+    fun openingTitleFoldsWhitespaceAndDoesNotSplitSupplementaryCharacters() {
+        fun preview(text: String) = AgentEvent(parts = listOf(AgentPart("text", text))).openingTitle()
+        assertEquals("首条 消息", preview(" 首条\n\t消息  "))
+        val prefix = "文".repeat(26) + "🚀"
+        assertEquals(prefix + "字", preview(prefix + "字"))
+        assertEquals(prefix + "…", preview(prefix + "继续"))
+        assertEquals("图片分析", AgentEvent(parts = listOf(AgentPart("image"))).openingTitle())
+        assertEquals("文件分析", AgentEvent(parts = listOf(AgentPart("file"))).openingTitle())
+    }
+
+    @Test
+    fun headerSurvivesFilteringButDoesNotLeakIntoAnotherConversation() {
+        val selected = AgentUiState(sessions = listOf(ChatSession("main", "首条消息")))
+            .selectRunSession("main", null, null)
+        val hidden = selected.withSessionPage(SessionListResponse())
+            .withSessionTitle("main", "生成标题")
+        assertTrue(hidden.sessions.isEmpty())
+        assertEquals("生成标题", hidden.activeSession?.title)
+        val side = hidden.selectRunSession("side", null, "main")
+            .withSessionTitle("side", "侧聊标题")
+            .withSessionTitle("main", "已重命名")
+        assertEquals("已重命名", side.activeSideParentTitle)
+        assertEquals("侧聊标题", side.sideChatTitle)
+        assertEquals("已重命名", side.selectRunSession("main", null, null).activeSession?.title)
+        val other = hidden.selectRunSession("other", null, null).withSessionTitle("main", "迟到的标题")
+        assertEquals(null, other.activeSession)
+        assertEquals(null, hidden.selectRunSession(null, null, null).activeSession)
+    }
+
+    @Test
+    fun lateReadsKeepOnlyOverlappingTitleUpdatesAndRespectSessionIds() = runTest {
+        val reads = SessionTitleReads()
+        val old = ChatSession("a", "旧标题")
+        val other = ChatSession("b", "不变")
+        val gate = CompletableDeferred<Unit>()
+        var started = 0
+        val list = async {
+            reads.read {
+                started++
+                gate.await()
+                page(SessionListResponse(listOf(old, other)))
+            }
+        }
+        val history = async {
+            reads.read {
+                started++
+                gate.await()
+                detail(SessionDetailResponse(session = old))
+            }
+        }
+        val cancelled = launch { reads.read { started++; gate.await() } }
+        runCurrent()
+        assertEquals(3, started)
+        reads.updated("a", "生成标题")
+        cancelled.cancelAndJoin()
+        reads.updated("a", "手动改名")
+        gate.complete(Unit)
+        assertEquals(listOf(old.copy(title = "手动改名"), other), list.await().sessions)
+        assertEquals("手动改名", history.await().session?.title)
+        val fresh = ChatSession("a", "断线期间改名")
+        assertEquals(fresh, reads.read { detail(SessionDetailResponse(session = fresh)) }.session)
+        val sides = reads.read {
+            reads.updated("side", "侧聊新标题")
+            sides(listOf(SideChatListItem("side", "侧聊", "a")))
+        }
+        assertEquals("侧聊新标题", sides.single().title)
+    }
+
     @Test
     fun listSnapshotsReconcileEachPageWithoutOverwritingLocalStreams() {
         val first = AgentUiState(runningSessionIds = setOf("local")).withSessionPage(

@@ -432,6 +432,90 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn title_and_search_use_advertised_effort_without_changing_chat() {
+        use tuka_runtime::{Model, Prefix, Purpose, Request, user_message};
+
+        for profile in [Profile::Oauth, Profile::Responses] {
+            let id = "gpt-6.3-astra";
+            let mut config = Config::new(profile, "http://127.0.0.1:1", "fixture", id);
+            config.thinking = crate::Thinking::High;
+            config.summary = true;
+            let main = Provider::new(config, Arc::new(Token(String::new()))).unwrap();
+            let encode = |p: &Provider, purpose| {
+                p.encode(&Request {
+                    route: p.route(),
+                    prefix: &Prefix::default(),
+                    cache_key: if purpose == Purpose::Auxiliary {
+                        ""
+                    } else {
+                        "chat"
+                    },
+                    history: vec![user_message("test")],
+                    tail: Default::default(),
+                    purpose,
+                    max_output_tokens: None,
+                })
+                .unwrap()
+            };
+            for (catalog, title, search) in [
+                (
+                    json!({"id":id,"supported_reasoning_levels":[{"effort":"high"},{"effort":"low"}]}),
+                    Some("low"),
+                    Some("low"),
+                ),
+                (
+                    json!({"id":id,"reasoning_efforts":["high","none","low"]}),
+                    Some("none"),
+                    Some("low"),
+                ),
+                (
+                    json!({"id":id,"reasoning_efforts":["low","minimal"]}),
+                    Some("minimal"),
+                    Some("low"),
+                ),
+                (
+                    json!({"id":id,"reasoning_efforts":["high","medium"]}),
+                    Some("medium"),
+                    Some("medium"),
+                ),
+                (
+                    json!({"id":id,"reasoning_efforts":["high"]}),
+                    Some("high"),
+                    Some("high"),
+                ),
+                (
+                    json!({"id":id,"reasoning_efforts":["none","minimal"]}),
+                    Some("none"),
+                    None,
+                ),
+                (json!({"id":id,"reasoning_efforts":[]}), None, None),
+                (json!({"id":id}), None, None), // inferred levels
+                (Value::Null, None, None),
+            ] {
+                let d = descriptor(profile, &catalog);
+                let aux = main.auxiliary(id, d.as_ref()).unwrap();
+                let hosted = main.for_search(d.as_ref()).unwrap();
+                for (model, purpose, expected) in [
+                    (&aux, Purpose::Auxiliary, title),
+                    (&hosted, Purpose::Generate, search),
+                ] {
+                    let body = encode(model, purpose);
+                    assert_eq!(body["reasoning"]["effort"].as_str(), expected, "{catalog}");
+                    assert_eq!(body.get("reasoning").is_some(), expected.is_some());
+                    assert!(body["reasoning"]["summary"].is_null());
+                    assert_eq!(
+                        body.get("prompt_cache_key").is_none(),
+                        purpose == Purpose::Auxiliary
+                    );
+                }
+            }
+            let chat = encode(&main, Purpose::Generate);
+            assert_eq!(chat["reasoning"], json!({"effort":"high","summary":"auto"}));
+            assert_eq!(chat["prompt_cache_key"], "chat");
+        }
+    }
+
+    #[test]
     fn vertex_catalog_and_generation_have_distinct_scopes() {
         let mut cfg = Config::new(
             Profile::Vertex,
