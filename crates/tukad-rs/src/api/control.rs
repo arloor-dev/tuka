@@ -313,8 +313,13 @@ pub(super) async fn steer(
     Path(sid): Path<String>,
     Json(value): Json<Value>,
 ) -> Reply<Response> {
-    let text = value["message"].as_str().ok_or(Error::Input)?.trim();
-    if text.is_empty() || text.len() > 65536 {
+    let targeted = ["targetRunId", "operationId"]
+        .iter()
+        .any(|k| value[*k].as_str().is_some_and(|s| !s.is_empty()))
+        || !value["historyEpoch"].is_null();
+    let mut cmd = command(value, targeted)?;
+    let text = cmd.message.trim();
+    if (text.is_empty() && cmd.images.is_empty() && cmd.files.is_empty()) || text.len() > 65536 {
         return Err(Error::Input.into());
     }
     if matches!(
@@ -323,15 +328,10 @@ pub(super) async fn steer(
     ) {
         return Err(Failure(StatusCode::BAD_REQUEST, "invalid_work_command"));
     }
-    if ["targetRunId", "operationId"]
-        .iter()
-        .any(|k| value[*k].as_str().is_some_and(|s| !s.is_empty()))
-        || !value["historyEpoch"].is_null()
-    {
+    if targeted {
         if !h.queue.shared_runs() {
             return Err(Error::Input.into());
         }
-        let mut cmd = command(value, true)?;
         if cmd.target_run_id.is_empty() || cmd.operation_id.is_empty() {
             return Err(Error::Input.into());
         }
@@ -347,10 +347,14 @@ pub(super) async fn steer(
     if active.kind == "manual_compaction" {
         return Err(Failure(StatusCode::CONFLICT, "compacting"));
     }
-    let mut cmd = Command::fresh("steer");
-    cmd.message = text.to_owned();
-    cmd.history_epoch = lane.epoch;
-    cmd.target_run_id = active.run.0.clone();
+    let cmd = Command {
+        message: text.to_owned(),
+        images: cmd.images,
+        files: cmd.files,
+        history_epoch: lane.epoch,
+        target_run_id: active.run.0.clone(),
+        ..Command::fresh("steer")
+    };
     target(&h, &caller, &sid, cmd).await.map_err(|e| match e.0 {
         StatusCode::CONFLICT => Failure(StatusCode::CONFLICT, "not_running"),
         StatusCode::TOO_MANY_REQUESTS => {
@@ -449,10 +453,13 @@ async fn target(h: &Arc<Host>, caller: &Caller, sid: &str, cmd: Command) -> Repl
                 f.source() == "client" && f.phase == "running" && f.run.0 == cmd.target_run_id
             })
             .ok_or(Error::Conflict)?;
-        let text = if cmd.action == "convert_to_steer" {
-            lane.conversion_text(&cmd.item_id)?
+        let direct;
+        let (text, input) = if cmd.action == "convert_to_steer" {
+            let input = lane.conversion_input(&cmd.item_id)?;
+            (input["message"].as_str().unwrap_or_default(), input)
         } else {
-            &cmd.message
+            direct = json!({"images":cmd.images, "files":cmd.files});
+            (cmd.message.as_str(), &direct)
         };
         if matches!(
             text.split_whitespace().next(),
@@ -461,9 +468,19 @@ async fn target(h: &Arc<Host>, caller: &Caller, sid: &str, cmd: Command) -> Repl
             return Err(Error::Input);
         }
         let profile = slot.current()?.ok_or(Error::Conflict)?;
+        // Resolve before interrupting. A rejected conversion must leave the
+        // original FIFO item intact, not stop the worker and lose its files.
+        let media = if ["images", "files"]
+            .iter()
+            .any(|k| input[*k].as_array().is_some_and(|items| !items.is_empty()))
+        {
+            h.resolve_attachments(input, &h.selected(sid)?.local, cmd.action == "steer")?
+        } else {
+            Vec::new()
+        };
         profile
             .steering
-            .enqueue_with_notice(&active.run, text, |msg| {
+            .enqueue_with_notice(&active.run, text, media, |msg| {
                 h.publish("run_steered", json!({"sessionId":sid,"steer":msg}));
             })
     })();

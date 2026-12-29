@@ -841,8 +841,12 @@ impl TukaApp {
         cx: &mut Context<Self>,
     ) -> bool {
         let snap = self.shared.snapshots.0.get(sid);
-        let reason = if plan || attachments {
-            "实时引导不支持 Plan 或附件，请按 Enter 排队"
+        let reason = if attachments && !self.api.steer_attachments() {
+            "当前服务端不支持带附件的实时引导，请按 Enter 排队"
+        } else if !self.api.shared_runs() {
+            return true;
+        } else if plan {
+            "实时引导不支持 Plan，请按 Enter 排队"
         } else if self.compacting_sessions.contains(sid) {
             "正在压缩上下文，暂不能实时引导"
         } else if snap.is_none() {
@@ -899,14 +903,12 @@ impl TukaApp {
                 let run = active
                     .filter(|a| a.can_steer && a.kind != "manual_compaction")
                     .ok_or_else(|| anyhow::anyhow!("当前运行不接受实时引导"))?;
-                api.run_action(
-                    &key,
-                    json!({
-                        "action":"steer", "message":req.message, "targetRunId":run.run_id,
-                        "historyEpoch":epoch, "operationId":id
-                    }),
-                )
-                .await
+                let mut body = req.steer_payload();
+                body["action"] = json!("steer");
+                body["targetRunId"] = json!(run.run_id);
+                body["historyEpoch"] = json!(epoch);
+                body["operationId"] = json!(id);
+                api.run_action(&key, body).await
             } else {
                 api.submit_shared(&req, &id, epoch).await.map(|_| ())
             }
@@ -924,7 +926,8 @@ impl TukaApp {
                     }
                     let draft = this.shared.finish_submission(&op, &result);
                     match (result, draft) {
-                        (Ok(()), _) => this.submitted_model(&sid),
+                        (Ok(()), _) if !steer => this.submitted_model(&sid),
+                        (Ok(()), _) => {}
                         (Err(e), Some(req)) => {
                             if this.current_vm.session_id == sid {
                                 this.restore_request(req, window, cx);

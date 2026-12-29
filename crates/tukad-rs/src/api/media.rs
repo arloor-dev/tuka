@@ -4,7 +4,7 @@ use axum::{
     http::HeaderMap,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use tuka_runtime::message::{Content, Media, Message};
+use tuka_runtime::message::Media;
 use tuka_store::media::{Object, reference};
 use tuka_tools::attachments::{Upload, document_type, image_header, valid_name};
 
@@ -15,6 +15,32 @@ struct Attachment {
     mime_type: String,
     url: String,
     data: String,
+}
+
+impl Attachment {
+    fn parse(value: Value, image: bool) -> Result<Self> {
+        let mut a: Self = serde_json::from_value(value).map_err(|_| Error::Input)?;
+        a.name = match a.name.trim() {
+            name if valid_name(name) => name.to_owned(),
+            _ if image => "image".into(),
+            _ => return Err(Error::Input),
+        };
+        a.mime_type = a.mime_type.trim().to_owned();
+        if image != a.mime_type.starts_with("image/")
+            || !image && document_type(&a.name) != Some(a.mime_type.as_str())
+        {
+            return Err(Error::Input);
+        }
+        Ok(a)
+    }
+}
+
+fn account_image(info: &Object, total: &mut usize) -> Result<()> {
+    *total += info.size;
+    if info.size > 10 << 20 || *total > 20 << 20 {
+        return Err(Error::Input);
+    }
+    Ok(())
 }
 
 impl Host {
@@ -91,19 +117,9 @@ impl Host {
                 let image = key == "images";
                 if let Some(items) = input[key].as_array_mut() {
                     for entry in items {
-                        let a: Attachment =
-                            serde_json::from_value(entry.take()).map_err(|_| Error::Input)?;
-                        let name = match a.name.trim() {
-                            name if valid_name(name) => name,
-                            _ if image => "image",
-                            _ => return Err(Error::Input),
-                        };
-                        let mime = a.mime_type.trim();
-                        if image != mime.starts_with("image/")
-                            || !image && document_type(name) != Some(mime)
-                        {
-                            return Err(Error::Input);
-                        }
+                        let a = Attachment::parse(entry.take(), image)?;
+                        let name = a.name.as_str();
+                        let mime = a.mime_type.as_str();
                         let info = if !a.data.is_empty() {
                             if !image || !a.url.is_empty() {
                                 return Err(Error::Input);
@@ -126,16 +142,12 @@ impl Host {
                         }
                         total += info.size;
                         if image {
-                            if info.size > 10 << 20
-                                || max_image_dimension
-                                    .is_some_and(|max| info.width.max(info.height) > max)
+                            account_image(&info, &mut images)?;
+                            if max_image_dimension
+                                .is_some_and(|max| info.width.max(info.height) > max)
                             {
                                 return Err(Error::Input);
                             }
-                            images += info.size;
-                        }
-                        if images > 20 << 20 {
-                            return Err(Error::Input);
                         }
                         *entry = json!({"name":name,"mimeType":mime,"url":info.url});
                     }
@@ -147,17 +159,36 @@ impl Host {
         .map_err(|_| Error::Storage)?
     }
 
-    /// Re-check the current host's permissions when dispatching a queued item.
-    pub(crate) fn attach(&self, message: &mut Message, input: &Value, local: &Local) -> Result<()> {
+    /// Resolve saved references before dispatch or interrupting a live run.
+    pub(crate) fn resolve_attachments(
+        &self,
+        input: &Value,
+        local: &Local,
+        direct: bool,
+    ) -> Result<Vec<Media>> {
+        let mut media = Vec::new();
+        let mut image_bytes = 0;
         for (key, enabled) in [("images", local.images), ("files", local.files)] {
             for item in input[key].as_array().into_iter().flatten() {
                 if !enabled {
                     return Err(Error::Unsupported);
                 }
-                let a: Attachment =
-                    serde_json::from_value(item.clone()).map_err(|_| Error::Input)?;
-                let id = reference(&a.url).ok_or(Error::Input)?;
+                // Only a direct steer bypasses upload admission. Queued items
+                // (including channel inputs) already passed their own limits.
+                let a: Attachment = if direct {
+                    let a = Attachment::parse(item.clone(), key == "images")?;
+                    if media.len() >= 4 || !a.data.is_empty() {
+                        return Err(Error::Input);
+                    }
+                    a
+                } else {
+                    serde_json::from_value(item.clone()).map_err(|_| Error::Input)?
+                };
+                let id = reference(a.url.trim()).ok_or(Error::Input)?;
                 let info = self.store.media_info(APP, self.queue.owner(), id)?;
+                if direct && key == "images" {
+                    account_image(&info, &mut image_bytes)?;
+                }
                 if info.mime != a.mime_type
                     || info.mime.starts_with("image/") != (key == "images")
                     || local
@@ -166,19 +197,16 @@ impl Host {
                 {
                     return Err(Error::Input);
                 }
-                message.blocks.push(
-                    Content::Media(Media {
-                        name: a.name,
-                        mime: info.mime,
-                        uri: info.uri,
-                        bytes: Vec::new(),
-                        processing: None,
-                    })
-                    .into(),
-                )
+                media.push(Media {
+                    name: a.name,
+                    mime: info.mime,
+                    uri: info.uri,
+                    bytes: Vec::new(),
+                    processing: None,
+                });
             }
         }
-        Ok(())
+        Ok(media)
     }
 }
 

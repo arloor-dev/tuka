@@ -191,15 +191,21 @@ fn failed(state: &str) -> bool {
 }
 
 impl ApiClient {
-    pub fn shared_runs(&self) -> bool {
+    fn has_run_feature(&self, key: &str) -> bool {
         if self.remote.is_some() {
-            return self.caps().features.get("sessionRunsV1") == Some(&true);
+            return self.caps().features.get(key) == Some(&true);
         }
         self.local_async
             .read()
             .unwrap()
             .as_ref()
-            .is_some_and(|v| v.3)
+            .is_some_and(|(_, _, caps)| caps.features.get(key) == Some(&true))
+    }
+    pub fn shared_runs(&self) -> bool {
+        self.has_run_feature("sessionRunsV1")
+    }
+    pub fn steer_attachments(&self) -> bool {
+        self.has_run_feature("steerAttachmentsV1")
     }
     pub fn shared_identity(&self) -> (String, String) {
         if self.remote.is_some() {
@@ -210,7 +216,7 @@ impl ApiClient {
             .read()
             .unwrap()
             .as_ref()
-            .map(|v| (v.4.clone(), v.5.clone()))
+            .map(|(_, _, caps)| (caps.instance_id.clone(), caps.boot_id.clone()))
             .unwrap_or_default()
     }
     async fn runs_rpc<T: serde::de::DeserializeOwned>(
@@ -578,10 +584,12 @@ mod tests {
         *api.local_async.write().unwrap() = Some((
             base_url,
             "fixture".into(),
-            false,
-            true,
-            "instance".into(),
-            "boot".into(),
+            crate::targets::Capabilities {
+                features: [("sessionRunsV1".into(), true)].into(),
+                instance_id: "instance".into(),
+                boot_id: "boot".into(),
+                ..Default::default()
+            },
         ));
         let server = tokio::spawn(async move {
             for (expected, status, body) in routes {
@@ -619,6 +627,27 @@ mod tests {
             images: vec![],
             files: vec![],
         }
+    }
+
+    #[test]
+    fn steer_keeps_uploaded_references_without_switching_models() {
+        let mut req = request();
+        assert_eq!(req.steer_payload(), json!({"message":"test"}));
+        req.message.clear();
+        req.model = Some("next".into());
+        req.images.push(AttachmentRef {
+            name: "x.png".into(), mime_type: "image/png".into(), url: "tuka-media://image".into(),
+        });
+        req.files.push(AttachmentRef {
+            name: "x.txt".into(), mime_type: "text/plain".into(), url: "tuka-media://file".into(),
+        });
+        assert_eq!(req.steer_payload(), json!({
+            "message": "",
+            "images": [{"name":"x.png","mimeType":"image/png","url":"tuka-media://image"}],
+            "files": [{"name":"x.txt","mimeType":"text/plain","url":"tuka-media://file"}],
+        }));
+        let pending: SteerMessage = serde_json::from_value(json!({"attachmentCount":2})).unwrap();
+        assert_eq!(pending.preview(), "（2 个附件）");
     }
 
     #[tokio::test]

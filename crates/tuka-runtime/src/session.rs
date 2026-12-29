@@ -808,10 +808,11 @@ impl Session {
                     if !same_run
                         || &prior != origin
                         || !snapshots.is_empty()
-                        || !message
-                            .blocks
-                            .iter()
-                            .all(|b| matches!(b.content, Content::Text(_)))
+                        // validate_user already restricts blocks to text and media.
+                        // Steering only accepts saved references, never inline data.
+                        || message.blocks.iter().any(|b| {
+                            matches!(&b.content, Content::Media(m) if !m.uri.starts_with("tuka-media://") || !m.bytes.is_empty())
+                        })
                     {
                         return Err(Error::Conflict);
                     }

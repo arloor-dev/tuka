@@ -139,7 +139,7 @@ pub struct ApiClient {
     endpoint: Arc<RwLock<DaemonEndpoint>>,
     // Serialize planned sidecar replacements with local HTTP dispatch.
     maintenance: Arc<tokio::sync::RwLock<()>>,
-    local_async: Arc<RwLock<Option<(String, String, bool, bool, String, String)>>>,
+    local_async: Arc<RwLock<Option<(String, String, crate::targets::Capabilities)>>>,
 }
 
 impl ApiClient {
@@ -1014,14 +1014,14 @@ impl ApiClient {
         Err(anyhow!("delete session failed ({status})"))
     }
 
-    pub async fn steer_run(&self, session_id: &str, message: &str) -> Result<SteerRunOutcome> {
+    pub async fn steer_run(&self, session_id: &str, request: &RunSSERequest) -> Result<SteerRunOutcome> {
         let resp = self
             .request(
                 Method::POST,
                 &format!("/api/chat/sessions/{}/steer", url_encode(session_id)),
             )
             .await?
-            .json(&json!({ "message": message }))
+            .json(&request.steer_payload())
             .send()
             .await?;
         let status = resp.status();
@@ -1069,25 +1069,18 @@ impl ApiClient {
         if ep.base_url.is_empty() {
             return false;
         }
-        if let Some((url, token, enabled, ..)) = self.local_async.read().unwrap().as_ref()
+        if let Some((url, token, caps)) = self.local_async.read().unwrap().as_ref()
             && *url == ep.base_url
             && *token == ep.token
         {
-            return *enabled;
+            return caps.features.get("asyncTasksV1") == Some(&true);
         }
         match self.capabilities(false).await {
             Ok(caps) => {
                 let enabled = caps.features.get("asyncTasksV1") == Some(&true);
                 let current = self.endpoint();
                 if current.base_url == ep.base_url && current.token == ep.token {
-                    *self.local_async.write().unwrap() = Some((
-                        ep.base_url,
-                        ep.token,
-                        enabled,
-                        caps.features.get("sessionRunsV1") == Some(&true),
-                        caps.instance_id,
-                        caps.boot_id,
-                    ));
+                    *self.local_async.write().unwrap() = Some((ep.base_url, ep.token, caps));
                 }
                 enabled
             }
@@ -2572,8 +2565,14 @@ mod tests {
             managed: false,
         });
 
+        let request = RunSSERequest {
+            session_id: Some("sess-1".into()),
+            message: "拖动三列符号".into(),
+            project_id: None, model: None, mode: None, chat_model: None,
+            images: vec![], files: vec![],
+        };
         match client
-            .steer_run("sess-1", "拖动三列符号")
+            .steer_run("sess-1", &request)
             .await
             .expect("queued steer")
         {
@@ -2585,7 +2584,7 @@ mod tests {
         }
 
         match client
-            .steer_run("sess-1", "拖动三列符号")
+            .steer_run("sess-1", &request)
             .await
             .expect("not running steer")
         {

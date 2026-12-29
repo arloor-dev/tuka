@@ -4,7 +4,8 @@ use chrono::{SecondsFormat, Utc};
 use serde::Serialize;
 use std::sync::Mutex;
 use tuka_runtime::{
-    Error, Hook, Request, Result, RunContext, Scope, Signal, Stop, Tail, message::RunId,
+    Error, Hook, Request, Result, RunContext, Scope, Signal, Stop, Tail,
+    message::{Media, RunId},
 };
 use uuid::Uuid;
 
@@ -15,7 +16,20 @@ pub struct Steer {
     pub session_id: String,
     pub user_id: String,
     pub text: String,
+    // Notices carry only the count, never the internal media URI or bytes.
+    #[serde(
+        rename = "attachmentCount",
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "attachment_count"
+    )]
+    pub media: Vec<Media>,
     pub created_at: String,
+}
+fn attachment_count<S: serde::Serializer>(
+    media: &[Media],
+    s: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    s.serialize_u64(media.len() as u64)
 }
 #[derive(Default)]
 struct State {
@@ -38,12 +52,13 @@ impl Steering {
         }
     }
     pub fn enqueue(&self, run: &RunId, text: &str) -> Result<Steer> {
-        self.enqueue_with_notice(run, text, |_| {})
+        self.enqueue_with_notice(run, text, Vec::new(), |_| {})
     }
     pub fn enqueue_with_notice(
         &self,
         run: &RunId,
         text: &str,
+        media: Vec<Media>,
         queued: impl FnOnce(&Steer),
     ) -> Result<Steer> {
         let mut state = self.inner.lock().map_err(|_| Error::Storage)?;
@@ -52,8 +67,12 @@ impl Steering {
         }
         let text = text.trim();
         // Shared queue conversion and both clients use the same UTF-8 byte limit.
-        if text.is_empty() || text.len() > 65_536 || text.contains('\0') {
+        if (text.is_empty() && media.is_empty()) || text.len() > 65_536 || text.contains('\0') {
             return Err(Error::Input);
+        }
+        // Only interruptible runs resume with a full user message.
+        if !media.is_empty() && state.interrupt.is_none() {
+            return Err(Error::Unsupported);
         }
         if state.queued.len() >= 16 {
             return Err(Error::RateLimit(None));
@@ -63,6 +82,7 @@ impl Steering {
             session_id: self.owner.session.clone(),
             user_id: self.owner.user.clone(),
             text: text.into(),
+            media,
             created_at: Utc::now().to_rfc3339_opts(SecondsFormat::AutoSi, true),
         };
         state.queued.push(steer.clone());

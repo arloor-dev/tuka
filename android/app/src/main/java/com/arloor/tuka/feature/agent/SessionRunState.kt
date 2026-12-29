@@ -101,8 +101,8 @@ internal fun RunSnapshot.queueActions(item: QueueItem): Set<String> {
     if (item.origin != "client" || item.input == null) actions.removeAll(setOf("edit", "convert_to_steer", "retry_previous_model"))
     if (item.state != "queued" || active != null || gate != "ready" || !questionId.isNullOrBlank()) actions.remove("send_now")
     if (item.state != "queued" || active?.canSteer != true || !questionId.isNullOrBlank() ||
-        gate != "ready" || item.input?.mode == "plan" || !item.input?.images.isNullOrEmpty() ||
-        !item.input?.files.isNullOrEmpty() || !validSteerText(item.input?.message.orEmpty())
+        gate != "ready" || item.input == null || item.input.mode == "plan" ||
+        !validSteerText(item.input.message, item.input.images.isNotEmpty() || item.input.files.isNotEmpty())
     ) actions.remove("convert_to_steer")
     return actions
 }
@@ -113,16 +113,20 @@ internal fun RunSnapshot.hasEditLeaseFor(previous: QueueItem): Boolean = queue.a
         (it.allowedActions.isEmpty() || "save_edit" in it.allowedActions && "abort_edit" in it.allowedActions)
 }
 
-internal fun validSteerText(text: String): Boolean = text.isNotBlank() &&
+internal fun validSteerText(text: String, hasAttachments: Boolean = false): Boolean =
+    (text.isNotBlank() || hasAttachments) && '\u0000' !in text &&
     text.trim().takeWhile { !it.isWhitespace() } !in setOf("/plan", "/approve", "/keep") &&
     text.toByteArray().size <= 65536
+
+internal val AgentUiState.hasSteerAttachments: Boolean
+    get() = pendingImages.isNotEmpty() || pendingFiles.isNotEmpty()
 
 internal val AgentUiState.canSteer: Boolean
     get() = runSnapshot?.let {
         it.sessionId == activeSessionId && it.active?.canSteer == true && it.questionId.isNullOrBlank() && it.gate == "ready" &&
             (it.allowedActions.isEmpty() || "steer" in it.allowedActions)
     } == true && pendingQuestion == null && !compacting && !isSubmitting && !steering &&
-        pendingImages.isEmpty() && pendingFiles.isEmpty() && imageUploadsInProgress == 0
+        imageUploadsInProgress == 0 && (!hasSteerAttachments || capabilities?.features?.steerAttachmentsV1 == true)
 
 // The HTTP reply and the first running snapshot can arrive in either order.
 // Only bind the local bubble once both identify the same FIFO item.

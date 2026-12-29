@@ -3697,14 +3697,7 @@ impl TukaApp {
                 self.set_banner("会话初始化中，请稍候再加入队列", false, cx);
                 return;
             };
-            if steer && self.api.shared_runs()
-                && !self.validate_steer(&sid, st.plan_mode, has_attachments, cx) { return; }
-            if steer && is_running && !is_compacting && has_attachments {
-                self.set_banner(
-                    "实时引导暂不支持附件，请按 Enter 将消息和附件一起排队",
-                    false,
-                    cx,
-                );
+            if steer && !self.validate_steer(&sid, st.plan_mode, has_attachments, cx) {
                 return;
             }
             let Some(st) = self.right_wb.side_chat_tabs.get_mut(&key) else {
@@ -7685,7 +7678,7 @@ impl TukaApp {
                         .ghost()
                         .xsmall()
                         .label("实时引导")
-                        .disabled(queue_disabled || cancelling || is_compacting || has_attachments)
+                        .disabled(queue_disabled || cancelling || is_compacting)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.submit_side_chat_message(key_steer.clone(), true, window, cx);
                         })),
@@ -7939,12 +7932,6 @@ impl TukaApp {
             if !queued_steers.is_empty() {
                 let mut steer_strip = v_flex().w_full().gap_1();
                 for s in &queued_steers {
-                    let preview: String = s.text.chars().take(72).collect();
-                    let suffix = if s.text.chars().count() > 72 {
-                        "…"
-                    } else {
-                        ""
-                    };
                     steer_strip = steer_strip.child(
                         h_flex()
                             .items_center()
@@ -7963,7 +7950,7 @@ impl TukaApp {
                                     .min_w_0()
                                     .truncate()
                                     .text_color(theme.foreground)
-                                    .child(format!("{preview}{suffix}")),
+                                    .child(s.preview()),
                             ),
                     );
                 }
@@ -8076,8 +8063,6 @@ impl TukaApp {
                                     "正在发送…"
                                 } else if is_compacting {
                                     "压缩完成后将自动发送"
-                                } else if running && attachment_count > 0 {
-                                    "实时引导暂不支持附件，将在任务结束后发送"
                                 } else if running {
                                     "立即发送，实时引导当前任务"
                                 } else {
@@ -8089,8 +8074,7 @@ impl TukaApp {
                                             && (rolling_back
                                                 || question_pending
                                                 || is_loading
-                                                || is_compacting
-                                                || (running && attachment_count > 0))),
+                                                || is_compacting)),
                                 )
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if this.api.shared_runs() {

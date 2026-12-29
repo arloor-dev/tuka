@@ -481,7 +481,9 @@ impl Host {
                         .blocks
                         .insert(0, Content::Text("/plan\n".into()).into())
                 }
-                self.attach(&mut message, input, &selected.local)?;
+                for media in self.resolve_attachments(input, &selected.local, false)? {
+                    message.blocks.push(Content::Media(media).into());
+                }
                 let mut turn = Turn::new(message, permissions);
                 turn.run = flight.run.clone();
                 turn.origin = Origin {
@@ -621,12 +623,25 @@ impl Host {
                 json!({"sessionId":sid,"target":"main","ids":ids,"messages":messages}),
             );
             slot.tape.changed();
-            let text = messages
-                .iter()
-                .map(|m| m.text.as_str())
-                .collect::<Vec<_>>()
-                .join("\n\n");
-            let mut message = user_message(text);
+            // Keep each attachment next to its own guidance in a drained batch.
+            let mut message = user_message("");
+            for steer in messages {
+                if !steer.text.is_empty() {
+                    if let Some(Content::Text(text)) =
+                        message.blocks.last_mut().map(|b| &mut b.content)
+                    {
+                        if !text.is_empty() {
+                            text.push_str("\n\n");
+                        }
+                        text.push_str(&steer.text);
+                    } else {
+                        message.blocks.push(Content::Text(steer.text).into());
+                    }
+                }
+                for media in steer.media {
+                    message.blocks.push(Content::Media(media).into());
+                }
+            }
             if origin.plan {
                 message
                     .blocks

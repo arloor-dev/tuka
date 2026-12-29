@@ -27,6 +27,7 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonObject
@@ -922,29 +923,22 @@ class AgentRepository(
                 })
             }
             projectId?.takeIf { it.isNotBlank() && sessionId == null }?.let { put("projectId", it) }
-            if (images.isNotEmpty()) {
-                putJsonArray("images") {
-                    images.forEach { image ->
-                        add(buildJsonObject {
-                            put("name", image.name)
-                            put("mimeType", image.mimeType)
-                            put("url", image.url)
-                        })
-                    }
-                }
-            }
-            if (files.isNotEmpty()) {
-                putJsonArray("files") {
-                    files.forEach { file ->
-                        add(buildJsonObject {
-                            put("name", file.name)
-                            put("mimeType", file.mimeType)
-                            put("url", file.url)
-                        })
-                    }
-                }
-            }
+            putAttachments(images, files)
         }.toString()
+    }
+
+    private fun JsonObjectBuilder.putAttachments(images: List<AgentImageInput>, files: List<AgentFileInput>) {
+        fun reference(name: String, mimeType: String, url: String) = buildJsonObject {
+            put("name", name)
+            put("mimeType", mimeType)
+            put("url", url)
+        }
+        if (images.isNotEmpty()) putJsonArray("images") {
+            images.forEach { add(reference(it.name, it.mimeType, it.url)) }
+        }
+        if (files.isNotEmpty()) putJsonArray("files") {
+            files.forEach { add(reference(it.name, it.mimeType, it.url)) }
+        }
     }
 
     private suspend fun runRpc(target: TukaTarget, path: String, body: String? = null): String {
@@ -974,7 +968,10 @@ class AgentRepository(
         runRpc(target, "sessions/${snapshot.sessionId}/queue-actions", body.toString())
     }
 
-    suspend fun steer(target: TukaTarget, snapshot: RunSnapshot, message: String) {
+    suspend fun steer(
+        target: TukaTarget, snapshot: RunSnapshot, message: String,
+        images: List<AgentImageInput>, files: List<AgentFileInput>,
+    ) {
         val active = requireNotNull(snapshot.active)
         require(active.canSteer && snapshot.questionId.isNullOrEmpty())
         val body = buildJsonObject {
@@ -983,6 +980,7 @@ class AgentRepository(
             put("operationId", java.util.UUID.randomUUID().toString())
             put("issuedAt", System.currentTimeMillis())
             put("message", message)
+            putAttachments(images, files)
         }
         runRpc(target, "sessions/${snapshot.sessionId}/steer", body.toString())
     }

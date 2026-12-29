@@ -2627,15 +2627,33 @@ class AgentViewModel(
     fun steerActiveRun(message: String, onSuccess: () -> Unit = {}) {
         val ui = _uiState.value
         val snap = ui.runSnapshot ?: return
-        if (!ui.canSteer || !validSteerText(message)) return
+        if (!ui.canSteer || !validSteerText(message, ui.hasSteerAttachments)) return
         val key = activeConversationKey
+        val draft = attachments
         _uiState.update { it.copy(steering = true) }
         viewModelScope.launch {
-            val result = runCatching { agentRepository.steer(ui.activeTarget, snap, message.trim()) }
+            val result = runCatching {
+                agentRepository.steer(
+                    ui.activeTarget, snap, message.trim(),
+                    ui.pendingImages.map { AgentImageInput(it.name, it.mimeType, it.uri.ifBlank { it.url }) },
+                    ui.pendingFiles.map { AgentFileInput(it.name, it.mimeType, it.uri.ifBlank { it.url }) },
+                )
+            }
             if (ui.activeTarget != _uiState.value.activeTarget || !isActive) return@launch
             result.onFailure { setConversationError(key, it.message ?: "实时引导失败") }
+            // A new upload or conversation switch may have happened in flight.
+            if (result.isSuccess && draft !== attachments) {
+                draft.images -= ui.pendingImages
+                draft.files -= ui.pendingFiles
+            }
             if (key == activeConversationKey) {
-                _uiState.update { it.copy(steering = false) }
+                _uiState.update { current ->
+                    if (result.isSuccess) current.copy(
+                        steering = false,
+                        pendingImages = current.pendingImages - ui.pendingImages,
+                        pendingFiles = current.pendingFiles - ui.pendingFiles,
+                    ) else current.copy(steering = false)
+                }
                 if (result.isSuccess) onSuccess()
                 refreshRunState()
             }

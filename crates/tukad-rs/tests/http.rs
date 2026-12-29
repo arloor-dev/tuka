@@ -1105,9 +1105,123 @@ async fn concurrent_shells_and_writes_do_not_wait_for_other_sessions() {
     provider.abort();
 }
 
+const PIXEL: &str = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
+
+#[tokio::test]
+async fn steer_delivers_saved_media_in_the_same_run_and_replays_once() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let app = Router::new().route("/v1/responses", post(move |Json(body): Json<Value>| {
+        let tx = tx.clone();
+        async move {
+            let input = body["input"].to_string();
+            let done = input.contains("finish with file");
+            tx.send(input).unwrap();
+            if !done {
+                std::future::pending::<()>().await;
+            }
+            Json(json!({"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"received"}]}]}))
+        }
+    }));
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", socket.local_addr().unwrap());
+    let provider = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::create_dir(temp.path().join("project")).unwrap();
+    let (child, url, _) = start(temp.path(), &base, &["--images", "--files"]).await;
+    let timeout = Duration::from_secs(10);
+    let c = Client::builder().no_proxy().timeout(timeout).build().unwrap();
+    assert_eq!(get_json(&c, format!("{url}/capabilities")).await["features"]["steerAttachmentsV1"], true);
+    let upload = |name: &'static str, bytes: Vec<u8>| {
+        let part = reqwest::multipart::Part::bytes(bytes).file_name(name);
+        let req = c.post(format!("{url}/media")).bearer_auth(TOKEN)
+            .multipart(reqwest::multipart::Form::new().part("file", part));
+        async move {
+            let reply = req.send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
+            let m = &reply["media"];
+            json!({"name":name,"mimeType":m["mimeType"],"url":m["uri"]})
+        }
+    };
+    let (image, file) = tokio::join!(upload("pixel.gif", STANDARD.decode(PIXEL).unwrap()), upload("demo.rs", b"Rust".to_vec()));
+    let send = |path: &str, body: &Value| c.post(format!("{url}/{path}")).bearer_auth(TOKEN).json(body);
+    let receipt = send("submissions", &json!({"operationId":"start","issuedAt":now_ms(),"historyEpoch":0,"message":"start"}))
+        .send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
+    let sid = receipt["sessionId"].as_str().unwrap();
+    let path = format!("sessions/{sid}");
+    let direct = format!("{path}/steer");
+    let action = format!("{path}/queue-actions");
+    let snapshot = || get_json(&c, format!("{url}/{path}/run-state"));
+    let first = tokio::time::timeout(timeout, rx.recv()).await.unwrap().unwrap();
+    assert!(!first.contains("base64,"));
+    let run = snapshot().await["active"]["runId"].clone();
+    let mut bad = file.clone();
+    bad["url"] = json!("0".repeat(64));
+    let rejected = send(&direct, &json!({"message":"do not interrupt","files":[bad]})).send().await.unwrap();
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(rejected.json::<Value>().await.unwrap()["code"], "media_missing");
+    for invalid in [
+        json!({"images":[{"name":"pixel.gif","mimeType":"image/gif","data":PIXEL}]}),
+        json!({"message":"do not interrupt","files":[image]}),
+        json!({"message":"do not interrupt","images":vec![image.clone(); 5]}),
+        json!({"message":"/plan","files":[file]}),
+    ] {
+        assert_eq!(send(&direct, &invalid).send().await.unwrap().status(), StatusCode::BAD_REQUEST);
+    }
+
+    // Android uses /steer; no text is required with an uploaded image.
+    let mut cmd = json!({"operationId":"image","issuedAt":now_ms(),"historyEpoch":0,"targetRunId":run,"images":[image]});
+    let accepted = send(&direct, &cmd).send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
+    assert_eq!(accepted["steer"]["attachmentCount"], 1);
+    assert!(!accepted.to_string().contains("tuka-media://"));
+    let second = tokio::time::timeout(timeout, rx.recv()).await.unwrap().unwrap();
+    assert!(second.contains(PIXEL) && !second.contains("do not interrupt"));
+    assert_eq!(send(&direct, &cmd).send().await.unwrap().status(), StatusCode::OK);
+    cmd["images"][0]["name"] = json!("changed.gif");
+    assert_eq!(send(&direct, &cmd).send().await.unwrap().status(), StatusCode::CONFLICT);
+
+    // Convert an attachment-only FIFO item, preserving its original contents.
+    send("submissions", &json!({"sessionId":sid,"operationId":"queue","issuedAt":now_ms(),"historyEpoch":0,"files":[file]}))
+        .send().await.unwrap().error_for_status().unwrap();
+    let state = snapshot().await;
+    let item = &state["queue"][0];
+    assert!(item["allowedActions"].as_array().unwrap().contains(&json!("convert_to_steer")));
+    send(&action, &json!({"action":"convert_to_steer","operationId":"convert","issuedAt":now_ms(),
+        "historyEpoch":0,"expectedRevision":state["revision"],"targetRunId":run,
+        "itemId":item["itemId"],"itemVersion":item["itemVersion"]}))
+        .send().await.unwrap().error_for_status().unwrap();
+    let third = tokio::time::timeout(timeout, rx.recv()).await.unwrap().unwrap();
+    assert!(third.contains("data:text/plain;base64,UnVzdA=="));
+    assert_eq!(snapshot().await["queue"], json!([]));
+
+    // Desktop uses queue-actions for direct, mixed guidance.
+    let events = c.get(format!("{url}/events")).bearer_auth(TOKEN).send().await.unwrap();
+    send(&action, &json!({"action":"steer","operationId":"mixed","issuedAt":now_ms(),
+        "historyEpoch":0,"targetRunId":run,"message":"finish with file","images":[image],"files":[file]}))
+        .send().await.unwrap().error_for_status().unwrap();
+    let last = tokio::time::timeout(timeout, rx.recv()).await.unwrap().unwrap();
+    assert_eq!(last.matches(PIXEL).count(), 2);
+    assert_eq!(last.matches("data:text/plain;base64,UnVzdA==").count(), 2);
+    let notices = notices_until(events, |n| n["type"] == "run_finished").await;
+    let finished = &notices.last().unwrap()["payload"];
+    assert_eq!(finished["runId"], run);
+    assert_eq!(finished["status"], "completed");
+    stop(child).await;
+    let (child, url, _) = start(temp.path(), &base, &["--images", "--files"]).await;
+    let detail = get_json(&c, format!("{url}/{path}")).await;
+    let users: Vec<_> = detail["events"].as_array().unwrap().iter().filter(|e| e["author"] == "user").collect();
+    assert_eq!(users.len(), 4);
+    assert!(users.iter().all(|e| e["invocationId"] == run));
+    assert_eq!(users[1]["parts"][0]["name"], "pixel.gif");
+    assert_eq!(users[2]["parts"][0]["name"], "demo.rs");
+    assert_eq!(users[3]["parts"].as_array().unwrap().len(), 3);
+    let history = detail["events"].to_string();
+    assert!(!history.contains(PIXEL) && !history.contains("tuka-media://"));
+    stop(child).await;
+    provider.abort();
+}
+
 #[tokio::test]
 async fn attachments_are_references_on_disk_and_data_on_wire() {
-    const PIXEL: &str = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
     let log = Requests::default();
     let capture = log.clone();
     let app=Router::new().route("/v1/responses",post(move|Json(body):Json<Value>|{

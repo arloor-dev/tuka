@@ -176,6 +176,7 @@ data class TukaCapabilitiesFeatures(
     val computerAgent: Boolean = false,
     val askUser: Boolean = false,
     val steer: Boolean = false,
+    val steerAttachmentsV1: Boolean = false,
     val asyncTasksV1: Boolean = false,
     val subagentTaskEventsV1: Boolean = false,
     val manualCompaction: Boolean = false,

@@ -85,7 +85,9 @@ sequenceDiagram
 | `retry_blocked` / `retry_previous_model` | 将明确拒绝的输入恢复到原位。后者撤销被拒的模型覆盖；队列仍暂停，检查后再恢复。 |
 | `take_over` | 仅限 `lease_expired` 的远端客户端项，由新认证的受限设备显式接管。保持暂停，派发前重查租约；本机管理员不能用这个动作提升原权限。 |
 | `resolve_review` | 已核对并放弃自动重发，不是重新执行。如确需再做一次，需全新用户操作。 |
-| `convert_to_steer` | 冻结原项，明确接受后才移出 FIFO；不支持附件、Plan 或手动压缩。结果有歧义则待核对。 |
+| `convert_to_steer` | 冻结原项，使用原文及其图片、文件，明确接受后才移出 FIFO；不支持 Plan 或手动压缩。结果有歧义则待核对。 |
+
+`features.steerAttachmentsV1` 为真时，`/steer` 与 `queue-actions` 的 `steer` 均接受与普通消息相同的 `images` / `files` 引用，也可以只发附件。附件沿用当前运行的模型能力，校验通过后才打断；待投递通知用 `attachmentCount` 标示附件数，投递后随同一 `runId` 的用户消息回放。旧服务端可能忽略附件字段，连接旧版时请将带附件的消息排队。
 
 正文和实时引导各限 64 KiB（按 UTF-8 字节计），提交 JSON 上限 128 KiB，附件必须引用已经保存的媒体，拒绝内嵌数据。待发上限每会话 64、每用户 512，按入队记录的媒体字节计每用户上限 1 GiB。旧会话首次接入按需建控制行。
 

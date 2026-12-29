@@ -60,6 +60,10 @@ struct Operation<'a> {
     target_run_id: &'a str,
     target_operation_id: &'a str,
     message: &'a str,
+    #[serde(skip_serializing_if = "<[Value]>::is_empty")]
+    images: &'a [Value],
+    #[serde(skip_serializing_if = "<[Value]>::is_empty")]
+    files: &'a [Value],
 }
 
 #[derive(Serialize)]
@@ -96,6 +100,8 @@ pub(super) fn digest(sid: &str, c: &Command, input: Option<&Value>) -> Result<St
         } else {
             &c.message
         },
+        images: &c.images,
+        files: &c.files,
     };
     let reserved = matches!(
         c.action.as_str(),
@@ -172,6 +178,18 @@ impl Queue {
         c.submission_digest = Some(original);
         Ok(None)
     }
+}
+
+#[test]
+fn desktop_steer_digest_binds_media_references() {
+    let mut cmd = Command::fresh("steer");
+    cmd.message = "review".into();
+    let text = digest("sid", &cmd, None).unwrap();
+    cmd.files.push(json!({"url":"first"}));
+    let first = digest("sid", &cmd, None).unwrap();
+    assert_ne!(text, first);
+    cmd.files[0]["url"] = json!("second");
+    assert_ne!(first, digest("sid", &cmd, None).unwrap());
 }
 
 #[test]

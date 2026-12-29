@@ -6027,14 +6027,7 @@ impl TukaApp {
                 self.set_banner("会话初始化中，请稍候再加入队列", false, cx);
                 return;
             }
-            if steer && self.api.shared_runs()
-                && !self.validate_steer(&sid, self.work.plan_mode, !self.pending_attachments.is_empty(), cx) { return; }
-            if steer && self.current_vm.running && !self.pending_attachments.is_empty() {
-                self.set_banner(
-                    "实时引导暂不支持附件，请按 Enter 将消息和附件一起排队",
-                    false,
-                    cx,
-                );
+            if steer && !self.validate_steer(&sid, self.work.plan_mode, !self.pending_attachments.is_empty(), cx) {
                 return;
             }
             let mut request = RunSSERequest {
@@ -6190,23 +6183,20 @@ impl TukaApp {
             );
             return;
         }
-        if !request.images.is_empty() || !request.files.is_empty() {
+        if (!request.images.is_empty() || !request.files.is_empty()) && !self.api.steer_attachments() {
             self.message_queue.retry(&sid, id);
             self.set_banner(
-                "实时引导暂不支持附件；此消息会在当前任务结束后发送",
+                "当前服务端不支持带附件的实时引导；此消息会在当前任务结束后发送",
                 false,
                 cx,
             );
             return;
         }
         let api = self.api.clone();
-        let rt = self.rt.clone();
         let sid_req = sid.clone();
-        let msg_req = request.message;
+        let task = self.rt.spawn(async move { api.steer_run(&sid_req, &request).await });
         cx.spawn(async move |this, cx| {
-            let res = rt
-                .spawn(async move { api.steer_run(&sid_req, &msg_req).await })
-                .await;
+            let res = task.await;
             let _ = this.update(cx, |this, cx| match res {
                 Ok(Ok(SteerRunOutcome::Queued(steer))) => {
                     this.message_queue.remove(&sid, id);
@@ -15589,9 +15579,7 @@ impl TukaApp {
                         .ghost()
                         .xsmall()
                         .label("实时引导")
-                        .disabled(
-                            queue_disabled || is_cancelling || !self.pending_attachments.is_empty(),
-                        )
+                        .disabled(queue_disabled || is_cancelling)
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.submit_current_message(true, window, cx)
                         })),
@@ -16505,12 +16493,6 @@ impl TukaApp {
             if !queued_steers.is_empty() {
                 let mut steer_strip = chat_content_column().v_flex().pb_1().gap_1();
                 for s in &queued_steers {
-                    let preview: String = s.text.chars().take(72).collect();
-                    let suffix = if s.text.chars().count() > 72 {
-                        "…"
-                    } else {
-                        ""
-                    };
                     steer_strip = steer_strip.child(
                         h_flex()
                             .items_center()
@@ -16527,7 +16509,7 @@ impl TukaApp {
                             .child(
                                 div()
                                     .text_color(theme.foreground)
-                                    .child(format!("{preview}{suffix}")),
+                                    .child(s.preview()),
                             ),
                     );
                 }
@@ -16652,18 +16634,14 @@ impl TukaApp {
                                     "将此条导入共享队列，空闲时会立即执行"
                                 } else if message.sending {
                                     "正在发送…"
-                                } else if running && attachment_count > 0 {
-                                    "实时引导暂不支持附件，将在任务结束后发送"
                                 } else if running {
                                     "立即发送，实时引导当前任务"
                                 } else {
                                     "立即发送此条"
                                 })
                                 .disabled(
-                                    message.sending || (!self.api.shared_runs() && (
-                                        question_pending
-                                        || self.session_loading
-                                        || (running && attachment_count > 0))),
+                                    message.sending || (!self.api.shared_runs() &&
+                                        (question_pending || self.session_loading)),
                                 )
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if this.api.shared_runs() {

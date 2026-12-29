@@ -70,6 +70,10 @@ pub struct Command {
     pub target_question_id: String,
     pub target_operation_id: String,
     pub message: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<Value>,
     pub action: String,
 }
 fn is_zero(n: &u64) -> bool {
@@ -138,15 +142,17 @@ impl Item {
     }
     fn steerable(&self) -> bool {
         let text = self.input["message"].as_str().unwrap_or_default();
-        text.len() <= 65536
+        let has_media = ["images", "files"]
+            .iter()
+            .any(|k| self.input[*k].as_array().is_some_and(|v| !v.is_empty()));
+        (!text.trim().is_empty() || has_media)
+            && text.len() <= 65536
+            && !text.contains('\0')
             && !matches!(
                 text.split_whitespace().next(),
-                None | Some("/plan" | "/approve" | "/keep")
+                Some("/plan" | "/approve" | "/keep")
             )
             && self.input["mode"] != "plan"
-            && ["images", "files"]
-                .iter()
-                .all(|k| self.input[*k].as_array().is_none_or(|v| v.is_empty()))
     }
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -340,11 +346,11 @@ impl Lane {
         error["code"] = json!(code);
         Some(error)
     }
-    pub fn conversion_text(&self, id: &str) -> Result<&str> {
+    pub fn conversion_input(&self, id: &str) -> Result<&Value> {
         self.queue
             .iter()
             .find(|i| i.id == id && i.state == "converting")
-            .and_then(|i| i.input["message"].as_str())
+            .map(|i| &i.input)
             .ok_or(Error::Conflict)
     }
     pub fn pending(&self) -> usize {

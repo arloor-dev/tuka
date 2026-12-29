@@ -226,7 +226,23 @@ pub struct SteerMessage {
     #[serde(default)]
     pub text: String,
     #[serde(default)]
+    pub attachment_count: usize,
+    #[serde(default)]
     pub created_at: String,
+}
+
+impl SteerMessage {
+    pub fn preview(&self) -> String {
+        let mut chars = self.text.chars();
+        let mut preview: String = chars.by_ref().take(72).collect();
+        if chars.next().is_some() {
+            preview.push('…');
+        }
+        if self.attachment_count > 0 {
+            preview.push_str(&format!("（{} 个附件）", self.attachment_count));
+        }
+        preview
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -571,6 +587,20 @@ pub struct RunSSERequest {
     pub images: Vec<AttachmentRef>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<AttachmentRef>,
+}
+
+impl RunSSERequest {
+    pub fn steer_payload(&self) -> serde_json::Value {
+        // Steering targets the running model; don't submit a queued model change.
+        let mut body = serde_json::json!({"message": self.message});
+        if !self.images.is_empty() {
+            body["images"] = serde_json::json!(self.images);
+        }
+        if !self.files.is_empty() {
+            body["files"] = serde_json::json!(self.files);
+        }
+        body
+    }
 }
 
 #[allow(dead_code)]
