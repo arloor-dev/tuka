@@ -153,6 +153,7 @@ pub struct DesktopPreferences {
     pub tray_hint_shown: bool,
     pub auto_check_updates: bool,
     pub auto_download_updates: bool,
+    pub update_channel: Option<crate::updater::UpdateChannel>,
     pub update_download_source: crate::updater::DownloadSource,
     pub skipped_update_version: Option<String>,
     pub sidebar_group_by: SidebarGroupBy,
@@ -188,6 +189,7 @@ impl Default for DesktopPreferences {
             tray_hint_shown: false,
             auto_check_updates: true,
             auto_download_updates: true,
+            update_channel: None,
             update_download_source: Default::default(),
             skipped_update_version: None,
             sidebar_group_by: SidebarGroupBy::default(),
@@ -214,6 +216,7 @@ impl DesktopPreferences {
             && self.ui_text_smoothing == other.ui_text_smoothing
             && self.auto_check_updates == other.auto_check_updates
             && self.auto_download_updates == other.auto_download_updates
+            && self.update_channel == other.update_channel
             && self.update_download_source == other.update_download_source
             && self.skipped_update_version == other.skipped_update_version
             && self.tray_hint_shown == other.tray_hint_shown
@@ -226,6 +229,7 @@ impl DesktopPreferences {
         self.ui_text_smoothing = other.ui_text_smoothing;
         self.auto_check_updates = other.auto_check_updates;
         self.auto_download_updates = other.auto_download_updates;
+        self.update_channel = other.update_channel;
         self.update_download_source = other.update_download_source;
         self.skipped_update_version = other.skipped_update_version.clone();
         self.tray_hint_shown = other.tray_hint_shown;
@@ -427,6 +431,7 @@ mod tests {
             conversation_steps_mode: ConversationStepsMode::Verbose,
             auto_check_updates: false,
             auto_download_updates: false,
+            update_channel: Some(crate::updater::UpdateChannel::Alpha),
             update_download_source: crate::updater::DownloadSource::Direct,
             skipped_update_version: Some("0.1.9".to_string()),
             sidebar_group_by: SidebarGroupBy::Flat,
@@ -445,6 +450,10 @@ mod tests {
         std::fs::write(&path, br#"{"auto_download_updates":false}"#).unwrap();
         let legacy = DesktopPreferences::load(&path);
         assert!(!legacy.auto_download_updates);
+        assert_eq!(legacy.update_channel, None);
+        let mut other = legacy.clone();
+        assert!(other.merge_global(&prefs));
+        assert_eq!(other.update_channel, prefs.update_channel);
         assert_eq!(legacy.terminal_height_ratio, 1. / 3.);
         std::fs::write(&path, br#"{"terminal_height_ratio":-1}"#).unwrap();
         assert_eq!(

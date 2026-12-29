@@ -90,6 +90,9 @@ import com.arloor.tuka.core.data.HomeTab
 import com.arloor.tuka.core.model.AppReleaseCheckResult
 import com.arloor.tuka.core.update.ApkInstallLaunchResult
 import com.arloor.tuka.core.update.ApkUpdater
+import com.arloor.tuka.core.update.UpdateChannel
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import com.arloor.tuka.core.util.formatBytes
 import com.arloor.tuka.core.util.openUrl
 import com.arloor.tuka.ui.BannerTone
@@ -134,6 +137,8 @@ fun SettingsScreen(
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
     val apkUpdater = remember { ApkUpdater(context) }
+    var updateChannelPickerOpen by remember { mutableStateOf(false) }
+    var downloadJob by remember { mutableStateOf<Job?>(null) }
     var downloadingApk by remember { mutableStateOf(false) }
     var downloadedBytes by remember { mutableStateOf(0L) }
     var downloadTotalBytes by remember { mutableStateOf(0L) }
@@ -226,21 +231,23 @@ fun SettingsScreen(
         else -> user.email.ifBlank { "已登录" }
     }
     val updateInfo = uiState.updateInfo
+    val waitingForStable = uiState.updateChannel == UpdateChannel.Stable && BuildConfig.VERSION_NAME.contains("-alpha.")
     val updateTrailing = when {
         uiState.checkingUpdate -> "检查中…"
         !uiState.updateError.isNullOrBlank() -> "检查失败"
         updateInfo?.hasUpdate == true -> formatAppVersion(updateInfo.latestVersion, updateInfo.latestVersionCode)
+        updateInfo != null && waitingForStable -> "等待下一稳定版"
         updateInfo != null -> "已是最新"
         else -> null
     }
 
     fun startDownloadAndInstall(info: AppReleaseCheckResult) {
-        if (downloadingApk) return
+        if (downloadingApk || info != viewModel.uiState.value.updateInfo) return
         if (info.apkAsset == null) {
             openUrl(context, info.releasePageUrl)
             return
         }
-        coroutineScope.launch {
+        downloadJob = coroutineScope.launch {
             downloadingApk = true
             downloadedBytes = 0L
             downloadTotalBytes = info.apkAsset.size
@@ -256,11 +263,13 @@ fun SettingsScreen(
                     },
                 )
             }.getOrElse { err ->
+                ensureActive()
                 updateActionError = err.message ?: "下载 APK 失败"
                 downloadingApk = false
                 return@launch
             }
 
+            ensureActive()
             val launchResult = apkUpdater.launchInstall(apkFile)
             onInstallLaunchResult(launchResult)
             if (launchResult is ApkInstallLaunchResult.NeedUnknownSourcePermission) {
@@ -610,9 +619,22 @@ fun SettingsScreen(
                                 Text(
                                     text = formatAppVersion(BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE.toLong()),
                                     style = MaterialTheme.typography.bodyMedium,
-                                    color = TextMuted,
+                                    color = if (BuildConfig.VERSION_NAME.contains("-alpha.")) Color(0xFFD97706) else TextMuted,
                                 )
                             },
+                        )
+                        SettingsGroupDivider()
+                        SettingsRow(
+                            title = "更新通道",
+                            modifier = Modifier.testTag("settings.updateChannel"),
+                            subtitle = when {
+                                waitingForStable -> "不降级，等新的稳定版发布后再更新"
+                                uiState.updateChannel == UpdateChannel.Alpha -> "更新更频繁，可能不稳定"
+                                else -> null
+                            },
+                            showChevron = true,
+                            onClick = { updateChannelPickerOpen = true },
+                            trailing = { Text(uiState.updateChannel.label, color = TextMuted, style = MaterialTheme.typography.bodyMedium) },
                         )
                         SettingsGroupDivider()
                         SettingsRow(
@@ -636,7 +658,11 @@ fun SettingsScreen(
                                         text = updateTrailing,
                                         modifier = Modifier.testTag("settings.updateStatus"),
                                         style = MaterialTheme.typography.bodyMedium,
-                                        color = if (updateInfo?.hasUpdate == true) Primary else TextMuted,
+                                        color = when {
+                                            updateInfo?.hasUpdate != true -> TextMuted
+                                            updateInfo.latestChannel == "alpha" -> Color(0xFFD97706)
+                                            else -> Primary
+                                        },
                                     )
                                 }
                             },
@@ -727,6 +753,47 @@ fun SettingsScreen(
                 }
             }
         }
+    }
+
+    if (updateChannelPickerOpen) {
+        var chosen by remember(uiState.updateChannel) { mutableStateOf(uiState.updateChannel) }
+        AlertDialog(
+            onDismissRequest = { updateChannelPickerOpen = false },
+            title = { Text("选择更新通道") },
+            text = {
+                Column(Modifier.selectableGroup()) {
+                    UpdateChannel.entries.forEach { channel ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth()
+                                .testTag("settings.updateChannel.${channel.key}")
+                                .selectable(chosen == channel, role = Role.RadioButton) { chosen = channel }
+                                .padding(vertical = SpacingSm),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(channel.label, style = MaterialTheme.typography.titleSmall)
+                                Text(channel.description, style = MaterialTheme.typography.bodySmall, color = TextMuted)
+                            }
+                            RadioButton(selected = chosen == channel, onClick = null)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(modifier = Modifier.testTag("settings.updateChannel.confirm"), onClick = {
+                    if (chosen != uiState.updateChannel) {
+                        downloadJob?.cancel()
+                        apkUpdater.cancelUpdate()
+                        downloadingApk = false
+                        updateActionError = null
+                        updateActionMessage = null
+                        viewModel.setUpdateChannel(chosen)
+                    }
+                    updateChannelPickerOpen = false
+                }) { Text("确定") }
+            },
+            dismissButton = { TextButton(onClick = { updateChannelPickerOpen = false }) { Text("取消") } },
+        )
     }
 
     if (homeTabPickerOpen) {

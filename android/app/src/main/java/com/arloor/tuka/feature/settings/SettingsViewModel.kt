@@ -20,6 +20,7 @@ import com.arloor.tuka.core.data.AuthManager
 import com.arloor.tuka.core.data.HomeTab
 import com.arloor.tuka.core.model.AppReleaseCheckResult
 import com.arloor.tuka.core.update.AppUpdateChecker
+import com.arloor.tuka.core.update.UpdateChannel
 import com.arloor.tuka.feature.PageRead
 import com.arloor.tuka.feature.ReadIntent
 import kotlinx.coroutines.CancellationException
@@ -39,6 +40,7 @@ data class SettingsUiState(
     val targetConnectionMessage: String? = null,
     val loggingOut: Boolean = false,
     val accountError: String? = null,
+    val updateChannel: UpdateChannel = UpdateChannel.Stable,
     val checkingUpdate: Boolean = false,
     val updateError: String? = null,
     val updateInfo: AppReleaseCheckResult? = null,
@@ -73,6 +75,7 @@ class SettingsViewModel(
     private val _uiState = MutableStateFlow(
         SettingsUiState(
             homeTab = appPreferences.homeTab,
+            updateChannel = appUpdateChecker.state.value.channel,
             activeTarget = targetStore.currentTarget(),
             targets = targetStore.state.value.targets,
         ),
@@ -107,6 +110,7 @@ class SettingsViewModel(
             appUpdateChecker.state.collect { checker ->
                 _uiState.update {
                     it.copy(
+                        updateChannel = checker.channel,
                         checkingUpdate = checker.checking,
                         updateInfo = checker.info,
                         updateError = checker.error,
@@ -530,6 +534,8 @@ class SettingsViewModel(
             }
         }
     }
+
+    fun setUpdateChannel(channel: UpdateChannel) = appUpdateChecker.setChannel(channel)
 
     fun checkUpdate() {
         appUpdateChecker.checkNow()

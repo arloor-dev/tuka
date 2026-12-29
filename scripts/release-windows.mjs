@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 
+import versions from "./release-version.cjs";
+
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -14,10 +16,6 @@ const DESKTOP_CARGO_TOML = path.join(REPO_ROOT, "desktop", "Cargo.toml");
 const DESKTOP_CARGO_LOCK = path.join(REPO_ROOT, "desktop", "Cargo.lock");
 const DIST_DIR = path.join(REPO_ROOT, "dist", "Tuka");
 const RELEASE_DIR = path.join(REPO_ROOT, "dist", "release");
-
-function windowsReleaseTag(version) {
-  return `v${version}+windows`;
-}
 
 let onFailCleanup = null;
 
@@ -47,9 +45,9 @@ Usage:
 
 Behavior:
   - Uses the shared SemVer in desktop/Cargo.toml, the same source as macOS and Android.
-  - Without --bump/--version, publishes v<current>+windows when that tag is absent.
+  - Without version options, publishes v<current>+windows when that tag is absent.
     Ship platforms at different times without giving them different numbers.
-  - --bump or --version updates desktop/Cargo.toml and desktop/Cargo.lock, then tags.
+  - Version changes update desktop/Cargo.toml and desktop/Cargo.lock, then tags.
     Release the other platforms at the current number first if that number should ship there.
   - Builds the portable bundle on this Windows machine (no GitHub Actions).
   - Compiles an Inno Setup installer, dist/release/Tuka-Setup-<version>-windows-<arch>.exe,
@@ -58,8 +56,10 @@ Behavior:
     The release is not marked latest, so it does not replace the Android release.
 
 Options:
+  --alpha                Start or increment Alpha (optional --bump patch|minor|major)
+  --stable               Promote the current Alpha to Stable
   --bump <type>      Bump semver before tagging (patch | minor | major)
-  --version <ver>    Explicit version to release (e.g. 0.1.0 or 0.1.1-beta.1)
+  --version <ver>    Explicit version to release (e.g. 0.1.0 or 0.1.1-alpha.1)
   --remote <name>    Git remote name (default: origin)
   --allow-dirty      Allow a dirty working tree (not recommended)
   --skip-build       Reuse an existing dist/Tuka bundle
@@ -79,11 +79,15 @@ function parseArgs(argv) {
     skipBuild: false,
     skipRelease: false,
     noPush: false,
-    dryRun: false,
+    dryRun: argv.includes("--dry-run") || process.env.npm_config_dry_run === "true",
   };
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
+    if (arg === "--alpha" || arg === "--stable") {
+      args[arg.slice(2)] = true;
+      continue;
+    }
     if (arg === "-h" || arg === "--help") {
       printHelp();
       process.exit(0);
@@ -176,38 +180,6 @@ function ensureCommand(command) {
   if (result.status !== 0) {
     fail(`Required command not found: ${command}`);
   }
-}
-
-function parseSemver(version) {
-  const match = String(version)
-    .trim()
-    .match(/^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/);
-  if (!match) return null;
-  return {
-    major: Number(match[1]),
-    minor: Number(match[2]),
-    patch: Number(match[3]),
-    prerelease: match[4] || null,
-  };
-}
-
-function bumpSemver(current, bumpType) {
-  const parsed = parseSemver(current);
-  if (!parsed) {
-    fail(`Current Windows version is not valid semver: ${current}`);
-  }
-  let { major, minor, patch } = parsed;
-  if (bumpType === "major") {
-    major += 1;
-    minor = 0;
-    patch = 0;
-  } else if (bumpType === "minor") {
-    minor += 1;
-    patch = 0;
-  } else {
-    patch += 1;
-  }
-  return `${major}.${minor}.${patch}`;
 }
 
 function readDesktopCargoVersion(cargoTomlText) {
@@ -304,20 +276,9 @@ function tagExistsLocally(tagName) {
   return res.status === 0;
 }
 
-function previousWindowsTag(tagName) {
-  const result = run(
-    "git",
-    ["tag", "--list", "v*+windows", "Windows-v*", "--sort=-version:refname"],
-    {
-      capture: true,
-    },
-  );
-  return (
-    (result.stdout || "")
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .find((line) => line && line !== tagName) || ""
-  );
+function previousWindowsTag(version) {
+  const tags = run("git", ["tag", "--list"], { capture: true }).stdout;
+  return versions.previousTag(tags, "windows", version);
 }
 
 function sha256File(filePath) {
@@ -383,7 +344,7 @@ function innoArch(arch) {
 }
 
 function packageRelease(version, arch) {
-  const parsed = parseSemver(version);
+  const parsed = versions.parseSemver(version);
   const setupName = `Tuka-Setup-${version}-windows-${arch}.exe`;
   const setupPath = path.join(RELEASE_DIR, setupName);
   const sumsPath = path.join(RELEASE_DIR, "SHA256SUMS.txt");
@@ -464,35 +425,27 @@ function buildReleaseNotes({ version, arch, setupName, digest, tagName, previous
 
 function main() {
   const args = parseArgs(process.argv.slice(2));
-  if (process.platform !== "win32") {
+  if (!args.dryRun && process.platform !== "win32") {
     fail("Windows releases are built and published manually on Windows, not via GitHub Actions.");
   }
 
   ensureCommand("git");
-  ensureCommand("pwsh.exe");
-  if (!args.skipRelease && !args.noPush) {
+  if (!args.dryRun) ensureCommand("pwsh.exe");
+  if (!args.dryRun && !args.skipRelease && !args.noPush) {
     ensureCommand("gh");
   }
-  ensureCleanGit(args.allowDirty);
+  if (!args.dryRun) ensureCleanGit(args.allowDirty);
 
   const cargoTomlText = fs.readFileSync(DESKTOP_CARGO_TOML, "utf8");
   const currentVersion = readDesktopCargoVersion(cargoTomlText);
-  if (!parseSemver(currentVersion)) {
-    fail(`Invalid current version in desktop/Cargo.toml: ${currentVersion}`);
+  let plan;
+  try {
+    plan = versions.releasePlan(currentVersion, args, "windows");
+  } catch (error) {
+    fail(error.message);
   }
-  let nextVersion;
-  if (args.version) {
-    if (!parseSemver(args.version)) {
-      fail(`Invalid --version value: ${args.version}`);
-    }
-    nextVersion = args.version;
-  } else if (args.bump) {
-    nextVersion = bumpSemver(currentVersion, args.bump);
-  } else {
-    nextVersion = currentVersion;
-  }
-
-  const tagName = windowsReleaseTag(nextVersion);
+  const { nextVersion, tagName, flags } = plan;
+  log(`GitHub flags: ${flags.join(" ")}`);
   const arch = windowsArch();
   const setupName = `Tuka-Setup-${nextVersion}-windows-${arch}.exe`;
   const versionChanged = nextVersion !== currentVersion;
@@ -516,7 +469,7 @@ function main() {
   log(`Push to ${args.remote}: ${args.noPush ? "no (--no-push)" : "yes"}`);
   log(`GitHub Release: ${publish ? "yes (manual gh release create, not GitHub Actions)" : "no"}`);
 
-  log(`Inno Setup: ${resolveIscc()}`);
+  if (!args.dryRun) log(`Inno Setup: ${resolveIscc()}`);
   if (args.dryRun) {
     log("Dry-run mode enabled. No files modified and no build, commit, tag, or push executed.");
     return;
@@ -560,8 +513,8 @@ function main() {
       fail(`--skip-build requires an existing bundle at ${exePath}`);
     }
     run("python", [path.join(REPO_ROOT, "scripts", "bundle-msvc-runtime.py"), DIST_DIR]);
-    fs.writeFileSync(path.join(DIST_DIR, "version.txt"), `${nextVersion}\n`, "utf8");
-    log(`Reusing existing bundle and stamped version.txt ${nextVersion}`);
+    const stamped = fs.readFileSync(path.join(DIST_DIR, "version.txt"), "utf8").trim();
+    if (stamped !== nextVersion) fail(`--skip-build bundle version ${stamped} != ${nextVersion}`);
   } else {
     buildBundle(nextVersion);
   }
@@ -591,7 +544,7 @@ function main() {
   if (args.noPush) {
     log("Skipped pushing and publishing (--no-push).");
     log(`  git push ${args.remote} HEAD && git push ${args.remote} ${tagName}`);
-    log(`  gh release create ${tagName} ${packaged.setupPath} ${packaged.sumsPath} --latest=false`);
+    log(`  gh release create ${tagName} ${packaged.setupPath} ${packaged.sumsPath} ${flags.join(" ")}`);
     return;
   }
 
@@ -606,7 +559,7 @@ function main() {
     return;
   }
 
-  const previousTag = previousWindowsTag(tagName);
+  const previousTag = previousWindowsTag(nextVersion);
   const notesPath = buildReleaseNotes({
     version: nextVersion,
     arch,
@@ -626,11 +579,8 @@ function main() {
       `Tuka Windows v${nextVersion}`,
       "--notes-file",
       notesPath,
-      "--latest=false",
+      ...flags,
     ];
-    if (parseSemver(nextVersion)?.prerelease) {
-      ghArgs.push("--prerelease");
-    }
     run("gh", ghArgs);
   } finally {
     fs.rmSync(notesPath, { force: true });

@@ -1477,11 +1477,22 @@ fn main() {
         PathBuf::from(&endpoint.data_dir)
     };
     let preferences_path = client_dir.join("desktop-ui.json");
-    let initial_prefs = ui::preferences::DesktopPreferences::load(&preferences_path);
+    let mut initial_prefs = ui::preferences::DesktopPreferences::load(&preferences_path);
+    let channel = initial_prefs
+        .update_channel
+        .unwrap_or_else(updater::UpdateChannel::installed);
+    // Persist implicit Alpha enrollment before a promotion can change the installed version.
+    if initial_prefs.update_channel.is_none() && channel == updater::UpdateChannel::Alpha {
+        initial_prefs.update_channel = Some(channel);
+        if let Err(error) = initial_prefs.save(&preferences_path) {
+            tracing::warn!(%error, "saving initial update channel failed");
+        }
+    }
     let updater = UpdateManager::new(
         rt_handle.clone(),
         client_dir,
         UpdateSettings {
+            channel,
             auto_check: initial_prefs.auto_check_updates,
             auto_download: initial_prefs.auto_download_updates,
             download_source: initial_prefs.update_download_source,

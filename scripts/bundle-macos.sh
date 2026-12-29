@@ -383,7 +383,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>${APP_VERSION}</string>
+  <string>${APP_VERSION%%-*}</string>
   <key>CFBundleVersion</key>
   <string>${APP_BUILD_NUMBER}</string>
   <key>LSMinimumSystemVersion</key>

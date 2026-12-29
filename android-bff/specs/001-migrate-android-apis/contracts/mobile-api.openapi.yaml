@@ -202,6 +202,14 @@ paths:
       tags: [MobileRelease]
       summary: Check latest release metadata for app update
       parameters:
+        - name: channel
+          in: query
+          required: false
+          description: Alpha includes stable updates. Omit for stable-only checks.
+          schema:
+            type: string
+            enum: [stable, alpha]
+            default: stable
         - name: currentVersion
           in: query
           required: false
@@ -223,6 +231,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/AppReleaseEnvelope'
+        '400':
+          description: Invalid channel
         '404':
           description: No matching release
           content:
@@ -567,6 +577,7 @@ components:
       required:
         - currentVersion
         - latestVersion
+        - latestChannel
         - latestTagName
         - releaseName
         - releasePageUrl
@@ -581,6 +592,9 @@ components:
           nullable: true
         latestVersion:
           type: string
+        latestChannel:
+          type: string
+          enum: [stable, alpha]
         latestVersionCode:
           type: integer
           format: int64
@@ -606,6 +620,7 @@ components:
         currentVersion: 1.0.0
         currentVersionCode: 100
         latestVersion: 1.1.0
+        latestChannel: stable
         latestVersionCode: 110
         latestTagName: v1.1.0+code.110
         releaseName: v1.1.0

@@ -41,5 +41,6 @@ interface MobileApiService {
     suspend fun checkAppRelease(
         @Query("currentVersion") currentVersion: String,
         @Query("currentVersionCode") currentVersionCode: Int,
+        @Query("channel") channel: String = "stable",
     ): ApiEnvelope<AppReleaseCheckResult>
 }

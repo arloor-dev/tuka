@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 
+const versions = require("../../scripts/release-version.cjs");
+
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
@@ -41,12 +43,12 @@ function log(message) {
 
 function parseArgs(argv) {
   const args = {
-    bumpVersion: null,
+    bump: null,
     apkPath: DEFAULT_APK_PATH,
     remote: "origin",
     notesFile: null,
     allowDirty: false,
-    dryRun: false,
+    dryRun: argv.includes("--dry-run") || process.env.npm_config_dry_run === "true",
     skipRelease: false,
   };
 
@@ -54,6 +56,10 @@ function parseArgs(argv) {
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
+    if (arg === "--alpha" || arg === "--stable") {
+      args[arg.slice(2)] = true;
+      continue;
+    }
 
     if (arg === "--help" || arg === "-h") {
       printHelp();
@@ -75,10 +81,15 @@ function parseArgs(argv) {
       continue;
     }
 
-    if (arg === "--bump-version") {
+    if (arg === "--version") {
+      if (!argv[i + 1]) fail("--version requires X.Y.Z or X.Y.Z-alpha.N");
+      args.version = argv[++i].replace(/^v/, "");
+      continue;
+    }
+    if (arg === "--bump-version" || arg === "--bump") {
       const value = argv[i + 1];
       if (!value) fail("--bump-version requires patch, minor, or major");
-      args.bumpVersion = value;
+      args.bump = value;
       i += 1;
       continue;
     }
@@ -119,15 +130,15 @@ function parseArgs(argv) {
   }
 
   if (positionals[0]) {
-    if (args.bumpVersion) {
+    if (args.bump) {
       fail("Use either --bump-version or the legacy positional bump type, not both");
     }
-    args.bumpVersion = positionals[0];
+    args.bump = positionals[0];
   }
 
-  if (args.bumpVersion && !["patch", "minor", "major"].includes(args.bumpVersion)) {
+  if (args.bump && !["patch", "minor", "major"].includes(args.bump)) {
     fail(
-      `Unsupported semantic version bump: ${args.bumpVersion} (allowed: patch | minor | major)`,
+      `Unsupported semantic version bump: ${args.bump} (allowed: patch | minor | major)`,
     );
   }
 
@@ -148,13 +159,16 @@ Default behavior:
   6) gh release create vX.Y.Z+android.code.N and upload release.apk
 
 Options:
-  --bump-version <type>  Also bump the shared SemVer in desktop/Cargo.toml (patch | minor | major)
+  --alpha                Start or increment Alpha (optional --bump patch|minor|major)
+  --stable               Promote the current Alpha to Stable
+  --version <ver>        Explicit shared version
+  --bump, --bump-version <type>  Also bump the shared SemVer in desktop/Cargo.toml (patch | minor | major)
   --apk <path>         APK path to upload (defaults to app-prod-release.apk output path)
   --notes-file <path>  Use custom release notes file
   --remote <name>      Git remote name (default: origin)
   --allow-dirty        Allow a dirty working tree (not recommended)
   --skip-release       Skip gh release create (do version + build + git only)
-  --dry-run            Print plan only, do not write files or run commands
+  --dry-run            Print plan only, do not run mutations
 
 Compatibility:
   A positional patch, minor, or major value is still accepted as an alias for --bump-version.
@@ -209,42 +223,6 @@ function writeText(filePath, content) {
   }
 }
 
-function parseSemver(version) {
-  const match = String(version)
-    .trim()
-    .match(/^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/);
-  if (!match) {
-    return null;
-  }
-  return {
-    major: Number(match[1]),
-    minor: Number(match[2]),
-    patch: Number(match[3]),
-    prerelease: match[4] || null,
-  };
-}
-
-function bumpVersion(currentVersion, bumpType) {
-  const parsed = parseSemver(currentVersion);
-  if (!parsed) {
-    fail(`Current version is not valid semver: ${currentVersion}`);
-  }
-  let { major, minor, patch } = parsed;
-
-  if (bumpType === "major") {
-    major += 1;
-    minor = 0;
-    patch = 0;
-  } else if (bumpType === "minor") {
-    minor += 1;
-    patch = 0;
-  } else {
-    patch += 1;
-  }
-
-  return `${major}.${minor}.${patch}`;
-}
-
 function readDesktopCargoVersion(cargoTomlText) {
   const match = cargoTomlText.match(
     /(\[package\][\s\S]*?^\s*version\s*=\s*")([^"]+)(")/m,
@@ -292,10 +270,6 @@ function tagExistsLocally(tagName) {
     cwd: REPO_ROOT,
   });
   return res.status === 0;
-}
-
-function androidReleaseTag(version, versionCode) {
-  return `v${version}+android.code.${versionCode}`;
 }
 
 function parseVersionCodeFromProperties(content) {
@@ -553,29 +527,30 @@ function main() {
 
   ensureCommandInstalled("git");
   ensureCommandInstalled("node");
-  if (!args.skipRelease) {
+  if (!args.dryRun && !args.skipRelease) {
     ensureCommandInstalled("gh");
   }
-  ensureCleanGit(args.allowDirty);
-  if (!args.skipRelease) {
+  if (!args.dryRun) ensureCleanGit(args.allowDirty);
+  if (!args.dryRun && !args.skipRelease) {
     ensureGhAuth();
   }
 
   const releaseVersion = readReleaseVersionFromProperties(VERSION_PROPERTIES_PATH);
   const cargoTomlText = readText(DESKTOP_CARGO_TOML);
   const currentVersion = readDesktopCargoVersion(cargoTomlText);
-  if (!parseSemver(currentVersion)) {
-    fail(`Invalid current version in desktop/Cargo.toml: ${currentVersion}`);
-  }
   const currentVersionCode = releaseVersion.versionCode;
   const versionPropertiesText = releaseVersion.versionPropertiesText;
 
-  const nextVersion = args.bumpVersion
-    ? bumpVersion(currentVersion, args.bumpVersion)
-    : currentVersion;
   const nextVersionCode = currentVersionCode + 1;
+  let plan;
+  try {
+    plan = versions.releasePlan(currentVersion, args, "android", nextVersionCode);
+  } catch (error) {
+    fail(error.message);
+  }
+  const { nextVersion, tagName, flags } = plan;
+  log(`GitHub flags: ${flags.join(" ")}`);
   const versionChanged = nextVersion !== currentVersion;
-  const tagName = androidReleaseTag(nextVersion, nextVersionCode);
   const releaseTitle = `Tuka Android v${nextVersion} (code ${nextVersionCode})`;
   const apkPath = resolvePathMaybeRelative(args.apkPath);
   const notesFilePath = args.notesFile ? resolvePathMaybeRelative(args.notesFile) : null;
@@ -595,8 +570,8 @@ function main() {
   log(`Current version: ${currentVersion} (${currentVersionCode})`);
   log(`Next version: ${nextVersion} (${nextVersionCode})`);
   log(
-    args.bumpVersion
-      ? `Semantic version bump: ${args.bumpVersion} (shared desktop/Cargo.toml)`
+    versionChanged
+      ? `Semantic version changed: ${nextVersion} (shared desktop/Cargo.toml)`
       : "Semantic version unchanged (versionCode-only release)",
   );
   if (
@@ -626,10 +601,11 @@ function main() {
   }
 
   if (args.dryRun) {
-    log("Dry-run mode enabled. No file writes or commands executed.");
+    log("Dry-run mode enabled. No files modified and no build, commit, tag, or push executed.");
     return;
   }
 
+  if (`chore(android): release ${tagName}`.length > 72) fail("Commit subject exceeds 72 characters");
   ensureNoForbiddenLocalConfig();
 
   const filesToStage = [normalizeRelativePathForGit(VERSION_PROPERTIES_PATH)];
@@ -663,11 +639,9 @@ function main() {
   fs.copyFileSync(apkPath, DIST_APK_PATH);
   log(`Copied APK to ${DIST_APK_PATH}`);
 
-  const relativeVersionProperties = normalizeRelativePathForGit(VERSION_PROPERTIES_PATH);
-
   run("git", ["add", ...filesToStage], { cwd: REPO_ROOT });
   run("git", ["commit", "-m", `chore(android): release ${tagName}`], { cwd: REPO_ROOT });
-  run("git", ["tag", tagName], { cwd: REPO_ROOT });
+  run("git", ["tag", "-a", tagName, "-m", releaseTitle], { cwd: REPO_ROOT });
   log("Created commit and tag");
 
   run("git", ["push", args.remote, "HEAD"], { cwd: REPO_ROOT });
@@ -687,12 +661,15 @@ function main() {
       tempCopy.tempApkPath,
       "--title",
       releaseTitle,
-      "--latest",
+      ...flags,
     ];
     if (notesFilePath) {
       ghArgs.push("--notes-file", notesFilePath);
     } else {
+      const tags = run("git", ["tag", "--list", "v*+*code.*"], { capture: true }).stdout;
+      const previous = versions.previousTag(tags, "android", nextVersion, nextVersionCode);
       ghArgs.push("--generate-notes");
+      if (previous) ghArgs.push("--notes-start-tag", previous);
     }
     run("gh", ghArgs, { cwd: REPO_ROOT });
     log(`GitHub Release created: ${tagName} (asset: ${RELEASE_ASSET_NAME})`);

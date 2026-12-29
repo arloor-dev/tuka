@@ -75,8 +75,8 @@ cargo clippy --all-targets --all-features -- -D warnings
 | GET | `/api/mobile/stocks` | 自选股 `{ok, data:[{code, count?}]}` |
 | POST | `/api/mobile/stocks` | body `{stocks:[{code, count?}]}`。code 须为 `sh`/`sz`/`bj`/`hk` 前缀加字母数字 |
 | GET | `/api/mobile/stock-rank` | 查询：`date=YYYY-MM-DD`、`distinctCode`、`name` |
-| GET | `/api/mobile/app-release` | 查询：`currentVersion`、`currentVersionCode`。有更新时 `data.hasUpdate` |
-| GET | `/api/mobile/app-release-apk` | 查询：`tag=`。返回 APK 二进制 |
+| GET | `/api/mobile/app-release` | 查询：`currentVersion`、`currentVersionCode`、可选 `channel`（`stable` 默认，`alpha` 同时接收正式版；非法值 400）。`data.latestChannel` 表示目标包通道，`data.hasUpdate` 优先按 code 判断 |
+| GET | `/api/mobile/app-release-apk` | 传 `tag` 精确下载已发布的 Android APK（`+` 编码为 `%2B`）；省略只取稳定版 |
 
 ## Android 请求分流
 

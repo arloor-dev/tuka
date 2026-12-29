@@ -1,3 +1,4 @@
+use semver::Version;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -18,6 +19,8 @@ pub struct AppReleaseCheckResult {
     pub current_version_code: Option<u64>,
     #[serde(rename = "latestVersion")]
     pub latest_version: String,
+    #[serde(rename = "latestChannel")]
+    pub latest_channel: UpdateChannel,
     #[serde(rename = "latestVersionCode", skip_serializing_if = "Option::is_none")]
     pub latest_version_code: Option<u64>,
     #[serde(rename = "latestTagName")]
@@ -63,48 +66,34 @@ pub struct GithubApiRelease {
     pub assets: Option<Vec<GithubApiReleaseAsset>>,
 }
 
-pub fn extract_semver(version_like: &str) -> Option<String> {
-    let mut nums = Vec::with_capacity(3);
-    let mut current = String::new();
-    for ch in version_like.chars() {
-        if ch.is_ascii_digit() {
-            current.push(ch);
-        } else if !current.is_empty() {
-            nums.push(current.parse::<u64>().ok()?);
-            current.clear();
-            if nums.len() == 3 {
-                break;
-            }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateChannel {
+    Stable,
+    Alpha,
+}
+
+impl UpdateChannel {
+    pub fn from_version(version: &str) -> Option<Self> {
+        let version = Version::parse(version).ok()?;
+        if version.pre.is_empty() {
+            return Some(Self::Stable);
         }
+        let n = version.pre.as_str().strip_prefix("alpha.")?;
+        (!n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit())).then_some(Self::Alpha)
     }
-    if !current.is_empty() && nums.len() < 3 {
-        nums.push(current.parse::<u64>().ok()?);
-    }
-    if nums.len() < 3 {
-        return None;
-    }
-    Some(format!("{}.{}.{}", nums[0], nums[1], nums[2]))
+}
+
+pub fn extract_semver(version_like: &str) -> Option<String> {
+    let mut version =
+        Version::parse(version_like.strip_prefix('v').unwrap_or(version_like)).ok()?;
+    version.build = semver::BuildMetadata::EMPTY;
+    Some(version.to_string())
 }
 
 pub fn compare_semver(a: &str, b: &str) -> std::cmp::Ordering {
-    let parse = |s: &str| -> Vec<u64> {
-        s.split('.')
-            .map(|p| p.parse::<u64>().unwrap_or(0))
-            .collect::<Vec<_>>()
-    };
-    let ap = parse(a);
-    let bp = parse(b);
-    for i in 0..3 {
-        let av = *ap.get(i).unwrap_or(&0);
-        let bv = *bp.get(i).unwrap_or(&0);
-        if av > bv {
-            return std::cmp::Ordering::Greater;
-        }
-        if av < bv {
-            return std::cmp::Ordering::Less;
-        }
-    }
-    std::cmp::Ordering::Equal
+    let parse = |s: &str| Version::parse(s).unwrap_or_else(|_| Version::new(0, 0, 0));
+    parse(a).cmp_precedence(&parse(b))
 }
 
 /// Parse Android `versionCode` from SemVer build metadata.
@@ -117,21 +106,36 @@ pub fn compare_semver(a: &str, b: &str) -> std::cmp::Ordering {
 /// (`android`) can sit in front of it. SemVer only allows one `+`, so this is
 /// `.code.N` rather than a second `+code.N`.
 pub fn extract_version_code(tag_name: &str) -> Option<u64> {
-    let (_, value) = tag_name.rsplit_once("code.")?;
+    let (_, metadata) = tag_name.split_once('+')?;
+    let value = metadata
+        .strip_prefix("android.code.")
+        .or_else(|| metadata.strip_prefix("code."))?;
     if value.is_empty() || !value.chars().all(|ch| ch.is_ascii_digit()) {
         return None;
     }
-    value.parse().ok()
+    value.parse().ok().filter(|n| *n > 0)
 }
 
 /// Android GitHub releases are identified by a trailing `code.N` metadata
 /// identifier, not merely a `v` prefix. This keeps `vX.Y.Z+macos` /
 /// `vX.Y.Z+windows` out of APK update checks.
 pub fn is_android_release_tag(tag_name: &str, tag_prefix: &str) -> bool {
-    let tag = tag_name.to_ascii_lowercase();
-    let prefix = tag_prefix.to_ascii_lowercase();
-    let prefix_ok = prefix.is_empty() || tag.starts_with(&prefix);
-    prefix_ok && extract_version_code(&tag).is_some()
+    android_version(tag_name, tag_prefix).is_some()
+}
+
+pub fn android_version(tag: &str, prefix: &str) -> Option<String> {
+    extract_version_code(tag)?;
+    let raw = tag.strip_prefix(prefix)?;
+    let mut version = Version::parse(if prefix.is_empty() {
+        raw.strip_prefix('v').unwrap_or(raw)
+    } else {
+        raw
+    })
+    .ok()?;
+    version.build = semver::BuildMetadata::EMPTY;
+    let version = version.to_string();
+    UpdateChannel::from_version(&version)?;
+    Some(version)
 }
 
 pub fn pick_release_version(release: &GithubApiRelease) -> Option<String> {

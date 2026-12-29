@@ -60,8 +60,8 @@ use crate::ui::sidebar_model::{
 use crate::ui::spinner::Spinner;
 use crate::ui::theme::typography;
 use crate::updater::{
-    DownloadSource, UpdateManager, UpdatePhase, UpdateReleaseInfo, UpdateSettings, UpdateSnapshot,
-    format_bytes_human,
+    DownloadSource, UpdateChannel, UpdateManager, UpdatePhase, UpdateReleaseInfo, UpdateSettings,
+    UpdateSnapshot, format_bytes_human,
 };
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -5137,13 +5137,41 @@ impl TukaApp {
         }
     }
 
-    fn sync_updater_settings(&self) {
+    fn update_channel(&self) -> UpdateChannel {
+        self.preferences
+            .update_channel
+            .unwrap_or_else(UpdateChannel::installed)
+    }
+
+    fn set_update_channel(
+        &mut self,
+        channel: UpdateChannel,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.update_channel() == channel {
+            return;
+        }
+        let previous = self.preferences.update_channel.replace(channel);
+        if !self.sync_updater_settings() {
+            self.preferences.update_channel = previous;
+            self.set_banner("正在安装更新，暂时无法切换通道", true, cx);
+            return;
+        }
+        self.update_banner_dismissed_tag = None;
+        self.update_snapshot = self.updater.snapshot();
+        self.save_window_preferences(window, false, cx);
+        cx.notify();
+    }
+
+    fn sync_updater_settings(&self) -> bool {
         self.updater.update_settings(UpdateSettings {
+            channel: self.update_channel(),
             auto_check: self.auto_check_updates,
             auto_download: self.auto_download_updates,
             download_source: self.update_download_source,
             skipped_version: self.skipped_update_version.clone(),
-        });
+        })
     }
 
     fn set_auto_check_updates(&mut self, enabled: bool, cx: &mut Context<Self>) {
@@ -19890,6 +19918,7 @@ impl TukaApp {
                 self.auto_check_updates,
                 self.auto_download_updates,
                 self.update_download_source,
+                self.update_channel(),
                 self.skipped_update_version.as_deref(),
                 self.update_quarantine_tip_expanded,
                 cx,
@@ -19901,6 +19930,7 @@ impl TukaApp {
                 |this, enabled, _, cx| this.set_auto_check_updates(enabled, cx),
                 |this, enabled, _, cx| this.set_auto_download_updates(enabled, cx),
                 |this, source, _, cx| this.set_update_download_source(source, cx),
+                |this, channel, window, cx| this.set_update_channel(channel, window, cx),
                 |this, ver, _, cx| this.set_skipped_update_version(ver, cx),
                 |this, _, cx| {
                     this.updater.clear_previous_install_error();

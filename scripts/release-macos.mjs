@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 
+import versions from "./release-version.cjs";
+
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -14,10 +16,6 @@ const DESKTOP_CARGO_TOML = path.join(REPO_ROOT, "desktop", "Cargo.toml");
 const DESKTOP_CARGO_LOCK = path.join(REPO_ROOT, "desktop", "Cargo.lock");
 const APP_DIR = path.join(REPO_ROOT, "dist", "Tuka.app");
 const RELEASE_DIR = path.join(REPO_ROOT, "dist", "release");
-
-function macosReleaseTag(version) {
-  return `v${version}+macos`;
-}
 
 let onFailCleanup = null;
 
@@ -47,9 +45,9 @@ Usage:
 
 Behavior:
   - Uses the shared SemVer in desktop/Cargo.toml, the same source as Windows and Android.
-  - Without --bump/--version, publishes v<current>+macos when that tag is absent.
+  - Without version options, publishes v<current>+macos when that tag is absent.
     Ship platforms at different times without giving them different numbers.
-  - --bump or --version updates desktop/Cargo.toml and desktop/Cargo.lock, then builds and tags.
+  - Version changes update desktop/Cargo.toml and desktop/Cargo.lock, then builds and tags.
     Release the other platforms at the current number first if that number should ship there.
   - Builds and signs Tuka.app locally via scripts/bundle-macos.sh (no GitHub Actions),
     producing dist/release/Tuka-v<version>-macos-<arch>.dmg, .zip, and SHA256SUMS.txt.
@@ -57,8 +55,10 @@ Behavior:
     The release is not marked latest, so it does not replace the Android release.
 
 Options:
+  --alpha                Start or increment Alpha (optional --bump patch|minor|major)
+  --stable               Promote the current Alpha to Stable
   --bump <type>          Bump semver before tagging (patch | minor | major)
-  --version <ver>        Explicit version to release (e.g. 0.1.0 or 0.1.1-beta.1)
+  --version <ver>        Explicit version to release (e.g. 0.1.0 or 0.1.1-alpha.1)
   --build-number <num>   Override CFBundleVersion (default: git commit count)
   --notes <text>         Optional custom Markdown release notes
   --notes-file <path>    Read optional custom Markdown release notes from file
@@ -84,11 +84,15 @@ function parseArgs(argv) {
     skipBuild: false,
     skipRelease: false,
     noPush: false,
-    dryRun: false,
+    dryRun: argv.includes("--dry-run") || process.env.npm_config_dry_run === "true",
   };
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
+    if (arg === "--alpha" || arg === "--stable") {
+      args[arg.slice(2)] = true;
+      continue;
+    }
     if (arg === "-h" || arg === "--help") {
       printHelp();
       process.exit(0);
@@ -206,38 +210,6 @@ function ensureCommand(command) {
   if (result.status !== 0) {
     fail(`Required command not found: ${command}`);
   }
-}
-
-function parseSemver(version) {
-  const match = String(version)
-    .trim()
-    .match(/^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/);
-  if (!match) return null;
-  return {
-    major: Number(match[1]),
-    minor: Number(match[2]),
-    patch: Number(match[3]),
-    prerelease: match[4] || null,
-  };
-}
-
-function bumpSemver(current, bumpType) {
-  const parsed = parseSemver(current);
-  if (!parsed) {
-    fail(`Current desktop version is not valid semver: ${current}`);
-  }
-  let { major, minor, patch } = parsed;
-  if (bumpType === "major") {
-    major += 1;
-    minor = 0;
-    patch = 0;
-  } else if (bumpType === "minor") {
-    minor += 1;
-    patch = 0;
-  } else {
-    patch += 1;
-  }
-  return `${major}.${minor}.${patch}`;
 }
 
 function readDesktopCargoVersion(cargoTomlText) {
@@ -386,20 +358,9 @@ function tagExistsLocally(tagName) {
   return res.status === 0;
 }
 
-function previousMacosTag(tagName) {
-  const result = run(
-    "git",
-    ["tag", "--list", "v*+macos", "macos-v*", "--sort=-version:refname"],
-    {
-      capture: true,
-    },
-  );
-  return (
-    (result.stdout || "")
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .find((line) => line && line !== tagName) || ""
-  );
+function previousMacosTag(version) {
+  const tags = run("git", ["tag", "--list"], { capture: true }).stdout;
+  return versions.previousTag(tags, "macos", version);
 }
 
 function sha256File(filePath) {
@@ -440,11 +401,10 @@ function buildBundle({ version, buildNumber, dmgPath, zipPath }) {
   }
 
   const plistPath = path.join(APP_DIR, "Contents", "Info.plist");
-  if (fs.existsSync(plistPath)) {
-    const plistText = fs.readFileSync(plistPath, "utf8");
-    if (!plistText.includes(`<string>${version}</string>`)) {
-      fail(`Info.plist in ${APP_DIR} does not contain expected version ${version}`);
-    }
+  const plistText = fs.readFileSync(plistPath, "utf8");
+  const shortVersion = plistText.match(/<key>CFBundleShortVersionString<\/key>\s*<string>([^<]+)<\/string>/)?.[1];
+  if (shortVersion !== version.split("-")[0]) {
+    fail(`Unexpected CFBundleShortVersionString in ${APP_DIR}: ${shortVersion}`);
   }
 }
 
@@ -532,16 +492,16 @@ function buildReleaseNotes({
 
 function main() {
   const args = parseArgs(process.argv.slice(2));
-  if (process.platform !== "darwin") {
+  if (!args.dryRun && process.platform !== "darwin") {
     fail("macOS releases are built and published locally on macOS, not via GitHub Actions.");
   }
 
   ensureCommand("git");
   ensureCommand("bash");
-  if (!args.skipRelease && !args.noPush) {
+  if (!args.dryRun && !args.skipRelease && !args.noPush) {
     ensureCommand("gh");
   }
-  ensureCleanGit(args.allowDirty);
+  if (!args.dryRun) ensureCleanGit(args.allowDirty);
 
   let customNotes = args.notes || "";
   if (args.notesFile) {
@@ -553,23 +513,14 @@ function main() {
 
   const cargoTomlText = fs.readFileSync(DESKTOP_CARGO_TOML, "utf8");
   const currentVersion = readDesktopCargoVersion(cargoTomlText);
-  if (!parseSemver(currentVersion)) {
-    fail(`Invalid current version in desktop/Cargo.toml: ${currentVersion}`);
+  let plan;
+  try {
+    plan = versions.releasePlan(currentVersion, args, "macos");
+  } catch (error) {
+    fail(error.message);
   }
-
-  let nextVersion;
-  if (args.version) {
-    if (!parseSemver(args.version)) {
-      fail(`Invalid --version value: ${args.version}`);
-    }
-    nextVersion = args.version;
-  } else if (args.bump) {
-    nextVersion = bumpSemver(currentVersion, args.bump);
-  } else {
-    nextVersion = currentVersion;
-  }
-
-  const tagName = macosReleaseTag(nextVersion);
+  const { nextVersion, tagName, flags } = plan;
+  log(`GitHub flags: ${flags.join(" ")}`);
   const { arch, label: archLabel } = macosArch();
   const versionChanged = nextVersion !== currentVersion;
   const buildNumber = args.buildNumber || defaultBuildNumber(versionChanged);
@@ -577,7 +528,7 @@ function main() {
   const zipName = `Tuka-v${nextVersion}-macos-${arch}.zip`;
   const dmgPath = path.join(RELEASE_DIR, dmgName);
   const zipPath = path.join(RELEASE_DIR, zipName);
-  const signingMode = detectSigningMode();
+  const signingMode = args.dryRun ? "not checked" : detectSigningMode();
   const publish = !args.skipRelease && !args.noPush;
 
   log(`Current desktop version: ${currentVersion}`);
@@ -675,7 +626,7 @@ function main() {
     log("Skipped pushing and publishing (--no-push).");
     log(`  git push ${args.remote} HEAD && git push ${args.remote} ${tagName}`);
     log(
-      `  gh release create ${tagName} ${dmgPath} ${zipPath} ${checksums.sumsPath} --title "Tuka macOS v${nextVersion}" --latest=false`,
+      `  gh release create ${tagName} ${dmgPath} ${zipPath} ${checksums.sumsPath} --title "Tuka macOS v${nextVersion}" ${flags.join(" ")}`,
     );
     return;
   }
@@ -691,7 +642,7 @@ function main() {
     return;
   }
 
-  const previousTag = previousMacosTag(tagName);
+  const previousTag = previousMacosTag(nextVersion);
   const notesPath = buildReleaseNotes({
     version: nextVersion,
     arch,
@@ -706,41 +657,20 @@ function main() {
   });
 
   try {
-    const existsRes = run("gh", ["release", "view", tagName], {
-      capture: true,
-      allowFailure: true,
-    });
-    if (existsRes.status === 0) {
-      log(`Release ${tagName} already exists; uploading assets with --clobber and updating notes...`);
-      run("gh", ["release", "upload", tagName, dmgPath, zipPath, checksums.sumsPath, "--clobber"]);
-      run("gh", [
-        "release",
-        "edit",
-        tagName,
-        "--title",
-        `Tuka macOS v${nextVersion}`,
-        "--notes-file",
-        notesPath,
-      ]);
-    } else {
-      const ghArgs = [
-        "release",
-        "create",
-        tagName,
-        dmgPath,
-        zipPath,
-        checksums.sumsPath,
-        "--title",
-        `Tuka macOS v${nextVersion}`,
-        "--notes-file",
-        notesPath,
-        "--latest=false",
-      ];
-      if (parseSemver(nextVersion)?.prerelease) {
-        ghArgs.push("--prerelease");
-      }
-      run("gh", ghArgs);
-    }
+    const ghArgs = [
+      "release",
+      "create",
+      tagName,
+      dmgPath,
+      zipPath,
+      checksums.sumsPath,
+      "--title",
+      `Tuka macOS v${nextVersion}`,
+      "--notes-file",
+      notesPath,
+      ...flags,
+    ];
+    run("gh", ghArgs);
   } finally {
     fs.rmSync(notesPath, { force: true });
   }
