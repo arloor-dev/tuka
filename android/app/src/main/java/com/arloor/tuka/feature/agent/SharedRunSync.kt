@@ -135,7 +135,8 @@ internal suspend fun followSharedRun(
                         failures = 0
                     }
                     is RunStreamEvent.Cursor -> {
-                        if (!announced || frame.nextCursor != cursor) return@coroutineScope reset("sse_cursor")
+                        // The Go daemon can repeat the current cursor before session while admitting a run.
+                        if (frame.nextCursor != cursor) return@coroutineScope reset("sse_cursor")
                     }
                     is RunStreamEvent.Done -> return@coroutineScope RunSyncExit()
                     is RunStreamEvent.Error -> return@coroutineScope RunSyncExit(failureCode = frame.page.code)

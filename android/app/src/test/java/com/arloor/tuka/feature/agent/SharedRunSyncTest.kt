@@ -51,6 +51,16 @@ class SharedRunSyncTest {
         onInput = { inputs += it }, onPage = {}, log = { logs += it },
     )
 
+    @Test fun admittingCursorDoesNotResetTheStreamOrAuthorizeEvents() = runTest {
+        val heartbeat = RunStreamEvent.Cursor(0, 8)
+        val exit = follow { flowOf(heartbeat, heartbeat, session, delta("甲"), done) }
+        assertEquals(RunSyncExit(), exit)
+        assertEquals("甲", events.single().text)
+        assertTrue(follow { flowOf(heartbeat, delta("stale")) }.reset)
+        assertTrue(follow { flowOf(RunStreamEvent.Cursor(1, 8), session) }.reset)
+        assertEquals("甲", events.single().text)
+    }
+
     @Test fun disconnectBeforeCursorFlushesPendingTextAndResumesWithoutReplayingInput() = runTest {
         val exit = follow { cursor ->
             if (cursor == 0L) flow {
