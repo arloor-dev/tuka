@@ -55,7 +55,7 @@ impl Queue {
         Ok(result)
     }
     pub fn lookup(&self, op: &str) -> Result<Option<Receipt>> {
-        let conn = self.store.conn.lock().map_err(|_| Error::Storage)?;
+        let conn = self.store.reader()?;
         Ok(self.find(&conn, op)?.map(|(_, r)| r))
     }
     pub(super) fn record(

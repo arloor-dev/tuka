@@ -3,7 +3,7 @@ use crate::contract::{extension, observe};
 use crate::{
     CancellationToken, Change, Cursor, Error, Finish, Generation, Hook, Model, Outcome, Pending,
     Policy, Prefix, Preview, Purpose, Recovery, Registry, ReplyKind, Report, Request, Result,
-    RunContext, Session, Signal, Stop, Tail, Usage,
+    RunContext, Session, Signal, Stop, Tail, ToolContext, Usage,
     message::{Call, Content, Message, MessageId, Output, Role, RunId},
 };
 use futures_util::{FutureExt, StreamExt, stream};
@@ -42,7 +42,7 @@ impl Config {
             max_calls: 0,
             retries: 2,
             rate_limit_retries: 5,
-            parallelism: 4,
+            parallelism: 8,
             foreground: None,
             continuation_prompt: None,
         }
@@ -796,24 +796,35 @@ impl Agent {
                 }
                 Action::Dispatch { indices } => {
                     // Engine grants a wave only after the model record committed.
-                    // Buffered preserves declaration order, even for concurrent readers.
+                    // Refill on *any* completion. Only the committed receipts need
+                    // declaration order; ToolFinished stays observable immediately.
                     let anchor = &session.last().ok_or(Error::Conflict)?.id;
+                    let interrupted = std::sync::atomic::AtomicBool::new(false);
                     let jobs = indices
                         .into_iter()
                         .map(|i| {
-                            self.registry.execute(
-                                ctx,
-                                anchor,
-                                &user_id,
-                                &calls[i],
-                                policy,
-                                &self.hooks,
-                            )
+                            self.registry
+                                .execute(
+                                    ToolContext {
+                                        run: ctx,
+                                        anchor,
+                                        input: &user_id,
+                                        call: &calls[i],
+                                    },
+                                    policy,
+                                    &self.hooks,
+                                    &interrupted,
+                                )
+                                .map(move |result| (i, result))
                         })
                         .collect::<Vec<_>>();
-                    let mut wave = stream::iter(jobs).buffered(self.config.parallelism);
-                    let mut receipts = vec![];
-                    while let Some((output, outcome, files)) = wave.next().await {
+                    let mut wave = stream::iter(jobs)
+                        .buffer_unordered(self.config.parallelism)
+                        .collect::<Vec<_>>()
+                        .await;
+                    wave.sort_unstable_by_key(|(index, _)| *index);
+                    let mut receipts = Vec::with_capacity(wave.len());
+                    for (_, (output, outcome, files)) in wave {
                         if outcome == Outcome::Question && question.is_none() {
                             let id = MessageId(Uuid::new_v4().to_string());
                             if calls.len() > 1 {

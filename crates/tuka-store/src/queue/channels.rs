@@ -18,11 +18,11 @@ fn stamp() -> String {
 }
 impl Queue {
     pub fn weixin(&self) -> Result<Option<Weixin>> {
-        let db = self.store.conn.lock().map_err(|_| Error::Storage)?;
+        let db = self.store.reader()?;
         db.query_row("SELECT account_id,ilink_user_id,bot_token,base_url,cdn_base_url,sync_buf,paused_until,bound_at FROM tuka_weixin_accounts WHERE owner_user_id=? ORDER BY updated_at DESC LIMIT 1",[&self.user],|r|Ok(Weixin{id:r.get(0)?,peer:r.get(1)?,token:r.get(2)?,base:r.get(3)?,cdn:r.get(4)?,cursor:r.get(5)?,paused_until:r.get(6)?,bound_at:r.get(7)?})).optional().map_err(database)
     }
     pub fn weixin_tokens(&self) -> Result<Vec<String>> {
-        let db = self.store.conn.lock().map_err(|_| Error::Storage)?;
+        let db = self.store.reader()?;
         let mut q=db.prepare("SELECT bot_token FROM tuka_weixin_accounts WHERE trim(bot_token)<>'' ORDER BY updated_at DESC LIMIT 10").map_err(database)?;
         q.query_map([], |r| r.get(0))
             .map_err(database)?
@@ -81,7 +81,7 @@ impl Queue {
         })
     }
     pub fn weixin_context(&self, acct: &Weixin, peer: &str) -> Result<Option<String>> {
-        let db = self.store.conn.lock().map_err(|_| Error::Storage)?;
+        let db = self.store.reader()?;
         db.query_row("SELECT context_token FROM tuka_weixin_context_tokens c JOIN tuka_weixin_accounts a USING(account_id) WHERE c.account_id=? AND peer_user_id=? AND owner_user_id=? AND bot_token=?",params![acct.id,peer,self.user,acct.token],|r|r.get(0)).optional().map_err(database)
     }
 }
@@ -119,7 +119,7 @@ impl Queue {
         .map_err(database)
     }
     pub fn selected_channel(&self, platform: Platform, key: &str) -> Result<Option<String>> {
-        let db = self.store.conn.lock().map_err(|_| Error::Storage)?;
+        let db = self.store.reader()?;
         self.selection(&db, platform, key)
     }
     fn set_selection(
@@ -149,7 +149,7 @@ impl Queue {
 }
 impl Queue {
     pub fn feishu_user(&self, open: &str) -> Result<Option<String>> {
-        let db = self.store.conn.lock().map_err(|_| Error::Storage)?;
+        let db = self.store.reader()?;
         db.query_row(
             "SELECT user_id FROM tuka_feishu_bindings WHERE open_id=?",
             [open],
@@ -159,7 +159,7 @@ impl Queue {
         .map_err(database)
     }
     pub fn feishu_recipient(&self) -> Result<Option<String>> {
-        let db = self.store.conn.lock().map_err(|_| Error::Storage)?;
+        let db = self.store.reader()?;
         db.query_row(
             "SELECT open_id FROM tuka_feishu_bindings WHERE user_id=?",
             [&self.user],
@@ -169,7 +169,7 @@ impl Queue {
         .map_err(database)
     }
     pub fn feishu_status(&self) -> Result<Value> {
-        let db = self.store.conn.lock().map_err(|_| Error::Storage)?;
+        let db = self.store.reader()?;
         let binding: Option<(String, String)> = db
             .query_row(
                 "SELECT open_id,bound_at FROM tuka_feishu_bindings WHERE user_id=?",
@@ -339,7 +339,7 @@ impl Lane {
 impl Queue {
     pub fn channel_seen(&self, route: &Route) -> Result<bool> {
         let (ns, op) = route.receipt()?;
-        let db = self.store.conn.lock().map_err(|_| Error::Storage)?;
+        let db = self.store.reader()?;
         db.query_row("SELECT EXISTS(SELECT 1 FROM tuka_run_operations WHERE app=? AND user=? AND namespace=? AND op=?)",params![self.app,self.user,ns,op],|r|r.get(0)).map_err(database)
     }
     pub fn take_channel_command(&self, route: &Route) -> Result<bool> {
@@ -437,7 +437,7 @@ impl Queue {
     /// Distinct from the current transport. Pre-channel Rust schedule sessions
     /// already have a frozen full prefix and intentionally lack this row.
     pub fn channel_session(&self, sid: &str) -> Result<bool> {
-        let db = self.store.conn.lock().map_err(|_| Error::Storage)?;
+        let db = self.store.reader()?;
         let Some(id) = scope_id(&db, &self.scope(sid))? else {
             return Ok(false);
         };
@@ -492,7 +492,7 @@ impl Queue {
         cursor: Option<(i64, &str)>,
         newer: bool,
     ) -> Result<(Vec<ChannelItem>, bool)> {
-        let db = self.store.conn.lock().map_err(|_| Error::Storage)?;
+        let db = self.store.reader()?;
         let (cmp, dir) = if newer { (">", "ASC") } else { ("<", "DESC") };
         let mut query=db.prepare(&format!("SELECT s.session,n.title,c.source,n.activity FROM scopes s
           JOIN navigation n ON n.scope=s.id JOIN session_sources c ON c.scope=s.id

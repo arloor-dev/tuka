@@ -57,9 +57,7 @@ impl Store {
     /// Shared with previous releases. Keys and values in this table are
     /// never a source of endpoint or API-key authority.
     pub fn app_setting(&self, name: &str) -> Result<Option<String>> {
-        self.conn
-            .lock()
-            .map_err(|_| Error::Storage)?
+        self.reader()?
             .query_row(
                 "SELECT value FROM tuka_app_settings WHERE key=?",
                 [name],
@@ -356,6 +354,7 @@ impl Store {
         Ok(Self {
             files: Some(files),
             logs: logs::TaskLogs::open(profile).ok().map(std::sync::Arc::new),
+            readers: Some(super::readers::Readers::open(&conn, c.key.as_ref())?),
             conn: Mutex::new(conn),
             _locks: guard
                 .dev_writer

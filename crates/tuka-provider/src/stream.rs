@@ -169,6 +169,51 @@ mod tests {
     };
 
     #[test]
+    fn parallel_calls_follow_the_wire_profile() {
+        use Profile::*;
+        for profile in [
+            Chat, Responses, Oauth, Compatible, OpenCode, Deepseek, Grok, Developer, Vertex,
+        ] {
+            let provider = Provider::new(
+                Config::new(profile, "http://127.0.0.1:1", "fixture", "model"),
+                Arc::new(Token(String::new())),
+            )
+            .unwrap();
+            let mut prefix = Prefix::default();
+            for enabled in [false, true] {
+                if enabled {
+                    prefix.tools.push(tuka_runtime::Definition {
+                        name: "lookup".into(),
+                        description: "fixture".into(),
+                        parameters: json!({"type":"object","properties":{}}),
+                        strict: false,
+                    });
+                }
+                let wire = provider
+                    .encode(&Request {
+                        route: provider.route(),
+                        prefix: &prefix,
+                        cache_key: "cache",
+                        history: vec![tuka_runtime::user_message("test")],
+                        tail: Default::default(),
+                        purpose: Purpose::Generate,
+                        max_output_tokens: None,
+                    })
+                    .unwrap();
+                let explicit = enabled && !matches!(profile, Compatible | Developer | Vertex);
+                assert_eq!(
+                    wire.get("parallel_tool_calls"),
+                    explicit.then_some(&Value::Bool(true)),
+                    "{profile:?}"
+                );
+                if enabled {
+                    assert!(wire["tools"].as_array().is_some_and(|v| !v.is_empty()));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn signed_and_stateless_replay_stays_with_the_connection() {
         for profile in [
             Profile::Developer,

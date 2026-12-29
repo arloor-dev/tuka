@@ -202,7 +202,7 @@ impl Queue {
 // revision numbers on a normal sweep, never load every transcript or profile.
 impl Queue {
     pub fn document_revisions(&self, name: &str) -> Result<Vec<(Scope, u64)>> {
-        let conn = self.store.conn.lock().map_err(|_| Error::Storage)?;
+        let conn = self.store.reader()?;
         let mut stmt = conn
             .prepare(
                 "SELECT s.session,d.revision FROM scopes s JOIN documents d ON d.scope=s.id
@@ -224,7 +224,7 @@ impl Queue {
         if self.store.files.is_none() {
             return Ok(vec![]);
         }
-        let db = self.store.conn.lock().map_err(|_| Error::Storage)?;
+        let db = self.store.reader()?;
         let mut s=db.prepare("SELECT DISTINCT p.session FROM scopes p JOIN lanes l ON l.scope=p.id
             WHERE p.app=?1 AND p.user=?2 AND p.agent=?3 AND
             (p.id IN(SELECT parent FROM tuka_children UNION SELECT scope FROM tuka_task_links)

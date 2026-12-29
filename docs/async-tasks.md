@@ -19,7 +19,7 @@
 - **`shell`**：附带当前 `stdout_bytes` / `stderr_bytes`、已产生的尾部输出 `stdout_tail` / `stderr_tail`（每流最多约 1 KiB），以及成功创建的日志路径 `stdout_path` / `stderr_path`（位于 `<dataDir>/task-logs/<sessionID>/`，可用 `Read` 或 `shell` 读取）。
 - **`browser_agent` / `computer_agent`**：附带当前 `step`、`action` 与 `screenshot_count`。
 
-后台 Shell 登记时仍校验权限、命令与工作目录。`queued` 表示已登记，执行器开始处理后进入 `running`。同一工作区的前后台 Shell、文件写入与子任务不再相互排队。同一会话最多同时有 8 个活跃任务；并行修改同一文件时，调用方应协调写入顺序。设备控制仍受各自的控制租约约束，已完成任务的输出按用户共享 [32 MiB 淘汰预算](../crates/tuka-agent/src/tasks/retention.rs)。
+后台 Shell 登记时仍校验权限、命令与工作目录。`queued` 表示已登记，执行器开始处理后进入 `running`。同一工作区的前后台 Shell、文件写入与子任务不再相互排队。同一会话最多同时有 16 个活跃任务，同一运行累计可登记 32 个任务。`await_task` 一次最多等待 8 个 ID，不是任务并发上限。跨代理或通过 Shell 修改同一文件时，调用方应协调写入顺序。设备控制仍受各自的控制租约约束，已完成任务的输出按用户共享 [32 MiB 淘汰预算](../crates/tuka-agent/src/tasks/retention.rs)。
 
 同步和后台执行期间，浏览器和电脑子 Agent 均持续写自身会话和运行日志，并通过按用户隔离的 SSE（`PublishForUser`）向原调用子代理卡片推送实时进度、截图、累计用量与压缩事件，并在终态时通过 `subagent_task_updated` 及会话回放投影（不改写模型历史）把最终结果原位回填到原子代理卡片。主回合接管实时引导时，子 Agent 不自行消费引导；后台任务不读取主会话的新引导。
 

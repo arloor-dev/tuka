@@ -107,7 +107,7 @@ impl Disk {
         Ok(stored)
     }
     pub(super) fn stat(&self, store: &Store, id: &str) -> Result<Option<Object>> {
-        let conn = store.conn.lock().map_err(|_| Error::Storage)?;
+        let conn = store.reader()?;
         let obj=conn.query_row("SELECT mime_type,size_bytes,width,height,original_name,created_at FROM tuka_media_objects WHERE sha256=?",[id],|r|Ok(Object{
             id:id.into(),uri:format!("tuka-media://{id}"),url:format!("/api/chat/media/{id}"),mime:r.get(0)?,size:r.get(1)?,width:r.get(2)?,height:r.get(3)?,name:r.get(4)?,created_at:r.get(5)?
         })).optional().map_err(database)?;

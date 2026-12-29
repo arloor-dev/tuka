@@ -165,12 +165,7 @@ impl CodingTools {
             ("Grep", Access::Read),
             ("Glob", Access::Read),
         ] {
-            registry.register(
-                declaration(name)?,
-                access,
-                access == Access::Read,
-                files.clone(),
-            )?;
+            registry.register(declaration(name)?, access, true, files.clone())?;
         }
         if codex {
             registry.register(declaration("apply_patch")?, Access::Write, false, files)?;
@@ -178,7 +173,7 @@ impl CodingTools {
         registry.register(
             declaration("shell")?,
             Access::Command,
-            false,
+            true,
             Arc::new(shell::Shell::new(
                 workspace.clone(),
                 self.commands,

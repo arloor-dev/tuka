@@ -50,7 +50,7 @@ impl Store {
         id: &str,
         revision: i64,
     ) -> Result<Option<String>> {
-        self.conn.lock().map_err(|_|Error::Storage)?.query_row(
+        self.reader()?.query_row(
             "SELECT metadata FROM tuka_artifact_versions
              WHERE app_name=?1 AND user_id=?2 AND session_id=?3 AND file_name=?4 AND version=?5 AND status='stored'",
             params![scope.app,scope.user,scope.session,format!("tuka-plan-{id}.md"),revision],|r|r.get(0)).optional().map_err(database)
@@ -67,7 +67,7 @@ impl Store {
         if self.files.is_none() {
             return Ok(None);
         }
-        let conn = self.conn.lock().map_err(|_| Error::Storage)?;
+        let conn = self.reader()?;
         let row = conn
             .query_row(
                 "SELECT CAST(actions AS TEXT),timestamp FROM events

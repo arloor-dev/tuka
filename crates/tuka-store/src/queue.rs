@@ -767,7 +767,7 @@ impl Queue {
     /// Allocation precedes committing the first event. Only the public
     /// session (or a materialized standalone journal) is navigable.
     pub fn session_ready(&self, sid: &str) -> Result<bool> {
-        let db = self.store.conn.lock().map_err(|_| Error::Storage)?;
+        let db = self.store.reader()?;
         if self.store.files.is_some() {
             return db
                 .query_row(
@@ -782,7 +782,7 @@ impl Queue {
     /// Only report the paused head of an uncreated session. The recovery
     /// picker never receives attachment references, queued tails or channel bodies.
     pub fn uncreated(&self) -> Result<Vec<Lane>> {
-        let db = self.store.conn.lock().map_err(|_| Error::Storage)?;
+        let db = self.store.reader()?;
         let mut stmt=db.prepare("SELECT s.id FROM lanes l JOIN scopes s ON s.id=l.scope
             WHERE s.app=? AND s.user=? AND s.agent=? AND l.pending>0 AND s.revision=0 AND s.updated_ms=0
             AND NOT EXISTS(SELECT 1 FROM side_chats WHERE scope=s.id) ORDER BY l.updated_ms,s.session").map_err(database)?;
@@ -825,7 +825,7 @@ impl Queue {
         Ok(out)
     }
     pub fn lane(&self, sid: &str) -> Result<Lane> {
-        let conn = self.store.conn.lock().map_err(|_| Error::Storage)?;
+        let conn = self.store.reader()?;
         let id = scope_id(&conn, &self.scope(sid))?.ok_or(Error::Input)?;
         let mut lane = load(&conn, id)?.unwrap_or_else(|| Lane::empty(sid.into()));
         if lane.session != sid {

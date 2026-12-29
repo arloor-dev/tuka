@@ -635,7 +635,7 @@ pub struct Context {
 }
 impl crate::Store {
     pub fn archive_context(&self, scope: &Scope) -> Result<Context> {
-        let conn = self.conn.lock().map_err(|_| Error::Storage)?;
+        let conn = self.reader()?;
         let id = crate::scope_id(&conn, scope)?.ok_or(Error::Input)?;
         let has = |table: &str| {
             conn.query_row(

@@ -169,7 +169,7 @@ impl Store {
     pub fn image_dimensions(&self, urls: &[String]) -> Result<serde_json::Value> {
         let mut map = serde_json::Map::new();
         if self.files.is_some() && !urls.is_empty() {
-            let conn = self.conn.lock().map_err(|_| Error::Storage)?;
+            let conn = self.reader()?;
             let mut stmt=conn.prepare_cached("SELECT width,height FROM tuka_remote_image_cache WHERE url_hash=? AND url=? AND width>0 AND height>0").map_err(database)?;
             for url in urls.iter().take(256) {
                 if let Some((width, height)) = stmt

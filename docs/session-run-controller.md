@@ -142,7 +142,7 @@ python3 scripts/test-session-runs.py --serial emulator-5576 --ux
 | 重启后第二个问题已关，原请求仍在等待 | `cancelling_second_question_after_reopen_closes_the_original_submission`、`cancelling_a_parked_question_settles_both_receipts_despite_concurrent_queue_changes` | 按原 run 结清提交和取消回执 |
 | 并行工具结果不明，另一端一直显示正在停止或待回复 | `stopping_an_uncertain_tool_requires_review_even_after_recovery` 和 `interrupted_batch_retracts_only_an_outstanding_question_once` | 关闭已失效的问题，停止回执转为需核对，重启不重放工具 |
 | 断线后重复输入、漏正文或问题卡片未更新 | Desktop 的 `truncated_frame_reconnects_at_last_decoded_event`、`repeated_disconnects_poll_only_the_undelivered_suffix` 和 Android 的 `SharedRunSyncTest`、`AgentStreamDeliveryTest` | 识别握手和游标缺口，轮询补回缺失事件，输入只确认一次，慢速消费保留结束通知 |
-| 长命令阻塞其他会话 | `concurrent_shells_and_writes_do_not_wait_for_other_sessions` | 同轮两个后台任务与前台命令并行，另一会话能在长命令结束前执行 Shell 和文件写入 |
+| 长命令阻塞其他会话 | `concurrent_shells_and_writes_do_not_wait_for_other_sessions` | 同批前后台 Shell 和文件操作重叠执行，同文件写、读、编辑、追加保序，另一会话也能在长命令结束前执行 Shell 和文件写入 |
 | 刚收到结束事件，立即压缩或回滚却提示会话忙 | `controls_wait_for_terminal_notices_but_never_queue_behind_active_work` 和 `citations_and_failed_turn_manual_compaction` | 等上一轮发完结束通知即可操作，真正运行中仍立即拒绝冲突请求 |
 | 其他会话占满执行名额时，移除消息或停止压缩后仍卡住 | `saturated_workers_allow_removal_and_cancellation_before_compaction` | 排队时仍响应移除和暂停，已受理的操作可在获得名额前结清取消回执，不写入新历史 |
 | 订阅前已失败或重启后看不到失败原因 | `quota_explanation_survives_restart_without_retaining_the_upstream_body`、`quick_failure_preserves_the_operation_error_before_streaming` | 回执和快照保留可读原因，不持久化上游原始错误正文 |

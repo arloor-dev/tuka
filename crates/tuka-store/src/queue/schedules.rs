@@ -224,7 +224,7 @@ impl Queue {
         Ok(())
     }
     pub fn schedules(&self) -> Result<Vec<Task>> {
-        let conn = self.store.conn.lock().map_err(|_| Error::Storage)?;
+        let conn = self.store.reader()?;
         let mut q = conn
             .prepare(&format!("{SELECT} ORDER BY created_at DESC,id DESC"))
             .map_err(database)?;
@@ -239,7 +239,7 @@ impl Queue {
         Ok(list)
     }
     pub fn schedule(&self, id: i64) -> Result<Task> {
-        let conn = self.store.conn.lock().map_err(|_| Error::Storage)?;
+        let conn = self.store.reader()?;
         let mut t = task(&conn, &self.user, id)?;
         self.occurrences(&conn, &mut t)?;
         Ok(t)
@@ -325,7 +325,7 @@ impl Queue {
         })
     }
     pub fn scheduled(&self, sid: &str) -> Result<Option<(String, i64)>> {
-        let conn = self.store.conn.lock().map_err(|_| Error::Storage)?;
+        let conn = self.store.reader()?;
         conn.query_row("SELECT occurrence,task FROM tuka_schedule_occurrences WHERE owner=? AND sid=? ORDER BY rowid DESC LIMIT 1",params![self.user,sid],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(database)
     }
 }

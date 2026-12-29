@@ -984,6 +984,7 @@ async fn authorized_background_shell_has_durable_logs() {
 async fn concurrent_shells_and_writes_do_not_wait_for_other_sessions() {
     const HOLD: &str = "printf 'ready\\n'; sleep 20";
     const FOREGROUND: &str = "printf ready > foreground; sleep 20";
+    const SIBLING: &str = "printf started > sibling";
     const NEXT: &str = "printf next > marker";
     let app = Router::new().route("/v1/responses", post(
         |State(log): State<Requests>, Json(body): Json<Value>| async move {
@@ -994,7 +995,18 @@ async fn concurrent_shells_and_writes_do_not_wait_for_other_sessions() {
                     "arguments":json!({"command":command,"background":background}).to_string()})
             };
             let output = match log.len() {
-                1 => vec![shell("a", HOLD, true), shell("b", HOLD, true), shell("fg", FOREGROUND, false)],
+                1 => vec![
+                    shell("a", HOLD, true), shell("b", HOLD, true), shell("fg", FOREGROUND, false),
+                    shell("sibling", SIBLING, false),
+                    json!({"type":"function_call","name":"Write","call_id":"create",
+                        "arguments":json!({"path":"batch/file","content":"first"}).to_string()}),
+                    json!({"type":"function_call","name":"Read","call_id":"read",
+                        "arguments":json!({"path":"./batch/file"}).to_string()}),
+                    json!({"type":"function_call","name":"Edit","call_id":"edit",
+                        "arguments":json!({"path":"batch/file","old_string":"first","new_string":"second"}).to_string()}),
+                    json!({"type":"function_call","name":"Write","call_id":"append",
+                        "arguments":json!({"path":"batch/file","content":"!","mode":"append"}).to_string()}),
+                ],
                 2 => vec![shell("quick", NEXT, false), json!({"type":"function_call","name":"Write",
                     "call_id":"write","arguments":json!({"path":"written","content":"ok"}).to_string()})],
                 _ => vec![json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]})],
@@ -1016,6 +1028,8 @@ async fn concurrent_shells_and_writes_do_not_wait_for_other_sessions() {
             HOLD,
             "--allow-command",
             FOREGROUND,
+            "--allow-command",
+            SIBLING,
             "--allow-command",
             NEXT,
             "--allow-write",
@@ -1051,6 +1065,8 @@ async fn concurrent_shells_and_writes_do_not_wait_for_other_sessions() {
             let list = get_json(&c, tasks.clone()).await;
             let jobs = list["tasks"].as_array().unwrap();
             if project.join("foreground").exists()
+                && project.join("sibling").exists()
+                && std::fs::read_to_string(project.join("batch/file")).is_ok_and(|s| s == "second!")
                 && jobs.len() == 2
                 && jobs
                     .iter()

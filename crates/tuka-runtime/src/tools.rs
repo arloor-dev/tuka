@@ -2,11 +2,18 @@ use crate::contract::{extension, observe};
 use crate::{
     Definition, Error, Hook, Outcome, Result, RunContext, Signal, ToolContext, ToolResult,
     async_trait,
-    message::{Call, Content, Message, MessageId, Output},
+    message::{Content, Message, MessageId, Output},
 };
 use futures_util::FutureExt;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, panic::AssertUnwindSafe, sync::Arc};
+use std::{
+    collections::HashMap,
+    panic::AssertUnwindSafe,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 /// Effects are assigned by the host when registering a declaration. They
 /// cannot be requested, downgraded or inferred from a model argument.
@@ -93,6 +100,8 @@ pub struct Registry {
 }
 
 impl Registry {
+    /// Parallelism is a host scheduling decision, independent of authorization.
+    /// A parallel handler must coordinate any conflicting resources itself.
     pub fn register(
         &mut self,
         definition: Definition,
@@ -104,7 +113,6 @@ impl Registry {
             || definition.name.contains('\0')
             || !definition.parameters.is_object()
             || self.handlers.contains_key(&definition.name)
-            || (parallel && access != Access::Read)
         {
             return Err(Error::Config);
         }
@@ -146,24 +154,21 @@ impl Registry {
     }
     pub(crate) async fn execute(
         &self,
-        run: &RunContext<'_>,
-        anchor: &MessageId,
-        input: &MessageId,
-        call: &Call,
+        context: ToolContext<'_>,
         policy: &dyn Policy,
         hooks: &[Arc<dyn Hook>],
+        interrupted: &AtomicBool,
     ) -> (Output, Outcome, Vec<crate::FileChange>) {
-        let context = ToolContext {
-            run,
-            anchor,
-            input,
-            call,
-        };
+        let ToolContext { run, call, .. } = context;
         for hook in hooks {
             observe(hook.as_ref(), run, &Signal::ToolStarted(call));
         }
         let result = if run.cancel.is_cancelled() {
             ToolResult::error("cancelled before dispatch")
+        } else if interrupted.load(Ordering::Relaxed) {
+            // The harness requires a receipt for every granted slot. Drain running
+            // work but do not launch queued effects after an unknown outcome.
+            ToolResult::error("not started: earlier tool outcome unknown")
         } else if let Some(handler) = self.handlers.get(&call.name) {
             let auth = extension(|| {
                 policy
@@ -188,6 +193,9 @@ impl Registry {
         } else {
             ToolResult::error("tool unavailable")
         };
+        if result.outcome == Outcome::Interrupted {
+            interrupted.store(true, Ordering::Relaxed);
+        }
         let output = Output {
             id: call.id.clone(),
             name: call.name.clone(),

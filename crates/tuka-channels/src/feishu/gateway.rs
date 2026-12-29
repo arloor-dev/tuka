@@ -1,6 +1,6 @@
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{SinkExt, StreamExt, stream::FuturesUnordered};
 use prost::Message as _;
 use std::collections::{BTreeMap, HashMap};
 use tokio_tungstenite::{
@@ -186,9 +186,24 @@ impl Socket {
             .into_bytes();
         self.write(frame).await
     }
-    pub async fn read(&mut self, cfg: &mut Reconnect) -> Result<Event> {
+    /// One socket owner drives heartbeats, inbound frames and replies. A send
+    /// is never cancelled to service a different event. At capacity apply
+    /// backpressure to new frames only, not to heartbeats or completions.
+    pub async fn read<F>(
+        &mut self,
+        cfg: &mut Reconnect,
+        pending: &mut FuturesUnordered<F>,
+    ) -> Result<Event>
+    where
+        F: Future<Output = (Event, Result<Option<Value>>)>,
+    {
+        const IN_FLIGHT: usize = 16;
         loop {
             let packet = tokio::select! {
+                Some((event, reply)) = pending.next(), if !pending.is_empty() => {
+                    self.acknowledge(event, reply).await?;
+                    continue
+                }
                 _=tokio::time::sleep_until(self.next)=>{
                     let mut ping=Frame{service:self.service,..Default::default()};
                     ping.add("type","ping");
@@ -196,7 +211,7 @@ impl Socket {
                     self.next=tokio::time::Instant::now()+cfg.ping;
                     continue
                 }
-                msg=self.connection.next()=>msg.ok_or(Error::Transport)?.map_err(|_|Error::Transport)?,
+                msg=self.connection.next(), if pending.len() < IN_FLIGHT => msg.ok_or(Error::Transport)?.map_err(|_|Error::Transport)?,
             };
             let raw = match packet {
                 Message::Binary(bytes) => bytes,
@@ -264,4 +279,89 @@ impl Socket {
     pub async fn close(mut self) {
         let _ = self.connection.close(None).await;
     }
+}
+
+#[tokio::test]
+async fn slow_handler_does_not_block_independent_acks_or_mix_frames() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/", listener.local_addr().unwrap());
+    let release = tokio::sync::Notify::new();
+    let gateway = async {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        for seq in 1..=2 {
+            let mut frame = Frame {
+                seq,
+                method: 1,
+                payload: b"{}".to_vec(),
+                ..Default::default()
+            };
+            frame.add("type", "event");
+            ws.send(Message::Binary(frame.encode_to_vec().into()))
+                .await
+                .unwrap();
+        }
+        // Do not release #1 until the complete reply to #2 is on the wire.
+        for (seq, code) in [(2, 200), (1, 500)] {
+            let packet = ws.next().await.unwrap().unwrap().into_data();
+            let reply = Frame::decode(packet).unwrap();
+            assert_eq!(reply.seq, seq);
+            let body: Value = serde_json::from_slice(&reply.payload).unwrap();
+            assert_eq!(body["code"], code);
+            if seq == 2 {
+                assert_eq!(body["data"], STANDARD.encode("\"card\""));
+                release.notify_one();
+            }
+        }
+        ws.close(None).await.unwrap();
+    };
+    let client = async {
+        let res = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(endpoint)
+            .header("Connection", "Upgrade")
+            .header("Upgrade", "websocket")
+            .header("Sec-WebSocket-Key", generate_key())
+            .header("Sec-WebSocket-Version", "13")
+            .send()
+            .await
+            .unwrap();
+        let mut socket = Socket {
+            connection: WebSocketStream::from_raw_socket(
+                res.upgrade().await.unwrap(),
+                Role::Client,
+                None,
+            )
+            .await,
+            service: 1,
+            next: tokio::time::Instant::now() + Duration::from_secs(60),
+            partial: HashMap::new(),
+        };
+        let mut cfg = Reconnect::default();
+        let mut pending = FuturesUnordered::new();
+        let release = &release;
+        for _ in 0..2 {
+            let event = socket.read(&mut cfg, &mut pending).await.unwrap();
+            pending.push(async move {
+                if event.frame.seq == 1 {
+                    release.notified().await;
+                    (event, Err(Error::Protocol))
+                } else {
+                    (event, Ok(Some(json!("card"))))
+                }
+            });
+        }
+        assert!(matches!(
+            socket.read(&mut cfg, &mut pending).await,
+            Err(Error::Transport)
+        ));
+        assert!(pending.is_empty());
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(gateway, client)
+    })
+    .await
+    .unwrap();
 }

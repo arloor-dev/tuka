@@ -91,7 +91,7 @@ impl Store {
                 return Ok(metadata);
             }
         }
-        let conn = self.conn.lock().map_err(|_| Error::Storage)?;
+        let conn = self.reader()?;
         let raw: Vec<u8> = conn
             .query_row(
                 "SELECT metadata FROM media WHERE app=? AND user=? AND id=?",
@@ -122,9 +122,7 @@ impl Store {
             }
         }
         let data: Vec<u8> = self
-            .conn
-            .lock()
-            .map_err(|_| Error::Storage)?
+            .reader()?
             .query_row(
                 "SELECT content FROM media WHERE app=? AND user=? AND id=? AND length(content)=?",
                 params![app, user, info.id, info.size],

@@ -309,13 +309,13 @@ impl State {
         task: &Work,
     ) -> Result<Value> {
         if self.jobs.len() >= 512
-            || self.jobs.values().filter(|j| j.active()).count() >= 8
+            || self.jobs.values().filter(|j| j.active()).count() >= 16
             || self
                 .jobs
                 .values()
                 .filter(|j| j.creator.run == creator.run)
                 .count()
-                >= 16
+                >= 32
         {
             return Err(tuka_harness::Error::Overloaded.into());
         }
@@ -700,4 +700,52 @@ impl State {
         self.commands.retain(|run, _| runs.contains(run));
         Ok(())
     }
+}
+
+#[test]
+fn detached_coding_budget_survives_restore_and_counts_completed_jobs() {
+    let scope = Scope {
+        app: "app".into(),
+        user: "local".into(),
+        agent: "main".into(),
+        session: "parent".into(),
+    };
+    let mut state = State::new(scope.clone());
+    let task = Work::Coding(Task {
+        task: "independent".into(),
+        scope_paths: vec![],
+        verify_commands: vec![],
+        plan: None,
+    });
+    let reserve = |state: &mut State, n: usize| {
+        let caller = Caller {
+            run: "run".into(),
+            anchor: "anchor".into(),
+            call: CallId(format!("call-{n}")),
+        };
+        let id = TaskId(format!("child-{n}"));
+        state.reserve(id.clone(), caller, true, 4, &task)?;
+        state.begin(&id)?;
+        Ok::<_, Error>(id)
+    };
+    for offset in [0, 16] {
+        let ids: Vec<_> = (offset..offset + 16)
+            .map(|n| reserve(&mut state, n).unwrap())
+            .collect();
+        state = State::restore(&scope, &serde_json::to_vec(&state).unwrap()).unwrap();
+        assert_eq!(state.jobs.values().filter(|j| j.active()).count(), 16);
+        assert_eq!(
+            reserve(&mut state, 32),
+            Err(Error::Engine(tuka_harness::Error::Overloaded))
+        );
+        for id in ids {
+            state
+                .finish(&id, Err(Error::Cancelled), Usage::default())
+                .unwrap();
+        }
+    }
+    assert_eq!(
+        reserve(&mut state, 32),
+        Err(Error::Engine(tuka_harness::Error::Overloaded))
+    );
 }

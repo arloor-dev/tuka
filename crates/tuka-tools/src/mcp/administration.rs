@@ -442,7 +442,6 @@ impl Administration {
             _=server.retired.cancelled()=>return Err(Error::Conflict),
             r=async{
                 let _permit=manager.discovery.acquire().await.map_err(|_|Error::Storage)?;
-                let _guard=server.serial.lock().await;
                 let _capacity=manager.reserve()?;
                 tokio::time::timeout(server.start,async{
                     let mut connection=Connection::open(&server.target).await?;

@@ -137,7 +137,7 @@ impl Queue {
     /// The detail view and sidebar share one activity/read cursor, including
     /// empty histories after rollback and branches with an inherited prefix.
     pub fn listing(&self, sid: &str) -> Result<Listing> {
-        let db = self.store.conn.lock().map_err(|_| Error::Storage)?;
+        let db = self.store.reader()?;
         db.query_row(
             &format!("{LISTING} AND s.session=?4"),
             params![self.app, self.user, self.agent, sid],
@@ -152,7 +152,7 @@ impl Queue {
         self.list_filtered(q, Some(source))
     }
     fn list_filtered(&self, q: Query, source: Option<&str>) -> Result<Vec<Listing>> {
-        let db = self.store.conn.lock().map_err(|_| Error::Storage)?;
+        let db = self.store.reader()?;
         if !q.legacy && (!(1..=100).contains(&q.limit) || q.title.chars().count() > 100) {
             return Err(Error::Input);
         }
@@ -226,14 +226,14 @@ impl Queue {
                 choice.model.clone_from(model)
             }
             if choice.model.is_empty() && self.store.files.is_some() {
-                let conn = self.store.conn.lock().map_err(|_| Error::Storage)?;
+                let conn = self.store.reader()?;
                 choice.model=conn.query_row("SELECT IFNULL(json_extract(CAST(state AS TEXT),'$.lastChatModel'),'') FROM sessions WHERE app_name=? AND user_id=? AND id=?",params![self.app,self.user,sid], |r|r.get(0)).optional().map_err(database)?.unwrap_or_default()
             }
         }
         Ok(choice)
     }
     fn model_choice(&self, sid: &str, proposed: bool) -> Result<SessionModel> {
-        let conn = self.store.conn.lock().map_err(|_| Error::Storage)?;
+        let conn = self.store.reader()?;
         let id = scope_id(&conn, &self.scope(sid))?.ok_or(Error::Input)?;
         let mut selected=conn.query_row(
             "SELECT IFNULL(m.connection,''),COALESCE(t.model,c.model,''),COALESCE(t.thinking,c.thinking,'') FROM scopes s
@@ -269,7 +269,7 @@ impl Queue {
         Ok(selected)
     }
     pub fn source(&self, sid: &str) -> Result<String> {
-        let db = self.store.conn.lock().map_err(|_| Error::Storage)?;
+        let db = self.store.reader()?;
         let Some(id) = scope_id(&db, &self.scope(sid))? else {
             return Ok(String::new());
         };
@@ -284,7 +284,7 @@ impl Queue {
             .unwrap_or_default())
     }
     pub fn title(&self, sid: &str) -> Result<String> {
-        let db = self.store.conn.lock().map_err(|_| Error::Storage)?;
+        let db = self.store.reader()?;
         let id = scope_id(&db, &self.scope(sid))?.ok_or(Error::Input)?;
         db.query_row("SELECT title FROM navigation WHERE scope=?", [id], |r| {
             r.get(0)
@@ -401,7 +401,7 @@ impl Queue {
         latest: u64,
         after: Option<&Candidate>,
     ) -> Result<Vec<Candidate>> {
-        let db = self.store.conn.lock().map_err(|_| Error::Storage)?;
+        let db = self.store.reader()?;
         let mut stmt = db
             .prepare(
                 "SELECT s.session,n.activity,l.revision,s.revision

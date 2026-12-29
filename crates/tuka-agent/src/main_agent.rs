@@ -266,7 +266,7 @@ impl MainAgent {
         registry.register(
             declaration("web_fetch")?,
             Access::Network,
-            false,
+            true,
             local.web.clone(),
         )?;
         let tools = CodingTools {
@@ -330,7 +330,7 @@ impl MainAgent {
             registry.register(
                 declaration("web_search")?,
                 Access::Network,
-                false,
+                true,
                 search.clone(),
             )?;
         }

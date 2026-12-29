@@ -341,7 +341,7 @@ impl Tasks {
                     registry.register(
                         declaration(d.parent())?,
                         Access::Control,
-                        false,
+                        true,
                         Arc::new(self.clone()),
                     )?;
                 }
@@ -353,7 +353,7 @@ impl Tasks {
         registry.register(
             declaration("coding_agent")?,
             Access::Delegate,
-            false,
+            true,
             Arc::new(self.clone()),
         )
     }

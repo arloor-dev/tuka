@@ -1,5 +1,7 @@
 use super::*;
+use futures_util::{future::try_join_all, stream::FuturesUnordered};
 use std::time::Duration;
+use tokio::sync::oneshot;
 use tokio::time::{sleep, timeout};
 use tuka_channels::{
     feishu::{Client, Config, Inbound, Reconnect, Socket},
@@ -9,6 +11,47 @@ use tuka_store::queue::channels::{Platform, Route};
 mod menus;
 mod stream;
 pub(super) use stream::Cards;
+
+// Reserve the turn at receipt, before the first poll. Cards and messages
+// affecting the same selection must not overtake /use, /new or /unbind.
+#[derive(Default)]
+struct EventLanes(HashMap<(String, String), oneshot::Receiver<()>>);
+impl EventLanes {
+    fn reserve(&mut self, body: &Value) -> impl Future<Output = oneshot::Sender<()>> + use<> {
+        let v = &body["event"];
+        let (chat, thread) = if field(&body["header"], "event_type") == "card.action.trigger" {
+            let action = &v["action"]["value"];
+            (
+                field(&v["context"], "open_chat_id"),
+                if field(action, "scope_kind") == "topic" {
+                    field(action, "thread_id")
+                } else {
+                    ""
+                },
+            )
+        } else {
+            let msg = &v["message"];
+            (
+                field(msg, "chat_id"),
+                if field(msg, "chat_type") == "p2p" {
+                    ""
+                } else {
+                    field(msg, "thread_id")
+                },
+            )
+        };
+        self.0
+            .retain(|_, tail| matches!(tail.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+        let (done, tail) = oneshot::channel();
+        let previous = self.0.insert((chat.into(), thread.into()), tail);
+        async move {
+            if let Some(previous) = previous {
+                let _ = previous.await;
+            }
+            done
+        }
+    }
+}
 
 #[derive(Default)]
 pub(in crate::channels) struct Link {
@@ -117,27 +160,34 @@ impl Host {
         socket: &mut Socket,
         cfg: &mut Reconnect,
     ) -> tuka_channels::Result<()> {
+        // Dropping this connection drops all unfinished handlers. Only a
+        // completed handler yields its original frame for acknowledgement.
+        let mut pending = FuturesUnordered::new();
+        let mut lanes = EventLanes::default();
         loop {
-            let event = socket.read(cfg).await?;
-            let head = &event.body["header"];
-            let v = &event.body["event"];
-            let outcome = if !field(head, "app_id").is_empty()
-                && field(head, "app_id") != client.config().app
-            {
-                Ok(None)
-            } else {
-                match field(head, "event_type") {
-                    "im.message.receive_v1" => match Inbound::parse(v, bot) {
-                        Some(msg) => self.receive_feishu(client, msg).await.map(|_| None),
-                        None => Ok(None),
-                    },
-                    "card.action.trigger" => self.card_action(client, head, v).await,
-                    _ => Ok(None),
-                }
-            };
-            socket
-                .acknowledge(event, outcome.map_err(|_| tuka_channels::Error::Protocol))
-                .await?;
+            let event = socket.read(cfg, &mut pending).await?;
+            let turn = lanes.reserve(&event.body);
+            pending.push(async move {
+                let done = turn.await;
+                let head = &event.body["header"];
+                let v = &event.body["event"];
+                let outcome = if !field(head, "app_id").is_empty()
+                    && field(head, "app_id") != client.config().app
+                {
+                    Ok(None)
+                } else {
+                    match field(head, "event_type") {
+                        "im.message.receive_v1" => match Inbound::parse(v, bot) {
+                            Some(msg) => self.receive_feishu(client, msg).await.map(|_| None),
+                            None => Ok(None),
+                        },
+                        "card.action.trigger" => self.card_action(client, head, v).await,
+                        _ => Ok(None),
+                    }
+                };
+                let _ = done.send(());
+                (event, outcome.map_err(|_| tuka_channels::Error::Protocol))
+            });
         }
     }
     fn owner_host(self: &Arc<Self>, user: &str) -> Result<Arc<Self>> {
@@ -302,22 +352,21 @@ impl Host {
                 h.queue.take_channel_command(&r)?;
                 reason.to_owned()
             } else {
-                let mut images = vec![];
-                for image in msg.images {
-                    let Ok(data) = client.download(&r.source_id, &image).await else {
-                        return client
-                            .notice(&r.source_id, "图片下载失败，未发送本条消息。")
-                            .await
-                            .map_err(|_| Error::Transport);
-                    };
-                    let Ok(reference) = h.channel_image("feishu-image", data).await else {
-                        return client
-                            .notice(&r.source_id, "图片下载失败，未发送本条消息。")
-                            .await
-                            .map_err(|_| Error::Transport);
-                    };
-                    images.push(reference);
-                }
+                // Join in message order, not download order. Never enqueue a
+                // partial message if any of the (at most four) images fails.
+                let downloads = msg.images.iter().map(|image| async {
+                    let data = client
+                        .download(&r.source_id, image)
+                        .await
+                        .map_err(|_| Error::Transport)?;
+                    h.channel_image("feishu-image", data).await
+                });
+                let Ok(images) = try_join_all(downloads).await else {
+                    return client
+                        .notice(&r.source_id, "图片下载失败，未发送本条消息。")
+                        .await
+                        .map_err(|_| Error::Transport);
+                };
                 h.feishu_client(&r)?;
                 h.enqueue_channel(&key, &sid, &r, json!({"message":msg.text,"images":images}))?
             }
@@ -365,4 +414,25 @@ async fn pairing_notifies_desktop_only_for_private_requests() {
     let code = request.value["code"].as_str().unwrap();
     assert!(reply.contains(code));
     assert_eq!(host.queue.feishu_code(code, false).unwrap()["valid"], true);
+}
+
+#[tokio::test]
+async fn independent_topics_overlap_but_cards_wait_for_their_message() {
+    use futures_util::poll;
+    let mut lanes = EventLanes::default();
+    let msg = json!({"event":{"message":{"chat_id":"group","thread_id":"one"}}});
+    let first = lanes.reserve(&msg);
+    let card = lanes.reserve(&json!({"header":{"event_type":"card.action.trigger"},
+        "event":{"context":{"open_chat_id":"group"},"action":{"value":{"scope_kind":"topic","thread_id":"one"}}}}));
+    let later = lanes.reserve(&msg);
+    tokio::pin!(card, later);
+    assert!(poll!(&mut later).is_pending());
+    assert!(poll!(&mut card).is_pending());
+    let other = lanes.reserve(&json!({"event":{"message":{"chat_id":"group","thread_id":"two"}}}));
+    tokio::pin!(other);
+    assert!(poll!(&mut other).is_ready());
+    first.await.send(()).unwrap();
+    assert!(poll!(&mut later).is_pending());
+    card.await.send(()).unwrap();
+    assert!(poll!(&mut later).is_ready());
 }

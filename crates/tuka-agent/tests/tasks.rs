@@ -59,6 +59,10 @@ impl Model for Local {
                 Content::Text("denied".into()).into(),
             ]));
         }
+        // No background argument was supplied. The next model turn should
+        // already have a receipt and be able to choose when to await it.
+        assert_eq!(initial["background"], true);
+        assert_eq!(initial["completed"], false);
         let id = initial["task_id"].as_str().unwrap();
         assert_eq!(initial["subagent_session_id"], id);
         let args = json!({"task_ids":[id],"timeout_seconds":3});

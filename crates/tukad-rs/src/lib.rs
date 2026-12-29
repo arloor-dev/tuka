@@ -370,8 +370,8 @@ impl Host {
                     salt
                 },
                 workers: TaskTracker::new(),
-                capacity: Semaphore::new(8),
-                uploads: Arc::new(Semaphore::new(2)),
+                capacity: Semaphore::new(16),
+                uploads: Arc::new(Semaphore::new(4)),
                 shutdown: CancellationToken::new(),
                 remote,
                 channels: channels::Channels::new()?,

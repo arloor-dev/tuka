@@ -149,10 +149,9 @@ impl Queue {
 }
 
 pub(super) fn restore_wait(conn: &Connection, id: i64, entries: &mut [Entry]) -> Result<()> {
-    let Some((rev, request, original, call, raw, mcp)) = conn
+    let Some((rev, request, original, call, raw)) = conn
         .query_row(
-            "SELECT w.revision,w.request,w.original,w.call_id,w.origin,r.mcp FROM tuka_prior_wait w
-        LEFT JOIN active_route r ON w.scope=r.scope WHERE w.scope=?",
+            "SELECT revision,request,original,call_id,origin FROM tuka_prior_wait WHERE scope=?",
             [id],
             |r| {
                 Ok((
@@ -161,7 +160,6 @@ pub(super) fn restore_wait(conn: &Connection, id: i64, entries: &mut [Entry]) ->
                     r.get::<_, String>(2)?,
                     r.get::<_, String>(3)?,
                     r.get::<_, String>(4)?,
-                    r.get::<_, Option<[u8; 32]>>(5)?,
                 ))
             },
         )
@@ -189,7 +187,12 @@ pub(super) fn restore_wait(conn: &Connection, id: i64, entries: &mut [Entry]) ->
         async_tasks: source["Async"] == true,
         plan: source["Plan"] == true,
         mcp_authority: if local && source["LocalMCP"] == true {
-            mcp
+            conn.query_row("SELECT mcp FROM active_route WHERE scope=?", [id], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(database)?
+            .flatten()
         } else {
             None
         },
@@ -303,7 +306,7 @@ impl Queue {
         if self.store.files.is_none() {
             return Ok(vec![]);
         }
-        let conn = self.store.conn.lock().map_err(|_| Error::Storage)?;
+        let conn = self.store.reader()?;
         let mut stmt=conn.prepare("SELECT q.sid,q.id,q.phase,q.answer FROM tuka_hitl_questions q JOIN scopes s
             ON s.app=q.app AND s.user=q.user AND s.session=q.sid JOIN lanes l ON s.id=l.scope
             WHERE q.app=? AND q.user=? AND s.agent=? AND q.phase IN ('accepted','resuming','stopping')

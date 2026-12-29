@@ -1,10 +1,12 @@
 use crate::fs::{Digest32, FileKey, MAX_TEXT, Result, Workspace, digest};
+use futures_util::future::Either;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, RwLock},
+    sync::{Arc, Mutex, Weak},
 };
+use tokio::sync::RwLock;
 use tuka_runtime::{
     CancellationToken, FileChange, Outcome, Scope, Tool, ToolContext, ToolResult, async_trait,
 };
@@ -47,8 +49,14 @@ pub(crate) struct Files {
 
 #[derive(Default)]
 struct State {
-    mutation: RwLock<()>,
+    paths: Mutex<HashMap<std::path::PathBuf, Weak<RwLock<()>>>>,
     reads: Mutex<HashMap<(Scope, FileKey), Digest32>>,
+}
+
+fn task_log_path(path: &str) -> bool {
+    std::path::Path::new(path)
+        .components()
+        .any(|c| c.as_os_str() == "task-logs")
 }
 
 impl Files {
@@ -67,6 +75,45 @@ impl Files {
             .retain(|(_, file), _| file != key);
         Ok(())
     }
+    // The dispatcher polls calls in declaration order. Queue on the normalized
+    // path *before* handing the work to the blocking pool so a write cannot
+    // overtake a preceding Read. Multi-file patches are standalone waves.
+    fn path_gate(&self, name: &str, raw: &str) -> Result<Option<Arc<RwLock<()>>>> {
+        if !matches!(name, "Read" | "Write" | "Edit") {
+            return Ok(None);
+        }
+        #[derive(Deserialize)]
+        struct Target {
+            path: String,
+        }
+        let path = parse::<Target>(raw)?.path;
+        if name == "Read" && path.starts_with("tuka-task://") {
+            return Ok(None);
+        }
+        let key = match self.workspace.key(&path) {
+            Ok(key) => key,
+            // Legacy logs can live outside the workspace. read_log checks
+            // ownership, and a miss still goes through Workspace::key in read.
+            Err(_) if name == "Read" && task_log_path(&path) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let mut key = self.workspace.absolute(&key);
+        if cfg!(any(windows, target_os = "macos")) {
+            key = key.to_string_lossy().to_lowercase().into();
+        }
+        let mut paths = self
+            .inner
+            .paths
+            .lock()
+            .map_err(|_| "workspace unavailable")?;
+        paths.retain(|_, v| v.strong_count() != 0);
+        if let Some(gate) = paths.get(&key).and_then(Weak::upgrade) {
+            return Ok(Some(gate));
+        }
+        let gate = Arc::new(RwLock::new(()));
+        paths.insert(key, Arc::downgrade(&gate));
+        Ok(Some(gate))
+    }
     fn run(
         &self,
         scope: &Scope,
@@ -75,30 +122,14 @@ impl Files {
         cancel: &CancellationToken,
         edits: &mut Vec<FileChange>,
     ) -> std::result::Result<Value, String> {
-        if matches!(name, "Read" | "Grep" | "Glob") {
-            let _lock = self
-                .inner
-                .mutation
-                .read()
-                .map_err(|_| "workspace unavailable")?;
-            if cancel.is_cancelled() {
-                return Err("cancelled".into());
-            }
-            return match name {
-                "Read" => self.read(scope, parse(raw)?),
-                _ => crate::search::search(&self.workspace, name, raw, cancel),
-            }
-            .map_err(String::from);
-        }
-        let _lock = self
-            .inner
-            .mutation
-            .write()
-            .map_err(|_| "workspace unavailable")?;
         if cancel.is_cancelled() {
             return Err("cancelled".into());
         }
         match name {
+            "Read" => self.read(scope, parse(raw)?).map_err(String::from),
+            "Grep" | "Glob" => {
+                crate::search::search(&self.workspace, name, raw, cancel).map_err(String::from)
+            }
             "Write" => self.write(parse(raw)?, edits).map_err(String::from),
             "Edit" => self.edit(scope, parse(raw)?, edits).map_err(String::from),
             "apply_patch" => crate::patch::apply(self, raw, cancel, edits),
@@ -111,10 +142,7 @@ impl Files {
         if offset == 0 || offset < -1000 || requested == 0 {
             return Err("invalid line range");
         }
-        let is_log = input.path.starts_with("tuka-task://")
-            || std::path::Path::new(&input.path)
-                .components()
-                .any(|c| c.as_os_str() == "task-logs");
+        let is_log = input.path.starts_with("tuka-task://") || task_log_path(&input.path);
         let log = if is_log {
             self.background
                 .as_ref()
@@ -314,7 +342,18 @@ impl Tool for Files {
         let scope = ctx.run.scope.clone();
         let name = ctx.call.name.clone();
         let cancel = ctx.run.cancel.clone();
+        let permit = match self.path_gate(&name, &args) {
+            Err(e) => return ToolResult::error(e),
+            Ok(None) => None,
+            Ok(Some(gate)) => Some(tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return ToolResult::error("cancelled"),
+                guard = gate.clone().read_owned(), if name == "Read" => Either::Left(guard),
+                guard = gate.write_owned(), if name != "Read" => Either::Right(guard),
+            }),
+        };
         match tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             let mut edits = vec![];
             let mut result = match files.run(&scope, &name, &args, &cancel, &mut edits) {
                 Ok(body) => ToolResult::json(body),

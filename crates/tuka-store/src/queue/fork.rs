@@ -32,7 +32,7 @@ fn info(row: &rusqlite::Row<'_>) -> rusqlite::Result<Fork> {
 
 impl Queue {
     pub fn inherited(&self, sid: &str) -> Result<Option<Fork>> {
-        let conn = self.store.conn.lock().map_err(|_| Error::Storage)?;
+        let conn = self.store.reader()?;
         let id = scope_id(&conn, &self.scope(sid))?.ok_or(Error::Input)?;
         conn.query_row(
             "SELECT p.session,b.event,b.turns,b.boundary FROM side_chats b
@@ -45,7 +45,7 @@ impl Queue {
     }
 
     pub fn branches(&self, sid: &str) -> Result<Vec<SideChat>> {
-        let conn = self.store.conn.lock().map_err(|_| Error::Storage)?;
+        let conn = self.store.reader()?;
         let id = scope_id(&conn, &self.scope(sid))?.ok_or(Error::Input)?;
         let mut stmt=conn.prepare("SELECT ?1,b.event,b.turns,b.boundary,n.title,n.activity,n.read_ms<n.activity,s.session,s.id
             FROM side_chats b JOIN scopes s ON s.id=b.scope JOIN navigation n ON s.id=n.scope

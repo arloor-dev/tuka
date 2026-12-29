@@ -21,7 +21,7 @@ use tuka_tools::mcp::{Manager, display_args};
 #[tokio::test]
 async fn trusted_session_validates_and_redacts_before_delivery() {
     async fn serve(
-        State(seen): State<Arc<AtomicUsize>>,
+        State((seen, overlap)): State<(Arc<AtomicUsize>, Arc<tokio::sync::Barrier>)>,
         headers: HeaderMap,
         Json(req): Json<Value>,
     ) -> Response {
@@ -42,6 +42,10 @@ async fn trusted_session_validates_and_redacts_before_delivery() {
         }
         if modern && method == "tools/call" {
             assert_eq!(headers["mcp-name"], "compute");
+            if headers["mcp-param-size"] == "42" {
+                overlap.wait().await;
+                return Json(json!({"jsonrpc":"2.0","id":req["id"],"result":{"content":[{"type":"text","text":"overlapped"}]}})).into_response();
+            }
             assert_eq!(headers["mcp-param-size"], "9007199254740991");
         }
         let result = match method {
@@ -79,7 +83,7 @@ async fn trusted_session_validates_and_redacts_before_delivery() {
     let seen = Arc::new(AtomicUsize::new(0));
     let app = Router::new()
         .route("/mcp", post(serve))
-        .with_state(seen.clone());
+        .with_state((seen.clone(), Arc::new(tokio::sync::Barrier::new(2))));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/mcp", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -180,6 +184,35 @@ async fn trusted_session_validates_and_redacts_before_delivery() {
         assert_eq!(invoke!().body["error_code"], "invalid_arguments")
     }
     assert_eq!(seen.load(Ordering::SeqCst), 0);
+    // Independent sessions must be able to reach the same server together.
+    call.arguments = args(r#"{"value":42}"#);
+    let other_scope = Scope {
+        session: "other".into(),
+        ..scope.clone()
+    };
+    let other = manager.session(&other_scope);
+    let other_ctx = RunContext {
+        scope: &other_scope,
+        ..ctx
+    };
+    let one = ToolContext {
+        run: &ctx,
+        anchor: &key,
+        input: &key,
+        call: &call,
+    };
+    let two = ToolContext {
+        run: &other_ctx,
+        ..one
+    };
+    let (a, b) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(client.invoke(&one), other.invoke(&two))
+    })
+    .await
+    .expect("MCP server serialized independent connections");
+    for result in [a, b] {
+        assert_eq!(result.body["content"][0], "overlapped", "{:?}", result.body);
+    }
     call.arguments = args(r#"{"value":9007199254740991}"#);
     let result = invoke!().body;
     assert_eq!(result["structuredContent"]["id"], 12, "{result}");

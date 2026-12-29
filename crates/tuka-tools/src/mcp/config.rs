@@ -291,7 +291,6 @@ impl Spec {
             start: seconds(s.startup_timeout_seconds, 15),
             timeout: seconds(s.timeout_seconds, 60),
             catalog: Default::default(),
-            serial: Default::default(),
             retired: Default::default(),
             slots: Default::default(),
         }))

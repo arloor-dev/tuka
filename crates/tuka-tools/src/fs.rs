@@ -155,14 +155,16 @@ fn descend_mode(root: &Dir, path: &Path, create: bool, desktop: bool) -> Result<
                 .is_err_and(|e| e.kind() == ErrorKind::NotFound)
         {
             #[cfg(unix)]
-            {
+            let created = {
                 use cap_std::fs::{DirBuilder, DirBuilderExt};
                 dir.create_dir_with(name, DirBuilder::new().mode(0o700))
-                    .map_err(|_| "cannot create directory")?;
-            }
+            };
             #[cfg(not(unix))]
-            dir.create_dir(name)
-                .map_err(|_| "cannot create directory")?;
+            let created = dir.create_dir(name);
+            // Parallel writes can create a common parent. Still open it nofollow below.
+            if created.is_err_and(|e| e.kind() != ErrorKind::AlreadyExists) {
+                return Err("cannot create directory");
+            }
         }
         dir = dir
             .open_dir_nofollow(name)

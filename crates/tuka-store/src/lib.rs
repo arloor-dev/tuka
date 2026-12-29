@@ -6,6 +6,7 @@ mod db;
 pub mod desktop;
 pub mod legacy;
 pub mod queue;
+mod readers;
 pub use db::Key;
 pub mod media;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -14,6 +15,7 @@ use tuka_runtime::{Document, Documents, Entry, Error, Journal, Result, Scope};
 
 /// The connection closes (and checkpoints WAL) before the lock file drops.
 pub struct Store {
+    readers: Option<readers::Readers>,
     conn: Mutex<Connection>,
     _locks: Vec<File>,
     desktop_projects: bool,
@@ -54,6 +56,7 @@ impl Store {
     pub fn offline(path: impl AsRef<Path>, key: Option<&Key>) -> Result<Self> {
         let (conn, guard) = db::offline(path.as_ref(), key)?;
         Ok(Self {
+            readers: None,
             conn: Mutex::new(conn),
             _locks: vec![guard],
             desktop_projects: false,
@@ -109,6 +112,7 @@ impl Store {
     pub fn open(path: impl AsRef<Path>, key: Option<&Key>) -> Result<Self> {
         let (conn, writer) = db::open(path.as_ref(), key)?;
         Ok(Self {
+            readers: Some(readers::Readers::open(&conn, key)?),
             conn: Mutex::new(conn),
             _locks: vec![writer],
             desktop_projects: false,
@@ -130,7 +134,7 @@ impl Store {
         Ok(value)
     }
     pub fn scopes(&self, app: &str, user: &str, agent: &str) -> Result<Vec<Scope>> {
-        let conn = self.conn.lock().map_err(|_| Error::Storage)?;
+        let conn = self.reader()?;
         let mut stmt=conn.prepare("SELECT session FROM scopes WHERE app=? AND user=? AND agent=? ORDER BY updated_ms DESC,id DESC").map_err(database)?;
         stmt.query_map(params![app, user, agent], |r| {
             Ok(Scope {
@@ -147,7 +151,23 @@ impl Store {
     /// Used by reconnecting clients. The stored envelope must agree with
     /// both the owner and the indexed event identity.
     pub fn after(&self, scope: &Scope, after: u64) -> Result<Vec<Entry>> {
-        let conn = self.conn.lock().map_err(|_| Error::Storage)?;
+        let conn = self.reader()?;
+        // Only an imported pending question needs the writer's connection-local
+        // active_route (MCP authorization). Never replicate it to reader handles.
+        if self.files.is_some()
+            && conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM tuka_prior_wait w JOIN scopes s ON s.id=w.scope
+             WHERE s.app=? AND s.user=? AND s.session=? AND s.agent=?)",
+                    params![scope.app, scope.user, scope.session, scope.agent],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map_err(database)?
+        {
+            drop(conn);
+            let writer = self.conn.lock().map_err(|_| Error::Storage)?;
+            return Self::read_entries(&writer, scope, after);
+        }
         Self::read_entries(&conn, scope, after)
     }
     fn read_entries(conn: &Connection, scope: &Scope, after: u64) -> Result<Vec<Entry>> {
@@ -308,7 +328,7 @@ impl Documents for Store {
         self.encrypted
     }
     fn get(&self, scope: &Scope, key: &str) -> Result<Option<Document>> {
-        let conn = self.conn.lock().map_err(|_| Error::Storage)?;
+        let conn = self.reader()?;
         let Some(id) = scope_id(&conn, scope)? else {
             return Ok(None);
         };

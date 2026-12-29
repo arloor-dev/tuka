@@ -31,7 +31,7 @@ impl WebSearch {
     pub fn hosted(model: Arc<dyn Model>) -> Self {
         Self(Some(Backend::Hosted {
             model,
-            slots: Semaphore::new(5),
+            slots: Semaphore::new(8),
         }))
     }
     pub fn deepseek(base: &str, token: String) -> tuka_runtime::Result<Self> {
@@ -62,7 +62,7 @@ impl WebSearch {
             endpoint: url,
             token,
             client,
-            slots: Semaphore::new(5),
+            slots: Semaphore::new(8),
         }))))
     }
 }

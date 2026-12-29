@@ -113,7 +113,7 @@ impl Store {
         if self.files.is_none() {
             return Ok(None);
         }
-        let db = self.conn.lock().map_err(|_| Error::Storage)?;
+        let db = self.reader()?;
         let Some(p) = scope_id(&db, parent)? else {
             return Ok(None);
         };
@@ -164,7 +164,7 @@ impl Store {
         if self.files.is_none() {
             return Ok(out);
         }
-        let db = self.conn.lock().map_err(|_| Error::Storage)?;
+        let db = self.reader()?;
         let db = &*db;
         let Some(id) = scope_id(db, s)? else {
             return Ok(out);

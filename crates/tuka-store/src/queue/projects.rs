@@ -45,7 +45,7 @@ fn project(row: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
 
 impl Queue {
     pub fn projects(&self) -> Result<Vec<Project>> {
-        let conn = self.store.conn.lock().map_err(|_| Error::Storage)?;
+        let conn = self.store.reader()?;
         if self.store.desktop_projects {
             let mut stmt=conn.prepare("SELECT id,name,CAST(roots AS BLOB),updated_at FROM projects WHERE user_id=? ORDER BY name,id").map_err(database)?;
             return stmt
@@ -61,7 +61,7 @@ impl Queue {
             .map_err(database)
     }
     pub fn project(&self, id: &str) -> Result<Option<Project>> {
-        let conn = self.store.conn.lock().map_err(|_| Error::Storage)?;
+        let conn = self.store.reader()?;
         if self.store.desktop_projects {
             return conn.query_row("SELECT id,name,CAST(roots AS BLOB),updated_at FROM projects WHERE user_id=? AND id=?",params![self.user,id],project).optional().map_err(database);
         }
@@ -149,7 +149,7 @@ impl Queue {
     }
 
     pub fn workspace(&self, sid: &str) -> Result<Option<Workspace>> {
-        let conn = self.store.conn.lock().map_err(|_| Error::Storage)?;
+        let conn = self.store.reader()?;
         let scope = scope_id(&conn, &self.scope(sid))?.ok_or(Error::Input)?;
         let row: Option<(String, Vec<u8>)> = conn
             .query_row(

@@ -28,7 +28,7 @@ impl Reader {
         }
         Ok(Self {
             binary,
-            capacity: Semaphore::new(2),
+            capacity: Semaphore::new(4),
         })
     }
     pub async fn view(

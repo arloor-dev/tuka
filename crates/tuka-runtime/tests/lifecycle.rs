@@ -444,3 +444,121 @@ async fn strict_prefix_recovery_and_manual_savings_with_retained_suffix() {
         ));
     }
 }
+
+struct Wave {
+    route: Route,
+    first_eight: tokio::sync::Barrier,
+    release: tokio::sync::Notify,
+    started: Mutex<Vec<String>>,
+    interrupt: bool,
+}
+#[async_trait]
+impl Model for Wave {
+    fn route(&self) -> &Route {
+        &self.route
+    }
+    async fn generate(&self, r: &Request<'_>, _: &mut Stream<'_>) -> Result<Generation> {
+        if r.history.len() == 1 {
+            return Ok(Generation::answer(
+                (0..9)
+                    .map(|i| {
+                        Content::Call(Call {
+                            id: message::CallId(i.to_string()),
+                            name: "Write".into(),
+                            arguments: "{}".into(),
+                        })
+                        .into()
+                    })
+                    .collect(),
+            ));
+        }
+        let results = &r.history[2].blocks;
+        assert_eq!(results.len(), 9);
+        for (i, block) in results.iter().enumerate() {
+            let Content::Result(o) = &block.content else {
+                panic!()
+            };
+            assert_eq!(o.id.0, i.to_string());
+            assert_eq!(o.body, serde_json::json!({"slot":i}).to_string());
+        }
+        Ok(Generation::answer(vec![
+            Content::Text("done".into()).into(),
+        ]))
+    }
+}
+#[async_trait]
+impl Tool for Wave {
+    async fn invoke(&self, ctx: &ToolContext<'_>) -> ToolResult {
+        let slot: usize = ctx.call.id.0.parse().unwrap();
+        self.started.lock().unwrap().push(ctx.call.id.0.clone());
+        if self.interrupt {
+            return ToolResult {
+                outcome: Outcome::Interrupted,
+                ..ToolResult::error("unknown")
+            };
+        }
+        if slot < 8 {
+            self.first_eight.wait().await;
+        }
+        // Slot 0 cannot complete until a different slot has been refilled.
+        if slot == 0 {
+            self.release.notified().await;
+        }
+        if slot == 8 {
+            self.release.notify_one();
+        }
+        ToolResult::json(serde_json::json!({"slot":slot}))
+    }
+}
+#[tokio::test]
+async fn parallel_writes_refill_on_completion_but_commit_in_order() {
+    for interrupt in [false, true] {
+        let probe = Arc::new(Wave {
+            route: Route {
+                provider: "local".into(),
+                model: "test".into(),
+                signed_parts: false,
+            },
+            first_eight: tokio::sync::Barrier::new(8),
+            release: Default::default(),
+            started: Default::default(),
+            interrupt,
+        });
+        let mut tools = Registry::default();
+        tools
+            .register(
+                Definition {
+                    name: "Write".into(),
+                    description: "fixture".into(),
+                    parameters: serde_json::json!({}),
+                    strict: false,
+                },
+                Access::Write,
+                true,
+                probe.clone(),
+            )
+            .unwrap();
+        let agent = Agent::new(Config::new("test", vec![]), probe.clone(), tools).unwrap();
+        let permissions = Permissions {
+            write: true,
+            ..Default::default()
+        };
+        let mut session = Session::new(scope()).unwrap();
+        let report = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            agent.run(&mut session, Turn::new(user_message("task"), &permissions)),
+        )
+        .await
+        .expect("head-of-line blocking");
+        if interrupt {
+            assert!(matches!(
+                report.stop,
+                Stop::Failed(Error::Engine(tuka_harness::Error::NeedReview))
+            ));
+            assert_eq!(*probe.started.lock().unwrap(), ["0"]);
+        } else {
+            assert_eq!(report.stop, Stop::Complete);
+            assert_eq!(report.answer, "done");
+        }
+    }
+}

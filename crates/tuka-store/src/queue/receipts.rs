@@ -161,7 +161,7 @@ impl Queue {
         }
         c.fingerprint(sid, Some(input))?;
         let original = digest(sid, c, Some(input))?;
-        let db = self.store.conn.lock().map_err(|_| Error::Storage)?;
+        let db = self.store.reader()?;
         if let Some((stored, r)) = self.client_receipt(&db, &c.operation_id)? {
             return if stored == original || stored == "cancelled" {
                 Ok(Some(r))

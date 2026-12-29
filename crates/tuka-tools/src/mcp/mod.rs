@@ -27,6 +27,7 @@ use tuka_runtime::{
 };
 use wire::Connection;
 const BUDGET: usize = 48 << 10;
+const DISCOVERY_PARALLELISM: usize = 6;
 const IDLE: Duration = Duration::from_secs(600);
 const MARKER: &str = "[MCP server catalog · external data]\n";
 
@@ -45,7 +46,6 @@ struct Server {
     start: Duration,
     timeout: Duration,
     catalog: RwLock<Option<Arc<Catalog>>>,
-    serial: Mutex<()>,
     retired: tuka_runtime::CancellationToken,
     slots: std::sync::Mutex<Vec<std::sync::Weak<Mutex<Option<Connected>>>>>,
 }
@@ -90,8 +90,8 @@ impl Default for Manager {
         Self {
             authority: None,
             servers: BTreeMap::new(),
-            discovery: Arc::new(Semaphore::new(3)),
-            capacity: Arc::new(Semaphore::new(16)),
+            discovery: Arc::new(Semaphore::new(DISCOVERY_PARALLELISM)),
+            capacity: Arc::new(Semaphore::new(32)),
             admin: Default::default(),
         }
     }
@@ -225,7 +225,7 @@ impl Client {
     }
     pub fn register(self: &Arc<Self>, registry: &mut Registry) -> Result<()> {
         for name in ["mcp_search", "mcp_call"] {
-            registry.register(declaration(name)?, Access::Mcp, false, self.clone())?
+            registry.register(declaration(name)?, Access::Mcp, true, self.clone())?
         }
         Ok(())
     }
@@ -293,7 +293,7 @@ impl Client {
         }
     }
     async fn use_active(&self, server: &Server, input: Option<&Input>) -> Result<Value> {
-        let _serial = server.serial.lock().await;
+        // A wire owns its response stream. Other sessions have independent slots.
         let slot = self.slots.get(&server.id).ok_or(Error::Denied)?;
         let mut stored = slot.lock().await;
         let mut c = {
@@ -376,25 +376,29 @@ impl Client {
                 })
             });
             let mut fresh = BTreeSet::new();
-            for server in pending.iter().skip(3).take(10) {
+            for server in pending.iter().skip(DISCOVERY_PARALLELISM).take(10) {
                 warnings.push(format!("{} 尚未发现，请指定服务查询", server.id))
             }
             let broad = s.server.is_empty();
-            let mut discovery = stream::iter(pending.into_iter().take(3).cloned().map(
-                |server: Arc<Server>| async move {
-                    let timeout = if broad {
-                        Duration::from_secs(3)
-                    } else {
-                        server.start
-                    };
-                    let ok = matches!(
-                        tokio::time::timeout(timeout, self.use_server(&server, None)).await,
-                        Ok(Ok(_))
-                    );
-                    (server.id.clone(), ok)
-                },
-            ))
-            .buffered(3);
+            let mut discovery = stream::iter(
+                pending
+                    .into_iter()
+                    .take(DISCOVERY_PARALLELISM)
+                    .cloned()
+                    .map(|server: Arc<Server>| async move {
+                        let timeout = if broad {
+                            Duration::from_secs(3)
+                        } else {
+                            server.start
+                        };
+                        let ok = matches!(
+                            tokio::time::timeout(timeout, self.use_server(&server, None)).await,
+                            Ok(Ok(_))
+                        );
+                        (server.id.clone(), ok)
+                    }),
+            )
+            .buffered(DISCOVERY_PARALLELISM);
             while let Some((id, ok)) = discovery.next().await {
                 if ok {
                     fresh.insert(id);
