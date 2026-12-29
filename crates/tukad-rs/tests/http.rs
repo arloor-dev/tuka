@@ -981,22 +981,25 @@ async fn authorized_background_shell_has_durable_logs() {
 }
 #[cfg(unix)]
 #[tokio::test]
-async fn background_shell_enqueues_while_workspace_is_busy_without_running_early() {
+async fn concurrent_shells_and_writes_do_not_wait_for_other_sessions() {
     const HOLD: &str = "printf 'ready\\n'; sleep 20";
+    const FOREGROUND: &str = "printf ready > foreground; sleep 20";
     const NEXT: &str = "printf next > marker";
     let app = Router::new().route("/v1/responses", post(
         |State(log): State<Requests>, Json(body): Json<Value>| async move {
             let mut log = log.lock().unwrap();
             log.push(body);
-            let item = match log.len() {
-                i @ (1 | 3) => {
-                    let command = if i == 1 { HOLD } else { NEXT };
-                    json!({"type":"function_call","name":"shell","call_id":format!("job-{i}"),
-                        "arguments":json!({"command":command,"background":true}).to_string()})
-                }
-                _ => json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"accepted"}]}),
+            let shell = |id: &str, command: &str, background: bool| {
+                json!({"type":"function_call","name":"shell","call_id":id,
+                    "arguments":json!({"command":command,"background":background}).to_string()})
             };
-            Json(json!({"status":"completed","output":[item]}))
+            let output = match log.len() {
+                1 => vec![shell("a", HOLD, true), shell("b", HOLD, true), shell("fg", FOREGROUND, false)],
+                2 => vec![shell("quick", NEXT, false), json!({"type":"function_call","name":"Write",
+                    "call_id":"write","arguments":json!({"path":"written","content":"ok"}).to_string()})],
+                _ => vec![json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]})],
+            };
+            Json(json!({"status":"completed","output":output}))
         },
     )).with_state(Requests::default());
     let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1008,70 +1011,50 @@ async fn background_shell_enqueues_while_workspace_is_busy_without_running_early
     let (child, url, _) = start(
         temp.path(),
         &base,
-        &["--allow-command", HOLD, "--allow-command", NEXT],
+        &[
+            "--allow-command",
+            HOLD,
+            "--allow-command",
+            FOREGROUND,
+            "--allow-command",
+            NEXT,
+            "--allow-write",
+        ],
     )
     .await;
     let c = Client::builder()
         .no_proxy()
-        .timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(10))
         .build()
         .unwrap();
-    let send = |sid: &str| {
+    let send = || {
         c.post(format!("{url}/run_sse"))
             .bearer_auth(TOKEN)
-            .json(&json!({"message":"run in background","sessionId":sid,"asyncTasksV1":true}))
+            .json(&json!({"message":"run","asyncTasksV1":true}))
     };
-    let first = send("").send().await.unwrap().text().await.unwrap();
-    let sid = last_frame(&first, "session")["sessionId"]
+    let mut first = send().send().await.unwrap();
+    let mut data = String::new();
+    while !data.contains("event: session\n") || !data.ends_with("\n\n") {
+        data.push_str(&String::from_utf8_lossy(
+            &first.chunk().await.unwrap().unwrap(),
+        ));
+    }
+    let sid = last_frame(&data, "session")["sessionId"]
         .as_str()
         .unwrap()
         .to_owned();
     let tasks = format!("{url}/sessions/{sid}/async-tasks");
-    let first_id = tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            let list = get_json(&c, tasks.clone()).await;
-            let job = &list["tasks"][0];
-            if job["status"] == "running" && job["stdoutBytes"] == 6 {
-                break job["taskId"].as_str().unwrap().to_owned();
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
-    let second = send(&sid).send().await.unwrap().text().await;
-    let busy = get_json(&c, tasks.clone()).await;
-    let ran_early = project.join("marker").exists();
-    c.post(format!("{tasks}/{first_id}/cancel"))
-        .bearer_auth(TOKEN)
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap();
-    assert_eq!(
-        last_frame(
-            &second.expect("submission waited for another process to exit"),
-            "done"
-        )["status"],
-        "completed"
-    );
-    assert!(!ran_early);
-    assert!(
-        busy["tasks"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|t| t["callId"] == "job-3" && t["status"] == "queued")
-    );
+    // The two detached jobs share an invocation. Both must actually produce
+    // output while the foreground call is alive, not merely return receipts.
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             let list = get_json(&c, tasks.clone()).await;
-            if list["tasks"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|t| t["callId"] == "job-3" && t["status"] == "succeeded")
+            let jobs = list["tasks"].as_array().unwrap();
+            if project.join("foreground").exists()
+                && jobs.len() == 2
+                && jobs
+                    .iter()
+                    .all(|job| job["status"] == "running" && job["stdoutBytes"] == 6)
             {
                 break;
             }
@@ -1079,11 +1062,29 @@ async fn background_shell_enqueues_while_workspace_is_busy_without_running_early
         }
     })
     .await
-    .unwrap();
+    .expect("same-run workers and foreground command did not start together");
+    let second = send().send().await.unwrap().text().await.unwrap();
+    assert_ne!(last_frame(&second, "session")["sessionId"], sid);
+    assert_eq!(last_frame(&second, "done")["status"], "completed");
     assert_eq!(
         std::fs::read_to_string(project.join("marker")).unwrap(),
         "next"
     );
+    assert_eq!(
+        std::fs::read_to_string(project.join("written")).unwrap(),
+        "ok"
+    );
+    let active = get_json(&c, format!("{url}/sessions/{sid}/run_events?cursor=0")).await;
+    assert_eq!(active["running"], true);
+    c.post(format!("{url}/sessions/{sid}/cancel"))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    data.push_str(&first.text().await.unwrap());
+    assert_eq!(last_frame(&data, "done")["status"], "cancelled");
     stop(child).await;
     provider.abort();
 }

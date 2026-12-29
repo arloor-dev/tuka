@@ -221,7 +221,8 @@ pub(super) struct State {
     commands: BTreeMap<RunId, Group>,
 }
 fn grant(command: bool) -> Grant {
-    // One canonical lease is held for the whole child, not just each edit.
+    // restore_authorized compares the entire grant with persisted groups.
+    // Keep the legacy ceiling; detached tasks need not claim its exclusive resource.
     Grant {
         scope: Resources {
             exclusive: ["workspace".to_owned()].into_iter().collect(),
@@ -379,7 +380,7 @@ impl State {
                 role: role.into(),
                 objective: creator.anchor.0.clone(),
                 session: (!shell).then(|| ChildSessionId(id.0.clone())),
-                scope: grant(external).scope,
+                scope: Resources::default(),
                 lifetime: Lifetime::Detached,
                 budget,
                 dependencies: vec![],

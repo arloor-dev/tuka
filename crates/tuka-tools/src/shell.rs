@@ -104,11 +104,6 @@ pub struct AuthorizedCommand {
 
 #[async_trait]
 pub trait Background: Send + Sync {
-    /// Return the write lease held by the worker from process start to
-    /// terminal receipt. Other implementations keep dispatch serialized.
-    fn command_lease(&self) -> Option<&Arc<tokio::sync::Mutex<()>>> {
-        None
-    }
     async fn dispatch(&self, ctx: &ToolContext<'_>, job: AuthorizedCommand) -> ToolResult;
     async fn inline(&self, ctx: &ToolContext<'_>, job: AuthorizedCommand) -> ToolResult {
         job.run_inline(ctx.run, CommandLogs::default()).await
@@ -237,19 +232,6 @@ fn unknown() -> ToolResult {
 
 #[async_trait]
 impl Tool for Shell {
-    fn deferred_command_lease(
-        &self,
-        ctx: &ToolContext<'_>,
-    ) -> Option<&Arc<tokio::sync::Mutex<()>>> {
-        if !ctx.run.origin.async_tasks
-            || ctx.run.origin.plan
-            || !parse::<Args>(&ctx.call.arguments).ok()?.background
-        {
-            return None;
-        }
-        self.background.as_ref()?.command_lease()
-    }
-
     async fn invoke(&self, ctx: &ToolContext<'_>) -> ToolResult {
         let Ok(input) = parse::<Args>(&ctx.call.arguments) else {
             return ToolResult::error("invalid shell arguments");

@@ -60,14 +60,6 @@ impl Policy for Permissions {
 
 #[async_trait]
 pub trait Tool: Send + Sync {
-    /// A command may only enqueue work here and acquire the same lease in
-    /// its worker. All authorization and tool hooks still apply at dispatch.
-    fn deferred_command_lease(
-        &self,
-        _context: &ToolContext<'_>,
-    ) -> Option<&Arc<tokio::sync::Mutex<()>>> {
-        None
-    }
     /// Extra grants may be required for an argument (e.g. an image URL).
     /// The fixed registry grant is checked independently and cannot be waived.
     fn additional_access(&self, _context: &ToolContext<'_>) -> Option<Access> {
@@ -98,7 +90,6 @@ struct Handler {
 pub struct Registry {
     definitions: Vec<Definition>,
     handlers: HashMap<String, Handler>,
-    writes: Option<Arc<tokio::sync::Mutex<()>>>,
 }
 
 impl Registry {
@@ -135,14 +126,6 @@ impl Registry {
         self.handlers.get(name).is_some_and(|h| h.parallel)
     }
 
-    /// A shared lease serializes parent writes with whole child tasks.
-    pub fn serialize_writes(&mut self, gate: Arc<tokio::sync::Mutex<()>>) -> Result<()> {
-        if self.writes.as_ref().is_some_and(|m| !Arc::ptr_eq(m, &gate)) {
-            return Err(Error::Conflict);
-        }
-        self.writes = Some(gate);
-        Ok(())
-    }
     pub(crate) fn confirm(
         &self,
         ctx: &RunContext<'_>,
@@ -182,20 +165,6 @@ impl Registry {
         let result = if run.cancel.is_cancelled() {
             ToolResult::error("cancelled before dispatch")
         } else if let Some(handler) = self.handlers.get(&call.name) {
-            let _lease = if let Some(gate) = &self.writes
-                && matches!(handler.access, Access::Write | Access::Command)
-            {
-                let deferred = handler.access == Access::Command
-                    && extension(|| handler.tool.deferred_command_lease(&context))
-                        .is_ok_and(|worker| worker.is_some_and(|other| Arc::ptr_eq(gate, other)));
-                if deferred {
-                    None
-                } else {
-                    tokio::select! {biased;_=run.cancel.cancelled()=>None,guard=gate.lock()=>Some(guard)}
-                }
-            } else {
-                None
-            };
             let auth = extension(|| {
                 policy
                     .authorize(&context, handler.access)

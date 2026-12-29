@@ -53,6 +53,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.arloor.tuka.core.agent.AgentEvent
 import com.arloor.tuka.core.agent.AsyncTaskView
 import com.arloor.tuka.ui.Border
 import com.arloor.tuka.ui.Card
@@ -104,7 +105,31 @@ internal data class ForegroundShellRequest(
     val timedOut: Boolean,
     val stdout: String,
     val stderr: String,
-)
+) {
+    // The live buffer disappears on exit. A fast command may only ever be
+    // observable through its committed result, even while the sheet is open.
+    fun completedFrom(events: List<AgentEvent>): ForegroundShellRequest? {
+        for (event in events.asReversed()) {
+            if (event.invocationId != invocationId) continue
+            for (part in event.parts.asReversed()) {
+                if (part.callId != callId || part.name != "shell") continue
+                if (part.isToolCall) return null
+                if (!part.isToolResult) continue
+                val result = part.result as? JsonObject ?: continue
+                if (backgroundTaskId(result) != null) return null
+                return copy(
+                    running = false,
+                    completed = true,
+                    exitCode = result.intVal("exit_code"),
+                    timedOut = result.boolVal("timed_out") == true,
+                    stdout = result.rawStr("stdout"),
+                    stderr = result.rawStr("stderr").ifEmpty { result.rawStr("error") },
+                )
+            }
+        }
+        return null
+    }
+}
 
 internal val LocalOpenForegroundShell = compositionLocalOf<((ForegroundShellRequest) -> Unit)?> { null }
 internal val LocalKnownTasksById = compositionLocalOf<Map<String, AsyncTaskView>> { emptyMap() }

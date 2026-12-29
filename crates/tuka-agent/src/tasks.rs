@@ -22,7 +22,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
-use tokio::sync::{Mutex as AsyncMutex, watch};
+use tokio::sync::watch;
 use tuka_runtime::{
     Access, CancellationToken, Change, Documents, Error, Hook, Journal, Permissions, Registry,
     Result, RunContext, Scope, Session, Signal, Tool, ToolContext, ToolResult, Usage, async_trait,
@@ -72,8 +72,6 @@ pub struct Options {
     pub records: Option<Arc<dyn Documents>>,
     pub logs: Option<Arc<TaskLogs>>,
     pub plans: Option<Arc<dyn Plans>>,
-    /// Reuse this lease across parents operating on the same roots.
-    pub writes: Arc<AsyncMutex<()>>,
 }
 
 struct Book {
@@ -352,7 +350,6 @@ impl Tasks {
         Ok(())
     }
     pub fn register_coding(&self, registry: &mut Registry) -> Result<()> {
-        registry.serialize_writes(self.options.writes.clone())?;
         registry.register(
             declaration("coding_agent")?,
             Access::Delegate,
@@ -676,13 +673,6 @@ impl Tasks {
         let tasks = self.clone();
         let child = id.clone();
         let worker = tokio::spawn(async move {
-            // Release only after the terminal group transition. A waiting
-            // sibling must not race the previous child's terminal receipt.
-            let _permit = tokio::select! {
-                biased;
-                _=token.cancelled()=>None,
-                guard=tasks.options.writes.lock()=>Some(guard),
-            };
             let result = AssertUnwindSafe(tasks.worker(&child, task, token))
                 .catch_unwind()
                 .await
@@ -1018,11 +1008,6 @@ impl TaskBook {
 }
 #[async_trait]
 impl Background for Tasks {
-    fn command_lease(&self) -> Option<&Arc<AsyncMutex<()>>> {
-        // launch() acquires this exact lease in the worker, before begin().
-        Some(&self.options.writes)
-    }
-
     async fn inline(&self, ctx: &ToolContext<'_>, job: AuthorizedCommand) -> ToolResult {
         let Ok((_registration, logs)) = self.observe_inline(ctx, &job) else {
             return ToolResult::error("foreground command unavailable");

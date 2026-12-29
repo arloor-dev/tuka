@@ -1,8 +1,11 @@
 package com.arloor.tuka.feature.agent
 
+import com.arloor.tuka.core.agent.AgentEvent
+import com.arloor.tuka.core.agent.AgentPart
 import com.arloor.tuka.core.agent.AsyncTaskView
 import com.arloor.tuka.core.agent.AsyncTaskTail
 import com.arloor.tuka.core.agent.AsyncResult
+import com.arloor.tuka.core.network.ApiException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -10,11 +13,53 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class AsyncTaskCardsTest {
+    @Test fun missingForegroundBufferIsNotProofOfExecutionOrNetworkFailure() {
+        assertEquals(ShellStreamState.Waiting, shellStreamState(ApiException("missing", statusCode = 404)))
+        assertEquals(ShellStreamState.Retry, shellStreamState(ApiException("offline")))
+        assertEquals(ShellStreamState.Retry, shellStreamState(ApiException("server", statusCode = 500)))
+        assertEquals(ShellStreamState.Live, shellStreamState(null))
+    }
+
+    @Test fun fastForegroundCommandFinishesFromTranscriptWithoutLiveBytes() {
+        val req = ForegroundShellRequest("run", "call", "uname", "", false, true, null, false, "", "")
+        val part = AgentPart(type = "tool_result", name = "shell", callId = "call",
+            result = Json.parseToJsonElement("""{"exit_code":0,"stdout":"Darwin\n","stderr":""}"""))
+        val event = AgentEvent(invocationId = "run", parts = listOf(part))
+        assertEquals(null, req.completedFrom(listOf(event.copy(invocationId = "another"))))
+        assertEquals(null, req.completedFrom(listOf(event.copy(parts = listOf(part.copy(callId = "other"))))))
+        val receipt = Json.parseToJsonElement("""{"background":true,"completed":false,"task_id":"bg"}""")
+        assertEquals(null, req.completedFrom(listOf(event.copy(parts = listOf(part.copy(result = receipt))))))
+        assertEquals(req.copy(completed = true, running = false, stdout = "Darwin\n", exitCode = 0),
+            req.completedFrom(listOf(event)))
+        val timeout = Json.parseToJsonElement("""{"exit_code":-1,"timed_out":true,"stderr":"timeout"}""")
+        assertEquals(req.copy(completed = true, running = false, timedOut = true, stderr = "timeout", exitCode = -1),
+            req.completedFrom(listOf(event.copy(parts = listOf(part.copy(result = timeout))))))
+    }
+
+    @Test fun silentCommandRegistrationRefreshesWaitingSheetImmediately() = runTest {
+        val updates = MutableSharedFlow<AgentViewModel.InlineShellSignal?>(extraBufferCapacity = 8)
+        val signal = AgentViewModel.InlineShellSignal("sid", "run", "call", "running", 0, 0)
+        var reads = 0
+        val job = launch { updates.inlineShellSignals("sid", "run", "call", false).collect { reads++ } }
+        runCurrent()
+        updates.emit(signal.copy(sessionId = "other"))
+        runCurrent()
+        assertEquals(1, reads)
+        updates.emit(signal)
+        runCurrent()
+        assertEquals(2, reads)
+        updates.emit(signal)
+        runCurrent()
+        assertEquals(2, reads)
+        job.cancel()
+    }
+
     @Test fun delegationRefreshNeverSendsAnOutputCursor() {
         val task = AsyncTaskView("one", "chat", "browser_agent", "running", 2)
         val ref = "/__tuka_async__/chat/one/4b2c2d5a-64a7-449d-8948-90988d553ff1.png"

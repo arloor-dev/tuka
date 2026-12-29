@@ -70,7 +70,6 @@ pub struct Local {
     pub hosted: Vec<Value>,
     pub web: Arc<Web>,
     pub search: Option<Arc<WebSearch>>,
-    pub writes: Arc<tokio::sync::Mutex<()>>,
     pub max_calls: u64,
     pub child_max_calls: u64,
     pub max_output_tokens: Option<u32>,
@@ -105,7 +104,6 @@ impl Local {
             hosted: vec![],
             web: Arc::default(),
             search: None,
-            writes: Arc::default(),
             max_calls: 64,
             child_max_calls: 32,
             max_output_tokens: None,
@@ -311,7 +309,6 @@ impl MainAgent {
                 } else {
                     Some(work.clone())
                 },
-                writes: local.writes.clone(),
             },
             previous.map(|p| &p.tasks),
         )?;
@@ -362,9 +359,7 @@ impl MainAgent {
         // The original interactive work toolset includes coding_agent.
         // Bind the whole set once for the session's creation profile,
         // independent of the client, mode and current permissions.
-        if local.channel_session {
-            registry.serialize_writes(local.writes.clone())?;
-        } else {
+        if !local.channel_session {
             work.register(&mut registry)?;
             tasks.register_coding(&mut registry)?;
         }
