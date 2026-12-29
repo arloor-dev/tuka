@@ -539,6 +539,7 @@ pub struct TukaApp {
     memory_request: u64,
     memory_search_request: u64,
     memory_search_task: Option<gpui::Task<()>>,
+    memory_copy_task: Option<gpui::Task<()>>,
     allow_unbound_dm_draft: bool,
     remote_status: RemoteRuntimeStatus,
     remote_enabled_draft: bool,
@@ -1056,6 +1057,7 @@ impl TukaApp {
             memory_request: 0,
             memory_search_request: 0,
             memory_search_task: None,
+            memory_copy_task: None,
             allow_unbound_dm_draft: false,
             remote_status: RemoteRuntimeStatus::default(),
             remote_enabled_draft: false,
@@ -9811,6 +9813,7 @@ impl TukaApp {
                 Some(name) if !name.is_empty() => format!("删除项目「{name}」？"),
                 _ => "删除此项目？".to_string(),
             },
+            DeleteTarget::Memory { path, .. } => format!("删除记忆「{path}」？"),
             _ => "确认删除？".to_string(),
         };
         let description = match &target {
@@ -9970,6 +9973,7 @@ impl TukaApp {
                                                     if this.memory_workspace.active_path()
                                                         == Some(path.as_str())
                                                     {
+                                                        this.memory_request = this.memory_request.wrapping_add(1);
                                                         this.memory_workspace.reset(
                                                             &this.settings_inputs,
                                                             window,
@@ -18674,22 +18678,39 @@ impl TukaApp {
         self.select_memory(next_path, window, cx);
     }
 
-    fn copy_current_memory_body(&mut self, cx: &mut Context<Self>) {
-        let body = match &self.memory_workspace.doc {
-            MemoryDocState::Viewing { form, .. } => Some(form.body.clone()),
-            _ => None,
-        };
-        if let Some(text) = body {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
+    fn copy_memory_body(&mut self, path: String, cx: &mut Context<Self>) {
+        self.memory_copy_task = None;
+        if let Some((body, _)) = self.memory_workspace.saved_note(&path) {
+            cx.write_to_clipboard(ClipboardItem::new_string(body.to_owned()));
             self.set_banner("已复制记忆正文", false, cx);
+            return;
         }
-    }
 
-    fn copy_current_memory_path(&mut self, cx: &mut Context<Self>) {
-        if let Some(path) = self.memory_workspace.active_path().map(str::to_string) {
-            cx.write_to_clipboard(ClipboardItem::new_string(path));
-            self.set_banner("已复制文件路径", false, cx);
-        }
+        // Read independently of selection so copying another card preserves the editor.
+        let api = self.api.clone();
+        let generation = api.read_generation();
+        let requested = path.clone();
+        let task = self
+            .rt
+            .spawn(async move { api.read_memory_file(&requested).await });
+        self.memory_copy_task = Some(cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.api.read_generation() != generation {
+                    return;
+                }
+                match result {
+                    Ok(Ok(file)) if file.path == path => {
+                        let text = crate::ui::memory_view::memory_body(&file.content);
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        this.set_banner("已复制记忆正文", false, cx);
+                    }
+                    Ok(Ok(_)) => this.set_banner("复制失败：返回的记忆路径不匹配", true, cx),
+                    Ok(Err(err)) => this.set_banner(format!("复制失败：{err}"), true, cx),
+                    Err(err) => this.set_banner(format!("复制未完成：{err}"), true, cx),
+                }
+            });
+        }));
     }
 
     fn auto_select_first_memory(&mut self, cx: &mut Context<Self>) {
@@ -19125,28 +19146,6 @@ impl TukaApp {
         };
         clear_memory_inputs(&self.settings_inputs, window, cx);
         self.fetch_memory_file(path, true, cx);
-    }
-
-    fn delete_current_memory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.memory_workspace.saving {
-            return;
-        }
-        let target = match &self.memory_workspace.doc {
-            MemoryDocState::Viewing {
-                entry, revision, ..
-            } => Some((entry.path.clone(), revision.clone())),
-            MemoryDocState::Editing {
-                target:
-                    MemoryEditTarget::Existing {
-                        entry, revision, ..
-                    },
-                ..
-            } => Some((entry.path.clone(), revision.clone())),
-            _ => None,
-        };
-        if let Some((path, revision)) = target {
-            self.confirm_delete(DeleteTarget::Memory { path, revision }, window, cx);
-        }
     }
 
     fn render_settings_workspace(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -19854,14 +19853,18 @@ impl TukaApp {
                         on_reload_conflict: Rc::new(|this: &mut Self, window, cx| {
                             this.reload_memory_after_conflict(window, cx);
                         }),
-                        on_delete: Rc::new(|this: &mut Self, window, cx| {
-                            this.delete_current_memory(window, cx);
+                        on_delete: Rc::new(|this: &mut Self, (path, revision), window, cx| {
+                            if !this.memory_workspace.saving && !revision.is_empty() {
+                                this.confirm_delete(DeleteTarget::Memory { path, revision }, window, cx);
+                            }
                         }),
-                        on_copy_current_body: Rc::new(|this: &mut Self, _, cx| {
-                            this.copy_current_memory_body(cx);
+                        on_copy_body: Rc::new(|this: &mut Self, path, _, cx| {
+                            this.copy_memory_body(path, cx);
                         }),
-                        on_copy_current_path: Rc::new(|this: &mut Self, _, cx| {
-                            this.copy_current_memory_path(cx);
+                        on_copy_path: Rc::new(|this: &mut Self, path, _, cx| {
+                            this.memory_copy_task = None;
+                            cx.write_to_clipboard(ClipboardItem::new_string(path));
+                            this.set_banner("已复制文件路径", false, cx);
                         }),
                         on_open_source_session: Rc::new(|this: &mut Self, sid, _, cx| {
                             this.load_session(sid, cx);
