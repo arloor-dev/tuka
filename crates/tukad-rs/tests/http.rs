@@ -153,6 +153,134 @@ async fn notices_until(events: reqwest::Response, done: impl Fn(&Value) -> bool)
 }
 
 #[tokio::test]
+async fn rollback_stops_only_the_observed_run_and_replays_the_original_receipt() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let running = started.clone();
+    let app = Router::new().route(
+        "/v1/responses",
+        post(move |Json(body): Json<Value>| {
+            let running = running.clone();
+            async move {
+                if body["input"].to_string().contains("hold this run") {
+                    running.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                Json(
+                    json!({"status":"completed","output":[{"type":"message","role":"assistant",
+                "content":[{"type":"output_text","text":"finished"}]}]}),
+                )
+            }
+        }),
+    );
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", socket.local_addr().unwrap());
+    let provider = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::create_dir(temp.path().join("project")).unwrap();
+    let (child, url, _) = start(temp.path(), &base, &[]).await;
+    let c = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(8))
+        .build()
+        .unwrap();
+    let send = |sid: &str, message: &str| {
+        c.post(format!("{url}/run_sse"))
+            .bearer_auth(TOKEN)
+            .json(&json!({"sessionId":sid,"message":message}))
+    };
+    let first = send("", "keep").send().await.unwrap().text().await.unwrap();
+    let first = last_frame(&first, "done");
+    let sid = first["sessionId"].as_str().unwrap();
+    let path = format!("{url}/sessions/{sid}");
+    let second = send(sid, "remove")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let target = last_frame(&second, "done")["eventId"].clone();
+    let submit = |op: &str| {
+        c.post(format!("{url}/submissions")).bearer_auth(TOKEN)
+        .json(&json!({"sessionId":sid,"message":op,"operationId":op,"issuedAt":now_ms(),"historyEpoch":0}))
+    };
+    submit("hold this run")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    let state = || get_json(&c, format!("{path}/run-state"));
+    let before = state().await;
+    submit("queued")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let current = state().await;
+    let rollback = |input: &Value| {
+        c.post(format!("{path}/rollback"))
+            .bearer_auth(TOKEN)
+            .json(input)
+    };
+    let mut edit = json!({"eventId":target,"operationId":"rollback-running","issuedAt":now_ms(),
+        "historyEpoch":0,"expectedRevision":before["revision"]});
+    assert_eq!(
+        rollback(&edit).send().await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+    edit["expectedRevision"] = current["revision"].clone();
+    let mut invalid = edit.clone();
+    invalid["eventId"] = json!("missing");
+    assert_eq!(
+        rollback(&invalid).send().await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(state().await["active"], before["active"]);
+    // A second session still completes while this worker is blocked.
+    let other = send("", "independent")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_ne!(last_frame(&other, "done")["sessionId"], sid);
+    for _ in 0..2 {
+        let detail = rollback(&edit)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(detail["running"], false);
+        assert_eq!(detail["events"].as_array().unwrap().len(), 2);
+        assert_eq!(detail["events"][0]["id"], first["eventId"]);
+    }
+    let after = state().await;
+    assert_eq!(after["historyEpoch"], 1);
+    assert!(after["active"].is_null());
+    assert!(after["queue"].as_array().is_none_or(Vec::is_empty));
+    let next = send(sid, "after rollback")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(last_frame(&next, "done")["sessionId"], sid);
+    stop(child).await;
+    provider.abort();
+}
+
+#[tokio::test]
 async fn cursor_recovery_after_live_events_are_evicted() {
     let gate = Arc::new(tokio::sync::Notify::new());
     let release = gate.clone();

@@ -340,9 +340,6 @@ impl TukaApp {
                                 .filter(|_| side.is_some())
                             {
                                 st.vm.apply_events(&events);
-                                if st.follow_output {
-                                    st.scroll_handle.scroll_to_bottom();
-                                }
                             } else {
                                 this.current_vm.apply_events(&events);
                             }

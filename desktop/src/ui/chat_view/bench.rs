@@ -1163,15 +1163,51 @@ async fn verify_stream(cx: &mut gpui::AsyncWindowContext, view: &gpui::Entity<Re
                     assert_eq!(list.item_count(), count + 21);
                     assert!(list.bounds_for_item(count + 20).is_some());
                     assert_eq!(list.is_scrolled_to_end(), Some(true));
-                    println!(
-                        "PASS: offscreen streaming, history anchor, tail follow and visible append"
-                    );
-                    cx.quit();
                 }
             }
         })
         .unwrap();
     }
+    let workspace = view.read_with(cx, |v, _| v.workspace.clone().unwrap());
+    let side = cx.update(|w, cx| {
+        workspace.update(cx, |app, cx| app.replay_side_output(w, cx))
+    }).unwrap();
+    let mut previous = px(0.);
+    let mut paused = px(0.);
+    for stage in 0..6 {
+        executor.timer(Duration::from_millis(300)).await;
+        draw_if_occluded(cx);
+        cx.update(|window, cx| {
+            let max = side.max_offset().y;
+            let y = -side.offset().y;
+            assert!(max > px(0.), "side viewport must overflow");
+            if matches!(stage, 2 | 3) {
+                assert!(y < max - px(48.));
+                if stage == 2 {
+                    paused = y;
+                } else {
+                    assert_eq!(y, paused);
+                }
+            } else {
+                assert_eq!(y, max, "side tail at stage {stage}");
+            }
+            if stage % 2 == 0 {
+                workspace.update(cx, |app, cx| app.replay_side_output(window, cx));
+            } else {
+                assert!(max > previous, "append must grow the side timeline");
+                if stage != 5 {
+                    window.dispatch_event(PlatformInput::Scroll(ScrollEvent {
+                        position: side.bounds().center(),
+                        delta: ScrollDelta::Pixels(point(px(0.), if stage == 1 { px(300.) } else { -max })),
+                        ..Default::default()
+                    }), cx);
+                }
+            }
+            previous = max;
+        }).unwrap();
+    }
+    println!("PASS: offscreen streaming, history anchor, tail follow and visible append; side pause and resume");
+    cx.update(|_, cx| cx.quit()).unwrap();
 }
 
 async fn verify_shell_logs(cx: &mut gpui::AsyncWindowContext, view: &gpui::Entity<Replay>) {

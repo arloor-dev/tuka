@@ -14,7 +14,7 @@ pub(super) mod saved;
 pub mod schedules;
 use crate::{Store, database, ensure, scope_id};
 pub use fork::{Fork, SideChat};
-pub use history::{HistoryEdit, Retirement};
+pub use history::{HistoryEdit, Retirement, RollbackStop};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

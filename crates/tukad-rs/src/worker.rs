@@ -587,8 +587,8 @@ impl Host {
             agent
         };
         let titled;
-        let agent = if let Some(opening) = &opening {
-            titled = agent.clone().with_hook(opening.clone());
+        let agent = if let Some(opening) = opening {
+            titled = agent.clone().with_hook(opening);
             &titled
         } else {
             agent
@@ -652,9 +652,6 @@ impl Host {
             turn.origin = origin;
             turn.cancel = cancel.clone();
         };
-        if let Some(opening) = opening {
-            opening.finish().await;
-        }
         let switch_error =
             match (&report.stop, previous) {
                 (Stop::Failed(Error::ModelSwitch(estimate)), Some(old)) => Some(

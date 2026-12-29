@@ -6813,6 +6813,17 @@ impl TukaApp {
                                 if !ev.title.is_empty() {
                                     this.current_vm.title = ev.title.clone();
                                     this.apply_session_title_locally(&ev.session_id, &ev.title);
+                                } else if ev.is_new && this.current_vm.title.is_empty()
+                                    && let Some(req) = restore.as_ref()
+                                {
+                                    // Shared receipts carry no title. A global update may
+                                    // already have reached the sidebar before this receipt.
+                                    this.current_vm.title = this.task_lists.values()
+                                        .flat_map(|list| &list.page.sessions)
+                                        .chain(this.active_session_cache.get(&ev.session_id))
+                                        .find(|item| item.id == ev.session_id && !item.title.is_empty())
+                                        .map(|item| item.title.clone())
+                                        .unwrap_or_else(|| opening_title(&req.message, !req.files.is_empty()));
                                 }
                                 if !ev.model.is_empty() {
                                     this.current_vm.model = ev.model.clone();
@@ -14711,6 +14722,7 @@ impl TukaApp {
                                     .map(rollback_draft_from_turn)
                                     .or(initial_restore);
                                 this.rolling_back_sessions.insert(sid.clone());
+                                this.shared.streams.remove(&sid);
                                 this.message_queue.pause(&sid);
                                 let was_running = this.current_vm.running;
                                 if was_running {
@@ -14755,7 +14767,7 @@ impl TukaApp {
                                     let res = task.await;
                                     let _ = this.update(cx, |this, cx| match res {
                                         Ok(Ok((detail, vm))) => {
-                                            this.sync_run(&detail.session.id, cx);
+                                            this.shared.snapshots.0.remove(&sid);
                                             this.rolling_back_sessions.remove(&sid);
                                             this.running_sessions.remove(&sid);
                                             this.cancelling_sessions.remove(&sid);
@@ -14780,7 +14792,10 @@ impl TukaApp {
                                                 this.selected_model = detail.session.model.clone();
                                                 this.pending_read =
                                                     Some(detail.session.updated_at.clone());
+                                                this.follow_output = true;
                                                 this.apply_session_replay(vm);
+                                                // Capture the new view epoch, not the superseded stream's.
+                                                this.request_run_snapshot(&sid, true, Intent::Reload, cx);
                                                 for item in &detail.early_tool_results {
                                                     this.current_vm.apply_early_tool_result(
                                                         &item.invocation_id,
@@ -20973,6 +20988,18 @@ fn default_use_google_ai_studio(settings: &PublicSettings) -> bool {
     !vertex_configured
 }
 
+// Match tuka_store::queue::catalog::input_title without fetching the session.
+fn opening_title(message: &str, files: bool) -> String {
+    let text = message.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.is_empty() {
+        return if files { "文件分析" } else { "图片分析" }.into();
+    }
+    if text.chars().nth(28).is_some() {
+        return text.chars().take(27).chain(['…']).collect();
+    }
+    text
+}
+
 fn is_coalesceable_stream_msg(msg: &RunStreamMessage) -> bool {
     matches!(msg, RunStreamMessage::Event(ev) if ev.partial)
         || matches!(msg, RunStreamMessage::Continuation(_))
@@ -22490,6 +22517,15 @@ mod tests {
         assert_eq!(history.len(), 3);
         assert_eq!(idx, 2);
         assert_eq!(history[2], NavEntry::Session("s2".into()));
+    }
+
+    #[test]
+    fn opening_title_matches_the_first_message_preview() {
+        assert_eq!(opening_title("  对话\n  标题  ", false), "对话 标题");
+        assert_eq!(opening_title("", true), "文件分析");
+        assert_eq!(opening_title("  ", false), "图片分析");
+        assert_eq!(opening_title(&"文".repeat(28), false), "文".repeat(28));
+        assert_eq!(opening_title(&"文".repeat(29), false), "文".repeat(27) + "…");
     }
 
     #[test]

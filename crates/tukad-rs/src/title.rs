@@ -80,8 +80,11 @@ struct Job {
     lease: Option<CancellationToken>,
 }
 impl Job {
-    async fn run(self, sid: String, event: String, expected: String, run: RunId) {
+    async fn run(self, sid: String, event: String, run: RunId) {
         let host = &self.host;
+        let Ok(expected) = host.queue.title(&sid) else {
+            return;
+        };
         let cancel = self.lease.as_ref().unwrap_or(&host.shutdown);
         for attempt in 0..2 {
             let result = tokio::select! {biased;
@@ -115,7 +118,6 @@ impl Job {
 
 pub(super) struct Opening {
     job: Mutex<Option<Job>>,
-    running: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 impl Opening {
     pub(super) fn prepare(
@@ -161,15 +163,7 @@ impl Opening {
         };
         Some(Arc::new(Self {
             job: Mutex::new(Some(job)),
-            running: Mutex::default(),
         }))
-    }
-    pub(super) async fn finish(&self) {
-        let task = self.running.lock().ok().and_then(|mut lock| lock.take());
-        if let Some(task) = task {
-            // Dropping the handle leaves the daemon-owned task running.
-            let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
-        }
     }
 }
 impl Hook for Opening {
@@ -178,22 +172,116 @@ impl Hook for Opening {
             && e.revision == 1
             && matches!(e.change, Change::User { .. })
             && let Some(job) = self.job.lock().ok().and_then(|mut lock| lock.take())
-            && let Ok(expected) = job.host.queue.title(&ctx.scope.session)
-            && let Ok(mut running) = self.running.lock()
         {
+            // The host owns the task, not the turn. Neither the first model
+            // request nor the terminal frame waits for title I/O.
             let workers = job.host.workers.clone();
-            *running = Some(workers.spawn(job.run(
-                ctx.scope.session.clone(),
-                e.id.0.clone(),
-                expected,
-                ctx.run.clone(),
-            )));
+            workers.spawn(job.run(ctx.scope.session.clone(), e.id.0.clone(), ctx.run.clone()));
         }
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn opening_title_and_chat_can_each_finish_first() {
+        use axum::{Json, Router, routing::post};
+        use tokio::sync::{Notify, mpsc};
+        use tokio::time::timeout;
+
+        let (tx, mut started) = mpsc::unbounded_channel();
+        let gates = Arc::new([Notify::new(), Notify::new()]);
+        let holds = gates.clone();
+        let app = Router::new().route(
+            "/v1/responses",
+            post(move |Json(body): Json<Value>| {
+                let holds = holds.clone();
+                let tx = tx.clone();
+                async move {
+                    let title = body["tools"].as_array().is_none_or(Vec::is_empty);
+                    tx.send(title).unwrap();
+                    holds[title as usize].notified().await;
+                    let text = if title { "并行标题" } else { "正文" };
+                    Json(
+                        json!({"status":"completed","output":[{"type":"message","role":"assistant",
+                    "content":[{"type":"output_text","text":text}]}]}),
+                    )
+                }
+            }),
+        );
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", socket.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let store = Store::desktop(
+            &root,
+            &tuka_store::desktop::Credentials::new(None, "", "").unwrap(),
+        )
+        .unwrap();
+        let mut cfg =
+            settings::Settings::service(&root, Some(work.path().into()), None, true, false)
+                .unwrap();
+        cfg.file = json!({"thirdPartyResponses":[{"id":"responses-fixture","name":"test",
+            "baseUrl":base,"model":"fixture","apiKey":"synthetic-only"}]});
+        let host = Host::desktop(Arc::new(store), cfg, &"x".repeat(40)).unwrap();
+        let mut events = host.updates.subscribe();
+        for title_first in [true, false] {
+            let sid = host
+                .queue
+                .clone()
+                .with_fallback_roots(&host.local.sources.roots)
+                .submit(
+                    "",
+                    tuka_store::queue::Command::fresh("submit"),
+                    json!({"model":"responses-fixture","message":"测试标题是否异步生成"}),
+                )
+                .unwrap()
+                .session_id;
+            host.kick(&sid).unwrap();
+            // Both requests must reach the provider before either can reply.
+            let first = timeout(Duration::from_secs(5), started.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let second = timeout(Duration::from_secs(5), started.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_ne!(first, second);
+            for title in [title_first, !title_first] {
+                gates[title as usize].notify_one();
+                let kind = if title {
+                    "session_title_updated"
+                } else {
+                    "run_finished"
+                };
+                let notice = timeout(Duration::from_secs(3), async {
+                    loop {
+                        let notice = events.recv().await.unwrap();
+                        if notice.kind == kind {
+                            break notice;
+                        }
+                    }
+                })
+                .await
+                .unwrap();
+                assert_eq!(notice.value["sessionId"], sid);
+                if title {
+                    assert_eq!(notice.value["title"], "并行标题");
+                    assert_eq!(host.queue.lane(&sid).unwrap().running(), title_first);
+                } else {
+                    assert_eq!(notice.value["status"], "completed");
+                }
+            }
+            assert_eq!(host.queue.title(&sid).unwrap(), "并行标题");
+        }
+        host.shutdown().await.unwrap();
+        server.abort();
+    }
+
     #[test]
     fn title_display() {
         assert_eq!(

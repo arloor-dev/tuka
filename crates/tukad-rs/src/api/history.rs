@@ -1,5 +1,5 @@
-//! A mutation is idempotent at the queue operation boundary. A busy or
-//! uncertain session stays intact. Rolling back a chat never undoes tools.
+//! A mutation is idempotent at the queue operation boundary. A rollback
+//! can stop its observed run, but never undoes tools.
 use super::*;
 
 #[derive(Deserialize, Default)]
@@ -45,18 +45,21 @@ impl Host {
         let lane = self.lookup_lane(sid)?;
         // A client without a queue snapshot cannot discard unseen work. For
         // explicit mutations, the store compares revision and epoch atomically.
-        if lane.running()
+        if (delete && lane.running())
             || (edit.expected_revision.is_none()
                 && (lane.pending() > 0 || lane.gate == "needs_review"))
         {
             return Err(Failure(StatusCode::CONFLICT, "session_busy"));
         }
         let slot = self.slot(sid)?;
-        let _guard = slot
-            .control_gate()
-            .await
-            .map_err(|_| Failure(StatusCode::CONFLICT, "session_busy"))?;
-        let session = self.session(sid)?;
+        let busy = || Failure(StatusCode::CONFLICT, "session_busy");
+        let guard = if lane.running() {
+            None
+        } else {
+            Some(slot.control_gate().await.map_err(|_| busy())?)
+        };
+        let mut session = self.session(sid)?;
+        let inherited = self.queue.inherited(sid)?;
         let keep = if delete {
             0
         } else {
@@ -67,6 +70,9 @@ impl Host {
                 .ok_or(Error::Input)?
         };
         if !delete {
+            if inherited.as_ref().is_some_and(|fork| keep < fork.boundary) {
+                return Err(Error::Conflict.into());
+            }
             // Refuse to switch to a generation we cannot reconstruct.
             let prefix =
                 Session::restore(session.scope().clone(), session.entries()[..keep].to_vec())?;
@@ -82,7 +88,30 @@ impl Host {
                 self.local.pause_artifact_writes,
             )?;
         }
-        let inherited = self.queue.inherited(sid)?;
+        // Validate the target before interrupting anything. Only the observed
+        // worker can be stopped; no database transaction spans the wait.
+        let (_guard, stopped) = if let Some(guard) = guard {
+            (guard, None)
+        } else {
+            let stop = self.queue.stop_for_rollback(sid, &cmd)?;
+            slot.cancel(&stop.run().0)?;
+            self.changed(&self.queue.lane(sid)?);
+            let guard = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                slot.gate.clone().lock_owned(),
+            )
+            .await
+            .map_err(|_| busy())?;
+            session = self.session(sid)?;
+            if !session
+                .entries()
+                .get(keep)
+                .is_some_and(|e| e.id.0 == cmd.target_event_id)
+            {
+                return Err(Error::Conflict.into());
+            }
+            (guard, Some(stop))
+        };
         let children = if delete {
             self.queue.branches(sid)?
         } else {
@@ -114,6 +143,7 @@ impl Host {
             sid,
             &cmd,
             Some(tuka_store::queue::HistoryEdit {
+                stopped,
                 session: &session,
                 keep,
                 retirement,
@@ -137,7 +167,9 @@ impl Host {
             }
             self.publish("session_deleted", payload);
         } else {
-            if let Some(request) = lane.pending_question() {
+            if !lane.running()
+                && let Some(request) = lane.pending_question()
+            {
                 self.publish(
                     "user_question_resolved",
                     json!({

@@ -231,6 +231,7 @@ fn saved_desktop_continues_and_rolls_back_through_the_public_tables() {
             sid,
             &cmd,
             Some(HistoryEdit {
+                stopped: None,
                 session: &current,
                 keep: 2,
                 retirement: None,

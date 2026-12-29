@@ -498,6 +498,18 @@ impl Queue {
 }
 
 impl Lane {
+    pub(super) fn stop_run(&mut self, run: &str) -> Result<()> {
+        let active = self
+            .active
+            .as_mut()
+            .filter(|a| a.run.0 == run)
+            .ok_or(Error::Conflict)?;
+        active.phase = "stopping".into();
+        self.pause = "stopped".into();
+        self.priority.clear();
+        Ok(())
+    }
+
     fn change(&mut self, q: &Queue, cmd: &Command, receipt: &mut Receipt) -> Result<()> {
         let cancelling = cmd.action == "cancel_operation";
         if cmd.action == "cancel_question" {
@@ -564,15 +576,12 @@ impl Lane {
                     .as_ref()
                     .is_some_and(|a| a.item.id == cmd.item_id)
         {
-            let active = self
-                .active
-                .as_mut()
-                .filter(|a| cancelling || a.run.0 == cmd.target_run_id)
-                .ok_or(Error::Conflict)?;
-            active.phase = "stopping".into();
-            self.pause = "stopped".into();
-            self.priority.clear();
-            receipt.run_id = active.run.0.clone();
+            receipt.run_id = if cancelling {
+                self.active.as_ref().ok_or(Error::Conflict)?.run.0.clone()
+            } else {
+                cmd.target_run_id.clone()
+            };
+            self.stop_run(&receipt.run_id)?;
             receipt.state = "stopping".into();
             return Ok(());
         }

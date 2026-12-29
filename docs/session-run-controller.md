@@ -75,7 +75,7 @@ sequenceDiagram
 | `GET /sessions/{sid}/run-state` | 一致读快照，支持 `ETag` / `If-None-Match` 与 `304`。含实例、boot、epoch、revision、父 sid、gate、暂停、active、queue、问题与动作提示。`queue[].input` 为可见输入，已提交或受限项可能没有正文。 |
 | `POST /sessions/{sid}/queue-actions` | `action` 见下表。修改项目带 `itemId,itemVersion`，会话级操作带 `expectedRevision`，指定活动运行用 `targetRunId`。服务端重新校验，不以按钮可见性授权。 |
 | `POST /sessions/{sid}/cancel`、`/steer` | V1 定向操作带 `targetRunId`；取消等待中的问题带 `targetQuestionId`。回答仍走 `/questions/{requestID}/answer`（相对会话路径）。 |
-| `POST /sessions/{sid}/compact`、`/rollback` | 版本化维护命令；回滚另带 `eventId`。变更期间冻结写入，失败不提前清空待发。 |
+| `POST /sessions/{sid}/compact`、`/rollback` | 回滚另带 `eventId`。运行中先校验目标和版本，只停止快照对应的运行，最多等待 10 秒收尾，再复核历史和队列。超时或出现并发提交时不截断历史、不清空待发；已发出的停止不会撤销。手动压缩仍需空闲。 |
 | `GET/POST /sessions/{sid}/side-chats` | 取列表、幂等 fork。只允许从主聊 fork；子会话不继承队列、租约和执行权。改名沿用 `PATCH /sessions/{sid}`，删除走 `DELETE`，版本与操作参数经查询串传递。子会话忙或没有确认清理范围则拒绝。 |
 | `GET /sessions/{sid}/run_events`、`/run-stream` | 前者分页，后者只读 SSE。均带 `bootId,runId,cursor`；不启动任务。 |
 
@@ -147,7 +147,7 @@ python3 scripts/test-session-runs.py --serial emulator-5576 --ux
 | 并行工具结果不明，另一端一直显示正在停止或待回复 | `stopping_an_uncertain_tool_requires_review_even_after_recovery` 和 `interrupted_batch_retracts_only_an_outstanding_question_once` | 关闭已失效的问题，停止回执转为需核对，重启不重放工具 |
 | 断线后重复输入、漏正文或问题卡片未更新 | Desktop 的 `truncated_frame_reconnects_at_last_decoded_event`、`repeated_disconnects_poll_only_the_undelivered_suffix` 和 Android 的 `SharedRunSyncTest`、`AgentStreamDeliveryTest` | 识别握手和游标缺口，轮询补回缺失事件，输入只确认一次，慢速消费保留结束通知 |
 | 长命令阻塞其他会话 | `concurrent_shells_and_writes_do_not_wait_for_other_sessions` | 同批前后台 Shell 和文件操作重叠执行，同文件写、读、编辑、追加保序，另一会话也能在长命令结束前执行 Shell 和文件写入 |
-| 刚收到结束事件，立即压缩或回滚却提示会话忙 | `controls_wait_for_terminal_notices_but_never_queue_behind_active_work` 和 `citations_and_failed_turn_manual_compaction` | 等上一轮发完结束通知即可操作，真正运行中仍立即拒绝冲突请求 |
+| 收到结束事件后立即压缩，或在运行中回滚 | `controls_wait_for_terminal_notices_but_never_queue_behind_active_work`、`rollback_stops_only_the_observed_run_and_replays_the_original_receipt` | 压缩可以等结束通知发完，但不排到运行中的任务之后。回滚可直接停止目标运行；旧快照和无效目标不会打断新运行。 |
 | 其他会话占满执行名额时，移除消息或停止压缩后仍卡住 | `saturated_workers_allow_removal_and_cancellation_before_compaction` | 排队时仍响应移除和暂停，已受理的操作可在获得名额前结清取消回执，不写入新历史 |
 | 订阅前已失败或重启后看不到失败原因 | `quota_explanation_survives_restart_without_retaining_the_upstream_body`、`quick_failure_preserves_the_operation_error_before_streaming` | 回执和快照保留可读原因，不持久化上游原始错误正文 |
 

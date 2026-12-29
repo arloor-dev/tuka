@@ -28,8 +28,76 @@ pub struct HistoryEdit<'a> {
     pub keep: usize,
     pub retirement: Option<Retirement>,
     pub branches: Vec<(Session, Option<Retirement>)>,
+    pub stopped: Option<RollbackStop>,
+}
+
+/// Proof that this exact edit stopped a particular worker. Keep the original
+/// command intact: its digest must still match retries after the epoch changes.
+pub struct RollbackStop {
+    digest: String,
+    run: RunId,
+    journal_revision: u64,
+    revision: u64,
+}
+
+impl RollbackStop {
+    pub fn run(&self) -> &RunId {
+        &self.run
+    }
+
+    fn matches(&self, session: &Session, lane: &Lane, digest: &str) -> bool {
+        // finish_run saves once. A live ask_user can park at the cancellation
+        // barrier, in which case cancel_waiting commits one more lane change.
+        let closed_question = session.last().is_some_and(|e| {
+            e.revision > self.journal_revision
+                && e.run == self.run
+                && matches!(
+                    e.change,
+                    Change::Resolved {
+                        kind_of_reply: tuka_runtime::ReplyKind::Cancelled,
+                        ..
+                    }
+                )
+        });
+        self.digest == digest
+            && lane.last_cancelled()
+            && lane.revision == self.revision + 1 + u64::from(closed_question)
+    }
 }
 impl Queue {
+    pub fn stop_for_rollback(&self, sid: &str, cmd: &Command) -> Result<RollbackStop> {
+        if cmd.action != "rollback" || cmd.target_event_id.is_empty() {
+            return Err(Error::Input);
+        }
+        let digest = cmd.fingerprint(sid, None)?;
+        self.update_in(sid, |tx, lane| {
+            if lane.epoch != cmd.history_epoch
+                || lane.revision != cmd.expected_revision
+                || self.find(tx, &cmd.operation_id)?.is_some()
+            {
+                return Err(Error::Conflict);
+            }
+            let id = scope_id(tx, &self.scope(sid))?.ok_or(Error::Conflict)?;
+            let journal_revision = tx
+                .query_row("SELECT revision FROM scopes WHERE id=?", [id], |row| {
+                    row.get(0)
+                })
+                .map_err(database)?;
+            let active = lane.active.as_ref().ok_or(Error::Conflict)?;
+            if active.kind == "manual_compaction" {
+                return Err(Error::Conflict);
+            }
+            let run = active.run.clone();
+            lane.stop_run(&run.0)?;
+            Ok(RollbackStop {
+                digest,
+                run,
+                journal_revision,
+                revision: lane.revision + 1,
+            })
+        })
+    }
+
     fn removable(
         &self,
         tx: &Transaction<'_>,
@@ -127,10 +195,14 @@ impl Queue {
                 if d==digest || d==native {return Ok(r)}
                 return Err(Error::Conflict)
             }
-            let HistoryEdit{session,keep,retirement,branches}=input.ok_or(Error::Conflict)?;
+            let HistoryEdit{session,keep,retirement,branches,stopped}=input.ok_or(Error::Conflict)?;
             if session.scope()!=&self.scope(sid) {return Err(Error::Conflict)}
             let (id,mut lane)=self.removable(tx,session,true)?;
-            if lane.revision!=cmd.expected_revision || lane.epoch!=cmd.history_epoch {
+            let current = match stopped {
+                Some(stop) => !delete && stop.matches(session, &lane, &native),
+                None => lane.revision == cmd.expected_revision,
+            };
+            if !current || lane.epoch!=cmd.history_epoch {
                 return Err(Error::Conflict)
             }
             if !delete && tx.query_row("SELECT EXISTS(SELECT 1 FROM side_chats WHERE scope=? AND boundary>?)",

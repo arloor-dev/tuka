@@ -194,7 +194,8 @@ Tuka 在 [模型连接](../crates/tukad-rs/src/connections.rs) 中构建统一�
 - **统一搜索**：DeepSeek、OpenCode Go 和未启用服务端搜索的三方连接按[统一策略与旧配置过渡规则](local-development.md#统一联网搜索)绑定一个 `web_search` 实现。只将搜索参数交给选定来源，使用其自己的凭据，失败不串发。全关时保留工具声明并报告不可用。配置更新后重建受影响的借用者，运行中的轮次沿用原快照。启用了连接级 `hostedTools: ["web_search"]` 的三方连接直接向该服务注册托管 `web_search` 并跳过本地函数工具；内置 OpenAI、Grok、Gemini 保留各自实现。
 - **OpenCode Go 路由**：复用 Responses 编码器，设置 `store=false`。`x-opencode-session` 使用当前会话的缓存键。`web_search` 走本地函数，不向该网关发送托管搜索声明。
 - **DeepSeek 配置**：仍可设置 API Key 和 Base URL；旧的 `DEEPSEEK_MODEL`、`DEEPSEEK_VISION_MODEL`、`deepseek.model`、`deepseek.visionModel` 不再生效。
-- **子代理与辅助请求**：Coding、Browser、Computer 可分别[配置路由](../crates/tukad-rs/src/settings/routes.rs)，未覆盖时沿用父模型。前台摘要使用发起它的 Agent 的模型、静态前缀和缓存身份。[标题生成](../crates/tukad-rs/src/title.rs)是独立请求；`inspect_image` 将图片排入下一次推理，不调用独立视觉模型。
+- **子代理与辅助请求**：Coding、Browser、Computer 可分别[配置路由](../crates/tukad-rs/src/settings/routes.rs)，未覆盖时沿用父模型。前台摘要使用发起它的 Agent 的模型、静态前缀和缓存身份。`inspect_image` 将图片排入下一次推理，不调用独立视觉模型。
+- **[标题生成](../crates/tukad-rs/src/title.rs)**：新会话先显示首条消息摘要。符合条件的首条消息落库后，守护进程在后台与主回复并行生成标题；正文结束不等待标题。只有首条事件、原标题仍匹配且用户未手动改名时才写回并广播 `session_title_updated`。
 
 ### 记忆、重试与上下文压缩
 

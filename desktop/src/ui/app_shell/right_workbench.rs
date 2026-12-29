@@ -243,6 +243,7 @@ pub(super) struct SideChatTabState {
     pub(super) expanded_tools: HashSet<String>,
     pub(super) activity_overrides: ActivityOverrides,
     pub(super) scroll_handle: ScrollHandle,
+    scroll_moved: Rc<Cell<bool>>,
     pub(super) follow_output: bool,
     pub(super) composer: Entity<TextareaState>,
     pub(super) question_focus: FocusHandle,
@@ -440,9 +441,6 @@ impl SideChatTabState {
         self.pending_submission = None;
         if !self.vm.running {
             self.cancelling = false;
-        }
-        if self.follow_output {
-            self.scroll_handle.scroll_to_bottom();
         }
     }
 }
@@ -3267,6 +3265,7 @@ impl TukaApp {
             expanded_tools: HashSet::new(),
             activity_overrides: HashMap::new(),
             scroll_handle: ScrollHandle::new(),
+            scroll_moved: Rc::default(),
             follow_output: true,
             composer,
             question_focus: cx.focus_handle(),
@@ -3759,6 +3758,7 @@ impl TukaApp {
                 }
             }
             if self.api.shared_runs() {
+                st.follow_output = true;
                 st.plan_mode = false;
                 st.composer.update(cx, |s, cx| s.set_value("", window, cx));
                 self.submit_shared_request(request, steer, cx);
@@ -3925,7 +3925,6 @@ impl TukaApp {
             (count > 0).then(|| format!("（已附加 {count} 个附件）"))
         };
         st.pending_user_message = preview;
-        st.scroll_handle.scroll_to_bottom();
         cx.notify();
 
         let rt = self.rt.clone();
@@ -4013,9 +4012,6 @@ impl TukaApp {
                                         st.pending_user_message = None;
                                     }
                                     st.vm.apply_events(std::slice::from_ref(ev.as_ref()));
-                                    if st.follow_output {
-                                        st.scroll_handle.scroll_to_bottom();
-                                    }
                                     true
                                 }
                                 RunStreamMessage::Error(err) => {
@@ -4189,7 +4185,6 @@ impl TukaApp {
         };
         st.pending_user_message = Some(submission.preview());
         st.pending_submission = Some(submission);
-        st.scroll_handle.scroll_to_bottom();
         if existing_sid.is_none() && !title_hint.is_empty() {
             st.title = title_hint.clone();
             if let Some(tab) = self.right_wb.tabs.iter_mut().find(|t| {
@@ -4417,9 +4412,6 @@ impl TukaApp {
                                         }
                                     }
                                     st.vm.apply_events(events);
-                                    if st.follow_output {
-                                        st.scroll_handle.scroll_to_bottom();
-                                    }
                                     true
                                 }
                                 RunStreamMessage::Error(err) => {
@@ -7106,6 +7098,7 @@ impl TukaApp {
                                 };
                                 let previous = st.composer.read(cx).value();
                                 st.cancelling = st.vm.running;
+                                this.shared.streams.remove(&sid);
                                 this.message_queue.pause(&sid);
                                 this.pending_steers.remove(&sid);
                                 this.compacting_sessions.remove(&sid);
@@ -7134,13 +7127,15 @@ impl TukaApp {
                                             Ok(vm) => {
                                                 this.message_queue.clear_session(&sid);
                                                 st.error = None;
+                                                st.follow_output = true;
                                                 st.apply_replay(vm);
                                                 if let Some(draft) = restore_draft {
                                                     st.plan_mode = draft.plan_mode;
                                                     st.pending_attachments = draft.attachments;
                                                     st.restore_draft(&previous, draft.text, window, cx);
                                                 }
-                                                this.sync_run(&sid, cx);
+                                                this.shared.snapshots.0.remove(&sid);
+                                                this.request_run_snapshot(&sid, true, Intent::Reload, cx);
                                                 this.clear_side_question(&tab_key);
                                                 this.load_side_chats(Intent::Reload, cx);
                                                 this.set_banner("侧边会话已回滚到选定轮次", false, cx);
@@ -7429,6 +7424,20 @@ impl TukaApp {
         let running = st.vm.running;
         let cancelling = st.cancelling;
         let scroll_handle = st.scroll_handle.clone();
+        // Wheel offsets settle after on_scroll. Read them before the next layout
+        // changes max_offset, and use the same handle for thumb drags and content.
+        if st.scroll_moved.replace(false) {
+            st.follow_output = scroll_handle.max_offset().y + scroll_handle.offset().y <= px(48.);
+        }
+        let following = st.follow_output;
+        if following {
+            scroll_handle.scroll_to_bottom();
+        }
+        let scrollbar = TimelineScrollbar {
+            list: None,
+            handle: scroll_handle.clone(),
+            used: st.scroll_moved.clone(),
+        };
         let composer = st.composer.clone();
         let title = st.title.clone();
         let fork_turn_count = st.fork_turn_count;
@@ -8223,8 +8232,9 @@ impl TukaApp {
                             .id(named_id(format!("wb-side-chat-scroll:{key}")))
                             .size_full()
                             .track_scroll(&scroll_handle)
-                            .overflow_y_scrollbar()
-                            .on_scroll(cx.listener(move |this, event: &gpui::ScrollEvent, _, _| {
+                            .overflow_y_scroll()
+                            .restrict_scroll_to_axis()
+                            .on_scroll(cx.listener(move |this, event: &gpui::ScrollEvent, _, cx| {
                                 let delta = event.delta.pixel_delta(px(20.));
                                 if delta.y.abs() < delta.x.abs() || delta.y == px(0.) {
                                     return;
@@ -8233,18 +8243,18 @@ impl TukaApp {
                                 else {
                                     return;
                                 };
-                                let max_y = st.scroll_handle.max_offset().y;
-                                if delta.y > px(0.) && max_y > px(0.) {
+                                if delta.y > px(0.) && st.scroll_handle.max_offset().y > px(0.) {
+                                    st.scroll_moved.set(false);
                                     st.follow_output = false;
-                                } else if delta.y < px(0.) {
-                                    let offset_y = -st.scroll_handle.offset().y;
-                                    if max_y - offset_y <= px(48.) {
-                                        st.follow_output = true;
-                                    }
+                                    cx.notify();
+                                } else if delta.y < px(0.) && !st.follow_output {
+                                    st.scroll_moved.set(true);
+                                    cx.notify();
                                 }
                             }))
                             .child(body),
                     )
+                    .vertical_scrollbar(&scrollbar)
                     .child(
                         div()
                             .absolute()
@@ -8257,7 +8267,27 @@ impl TukaApp {
                                 gpui::linear_color_stop(theme.background.opacity(0.0), 0.0),
                                 gpui::linear_color_stop(theme.background, 1.0),
                             )),
-                    ),
+                    )
+                    .when(!following, |area| {
+                        let key = key.to_owned();
+                        area.child(
+                            div().absolute().bottom_5().right_5().rounded_full().shadow_sm().child(
+                                Button::new(named_id(format!("wb-side-chat-latest:{key}")))
+                                    .accessibility_label("回到最新消息")
+                                    .secondary()
+                                    .small()
+                                    .rounded_full()
+                                    .icon(Icon::new(IconName::ArrowDown).xsmall())
+                                    .label("回到最新")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(st) = this.right_wb.side_chat_tabs.get_mut(&key) {
+                                            st.follow_output = true;
+                                            cx.notify();
+                                        }
+                                    })),
+                            ),
+                        )
+                    }),
             )
             .child(if let Some(question) = question {
                 let mut panel = v_flex().w_full().flex_shrink_0().px_2();
@@ -9163,6 +9193,25 @@ impl TukaApp {
 
 #[cfg(feature = "timeline-bench")]
 impl TukaApp {
+    pub(crate) fn replay_side_output(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> ScrollHandle {
+        if self.right_wb.active_side_chat_key().is_none() {
+            self.open_new_side_chat(None, window, cx);
+        }
+        let key = self.right_wb.active_side_chat_key().unwrap();
+        let st = self.right_wb.side_chat_tabs.get_mut(&key).unwrap();
+        st.vm.running = true;
+        st.vm.apply_event(&serde_json::from_value(json!({
+            "author":"assistant", "partial":true, "responseId":"side-stream",
+            "parts":[{"type":"text","text":"侧边流式段落。\n\n".repeat(50)}]
+        })).unwrap());
+        cx.notify();
+        st.scroll_handle.clone()
+    }
+
     pub(super) fn verify_side_chat_parking(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let original = std::mem::replace(&mut self.right_wb, RightWorkbench::new(window, cx));
         let sid = std::mem::take(&mut self.current_vm.session_id);

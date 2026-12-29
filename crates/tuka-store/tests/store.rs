@@ -787,6 +787,61 @@ fn pending_items_and_empty_queues_across_both_stores() {
 }
 
 #[test]
+fn live_rollback_accepts_question_cleanup_but_not_concurrent_submissions() {
+    use serde_json::json;
+    use tuka_store::queue::{Command, HistoryEdit};
+
+    for concurrent in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(root.path().join("state"), None).unwrap());
+        let (q, submission, _, _) = parallel_question(&store, false, Outcome::Continue);
+        let sid = &submission.session_id;
+        let mut session = Session::open(q.scope(sid), store).unwrap();
+        session.record_question("q".into()).unwrap();
+        let Recovery::Waiting(p) = session.recovery().unwrap() else {
+            panic!()
+        };
+        let mut cmd = Command::fresh("rollback");
+        cmd.expected_revision = q.lane(sid).unwrap().revision;
+        cmd.target_event_id = "input".into();
+        let stop = q.stop_for_rollback(sid, &cmd).unwrap();
+        assert_eq!(stop.run(), &p.cursor.run);
+        if concurrent {
+            q.submit(
+                sid,
+                Command::fresh("submit"),
+                json!({"message":"not observed"}),
+            )
+            .unwrap();
+        }
+        q.finish(&session, &p.cursor.run, &Stop::Waiting).unwrap();
+        let cursor = p.cursor.clone();
+        session.cancel_question(&cursor).unwrap();
+        let result = q.edit_history(
+            sid,
+            &cmd,
+            Some(HistoryEdit {
+                stopped: Some(stop),
+                session: &session,
+                keep: 0,
+                retirement: None,
+                branches: vec![],
+            }),
+        );
+        let lane = q.lane(sid).unwrap();
+        if concurrent {
+            assert!(matches!(result, Err(Error::Conflict)));
+            assert_eq!(lane.epoch, 0);
+            assert_eq!(lane.pending(), 1);
+            assert!(!lane.dispatchable());
+        } else {
+            assert_eq!(result.unwrap().state, "rolled_back");
+            assert_eq!(lane.epoch, 1);
+        }
+    }
+}
+
+#[test]
 fn rollback_invalidates_removed_submission_receipts_and_keeps_the_session() {
     use serde_json::json;
     use tuka_store::{
@@ -818,6 +873,7 @@ fn rollback_invalidates_removed_submission_receipts_and_keeps_the_session() {
             sid,
             &rollback,
             Some(HistoryEdit {
+                stopped: None,
                 session: &session,
                 keep: 0,
                 retirement: None,
