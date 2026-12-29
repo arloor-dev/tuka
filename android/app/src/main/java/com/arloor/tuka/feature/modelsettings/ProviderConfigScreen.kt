@@ -3,6 +3,10 @@
 package com.arloor.tuka.feature.modelsettings
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.automirrored.filled.Undo
+import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -36,14 +40,18 @@ internal fun ProviderConfigScreen(id: String, vm: ModelSettingsViewModel, state:
         if (modes.isNotEmpty()) {
             SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().tag("modes")) {
                 modes.forEachIndexed { i, (mode, label) ->
-                    SegmentedButton(selected = source == mode, onClick = { source = mode },
-                        shape = SegmentedButtonDefaults.itemShape(i, modes.size), modifier = Modifier.tag("mode.$mode")) {
-                        Text(label)
+                    SegmentedButton(
+                        selected = source == mode,
+                        onClick = { source = mode },
+                        shape = SegmentedButtonDefaults.itemShape(i, modes.size),
+                        modifier = Modifier.tag("mode.$mode"),
+                    ) {
+                        Text(label, maxLines = 1)
                     }
                 }
             }
             if (drafts.any { (mode, d) -> mode != source && d != ProviderDraft(mode, settings.provider(mode)) }) {
-                Hint("另一认证方式有未保存更改。保存时仅应用当前方式，其他草稿将被放弃。", Warning)
+                CalloutStrip("另一认证方式有未保存更改。保存时仅应用当前方式，其他草稿将被放弃。", Warning)
             }
         }
         key(source) {
@@ -52,29 +60,54 @@ internal fun ProviderConfigScreen(id: String, vm: ModelSettingsViewModel, state:
             } else {
                 if (id == "opencode-go") NoticeBanner(
                     "填写订阅工作区的 API Key。使用 DeepSeek 时，请在 OpenCode 隐私设置中开启「允许使用托管在中国的模型」。",
-                    BannerTone.Info, Modifier.tag("opencode.info"))
+                    BannerTone.Info,
+                    Modifier.tag("opencode.info"),
+                )
                 Panel("credentials") {
-                    Heading("连接凭据")
-                    if (id == "deepseek") Action("createKey", "创建 API Key ↗") {
-                        uri.openUri("https://platform.deepseek.com/api_keys")
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Heading("连接凭据")
+                        if (id == "deepseek") {
+                            OutlineChipButton("createKey", "创建 API Key", trailingIcon = Icons.AutoMirrored.Filled.OpenInNew, tone = Primary, borderColor = Primary.copy(alpha = 0.35f)) {
+                                uri.openUri("https://platform.deepseek.com/api_keys")
+                            }
+                        }
                     }
                     if (saved.hasApiKey) {
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                            Badge(if (draft.clear) "保存后清除" else "已保存 ${saved.apiKeyMasked}", if (draft.clear) Warning else Success)
-                            Action("clearKey", if (draft.clear) "撤销清除" else "清除已保存密钥", color = Danger) {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Badge(
+                                if (draft.clear) "保存后清除密钥" else "已保存 ${saved.apiKeyMasked}",
+                                if (draft.clear) Warning else Success,
+                                showDot = !draft.clear,
+                            )
+                            OutlineChipButton(
+                                id = "clearKey",
+                                title = if (draft.clear) "撤销清除" else "清除密钥",
+                                icon = if (draft.clear) Icons.AutoMirrored.Filled.Undo else Icons.Default.DeleteOutline,
+                                tone = if (draft.clear) Primary else Danger,
+                                borderColor = if (draft.clear) Primary.copy(alpha = 0.35f) else DangerBorder,
+                            ) {
                                 drafts[source] = draft.copy(clear = !draft.clear, key = "")
                             }
                         }
                     }
-                    if (!draft.clear) Field("apiKey", if (source == "gemini") "Vertex AI API Key（可选）" else "API Key",
-                        draft.key, if (saved.hasApiKey) "留空保持现有密钥" else "填写 API Key", secret = true) {
-                        drafts[source] = draft.copy(key = it)
-                    }
+                    if (!draft.clear) Field(
+                        id = "apiKey",
+                        label = if (source == "gemini") "Vertex AI API Key（可选）" else "API Key",
+                        value = draft.key,
+                        hint = if (saved.hasApiKey) "留空保持现有密钥" else "填写 API Key",
+                        secret = true,
+                    ) { drafts[source] = draft.copy(key = it) }
                     if (source == "gemini") {
-                        Field("project", "GCP Project ID", value.project) { update(value.copy(project = it)) }
-                        Field("location", "Location", value.location, "global") { update(value.copy(location = it)) }
-                        Field("credentialsFile", "服务账号 / ADC JSON 路径", value.credentialsFile) { update(value.copy(credentialsFile = it)) }
-                        Hint("填写运行 Tuka 宿主机上的 JSON 路径，留空自动使用该机 gcloud ADC")
+                        Field("project", "GCP Project ID", value.project, clearable = true) { update(value.copy(project = it)) }
+                        Field("location", "Location", value.location, "global", clearable = true) { update(value.copy(location = it)) }
+                        Field("credentialsFile", "服务账号 / ADC JSON 路径", value.credentialsFile, clearable = true) {
+                            update(value.copy(credentialsFile = it))
+                        }
+                        Hint("填写运行 Tuka 宿主机上的 JSON 路径，留空自动使用该机 gcloud ADC。", TextSubtle)
                     }
                     if (source != "googleAiStudio" && source != "opencode-go") {
                         val hint = when (id) {
@@ -83,16 +116,18 @@ internal fun ProviderConfigScreen(id: String, vm: ModelSettingsViewModel, state:
                             "grok" -> "https://api.x.ai/v1"
                             else -> "可选"
                         }
-                        Field("baseUrl", "Base URL", value.baseUrl, hint) { update(value.copy(baseUrl = it)) }
-                        if (value.baseUrl != saved.baseUrl) Hint("仅填写可信地址。新密钥须与旧密钥不同，环境变量提供的凭据须在宿主机修改。", Warning)
+                        Field("baseUrl", "Base URL", value.baseUrl, hint, clearable = true) { update(value.copy(baseUrl = it)) }
+                        if (value.baseUrl != saved.baseUrl) {
+                            CalloutStrip("仅填写可信地址。新密钥须与旧密钥不同，环境变量提供的凭据须在宿主机修改。", Warning)
+                        }
                     }
-                    if (error != null) Hint(error, Danger)
+                    if (error != null) CalloutStrip(error, Danger)
                 }
             }
             Panel("modelCard") {
                 Heading("模型与思考")
                 if (id == "deepseek") {
-                    Hint("固定模型 · ${saved.recommended(source)}")
+                    Hint("固定使用模型：${saved.recommended(source)}", TextSubtle)
                     ThinkingChips(listOf("low", "high"), value.thinkingLevel.ifEmpty { "high" }, null) {
                         update(value.copy(thinkingLevel = it))
                     }
@@ -107,9 +142,11 @@ internal fun ProviderConfigScreen(id: String, vm: ModelSettingsViewModel, state:
                         value.baseUrl != saved.baseUrl && draft.key.isBlank() -> "预览新地址须填写新密钥"
                         else -> validateRemoteBaseUrlEdit(saved, draft)
                     }
-                    if (oauth && error != null) Hint(error, Danger)
-                    ModelFields(vm, state, id, draft.request(), preview, problem, value.model, value.thinkingLevel,
-                        saved.recommended(source), saved) { model, thinking ->
+                    if (oauth && error != null) CalloutStrip(error, Danger)
+                    ModelFields(
+                        vm, state, id, draft.request(), preview, problem, value.model, value.thinkingLevel,
+                        saved.recommended(source), saved,
+                    ) { model, thinking ->
                         update(value.copy(model = model, thinkingLevel = thinking))
                     }
                 }

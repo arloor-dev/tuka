@@ -182,3 +182,14 @@ internal fun formatResetCountdown(reset: Long, now: Long): String {
         else -> "即将重置"
     }
 }
+
+internal fun formatCompactResetCountdown(reset: Long, now: Long): String {
+    val minutes = (reset - now) / 60
+    val hours = minutes / 60
+    return when {
+        hours >= 24 -> "${hours / 24}天" + if (hours % 24 > 0) "${hours % 24}h后重置" else "后重置"
+        hours > 0 -> "${hours}h" + if (minutes % 60 > 0) "${minutes % 60}m后重置" else "后重置"
+        minutes > 0 -> "${minutes}分后重置"
+        else -> "即将重置"
+    }
+}
