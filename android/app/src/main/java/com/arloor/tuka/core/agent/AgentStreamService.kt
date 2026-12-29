@@ -11,6 +11,7 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import androidx.annotation.MainThread
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -29,11 +30,20 @@ class AgentStreamService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startForegroundNotification()
-        acquireWakeLock()
+        // 即使本轮已结束，已受理的启动也必须先进入前台。
+        when (state) {
+            State.STOP_PENDING, State.IDLE -> if (stopSelfResult(startId)) state = State.IDLE
+            State.STARTING, State.RUNNING -> {
+                state = State.RUNNING
+                acquireWakeLock()
+            }
+        }
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
+        // 旧实例销毁前，下一轮可能已提交新的启动请求。
+        if (state == State.RUNNING) state = State.IDLE
         val lock = wakeLock
         if (lock != null && lock.isHeld) {
             runCatching { lock.release() }
@@ -87,24 +97,44 @@ class AgentStreamService : Service() {
         }
     }
 
+    private enum class State { IDLE, STARTING, STOP_PENDING, RUNNING }
+
     companion object {
         private const val CHANNEL_ID = "agent_stream"
         private const val NOTIFICATION_ID = 1001
         private const val WAKE_LOCK_TAG = "tuka:agent_stream"
         private const val WAKE_LOCK_TIMEOUT_MS = 10 * 60 * 1000L
+        // ViewModel 与服务生命周期在同一进程的主线程上串行执行。
+        private var state = State.IDLE
 
-        /** 启动前台服务;系统拒绝(如后台启动限制)时静默失败,不影响本地流。 */
+        /** 启动受限时不影响本地流。等待启动期间可由新一轮接管。 */
+        @MainThread
         fun start(context: Context) {
-            runCatching {
-                ContextCompat.startForegroundService(
-                    context,
-                    Intent(context, AgentStreamService::class.java),
-                )
+            when (state) {
+                State.IDLE -> {
+                    runCatching {
+                        ContextCompat.startForegroundService(
+                            context,
+                            Intent(context, AgentStreamService::class.java),
+                        )
+                    }.getOrNull() ?: return
+                    state = State.STARTING
+                }
+                State.STOP_PENDING -> state = State.STARTING
+                State.STARTING, State.RUNNING -> Unit
             }
         }
 
+        @MainThread
         fun stop(context: Context) {
-            context.stopService(Intent(context, AgentStreamService::class.java))
+            when (state) {
+                State.STARTING -> state = State.STOP_PENDING
+                State.RUNNING -> {
+                    state = State.IDLE
+                    context.stopService(Intent(context, AgentStreamService::class.java))
+                }
+                State.IDLE, State.STOP_PENDING -> Unit
+            }
         }
     }
 }
