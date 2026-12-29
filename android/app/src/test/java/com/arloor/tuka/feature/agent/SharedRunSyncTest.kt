@@ -42,14 +42,35 @@ class SharedRunSyncTest {
     private suspend fun follow(
         startPolling: Boolean = false,
         poll: suspend (Long) -> RunEventsResponse = { throw AssertionError("unexpected poll") },
+        initialCursor: Long = 0,
         stream: (Long) -> Flow<RunStreamEvent>,
     ) = followSharedRun(
-        bound, startPolling, isCurrent = { current },
+        bound, startPolling, initialCursor = initialCursor, isCurrent = { current },
         subscribe = { subscriptions += it; stream(it) },
         poll = { polls += it; poll(it) },
         onEvents = { events = it.fold(events, ::mergeIncomingEvent) },
         onInput = { inputs += it }, onPage = {}, log = { logs += it },
     )
+
+    @Test fun evictionResumesOnlyAtTheTailOfTheSameLiveRun() = runTest {
+        val tail = RunEventsResponse(
+            running = true, runId = "r", bootId = "b", historyEpoch = 2,
+            nextCursor = 4102, events = listOf(delta("甲").event),
+        )
+        assertTrue(tail.canResume(bound))
+        for (stale in listOf(
+            tail.copy(bootId = "old"), tail.copy(runId = "next"), tail.copy(historyEpoch = 3),
+            tail.copy(runId = "", bootId = "", historyEpoch = null), tail.copy(resetRequired = true),
+            tail.copy(hasMore = true), tail.copy(running = false), tail.copy(nextCursor = 0),
+        )) assertFalse(stale.canResume(bound))
+        events = tail.events
+        val exit = follow(initialCursor = tail.nextCursor) {
+            flowOf(session, delta("乙"), RunStreamEvent.Cursor(4103, 8), done)
+        }
+        assertEquals(RunSyncExit(), exit)
+        assertEquals(listOf(4102L), subscriptions)
+        assertEquals("甲乙", events.single().text)
+    }
 
     @Test fun disconnectBeforeCursorFlushesPendingTextAndResumesWithoutReplayingInput() = runTest {
         val exit = follow { cursor ->

@@ -20,6 +20,8 @@ struct Buffer {
     run: String,
     title: Option<String>,
     model_id: String,
+    multiple_tools: bool,
+    early: Vec<Value>,
     start: u64,
     bytes: usize,
     events: VecDeque<(usize, Arc<Value>)>,
@@ -131,6 +133,24 @@ impl Tape {
     pub fn changed(&self) {
         self.updates.send_modify(|n| *n = n.wrapping_add(1))
     }
+    pub fn tool_completed(&self, run: &RunId, status: &Value) {
+        if let Ok(mut w) = self.inner.lock()
+            && w.current.run == run.0
+            && w.current.multiple_tools
+        {
+            w.current.early.push(status.clone());
+            drop(w);
+            self.changed();
+        }
+    }
+    pub fn early_tools(&self, run: &RunId) -> Result<Vec<Value>> {
+        let w = self.inner.lock().map_err(|_| Error::Storage)?;
+        Ok(if w.current.run == run.0 {
+            w.current.early.clone()
+        } else {
+            vec![]
+        })
+    }
     pub fn begin(&self, id: &RunId, committed: Option<String>) -> Result<()> {
         let mut w = self.inner.lock().map_err(|_| Error::Storage)?;
         if w.current.run != id.0 {
@@ -170,18 +190,20 @@ impl Tape {
         self.changed();
         Ok(())
     }
-    pub fn finish(&self, lane: &Lane, stop: &Stop, switch_error: Option<Value>) {
+    pub fn finish(&self, lane: &Lane, stop: &Stop, switch_error: Option<Value>) -> &'static str {
+        let (outcome, code) = match stop {
+            _ if lane.gate == "needs_review" => ("needs_review", "interrupted"),
+            _ if lane.gate == "waiting_for_user" => ("waiting_for_user", ""),
+            Stop::Complete => ("completed", ""),
+            // Cancellation is a terminal status, not a retryable run error.
+            Stop::Failed(Error::Cancelled) => ("cancelled", ""),
+            Stop::Failed(e) => ("error", e.run_code()),
+            Stop::Waiting => ("waiting_for_user", ""),
+        };
         if let Ok(mut w) = self.inner.lock() {
             let b = &mut w.current;
             b.end_compaction(None);
-            let (outcome, code) = match stop {
-                _ if lane.gate == "needs_review" => ("needs_review", "interrupted"),
-                _ if lane.gate == "waiting_for_user" => ("waiting_for_user", ""),
-                Stop::Complete => ("completed", ""),
-                Stop::Failed(Error::Cancelled) => ("cancelled", "cancelled"),
-                Stop::Failed(e) => ("error", e.run_code()),
-                Stop::Waiting => ("waiting_for_user", ""),
-            };
+            b.early.clear();
             b.outcome = outcome.into();
             b.code = code.into();
             b.error = match stop {
@@ -190,7 +212,8 @@ impl Tape {
                 _ => None,
             };
         }
-        self.changed()
+        self.changed();
+        outcome
     }
     pub fn error(&self, run: &str) -> Option<Value> {
         self.inner.lock().ok()?.find(run)?.error.clone()
@@ -198,31 +221,56 @@ impl Tape {
     pub fn page(
         &self,
         lane: &Lane,
-        run: &str,
+        requested: Option<&str>,
         boot: &str,
         expected: &str,
         cursor: u64,
     ) -> Result<Value> {
         let w = self.inner.lock().map_err(|_| Error::Storage)?;
-        let b = w.find(run).unwrap_or(&w.current);
+        let active = lane.active.as_ref().map(|f| f.run.0.as_str());
+        let run = requested.or(active).unwrap_or_default();
+        // A session-only poll attaches to the active run, never to a retained
+        // terminal run. Admission can precede installation of its buffer.
+        let Some(b) = w.find(run).filter(|_| !run.is_empty()) else {
+            let reset =
+                requested.is_some() && (boot != expected || active != Some(run) || cursor != 0);
+            return Ok(
+                json!({"runId":run,"bootId":boot,"revision":lane.revision,"historyEpoch":lane.epoch,
+                "events":[],"nextCursor":0,"running":!reset && lane.running(),
+                "hasMore":false,"resetRequired":reset}),
+            );
+        };
         let end = b.start + b.events.len() as u64;
-        let reset =
-            run.is_empty() || run != b.run || boot != expected || cursor < b.start || cursor > end;
+        let outside = cursor < b.start || cursor > end;
+        let reset = requested.is_some() && (boot != expected || outside);
+        // After an eviction the legacy poll is also the desktop's recovery
+        // snapshot. Return the entire retained suffix and its live tail.
+        let cursor = if outside { b.start } else { cursor };
+        let limit = if requested.is_some() {
+            PAGE
+        } else {
+            b.events.len()
+        };
         let events = if reset {
             vec![]
         } else {
             b.events
                 .iter()
                 .skip((cursor - b.start) as usize)
-                .take(PAGE)
+                .take(limit)
                 .map(|(_, v)| v.clone())
                 .collect()
         };
-        let next = cursor + events.len() as u64;
+        let next = if reset {
+            0
+        } else {
+            cursor + events.len() as u64
+        };
         let mut page = json!({"runId":run,"bootId":boot,"revision":lane.revision,"historyEpoch":lane.epoch,
-            "events":events,"nextCursor":next,"running":!reset && b.outcome.is_empty(),
+            "nextCursor":next,"running":!reset && b.outcome.is_empty(),
             "hasMore":!reset && next<end,"resetRequired":reset});
         if !reset {
+            page["earlyToolResults"] = json!(b.early);
             if let Some(e) = &b.event {
                 page["eventId"] = json!(e)
             }
@@ -237,6 +285,10 @@ impl Tape {
                 }
             }
         }
+        // A recovery page can contain the whole ring. Only copy the Arc
+        // handles under the lock so producers can keep publishing deltas.
+        drop(w);
+        page["events"] = Value::Array(events.into_iter().map(Arc::unwrap_or_clone).collect());
         Ok(page)
     }
 }
@@ -272,6 +324,11 @@ impl Hook for Tape {
                 b.revision = e.revision;
                 if matches!(e.change, Change::Model { .. }) {
                     b.model_id = e.id.0.clone();
+                    b.multiple_tools = e.calls().nth(1).is_some();
+                }
+                if matches!(e.change, Change::Results { .. }) {
+                    b.early.clear();
+                    b.multiple_tools = false;
                 }
                 if matches!(&e.change, Change::User { origin,.. } if !origin.steered) {
                     b.event = Some(e.id.0.clone())

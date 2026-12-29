@@ -98,6 +98,8 @@ pub(super) struct Job {
     pub client_report: Option<Value>,
     #[serde(skip)]
     pub live_usage: Usage,
+    #[serde(skip)]
+    pub child_revision: u64,
     // Only malformed UTF-8 needs a separate lossless representation.
     #[serde(default)]
     pub binary: [Option<String>; 2],
@@ -420,6 +422,7 @@ impl State {
             result: None,
             client_report: None,
             live_usage: Usage::default(),
+            child_revision: 0,
             binary: Default::default(),
         };
         let receipt = job.receipt();

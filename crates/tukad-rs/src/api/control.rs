@@ -451,20 +451,25 @@ async fn target(h: &Arc<Host>, caller: &Caller, sid: &str, cmd: Command) -> Repl
             return Err(Error::Input);
         }
         let profile = slot.current()?.ok_or(Error::Conflict)?;
-        Ok(Some(profile.steering.enqueue(&active.run, text)?))
+        Ok(Some(profile.steering.enqueue_with_notice(
+            &active.run,
+            text,
+            |msg| {
+                h.publish("run_steered", json!({"sessionId":sid,"steer":msg}));
+            },
+        )?))
     })();
     let receipt = h.queue.settle(&receipt, delivered.is_ok())?;
     h.kick(sid)?;
     let steer = delivered?;
-    if let Some(msg) = steer {
-        h.publish("steer_queued", json!(msg));
-        if cmd.action == "steer" {
-            return Ok((
-                StatusCode::ACCEPTED,
-                Json(json!({"receipt":receipt,"steer":msg})),
-            )
-                .into_response());
-        }
+    if let Some(msg) = steer
+        && cmd.action == "steer"
+    {
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(json!({"receipt":receipt,"steer":msg})),
+        )
+            .into_response());
     }
     Ok(Json(json!(receipt)).into_response())
 }

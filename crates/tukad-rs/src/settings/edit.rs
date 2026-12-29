@@ -721,11 +721,16 @@ mod tests {
         let mut config = Settings::load(root.path(), Some(work.path().into()), None).unwrap();
         config.env = json!({});
         let host = Host::desktop(store.clone(), config, &"t".repeat(40)).unwrap();
+        let mut events = host.updates.subscribe();
         let rev = host.profiles().settings.as_ref().unwrap().revision();
         let first=host.edit_settings(&json!({"thirdPartyResponses":{"create":[{"name":"local","baseUrl":"http://localhost:9099/v1","apiKey":"isolated-test-key","model":"alpha"}]}}),&rev,true).unwrap();
         assert!(!first.to_string().contains("isolated-test-key"));
         let id = text(&first["settings"], "defaultModel");
         assert!(valid_id(id));
+        let default = events.try_recv().unwrap();
+        assert_eq!(default.kind, "default_model_updated");
+        assert_eq!(default.value, json!({"defaultModel":id}));
+        assert_eq!(events.try_recv().unwrap().kind, "instance_settings_changed");
         let rev2 = text(&first["settings"], "revision");
         assert_eq!(
             host.edit_settings(&json!({"memory":{"enabled":true}}), &rev, true),
@@ -734,6 +739,8 @@ mod tests {
         assert_eq!(host.edit_settings(&json!({"thirdPartyResponses":{"update":[{"id":id,"catalogUrl":"https://other.example/models","catalogSendKey":true}]}}),rev2,true),Err(Error::Denied));
         let second=host.edit_settings(&json!({"thirdPartyResponses":{"update":[{"id":id,"name":"renamed"}]},"subagentModels":{"coding":{"provider":id,"model":"beta"}},"memory":{"enabled":true}}),rev2,true).unwrap();
         let c = host.live_local();
+        assert_eq!(events.try_recv().unwrap().kind, "instance_settings_changed");
+        assert!(events.try_recv().is_err());
         assert!(c.permissions.memory);
         assert_eq!(c.coding.unwrap().model.route().model, "beta");
         let saved = Settings::read(&root.path().join("config.json")).unwrap();

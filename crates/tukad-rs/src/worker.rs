@@ -3,7 +3,7 @@ use futures_util::FutureExt;
 use std::panic::AssertUnwindSafe;
 use tokio::sync::OwnedMutexGuard;
 use tuka_runtime::{
-    Change, Hook, Origin, Recovery, RunContext, Signal, Stop, Turn,
+    Change, Hook, Origin, Outcome, Recovery, RunContext, Signal, Stop, Turn,
     message::{Content, Output},
     user_message,
 };
@@ -31,12 +31,31 @@ pub(super) fn publish_lane(
     }));
 }
 pub(super) struct Observer {
+    pub tape: Arc<tape::Tape>,
     pub events: broadcast::Sender<Arc<Notice>>,
     pub boot: String,
     pub queue: Queue,
 }
 impl Hook for Observer {
     fn observe(&self, ctx: &RunContext<'_>, signal: &Signal<'_>) {
+        if let Signal::ToolFinished(output, Outcome::Continue | Outcome::Final) = signal {
+            // Starting a background task does not complete its tool card.
+            if (output.name == "shell" || tuka_agent::tasks::child_name(&output.name).is_some())
+                && let Ok(result) = serde_json::from_str::<Value>(&output.body)
+                && result["background"] == true
+                && result["completed"] == false
+            {
+                return;
+            }
+            // Only expose completion metadata before the batch commits.
+            let value = json!({"sessionId":ctx.scope.session,"invocationId":ctx.run,
+                "callId":output.id,"name":output.name});
+            self.tape.tool_completed(ctx.run, &value);
+            let _ = self.events.send(Arc::new(Notice {
+                kind: "tool_completed",
+                value,
+            }));
+        }
         if self.queue.shared_runs()
             && let Signal::Committed(entry) = signal
             && matches!(entry.change, Change::User { .. } | Change::Resolved { .. })
@@ -150,7 +169,16 @@ impl Host {
             }
             self.changed(&lane);
             let connection = self.selected(sid).map(|s| s.name).unwrap_or_default();
-            self.publish("run_started",json!({"sessionId":sid,"runId":flight.run,"model":connection,"bootId":self.boot,"source":flight.kind}));
+            let manual = flight.kind == "manual_compaction";
+            let source = if manual {
+                "manual_compaction"
+            } else {
+                flight.source()
+            };
+            let mut notice = json!({"sessionId":sid,"runId":flight.run,"model":connection,
+                "bootId":self.boot,"source":source,"kind":flight.kind,
+                "historyEpoch":lane.epoch,"revision":lane.revision});
+            self.publish("run_started", notice.clone());
             let result = AssertUnwindSafe(async {
                 let delivery = self.begin_delivery(sid, &flight, &cancel).await?;
                 let (mut result, switch_error) = self
@@ -202,25 +230,23 @@ impl Host {
                 self.publish("schedule_finished", event);
             }
             let lane = self.queue.lane(sid)?;
-            slot.tape.finish(&lane, &stop, switch_error);
+            let outcome = slot.tape.finish(&lane, &stop, switch_error);
             self.changed(&lane);
             if let Some(q) = view::question(&committed) {
                 self.publish("user_question_requested", q);
             }
-            let outcome = match &stop {
-                Stop::Complete => "completed",
-                Stop::Waiting => "waiting_for_user",
-                Stop::Failed(Error::Cancelled) => "cancelled",
-                Stop::Failed(_) => "error",
-            };
-            let mut finished = json!({"sessionId":sid,"runId":flight.run,"bootId":self.boot,"status":outcome,"model":connection});
-            if outcome == "error"
+            notice["status"] = json!(outcome);
+            notice["revision"] = json!(lane.revision);
+            notice["historyEpoch"] = json!(lane.epoch);
+            if matches!(outcome, "error" | "needs_review")
                 && let Some(error) = slot.tape.error(&flight.run.0)
             {
-                finished["error"] = error;
+                notice["error"] = error;
             }
-            self.publish("run_finished", finished);
-            self.publish("session_updated", json!({"sessionId":sid}));
+            if manual && outcome == "completed" {
+                self.publish("session_updated", json!({"sessionId":sid,"source":source}));
+            }
+            self.publish("run_finished", notice);
             if !matches!(stop, Stop::Complete) || lane.pending() == 0 {
                 return Ok(());
             }
@@ -416,11 +442,22 @@ impl Host {
             {
                 break report;
             }
-            let Some(text) = profile.steering.take_interrupt(&flight.run)? else {
+            let Some(messages) = profile.steering.take_interrupt(&flight.run)? else {
                 break report;
             };
             let mut origin = session.origin(&flight.run).ok_or(Error::Conflict)?;
             origin.steered = true;
+            let ids = messages.iter().map(|m| &m.id).collect::<Vec<_>>();
+            self.publish(
+                "run_steer_delivered",
+                json!({"sessionId":sid,"target":"main","ids":ids,"messages":messages}),
+            );
+            slot.tape.changed();
+            let text = messages
+                .iter()
+                .map(|m| m.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n\n");
             let mut message = user_message(text);
             if origin.plan {
                 message
@@ -653,10 +690,77 @@ impl Host {
         Ok(Some(response))
     }
 }
+// The task list coalesces updates and contains only background jobs.
+// Foreground children and ordered coding events use the original signal.
+fn publish_child(
+    events: &broadcast::Sender<Arc<Notice>>,
+    activity: tuka_agent::tasks::ChildActivity<'_>,
+) {
+    if events.receiver_count() == 0 {
+        return;
+    }
+    let task = activity.task;
+    let (progress, usage, compact) = match task.tool.as_str() {
+        "coding_agent" => (
+            "coding_agent_progress",
+            "coding_agent_usage",
+            "coding_agent_compaction",
+        ),
+        "browser_agent" => (
+            "browser_agent_progress",
+            "browser_agent_usage",
+            "browser_agent_compaction",
+        ),
+        "computer_agent" => (
+            "computer_agent_progress",
+            "computer_agent_usage",
+            "computer_agent_compaction",
+        ),
+        _ => return,
+    };
+    let send = |kind, mut value: Value| {
+        value["sessionId"] = json!(task.session_id);
+        value["invocationId"] = json!(task.invocation_id);
+        value["callId"] = json!(task.call_id);
+        value["subagentSessionId"] = json!(task.task_id);
+        let _ = events.send(Arc::new(Notice { kind, value }));
+    };
+    match activity.signal {
+        Signal::ToolStarted(_) => send(progress, json!({"step":task.step,"action":task.action})),
+        Signal::Compacting { .. } | Signal::CompactionFailed(_) => {
+            send(compact, json!({"compaction":activity.compaction}));
+        }
+        Signal::Committed(entry) => {
+            if task.tool == "coding_agent"
+                && let Some(event) = view::event(entry)
+            {
+                send("coding_agent_event", json!({"event":event}));
+            }
+            if matches!(entry.change, Change::Summary { .. }) {
+                send(compact, json!({"compaction":activity.compaction}));
+            }
+            if matches!(entry.change, Change::Model { .. } | Change::Summary { .. }) {
+                send(usage, json!({"usage":task.usage}));
+            }
+        }
+        Signal::Preview(ticket, id, delta) => {
+            if let Some(mut event) =
+                view::preview(&ticket.run.0, activity.child_revision + 1, id, delta)
+            {
+                event["author"] = json!(tuka_agent::NAME);
+                send("coding_agent_event", json!({"event":event}));
+            }
+        }
+        _ => {}
+    }
+}
+
 impl Host {
     /// A watch receiver coalesces progress while the UI uses per-task
     /// revisions to reconcile a reconnect. It never owns the session.
     pub(super) fn task_events(&self, tasks: &Arc<tuka_agent::tasks::TaskBook>) -> Result<()> {
+        let events = self.updates.clone();
+        tasks.on_activity(move |activity| publish_child(&events, activity))?;
         let mut updates = tasks.subscribe();
         let mut seen = HashMap::new();
         let mut foreground = HashMap::new();

@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     panic::AssertUnwindSafe,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 use tokio::sync::{Mutex as AsyncMutex, watch};
@@ -87,11 +87,22 @@ struct Book {
     ready: Vec<(RunId, Selected)>,
     closed: bool,
 }
+/// Transient child activity. Preview deltas never advance a task's revision
+/// and are not persisted in its report.
+pub struct ChildActivity<'a> {
+    pub task: View,
+    pub signal: &'a Signal<'a>,
+    pub child_revision: u64,
+    pub compaction: Option<Value>,
+}
+type ActivityHandler = dyn Fn(ChildActivity<'_>) + Send + Sync;
+
 pub struct TaskBook {
     scope: Scope,
     book: Mutex<Book>,
     records: Option<Arc<dyn Documents>>,
     changed: watch::Sender<u64>,
+    activity: OnceLock<Box<ActivityHandler>>,
 }
 impl TaskBook {
     fn read<T>(&self, f: impl FnOnce(&Book) -> Result<T>) -> Result<T> {
@@ -148,6 +159,7 @@ impl Hook for TaskBook {
         let client = job.client_report.get_or_insert_with(
             || json!({"subagent_session_id":id,"subagent_app_name":ctx.scope.agent,"step_records":[]}),
         );
+        let mut changed = true;
         match signal {
             Signal::ToolStarted(call) => {
                 job.view.step += 1;
@@ -170,6 +182,7 @@ impl Hook for TaskBook {
                 client["compaction"]["error"] = json!(e.to_string());
             }
             Signal::Committed(e) => {
+                job.child_revision = e.revision;
                 match e.change {
                     Change::Summary {
                         usage, event_count, ..
@@ -180,18 +193,41 @@ impl Hook for TaskBook {
                         job.live_usage.add(usage);
                     }
                     Change::Model { usage, .. } => job.live_usage.add(usage),
-                    _ => return,
+                    _ => changed = false,
                 }
-                job.view.usage = crate::report::usage(job.live_usage);
+                if changed {
+                    job.view.usage = crate::report::usage(job.live_usage);
+                }
             }
+            Signal::Preview(..) if job.view.tool == "coding_agent" => changed = false,
             _ => return,
         }
-        job.view.revision += 1;
-        self.changed.send_modify(|n| *n = n.wrapping_add(1));
+        if changed {
+            job.view.revision += 1;
+            self.changed.send_modify(|n| *n = n.wrapping_add(1));
+        }
+        if let Some(publish) = self.activity.get() {
+            let activity = ChildActivity {
+                task: job.view.clone(),
+                child_revision: job.child_revision,
+                signal,
+                compaction: client.get("compaction").cloned(),
+            };
+            drop(b);
+            publish(activity);
+        }
     }
 }
 
 impl TaskBook {
+    pub fn on_activity(
+        &self,
+        publish: impl Fn(ChildActivity<'_>) + Send + Sync + 'static,
+    ) -> Result<()> {
+        self.activity
+            .set(Box::new(publish))
+            .map_err(|_| Error::Conflict)
+    }
     /// Reads never reconstruct executors or restart a persisted task.
     pub fn snapshot(scope: &Scope, records: Arc<dyn Documents>) -> Result<Arc<Self>> {
         Self::load(scope.clone(), Some(records))
@@ -221,6 +257,7 @@ impl TaskBook {
             }),
             records,
             changed: watch::channel(0).0,
+            activity: OnceLock::new(),
         });
         Ok(shared)
     }

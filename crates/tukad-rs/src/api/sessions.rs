@@ -130,10 +130,12 @@ pub(super) async fn detail(
     {
         body["lastRunError"] = error.clone()
     }
-    if lane.running()
-        && let Some(p) = h.slot(&sid)?.current()?
-    {
-        body["pendingSteers"] = json!(p.steering.pending()?)
+    if let Some(active) = &lane.active {
+        let slot = h.slot(&sid)?;
+        body["earlyToolResults"] = json!(slot.tape.early_tools(&active.run)?);
+        if let Some(p) = slot.current()? {
+            body["pendingSteers"] = json!(p.steering.pending()?)
+        }
     }
     Ok(Json(body))
 }

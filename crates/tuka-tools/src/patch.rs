@@ -134,11 +134,11 @@ fn locate(
     Ok(None)
 }
 
-fn update(mut original: &str, body: &[&str]) -> Result<String> {
+fn update(path: &str, mut original: &str, body: &[&str]) -> std::result::Result<String, String> {
     let mut lines = vec![];
     while !original.is_empty() {
         if lines.len() > 1_000_000 {
-            return Err("too many lines in patch source");
+            return Err("too many lines in patch source".into());
         }
         let p = original.find(['\r', '\n']).unwrap_or(original.len());
         let n = if original[p..].starts_with("\r\n") {
@@ -157,10 +157,11 @@ fn update(mut original: &str, body: &[&str]) -> Result<String> {
     let mut budget = 64 << 20;
     let mut cursor = 0;
     let mut replacements = vec![];
-    for mut h in hunks(body)? {
+    for (index, mut h) in hunks(body)?.into_iter().enumerate() {
+        let number = index + 1;
         if !h.anchor.is_empty() {
             cursor = locate(&lines, &[h.anchor], cursor, false, &mut budget)?
-                .ok_or("patch anchor not found")?
+                .ok_or_else(|| format!("patch anchor not found in {path:?} (hunk {number})"))?
                 + 1;
         }
         if h.before.is_empty() {
@@ -175,7 +176,8 @@ fn update(mut original: &str, body: &[&str]) -> Result<String> {
             }
             found = locate(&lines, &h.before, cursor, h.eof, &mut budget)?;
         }
-        let found = found.ok_or("expected patch lines not found")?;
+        let found = found
+            .ok_or_else(|| format!("expected patch lines not found in {path:?} (hunk {number})"))?;
         let (mut old, mut new) = (0, 0);
         for (a, b) in h.context {
             if a >= h.before.len() || b >= h.after.len() {
@@ -198,7 +200,7 @@ fn update(mut original: &str, body: &[&str]) -> Result<String> {
     replacements.push((lines.len(), 0, vec![]));
     for (start, count, added) in replacements {
         if start < copied || start + count > lines.len() {
-            return Err("overlapping patch hunks");
+            return Err("overlapping patch hunks".into());
         }
         for (text, eol) in &lines[copied..start] {
             result.push_str(text);
@@ -213,11 +215,24 @@ fn update(mut original: &str, body: &[&str]) -> Result<String> {
     Ok(result)
 }
 
+// Only file headers ignore surrounding whitespace. Hunk bodies retain
+// their prefixes and trailing whitespace, including on added lines.
+fn file_header(line: &str) -> Option<(&'static str, &str)> {
+    let line = line.trim();
+    [
+        ("*** Add File: ", "add"),
+        ("*** Delete File: ", "delete"),
+        ("*** Update File: ", "update"),
+    ]
+    .into_iter()
+    .find_map(|(prefix, action)| line.strip_prefix(prefix).map(|path| (action, path)))
+}
+
 fn prepare<'a>(
     files: &Files,
     text: &'a str,
     cancel: &CancellationToken,
-) -> Result<Vec<Operation<'a>>> {
+) -> std::result::Result<Vec<Operation<'a>>, String> {
     let lines: Vec<_> = text.trim().lines().collect();
     let mut input = lines.as_slice();
     if input.len() >= 4
@@ -226,8 +241,10 @@ fn prepare<'a>(
     {
         input = &input[1..input.len() - 1];
     }
-    if input.first() != Some(&"*** Begin Patch") || input.last() != Some(&"*** End Patch") {
-        return Err("invalid patch markers");
+    if input.first().map(|s| s.trim()) != Some("*** Begin Patch")
+        || input.last().map(|s| s.trim()) != Some("*** End Patch")
+    {
+        return Err("invalid patch markers".into());
     }
     input = &input[1..input.len() - 1];
     let ws = &files.workspace;
@@ -248,25 +265,15 @@ fn prepare<'a>(
     };
     while let Some((header, rest)) = input.split_first() {
         if cancel.is_cancelled() {
-            return Err("cancelled");
+            return Err("cancelled".into());
         }
         if plan.len() >= 128 {
-            return Err("too many patch operations");
+            return Err("too many patch operations".into());
         }
-        let (action, path) = if let Some(path) = header.strip_prefix("*** Add File: ") {
-            ("add", path)
-        } else if let Some(path) = header.strip_prefix("*** Delete File: ") {
-            ("delete", path)
-        } else if let Some(path) = header.strip_prefix("*** Update File: ") {
-            ("update", path)
-        } else {
-            return Err("invalid patch header");
-        };
+        let (action, path) = file_header(header).ok_or("invalid patch header")?;
         let count = rest
             .iter()
-            .position(|s| {
-                s.starts_with("*** ") && !s.starts_with("*** Move to: ") && *s != "*** End of File"
-            })
+            .position(|s| file_header(s).is_some())
             .unwrap_or(rest.len());
         let (mut body, remaining) = rest.split_at(count);
         input = remaining;
@@ -288,30 +295,33 @@ fn prepare<'a>(
                 operation.content.push('\n');
             }
         } else {
-            let source = previous.ok_or("patch source missing")?;
+            let source = previous.ok_or_else(|| format!("patch source missing: {path:?}"))?;
             if action == "delete" {
                 if !body.is_empty() {
-                    return Err("unexpected lines in delete");
+                    return Err("unexpected lines in delete".into());
                 }
             } else {
-                if let Some(dest) = body.first().and_then(|s| s.strip_prefix("*** Move to: ")) {
+                if let Some(dest) = body
+                    .first()
+                    .and_then(|s| s.trim_end().strip_prefix("*** Move to: "))
+                {
                     let (target, prior) = resolve(dest)?;
                     operation.action = "move";
                     operation.destination =
                         Some((dest, target, prior.map(|s| digest(s.as_bytes()))));
                     body = &body[1..];
                 }
-                operation.content = update(&source, body)?;
+                operation.content = update(path, &source, body)?;
             }
         }
         bytes += operation.content.len();
         if bytes > 32 << 20 || operation.content.len() > 8 << 20 {
-            return Err("patch output too large");
+            return Err("patch output too large".into());
         }
         plan.push(operation);
     }
     if plan.is_empty() {
-        return Err("no files to modify");
+        return Err("no files to modify".into());
     }
     Ok(plan)
 }
@@ -321,10 +331,10 @@ pub(crate) fn apply(
     raw: &str,
     cancel: &CancellationToken,
     edits: &mut Vec<tuka_runtime::FileChange>,
-) -> Result<Value> {
+) -> std::result::Result<Value, String> {
     let Patch { patch } = parse(raw)?;
     if patch.len() > 1 << 20 || patch.contains('\0') {
-        return Err("patch too large or contains NUL");
+        return Err("patch too large or contains NUL".into());
     }
     let plan = prepare(files, &patch, cancel)?;
     let start = Instant::now();

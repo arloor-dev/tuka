@@ -6,7 +6,7 @@ use std::{convert::Infallible, time::Duration};
 #[serde(rename_all = "camelCase", default)]
 pub(super) struct Position {
     boot_id: String,
-    run_id: String,
+    run_id: Option<String>,
     cursor: u64,
 }
 
@@ -33,30 +33,42 @@ pub(super) async fn global(State(h): App, Extension(c): Extension<Caller>) -> Re
             // Disconnect slow subscribers so the next connection repairs its
             // initial snapshot instead of silently missing invalidations.
             let Ok(item)=next else{break};
-            if !c.local&&matches!(item.kind,"remote_status"|"oauth_callback"|"mcp_servers_changed"|"weixin_login_updated"|"weixin_status"){continue}
+            if !c.local&&matches!(item.kind,"remote_status"|"oauth_callback"|"mcp_servers_changed"|"weixin_login_updated"|"weixin_status"|"feishu_bind_request"){continue}
             yield frame(item.kind,&json!({"type":item.kind,"timestamp":view::stamp(tuka_store::queue::now_ms()),"payload":item.value}));
         }
     })
 }
 impl Host {
-    fn page(&self, sid: &str, pos: &Position, local: bool) -> Reply<Value> {
+    fn page(&self, sid: &str, pos: &Position, caller: &Caller) -> Reply<Value> {
         let lane = self.lookup_lane(sid)?;
         let slot = self.slot(sid)?;
-        let mut page = slot
-            .tape
-            .page(&lane, &pos.run_id, &self.boot, &pos.boot_id, pos.cursor)?;
+        let mut page = slot.tape.page(
+            &lane,
+            pos.run_id.as_deref(),
+            &self.boot,
+            &pos.boot_id,
+            pos.cursor,
+        )?;
         if let Some(events) = page["events"].as_array_mut() {
             images::local_dimensions(&self.store, events);
         }
-        if !local && let Some(events) = page["events"].as_array_mut() {
+        if !caller.local
+            && let Some(events) = page["events"].as_array_mut()
+        {
             for event in events {
                 view::hide_work_paths(event)
             }
         }
         if page["resetRequired"] != true {
-            page["earlyToolResults"] = json!([]);
+            if page["earlyToolResults"].is_null() {
+                page["earlyToolResults"] = json!([]);
+            }
             page["pendingSteers"] = json!([]);
-            if lane.active.as_ref().is_some_and(|f| f.run.0 == pos.run_id) {
+            if lane
+                .active
+                .as_ref()
+                .is_some_and(|f| page["runId"] == f.run.0)
+            {
                 page["pendingSteers"] = json!(
                     slot.current()?
                         .map(|p| p.steering.pending())
@@ -64,10 +76,18 @@ impl Host {
                         .unwrap_or_default()
                 );
             }
+            if pos.run_id.is_none()
+                && !lane.running()
+                && let Some(error) = self.state(&lane, caller)?.get("lastRunError")
+            {
+                page["error"] = error.clone();
+            }
             page["pendingQuestion"] = if lane.question().is_some() {
-                json!(
-                    view::question(&self.session(sid)?).filter(|q| q["invocationId"] == pos.run_id)
-                )
+                json!(view::question(&self.session(sid)?).filter(|q| {
+                    pos.run_id
+                        .as_ref()
+                        .is_none_or(|id| q["invocationId"] == *id)
+                }))
             } else {
                 Value::Null
             };
@@ -81,7 +101,7 @@ pub(super) async fn page(
     Path(sid): Path<String>,
     Query(pos): Query<Position>,
 ) -> Reply {
-    Ok(Json(h.page(&sid, &pos, caller.local)?))
+    Ok(Json(h.page(&sid, &pos, &caller)?))
 }
 pub(super) async fn live(
     State(h): App,
@@ -89,24 +109,30 @@ pub(super) async fn live(
     Path(sid): Path<String>,
     Query(pos): Query<Position>,
 ) -> Reply<Response> {
-    stream(h, sid, pos, caller.local, None)
+    stream(h, sid, pos, caller, None)
 }
 fn stream(
     h: Arc<Host>,
     sid: String,
     mut pos: Position,
-    local: bool,
+    caller: Caller,
     legacy: Option<(bool, String, String)>,
 ) -> Reply<Response> {
+    let run = pos
+        .run_id
+        .clone()
+        .filter(|s| !s.is_empty())
+        .ok_or(Failure(StatusCode::CONFLICT, "stale_run"))?;
     let tape = h.slot(&sid)?.tape.clone();
     let mut updates = tape.subscribe();
     Ok(sse(async_stream::stream! {
         let mut announced=false;
         let mut title_pending=legacy.as_ref().is_some_and(|(new,..)|*new);
         let mut committed=false;
+        let mut last_continuation=None;
         loop{
             updates.borrow_and_update();
-            let Ok(mut page)=h.page(&sid,&pos,local)else{yield frame("error",&json!({"code":"unavailable"}));break};
+            let Ok(mut page)=h.page(&sid,&pos,&caller)else{yield frame("error",&json!({"code":"unavailable"}));break};
             if page["resetRequired"]==true{
                 yield frame("reset",&page);
                 break
@@ -121,7 +147,7 @@ fn stream(
                 }
                 yield frame("session",&session);
             }
-            if title_pending && let Some(title)=tape.title(&pos.run_id){
+            if title_pending && let Some(title)=tape.title(&run){
                 title_pending=false;
                 yield frame("session",&json!({"sessionId":sid,"title":title,"isNew":false}));
             }
@@ -143,12 +169,26 @@ fn stream(
                         break
                     }
                     page["sessionId"]=json!(sid);
+                } else if kind == "error" && let Some(error)=page["error"].as_object().cloned() {
+                    // SSE readers decode ErrorView at the top level. Polling
+                    // and terminal page readers use the nested error instead.
+                    page.as_object_mut().unwrap().extend(error);
                 }
                 yield frame(kind,&page);
                 break
             }
-            yield frame("cursor",&json!({"nextCursor":pos.cursor,"revision":page["revision"],"earlyToolResults":page["earlyToolResults"],
-                "pendingSteers":page["pendingSteers"],"pendingQuestion":page["pendingQuestion"]}));
+            // Clients flush buffered text on a continuation update. A cursor
+            // advance alone must not force a render for every token.
+            let mut cursor=json!({"nextCursor":pos.cursor,"revision":page["revision"]});
+            let fields=["earlyToolResults","pendingSteers","pendingQuestion"];
+            let continuation=fields.map(|key| page[key].take());
+            if last_continuation.as_ref()!=Some(&continuation){
+                for (key, value) in fields.into_iter().zip(&continuation) {
+                    cursor[key]=value.clone();
+                }
+                last_continuation=Some(continuation);
+            }
+            yield frame("cursor",&cursor);
             tokio::select!{biased;_=h.shutdown.cancelled()=>break,r=updates.changed()=>if r.is_err(){break}}
         }
     }))
@@ -186,7 +226,7 @@ pub(super) async fn legacy(
                 .is_none_or(|f| f.run.0 != receipt.run_id)
         {
             let pos = Position {
-                run_id: receipt.run_id,
+                run_id: Some(receipt.run_id),
                 boot_id: h.boot.clone(),
                 cursor: 0,
             };
@@ -195,7 +235,7 @@ pub(super) async fn legacy(
                 h,
                 receipt.session_id,
                 pos,
-                caller.local,
+                caller,
                 Some((new, title, model)),
             );
         }

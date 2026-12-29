@@ -787,8 +787,15 @@ impl Host {
                 self.terminals.disable()
             }
         }
+        let changed = current.default != profiles.default;
         *current = Arc::new(profiles);
         self.config_generation.fetch_add(1, Ordering::Release);
+        if changed {
+            self.publish(
+                "default_model_updated",
+                json!({"defaultModel":current.default}),
+            );
+        }
     }
 }
 impl Host {

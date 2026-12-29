@@ -239,6 +239,15 @@ impl TukaApp {
                     // the eviction lower bound so a sliding ring does not reset
                     // immediately again.
                     let page = api.get_run_events(&key, 0).await?;
+                    // A queued turn can take over during the reload. Older
+                    // daemons do not identify their session-only snapshots.
+                    if page.reset_required
+                        || (!page.boot_id.is_empty() && page.boot_id != boot)
+                        || (!page.run_id.is_empty() && page.run_id != run)
+                    {
+                        tx.send(RunStreamMessage::Reset(run)).await?;
+                        return Ok(());
+                    }
                     for ev in page.events {
                         tx.send(RunStreamMessage::Event(Box::new(ev))).await?;
                     }

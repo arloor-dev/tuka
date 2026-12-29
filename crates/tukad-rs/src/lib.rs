@@ -162,6 +162,7 @@ impl Slot {
         )?
         .with_hook(self.tape.clone())
         .with_hook(Arc::new(worker::Observer {
+            tape: self.tape.clone(),
             events: host.updates.clone(),
             boot: host.boot.clone(),
             queue: host.queue.clone(),
@@ -504,6 +505,16 @@ impl Host {
         }
     }
     fn publish(&self, kind: &'static str, mut value: Value) {
+        if (kind == "user_question_requested"
+            || kind == "run_finished"
+                && value["source"] != "manual_compaction"
+                && value["status"] != "cancelled")
+            && let Some(sid) = value["sessionId"].as_str()
+            && let Ok(title) = self.queue.title(sid)
+            && !title.trim().is_empty()
+        {
+            value["sessionTitle"] = json!(title);
+        }
         if matches!(kind, "session_updated" | "run_started" | "run_finished")
             && let Some(sid) = value["sessionId"].as_str()
             && let Ok(Some(side)) = self.queue.inherited(sid)

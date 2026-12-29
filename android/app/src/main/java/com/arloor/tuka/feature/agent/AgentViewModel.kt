@@ -3776,6 +3776,7 @@ class AgentViewModel(
     private suspend fun syncSharedRun(sessionId: String, target: TukaTarget) {
         val key = sessionKey(sessionId)
         var source = RunSyncSource.STREAM
+        var initialCursor = 0L
         var snapshot = shared[sessionId]
         while (currentCoroutineContext().isActive) {
             val bound = snapshot
@@ -3788,6 +3789,7 @@ class AgentViewModel(
                 } else {
                     val exit = followSharedRun(
                         bound = bound,
+                        initialCursor = initialCursor,
                         startPolling = source == RunSyncSource.POLL,
                         isCurrent = { shared[sessionId]?.sameRun(bound) == true },
                         subscribe = { cursor ->
@@ -3822,7 +3824,18 @@ class AgentViewModel(
                     loadSessions(quiet = true)
                     return
                 }
+                val previousSource = source
                 source = if (bound == null) RunSyncSource.STREAM else latest.nextSyncSource(bound, reset)
+                initialCursor = 0L
+                if (source == RunSyncSource.HISTORY && previousSource != RunSyncSource.HISTORY) {
+                    val tail = agentRepository.getRunEvents(sessionId, 0L, target = target)
+                    currentCoroutineContext().ensureActive()
+                    if (tail.canResume(latest) && shared[sessionId]?.sameRun(latest) == true) {
+                        mergeEvents(key, tail.events)
+                        initialCursor = tail.nextCursor
+                        source = RunSyncSource.STREAM
+                    }
+                }
                 snapshot = latest
             } catch (e: Exception) {
                 if (e is CancellationException) throw e

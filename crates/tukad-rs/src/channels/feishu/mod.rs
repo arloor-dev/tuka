@@ -210,6 +210,7 @@ impl Host {
         Ok(match cmd {
             "/bind" => {
                 let code = self.queue.feishu_pair(&r.peer)?;
+                self.publish("feishu_bind_request", json!({"openId":r.peer,"code":code}));
                 format!(
                     "配对码：`{code}`（10 分钟内有效，仅可使用一次）\n\n请打开本机 Tuka 桌面端 →「设置 → 飞书」，输入该配对码确认绑定。\n绑定后，飞书私聊与桌面端共享会话列表、模型设置、本地技能与长期记忆。"
                 )
@@ -329,4 +330,39 @@ impl Host {
         }
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn pairing_notifies_desktop_only_for_private_requests() {
+    let root = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let store = Store::desktop(
+        &root.path().canonicalize().unwrap(),
+        &tuka_store::desktop::Credentials::new(None, "", "").unwrap(),
+    )
+    .unwrap();
+    let config = settings::Settings::load(root.path(), Some(work.path().into()), None).unwrap();
+    let host = Host::desktop(Arc::new(store), config, &"x".repeat(40)).unwrap();
+    let mut events = host.updates.subscribe();
+    let mut route = Route {
+        platform: Platform::Feishu,
+        chat_type: "group".into(),
+        peer: "fixture_peer".into(),
+        account: String::new(),
+        chat: String::new(),
+        thread: String::new(),
+        source_id: String::new(),
+        workspace_file: String::new(),
+        file_digest: String::new(),
+    };
+    host.account_notice(&route, "/bind").unwrap();
+    assert!(events.try_recv().is_err());
+    route.chat_type = "p2p".into();
+    let reply = host.account_notice(&route, "/bind").unwrap();
+    let request = events.try_recv().unwrap();
+    assert_eq!(request.kind, "feishu_bind_request");
+    assert_eq!(request.value["openId"], route.peer);
+    let code = request.value["code"].as_str().unwrap();
+    assert!(reply.contains(code));
+    assert_eq!(host.queue.feishu_code(code, false).unwrap()["valid"], true);
 }

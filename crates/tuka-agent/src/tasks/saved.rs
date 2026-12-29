@@ -72,6 +72,7 @@ impl State {
                 result: None,
                 client_report: None,
                 live_usage: Usage::default(),
+                child_revision: 0,
                 binary: Default::default(),
             };
             if !job.view.output_expired {

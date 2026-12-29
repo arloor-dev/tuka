@@ -24,6 +24,13 @@ private const val RETRY_HANDSHAKE_MS = 5_000L
 
 internal data class RunSyncExit(val reset: Boolean = false, val failureCode: String = "")
 
+// After eviction the session-only endpoint returns the retained suffix.
+// Older daemons omit its identity, so keep history polling in that case.
+internal fun RunEventsResponse.canResume(bound: RunSnapshot): Boolean =
+    running && !resetRequired && !hasMore && nextCursor > 0 && nextCursor >= events.size &&
+        runId.isNotBlank() && runId == bound.active?.runId && bootId == bound.bootId &&
+        historyEpoch == bound.historyEpoch
+
 // Neither response bodies nor exception messages are safe to include in logcat.
 private fun Throwable.syncReason(): String =
     (this as? ApiException)?.statusCode?.let { "http_$it" } ?: (cause ?: this).javaClass.simpleName
@@ -39,9 +46,10 @@ internal suspend fun followSharedRun(
     onInput: (String) -> Unit,
     onPage: (RunEventsResponse) -> Unit,
     log: (String) -> Unit,
+    initialCursor: Long = 0,
 ): RunSyncExit = coroutineScope {
     val runId = requireNotNull(bound.active).runId
-    var cursor = 0L
+    var cursor = initialCursor
     var committed: String? = null
     var failures = if (startPolling) retryDelaysMs.size + 1 else 0
     val coalescer = StreamEventCoalescer(this) { if (isCurrent()) onEvents(it) }

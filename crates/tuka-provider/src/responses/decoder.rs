@@ -11,6 +11,8 @@ use tuka_runtime::{
 struct Item {
     value: Value,
     text: BTreeMap<u64, String>,
+    // Gateways can stream both representations of a single reasoning item.
+    preview_from_summary: Option<bool>,
     arguments: String,
     closed: bool,
     args_done: bool,
@@ -82,6 +84,7 @@ pub struct Decoder {
     complete: bool,
     // Stream indexes can be sparse. The final array may omit some of them.
     indexes: HashMap<String, u64>,
+    last_reasoning: Option<(u64, u64)>,
     sources: Sources,
     pub(crate) doubao: bool,
     transient: Option<String>,
@@ -94,6 +97,7 @@ impl Decoder {
             usage: Usage::default(),
             complete: false,
             indexes: HashMap::new(),
+            last_reasoning: None,
             sources: Sources::default(),
             doubao: false,
             transient: None,
@@ -201,6 +205,7 @@ impl Decoder {
                 item.args_done = true;
             }
             "response.output_text.delta" | "response.refusal.delta" => {
+                self.last_reasoning = None;
                 let item = self.items.entry(index).or_default();
                 let part = data["content_index"].as_u64().unwrap_or(0);
                 item.text.entry(part).or_default().push_str(delta);
@@ -220,6 +225,7 @@ impl Decoder {
                     return Err(Error::Protocol);
                 }
                 if seen.is_empty() && !text.is_empty() {
+                    self.last_reasoning = None;
                     seen.push_str(text);
                     preview(Preview::Text(text.into()))?
                 }
@@ -229,14 +235,31 @@ impl Decoder {
                     self.sources.add(&data["annotation"])
                 }
             }
-            "response.reasoning_summary_text.delta" => preview(Preview::Reasoning(delta.into()))?,
-            "response.reasoning_text.delta"
-                if matches!(
-                    self.profile,
-                    Profile::Deepseek | Profile::Compatible | Profile::OpenCode | Profile::Grok
-                ) =>
+            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta"
+                if !delta.is_empty() =>
             {
-                preview(Preview::Reasoning(delta.into()))?;
+                let summary = event == "response.reasoning_summary_text.delta";
+                if matches!(self.profile, Profile::Compatible | Profile::OpenCode) {
+                    let item = self.items.entry(index).or_default();
+                    if item.preview_from_summary.is_none() && delta.trim().is_empty() {
+                        return Ok(false);
+                    }
+                    if *item.preview_from_summary.get_or_insert(summary) != summary {
+                        return Ok(false);
+                    }
+                } else if !summary && !matches!(self.profile, Profile::Deepseek | Profile::Grok) {
+                    return Ok(false);
+                }
+                let part = (index, data["summary_index"].as_u64().unwrap_or(0));
+                let new_part = self
+                    .last_reasoning
+                    .replace(part)
+                    .is_some_and(|last| last != part);
+                preview(Preview::Reasoning(if new_part {
+                    format!("\n\n{delta}")
+                } else {
+                    delta.into()
+                }))?;
             }
             "response.completed" => {
                 self.terminal(&data["response"])?;
@@ -359,21 +382,23 @@ impl Decoder {
                 }
                 "reasoning" => {
                     let encrypted = raw["encrypted_content"].as_str().filter(|s| !s.is_empty());
-                    let text = |key: &str| {
+                    let text = |key: &str, separator: &str| {
                         raw[key]
                             .as_array()
                             .into_iter()
                             .flatten()
                             .filter_map(|p| p["text"].as_str())
-                            .collect::<String>()
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(separator)
                     };
-                    let mut display = text("summary");
+                    let mut display = text("summary", "\n\n");
                     let plain = matches!(
                         self.profile,
                         Profile::Deepseek | Profile::Compatible | Profile::OpenCode | Profile::Grok
                     );
                     if display.is_empty() && plain && encrypted.is_none() {
-                        display = text("content");
+                        display = text("content", "");
                     }
                     let replayable = encrypted.is_some() && self.profile != Profile::Deepseek
                         || plain && !display.is_empty();
@@ -404,10 +429,27 @@ impl Decoder {
                 "x_search_call" | "code_interpreter_call" if self.profile == Profile::Grok => {
                     hosted(provider, raw, kind.trim_end_matches("_call"))?
                 }
+                // A sparse terminal array may omit a preview-only item.
+                "" if !item.closed && (raw.is_null() || item.preview_from_summary.is_some()) => {
+                    continue;
+                }
                 "compaction" => continue,
                 _ => return Err(Error::Unsupported),
             };
             blocks.push(block);
+        }
+        // Adjacent reasoning items render in the same panel. Separate them
+        // after snapshot deduplication, leaving the replay bytes untouched.
+        let mut previous_reasoning = false;
+        for block in &mut blocks {
+            if let Content::Reasoning(text) = &mut block.content {
+                if previous_reasoning {
+                    text.insert_str(0, "\n\n");
+                }
+                previous_reasoning = true;
+            } else {
+                previous_reasoning = false;
+            }
         }
         if let Some(note) = self.sources.bounded() {
             blocks.push(Content::SourceNote(note).into())
@@ -443,6 +485,83 @@ fn incomplete(response: &Value) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn summary_boundaries_match_live_and_committed_display_without_changing_replay() {
+        let mut decoder = Decoder::new(Profile::Oauth);
+        let mut live = String::new();
+        for (output, summary, delta) in [
+            (0, 0, "First"),
+            (0, 0, " step"),
+            (0, 1, "Second"),
+            (1, 0, "Third"),
+        ] {
+            decoder
+                .event(
+                    json!({"type":"response.reasoning_summary_text.delta","output_index":output,
+                "summary_index":summary,"delta":delta}),
+                    &mut |part| {
+                        if let Preview::Reasoning(text) = part {
+                            live.push_str(&text);
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap();
+        }
+        let first = json!({"type":"reasoning","id":"r1","encrypted_content":"fixture-1",
+            "summary":[{"text":"First step"},{"text":"Second"}]});
+        let second = json!({"type":"reasoning","id":"r2","encrypted_content":"fixture-2",
+            "summary":[{"text":"Third"}]});
+        decoder
+            .terminal(&json!({"status":"completed","output":[first,second]}))
+            .unwrap();
+        let generation = decoder.finish("test").unwrap();
+        let displayed = generation
+            .blocks
+            .iter()
+            .filter_map(|b| match &b.content {
+                Content::Reasoning(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        assert_eq!(live, "First step\n\nSecond\n\nThird");
+        assert_eq!(displayed, live);
+        for (block, original) in generation.blocks.iter().zip([first, second]) {
+            assert_eq!(wire::raw(block.replay.as_ref().unwrap()).unwrap(), original);
+        }
+    }
+    #[test]
+    fn gateway_previews_use_one_source_per_reasoning_item() {
+        for profile in [Profile::Compatible, Profile::OpenCode] {
+            let mut decoder = Decoder::new(profile);
+            let mut live = String::new();
+            for (index, source, delta) in [
+                (0, "text", "   "),
+                (0, "summary_text", "First"),
+                (0, "text", "First"),
+                (0, "summary_text", " step"),
+                (1, "text", "Second"),
+                (1, "summary_text", "Second"),
+            ] {
+                decoder.event(
+                    json!({"type":format!("response.reasoning_{source}.delta"), "output_index":index, "delta":delta}),
+                    &mut |part| {
+                        if let Preview::Reasoning(text) = part { live.push_str(&text); }
+                        Ok(())
+                    },
+                ).unwrap();
+            }
+            assert_eq!(live, "First step\n\nSecond");
+            let answer = json!({"type":"message","role":"assistant",
+                "content":[{"type":"output_text","text":"done"}]});
+            decoder
+                .terminal(&json!({"status":"completed","output":[answer]}))
+                .unwrap();
+            let generation = decoder.finish("test").unwrap();
+            assert_eq!(generation.blocks.len(), 1);
+            assert!(matches!(&generation.blocks[0].content, Content::Text(t) if t == "done"));
+        }
+    }
     #[test]
     fn sparse_stream_never_rebinds_call_arguments() {
         let mut d = Decoder::new(Profile::Compatible);

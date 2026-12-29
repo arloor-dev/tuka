@@ -74,7 +74,7 @@ impl Files {
         raw: &str,
         cancel: &CancellationToken,
         edits: &mut Vec<FileChange>,
-    ) -> Result<Value> {
+    ) -> std::result::Result<Value, String> {
         if matches!(name, "Read" | "Grep" | "Glob") {
             let _lock = self
                 .inner
@@ -82,12 +82,13 @@ impl Files {
                 .read()
                 .map_err(|_| "workspace unavailable")?;
             if cancel.is_cancelled() {
-                return Err("cancelled");
+                return Err("cancelled".into());
             }
             return match name {
                 "Read" => self.read(scope, parse(raw)?),
                 _ => crate::search::search(&self.workspace, name, raw, cancel),
-            };
+            }
+            .map_err(String::from);
         }
         let _lock = self
             .inner
@@ -95,13 +96,13 @@ impl Files {
             .write()
             .map_err(|_| "workspace unavailable")?;
         if cancel.is_cancelled() {
-            return Err("cancelled");
+            return Err("cancelled".into());
         }
         match name {
-            "Write" => self.write(parse(raw)?, edits),
-            "Edit" => self.edit(scope, parse(raw)?, edits),
+            "Write" => self.write(parse(raw)?, edits).map_err(String::from),
+            "Edit" => self.edit(scope, parse(raw)?, edits).map_err(String::from),
             "apply_patch" => crate::patch::apply(self, raw, cancel, edits),
-            _ => Err("unknown file operation"),
+            _ => Err("unknown file operation".into()),
         }
     }
     fn read(&self, scope: &Scope, input: Read) -> Result<Value> {
@@ -405,6 +406,15 @@ mod tests {
         assert!(apply("*** Add File: a\n+ok\n*** Update File: absent\n@@\n-x\n+y").is_err());
         assert!(!p.exists());
         apply("*** Add File: a\n+one\n+two").unwrap();
+        let err = apply(
+            "*** Add File: skipped\n+text\n*** Update File: a\n@@\n-one\n+1\n@@\n-missing\n+2",
+        )
+        .unwrap_err();
+        assert!(err.contains("\"a\"") && err.contains("hunk 2"), "{err}");
+        assert_eq!(read_to_string(&p).unwrap(), "one\ntwo\n");
+        assert!(!dir.path().join("skipped").exists());
+        apply("*** Update File: a   \n@@\n-two\n+two ").unwrap();
+        assert_eq!(read_to_string(&p).unwrap(), "one\ntwo \n");
         let change =
             apply("*** Update File: a\n*** Move to: b\n@@ one\n-two\n+three\n*** End of File")
                 .unwrap();

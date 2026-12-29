@@ -117,6 +117,262 @@ fn last_frame(s: &str, kind: &str) -> Value {
         })
         .unwrap_or_else(|| panic!("missing {kind} in {s}"))
 }
+async fn get_json(client: &Client, url: String) -> Value {
+    client
+        .get(url)
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+async fn notices_until(events: reqwest::Response, done: impl Fn(&Value) -> bool) -> Vec<Value> {
+    let mut lines =
+        tokio_util::io::StreamReader::new(events.bytes_stream().map_err(std::io::Error::other))
+            .lines();
+    let mut notices = vec![];
+    loop {
+        let line = lines.next_line().await.unwrap().unwrap();
+        if let Some(data) = line.strip_prefix("data: ") {
+            let event: Value = serde_json::from_str(data).unwrap();
+            let finished = done(&event);
+            notices.push(event);
+            if finished {
+                return notices;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn cursor_recovery_after_live_events_are_evicted() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let release = gate.clone();
+    let app = Router::new().route("/v1/responses", post(move || {
+        let release = release.clone();
+        async move {
+            axum::body::Body::from_stream(async_stream::stream! {
+                for count in [1, 4100] {
+                    let mut batch = String::new();
+                    for i in 0..count {
+                        let frame = json!({"type":"response.output_text.delta","delta":format!("{i} ")});
+                        batch.push_str(&format!("event: response.output_text.delta\ndata: {frame}\n\n"));
+                    }
+                    yield Ok::<_, std::io::Error>(batch);
+                    release.notified().await;
+                }
+            })
+        }
+    }));
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", socket.local_addr().unwrap());
+    let provider = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::create_dir(temp.path().join("project")).unwrap();
+    let (child, url, _) = start(temp.path(), &base, &[]).await;
+    let c = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .unwrap();
+    let live = c
+        .post(format!("{url}/run_sse"))
+        .bearer_auth(TOKEN)
+        .json(&json!({"message":"long response"}))
+        .send()
+        .await
+        .unwrap();
+    let mut lines =
+        tokio_util::io::StreamReader::new(live.bytes_stream().map_err(std::io::Error::other))
+            .lines();
+    let mut kind = String::new();
+    let mut session = Value::Null;
+    let mut cursors = vec![];
+    let mut partials = 0;
+    let mut released = false;
+    while let Some(line) = lines.next_line().await.unwrap() {
+        if let Some(name) = line.strip_prefix("event: ") {
+            kind = name.to_owned();
+        }
+        let Some(data) = line.strip_prefix("data: ") else {
+            continue;
+        };
+        let frame: Value = serde_json::from_str(data).unwrap();
+        match kind.as_str() {
+            "session" if frame["runId"].is_string() => session = frame,
+            "event" if frame["partial"] == true => partials += 1,
+            "cursor" => {
+                cursors.push(frame);
+                if partials == 1 && !released {
+                    released = true;
+                    gate.notify_one()
+                }
+                if partials == 4101 {
+                    break;
+                }
+            }
+            "error" | "reset" => panic!("unexpected {kind} {frame}"),
+            _ => {}
+        }
+    }
+    assert_eq!(partials, 4101);
+    let sid = session["sessionId"].as_str().unwrap();
+    let run = session["runId"].as_str().unwrap();
+    let boot = session["bootId"].as_str().unwrap();
+    let path = format!("{url}/sessions/{sid}/run_events");
+    let tail = get_json(&c, format!("{path}?cursor=0")).await;
+    assert_eq!(tail["running"], true);
+    assert_eq!(tail["events"].as_array().unwrap().len(), 4096);
+    assert_eq!(tail["nextCursor"], cursors.last().unwrap()["nextCursor"]);
+    assert_eq!(tail["hasMore"], false);
+    assert!(cursors[0]["pendingSteers"].is_array());
+    assert!(
+        cursors[1..]
+            .iter()
+            .all(|v| v.get("pendingSteers").is_none())
+    );
+    let bound = format!("{path}?runId={run}&bootId={boot}");
+    for query in [
+        format!("{bound}&cursor=1"),
+        format!("{path}?runId=&bootId={boot}"),
+        format!("{path}?runId={run}&bootId=old"),
+    ] {
+        let reset = get_json(&c, query).await;
+        assert_eq!(reset["resetRequired"], true);
+        assert_eq!(reset["nextCursor"], 0);
+    }
+    let cursor = tail["nextCursor"].as_u64().unwrap();
+    let page = get_json(&c, format!("{bound}&cursor={cursor}")).await;
+    assert_eq!(page["running"], true);
+    assert_eq!(page["events"], json!([]));
+    let cancel = c
+        .post(format!("{url}/sessions/{sid}/cancel"))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cancel.status(), StatusCode::NO_CONTENT);
+    let mut terminal = String::new();
+    while let Some(line) = lines.next_line().await.unwrap() {
+        terminal.push_str(&line);
+        terminal.push('\n');
+    }
+    assert_eq!(last_frame(&terminal, "done")["status"], "cancelled");
+    let stopped = get_json(&c, format!("{bound}&cursor={cursor}")).await;
+    assert_eq!(stopped["status"], "cancelled");
+    assert!(stopped["error"].is_null());
+    stop(child).await;
+    provider.abort();
+}
+
+#[tokio::test]
+async fn steering_notifies_other_clients_in_delivery_order() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let ready = entered.clone();
+    let app = Router::new().route("/v1/responses", post(move |Json(body): Json<Value>| {
+        let ready = ready.clone();
+        async move {
+            if !body["input"].to_string().contains("change direction") {
+                ready.notify_one();
+                std::future::pending::<()>().await;
+            }
+            Json(json!({"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"new answer"}]}]}))
+        }
+    }));
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", socket.local_addr().unwrap());
+    let provider = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::create_dir(temp.path().join("project")).unwrap();
+    let (child, url, _) = start(temp.path(), &base, &[]).await;
+    let c = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let events = c
+        .get(format!("{url}/events"))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap();
+    let mut live = c
+        .post(format!("{url}/run_sse"))
+        .bearer_auth(TOKEN)
+        .json(&json!({"message":"start"}))
+        .send()
+        .await
+        .unwrap();
+    let mut data = Vec::new();
+    while !data.windows(2).any(|p| p == b"\n\n") {
+        data.extend_from_slice(&live.chunk().await.unwrap().unwrap());
+    }
+    let session = last_frame(std::str::from_utf8(&data).unwrap(), "session");
+    let sid = session["sessionId"].as_str().unwrap();
+    let path = format!("{url}/sessions/{sid}");
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .unwrap();
+    let response = c
+        .post(format!("{path}/steer"))
+        .bearer_auth(TOKEN)
+        .json(&json!({"message":"change direction"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let steer = response.json::<Value>().await.unwrap()["steer"].clone();
+    let rest = live.text().await.unwrap();
+    assert!(rest.contains("new answer"), "{rest}");
+    assert_eq!(last_frame(&rest, "done")["status"], "completed");
+    c.patch(&path)
+        .bearer_auth(TOKEN)
+        .json(&json!({"title":"barrier"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let received = notices_until(events, |e| {
+        e["type"] == "session_title_updated" && e["payload"]["title"] == "barrier"
+    })
+    .await;
+    let mut notices = vec![];
+    for event in received {
+        let payload = &event["payload"];
+        if payload["sessionId"] != sid {
+            continue;
+        }
+        match event["type"].as_str().unwrap() {
+            "run_steered" => assert_eq!(payload["steer"], steer),
+            "run_steer_delivered" => {
+                assert_eq!(payload["ids"], json!([steer["id"]]));
+                assert_eq!(payload["messages"], json!([steer]));
+                assert_eq!(payload["target"], "main");
+            }
+            "run_finished" => {
+                assert_eq!(payload["status"], "completed");
+                assert_eq!(payload["sessionTitle"], "start");
+                assert_eq!(payload["runId"], session["runId"]);
+            }
+            "session_updated" => {}
+            _ => continue,
+        }
+        notices.push(event["type"].clone());
+    }
+    assert_eq!(
+        notices,
+        ["run_steered", "run_steer_delivered", "run_finished"]
+    );
+    stop(child).await;
+    provider.abort();
+}
+
 #[tokio::test]
 async fn local_daemon_parks_and_resumes_after_restart() {
     tokio::time::timeout(Duration::from_secs(20), scenario())
@@ -173,6 +429,18 @@ async fn scenario() {
     assert_eq!(done["status"], "waiting_for_user");
     assert!(last_frame(&stream, "input_committed")["eventId"].is_string());
     let id = done["pendingQuestion"]["requestId"].as_str().unwrap();
+    let idle = c
+        .get(format!("{url}/sessions/{sid}/run_events?cursor=99"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(idle["resetRequired"], false);
+    assert_eq!(idle["running"], false);
+    assert_eq!(idle["nextCursor"], 0);
+    assert_eq!(idle["pendingQuestion"]["requestId"], id);
     let replay = c
         .get(format!(
             "{url}/sessions/{sid}/run-stream?runId={run}&bootId={boot}&cursor=1"
@@ -790,6 +1058,12 @@ async fn coding_uses_an_independent_chat_connection() {
         models["subagentModels"]["coding"]["effectiveProvider"],
         "worker"
     );
+    let events = client
+        .get(format!("{url}/events"))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap();
     let stream = client
         .post(format!("{url}/run_sse"))
         .bearer_auth(TOKEN)
@@ -831,6 +1105,41 @@ async fn coding_uses_an_independent_chat_connection() {
     assert_eq!(sub["session"]["model"], "worker");
     assert_eq!(sub["running"], false);
     assert_eq!(sub["subagent"]["callId"], "job");
+    let notices = notices_until(events, |e| e["type"] == "run_finished").await;
+    for kind in [
+        "coding_agent_event",
+        "coding_agent_progress",
+        "coding_agent_usage",
+    ] {
+        let p = &notices
+            .iter()
+            .rev()
+            .find(|e| e["type"] == kind)
+            .unwrap_or_else(|| panic!("missing {kind}"))["payload"];
+        assert_eq!(p["sessionId"], sid);
+        assert_eq!(p["subagentSessionId"], child_id);
+        assert_eq!(p["invocationId"], event["runId"]);
+        assert_eq!(p["callId"], "job");
+        match kind {
+            "coding_agent_progress" => assert_eq!(p["step"], 1),
+            "coding_agent_usage" => assert_eq!(p["usage"]["totalTokens"], 30),
+            _ => assert_eq!(
+                p["event"],
+                *sub["events"].as_array().unwrap().last().unwrap()
+            ),
+        }
+    }
+    let preview = &notices
+        .iter()
+        .find(|e| e["type"] == "coding_agent_event" && e["payload"]["event"]["partial"] == true)
+        .unwrap()["payload"]["event"];
+    assert!(
+        sub["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["id"] == preview["id"] && e["responseId"] == preview["responseId"])
+    );
     stop(host).await;
     main.abort();
     worker.abort();
@@ -1170,6 +1479,12 @@ cp "$HOME/pixel.png" "$7"
         .timeout(Duration::from_secs(10))
         .build()
         .unwrap();
+    let events = client
+        .get(format!("{url}/events"))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap();
     let stream = client
         .post(format!("{url}/run_sse"))
         .bearer_auth(TOKEN)
@@ -1201,6 +1516,15 @@ cp "$HOME/pixel.png" "$7"
         "approved"
     );
     let id = job["subagent_session_id"].as_str().unwrap();
+    let notices = notices_until(events, |e| e["type"] == "run_finished").await;
+    let progress = &notices
+        .iter()
+        .find(|n| n["type"] == "browser_agent_progress")
+        .unwrap()["payload"];
+    assert_eq!(progress["sessionId"], sid);
+    assert_eq!(progress["subagentSessionId"], id);
+    assert_eq!(progress["step"], 1);
+    assert!(!progress["action"].as_str().unwrap().is_empty());
     let history = client
         .get(format!("{url}/sessions/{sid}/subagent-sessions/{id}"))
         .bearer_auth(TOKEN)
@@ -1734,13 +2058,16 @@ async fn alternate_main_stays_bound_across_restart_and_fork() {
 async fn inline_shell_is_observable_only_during_the_call() {
     const CMD: &str = "printf 'progress\\n'; read value < release";
     let app=Router::new().route("/v1/responses",post(|Json(body):Json<Value>|async move{
-        let item=if let Some(out)=body["input"].as_array().unwrap().iter().find(|v|v["type"]=="function_call_output"){
+        let output=if let Some(out)=body["input"].as_array().unwrap().iter().find(|v|v["type"]=="function_call_output" && v["call_id"]=="sync"){
             assert_eq!(serde_json::from_str::<Value>(out["output"].as_str().unwrap()).unwrap()["stdout"],"progress\n");
-            json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]})
+            json!([{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}])
         }else{
-            json!({"type":"function_call","name":"shell","call_id":"sync","arguments":json!({"command":CMD,"timeout_seconds":8}).to_string()})
+            json!([
+                {"type":"function_call","name":"Read","call_id":"fast","arguments":json!({"path":"task.txt"}).to_string()},
+                {"type":"function_call","name":"shell","call_id":"sync","arguments":json!({"command":CMD,"timeout_seconds":8}).to_string()}
+            ])
         };
-        Json(json!({"status":"completed","output":[item]}))
+        Json(json!({"status":"completed","output":output}))
     }));
     let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/v1", socket.local_addr().unwrap());
@@ -1748,6 +2075,7 @@ async fn inline_shell_is_observable_only_during_the_call() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("project");
     std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("task.txt"), "private fixture content").unwrap();
     assert!(
         Command::new("mkfifo")
             .arg(root.join("release"))
@@ -1779,7 +2107,10 @@ async fn inline_shell_is_observable_only_during_the_call() {
     let notice = loop {
         let bytes = events.chunk().await.unwrap().unwrap();
         data.push_str(&String::from_utf8_lossy(&bytes));
-        if data.contains("event: shell_task_output_available") && data.ends_with("\n\n") {
+        if data.contains("event: shell_task_output_available")
+            && data.contains("event: tool_completed")
+            && data.ends_with("\n\n")
+        {
             let info = last_frame(&data, "shell_task_output_available");
             if info["payload"]["stdoutBytes"] == 9 {
                 break info["payload"].clone();
@@ -1788,6 +2119,16 @@ async fn inline_shell_is_observable_only_during_the_call() {
     };
     assert!(!notice.to_string().contains("progress"));
     let sid = notice["sessionId"].as_str().unwrap();
+    let early = last_frame(&data, "tool_completed")["payload"].clone();
+    assert_eq!(early["sessionId"], sid);
+    assert_eq!(early["callId"], "fast");
+    assert_eq!(early["invocationId"], notice["invocationId"]);
+    assert!(early.get("result").is_none());
+    for suffix in ["", "/run_events?cursor=0"] {
+        let snapshot = get_json(&c, format!("{url}/sessions/{sid}{suffix}")).await;
+        assert_eq!(snapshot["earlyToolResults"][0]["callId"], "fast");
+        assert!(!snapshot.to_string().contains("private fixture content"));
+    }
     let path = format!(
         "{url}/sessions/{sid}/shell-output?invocationId={}&callId=sync&stream=stdout",
         notice["invocationId"].as_str().unwrap()
@@ -1807,10 +2148,11 @@ async fn inline_shell_is_observable_only_during_the_call() {
     tokio::fs::write(root.join("release"), "continue\n")
         .await
         .unwrap();
-    assert_eq!(
-        last_frame(&run.text().await.unwrap(), "done")["status"],
-        "completed"
-    );
+    let stream = run.text().await.unwrap();
+    assert!(stream.contains("private fixture content"));
+    let done = last_frame(&stream, "done");
+    assert_eq!(done["status"], "completed");
+    assert_eq!(done["earlyToolResults"], json!([]));
     assert_eq!(
         c.get(path)
             .bearer_auth(TOKEN)
@@ -1986,6 +2328,21 @@ async fn detached_delivery_is_acknowledged_by_the_model_commit() {
         .await
         .unwrap();
     assert_eq!(ready["state"], "resumable", "{ready}");
+    let replay = c
+        .get(format!(
+            "{path}/run-stream?runId={}&bootId={}",
+            ready["cursor"]["run"].as_str().unwrap(),
+            hello["bootId"].as_str().unwrap()
+        ))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let error = last_frame(&replay, "error");
+    assert_eq!(error["message"], last_frame(&failed, "error")["message"]);
+    assert_eq!(error["error"]["message"], error["message"]);
     let op = json!({"operationId":"resume-notice","historyEpoch":0,"issuedAt":now_ms(),"expectedRevision":ready["revision"],"cursor":ready["cursor"]});
     assert_eq!(
         c.post(format!("{path}/resume"))

@@ -38,6 +38,14 @@ impl Steering {
         }
     }
     pub fn enqueue(&self, run: &RunId, text: &str) -> Result<Steer> {
+        self.enqueue_with_notice(run, text, |_| {})
+    }
+    pub fn enqueue_with_notice(
+        &self,
+        run: &RunId,
+        text: &str,
+        queued: impl FnOnce(&Steer),
+    ) -> Result<Steer> {
         let mut state = self.inner.lock().map_err(|_| Error::Storage)?;
         if !state.active || state.closed || state.target.as_ref() != Some(run) {
             return Err(Error::Conflict);
@@ -57,6 +65,9 @@ impl Steering {
             created_at: Utc::now().to_rfc3339_opts(SecondsFormat::AutoSi, true),
         };
         state.queued.push(steer.clone());
+        // Publish before the worker can drain this batch. The callback must
+        // be nonblocking and must not re-enter the steering queue.
+        queued(&steer);
         if let Some(token) = &state.interrupt {
             token.cancel();
         }
@@ -64,7 +75,7 @@ impl Steering {
     }
     /// Called only after Stop. Closing admission and draining use the same
     /// lock so a late steer cannot disappear into the following HTTP request.
-    pub fn take_interrupt(&self, run: &RunId) -> Result<Option<String>> {
+    pub fn take_interrupt(&self, run: &RunId) -> Result<Option<Vec<Steer>>> {
         let mut state = self.inner.lock().map_err(|_| Error::Storage)?;
         if state.target.as_ref() != Some(run)
             || state.active
@@ -73,14 +84,7 @@ impl Steering {
         {
             return Ok(None);
         }
-        Ok(Some(
-            state
-                .queued
-                .drain(..)
-                .map(|s| s.text)
-                .collect::<Vec<_>>()
-                .join("\n\n"),
-        ))
+        Ok(Some(std::mem::take(&mut state.queued)))
     }
     pub fn pending(&self) -> Result<Vec<Steer>> {
         Ok(self
