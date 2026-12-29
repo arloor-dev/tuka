@@ -1,6 +1,6 @@
 # Android Agent 客户端
 
-Android 先将附件上传到选中的 Tuka 目标。支持 `sessionRunsV1` 时命令和订阅分离，旧目标才通过 `run_sse` 发送消息。断线不等于停止任务：客户端通过 `run_events` 续传，最终以持久化会话详情和队列快照为准。
+Android 先将附件上传到选中的 Tuka 目标。支持 `sessionRunsV1` 时命令和订阅分离，旧目标才通过 `run_sse` 发送消息。断线不等于停止任务：客户端优先续订 `run-stream`，必要时通过 `run_events` 追赶，最终以持久化会话详情和队列快照为准。
 
 ## 目标与接口路径
 
@@ -64,7 +64,18 @@ Android 先将附件上传到选中的 Tuka 目标。支持 `sessionRunsV1` 时�
 
 ## 断线恢复
 
-`tukad` 将运行上下文与 HTTP 请求分离，SSE 断开后**不自动取消**运行。Android 的恢复流程：
+`tukad` 将运行上下文与 HTTP 请求分离，SSE 断开后**不自动取消**运行。
+
+### 共享运行（`sessionRunsV1`）
+
+[SharedRunSync.kt](../app/src/main/java/com/arloor/tuka/feature/agent/SharedRunSync.kt) 对直连和公网中继使用同一策略：
+
+- SSE 意外结束时先显示已接收的增量，不重读历史、不重发消息。每个 `event` 推进一次游标，即使没收到下一帧 `cursor` 也能续订。重复的 `input_committed` 不会重复确认。
+- 分别等待 250 ms、750 ms 重连。连续失败后切换到 1.5 秒一次的轮询；有后续分页时立即追赶。每 4 次追平后利用下一次轮询前的间隔尝试 SSE，首帧最多等 1.5 秒。两种传输串行使用同一个游标，不并发写入。
+- 正常结束或业务错误时校准快照和历史。游标失效或身份不符时不盲目重放；同一轮重置后等待持久化历史，新轮次从零订阅。
+- `adb logcat -s TukaRunSync:I` 可查看连接、重试、降级和恢复（`sse_connected ... probe=true`）记录。只记连接方式、游标、重试间隔和原因类别，不记地址、凭据、异常原文或对话内容。
+
+### 兼容路径（`run_sse`）
 
 1. 目标未切换、已收到消息包且已有会话 ID，流未报告失败也未正常完成，并且没有主动停止或禁止恢复时，进入恢复流程。
 2. 设置 `backgroundSyncing = true`，从 `cursor=0` 重放首批事件时先清除旧 partial 预览。
@@ -84,7 +95,7 @@ Android 先将附件上传到选中的 Tuka 目标。支持 `sessionRunsV1` 时�
 - 前台服务 `dataSync`，通知「AI 助手正在生成回答」；
 - partial wake lock，超时 10 分钟。
 
-结束、失败、取消时停止服务。若系统已受理启动但尚未回调，主线程先记录停止请求。服务进入前台后再按本次 `startId` 自停，这条路径不获取 wake lock。下一轮在回调前到达时会接管待启动的服务。系统拒绝后台启动时本地 Flow 仍继续，断线后靠 `run_events` 补。
+结束、失败、取消时停止服务。若系统已受理启动但尚未回调，主线程先记录停止请求。服务进入前台后再按本次 `startId` 自停，这条路径不获取 wake lock。下一轮在回调前到达时会接管待启动的服务。系统拒绝后台启动时本地 Flow 仍继续，断线后按上述策略恢复。
 
 相关权限在 `AndroidManifest.xml`：`FOREGROUND_SERVICE`、`FOREGROUND_SERVICE_DATA_SYNC`、`WAKE_LOCK`、`POST_NOTIFICATIONS`。
 

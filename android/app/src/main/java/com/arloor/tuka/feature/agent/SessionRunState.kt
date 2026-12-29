@@ -136,12 +136,15 @@ internal fun TukaCapabilitiesResponse.changedBoot(
     next: TukaCapabilitiesResponse?,
 ) = next != null && (bootId != next.bootId || instanceId != next.instanceId)
 
-// A reset at cursor zero means the run's replay buffer has already rotated.
-// Only a new run can safely start from zero again.
+internal fun RunSnapshot.sameRun(other: RunSnapshot): Boolean =
+    instanceId == other.instanceId && sessionId == other.sessionId && bootId == other.bootId &&
+        historyEpoch == other.historyEpoch && active?.runId == other.active?.runId
+
+// After reconciliation, a reset run may no longer have its first page in memory.
 internal enum class RunSyncSource { STREAM, POLL, HISTORY }
 
 internal fun RunSnapshot.nextSyncSource(previous: RunSnapshot, reset: Boolean): RunSyncSource = when {
-    bootId != previous.bootId || historyEpoch != previous.historyEpoch || active?.runId != previous.active?.runId -> RunSyncSource.STREAM
+    !sameRun(previous) -> RunSyncSource.STREAM
     reset -> RunSyncSource.HISTORY
     else -> RunSyncSource.POLL
 }

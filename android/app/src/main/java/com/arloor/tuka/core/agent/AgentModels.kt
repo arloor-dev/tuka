@@ -356,6 +356,7 @@ data class RunEventsResponse(
     val revision: Long = 0,
     val status: String = "",
     val code: String = "",
+    val historyEpoch: Long? = null,
 )
 
 /** Tuka EventView 的 part: text / thinking / tool_call / tool_result / hosted_tool_status / image / file。 */

@@ -1,7 +1,6 @@
 package com.arloor.tuka.feature.agent
 
 import com.arloor.tuka.core.agent.RunSnapshot
-import com.arloor.tuka.core.agent.RunStreamEvent
 import com.arloor.tuka.core.agent.SideChatListItem
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -68,7 +67,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.emptyFlow
-import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -3785,74 +3783,31 @@ class AgentViewModel(
             var reset = source == RunSyncSource.HISTORY
             var failureCode = ""
             if (bound != null && active != null) {
-                when (source) {
-                    RunSyncSource.STREAM -> {
-                        val coalescer = StreamEventCoalescer(viewModelScope) { batch ->
-                            if (shared[sessionId]?.active?.runId == active.runId) mergeEvents(key, batch)
-                        }
-                        try {
-                            var cursor = 0L
-                            var announced = false
+                if (reset) {
+                    delay(SESSION_SYNC_INTERVAL_MS)
+                } else {
+                    val exit = followSharedRun(
+                        bound = bound,
+                        startPolling = source == RunSyncSource.POLL,
+                        isCurrent = { shared[sessionId]?.sameRun(bound) == true },
+                        subscribe = { cursor ->
                             agentRepository.subscribeRunStream(target, sessionId, bound.bootId, active.runId, cursor)
-                                .catch { if (it is CancellationException) throw it }
-                                .firstOrNull { frame ->
-                                    if (shared[sessionId]?.active?.runId != active.runId) return@firstOrNull true
-                                    when (frame) {
-                                        is RunStreamEvent.Session -> {
-                                            announced = bound.matches(frame)
-                                            reset = !announced
-                                        }
-                                        is RunStreamEvent.InputCommitted -> {
-                                            if (frame.runId != active.runId || !announced) return@firstOrNull true
-                                            coalescer.flush()
-                                            updateConversation(key) { it.confirmInput(frame.eventId) }
-                                        }
-                                        is RunStreamEvent.Event -> {
-                                            if (!announced) return@firstOrNull true
-                                            coalescer.enqueue(frame.event)
-                                            cursor++
-                                        }
-                                        is RunStreamEvent.Cursor -> reset = frame.nextCursor != cursor
-                                        is RunStreamEvent.Done -> return@firstOrNull true
-                                        is RunStreamEvent.Error -> {
-                                            failureCode = frame.page.code
-                                            return@firstOrNull true
-                                        }
-                                        is RunStreamEvent.Reset -> reset = true
-                                    }
-                                    reset
-                                }
-                            coalescer.flush()
-                        } finally {
-                            coalescer.discard()
-                        }
-                    }
-                    RunSyncSource.POLL -> {
-                        var cursor = 0L
-                        var failed = false
-                        runEventSyncLoop(
-                            pollImmediately = true, intervalMs = SESSION_SYNC_INTERVAL_MS,
-                            shouldContinue = { !failed && shared[sessionId]?.active?.runId == active.runId },
-                            fetch = { agentRepository.getRunEvents(sessionId, cursor, bound, target) },
-                            onFailure = { failed = true },
-                            onBatch = { page ->
-                                reset = page.resetRequired
-                                if (!reset) {
-                                    cursor = page.nextCursor
-                                    mergeEvents(key, page.events)
-                                    updateConversation(key) { it.copy(
-                                        pendingQuestion = page.pendingQuestion, earlyToolResults = page.earlyToolResults,
-                                    ) }
-                                }
-                            },
-                        )
-                        if (failed) delay(SESSION_SYNC_INTERVAL_MS)
-                    }
-                    RunSyncSource.HISTORY -> delay(SESSION_SYNC_INTERVAL_MS)
+                        },
+                        poll = { cursor -> agentRepository.getRunEvents(sessionId, cursor, bound, target) },
+                        onEvents = { mergeEvents(key, it) },
+                        onInput = { eventId -> updateConversation(key) { it.confirmInput(eventId) } },
+                        onPage = { page ->
+                            updateConversation(key) { it.copy(
+                                pendingQuestion = page.pendingQuestion, earlyToolResults = page.earlyToolResults,
+                            ) }
+                        },
+                        log = { android.util.Log.i("TukaRunSync", "relay=${target.isRelayV2} $it") },
+                    )
+                    reset = exit.reset
+                    failureCode = exit.failureCode
                 }
             }
-            // Reconcile on EOF as well as every terminal frame. Never replay a previous
-            // run's cursor into a successor, even if it started before the GET returned.
+            // A history replacement invalidates the in-memory cursor, even for the same run.
             try {
                 refreshRunState(sessionId) ?: shared[sessionId] ?: error("运行状态已过期")
                 val detail = agentRepository.getSession(sessionId, target)
@@ -4055,7 +4010,6 @@ class AgentViewModel(
 
     companion object {
         private const val SESSION_SEARCH_DEBOUNCE_MS = 300L
-        private const val SESSION_SYNC_INTERVAL_MS = 1_500L
         private const val NETWORK_CHANGE_DEBOUNCE_MS = 600L
     }
 }
