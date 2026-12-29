@@ -316,28 +316,19 @@ object AgentImageProxy {
  */
 class AgentImageAuthInterceptor(
     private val targetStore: TukaTargetStore,
+    private val repository: AgentRepository? = null,
 ) : Interceptor {
     private val imageClient = OkHttpClient()
     override fun intercept(chain: Interceptor.Chain): Response {
         val request = chain.request()
         val state = targetStore.state.value
         val matched = listOf(state.activeTarget) + state.targets.filterNot { it.id == state.activeTarget.id }
-        val bearer = matched.firstNotNullOfOrNull { candidate ->
-            if (!AgentImageProxy.matchesTukaApiUrl(request.url, candidate)) return@firstNotNullOfOrNull null
-            candidate.resolveBearerToken()
-        }
-        if (bearer.isNullOrBlank()) {
-            return chain.proceed(request)
-        }
-        if (bearer.startsWith("t2.")) {
-            val authenticated = request.newBuilder().header("Authorization", "Bearer $bearer").build()
-            return imageClient.tukaCall(authenticated).execute()
-        }
-        return chain.proceed(
-            request.newBuilder()
-                .header("Authorization", "Bearer $bearer")
-                .build(),
-        )
+        val target = matched.firstOrNull {
+            AgentImageProxy.matchesTukaApiUrl(request.url, it) && it.resolveBearerToken() != null
+        } ?: return chain.proceed(request)
+        val authenticated = request.newBuilder().header("Authorization", target.authorization(false))
+            .expectInstance(repository?.getTargetHealth(target)).build()
+        return if (target.isRelayV2) imageClient.tukaCall(authenticated).execute() else chain.proceed(authenticated)
     }
 }
 
@@ -348,6 +339,7 @@ class AgentAttachmentDownloader(
     private val context: Context,
     baseHttpClient: OkHttpClient,
     private val targetStore: TukaTargetStore,
+    private val repository: AgentRepository? = null,
 ) {
     private val downloadClient = baseHttpClient.newBuilder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -382,6 +374,7 @@ class AgentAttachmentDownloader(
             val req = Request.Builder()
                 .url(targetUrl)
                 .header("Authorization", "Bearer $bearer")
+                .expectInstance(repository?.getTargetHealth(target))
                 .get()
                 .build()
             downloadClient.tukaCall(req).execute().use { resp ->

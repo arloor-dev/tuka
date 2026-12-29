@@ -73,6 +73,8 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.navigation
+import com.arloor.tuka.feature.modelsettings.*
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
@@ -143,6 +145,7 @@ fun TukaApp(container: AppContainer) {
     val navController = rememberNavController()
     val navBackStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = navBackStackEntry?.destination?.route
+    val modelSettingsRoute = currentRoute?.startsWith("model_settings") == true
     val authState by container.authManager.state.collectAsStateWithLifecycle()
     val isLoggedIn = !authState.token.isNullOrBlank() && authState.user != null
 
@@ -249,13 +252,13 @@ fun TukaApp(container: AppContainer) {
         Scaffold(
             containerColor = Background,
             // 定时任务、长期记忆的表单自己处理 IME/系统栏，避免和 Scaffold 底 inset 叠出空隙。
-            contentWindowInsets = if (currentRoute == "schedules" || currentRoute == "memories") {
+            contentWindowInsets = if (modelSettingsRoute || currentRoute == "schedules" || currentRoute == "memories") {
                 WindowInsets(0, 0, 0, 0)
             } else {
                 ScaffoldDefaults.contentWindowInsets
             },
             bottomBar = {
-                if (currentRoute !in setOf("stock_manager", "skills", "schedules", "memories")) {
+                if (!modelSettingsRoute && currentRoute !in setOf("stock_manager", "skills", "schedules", "memories")) {
                     val barHeight = with(density) { (navBarHeightPx * (1f - keyboardCover)).toDp() }
                     Box(
                         modifier = Modifier
@@ -356,9 +359,37 @@ fun TukaApp(container: AppContainer) {
                         viewModel = viewModel,
                         authManager = container.authManager,
                         onOpenSkills = { navController.navigate("skills") },
+                        onOpenModelSettings = { navController.navigate("model_settings") },
                         onOpenSchedules = { navController.navigate("schedules") },
                         onOpenMemories = { navController.navigate("memories") },
                     )
+                }
+
+                navigation(route = "model_settings", startDestination = "model_settings/hub") {
+                    listOf("hub", "provider/{id}", "responses/{id}", "subagents", "web_search").forEach { page ->
+                        composable("model_settings/$page") { entry ->
+                            val parent = remember(entry) { navController.getBackStackEntry("model_settings") }
+                            val vm = rememberViewModel(viewModelStoreOwner = parent) {
+                                ModelSettingsViewModel(container.agentRepository)
+                            }
+                            val state by vm.ui.collectAsStateWithLifecycle()
+                            val back: () -> Unit = { navController.popBackStack() }
+                            val id = entry.arguments?.getString("id").orEmpty()
+                            androidx.compose.runtime.key(state.generation, if (page == "hub") null else state.settings?.revision) {
+                                when {
+                                    page == "hub" -> ModelSettingsScreen(vm, state, back,
+                                        navigate = { navController.navigate("model_settings/$it") },
+                                        switchTarget = { subpageTargetManagerOpen = true })
+                                    state.loading -> LoadingState("正在加载配置…")
+                                    !state.editable -> LaunchedEffect(Unit) { back() }
+                                    page == "provider/{id}" -> ProviderConfigScreen(id, vm, state, back)
+                                    page == "responses/{id}" -> ThirdPartyResponsesScreen(id, vm, state, back)
+                                    page == "subagents" -> SubagentModelsScreen(vm, state, back)
+                                    page == "web_search" -> WebSearchSettingsScreen(vm, state, back)
+                                }
+                            }
+                        }
+                    }
                 }
 
                 composable("memories") {

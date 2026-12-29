@@ -113,6 +113,7 @@ class AppContainer(context: Context) {
     val agentAttachmentDownloader = AgentAttachmentDownloader(
         context = appContext,
         baseHttpClient = agentHttpClient,
+        repository = agentRepository,
         targetStore = tukaTargetStore,
     )
 

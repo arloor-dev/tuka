@@ -29,6 +29,9 @@ data class StockColors(
     val onPrimaryContainer: Color,
     val positive: Color,
     val negative: Color,
+    val warning: Color,
+    val warningBg: Color,
+    val warningBorder: Color,
     val danger: Color,
     val dangerBg: Color,
     val dangerBorder: Color,
@@ -56,6 +59,9 @@ private val LightStockColors = StockColors(
     dangerBorder = Color(0xFFF2B8B5),
     success = Color(0xFF146C2E),
     successBg = Color(0xFFDDF7DE),
+    warning = Color(0xFF8A4B00),
+    warningBg = Color(0xFFFFF4DB),
+    warningBorder = Color(0xFFEBC175),
     isDark = false,
 )
 
@@ -78,6 +84,9 @@ private val DarkStockColors = StockColors(
     dangerBorder = Color(0xFF6E2F2C),
     success = Color(0xFF81C995),
     successBg = Color(0xFF183524),
+    warning = Color(0xFFFFC66E),
+    warningBg = Color(0xFF382B18),
+    warningBorder = Color(0xFF876333),
     isDark = true,
 )
 
@@ -142,6 +151,21 @@ val Negative: Color
     @Composable
     @ReadOnlyComposable
     get() = LocalStockColors.current.negative
+
+val Warning: Color
+    @Composable
+    @ReadOnlyComposable
+    get() = LocalStockColors.current.warning
+
+val WarningBg: Color
+    @Composable
+    @ReadOnlyComposable
+    get() = LocalStockColors.current.warningBg
+
+val WarningBorder: Color
+    @Composable
+    @ReadOnlyComposable
+    get() = LocalStockColors.current.warningBorder
 
 val Danger: Color
     @Composable

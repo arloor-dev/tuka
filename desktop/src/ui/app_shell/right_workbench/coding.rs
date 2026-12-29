@@ -14,6 +14,7 @@ pub(super) struct CodingSubagentTabState {
     meta: Option<SubagentSessionMeta>,
     tokens: i32,
     loading: bool,
+    detail: page_read::DetailRead,
     error: Option<String>,
     generation: Rc<()>,
     terminal: bool,
@@ -102,10 +103,10 @@ impl TukaApp {
         if payload["completed"] == true && !st.terminal {
             st.terminal = true;
             st.vm.running = false;
-            self.sync_coding_tab(&key, true, cx);
+            self.sync_coding_tab(&key, Some(Intent::Changed), cx);
         } else if !st.terminal {
             if st.subagent_session_id.is_none() {
-                self.sync_coding_tab(&key, false, cx);
+                self.sync_coding_tab(&key, None, cx);
             }
             if let Some(st) = self.right_wb.coding_tabs.get_mut(&key) {
                 st.apply_payload(payload);
@@ -127,14 +128,14 @@ impl TukaApp {
             .collect();
         for key in keys {
             self.right_wb.coding_tabs.entry(key.clone()).or_default();
-            self.sync_coding_tab(&key, force, cx);
+            self.sync_coding_tab(&key, force.then_some(Intent::Changed), cx);
         }
     }
 
     pub(super) fn sync_coding_tab(
         &mut self,
         key: &AgentProgressKey,
-        force: bool,
+        intent: Option<Intent>,
         cx: &mut Context<Self>,
     ) {
         let tc = self
@@ -157,10 +158,22 @@ impl TukaApp {
             }
             return;
         };
-        if !force && st.subagent_session_id.as_ref() == Some(&id) && (!terminal || st.terminal) {
+        if intent.is_none()
+            && st.subagent_session_id.as_ref() == Some(&id)
+            && (!terminal || st.terminal)
+        {
             return;
         }
+        let instance = self.api.read_generation();
+        let intent = if terminal && !st.terminal {
+            Intent::Changed
+        } else {
+            intent.unwrap_or(Intent::Read)
+        };
         st.terminal |= terminal;
+        let Some(ticket) = st.detail.begin((instance, id.clone()), intent) else {
+            return;
+        };
         st.vm.running = !st.terminal;
         st.subagent_session_id = Some(id.clone());
         st.loading = true;
@@ -168,7 +181,6 @@ impl TukaApp {
         st.generation = Rc::new(());
         let generation = st.generation.clone();
         let api = self.api.clone();
-        let instance = api.generation();
         let parent = key.0.clone();
         let key = key.clone();
         let job = self.rt.spawn(async move {
@@ -179,16 +191,24 @@ impl TukaApp {
         cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ = this.update(cx, |this, cx| {
-                if this.api.generation() != instance {
-                    return;
-                }
                 let Some(st) = this.right_wb.coding_tabs.get_mut(&key) else {
                     return;
                 };
                 if !Rc::ptr_eq(&generation, &st.generation) {
                     return;
                 }
+                let Some(dirty) = st.detail.finish(ticket) else {
+                    return;
+                };
                 st.loading = false;
+                if this.api.read_generation() != instance {
+                    cx.notify();
+                    return;
+                }
+                if dirty {
+                    this.sync_coding_tab(&key, Some(Intent::Read), cx);
+                    return;
+                }
                 match result {
                     Ok(Ok((vm, meta, usage))) => {
                         st.meta = meta;
@@ -392,7 +412,8 @@ impl TukaApp {
             .as_str()
             .filter(|m| !m.is_empty() && *m != "selected")
             .or_else(|| {
-                (!st.vm.model.is_empty() && st.vm.model != "selected").then_some(st.vm.model.as_str())
+                (!st.vm.model.is_empty() && st.vm.model != "selected")
+                    .then_some(st.vm.model.as_str())
             });
         let mut stats = String::new();
         if let Some(m) = actual_model {
@@ -463,7 +484,7 @@ impl TukaApp {
                             .tooltip("刷新编码子会话")
                             .icon(Icon::new(IconName::RefreshCw).xsmall())
                             .on_click(cx.listener(move |app, _, _, cx| {
-                                app.sync_coding_tab(&refresh, true, cx)
+                                app.sync_coding_tab(&refresh, Some(Intent::Read), cx)
                             })),
                     ),
             )

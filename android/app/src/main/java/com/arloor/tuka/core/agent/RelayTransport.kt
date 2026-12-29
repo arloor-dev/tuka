@@ -13,6 +13,7 @@ import java.security.cert.X509Certificate
 import java.util.concurrent.TimeUnit
 import javax.net.SocketFactory
 import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLPeerUnverifiedException
 import javax.net.ssl.X509TrustManager
 import kotlin.concurrent.thread
 import okhttp3.Call
@@ -37,7 +38,7 @@ internal fun OkHttpClient.tukaCall(request: Request): Call {
     val prefix = "/i/$pin"
     if (!url.isHttps || !pin.matches(Regex("[a-f0-9]{64}")) ||
         !url.encodedPath.startsWith("$prefix/") || url.username.isNotEmpty() || url.password.isNotEmpty()
-    ) throw IOException("加密中继地址与设备公钥不匹配")
+    ) throw SSLPeerUnverifiedException("加密中继地址与设备公钥不匹配")
     val relay = url.newBuilder().encodedPath("$prefix/e2e").query(null).fragment(null).build()
     val inner = url.newBuilder().host("tuka.invalid").port(443)
         .encodedPath(url.encodedPath.removePrefix(prefix)).build()

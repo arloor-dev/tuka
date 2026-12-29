@@ -6,6 +6,18 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(super) fn certificate_error(e: &reqwest::Error) -> bool {
+    let mut source = std::error::Error::source(e);
+    while let Some(cause) = source {
+        let message = cause.to_string();
+        if message.to_ascii_lowercase().contains("certificate") || message.contains("证书") || message.contains("公钥不匹配") {
+            return true;
+        }
+        source = cause.source();
+    }
+    false
+}
+
 pub(crate) fn format_probe_transport_error(
     e: &reqwest::Error,
     is_relay: bool,
@@ -13,8 +25,10 @@ pub(crate) fn format_probe_transport_error(
 ) -> String {
     if e.is_timeout() {
         "实例响应超时".into()
-    } else if format!("{e:?}").to_lowercase().contains("certificate") {
+    } else if certificate_error(e) {
         "TLS 证书校验失败，请检查证书和域名".into()
+    } else if is_relay && !e.is_connect() {
+        "中继连接中断，请稍后刷新".into()
     } else if is_relay {
         "目标实例离线或中继隧道未连接".into()
     } else if is_ssh {
@@ -50,7 +64,7 @@ pub(crate) async fn parse_probe_response(
             latency_ms: Some(latency_ms),
             error: Some("403：实例拒绝访问".into()),
         },
-        200 => match ApiClient::check_json::<Capabilities>(resp, None).await {
+        200 => match ApiClient::check_json::<Capabilities>(resp).await {
             Ok(caps) if caps.mode.is_empty() => TargetHealth {
                 target_key,
                 status: TargetHealthStatus::Offline,
@@ -314,7 +328,7 @@ impl ApiClient {
             200 => {}
             s => anyhow::bail!("能力探测失败 HTTP {s}"),
         }
-        let caps: Capabilities = Self::check_json(resp, None).await?;
+        let caps: Capabilities = Self::check_json(resp).await?;
         anyhow::ensure!(!caps.mode.is_empty(), "服务不兼容");
         Ok(caps)
     }
@@ -478,7 +492,7 @@ impl ApiClient {
             .send()
             .await
             .context("读取模型失败")?;
-        let _: ModelsResponse = Self::check_json(resp, None).await?;
+        let _: ModelsResponse = Self::check_json(resp).await?;
         anyhow::ensure!(!r.closed.load(SeqCst), "实例已关闭");
         if old.boot_id != c.boot_id || !self.online() {
             r.generation.fetch_add(1, SeqCst);
@@ -498,15 +512,8 @@ impl ApiClient {
         Ok(())
     }
     pub async fn directories(&self, path: &str, cursor: &str) -> Result<DirectoryPage> {
-        Self::check_json(
-            self.request(Method::GET, "/api/chat/workspace/directories")
-                .await?
-                .query(&[("path", path), ("cursor", cursor)])
-                .send()
-                .await?,
-            None,
-        )
-        .await
+        let route = format!("/api/chat/workspace/directories?path={}&cursor={}", url_encode(path), url_encode(cursor));
+        self.read_json(&route, None).await
     }
     pub async fn restart_engine(&self) -> Result<()> {
         let c = self.caps();

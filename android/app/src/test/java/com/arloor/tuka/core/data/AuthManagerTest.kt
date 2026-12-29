@@ -206,7 +206,7 @@ class AuthManagerTest {
         override suspend fun login(request: LoginRequest) = LoginResponse(true, "login-token", user)
         override suspend fun logout() = BasicResponse(true)
         override suspend fun getStocks(): ApiEnvelope<List<StockEntry>> = error("unused")
-        override suspend fun saveStocks(stocks: SaveStocksRequest): ApiEnvelope<List<StockEntry>> = error("unused")
+        override suspend fun saveStocks(request: SaveStocksRequest): ApiEnvelope<List<StockEntry>> = error("unused")
         override suspend fun getStockRank(date: String, distinctCode: Boolean, name: String): ApiEnvelope<List<StockRankItem>> = error("unused")
         override suspend fun checkAppRelease(currentVersion: String, currentVersionCode: Int, channel: String): ApiEnvelope<AppReleaseCheckResult> = error("unused")
     }

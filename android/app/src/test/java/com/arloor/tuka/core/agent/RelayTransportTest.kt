@@ -22,7 +22,8 @@ class RelayTransportTest {
         assertNull(parseTukaConnectUri(link.replace("https:", "http:")))
         val request = Request.Builder().url("https://relay.example/api/chat/models")
             .header("Authorization", "Bearer ${t.token}").build()
-        assertThrows(IOException::class.java) { OkHttpClient().tukaCall(request) }
+        val mismatch = assertThrows(IOException::class.java) { OkHttpClient().tukaCall(request) }
+        assertFalse(mismatch.isTransientReadFailure())
     }
 
     @Test

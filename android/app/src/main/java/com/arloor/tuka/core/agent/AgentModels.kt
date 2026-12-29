@@ -137,6 +137,8 @@ data class AgentModelOption(
     val inferred: Boolean = false,
     val supportsImages: Boolean? = null,
     val advertisedDefaultThinking: String = "",
+    val aliases: List<String> = emptyList(),
+    val tokenLimits: TokenLimits = TokenLimits(),
 )
 
 @Serializable
@@ -195,6 +197,7 @@ data class TukaCapabilitiesResponse(
     val version: String = "",
     val mode: String = "headless",
     val features: TukaCapabilitiesFeatures = TukaCapabilitiesFeatures(),
+    val permissions: TukaCapabilitiesPermissions = TukaCapabilitiesPermissions(),
 )
 
 /**

@@ -278,6 +278,7 @@ internal data class ConversationView(
     val running: Boolean = false,
     val backgroundSyncing: Boolean = false,
     val streamError: String? = null,
+    val detailLoadError: String? = null,
     val queuedMessages: List<QueuedAgentMessage> = emptyList(),
     val pendingQuestion: AgentPendingQuestion? = null,
     val answeringQuestion: Boolean = false,
@@ -477,13 +478,12 @@ class AgentViewModel(
 
     val uiState: StateFlow<AgentUiState> = _uiState.asStateFlow()
 
-    private var detailJob: Job? = null
     private var sessionSearchJob: Job? = null
     private val sessionList = PageRead<SessionPageKey>()
     private val sessionMore = PageRead<SessionPageKey>()
     private val questions = PageRead<TukaTarget>()
     private val displayedRun = PageRead<ChatReadKey>()
-    private val idleDetail = PageRead<ChatReadKey>()
+    private val detailRead = PageRead<ChatReadKey>()
     private val sideList = PageRead<ChatReadKey>()
     private val modelSettings = PageRead<ChatReadKey>()
     private val modelCatalogRead = PageRead<ChatReadKey>()
@@ -707,7 +707,7 @@ class AgentViewModel(
         sessionList.cancel()
         sessionMore.cancel()
         displayedRun.cancel()
-        idleDetail.cancel()
+        detailRead.cancel()
         sideList.cancel()
         questions.cancel()
         modelSettings.cancel()
@@ -729,8 +729,6 @@ class AgentViewModel(
         syncJobs.clear()
         compactJobs.values.forEach { it.cancel() }
         compactJobs.clear()
-        detailJob?.cancel()
-        detailJob = null
         cancelPageReads()
         sessionChatModels.clear()
         sessionChatModelResets.clear()
@@ -979,7 +977,6 @@ class AgentViewModel(
                     if (previous?.instanceId != health.capabilities?.instanceId) composerMemory.clear()
                     shared.clear()
                     editLeases.clear()
-                    detailJob?.cancel()
                     compactJobs.values.toList().forEach { it.cancel() }
                     compactJobs.clear()
                     interruptedSessionIds.clear()
@@ -1020,7 +1017,7 @@ class AgentViewModel(
                     val sid = _uiState.value.activeSessionId
                     if (changedBoot && sid != null) {
                         // Restore durable history before attaching a stream from the new boot.
-                        detailJob = viewModelScope.launch {
+                        detailRead.launch(viewModelScope, _uiState.value.chatReadKey(target), ReadIntent.RELOAD) {
                             val result = runCatching { agentRepository.getSession(sid, target) }
                             if (!isActive || expectedSig != lastTargetSignature || _uiState.value.activeSessionId != sid) return@launch
                             val detail = result.getOrNull()
@@ -1141,10 +1138,15 @@ class AgentViewModel(
                     if (delta == null) {
                         val detail = agentRepository.getSubagentSession(target, parentId, childId)
                         var events = detail.events
-                        // Drain any deltas that arrived while the GET was in flight.
+                        // A null item is a reconnect, not an empty channel. Coalesce
+                        // the burst into one fresh GET after applying buffered deltas.
+                        var reconnectRequested = false
                         while (true) {
-                            val buffered = pending.tryReceive().getOrNull() ?: break
-                            events = mergeIncomingEvent(events, buffered)
+                            val received = pending.tryReceive()
+                            if (!received.isSuccess) break
+                            val buffered = received.getOrNull()
+                            if (buffered == null) reconnectRequested = true
+                            else events = mergeIncomingEvent(events, buffered)
                         }
                         snapshot = CodingSessionSnapshot(
                             events = events,
@@ -1156,6 +1158,7 @@ class AgentViewModel(
                             running = detail.running,
                         )
                         send(Result.success(snapshot))
+                        if (reconnectRequested) continue
                     } else {
                         var events = mergeIncomingEvent(snapshot.events, delta)
                         var shouldCoalesce = delta.partial && !delta.reset
@@ -2130,7 +2133,7 @@ class AgentViewModel(
     ) {
         sideList.cancel()
         displayedRun.cancel()
-        idleDetail.cancel()
+        detailRead.cancel()
         modelCatalogRead.cancel()
         activeConversationKey = key
         val view = conversationStore.ensure(key)
@@ -2175,8 +2178,6 @@ class AgentViewModel(
     private fun startNewConversation(parentId: String?) {
         forkId = null
         switchAttachments(parentId?.let { "side-draft:$it" })
-        detailJob?.cancel()
-        detailJob = null
         val hadSearch = _uiState.value.sessionQuery.isNotEmpty()
         pendingExternalRunSessionId = null
         val key = newDraftKey()
@@ -2219,11 +2220,10 @@ class AgentViewModel(
     private fun selectSession(sessionId: String, sideParent: String?, adoptingDraft: Boolean = false) {
         val current = _uiState.value
         if (!adoptingDraft && sessionId == current.activeSessionId && sideParent == current.sideParent &&
-            (!current.conversationLoading || detailJob?.isActive == true)
+            (detailRead.isActive || (!current.conversationLoading && conversationStore.get(activeConversationKey).detailLoadError == null))
         ) return
         if (!adoptingDraft) switchAttachments(sessionId)
         else conversationStore.move(activeConversationKey, sessionKey(sessionId))
-        detailJob?.cancel()
         pendingExternalRunSessionId = null
         val key = sessionKey(sessionId)
         val hasLiveState = compactJobs.containsKey(key) || sessionStreams.containsKey(key) || syncJobs[key]?.isActive == true
@@ -2258,11 +2258,11 @@ class AgentViewModel(
         }
         if (hasLiveState) {
             refreshRunState()
-            detailJob = null
             return
         }
         val expectedSig = lastTargetSignature
-        detailJob = viewModelScope.launch {
+        val request = _uiState.value.chatReadKey()
+        detailRead.launch(viewModelScope, request) {
             runCatching { agentRepository.getSession(sessionId, current.activeTarget) }
                 .onSuccess { detail ->
                     if (!isActive || activeConversationKey != key || lastTargetSignature != expectedSig) return@onSuccess
@@ -2284,7 +2284,8 @@ class AgentViewModel(
                         startNewConversation()
                         loadSessions(quiet = true, intent = ReadIntent.RELOAD)
                     } else {
-                        updateConversation(key) { it.copy(streamError = error.message ?: "加载会话失败。") }
+                        val message = error.message ?: "加载会话失败。"
+                        updateConversation(key) { it.copy(streamError = message, detailLoadError = message) }
                         _uiState.update { it.copy(conversationLoading = false) }
                     }
                 }
@@ -2436,6 +2437,10 @@ class AgentViewModel(
         val ui = _uiState.value
         val sid = ui.activeSessionId ?: return
         if (ui.capabilities?.features?.sessionRunsV1 != true) return
+        if (ui.conversationLoading && intent == ReadIntent.CHANGED) {
+            refreshIdleUpdatedSession(sid)
+            return
+        }
         displayedRun.launch(viewModelScope, ui.chatReadKey(), intent) {
             val old = shared[sid]
             val snap = runCatching { refreshRunState(sid) }.getOrNull() ?: return@launch
@@ -3418,7 +3423,7 @@ class AgentViewModel(
                 if (!isActive || lastTargetSignature != expectedSig) return@launch
                 if (snap != null && snap.active == null) {
                     updateConversation(key) { it.copy(compacting = false) }
-                    refreshIdleUpdatedSession(sessionId)
+                    refreshIdleUpdatedSession(sessionId, ReadIntent.RELOAD)
                 } else {
                     updateConversation(key) { it.copy(compacting = snap == null || snap.active?.kind == "manual_compaction") }
                     interruptedSessionIds += sessionId
@@ -3438,12 +3443,14 @@ class AgentViewModel(
     fun rollbackTurn(event: AgentEvent, onResult: (Result<Unit>) -> Unit) {
         val state = _uiState.value
         val sessionId = state.activeSessionId
-        if (sessionId == null || rollbackInProgress || state.compacting) {
+        if (sessionId == null || rollbackInProgress || state.compacting || state.conversationLoading) {
             onResult(Result.failure(IllegalStateException("会话正在处理请求，请稍后重试")))
             return
         }
         rollbackInProgress = true
         rollbackSessionId = sessionId
+        detailRead.cancel()
+        displayedRun.cancel()
         val key = sessionKey(sessionId)
         stopSessionSync(key)
         interruptedSessionIds -= sessionId
@@ -3505,7 +3512,7 @@ class AgentViewModel(
                 if (state.capabilities?.features?.sessionRunsV1 == true) {
                     val snap = runCatching { refreshRunState(sessionId) }.getOrNull()
                     if (snap?.active != null) startSessionSync(sessionId, pollImmediately = true)
-                    else refreshIdleUpdatedSession(sessionId)
+                    else refreshIdleUpdatedSession(sessionId, ReadIntent.RELOAD)
                 } else {
                     runCatching { agentRepository.getSession(sessionId, state.activeTarget) }.onSuccess {
                         if (state.activeTarget != _uiState.value.activeTarget) return@onSuccess
@@ -3713,8 +3720,9 @@ class AgentViewModel(
                 running = detail.running,
                 backgroundSyncing = detail.running,
                 pendingQuestion = detail.pendingQuestion,
+                detailLoadError = null,
                 streamError = when {
-                    clearErrorOnSuccess -> detail.lastRunError?.message
+                    clearErrorOnSuccess || (view.detailLoadError != null && view.streamError == view.detailLoadError) -> detail.lastRunError?.message
                     view.streamError != null -> view.streamError
                     _uiState.value.capabilities?.features?.sessionRunsV1 == true -> null
                     else -> detail.lastRunError?.message
@@ -3795,12 +3803,11 @@ class AgentViewModel(
         refreshIdleUpdatedSession(sessionId)
     }
 
-    private fun refreshIdleUpdatedSession(sessionId: String) {
+    private fun refreshIdleUpdatedSession(sessionId: String, intent: ReadIntent = ReadIntent.CHANGED) {
         val state = _uiState.value
         val key = sessionKey(sessionId)
         if (sessionId.isBlank() ||
             state.activeSessionId != sessionId ||
-            state.conversationLoading ||
             rollbackSessionId == sessionId ||
             sessionStreams.containsKey(key) ||
             syncJobs[key]?.isActive == true
@@ -3808,9 +3815,12 @@ class AgentViewModel(
             return
         }
         val expectedSig = lastTargetSignature
-        // Idle reconciliation is not the initial detail read, nor a command/CAS snapshot.
+        // During initial load, queue one follow-up instead of dropping the notification.
         val request = state.chatReadKey()
-        idleDetail.launch(viewModelScope, request, ReadIntent.CHANGED) {
+        detailRead.launch(viewModelScope, request, intent) {
+            if (_uiState.value.chatReadKey() != request || rollbackSessionId == sessionId ||
+                sessionStreams.containsKey(key) || syncJobs[key]?.isActive == true
+            ) return@launch
             runCatching { agentRepository.getSession(sessionId, state.activeTarget) }
                 .onSuccess { detail ->
                     if (!isActive || activeConversationKey != key || lastTargetSignature != expectedSig) return@onSuccess
@@ -4063,7 +4073,6 @@ class AgentViewModel(
         syncJobs.clear()
         compactJobs.values.forEach { it.cancel() }
         compactJobs.clear()
-        detailJob?.cancel()
         cancelPageReads()
         targetProbes.cancel()
         globalEventsJob?.cancel()

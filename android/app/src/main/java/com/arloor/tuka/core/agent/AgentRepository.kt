@@ -14,6 +14,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.channels.trySendBlocking
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -51,11 +52,14 @@ import okhttp3.Response
 /**
  * AI 助手接口仓库：直连当前选中的 Tuka 目标（`/api/chat/` 与 `/healthz`）。
  */
-class AgentRepository(
+class AgentRepository internal constructor(
     httpClient: OkHttpClient,
     private val json: Json,
-    private val targetStore: TukaTargetStore,
+    internal val targets: StateFlow<TukaTargetState>,
 ) {
+    constructor(httpClient: OkHttpClient, json: Json, targetStore: TukaTargetStore) :
+        this(httpClient, json, targetStore.state)
+
     private val httpClient = httpClient.newBuilder()
         .connectTimeout(10, TimeUnit.SECONDS)
         // Rollback may wait up to 15 seconds for the active run to stop.
@@ -127,30 +131,14 @@ class AgentRepository(
                 message = "尚未配置有效的 Tuka 地址或 Token",
             )
         }
-        val bearer = try {
-            resolveBearerToken(target)
-        } catch (err: ApiException) {
-            val isAuth = err.statusCode == 401 || err.statusCode == 403
-            return@withContext healthRegistry.recordFailure(
-                target = target,
-                state = if (isAuth) TukaConnectionState.AUTH_ERROR else TukaConnectionState.OFFLINE,
-                message = err.message,
-            )
-        }
         if (markChecking) {
             healthRegistry.markChecking(target)
         }
         val startedNs = System.nanoTime()
         try {
-            val request = Request.Builder()
-                .url("$normalizedUrl/api/chat/capabilities")
-                .header("Authorization", "Bearer $bearer")
-                .get()
-                .build()
-            val body = execute(request, client = probeClient)
+            val (caps, manager) = probeCapabilities(target, normalizedUrl)
             val latencyMs = ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(1L)
-            val caps = json.decodeFromString<TukaCapabilitiesResponse>(body)
-            healthRegistry.recordOnline(target, capabilities = caps, latencyMs = latencyMs)
+            healthRegistry.recordOnline(target, caps, latencyMs, directManagerAuth = manager)
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (err: Throwable) {
@@ -187,7 +175,7 @@ class AgentRepository(
     }
 
     private fun requireTarget(): TukaTarget {
-        val target = targetStore.currentTarget()
+        val target = targets.value.activeTarget
         if (normalizeTukaBaseUrl(target.baseUrl).isEmpty()) {
             throw ApiException("尚未配置有效的 Tuka 连接目标，请先设置地址。")
         }
@@ -195,8 +183,32 @@ class AgentRepository(
         return target
     }
 
-    private fun Request.Builder.withTukaAuth(target: TukaTarget): Request.Builder =
-        header("Authorization", "Bearer ${resolveBearerToken(target)}")
+    private suspend fun probeCapabilities(target: TukaTarget, base: String): Pair<TukaCapabilitiesResponse, Boolean> {
+        suspend fun probe(manager: Boolean): Pair<TukaCapabilitiesResponse, Boolean> {
+            val request = Request.Builder().url("$base/api/chat/capabilities")
+                .header("Authorization", target.authorization(manager))
+                .build()
+            return json.decodeFromString<TukaCapabilitiesResponse>(execute(request, probeClient)) to manager
+        }
+        if (target.isRelayV2) return probe(false)
+        return try {
+            probe(true)
+        } catch (e: ApiException) {
+            if (e.statusCode != 401) throw e
+            probe(false)
+        }
+    }
+
+    private fun Request.Builder.withTukaAuth(target: TukaTarget, management: String = ""): Request.Builder {
+        val health = getTargetHealth(target)
+        val permissions = health?.capabilities?.permissions
+        val manager = health?.directManagerAuth == true && when (management) {
+            "settings" -> permissions?.editSettings == true
+            "auth/openai" -> permissions?.manageOAuth == true
+            else -> false
+        }
+        return header("Authorization", target.authorization(manager)).expectInstance(health)
+    }
 
     /** 探测指定 Tuka 目标的连通性与能力（用于新增/编辑目标时的“测试连接”）。 */
     suspend fun testTarget(baseUrl: String, token: String): TukaCapabilitiesResponse =
@@ -215,15 +227,14 @@ class AgentRepository(
                 baseUrl = normalized,
                 token = trimmedToken,
             )
-            val isRelayV2 = trimmedToken.startsWith("t2.")
+            val isRelayV2 = probeTarget.isRelayV2
             try {
                 if (!isRelayV2) execute(Request.Builder().url("${probeTarget.baseUrl}/healthz").get().build(), client = probeClient)
-                val capReq = Request.Builder()
-                    .url("${probeTarget.baseUrl}/api/chat/capabilities")
-                    .withTukaAuth(probeTarget)
-                    .get()
-                    .build()
-                json.decodeFromString<TukaCapabilitiesResponse>(execute(capReq, client = probeClient))
+                val (caps, manager) = probeCapabilities(probeTarget, normalized)
+                targets.value.targets.filter { it.baseUrl == normalized && it.token == trimmedToken }.forEach {
+                    healthRegistry.recordOnline(it, caps, directManagerAuth = manager)
+                }
+                caps
             } catch (e: ApiException) {
                 if (isRelayV2 && e.statusCode == 401) {
                     throw ApiException("配对码已过期、已被使用或授权已撤销，请在目标端重新生成配对码", statusCode = 401)
@@ -234,13 +245,10 @@ class AgentRepository(
 
     suspend fun getCapabilities(target: TukaTarget = requireTarget()): TukaCapabilitiesResponse =
         withContext(Dispatchers.IO) {
-            val request = Request.Builder()
-                .url("${target.baseUrl}/api/chat/capabilities")
-                .withTukaAuth(target)
-                .get()
-                .build()
             try {
-                json.decodeFromString<TukaCapabilitiesResponse>(execute(request, client = probeClient))
+                val (caps, manager) = probeCapabilities(target, target.baseUrl)
+                healthRegistry.recordOnline(target, caps, directManagerAuth = manager)
+                caps
             } catch (e: ApiException) {
                 if (target.isRelayV2 && e.statusCode == 401) {
                     throw ApiException("本设备授权已被目标端撤销，请编辑该目标并粘贴新配对码重新配对", statusCode = 401)
@@ -299,7 +307,7 @@ class AgentRepository(
             .withTukaAuth(target)
             .get()
             .build()
-        val body = execute(request)
+        val body = readSnapshot(target, request)
         json.decodeFromString<SessionDetailResponse>(body)
     }
 
@@ -310,16 +318,19 @@ class AgentRepository(
                 .withTukaAuth(target)
                 .get()
                 .build()
-            json.decodeFromString<AgentProjectListResponse>(execute(request)).projects
+            json.decodeFromString<AgentProjectListResponse>(readSnapshot(target, request)).projects
         }
 
-    suspend fun getSettings(target: TukaTarget = requireTarget()): AgentSettings = withContext(Dispatchers.IO) {
+    suspend fun getSettings(target: TukaTarget = requireTarget()): AgentSettings = readModels(target, retry = true)
+
+    private suspend fun readModels(target: TukaTarget, retry: Boolean): AgentSettings = withContext(Dispatchers.IO) {
         val request = Request.Builder()
             .url("${target.baseUrl}/api/chat/models")
             .withTukaAuth(target)
             .get()
             .build()
-        val catalog = json.decodeFromString<AgentModelCatalogResponse>(execute(request))
+        val body = if (retry) readSnapshot(target, request) else execute(request)
+        val catalog = json.decodeFromString<AgentModelCatalogResponse>(body)
         val names = catalog.models.map { it.name }
         val defaultModel = catalog.defaultModel.takeIf { it.isNotBlank() && it in names }
             ?: names.firstOrNull().orEmpty()
@@ -330,24 +341,62 @@ class AgentRepository(
         )
     }
 
-    suspend fun updateDefaultModel(model: String): AgentSettings = withContext(Dispatchers.IO) {
-        val target = requireTarget()
-        val payload = buildJsonObject { put("defaultModel", model) }.toString()
-        val request = Request.Builder()
-            .url("${target.baseUrl}/api/chat/settings")
-            .withTukaAuth(target)
-            .put(payload.toRequestBody(JSON_MEDIA_TYPE))
-            .build()
-        execute(request)
-        val updated = getSettings(target = target)
-        _settingsUpdates.tryEmit(
-            TargetSettingsUpdate(
-                targetId = target.id,
-                baseUrl = target.baseUrl,
-                settings = updated,
-            ),
-        )
-        updated
+    private fun managementRequest(target: TukaTarget, path: String) =
+        Request.Builder().url("${target.baseUrl}/api/chat/$path")
+            .withTukaAuth(target, if (path.startsWith("auth/openai/")) "auth/openai" else "settings")
+
+    suspend fun getFullSettings(target: TukaTarget = requireTarget()): PublicSettings =
+        json.decodeFromString<UpdateSettingsResponse>(readSnapshot(target, managementRequest(target, "settings").build())).settings
+
+    // A failed read after a successful mutation must never be reported as a failed write.
+    internal class ModelSyncFailure(cause: Throwable) : Exception("设置已生效，但未能同步最新模型，请刷新配置。", cause)
+
+    internal suspend fun refreshModelSettings(target: TukaTarget): AgentSettings {
+        val updated = try {
+            // The post-write reconciliation already has its own resync path.
+            readModels(target, retry = false)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            throw ModelSyncFailure(e)
+        }
+        if (targets.value.activeTarget == target) {
+            _settingsUpdates.emit(TargetSettingsUpdate(target.id, target.baseUrl, updated))
+        }
+        return updated
+    }
+
+    suspend fun updateSettings(
+        patch: JsonObject,
+        revision: String,
+        target: TukaTarget = requireTarget(),
+    ): UpdateSettingsResponse {
+        val request = managementRequest(target, "settings").header("If-Match", revision)
+            .put(patch.toString().toRequestBody(JSON_MEDIA_TYPE)).build()
+        val result = json.decodeFromString<UpdateSettingsResponse>(execute(request))
+        refreshModelSettings(target)
+        return result
+    }
+
+    suspend fun discoverModels(request: ProviderCatalogRequest, target: TukaTarget = requireTarget()): AgentProviderCatalogResponse {
+        val call = managementRequest(target, "settings/models")
+            .post(json.encodeToString(request).toRequestBody(JSON_MEDIA_TYPE)).build()
+        return json.decodeFromString(execute(call))
+    }
+
+    suspend fun getOpenCodeUsage(target: TukaTarget = requireTarget()): OpenCodeUsageSnapshot =
+        json.decodeFromString(readSnapshot(target, managementRequest(target, "settings/opencode-go/usage").build()))
+
+    suspend fun getCodexUsage(target: TukaTarget = requireTarget()): CodexUsageSnapshot =
+        json.decodeFromString(readSnapshot(target, managementRequest(target, "auth/openai/usage").build()))
+
+    suspend fun switchOpenAiOAuthAccount(accountId: String, target: TukaTarget = requireTarget()): OpenAiOAuthStatus {
+        val payload = buildJsonObject { put("accountId", accountId) }
+        val request = managementRequest(target, "auth/openai/switch")
+            .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE)).build()
+        val result = json.decodeFromString<OAuthSwitchResponse>(execute(request))
+        refreshModelSettings(target)
+        return result.status
     }
 
     suspend fun getModelCatalog(
@@ -359,7 +408,7 @@ class AgentRepository(
             .withTukaAuth(target)
             .get()
             .build()
-        json.decodeFromString<AgentProviderCatalogResponse>(execute(request)).also { catalog ->
+        json.decodeFromString<AgentProviderCatalogResponse>(readSnapshot(target, request)).also { catalog ->
             require(!provider.startsWith("responses-") || catalog.source == provider) { "模型目录连接已变更，请重新加载" }
         }
     }
@@ -368,28 +417,17 @@ class AgentRepository(
         provider: String,
         model: String,
         thinkingLevel: String,
+        target: TukaTarget = requireTarget(),
     ): AgentSettings = withContext(Dispatchers.IO) {
-        val target = requireTarget()
         val payload = buildJsonObject {
             put("provider", provider)
             put("model", model)
             put("thinkingLevel", thinkingLevel)
         }.toString()
-        val request = Request.Builder()
-            .url("${target.baseUrl}/api/chat/settings/model-choice")
-            .withTukaAuth(target)
-            .put(payload.toRequestBody(JSON_MEDIA_TYPE))
-            .build()
+        val request = managementRequest(target, "settings/model-choice")
+            .put(payload.toRequestBody(JSON_MEDIA_TYPE)).build()
         execute(request)
-        val updated = getSettings(target = target)
-        _settingsUpdates.tryEmit(
-            TargetSettingsUpdate(
-                targetId = target.id,
-                baseUrl = target.baseUrl,
-                settings = updated,
-            ),
-        )
-        updated
+        refreshModelSettings(target)
     }
 
     suspend fun listSkills(): AgentSkillListResponse = AgentSkillListResponse(emptyList())
@@ -402,7 +440,7 @@ class AgentRepository(
             .withTukaAuth(target)
             .get()
             .build()
-        json.decodeFromString<AgentScheduleListResponse>(execute(request))
+        json.decodeFromString<AgentScheduleListResponse>(readSnapshot(target, request))
     }
 
     suspend fun createSchedule(draft: AgentScheduleDraft): AgentSchedule = withContext(Dispatchers.IO) {
@@ -457,7 +495,7 @@ class AgentRepository(
             .withTukaAuth(target)
             .get()
             .build()
-        json.decodeFromString<AgentMemoryListResponse>(execute(request))
+        json.decodeFromString<AgentMemoryListResponse>(readSnapshot(target, request))
     }
 
     suspend fun readMemory(path: String): AgentMemoryFile = withContext(Dispatchers.IO) {
@@ -467,7 +505,7 @@ class AgentRepository(
             .withTukaAuth(target)
             .get()
             .build()
-        json.decodeFromString<AgentMemoryFile>(execute(request))
+        json.decodeFromString<AgentMemoryFile>(readSnapshot(target, request))
     }
 
     /** 新建时 expectedRevision 为空；修改必须带上读取到的 revision，过期返回 409。 */
@@ -510,7 +548,7 @@ class AgentRepository(
             .withTukaAuth(target)
             .get()
             .build()
-        json.decodeFromString<FeishuBindStatus>(execute(request))
+        json.decodeFromString<FeishuBindStatus>(readSnapshot(target, request))
     }
 
     suspend fun confirmFeishuBind(code: String): FeishuBindStatus = withContext(Dispatchers.IO) {
@@ -597,7 +635,7 @@ class AgentRepository(
             .withTukaAuth(target)
             .get()
             .build()
-        json.decodeFromString<PendingQuestionsResponse>(execute(request)).questions
+        json.decodeFromString<PendingQuestionsResponse>(readSnapshot(target, request)).questions
     }
 
     suspend fun answerQuestion(
@@ -745,7 +783,7 @@ class AgentRepository(
             }
             val request = Request.Builder().url(url.build()).withTukaAuth(target)
             if (stop) request.post("".toRequestBody(null))
-            execute(request.build())
+            if (stop) execute(request.build()) else readSnapshot(target, request.build())
         }
 
     suspend fun inlineShellOutput(
@@ -773,7 +811,7 @@ class AgentRepository(
                 }
                 .build()
             val request = Request.Builder().url(url).withTukaAuth(target).get().build()
-            json.decodeFromString<InlineShellOutputResponse>(execute(request))
+            json.decodeFromString<InlineShellOutputResponse>(readSnapshot(target, request))
         }
 
     suspend fun cancelRun(sessionId: String) = withContext(Dispatchers.IO) {
@@ -845,6 +883,7 @@ class AgentRepository(
         val request = Request.Builder()
             .url("${target.baseUrl}/api/chat/events")
             .header("Authorization", "Bearer $bearer")
+            .expectInstance(getTargetHealth(target))
             .header("Accept", "text/event-stream")
             .get()
             .build()
@@ -940,7 +979,7 @@ class AgentRepository(
     private suspend fun runRpc(target: TukaTarget, path: String, body: String? = null): String {
         val builder = Request.Builder().url("${target.baseUrl}/api/chat/$path").withTukaAuth(target)
         if (body != null) builder.post(body.toRequestBody(JSON_MEDIA_TYPE))
-        return execute(builder.build())
+        return if (body == null) readSnapshot(target, builder.build()) else execute(builder.build())
     }
 
     suspend fun runState(target: TukaTarget, sid: String): RunSnapshot =
@@ -1064,6 +1103,28 @@ class AgentRepository(
         }
     }.flowOn(Dispatchers.IO)
 
+    // Opt in only buffered snapshots. List paging, probes and run cursors already
+    // own their retry budgets. Never replay a command, even on a lost response.
+    private suspend fun readSnapshot(target: TukaTarget, request: Request): String {
+        check(request.method == "GET")
+        val initial = getTargetHealth(target)
+        fun stillCurrent(): Boolean {
+            val current = getTargetHealth(target)
+            return targets.value.activeTarget == target &&
+                current?.instanceId == initial?.instanceId &&
+                current?.capabilities?.bootId == initial?.capabilities?.bootId &&
+                current?.state != TukaConnectionState.AUTH_ERROR && current?.state != TukaConnectionState.OFFLINE
+        }
+        return try {
+            execute(request)
+        } catch (failure: ApiException) {
+            if (!failure.isTransientReadFailure() || !stillCurrent()) throw failure
+            delay(350)
+            if (!stillCurrent()) throw ApiException("连接已变更，请刷新")
+            execute(request)
+        }
+    }
+
     private suspend fun execute(
         request: Request,
         client: OkHttpClient = httpClient,
@@ -1076,11 +1137,7 @@ class AgentRepository(
             object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
                     if (!continuation.isActive) return
-                    val message = when (e) {
-                        is SocketTimeoutException -> "连接目标 Tuka 超时，请检查目标是否在线"
-                        else -> "网络请求失败：${e.message ?: "无法连接到 Tuka"}"
-                    }
-                    continuation.resumeWithException(ApiException(message, e))
+                    continuation.resumeWithException(transportFailure(e, request))
                 }
 
                 override fun onResponse(call: Call, response: Response) {
@@ -1098,11 +1155,8 @@ class AgentRepository(
                         }
                     } catch (e: IOException) {
                         if (!continuation.isActive) return
-                        val message = when (e) {
-                            is SocketTimeoutException -> "读取目标 Tuka 响应超时，请稍后重试"
-                            else -> "网络请求失败：${e.message ?: "无法连接到 Tuka"}"
-                        }
-                        continuation.resumeWithException(ApiException(message, e))
+                        val status = response.code.takeUnless { response.isSuccessful }
+                        continuation.resumeWithException(transportFailure(e, request, status))
                     } catch (e: Throwable) {
                         if (!continuation.isActive) return
                         continuation.resumeWithException(e)
@@ -1120,10 +1174,31 @@ class AgentRepository(
     }
 }
 
+private fun Throwable.hasCertificateFailure(): Boolean = generateSequence(this) { it.cause }.any {
+    it is java.security.cert.CertificateException || it is javax.net.ssl.SSLPeerUnverifiedException
+}
+
+internal fun Throwable.isTransientReadFailure(): Boolean {
+    if (this is CancellationException || hasCertificateFailure()) return false
+    val status = (this as? ApiException)?.statusCode
+    return if (status != null) status in 500..599 else this is IOException || cause is IOException
+}
+
+private fun transportFailure(error: IOException, request: Request, status: Int? = null): ApiException {
+    val message = when {
+        error.hasCertificateFailure() -> "TLS 证书或设备公钥校验失败，请检查连接目标"
+        error is SocketTimeoutException -> "连接目标 Tuka 超时，请检查目标是否在线"
+        request.header("Authorization")?.startsWith("Bearer t2.") == true -> "中继连接中断，请稍后刷新"
+        else -> "网络连接中断，请检查目标是否在线"
+    }
+    return ApiException(message, error, status)
+}
+
 internal fun parseTukaErrorMessage(json: Json, body: String, code: Int): String {
     val root = runCatching { json.parseToJsonElement(body) }.getOrNull()
     val errorObject = (root as? JsonObject)?.get("error") as? JsonObject
-    val errorCode = (errorObject?.get("code") as? JsonPrimitive)?.contentOrNull
+    val errorCode = ((errorObject ?: root as? JsonObject)?.get("code") as? JsonPrimitive)?.contentOrNull
+    if (errorCode == "settings_conflict" || errorCode == "instance_changed") return errorCode
     if (errorCode == "instance_offline") {
         return "目标 Tuka 实例离线"
     }

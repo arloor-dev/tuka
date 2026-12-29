@@ -2,9 +2,8 @@ package com.arloor.tuka.feature.settings
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.arloor.tuka.core.agent.AGENT_MODEL_DEEPSEEK
+import com.arloor.tuka.core.agent.AgentSettings
 import com.arloor.tuka.core.agent.AgentChatModel
-import com.arloor.tuka.core.agent.AgentProviderCatalogResponse
 import com.arloor.tuka.core.agent.AgentRepository
 import com.arloor.tuka.core.agent.FOREGROUND_HEALTH_RECHECK_MIN_AGE_MS
 import com.arloor.tuka.core.agent.TukaCapabilitiesResponse
@@ -44,19 +43,12 @@ data class SettingsUiState(
     val checkingUpdate: Boolean = false,
     val updateError: String? = null,
     val updateInfo: AppReleaseCheckResult? = null,
-    val defaultModel: String = AGENT_MODEL_DEEPSEEK,
-    /** 模型目录来自 Tuka `/api/chat/models`；加载前只兜底 DeepSeek。 */
+    val defaultModel: String = "",
     val modelNames: Map<String, String> = emptyMap(),
-    val availableModels: List<String> = listOf(AGENT_MODEL_DEEPSEEK),
+    val availableModels: List<String> = emptyList(),
     val modelLoading: Boolean = false,
-    val modelSaving: Boolean = false,
     val modelError: String? = null,
     val defaultChatModel: AgentChatModel? = null,
-    val selectedChatModelId: String = "",
-    val selectedThinkingLevel: String = "high",
-    val modelCatalog: AgentProviderCatalogResponse? = null,
-    val catalogLoading: Boolean = false,
-    val catalogError: String? = null,
     val feishuLoading: Boolean = false,
     val feishuBound: Boolean = false,
     val feishuOpenId: String? = null,
@@ -86,11 +78,19 @@ class SettingsViewModel(
     private var targetRefreshStartedAtMs: Long = 0L
     private var targetHealthJob: Job? = null
     private val defaultRead = PageRead<TukaTarget>()
-    private val catalogRead = PageRead<Pair<TukaTarget, String>>()
     private val bindRead = PageRead<TukaTarget>()
     private val targetProbes = PageRead<List<TukaTarget>>()
 
     init {
+        viewModelScope.launch {
+            agentRepository.settingsUpdates.collect { update ->
+                val active = targetStore.currentTarget()
+                if (active.id == update.targetId && active.baseUrl == update.baseUrl) {
+                    defaultRead.cancel()
+                    applySettings(update.settings)
+                }
+            }
+        }
         viewModelScope.launch {
             agentRepository.targetHealth.collect { healthMap ->
                 _uiState.update { it.copy(targetHealthById = healthMap) }
@@ -157,7 +157,6 @@ class SettingsViewModel(
     ) {
         targetHealthJob?.cancel()
         defaultRead.cancel()
-        catalogRead.cancel()
         bindRead.cancel()
         targetProbes.cancel()
         targetRefreshStartedAtMs = System.currentTimeMillis()
@@ -170,18 +169,12 @@ class SettingsViewModel(
                     !target.isConfigured -> "尚未配置有效的 Tuka 地址或 Token"
                     else -> null
                 },
-                defaultModel = AGENT_MODEL_DEEPSEEK,
+                defaultModel = "",
                 modelNames = emptyMap(),
-                availableModels = listOf(AGENT_MODEL_DEEPSEEK),
+                availableModels = emptyList(),
                 modelLoading = false,
-                modelSaving = false,
                 modelError = null,
                 defaultChatModel = null,
-                selectedChatModelId = "",
-                selectedThinkingLevel = "high",
-                modelCatalog = null,
-                catalogLoading = false,
-                catalogError = null,
                 feishuLoading = false,
                 feishuError = null,
                 feishuBound = false,
@@ -311,23 +304,7 @@ class SettingsViewModel(
             }
             if (lastTargetSignature != expectedSig) return@launch
             result
-                .onSuccess { settings ->
-                    val choice = settings.chatModelFor(settings.defaultModel)
-                    _uiState.update {
-                        it.copy(
-                            defaultModel = settings.defaultModel,
-                            availableModels = settings.models,
-                            modelNames = settings.modelInfos.filter { info -> info.displayName.isNotBlank() }.associate { info -> info.name to info.displayName },
-                            defaultChatModel = choice,
-                            selectedChatModelId = choice?.id.orEmpty(),
-                            selectedThinkingLevel = choice?.thinkingLevel?.takeIf { level -> level.isNotBlank() } ?: "high",
-                            modelCatalog = null,
-                            modelLoading = false,
-                            modelError = if (settings.models.isEmpty()) "请在桌面端配置模型连接" else null,
-                        )
-                    }
-                    loadModelCatalog(settings.defaultModel, target)
-                }
+                .onSuccess(::applySettings)
                 .onFailure { error ->
                     _uiState.update {
                         it.copy(modelLoading = false, modelError = error.message ?: "加载默认模型失败")
@@ -336,123 +313,17 @@ class SettingsViewModel(
         }
     }
 
-    fun setDefaultModel(model: String) {
-        val state = _uiState.value
-        if (state.modelSaving || model !in state.availableModels || model == state.defaultModel) return
-        viewModelScope.launch {
-            _uiState.update { it.copy(modelSaving = true, modelError = null) }
-            runCatching { agentRepository.updateDefaultModel(model) }
-                .onSuccess { settings ->
-                    if (state.activeTarget != _uiState.value.activeTarget) return@onSuccess
-                    defaultRead.cancel()
-                    val choice = settings.chatModelFor(settings.defaultModel)
-                    _uiState.update {
-                        it.copy(
-                            defaultModel = settings.defaultModel,
-                            availableModels = settings.models,
-                            modelNames = settings.modelInfos.filter { info -> info.displayName.isNotBlank() }.associate { info -> info.name to info.displayName },
-                            defaultChatModel = choice,
-                            selectedChatModelId = choice?.id.orEmpty(),
-                            selectedThinkingLevel = choice?.thinkingLevel?.takeIf { level -> level.isNotBlank() } ?: "high",
-                            modelCatalog = null,
-                            catalogError = null,
-                            modelLoading = false,
-                            modelSaving = false,
-                        )
-                    }
-                    catalogRead.cancel()
-                    loadModelCatalog(settings.defaultModel)
-                }
-                .onFailure { error ->
-                    _uiState.update {
-                        it.copy(modelSaving = false, modelError = error.message ?: "保存默认模型失败")
-                    }
-                }
-        }
-    }
-
-    fun loadModelCatalog(
-        provider: String = _uiState.value.defaultModel,
-        target: TukaTarget = targetStore.currentTarget(),
-    ) {
-        if (provider.isBlank()) return
-        val expectedSig = lastTargetSignature
-        catalogRead.launch(viewModelScope, target to provider) {
-            _uiState.update { it.copy(catalogLoading = true, catalogError = null) }
-            runCatching { agentRepository.getModelCatalog(provider, target) }
-                .onSuccess { catalog ->
-                    if (lastTargetSignature != expectedSig) return@onSuccess
-                    _uiState.update { current ->
-                        if (current.defaultModel != provider) return@update current
-                        current.copy(
-                            modelCatalog = catalog,
-                            catalogLoading = false,
-                        )
-                    }
-                }
-                .onFailure { error ->
-                    if (lastTargetSignature != expectedSig || error is CancellationException) return@onFailure
-                    _uiState.update {
-                        if (it.defaultModel != provider) return@update it
-                        it.copy(
-                            modelCatalog = null,
-                            catalogLoading = false,
-                            catalogError = error.message ?: "加载模型目录失败",
-                        )
-                    }
-                }
-        }
-    }
-
-    fun setChatModel(modelId: String) {
-        val state = _uiState.value
-        if (state.modelSaving || modelId.isBlank()) return
-        val option = state.modelCatalog?.models?.firstOrNull { it.id == modelId }
-        val level = option?.defaultThinking?.takeIf { it.isNotBlank() }
-            ?: if (state.defaultModel.startsWith("responses-")) "auto" else state.selectedThinkingLevel
-        persistModelChoice(modelId, level)
-    }
-
-    fun setThinkingLevel(level: String) {
-        val state = _uiState.value
-        if (state.modelSaving || level.isBlank() || state.selectedChatModelId.isBlank()) return
-        persistModelChoice(state.selectedChatModelId, level)
-    }
-
-    private fun persistModelChoice(modelId: String, thinkingLevel: String) {
-        val provider = _uiState.value.defaultModel
-        val expectedSig = lastTargetSignature
-        viewModelScope.launch {
-            _uiState.update { it.copy(modelSaving = true, modelError = null) }
-            runCatching {
-                agentRepository.updateModelChoice(
-                    provider = provider,
-                    model = modelId,
-                    thinkingLevel = thinkingLevel,
-                )
-            }
-                .onSuccess { settings ->
-                    if (lastTargetSignature != expectedSig) return@onSuccess
-                    val choice = settings.chatModelFor(settings.defaultModel)
-                    _uiState.update {
-                        it.copy(
-                            modelNames = settings.modelInfos.filter { info -> info.displayName.isNotBlank() }.associate { info -> info.name to info.displayName },
-                            defaultChatModel = choice,
-                            selectedChatModelId = choice?.id ?: modelId,
-                            selectedThinkingLevel = choice?.thinkingLevel ?: thinkingLevel,
-                            modelSaving = false,
-                        )
-                    }
-                }
-                .onFailure { error ->
-                    if (lastTargetSignature != expectedSig) return@onFailure
-                    _uiState.update {
-                        it.copy(
-                            modelSaving = false,
-                            modelError = error.message ?: "保存模型设置失败",
-                        )
-                    }
-                }
+    private fun applySettings(settings: AgentSettings) {
+        _uiState.update {
+            it.copy(
+                defaultModel = settings.defaultModel,
+                availableModels = settings.models,
+                modelNames = settings.modelInfos.filter { info -> info.displayName.isNotBlank() }
+                    .associate { info -> info.name to info.displayName },
+                defaultChatModel = settings.chatModelFor(settings.defaultModel),
+                modelLoading = false,
+                modelError = null,
+            )
         }
     }
 

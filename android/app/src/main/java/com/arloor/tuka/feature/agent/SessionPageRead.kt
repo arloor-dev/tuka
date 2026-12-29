@@ -3,8 +3,7 @@ package com.arloor.tuka.feature.agent
 import com.arloor.tuka.core.agent.MAX_AUTO_SESSION_RETRIES
 import com.arloor.tuka.core.agent.TukaTarget
 import com.arloor.tuka.core.agent.computeSessionRetryDelayMs
-import com.arloor.tuka.core.agent.isConnectivityApiError
-import com.arloor.tuka.core.network.ApiException
+import com.arloor.tuka.core.agent.isTransientReadFailure
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 
@@ -39,10 +38,7 @@ internal suspend fun <T> readSessionPage(read: suspend () -> T): Result<T> {
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (error: Exception) {
-            val status = (error as? ApiException)?.statusCode ?: 0
-            if (attempt >= MAX_AUTO_SESSION_RETRIES ||
-                (status !in 500..599 && !isConnectivityApiError(error))
-            ) return Result.failure(error)
+            if (attempt >= MAX_AUTO_SESSION_RETRIES || !error.isTransientReadFailure()) return Result.failure(error)
             delay(computeSessionRetryDelayMs(attempt++))
         }
     }

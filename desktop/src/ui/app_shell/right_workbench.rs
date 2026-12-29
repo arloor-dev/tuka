@@ -257,6 +257,7 @@ pub(super) struct SideChatTabState {
     pending_submission: Option<ComposerDraft>,
     unconfirmed: Option<ComposerDraft>,
     requests: SideChatRequests,
+    pub(super) run_read: PageRead<(page_read::Target, String, u64)>,
     pub(super) cancelling: bool,
     pub(super) error: Option<String>,
 }
@@ -276,6 +277,7 @@ enum SideChatRequest {
 // local stream, including its cleanup and any concurrent run_finished event.
 #[derive(Default)]
 struct SideChatRequests {
+    detail: page_read::DetailRead,
     advance_after_replay: bool,
     current: SideChatRequest,
     generation: u64,
@@ -2506,7 +2508,7 @@ impl TukaApp {
         let kind = WorkbenchTabKind::Subagent { session_id, invocation_id, call_id, agent };
         if agent == SubagentKind::Coding {
             self.right_wb.coding_tabs.entry(key.clone()).or_default();
-            self.sync_coding_tab(&key, true, cx);
+            self.sync_coding_tab(&key, Some(Intent::Read), cx);
         }
         if let Some(tab) = self
             .right_wb
@@ -3247,14 +3249,14 @@ impl TukaApp {
             key: key.to_owned(),
             parent_session_id: parent_session_id.to_owned(),
             title: title.to_owned(),
+            run_read: Default::default(),
             requests: SideChatRequests {
-                advance_after_replay: false,
                 current: if draft.session_id.is_some() {
                     SideChatRequest::Unloaded
                 } else {
                     SideChatRequest::Idle
                 },
-                generation: 0,
+                ..Default::default()
             },
             // Cache live updates even while the initial replay is in flight.
             vm,
@@ -3414,7 +3416,7 @@ impl TukaApp {
             if let Some(st) = self.right_wb.side_chat_tabs.get(&key) {
                 st.composer.focus_handle(cx).focus(window, cx);
             }
-            self.load_side_chat_detail(&key, cx);
+            self.load_side_chat_detail(&key, Intent::Read, cx);
             cx.notify();
             return;
         }
@@ -3442,7 +3444,7 @@ impl TukaApp {
             title: item.title,
             kind: WorkbenchTabKind::SideChat { key: key.clone() },
         });
-        self.load_side_chat_detail(&key, cx);
+        self.load_side_chat_detail(&key, Intent::Read, cx);
         composer.focus_handle(cx).focus(window, cx);
         cx.notify();
     }
@@ -3457,11 +3459,17 @@ impl TukaApp {
         );
     }
 
-    pub(super) fn load_side_chat_detail(&mut self, key: &str, cx: &mut Context<Self>) {
+    pub(super) fn load_side_chat_detail(&mut self, key: &str, intent: Intent, cx: &mut Context<Self>) {
         let Some(st) = self.right_wb.side_chat_tabs.get_mut(key) else {
             return;
         };
         let Some(sid) = st.session_id.clone() else {
+            return;
+        };
+        if !st.can_refresh() { return; }
+        let target = self.api.read_generation();
+        let owner = st.composer.entity_id();
+        let Some(ticket) = st.requests.detail.begin((target, sid.clone()), intent) else {
             return;
         };
         let Some(req_gen) = st.requests.begin(SideChatRequest::Loading) else {
@@ -3485,9 +3493,23 @@ impl TukaApp {
                 let Some(st) = this.right_wb.side_chat_tabs.get_mut(&key_owned) else {
                     return;
                 };
+                if st.composer.entity_id() != owner || st.session_id.as_ref() != Some(&sid) {
+                    return;
+                }
+                let Some(dirty) = st.requests.detail.finish(ticket) else { return };
+                if dirty && this.api.read_generation() == target && matches!(&result, Ok(Ok(_))) {
+                    // Keep the deferred queue wakeup until the newest detail is applied.
+                    this.load_side_chat_detail(&key_owned, Intent::Read, cx);
+                    return;
+                }
                 let Some(advance) = st.requests.finish_replay(req_gen) else {
                     return;
                 };
+                if this.api.read_generation() != target {
+                    if advance { this.message_queue.pause(&sid); }
+                    cx.notify();
+                    return;
+                }
                 let loaded = matches!(&result, Ok(Ok(_)));
                 match result {
                     Ok(Ok((detail, vm))) => {
@@ -3511,7 +3533,7 @@ impl TukaApp {
                             this.attach_side_chat_running_stream(&sid, cx);
                         }
                         this.sync_promoted_shell_tab_from_vm(&sid, cx);
-                        this.request_run_snapshot(&sid, true, cx);
+                        this.request_run_snapshot(&sid, true, Intent::Reload, cx);
                         if this.pending_questions.get(&sid).map(|p| &p.request_id)
                             == initial_question.as_ref()
                         {
@@ -4072,7 +4094,7 @@ impl TukaApp {
                     st.pending_user_message = None;
                     st.error = err_msg;
                     if done || accepted {
-                        this.load_side_chat_detail(&sid, cx);
+                        this.load_side_chat_detail(&sid, Intent::Reload, cx);
                     }
                 }
                 this.load_side_chats(Intent::Reload, cx);
@@ -4479,7 +4501,7 @@ impl TukaApp {
                 st.finish_submission(delivery, window, cx);
                 st.error = error;
                 if this.window_visible && (done || interrupted && delivery != SideChatDelivery::Rejected) {
-                    this.load_side_chat_detail(&state_key, cx);
+                    this.load_side_chat_detail(&state_key, Intent::Reload, cx);
                 }
                 this.load_side_chats(Intent::Reload, cx);
                 if done && !had_error {
@@ -6319,7 +6341,7 @@ impl TukaApp {
                 .get(key)
                 .is_some_and(|s| s.requests.current == SideChatRequest::Unloaded)
         {
-            self.load_side_chat_detail(key, cx);
+            self.load_side_chat_detail(key, Intent::Read, cx);
         }
         if let Some(key) = active.kind.coding_key() {
             return self.render_coding_tab(key, cx);
@@ -7128,7 +7150,7 @@ impl TukaApp {
                                                 // The server may have stopped the run even if the RPC failed.
                                                 st.vm.running = false;
                                                 st.pending_user_message = None;
-                                                this.load_side_chat_detail(&tab_key, cx);
+                                                this.load_side_chat_detail(&tab_key, Intent::Reload, cx);
                                                 this.set_banner(format!("回滚失败：{err}"), true, cx);
                                             }
                                         }
@@ -7618,7 +7640,7 @@ impl TukaApp {
                                     .small()
                                     .label("刷新记录")
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.load_side_chat_detail(&refresh_key, cx);
+                                        this.load_side_chat_detail(&refresh_key, Intent::Read, cx);
                                     })),
                             )
                             .child(

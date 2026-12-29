@@ -39,10 +39,10 @@ impl ApiClient {
                 .body(body)
                 .send()
                 .await?;
-            Self::check_json::<Value>(response, None).await?;
+            Self::check_json::<Value>(response).await?;
         }
         let list: McpList =
-            Self::check_json(self.request(Method::GET, root).await?.send().await?, None).await?;
+            Self::check_json(self.request(Method::GET, root).await?.send().await?).await?;
         let mut page = McpPage::default();
         let mut effective_offset = offset;
         if !tools_id.is_empty() && list.servers.iter().any(|s| s.id == tools_id) {
@@ -50,7 +50,6 @@ impl ApiClient {
             let url = format!("{tools_path}?offset={offset}");
             let first = Self::check_json::<McpPage>(
                 self.request(Method::GET, &url).await?.send().await?,
-                None,
             )
             .await;
             page = match first {
@@ -60,7 +59,6 @@ impl ApiClient {
                     let fallback_url = format!("{tools_path}?offset=0");
                     Self::check_json(
                         self.request(Method::GET, &fallback_url).await?.send().await?,
-                        None,
                     )
                     .await?
                 }

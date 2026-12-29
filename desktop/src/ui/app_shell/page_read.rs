@@ -70,8 +70,15 @@ pub(super) struct ViewKey {
     pub session: String,
 }
 
+pub(super) type DetailRead = PageRead<(Target, String)>;
+
 #[derive(Default)]
 pub(super) struct Reads {
+    pub questions: PageRead<Target>,
+    pub settings: PageRead<ViewKey>,
+    pub remote_status: PageRead<ViewKey>,
+    pub detail: DetailRead,
+    pub run: PageRead<(Target, String, u64)>,
     pub projects: PageRead<ViewKey>,
     pub models: PageRead<(ViewKey, Option<String>)>,
     pub workspace: PageRead<ViewKey>,
@@ -88,7 +95,7 @@ pub(super) struct Reads {
 // each field its own lifetime, including the follow-up for that field alone.
 macro_rules! management_field {
     ($load:ident, $field:ident, $get:ident) => {
-        fn $load(&mut self, intent: Intent, cx: &mut gpui::Context<Self>) {
+        pub(super) fn $load(&mut self, intent: Intent, cx: &mut gpui::Context<Self>) {
             let key = self.view_key();
             let target = key.target;
             let Some(ticket) = self.reads.$field.begin(key, intent) else {
@@ -126,6 +133,7 @@ macro_rules! management_field {
 }
 
 impl super::TukaApp {
+    management_field!(load_remote_status, remote_status, get_remote_status);
     management_field!(load_schedules, schedules, list_schedules);
     management_field!(load_feishu_bind, feishu_bind, get_feishu_bind);
     management_field!(load_feishu_status, feishu_status, get_feishu_status);
@@ -134,6 +142,10 @@ impl super::TukaApp {
     pub(super) fn load_management_tabs(&mut self, intent: Intent, cx: &mut gpui::Context<Self>) {
         self.load_schedules(intent, cx);
         self.load_memories(intent, true, cx);
+        self.load_channel_status(intent, cx);
+    }
+
+    pub(super) fn load_channel_status(&mut self, intent: Intent, cx: &mut gpui::Context<Self>) {
         self.load_feishu_bind(intent, cx);
         self.load_feishu_status(intent, cx);
         self.load_weixin_status(intent, cx);
@@ -246,6 +258,14 @@ mod tests {
             project: "p".into(),
             session: "s".into(),
         };
+        let settings = reads.settings.begin(key.clone(), Intent::Read).unwrap();
+        let remote = reads
+            .remote_status
+            .begin(key.clone(), Intent::Read)
+            .unwrap();
+        assert_eq!(reads.settings.begin(key.clone(), Intent::Changed), None);
+        assert_eq!(reads.remote_status.finish(remote), Some(false));
+        assert_eq!(reads.settings.finish(settings), Some(true));
         assert!(reads.workspace.begin(key.clone(), Intent::Read).is_some());
         assert!(reads.git.begin(key.clone(), Intent::Read).is_some());
         assert!(reads.sides.begin(key.clone(), Intent::Read).is_some());

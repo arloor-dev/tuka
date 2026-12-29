@@ -1,6 +1,6 @@
 pub(crate) mod session_runs;
 mod mcp;
-mod catalog;
+mod snapshot;
 mod callback;
 pub mod connection;
 use crate::api::types::*;
@@ -124,7 +124,14 @@ impl ApiRequest {
         self
     }
     async fn send(self) -> reqwest::Result<reqwest::Response> {
-        let result = self.inner.send().await;
+        let result = self.inner.send().await.map_err(|err| {
+            // Never surface the private loopback adapter URL, even on a non-replayable command.
+            if err.url().and_then(reqwest::Url::host_str) == Some("tuka.invalid") {
+                err.without_url()
+            } else {
+                err
+            }
+        });
         drop(self.lease);
         result
     }
@@ -411,25 +418,22 @@ impl ApiClient {
 
     async fn check_json<T: serde::de::DeserializeOwned>(
         resp: reqwest::Response,
-        timing: Option<&mut SessionHttpTiming>,
     ) -> Result<T> {
         let status = resp.status();
-        let text = resp.text().await.context("read HTTP response body");
-        if let Some(timing) = timing {
-            timing.finished_at = Some(Instant::now());
-            timing.status = Some(status.as_u16());
-            timing.response_bytes = text.as_ref().ok().map(String::len);
-        }
-        let text = text?;
+        let body = resp.bytes().await.context("read HTTP response body")?;
+        Self::decode_json(status, &body)
+    }
+
+    fn decode_json<T: serde::de::DeserializeOwned>(status: reqwest::StatusCode, body: &[u8]) -> Result<T> {
         if !status.is_success() {
-            if let Ok(err) = serde_json::from_str::<ErrorView>(&text)
+            if let Ok(err) = serde_json::from_slice::<ErrorView>(body)
                 && !err.message.is_empty()
             {
                 return Err(anyhow!("{}", err.message));
             }
             return Err(anyhow!("HTTP {status}"));
         }
-        serde_json::from_str(&text).context("响应格式错误")
+        serde_json::from_slice(body).context("响应格式错误")
     }
 
     pub async fn create_terminal(
@@ -451,18 +455,12 @@ impl ApiClient {
                 .is_some_and(|v| v == "2"),
             "终端协议不匹配"
         );
-        Self::check_json(response, None).await
+        Self::check_json(response).await
     }
 
     #[allow(dead_code)] // Also used by integration tests and diagnostics.
     pub async fn list_terminals(&self) -> Result<RemoteTerminalListResponse> {
-        let response = self
-            .request(Method::GET, "/api/chat/terminals")
-            .await?
-            .send()
-            .await?
-            .error_for_status()?;
-        Self::check_json(response, None).await
+        self.read_json("/api/chat/terminals", None).await
     }
 
     pub async fn stream_terminal(&self, id: &str, after_seq: u64) -> Result<reqwest::Response> {
@@ -541,7 +539,7 @@ impl ApiClient {
         struct Wrap {
             projects: Vec<Project>,
         }
-        Ok(self.catalog_get::<Wrap>("/api/chat/projects").await?.projects)
+        Ok(self.read_json::<Wrap>("/api/chat/projects", Some(SESSION_RPC_TIMEOUT)).await?.projects)
     }
 
     pub async fn save_project(&self, id: &str, name: &str, roots: &[String]) -> Result<Project> {
@@ -563,7 +561,7 @@ impl ApiClient {
             .json(&json!({"name":name,"roots":roots}))
             .send()
             .await?;
-        Ok(Self::check_json::<Wrap>(resp, None).await?.project)
+        Ok(Self::check_json::<Wrap>(resp).await?.project)
     }
 
     pub async fn delete_project(&self, id: &str) -> Result<()> {
@@ -591,7 +589,7 @@ impl ApiClient {
             url_encode(project),
             url_encode(session)
         );
-        Self::check_json(self.request(Method::GET, &path).await?.send().await?, None).await
+        self.read_json(&path, None).await
     }
 
     pub async fn workspace_git_status(
@@ -604,7 +602,7 @@ impl ApiClient {
             url_encode(project),
             url_encode(session)
         );
-        Self::check_json(self.request(Method::GET, &path).await?.send().await?, None).await
+        self.read_json(&path, None).await
     }
 
     pub async fn workspace_git_diff_for_repo(
@@ -623,7 +621,7 @@ impl ApiClient {
         if !repo_root.trim().is_empty() {
             path.push_str(&format!("&repo={}", url_encode(repo_root.trim())));
         }
-        Self::check_json(self.request(Method::GET, &path).await?.send().await?, None).await
+        self.read_json(&path, None).await
     }
 
     pub async fn workspace_files(
@@ -643,7 +641,7 @@ impl ApiClient {
             limit.clamp(1, 200)
         );
         let resp: WorkspaceFilesResponse =
-            Self::check_json(self.request(Method::GET, &path).await?.send().await?, None).await?;
+            self.read_json(&path, None).await?;
         Ok(resp.files)
     }
 
@@ -659,16 +657,10 @@ impl ApiClient {
             url_encode(session),
             url_encode(file_path)
         );
-        let resp = self
-            .request(Method::GET, &path)
-            .await?
-            .timeout(SESSION_RPC_TIMEOUT)
-            .send()
-            .await?;
-        let status = resp.status();
-        let bytes = resp.bytes().await?;
+        let (status, body) = self.read_body(&path, Some(SESSION_RPC_TIMEOUT), None).await?;
+        let bytes = body.as_ref();
         if !status.is_success() {
-            let msg = serde_json::from_slice::<serde_json::Value>(&bytes)
+            let msg = serde_json::from_slice::<serde_json::Value>(bytes)
                 .ok()
                 .and_then(|v| v.get("message").and_then(|m| m.as_str()).map(str::to_owned))
                 .unwrap_or_else(|| format!("读取文件失败 (HTTP {})", status.as_u16()));
@@ -682,13 +674,7 @@ impl ApiClient {
             "/api/chat/sessions/{}/side-chats",
             url_encode(parent_session_id)
         );
-        let resp = self
-            .request(Method::GET, &path)
-            .await?
-            .timeout(SESSION_RPC_TIMEOUT)
-            .send()
-            .await?;
-        let parsed: SideChatListResponse = Self::check_json(resp, None).await?;
+        let parsed: SideChatListResponse = self.read_json(&path, Some(SESSION_RPC_TIMEOUT)).await?;
         Ok(parsed.side_chats)
     }
 
@@ -713,17 +699,12 @@ impl ApiClient {
             .json(&body)
             .send()
             .await?;
-        let parsed: CreateSideChatResponse = Self::check_json(resp, None).await?;
+        let parsed: CreateSideChatResponse = Self::check_json(resp).await?;
         Ok(parsed.side_chat)
     }
 
     pub async fn list_models(&self) -> Result<ModelsResponse> {
-        let resp = self
-            .request(Method::GET, "/api/chat/models")
-            .await?
-            .send()
-            .await?;
-        Self::check_json(resp, None).await
+        self.read_json("/api/chat/models", None).await
     }
 
     pub async fn list_sessions(&self, query: SessionListQuery<'_>) -> Result<SessionListResponse> {
@@ -754,7 +735,7 @@ impl ApiClient {
         if let Some(cursor) = query.cursor.filter(|cursor| !cursor.is_empty()) {
             first_path.push_str(&format!("&cursor={}", url_encode(cursor)));
         }
-        let mut result: SessionListResponse = self.catalog_get(&first_path).await?;
+        let mut result: SessionListResponse = self.read_json(&first_path, Some(SESSION_RPC_TIMEOUT)).await?;
         let mut seen: std::collections::HashSet<_> =
             result.sessions.iter().map(|i| i.id.clone()).collect();
         while !result.next_cursor.is_empty() {
@@ -772,7 +753,7 @@ impl ApiClient {
                 "{base_path}&limit={next_limit}&cursor={}",
                 url_encode(&result.next_cursor)
             );
-            let page: SessionListResponse = self.catalog_get(&path).await?;
+            let page: SessionListResponse = self.read_json(&path, Some(SESSION_RPC_TIMEOUT)).await?;
             if page.next_cursor == result.next_cursor {
                 return Err(anyhow!("任务分页游标未推进"));
             }
@@ -791,28 +772,9 @@ impl ApiClient {
         session_id: &str,
         trace: Option<(&str, &mut SessionHttpTiming)>,
     ) -> Result<SessionDetailResponse> {
-        let mut request = self
-            .request(
-                Method::GET,
-                &format!("/api/chat/sessions/{}", url_encode(session_id)),
-            )
-            .await?
-            .timeout(SESSION_RPC_TIMEOUT);
-        let mut timing = None;
-        if let Some((request_id, http_timing)) = trace {
-            request = request.header("X-Tuka-Session-Load-ID", request_id);
-            http_timing.started_at = Some(Instant::now());
-            timing = Some(http_timing);
-        }
-        match request.send().await {
-            Ok(resp) => Self::check_json(resp, timing).await,
-            Err(err) => {
-                if let Some(timing) = timing {
-                    timing.finished_at = Some(Instant::now());
-                }
-                Err(err.into())
-            }
-        }
+        let path = format!("/api/chat/sessions/{}", url_encode(session_id));
+        let (status, body) = self.read_body(&path, Some(SESSION_RPC_TIMEOUT), trace).await?;
+        Self::decode_json(status, body.as_ref())
     }
 
     pub async fn get_run_events(&self, session_id: &str, cursor: u64) -> Result<RunEventsResponse> {
@@ -828,7 +790,7 @@ impl ApiClient {
             .timeout(SESSION_RPC_TIMEOUT)
             .send()
             .await?;
-        Self::check_json(resp, None).await
+        Self::check_json(resp).await
     }
 
     pub(crate) async fn remote_activity(
@@ -846,7 +808,7 @@ impl ApiClient {
             .await?
             .send()
             .await?;
-        let snapshot: Snapshot = Self::check_json(response, None).await?;
+        let snapshot: Snapshot = Self::check_json(response).await?;
         if let Some(ids) = snapshot.running_session_ids {
             return Ok((ids, snapshot.questions));
         }
@@ -867,12 +829,12 @@ impl ApiClient {
             .await?
             .send()
             .await?;
-        let mut page: Page = Self::check_json(response, None).await?;
+        let mut page: Page = Self::check_json(response).await?;
         if known.iter().any(|id| !page.sessions.iter().any(|s| &s.id == id)) {
             // A known long-running session may be older than the first page.
             // Only in this case use the legacy all-session summary endpoint.
             let response = self.request(Method::GET, "/api/chat/sessions").await?.send().await?;
-            page = Self::check_json(response, None).await?;
+            page = Self::check_json(response).await?;
         }
         let ids = page.sessions.into_iter().filter(|s| s.running).map(|s| s.id).collect();
         Ok((ids, snapshot.questions))
@@ -884,12 +846,7 @@ impl ApiClient {
             #[serde(default)]
             questions: Vec<PendingQuestion>,
         }
-        let resp = self
-            .request(Method::GET, "/api/chat/questions")
-            .await?
-            .send()
-            .await?;
-        Ok(Self::check_json::<Wrap>(resp, None).await?.questions)
+        Ok(self.read_json::<Wrap>("/api/chat/questions", None).await?.questions)
     }
 
     pub async fn answer_question(
@@ -927,7 +884,7 @@ impl ApiClient {
             .json(&serde_json::json!({"title": title}))
             .send()
             .await?;
-        Self::check_json::<Value>(response, None).await?;
+        Self::check_json::<Value>(response).await?;
         Ok(())
     }
 
@@ -1021,7 +978,6 @@ impl ApiClient {
                 .timeout(std::time::Duration::from_secs(3))
                 .send()
                 .await?,
-            None,
         )
         .await?;
         Ok(snapshot["browserBridgeConnected"].as_bool())
@@ -1068,13 +1024,7 @@ impl ApiClient {
             url_encode(sid),
             url_encode(&ids.join(","))
         );
-        let response = self
-            .request(Method::GET, &path)
-            .await?
-            .timeout(SESSION_RPC_TIMEOUT)
-            .send()
-            .await?;
-        let mut batch = Self::check_json::<Batch>(response, None).await?;
+        let mut batch: Batch = self.read_json(&path, Some(SESSION_RPC_TIMEOUT)).await?;
         batch
             .updates
             .retain(|u| u.session_id == sid && ids.contains(&u.task_id));
@@ -1083,8 +1033,7 @@ impl ApiClient {
 
     pub async fn async_tasks(&self, sid: &str) -> Result<Vec<AsyncTaskView>> {
         let path = format!("/api/chat/sessions/{}/async-tasks", url_encode(sid));
-        let resp = self.request(Method::GET, &path).await?.send().await?;
-        Ok(Self::check_json::<AsyncTaskPage>(resp, None).await?.tasks)
+        Ok(self.read_json::<AsyncTaskPage>(&path, None).await?.tasks)
     }
 
     pub async fn async_output(
@@ -1105,8 +1054,7 @@ impl ApiClient {
             path.push_str(&format!("?stream={stream}"));
             query.append(&mut path)?;
         }
-        let resp = self.request(Method::GET, &path).await?.send().await?;
-        Self::check_json(resp.error_for_status()?, None).await
+        self.read_json(&path, None).await
     }
 
     pub async fn inline_shell_output(
@@ -1133,8 +1081,7 @@ impl ApiClient {
             before: None,
         }
         .append(&mut path)?;
-        let resp = self.request(Method::GET, &path).await?.send().await?;
-        Self::check_json(resp, None).await
+        self.read_json(&path, None).await
     }
 
     async fn raw_response(
@@ -1243,7 +1190,7 @@ impl ApiClient {
             .json(&json!({"id":id,"file":file,"content":content}))
             .send()
             .await?;
-        let data: Value = Self::check_json(resp, None).await?;
+        let data: Value = Self::check_json(resp).await?;
         data["file_path"].as_str().map(str::to_owned).ok_or_else(|| anyhow!("缺少恢复路径"))
     }
 
@@ -1257,9 +1204,7 @@ impl ApiClient {
             url_encode(parent_session_id),
             url_encode(subagent_session_id),
         );
-        let resp = self.request(Method::GET, &path).await?
-            .timeout(SESSION_RPC_TIMEOUT).send().await?;
-        Self::check_json(resp, None).await
+        self.read_json(&path, Some(SESSION_RPC_TIMEOUT)).await
     }
 
     pub async fn rollback_session(
@@ -1291,7 +1236,7 @@ impl ApiClient {
             .json(&body)
             .send()
             .await?;
-        Self::check_json(resp, None).await
+        Self::check_json(resp).await
     }
 
     pub async fn compact_session(&self, session_id: &str) -> Result<CompactSessionResponse> {
@@ -1307,24 +1252,16 @@ impl ApiClient {
         let resp=request
             .send()
             .await?;
-        Self::check_json(resp, None).await
+        Self::check_json(resp).await
     }
 
     pub async fn export_session_markdown(&self, session_id: &str) -> Result<String> {
-        let resp = self
-            .request(
-                Method::GET,
-                &format!("/api/chat/sessions/{}/export", url_encode(session_id)),
-            )
-            .await?
-            .send()
-            .await?;
-        let status = resp.status();
-        let body = resp.text().await?;
+        let path = format!("/api/chat/sessions/{}/export", url_encode(session_id));
+        let (status, body) = self.read_body(&path, None, None).await?;
         if !status.is_success() {
             return Err(anyhow!("export failed ({status})"));
         }
-        Ok(body)
+        Ok(String::from_utf8_lossy(body.as_ref()).into_owned())
     }
 
     pub async fn import_local_media(&self, local_path: &Path) -> Result<MediaObject> {
@@ -1360,7 +1297,7 @@ impl ApiClient {
         struct Wrap {
             media: MediaObject,
         }
-        let wrapped: Wrap = Self::check_json(resp, None).await?;
+        let wrapped: Wrap = Self::check_json(resp).await?;
         Ok(wrapped.media)
     }
 
@@ -1385,7 +1322,7 @@ impl ApiClient {
         struct Wrap {
             media: MediaObject,
         }
-        let wrapped: Wrap = Self::check_json(resp, None).await?;
+        let wrapped: Wrap = Self::check_json(resp).await?;
         Ok(wrapped.media)
     }
 
@@ -1565,12 +1502,7 @@ impl ApiClient {
         struct Wrap {
             settings: PublicSettings,
         }
-        let resp = self
-            .request(Method::GET, "/api/chat/settings")
-            .await?
-            .send()
-            .await?;
-        Ok(Self::check_json::<Wrap>(resp, None).await?.settings)
+        Ok(self.read_json::<Wrap>("/api/chat/settings", None).await?.settings)
     }
 
     pub async fn opencode_usage(&self) -> Result<OpenCodeUsageSnapshot> {
@@ -1588,13 +1520,7 @@ impl ApiClient {
             #[serde(default, rename = "resetsAt")]
             resets_at: ResetTimes,
         }
-        let resp = self
-            .request(Method::GET, "/api/chat/settings/opencode-go/usage")
-            .await?
-            .timeout(SESSION_RPC_TIMEOUT)
-            .send()
-            .await?;
-        let usage: Usage = Self::check_json(resp, None).await?;
+        let usage: Usage = self.read_json("/api/chat/settings/opencode-go/usage", Some(SESSION_RPC_TIMEOUT)).await?;
         let parse = |value: Option<String>| {
             value
                 .as_deref()
@@ -1635,15 +1561,8 @@ impl ApiClient {
             && base_url.is_none_or(|v| v.is_empty())
             && catalog.is_none()
         {
-            return Self::check_json(
-                self.request(Method::GET, "/api/chat/model-catalog")
-                    .await?
-                    .query(&[("provider", provider)])
-                    .send()
-                    .await?,
-                None,
-            )
-            .await;
+            let path = format!("/api/chat/model-catalog?provider={}", url_encode(provider));
+            return self.read_json(&path, None).await;
         }
         let mut payload = json!({"provider":provider,"apiKey":key,"preferCache":prefer_cache});
         if let Some(base_url) = base_url
@@ -1662,7 +1581,7 @@ impl ApiClient {
             .json(&payload)
             .send()
             .await?;
-        Self::check_json(resp, None).await
+        Self::check_json(resp).await
     }
 
     pub async fn update_model_choice(&self, provider: &str, model: &ChatModel) -> Result<()> {
@@ -1674,7 +1593,7 @@ impl ApiClient {
                 "thinkingLevel": model.thinking_level
             }))
             .send().await?;
-        Self::check_json::<Value>(resp, None).await?;
+        Self::check_json::<Value>(resp).await?;
         Ok(())
     }
     pub async fn update_settings(
@@ -1696,7 +1615,7 @@ impl ApiClient {
             .json(&payload)
             .send()
             .await?;
-        let wrapped: Wrap = Self::check_json(resp, None).await?;
+        let wrapped: Wrap = Self::check_json(resp).await?;
         Ok((wrapped.settings, wrapped.restart_required))
     }
 
@@ -1720,7 +1639,7 @@ impl ApiClient {
             }))
             .send()
             .await?;
-        let flow = Self::check_json(resp, None).await?;
+        let flow = Self::check_json(resp).await?;
         if let Some(listener) = listener {
             self.start_callback(listener, &flow)?
         }
@@ -1728,13 +1647,7 @@ impl ApiClient {
     }
 
     pub async fn openai_oauth_usage(&self) -> Result<CodexUsageSnapshot> {
-        let resp = self
-            .request(Method::GET, "/api/chat/auth/openai/usage")
-            .await?
-            .timeout(SESSION_RPC_TIMEOUT)
-            .send()
-            .await?;
-        Self::check_json(resp, None).await
+        self.read_json("/api/chat/auth/openai/usage", Some(SESSION_RPC_TIMEOUT)).await
     }
 
     pub async fn switch_openai_oauth_account(
@@ -1755,7 +1668,7 @@ impl ApiClient {
             .json(&json!({ "accountId": account_id }))
             .send()
             .await?;
-        let wrapped: Wrap = Self::check_json(resp, None).await?;
+        let wrapped: Wrap = Self::check_json(resp).await?;
         Ok((wrapped.status, wrapped.restart_required))
     }
 
@@ -1771,7 +1684,7 @@ impl ApiClient {
             .await?
             .send()
             .await?;
-        Ok(Self::check_json::<Wrap>(resp, None).await?.status)
+        Ok(Self::check_json::<Wrap>(resp).await?.status)
     }
 
     pub async fn logout_openai_oauth(
@@ -1796,26 +1709,16 @@ impl ApiClient {
             }))
             .send()
             .await?;
-        let wrapped: Wrap = Self::check_json(resp, None).await?;
+        let wrapped: Wrap = Self::check_json(resp).await?;
         Ok((wrapped.status, wrapped.restart_required))
     }
 
     pub async fn get_feishu_status(&self) -> Result<FeishuRuntimeStatus> {
-        let resp = self
-            .request(Method::GET, "/api/chat/feishu/status")
-            .await?
-            .send()
-            .await?;
-        Self::check_json(resp, None).await
+        self.read_json("/api/chat/feishu/status", None).await
     }
 
     pub async fn get_feishu_bind(&self) -> Result<FeishuBindStatus> {
-        let resp = self
-            .request(Method::GET, "/api/chat/feishu/bind")
-            .await?
-            .send()
-            .await?;
-        Self::check_json(resp, None).await
+        self.read_json("/api/chat/feishu/bind", None).await
     }
 
     pub async fn confirm_feishu_bind(&self, code: &str) -> Result<()> {
@@ -1825,7 +1728,7 @@ impl ApiClient {
             .json(&json!({ "code": code.trim() }))
             .send()
             .await?;
-        let _: Value = Self::check_json(resp, None).await?;
+        let _: Value = Self::check_json(resp).await?;
         Ok(())
     }
 
@@ -1835,17 +1738,12 @@ impl ApiClient {
             .await?
             .send()
             .await?;
-        let _: Value = Self::check_json(resp, None).await?;
+        let _: Value = Self::check_json(resp).await?;
         Ok(())
     }
 
     pub async fn get_weixin_status(&self) -> Result<WeixinRuntimeStatus> {
-        let resp = self
-            .request(Method::GET, "/api/chat/weixin/status")
-            .await?
-            .send()
-            .await?;
-        Self::check_json(resp, None).await
+        self.read_json("/api/chat/weixin/status", None).await
     }
 
     pub async fn start_weixin_login(&self) -> Result<WeixinLoginState> {
@@ -1854,7 +1752,7 @@ impl ApiClient {
             .await?
             .send()
             .await?;
-        Self::check_json(resp, None).await
+        Self::check_json(resp).await
     }
 
     pub async fn get_weixin_login_status(&self, session_id: &str) -> Result<WeixinLoginState> {
@@ -1865,7 +1763,7 @@ impl ApiClient {
             req = req.query(&[("sessionId", session_id.trim())]);
         }
         let resp = req.send().await?;
-        Self::check_json(resp, None).await
+        Self::check_json(resp).await
     }
 
     pub async fn submit_weixin_verify_code(
@@ -1882,7 +1780,7 @@ impl ApiClient {
             }))
             .send()
             .await?;
-        Self::check_json(resp, None).await
+        Self::check_json(resp).await
     }
 
     pub async fn reconnect_weixin(&self) -> Result<WeixinRuntimeStatus> {
@@ -1891,7 +1789,7 @@ impl ApiClient {
             .await?
             .send()
             .await?;
-        Self::check_json(resp, None).await
+        Self::check_json(resp).await
     }
 
     pub async fn logout_weixin(&self) -> Result<WeixinRuntimeStatus> {
@@ -1905,7 +1803,7 @@ impl ApiClient {
             .await?
             .send()
             .await?;
-        let wrapped: Wrap = Self::check_json(resp, None).await?;
+        let wrapped: Wrap = Self::check_json(resp).await?;
         Ok(wrapped.status)
     }
 
@@ -1915,12 +1813,7 @@ impl ApiClient {
             #[serde(default)]
             schedules: Vec<ScheduleView>,
         }
-        let resp = self
-            .request(Method::GET, "/api/chat/schedules")
-            .await?
-            .send()
-            .await?;
-        Ok(Self::check_json::<Wrap>(resp, None).await?.schedules)
+        Ok(self.read_json::<Wrap>("/api/chat/schedules", None).await?.schedules)
     }
 
     pub async fn create_schedule(&self, draft: &ScheduleDraft) -> Result<ScheduleView> {
@@ -1934,7 +1827,7 @@ impl ApiClient {
             .json(draft)
             .send()
             .await?;
-        Ok(Self::check_json::<Wrap>(resp, None).await?.schedule)
+        Ok(Self::check_json::<Wrap>(resp).await?.schedule)
     }
 
     pub async fn delete_schedule(&self, id: i64) -> Result<()> {
@@ -1959,19 +1852,15 @@ impl ApiClient {
             .await?
             .send()
             .await?;
-        Ok(Self::check_json::<Wrap>(resp, None).await?.schedule)
+        Ok(Self::check_json::<Wrap>(resp).await?.schedule)
     }
 
     pub async fn list_memories(&self) -> Result<Vec<MemoryEntryView>> {
-        let resp = self
-            .request(Method::GET, "/api/chat/memories")
-            .await?
-            .send()
-            .await?;
-        if resp.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+        let (status, body) = self.read_body("/api/chat/memories", None, None).await?;
+        if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
             return Ok(Vec::new());
         }
-        let val: Value = Self::check_json(resp, None).await?;
+        let val: Value = Self::decode_json(status, body.as_ref())?;
         Ok(Self::parse_memory_entries(&val))
     }
 
@@ -1986,25 +1875,16 @@ impl ApiClient {
     }
 
     pub async fn read_memory_file(&self, path: &str) -> Result<MemoryFileView> {
-        let resp = self
-            .request(Method::GET, &memory_file_route(path))
-            .await?
-            .send()
-            .await?;
-        Self::check_json(resp, None).await
+        self.read_json(&memory_file_route(path), None).await
     }
 
     pub async fn search_memories(&self, query: &str) -> Result<Vec<MemorySearchMatch>> {
-        let resp = self
-            .request(Method::GET, "/api/chat/memories/search")
-            .await?
-            .query(&[("q", query)])
-            .send()
-            .await?;
-        if resp.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+        let route = format!("/api/chat/memories/search?q={}", url_encode(query));
+        let (status, body) = self.read_body(&route, None, None).await?;
+        if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
             return Ok(Vec::new());
         }
-        Self::check_json(resp, None).await
+        Self::decode_json(status, body.as_ref())
     }
 
     pub async fn write_memory_file(
@@ -2018,7 +1898,7 @@ impl ApiClient {
             .await?
             .send()
             .await?;
-        Self::check_json(resp, None).await
+        Self::check_json(resp).await
     }
 
     pub async fn delete_memory_file(&self, path: &str, expected_revision: &str) -> Result<()> {
@@ -2030,7 +1910,7 @@ impl ApiClient {
         if resp.status().is_success() {
             return Ok(());
         }
-        Self::check_json(resp, None).await
+        Self::check_json(resp).await
     }
 
     async fn memory_mutation_request(
@@ -2055,12 +1935,7 @@ impl ApiClient {
         struct Wrap {
             remote: RemoteRuntimeStatus,
         }
-        let resp = self
-            .request(Method::GET, "/api/chat/remote/status")
-            .await?
-            .send()
-            .await?;
-        Ok(Self::check_json::<Wrap>(resp, None).await?.remote)
+        Ok(self.read_json::<Wrap>("/api/chat/remote/status", None).await?.remote)
     }
 
     pub async fn revoke_device(&self, id: &str) -> Result<()> {
@@ -2097,7 +1972,7 @@ impl ApiClient {
             .await?
             .send()
             .await?;
-        Self::check_json(resp, None).await
+        Self::check_json(resp).await
     }
 
     pub fn can_rotate_remote_token(&self) -> bool {
@@ -2117,7 +1992,7 @@ impl ApiClient {
             .send()
             .await
             .context("轮换结果未确认，请在目标本机检查配对状态，不要重复轮换")?;
-        let info: RemoteTokenReveal = Self::check_json(resp, None)
+        let info: RemoteTokenReveal = Self::check_json(resp)
             .await
             .context("未获取新凭据，请在目标本机检查配对状态")?;
         if let Some(r) = &self.remote {
@@ -2363,7 +2238,7 @@ mod tests {
             .status(200)
             .body(r#"{"path":"notes/咖啡#.md","name":"咖啡","revision":"r2"}"#)
             .unwrap();
-        let updated = ApiClient::check_json::<MemoryEntryView>(success.into(), None)
+        let updated = ApiClient::check_json::<MemoryEntryView>(success.into())
             .await
             .unwrap();
         assert_eq!(updated.revision, "r2");
@@ -2372,7 +2247,7 @@ mod tests {
             .status(409)
             .body(r#"{"code":"revision_conflict","message":"请读取当前版本后重试"}"#)
             .unwrap();
-        let err = ApiClient::check_json::<()>(failure.into(), None)
+        let err = ApiClient::check_json::<()>(failure.into())
             .await
             .unwrap_err();
         assert_eq!(err.to_string(), "请读取当前版本后重试");

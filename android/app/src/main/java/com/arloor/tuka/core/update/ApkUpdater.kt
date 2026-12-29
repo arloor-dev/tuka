@@ -143,6 +143,8 @@ class ApkUpdater(context: Context) {
             val authority = "${BuildConfig.APPLICATION_ID}.fileprovider"
             val uri = FileProvider.getUriForFile(appContext, authority, apkFile)
 
+            // Retain the installer intent for older devices alongside ACTION_VIEW.
+            @Suppress("DEPRECATION")
             val installIntent = Intent(Intent.ACTION_INSTALL_PACKAGE).apply {
                 data = uri
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)

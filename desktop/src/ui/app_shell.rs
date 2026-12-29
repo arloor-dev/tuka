@@ -1605,7 +1605,7 @@ impl TukaApp {
         if let Some(session_id) = notification_session {
             self.open_session_from_notification(session_id, cx);
         } else if !state.session_id.is_empty() {
-            self.reload_session(state.session_id, None, cx);
+            self.reload_session(state.session_id, Intent::Changed, None, cx);
         } else {
             self.refresh_workspace(cx);
         }
@@ -2321,28 +2321,27 @@ impl TukaApp {
         self.refresh_workspace(cx);
         self.refresh_models(cx);
         self.refresh_sessions(cx);
-        self.refresh_pending_questions(cx);
-        self.refresh_settings_and_feishu(window, cx);
+        self.refresh_pending_questions(Intent::Read, cx);
+        self.refresh_settings_and_feishu(Intent::Read, window, cx);
     }
 
-    fn refresh_pending_questions(&mut self, cx: &mut Context<Self>) {
-        let generation = self.api.generation();
+    fn refresh_pending_questions(&mut self, intent: Intent, cx: &mut Context<Self>) {
+        let generation = self.api.read_generation();
+        let Some(ticket) = self.reads.questions.begin(generation, intent) else { return };
         let initial: HashMap<_, _> = self
             .pending_questions
             .iter()
             .map(|(sid, q)| (sid.clone(), q.request_id.clone()))
             .collect();
         let api = self.api.clone();
-        let rt = self.rt.clone();
+        let task = self.rt.spawn(async move { api.list_pending_questions().await });
         cx.spawn(async move |this, cx| {
-            let res = rt
-                .spawn(async move { api.list_pending_questions().await })
-                .await;
-            if let Ok(Ok(questions)) = res {
-                let _ = this.update(cx, |this, cx| {
-                    if this.api.generation() != generation {
-                        return;
-                    }
+            let res = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.reads.questions.finish(ticket).is_none() || this.api.read_generation() != generation {
+                    return;
+                }
+                if let Ok(Ok(questions)) = res {
                     // Preserve questions delivered or resolved while the list was in flight.
                     let mut refreshed: HashMap<_, _> = questions
                         .into_iter()
@@ -2390,8 +2389,8 @@ impl TukaApp {
                     if changed {
                         this.refresh_sessions_if_visible(cx);
                     }
-                });
-            }
+                }
+            });
         })
         .detach();
     }
@@ -3169,38 +3168,43 @@ impl TukaApp {
         });
     }
 
-    fn refresh_settings_and_feishu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let generation = self.api.generation();
+    fn refresh_settings_and_feishu(&mut self, intent: Intent, window: &mut Window, cx: &mut Context<Self>) {
+        self.load_channel_status(intent, cx);
+        self.load_remote_status(intent, cx);
+        self.load_settings(intent, window, cx);
+    }
+
+    fn load_settings(&mut self, intent: Intent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = self.view_key();
+        let generation = key.target;
+        let Some(ticket) = self.reads.settings.begin(key, intent) else { return };
         let api = self.api.clone();
-        let rt = self.rt.clone();
+        let task = self.rt.spawn(async move {
+            let s = api.get_settings().await?;
+            if api.remote.is_some()
+                && api
+                    .caps()
+                    .features
+                    .get("remoteTerminal")
+                    .is_some_and(|enabled| {
+                        *enabled != s.remote_access.allow_remote_terminal
+                    })
+            {
+                // Permissions must come from the managed capabilities handshake.
+                let _ = api.validate_target().await;
+            }
+            Ok::<_, anyhow::Error>(s)
+        });
         cx.spawn_in(window, async move |this, cx| {
-            let res = rt
-                .spawn(async move {
-                    let s = api.get_settings().await?;
-                    if api.remote.is_some()
-                        && api
-                            .caps()
-                            .features
-                            .get("remoteTerminal")
-                            .is_some_and(|enabled| {
-                                *enabled != s.remote_access.allow_remote_terminal
-                            })
-                    {
-                        // Permissions must come from the managed capabilities handshake.
-                        let _ = api.validate_target().await;
-                    }
-                    let f_stat = api.get_feishu_status().await.unwrap_or_default();
-                    let f_bind = api.get_feishu_bind().await.unwrap_or_default();
-                    let w_stat = api.get_weixin_status().await.unwrap_or_default();
-                    let r_stat = api.get_remote_status().await.unwrap_or_default();
-                    Ok::<_, anyhow::Error>((s, f_stat, f_bind, w_stat, r_stat))
-                })
-                .await;
-            if let Ok(Ok((settings, f_stat, f_bind, w_stat, r_stat))) = res {
-                let _ = this.update_in(cx, |this, window, cx| {
-                    if this.api.generation() != generation {
-                        return;
-                    }
+            let res = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let Some(dirty) = this.reads.settings.finish(ticket) else { return };
+                if this.api.read_generation() != generation { return; }
+                if dirty {
+                    this.load_settings(Intent::Read, window, cx);
+                    return;
+                }
+                if let Ok(Ok(settings)) = res {
                     if this.api.remote.is_some()
                         && this.terminal.route.is_none()
                         && !this.workspace_loading
@@ -3333,13 +3337,9 @@ impl TukaApp {
                         this.refresh_opencode_usage(UsageRefresh::Automatic, cx);
                         this.refresh_codex_usage(UsageRefresh::Automatic, cx);
                     }
-                    this.feishu_status = f_stat;
-                    this.feishu_bind = f_bind;
-                    this.weixin_status = w_stat;
-                    this.remote_status = r_stat;
                     cx.notify();
-                });
-            }
+                }
+            });
         })
         .detach();
     }
@@ -3693,7 +3693,7 @@ impl TukaApp {
                         changed |= if compacting { this.compacting_sessions.insert(sid.to_owned()) }
                             else { this.compacting_sessions.remove(sid) };
                         if sid == this.current_vm.session_id || this.right_wb.side_chat_tabs.contains_key(sid) {
-                            this.sync_run(sid, cx);
+                            this.request_run_snapshot(sid, false, Intent::Changed, cx);
                         }
                         if changed { this.notify_if_visible(cx); }
                         if let Some(parent) = parent_sid {
@@ -4037,7 +4037,7 @@ impl TukaApp {
                         "session_run_changed" => {
                             if let Some(sid) = evt.payload["sessionId"].as_str()
                                 && (sid == this.current_vm.session_id || this.right_wb.side_chat_tabs.contains_key(sid)) {
-                                this.sync_run(sid,cx);
+                                this.request_run_snapshot(sid, false, Intent::Changed, cx);
                             }
                             if evt.payload["parentSessionId"] == this.current_vm.session_id && this.window_visible {
                                 this.load_side_chats(Intent::Changed, cx);
@@ -4201,11 +4201,15 @@ impl TukaApp {
                                             {
                                                 st.error = Some(err.message);
                                             }
-                                            this.load_side_chat_detail(sid, cx);
+                                            this.load_side_chat_detail(sid, Intent::Changed, cx);
                                         }
                                         if !waiting && (!failed || manual) {
                                             this.send_next_queued_message(sid.to_string(), cx);
                                         }
+                                    } else if this.right_wb.side_chat_tabs.get(sid)
+                                        .is_some_and(|st| st.can_refresh() && !st.vm.running)
+                                    {
+                                        this.load_side_chat_detail(sid, Intent::Changed, cx);
                                     }
                                 }
                                 if parent_id == this.current_vm.session_id {
@@ -4238,17 +4242,17 @@ impl TukaApp {
                                                 .entry(sid.to_string())
                                                 .or_insert(error.message);
                                         }
-                                        if this.current_vm.session_id == sid && !this.session_loading {
+                                        if this.current_vm.session_id == sid {
                                             this.current_vm.running = false;
-                                            if !failed || manual {
-                                                this.reload_session(sid.to_string(), None, cx);
-                                            }
                                         }
-                                    } else if this.current_vm.session_id == sid
-                                        && !this.current_vm.running
-                                        && !this.session_loading
+                                        if (!failed || manual) && (this.current_vm.session_id == sid
+                                            || this.loading_session_id.as_deref() == Some(sid)) {
+                                            this.reload_session(sid.to_string(), Intent::Changed, None, cx);
+                                        }
+                                    } else if this.loading_session_id.as_deref() == Some(sid)
+                                        || (this.current_vm.session_id == sid && !this.current_vm.running)
                                     {
-                                        this.reload_session(sid.to_string(), None, cx);
+                                        this.reload_session(sid.to_string(), Intent::Changed, None, cx);
                                     }
                                     if !this.running_sessions.contains(sid)
                                         && !this.pending_questions.contains_key(sid)
@@ -5754,15 +5758,7 @@ impl TukaApp {
         self.viewer_image_cache
             .update(cx, |cache, cx| cache.clear_deferred(cx));
         self.record_nav(NavEntry::Session(session_id.clone()));
-        if should_skip_redundant_session_load(
-            self.session_loading,
-            self.loading_session_id.as_deref(),
-            &session_id,
-        ) {
-            cx.notify();
-            return;
-        }
-        self.reload_session(session_id, Some(load_started_at), cx);
+        self.reload_session(session_id, Intent::Read, Some(load_started_at), cx);
     }
 
     pub(super) fn apply_session_replay(&mut self, mut vm: SessionViewModel) {
@@ -5778,9 +5774,22 @@ impl TukaApp {
     fn reload_session(
         &mut self,
         session_id: String,
+        intent: Intent,
         load_started_at: Option<Instant>,
         cx: &mut Context<Self>,
     ) {
+        // A late event for the previously displayed session must not undo navigation.
+        if intent != Intent::Read && self.session_loading
+            && self.loading_session_id.as_deref() != Some(&session_id)
+        {
+            return;
+        }
+        let target = self.api.read_generation();
+        let intent = if self.session_loading { intent } else { Intent::Reload };
+        let Some(ticket) = self.reads.detail.begin((target, session_id.clone()), intent) else {
+            if load_started_at.is_some() { cx.notify(); }
+            return;
+        };
         let started_at = load_started_at.unwrap_or_else(Instant::now);
         let trigger = if load_started_at.is_some() {
             "navigation"
@@ -5854,8 +5863,15 @@ impl TukaApp {
                 if this.view_epoch != epoch {
                     return "superseded";
                 }
+                let Some(dirty) = this.reads.detail.finish(ticket) else {
+                    return "superseded";
+                };
                 this.session_loading = false;
                 this.loading_session_id = None;
+                if this.api.read_generation() != target {
+                    cx.notify();
+                    return "superseded";
+                }
                 match result {
                     Ok(Ok((detail, vm))) => {
                         if let Some(side_info) = detail.side_chat.as_ref()
@@ -5938,12 +5954,17 @@ impl TukaApp {
                                         .entry(sid.clone())
                                         .or_insert(error.message);
                                 }
-                            } else {
+                            } else if !dirty {
                                 this.send_next_queued_message(sid.clone(), cx);
                             }
                         }
+                        if dirty {
+                            // Reconcile before advancing queues or attaching readers.
+                            this.reload_session(sid, Intent::Read, None, cx);
+                            return "applied-follow-up";
+                        }
                         this.refresh_workspace(cx);
-                        this.request_run_snapshot(&sid, true, cx);
+                        this.request_run_snapshot(&sid, true, Intent::Reload, cx);
                         if is_running {
                             this.running_sessions.insert(sid.clone());
                             if !this.api.shared_runs() {
@@ -6419,7 +6440,7 @@ impl TukaApp {
                             }
                             this.running_sessions.insert(sid.clone());
                             if this.current_vm.session_id == sid {
-                                this.reload_session(sid.clone(), None, cx);
+                                this.reload_session(sid.clone(), Intent::Reload, None, cx);
                             }
                         }
                         RunStreamMessage::Done => done = true,
@@ -6847,8 +6868,8 @@ impl TukaApp {
                                 this.pending_steers.remove(&sid);
                                 // The stream can finish at a durable question. Reconcile from
                                 // the snapshot rather than dismissing the card or its draft.
-                                if !sid.is_empty() && !this.session_loading && this.window_visible {
-                                    this.reload_session(sid, None, cx);
+                                if !sid.is_empty() && this.window_visible {
+                                    this.reload_session(sid, Intent::Changed, None, cx);
                                 }
                                 this.refresh_sessions_if_visible(cx);
                                 this.refresh_git_status_if_visible(cx);
@@ -6873,9 +6894,8 @@ impl TukaApp {
                                 if (was_cancelled
                                     || err.code == "transport_error" && this.api.remote.is_some())
                                     && !sid.is_empty()
-                                    && !this.session_loading
                                 {
-                                    this.reload_session(sid, None, cx);
+                                    this.reload_session(sid, Intent::Changed, None, cx);
                                 }
                                 this.refresh_sessions_if_visible(cx);
                                 this.refresh_git_status_if_visible(cx);
@@ -6901,8 +6921,8 @@ impl TukaApp {
                     this.running_sessions.remove(&sid);
                     this.cancelling_sessions.remove(&sid);
                     this.pending_steers.remove(&sid);
-                    if !sid.is_empty() && !this.session_loading {
-                        this.reload_session(sid, None, cx);
+                    if !sid.is_empty() {
+                        this.reload_session(sid, Intent::Changed, None, cx);
                     }
                     this.refresh_git_status_if_visible(cx);
                     this.notify_if_visible(cx);
@@ -7029,7 +7049,7 @@ impl TukaApp {
                                     this.running_sessions.remove(&sid);
                                     this.cancelling_sessions.remove(&sid);
                                     this.pending_steers.remove(&sid);
-                                    this.reload_session(sid, None, cx);
+                                    this.reload_session(sid, Intent::Changed, None, cx);
                                     cx.notify();
                                 }
                             });
@@ -7483,7 +7503,7 @@ impl TukaApp {
                             reqwest::StatusCode::CONFLICT | reqwest::StatusCode::NOT_FOUND
                         )
                     });
-                    this.refresh_pending_questions(cx);
+                    this.refresh_pending_questions(Intent::Reload, cx);
                     if !stale && this.visible_question(&req_id).is_some() {
                         this.set_banner(format!("{action}失败：{err}"), true, cx);
                     }
@@ -8230,7 +8250,7 @@ impl TukaApp {
             if should_refresh_window {
                 let _ = handle.update(cx, |_, window, cx| {
                     let _ = this.update(cx, |this, cx| {
-                        this.refresh_settings_and_feishu(window, cx);
+                        this.refresh_settings_and_feishu(Intent::Reload, window, cx);
                     });
                 });
             }
@@ -8341,7 +8361,7 @@ impl TukaApp {
                             this.pending_restart(cx)
                         } else if restarted {
                             this.load_models(Intent::Reload, None, cx);
-                            this.refresh_settings_and_feishu(window, cx);
+                            this.refresh_settings_and_feishu(Intent::Reload, window, cx);
                             this.set_banner(
                                 format!("已切换 ChatGPT 账号至 {label}，本地引擎已重启"),
                                 false,
@@ -8446,7 +8466,7 @@ impl TukaApp {
                             this.pending_restart(cx)
                         } else if restarted {
                             this.load_models(Intent::Reload, None, cx);
-                            this.refresh_settings_and_feishu(window, cx);
+                            this.refresh_settings_and_feishu(Intent::Reload, window, cx);
                             this.set_banner("已退出 ChatGPT 订阅登录，本地引擎已重启", false, cx);
                         } else if let Some(next_label) = remaining_active {
                             this.set_banner(
@@ -9036,7 +9056,7 @@ impl TukaApp {
         cx: &mut Context<Self>,
     ) {
         match action {
-            RelayV2Action::RefreshDevices => self.refresh_settings_and_feishu(window, cx),
+            RelayV2Action::RefreshDevices => self.refresh_settings_and_feishu(Intent::Read, window, cx),
             RelayV2Action::RequestRevokeDevice { id, label } => {
                 if window.has_active_dialog(cx) {
                     return;
@@ -9083,7 +9103,7 @@ impl TukaApp {
                 } else {
                     this.set_banner("撤销失败，请刷新后重试", true, cx);
                 }
-                this.refresh_settings_and_feishu(window, cx);
+                this.refresh_settings_and_feishu(Intent::Reload, window, cx);
             });
         })
         .detach();
@@ -9219,7 +9239,7 @@ impl TukaApp {
                         this.remote_revealed = Some(info);
                         this.remote_relay_qr_image = relay_qr;
                         this.remote_lan_qr_image = lan_qr;
-                        this.refresh_settings_and_feishu(window, cx);
+                        this.refresh_settings_and_feishu(Intent::Reload, window, cx);
                         if rotate {
                             this.set_banner(
                                 "已重置配对 Token，旧设备将立即失效",
@@ -9617,9 +9637,10 @@ impl TukaApp {
                         } else if !default_only || restarted {
                             this.load_models(Intent::Reload, None, cx);
                             this.refresh_opencode_usage(UsageRefresh::Automatic, cx);
-                            this.refresh_settings_and_feishu(window, cx);
+                            this.refresh_settings_and_feishu(Intent::Reload, window, cx);
                             if saved_memory_enabled || restarted {
-                                this.load_management_tabs(Intent::Reload, cx);
+                                this.load_schedules(Intent::Reload, cx);
+                                this.load_memories(Intent::Reload, true, cx);
                             }
                         }
                         if restarted && !this.api.endpoint().managed {
@@ -14798,7 +14819,7 @@ impl TukaApp {
                                             this.sync_run(&sid, cx);
                                             this.cancelling_sessions.remove(&sid);
                                             if was_running && this.current_vm.session_id == sid {
-                                                this.reload_session(sid.clone(), None, cx);
+                                                this.reload_session(sid.clone(), Intent::Reload, None, cx);
                                             }
                                             this.set_banner(format!("回滚失败：{err}"), true, cx);
                                         }
@@ -14807,7 +14828,7 @@ impl TukaApp {
                                             this.sync_run(&sid, cx);
                                             this.cancelling_sessions.remove(&sid);
                                             if was_running && this.current_vm.session_id == sid {
-                                                this.reload_session(sid.clone(), None, cx);
+                                                this.reload_session(sid.clone(), Intent::Reload, None, cx);
                                             }
                                             this.set_banner(format!("回滚失败：{err}"), true, cx);
                                         }
@@ -19580,7 +19601,7 @@ impl TukaApp {
                                     this.settings_inputs
                                         .feishu_pairing_code
                                         .update(cx, |s, cx| s.set_value("", window, cx));
-                                    this.refresh_settings_and_feishu(window, cx);
+                                    this.refresh_settings_and_feishu(Intent::Reload, window, cx);
                                     this.set_banner("飞书账号配对成功！", false, cx);
                                 });
                             }
@@ -19616,7 +19637,7 @@ impl TukaApp {
                                         let _ =
                                             this.update_in(cx, |this, window, cx| match result {
                                                 Ok(Ok(())) => {
-                                                    this.refresh_settings_and_feishu(window, cx);
+                                                    this.refresh_settings_and_feishu(Intent::Reload, window, cx);
                                                     this.set_banner("已解除飞书绑定", false, cx);
                                                 }
                                                 Ok(Err(err)) => this.set_banner(
@@ -21237,11 +21258,11 @@ impl Render for TukaApp {
             if std::mem::take(&mut self.instances.reload) {
                 self.bootstrap_data(window, cx);
                 if !self.current_vm.session_id.is_empty() && !self.session_loading {
-                    self.reload_session(self.current_vm.session_id.clone(), None, cx)
+                    self.reload_session(self.current_vm.session_id.clone(), Intent::Changed, None, cx)
                 }
             } else {
                 self.load_models(Intent::Reload, None, cx);
-                self.refresh_settings_and_feishu(window, cx)
+                self.refresh_settings_and_feishu(Intent::Changed, window, cx)
             }
         }
         begin_render_frame();
@@ -22868,11 +22889,23 @@ mod tests {
     }
 
     #[test]
-    fn redundant_session_load_is_skipped_only_for_same_inflight_target() {
-        assert!(should_skip_redundant_session_load(true, Some("s1"), "s1"));
-        assert!(!should_skip_redundant_session_load(true, Some("s1"), "s2"));
-        assert!(!should_skip_redundant_session_load(false, Some("s1"), "s1"));
-        assert!(!should_skip_redundant_session_load(true, None, "s1"));
+    fn detail_reads_coalesce_only_matching_navigation_and_event_bursts() {
+        let mut reads = Reads::default();
+        let key = ((1, 0), "s1".to_string());
+        let a = reads.detail.begin(key.clone(), Intent::Read).unwrap();
+        assert_eq!(reads.detail.begin(key.clone(), Intent::Read), None);
+        assert_eq!(reads.detail.finish(a), Some(false));
+        let b = reads.detail.begin(key.clone(), Intent::Read).unwrap();
+        for _ in 0..10 {
+            assert_eq!(reads.detail.begin(key.clone(), Intent::Changed), None);
+        }
+        assert_eq!(reads.detail.finish(b), Some(true));
+        let c = reads.detail.begin(key.clone(), Intent::Read).unwrap();
+        let d = reads.detail.begin(((2, 0), "s1".into()), Intent::Read).unwrap();
+        let e = reads.detail.begin(((2, 0), "s2".into()), Intent::Read).unwrap();
+        assert_eq!(reads.detail.finish(c), None);
+        assert_eq!(reads.detail.finish(d), None);
+        assert_eq!(reads.detail.finish(e), Some(false));
     }
 
     #[test]
@@ -23595,14 +23628,6 @@ impl RightSidebarState {
 struct ChatStatusBanner {
     status_text: String,
     show_running_controls: bool,
-}
-
-fn should_skip_redundant_session_load(
-    session_loading: bool,
-    loading_session_id: Option<&str>,
-    target_session_id: &str,
-) -> bool {
-    session_loading && loading_session_id == Some(target_session_id)
 }
 
 fn status_first_line(text: &str) -> &str {

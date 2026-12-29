@@ -396,11 +396,11 @@ impl TukaApp {
                                 this.sync_run(&sid, cx);
                                 if reload {
                                     if side.is_some() {
-                                        this.load_side_chat_detail(&sid, cx);
+                                        this.load_side_chat_detail(&sid, Intent::Changed, cx);
                                         this.load_side_chats(Intent::Changed, cx);
                                         this.send_next_queued_side_chat_message(sid.clone(), cx);
                                     } else {
-                                        this.reload_session(sid.clone(), None, cx);
+                                        this.reload_session(sid.clone(), Intent::Changed, None, cx);
                                         this.refresh_git_status_if_visible(cx);
                                     }
                                 }
@@ -537,18 +537,18 @@ impl TukaApp {
         for key in std::mem::take(&mut self.shared.suspended) {
             if self.api.shared_runs() {
                 if key != sid && self.right_wb.active_side_chat_key().as_ref() != Some(&key) {
-                    self.sync_run(&key, cx);
+                    self.request_run_snapshot(&key, false, Intent::Read, cx);
                 }
             } else if key == sid {
-                self.reload_session(key, None, cx);
+                self.reload_session(key, Intent::Changed, None, cx);
             } else {
-                self.load_side_chat_detail(&key, cx);
+                self.load_side_chat_detail(&key, Intent::Changed, cx);
             }
         }
         self.sync_uncreated(cx);
-        self.sync_run(&sid, cx);
+        self.request_run_snapshot(&sid, false, Intent::Read, cx);
         if let Some(key) = self.right_wb.active_side_chat_key() {
-            self.sync_run(&key, cx);
+            self.request_run_snapshot(&key, false, Intent::Read, cx);
         }
     }
     fn sync_uncreated(&mut self, cx: &mut Context<Self>) {
@@ -637,35 +637,64 @@ impl TukaApp {
         Some(strip.into_any_element())
     }
     pub(super) fn sync_run(&mut self, sid: &str, cx: &mut Context<Self>) {
-        self.request_run_snapshot(sid, false, cx);
+        self.request_run_snapshot(sid, false, Intent::Reload, cx);
     }
 
     pub(super) fn request_run_snapshot(
         &mut self,
         sid: &str,
         replayed: bool,
+        intent: Intent,
         cx: &mut Context<Self>,
     ) {
         if !self.window_visible || sid.is_empty() {
             return;
         }
         let api = self.api.clone();
-        let target = (api.remote_id().to_owned(), api.generation());
+        let target = api.read_generation();
+        let remote_id = api.remote_id().to_owned();
         let sid = sid.to_owned();
-        let sid_for_fallback = sid.clone();
+        let epoch = self.view_epoch;
+        let (slot, owner) = if self.current_vm.session_id == sid {
+            (&mut self.reads.run, None)
+        } else if let Some(tab) = self.right_wb.side_chat_tabs.get_mut(&sid) {
+            (&mut tab.run_read, Some(tab.composer.entity_id()))
+        } else {
+            return;
+        };
+        let Some(ticket) = slot.begin((target, sid.clone(), epoch), intent) else { return };
+        let requested = sid.clone();
         let task = self.rt.spawn(async move {
             api.async_enabled().await;
             // A disabled controller still serves read-only snapshots for cleanup.
             api.run_state(&sid).await.ok()
         });
         cx.spawn(async move |this, cx| {
-            let Ok(Some(snap)) = task.await else {
-                let _ = this.update(cx, |this, cx| {
+            let response = task.await;
+            let _ = this.update(cx, |this, cx| {
+                let slot = if let Some(owner) = owner {
+                    let Some(tab) = this.right_wb.side_chat_tabs.get_mut(&requested) else { return };
+                    if tab.composer.entity_id() != owner { return; }
+                    &mut tab.run_read
+                } else {
+                    &mut this.reads.run
+                };
+                let Some(dirty) = slot.finish(ticket) else { return };
+                if this.api.remote_id() != remote_id || this.api.read_generation() != target
+                    || (owner.is_none() && this.view_epoch != epoch) || !this.window_visible
+                {
+                    return;
+                }
+                if dirty {
+                    this.request_run_snapshot(&requested, false, Intent::Read, cx);
+                }
+                let Ok(Some(snap)) = response else {
+                    if dirty { return; }
                     let stuck: Vec<_> = this
                         .shared
                         .confirmed_edits
                         .iter()
-                        .filter(|id| this.shared.edit_sessions.get(*id) == Some(&sid_for_fallback))
+                        .filter(|id| this.shared.edit_sessions.get(*id) == Some(&requested))
                         .cloned()
                         .collect();
                     if !stuck.is_empty() {
@@ -675,17 +704,10 @@ impl TukaApp {
                         }
                         this.notify_if_visible(cx);
                     }
-                });
-                return;
-            };
-            let _ = this.update(cx, |this, cx| {
-                if this.api.remote_id() != target.0
-                    || this.api.generation() != target.1
-                    || !this.window_visible
-                {
                     return;
-                }
+                };
                 let sid = snap.session_id.clone();
+                if sid != requested { return; }
                 let main = sid == this.current_vm.session_id;
                 let side = this.right_wb.side_chat_tabs.get(&sid);
                 if !main && side.is_none() {
@@ -798,10 +820,10 @@ impl TukaApp {
                         if main {
                             this.run_stream_gen += 1;
                             this.current_vm.running = running;
-                            this.reload_session(sid, None, cx);
+                            this.reload_session(sid, Intent::Changed, None, cx);
                         } else {
                             this.finish_side_stream(&sid);
-                            this.load_side_chat_detail(&sid, cx);
+                            this.load_side_chat_detail(&sid, Intent::Changed, cx);
                         }
                     }
                     RunUpdate::Attach if !first_reader => {
@@ -1107,9 +1129,9 @@ impl TukaApp {
                 } else if action == "retry_previous_model" {
                     this.submitted_model(&sid);
                     if this.current_vm.session_id == sid {
-                        this.reload_session(sid.clone(), None, cx);
+                        this.reload_session(sid.clone(), Intent::Reload, None, cx);
                     } else {
-                        this.load_side_chat_detail(&sid, cx);
+                        this.load_side_chat_detail(&sid, Intent::Reload, cx);
                     }
                 } else if action == "cancel_question" {
                     this.set_stopping(&sid, false, cx);

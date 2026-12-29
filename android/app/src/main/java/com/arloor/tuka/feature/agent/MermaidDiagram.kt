@@ -267,6 +267,8 @@ private class MermaidWebView(
         isVerticalScrollBarEnabled = onViewerLoaded != null
         isHorizontalScrollBarEnabled = onViewerLoaded != null
         overScrollMode = WebView.OVER_SCROLL_IF_CONTENT_SCROLLS
+        // The bundled diagram viewer reads local assets on older WebView versions.
+        @Suppress("DEPRECATION")
         settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = false

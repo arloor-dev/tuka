@@ -76,6 +76,25 @@ class PageReadTest {
     }
 
     @Test
+    fun initialDetailQueuesOneReconciliationAndNavigationCancelsIt() = runTest {
+        val slot = PageRead<ChatReadKey>()
+        val key = ChatReadKey(target, "main", null, 1L)
+        val log = mutableListOf<String>()
+        slot.launch(this, key) { log += "initial"; delay(100) }
+        runCurrent()
+        repeat(8) {
+            slot.launch(this, key, ReadIntent.CHANGED) { log += "reconcile"; delay(100); log += "stale" }
+            slot.launch(this, key) { log += "duplicate" }
+        }
+        advanceTimeBy(101)
+        assertEquals(listOf("initial", "reconcile"), log)
+        slot.launch(this, key, ReadIntent.CHANGED) { log += "stale-tail" }
+        slot.launch(this, key.copy(sessionId = "another", epoch = 2L)) { log += "another" }
+        advanceTimeBy(200)
+        assertEquals(listOf("initial", "reconcile", "another"), log)
+    }
+
+    @Test
     fun sameTargetAfterBootOrMutationCannotJoinPriorSnapshot() = runTest {
         val slot = PageRead<ChatReadKey>()
         val key = ChatReadKey(target, "main", null, 1L)

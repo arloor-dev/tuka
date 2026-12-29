@@ -28,7 +28,7 @@ class TukaApplication : Application(), ImageLoaderFactory {
             .okHttpClient {
                 OkHttpClient.Builder()
                     .addInterceptor(
-                        AgentImageAuthInterceptor(appContainer.tukaTargetStore),
+                        AgentImageAuthInterceptor(appContainer.tukaTargetStore, appContainer.agentRepository),
                     )
                     .build()
             }

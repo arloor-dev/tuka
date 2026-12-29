@@ -224,25 +224,27 @@ impl ApiClient {
         path: &str,
         body: Option<Value>,
     ) -> Result<T> {
-        let method = if body.is_some() {
-            Method::POST
+        let route = format!("/api/chat/{path}");
+        let request = if let Some(data) = body {
+            self.request(Method::POST, &route).await?.json(&data)
+        } else if path.split('?').next().is_some_and(|p| p.ends_with("/run_events")) {
+            // The cursor recovery loop owns its own retry budget.
+            self.request(Method::GET, &route).await?
         } else {
-            Method::GET
+            let (status, bytes) = self.read_body(&route, Some(SESSION_RPC_TIMEOUT), None).await?;
+            if !status.is_success() {
+                let error = serde_json::from_slice(bytes.as_ref()).unwrap_or_default();
+                return Err(RunRpcError { status, error }.into());
+            }
+            return Self::decode_json(status, bytes.as_ref());
         };
-        let mut req = self
-            .request(method, &format!("/api/chat/{path}"))
-            .await?
-            .timeout(SESSION_RPC_TIMEOUT);
-        if let Some(data) = body {
-            req = req.json(&data)
-        }
-        let response = req.send().await?;
+        let response = request.timeout(SESSION_RPC_TIMEOUT).send().await?;
         let status = response.status();
         if !status.is_success() {
             let error = response.json::<ErrorView>().await.unwrap_or_default();
             return Err(RunRpcError { status, error }.into());
         }
-        Self::check_json(response, None).await
+        Self::check_json(response).await
     }
     pub async fn run_state(&self, sid: &str) -> Result<Snapshot> {
         self.runs_rpc(&format!("sessions/{}/run-state", url_encode(sid)), None)

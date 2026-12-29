@@ -81,7 +81,6 @@ import com.arloor.tuka.BuildConfig
 import com.arloor.tuka.core.agent.TukaConnectionState
 import com.arloor.tuka.core.agent.agentModelIcon
 import com.arloor.tuka.core.agent.agentModelLabel
-import com.arloor.tuka.core.agent.agentModelSubtitle
 import com.arloor.tuka.core.agent.agentThinkingLevelLabel
 import com.arloor.tuka.core.agent.displayTukaTargetConnectionSummary
 import com.arloor.tuka.feature.agent.TukaTargetManagerSheet
@@ -118,6 +117,7 @@ import com.arloor.tuka.ui.SyncExpandedBottomSheetOnHeightChange
 import com.arloor.tuka.ui.TextMuted
 import com.arloor.tuka.ui.TextPrimary
 import com.arloor.tuka.ui.TextSubtle
+import com.arloor.tuka.ui.Warning
 import com.arloor.tuka.ui.agentModelIconTint
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -131,6 +131,7 @@ fun SettingsScreen(
     onOpenSkills: () -> Unit = {},
     onOpenSchedules: () -> Unit = {},
     onOpenMemories: () -> Unit = {},
+    onOpenModelSettings: () -> Unit = {},
 ) {
     val uiState by viewModel.uiState.collectState()
     val authState by authManager.state.collectState()
@@ -144,9 +145,6 @@ fun SettingsScreen(
     var downloadTotalBytes by remember { mutableStateOf(0L) }
     var updateActionError by remember { mutableStateOf<String?>(null) }
     var updateActionMessage by remember { mutableStateOf<String?>(null) }
-    var modelPickerOpen by remember { mutableStateOf(false) }
-    var chatModelPickerOpen by remember { mutableStateOf(false) }
-    var thinkingPickerOpen by remember { mutableStateOf(false) }
     var targetManagerOpen by remember { mutableStateOf(false) }
     var homeTabPickerOpen by remember { mutableStateOf(false) }
     var showLogin by remember { mutableStateOf(false) }
@@ -429,19 +427,35 @@ fun SettingsScreen(
                     )
                     SettingsGroupDivider()
                     SettingsRow(
-                        title = "默认模型",
-                        subtitle = "当前 Tuka 实例默认提供商",
-                        modifier = Modifier.testTag("settings.defaultModel"),
-                        enabled = !uiState.modelLoading && !uiState.modelSaving,
+                        title = "模型与密钥",
+                        subtitle = when {
+                            uiState.targetConnectionState in listOf(TukaConnectionState.OFFLINE, TukaConnectionState.AUTH_ERROR) ||
+                                uiState.modelError != null -> "连接异常，点击查看或切换目标"
+                            uiState.modelLoading || uiState.targetConnectionState == TukaConnectionState.CHECKING -> "正在加载…"
+                            uiState.availableModels.isEmpty() -> "尚未配置模型凭据，点击配置"
+                            else -> listOfNotNull(
+                                uiState.defaultChatModel?.id,
+                                uiState.defaultChatModel?.let { agentThinkingLevelLabel(it.thinkingLevel) },
+                                uiState.availableModels.size.takeIf { it > 1 }?.let { "已配置 $it 个连接" },
+                            ).joinToString(" · ")
+                        },
+                        subtitleColor = when {
+                            uiState.targetConnectionState in listOf(TukaConnectionState.OFFLINE, TukaConnectionState.AUTH_ERROR) ||
+                                uiState.modelError != null -> Danger
+                            !uiState.modelLoading && uiState.targetConnectionState == TukaConnectionState.ONLINE &&
+                                uiState.availableModels.isEmpty() -> Warning
+                            else -> TextMuted
+                        },
+                        modifier = Modifier.testTag("settings.modelSettings"),
                         showChevron = true,
-                        onClick = { modelPickerOpen = true },
+                        onClick = onOpenModelSettings,
                         trailing = {
-                            if (uiState.modelLoading || uiState.modelSaving) {
+                            if (uiState.modelLoading || uiState.targetConnectionState == TukaConnectionState.CHECKING) {
                                 LoadingSpinner(
                                     modifier = Modifier.size(16.dp),
                                     strokeWidth = 2.dp,
                                 )
-                            } else {
+                            } else if (uiState.defaultModel.isNotEmpty()) {
                                 Icon(
                                     painter = painterResource(agentModelIcon(uiState.defaultModel)),
                                     contentDescription = null,
@@ -449,57 +463,8 @@ fun SettingsScreen(
                                     modifier = Modifier.size(18.dp),
                                 )
                                 Text(
+                                    modifier = Modifier.widthIn(max = 128.dp),
                                     text = uiState.modelNames[uiState.defaultModel] ?: agentModelLabel(uiState.defaultModel),
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = TextMuted,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        },
-                    )
-                    SettingsGroupDivider()
-                    SettingsRow(
-                        title = "具体模型",
-                        subtitle = "新对话默认使用的具体模型",
-                        modifier = Modifier.testTag("settings.chatModel"),
-                        enabled = !uiState.modelLoading && !uiState.modelSaving,
-                        showChevron = true,
-                        onClick = {
-                            if (uiState.modelCatalog == null && !uiState.catalogLoading) {
-                                viewModel.loadModelCatalog()
-                            }
-                            chatModelPickerOpen = true
-                        },
-                        trailing = {
-                            if (uiState.modelSaving || uiState.catalogLoading) {
-                                LoadingSpinner(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                            } else {
-                                Text(
-                                    text = uiState.selectedChatModelId.ifBlank { "跟随默认" },
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = TextMuted,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.widthIn(max = 172.dp),
-                                )
-                            }
-                        },
-                    )
-                    SettingsGroupDivider()
-                    SettingsRow(
-                        title = "思考强度",
-                        subtitle = "新对话默认思考深度",
-                        modifier = Modifier.testTag("settings.thinkingLevel"),
-                        enabled = !uiState.modelLoading && !uiState.modelSaving,
-                        showChevron = true,
-                        onClick = { thinkingPickerOpen = true },
-                        trailing = {
-                            if (uiState.modelSaving) {
-                                LoadingSpinner(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                            } else {
-                                Text(
-                                    text = agentThinkingLevelLabel(uiState.selectedThinkingLevel),
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = TextMuted,
                                     maxLines = 1,
@@ -575,9 +540,6 @@ fun SettingsScreen(
                             Text("重试")
                         }
                     }
-                }
-                if (!uiState.modelError.isNullOrBlank()) {
-                    NoticeBanner(text = uiState.modelError.orEmpty(), tone = BannerTone.Error)
                 }
                 if (!uiState.feishuError.isNullOrBlank()) {
                     NoticeBanner(text = uiState.feishuError.orEmpty(), tone = BannerTone.Error)
@@ -819,83 +781,6 @@ fun SettingsScreen(
         )
     }
 
-    if (modelPickerOpen) {
-        DefaultModelSheet(
-            selectedModel = uiState.defaultModel,
-            models = uiState.availableModels,
-            modelNames = uiState.modelNames,
-            onSelectModel = viewModel::setDefaultModel,
-            onDismiss = { modelPickerOpen = false },
-        )
-    }
-
-    if (chatModelPickerOpen) {
-        val optionRows = buildList {
-            if (uiState.modelCatalog?.models.isNullOrEmpty() != false) {
-                if (uiState.selectedChatModelId.isNotBlank()) {
-                    add(PickerOption(uiState.selectedChatModelId, uiState.selectedChatModelId))
-                }
-            } else {
-                uiState.modelCatalog?.models?.forEach { option ->
-                    val hasDistinctName = option.name.isNotBlank() && option.name != option.id
-                    val sub = buildList {
-                        if (hasDistinctName) add(option.id)
-                        if (option.defaultThinking.isNotBlank()) {
-                            val inferredSuffix = if (option.inferred) "（推断）" else ""
-                            add("${agentThinkingLevelLabel(option.defaultThinking, option)}$inferredSuffix")
-                        }
-                    }.joinToString(" · ")
-                    add(
-                        PickerOption(
-                            key = option.id,
-                            label = if (hasDistinctName) option.name else option.id,
-                            subtitle = sub,
-                        ),
-                    )
-                }
-            }
-            if (isEmpty()) add(PickerOption("", "跟随默认"))
-        }
-        OptionPickerSheet(
-            title = "选择具体模型",
-            subtitle = "写入当前 Tuka 实例全局配置，已有会话不受影响",
-            options = optionRows,
-            selectedKey = uiState.selectedChatModelId,
-            loading = uiState.catalogLoading,
-            error = uiState.catalogError,
-            testTag = "settings.chatModelSheet",
-            onSelect = { id ->
-                chatModelPickerOpen = false
-                viewModel.setChatModel(id)
-            },
-            onDismiss = { chatModelPickerOpen = false },
-        )
-    }
-
-    if (thinkingPickerOpen) {
-        val selectedOption = uiState.modelCatalog?.models?.firstOrNull { it.id == uiState.selectedChatModelId }
-        val levels = buildList {
-            addAll(
-                selectedOption?.thinkingLevels
-                    ?: uiState.defaultChatModel?.thinkingLevels.orEmpty(),
-            )
-            if (uiState.defaultModel != "deepseek") add("auto")
-            if (isEmpty()) add("high")
-        }.distinct()
-        OptionPickerSheet(
-            title = "选择思考强度",
-            subtitle = "写入当前 Tuka 实例全局配置，仅对新对话及未覆盖会话生效",
-            options = levels.map { level -> PickerOption(level, agentThinkingLevelLabel(level, selectedOption) + if (level != "auto" && selectedOption?.inferred == true) "（推断）" else "") },
-            selectedKey = uiState.selectedThinkingLevel,
-            testTag = "settings.thinkingSheet",
-            onSelect = { level ->
-                thinkingPickerOpen = false
-                viewModel.setThinkingLevel(level)
-            },
-            onDismiss = { thinkingPickerOpen = false },
-        )
-    }
-
     if (feishuSheetOpen) {
         FeishuBindSheet(
             bound = uiState.feishuBound,
@@ -991,6 +876,7 @@ private fun SettingsRow(
     modifier: Modifier = Modifier,
     subtitle: String? = null,
     titleColor: Color = TextPrimary,
+    subtitleColor: Color = TextMuted,
     enabled: Boolean = true,
     showChevron: Boolean = false,
     onClick: (() -> Unit)? = null,
@@ -1021,7 +907,7 @@ private fun SettingsRow(
                 Text(
                     text = subtitle,
                     style = MaterialTheme.typography.bodySmall,
-                    color = TextMuted,
+                    color = subtitleColor,
                 )
             }
         }
@@ -1115,215 +1001,6 @@ private fun HomeTabSheet(
     }
 }
 
-private data class PickerOption(
-    val key: String,
-    val label: String,
-    val subtitle: String = "",
-)
-
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalComposeUiApi::class)
-@Composable
-private fun OptionPickerSheet(
-    title: String,
-    subtitle: String,
-    options: List<PickerOption>,
-    selectedKey: String,
-    loading: Boolean = false,
-    error: String? = null,
-    testTag: String,
-    onSelect: (String) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        containerColor = Card,
-        contentWindowInsets = { WindowInsets.statusBars },
-        modifier = Modifier
-            .semantics { testTagsAsResourceId = true }
-            .testTag(testTag),
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .verticalScroll(rememberScrollState()),
-        ) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.titleMedium,
-                color = TextPrimary,
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.padding(horizontal = SpacingXl),
-            )
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = TextSubtle,
-                modifier = Modifier.padding(horizontal = SpacingXl, vertical = SpacingXs),
-            )
-            Spacer(modifier = Modifier.height(SpacingSm))
-            if (loading) {
-                Row(
-                    modifier = Modifier.padding(horizontal = SpacingXl, vertical = SpacingSm),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(SpacingSm),
-                ) {
-                    LoadingSpinner(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                    Text("加载中…", style = MaterialTheme.typography.bodySmall, color = TextSubtle)
-                }
-            }
-            if (!error.isNullOrBlank() && !loading) {
-                Text(
-                    text = error,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = Danger,
-                    modifier = Modifier.padding(horizontal = SpacingXl, vertical = SpacingXs),
-                )
-            }
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = SpacingMd),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                options.forEach { option ->
-                    val selected = option.key == selectedKey
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(if (selected) PrimaryContainer.copy(alpha = 0.7f) else Color.Transparent)
-                            .clickable { onSelect(option.key) }
-                            .padding(horizontal = SpacingMd, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = option.label,
-                                style = MaterialTheme.typography.bodyLarge,
-                                color = if (selected) Primary else TextPrimary,
-                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            if (option.subtitle.isNotBlank()) {
-                                Text(
-                                    text = option.subtitle,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = TextSubtle,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-                        if (selected) {
-                            Icon(
-                                imageVector = Icons.Default.Check,
-                                contentDescription = null,
-                                tint = Primary,
-                                modifier = Modifier.size(20.dp),
-                            )
-                        }
-                    }
-                }
-            }
-            Spacer(modifier = Modifier.height(SpacingXl))
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalComposeUiApi::class)
-@Composable
-private fun DefaultModelSheet(
-    selectedModel: String,
-    models: List<String>,
-    modelNames: Map<String, String>,
-    onSelectModel: (String) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        containerColor = Card,
-        contentWindowInsets = { WindowInsets.statusBars },
-        modifier = Modifier
-            .semantics { testTagsAsResourceId = true }
-            .testTag("settings.modelSheet"),
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .verticalScroll(rememberScrollState()),
-        ) {
-            Text(
-                text = "选择默认模型",
-                style = MaterialTheme.typography.titleMedium,
-                color = TextPrimary,
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.padding(horizontal = SpacingXl),
-            )
-            Text(
-                text = "写入当前 Tuka 实例全局配置，仅对新对话生效",
-                style = MaterialTheme.typography.bodySmall,
-                color = TextSubtle,
-                modifier = Modifier.padding(horizontal = SpacingXl, vertical = SpacingXs),
-            )
-            Spacer(modifier = Modifier.height(SpacingSm))
-            models.forEach { model ->
-                val selected = model == selectedModel
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = SpacingMd)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(if (selected) PrimaryContainer.copy(alpha = 0.7f) else Color.Transparent)
-                        .clickable {
-                            onDismiss()
-                            onSelectModel(model)
-                        }
-                        .testTag("settings.modelOption.$model")
-                        .padding(horizontal = SpacingMd, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Icon(
-                        painter = painterResource(agentModelIcon(model)),
-                        contentDescription = null,
-                        tint = agentModelIconTint(model),
-                        modifier = Modifier.size(22.dp),
-                    )
-                    Spacer(modifier = Modifier.width(SpacingMd))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = modelNames[model] ?: agentModelLabel(model),
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = if (selected) Primary else TextPrimary,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                        )
-                        val subtitle = agentModelSubtitle(model)
-                        if (subtitle.isNotEmpty()) {
-                            Text(
-                                text = subtitle,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = TextSubtle,
-                            )
-                        }
-                    }
-                    if (selected) {
-                        Icon(
-                            imageVector = Icons.Default.Check,
-                            contentDescription = null,
-                            tint = Primary,
-                            modifier = Modifier.size(20.dp),
-                        )
-                    }
-                }
-            }
-            Spacer(modifier = Modifier.height(SpacingXl))
-        }
-    }
-}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable

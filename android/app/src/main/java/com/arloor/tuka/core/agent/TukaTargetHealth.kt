@@ -24,6 +24,8 @@ data class TukaTargetHealth(
     val latencyMs: Long? = null,
     val checkedAtMs: Long? = null,
     val consecutiveFailures: Int = 0,
+    val directManagerAuth: Boolean = false,
+    val instanceId: String = capabilities?.instanceId.orEmpty(),
 )
 
 fun tukaTargetHealthKey(target: TukaTarget): String =
@@ -105,6 +107,8 @@ class TukaTargetHealthRegistry {
             state = TukaConnectionState.CHECKING,
             message = prev?.message,
             capabilities = prev?.capabilities,
+            directManagerAuth = prev?.directManagerAuth == true,
+            instanceId = prev?.instanceId.orEmpty(),
             latencyMs = prev?.latencyMs,
             checkedAtMs = prev?.checkedAtMs,
             consecutiveFailures = prev?.consecutiveFailures ?: 0,
@@ -118,6 +122,7 @@ class TukaTargetHealthRegistry {
         capabilities: TukaCapabilitiesResponse? = null,
         latencyMs: Long? = null,
         nowMs: Long = System.currentTimeMillis(),
+        directManagerAuth: Boolean? = null,
     ): TukaTargetHealth {
         val key = tukaTargetHealthKey(target)
         val prev = get(target)
@@ -127,6 +132,8 @@ class TukaTargetHealthRegistry {
             state = TukaConnectionState.ONLINE,
             message = null,
             capabilities = capabilities ?: prev?.capabilities,
+            directManagerAuth = directManagerAuth ?: (prev?.directManagerAuth == true),
+            instanceId = capabilities?.instanceId ?: prev?.instanceId.orEmpty(),
             latencyMs = latencyMs ?: prev?.latencyMs,
             checkedAtMs = nowMs,
             consecutiveFailures = 0,
@@ -155,6 +162,7 @@ class TukaTargetHealthRegistry {
             state = state,
             message = message,
             capabilities = null,
+            instanceId = prev?.instanceId.orEmpty(),
             latencyMs = latencyMs,
             checkedAtMs = nowMs,
             consecutiveFailures = failures,
@@ -162,4 +170,14 @@ class TukaTargetHealthRegistry {
         _healthByTargetId.update { it + (target.id to next) }
         return next
     }
+}
+
+internal fun TukaTarget.authorization(manager: Boolean): String {
+    val scheme = if (manager && !isRelayV2) "Tuka-Instance" else "Bearer"
+    val token = resolveBearerToken() ?: throw ApiException("尚未配置有效的 Tuka 连接凭据")
+    return "$scheme $token"
+}
+
+internal fun okhttp3.Request.Builder.expectInstance(health: TukaTargetHealth?) = apply {
+    health?.instanceId?.takeIf { it.isNotBlank() }?.let { header("Tuka-Expected-Instance", it) }
 }
