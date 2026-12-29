@@ -359,6 +359,8 @@ pub struct SessionDetailResponse {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunEventsResponse {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub event_id: String,
     #[serde(default)]
     pub has_more: bool,
     #[serde(default)]
@@ -460,6 +462,11 @@ pub struct UsageView {
 impl UsageView {
     pub fn has_tokens(&self) -> bool {
         self.total_tokens > 0
+            || self.input_tokens > 0
+            || self.output_tokens > 0
+            || self.thinking_tokens > 0
+            || self.cached_tokens > 0
+            || self.cache_write_tokens > 0
             || self.estimated_input_tokens > 0
             || self.provider_window_tokens > 0
             || !self.cache_anomalies.is_empty()

@@ -217,6 +217,18 @@ impl Flight {
     pub fn item_id(&self) -> &str {
         &self.item.id
     }
+    // A reviewed turn can resume without the original FIFO payload. Recover
+    // just the receipt identity, never the input or its execution authority.
+    fn submission_id(&self, tx: &Transaction<'_>, scope: &Scope) -> Result<String> {
+        if self.kind != "resume" || !self.item.id.is_empty() {
+            return Ok(self.item.id.clone());
+        }
+        Ok(tx.query_row(
+            "SELECT item FROM operations WHERE app=? AND user=? AND agent=? AND session=? AND run=? AND state='accepted'",
+            params![scope.app, scope.user, scope.agent, scope.session, self.run.0],
+            |row| row.get(0),
+        ).optional().map_err(database)?.unwrap_or_default())
+    }
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Wait {
@@ -231,6 +243,8 @@ pub struct EarlyQuestion {
     pub call: tuka_runtime::message::Call,
     pub created: u64,
     pub answer: Option<tuka_runtime::message::Output>,
+    #[serde(default)]
+    pub closed: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -249,6 +263,12 @@ pub struct Lane {
     pub early: Option<EarlyQuestion>,
     priority: String,
     last_error: Option<(RunId, String)>,
+    // Only the sanitized error returned to clients. The live tape is evictable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_error_detail: Option<Value>,
+    // The outcome belongs to the attempt, even when there is no FIFO to pause.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    last_cancelled: bool,
 }
 
 impl Lane {
@@ -267,10 +287,31 @@ impl Lane {
             early: None,
             priority: String::new(),
             last_error: None,
+            last_error_detail: None,
+            last_cancelled: false,
         }
     }
     pub fn question(&self) -> Option<&str> {
         self.waiting.as_ref().map(|w| w.target.as_str())
+    }
+    pub fn stopping_question(&self) -> Option<&str> {
+        self.waiting
+            .as_ref()
+            .filter(|w| w.flight.phase == "stopping")
+            .map(|w| w.target.as_str())
+    }
+    /// A visible question can precede the durable tool barrier. It ceases
+    /// to be actionable as soon as the answer or a targeted stop wins.
+    pub fn pending_question(&self) -> Option<&str> {
+        if self.stopping_question().is_some()
+            || self.active.as_ref().is_some_and(|a| a.phase == "stopping")
+        {
+            return None;
+        }
+        match &self.early {
+            Some(q) => q.answer.is_none().then_some(q.request.as_str()),
+            None => self.question(),
+        }
     }
     pub fn dispatchable(&self) -> bool {
         self.eligible().is_some()
@@ -286,6 +327,19 @@ impl Lane {
     pub fn running(&self) -> bool {
         self.active.is_some()
     }
+    pub fn last_cancelled(&self) -> bool {
+        self.last_cancelled
+    }
+    pub fn last_error_code(&self) -> Option<&str> {
+        self.last_error.as_ref().map(|(_, code)| code.as_str())
+    }
+    pub fn last_run_error(&self) -> Option<Value> {
+        let (run, code) = self.last_error.as_ref()?;
+        let mut error = self.last_error_detail.clone().unwrap_or_else(|| json!({}));
+        error["runId"] = json!(run);
+        error["code"] = json!(code);
+        Some(error)
+    }
     pub fn conversion_text(&self, id: &str) -> Result<&str> {
         self.queue
             .iter()
@@ -296,11 +350,54 @@ impl Lane {
     pub fn pending(&self) -> usize {
         self.queue.len()
     }
+    fn settle_stop_receipts(
+        &self,
+        tx: &Transaction<'_>,
+        scope: &Scope,
+        run: &RunId,
+        outcome: &str,
+    ) -> Result<()> {
+        // A live stop and a parked-question cancellation reserve different
+        // states. A worker can also stop with effects still to be reviewed.
+        tx.execute(
+            "UPDATE operations SET state=?,revision=?
+             WHERE app=? AND user=? AND agent=? AND session=? AND run=? AND state IN ('stopping','cancelling')",
+            params![outcome, self.revision + 1, scope.app, scope.user, scope.agent, scope.session, run.0],
+        ).map_err(database)?;
+        tx.execute(
+            "UPDATE tuka_run_operations SET result=?
+             WHERE app=? AND user=? AND sid=? AND namespace='client' AND run=? AND result IN ('stopping','cancelling')",
+            params![outcome, scope.app, scope.user, scope.session, run.0],
+        ).map_err(database)?;
+        Ok(())
+    }
+    fn mark_cancelled(&mut self, tx: &Transaction<'_>, scope: &Scope, run: &RunId) -> Result<()> {
+        self.settle_stop_receipts(tx, scope, run, "cancelled")?;
+        self.last_cancelled = true;
+        self.last_error = None;
+        self.pause = if self.queue.is_empty() {
+            String::new()
+        } else {
+            "stopped".into()
+        };
+        Ok(())
+    }
+    fn remove_item(&mut self, index: usize) -> Item {
+        let item = self.queue.remove(index);
+        if self.priority == item.id {
+            self.priority.clear();
+        }
+        if self.queue.is_empty() && self.gate != "needs_review" {
+            self.pause.clear();
+        }
+        item
+    }
     pub fn snapshot(&self, q: &Queue, boot: &str, instance: &str, can_steer: bool) -> Value {
         let enabled = q.shared_runs;
         let can_steer = can_steer
             && enabled
             && self.question().is_none()
+            && self.early.is_none()
             && self.active.as_ref().is_some_and(|a| a.permits_steering(q));
         let mut allowed = if enabled { vec!["enqueue"] } else { vec![] };
         if enabled && let Some(head) = self.queue.first() {
@@ -316,6 +413,9 @@ impl Lane {
             if enabled && stop{allowed.push("stop")}
             if steer{allowed.push("steer")}
             let mut v=json!({"runId":a.run,"historyEpoch":self.epoch,"kind":a.kind,"phase":a.phase,"canStop":stop,"canSteer":steer});
+            // A snapshot may reach the sender before input_committed. Only
+            // the matching submission should claim this turn's user event.
+            if !a.item.id.is_empty() && a.item.origin.is_empty(){v["itemId"]=json!(a.item.id);}
             if let Some(event)=&a.event{v["committedEventId"]=json!(event);}
             v
         });
@@ -353,7 +453,7 @@ impl Lane {
         }).collect();
         let mut view = json!({"sessionId":self.session,"historyEpoch":self.epoch,"revision":self.revision,
             "gate":self.gate,"active":active,"queue":queue,"bootId":boot,"instanceId":instance,"allowedActions":allowed});
-        if let Some(q) = self.question() {
+        if let Some(q) = self.pending_question() {
             view["questionId"] = json!(q);
         }
         if !self.pause.is_empty() {
@@ -362,8 +462,8 @@ impl Lane {
         if self.last_finish > 0 {
             view["lastFinishAt"] = json!(self.last_finish);
         }
-        if let Some((run, code)) = &self.last_error {
-            view["lastRunError"] = json!({"runId":run,"code":code});
+        if let Some(error) = self.last_run_error() {
+            view["lastRunError"] = error;
         }
         view
     }
@@ -395,6 +495,12 @@ impl Lane {
                 changed = true;
             }
         }
+        if changed {
+            self.priority.clear();
+            if self.pause.is_empty() {
+                self.pause = "edit_expired".into();
+            }
+        }
         changed
     }
 }
@@ -417,6 +523,13 @@ fn load(conn: &Connection, id: i64) -> Result<Option<Lane>> {
     .transpose()
 }
 fn save(tx: &Transaction<'_>, id: i64, lane: &mut Lane) -> Result<()> {
+    if lane.running() {
+        lane.last_error = None;
+        lane.last_cancelled = false;
+    }
+    if lane.last_error.is_none() {
+        lane.last_error_detail = None;
+    }
     lane.revision += 1;
     let body = serde_json::to_vec(lane).map_err(|_| Error::Storage)?;
     let rows=tx.execute("INSERT INTO lanes(scope,state,revision,pending,updated_ms) VALUES(?,?,?,?,?)
@@ -426,6 +539,17 @@ fn save(tx: &Transaction<'_>, id: i64, lane: &mut Lane) -> Result<()> {
         return Err(Error::Conflict);
     }
     catalog::save_lane(tx, id, lane)
+}
+
+// Keep the native submission receipt after the item leaves the FIFO. The
+// last error displayed on a session can be cleared by a later attempt.
+fn finish_item(tx: &Transaction<'_>, scope: &Scope, item: &str, state: &str) -> Result<()> {
+    // Review can open another question on this same submission.
+    if !item.is_empty() && state != "needs_review" {
+        tx.execute("UPDATE operations SET state=? WHERE app=? AND user=? AND agent=? AND session=? AND item=? AND state='accepted'",
+            params![state, scope.app, scope.user, scope.agent, scope.session, item]).map_err(database)?;
+    }
+    Ok(())
 }
 
 pub(super) fn committed(tx: &Transaction<'_>, id: i64, entry: &Entry) -> Result<()> {
@@ -515,10 +639,12 @@ pub(super) fn committed(tx: &Transaction<'_>, id: i64, entry: &Entry) -> Result<
         {
             return Err(Error::Conflict);
         }
-        lane.waiting = None;
+        let wait = lane.waiting.take().ok_or(Error::Conflict)?;
+        let s = &entry.scope;
+        finish_item(tx, s, &wait.flight.submission_id(tx, s)?, "cancelled")?;
         lane.early = None;
         lane.gate = "ready".into();
-        lane.pause = "stopped".into();
+        lane.mark_cancelled(tx, s, &entry.run)?;
         lane.last_finish = now_ms().max(lane.last_finish + 1);
         return save(tx, id, &mut lane);
     }
@@ -651,14 +777,14 @@ impl Queue {
                 )
                 .map_err(database);
         }
-        db.query_row("SELECT EXISTS(SELECT 1 FROM scopes s WHERE app=? AND user=? AND agent=? AND session=? AND (revision>0 OR EXISTS(SELECT 1 FROM side_chats WHERE scope=s.id)))",params![self.app,self.user,self.agent,sid],|r|r.get(0)).map_err(database)
+        db.query_row("SELECT EXISTS(SELECT 1 FROM scopes WHERE app=? AND user=? AND agent=? AND session=? AND (revision>0 OR updated_ms>0))",params![self.app,self.user,self.agent,sid],|r|r.get(0)).map_err(database)
     }
     /// Only report the paused head of an uncreated session. The recovery
     /// picker never receives attachment references, queued tails or channel bodies.
     pub fn uncreated(&self) -> Result<Vec<Lane>> {
         let db = self.store.conn.lock().map_err(|_| Error::Storage)?;
         let mut stmt=db.prepare("SELECT s.id FROM lanes l JOIN scopes s ON s.id=l.scope
-            WHERE s.app=? AND s.user=? AND s.agent=? AND l.pending>0 AND s.revision=0
+            WHERE s.app=? AND s.user=? AND s.agent=? AND l.pending>0 AND s.revision=0 AND s.updated_ms=0
             AND NOT EXISTS(SELECT 1 FROM side_chats WHERE scope=s.id) ORDER BY l.updated_ms,s.session").map_err(database)?;
         let mut out = vec![];
         for id in stmt
@@ -749,7 +875,7 @@ impl Queue {
                 return Ok(None)
             };
             if !self.shared_runs && lane.queue[index].origin.is_empty(){return Ok(None)}
-            let mut item=lane.queue.remove(index);
+            let mut item=lane.remove_item(index);
             if item.inherited_mcp{item.mcp_authority=self.mcp_authority;item.inherited_mcp=false;}
             item.version+=1;item.state="claimed".into();
             let flight=Flight{run:RunId(new_id()),kind:if item.origin.is_empty(){"message".into()}else{item.origin.clone()},phase:"claimed".into(),event:None,item};
@@ -784,7 +910,8 @@ impl Queue {
     ) -> Result<bool> {
         self.update(sid, |lane| {
             let q = lane.early.as_mut().ok_or(Error::Conflict)?;
-            if q.request != target
+            if q.closed
+                || q.request != target
                 || q.call.id != output.id
                 || q.call.name != output.name
                 || !lane
@@ -806,7 +933,7 @@ impl Queue {
         pending: &tuka_runtime::Pending,
     ) -> Result<Option<tuka_runtime::message::Output>> {
         self.update(sid, |lane| {
-            let Some(q) = &lane.early else {
+            let Some(q) = &mut lane.early else {
                 return Ok(None);
             };
             if q.request != pending.cursor.target.0
@@ -815,11 +942,10 @@ impl Queue {
             {
                 return Err(Error::Conflict);
             }
-            if q.answer.is_some() {
-                return Ok(q.answer.clone());
-            }
-            lane.early = None;
-            Ok(None)
+            // Keep the visible request and its stop target until finish_run
+            // installs the parked question. New answers wait on the worker.
+            q.closed = true;
+            Ok(q.answer.clone())
         })
     }
 
@@ -842,7 +968,10 @@ impl Queue {
                     return Err(Error::Denied);
                 }
             }
-            if lane.gate != "waiting_for_user" || lane.question() != Some(target) || lane.running()
+            if lane.gate != "waiting_for_user"
+                || lane.question() != Some(target)
+                || lane.running()
+                || lane.stopping_question().is_some()
             {
                 return Err(Error::Conflict);
             }
@@ -855,7 +984,7 @@ impl Queue {
         })
     }
     pub fn finish(&self, session: &Session, run: &RunId, stop: &Stop) -> Result<()> {
-        self.finish_run(session, run, stop, false, "").map(|_| ())
+        self.finish_run(session, run, stop, false, None).map(|_| ())
     }
     pub fn finish_run(
         &self,
@@ -863,7 +992,7 @@ impl Queue {
         run: &RunId,
         stop: &Stop,
         lease_expired: bool,
-        previous_model: &str,
+        error_detail: Option<&Value>,
     ) -> Result<Option<Value>> {
         if session.scope() != &self.scope(&session.scope().session) {
             return Err(Error::Denied);
@@ -876,8 +1005,10 @@ impl Queue {
                 .filter(|a| &a.run == run)
                 .ok_or(Error::Conflict)?;
             let scheduled = active.source() == "schedule";
+            let item_id = active.submission_id(tx, session.scope())?;
             lane.last_finish = now_ms().max(lane.last_finish + 1);
             lane.last_error = None;
+            lane.last_error_detail = None;
             match recovery {
                 Recovery::Waiting(p) if &p.cursor.run == run => {
                     lane.gate = "waiting_for_user".into();
@@ -887,16 +1018,18 @@ impl Queue {
                     });
                 }
                 Recovery::Review(_) => {
+                    if active.phase == "stopping" {
+                        lane.settle_stop_receipts(tx, session.scope(), run, "needs_review")?;
+                    }
                     lane.gate = "needs_review".into();
                     lane.pause = "needs_review".into();
                     lane.last_error = Some((run.clone(), "interrupted".into()));
                 }
                 _ if active.phase == "stopping" || *stop == Stop::Failed(Error::Cancelled) => {
-                    lane.pause = "stopped".into();
+                    lane.mark_cancelled(tx, session.scope(), run)?;
                 }
                 _ if matches!(stop, Stop::Complete) && active.event.is_some() => (),
                 _ => {
-                    lane.pause = "error".into();
                     let code = match stop {
                         Stop::Failed(Error::Unresolved)
                             if active.channel().is_some() || scheduled =>
@@ -911,14 +1044,39 @@ impl Queue {
                         _ => "run_failed",
                     };
                     lane.last_error = Some((run.clone(), code.into()));
+                    // The admission/transport layer can supply a more precise code
+                    // (e.g. an expired lease instead of a provider permission error).
+                    lane.last_error_detail = error_detail.filter(|v| v["code"] == code).cloned();
                     if !scheduled && active.event.is_none() && !active.item.id.is_empty() {
                         active.item.state = "blocked".into();
                         active.item.version += 1;
                         active.item.error = code.into();
-                        active.item.previous_model = previous_model.into();
+                        active.item.previous_model = lane
+                            .last_error_detail
+                            .as_ref()
+                            .and_then(|v| v["previousModel"].as_str())
+                            .unwrap_or_default()
+                            .into();
                         lane.requeue(active.item);
                     }
+                    lane.pause = if lane.queue.is_empty() {
+                        String::new()
+                    } else {
+                        "error".into()
+                    };
                 }
+            }
+            if lane.waiting.is_none() && !lane.queue.iter().any(|i| i.id == item_id) {
+                let state = if lane.last_cancelled {
+                    "cancelled"
+                } else if lane.gate == "needs_review" {
+                    "needs_review"
+                } else if lane.last_error.is_some() {
+                    "error"
+                } else {
+                    "completed"
+                };
+                finish_item(tx, session.scope(), &item_id, state)?;
             }
             if !lane.early.as_ref().is_some_and(|q| {
                 q.answer.is_some()
@@ -978,7 +1136,7 @@ impl Queue {
                         item.version += 1;
                     }
                 }
-                if lane.pause.is_empty() {
+                if lane.pause.is_empty() && lane.pending() > 0 {
                     lane.pause = "restart".into();
                 }
                 lane.priority.clear();
@@ -988,31 +1146,44 @@ impl Queue {
                 if a.item.id.is_empty() && a.event.is_none() {
                     // Manual and immediate legacy attempts have no FIFO item to replay.
                     lane.last_finish = now_ms().max(lane.last_finish + 1);
-                    lane.last_error = Some((a.run, "interrupted".into()));
-                    if lane.pending() == 0 && lane.pause == "restart" {
-                        lane.pause.clear()
+                    if a.phase == "stopping" {
+                        lane.mark_cancelled(tx, &scope, &a.run)?;
+                    } else {
+                        lane.last_error = Some((a.run, "interrupted".into()));
                     }
                     return Ok(());
                 }
                 let schedule = a.source() == "schedule";
+                let item_id = a.submission_id(tx, &scope)?;
                 // CardKit creates the first visible card before generation.
                 // Losing the process at this point does not make a rerun safe.
                 let unknown:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM tuka_run_deliveries WHERE app=? AND user=? AND run=? AND state='delivery_unknown')",params![self.app,self.user,a.run.0],|r|r.get(0)).map_err(database)?;
                 if a.event.is_none() {
                     if unknown{
+                        if a.phase == "stopping" {
+                            lane.settle_stop_receipts(tx, &scope, &a.run, "error")?;
+                        }
                         if schedule{schedules::settle(tx,&self.user,&lane.session,"error","delivery_unknown")?;}
                         lane.last_finish=now_ms().max(lane.last_finish+1);
                         lane.last_error=Some((a.run,"delivery_unknown".into()));
-                        if lane.pending()==0&&lane.pause=="restart"{lane.pause.clear()}
+                        finish_item(tx, &scope, &item_id, "error")?;
+                        if lane.pending()==0{lane.pause.clear()}
                         return Ok(());
                     }
-                    if schedule && a.phase == "stopping" {
-                        schedules::settle(tx, &self.user, &lane.session, "skipped", "")?;
-                    }
-                    if a.phase != "stopping" {
+                    if a.phase == "stopping" {
+                        if schedule {
+                            schedules::settle(tx, &self.user, &lane.session, "skipped", "")?;
+                        }
+                        lane.last_finish = now_ms().max(lane.last_finish + 1);
+                        lane.mark_cancelled(tx, &scope, &a.run)?;
+                        finish_item(tx, &scope, &item_id, "cancelled")?;
+                    } else {
                         a.item.state = "queued".into();
                         a.item.version += 1;
                         lane.requeue(a.item);
+                        if lane.pause.is_empty() {
+                            lane.pause = "restart".into();
+                        }
                     }
                     return Ok(());
                 }
@@ -1030,16 +1201,25 @@ impl Queue {
                             target: p.cursor.target.0.clone(),
                         });
                     }
+                    Recovery::Ready | Recovery::Generate(_) | Recovery::Complete
+                        if a.phase == "stopping" && !unknown => {
+                        lane.mark_cancelled(tx, &scope, &a.run)?;
+                        finish_item(tx, &scope, &item_id, "cancelled")?;
+                        if schedule {
+                            schedules::settle(tx,&self.user,&lane.session,"skipped","")?;
+                        }
+                    }
                     Recovery::Complete if session.last().is_some_and(|e| e.run == a.run) => {
                         if unknown{
+                            if a.phase == "stopping" {
+                                lane.settle_stop_receipts(tx, &scope, &a.run, "error")?;
+                            }
                             lane.last_error=Some((a.run,"delivery_unknown".into()));
                             if schedule{schedules::settle(tx,&self.user,&lane.session,"error","delivery_unknown")?;}
                         }else if schedule {
                             schedules::settle(tx, &self.user, &lane.session, "success", "")?;
                         }
-                        if lane.pending() == 0 && lane.pause == "restart" {
-                            lane.pause.clear()
-                        }
+                        finish_item(tx, &scope, &item_id, if unknown { "error" } else { "completed" })?;
                     }
                     recovery => {
                         if schedule {
@@ -1051,11 +1231,18 @@ impl Queue {
                                 "interrupted",
                             )?;
                         }
-                        lane.last_error = Some((a.run, "interrupted".into()));
-                        if matches!(recovery, Recovery::Review(_)) {
+                        let state = if matches!(recovery, Recovery::Review(_)) {
                             lane.gate = "needs_review".into();
                             lane.pause = "needs_review".into();
+                            "needs_review"
+                        } else {
+                            "error"
+                        };
+                        if a.phase == "stopping" {
+                            lane.settle_stop_receipts(tx, &scope, &a.run, state)?;
                         }
+                        lane.last_error = Some((a.run, "interrupted".into()));
+                        finish_item(tx, &scope, &item_id, state)?;
                     }
                 }
                 Ok(())
@@ -1073,4 +1260,35 @@ impl Lane {
 }
 pub(crate) fn question_route(tx: &Transaction<'_>, id: i64) -> Result<Option<channels::Route>> {
     Ok(load(tx, id)?.and_then(|lane| lane.active.and_then(|a| a.item.channel)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expiry_requires_an_explicit_resume_and_invalidates_priority() {
+        let mut lane = Lane::empty("sid".into());
+        lane.queue.push(Item {
+            id: "draft".into(),
+            state: "editing".into(),
+            editor: "editor".into(),
+            expires: now_ms() - 1,
+            version: 2,
+            ..Item::default()
+        });
+        lane.queue.push(Item {
+            id: "later".into(),
+            state: "queued".into(),
+            ..Item::default()
+        });
+        lane.priority = "later".into();
+        assert!(lane.expire());
+        assert!(!lane.dispatchable());
+        assert_eq!(lane.pause, "edit_expired");
+        assert!(lane.priority.is_empty());
+        assert_eq!(lane.queue[0].version, 3);
+        assert_eq!(lane.queue[0].state, "queued");
+        assert!(!lane.expire());
+    }
 }

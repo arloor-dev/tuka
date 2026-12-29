@@ -1,6 +1,5 @@
 """Run isolated desktop tests over SSH, or explicitly on the Mac mini itself."""
 import argparse
-import contextlib
 from desktop_tests.session_runs import tunnel
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -108,7 +107,8 @@ def local_mac(platform, archive, out, run_id, cancel):
     with (dest / 'transport.log').open('wb') as log:
         subprocess.run(['tar', '-xzf', archive], cwd=folder, check=True, env=env)
         shutil.copyfile(out / 'config.json', folder / 'config.json')
-        with subprocess.Popen(shlex.split(WORKERS[platform]), cwd=folder, env=env,
+        cases = json.loads((out / 'config.json').read_text())['matrix'][platform]
+        with tunnel(None, folder, SSH, cases), subprocess.Popen(shlex.split(WORKERS[platform]), cwd=folder, env=env,
                               start_new_session=True, stdin=subprocess.DEVNULL,
                               stdout=log, stderr=subprocess.STDOUT) as proc:
             while proc.poll() is None:
@@ -149,7 +149,7 @@ def remote(platform, archive, out, run_id, cancel):
             # Keep the control channel alive on Ctrl-C until the remote task's finally
             # has unregistered it. Do not send an interrupt to unrelated desktop apps.
             cases = json.loads((out / 'config.json').read_text())['matrix'][platform]
-            with (tunnel(host, folder, SSH) if 'session-runs' in cases else contextlib.nullcontext([])) as forwarding:
+            with tunnel(host, folder, SSH, cases) as forwarding:
                 cmd = ['ssh', *SSH, *forwarding, host, f'cd {folder} && tar -xzf input.tgz && {launch}']
                 with subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True) as result:
                     deadline = time.monotonic() + 6*3600

@@ -410,6 +410,9 @@ impl Queue {
                 !matches!(i.state.as_str(), "queued" | "blocked" | "needs_review")
                     || !i.channel.as_ref().is_some_and(|r| r.matches(route))
             });
+            if removed > 0 && lane.queue.is_empty() && lane.gate != "needs_review" {
+                lane.pause.clear();
+            }
             Ok(removed)
         })
     }

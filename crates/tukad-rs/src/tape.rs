@@ -19,6 +19,8 @@ const LIMIT: usize = 8 << 20;
 struct Buffer {
     run: String,
     title: Option<String>,
+    announced_question: String,
+    resolved_question: String,
     model_id: String,
     multiple_tools: bool,
     early: Vec<Value>,
@@ -34,7 +36,7 @@ struct Buffer {
 }
 impl Buffer {
     fn begin_compaction(&mut self, trigger: &str, count: usize, measured: Option<u64>) {
-        let id = format!("compaction:{trigger}:{}:{}", self.run, self.revision + 1);
+        let id = view::compaction_id(trigger, &self.run, self.revision + 1);
         let mut result = json!({"trigger":trigger,"eventCount":count});
         if let Some(n) = measured {
             result["budgetBefore"] = json!(n)
@@ -51,17 +53,13 @@ impl Buffer {
             }
             return;
         };
-        event["partial"] = json!(false);
         if let Some(v) = final_record {
-            event["id"] = v["id"].clone();
-            event["timestamp"] = v["timestamp"].clone();
-            event["parts"][0]["status"] = json!("completed");
-            event["parts"][0]["text"] = v["parts"][0]["text"].clone();
-            event["parts"][0]["result"]["usage"] = v["parts"][0]["result"]["usage"].clone();
+            event = v;
         } else {
             event["parts"][0]["status"] = json!("failed");
             event["timestamp"] = json!(view::stamp(tuka_store::queue::now_ms()));
         }
+        event["partial"] = json!(false);
         self.push(event);
     }
     fn push(&mut self, v: Value) {
@@ -127,6 +125,39 @@ impl Tape {
     pub fn title(&self, run: &str) -> Option<String> {
         self.inner.lock().ok()?.find(run)?.title.clone()
     }
+    // A parallel ask can be visible before Results commit. The later
+    // waiting_for_user transition must not trigger another desktop alert.
+    pub fn first_question_notice(&self, id: &str) -> bool {
+        let Ok(mut w) = self.inner.lock() else {
+            return false;
+        };
+        if w.current.announced_question == id {
+            return false;
+        }
+        w.current.announced_question = id.to_owned();
+        true
+    }
+    pub fn first_answer_notice(&self, id: &str) -> bool {
+        let Ok(mut w) = self.inner.lock() else {
+            return false;
+        };
+        if w.current.resolved_question == id {
+            return false;
+        }
+        w.current.resolved_question = id.to_owned();
+        true
+    }
+    /// An interrupted sibling invalidates the early request. If owner review
+    /// makes it answerable later, the settlement entry supplies a new ID.
+    pub fn take_interrupted_question(&self) -> Option<String> {
+        let mut w = self.inner.lock().ok()?;
+        let b = &mut w.current;
+        if b.announced_question.is_empty() || b.announced_question == b.resolved_question {
+            return None;
+        }
+        b.resolved_question.clone_from(&b.announced_question);
+        Some(b.announced_question.clone())
+    }
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.updates.subscribe()
     }
@@ -150,6 +181,25 @@ impl Tape {
         } else {
             vec![]
         })
+    }
+    /// Cancellation may arrive after the original stream parked. A replay
+    /// must see the resolution and the new terminal state for that same run.
+    pub fn question_cancelled(&self, entry: &tuka_runtime::Entry) {
+        if let Ok(mut w) = self.inner.lock()
+            && w.current.run == entry.run.0
+        {
+            let b = &mut w.current;
+            if let Some(event) = view::event(entry) {
+                b.push(event);
+            }
+            b.revision = entry.revision;
+            b.outcome = "cancelled".into();
+            b.early.clear();
+            b.error = None;
+            b.code.clear();
+            drop(w);
+            self.changed();
+        }
     }
     pub fn begin(&self, id: &RunId, committed: Option<String>) -> Result<()> {
         let mut w = self.inner.lock().map_err(|_| Error::Storage)?;
@@ -190,27 +240,43 @@ impl Tape {
         self.changed();
         Ok(())
     }
-    pub fn finish(&self, lane: &Lane, stop: &Stop, switch_error: Option<Value>) -> &'static str {
+    pub fn finish(&self, lane: &Lane, stop: &Stop, error: Option<Value>) -> &'static str {
         let (outcome, code) = match stop {
             _ if lane.gate == "needs_review" => ("needs_review", "interrupted"),
             _ if lane.gate == "waiting_for_user" => ("waiting_for_user", ""),
             Stop::Complete => ("completed", ""),
             // Cancellation is a terminal status, not a retryable run error.
             Stop::Failed(Error::Cancelled) => ("cancelled", ""),
-            Stop::Failed(e) => ("error", e.run_code()),
+            Stop::Failed(e) => (
+                "error",
+                lane.last_error_code().unwrap_or_else(|| e.run_code()),
+            ),
             Stop::Waiting => ("waiting_for_user", ""),
         };
         if let Ok(mut w) = self.inner.lock() {
             let b = &mut w.current;
             b.end_compaction(None);
+            // A failed/cancelled stream has no committed Model event to
+            // replace the preview. Retract only that response, also on replay.
+            if let Some((_, last)) = b.events.back()
+                && last["partial"] == true
+                && last["reset"] != true
+            {
+                b.push(json!({"id":last["id"],"responseId":last["responseId"],
+                    "author":last["author"],"invocationId":b.run,"timestamp":view::stamp(tuka_store::queue::now_ms()),
+                    "partial":true,"reset":true,"parts":[]}));
+            }
             b.early.clear();
             b.outcome = outcome.into();
             b.code = code.into();
-            b.error = match stop {
-                Stop::Failed(Error::ModelSwitch(_)) if switch_error.is_some() => switch_error,
-                Stop::Failed(e) if !code.is_empty() => Some(view::run_error(code, Some(*e))),
-                _ => None,
-            };
+            b.error = (!code.is_empty()).then(|| {
+                error.filter(|v| v["code"] == code).unwrap_or_else(|| {
+                    view::run_error(
+                        code,
+                        (outcome == "needs_review").then_some(Error::Unresolved),
+                    )
+                })
+            });
         }
         self.changed();
         outcome
@@ -348,5 +414,25 @@ impl Hook for Tape {
         }
         drop(window);
         self.changed()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interrupted_batch_retracts_only_an_outstanding_question_once() {
+        let tape = Tape::default();
+        tape.begin(&RunId("first".into()), None).unwrap();
+        assert!(tape.first_question_notice("answered"));
+        assert!(tape.first_answer_notice("answered"));
+        assert_eq!(tape.take_interrupted_question(), None);
+        assert!(tape.first_question_notice("pending"));
+        assert_eq!(tape.take_interrupted_question().as_deref(), Some("pending"));
+        assert_eq!(tape.take_interrupted_question(), None);
+        assert!(tape.first_question_notice("after-review"));
+        tape.begin(&RunId("second".into()), None).unwrap();
+        assert_eq!(tape.take_interrupted_question(), None);
     }
 }

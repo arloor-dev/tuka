@@ -36,6 +36,61 @@ pub(super) struct Observer {
     pub boot: String,
     pub queue: Queue,
 }
+pub(super) fn publish_question(
+    queue: &Queue,
+    events: &broadcast::Sender<Arc<Notice>>,
+    tape: &tape::Tape,
+    question: Value,
+) {
+    let (Some(sid), Some(id)) = (
+        question["sessionId"].as_str(),
+        question["requestId"].as_str(),
+    ) else {
+        return;
+    };
+    if !tape.first_question_notice(id) {
+        return;
+    }
+    // Keep the flat fields for existing consumers. Both native clients and
+    // the tray watcher deserialize the full pending card from payload.question.
+    let mut value = question.clone();
+    if let Ok(title) = queue.title(sid)
+        && !title.trim().is_empty()
+    {
+        value["sessionTitle"] = json!(title);
+    }
+    if let Ok(Some(fork)) = queue.inherited(sid) {
+        value["parentSessionId"] = json!(fork.parent_session_id);
+    }
+    value["question"] = question;
+    let _ = events.send(Arc::new(Notice {
+        kind: "user_question_requested",
+        value,
+    }));
+}
+// An early answer is durable before its tool batch closes. A parked answer
+// is durable at Resolved, even if it came from IM or the HTTP caller left.
+fn publish_answer(
+    events: &broadcast::Sender<Arc<Notice>>,
+    tape: &tape::Tape,
+    sid: &str,
+    request: &str,
+    output: &Output,
+) {
+    if !tape.first_answer_notice(request) {
+        return;
+    }
+    let status =
+        if serde_json::from_str::<Value>(&output.body).is_ok_and(|v| v["status"] == "dismissed") {
+            "dismissed"
+        } else {
+            "answered"
+        };
+    let _ = events.send(Arc::new(Notice {
+        kind: "user_question_resolved",
+        value: json!({"sessionId":sid,"requestId":request,"status":status}),
+    }));
+}
 impl Hook for Observer {
     fn observe(&self, ctx: &RunContext<'_>, signal: &Signal<'_>) {
         if let Signal::QuestionReady(id, call) = signal {
@@ -45,15 +100,18 @@ impl Hook for Observer {
                 call: (*call).clone(),
                 created: tuka_store::queue::now_ms(),
                 answer: None,
+                closed: false,
             };
             if let Some(value) = view::early_question(ctx.scope, &q)
                 && self.queue.open_question(&ctx.scope.session, q).is_ok()
             {
+                publish_question(&self.queue, &self.events, &self.tape, value);
+                if self.queue.shared_runs()
+                    && let Ok(lane) = self.queue.lane(&ctx.scope.session)
+                {
+                    publish_lane(&self.queue, &self.events, &self.boot, &lane);
+                }
                 self.tape.changed();
-                let _ = self.events.send(Arc::new(Notice {
-                    kind: "user_question_requested",
-                    value,
-                }));
             }
         }
         if let Signal::ToolFinished(output, Outcome::Continue | Outcome::Final) = signal {
@@ -73,6 +131,22 @@ impl Hook for Observer {
                 kind: "tool_completed",
                 value,
             }));
+        }
+        if let Signal::Committed(entry) = signal
+            && let Change::Resolved {
+                target,
+                kind_of_reply: tuka_runtime::ReplyKind::Answer,
+                message,
+            } = &entry.change
+            && let Some(Content::Result(output)) = message.blocks.first().map(|b| &b.content)
+        {
+            publish_answer(
+                &self.events,
+                &self.tape,
+                &ctx.scope.session,
+                &target.0,
+                output,
+            );
         }
         if self.queue.shared_runs()
             && let Signal::Committed(entry) = signal
@@ -150,24 +224,51 @@ impl Host {
             self.changed(&lane)
         }
     }
+    /// An unclaimed message still belongs to the editable FIFO. If it is
+    /// paused or removed while all workers are busy, release its session
+    /// without waiting for an unrelated turn to finish.
+    async fn queue_permit(
+        &self,
+        sid: &str,
+        slot: &Slot,
+    ) -> Result<Option<tokio::sync::SemaphorePermit<'_>>> {
+        if self.shutdown.is_cancelled() {
+            return Ok(None);
+        }
+        if let Ok(permit) = self.capacity.try_acquire() {
+            return Ok(Some(permit));
+        }
+        let mut changes = slot.tape.subscribe();
+        let permit = self.capacity.acquire();
+        tokio::pin!(permit);
+        while self.queue.lane(sid)?.dispatchable() {
+            tokio::select! {
+                biased;
+                _ = self.shutdown.cancelled() => break,
+                p = &mut permit => return p.map(Some).map_err(|_| Error::Cancelled),
+                change = changes.changed() => change.map_err(|_| Error::Storage)?,
+            }
+        }
+        Ok(None)
+    }
     async fn drain(
         self: &Arc<Self>,
         sid: &str,
         slot: &Slot,
-        _guard: OwnedMutexGuard<()>,
+        guard: OwnedMutexGuard<()>,
         mut initial: Option<(Flight, Action)>,
     ) -> Result<()> {
         loop {
-            let _permit = tokio::select! {
-                biased;_=self.shutdown.cancelled(), if initial.is_none()=>return Ok(()),
-                p=self.capacity.acquire()=>p.map_err(|_|Error::Cancelled)?,
-            };
-            let (flight, action) = if let Some(pair) = initial.take() {
-                pair
-            } else if let Some(flight) = self.queue.claim(sid)? {
-                (flight, Action::Input)
+            let (flight, action, permit) = if let Some((flight, action)) = initial.take() {
+                (flight, action, None)
             } else {
-                return Ok(());
+                let Some(permit) = self.queue_permit(sid, slot).await? else {
+                    return Ok(());
+                };
+                let Some(flight) = self.queue.claim(sid)? else {
+                    return Ok(());
+                };
+                (flight, Action::Input, Some(permit))
             };
             let lease = flight.remote_lease();
             let cancel = match lease {
@@ -198,6 +299,23 @@ impl Host {
                 "historyEpoch":lane.epoch,"revision":lane.revision});
             self.publish("run_started", notice.clone());
             let result = AssertUnwindSafe(async {
+                // Manual compaction, legacy input and resumes are already
+                // reserved. Register cancellation and open their stream before
+                // waiting for capacity, then settle through finish_run as usual.
+                let _permit = match permit {
+                    Some(p) => p,
+                    None => tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err(
+                            if lease.is_some_and(|id| self.remote.active(id).is_none()) {
+                                Error::Denied
+                            } else {
+                                Error::Cancelled
+                            }
+                        ),
+                        p = self.capacity.acquire() => p.map_err(|_| Error::Cancelled)?,
+                    },
+                };
                 let delivery = self.begin_delivery(sid, &flight, &cancel).await?;
                 let (mut result, switch_error) = self
                     .run(sid, slot, &flight, action, cancel.clone(), delivery.hook())
@@ -222,7 +340,7 @@ impl Host {
             })
             .catch_unwind()
             .await;
-            let (stop, switch_error) = match result {
+            let (mut stop, switch_error) = match result {
                 Ok(Ok(result)) => result,
                 Ok(Err(e)) => (Stop::Failed(e), None),
                 Err(_) => (Stop::Failed(Error::Unresolved), None),
@@ -231,27 +349,48 @@ impl Host {
             if let Stop::Failed(error) = &stop {
                 log::warn!("tukad: turn stopped with {error}");
             }
-            let committed = self.session(sid)?;
+            let mut committed = self.session(sid)?;
             let lease_expired = matches!(stop, Stop::Failed(Error::Denied))
                 && lease.is_some_and(|id| self.remote.active(id).is_none());
+            let error = switch_error.or_else(|| match stop {
+                Stop::Failed(e) if e != Error::Cancelled => {
+                    Some(view::run_error(e.run_code(), Some(e)))
+                }
+                _ => None,
+            });
+            // Keep the final notices ordered before the next turn. Control
+            // requests can observe the committed idle lane from this point.
+            let _finishing = slot.finishing.lock().await;
             let schedule = self.queue.finish_run(
                 &committed,
                 &flight.run,
                 &stop,
                 lease_expired,
-                switch_error
-                    .as_ref()
-                    .and_then(|err| err["previousModel"].as_str())
-                    .unwrap_or_default(),
+                error.as_ref(),
             )?;
             if let Some(event) = schedule {
                 self.publish("schedule_finished", event);
             }
-            let lane = self.queue.lane(sid)?;
-            let outcome = slot.tape.finish(&lane, &stop, switch_error);
+            let mut lane = self.queue.lane(sid)?;
+            if let Some(request) = lane.stopping_question() {
+                self.cancel_waiting(slot, &mut committed, request)?;
+                lane = self.queue.lane(sid)?;
+                stop = Stop::Failed(Error::Cancelled);
+            } else if lane.last_cancelled() {
+                stop = Stop::Failed(Error::Cancelled);
+            }
+            let outcome = slot.tape.finish(&lane, &stop, error);
             self.changed(&lane);
             if let Some(q) = view::pending_question(&committed, &lane) {
-                self.publish("user_question_requested", q);
+                publish_question(&self.queue, &self.updates, &slot.tape, q);
+            } else if outcome == "needs_review"
+                && lane.early.is_none()
+                && let Some(request) = slot.tape.take_interrupted_question()
+            {
+                self.publish(
+                    "user_question_resolved",
+                    json!({"sessionId":sid,"requestId":request,"status":"needs_review"}),
+                );
             }
             notice["status"] = json!(outcome);
             notice["revision"] = json!(lane.revision);
@@ -265,7 +404,8 @@ impl Host {
                 self.publish("session_updated", json!({"sessionId":sid,"source":source}));
             }
             self.publish("run_finished", notice);
-            if !matches!(stop, Stop::Complete) || lane.pending() == 0 {
+            if !matches!(stop, Stop::Complete) || !lane.dispatchable() {
+                drop(guard);
                 return Ok(());
             }
         }
@@ -509,12 +649,46 @@ impl Host {
             };
         Ok((report.stop, switch_error))
     }
+    /// Called with the worker gate held. The worker and a concurrent stop
+    /// request may observe the same transition from a live to a parked question.
+    pub(super) fn cancel_waiting(
+        &self,
+        slot: &Slot,
+        session: &mut Session,
+        target: &str,
+    ) -> Result<()> {
+        if matches!(session.last().map(|e| &e.change),
+            Some(Change::Resolved { kind_of_reply: tuka_runtime::ReplyKind::Cancelled, target: id, .. }) if id.0 == target)
+        {
+            return Ok(());
+        }
+        let Recovery::Waiting(p) = session.recovery()? else {
+            return Err(Error::Conflict);
+        };
+        if p.cursor.target.0 != target {
+            return Err(Error::Conflict);
+        }
+        let cursor = p.cursor.clone();
+        let entry = session.cancel_question(&cursor)?;
+        slot.tape.question_cancelled(entry);
+        self.publish(
+            "user_question_resolved",
+            json!({"sessionId":entry.scope.session,"requestId":target,"status":"cancelled"}),
+        );
+        Ok(())
+    }
     /// Answers acknowledged by the previous process have already passed the
     /// owner's authorization. They may cross only the checked input barrier.
     pub async fn recover_questions(self: &Arc<Self>) -> Result<()> {
         for scope in self.queue.sessions()? {
             let sid = &scope.session;
             let lane = self.queue.lane(sid)?;
+            if let Some(target) = lane.stopping_question() {
+                let slot = self.slot(sid)?;
+                let _guard = slot.gate.lock().await;
+                self.cancel_waiting(&slot, &mut self.session(sid)?, target)?;
+                continue;
+            }
             if let Some(q) = &lane.early
                 && let Some(output) = &q.answer
                 && lane.question() == Some(&q.request)
@@ -535,7 +709,7 @@ impl Host {
         for (sid, request, answer) in self.queue.saved_answers()? {
             let result = if let Some(raw) = answer {
                 let reply = serde_json::from_value(raw).map_err(|_| Error::Storage)?;
-                self.answer(&sid, &request, reply).await.map(|_| ())
+                self.answer(&sid, &request, reply).await
             } else {
                 let mut session = self.session(&sid)?;
                 let Recovery::Waiting(p) = session.recovery()? else {
@@ -574,14 +748,14 @@ impl Host {
         });
     }
 
-    /// Returns true only on first acceptance. Retries must not generate
-    /// another client notification or another model invocation.
+    /// A retry of the same answer is successful without a second notification
+    /// or model invocation. A different answer to the same request conflicts.
     pub(super) async fn answer(
         self: &Arc<Self>,
         sid: &str,
         target: &str,
         input: Resolution,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         self.answer_channel(sid, target, input, None).await
     }
     pub(super) async fn answer_channel(
@@ -590,7 +764,7 @@ impl Host {
         target: &str,
         input: Resolution,
         route: Option<&tuka_store::queue::channels::Route>,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         let slot = self.slot(sid)?;
         let mut updates = slot.tape.subscribe();
         let duplicate = |session: &Session| -> Result<bool> {
@@ -609,7 +783,7 @@ impl Host {
                 let output = resolve(&q.call, input.clone())?;
                 let compare = |prior: Output| {
                     if prior == output {
-                        Ok(false)
+                        Ok(())
                     } else {
                         Err(Error::Conflict)
                     }
@@ -620,9 +794,10 @@ impl Host {
                 match self.queue.accept_early(sid, target, &output) {
                     Ok(first) => {
                         if first {
-                            slot.tape.changed();
+                            publish_answer(&self.updates, &slot.tape, sid, target, &output);
+                            self.changed(&self.queue.lane(sid)?);
                         }
-                        return Ok(first);
+                        return Ok(());
                     }
                     Err(Error::Conflict) => {
                         if let Some(prior) = early()?.and_then(|q| q.answer) {
@@ -642,7 +817,7 @@ impl Host {
             if route.is_none() {
                 let session = self.session(sid)?;
                 if duplicate(&session)? {
-                    return Ok(false);
+                    return Ok(());
                 }
                 if !matches!(session.recovery()?, Recovery::Waiting(p) if p.cursor.target.0 == target)
                 {
@@ -658,7 +833,7 @@ impl Host {
         };
         let session = self.session(sid)?;
         if route.is_none() && duplicate(&session)? {
-            return Ok(false);
+            return Ok(());
         }
         let Recovery::Waiting(p) = session.recovery()? else {
             return Err(Error::Conflict);
@@ -695,7 +870,7 @@ impl Host {
                         target: id,
                         kind_of_reply: tuka_runtime::ReplyKind::Answer,
                         ..
-                    } if id.0 == target => Ok(true),
+                    } if id.0 == target => Ok(()),
                     _ => Err(Error::Conflict),
                 };
             }
@@ -704,7 +879,7 @@ impl Host {
             }
         }
     }
-    pub(super) fn resume_turn(
+    pub(super) async fn resume_turn(
         self: &Arc<Self>,
         sid: &str,
         cmd: tuka_store::queue::Command,
@@ -720,11 +895,7 @@ impl Host {
                 .map(|(r, _)| r);
         }
         let slot = self.slot(sid)?;
-        let guard = slot
-            .gate
-            .clone()
-            .try_lock_owned()
-            .map_err(|_| Error::Conflict)?;
+        let guard = slot.control_gate().await?;
         let session = self.session(sid)?;
         let (receipt, flight) = self.queue.claim_resume(sid, cmd, &cursor, Some(&session))?;
         if let Some(mut flight) = flight {
@@ -743,7 +914,7 @@ impl Host {
         }
         Ok(receipt)
     }
-    pub(super) fn compact(
+    pub(super) async fn compact(
         self: &Arc<Self>,
         sid: &str,
         cmd: tuka_store::queue::Command,
@@ -760,11 +931,7 @@ impl Host {
             }));
         }
         let slot = self.slot(sid)?;
-        let guard = slot
-            .gate
-            .clone()
-            .try_lock_owned()
-            .map_err(|_| Error::Conflict)?;
+        let guard = slot.control_gate().await?;
         let lane = self.queue.lane(sid)?;
         if lane.running() || lane.gate != "ready" || (lane.pending() > 0 && lane.pause.is_empty()) {
             return Err(Error::Conflict);

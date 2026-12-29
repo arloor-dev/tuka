@@ -162,6 +162,15 @@ impl Queue {
             if delete {
                 self.delete(tx,id,sid)?;
             } else {
+                // A retry must report that the input was rolled back even
+                // after its journal entries and the queue have gone away.
+                let queued=lane.queue.iter().map(|i|&i.id).collect::<Vec<_>>();
+                tx.execute("UPDATE operations SET state='rolled_back',revision=?1
+                    WHERE app=?2 AND user=?3 AND agent=?4 AND session=?5 AND item!=''
+                    AND state IN ('accepted','completed','error','cancelled','needs_review')
+                    AND (item IN (SELECT value FROM json_each(?6)) OR run IN
+                        (SELECT run FROM journal WHERE scope=?7 GROUP BY run HAVING min(revision)>?8))",
+                    params![receipt.revision,self.app,self.user,self.agent,sid,json!(queued).to_string(),id,keep]).map_err(database)?;
                 tx.execute("DELETE FROM documents WHERE scope=?1 AND name IN (SELECT 'workspace.v1/' || event FROM journal WHERE scope=?1 AND revision>?2)",params![id,keep]).map_err(database)?;
                 tx.execute("DELETE FROM journal WHERE scope=? AND revision>?",params![id,keep]).map_err(database)?;
                 let updated=session.entries()[..keep].last().map_or_else(now_ms,|e|e.time_ms);
@@ -180,6 +189,7 @@ impl Queue {
                 lane.waiting=None;
                 lane.early=None;
                 lane.last_error=None;
+                lane.last_cancelled=false;
                 lane.priority.clear();
                 save(tx,id,&mut lane)?;
             }

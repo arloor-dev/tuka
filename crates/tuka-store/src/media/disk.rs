@@ -111,8 +111,21 @@ impl Disk {
         let obj=conn.query_row("SELECT mime_type,size_bytes,width,height,original_name,created_at FROM tuka_media_objects WHERE sha256=?",[id],|r|Ok(Object{
             id:id.into(),uri:format!("tuka-media://{id}"),url:format!("/api/chat/media/{id}"),mime:r.get(0)?,size:r.get(1)?,width:r.get(2)?,height:r.get(3)?,name:r.get(4)?,created_at:r.get(5)?
         })).optional().map_err(database)?;
+        drop(conn);
         if obj.as_ref().is_some_and(|o| !(1..=MAX).contains(&o.size)) {
             return Err(Error::Storage);
+        }
+        // A queued attachment may outlive its file. Detect that before
+        // committing a user message that cannot be supplied to the model.
+        if let Some(info) = &obj {
+            let path = format!("blobs/{}/{}", &id[..2], id);
+            match self.root.symlink_metadata(path) {
+                Ok(meta) if meta.is_file() && meta.len() == info.size as u64 => (),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(Error::MediaMissing);
+                }
+                _ => return Err(Error::Storage),
+            }
         }
         Ok(obj)
     }

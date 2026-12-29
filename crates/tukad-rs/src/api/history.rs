@@ -12,7 +12,7 @@ pub(super) struct Edit {
     event_id: String,
 }
 impl Host {
-    fn edit_history(&self, sid: &str, edit: Edit, delete: bool) -> Reply<()> {
+    async fn edit_history(&self, sid: &str, edit: Edit, delete: bool) -> Reply<()> {
         let action = if delete { "delete" } else { "rollback" };
         if delete != edit.event_id.is_empty() {
             return Err(Error::Input.into());
@@ -53,8 +53,8 @@ impl Host {
         }
         let slot = self.slot(sid)?;
         let _guard = slot
-            .gate
-            .try_lock()
+            .control_gate()
+            .await
             .map_err(|_| Failure(StatusCode::CONFLICT, "session_busy"))?;
         let session = self.session(sid)?;
         let keep = if delete {
@@ -96,19 +96,19 @@ impl Host {
         let mut branches = Vec::new();
         for (s, child) in slots.iter().zip(&children) {
             locks.push(
-                s.gate
-                    .try_lock()
+                s.control_gate()
+                    .await
                     .map_err(|_| Failure(StatusCode::CONFLICT, "session_busy"))?,
             );
             if child.lane.running() || child.lane.pending() > 0 {
                 return Err(Failure(StatusCode::CONFLICT, "session_busy"));
             }
             let fork = self.session(&child.lane.session)?;
-            let book = self.task_book(s, &fork)?.retirement(&[])?;
+            let book = self.task_book(s, fork.scope())?.retirement(&[])?;
             branches.push((fork, book))
         }
         let retirement = self
-            .task_book(&slot, &session)?
+            .task_book(&slot, session.scope())?
             .retirement(&session.entries()[..keep])?;
         self.queue.edit_history(
             sid,
@@ -137,6 +137,14 @@ impl Host {
             }
             self.publish("session_deleted", payload);
         } else {
+            if let Some(request) = lane.pending_question() {
+                self.publish(
+                    "user_question_resolved",
+                    json!({
+                        "sessionId":sid,"requestId":request,"status":"cancelled"
+                    }),
+                );
+            }
             self.changed(&self.queue.lane(sid)?);
             self.publish("session_updated", json!({"sessionId":sid}));
         }
@@ -149,7 +157,7 @@ pub(super) async fn rollback(
     Path(sid): Path<String>,
     Json(edit): Json<Edit>,
 ) -> Reply {
-    h.edit_history(&sid, edit, false)?;
+    h.edit_history(&sid, edit, false).await?;
     sessions::detail(
         State(h),
         Extension(caller),
@@ -163,6 +171,6 @@ pub(super) async fn delete(
     Path(sid): Path<String>,
     Query(edit): Query<Edit>,
 ) -> Reply<StatusCode> {
-    h.edit_history(&sid, edit, true)?;
+    h.edit_history(&sid, edit, true).await?;
     Ok(StatusCode::NO_CONTENT)
 }

@@ -945,13 +945,8 @@ impl ApiClient {
             .await?;
         let status = resp.status();
         if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
-            if let Ok(err) = serde_json::from_str::<ErrorView>(&text)
-                && !err.message.is_empty()
-            {
-                return Err(anyhow!("{}", err.message));
-            }
-            return Err(anyhow!("answer question failed ({status})"));
+            let error = resp.json::<ErrorView>().await.unwrap_or_default();
+            return Err(session_runs::RunRpcError { status, error }.into());
         }
         Ok(())
     }

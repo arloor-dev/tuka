@@ -221,9 +221,7 @@ mod tests {
             })
         }
     }
-    #[tokio::test]
-    async fn idle_loses_to_queued_input_and_preserves_activity() {
-        let dir = tempfile::tempdir().unwrap();
+    async fn with_history(dir: &tempfile::TempDir) -> (Arc<Host>, String) {
         let store = Arc::new(Store::open(dir.path().join("state"), None).unwrap());
         let project = dir.path().join("project");
         std::fs::create_dir(&project).unwrap();
@@ -241,11 +239,69 @@ mod tests {
         let input = json!({"message":"history ".repeat(1500)});
         let first = host
             .queue
-            .submit("", Command::fresh("submit"), input.clone())
+            .submit("", Command::fresh("submit"), input)
             .unwrap();
         let sid = first.session_id.as_str();
         host.kick(sid).unwrap();
         while events.recv().await.unwrap().kind != "run_finished" {}
+        (host, first.session_id)
+    }
+
+    #[tokio::test]
+    async fn saturated_workers_allow_removal_and_cancellation_before_compaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, sid) = with_history(&dir).await;
+        let slot = host.slot(&sid).unwrap();
+        let before = host.session(&sid).unwrap().revision();
+        let _occupied = host
+            .capacity
+            .try_acquire_many(host.capacity.available_permits() as u32)
+            .unwrap();
+        let queued = host
+            .queue
+            .submit(&sid, Command::fresh("submit"), json!({"message":"queued"}))
+            .unwrap();
+        host.kick(&sid).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while slot.scheduled.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+            let mut remove = Command::fresh("remove");
+            remove.item_id = queued.item_id;
+            remove.item_version = 1;
+            remove.expected_revision = queued.revision;
+            host.queue.act(&sid, remove).unwrap();
+            host.kick(&sid).unwrap();
+            drop(slot.gate.lock().await);
+
+            let run = host
+                .compact(&sid, Command::fresh("manual_compaction"))
+                .await
+                .unwrap()
+                .unwrap();
+            let mut stop = Command::fresh("stop");
+            stop.target_run_id = run.run.0;
+            let receipt = host.queue.act(&sid, stop).unwrap();
+            slot.cancel(&receipt.run_id).unwrap();
+            host.kick(&sid).unwrap();
+            drop(slot.gate.lock().await);
+            let settled = host.queue.lookup(&receipt.operation_id).unwrap().unwrap();
+            assert_eq!(settled.state, "cancelled");
+            assert!(!host.queue.lane(&sid).unwrap().running());
+            assert_eq!(host.session(&sid).unwrap().revision(), before);
+        })
+        .await
+        .expect("stopping waited for an unrelated session");
+        host.shutdown().await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn idle_loses_to_queued_input_and_preserves_activity() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, id) = with_history(&dir).await;
+        let sid = id.as_str();
+        let mut events = host.updates.subscribe();
+        let input = json!({"message":"history ".repeat(1500)});
         let first = host
             .queue
             .idle_candidates(0, now_ms(), None)

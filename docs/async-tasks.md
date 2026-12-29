@@ -1,25 +1,25 @@
 # 对话内的后台工具任务（`asyncTasksV1`）
 
-主 Agent 在调用工具时决定是否后台执行。同步任务不会因耗时自动转入后台；后台任务不会唤醒空闲会话。**拿到任务 ID 只表示仍在后台运行，不能据此断言执行成功。**
+主 Agent 在调用工具时决定是否后台执行。同步任务不会因耗时自动转入后台，后台任务不会唤醒空闲会话。**拿到任务 ID 表示登记成功。任务可能还在排队，实际结果看终态。**
 
 ## 如何发起
 
 普通交互会话的客户端在服务端声明 `features.asyncTasksV1` 后，在 `submissions`（[共享队列](session-run-controller.md)）或旧版 `run_sse` 请求中带 `asyncTasksV1: true`。未声明能力的调用方仍可使用同步工具，不能新建后台任务。工具声明不随模式或任务存量变化。Plan 模式不允许模型新建后台任务或取消；用户仍可用卡片停止已有任务。精简渠道和独立自动化 API 不启用此机制。
 
-**编码子代理的默认值不同**：启用后台能力时，`coding_agent` 省略 `background` 即后台执行，显式传 `false` 才同步等待。它可与其他编码任务并行，但共享工作区文件。详见[编码子代理契约](../crates/tuka-agent/src/tasks.rs)。
+启用后台能力时，`coding_agent` 省略 `background` 即后台执行，显式传 `false` 才同步等待。共享同一工作区写锁的任务按顺序执行。详见[编码子代理契约](../crates/tuka-agent/src/tasks.rs)。
 
 `shell`、`browser_agent`、`computer_agent` 支持可选布尔参数 `background`：
 
 | 取值 | 行为 |
 | --- | --- |
 | 省略或 `false`（默认） | 同步等待任务完成、失败、取消或执行超时，直接返回结果 |
-| `true` | 立即在后台启动并返回回执（`reason: "background_requested"`），适用于常驻进程或明确需要并行派发的长任务 |
+| `true` | 登记后台任务并返回回执（`reason: "background_requested"`），客户端通过任务 ID 跟踪或取消 |
 
 后台任务回执包含 `task_id`、`background: true`、`completed: false`、`status`、`elapsed_ms`、`reason` 和管理说明。两端也识别历史回执的 `notification: "automatic"`；daemon 仅在面向 UI 的事件投影中为旧客户端补此标记，不改写模型历史，不代表自动唤醒。
 - **`shell`**：附带当前 `stdout_bytes` / `stderr_bytes`、已产生的尾部输出 `stdout_tail` / `stderr_tail`（每流最多约 1 KiB），以及成功创建的日志路径 `stdout_path` / `stderr_path`（位于 `<dataDir>/task-logs/<sessionID>/`，可用 `Read` 或 `shell` 读取）。
 - **`browser_agent` / `computer_agent`**：附带当前 `step`、`action` 与 `screenshot_count`。
 
-后台任务不再设置单会话/单用户/单实例的数量配额限制；底层资源并发仍由 `shell` 并发信号量、子 Agent 控制租约以及已完成输出 32 MiB 淘汰预算约束。
+后台 Shell 登记时仍校验权限、命令与工作目录。只有执行器使用同一把工作区写锁时，登记才可以先完成。已有长任务时，新任务显示为 `queued`，取得锁后才进入 `running` 并启动进程。锁覆盖实际执行和终态落库，前台命令和文件写入也遵循这把锁。设备控制仍受各自的控制租约约束，已完成任务的输出按用户共享 [32 MiB 淘汰预算](../crates/tuka-agent/src/tasks/retention.rs)。
 
 同步和后台执行期间，浏览器和电脑子 Agent 均持续写自身会话和运行日志，并通过按用户隔离的 SSE（`PublishForUser`）向原调用子代理卡片推送实时进度、截图、累计用量与压缩事件，并在终态时通过 `subagent_task_updated` 及会话回放投影（不改写模型历史）把最终结果原位回填到原子代理卡片。主回合接管实时引导时，子 Agent 不自行消费引导；后台任务不读取主会话的新引导。
 
@@ -99,7 +99,17 @@
 
 ## 可重复的功能验收
 
-从根目录运行 `python3 scripts/build-tukad.py test -- -p tuka-agent --test tasks`，使用隔离会话验证子任务与结果投递。下表仅记录历史版本的夹具和验证范围。
+从根目录运行以下用例。后台命令测试使用临时工作区，模型响应来自本地夹具。
+
+```sh
+python3 scripts/build-tukad.py test -- -p tuka-agent --test tasks
+python3 scripts/build-tukad.py test -- -p tukad-rs --test http background_shell
+python3 scripts/test-desktop.py regression --platform windows --suite async-client session-runs
+```
+
+`async-client` 由控制机启动隔离的 Rust 服务，通过随机本地端口和 SSH 反向转发连接测试机。桌面端提交消息，打开任务卡片，读取后台命令的标准输出，停止任务并核对终态。可以和共享队列的 `session-runs` 一起运行，两者使用不同的会话。日常离线回放不会启动该服务。
+
+下表仅记录历史版本的夹具和验证范围。
 
 | 夹具 | 验证边界 |
 | --- | --- |

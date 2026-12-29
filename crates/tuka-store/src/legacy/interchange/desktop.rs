@@ -10,6 +10,21 @@ impl Writer<'_> {
         cancelled: bool,
     ) -> Result<()> {
         let s = self.scope;
+        // A batch can contain several ask_user calls. Only the first has a
+        // legacy confirmation row. Each later question is anchored to the
+        // preceding resolution, but still belongs to this submission.
+        if cancelled {
+            tx.execute("UPDATE tuka_run_attempts SET outcome='cancelled',finished=?
+                WHERE app=? AND user=? AND sid=? AND run=? AND phase='terminal' AND outcome='waiting_for_user'",
+                params![entry.time_ms,s.app,s.user,s.session,entry.run.0]).map_err(database)?;
+            tx.execute(
+                "UPDATE tuka_run_items SET state='cancelled',version=version+1
+                WHERE app=? AND user=? AND sid=? AND state='waiting_for_user'
+                AND item=(SELECT item FROM tuka_run_attempts WHERE run=?)",
+                params![s.app, s.user, s.session, entry.run.0],
+            )
+            .map_err(database)?;
+        }
         let Some((confirm_id,call))=tx.query_row("SELECT confirm_id,call_id FROM tuka_hitl_questions
             WHERE app=? AND user=? AND sid=? AND id=? AND inv=? AND phase IN ('collecting','accepted','resuming','stopping')",
             params![s.app,s.user,s.session,request,entry.run.0],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional().map_err(database)? else{return Ok(())};

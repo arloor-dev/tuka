@@ -319,6 +319,8 @@ impl Writer<'_> {
             Change::Summary {
                 through,
                 idle,
+                budget_before,
+                budget_after,
                 message,
                 usage: u,
                 ..
@@ -336,6 +338,12 @@ impl Writer<'_> {
                 row[18] = Field::Text(usage(u).to_string());
                 if let Some(record) = idle {
                     row[17]=Field::Text(json!({"tuka.compaction.record":{"trigger":"idle","budget_before":record.budget_before,"budget_after":record.budget_after}}).to_string())
+                } else if let Some(before) = budget_before {
+                    let mut record = json!({"budget_before":before});
+                    if let Some(after) = budget_after {
+                        record["budget_after"] = json!(after);
+                    }
+                    row[17] = Field::Text(json!({"tuka.compaction.record":record}).to_string());
                 }
                 row[5] = Field::Text("model".into());
                 compacted

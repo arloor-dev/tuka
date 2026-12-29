@@ -1897,6 +1897,7 @@ async fn drive(
                 let deadline = Instant::now() + Duration::from_secs(24);
                 let mut clicked_banner = false;
                 let mut opened_task = false;
+                let mut stopping = false;
                 loop {
                     executor.timer(Duration::from_millis(100)).await;
                     let ready = cx
@@ -1930,7 +1931,9 @@ async fn drive(
                                 opened_task =
                                     app.update(cx, |a, cx| a.replay_open_first_async_task(cx));
                             }
-                            app.read(cx).replay_async_tail(cx)
+                            opened_task
+                                && app
+                                    .update(cx, |app, cx| app.replay_async_stop(&mut stopping, cx))
                         })
                         .unwrap();
                     if ready {
@@ -1938,10 +1941,10 @@ async fn drive(
                     }
                     assert!(
                         Instant::now() < deadline,
-                        "async task banner_clicked={clicked_banner}, opened_task={opened_task}, missing stdout"
+                        "async task stalled: banner_clicked={clicked_banner}, opened_task={opened_task}, stopping={stopping}"
                     );
                 }
-                println!("PASS: native task card opened fixture stdout");
+                println!("PASS: native task card opened fixture stdout and confirmed cancellation");
                 cx.update(|_, cx| cx.quit()).unwrap();
                 return;
             }

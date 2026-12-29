@@ -80,10 +80,28 @@ class SessionRunStateTest {
         val confirmed = view.confirmInput("e1")
         assertEquals(listOf(server), mergeIncomingEvent(confirmed.events, server))
         assertEquals(listOf(server), view.copy(events = listOf(input, server)).confirmInput("e1").events)
-        assertEquals(listOf(server), view.copy(events = mergeIncomingEvent(view.events, server)).confirmInput("e1").events)
+        val delivered = view.copy(events = mergeIncomingEvent(view.events, server)).confirmInput("e1")
+        assertEquals(listOf(server), delivered.events)
+        assertNull(delivered.optimisticItemId)
         val queued = view.withRunSnapshot(fixture("expected/snapshot"), "model")
         assertTrue(queued.events.isEmpty())
         assertEquals("item", queued.queuedMessages.single().localId)
+    }
+
+    @Test fun runningSnapshotConfirmsOnlyTheMatchingSubmissionBeforeItsStreamArrives() {
+        val local = AgentEvent(id = "local-1", author = "user", local = true, parts = listOf(AgentPart("text", text = "hold")))
+        val view = ConversationView(events = listOf(local), optimisticItemId = "mine")
+        val active = SessionAttempt("r", "message", "running", itemId = "mine", committedEventId = "e1")
+        val running = fixture<RunSnapshot>("expected/snapshot").copy(queue = emptyList(), active = active)
+        val expected = listOf(local.copy(id = "e1", local = false))
+        val updated = view.withRunSnapshot(running, "model")
+        assertEquals(expected, updated.events)
+        assertNull(updated.optimisticItemId)
+        assertEquals(expected, updated.confirmInput("e1", "mine").events)
+        assertEquals(expected, view.confirmSubmittedInput(active).events)
+        assertEquals(view, view.confirmSubmittedInput(active.copy(committedEventId = null)))
+        assertEquals(view, view.confirmSubmittedInput(active.copy(itemId = "other")))
+        assertEquals(view, view.confirmInput("theirs", "other"))
     }
 
     @Test fun resetOnSameRunWaitsForHistoryAndSuccessorStartsWithFreshStream() {

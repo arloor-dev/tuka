@@ -87,6 +87,7 @@ struct Slot {
     scheduled: AtomicBool,
     used: AtomicU64,
     gate: Arc<tokio::sync::Mutex<()>>,
+    finishing: tokio::sync::Mutex<()>,
     profile: Mutex<Option<Arc<MainAgent>>>,
     generation: AtomicU64,
     catalog_generation: AtomicU64,
@@ -96,6 +97,16 @@ struct Slot {
 }
 
 impl Slot {
+    /// A terminal SSE frame or idle snapshot may already be visible while
+    /// the worker is publishing its final notices. Wait only for that step,
+    /// never for a model call, an active tool, or another control operation.
+    async fn control_gate(&self) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        let _finishing = self.finishing.lock().await;
+        self.gate
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| Error::Conflict)
+    }
     fn touch(self: &Arc<Self>) -> Arc<Self> {
         self.used
             .store(tuka_store::queue::now_ms(), Ordering::Relaxed);
@@ -197,6 +208,7 @@ fn code(e: Error) -> &'static str {
         Error::Config => "configuration_error",
         Error::Extension => "extension_failed",
         Error::Input => "invalid_argument",
+        Error::MediaMissing => e.run_code(),
         Error::Conflict => "conflict",
         Error::Storage => "storage_error",
         Error::Unresolved => "needs_review",
@@ -505,10 +517,9 @@ impl Host {
         }
     }
     fn publish(&self, kind: &'static str, mut value: Value) {
-        if (kind == "user_question_requested"
-            || kind == "run_finished"
-                && value["source"] != "manual_compaction"
-                && value["status"] != "cancelled")
+        if kind == "run_finished"
+            && value["source"] != "manual_compaction"
+            && value["status"] != "cancelled"
             && let Some(sid) = value["sessionId"].as_str()
             && let Ok(title) = self.queue.title(sid)
             && !title.trim().is_empty()
@@ -522,5 +533,29 @@ impl Host {
             value["parentSessionId"] = json!(side.parent_session_id)
         }
         let _ = self.updates.send(Arc::new(Notice { kind, value }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn controls_wait_for_terminal_notices_but_never_queue_behind_active_work() {
+        let slot = Slot::default();
+        let running = slot.gate.lock().await;
+        assert!(matches!(
+            futures_util::poll!(Box::pin(slot.control_gate())),
+            std::task::Poll::Ready(Err(Error::Conflict))
+        ));
+
+        let finishing = slot.finishing.lock().await;
+        let control = slot.control_gate();
+        tokio::pin!(control);
+        assert!(futures_util::poll!(&mut control).is_pending());
+        drop(running);
+        drop(finishing);
+        let _accepted = control.await.unwrap();
+        assert!(matches!(slot.control_gate().await, Err(Error::Conflict)));
     }
 }

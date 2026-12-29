@@ -297,6 +297,56 @@ fn retired_desktop_log_is_removed_only_after_commit() {
     assert!(store.task_logs().unwrap().file(sid, id, false).is_err());
 }
 #[test]
+fn reviewing_an_imported_queue_item_leaves_the_tail_paused_and_resumable() {
+    use serde_json::json;
+    use tuka_store::queue::Command;
+    let dir = tempfile::tempdir().unwrap();
+    let open = || {
+        let store = Store::desktop(dir.path(), &Credentials::new(None, "", "").unwrap()).unwrap();
+        Queue::new(Arc::new(store), "tuka", "local", "tuka_general_agent").unwrap()
+    };
+    let queue = open();
+    let head = queue
+        .submit("", Command::fresh("submit"), json!({"message":"uncertain"}))
+        .unwrap();
+    let sid = &head.session_id;
+    let tail = queue
+        .submit(sid, Command::fresh("submit"), json!({"message":"later"}))
+        .unwrap();
+    drop(queue);
+    {
+        let db = Connection::open(dir.path().join("sessions/tuka.db")).unwrap();
+        db.execute(
+            "UPDATE tuka_run_items SET state='converting' WHERE item=?",
+            [&head.item_id],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE tuka_run_sessions SET revision=revision+1 WHERE sid=?",
+            [sid],
+        )
+        .unwrap();
+    }
+    let queue = open();
+    let snapshot = queue
+        .lane(sid)
+        .unwrap()
+        .snapshot(&queue, "boot", "instance", false);
+    assert_eq!(snapshot["queue"][0]["state"], "needs_review");
+    let mut drop_head = Command::fresh("resolve_review");
+    drop_head.item_id = head.item_id;
+    drop_head.item_version = snapshot["queue"][0]["itemVersion"].as_u64().unwrap();
+    queue.act(sid, drop_head).unwrap();
+    let lane = queue.lane(sid).unwrap();
+    assert_eq!(lane.gate, "ready");
+    assert!(!lane.pause.is_empty());
+    assert!(queue.claim(sid).unwrap().is_none());
+    let mut resume = Command::fresh("resume");
+    resume.expected_revision = lane.revision;
+    queue.act(sid, resume).unwrap();
+    assert_eq!(queue.claim(sid).unwrap().unwrap().item_id(), tail.item_id);
+}
+#[test]
 fn expired_remote_item_never_becomes_local() {
     use serde_json::json;
     use tuka_runtime::{Error, Session, Stop};
@@ -325,11 +375,13 @@ fn expired_remote_item_never_becomes_local() {
             &attempt.run,
             &Stop::Failed(Error::Denied),
             true,
-            "",
+            Some(&json!({"code":"permission_denied","message":"provider"})),
         )
         .unwrap();
     let lane = local.lane(sid).unwrap();
     let state = lane.snapshot(&another, "boot", "instance", false);
+    assert_eq!(state["lastRunError"]["code"], "lease_expired");
+    assert!(state["lastRunError"]["message"].is_null());
     let item = &state["queue"][0];
     assert_eq!(item["errorCode"], "lease_expired");
     assert_eq!(item["allowedActions"], json!(["remove", "take_over"]));

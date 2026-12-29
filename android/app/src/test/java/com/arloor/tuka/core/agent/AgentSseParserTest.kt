@@ -65,6 +65,16 @@ class AgentSseParserTest {
     }
 
     @Test
+    fun `code only nested error keeps the code without printing the payload`() {
+        val source = Buffer().writeUtf8(
+            "event: error\ndata: {\"error\":{\"code\":\"media_missing\",\"debug\":\"private\"}}\n\n",
+        )
+        val packets = mutableListOf<AgentStreamPacket>()
+        readAgentSse(source, json, packets::add)
+        assertEquals(listOf(AgentStreamPacket.Failure("Agent 执行失败", "media_missing")), packets)
+    }
+
+    @Test
     fun `pause terminates stream but not the task`() {
         val source = Buffer().writeUtf8("event: done\ndata: {\"sessionId\":\"s\",\"status\":\"waiting_for_user\"}\n\n")
         val packets = mutableListOf<AgentStreamPacket>()

@@ -31,6 +31,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -592,8 +593,7 @@ class AgentRepository(
             ) RunEventsResponse(resetRequired = true, error = page.error) else page
         }
 
-    suspend fun listPendingQuestions(): List<AgentPendingQuestion> = withContext(Dispatchers.IO) {
-        val target = requireTarget()
+    suspend fun listPendingQuestions(target: TukaTarget = requireTarget()): List<AgentPendingQuestion> = withContext(Dispatchers.IO) {
         val request = Request.Builder()
             .url("${target.baseUrl}/api/chat/questions")
             .withTukaAuth(target)
@@ -608,8 +608,8 @@ class AgentRepository(
         status: String,
         answers: List<AgentQuestionAnswer> = emptyList(),
         reason: String = "",
+        target: TukaTarget = requireTarget(),
     ) = withContext(Dispatchers.IO) {
-        val target = requireTarget()
         val url = "${target.baseUrl}/api/chat/sessions".toHttpUrl().newBuilder()
             .addPathSegment(sessionId)
             .addPathSegment("questions")
@@ -866,11 +866,13 @@ class AgentRepository(
                         return@Thread
                     }
                     // 本地连接信号：重连后即使没有新事件，也能补齐断线期间的状态变化。
-                    trySend(AgentGlobalEvent(type = "stream_connected"))
+                    // These notifications include one-shot question resolutions.
+                    // Backpressure belongs on the reader thread, never the UI.
+                    trySendBlocking(AgentGlobalEvent(type = "stream_connected")).getOrThrow()
                     readRawSseFrames(source) { _, data ->
                         val evt = runCatching { json.decodeFromString<AgentGlobalEvent>(data) }.getOrNull()
                         if (evt != null && evt.type.isNotBlank()) {
-                            trySend(evt)
+                            trySendBlocking(evt).getOrThrow()
                         }
                     }
                     close()
@@ -1050,7 +1052,7 @@ class AgentRepository(
                         close(ApiException("响应为空"))
                         return@Thread
                     }
-                    readAgentSse(source, json) { packet -> trySend(packet) }
+                    readAgentSse(source, json) { packet -> trySendBlocking(packet).getOrThrow() }
                     close()
                 }
             } catch (error: Exception) {
@@ -1160,7 +1162,14 @@ internal fun readRunStream(source: BufferedSource, json: Json, emit: (RunStreamE
             "session" -> wire.decodeFromString<RunStreamEvent.Session>(data)
             "input_committed" -> wire.decodeFromString<RunStreamEvent.InputCommitted>(data)
             "event" -> RunStreamEvent.Event(wire.decodeFromString(data))
-            "cursor" -> wire.decodeFromString<RunStreamEvent.Cursor>(data)
+            "cursor" -> {
+                // A bare cursor only acknowledges deltas. Explicit null/[] clears the previous cards.
+                val raw = wire.parseToJsonElement(data).jsonObject
+                require("nextCursor" in raw && "revision" in raw)
+                val page = wire.decodeFromJsonElement<RunEventsResponse>(raw)
+                RunStreamEvent.Cursor(page.nextCursor, page.revision,
+                    page.takeIf { "pendingQuestion" in raw || "earlyToolResults" in raw })
+            }
             "done" -> RunStreamEvent.Done(wire.decodeFromString(data))
             "error" -> RunStreamEvent.Error(wire.decodeFromString(data))
             "reset" -> RunStreamEvent.Reset(wire.decodeFromString(data))
@@ -1259,11 +1268,8 @@ internal fun readAgentSse(
                 }
             }
             "error" -> {
-                val nested = runCatching { payload?.get("error")?.jsonObject }.getOrNull()
-                val message = payload?.get("message")?.jsonPrimitive?.contentOrNull
-                    ?: nested?.get("message")?.jsonPrimitive?.contentOrNull
-                    ?: payload?.get("error")?.jsonPrimitive?.contentOrNull
-                    ?: data
+                val nested = payload?.get("error") as? JsonObject
+                val message = extractErrorMessage(payload) ?: if (payload == null) data else "Agent 执行失败"
                 val code = payload?.get("code")?.jsonPrimitive?.contentOrNull
                     ?: payload?.get("errorCode")?.jsonPrimitive?.contentOrNull
                     ?: nested?.get("code")?.jsonPrimitive?.contentOrNull

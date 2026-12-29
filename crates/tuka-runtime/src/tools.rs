@@ -60,6 +60,14 @@ impl Policy for Permissions {
 
 #[async_trait]
 pub trait Tool: Send + Sync {
+    /// A command may only enqueue work here and acquire the same lease in
+    /// its worker. All authorization and tool hooks still apply at dispatch.
+    fn deferred_command_lease(
+        &self,
+        _context: &ToolContext<'_>,
+    ) -> Option<&Arc<tokio::sync::Mutex<()>>> {
+        None
+    }
     /// Extra grants may be required for an argument (e.g. an image URL).
     /// The fixed registry grant is checked independently and cannot be waived.
     fn additional_access(&self, _context: &ToolContext<'_>) -> Option<Access> {
@@ -177,7 +185,14 @@ impl Registry {
             let _lease = if let Some(gate) = &self.writes
                 && matches!(handler.access, Access::Write | Access::Command)
             {
-                tokio::select! {biased;_=run.cancel.cancelled()=>None,guard=gate.lock()=>Some(guard)}
+                let deferred = handler.access == Access::Command
+                    && extension(|| handler.tool.deferred_command_lease(&context))
+                        .is_ok_and(|worker| worker.is_some_and(|other| Arc::ptr_eq(gate, other)));
+                if deferred {
+                    None
+                } else {
+                    tokio::select! {biased;_=run.cancel.cancelled()=>None,guard=gate.lock()=>Some(guard)}
+                }
             } else {
                 None
             };

@@ -196,7 +196,7 @@ impl Host {
             .into(),
         ))
     }
-    pub(super) fn channel_control(
+    pub(super) async fn channel_control(
         self: &Arc<Self>,
         sid: &str,
         r: &Route,
@@ -270,7 +270,7 @@ impl Host {
                     if !lane.waiting_channel().is_some_and(|x| x.matches(r)) {
                         return Ok(OTHER.into());
                     }
-                    let _guard = slot.gate.try_lock().map_err(|_| Error::Conflict)?;
+                    let _guard = slot.control_gate().await?;
                     let mut session = self.session(sid)?;
                     let Recovery::Waiting(p) = session.recovery()? else {
                         return Ok(EMPTY.into());
@@ -278,12 +278,7 @@ impl Host {
                     if p.cursor.target.0 != target {
                         return Ok(EMPTY.into());
                     }
-                    let cursor = p.cursor.clone();
-                    session.cancel_question(&cursor)?;
-                    self.publish(
-                        "user_question_resolved",
-                        json!({"sessionId":sid,"requestId":target,"status":"cancelled"}),
-                    )
+                    self.cancel_waiting(&slot, &mut session, target)?;
                 } else {
                     return Ok(EMPTY.into());
                 }
@@ -532,7 +527,7 @@ impl Host {
         let reply=match cmd{
             "/help"|"/menu"=>HELP.into(),
             "/whoami"=>format!("当前微信已绑定本机 Tuka 桌面端。\n账号 ID：{}\n用户 ID：{}",r.account,r.peer),
-            "/resume"|"/queue"|"/stop"=>self.channel_control(sid,r,cmd,&args).unwrap_or_else(|_|"队列操作失败，请发送 /queue 查看最新状态后重试。".into()),
+            "/resume"|"/queue"|"/stop"=>self.channel_control(sid,r,cmd,&args).await.unwrap_or_else(|_|"队列操作失败，请发送 /queue 查看最新状态后重试。".into()),
             "/new"=>{
                 let (id,reused)=self.make_channel(r,key,sid,&self.profiles().default)?;
                 if reused{format!("当前已是新会话，Session ID：{id}")}else{format!("已创建新会话，Session ID：{id}")}

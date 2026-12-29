@@ -273,7 +273,7 @@ impl Queue {
                 let Some(scope)=scope_id(tx,&self.scope(&p.session_id))?else{continue};
                 let Some(mut lane)=load(tx,scope)?else{continue};
                 let Some(i)=lane.queue.iter().position(|i|i.origin=="schedule"&&matches!(i.state.as_str(),"queued"|"blocked"))else{continue};
-                let removed=lane.queue.remove(i);
+                let removed=lane.remove_item(i);
                 if lane.priority==removed.id{lane.priority.clear()}
                 save(tx,scope,&mut lane)?;
                 tx.execute("UPDATE tuka_schedule_occurrences SET status='skipped' WHERE occurrence=? AND owner=? AND task=? AND status='running'",params![p.occurrence_id,self.user,id]).map_err(database)?;

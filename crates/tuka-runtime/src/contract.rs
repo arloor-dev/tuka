@@ -20,6 +20,8 @@ pub enum Error {
     Extension,
     #[error("invalid input")]
     Input,
+    #[error("attachment missing")]
+    MediaMissing,
     #[error("session identity or revision mismatch")]
     Conflict,
     #[error("session storage unavailable")]
@@ -74,6 +76,7 @@ impl Error {
             Self::ContextLimit | Self::Engine(KernelError::Budget) => "budget_exceeded",
             Self::ModelSwitch(_) => "model_switch_context_exceeded",
             Self::Input | Self::Rejected => "invalid_argument",
+            Self::MediaMissing => "media_missing",
             Self::Timeout => "timeout",
             Self::Cancelled => "cancelled",
             Self::Unsupported => "unsupported_capability",

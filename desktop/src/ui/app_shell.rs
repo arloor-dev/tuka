@@ -4042,6 +4042,15 @@ impl TukaApp {
                             }
                             changed = true;
                         }
+                        "session_navigation_updated" => {
+                            if let Some(parent) = evt.payload["parentSessionId"].as_str() {
+                                if parent == this.current_vm.session_id && this.window_visible {
+                                    this.refresh_side_chats(cx);
+                                }
+                            } else {
+                                this.refresh_sessions_if_visible(cx);
+                            }
+                        }
                         "session_title_updated" => {
                             if let (Some(sid), Some(title)) = (
                                 evt.payload.get("sessionId").and_then(|v| v.as_str()),
@@ -7329,47 +7338,15 @@ impl TukaApp {
             driver.result = serde_json::to_string(&answers).unwrap();
             return;
         }
-        let sid = pending.session_id.clone();
-        let req_id = pending.request_id.clone();
-        let api = self.api.clone();
-        let rt = self.rt.clone();
-        let payload = AnswerQuestionRequest {
-            status: "answered".into(),
-            answers,
-            reason: String::new(),
-        };
-        cx.spawn(async move |this, cx| {
-            let sid_call = sid.clone();
-            let req_call = req_id.clone();
-            let res = rt
-                .spawn(async move { api.answer_question(&sid_call, &req_call, payload).await })
-                .await;
-            let _ = this.update(cx, |this, cx| match res {
-                Ok(Ok(())) => {
-                    resolve_pending_question_state(
-                        &mut this.pending_questions,
-                        &mut this.question_drafts,
-                        &mut this.action_banners,
-                        &sid,
-                        &req_id,
-                    );
-                    cx.notify();
-                }
-                Ok(Err(err)) => {
-                    if let Some(draft) = this.question_drafts.get_mut(&req_id) {
-                        draft.submitting = false;
-                    }
-                    this.set_banner(format!("提交回复失败：{err}"), true, cx);
-                }
-                Err(err) => {
-                    if let Some(draft) = this.question_drafts.get_mut(&req_id) {
-                        draft.submitting = false;
-                    }
-                    this.set_banner(format!("提交回复失败：{err}"), true, cx);
-                }
-            });
-        })
-        .detach();
+        self.send_question_answer(
+            pending,
+            AnswerQuestionRequest {
+                status: "answered".into(),
+                answers,
+                reason: String::new(),
+            },
+            cx,
+        );
     }
 
     fn dismiss_current_question(&mut self, request_id: &str, cx: &mut Context<Self>) {
@@ -7388,23 +7365,68 @@ impl TukaApp {
         }
         cx.notify();
 
-        let sid = pending.session_id.clone();
-        let req_id = pending.request_id.clone();
+        self.send_question_answer(
+            pending,
+            AnswerQuestionRequest {
+                status: "dismissed".into(),
+                answers: Vec::new(),
+                reason: "用户选择跳过，由 Agent 自行决定并继续".into(),
+            },
+            cx,
+        );
+    }
+
+    fn send_question_answer(
+        &mut self,
+        pending: PendingQuestion,
+        payload: AnswerQuestionRequest,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::api::client::session_runs::RunRpcError;
+        let sid = pending.session_id;
+        let req_id = pending.request_id;
         let api = self.api.clone();
+        let generation = api.generation();
         let rt = self.rt.clone();
-        let payload = AnswerQuestionRequest {
-            status: "dismissed".into(),
-            answers: Vec::new(),
-            reason: "用户选择跳过，由 Agent 自行决定并继续".into(),
+        let action = if payload.status == "dismissed" {
+            "跳过提问"
+        } else {
+            "提交回复"
         };
         cx.spawn(async move |this, cx| {
             let sid_call = sid.clone();
             let req_call = req_id.clone();
             let res = rt
                 .spawn(async move { api.answer_question(&sid_call, &req_call, payload).await })
-                .await;
-            let _ = this.update(cx, |this, cx| match res {
-                Ok(Ok(())) => {
+                .await
+                .unwrap_or_else(|err| Err(err.into()));
+            let _ = this.update(cx, |this, cx| {
+                if this.api.generation() != generation {
+                    return;
+                }
+                if let Err(err) = res {
+                    // An SSE resolution or a new question may have won the race.
+                    if this
+                        .pending_questions
+                        .get(&sid)
+                        .is_none_or(|q| q.request_id != req_id)
+                    {
+                        return;
+                    }
+                    if let Some(draft) = this.question_drafts.get_mut(&req_id) {
+                        draft.submitting = false;
+                    }
+                    let stale = err.downcast_ref::<RunRpcError>().is_some_and(|e| {
+                        matches!(
+                            e.status,
+                            reqwest::StatusCode::CONFLICT | reqwest::StatusCode::NOT_FOUND
+                        )
+                    });
+                    this.refresh_pending_questions(cx);
+                    if !stale && this.visible_question(&req_id).is_some() {
+                        this.set_banner(format!("{action}失败：{err}"), true, cx);
+                    }
+                } else {
                     resolve_pending_question_state(
                         &mut this.pending_questions,
                         &mut this.question_drafts,
@@ -7412,20 +7434,8 @@ impl TukaApp {
                         &sid,
                         &req_id,
                     );
-                    cx.notify();
                 }
-                Ok(Err(err)) => {
-                    if let Some(draft) = this.question_drafts.get_mut(&req_id) {
-                        draft.submitting = false;
-                    }
-                    this.set_banner(format!("跳过提问失败：{err}"), true, cx);
-                }
-                Err(err) => {
-                    if let Some(draft) = this.question_drafts.get_mut(&req_id) {
-                        draft.submitting = false;
-                    }
-                    this.set_banner(format!("跳过提问失败：{err}"), true, cx);
-                }
+                cx.notify();
             });
         })
         .detach();
@@ -22700,6 +22710,7 @@ mod tests {
             retryable: false,
         });
         let continuation = RunStreamMessage::Continuation(Box::new(RunEventsResponse {
+            event_id: String::new(),
             events: Vec::new(),
             next_cursor: 1,
             running: true,

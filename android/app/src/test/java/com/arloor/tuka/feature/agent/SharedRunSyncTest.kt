@@ -2,10 +2,13 @@ package com.arloor.tuka.feature.agent
 
 import com.arloor.tuka.core.agent.AgentEvent
 import com.arloor.tuka.core.agent.AgentPart
+import com.arloor.tuka.core.agent.AgentPendingQuestion
 import com.arloor.tuka.core.agent.RunEventsResponse
 import com.arloor.tuka.core.agent.RunSnapshot
 import com.arloor.tuka.core.agent.RunStreamEvent
 import com.arloor.tuka.core.agent.SessionAttempt
+import com.arloor.tuka.core.agent.contractJson
+import com.arloor.tuka.core.agent.readRunStream
 import com.arloor.tuka.core.network.ApiException
 import java.io.IOException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -17,6 +20,7 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import okio.Buffer
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -31,6 +35,7 @@ class SharedRunSyncTest {
     private val inputs = mutableListOf<String>()
     private val subscriptions = mutableListOf<Long>()
     private val polls = mutableListOf<Long>()
+    private val pages = mutableListOf<RunEventsResponse>()
     private var events = emptyList<AgentEvent>()
     private var current = true
 
@@ -49,8 +54,49 @@ class SharedRunSyncTest {
         subscribe = { subscriptions += it; stream(it) },
         poll = { polls += it; poll(it) },
         onEvents = { events = it.fold(events, ::mergeIncomingEvent) },
-        onInput = { inputs += it }, onPage = {}, log = { logs += it },
+        onInput = { inputs += it }, onPage = { pages += it }, log = { logs += it },
     )
+
+    @Test fun sameCursorCanRestoreAndClearQuestionAndEarlyToolsAfterReconnect() = runTest {
+        val frames = mutableListOf<RunStreamEvent>()
+        readRunStream(Buffer().writeUtf8(
+            """
+            event: cursor
+            data: {"nextCursor":1,"revision":9,"pendingQuestion":{"sessionId":"s","requestId":"q"},"earlyToolResults":[{"callId":"a","name":"shell"}]}
+
+            event: cursor
+            data: {"nextCursor":1,"revision":9}
+
+            event: cursor
+            data: {"nextCursor":1,"revision":10,"pendingQuestion":null,"earlyToolResults":[]}
+
+            """.trimIndent(),
+        ), contractJson, frames::add)
+        val exit = follow { cursor ->
+            if (cursor == 0L) flowOf(session, delta("甲"))
+            else flowOf(frames.first(), session, *frames.toTypedArray(), done)
+        }
+        assertEquals(RunSyncExit(), exit)
+        assertEquals(listOf(0L, 1L), subscriptions)
+        assertEquals(2, pages.size)
+        assertEquals("q", pages.first().pendingQuestion?.requestId)
+        assertEquals("a", pages.first().earlyToolResults.single().callId)
+        assertNull(pages.last().pendingQuestion)
+        assertTrue(pages.last().earlyToolResults.isEmpty())
+    }
+
+    @Test fun pollConfirmsInputOnceAndTerminalDeliversQuestionEvenWithoutACursor() = runTest {
+        val page = RunEventsResponse(bootId = "b", runId = "r", historyEpoch = 2, eventId = "user1")
+        val question = AgentPendingQuestion(sessionId = "s", requestId = "q")
+        val parked = RunStreamEvent.Done(page.copy(status = "waiting_for_user", pendingQuestion = question))
+        assertEquals(RunSyncExit(), follow(true, { page.copy(running = true) }) { flowOf(session, input, parked) })
+        assertEquals(listOf("user1"), inputs)
+        assertEquals(question, pages.last().pendingQuestion)
+        pages.clear()
+        assertTrue(follow { flowOf(session, parked.copy(page = parked.page.copy(runId = "other"))) }.reset)
+        assertTrue(follow { flowOf(session, parked.copy(page = parked.page.copy(bootId = "old"))) }.reset)
+        assertTrue(pages.isEmpty())
+    }
 
     @Test fun evictionResumesOnlyAtTheTailOfTheSameLiveRun() = runTest {
         val tail = RunEventsResponse(

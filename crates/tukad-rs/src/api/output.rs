@@ -29,8 +29,7 @@ fn flag(raw: Option<&str>) -> Result<bool> {
 
 fn load(h: &Host, sid: &str, id: String, q: &Options) -> Reply<TaskOutput> {
     let out = h
-        .profile(sid)?
-        .tasks
+        .session_tasks(sid)?
         .output(&TaskId(id), &q.stream)
         .map_err(|e| {
             if e == Error::Denied {
@@ -93,8 +92,7 @@ pub(super) async fn inline(
         return Err(Error::Input.into());
     }
     let (out, promoted) = h
-        .profile(&sid)?
-        .tasks
+        .session_tasks(&sid)?
         .inline_output(run, call, &q.stream)
         .map_err(|e| {
             if e == Error::Denied {

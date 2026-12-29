@@ -140,6 +140,11 @@ pub enum Change {
         idle: Option<IdleSummary>,
         #[serde(default)]
         event_count: u64,
+        // Measured context size, independent of the summarizer's own usage.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        budget_before: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        budget_after: Option<u64>,
         /// Active turn's immutable user entry. Keep it outside the covered
         /// history, even when summarizing many tool batches in one turn.
         #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -139,7 +139,9 @@ impl Queue {
         conn: &Connection,
         op: &str,
     ) -> Result<Option<(String, Receipt)>> {
-        conn.query_row("SELECT o.digest,o.sid,o.item,o.run,CASE WHEN o.result='accepted' THEN coalesce(i.state,o.result) ELSE o.result END,coalesce(s.revision,0)
+        conn.query_row("SELECT o.digest,o.sid,o.item,o.run,CASE
+            WHEN o.result='accepted' AND i.state='error' AND i.error='interrupted' AND s.gate='needs_review' THEN 'needs_review'
+            WHEN o.result='accepted' THEN coalesce(i.state,o.result) ELSE o.result END,coalesce(s.revision,0)
             FROM tuka_run_operations o LEFT JOIN tuka_run_items i ON i.app=o.app AND i.user=o.user AND i.sid=o.sid AND i.item=o.item
             LEFT JOIN tuka_run_sessions s ON s.app=o.app AND s.user=o.user AND s.sid=o.sid
             WHERE o.app=? AND o.user=? AND o.namespace='client' AND o.op=?",params![self.app,self.user,op],|r|{

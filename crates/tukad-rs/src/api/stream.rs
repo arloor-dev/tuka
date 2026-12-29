@@ -78,21 +78,19 @@ impl Host {
             }
             if pos.run_id.is_none()
                 && !lane.running()
-                && let Some(error) = self.state(&lane, caller)?.get("lastRunError")
+                && let Some(mut error) = lane.last_run_error()
             {
-                page["error"] = error.clone();
+                describe_error(&mut error, lane.gate == "needs_review");
+                page["error"] = error;
             }
-            page["pendingQuestion"] = if lane.question().is_some() || lane.early.is_some() {
-                json!(
-                    view::pending_question(&self.session(sid)?, &lane).filter(|q| {
-                        pos.run_id
-                            .as_ref()
-                            .is_none_or(|id| q["invocationId"] == *id)
-                    })
-                )
-            } else {
-                Value::Null
-            };
+            page["pendingQuestion"] = self
+                .current_question(&lane)?
+                .filter(|q| {
+                    pos.run_id
+                        .as_ref()
+                        .is_none_or(|id| q["invocationId"] == *id)
+                })
+                .unwrap_or(Value::Null);
         }
         Ok(page)
     }
@@ -185,6 +183,9 @@ fn stream(
             let fields=["earlyToolResults","pendingSteers","pendingQuestion"];
             let continuation=fields.map(|key| page[key].take());
             if last_continuation.as_ref()!=Some(&continuation){
+                // Desktop clears resolved questions and delivered guidance
+                // only on authoritative live pages, not on terminal frames.
+                cursor["running"]=json!(true);
                 for (key, value) in fields.into_iter().zip(&continuation) {
                     cursor[key]=value.clone();
                 }

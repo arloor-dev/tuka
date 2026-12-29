@@ -100,7 +100,7 @@ impl Store {
             )
             .optional()
             .map_err(database)?
-            .ok_or(Error::Input)?;
+            .ok_or(Error::MediaMissing)?;
         let obj: Object = serde_json::from_slice(&raw).map_err(|_| Error::Storage)?;
         if obj.id != id || !(1..=MAX).contains(&obj.size) || reference(&obj.uri) != Some(id) {
             return Err(Error::Storage);

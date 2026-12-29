@@ -180,6 +180,8 @@ impl Queue {
             let active: String = row.get(7).map_err(database)?;
             if !active.is_empty() {
                 lane.last_error = Some((RunId(active), "interrupted".into()));
+                lane.last_error_detail = None;
+                lane.last_cancelled = false;
                 if lane.pause.is_empty() {
                     lane.pause = "restart".into()
                 }
@@ -317,7 +319,7 @@ fn publish(tx: &Transaction<'_>, id: i64, s: &Scope, l: &Lane) -> Result<()> {
             "waiting_for_user"
         } else if !error.is_empty() {
             "error"
-        } else if l.pause == "stopped" {
+        } else if l.last_cancelled {
             "cancelled"
         } else {
             "completed"
@@ -399,6 +401,35 @@ fn publish(tx: &Transaction<'_>, id: i64, s: &Scope, l: &Lane) -> Result<()> {
             w.flight.event.as_deref().unwrap_or_default(),
         )?;
     }
+    // A manual settlement may expose a question from the interrupted tool
+    // batch. Link it to the existing attempt, without recreating a FIFO item.
+    if let Some(flight) = l
+        .active
+        .as_ref()
+        .or_else(|| l.waiting.as_ref().map(|w| &w.flight))
+        && flight.kind == "resume"
+        && flight.item.id.is_empty()
+    {
+        let state = if l.running() {
+            "executing"
+        } else {
+            "waiting_for_user"
+        };
+        tx.execute(
+            "UPDATE tuka_run_items SET state=?,version=version+1,error=''
+             WHERE app=? AND user=? AND sid=? AND item=(SELECT item FROM tuka_run_attempts WHERE run=?)
+             AND state IN ('error','waiting_for_user','executing') AND state!=?",
+            params![state, s.app, s.user, s.session, flight.run.0, state],
+        ).map_err(database)?;
+        if !l.running() {
+            tx.execute(
+                "UPDATE tuka_run_attempts SET outcome='waiting_for_user',error=''
+                 WHERE app=? AND user=? AND sid=? AND run=? AND outcome='error'",
+                params![s.app, s.user, s.session, flight.run.0],
+            )
+            .map_err(database)?;
+        }
+    }
     for entry in &l.queue {
         item(tx, s, entry, &entry.state, "")?
     }
@@ -410,7 +441,9 @@ fn publish(tx: &Transaction<'_>, id: i64, s: &Scope, l: &Lane) -> Result<()> {
         .collect::<Vec<_>>();
     tx.execute("UPDATE tuka_run_items SET state='cancelled',version=version+1,payload=NULL WHERE app=? AND user=? AND sid=?
         AND state IN ('queued','editing','blocked','needs_review','converting','claimed','executing')
-        AND item NOT IN(SELECT value FROM json_each(?))",params![s.app,s.user,s.session,json!(ids).to_string()]).map_err(database)?;
+        AND item NOT IN(SELECT value FROM json_each(?))
+        AND item NOT IN(SELECT item FROM tuka_run_attempts WHERE run=? AND phase!='terminal')",
+        params![s.app,s.user,s.session,json!(ids).to_string(),active]).map_err(database)?;
     tx.execute(
         "INSERT OR REPLACE INTO tuka_run_sync(scope,revision) VALUES(?,?)",
         params![id, l.revision],

@@ -111,8 +111,7 @@ pub(super) async fn rename(
         "session_title_updated",
         json!({"sessionId":sid,"title":title}),
     );
-    let mut summary = h.summary(&h.session(&sid)?, &sid, &h.connection_name(&sid)?)?;
-    summary["title"] = json!(title);
+    let summary = h.summary(&h.session(&sid)?, &sid, &h.connection_name(&sid)?)?;
     Ok(Json(json!({"session":summary})))
 }
 #[derive(Deserialize)]
@@ -129,7 +128,7 @@ pub(super) async fn navigate(
     Json(input): Json<Patch>,
 ) -> Reply<StatusCode> {
     h.lookup_lane(&sid)?;
-    h.queue.navigate(
+    let changed = h.queue.navigate(
         &sid,
         Navigation {
             pinned: input.pinned,
@@ -138,41 +137,105 @@ pub(super) async fn navigate(
             read_through: input.read_through.map(|d| d.timestamp_millis()),
         },
     )?;
-    // Navigation changes only the sidebar. A session_updated notification
-    // replays history, which makes the desktop send readThrough again.
+    // Refresh only lists. Reloading history would send readThrough again.
+    if changed {
+        let parent = h.queue.inherited(&sid)?.map(|f| f.parent_session_id);
+        h.publish(
+            "session_navigation_updated",
+            json!({"sessionId":sid,"parentSessionId":parent}),
+        );
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub(super) async fn export(State(h): App, Path(sid): Path<String>) -> Reply<Response> {
+pub(super) async fn export(
+    State(h): App,
+    Path(sid): Path<String>,
+    Query(filter): Query<sessions::Filter>,
+) -> Reply<Response> {
     h.lookup_lane(&sid)?;
     let mut md = format!("# {}\n\n", h.queue.title(&sid)?);
-    for event in h.session(&sid)?.entries().iter().filter_map(view::event) {
+    let skip = if filter.include_inherited == 1 {
+        0
+    } else {
+        h.queue.inherited(&sid)?.map_or(0, |fork| fork.boundary)
+    };
+    for event in h
+        .session(&sid)?
+        .entries()
+        .iter()
+        .skip(skip)
+        .filter_map(view::event)
+    {
         let Some(parts) = event["parts"].as_array() else {
             continue;
         };
-        md.push_str(if event["author"] == "user" {
-            "## 用户\n\n"
+        let mut body = String::new();
+        let mut author = if event["author"] == "user" {
+            "用户"
         } else {
-            "## Tuka\n\n"
-        });
+            "Tuka"
+        };
         for part in parts {
             let text = part["text"].as_str().unwrap_or_default();
             let name = part["name"].as_str().unwrap_or_default();
             let block = match part["type"].as_str() {
-                Some("text") => writeln!(&mut md, "{text}\n"),
+                Some("text") => writeln!(&mut body, "{text}\n"),
                 Some("thinking") => writeln!(
-                    &mut md,
+                    &mut body,
                     "<details><summary>思考过程</summary>\n\n{text}\n\n</details>\n"
                 ),
-                Some("tool_call") => writeln!(&mut md, "> 调用工具: `{name}`\n"),
-                Some("image") => writeln!(
-                    &mut md,
-                    "![{name}]({})\n",
-                    part["url"].as_str().unwrap_or_default()
-                ),
+                Some("tool_call") => writeln!(&mut body, "> 调用工具 `{name}`\n"),
+                Some("tool_result") if name == "ask_user" => {
+                    author = "用户";
+                    let result = &part["result"];
+                    if let Some(answers) = result["answers"].as_array() {
+                        for answer in answers {
+                            let question = answer["question"].as_str().unwrap_or_default();
+                            let custom = answer
+                                .get("custom_text")
+                                .or_else(|| answer.get("customText"));
+                            let reply = answer["selected"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .chain(custom)
+                                .filter_map(Value::as_str)
+                                .collect::<Vec<_>>()
+                                .join("、");
+                            writeln!(&mut body, "> {question}\n\n{reply}\n")
+                                .map_err(|_| Error::Storage)?;
+                        }
+                    }
+                    continue;
+                }
+                Some("image" | "file") => {
+                    let image = part["type"] == "image";
+                    let name = if name.is_empty() {
+                        if image { "图片" } else { "附件" }
+                    } else {
+                        name
+                    };
+                    let label = name
+                        .replace('\\', "\\\\")
+                        .replace('[', "\\[")
+                        .replace(']', "\\]");
+                    if let Some(url) = part["url"].as_str() {
+                        writeln!(
+                            &mut body,
+                            "{}[{label}]({url})\n",
+                            if image { "!" } else { "" }
+                        )
+                    } else {
+                        writeln!(&mut body, "{label}\n")
+                    }
+                }
                 _ => continue,
             };
             block.map_err(|_| Error::Storage)?;
+        }
+        if !body.trim().is_empty() {
+            write!(&mut md, "## {author}\n\n{body}").map_err(|_| Error::Storage)?;
         }
     }
     Ok(([(header::CONTENT_TYPE, "text/markdown; charset=utf-8")], md).into_response())

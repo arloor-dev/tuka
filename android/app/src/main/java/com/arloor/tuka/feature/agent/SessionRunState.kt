@@ -3,6 +3,7 @@ package com.arloor.tuka.feature.agent
 import com.arloor.tuka.core.agent.RunSnapshot
 import com.arloor.tuka.core.agent.RunStreamEvent
 import com.arloor.tuka.core.agent.QueueItem
+import com.arloor.tuka.core.agent.SessionAttempt
 import com.arloor.tuka.core.agent.TukaCapabilitiesResponse
 
 // Preserve unaccepted local rows across refreshes. An observed daemon row
@@ -74,7 +75,7 @@ internal fun ConversationView.withRunSnapshot(snapshot: RunSnapshot, model: Stri
         running = snapshot.active != null,
         backgroundSyncing = snapshot.active != null,
         queuedMessages = queuedMessages.parkLegacy() + rows,
-    )
+    ).confirmSubmittedInput(snapshot.active)
 }
 
 internal fun RunSnapshot.queueActions(item: QueueItem): Set<String> {
@@ -123,9 +124,22 @@ internal val AgentUiState.canSteer: Boolean
     } == true && pendingQuestion == null && !compacting && !isSubmitting && !steering &&
         pendingImages.isEmpty() && pendingFiles.isEmpty() && imageUploadsInProgress == 0
 
-internal fun ConversationView.confirmInput(eventId: String): ConversationView {
+// The HTTP reply and the first running snapshot can arrive in either order.
+// Only bind the local bubble once both identify the same FIFO item.
+internal fun ConversationView.confirmSubmittedInput(active: SessionAttempt?): ConversationView {
+    if (active == null || active.itemId.isNullOrBlank() || active.committedEventId.isNullOrBlank()) return this
+    return confirmInput(active.committedEventId, active.itemId)
+}
+
+internal fun ConversationView.confirmInput(eventId: String, itemId: String? = null): ConversationView {
+    if (!itemId.isNullOrBlank() && itemId != optimisticItemId) return this
     val local = events.indexOfLast { it.local && it.isUser }
-    if (local < 0) return this
+    if (local < 0) {
+        // History or an SSE user event may already have replaced the local row.
+        return if (optimisticItemId != null && events.any { it.id == eventId && it.isUser }) {
+            copy(optimisticItemId = null)
+        } else this
+    }
     val updated = events.toMutableList()
     if (events.any { it.id == eventId }) updated.removeAt(local)
     else updated[local] = updated[local].copy(id = eventId, local = false)

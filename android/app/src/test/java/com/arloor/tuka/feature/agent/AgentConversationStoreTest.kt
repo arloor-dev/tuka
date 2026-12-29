@@ -2,12 +2,33 @@ package com.arloor.tuka.feature.agent
 
 import com.arloor.tuka.core.agent.AgentEvent
 import com.arloor.tuka.core.agent.AgentPart
+import com.arloor.tuka.core.agent.AgentPendingQuestion
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AgentConversationStoreTest {
+    @Test
+    fun lateAnswerCannotDismissOrBlockAnotherQuestion() {
+        val store = AgentConversationStore()
+        val first = AgentPendingQuestion("q1", "a")
+        val second = AgentPendingQuestion("q2", "a")
+        store.update("a") { it.copy(pendingQuestion = first) }
+        store.update("a") { it.copy(answeringQuestion = true) }
+        store.update("b") { it.copy(pendingQuestion = AgentPendingQuestion("q3", "b")) }
+        assertFalse(store.get("b").answeringQuestion)
+        assertTrue(store.get("a").answeringQuestion)
+        store.update("a") { it.answerResult("q1", "冲突") }
+        assertEquals("冲突", store.get("a").questionError)
+        store.update("a") { it.copy(pendingQuestion = second) }
+        assertEquals(null, store.get("a").questionError)
+        val submitting = store.update("a") { it.copy(answeringQuestion = true) }
+        assertEquals(submitting, store.update("a") { it.answerResult("q1") })
+        assertEquals(submitting, store.update("a") { it.answerResult("q1", "过期") })
+        assertFalse(store.update("a") { it.copy(pendingQuestion = null) }.answeringQuestion)
+    }
+
     @Test
     fun movingDraftToSessionKeepsItsStreamStateIsolated() {
         val store = AgentConversationStore()

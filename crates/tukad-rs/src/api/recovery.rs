@@ -4,7 +4,7 @@ use tuka_runtime::Cursor;
 
 pub(super) async fn status(State(h): App, Path(sid): Path<String>) -> Reply {
     let slot = h.slot(&sid)?;
-    let _guard = slot.gate.try_lock().map_err(|_| Error::Conflict)?;
+    let _guard = slot.control_gate().await?;
     let lane = h.lookup_lane(&sid)?;
     if lane.running() {
         return Err(Error::Conflict.into());
@@ -34,7 +34,7 @@ pub(super) async fn review(
         return Err(Error::Denied.into());
     }
     let slot = h.slot(&sid)?;
-    let _guard = slot.gate.try_lock().map_err(|_| Error::Conflict)?;
+    let _guard = slot.control_gate().await?;
     let lane = h.lookup_lane(&sid)?;
     if lane.epoch != input.history_epoch || lane.running() || lane.gate != "needs_review" {
         return Err(Error::Conflict.into());
@@ -46,7 +46,7 @@ pub(super) async fn review(
     v["revision"] = json!(lane.revision);
     h.changed(&lane);
     if let Some(q) = view::question(&session) {
-        h.publish("user_question_requested", q);
+        worker::publish_question(&h.queue, &h.updates, &slot.tape, q);
     }
     h.publish("session_updated", json!({"sessionId":sid}));
     Ok(Json(v))
@@ -77,6 +77,6 @@ pub(super) async fn resume(
         expected_revision: input.expected_revision,
         ..Default::default()
     };
-    let receipt = h.resume_turn(&sid, cmd, input.cursor)?;
+    let receipt = h.resume_turn(&sid, cmd, input.cursor).await?;
     Ok((StatusCode::ACCEPTED, Json(receipt)).into_response())
 }

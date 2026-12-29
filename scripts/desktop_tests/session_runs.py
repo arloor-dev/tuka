@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import secrets
 import select
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -41,7 +42,34 @@ class Model(BaseHTTPRequestHandler):
             select.select([self.connection], [], [], 600)
             return
         chunks = ["done"]
-        if prompt == "stream-fast":
+        if prompt == "native fixture" and getattr(self.server, "async_client", False):
+            if not any(m.get("call_id") == "native-task" and m.get("type") == "function_call_output"
+                       for m in payload["input"]):
+                command = ("Write-Output 'READY-native'; Start-Sleep 50" if os.name == "nt"
+                           else "printf 'READY-native\\n'; sleep 50")
+                call = dict(type="function_call", name="shell", call_id="native-task",
+                            arguments=json.dumps(dict(command=command, background=True, timeout_seconds=60)))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps(dict(status="completed", output=[call])).encode())
+                return
+        elif prompt in ("ask-pair", "ask-stop"):
+            ids = ["ux-first", "ux-second"] if prompt == "ask-pair" else ["ux-stop"]
+            replies = [m["call_id"] for m in payload["input"]
+                       if m.get("type") == "function_call_output" and m.get("call_id") in ids]
+            if not replies:
+                calls = [dict(type="function_call", name="ask_user", call_id=key,
+                              arguments=json.dumps(dict(questions=[dict(
+                                  question=key + "?", options=[dict(label="A"), dict(label="B")])])))
+                         for key in ids]
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps(dict(status="completed", output=calls)).encode())
+                return
+            chunks = ["answers:" + ",".join(replies)]
+        elif prompt == "stream-fast":
             chunks = ["chunk-1 ", "chunk-2 ", "done"]
         elif "steer:" in prompt:
             chunks = ["steered:" + prompt.rsplit("steer:", 1)[1]]
@@ -96,12 +124,13 @@ def daemon(binary, root, token):
 
 
 @contextlib.contextmanager
-def fixture(seed=True):
+def fixture(seed=True, async_client=False):
     binary = ROOT / "crates/target/debug" / ("tukad.exe" if os.name == "nt" else "tukad")
     subprocess.run([sys.executable, ROOT / "scripts/build-tukad.py", "build", "--debug", "--output", binary],
                    cwd=ROOT, check=True)
     with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Model) as model:
         root = Path(tmp).resolve()
+        model.async_client = async_client
         token = secrets.token_hex(32)
         (root / "work").mkdir()
         data = root / "data"
@@ -119,6 +148,9 @@ def fixture(seed=True):
         with contextlib.closing(sqlite3.connect(data / "sessions/tuka.db")) as db, db:
             db.execute("""INSERT INTO sessions VALUES ('tuka','local','chat','{"title":"fixture"}',
                            datetime('now'),datetime('now'))""")
+            if async_client:
+                db.execute("""INSERT INTO sessions VALUES ('tuka','local','async-ui','{"title":"async"}',
+                               datetime('now'),datetime('now'))""")
             db.execute("""INSERT INTO tuka_run_sessions(app,user,sid,revision,position,updated)
                           VALUES ('tuka','local',?,1,1,?)""", (sid, now))
             db.execute("""INSERT INTO tuka_run_items(app,user,sid,item,position,state,payload,origin,
@@ -150,13 +182,36 @@ def fixture(seed=True):
 
 
 @contextlib.contextmanager
-def tunnel(host, folder, ssh):
+def tunnel(host, folder, ssh, cases):
+    if not {'session-runs', 'async-client'}.intersection(cases):
+        yield []
+        return
     shared = os.environ.get('TUKA_RUN_HANDOFF')
-    with (contextlib.nullcontext(Path(shared)) if shared else fixture()) as path:
+    with (contextlib.nullcontext(Path(shared)) if shared else
+          fixture(seed='session-runs' in cases, async_client='async-client' in cases)) as path:
+        if host is None:
+            shutil.copy(path, folder / 'handoff')
+            try:
+                yield []
+            finally:
+                (folder / 'handoff').unlink(missing_ok=True)
+            return
         data = json.loads(path.read_text())
         port = int(data['port'])
-        subprocess.run(['scp', *ssh, '-q', str(path), host + ':' + folder + '/handoff'], check=True, timeout=30)
+        remote_port = port
+        with tempfile.TemporaryDirectory() as tmp:
+            if host == 'windows':
+                # The controller's ephemeral port can fall inside a Windows
+                # excluded range. Ask the test host for a local loopback port
+                # and change only the desktop copy, never Android's handoff.
+                command = ('$s = [Net.Sockets.TcpListener]::new([ipaddress]::Loopback, 0); '
+                           '$s.Start(); try { $s.LocalEndpoint.Port } finally { $s.Stop() }')
+                remote_port = int(subprocess.check_output(['ssh', *ssh, host, command], timeout=20))
+                path = Path(tmp) / 'handoff'
+                path.write_text(json.dumps(dict(data, port=remote_port)))
+                path.chmod(0o600)
+            subprocess.run(['scp', *ssh, '-q', str(path), host + ':' + folder + '/handoff'], check=True, timeout=30)
         if host == 'macmini' and (Path.home() / folder / 'handoff').is_file():
             yield []
             return
-        yield ['-oExitOnForwardFailure=yes', '-R', f'127.0.0.1:{port}:127.0.0.1:{port}']
+        yield ['-oExitOnForwardFailure=yes', '-R', f'127.0.0.1:{remote_port}:127.0.0.1:{port}']

@@ -280,7 +280,18 @@ internal data class ConversationView(
     val streamError: String? = null,
     val queuedMessages: List<QueuedAgentMessage> = emptyList(),
     val pendingQuestion: AgentPendingQuestion? = null,
-)
+    val answeringQuestion: Boolean = false,
+    val questionError: String? = null,
+) {
+    fun answerResult(requestId: String, failure: String? = null): ConversationView {
+        if (pendingQuestion?.requestId != requestId) return this
+        return copy(
+            pendingQuestion = if (failure == null) null else pendingQuestion,
+            answeringQuestion = false,
+            questionError = failure,
+        )
+    }
+}
 
 data class QueuedAgentMessage(
     val localId: String,
@@ -314,7 +325,14 @@ internal class AgentConversationStore {
     }
 
     fun update(key: String, transform: (ConversationView) -> ConversationView): ConversationView {
-        return transform(get(key)).also { views[key] = it }
+        val previous = get(key)
+        val next = transform(previous)
+        // A follow-up question can arrive before the preceding HTTP answer returns.
+        val updated = if (next.pendingQuestion?.requestId != previous.pendingQuestion?.requestId) {
+            next.copy(answeringQuestion = false, questionError = null)
+        } else next
+        views[key] = updated
+        return updated
     }
 
     fun resetRuns() {
@@ -322,7 +340,7 @@ internal class AgentConversationStore {
             view.copy(
                 running = false, compacting = false, backgroundSyncing = false,
                 queuedMessages = view.queuedMessages.parkLegacy(), earlyToolResults = emptyList(),
-                pendingQuestion = null, optimisticItemId = null,
+                pendingQuestion = null, answeringQuestion = false, questionError = null, optimisticItemId = null,
                 events = view.events.filterNot { it.partial || it.local },
             )
         }
@@ -1317,11 +1335,7 @@ class AgentViewModel(
                                 if (sid.isNotBlank()) {
                                     val key = sessionKey(sid)
                                     updateConversation(key) { view ->
-                                        if (reqId.isNotBlank() && view.pendingQuestion?.requestId == reqId) {
-                                            view.copy(pendingQuestion = null)
-                                        } else {
-                                            view
-                                        }
+                                        if (reqId.isNotBlank()) view.answerResult(reqId) else view
                                     }
                                 }
                             }
@@ -1379,6 +1393,10 @@ class AgentViewModel(
                                         )
                                     }
                                 }
+                            }
+                            "session_navigation_updated" -> {
+                                val parent = payloadObj?.get("parentSessionId")?.jsonPrimitive?.contentOrNull
+                                if (parent == null) loadSessions(quiet = true) else loadSideChatsQuietly(parent)
                             }
                             "session_title_updated" -> {
                                 val sid = payloadObj?.get("sessionId")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
@@ -1546,11 +1564,12 @@ class AgentViewModel(
     fun refreshPendingQuestions() {
         if (!hasTargetConfigured()) return
         val expectedSig = lastTargetSignature
+        val target = _uiState.value.activeTarget
         val generation = ++questionFetchGeneration
         viewModelScope.launch {
             while (generation == questionFetchGeneration && expectedSig == lastTargetSignature) {
                 val revision = questionRevision
-                val questions = runCatching { agentRepository.listPendingQuestions() }.getOrNull() ?: return@launch
+                val questions = runCatching { agentRepository.listPendingQuestions(target) }.getOrNull() ?: return@launch
                 if (generation != questionFetchGeneration || expectedSig != lastTargetSignature) return@launch
                 if (revision != questionRevision) continue
                 val bySession = questions.associateBy { it.sessionId }
@@ -1571,47 +1590,38 @@ class AgentViewModel(
         answers: List<AgentQuestionAnswer> = emptyList(),
         reason: String = "",
     ) {
-        val question = _uiState.value.pendingQuestion ?: return
-        if (_uiState.value.answeringQuestion) return
+        val ui = _uiState.value
+        val question = ui.pendingQuestion ?: return
+        if (ui.answeringQuestion || question.sessionId != ui.activeSessionId) return
+        val key = sessionKey(question.sessionId)
         val expectedSig = lastTargetSignature
-        _uiState.update { it.copy(answeringQuestion = true, questionError = null) }
+        updateConversation(key) { it.copy(answeringQuestion = true, questionError = null) }
         viewModelScope.launch {
-            runCatching {
+            val failure = try {
                 agentRepository.answerQuestion(
                     sessionId = question.sessionId,
                     requestId = question.requestId,
                     status = status,
                     answers = answers,
                     reason = reason,
+                    target = ui.activeTarget,
                 )
-            }.onSuccess {
-                if (lastTargetSignature != expectedSig) return@onSuccess
-                val key = sessionKey(question.sessionId)
-                updateConversation(key) { view ->
-                    if (view.pendingQuestion?.requestId == question.requestId) {
-                        view.copy(pendingQuestion = null)
-                    } else {
-                        view
-                    }
-                }
-                _uiState.update { it.copy(answeringQuestion = false, questionError = null) }
-            }.onFailure { error ->
-                if (lastTargetSignature != expectedSig) return@onFailure
-                if ((error as? ApiException)?.statusCode == 404) {
-                    // 提问已在服务端结束或过期，清掉本地卡片。
-                    updateConversation(sessionKey(question.sessionId)) { view ->
-                        if (view.pendingQuestion?.requestId == question.requestId) view.copy(pendingQuestion = null) else view
-                    }
-                    _uiState.update { it.copy(answeringQuestion = false, questionError = null) }
-                } else {
-                    _uiState.update {
-                        it.copy(
-                            answeringQuestion = false,
-                            questionError = error.message ?: "提交回答失败，请重试。",
-                        )
-                    }
-                }
+                null
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (error: Exception) {
+                error
             }
+            if (lastTargetSignature != expectedSig) return@launch
+            val code = (failure as? ApiException)?.statusCode
+            val message = when {
+                failure == null || code == 404 -> null
+                code == 409 -> "提问状态已变化，请确认最新问题。"
+                else -> failure.message ?: "提交回答失败，请重试。"
+            }
+            updateConversation(key) { it.answerResult(question.requestId, message) }
+            // The winning answer may have come from another client while SSE was disconnected.
+            if (code == 404 || code == 409) refreshPendingQuestions()
         }
     }
 
@@ -2109,6 +2119,8 @@ class AgentViewModel(
                     subagentTaskUpdates = next.subagentTaskUpdates,
                     running = next.running,
                     pendingQuestion = next.pendingQuestion,
+                    answeringQuestion = next.answeringQuestion,
+                    questionError = next.questionError,
                     queuedMessages = next.queuedMessages,
                     backgroundSyncing = next.backgroundSyncing,
                     streamError = next.streamError,
@@ -2143,7 +2155,8 @@ class AgentViewModel(
                 conversationLoading = loading,
                 running = view.running,
                 pendingQuestion = view.pendingQuestion,
-                questionError = null,
+                answeringQuestion = view.answeringQuestion,
+                questionError = view.questionError,
                 queuedMessages = view.queuedMessages,
                 backgroundSyncing = view.backgroundSyncing,
                 streamError = view.streamError,
@@ -2734,7 +2747,7 @@ class AgentViewModel(
         updateConversation(key) {
             it.copy(
                 events = if (optimistic != null) it.events + optimistic else it.events,
-                optimisticItemId = null,
+                optimisticItemId = if (optimistic == null) it.optimisticItemId else null,
                 streamError = null,
             )
         }
@@ -2759,9 +2772,9 @@ class AgentViewModel(
                 if (optimistic != null) {
                     updateConversation(key) { view ->
                         if (reply.state == "cancelled" || ui.running || activeConversationKey != key ||
-                            view.queuedMessages.any { it.localId == reply.itemId }
+                            view.queuedMessages.any { it.localId == reply.itemId } || optimistic !in view.events
                         ) view.copy(events = view.events - optimistic)
-                        else view.copy(optimisticItemId = reply.itemId)
+                        else view.copy(optimisticItemId = reply.itemId).confirmSubmittedInput(shared[reply.sessionId]?.active)
                     }
                 }
                 if (reply.state == "cancelled") return@launch
@@ -2781,7 +2794,8 @@ class AgentViewModel(
                             if (receipt.state == "cancelled") appPreferences.trackOperation(scope, op, false)
                             if (signature == lastTargetSignature && activeConversationKey == key) {
                                 if (optimistic != null) updateConversation(key) { it.copy(events = it.events - optimistic) }
-                                setConversationError(key, "新会话未就绪：${formatQueueState(receipt.state)}，未自动重发")
+                                setConversationError(key, receipt.error?.message?.takeIf { it.isNotBlank() }
+                                    ?: "新会话未就绪，${formatQueueState(receipt.state)}，未自动重发")
                             }
                             return@launch
                         }
@@ -3775,6 +3789,11 @@ class AgentViewModel(
 
     private suspend fun syncSharedRun(sessionId: String, target: TukaTarget) {
         val key = sessionKey(sessionId)
+        fun applyContinuation(page: RunEventsResponse) {
+            updateConversation(key) { it.copy(
+                pendingQuestion = page.pendingQuestion, earlyToolResults = page.earlyToolResults,
+            ) }
+        }
         var source = RunSyncSource.STREAM
         var initialCursor = 0L
         var snapshot = shared[sessionId]
@@ -3797,12 +3816,8 @@ class AgentViewModel(
                         },
                         poll = { cursor -> agentRepository.getRunEvents(sessionId, cursor, bound, target) },
                         onEvents = { mergeEvents(key, it) },
-                        onInput = { eventId -> updateConversation(key) { it.confirmInput(eventId) } },
-                        onPage = { page ->
-                            updateConversation(key) { it.copy(
-                                pendingQuestion = page.pendingQuestion, earlyToolResults = page.earlyToolResults,
-                            ) }
-                        },
+                        onInput = { eventId -> updateConversation(key) { it.confirmInput(eventId, active.itemId) } },
+                        onPage = ::applyContinuation,
                         log = { android.util.Log.i("TukaRunSync", "relay=${target.isRelayV2} $it") },
                     )
                     reset = exit.reset
@@ -3832,6 +3847,7 @@ class AgentViewModel(
                     currentCoroutineContext().ensureActive()
                     if (tail.canResume(latest) && shared[sessionId]?.sameRun(latest) == true) {
                         mergeEvents(key, tail.events)
+                        applyContinuation(tail)
                         initialCursor = tail.nextCursor
                         source = RunSyncSource.STREAM
                     }

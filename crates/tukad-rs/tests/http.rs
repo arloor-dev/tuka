@@ -269,6 +269,90 @@ async fn cursor_recovery_after_live_events_are_evicted() {
     let stopped = get_json(&c, format!("{bound}&cursor={cursor}")).await;
     assert_eq!(stopped["status"], "cancelled");
     assert!(stopped["error"].is_null());
+    let reset = &stopped["events"][0];
+    assert_eq!(reset["reset"], true);
+    assert_eq!(
+        reset["responseId"],
+        tail["events"].as_array().unwrap().last().unwrap()["responseId"]
+    );
+    assert_eq!(last_frame(&terminal, "event"), *reset);
+    stop(child).await;
+    provider.abort();
+}
+
+#[tokio::test]
+async fn quota_explanation_survives_restart_without_retaining_the_upstream_body() {
+    let upstream = Router::new().route(
+        "/v1/responses",
+        post(|| async {
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({"error":{
+                    "code":"insufficient_quota","message":"private-upstream-detail"
+                }})),
+            )
+        }),
+    );
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", socket.local_addr().unwrap());
+    let provider = tokio::spawn(async move { axum::serve(socket, upstream).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("project")).unwrap();
+    let c = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let (child, url, _) = start(dir.path(), &base, &[]).await;
+    let live = c
+        .post(format!("{url}/run_sse"))
+        .bearer_auth(TOKEN)
+        .json(&json!({"message":"check quota"}))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let session = last_frame(&live, "session");
+    let sid = session["sessionId"].as_str().unwrap();
+    let error = last_frame(&live, "error");
+    assert_eq!(error["code"], "rate_limited");
+    assert!(error["message"].as_str().unwrap().contains("额度"));
+    assert!(!live.contains("private-upstream-detail"));
+    let shared = c.post(format!("{url}/submissions")).bearer_auth(TOKEN)
+        .json(&json!({"message":"quick failure","operationId":"quota","issuedAt":now_ms(),"historyEpoch":0}))
+        .send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let receipt = get_json(&c, format!("{url}/operations/quota")).await;
+            if receipt["state"] == "error" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    stop(child).await;
+    let (child, url, _) = start(dir.path(), &base, &[]).await;
+    let receipt = get_json(&c, format!("{url}/operations/quota")).await;
+    assert_eq!(receipt["sessionId"], shared["sessionId"]);
+    assert_eq!(receipt["error"]["runId"], receipt["runId"]);
+    assert_eq!(receipt["error"]["message"], error["message"]);
+    assert!(!receipt.to_string().contains("private-upstream-detail"));
+    for suffix in ["", "/run-state", "/run_events"] {
+        let state = get_json(&c, format!("{url}/sessions/{sid}{suffix}")).await;
+        let stored = &state[if suffix == "/run_events" {
+            "error"
+        } else {
+            "lastRunError"
+        }];
+        assert_eq!(stored["runId"], session["runId"]);
+        assert_eq!(stored["message"], error["message"]);
+        assert_ne!(stored["retryable"], true);
+        assert!(!state.to_string().contains("private-upstream-detail"));
+    }
     stop(child).await;
     provider.abort();
 }
@@ -324,7 +408,7 @@ async fn steering_notifies_other_clients_in_delivery_order() {
     let response = c
         .post(format!("{path}/steer"))
         .bearer_auth(TOKEN)
-        .json(&json!({"message":"change direction"}))
+        .json(&json!({"message":format!("change direction {}", "长".repeat(4096))}))
         .send()
         .await
         .unwrap();
@@ -430,6 +514,7 @@ async fn scenario() {
     let boot = info["bootId"].as_str().unwrap();
     let done = last_frame(&stream, "done");
     assert_eq!(done["status"], "waiting_for_user");
+    assert_eq!(last_frame(&stream, "event")["usage"]["totalTokens"], 22);
     assert!(last_frame(&stream, "input_committed")["eventId"].is_string());
     let id = done["pendingQuestion"]["requestId"].as_str().unwrap();
     let idle = c
@@ -536,6 +621,7 @@ async fn scenario() {
         .await
         .unwrap();
     assert_eq!(lane["queue"].as_array().unwrap().len(), 1);
+    let answer_events = c.get(format!("{url}/events")).send().await.unwrap();
     let answer=c.post(format!("{url}/sessions/{sid}/questions/{id}/answer")).json(&json!({"status":"answered","answers":[{"questionId":"q1","customText":"chapter two"}]})).send().await.unwrap();
     assert_eq!(answer.status(), StatusCode::OK);
     for (text, expected) in [
@@ -550,6 +636,18 @@ async fn scenario() {
             .unwrap();
         assert_eq!(reply.status(), expected);
     }
+    let notices = notices_until(answer_events, |n| {
+        n["type"] == "run_finished" && n["payload"]["runId"] == run
+    })
+    .await;
+    let resolved: Vec<_> = notices
+        .iter()
+        .filter(|n| n["type"] == "user_question_resolved")
+        .collect();
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0]["payload"]["sessionId"], sid);
+    assert_eq!(resolved[0]["payload"]["requestId"], id);
+    assert_eq!(resolved[0]["payload"]["status"], "answered");
     // The first request after answering and the queued turn run on the same
     // model connection. Wait for durable state changes via the global stream.
     let mut events = c.get(format!("{url}/events")).send().await.unwrap();
@@ -597,6 +695,23 @@ async fn scenario() {
         .await
         .unwrap();
     let history = detail["events"].as_array().unwrap();
+    // Page boundaries count only visible events, including after resolving
+    // a question with a hidden waiting result.
+    let mut end = history.len();
+    while end > 0 {
+        let query = if end == history.len() {
+            "tail=2".to_string()
+        } else {
+            format!("before={end}&limit=2")
+        };
+        let page = get_json(&c, format!("{url}/sessions/{sid}?{query}")).await;
+        let start = end.saturating_sub(2);
+        assert_eq!(page["totalEvents"], history.len());
+        assert_eq!(page["eventsOffset"], start);
+        assert_eq!(page["hasMoreEvents"], start > 0);
+        assert_eq!(page["events"].as_array().unwrap(), &history[start..end]);
+        end = start;
+    }
     // History after restart, live SSE and cursor replay must agree even
     // when the response starts with multiple thinking deltas.
     let read = &history[1];
@@ -618,6 +733,17 @@ async fn scenario() {
     assert_eq!(history[0]["mode"], "plan");
     assert_eq!(history[0]["parts"][0]["text"], "read then ask");
     assert_eq!(history.last().unwrap()["parts"][0]["text"], "confirmed");
+    let markdown = c
+        .get(format!("{url}/sessions/{sid}/export"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(markdown.contains("Which part?") && markdown.contains("chapter two"));
+    assert!(!markdown.contains("## Tuka\n\n##"));
+    assert!(!markdown.contains("real workspace contents"));
     assert!(detail["pendingQuestion"].is_null());
     let state_url = format!("{url}/sessions/{sid}/run-state");
     let current_lane = c
@@ -853,6 +979,115 @@ async fn authorized_background_shell_has_durable_logs() {
     stop(child).await;
     provider.abort();
 }
+#[cfg(unix)]
+#[tokio::test]
+async fn background_shell_enqueues_while_workspace_is_busy_without_running_early() {
+    const HOLD: &str = "printf 'ready\\n'; sleep 20";
+    const NEXT: &str = "printf next > marker";
+    let app = Router::new().route("/v1/responses", post(
+        |State(log): State<Requests>, Json(body): Json<Value>| async move {
+            let mut log = log.lock().unwrap();
+            log.push(body);
+            let item = match log.len() {
+                i @ (1 | 3) => {
+                    let command = if i == 1 { HOLD } else { NEXT };
+                    json!({"type":"function_call","name":"shell","call_id":format!("job-{i}"),
+                        "arguments":json!({"command":command,"background":true}).to_string()})
+                }
+                _ => json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"accepted"}]}),
+            };
+            Json(json!({"status":"completed","output":[item]}))
+        },
+    )).with_state(Requests::default());
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", socket.local_addr().unwrap());
+    let provider = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let (child, url, _) = start(
+        temp.path(),
+        &base,
+        &["--allow-command", HOLD, "--allow-command", NEXT],
+    )
+    .await;
+    let c = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let send = |sid: &str| {
+        c.post(format!("{url}/run_sse"))
+            .bearer_auth(TOKEN)
+            .json(&json!({"message":"run in background","sessionId":sid,"asyncTasksV1":true}))
+    };
+    let first = send("").send().await.unwrap().text().await.unwrap();
+    let sid = last_frame(&first, "session")["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let tasks = format!("{url}/sessions/{sid}/async-tasks");
+    let first_id = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let list = get_json(&c, tasks.clone()).await;
+            let job = &list["tasks"][0];
+            if job["status"] == "running" && job["stdoutBytes"] == 6 {
+                break job["taskId"].as_str().unwrap().to_owned();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let second = send(&sid).send().await.unwrap().text().await;
+    let busy = get_json(&c, tasks.clone()).await;
+    let ran_early = project.join("marker").exists();
+    c.post(format!("{tasks}/{first_id}/cancel"))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(
+        last_frame(
+            &second.expect("submission waited for another process to exit"),
+            "done"
+        )["status"],
+        "completed"
+    );
+    assert!(!ran_early);
+    assert!(
+        busy["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["callId"] == "job-3" && t["status"] == "queued")
+    );
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let list = get_json(&c, tasks.clone()).await;
+            if list["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["callId"] == "job-3" && t["status"] == "succeeded")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(project.join("marker")).unwrap(),
+        "next"
+    );
+    stop(child).await;
+    provider.abort();
+}
+
 #[tokio::test]
 async fn attachments_are_references_on_disk_and_data_on_wire() {
     const PIXEL: &str = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
@@ -890,6 +1125,15 @@ async fn attachments_are_references_on_disk_and_data_on_wire() {
     assert_eq!(upload.status(), StatusCode::CREATED);
     let media = upload.json::<Value>().await.unwrap()["media"].clone();
     let file = json!({"url":media["url"],"mimeType":media["mimeType"],"name":media["name"]});
+    let mut missing = file.clone();
+    missing["url"] = json!(format!("/api/chat/media/{}", "0".repeat(64)));
+    let rejected = c.post(format!("{url}/submissions")).bearer_auth(TOKEN)
+        .json(&json!({"files":[missing],"operationId":"missing-file","issuedAt":now_ms(),"historyEpoch":0}))
+        .send().await.unwrap();
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    let error = rejected.json::<Value>().await.unwrap();
+    assert_eq!(error["code"], "media_missing");
+    assert!(error["message"].as_str().unwrap().contains("重新上传"));
     let image = json!({"name":"pixel.gif","mimeType":"image/gif","data":PIXEL});
     let stream = c
         .post(format!("{url}/run_sse"))
@@ -905,6 +1149,20 @@ async fn attachments_are_references_on_disk_and_data_on_wire() {
         .as_str()
         .unwrap()
         .to_string();
+    let exported = c
+        .get(format!("{url}/sessions/{id}/export"))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        exported.contains("[demo.rs](/api/chat/media/"),
+        "{exported}"
+    );
+    assert!(exported.contains("![pixel.gif](/api/chat/media/") && !exported.contains(PIXEL));
     assert_eq!(
         last_frame(&stream, "done")["status"],
         "completed",
@@ -1257,6 +1515,7 @@ async fn isolated_catalog_and_notes() {
     }
     // The rename follows all navigation writes on the same SSE stream. Wait
     // for its event instead of guessing how long a quiet stream should stay idle.
+    let mut navigation_updates = 0;
     let updated = client
         .patch(&first)
         .json(&json!({"title":"Session   one"}))
@@ -1280,10 +1539,16 @@ async fn isolated_catalog_and_notes() {
             continue;
         }
         assert_ne!(event["type"], "session_updated", "{event}");
+        if event["type"] == "session_navigation_updated" {
+            navigation_updates += 1;
+        }
         if event["type"] == "session_title_updated" && event["payload"]["title"] == "Session one" {
             break;
         }
     }
+    // Pin + mark read, mark unread, then read through the latest activity.
+    // Repeated and older read receipts do not cause extra refreshes.
+    assert_eq!(navigation_updates, 3);
     drop(lines);
     let listing = format!("{url}/sessions?limit=1");
     let page = client
@@ -1296,6 +1561,19 @@ async fn isolated_catalog_and_notes() {
         .unwrap();
     assert_eq!(page["sessions"][0]["id"], ids[0]);
     assert_eq!(page["sessions"][0]["unread"], false);
+    for field in [
+        "updatedAt",
+        "title",
+        "pinned",
+        "archived",
+        "unread",
+        "running",
+    ] {
+        assert_eq!(
+            updated["session"][field], page["sessions"][0][field],
+            "{field}"
+        );
+    }
     let next = client
         .get(format!(
             "{listing}&cursor={}",
@@ -1652,6 +1930,24 @@ async fn side_chat_forks_a_closed_batch_without_the_parent_question() {
         .unwrap();
     assert_eq!(before["events"], json!([]));
     assert_eq!(before["sideChat"]["parentSessionId"], sid);
+    let empty = c
+        .get(format!("{path}/export"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(empty.trim(), "# follow-up");
+    let full = c
+        .get(format!("{path}/export?includeInherited=1"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(full.contains("调用工具") && !full.contains("Which part?"));
     let all = c
         .get(format!("{path}?includeInherited=1"))
         .send()
@@ -2066,6 +2362,57 @@ async fn alternate_main_stays_bound_across_restart_and_fork() {
     assert_eq!(info["chatModel"]["thinkingLevel"], "low");
     assert_eq!(log.lock().unwrap().len(), 3);
     stop(host).await;
+    // Simulate a saved selection that has since been retired, without changing
+    // the daemon's launch binding or relaxing its allowed model list.
+    {
+        use tuka_agent::main_agent::{APP, PRIMARY};
+        use tuka_runtime::{Error, Journal, Session, Stop};
+        use tuka_store::{Key, Store, queue::Queue};
+        let store =
+            Arc::new(Store::open(dir.path().join("state"), Some(&Key::new([1; 32]))).unwrap());
+        let queue = Queue::new(store.clone(), APP, "local", PRIMARY).unwrap();
+        queue
+            .submit(
+                &sid,
+                tuka_store::queue::Command::fresh("submit"),
+                json!({
+                    "message":"c","chatModel":{"id":"retired","thinkingLevel":"old"}
+                }),
+            )
+            .unwrap();
+        let flight = queue.claim(&sid).unwrap().unwrap();
+        let scope = queue.scope(&sid);
+        let rows = store.read(&scope).unwrap();
+        let mut entry = rows.iter().rev().find(|e| e.is_input()).unwrap().clone();
+        entry.revision = rows.len() as u64 + 1;
+        entry.run = flight.run.clone();
+        entry.id = "retired-input".into();
+        entry.time_ms = now_ms();
+        store.append(&scope, &entry).unwrap();
+        let session = Session::open(scope, store).unwrap();
+        queue
+            .finish(&session, &flight.run, &Stop::Failed(Error::Unsupported))
+            .unwrap();
+    }
+    let (host, url, _) = start(dir.path(), &addr, &extra).await;
+    let session = format!("{url}/sessions/{sid}");
+    let old = get_json(&c, session.clone()).await;
+    assert_eq!(old["chatModel"]["id"], "retired");
+    assert!(old["events"].as_array().unwrap().len() > 2);
+    let continued = c
+        .post(format!("{url}/run_sse"))
+        .json(&json!({"sessionId":sid,
+        "chatModel":{"id":"other","thinkingLevel":"high"},"message":"continue"}))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(last_frame(&continued, "done")["status"], "completed");
+    assert_eq!(get_json(&c, session).await["chatModel"]["id"], "other");
+    assert_eq!(log.lock().unwrap().len(), 4);
+    stop(host).await;
     provider.abort();
 }
 #[cfg(unix)]
@@ -2126,6 +2473,7 @@ async fn inline_shell_is_observable_only_during_the_call() {
         data.push_str(&String::from_utf8_lossy(&bytes));
         if data.contains("event: shell_task_output_available")
             && data.contains("event: tool_completed")
+            && data.contains("event: user_question_requested")
             && data.ends_with("\n\n")
         {
             let info = last_frame(&data, "shell_task_output_available");
@@ -2198,6 +2546,24 @@ async fn inline_shell_is_observable_only_during_the_call() {
     let done = last_frame(&stream, "done");
     assert_eq!(done["status"], "completed");
     assert_eq!(done["earlyToolResults"], json!([]));
+    // The other client sees a single resolution, even though acceptance
+    // happened while the shell was live and the answer was then committed.
+    let notices = notices_until(events, |n| n["type"] == "run_finished").await;
+    let questions: Vec<_> = notices
+        .iter()
+        .filter(|n| {
+            matches!(
+                n["type"].as_str(),
+                Some("user_question_requested" | "user_question_resolved")
+            )
+        })
+        .collect();
+    assert_eq!(data.matches("event: user_question_requested\n").count(), 1);
+    assert_eq!(questions.len(), 1);
+    assert_eq!(questions[0]["type"], "user_question_resolved");
+    assert_eq!(questions[0]["payload"]["status"], "answered");
+    assert_eq!(questions[0]["payload"]["requestId"], request);
+    assert_eq!(questions[0]["payload"]["sessionId"], sid);
     assert_eq!(
         c.get(path)
             .bearer_auth(TOKEN)
@@ -2207,7 +2573,6 @@ async fn inline_shell_is_observable_only_during_the_call() {
             .status(),
         StatusCode::NOT_FOUND
     );
-    drop(events);
     stop(child).await;
     let (child, url, _) = start(temp.path(), &base, &["--allow-command", CMD]).await;
     for (key, status) in [
@@ -2518,8 +2883,9 @@ async fn citations_and_failed_turn_manual_compaction() {
             .send()
             .await
             .unwrap();
-        assert_eq!(started.status(), StatusCode::ACCEPTED);
+        let status = started.status();
         let run = started.json::<Value>().await.unwrap();
+        assert_eq!(status, StatusCode::ACCEPTED, "shrinking={shrinking}: {run}");
         let stream = c
             .get(format!(
                 "{path}/run-stream?runId={}&bootId={}",
@@ -2537,6 +2903,15 @@ async fn citations_and_failed_turn_manual_compaction() {
         if shrinking {
             assert_eq!(last_frame(&stream, "done")["status"], "completed");
             assert_eq!(after["canCompact"], false);
+            let live = last_frame(&stream, "event");
+            let stored = after["events"].as_array().unwrap().last().unwrap();
+            assert_eq!(stored["responseId"], live["responseId"]);
+            assert!(stored["responseId"].is_string());
+            assert_eq!(stored["parts"], live["parts"]);
+            let stats = &stored["parts"][0]["result"];
+            assert!(
+                stats["budgetBefore"].as_u64().unwrap() > stats["budgetAfter"].as_u64().unwrap()
+            );
         } else {
             assert_eq!(
                 last_frame(&stream, "error")["code"],
@@ -2550,6 +2925,179 @@ async fn citations_and_failed_turn_manual_compaction() {
         assert!(input.contains("initial context") && input.contains("failed input"));
         assert!(input.contains("https://example.org/a") && !input.contains("来源 1"));
     }
+    stop(child).await;
+    provider.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cancelling_live_and_parked_questions_closes_the_run_and_allows_follow_up() {
+    const CMD: &str = "printf 'ready\\n'; sleep 20";
+    let requests = Requests::default();
+    let app = Router::new().route("/v1/responses", post(|State(log):State<Requests>, Json(body):Json<Value>| async move {
+        let mut log = log.lock().unwrap();
+        log.push(body);
+        let ask = json!({"type":"function_call","name":"ask_user","call_id":"ask","arguments":migration()["nullable"]["ask_user"].to_string()});
+        let shell = json!({"type":"function_call","name":"shell","call_id":"slow","arguments":json!({"command":CMD,"timeout_seconds":30}).to_string()});
+        let output = match log.len() {
+            1 => json!([shell, ask]),
+            2 => json!([ask]),
+            3 => json!([shell]),
+            4 => json!([ask, {"type":"function_call","name":"current_time","call_id":"time","arguments":"{}"}]),
+            _ => json!([{"type":"message","role":"assistant","content":[{"type":"output_text","text":"follow up"}]}]),
+        };
+        Json(json!({"status":"completed","output":output}))
+    })).with_state(requests.clone());
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", socket.local_addr().unwrap());
+    let provider = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::create_dir(temp.path().join("project")).unwrap();
+    let (child, url, hello) = start(temp.path(), &base, &["--allow-command", CMD]).await;
+    let c = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(8))
+        .build()
+        .unwrap();
+    let send = |sid: &str, op: &str| {
+        c.post(format!("{url}/submissions")).bearer_auth(TOKEN)
+        .json(&json!({"sessionId":sid,"operationId":op,"issuedAt":now_ms(),"historyEpoch":0,"message":op}))
+    };
+    let mut sid = String::new();
+    for (i, name) in ["live", "parked", "shell", "parallel"].iter().enumerate() {
+        let watch = c
+            .get(format!("{url}/events"))
+            .bearer_auth(TOKEN)
+            .send()
+            .await
+            .unwrap();
+        let receipt = send(&sid, name)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        sid = receipt["sessionId"].as_str().unwrap().into();
+        let path = format!("{url}/sessions/{sid}");
+        let has_shell = matches!(i, 0 | 2);
+        let notices = notices_until(watch, |n| {
+            if !has_shell {
+                n["type"] == "run_finished"
+            } else {
+                n["type"] == "shell_task_output_available" && n["payload"]["stdoutBytes"] == 6
+            }
+        })
+        .await;
+        let run = notices.iter().find(|n| n["type"] == "run_started").unwrap()["payload"]["runId"]
+            .as_str()
+            .unwrap();
+        let state = get_json(&c, format!("{path}/run-state")).await;
+        if has_shell {
+            assert_eq!(state["active"]["itemId"], receipt["itemId"]);
+            assert!(state["active"]["committedEventId"].is_string());
+        }
+        let mut stop_command = json!({"operationId":format!("stop-{i}"),"action":"stop","issuedAt":now_ms(),
+            "targetRunId":run,"historyEpoch":state["historyEpoch"],"expectedRevision":state["revision"]});
+        let action = |cmd: &Value| {
+            c.post(format!("{path}/queue-actions"))
+                .bearer_auth(TOKEN)
+                .json(cmd)
+        };
+        if i != 2 {
+            let questions = notices
+                .iter()
+                .filter(|n| n["type"] == "user_question_requested")
+                .collect::<Vec<_>>();
+            assert_eq!(questions.len(), 1);
+            let payload = &questions[0]["payload"];
+            let request = payload["requestId"].clone();
+            assert_eq!(payload["question"]["sessionId"], sid);
+            assert_eq!(payload["question"]["requestId"], request);
+            assert!(payload["question"]["questions"][0]["question"].is_string());
+            assert!(payload["sessionTitle"].is_string());
+            assert_eq!(state["questionId"], request);
+            assert_ne!(state["active"]["canSteer"], true);
+            stop_command["action"] = json!("cancel_question");
+            stop_command["targetQuestionId"] = json!("obsolete");
+            assert_eq!(
+                action(&stop_command).send().await.unwrap().status(),
+                StatusCode::CONFLICT
+            );
+            stop_command["targetQuestionId"] = request;
+        }
+        for _ in 0..2 {
+            action(&stop_command)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+        }
+        let stream = c
+            .get(format!(
+                "{path}/run-stream?bootId={}&runId={run}",
+                hello["bootId"].as_str().unwrap()
+            ))
+            .bearer_auth(TOKEN)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(
+            last_frame(&stream, "done")["status"],
+            "cancelled",
+            "{stream}"
+        );
+        let history = get_json(&c, path.clone()).await;
+        assert_eq!(history["running"], false);
+        assert!(history["pendingQuestion"].is_null());
+        assert!(history["lastRunError"].is_null());
+        let results = history["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["invocationId"] == run)
+            .flat_map(|e| e["parts"].as_array().unwrap())
+            .filter(|p| p["type"] == "tool_result")
+            .collect::<Vec<_>>();
+        if has_shell {
+            let result = &results.iter().find(|p| p["name"] == "shell").unwrap()["result"];
+            assert_eq!(result["interrupted_by"], "stop");
+            assert_eq!(result["stdout"], "ready\n");
+        }
+        if i != 2 {
+            assert!(
+                results
+                    .iter()
+                    .any(|p| p["name"] == "ask_user" && p["result"]["status"] == "cancelled")
+            );
+        }
+        let lane = get_json(&c, format!("{path}/run-state")).await;
+        assert_eq!(lane["gate"], "ready");
+        assert!(lane["questionId"].is_null());
+        let op = get_json(&c, format!("{url}/operations/{name}")).await;
+        assert_eq!(op["state"], "cancelled");
+        let stopped = get_json(&c, format!("{url}/operations/stop-{i}")).await;
+        assert_eq!(stopped["state"], "cancelled");
+        assert_eq!(stopped["runId"], run);
+    }
+    let reply = c
+        .post(format!("{url}/run_sse"))
+        .bearer_auth(TOKEN)
+        .json(&json!({"sessionId":sid,"message":"next"}))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(last_frame(&reply, "done")["status"], "completed");
+    assert_eq!(requests.lock().unwrap().len(), 5);
     stop(child).await;
     provider.abort();
 }

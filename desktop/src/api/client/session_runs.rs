@@ -10,6 +10,7 @@ pub(crate) struct Receipt {
     pub session_ready: bool,
     #[serde(default)]
     pub run_id: String,
+    pub error: Option<ErrorView>,
 }
 pub(crate) fn operation() -> String {
     format!("{:032x}", rand::random::<u128>())
@@ -43,10 +44,22 @@ pub(crate) fn rejected(err: &anyhow::Error) -> bool {
 }
 
 #[derive(Default)]
-pub(super) struct StreamState<'a> {
+pub(crate) struct StreamState<'a> {
     pub binding: Option<(&'a str, &'a str)>,
+    session_id: Option<&'a str>,
     cursor: u64,
     committed: bool,
+    announced: bool,
+}
+
+impl RunEventsResponse {
+    fn stale_for(&self, binding: Option<(&str, &str)>) -> bool {
+        self.reset_required
+            || binding.is_some_and(|(boot, id)| {
+                (!self.boot_id.is_empty() && self.boot_id != boot)
+                    || (!self.run_id.is_empty() && self.run_id != id)
+            })
+    }
 }
 
 impl StreamState<'_> {
@@ -63,16 +76,26 @@ impl StreamState<'_> {
                 // subscription must never replace the title or model with empty data.
                 if let Some((boot, id)) = self.binding {
                     let frame: Value = serde_json::from_str(data)?;
-                    if frame["bootId"] != boot || frame["runId"] != id {
+                    if frame["bootId"] != boot
+                        || frame["runId"] != id
+                        || self.session_id.is_some_and(|sid| frame["sessionId"] != sid)
+                    {
                         tx.send(Reset(id.into())).await?;
                         return Ok(true);
                     }
+                    self.announced = true;
                     return Ok(false);
                 }
                 Session(serde_json::from_str(data)?)
             }
             "input_committed" => {
                 let frame: Value = serde_json::from_str(data)?;
+                if let Some((_, id)) = self.binding
+                    && (!self.announced || frame["runId"].as_str().is_some_and(|run| run != id))
+                {
+                    tx.send(Reset(id.into())).await?;
+                    return Ok(true);
+                }
                 if self.committed || !frame["eventId"].is_string() {
                     return Ok(false);
                 }
@@ -80,19 +103,42 @@ impl StreamState<'_> {
                 InputCommitted
             }
             "event" => {
-                self.cursor += 1;
-                Event(serde_json::from_str(data)?)
+                if let Some((_, id)) = self.binding
+                    && !self.announced
+                {
+                    tx.send(Reset(id.into())).await?;
+                    return Ok(true);
+                }
+                // A proxy can cut the connection in the middle of a data
+                // line. Retry from the last complete event, including at EOF.
+                let event = serde_json::from_str(data)?;
+                self.cursor = self.cursor.checked_add(1).context("无效的运行游标")?;
+                Event(event)
             }
             "cursor" => {
                 let raw: Value = serde_json::from_str(data)?;
-                let page: RunEventsResponse = serde_json::from_value(raw.clone())?;
+                let mut page: RunEventsResponse = serde_json::from_value(raw.clone())?;
+                // Older servers can announce an initial cursor before session.
+                // Once bound, each delivered event accounts for one position.
+                if let Some((_, id)) = self.binding
+                    && (page.stale_for(self.binding)
+                        || page.next_cursor < self.cursor
+                        || (self.announced || raw.get("revision").is_some())
+                            && page.next_cursor != self.cursor)
+                {
+                    tx.send(Reset(id.into())).await?;
+                    return Ok(true);
+                }
                 self.cursor = page.next_cursor;
                 let has_continuation = raw.get("pendingQuestion").is_some()
                     || raw.get("earlyToolResults").is_some()
                     || raw.get("pendingSteers").is_some();
-                if !has_continuation {
+                if !has_continuation || self.binding.is_some() && !self.announced {
                     return Ok(false);
                 }
+                // Older daemons omit running on live cursor frames. Explicit
+                // null/empty fields there still clear the previous cards.
+                page.running = raw["running"].as_bool().unwrap_or(true);
                 Continuation(Box::new(page))
             }
             "reset" => {
@@ -101,13 +147,16 @@ impl StreamState<'_> {
             }
             "done" | "error" if self.binding.is_some() => {
                 let page: RunEventsResponse = serde_json::from_str(data)?;
-                if page.reset_required {
-                    Reset(page.run_id)
+                if page.stale_for(self.binding) {
+                    Reset(self.binding.unwrap().1.into())
                 } else {
                     let frame: Value = serde_json::from_str(data)?;
                     let status = frame["status"].as_str().unwrap_or_default();
                     let error = if name == "error" || failed(status) {
-                        let mut e: ErrorView = serde_json::from_value(frame.clone())?;
+                        let mut e: ErrorView = match page.error.clone() {
+                            Some(error) => error,
+                            None => serde_json::from_value(frame.clone())?,
+                        };
                         if e.code.is_empty() {
                             e.code = status.into();
                         }
@@ -302,11 +351,13 @@ impl ApiClient {
             }
             let state = receipt.state.as_str();
             if failed(state) {
-                tx.send(RunStreamMessage::Error(ErrorView {
-                    code: state.into(),
-                    message: "运行未完成，请核对共享队列和会话历史".into(),
-                    ..Default::default()
-                }))
+                tx.send(RunStreamMessage::Error(receipt.error.unwrap_or_else(
+                    || ErrorView {
+                        code: state.into(),
+                        message: "运行未完成，请核对共享队列和会话历史".into(),
+                        ..Default::default()
+                    },
+                )))
                 .await?;
                 return Ok(());
             }
@@ -350,6 +401,7 @@ impl ApiClient {
         let generation = self.generation();
         let mut state = StreamState {
             binding: Some((boot, id)),
+            session_id: Some(sid),
             cursor,
             ..Default::default()
         };
@@ -366,6 +418,9 @@ impl ApiClient {
                 "服务连接已变更"
             );
             let cursor_before = state.cursor;
+            // Reconnects retain the delivered suffix and input confirmation,
+            // but each HTTP response needs its own session handshake.
+            state.announced = false;
             let request = self
                 .request(
                     Method::GET,
@@ -379,9 +434,7 @@ impl ApiClient {
                 )
                 .await??;
                 if matches!(response.status().as_u16(), 404 | 405 | 501) {
-                    return self
-                        .bound_events(sid, Some((boot, id)), state.cursor, &tx)
-                        .await;
+                    return Ok(false);
                 }
                 self.consume_run_sse(
                     response.error_for_status()?,
@@ -390,37 +443,64 @@ impl ApiClient {
                     &mut state,
                 )
                 .await
+                .map(|()| true)
             };
-            let result = tokio::select! {
+            let result: Result<bool> = tokio::select! {
                 _ = tx.closed() => return Ok(()),
                 r = result => r,
             };
+            match result {
+                Ok(true) => return Ok(()),
+                Ok(false) => break,
+                Err(e)
+                    if e.downcast_ref::<reqwest::Error>()
+                        .and_then(reqwest::Error::status)
+                        .is_some_and(|status| status.is_client_error()) =>
+                {
+                    return Err(e);
+                }
+                Err(_) => (),
+            }
             if state.cursor > cursor_before {
                 failures = 0;
             }
-            if result.is_ok() || failures >= 3 {
-                return result;
+            if failures >= 3 {
+                break;
             }
             failures += 1;
             tokio::time::sleep(Duration::from_millis(400)).await;
         }
+        // Some proxies terminate SSE but still serve normal HTTP. Carry the
+        // delivered cursor and input confirmation into the read-only fallback.
+        self.poll_run_events(sid, state, &tx).await
     }
 
-    pub(crate) async fn bound_events(
+    pub(crate) async fn poll_run_events(
         &self,
         sid: &str,
-        binding: Option<(&str, &str)>,
-        mut cursor: u64,
+        state: StreamState<'_>,
         tx: &async_channel::Sender<RunStreamMessage>,
     ) -> Result<()> {
+        let StreamState {
+            binding,
+            mut cursor,
+            mut committed,
+            ..
+        } = state;
+        let generation = self.generation();
         let mut failures = 0;
         while !tx.is_closed() {
+            if let Some((boot, _)) = binding {
+                anyhow::ensure!(self.shared_identity().1 == boot, "服务连接已变更");
+            }
             let result = match binding {
                 Some((boot, id)) => self.attempt_events(sid, boot, id, cursor).await,
                 None => self.get_run_events(sid, cursor).await,
             };
+            anyhow::ensure!(generation == self.generation(), "服务连接已变更");
             let mut page = match result {
                 Ok(page) => page,
+                Err(e) if rejected(&e) => return Err(e),
                 Err(_) if failures < 3 => {
                     failures += 1;
                     tokio::time::sleep(Duration::from_millis(400)).await;
@@ -429,9 +509,21 @@ impl ApiClient {
                 Err(e) => return Err(e),
             };
             failures = 0;
-            if page.reset_required || page.has_more && page.next_cursor <= cursor {
-                tx.send(RunStreamMessage::Reset(page.run_id)).await?;
+            if page.stale_for(binding)
+                || page.next_cursor < cursor
+                || binding.is_some()
+                    && page.next_cursor != cursor.saturating_add(page.events.len() as u64)
+                || page.has_more && page.next_cursor == cursor
+            {
+                tx.send(RunStreamMessage::Reset(
+                    binding.map_or(page.run_id, |(_, id)| id.into()),
+                ))
+                .await?;
                 break;
+            }
+            if binding.is_some() && !committed && !page.event_id.is_empty() {
+                tx.send(RunStreamMessage::InputCommitted).await?;
+                committed = true;
             }
             cursor = page.next_cursor;
             let more = page.has_more;
@@ -558,16 +650,137 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn quick_failure_preserves_the_operation_error_before_streaming() -> Result<()> {
+        let (api,server) = fixture(vec![
+            ("POST /api/chat/submissions",202,r#"{"sessionId":"s","state":"preparing"}"#),
+            ("GET /api/chat/operations/op",200,r#"{"sessionId":"s","sessionReady":false,"state":"blocked","runId":"r","error":{"code":"media_missing","message":"请重新上传附件"}}"#),
+        ]).await;
+        let (tx, rx) = async_channel::unbounded();
+        api.read_shared(request(), tx, "op".into()).await?;
+        assert!(
+            matches!(rx.recv().await?, RunStreamMessage::Error(e) if e.code=="media_missing" && e.message=="请重新上传附件")
+        );
+        assert!(rx.is_empty());
+        server.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn repeated_disconnects_poll_only_the_undelivered_suffix() -> Result<()> {
+        let retry = (
+            "GET /api/chat/sessions/s/run-stream?bootId=boot&runId=r&cursor=1",
+            200,
+            "event: session\ndata: {\"sessionId\":\"s\",\"bootId\":\"boot\",\"runId\":\"r\"}\n\n",
+        );
+        let (api, server) = fixture(vec![
+            ("GET /api/chat/sessions/s/run-stream?bootId=boot&runId=r&cursor=0", 200, concat!(
+                "event: session\ndata: {\"sessionId\":\"s\",\"bootId\":\"boot\",\"runId\":\"r\"}\n\n",
+                "event: input_committed\ndata: {\"eventId\":\"a\",\"runId\":\"r\"}\n\n",
+                "event: event\ndata: {\"id\":\"a\"}\n\n",
+            )),
+            retry, retry, retry,
+            ("GET /api/chat/sessions/s/run_events?bootId=boot&runId=r&cursor=1", 200,
+                r#"{"runId":"r","bootId":"boot","eventId":"a","events":[{"id":"b"}],"nextCursor":2,"running":false}"#),
+        ]).await;
+        let (tx, rx) = async_channel::unbounded();
+        api.stream_run_events("s", "boot", "r", 0, tx).await?;
+        assert!(matches!(rx.recv().await?, RunStreamMessage::InputCommitted));
+        for id in ["a", "b"] {
+            assert!(matches!(rx.recv().await?, RunStreamMessage::Event(e) if e.id == id));
+        }
+        assert!(matches!(
+            rx.recv().await?,
+            RunStreamMessage::Continuation(_)
+        ));
+        assert!(matches!(rx.recv().await?, RunStreamMessage::Done));
+        assert!(rx.is_empty());
+        server.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn truncated_frame_reconnects_at_last_decoded_event() -> Result<()> {
+        let path = "GET /api/chat/sessions/s/run-stream?bootId=boot&runId=r&cursor=0";
+        let (api, server) = fixture(vec![
+            (path, 200, concat!(
+                "event: session\ndata: {\"sessionId\":\"s\",\"bootId\":\"boot\",\"runId\":\"r\"}\n\n",
+                "event: event\ndata: {\"id\":\"截断\n",
+            )),
+            (path, 200, concat!(
+                "event: cursor\ndata: {\"nextCursor\":0,\"revision\":1}\n\n",
+                "event: session\ndata: {\"sessionId\":\"s\",\"bootId\":\"boot\",\"runId\":\"r\"}\n\n",
+                "event: event\ndata: {\"id\":\"完整正文\"}\n\n",
+                "event: done\ndata: {\"nextCursor\":1,\"status\":\"completed\"}\n\n",
+            )),
+        ]).await;
+        let (tx, rx) = async_channel::unbounded();
+        api.stream_run_events("s", "boot", "r", 0, tx).await?;
+        assert!(matches!(rx.recv().await?, RunStreamMessage::Event(e) if e.id == "完整正文"));
+        assert!(matches!(rx.recv().await?, RunStreamMessage::Done));
+        assert!(rx.is_empty());
+        server.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shared_stream_rejects_unverified_events_and_wrong_sessions() -> Result<()> {
+        for body in [
+            "event: event\ndata: {\"id\":\"stale\"}\n\nevent: done\ndata: {}\n\n",
+            "event: input_committed\ndata: {\"runId\":\"r\",\"eventId\":\"e\"}\n\nevent: done\ndata: {}\n\n",
+            "event: session\ndata: {\"sessionId\":\"other\",\"bootId\":\"boot\",\"runId\":\"r\"}\n\nevent: done\ndata: {}\n\n",
+        ] {
+            let (api, server) = fixture(vec![(
+                "GET /api/chat/sessions/s/run-stream?bootId=boot&runId=r&cursor=0",
+                200,
+                body,
+            )])
+            .await;
+            let (tx, rx) = async_channel::unbounded();
+            api.stream_run_events("s", "boot", "r", 0, tx).await?;
+            assert!(matches!(rx.recv().await?, RunStreamMessage::Reset(id) if id == "r"));
+            assert!(rx.is_empty());
+            server.await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cursor_gap_resets_without_skipping_text() -> Result<()> {
+        let mut state = StreamState {
+            binding: Some(("boot", "r")),
+            ..Default::default()
+        };
+        let (tx, rx) = async_channel::unbounded();
+        assert!(
+            !state
+                .dispatch(
+                    "session",
+                    r#"{"sessionId":"s","bootId":"boot","runId":"r"}"#,
+                    &tx
+                )
+                .await?
+        );
+        assert!(
+            state
+                .dispatch("cursor", r#"{"nextCursor":2,"revision":7}"#, &tx)
+                .await?
+        );
+        assert!(matches!(rx.recv().await?, RunStreamMessage::Reset(id) if id=="r"));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn unavailable_stream_drains_pages_then_reports_reset() -> Result<()> {
         let (api,server) = fixture(vec![
             ("GET /api/chat/sessions/s/run-stream?bootId=boot&runId=r&cursor=0",404,"{}"),
             ("GET /api/chat/sessions/s/run_events?bootId=boot&runId=r&cursor=0",200,
-                r#"{"running":false,"hasMore":true,"nextCursor":1,"events":[{"id":"1"}],"pendingQuestion":{"sessionId":"s","requestId":"q"},"pendingSteers":[{"text":"hint"}]}"#),
+                r#"{"running":false,"eventId":"1","hasMore":true,"nextCursor":1,"events":[{"id":"1"}],"pendingQuestion":{"sessionId":"s","requestId":"q"},"pendingSteers":[{"text":"hint"}]}"#),
             ("GET /api/chat/sessions/s/run_events?bootId=boot&runId=r&cursor=1",200,
                 r#"{"resetRequired":true,"runId":"r","running":false}"#),
         ]).await;
         let (tx, rx) = async_channel::unbounded();
         api.stream_run_events("s", "boot", "r", 0, tx).await?;
+        assert!(matches!(rx.recv().await?, RunStreamMessage::InputCommitted));
         assert!(matches!(rx.recv().await?, RunStreamMessage::Event(e) if e.id=="1"));
         assert!(
             matches!(rx.recv().await?, RunStreamMessage::Continuation(p) if p.pending_question.is_some() && p.pending_steers[0].text=="hint")
@@ -575,6 +788,55 @@ mod tests {
         assert!(matches!(rx.recv().await?, RunStreamMessage::Reset(id) if id=="r"));
         assert!(rx.is_empty());
         server.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cursor_continuations_clear_live_cards_and_reject_other_runs() -> Result<()> {
+        let mut state = StreamState {
+            binding: Some(("boot", "r")),
+            ..Default::default()
+        };
+        let (tx, rx) = async_channel::unbounded();
+        let cards = r#"{"nextCursor":0,"revision":3,"pendingQuestion":null,"pendingSteers":[]}"#;
+        assert!(!state.dispatch("cursor", cards, &tx).await?);
+        assert!(rx.is_empty());
+        assert!(
+            !state
+                .dispatch(
+                    "session",
+                    r#"{"sessionId":"s","bootId":"boot","runId":"r"}"#,
+                    &tx
+                )
+                .await?
+        );
+        assert!(!state.dispatch("cursor", cards, &tx).await?);
+        assert!(
+            matches!(rx.recv().await?, RunStreamMessage::Continuation(p) if p.running && p.pending_question.is_none() && p.pending_steers.is_empty())
+        );
+        assert!(
+            state
+                .dispatch(
+                    "done",
+                    r#"{"runId":"other","bootId":"boot","status":"completed"}"#,
+                    &tx
+                )
+                .await?
+        );
+        assert!(matches!(rx.recv().await?,RunStreamMessage::Reset(id) if id=="r"));
+        assert!(
+            state
+                .dispatch(
+                    "error",
+                    r#"{"error":{"code":"media_missing","message":"附件已失效"}}"#,
+                    &tx
+                )
+                .await?
+        );
+        assert!(
+            matches!(rx.recv().await?,RunStreamMessage::Error(e) if e.code=="media_missing" && e.message=="附件已失效")
+        );
+        assert!(rx.is_empty());
         Ok(())
     }
 

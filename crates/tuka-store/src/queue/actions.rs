@@ -7,8 +7,52 @@ impl Queue {
         {
             return Ok(Some(result));
         }
-        conn.query_row("SELECT fingerprint,session,item,run,state,revision FROM operations WHERE app=? AND user=? AND agent=? AND op=?",
-            params![self.app,self.user,self.agent,op],|r|Ok((r.get(0)?,Receipt{operation_id:op.into(),session_id:r.get(1)?,item_id:r.get(2)?,run_id:r.get(3)?,state:r.get(4)?,revision:r.get(5)?}))).optional().map_err(database)
+        let mut result = conn.query_row("SELECT fingerprint,session,item,run,state,revision FROM operations WHERE app=? AND user=? AND agent=? AND op=?",
+            params![self.app,self.user,self.agent,op],|r|Ok((r.get(0)?,Receipt{operation_id:op.into(),session_id:r.get(1)?,item_id:r.get(2)?,run_id:r.get(3)?,state:r.get(4)?,revision:r.get(5)?}))).optional().map_err(database)?;
+        // The standalone store has no public item table to join. In particular
+        // a cancelled or blocked first input must not poll as preparing forever.
+        if let Some((_, r)) = &mut result
+            && r.state == "accepted"
+            && let Some(id) = scope_id(conn, &self.scope(&r.session_id))?
+            && let Some(lane) = load(conn, id)?
+        {
+            r.revision = lane.revision;
+            let matches = |flight: &Flight| {
+                flight.item.id == r.item_id || !r.run_id.is_empty() && flight.run.0 == r.run_id
+            };
+            r.state = if let Some(item) = lane.queue.iter().find(|i| i.id == r.item_id) {
+                item.state.clone()
+            } else if let Some(a) = lane.active.as_ref().filter(|a| matches(a)) {
+                if a.event.is_some() {
+                    "executing"
+                } else {
+                    "claimed"
+                }
+                .into()
+            } else if lane.waiting.is_some_and(|w| matches(&w.flight)) {
+                "waiting_for_user".into()
+            } else if lane.last_error.is_some_and(|(run, _)| run.0 == r.run_id) {
+                if lane.gate == "needs_review" {
+                    "needs_review"
+                } else {
+                    "error"
+                }
+                .into()
+            } else if !r.run_id.is_empty()
+                && conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM journal WHERE scope=? AND run=?)",
+                        params![id, r.run_id],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .map_err(database)?
+            {
+                "completed".into()
+            } else {
+                "cancelled".into()
+            };
+        }
+        Ok(result)
     }
     pub fn lookup(&self, op: &str) -> Result<Option<Receipt>> {
         let conn = self.store.conn.lock().map_err(|_| Error::Storage)?;
@@ -121,26 +165,55 @@ impl Queue {
         self.apply(sid, cmd, None, None)
     }
     pub fn settle(&self, r: &Receipt, ok: bool) -> Result<Receipt> {
-        self.store.write(|tx|{
-            let (_,mut rec)=self.find(tx,&r.operation_id)?.ok_or(Error::Conflict)?;
-            if rec.session_id!=r.session_id || rec.revision!=r.revision || !matches!(rec.state.as_str(),"steering"|"cancelling"){return Err(Error::Conflict)}
-            let id=scope_id(tx,&self.scope(&r.session_id))?.ok_or(Error::Conflict)?;
-            let mut lane=load(tx,id)?.ok_or(Error::Conflict)?;
-            if rec.state=="steering" && !rec.item_id.is_empty(){
-                let index=lane.queue.iter().position(|i|i.state=="converting" && i.id==rec.item_id).ok_or(Error::Conflict)?;
-                if ok{lane.queue.remove(index);}else{
-                    lane.queue[index].state="queued".into();lane.queue[index].version+=1;
+        self.store.write(|tx| {
+            let (_, mut rec) = self.find(tx, &r.operation_id)?.ok_or(Error::Conflict)?;
+            // Public receipts carry the live lane revision. A committed answer,
+            // a concurrent submission or the worker itself may have advanced it.
+            if rec.session_id != r.session_id || rec.run_id != r.run_id || rec.item_id != r.item_id {
+                return Err(Error::Conflict);
+            }
+            if ok && r.state == "cancelling" && rec.state == "cancelled" {
+                return Ok(rec);
+            }
+            if rec.state != r.state || !matches!(rec.state.as_str(), "steering" | "cancelling") {
+                return Err(Error::Conflict);
+            }
+            let id = scope_id(tx, &self.scope(&r.session_id))?.ok_or(Error::Conflict)?;
+            let mut lane = load(tx, id)?.ok_or(Error::Conflict)?;
+            if !ok && rec.state == "cancelling"
+                && let Some(w) = lane.waiting.as_mut()
+                && w.flight.run.0 == rec.run_id && w.flight.phase == "stopping"
+            {
+                w.flight.phase = "running".into();
+            }
+            if rec.state == "steering" && !rec.item_id.is_empty() {
+                let index = lane.queue.iter().position(|i| i.state == "converting" && i.id == rec.item_id)
+                    .ok_or(Error::Conflict)?;
+                if ok {
+                    lane.remove_item(index);
+                } else {
+                    lane.queue[index].state = "queued".into();
+                    lane.queue[index].version += 1;
                 }
             }
-            rec.state=match (ok,rec.state.as_str()){
-                (false,_)=>"rejected",
-                (true,"steering")=>"steered",
-                _=>"cancelled",
+            rec.state = match (ok, rec.state.as_str()) {
+                (false, _) => "rejected",
+                (true, "steering") => "steered",
+                _ => "cancelled",
             }.into();
-            save(tx,id,&mut lane)?;
-            rec.revision=lane.revision;
-            if self.store.files.is_some(){tx.execute("UPDATE tuka_run_operations SET result=? WHERE app=? AND user=? AND namespace='client' AND op=?",params![rec.state,self.app,self.user,rec.operation_id]).map_err(database)?;}
-            tx.execute("UPDATE operations SET state=?,revision=? WHERE app=? AND user=? AND agent=? AND op=?",params![rec.state,rec.revision,self.app,self.user,self.agent,rec.operation_id]).map_err(database)?;
+            save(tx, id, &mut lane)?;
+            rec.revision = lane.revision;
+            if self.store.files.is_some() {
+                tx.execute(
+                    "UPDATE tuka_run_operations SET result=?
+                     WHERE app=? AND user=? AND namespace='client' AND op=?",
+                    params![rec.state, self.app, self.user, rec.operation_id],
+                ).map_err(database)?;
+            }
+            tx.execute(
+                "UPDATE operations SET state=?,revision=? WHERE app=? AND user=? AND agent=? AND op=?",
+                params![rec.state, rec.revision, self.app, self.user, self.agent, rec.operation_id],
+            ).map_err(database)?;
             Ok(rec)
         })
     }
@@ -400,6 +473,19 @@ impl Queue {
                 .iter()
                 .any(|i| i.id == cmd.item_id && i.origin == "schedule");
             lane.change(self, &cmd, &mut r)?;
+            // Imported attempts may require the user to discard a queue item.
+            // Never let that action settle an interrupted tool or a question.
+            if cmd.action == "resolve_review" && lane.gate == "needs_review"
+                && !lane.running() && lane.waiting.is_none()
+                && !lane.queue.iter().any(|i| i.state == "needs_review")
+                && !Session::restore(scope.clone(), Store::read_entries(tx, &scope, 0)?)?.unresolved()
+                && !(self.store.files.is_some() && tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM tuka_hitl_questions WHERE app=? AND user=? AND sid=? AND phase='needs_review')",
+                    params![self.app,self.user,lane.session], |row| row.get::<_,bool>(0)).map_err(database)?)
+            {
+                lane.gate = "ready".into();
+                lane.pause = if lane.pending() == 0 { String::new() } else { "manual".into() };
+            }
             if removing {
                 schedules::settle(tx, &self.user, &lane.session, "skipped", "")?;
             }
@@ -415,19 +501,23 @@ impl Lane {
     fn change(&mut self, q: &Queue, cmd: &Command, receipt: &mut Receipt) -> Result<()> {
         let cancelling = cmd.action == "cancel_operation";
         if cmd.action == "cancel_question" {
-            if self.running() || self.question() != Some(cmd.target_question_id.as_str()) {
+            if self.pending_question() != Some(cmd.target_question_id.as_str()) {
                 return Err(Error::Conflict);
             }
             receipt.item_id.clear();
-            receipt.run_id = self
-                .waiting
-                .as_ref()
-                .ok_or(Error::Conflict)?
-                .flight
-                .run
-                .0
-                .clone();
-            receipt.state = "cancelling".into();
+            let flight = if let Some(active) = self.active.as_mut() {
+                receipt.state = "stopping".into();
+                active
+            } else {
+                receipt.state = "cancelling".into();
+                &mut self.waiting.as_mut().ok_or(Error::Conflict)?.flight
+            };
+            if !cmd.target_run_id.is_empty() && cmd.target_run_id != flight.run.0 {
+                return Err(Error::Conflict);
+            }
+            receipt.run_id = flight.run.0.clone();
+            flight.phase = "stopping".into();
+            self.priority.clear();
             return Ok(());
         }
         if matches!(cmd.action.as_str(), "steer" | "convert_to_steer") {
@@ -542,7 +632,7 @@ impl Lane {
             if cmd.action != "resolve_review" {
                 return Err(Error::Unresolved);
             }
-            self.queue.remove(index);
+            self.remove_item(index);
             return Ok(());
         }
         if self.priority == cmd.item_id {
@@ -550,7 +640,7 @@ impl Lane {
         }
         match cmd.action.as_str() {
             "remove" | "cancel_operation" => {
-                self.queue.remove(index);
+                self.remove_item(index);
                 if cancelling {
                     receipt.state = "cancelled".into();
                 }
@@ -567,7 +657,10 @@ impl Lane {
                     return Err(Error::Conflict);
                 }
                 if cmd.action == "save_edit" {
-                    if cmd.message.trim().is_empty() || cmd.message.len() > 65536 {
+                    if cmd.message.trim().is_empty()
+                        || cmd.message.len() > 65536
+                        || cmd.message.contains('\0')
+                    {
                         return Err(Error::Input);
                     }
                     item.input["message"] = json!(cmd.message);

@@ -1,11 +1,20 @@
 use super::*;
-use tuka_runtime::Recovery;
 
 fn receipt(h: &Host, r: Receipt, status: StatusCode) -> Reply<Response> {
     let mut body = json!(r);
     let ready =
         !r.session_id.is_empty() && r.state != "deleted" && h.queue.session_ready(&r.session_id)?;
     body["sessionReady"] = json!(ready);
+    // A short failure can predate the first stream subscription. Only attach
+    // the explanation for this attempt, never one from a later submission.
+    if matches!(r.state.as_str(), "blocked" | "error" | "needs_review")
+        && !r.run_id.is_empty()
+        && let Some(mut error) = h.queue.lane(&r.session_id)?.last_run_error()
+        && error["runId"] == r.run_id
+    {
+        describe_error(&mut error, r.state == "needs_review");
+        body["error"] = error;
+    }
     if !ready && matches!(r.state.as_str(), "accepted" | "queued" | "claimed") {
         body["state"] = json!("preparing");
     }
@@ -138,14 +147,14 @@ impl Host {
         let selected = if sid.is_empty() {
             profiles.checked(requested, id, level, false).await?
         } else {
-            let bound = self.selected(&sid)?;
-            if !requested.is_empty() && requested != bound.name {
+            let connection = self.connection_name(&sid)?;
+            if !requested.is_empty() && requested != connection {
                 return Err(Error::Conflict);
             }
             if !input["chatModel"].is_null() {
-                profiles.checked(&bound.name, id, level, false).await?
+                profiles.checked(&connection, id, level, false).await?
             } else {
-                bound
+                self.selected(&sid)?
             }
         };
         let reset = id.is_empty() && level.is_empty();
@@ -397,40 +406,41 @@ pub(super) async fn cancel(
 async fn target(h: &Arc<Host>, caller: &Caller, sid: &str, cmd: Command) -> Reply<Response> {
     let slot = h.slot(sid)?;
     let cancelling = cmd.action == "cancel_question";
-    let _gate = if cancelling {
-        Some(
-            slot.gate
-                .clone()
-                .try_lock_owned()
-                .map_err(|_| Error::Conflict)?,
-        )
-    } else {
-        None
-    };
     let (receipt, first) = caller.run_queue(h)?.reserve(sid, cmd.clone())?;
     if !first {
-        if !matches!(receipt.state.as_str(), "cancelled" | "steered") {
+        if !matches!(
+            receipt.state.as_str(),
+            "cancelled" | "steered" | "stopping" | "needs_review" | "error"
+        ) {
             return Err(Error::Conflict.into());
         }
         return Ok(Json(json!(receipt)).into_response());
     }
+    // A question may already be visible while a sibling command holds the
+    // gate. Stop that exact run and let its worker close the question.
+    if receipt.state == "stopping" {
+        slot.cancel(&receipt.run_id)?;
+        h.kick(sid)?;
+        return Ok(Json(json!(receipt)).into_response());
+    }
+    if cancelling {
+        // The reservation is already durable. Disconnecting while we wait
+        // for the worker must not strand a question in the stopping phase.
+        let host = h.clone();
+        let task = h.workers.spawn(async move {
+            let _gate = slot.gate.lock().await;
+            let sid = &receipt.session_id;
+            let result = host.session(sid).and_then(|mut session| {
+                host.cancel_waiting(&slot, &mut session, &cmd.target_question_id)
+            });
+            let settled = host.queue.settle(&receipt, result.is_ok())?;
+            host.kick(sid)?;
+            result.map(|()| settled)
+        });
+        let receipt = task.await.map_err(|_| Error::Storage)??;
+        return Ok(Json(json!(receipt)).into_response());
+    }
     let delivered = (|| -> Result<_> {
-        if cancelling {
-            let mut session = h.session(sid)?;
-            let Recovery::Waiting(p) = session.recovery()? else {
-                return Err(Error::Conflict);
-            };
-            if p.cursor.target.0 != cmd.target_question_id {
-                return Err(Error::Conflict);
-            }
-            let cursor = p.cursor.clone();
-            session.cancel_question(&cursor)?;
-            h.publish(
-                "user_question_resolved",
-                json!({"sessionId":sid,"requestId":cmd.target_question_id,"status":"cancelled"}),
-            );
-            return Ok(None);
-        }
         let lane = h.queue.lane(sid)?;
         let active = lane
             .active
@@ -451,23 +461,19 @@ async fn target(h: &Arc<Host>, caller: &Caller, sid: &str, cmd: Command) -> Repl
             return Err(Error::Input);
         }
         let profile = slot.current()?.ok_or(Error::Conflict)?;
-        Ok(Some(profile.steering.enqueue_with_notice(
-            &active.run,
-            text,
-            |msg| {
+        profile
+            .steering
+            .enqueue_with_notice(&active.run, text, |msg| {
                 h.publish("run_steered", json!({"sessionId":sid,"steer":msg}));
-            },
-        )?))
+            })
     })();
     let receipt = h.queue.settle(&receipt, delivered.is_ok())?;
     h.kick(sid)?;
     let steer = delivered?;
-    if let Some(msg) = steer
-        && cmd.action == "steer"
-    {
+    if cmd.action == "steer" {
         return Ok((
             StatusCode::ACCEPTED,
-            Json(json!({"receipt":receipt,"steer":msg})),
+            Json(json!({"receipt":receipt,"steer":steer})),
         )
             .into_response());
     }

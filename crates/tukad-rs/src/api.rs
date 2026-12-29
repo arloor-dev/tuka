@@ -49,7 +49,7 @@ impl Failure {
 impl From<Error> for Failure {
     fn from(e: Error) -> Self {
         let status = match e {
-            Error::Input => StatusCode::BAD_REQUEST,
+            Error::Input | Error::MediaMissing => StatusCode::BAD_REQUEST,
             Error::Denied | Error::Auth => StatusCode::FORBIDDEN,
             Error::Unsupported => StatusCode::UNPROCESSABLE_ENTITY,
             Error::Conflict | Error::Unresolved => StatusCode::CONFLICT,
@@ -63,7 +63,35 @@ impl From<Error> for Failure {
 }
 impl IntoResponse for Failure {
     fn into_response(self) -> Response {
-        (self.0, Json(json!({"code":self.1,"message":self.1}))).into_response()
+        // Both native clients display the HTTP message verbatim. Keep the
+        // machine-readable code independent of user-facing guidance.
+        let message = match self.1 {
+            "invalid_argument" | "invalid_request" => "请求内容无效，请检查输入后重试。",
+            "invalid_work_command" => "实时引导不接受工作模式命令，请在新消息中发送。",
+            "media_missing" => "附件已失效，请重新上传原文件后重试。",
+            "configuration_error" => "当前配置不可用，请检查模型连接和工作区设置。",
+            "unsupported" => "当前配置不支持这项操作，请检查模型和附件类型。",
+            "model_rejected" => "模型服务未接受请求，请检查输入内容和所选模型。",
+            "quota_exhausted" => "模型用量已达到上限，请检查账号额度。",
+            "timeout" => "请求超时，请先核对会话中的执行结果。",
+            "transport" => "连接中断，请重新连接后核对会话。",
+            "input_too_large" => "输入过长，请缩短内容后重试。",
+            "conflict" | "stale_run" | "stale_input" => "当前状态已变化，请刷新后重试（409）。",
+            "needs_review" => "上次运行中断，请先核对执行结果。",
+            "session_busy" => "会话正在处理其他操作，请稍后重试。",
+            "nothing_to_compact" => "当前对话还没有可压缩的内容。",
+            "compacting" => "正在压缩上下文，请稍后重试。",
+            "not_running" => "这次运行已经结束。",
+            "disabled" => "共享队列已停用。",
+            "rate_limited" | "too_many_requests" => "请求过多，请稍后重试。",
+            "unavailable" | "shutdown" => "服务暂时不可用，请重新连接后重试。",
+            "storage_error" => "无法读写本地数据，请检查磁盘空间和访问权限。",
+            "forbidden" => "当前设备无权执行此操作。",
+            "unauthorized" => "连接凭据无效或已过期，请重新连接（401）。",
+            "not_found" => "目标资源不存在（404）。",
+            code => code,
+        };
+        (self.0, Json(json!({"code":self.1,"message":message}))).into_response()
     }
 }
 pub fn router(host: Arc<Host>) -> Router {
@@ -339,6 +367,18 @@ async fn models(State(h): App) -> Json<Value> {
         json!({"defaultModel":profiles.default,"models":profiles.all_models().map(|m|m.info(&profiles)).collect::<Vec<_>>(),"subagentModels":agents}),
     )
 }
+fn describe_error(error: &mut Value, needs_review: bool) {
+    if error["message"]
+        .as_str()
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        let code = error["code"].as_str().unwrap_or("internal");
+        let fallback = view::run_error(code, needs_review.then_some(Error::Unresolved));
+        if let (Some(fields), Value::Object(defaults)) = (error.as_object_mut(), fallback) {
+            fields.extend(defaults);
+        }
+    }
+}
 impl Host {
     fn state(&self, lane: &Lane, caller: &Caller) -> Result<Value> {
         let active = lane.active.as_ref();
@@ -356,14 +396,7 @@ impl Host {
             can_steer,
         );
         if let Some(error) = state.get_mut("lastRunError") {
-            let run = error["runId"].as_str().unwrap_or_default().to_owned();
-            let code = error["code"].as_str().unwrap_or("internal");
-            *error = self
-                .slot(&lane.session)?
-                .tape
-                .error(&run)
-                .unwrap_or_else(|| view::run_error(code, None));
-            error["runId"] = json!(run);
+            describe_error(error, lane.gate == "needs_review");
         }
         if let Some(fork) = self.queue.inherited(&lane.session)? {
             state["parentSessionId"] = json!(fork.parent_session_id);

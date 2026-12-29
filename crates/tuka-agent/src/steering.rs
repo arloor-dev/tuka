@@ -51,7 +51,8 @@ impl Steering {
             return Err(Error::Conflict);
         }
         let text = text.trim();
-        if text.is_empty() || text.chars().count() > 4000 {
+        // Shared queue conversion and both clients use the same UTF-8 byte limit.
+        if text.is_empty() || text.len() > 65_536 || text.contains('\0') {
             return Err(Error::Input);
         }
         if state.queued.len() >= 16 {

@@ -395,7 +395,7 @@ impl Host {
         args: &[&str],
     ) -> Result<String> {
         let card=match verb{
-            "/stop"|"/resume"|"/queue"=>return self.channel_control(sid,r,verb,args),
+            "/stop"|"/resume"|"/queue"=>return self.channel_control(sid,r,verb,args).await,
             "/new"=>{
                 let (id,again)=self.make_channel(r,key,sid,&self.profiles().default)?;
                 return Ok(if again{format!("当前已是新会话，Session ID：{id}")}else{format!("已创建新会话，Session ID：{id}")})

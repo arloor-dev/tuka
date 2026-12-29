@@ -88,16 +88,28 @@ impl Host {
         bound_sid: &str,
         connection: &str,
     ) -> Result<Value> {
-        if let Some(binding) = self.queue.workspace(bound_sid)? {
+        let mut summary = if let Some(binding) = self.queue.workspace(bound_sid)? {
             let mut summary = view::summary(session, connection, &binding.roots);
             summary["projectId"] = json!(binding.project);
-            return Ok(summary);
+            summary
+        } else {
+            view::summary(session, connection, &self.live_local().sources.roots)
+        };
+        // A subagent shares the workspace only. Its own identity and activity
+        // must not be replaced by the parent's sidebar record.
+        if session.scope() == &self.queue.scope(bound_sid) {
+            let item = self.queue.listing(bound_sid)?;
+            summary["title"] = json!(item.title);
+            summary["updatedAt"] = json!(view::stamp(item.position.updated_ms));
+            summary["pinned"] = json!(item.position.pinned);
+            summary["archived"] = json!(item.archived);
+            summary["unread"] = json!(item.unread);
+            summary["running"] = json!(item.running);
+            if !item.source.is_empty() {
+                summary["source"] = json!(item.source);
+            }
         }
-        Ok(view::summary(
-            session,
-            connection,
-            &self.live_local().sources.roots,
-        ))
+        Ok(summary)
     }
 }
 
@@ -208,8 +220,7 @@ async fn file(
                 .find(|s| shot.belongs_to(s))
                 .ok_or_else(Failure::missing)?;
             let job = h
-                .profile(&scope.session)?
-                .tasks
+                .session_tasks(&scope.session)?
                 .child(&tuka_runtime::message::TaskId(shot.run.clone()))
                 .map_err(|_| Failure::missing())?;
             if job.tool != shot.device.parent() {

@@ -346,6 +346,7 @@ data class SessionDetailResponse(
 data class RunEventsResponse(
     val resetRequired: Boolean = false,
     val runId: String = "", val bootId: String = "",
+    val eventId: String? = null,
     val events: List<AgentEvent> = emptyList(),
     val nextCursor: Long = 0,
     val running: Boolean = false,

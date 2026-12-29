@@ -26,6 +26,25 @@ pub struct Listing {
     pub unread: bool,
     pub running: bool,
 }
+const LISTING: &str = "SELECT s.session,n.title,n.activity,n.pinned,n.archived,n.read_ms<n.activity,n.running,COALESCE(b.project,''),m.connection,COALESCE(src.source,'')
+            FROM scopes s JOIN navigation n ON n.scope=s.id LEFT JOIN workspace_bindings b ON b.scope=s.id LEFT JOIN model_bindings m ON m.scope=s.id LEFT JOIN session_sources src ON src.scope=s.id WHERE s.app=?1 AND s.user=?2 AND s.agent=?3";
+fn decode_listing(row: &rusqlite::Row<'_>) -> rusqlite::Result<Listing> {
+    Ok(Listing {
+        position: Position {
+            id: row.get(0)?,
+            updated_ms: row.get(2)?,
+            pinned: row.get(3)?,
+        },
+        title: row.get(1)?,
+        archived: row.get(4)?,
+        unread: row.get(5)?,
+        running: row.get(6)?,
+        project_id: row.get(7)?,
+        connection: row.get(8)?,
+        source: row.get(9)?,
+    })
+}
+
 #[derive(Default)]
 pub struct Query {
     pub project_id: Option<String>,
@@ -115,6 +134,17 @@ impl Queue {
             Ok(())
         })
     }
+    /// The detail view and sidebar share one activity/read cursor, including
+    /// empty histories after rollback and branches with an inherited prefix.
+    pub fn listing(&self, sid: &str) -> Result<Listing> {
+        let db = self.store.conn.lock().map_err(|_| Error::Storage)?;
+        db.query_row(
+            &format!("{LISTING} AND s.session=?4"),
+            params![self.app, self.user, self.agent, sid],
+            decode_listing,
+        )
+        .map_err(database)
+    }
     pub fn list(&self, q: Query) -> Result<Vec<Listing>> {
         self.list_filtered(q, None)
     }
@@ -126,30 +156,16 @@ impl Queue {
         if !q.legacy && (!(1..=100).contains(&q.limit) || q.title.chars().count() > 100) {
             return Err(Error::Input);
         }
-        let select="SELECT s.session,n.title,n.activity,n.pinned,n.archived,n.read_ms<n.activity,n.running,COALESCE(b.project,''),m.connection,COALESCE(src.source,'')
-            FROM scopes s JOIN navigation n ON n.scope=s.id LEFT JOIN workspace_bindings b ON b.scope=s.id LEFT JOIN model_bindings m ON m.scope=s.id LEFT JOIN session_sources src ON src.scope=s.id WHERE s.app=?1 AND s.user=?2 AND s.agent=?3 AND NOT EXISTS(SELECT 1 FROM side_chats b WHERE b.scope=s.id)";
-        let decode = |row: &rusqlite::Row<'_>| -> rusqlite::Result<Listing> {
-            Ok(Listing {
-                position: Position {
-                    id: row.get(0)?,
-                    updated_ms: row.get(2)?,
-                    pinned: row.get(3)?,
-                },
-                title: row.get(1)?,
-                archived: row.get(4)?,
-                unread: row.get(5)?,
-                running: row.get(6)?,
-                project_id: row.get(7)?,
-                connection: row.get(8)?,
-                source: row.get(9)?,
-            })
-        };
+        let select = format!(
+            "{LISTING} AND (s.revision>0 OR s.updated_ms>0 OR src.source IN ('feishu','weixin'))
+            AND NOT EXISTS(SELECT 1 FROM side_chats b WHERE b.scope=s.id)"
+        );
         if q.legacy {
             let mut stmt = db
                 .prepare(&format!("{select} ORDER BY n.activity DESC,s.session DESC"))
                 .map_err(database)?;
             return stmt
-                .query_map(params![self.app, self.user, self.agent], decode)
+                .query_map(params![self.app, self.user, self.agent], decode_listing)
                 .map_err(database)?
                 .collect::<rusqlite::Result<_>>()
                 .map_err(database);
@@ -182,7 +198,7 @@ impl Queue {
                 q.project_id,
                 source
             ],
-            decode,
+            decode_listing,
         )
         .map_err(database)?
         .collect::<rusqlite::Result<_>>()
@@ -329,7 +345,8 @@ impl Queue {
             Ok(title)
         })
     }
-    pub fn navigate(&self, sid: &str, patch: Navigation) -> Result<()> {
+    /// Whether another client's list can now display a different state.
+    pub fn navigate(&self, sid: &str, patch: Navigation) -> Result<bool> {
         if patch.unread.is_some() && patch.read_through.is_some()
             || patch.pinned.is_none()
                 && patch.archived.is_none()
@@ -338,14 +355,33 @@ impl Queue {
         {
             return Err(Error::Input);
         }
-        self.store.write(|tx|{
-            let id=scope_id(tx,&self.scope(sid))?.ok_or(Error::Input)?;
-            let n=tx.execute("UPDATE navigation SET pinned=coalesce(?1,pinned),archived=coalesce(?2,archived),
-                read_ms=CASE WHEN ?3=1 THEN 0 WHEN ?3=0 THEN activity
-                    ELSE max(read_ms,min(activity,coalesce(?4,0))) END WHERE scope=?5",
-                params![patch.pinned,patch.archived,patch.unread,patch.read_through,id]).map_err(database)?;
-            if n!=1{return Err(Error::Input)}
-            Ok(())
+        self.store.write(|tx| {
+            let id = scope_id(tx, &self.scope(sid))?.ok_or(Error::Input)?;
+            let (pinned, archived, read, activity): (bool, bool, i64, i64) = tx
+                .query_row(
+                    "SELECT pinned,archived,read_ms,activity FROM navigation WHERE scope=?",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()
+                .map_err(database)?
+                .ok_or(Error::Input)?;
+            let next_pinned = patch.pinned.unwrap_or(pinned);
+            let next_archived = patch.archived.unwrap_or(archived);
+            let next_read = match patch.unread {
+                Some(true) => 0,
+                Some(false) => activity,
+                None => read.max(patch.read_through.unwrap_or(0).min(activity)),
+            };
+            let moved = next_pinned != pinned || next_archived != archived;
+            if moved || read != next_read {
+                tx.execute(
+                    "UPDATE navigation SET pinned=?,archived=?,read_ms=? WHERE scope=?",
+                    params![next_pinned, next_archived, next_read, id],
+                )
+                .map_err(database)?;
+            }
+            Ok(moved || (read < activity) != (next_read < activity))
         })
     }
 }

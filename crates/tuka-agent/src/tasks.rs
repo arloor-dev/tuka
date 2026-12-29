@@ -1018,6 +1018,11 @@ impl TaskBook {
 }
 #[async_trait]
 impl Background for Tasks {
+    fn command_lease(&self) -> Option<&Arc<AsyncMutex<()>>> {
+        // launch() acquires this exact lease in the worker, before begin().
+        Some(&self.options.writes)
+    }
+
     async fn inline(&self, ctx: &ToolContext<'_>, job: AuthorizedCommand) -> ToolResult {
         let Ok((_registration, logs)) = self.observe_inline(ctx, &job) else {
             return ToolResult::error("foreground command unavailable");

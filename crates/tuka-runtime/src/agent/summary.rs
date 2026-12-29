@@ -40,6 +40,7 @@ struct Savings {
 }
 pub struct SummaryDraft {
     savings: Option<Savings>,
+    budget_before: Option<u64>,
     idle: Option<crate::IdleSummary>,
     hooks: Vec<Arc<dyn Hook>>,
     fence: Fence,
@@ -294,6 +295,7 @@ impl SummaryPlan<'_> {
             return Err(Error::Protocol);
         }
         Ok(SummaryDraft {
+            budget_before: self.budget_before,
             savings: self.budget_before.filter(|&v| v > 0).map(|before| Savings {
                 model: self.model,
                 prefix: self.prefix,
@@ -335,6 +337,7 @@ impl SummaryDraft {
             &facts(session, through, live_head.as_ref()),
         )?;
         let message = user_message(self.text);
+        let mut budget_after = None;
         if let Some(check) = self.savings {
             // Include retained turns and any suffix that did not fit in
             // the summarizer request. Use exactly the generation encoder.
@@ -345,15 +348,15 @@ impl SummaryDraft {
                 vec![message.clone()],
             )?;
             session.hydrate(&mut history)?;
-            if measured(
+            budget_after = measured(
                 &check.model,
                 &check.prefix,
                 session.scope(),
                 check.max_output_tokens,
                 history,
             )?
-            .is_some_and(|after| after.measured >= check.before)
-            {
+            .map(|after| after.measured);
+            if budget_after.is_some_and(|after| after >= check.before) {
                 gate.discard(&window)?;
                 return Err(Error::NoCompactionSavings);
             }
@@ -366,6 +369,8 @@ impl SummaryDraft {
                 through: through as u64,
                 idle: self.idle,
                 event_count: window.ids().count() as u64,
+                budget_before: self.budget_before.filter(|_| self.idle.is_none()),
+                budget_after,
                 live_head,
                 message,
                 usage: self.usage,
@@ -466,7 +471,8 @@ impl Foreground<'_> {
                         },
                     );
                     match plan.generate(ctx.cancel.clone()).await {
-                        Ok(draft) => {
+                        Ok(mut draft) => {
+                            draft.budget_before = budget.map(|b| b.measured);
                             self.progress = self.progress.next(Observation::Validated)?;
                             let usage = draft.usage;
                             let cursor = draft.commit(session)?;

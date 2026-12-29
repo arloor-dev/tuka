@@ -30,6 +30,7 @@ import org.junit.Test
  * - No optimistic bubble flash when queueing onto a running session
  * - Lease-first beginEditQueuedItem -> save_edit with allowedActions verification
  * - Queue action errors survive subsequent refreshRunState() & dismiss cleanly
+ * - Two questions in one batch, remote resolution and cancellation followed by a normal turn
  * - Direct steerActiveRun() during active run -> streamed steered completion
  * - New side-chat first send keeps sideParent stable (no top-bar flash) & parent badge updates
  * - pending-sessions returns server-computed allowedActions
@@ -63,7 +64,10 @@ class SessionRunUxRegressionTest {
             override fun <T : ViewModel> create(modelClass: Class<T>): T =
                 AgentViewModel(store, repo, AgentStreamKeepAlive(ctx), json, AppPreferences(ctx)) as T
         }
-        val vm = rule.runOnIdle {
+        // Drive the next action as soon as its ViewModel state is visible.
+        // This test mounts no Compose content. Waiting for an idle Compose
+        // frame between actions can hide races with late network responses.
+        val vm = rule.runOnUiThread {
             ViewModelProvider(lifecycle, factory)[AgentViewModel::class.java].also { it.onForeground() }
         }
         fun await(label: String, timeoutMs: Long = 20000, predicate: (AgentUiState) -> Boolean) {
@@ -75,7 +79,8 @@ class SessionRunUxRegressionTest {
                     "$label failed: conn=${ui.connectionState}, sid=${ui.activeSessionId}, " +
                         "sideParent=${ui.sideParent}, running=${ui.running}, submitting=${ui.isSubmitting}, " +
                         "queue=${ui.queuedMessages.size}, err=${ui.streamError}, " +
-                        "active=${ui.runSnapshot?.active?.phase}, events=${ui.events.size}",
+                        "active=${ui.runSnapshot?.active?.phase}, gate=${ui.runSnapshot?.gate}, " +
+                        "question=${ui.pendingQuestion?.callId}, answering=${ui.answeringQuestion}, events=${ui.events.size}",
                     e,
                 )
             }
@@ -84,16 +89,49 @@ class SessionRunUxRegressionTest {
             await("capabilities") { it.capabilities?.features?.sessionRunsV1 == true }
 
             // TC-A3.6: pending-sessions exposes server-computed allowedActions.
-            rule.runOnIdle { vm.reconcileOperations() }
+            rule.runOnUiThread { vm.reconcileOperations() }
             await("pending-sessions loaded") { it.uncreatedSessions.isNotEmpty() }
             val uncreatedItem = vm.uiState.value.uncreatedSessions.single().queue.single()
             assertEquals("recover me", uncreatedItem.input?.message)
             assertTrue("pending item must carry remove action", "remove" in uncreatedItem.allowedActions)
 
-            // TC-A3.1: /run-stream SSE streaming & optimistic bubble dedup on idle session.
-            rule.runOnIdle { vm.selectSession("chat") }
+            rule.runOnUiThread { vm.selectSession("chat") }
             await("select chat") { it.activeSessionId == "chat" && !it.conversationLoading }
-            rule.runOnIdle { assertTrue(vm.send("stream-fast")) }
+
+            // The second card must survive completion of the first HTTP request.
+            rule.runOnUiThread { assertTrue(vm.send("ask-pair")) }
+            await("first question") { ui ->
+                ui.pendingQuestion?.callId == "ux-first" && ui.runSnapshot?.questionId == ui.pendingQuestion?.requestId
+            }
+            val first = requireNotNull(vm.uiState.value.pendingQuestion)
+            rule.runOnUiThread {
+                vm.answerPendingQuestion("answered", listOf(AgentQuestionAnswer(first.questions.single().id, selected = listOf("B"))))
+            }
+            await("next question in same turn") { ui ->
+                ui.pendingQuestion?.callId == "ux-second" && !ui.answeringQuestion && ui.questionError == null
+            }
+            val second = requireNotNull(vm.uiState.value.pendingQuestion)
+            assertNotEquals(first.requestId, second.requestId)
+            assertEquals(first.invocationId, second.invocationId)
+            // Simulate a second client. Only the daemon's events and snapshots
+            // can clear this card in the foreground ViewModel.
+            runBlocking {
+                repo.answerQuestion("chat", second.requestId, "dismissed", target = target)
+            }
+            await("external answer closes question and delivers both results") { ui ->
+                !ui.running && ui.pendingQuestion == null && "chat" !in ui.waitingSessionIds &&
+                    ui.events.any { event -> event.parts.any { it.text == "answers:ux-first,ux-second" } }
+            }
+            rule.runOnUiThread { assertTrue(vm.send("ask-stop")) }
+            await("stoppable question") { it.pendingQuestion?.callId == "ux-stop" }
+            rule.runOnUiThread { vm.stopGeneration() }
+            await("question cancelled without pausing the next submission") { ui ->
+                ui.pendingQuestion == null && !ui.running && ui.runSnapshot?.gate == "ready" &&
+                    ui.runSnapshot?.pauseReason == "" && "chat" !in ui.waitingSessionIds
+            }
+
+            // TC-A3.1: /run-stream SSE streaming & optimistic bubble dedup on idle session.
+            rule.runOnUiThread { assertTrue(vm.send("stream-fast")) }
             await("stream-fast completed") { ui ->
                 !ui.running && !ui.isSubmitting &&
                     ui.events.any { !it.isUser && it.parts.any { p -> p.text?.contains("chunk-1 chunk-2 done") == true } }
@@ -106,13 +144,13 @@ class SessionRunUxRegressionTest {
 
             // TC-A3.2: Queueing onto a running session must NOT flash a local bubble in timeline;
             // lease-first beginEditQueuedItem -> save_edit succeeds without conflict banner.
-            rule.runOnIdle { assertTrue(vm.send("hold")) }
+            rule.runOnUiThread { assertTrue(vm.send("hold")) }
             await("hold running") { it.running && it.runSnapshot?.active?.phase == "running" }
             val activeSnap = requireNotNull(vm.uiState.value.runSnapshot)
             assertTrue("same-authority run must allow steer", activeSnap.active?.canSteer == true)
             assertTrue("allowedActions should include steer", "steer" in activeSnap.allowedActions)
 
-            rule.runOnIdle {
+            rule.runOnUiThread {
                 assertTrue(vm.send("queued-edit"))
                 assertTrue(
                     "queueing during active run must not inject optimistic event into timeline",
@@ -124,9 +162,9 @@ class SessionRunUxRegressionTest {
             assertTrue("queued item must advertise edit", "edit" in queuedSnap.allowedActions)
             assertTrue("queued item must advertise remove", "remove" in queuedSnap.allowedActions)
 
-            rule.runOnIdle { vm.beginEditQueuedItem(queuedSnap.itemId) }
+            rule.runOnUiThread { vm.beginEditQueuedItem(queuedSnap.itemId) }
             await("edit lease acquired") { it.editingQueuedItemId == queuedSnap.itemId }
-            rule.runOnIdle { vm.queueAction("save_edit", queuedSnap.itemId, "queued-edited") }
+            rule.runOnUiThread { vm.queueAction("save_edit", queuedSnap.itemId, "queued-edited") }
             await("edit saved") { ui ->
                 ui.editingQueuedItemId == null &&
                     ui.queuedMessages.singleOrNull()?.text == "queued-edited"
@@ -134,34 +172,34 @@ class SessionRunUxRegressionTest {
             assertNull("clean edit must not trigger conflict modal", vm.uiState.value.conflictingEdit)
 
             // TC-A3.3: Failed queue action error survives refreshRunState() & dismisses cleanly.
-            rule.runOnIdle { vm.queueAction("remove", "non-existent-item-id") }
+            rule.runOnUiThread { vm.queueAction("remove", "non-existent-item-id") }
             await("action error persists after refresh") { !it.streamError.isNullOrBlank() }
-            rule.runOnIdle { vm.refreshRunState() }
+            rule.runOnUiThread { vm.refreshRunState() }
             runBlocking { delay(300) }
             assertFalse(
                 "streamError must not be wiped by refreshRunState()",
                 vm.uiState.value.streamError.isNullOrBlank(),
             )
-            rule.runOnIdle { vm.dismissStreamError() }
+            rule.runOnUiThread { vm.dismissStreamError() }
             await("error dismissed") { it.streamError == null }
 
             // Clean up running "hold" + queued item before steer test.
-            rule.runOnIdle { vm.stopGeneration() }
+            rule.runOnUiThread { vm.stopGeneration() }
             await("hold stopped and paused") { !it.running && it.runSnapshot?.pauseReason == "stopped" }
             val pausedItemId = vm.uiState.value.queuedMessages.single().localId
-            rule.runOnIdle { vm.queueAction("remove", pausedItemId) }
+            rule.runOnUiThread { vm.queueAction("remove", pausedItemId) }
             await("queue cleared") { it.queuedMessages.isEmpty() }
 
             // TC-A3.4: Direct steerActiveRun() interrupts steer-hold and streams steered reply.
-            rule.runOnIdle { assertTrue(vm.send("steer-hold")) }
+            rule.runOnUiThread { assertTrue(vm.send("steer-hold")) }
             await("steer-hold running & steerable") { it.running && it.canSteer }
-            rule.runOnIdle { vm.steerActiveRun("steer:pivot-now") }
+            rule.runOnUiThread { vm.steerActiveRun("steer:pivot-now") }
             await("steered reply delivered") { ui ->
                 !ui.running && ui.events.any { !it.isUser && it.parts.any { p -> p.text?.contains("steered:pivot-now") == true } }
             }
 
             // TC-A3.5: New side-chat first send preserves sideParent (never flashes null) & updates parent list.
-            rule.runOnIdle {
+            rule.runOnUiThread {
                 vm.sideAction("new", "chat")
                 assertEquals("chat", vm.uiState.value.sideParent)
                 assertTrue(vm.send("stream-fast"))
@@ -176,7 +214,7 @@ class SessionRunUxRegressionTest {
             }
             assertFalse("sideParent must never flash null during first side-chat send", observedSideParentNull)
             val sideId = requireNotNull(vm.uiState.value.activeSessionId)
-            rule.runOnIdle { vm.sideAction("back", "chat") }
+            rule.runOnUiThread { vm.sideAction("back", "chat") }
             await("back to parent with updated side list") { ui ->
                 ui.activeSessionId == "chat" && ui.sideParent == null && ui.sides.any { it.id == sideId }
             }
@@ -184,7 +222,7 @@ class SessionRunUxRegressionTest {
                 repo.deleteSession(sideId, target, repo.runState(target, sideId))
             }
         } finally {
-            rule.runOnIdle { lifecycle.clear() }
+            rule.runOnUiThread { lifecycle.clear() }
             store.deleteTarget(target.id)
         }
     }

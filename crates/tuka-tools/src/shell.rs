@@ -104,6 +104,11 @@ pub struct AuthorizedCommand {
 
 #[async_trait]
 pub trait Background: Send + Sync {
+    /// Return the write lease held by the worker from process start to
+    /// terminal receipt. Other implementations keep dispatch serialized.
+    fn command_lease(&self) -> Option<&Arc<tokio::sync::Mutex<()>>> {
+        None
+    }
     async fn dispatch(&self, ctx: &ToolContext<'_>, job: AuthorizedCommand) -> ToolResult;
     async fn inline(&self, ctx: &ToolContext<'_>, job: AuthorizedCommand) -> ToolResult {
         job.run_inline(ctx.run, CommandLogs::default()).await
@@ -232,6 +237,19 @@ fn unknown() -> ToolResult {
 
 #[async_trait]
 impl Tool for Shell {
+    fn deferred_command_lease(
+        &self,
+        ctx: &ToolContext<'_>,
+    ) -> Option<&Arc<tokio::sync::Mutex<()>>> {
+        if !ctx.run.origin.async_tasks
+            || ctx.run.origin.plan
+            || !parse::<Args>(&ctx.call.arguments).ok()?.background
+        {
+            return None;
+        }
+        self.background.as_ref()?.command_lease()
+    }
+
     async fn invoke(&self, ctx: &ToolContext<'_>) -> ToolResult {
         let Ok(input) = parse::<Args>(&ctx.call.arguments) else {
             return ToolResult::error("invalid shell arguments");
@@ -443,8 +461,14 @@ impl AuthorizedCommand {
         if status.is_none() && !timed_out {
             // Only acknowledge an interrupt after the child is reaped and
             // both streams are drained. Uncertain termination still needs review.
-            if outer.is_some_and(|c| !c.is_cancelled()) && cancel.is_cancelled() {
-                let mut result = json!({"error":"interrupted: cancelled by user steering guidance","error_code":"cancelled","interrupted_by":"steer"});
+            if let Some(outer) = outer
+                && cancel.is_cancelled()
+            {
+                let mut result = if outer.is_cancelled() {
+                    json!({"error":"命令已停止，停止前的修改可能已生效。","error_code":"cancelled","interrupted_by":"stop"})
+                } else {
+                    json!({"error":"interrupted: cancelled by user steering guidance","error_code":"cancelled","interrupted_by":"steer"})
+                };
                 if !out.is_empty() {
                     result["stdout"] = json!(out)
                 }

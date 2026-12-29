@@ -27,6 +27,8 @@ pub struct Snapshot {
 pub struct RunError {
     pub run_id: String,
     pub code: String,
+    #[serde(default)]
+    pub message: String,
 }
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]

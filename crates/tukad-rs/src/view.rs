@@ -21,7 +21,10 @@ pub fn usage(u: Usage) -> Value {
     for (name, n) in [
         ("inputTokens", u.input),
         ("outputTokens", u.output),
-        ("totalTokens", u.total),
+        (
+            "totalTokens",
+            u.total.or_else(|| Some(u.input?.saturating_add(u.output?))),
+        ),
         ("thinkingTokens", u.reasoning),
         ("cachedTokens", u.cache_read),
         ("cacheWriteTokens", u.cache_write),
@@ -54,6 +57,9 @@ fn media(m: &Media) -> Option<Value> {
 }
 pub fn response_id(run: &str, revision: u64) -> String {
     format!("{run}:{revision}")
+}
+pub fn compaction_id(trigger: &str, run: &str, revision: u64) -> String {
+    format!("compaction:{trigger}:{run}:{revision}")
 }
 pub fn event(entry: &Entry) -> Option<Value> {
     let mut parts = vec![];
@@ -104,6 +110,8 @@ pub fn event(entry: &Entry) -> Option<Value> {
             usage: u,
             through,
             event_count,
+            budget_before,
+            budget_after,
             idle,
             live_head,
             ..
@@ -129,11 +137,15 @@ pub fn event(entry: &Entry) -> Option<Value> {
             } else {
                 "manual"
             };
-            v["parts"] = json!([{"type":"compaction","callId":entry.id,"status":"completed","text":text,"result":{"trigger":trigger,"eventCount":count,"usage":usage(*u)}}]);
-            if let Some(details) = idle {
-                let result = &mut v["parts"][0]["result"];
-                result["budgetBefore"] = json!(details.budget_before);
-                result["budgetAfter"] = json!(details.budget_after);
+            let id = compaction_id(trigger, &entry.run.0, entry.revision);
+            v["responseId"] = json!(id);
+            v["parts"] = json!([{"type":"compaction","callId":id,"status":"completed","text":text,"result":{"trigger":trigger,"eventCount":count,"usage":usage(*u)}}]);
+            let result = &mut v["parts"][0]["result"];
+            if let Some(n) = idle.map(|v| v.budget_before).or(*budget_before) {
+                result["budgetBefore"] = json!(n);
+            }
+            if let Some(n) = idle.map(|v| v.budget_after).or(*budget_after) {
+                result["budgetAfter"] = json!(n);
             }
             return Some(v);
         }
@@ -227,9 +239,10 @@ pub fn early_question(
         "questions":questions(&q.call).ok()?,"createdAt":stamp(q.created)}))
 }
 pub fn pending_question(session: &Session, lane: &tuka_store::queue::Lane) -> Option<Value> {
+    let request = lane.pending_question()?;
     match &lane.early {
         Some(q) => early_question(session.scope(), q),
-        None => question(session),
+        None => question(session).filter(|v| v["requestId"] == request),
     }
 }
 pub fn question(session: &Session) -> Option<Value> {
@@ -301,6 +314,10 @@ pub fn run_error(code: &str, cause: Option<tuka_runtime::Error>) -> Value {
             ("本次请求超出模型资源预算，请缩小问题范围后重试。", false)
         }
         ("unavailable", _) => ("模型上游服务暂时不可用或连接中断，请稍后重试。", true),
+        ("delivery_unknown", _) => ("原渠道投递未确认，请先核对历史记录，避免重复发送。", false),
+        ("lease_expired", _) => ("设备授权已过期，请重新连接后接管这条消息。", false),
+        ("media_missing", _) => ("附件已失效，请重新上传原文件后重试。", false),
+        ("forbidden", _) => ("当前设备无权执行此操作。", false),
         ("rate_limited", Some(Error::Quota)) => ("模型用量已达到上限，请检查账号额度。", false),
         ("rate_limited", _) => ("模型上游请求过多，请稍后重试。", true),
         ("timeout", _) => ("模型响应超时，请稍后重试。", true),
@@ -322,7 +339,17 @@ pub fn run_error(code: &str, cause: Option<tuka_runtime::Error>) -> Value {
         ("unsupported_capability", _) => ("当前模型不支持这项请求能力。", false),
         ("model_switch_context_exceeded", _) => ("无法切换模型，请切回刚才的模型。", false),
         ("cancelled", _) => ("请求已取消。", false),
-        ("interrupted" | "needs_review", _) => ("运行中断，请先核对工具执行结果。", false),
+        ("internal", Some(Error::Config)) => {
+            ("当前配置不可用，请检查模型连接和工作区设置。", false)
+        }
+        ("internal", Some(Error::Storage)) => {
+            ("无法读写本地数据，请检查磁盘空间和访问权限。", false)
+        }
+        ("needs_review", _) | ("interrupted", Some(Error::Unresolved)) => (
+            "工具执行结果未确认，后续消息已暂停。请先核对已执行的操作，再选择回滚本轮或新建会话。回滚不会撤销工具操作。",
+            false,
+        ),
+        ("interrupted", _) => ("运行中断，请先核对工具执行结果。", false),
         _ => ("Agent 运行失败", false),
     };
     let mut error = json!({"code":code,"message":message});
