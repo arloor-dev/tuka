@@ -2,11 +2,20 @@
 
 ## 现行源码路径
 
-[tukad](../../tukad-rs/src/main.rs) 通过 [Tuka Agent](../../tuka-agent/src/main_agent.rs) 与 [Runtime](../../tuka-runtime/src/agent.rs) 直接使用 [Engine](../src/engine.rs)。模型协议、工具调用、存储与渠道由 Rust 工作区实现。构建方式见[开发说明](../../../docs/local-development.md)。
+产品的调用时序和模块分工见[一轮对话如何执行](../../../docs/architecture.md#一轮对话如何执行)。[Runtime](../../tuka-runtime/src/agent.rs) 直接调用 [Engine](../src/engine.rs)，不经过 Go、C ABI 或库内的独立 Runner。`Engine` 通过 `Ticket` 校验运行身份和动作代次；模型请求、工具执行和数据库写入都在内核之外。
+
+| 内核契约 | 产品中的调用方 |
+| --- | --- |
+| [状态与动作](../src/state.rs) | `Agent::drive` 执行 `Action`，将生成结果、工具回执、写入确认作为 `Input` 交还内核。[存储](../../tuka-store/src/lib.rs)提交成功后才推进修订号。 |
+| [消息投影](../src/message.rs) | [Session::project_range](../../tuka-runtime/src/session.rs) 从持久事件构造模型历史，在副本上配对工具结果并隔离私有回放项。详见[回放指南](../../../docs/model-provider-replay.md)。 |
+| [压缩状态和窗口](../src/context/compact.rs) | [Runtime](../../tuka-runtime/src/agent/summary.rs) 负责选择安全边界、生成草稿和写入检查点。详见[压缩流程](../../../docs/context-compaction.md)。 |
+| 等待与恢复 | [会话](../../tuka-runtime/src/session.rs)记录待答调用和结果，[宿主](../../tukad-rs/src/worker.rs)恢复已接受的回答。未确认的外部效果不能自动重做。 |
+
+产品的子代理由 [tuka-agent](../../tuka-agent/src/tasks.rs) 管理。下文的任务组和附属等待是内核设计，不代表客户端支持自动委派或后台完成后唤醒主聊。
 
 ## 第一阶段宿主设计归档
 
-下文的宿主、C ABI 和 SDK 路径对应历史提交 `320b9ce`。当前交付范围及验收记录见[移除记录](GO-REMOVAL.md)。
+**从此处至文末为第一阶段归档，不是当前接入指南。** 宿主、C ABI 和 SDK 路径对应历史提交 `320b9ce`。当前交付范围及验收记录见[移除记录](GO-REMOVAL.md)。
 
 由 [runtimeBuilder](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/daemon/internal/harness/runtime_builder.go) 装配的 `tukad` 在进程内使用 [tuka-harness](../src/engine.rs)。[构建脚本](https://github.com/arloor-dev/tuka/blob/320b9cebd0396edd168b52023e423a70f8f009f5/scripts/build-tukad.py)先生成目标平台静态库，再把散列写入平台专属的 Go 文件以刷新链接缓存。启动不依赖 Cargo 或独立的 Rust 服务。原版从固定 Git 快照单独构建。两套运行时不会竞争同一份会话写权。
 

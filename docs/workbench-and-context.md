@@ -99,7 +99,7 @@ Tuka 在会话首次运行时按以下层级加载指导文件。普通续聊复
 
 ## 5. 本地与内置 Skills（渐进式加载）
 
-Tuka 统一通过 ADK `skill.Source` 接入内置与本地技能，并采用**渐进式加载**：初始提示词仅注入技能名称与简短描述，Agent 仅在任务适用时按需调用 `load_skill` 读取 `SKILL.md` 正文（同时获知技能目录的绝对路径），并通过 `load_skill_resource` 按需读取 `references/`、`scripts/`、`assets/` 等辅助资源。
+Tuka 通过 [Sources](../crates/tuka-tools/src/skills.rs) 接入内置与本地技能，并采用**渐进式加载**：初始提示词仅注入技能名称与简短描述，Agent 仅在任务适用时按需调用 `load_skill` 读取 `SKILL.md` 正文（同时获知技能目录的绝对路径），并通过 `load_skill_resource` 按需读取 `references/`、`scripts/`、`assets/` 等辅助资源。
 
 ### 发现目录
 
@@ -112,9 +112,9 @@ Tuka 统一通过 ADK `skill.Source` 接入内置与本地技能，并采用**�
 
 ### 工作区快照何时更新
 
-[工作区插件](../crates/tuka-tools/src/workspace.rs) 在 `BeforeRun` 检查会话绑定的根目录列表和最近一次压缩标记。首次运行、缺少有效快照或任一项变化时，重新扫描指导文件与本地 Skill 元数据；否则复用已有快照。压缩发生后要等下一次运行检查。编辑 Project 不会改变已有任务绑定的目录。
+[MainAgent::bind](../crates/tuka-agent/src/main_agent.rs) 通过 [Sources::persisted](../crates/tuka-tools/src/skills.rs) 按会话和检查点标记读取已保存的规则与技能目录。首次绑定或新检查点没有对应快照时才扫描；已有快照的目录绑定不匹配会返回冲突，不会悄悄套用其他工作区的规则。前台压缩不替换当前执行段的绑定，[宿主](../crates/tukad-rs/src/lib.rs)在下一次安全绑定时检查标记。编辑 Project 不会改变已有任务绑定的目录。
 
-提示词中的技能名称和描述来自快照；`load_skill` 读取正文、`load_skill_resource` 读取资源时仍访问磁盘。两者的区别见 [SkillSource](../crates/tuka-tools/src/skills.rs)。
+提示词中的技能名称和描述来自快照；`load_skill` 读取正文、`load_skill_resource` 读取资源时仍访问磁盘。两者的区别见 [skills.rs](../crates/tuka-tools/src/skills.rs)。
 
 ### 覆盖优先级
 

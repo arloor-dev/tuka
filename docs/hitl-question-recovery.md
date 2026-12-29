@@ -1,6 +1,6 @@
 # `ask_user`：等待、恢复与验收
 
-`ask_user` 的用户交互仍是一轮，底层通常分两段运行。首次调用把题目和原调用锚点保存到实例自己的 SQLite，再由[执行驱动](../crates/tuka-runtime/src/question.rs)写入兼容原协议的确认请求。客户端使用 `requestId` 回答题目。服务端生成的 confirmation call ID 用于恢复调用，客户端不要构造或猜测它。
+`ask_user` 对用户仍是一轮交互。[工具](../crates/tuka-tools/src/questions.rs)返回 `Outcome::Question`，并行批次可以提前展示问题。客户端用 `requestId` 回答；同批工具结果提交并建立等待断点后，Runtime 才能把答案作为工具结果接续。无需构造内部确认调用 ID。
 
 | 查询得到的状态 | 含义 |
 |---|---|
@@ -18,8 +18,9 @@
 ## 数据与执行边界
 
 - [持久队列](../crates/tuka-store/src/queue.rs)：题目、答复和原渠道路由；渠道消息收据；按原事件/会话删除联动清理。答复提交与首次渠道消息收据在同一事务。只保存微信账号/peer 引用，不复制微信凭据。
-- [问答状态](../crates/tuka-runtime/src/question.rs)：用原事件、invocation、作者、调用 ID、参数与 ADK 长运行标记验证断点。[Rust 恢复判定](../crates/tuka-harness/src/checkpoint.rs)根据已入库的确认、工具结果和后续执行事实选择恢复、结束或人工核对。[恢复入口](../crates/tukad-rs/src/api/recovery.rs) 在 daemon 内调度，取得会话运行锁后再次读历史；普通提问不占着执行锁等用户。进程退出后，新的监听实例才能取得数据库旁的 `.runner.lock` 并接管。
-- 已收答但尚未写入会话历史的确认输入可自动补办；确认输入正好在历史尾部、内容完全一致时可复用该事件。最终 `ask_user` 结果已入库则**不再提交确认**。若没有完整终态或后续安全断点，保守转人工，即便实际上可能只剩一次模型总结。普通工具不承诺 exactly-once，未知结果不重放。
+- [Session::record_question](../crates/tuka-runtime/src/session.rs)：只在 `Recovery::Waiting` 时追加 `Change::Question`，保存本批待答调用 ID。答复通过 `Change::Resolved` 关联问题，历史投影将答案合并回原工具批次。只凭工具调用 ID 不足以去重，后续轮次可以复用它。
+- [Host::recover_questions](../crates/tukad-rs/src/worker.rs)：重启后按会话取得执行权，复核运行、问题锚点和调用，再领取已持久化的答案或完成取消。等待用户期间不占执行名额。[人工核对入口](../crates/tukad-rs/src/api/recovery.rs)与普通答题分开，答题不能消除其他工具的未知副作用。
+- [桌面兼容层](../crates/tuka-store/src/legacy/interchange/desktop.rs)仍读写 `tuka_hitl_questions` 和 `adk_request_confirmation`。这个名字属于旧数据格式，不表示运行时调用 Google ADK。已确认的工具结果不能重复执行，缺少安全恢复依据时转人工核对。
 - `dismissed` 表示“跳过并继续”。共享队列的 `cancel_question` 使用当前 `targetQuestionId`，也可带 `targetRunId`。服务端先持久化停止意图，并行工具仍运行时先中止该轮，已停在问题上时直接关闭断点。取消无需再次请求模型。普通服务重启保留等待状态。
 - 前台命令只有在进程已回收且输出已读完时才能确认为已停止。已经产生的工具副作用可能保留，结果不明时仍须人工核对。
 - 同批工具结果不明时，服务端用 `user_question_resolved(status=needs_review)` 撤回尚未回答的提前提问。停止请求保留 `needs_review` 回执。本机所有者通过 `/recovery` 检查并通过 `/review` 补交已验证的结果后，若仍需答题，客户端按新的 `requestId` 处理。原消息的回执继续跟踪同一轮执行。

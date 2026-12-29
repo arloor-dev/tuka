@@ -21,7 +21,7 @@
 
 后台 Shell 登记时仍校验权限、命令与工作目录。`queued` 表示已登记，执行器开始处理后进入 `running`。同一工作区的前后台 Shell、文件写入与子任务不再相互排队。同一会话最多同时有 16 个活跃任务，同一运行累计可登记 32 个任务。`await_task` 一次最多等待 8 个 ID，不是任务并发上限。跨代理或通过 Shell 修改同一文件时，调用方应协调写入顺序。设备控制仍受各自的控制租约约束，已完成任务的输出按用户共享 [32 MiB 淘汰预算](../crates/tuka-agent/src/tasks/retention.rs)。
 
-同步和后台执行期间，浏览器和电脑子 Agent 均持续写自身会话和运行日志，并通过按用户隔离的 SSE（`PublishForUser`）向原调用子代理卡片推送实时进度、截图、累计用量与压缩事件，并在终态时通过 `subagent_task_updated` 及会话回放投影（不改写模型历史）把最终结果原位回填到原子代理卡片。主回合接管实时引导时，子 Agent 不自行消费引导；后台任务不读取主会话的新引导。
+同步和后台执行期间，浏览器和电脑子 Agent 均持续写自身会话和运行日志，并通过[宿主的子任务事件](../crates/tukad-rs/src/worker.rs)向原调用子代理卡片推送实时进度、截图、累计用量与压缩事件，并在终态时通过 `subagent_task_updated` 及会话回放投影（不改写模型历史）把最终结果原位回填到原子代理卡片。主回合接管实时引导时，子 Agent 不自行消费引导；后台任务不读取主会话的新引导。
 
 ## 等待、取消与两端卡片接口
 
@@ -77,16 +77,16 @@
 
 ## 结果如何进入对话（无空闲自动唤醒）
 
-1. [后台任务](../crates/tuka-agent/src/tasks.rs) 用 App、用户、会话、Agent、Branch 和 IsolationScope 精确匹配所有者。仅开放绑定的根 Agent。首次真实用户事件标识历史代际。委派在独立子上下文执行，不继承父会话的通知消费权，也不把原始内部日志路径泄露给父模型；同步、`await_task` 和后台通知给模型的终态结果统一使用 `screenshot_details` 作为截图清单，按捕获顺序保留详情，缺少元数据时仅列 `path`。客户端任务详情仍保留 `screenshots`、步骤、命令和累计用量。子 Agent 可在汇报末行用 `selected_screenshots` 指定最多两张图，主模型首次接收结果时可临时查看。摘要、`selected_screenshots` 和 `screenshot_details[].path` 与同步任务统一使用 daemon 所在机器的真实绝对路径。主模型可将路径直接传给 `inspect_image.source`，图片只进入下一次模型请求。远端客户端仍通过 `workspace/file` 读取。旧会话中的 `/__tuka_async__/...` 仅在原任务记录有效时兼容读取，不再生成新链接。
+1. [后台任务](../crates/tuka-agent/src/tasks.rs) 用 `Scope`（应用、用户、会话和 Agent）匹配所有者。通过运行、模型事件锚点和调用 ID 识别创建者。委派在独立子上下文执行，不继承父会话的通知消费权，也不把原始内部日志路径泄露给父模型；同步、`await_task` 和后台通知给模型的终态结果统一使用 `screenshot_details` 作为截图清单，按捕获顺序保留详情，缺少元数据时仅列 `path`。客户端任务详情仍保留 `screenshots`、步骤、命令和累计用量。子 Agent 可在汇报末行用 `selected_screenshots` 指定最多两张图，主模型首次接收结果时可临时查看。摘要、`selected_screenshots` 和 `screenshot_details[].path` 与同步任务统一使用 daemon 所在机器的真实绝对路径。主模型可将路径直接传给 `inspect_image.source`，图片只进入下一次模型请求。远端客户端仍通过 `workspace/file` 读取。旧会话中的 `/__tuka_async__/...` 仅在原任务记录有效时兼容读取，不再生成新链接。
 2. 同步调用纯内存运行，**不写任务表、不建 Shell 日志文件**；仅 `background: true` 的后台任务才持久化到 `tuka_async_tasks`。已登记的后台任务按所有者、调用事件和调用 ID 去重；同步阶段不登记，模型新发起的同内容调用也不会被合并。已交还后台任务的终态**不是第二个 FunctionResponse**。
 3. **彻底移除空闲态自动唤醒**：模型结束本轮回复后，后台任务完成只会更新两端 UI 卡片，**不会**在会话空闲时自动拉起新的 LLM 回合。何时 `await_task`、查日志或 `cancel_task` 完全由 LLM 和用户掌控。
-4. **精准的轮间自动注入（`Background tool data`）**：通过 `metadata-async-*` 内部隐藏事件追加在当次请求末尾（不改写旧前缀、不产生用户气泡），仅在以下 3 种时机触发一次，同一用户回合内绝不对仍在运行的任务重复刷屏：
-   - **终态到达**：后台任务进入终态且未被 `await_task` 取走时，在下一次主模型请求前自动注入终态结果；模型正常响应后即标记 `ack`。未确认的投递若被压缩掉，仍按正常终态通知补投。子 Agent 的公开结果正文与截图引用完整投递，不按字节截断，也不占用 Shell 预算。主模型请求仍受模型上下文窗口限制。
+4. **精准的轮间自动注入（`Background tool data`）**：由 [Tasks::delivery](../crates/tuka-agent/src/tasks/delivery.rs) 将 `tuka_async_delivery` 上下文追加到主请求尾部（不改写旧前缀、不产生用户气泡），仅在以下 3 种时机触发一次，同一用户回合内绝不对仍在运行的任务重复刷屏：
+   - **终态到达**：后台任务进入终态且未被 `await_task` 取走时，在下一次主模型请求前自动注入终态结果；对应模型事件提交后才算送达。未确认的投递若被压缩掉，仍按正常终态通知补投。子 Agent 的公开结果正文与截图引用完整投递，不按字节截断，也不占用 Shell 预算。主模型请求仍受模型上下文窗口限制。
    - **上下文压缩后（每个任务每个压缩点至多 1 次）**：仅在启动回执已不在有效历史中时恢复活动任务及可用日志路径。对于当前用户回合内未过期、已确认的终态任务，若原投递事件（自动通知或 `await_task` 响应）已不可见，仅补 `task_id`、`tool`、`status` 和可选的 `exit_code`，不重放输出、子 Agent 正文或截图。可用 `await_task` 按 ID 再取结果。索引排在新通知和活动提醒之后，合并使用每批 8000 字节中 Shell 预览和日志路径用剩的预算；请求超限重试时缩减预算，未放下的条目留待后续请求。
    - **新用户回合首轮（1 次）**：用户发送新消息时，若上一回合留有仍在运行的后台任务，在首轮补注 1 次活动状态摘要。
-5. SQLite 表 `tuka_async_tasks` 的 `body` 聚合状态、有限结果和终态通知（记录历史落库 `delivery` 与主模型响应确认 `ackEvent` 的事件 ID）。先追加会话事件再更新任务；若两次提交之间崩溃，启动时按历史对账。
+5. [Runtime](../crates/tuka-runtime/src/agent.rs) 把投递上下文与模型输出一起保存到 `Change::Model`。预览或生成压缩摘要不算确认。桌面兼容库由[存储层](../crates/tuka-store/src/desktop/tasks.rs)在写事务内同步 `tuka_async_tasks` 的通知元数据；`metadata-async-*` 是兼容事件格式，不是另一个普通用户输入。
 
-排障时，任务管理器等锁或保存耗时达到 250 ms 时分别记录 `slow_async_lock_wait`（等待方 `operation`）和 `slow_async_save`（`task_id`、尝试次数），均带 `elapsed_ms`。
+重启时，[任务恢复](../crates/tuka-agent/src/tasks/state.rs)根据会话内已提交的回执核对领取状态，不能只凭内存中的任务状态判断是否已投递。
 
 ## 停止、历史操作和恢复
 

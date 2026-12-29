@@ -33,20 +33,22 @@ sequenceDiagram
 
 客户端消息从队列进入执行时，运行快照的 `active.itemId` 对应提交回执中的 `itemId`。输入写入历史后，`active.committedEventId` 给出正式消息 ID。两者都匹配时可以在 SSE 确认前更新临时气泡。旧版本缺少这些可选字段时，继续用事件流或历史确认。
 
-代码入口：[客户端协议与派发](../crates/tukad-rs/src/api/control.rs) · [输入与事件同事务登记](../crates/tuka-store/src/queue/receipts.rs) · [重启恢复](../crates/tukad-rs/src/api/recovery.rs)。
+代码入口：[客户端协议](../crates/tukad-rs/src/api/control.rs) · [派发与答题恢复](../crates/tukad-rs/src/worker.rs) · [输入与事件同事务登记](../crates/tuka-store/src/lib.rs) · [人工核对接口](../crates/tukad-rs/src/api/recovery.rs)。
 
 ## 启用与回退
 
 - 从 0.1.50 起，`tukad` 默认启用共享队列。启动前设置 `TUKA_SESSION_RUNS_V1=0` 可关闭；取消设置或设为 `1` 后重启可重新启用。以当前目标 `GET /api/chat/capabilities` 的 `features.sessionRunsV1` 为准；`sideChatsV1` 独立描述侧聊支持。Android 同时具备两项能力才显示新建侧聊入口。仅有客户端升级不会更改旧 daemon 行为。
 - 使用同一个二进制关闭开关仍会迁移、核对并保留已有记录。停止普通派发，允许查询、定向取消、移除和核对。旧 `POST /run_sse` 是立即执行接口，不会帮旧端排队；忙或有共享待发返回 `409 session_busy`。不能无版本清掉共享消息。旧端没有跨请求幂等或提交前定向取消的保证。
-- 回退前停止入站，在启用 V1 的版本核对问题、未建会话、所有待发和未确认外发，显式完成或丢弃。确认没有活动执行者后停止 daemon，备份完整数据目录（含 SQLite WAL 与媒体）。不可将尚有待处理项的库直接交给不认识这些表的旧二进制，也不要手工删除表、清 writer 锁或改写 ADK 历史。
+- 回退前停止入站，在启用 V1 的版本核对问题、未建会话、所有待发和未确认外发，显式完成或丢弃。确认没有活动执行者后停止 daemon，备份完整数据目录（含 SQLite WAL 与媒体）。不可将尚有待处理项的库直接交给不认识这些表的旧二进制，也不要手工删除表、清 writer 锁或改写会话历史。
 - V1 不调用本地自动出队。旧版内存待发需逐条点击导入；导入是普通提交，空闲时可能立即执行。旧端曾发送但无法确认的内容应先核对历史。已被 daemon 接收的项不复制到托盘快照，也不能退回旧端重发。
 
 ## 所有权和存储
 
-[Rust 服务](../crates/tukad-rs/src/worker.rs)与[持久队列](../crates/tuka-store/src/queue.rs)共同维护运行状态。以下保留旧版本的调度设计记录，便于解读历史数据。
+[产品存储](../crates/tuka-store/src/desktop.rs)在恢复前取得 `database.lock` 与 `tuka.db.runner.lock`，防止其他写入者或历史调度器接管同一目录。进程内按会话分配 `Slot`，主聊与各侧聊分别调度。
 
-原宿主在 `.runner.lock` 保护下调用 `api.Server.StartSessionRuns`，生产环境同一库只有一个调度者。`sessionrun.Controller` 按 `(app,user,sid)` 管理 FIFO，主聊和各侧聊独立。就绪扫描按会话轮转，非阻塞 wake 配合 5 秒兜底。运行中不占用 SQL 事务；网络、媒体、ADK、等待取消都在写事务外。`runtime` 保留会话写入、防突变和后台提交的互斥职责。
+[Host::kick](../crates/tukad-rs/src/worker.rs) 检查队列是否可派发，用 `scheduled` 避免为同一会话重复安排等待者。`drain` 持有本会话的执行权，普通输入取得执行名额后再由 [Queue::claim](../crates/tuka-store/src/queue.rs) 领取。模型和工具 I/O 不持有 SQL 写事务。`finish_run` 结算当前尝试后，Worker 再检查队列，不靠客户端收到终帧触发。
+
+下表是桌面兼容库的[运行记录](../crates/tuka-store/src/desktop/run.sql)，与 Runtime 的事件修订号、进程内的 SSE 游标分开理解。
 
 | SQLite 表 | 持久事实 |
 | --- | --- |
@@ -56,9 +58,9 @@ sequenceDiagram
 | `tuka_run_attempts` | 每次尝试的 run、boot、阶段、结果、输入证据；同一会话至多一个非终态尝试 |
 | `tuka_run_deliveries` | 原目标每段发送前与回执状态；不等价于模型结果 |
 
-`operationId` 标识一次命令，`itemId` 标识一条排队内容，`runId` 标识一次尝试。编辑不换位置；重试被拒的输入会产生新尝试。同轮引导、多次 `Runner.Run` 和内核续答不换业务 run。已接受的 HITL 答案由原问题恢复 worker 领取 `resume`，不会变成新用户轮次。手动压缩为 `manual_compaction`，不可引导；自动前台压缩属于原轮，idle 提交给前台让路。
+`operationId` 标识一次命令，`itemId` 标识一条排队内容，`runId` 标识一次尝试。编辑不换位置；重试被拒的输入会产生新尝试。同轮引导、问答接续和内核续答不换业务 run。已接受的 HITL 答案由原问题恢复 worker 领取 `resume`，不会变成新用户轮次。手动压缩为 `manual_compaction`，不可引导；自动前台压缩属于原轮，idle 提交给前台让路。
 
-`sessionrun.WithInput` 只标记当前执行者的真实首条用户输入。`runtime` 跳过 preview、确认复用等非最终写入，`BindEvents` 的 SQLite 触发器在带 `tuka_run_input_v1` 的事件 INSERT 时同步登记证据。没有按正文、时间或最近事件猜测。fork 剥离来源标记，回滚在原截断事务里调用 `ApplyRollbackTx`，旧操作重放不会再执行。运行结束先清理工具和句柄、释放槽，再结算状态和通知。客户端永远不依据最后一次看到的 `done` 选队首。
+[Store::commit_entry](../crates/tuka-store/src/lib.rs) 在写入 `journal` 的同一事务内调用 `queue::committed`，以当前运行和正式事件 ID 绑定输入证据。流式预览不算提交。桌面兼容格式另有 [tuka_run_input_v1 触发器](../crates/tuka-store/src/desktop/evidence.sql)，分叉时剥离父会话的来源标记。[历史编辑](../crates/tuka-store/src/queue/history.rs)通过代际和版本校验拒绝过期操作。客户端永远不依据最后一次看到的 `done` 选队首。
 
 ## HTTP 协议
 
@@ -107,7 +109,7 @@ sequenceDiagram
 1. `pauseReason=restart`：普通待发在 daemon 重启后统一暂停。只领取未启动的回原位；已启动但结果不明的进入 `needs_review`。首条消息尚无会话行时在「未建会话」核对。`media_missing` 必须恢复原媒体或移除重建，不会静默去附件。`model_switch_context_exceeded` 不移动队首。
 2. `waiting_for_user`：查原问题。已接受答案不受普通暂停阻挡；没有确认事件时不得假定已消费。`stopping` 只针对目标 run；清理完成后才能继续。回滚、删除会使旧代际失效，不撤销已经发生的工具效果。
 3. 飞书按原账号、会话和线程回复，微信重查原账号、peer 与 context token，工作区文件另验摘要。源消息去重保证从本地持久接收开始，不覆盖 SDK 提前确认的间隙。定时任务的 occurrence 与独立 sid 同事务固定，手动触发与计划触发不合并，迟到的完成不能覆盖后续发生。外发分段记录 `sending` / `sent`；未获确认的为 `delivery_unknown`。先向原渠道核实，不因对方未见消息而重跑整轮；不承诺外部副作用恰好一次。
-4. 排查只记录匿名操作别名、状态、序号和耗时。不要拷贝队列 payload、测试交接文件、认证、媒体内容或完整数据库到日志。`tuka.session_run.duration` 的阶段包括 `submit_to_durable`、`queue_wait`、`claim_to_start`、`input_to_sse`、`finish_to_claim`、`writer_wait`。`tuka.session_run.transitions` 区分 `stream_reset`、`stale_finish`、`dedup_hit`、`needs_review`、`delivery_unknown`。SSE 可见时间是服务端发出证据的时间，不是 UI 绘制时间。
+4. 排查只记录匿名操作别名、状态、序号和耗时。先核对操作回执、`run-state` 和持久事件，再按 `bootId`、`runId` 与游标检查流是否需要重置。不要拷贝队列 payload、认证、媒体内容或完整数据库到日志。
 
 ## 可复现验证
 

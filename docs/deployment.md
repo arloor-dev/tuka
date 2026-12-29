@@ -13,7 +13,7 @@ flowchart LR
     Proxy -->|"tuka.arloor.com/"| Web["Compose: web\n127.0.0.1:7780\ndocker.io/arloor/app:stock-vite"]
     Proxy -->|"tuka.arloor.com/mobile-api/"| BFF["Compose: android-bff\n127.0.0.1:4560\nquay.io/arloor/app:tuka-android-bff"]
     Proxy -->|"HTTPS / WSS\nrelay.example.com/tunnel/v2/connect\n& /i/<fingerprint>/e2e"| Relay["Compose: tuka-relay\n127.0.0.1:4580\nquay.io/arloor/app:tuka-relay"]
-    DesktopPC["桌面端本机 tukad\nRemoteHandler()"] ==>|"出站 WSS 443 + yamux"| Proxy
+    DesktopPC["桌面端本机 Rust tukad\n中继配对入口"] ==>|"出站 WSS 443 + yamux"| Proxy
 
     BFF -->|GitHub API| GH["GitHub Releases\narloor-dev/tuka (release.apk)"]
 ```

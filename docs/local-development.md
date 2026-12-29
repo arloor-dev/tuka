@@ -162,7 +162,7 @@ python3 scripts/build-tukad.py build --debug --output desktop/target/debug/tukad
 
 ### OpenCode Go 与三方连接的思考展示
 
-展开「执行过程」可查看网关返回的思考文字或摘要。选择「高」等明确的思考强度时，主对话会主动请求摘要。如果网关明确拒绝摘要参数，Tuka 会保留思考强度并移除摘要参数重试。「自动」和「关闭」不主动请求摘要。
+展开「执行过程」可查看网关返回的思考文字或摘要。这两种连接的[默认配置](../crates/tukad-rs/src/settings.rs)不主动请求 `reasoning.summary`。选择「高」等明确的思考强度会设置 `reasoning.effort`，不保证网关返回可展示文字。网关拒绝参数时，不会自动删除参数重发。
 
 如果只看到「思考 201」这类数字，说明上游报告了思考 Token 用量。网关只返回用量或密文时没有文字可展示。排查时请对照[思考展示与用量统计](model-provider-replay.md#思考展示与用量统计)。若工具执行后报缺少签名，参阅[多厂商回放指南](model-provider-replay.md)中的第二轮请求示例。
 

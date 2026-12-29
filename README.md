@@ -65,7 +65,7 @@
 ### 4. 上下文隔离的浏览器操控子代理（`browser_agent`）
 - **零弹窗复用现有已登录浏览器**：默认自动识别并连接正在运行的 **Microsoft Edge**（未安装时回退 **Google Chrome**），桌面发行版已内置原生 `agent-browser` 二进制。首次启动自动生成 **Tuka Browser Bridge** MV3 扩展，可在桌面端首页引导、左下角「插件」状态入口或 **设置 → 浏览器插件** 一键打开扩展目录并按步骤加载，之后通过本地 Loopback CDP Relay 零弹窗直连现有登录态；亦支持远程调试端口 `--pin-tab` 与只读档案快照兜底。
 - **页内「我要接管」与标签页分组**：按任务意图划分语义化标签页组；扩展操控标签页时展示高亮边框与底部 **「我要接管」** 按钮，点击后立刻恢复手动输入并释放调试连接，父对话无缝保留上下文。
-- **完整可审计证据**：每次调用在 `tukad` 进程内使用独立的 Tuka Runner，沿用原有子会话格式写入 SQLite，运行日志与截图保存在 `<data_dir>/browser-runs/.../events.jsonl` 与 `screenshots/`；桌面端与 Android 端均可实时查看执行步骤与截图。
+- **完整可审计证据**：每次调用在 `tukad` 进程内使用独立的 Rust Agent 和子会话，沿用原有子会话格式写入 SQLite，运行日志与截图保存在 `<data_dir>/browser-runs/.../events.jsonl` 与 `screenshots/`；桌面端与 Android 端均可实时查看执行步骤与截图。
 
 ### 5. 后台优先的原生桌面电脑操控（`computer_agent`）
 - **跨平台原生控制器**：内置 Windows Rust 控制器 `win-ctl.exe`（Win32 / UI Automation / `PrintWindow` / Per-Monitor DPI v2）与 macOS Swift 控制器 `mac-ctl`（`AXUIElement` / `ScreenCaptureKit`）。
@@ -202,6 +202,7 @@ flowchart LR
 
 | 想了解什么 | 设计与实现 |
 | :--- | :--- |
+| `tukad` 怎样调用模型和执行工具？ | [Rust 执行时序与模块分工](docs/architecture.md#一轮对话如何执行) · [模型回放](docs/model-provider-replay.md) · [上下文压缩](docs/context-compaction.md) |
 | 客户端怎样连到目标机器？ | [本机托管、直连、SSH 与中继](docs/architecture.md#实例连接) · [Relay V2 配对与授权](relay/README.md) |
 | 两端同时发送，谁决定下一轮？ | [共享队列、侧聊与断线恢复](docs/session-run-controller.md) · [跨端回答与续跑](docs/hitl-question-recovery.md) |
 | 子代理在哪里运行？能否并行？ | [工具与子代理](docs/architecture.md#工具与子代理) · [后台任务](docs/async-tasks.md) · [外部 Agent 复用](#外部-agent-复用) |
@@ -233,7 +234,7 @@ flowchart LR
 
 #### 开发模式运行
 
-源码默认编译 Rust `tukad`。迁移期间联调请使用独立 `TUKA_DATA_DIR` 和 `TUKA_WORKSPACE_DIR`。参见[客户端验证和迁移差距](crates/tuka-harness/docs/DAEMON-GAPS.md)。
+桌面端和无头服务使用同一个 [Rust `tukad`](docs/architecture.md#执行内核)，无需 Go 或 Google ADK。联调请使用独立的 `TUKA_DATA_DIR` 和 `TUKA_WORKSPACE_DIR`。
 
 ```bash
 # macOS / Linux
@@ -393,7 +394,8 @@ Windows 下将 `command` 替换为本机 `tukad.exe` 的绝对路径，或运行
 本仓库为不使用 Git Submodule 的统一 Monorepo：
 
 - [`crates/tuka-harness/`](crates/tuka-harness/) 提供 Rust 执行内核，管理模型循环、提交确认、工具批次和恢复决策
-- [`crates/tukad-rs/`](crates/tukad-rs/) 提供 Rust 守护进程（`tukad`，支持桌面端本地 Sidecar 与无头运行模式，含会话调度、模型适配、工具与子代理、长期记忆、渠道与定时任务）
+- [`crates/tuka-runtime/`](crates/tuka-runtime/) 驱动内核，负责历史投影、模型请求、工具执行和恢复；[`tuka-agent`](crates/tuka-agent/) 组装主代理和子代理
+- [`crates/tukad-rs/`](crates/tukad-rs/) 是守护进程入口，负责 HTTP/SSE 和会话调度，集成[模型适配](crates/tuka-provider/)、[工具](crates/tuka-tools/)、[存储](crates/tuka-store/)与[渠道](crates/tuka-channels/)
 - `relay/`：可选的 Go 公网中继（`tuka-relay`，转发客户端与目标引擎之间的加密流量）
 - `desktop/`：Rust GPUI + `gpui-component` 跨平台原生桌面应用（`tuka`）
 - `android/`：Kotlin + Jetpack Compose 原生 Android 客户端（`tuka-android`）
