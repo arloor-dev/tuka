@@ -30,6 +30,8 @@ class ModelSettingsScreenTest {
                     "openAiOAuth":{"connected":true,"planUsageGranted":true,
                     "accounts":[{"id":"a","email":"fixture@example.invalid","active":true,"planUsageGranted":true}]},
                     "opencode-go":{"hasApiKey":true},"subagentModels":{"browser":{"provider":"removed"}},
+                    "thirdPartyResponses":[{"id":"responses-a","name":"Proxy","hasApiKey":true,"model":"m-1",
+                    "baseUrl":"https://gateway.example/v1","catalogUrl":"https://catalog.example/models.json"}],
                     "webSearch":{"unified":true,"active":"openai","available":["openai","gemini"],"sources":[
                     {"id":"deepseek_native","enabled":true},{"id":"openai","enabled":true},
                     {"id":"gemini","enabled":true},{"id":"grok","enabled":true}]}}}"""
@@ -49,16 +51,39 @@ class ModelSettingsScreenTest {
                 val state by vm.ui.collectAsState()
                 var route by remember { mutableStateOf("hub") }
                 val back = { route = "hub" }
-                when (route) {
+                when (route.substringBefore('/')) {
                     "hub" -> ModelSettingsScreen(vm, state, {}, { route = it }, {})
                     "subagents" -> SubagentModelsScreen(vm, state, back)
                     "web_search" -> WebSearchSettingsScreen(vm, state, back)
-                    "responses/new" -> ThirdPartyResponsesScreen("new", vm, state, back)
+                    "responses" -> ThirdPartyResponsesScreen(route.substringAfter('/'), vm, state, back)
                     else -> ProviderConfigScreen(route.substringAfter('/'), vm, state, back)
                 }
             }
         }
         rule.waitUntil(5000) { rule.onAllNodesWithTag("modelSettings.defaultCard").fetchSemanticsNodes().isNotEmpty() }
+    }
+
+    @Test fun connectionSwitchesAreIndependentAndResetOnUndo() {
+        show(false)
+        click("responses.responses-a")
+        node("responses.catalogSendKey").assertIsEnabled().assertIsOff()
+        node("responses.override").assertIsEnabled().assertIsOff()
+        node("responses.webSearch").assertIsEnabled().assertIsOff()
+        click("responses.webSearch")
+        node("responses.webSearch").assertIsOn()
+        click("responses.override")
+        node("responses.input").assertExists()
+        node("responses.output").assertExists()
+        node("responses.catalogSendKey").assertIsOff()
+        click("responses.catalogSendKey")
+        node("responses.catalogSendKey").assertIsOn()
+        node("responses.override").assertIsOn()
+        node("responses.webSearch").assertIsOn()
+        node("undo").performClick()
+        node("responses.catalogSendKey").assertIsOff()
+        node("responses.override").assertIsOff()
+        node("responses.input").assertDoesNotExist()
+        node("responses.webSearch").assertIsOff()
     }
 
     @Test fun providerModesAndDiscard() {

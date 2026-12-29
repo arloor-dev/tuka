@@ -496,7 +496,17 @@ internal fun Toggle(
             Text(title, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium, color = TextPrimary)
             if (subtitle.isNotBlank()) Hint(subtitle)
         }
-        Switch(checked, change, modifier = Modifier.tag(id), enabled = enabled)
+        Switch(
+            checked = checked,
+            onCheckedChange = change,
+            modifier = Modifier.tag(id),
+            enabled = enabled,
+            colors = SwitchDefaults.colors(
+                uncheckedThumbColor = TextSubtle,
+                uncheckedTrackColor = CardVariant,
+                uncheckedBorderColor = TextSubtle,
+            ),
+        )
     }
 }
 
